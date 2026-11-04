@@ -6809,6 +6809,7 @@ mod tests {
             size: [1.0, 1.0],
             position: [0.0, 0.0],
             lengths: None,
+            oklab: false,
         };
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {

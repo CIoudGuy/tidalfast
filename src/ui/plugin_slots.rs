@@ -368,6 +368,12 @@ pub(crate) mod css {
         ))
     }
 
+    /// `a` `t` of the way to `b` in Oklab, alpha premultiplied: how CSS
+    /// interpolates a gradient whose stops are not all legacy sRGB colours.
+    pub fn oklab_between(a: Color32, b: Color32, t: f32) -> Color32 {
+        mix_in("oklab", "shorter", a, b, 1.0 - t, t).unwrap_or(a)
+    }
+
     /// Two colours mixed in a CSS interpolation space other than `srgb`:
     /// `srgb-linear`, `lab`, `oklab`, `xyz`/`xyz-d65`, `xyz-d50`, or the
     /// polar `hsl`, `hwb`, `lch`, `oklch`, whose hue goes the `shorter`
@@ -1949,6 +1955,7 @@ fn box_gradient(value: &str) -> Option<super::theme_gradient::Angled> {
         size: [1.0, 1.0],
         position: [0.0, 0.0],
         lengths: None,
+        oklab: false,
     })
 }
 

@@ -40,6 +40,44 @@ pub struct Angled {
     /// with the points left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lengths: Option<Vec<(Option<[f32; 2]>, Color32)>>,
+    /// The stops are interpolated in Oklab ([`in_oklab`]): one of them is
+    /// not a legacy sRGB colour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oklab: bool,
+}
+
+/// Whether a stop's colour is written in a modern colour syntax (not a hex,
+/// name, `rgb()`, `hsl()` or `hwb()` colour). CSS interpolates a gradient
+/// with such a stop in Oklab, where one of legacy colours only goes
+/// through sRGB: Chromium's `linear-gradient(color-mix(in srgb, ...),
+/// ...)` (the cotton candy family's menus) is lighter half way than the
+/// sRGB ramp between the same two colours.
+fn modern_color(word: &str) -> bool {
+    ["color-mix(", "color(", "lab(", "lch(", "oklab(", "oklch("]
+        .iter()
+        .any(|f| word.starts_with(f))
+}
+
+/// How many pieces a stop pair is cut into to lay an Oklab ramp as sRGB
+/// ones: the largest step off the curve is then under a point.
+const OKLAB_STEPS: usize = 8;
+
+/// `stops` with the colours between each pair worked out in Oklab and laid
+/// as stops of their own, which the painter then ramps between in sRGB.
+fn in_oklab(stops: &[(f32, Color32)]) -> Vec<(f32, Color32)> {
+    let mut out = Vec::with_capacity(stops.len() * OKLAB_STEPS);
+    for pair in stops.windows(2) {
+        let ((a, ca), (b, cb)) = (pair[0], pair[1]);
+        out.push((a, ca));
+        if b > a && ca != cb {
+            for k in 1..OKLAB_STEPS {
+                let t = k as f32 / OKLAB_STEPS as f32;
+                out.push((a + (b - a) * t, css::oklab_between(ca, cb, t)));
+            }
+        }
+    }
+    out.extend(stops.last().copied());
+    out
 }
 
 /// Keeps the name of a `var(--x)` angle that nothing declares: the first
@@ -80,11 +118,13 @@ pub fn parse(layer: &str) -> Option<Angled> {
     };
     let mut picked: Vec<(Option<f32>, Color32)> = Vec::new();
     let mut written: Vec<(Option<[f32; 2]>, Color32)> = Vec::new();
+    let mut oklab = false;
     for stop in stops {
         let words = css::words(stop.trim());
         let Some(color) = words.first().and_then(|w| css::color(w)) else {
             continue;
         };
+        oklab |= words.first().is_some_and(|w| modern_color(w));
         let at = words
             .last()
             .filter(|_| words.len() > 1)
@@ -108,16 +148,17 @@ pub fn parse(layer: &str) -> Option<Angled> {
         .enumerate()
         .all(|(i, (at, _))| (at - i as f32 / last).abs() < 1e-3);
     let plain_angle = [90.0, 180.0].iter().any(|a| (angle - a).abs() < 0.01);
-    if spin.is_none() && plain_angle && even && lengths.is_none() {
+    if spin.is_none() && plain_angle && even && lengths.is_none() && !oklab {
         return None;
     }
     Some(Angled {
-        stops,
+        stops: if oklab { in_oklab(&stops) } else { stops },
         angle,
         spin,
         size: [1.0, 1.0],
         position: [0.0, 0.0],
         lengths,
+        oklab,
     })
 }
 
@@ -147,8 +188,9 @@ pub fn for_line(g: &Angled, line: f32) -> std::borrow::Cow<'_, Angled> {
             )
         })
         .collect();
+    let stops = place(&picked);
     std::borrow::Cow::Owned(Angled {
-        stops: place(&picked),
+        stops: if g.oklab { in_oklab(&stops) } else { stops },
         lengths: None,
         ..g.clone()
     })
@@ -212,6 +254,7 @@ pub fn parse_any(value: &str) -> Option<Angled> {
         spin: None,
         size: [1.0, 1.0],
         position: [0.0, 0.0],
+        oklab: false,
     })
 }
 
@@ -556,6 +599,7 @@ mod tests {
             size: [1.0, 1.0],
             position: [0.0, 0.0],
             lengths: None,
+            oklab: false,
         };
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
         let v = painted(&g, 135.0, rect);
@@ -611,6 +655,7 @@ mod tests {
             size: [4.0, 4.0],
             position: [0.0, 0.0],
             lengths: None,
+            oklab: false,
         };
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
         let start = painted(&g, 90.0, rect);

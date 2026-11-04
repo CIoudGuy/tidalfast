@@ -71,3 +71,51 @@ fn a_page_a_theme_clears_shows_tidals_body_under_it() {
         "the theme's base token: {rects:?}"
     );
 }
+
+/// CSS interpolates a gradient in Oklab when one of its stops is not a
+/// legacy sRGB colour (`color-mix()`, `color()`, `lab()` and the rest), and
+/// in sRGB only when every stop is one. Cotton Candy Snowcone's menu,
+/// `linear-gradient(var(--rotate), color-mix(in srgb, var(--v1) 60%, ...),
+/// color-mix(...))`, is lighter half way in TIDAL than the sRGB ramp
+/// between its two ends, which Tidalfast drew (about 18 points of red in
+/// the parity checker's replay).
+#[test]
+fn a_gradient_with_a_modern_colour_stop_ramps_in_oklab() {
+    use crate::ui::plugin_slots::css;
+    use crate::ui::theme_gradient;
+    let menu = |name: &str, css: &str| {
+        let o = super::theme_round38_tests::overlay(
+            name,
+            css,
+            &dom_anchors::sample_frame(),
+            dom_anchors::keys::THEME_MENU,
+        );
+        let image = o.hosts[dom_anchors::keys::THEME_MENU]
+            .style
+            .background_image
+            .clone()
+            .expect("the menu's gradient");
+        theme_gradient::parse(&css::resolve_vars(&image, &o.vars)).expect("an angled gradient")
+    };
+    let near = |c: egui::Color32, want: [u8; 3]| {
+        let got = [c.r(), c.g(), c.b()];
+        got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2)
+    };
+    let mixed = menu(
+        "oklab-menu.css",
+        r#"/* {"name": "Oklab menu"} */
+:root { --top: rgb(250, 142, 217); }
+._contextMenu_8606b2d { background-image: linear-gradient(color-mix(in srgb, var(--top) 100%, white 0%), rgb(122, 208, 250)); }
+"#,
+    );
+    let half = theme_gradient::color_at(&mixed, 0.5);
+    assert!(near(half, [199, 179, 233]), "Oklab's middle: {half:?}");
+    let legacy = menu(
+        "srgb-menu.css",
+        r#"/* {"name": "Legacy menu"} */
+._contextMenu_8606b2d { background-image: linear-gradient(15deg, rgb(250, 142, 217), rgb(122, 208, 250)); }
+"#,
+    );
+    let half = theme_gradient::color_at(&legacy, 0.5);
+    assert!(near(half, [186, 175, 234]), "sRGB's middle: {half:?}");
+}
