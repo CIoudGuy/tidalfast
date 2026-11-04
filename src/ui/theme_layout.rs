@@ -264,6 +264,10 @@ pub struct FlowHosts<'a> {
 
 /// [`Flow`] from the theme's rules on the shell's boxes.
 pub fn flow(hosts: FlowHosts<'_>, vars: &BTreeMap<String, String>, viewport: [f32; 2]) -> Flow {
+    // Down, window lengths (`5vh`) are of TIDAL's window, which holds its
+    // 30-point title bar above the page Tidalfast's window shows (Lunallena
+    // macOS's sidebar `margin-top: 5vh`).
+    let tidal = [viewport[0], viewport[1] + TITLE_BAR];
     let bound = |n: f32| {
         if n.is_finite() {
             n.clamp(-MAX_FLOW, MAX_FLOW)
@@ -272,7 +276,7 @@ pub fn flow(hosts: FlowHosts<'_>, vars: &BTreeMap<String, String>, viewport: [f3
         }
     };
     let top_margin =
-        |h: Option<&HostOverride>| h.map_or(0.0, |h| margins(&h.style, vars, EM, viewport)[0]);
+        |h: Option<&HostOverride>| h.map_or(0.0, |h| margins(&h.style, vars, EM, tidal)[0]);
     let row = hosts.bar.map_or(0.0, |h| {
         let s = &h.style;
         // A bar that is not there at all leaves no title bar to lie under:
@@ -284,11 +288,11 @@ pub fn flow(hosts: FlowHosts<'_>, vars: &BTreeMap<String, String>, viewport: [f3
         if positioned_out(s) {
             return -TITLE_BAR;
         }
-        let em = len(s.font_size.as_deref(), vars, EM, viewport).unwrap_or(TITLE_BAR_EM);
-        let [top, _, bottom, _] = margins(s, vars, em, viewport);
+        let em = len(s.font_size.as_deref(), vars, EM, tidal).unwrap_or(TITLE_BAR_EM);
+        let [top, _, bottom, _] = margins(s, vars, em, tidal);
         // A height in `%` of the main container is not one TIDAL's column
         // gives the bar: left as it is.
-        let height = len_em(s.height.as_deref(), vars, em, f32::NAN, viewport)
+        let height = len_em(s.height.as_deref(), vars, em, f32::NAN, tidal)
             .map_or(0.0, |h| h.max(0.0) - TITLE_BAR);
         top + bottom + height
     });
@@ -297,12 +301,12 @@ pub fn flow(hosts: FlowHosts<'_>, vars: &BTreeMap<String, String>, viewport: [f3
     let header = top_margin(hosts.content_area)
         + hosts
             .content_area
-            .and_then(|h| padding_top(&h.style, vars, viewport))
+            .and_then(|h| padding_top(&h.style, vars, tidal))
             .unwrap_or(0.0)
         + top_margin(hosts.header)
         + hosts
             .header
-            .and_then(|h| padding_top(&h.style, vars, viewport))
+            .and_then(|h| padding_top(&h.style, vars, tidal))
             .map_or(0.0, |p| p - HEADER_PADDING_TOP)
         + top_margin(hosts.header_bar)
         // The box centres the controls on itself: a height of the theme's
@@ -310,40 +314,40 @@ pub fn flow(hosts: FlowHosts<'_>, vars: &BTreeMap<String, String>, viewport: [f3
         // up, the controls' middle on the box's top).
         + hosts
             .header_bar
-            .and_then(|h| len(h.style.height.as_deref(), vars, f32::NAN, viewport))
+            .and_then(|h| len(h.style.height.as_deref(), vars, f32::NAN, tidal))
             .map_or(0.0, |h| (h.max(0.0) - HEADER_BAR_HEIGHT) / 2.0);
     let page = top_margin(hosts.main)
         + hosts
             .main
-            .and_then(|h| padding_top(&h.style, vars, viewport))
+            .and_then(|h| padding_top(&h.style, vars, tidal))
             .map_or(0.0, |p| p - HEADER_HEIGHT)
         + top_margin(hosts.main_content)
         + hosts
             .main_content
-            .and_then(|h| padding_top(&h.style, vars, viewport))
+            .and_then(|h| padding_top(&h.style, vars, tidal))
             .unwrap_or(0.0);
     // TIDAL's wrapper keeps 60 above the panel (`--headerHeight` and 4).
     let queue = hosts.queue_wrapper.map_or(0.0, |h| {
         let s = &h.style;
         let set = s.margin_top.is_some() || s.margin.is_some();
         let margin = if set {
-            margins(s, vars, EM, viewport)[0] - QUEUE_TOP
+            margins(s, vars, EM, tidal)[0] - QUEUE_TOP
         } else {
             0.0
         };
-        margin + translate_y(s, vars, viewport)
+        margin + translate_y(s, vars, tidal)
     }) + hosts.queue_panel.map_or(0.0, |h| {
-        margins(&h.style, vars, EM, viewport)[0] + translate_y(&h.style, vars, viewport)
+        margins(&h.style, vars, EM, tidal)[0] + translate_y(&h.style, vars, tidal)
     });
     let sidebar = top_margin(hosts.sidebar)
         + hosts
             .sidebar
-            .and_then(|h| padding_top(&h.style, vars, viewport))
+            .and_then(|h| padding_top(&h.style, vars, tidal))
             .unwrap_or(0.0)
         + top_margin(hosts.sidebar_nav)
         + hosts
             .sidebar_nav
-            .and_then(|h| padding_top(&h.style, vars, viewport))
+            .and_then(|h| padding_top(&h.style, vars, tidal))
             .unwrap_or(0.0);
     Flow {
         row: bound(row),
@@ -1285,6 +1289,29 @@ mod tests {
     /// min-width: 100vw }` (the variable already worked out): the page
     /// reaches under the sidebar by that much. Pulled left but not kept as
     /// wide as the window, pushed right, or `static`: it stays beside it.
+    /// Down, a shell box's window lengths are of TIDAL's window, which
+    /// holds its 30-point title bar above the page Tidalfast's window shows:
+    /// Lunallena macOS's sidebar `margin-top: 5vh` is 59.2 in TIDAL's
+    /// 1183-point window, where Tidalfast's 1153 made it 57.7. Here 10vh of
+    /// a 900-point window: 93.
+    #[test]
+    fn the_shells_window_lengths_down_are_of_tidals_window() {
+        let vars = BTreeMap::new();
+        let sidebar = host(&[("margin-top", "10vh")]);
+        let header = host(&[("padding-top", "calc(14px + 2vh)")]);
+        let f = flow(
+            FlowHosts {
+                sidebar: Some(&sidebar),
+                header: Some(&header),
+                ..FlowHosts::default()
+            },
+            &vars,
+            VIEW,
+        );
+        assert!((f.sidebar - 93.0).abs() < 0.01, "{}", f.sidebar);
+        assert!((f.header - 18.6).abs() < 0.01, "{}", f.header);
+    }
+
     #[test]
     fn a_page_pulled_left_and_kept_window_wide_reaches_under_the_sidebar() {
         let vars = BTreeMap::new();
