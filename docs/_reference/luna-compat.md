@@ -3794,6 +3794,68 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 61 (TIDAL's body under a cleared page, Oklab gradients, collection cells, the header art's own corners, 2026-11-05)
+
+Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
+TIDAL, with the demo's own cover in TIDAL's header art box as in round 56.
+
+- **A page a theme clears shows TIDAL's body under it.** TIDAL paints its
+  document `body { background: var(--wave-color-solid-base-fill) }` under
+  every box. Solo v2 makes `#main` see-through
+  (`._main_a5d9f44 { background-color: transparent }`) over a main
+  container whose `background-image` names a variable nothing defines
+  (so it has none): TIDAL shows its black body there, Tidalfast showed
+  the window's own grey ground (11 points) through the whole page, and
+  lighter under the header art's top. The ground is now TIDAL's body,
+  the theme's base token where it sets one, wherever the page lets it
+  show. Test: `a_page_a_theme_clears_shows_tidals_body_under_it`.
+- **A gradient with a modern colour stop ramps in Oklab.** CSS
+  interpolates a gradient in Oklab unless every stop is a legacy sRGB
+  colour (a hex, a name, `rgb()`, `hsl()`). The cotton candy family's
+  menus are `linear-gradient(var(--rotate), color-mix(...),
+  color-mix(...))`, lighter half way in TIDAL than the sRGB ramp
+  Tidalfast drew (Cotton Candy Snowcone's about 18 points of red). Such
+  a ramp is now laid as eight sRGB steps per stop pair, worked out in
+  Oklab. Test: `a_gradient_with_a_modern_colour_stop_ramps_in_oklab`.
+- **My Collection's cells are no cards.** TIDAL's collection grid holds
+  `article.cell.cell-album._cellContainer_19b23ad` cells with no
+  `_card_38c6c04` class (2.46.0 and 2.47.0). The stand-in carried the
+  card's class, so a theme's rules for cards (Meteor Night's
+  `[class*="card"]` glass, corners and shadow) reached the cells in
+  Tidalfast alone. Test: `a_collection_cell_is_no_card`.
+- **The header art keeps TIDAL's corners and shadow under a lighter
+  rule.** TIDAL sets them by rules heavier than one class
+  (`._artwork_1d717fe._artwork_1d717fe`, `._image_d7a36dc img`,
+  `:is(._coverArtContainer_2eafdf9 ._coverArt_79d862c) img`): Meteor
+  Night's `img` and `[class*="artwork"]` corners and shadow do not reach
+  them in TIDAL. A rule as heavy still does. Test:
+  `a_lighter_rule_leaves_the_header_arts_corners_and_shadow`.
+
+Numbers against the round's base (round 60's final), all 55 themes: with
+the cover laid in the header art box, dark 0.94 % -> 0.91 % of 362
+million, no theme 0.55 % as it was. Solo v2 1.26 % -> 0.52 % (its
+playlist 2.86 % -> 0.48 %), Cotton Candy Snowcone 1.64 % -> 0.83 % (its
+menu page 3.86 % -> 0.82 %), Cotton Candy Nights Pop Rocks 0.94 % ->
+0.83 % (its menu 1.13 % -> 0.71 %), Blur 0.67 % -> 0.66 %. Slightly
+worse: Solo v2's collection page 0.62 % -> 0.73 % (round the sidebar's
+words, which now lie on TIDAL's black as TIDAL's do; the ground under
+them is right, the words' edges differ more) and Cotton Candy Nights'
+collection 1.16 % -> 1.19 % (not traced). The checker as it was: dark 0.92 % ->
+0.90 %. Style items 160 -> 146 (Meteor Night 20 -> 11, Catppuccin Mocha
+Blue 7 -> 4, Synthwave '77 12 -> 10). Hover 1.11 % and Tidal Light
+0.67 % as they were. Frame cost under Sugarcoat and Cotton Candy
+Snowcone (album page redrawn frame after frame) within the runs' noise;
+no pass was added.
+
+Still open: Meteor Night's playlist keeps about 2.3 %, mostly in the
+top 50 points of the header art, which Tidalfast shows about 10 points
+lighter than TIDAL over the theme's radial `main` (cause not found).
+Chromium floors border widths to whole device pixels (Cotton Candy Nights
+Single's `.14em` thumbnail border is 1 point in TIDAL, 1.96 in
+Tidalfast); not changed, as it depends on the screen's scale and would
+move TIDAL's own half-point queue border. The no-theme residue is as
+round 59 left it.
+
 ### Round 60 (the album's header module, TIDAL's grey menus, window lengths in the flow, playlist art blur, 2026-11-04)
 
 Found with the parity checker on TIDAL 2.47.0's recorded pages, no live

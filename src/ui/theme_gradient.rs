@@ -40,7 +40,7 @@ pub struct Angled {
     /// with the points left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lengths: Option<Vec<(Option<[f32; 2]>, Color32)>>,
-    /// The stops are interpolated in Oklab ([`in_oklab`]): one of them is
+    /// The stops are interpolated in Oklab (`in_oklab`): one of them is
     /// not a legacy sRGB colour.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub oklab: bool,
