@@ -119,3 +119,61 @@ fn a_gradient_with_a_modern_colour_stop_ramps_in_oklab() {
     let half = theme_gradient::color_at(&legacy, 0.5);
     assert!(near(half, [186, 175, 234]), "sRGB's middle: {half:?}");
 }
+
+/// The style a theme gives `key` on the demo's `page` (with `show`), from
+/// the tree the app sends with no theme.
+fn style_on(
+    page: &str,
+    show: Option<&str>,
+    name: &str,
+    css: &str,
+    key: &str,
+) -> (super::dom::Style, super::dom::HostTree) {
+    use super::theme_round41_tests as r41;
+    let (ctx, mut app) = r41::demo_app(page, show);
+    let plain = r41::drawn(
+        &ctx,
+        &mut app,
+        super::dom::DomOverlay {
+            version: 1,
+            ..Default::default()
+        },
+    );
+    app.backend.shutdown();
+    let o = r41::styled(name, css, &plain, key);
+    (o.hosts[key].style.clone(), plain)
+}
+
+/// My Collection's grid holds TIDAL's cells, `article.cell.cell-album.
+/// _cellContainer_19b23ad._cellDragAndDropDefault_aac9411.
+/// _isCellSelectedDefault_cb7847e`, and no `_card_38c6c04` (TIDAL 2.46.0's
+/// and 2.47.0's captured pages). Its stand-in carried the card's class, so
+/// a theme's rules for cards (Meteor Night's `[class*="card"]` glass,
+/// corners, border and shadow) reached the cells in Tidalfast alone.
+#[test]
+fn a_collection_cell_is_no_card() {
+    use dom_anchors::keys;
+    let css = r#"/* {"name": "Cards and cells"} */
+[class*="card"] { border-radius: 12px; }
+article.cell.cell-album._cellContainer_19b23ad._isCellSelectedDefault_cb7847e { color: rgb(4, 5, 6); }
+"#;
+    let (style, tree) = style_on(
+        "albums",
+        Some("many-albums"),
+        "cards-and-cells.css",
+        css,
+        &keys::card(0),
+    );
+    let node = tree
+        .nodes
+        .iter()
+        .find(|n| n.key == keys::card(0))
+        .expect("the first cell");
+    assert_eq!(node.tag, "article", "TIDAL's cell is an article");
+    assert_eq!(
+        style.color.as_deref(),
+        Some("rgb(4, 5, 6)"),
+        "TIDAL's cell classes"
+    );
+    assert_eq!(style.border_radius, None, "no card rule reaches the cell");
+}

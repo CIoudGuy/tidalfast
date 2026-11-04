@@ -3699,10 +3699,15 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         );
     }
     for (i, card) in page.cards.iter().enumerate() {
-        let modules: &[&str] = match (card.artist, collection) {
-            (true, true) => &["card", "artistVariant", "cellContainer"],
+        // A collection cell is no `_card_` (TIDAL 2.46.0 and 2.47.0:
+        // `article.cell.cell-album._cellContainer_19b23ad`, with no
+        // `_card_38c6c04` anywhere on the page): a theme's rules for cards
+        // (Meteor Night's `[class*="card"]` glass) leave it alone.
+        let cell = collection && card.shelf.is_none();
+        let modules: &[&str] = match (card.artist, cell) {
+            (true, true) => &["artistVariant", "cellContainer"],
             (true, false) => &["card", "artistVariant"],
-            (false, true) => &["card", "cellContainer"],
+            (false, true) => &["cellContainer"],
             (false, false) => &["card"],
         };
         let mut parent = card
@@ -3713,7 +3718,6 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         // `<kind>-card-<id>` (`album-card-1234`, `playlist-card-<uuid>`), a
         // collection cell `grid-item-<kind>` with the item's id in
         // `data-test-element-id`.
-        let cell = collection && card.shelf.is_none();
         if cell {
             // TIDAL 2.46.0's collection grid holds each card in a cell,
             // `div._staticCell_d3a8e6a > div > article` (the cell is the
@@ -3738,10 +3742,24 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 return None;
             })
         });
-        let mut node = el(keys::card(i), Some(&parent), "div")
-            .test(id.as_deref().unwrap_or("grid-item"))
-            .modules(modules)
-            .attr("role", "presentation");
+        let mut node = el(
+            keys::card(i),
+            Some(&parent),
+            if cell { "article" } else { "div" },
+        )
+        .test(id.as_deref().unwrap_or("grid-item"))
+        .modules(modules)
+        .attr("role", "presentation");
+        if cell {
+            // TIDAL's cell classes round its own hashed ones.
+            node = node
+                .class("cell")
+                .class("_cellDragAndDropDefault_aac9411")
+                .class("_isCellSelectedDefault_cb7847e");
+            if let Some(word) = item.and_then(|item| item.kind.word()) {
+                node = node.class(&format!("cell-{word}"));
+            }
+        }
         if cell && let Some(item) = item.filter(|_| id.is_some()) {
             node = node.attr("data-test-element-id", item.id.clone());
         }
