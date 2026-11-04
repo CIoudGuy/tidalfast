@@ -9116,6 +9116,24 @@ pub fn before_image_removed(key: &str) -> bool {
     .is_some()
 }
 
+/// The document's own fill, under every box of the app: TIDAL's `body {
+/// background: var(--wave-color-solid-base-fill) }` (the theme's token,
+/// else TIDAL's own from the palette), with a theme's own fill for the
+/// page laid over it.
+fn document_fill(o: &DomOverlay) -> Color32 {
+    let vars = with(|s| s.vars.clone());
+    let color = |v: &str| css::color(&css::resolve_vars(v, &vars));
+    let token = vars
+        .get("--wave-color-solid-base-fill")
+        .and_then(|v| color(v))
+        .map_or(Color32::BLACK, opaque);
+    o.page
+        .background_color
+        .as_deref()
+        .and_then(color)
+        .map_or(token, |own| layered(token, own))
+}
+
 /// Paint the page background plugins set on `html`/`body`/`#wimp`
 /// (StarryNight's sky, CoverTheme's cover gradients) behind the panels.
 pub fn paint_page(ui: &egui::Ui) {
@@ -9127,6 +9145,15 @@ pub fn paint_page(ui: &egui::Ui) {
     // the app, which CSS paints over them: `#wimp`, then the main
     // container, each with its own background.
     let behind = super::plugin_slots::has_backdrop();
+    // The canvas itself first, where the page lets it show: a theme that
+    // clears `#main` (Solo v2's see-through `#main` over a main container
+    // with no picture is TIDAL's black body there; eframe's grey ground
+    // showed through in Tidalfast) or lays a picture under it.
+    let clear = stacked_fill(dom_anchors::keys::MAIN).is_some_and(|c| c.a() < 255);
+    if clear || see_through() {
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, document_fill(&o));
+    }
     paint_page_image(ui, &o, !behind);
     if !behind {
         return;
