@@ -2709,14 +2709,28 @@ pub fn list_panel_push(ui: &egui::Ui, above_filter: bool) -> f32 {
     if !on() || filtered != above_filter {
         return 0.0;
     }
+    let gap = header_module_gap();
     let key = dom_anchors::keys::LIST_PANEL;
     let Some(look) = anchor_look(key) else {
-        return 0.0;
+        return gap;
     };
     let pad = look.padding.map_or(0.0, |p| p[0].clamp(0.0, 32.0));
     let border =
         outline_sides(key, Color32::TRANSPARENT).map_or(0.0, |(s, _)| s[0].clamp(0.0, 8.0));
-    (list_panel_inset(ui, pad + border, look.translate) + look.translate.y).clamp(-64.0, 64.0)
+    gap + (list_panel_inset(ui, pad + border, look.translate) + look.translate.y).clamp(-64.0, 64.0)
+}
+
+/// TIDAL's `--pageBottomMargin`: the room under each of a page's modules.
+const PAGE_BOTTOM_MARGIN: f32 = 48.0;
+
+/// How much farther down than TIDAL's own room a theme's bottom margin on
+/// an album's header module (`.ALBUM_HEADER`, 48 under by
+/// `--pageBottomMargin`) lays the songs' module after it: Tidalify's
+/// `._defaultStyles_a1b9da9 { margin-bottom: 65px !important }` 17.
+fn header_module_gap() -> f32 {
+    margins(dom_anchors::keys::PAGE_HEADER_MODULE)[2].map_or(0.0, |m| {
+        (m - PAGE_BOTTOM_MARGIN).clamp(-PAGE_BOTTOM_MARGIN, 64.0)
+    })
 }
 
 /// How far below the top of the list's module box what is inside it is

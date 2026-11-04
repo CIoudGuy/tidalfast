@@ -86,6 +86,13 @@ pub mod keys {
     /// (TIDAL 2.47.0: `div._headerContainer_e0cf17f`, a playlist's
     /// `_headerContainer_2aeeef7`).
     pub const PAGE_HEADER_BOX: &str = "page-header-box";
+    /// The module round an album's header (TIDAL 2.47.0:
+    /// `div.tidal-ui__occlusion.ALBUM_HEADER._defaultStyles_a1b9da9
+    /// ._occlusion_de6b9d3[data-test=occluded-module]`, the page's first
+    /// module, before the songs' `ALBUM_ITEMS`), and its child
+    /// `div.content-header`, the header box's parent.
+    pub const PAGE_HEADER_MODULE: &str = "page-header-module";
+    pub const PAGE_CONTENT_HEADER: &str = "page-content-header";
     pub const PAGE_SMALL_HEADER: &str = "page-small-header";
     /// The pinned header's cover on an album (TIDAL 2.47.0:
     /// `div._smallHeader_f2c3791 > div.tidal-ui__geometry.css-kb5cm1.
@@ -3514,6 +3521,38 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         );
     }
     out.push(node);
+    // TIDAL 2.47.0 lays an album's header in its `ALBUM_HEADER` module,
+    // the page's first, whose bottom margin (`var(--pageBottomMargin)`,
+    // 48) lies between the header and the songs' module: Tidalify's
+    // `._defaultStyles_a1b9da9 { margin-bottom: 65px }` moves the songs 17
+    // down. Its box is the header box's, set once that is laid out below.
+    let header_module = page.page_id.as_deref() == Some("album")
+        && (page.data.is_some()
+            || page.meta.is_some()
+            || page.hero.is_some()
+            || page.play.is_some()
+            || page.shuffle.is_some()
+            || !page.actions.is_empty());
+    if header_module {
+        out.push(
+            el(keys::PAGE_HEADER_MODULE, Some(PAGE), "div")
+                .class("tidal-ui__occlusion")
+                .class("ALBUM_HEADER")
+                .class("_defaultStyles_a1b9da9")
+                .class("_occlusion_de6b9d3")
+                .test("occluded-module")
+                .attr("data-test-module-type", "ALBUM_HEADER")
+                .attr("data-type", "module"),
+        );
+        out.push(
+            el(
+                keys::PAGE_CONTENT_HEADER,
+                Some(keys::PAGE_HEADER_MODULE),
+                "div",
+            )
+            .class("content-header"),
+        );
+    }
     if page.feed && !page.vibe_tabs.is_empty() {
         let span = page.vibe_tabs.iter().filter_map(|t| t.rect).reduce(union);
         out.push(
@@ -3986,10 +4025,21 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 .filter_map(|b| b.rect)
                 .chain(page.actions.iter().filter_map(|a| a.rect))
                 .chain(page.data);
+            let rect = around(&mut rects);
+            let parent = if header_module {
+                for n in out.iter_mut().filter(|n| {
+                    n.key == keys::PAGE_HEADER_MODULE || n.key == keys::PAGE_CONTENT_HEADER
+                }) {
+                    n.rect = rect;
+                }
+                keys::PAGE_CONTENT_HEADER
+            } else {
+                PAGE
+            };
             out.push(
-                el(keys::PAGE_HEADER_BOX, Some(PAGE), "div")
+                el(keys::PAGE_HEADER_BOX, Some(parent), "div")
                     .class(class)
-                    .at(around(&mut rects)),
+                    .at(rect),
             );
             keys::PAGE_HEADER_BOX
         });
