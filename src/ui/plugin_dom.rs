@@ -7862,6 +7862,7 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
         })
     {
         p.overlay = opaque_over(c, p.window);
+        p.own_menu = true;
     }
     if let Some(r) = o
         .vars
@@ -12421,8 +12422,9 @@ mod tests {
         assert_eq!(p.dim, rgb(0x7f, 0x84, 0x9c));
         assert_eq!(p.danger, rgb(0xf3, 0x8b, 0xa8));
         assert!(p.themed && !p.tidal_dark());
-        // TIDAL's fixed Dark shades give way to the theme's.
-        assert_eq!(p.menu_bg(), p.overlay);
+        // TIDAL's fixed Dark shades give way to the theme's, but for its
+        // menus' own grey, which no root token reaches.
+        assert_eq!(p.menu_bg(), Palette::TIDAL_MENU);
         assert_eq!(p.hairline(), p.outline);
         // Tokens the theme left out come from the themed palette.
         let tokens = wave_tokens(&p);

@@ -33,6 +33,12 @@ pub struct Palette {
     /// `--wave-*` tokens (Rose Pine, the Catppuccin flavours), whose words
     /// alone change. Its fixed Dark shades then still apply.
     pub own_surfaces: bool,
+    /// A theme's own rule colours TIDAL's menus ([`Palette::overlay`] is
+    /// that colour). TIDAL's dark menus are a fixed `rgb(45, 45, 45)` that
+    /// no root token reaches, so without such a rule a dark palette keeps
+    /// it.
+    #[serde(default)]
+    pub own_menu: bool,
     /// Corner radius of egui's own windows and menus (TIDAL's
     /// `--wave-border-radius--small`), which themes may change.
     pub radius: u8,
@@ -76,6 +82,7 @@ impl Palette {
             shadow: mix(self.shadow, other.shadow),
             themed: near.themed,
             own_surfaces: near.own_surfaces,
+            own_menu: near.own_menu,
             radius: near.radius,
         }
     }
@@ -166,8 +173,11 @@ impl Palette {
     /// submenus, the avatar and "..." menus, the quality and output popovers,
     /// the collection flyout, select popups and tooltips (TIDAL surface-30,
     /// #2d2d2d, sampled from its context, avatar and collection menus).
+    /// TIDAL's menus keep it under a dark theme whose rules leave them:
+    /// its root tokens do not reach them (Tidalify's black
+    /// `--wave-color-solid-base-brighter`).
     pub fn menu_bg(&self) -> Color32 {
-        if self.tidal_dark() {
+        if self.tidal_dark() || (self.dark && !self.own_menu) {
             Self::TIDAL_MENU
         } else {
             self.overlay
@@ -252,6 +262,7 @@ impl Palette {
             shadow: Color32::from_black_alpha(160),
             themed: false,
             own_surfaces: true,
+            own_menu: false,
             radius: RADIUS,
         }
     }
@@ -279,6 +290,7 @@ impl Palette {
             shadow: Color32::from_black_alpha(50),
             themed: false,
             own_surfaces: true,
+            own_menu: false,
             radius: RADIUS,
         }
     }

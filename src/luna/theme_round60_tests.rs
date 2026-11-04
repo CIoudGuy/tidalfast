@@ -37,3 +37,44 @@ fn an_albums_header_modules_bottom_margin_moves_the_songs() {
         "the module round the header box"
     );
 }
+
+/// TIDAL's context menu is a fixed `rgb(45, 45, 45)` (`._contextMenu_8606b2d
+/// { background-color: rgb(45, 45, 45) }`): a dark theme that paints the
+/// page and sets the root surface tokens (Tidalify's black
+/// `--wave-color-solid-base-brighter`) leaves it grey in TIDAL (the parity
+/// checker's replay). Tidalfast drew the menu in the token's black. A rule
+/// for the menu still colours it.
+#[test]
+fn a_dark_themes_tokens_leave_tidals_menu_grey() {
+    use crate::theme::Palette;
+    use crate::ui::plugin_dom as pd;
+    let tokens = r#"/* {"name": "Inky tokens"} */
+:root { --wave-color-solid-base-fill: rgb(20, 22, 24); --wave-color-solid-base-brighter: rgb(2, 3, 4); --wave-color-solid-base-brightest: rgb(6, 7, 8); }
+#main { background-color: var(--wave-color-solid-base-fill); }
+"#;
+    let o = super::theme_round38_tests::overlay(
+        "inky-tokens.css",
+        tokens,
+        &dom_anchors::sample_frame(),
+        dom_anchors::keys::MAIN,
+    );
+    let p = pd::themed(&Palette::dark(), &o);
+    assert!(
+        p.dark && p.themed && !p.tidal_dark(),
+        "a painted dark theme"
+    );
+    assert_eq!(p.menu_bg(), Palette::TIDAL_MENU, "TIDAL's grey menu");
+    let ruled = format!("{tokens}._contextMenu_8606b2d {{ background-color: rgb(60, 20, 90); }}\n");
+    let o = super::theme_round38_tests::overlay(
+        "inky-menu.css",
+        &ruled,
+        &dom_anchors::sample_frame(),
+        dom_anchors::keys::THEME_MENU,
+    );
+    let p = pd::themed(&Palette::dark(), &o);
+    assert_eq!(
+        p.menu_bg(),
+        egui::Color32::from_rgb(60, 20, 90),
+        "the rule's colour"
+    );
+}
