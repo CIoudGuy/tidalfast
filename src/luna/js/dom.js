@@ -2606,6 +2606,45 @@
 	};
 	const elSiblings = (e) => (e.parentNode ? e.parentNode.childNodes.filter((n) => n instanceof Element) : [e]);
 	const nthMatch = (pos, { a, b }) => (a === 0 ? pos === b : (pos - b) / a >= 0 && (pos - b) % a === 0);
+	// `:dir()`: an element's directionality as HTML defines it, from the
+	// nearest `dir` attribute (`ltr`, `rtl`, or `auto` and `<bdi>`: the
+	// first strong letter of its text, a text field's value, leaving out
+	// descendants with a `dir` of their own and script, style and text
+	// fields; `ltr` without one), `ltr` at the root. Not the CSS
+	// `direction` property.
+	const RTL_STRONG = /[֐-ࣿיִ-﷿ﹰ-﻿\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}]/u;
+	const strongDir = (text) => {
+		for (const ch of text) {
+			if (RTL_STRONG.test(ch)) return "rtl";
+			if (/\p{L}/u.test(ch)) return "ltr";
+		}
+		return null;
+	};
+	const autoDir = (e) => {
+		if (e.localName === "textarea" || (e.localName === "input" && /^(|text|search|tel|url|email)$/.test(String(e.getAttribute("type") ?? "").toLowerCase()))) return strongDir(String(e.value ?? "")) ?? "ltr";
+		const walk = (n) => {
+			for (const c of n.childNodes) {
+				if (c instanceof Text) {
+					const d = strongDir(c._data);
+					if (d) return d;
+				} else if (c instanceof Element) {
+					if (c.hasAttribute("dir") || c.localName === "bdi" || /^(script|style|textarea)$/.test(c.localName)) continue;
+					const d = walk(c);
+					if (d) return d;
+				}
+			}
+			return null;
+		};
+		return walk(e);
+	};
+	const directionality = (e) => {
+		for (let n = e; n instanceof Element; n = n.parentNode) {
+			const v = String(n.getAttribute("dir") ?? "").trim().toLowerCase();
+			if (v === "ltr" || v === "rtl") return v;
+			if (v === "auto" || (n.localName === "bdi" && !n.hasAttribute("dir"))) return autoDir(n) ?? "ltr";
+		}
+		return "ltr";
+	};
 	const pseudoTest = (e, p, scope) => {
 		switch (p.name) {
 			case "not":
@@ -2683,6 +2722,8 @@
 				return true;
 			case "lang":
 				return (e.closest("[lang]")?.getAttribute("lang") ?? "en").toLowerCase().startsWith(String(p.arg ?? "").trim().toLowerCase());
+			case "dir":
+				return directionality(e) === String(p.arg ?? "").trim().toLowerCase();
 			case "focus":
 			case "focus-within":
 			case "focus-visible":

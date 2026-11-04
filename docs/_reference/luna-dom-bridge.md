@@ -210,7 +210,9 @@ looks like the pills Tidalfast draws there (LangRomanizer).
 **Selectors.** Type, `#id`, `.class`, attributes with `= ~= |= ^= $= *=`
 and the `i` flag, `:not :is :where :has` (relative, `> + ~`), `:scope`,
 `:nth-child(An+B of S)`, `:nth-last-child`, `*-of-type`, `:first/last/only-
-child`, `:empty`, `:root`, `:checked`, `:disabled`, combinators, escapes.
+child`, `:empty`, `:root`, `:checked`, `:disabled`, `:lang()`, `:dir()`
+(the nearest `dir` attribute; `dir="auto"` and `<bdi>` from the first
+strong letter of their text, as Chromium), combinators, escapes.
 
 **Overlay.** Rebuilt on a timer at most every 33 ms after something changed
 (nothing runs while idle) and published only when it differs:

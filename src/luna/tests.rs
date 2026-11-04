@@ -43,6 +43,8 @@ mod parity_tests;
 mod picked_path_tests;
 #[path = "plugin_batch4_tests.rs"]
 mod plugin_batch4_tests;
+#[path = "plugin_round42_tests.rs"]
+mod plugin_round42_tests;
 #[cfg(feature = "demo")]
 #[path = "plugrec_tests.rs"]
 mod plugrec_tests;
