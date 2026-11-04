@@ -3767,6 +3767,61 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 60 (the album's header module, TIDAL's grey menus, window lengths in the flow, playlist art blur, 2026-11-04)
+
+Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
+TIDAL, with the demo's own cover in TIDAL's header art box as in round 56.
+
+- **An album's header sits in TIDAL's `ALBUM_HEADER` module.** TIDAL lays
+  the header in `div.tidal-ui__occlusion.ALBUM_HEADER._defaultStyles_a1b9da9
+  > div.content-header`, 48 points (`var(--pageBottomMargin)`) above the
+  songs' `ALBUM_ITEMS` module. Tidalify's `._defaultStyles_a1b9da9 {
+  margin-bottom: 65px }` lays the songs 17 points lower in TIDAL; the module
+  had no stand-in, so Tidalfast's songs stayed where they were (the "rows 16
+  off" left open in round 59, on the album page and the menu page alike).
+  The module now has its stand-in round the header box, and a theme's
+  bottom margin on it moves the songs. Test:
+  `an_albums_header_modules_bottom_margin_moves_the_songs`.
+- **TIDAL's dark menus keep their own grey.** TIDAL fills its context menu
+  with a fixed `rgb(45, 45, 45)`, which no root token reaches. Under a dark
+  theme that paints the page and sets the surface tokens Tidalfast filled
+  its menus with the token: Tidalify's black, Abyss Neptune macOS's base
+  fill. A theme's own rule for the menu still colours it. Test:
+  `a_dark_themes_tokens_leave_tidals_menu_grey`.
+- **The shell's window lengths down are of TIDAL's window in its flow**
+  too (margins, paddings and moves of the title bar, header, page, play
+  queue and sidebar boxes): Lunallena macOS's sidebar `margin-top: 5vh` is
+  59.2 points in TIDAL's 1183-point window, where Tidalfast laid it 57.7.
+  Test: `the_shells_window_lengths_down_are_of_tidals_window`.
+- **A playlist's header art is blurred at the size its box shows the
+  cover.** TIDAL's `blur(50px)` is of the cover as large as the box shows
+  it; Tidalfast laid one pre-blurred wash made for a cover about 1280
+  points wide, so under a theme that makes the box larger (Lunallena's
+  2377 by 1153) the cover's shapes were smeared. The cover is now blurred
+  by the box's own blur at the box's size, as a theme's own blur already
+  was; the wash stands in until that copy is made. Test:
+  `a_playlists_header_art_is_blurred_at_the_size_its_box_shows_it`.
+
+Numbers against the round's base (round 59's final), all 55 themes: with
+the cover laid in the header art box, dark 1.05 % -> 0.94 % of 362 million,
+no theme 0.57 % -> 0.55 % (its playlist 0.52 % -> 0.46 %: the blur at the
+box's size). Tidalify 2.04 % -> 0.60 % (its menu page 5.75 % -> 0.63 %),
+Abyss Neptune macOS 2.93 % -> 1.72 %, Lunallena 1.70 % -> 0.95 %, its
+macOS build 2.02 % -> 1.25 % and its visible sidebar build 2.33 % ->
+1.55 % (their playlists from about 3.5 % to under 1 %), Sunken Tidal
+1.56 % -> 1.21 %, Giorgeous 0.74 % -> 0.58 %; no theme worse. The checker
+as it was: dark 0.98 % -> 0.92 %. Style items 160, the same per theme.
+Hover 1.11 % and Tidal Light 0.67 % as they were.
+
+Still open: Solo v2's and Meteor Night's playlists keep about 2.9 % and
+2.3 %, mostly under the art's soft top, where Tidalfast's page shows a
+little lighter than TIDAL's (under Solo v2 the page is an 11-point grey
+everywhere where TIDAL's is black; its source is not found yet). Cotton
+Candy Snowcone's menu gradient is about 5 % darker than TIDAL's. The
+no-theme residue is as round 59 left it: TIDAL's always-shown grey page
+scrollbar thumb (an interface change, not made), the captured state of
+the sound output button, and the captures' own data.
+
 ### Round 59 (the page under the header, glass over the page, corners in percent, 2026-11-04)
 
 Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
