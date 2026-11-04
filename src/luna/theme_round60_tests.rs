@@ -78,3 +78,45 @@ fn a_dark_themes_tokens_leave_tidals_menu_grey() {
         "the rule's colour"
     );
 }
+
+/// TIDAL blurs a playlist's header art box 50 points at the size the box
+/// shows the cover: a theme that makes the box larger (Lunallena's
+/// `[class*="dataContainer"]::before { height: 100% }` on its 2377-wide
+/// page, 1153 high) shows the cover larger, so its shapes (the mountains,
+/// the tree) stay where Tidalfast's fixed wash, made for a cover about 1280
+/// wide, smeared them. The cover is now blurred by 50 at the box's size, as
+/// a theme's own blur already was.
+#[test]
+fn a_playlists_header_art_is_blurred_at_the_size_its_box_shows_it() {
+    use super::dom::DomOverlay;
+    use super::theme_round41_tests as r41;
+    let css = "/* {\"name\": \"Tall list art\"} */ [class*=\"dataContainer\"]::before { height: 100% !important; } [class^=\"_dataContainer_\"] { scrollbar-width: none; }";
+    let (ctx, mut app) = r41::demo_app("playlist:pl0", None);
+    let plain = r41::drawn(
+        &ctx,
+        &mut app,
+        DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        },
+    );
+    let mut o = r41::styled(
+        "tall-list-art.css",
+        css,
+        &plain,
+        dom_anchors::keys::PAGE_DATA,
+    );
+    o.version = 2;
+    crate::ui::hold_cover_backdrop_for_test(&mut app, &ctx);
+    let _ = super::theme_round56_tests::shapes(&ctx, &mut app, Some(o.clone()));
+    let held = app.softened_covers.hold_pending_blurs_for_test(&ctx);
+    app.backend.shutdown();
+    assert_eq!(held.len(), 1, "one blurred copy asked for: {held:?}");
+    let sigma: f32 = held[0]
+        .strip_prefix("blur:")
+        .and_then(|k| k.split_once(':'))
+        .and_then(|(s, _)| s.parse().ok())
+        .expect("the sigma in the key");
+    // 50 of a box about 1900 wide, on the 256-point copy.
+    assert!((5.0..=8.0).contains(&sigma), "{}", held[0]);
+}

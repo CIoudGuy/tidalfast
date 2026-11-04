@@ -124,19 +124,24 @@ fn a_themes_blur_on_a_playlists_header_art_blurs_the_cover_by_that_much() {
     let _ = super::theme_round56_tests::shapes(&ctx, &mut app, Some(o.clone()));
     let held = app.softened_covers.hold_pending_blurs_for_test(&ctx);
     let s = super::theme_round56_tests::shapes(&ctx, &mut app, Some(o));
-    assert_eq!(held.len(), 1, "one blurred copy asked for: {held:?}");
-    let key = &held[0];
+    // The page without the theme asked for TIDAL's 50 (round 60), the
+    // theme's page for its own 10.
+    assert!(held.len() <= 2, "the blurred copies asked for: {held:?}");
+    let sigma = |key: &str| -> f32 {
+        key.strip_prefix("blur:")
+            .and_then(|k| k.split_once(':'))
+            .and_then(|(s, _)| s.parse().ok())
+            .expect("the sigma in the key")
+    };
+    let key = held
+        .iter()
+        .find(|k| (1.0..=2.5).contains(&sigma(k)))
+        .unwrap_or_else(|| panic!("the theme's blur: {held:?}"));
     let texture = app
         .softened_covers
         .held_texture_for_test(key)
         .expect("the copy is held");
     app.backend.shutdown();
-    let sigma: f32 = key
-        .strip_prefix("blur:")
-        .and_then(|k| k.split_once(':'))
-        .and_then(|(s, _)| s.parse().ok())
-        .expect("the sigma in the key");
-    assert!((1.0..=2.5).contains(&sigma), "{key}");
     fn meshes<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Mesh>) {
         match shape {
             egui::Shape::Mesh(m) => out.push(m),

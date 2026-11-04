@@ -624,13 +624,14 @@ fn paint_cover_backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, backdrop: 
         // `blur(10px) brightness(0.4)`): the cover blurred by that much at the
         // size the box shows it (`cover`, a square cover as wide as the box's
         // longer side), soft-edged as the playlist's is. Until that copy is
-        // made the sharp cover stands in. A theme's own blur on a
-        // playlist's box other than TIDAL's 50 (Abyss Neptune's 10 again)
-        // is the cover blurred by that much too, not the 50-point wash.
+        // made the sharp cover stands in. A playlist's box is the cover
+        // blurred by its blur (TIDAL's 50, a theme's own: Abyss Neptune's
+        // 10 again) at the size the box shows it too: a box a theme makes
+        // wider or taller (Lunallena's 2377 by 1153) shows the cover larger,
+        // so less blurred against it. Until that copy is made the
+        // pre-blurred wash stands in.
         let playlist = matches!(app.page(), Page::Playlist(_));
-        let own_blur =
-            plugin_dom::before_blur(key).is_some_and(|b| (b - COVER_BACKDROP_BLUR).abs() > 0.5);
-        let soft = (blur > 0.5 && (backdrop.sharp.is_some() || own_blur))
+        let soft = (blur > 0.5)
             .then(|| {
                 let side = header.width().max(header.height()).max(1.0);
                 let sigma = blur * crate::images::SOFT_SIDE / side;
