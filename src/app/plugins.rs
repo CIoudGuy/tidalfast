@@ -225,14 +225,15 @@ fn view_event(
 }
 
 /// TIDAL's `player/PRELOAD_ITEM` for the song the engine has started to
-/// open ahead of the playing one, once for each (plugins such as RealMAX
-/// and CoverTheme get the next song ready from it); none while it opens
+/// open ahead of the playing one, once for each opening (plugins such as
+/// RealMAX and CoverTheme get the next song ready from it), the same song
+/// opened again after it was dropped included; none while it opens
 /// nothing.
-fn preload_event(told: &mut Option<String>, local: &LocalState) -> Option<LunaEvent> {
-    if *told == local.preloading {
+fn preload_event(told: &mut Option<u64>, local: &LocalState) -> Option<LunaEvent> {
+    if *told == Some(local.preload_sequence) {
         return None;
     }
-    told.clone_from(&local.preloading);
+    *told = Some(local.preload_sequence);
     let id = tidal_id(local.preloading.as_deref()?, "track")?;
     Some(LunaEvent::Preload { id })
 }
@@ -1222,7 +1223,7 @@ impl App {
                 }
                 seen.seek_sequence = Some(seek_sequence);
             }
-            events.extend(preload_event(&mut seen.preloading, &self.local));
+            events.extend(preload_event(&mut seen.preload_sequence, &self.local));
             let second = snap.position as u32;
             if seen.position_s != Some(second) {
                 seen.position_s = Some(second);
@@ -1936,25 +1937,51 @@ mod tests {
         let mut told = None;
         let mut local = LocalState::default();
         assert_eq!(preload_event(&mut told, &local), None);
-        local.preloading = Some("tidal:track:42".into());
+        let open = |local: &mut LocalState, uri: Option<&str>| {
+            local.preloading = uri.map(str::to_string);
+            if uri.is_some() {
+                local.preload_sequence += 1;
+            }
+        };
+        open(&mut local, Some("tidal:track:42"));
         assert_eq!(
             preload_event(&mut told, &local),
             Some(LunaEvent::Preload { id: "42".into() })
         );
         assert_eq!(preload_event(&mut told, &local), None, "told twice");
         // Another song opened in its place (the queue changed): told again.
-        local.preloading = Some("tidal:track:43".into());
+        open(&mut local, Some("tidal:track:43"));
         assert_eq!(
             preload_event(&mut told, &local),
             Some(LunaEvent::Preload { id: "43".into() })
         );
         // The next song started: nothing is open ahead, then the one after.
-        local.preloading = None;
+        open(&mut local, None);
         assert_eq!(preload_event(&mut told, &local), None);
-        local.preloading = Some("tidal:track:43".into());
+        open(&mut local, Some("tidal:track:43"));
         assert_eq!(
             preload_event(&mut told, &local),
             Some(LunaEvent::Preload { id: "43".into() })
+        );
+    }
+
+    /// The song opened ahead was dropped (the queue changed under it) and
+    /// opened again before the app looked: the engine still names the
+    /// same song, and plugins were not told of the second opening, where
+    /// TIDAL's player sends `player/PRELOAD_ITEM` again for it.
+    #[test]
+    fn the_same_song_opened_ahead_again_is_told_again() {
+        let mut told = None;
+        let mut local = LocalState {
+            preloading: Some("tidal:track:42".into()),
+            preload_sequence: 1,
+            ..LocalState::default()
+        };
+        assert!(preload_event(&mut told, &local).is_some());
+        local.preload_sequence = 2;
+        assert_eq!(
+            preload_event(&mut told, &local),
+            Some(LunaEvent::Preload { id: "42".into() })
         );
     }
 

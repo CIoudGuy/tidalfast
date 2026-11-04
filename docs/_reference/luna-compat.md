@@ -955,7 +955,8 @@ remix in the queue and skips it when it comes up.
 
 Notify only (cancel has no effect): `player/PRELOAD_ITEM` (`{ productId,
 productType }`, when the engine starts opening the next song ahead of the playing
-one, 15 s or the crossfade and 10 s before the end; `MediaItem.onPreload`),
+one, 15 s or the crossfade and 10 s before the end, and again when the queue
+changes under it and the song is opened again; `MediaItem.onPreload`),
 `content/LOAD_ITEM_LYRICS`,
 `content/LOAD_ITEM_LYRICS_SUCCESS` (`{ trackId, lyricsProvider, lyrics,
 subtitles }`) / `_FAIL`, `view/ENTERED_NOWPLAYING` / `EXIT_NOWPLAYING`,

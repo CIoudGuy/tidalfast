@@ -1015,7 +1015,7 @@ impl Core {
         // The old track stops feeding the output while the new one resolves,
         // so it cannot end and move the queue on in the meantime.
         self.current = None;
-        self.next = None;
+        self.drop_next();
         self.outgoing = None;
         if spec.context_uri.is_none() && spec.uris.is_empty() {
             self.load_play = None;
@@ -1279,7 +1279,7 @@ impl Core {
         placing.waiting = true;
         log::info!("the song {step} from here waits for the rest of the context");
         self.current = None;
-        self.next = None;
+        self.drop_next();
         self.outgoing = None;
         self.stop_sink();
         self.update(|state| set(&mut state.loading, true));
@@ -2193,7 +2193,7 @@ impl Core {
             lock(&self.queue).hold_for_context(false);
         }
         self.current = None;
-        self.next = None;
+        self.drop_next();
         self.outgoing = None;
         self.playing = false;
         self.autoplay_waiting = false;
@@ -2240,7 +2240,11 @@ impl Core {
                 log::info!("loading {} ahead, {remaining} ms before the end", track.uri);
                 let uri = track.uri.clone();
                 self.next = Some(self.open(track, 0));
-                self.update(|state| set(&mut state.preloading, Some(uri)));
+                self.update(|state| {
+                    state.preloading = Some(uri);
+                    state.preload_sequence = state.preload_sequence.wrapping_add(1);
+                    true
+                });
             }
             // Nothing after it yet while its context is read.
             Advance::NeedAutoplay if self.placing.is_some() => {}
@@ -2312,8 +2316,15 @@ impl Core {
         };
         let still = matches!(lock(&self.queue).peek(), Advance::Track(track) if track.uri == next.track.uri);
         if !still {
-            self.next = None;
+            self.drop_next();
         }
+    }
+
+    /// Drops the song opened ahead, if any: nothing is opened ahead now, so
+    /// the next opening, of the same song too, is a preload of its own.
+    fn drop_next(&mut self) {
+        self.next = None;
+        self.update(|state| set(&mut state.preloading, None));
     }
 
     fn restore(&mut self, snapshot: &Snapshot) {

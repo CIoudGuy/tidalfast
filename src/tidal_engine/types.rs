@@ -247,8 +247,13 @@ pub struct LocalState {
     pub track_sequence: u64,
     /// The song the engine is opening ahead of the one playing, from the
     /// moment it starts until the next song starts (plugins hear it as
-    /// TIDAL's `player/PRELOAD_ITEM`).
+    /// TIDAL's `player/PRELOAD_ITEM`). `None` again once the song opened
+    /// ahead is dropped (the queue changed under it).
     pub preloading: Option<String>,
+    /// Each song opened ahead, counted: the same song opened again after
+    /// it was dropped is another preload, as TIDAL's player sends another
+    /// `player/PRELOAD_ITEM` for it.
+    pub preload_sequence: u64,
     /// Another play of the same track started, and its start position has
     /// not arrived yet. The track looks unchanged, so the `Playing` or
     /// `Paused` that brings the position counts as a seek for media

@@ -750,6 +750,8 @@ struct Seen {
     ahead: Vec<(String, String)>,
     /// A report that named the playing song as the one opened ahead.
     ahead_is_playing: bool,
+    /// Each change of what is opened ahead, with the count of openings.
+    preloads: Vec<(Option<String>, u64)>,
 }
 
 struct Player {
@@ -830,6 +832,10 @@ impl Player {
             && self.seen.errors.last() != Some(error)
         {
             self.seen.errors.push(error.clone());
+        }
+        let preload = (state.preloading.clone(), state.preload_sequence);
+        if self.seen.preloads.last() != Some(&preload) {
+            self.seen.preloads.push(preload);
         }
         if let (Some(ahead), Some(track)) = (&state.preloading, &state.track) {
             self.seen.ahead_is_playing |= *ahead == track.uri;
@@ -961,6 +967,48 @@ fn the_engine_reports_the_song_it_opens_ahead() {
     assert!(
         !player.seen.ahead_is_playing,
         "a song began and stayed 'ahead'"
+    );
+    player.engine.shutdown();
+}
+
+/// The song opened ahead is dropped when the queue no longer plays it next
+/// (here it is blocked, and nothing comes after it): nothing is opened
+/// ahead then, rather than the dropped song. Unblocked, it is opened again,
+/// and that is another opening (plugins hear `player/PRELOAD_ITEM` again,
+/// as TIDAL's player sends it again).
+#[test]
+fn a_dropped_song_ahead_is_no_longer_reported_and_its_reopening_counts() {
+    let songs = Arc::new(Songs::new(
+        vec![
+            (1, flac_song(44_100, 12_000)),
+            (2, flac_song(44_100, 1_200)),
+        ],
+        vec![1, 2],
+    ));
+    let mut player = Player::new(quiet_config(), songs, Some(1));
+    player.play_album(None, false);
+    let two = || Some("tidal:track:2".to_string());
+    player.until(|seen| seen.preloads.last().is_some_and(|p| p.0 == two()));
+    let first = player.seen.preloads.last().unwrap().1;
+    let block = |tracks: &[&str]| BlockedSet {
+        tracks: tracks.iter().map(|t| t.to_string()).collect(),
+        ..BlockedSet::default()
+    };
+    player
+        .engine
+        .command(PlayerCommand::SetBlocked(block(&["2"])))
+        .unwrap();
+    player.until(|seen| seen.preloads.last().is_some_and(|p| p.0.is_none()) || seen.stopped);
+    player
+        .engine
+        .command(PlayerCommand::SetBlocked(block(&[])))
+        .unwrap();
+    player.until(|seen| seen.preloads.last().is_some_and(|p| p.1 > first) || seen.stopped);
+    assert_eq!(
+        player.seen.preloads[1..],
+        [(two(), first), (None, first), (two(), first + 1)],
+        "{:?}",
+        player.seen.preloads
     );
     player.engine.shutdown();
 }
