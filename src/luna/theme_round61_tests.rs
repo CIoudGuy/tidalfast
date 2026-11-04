@@ -177,3 +177,61 @@ article.cell.cell-album._cellContainer_19b23ad._isCellSelectedDefault_cb7847e { 
     );
     assert_eq!(style.border_radius, None, "no card rule reaches the cell");
 }
+
+/// TIDAL gives its header art corners and a shadow by rules heavier than a
+/// tag or one class: an album's `:is(._coverArtContainer_2eafdf9
+/// ._coverArt_79d862c) img`, a playlist's `._image_d7a36dc img`,
+/// `._shadow_32a27bc img` and `._artwork_1d717fe._artwork_1d717fe`. A
+/// theme's lighter rules (Meteor Night's `img` and `[class*="artwork"]`
+/// corners and shadow) leave them as TIDAL's in TIDAL; Tidalfast took the
+/// theme's. A rule as heavy, later, still wins.
+#[test]
+fn a_lighter_rule_leaves_the_header_arts_corners_and_shadow() {
+    use dom_anchors::keys::{HERO_COVER, HERO_COVER_IMG};
+    let light = r#"/* {"name": "Light art rules"} */
+img, [class*="artwork"] { border-radius: 10px; box-shadow: 0 4px 15px rgba(0, 0, 0, 0.4); color: rgb(4, 5, 6); }
+"#;
+    let (album, _) = style_on(
+        "album:alb0",
+        Some("queue"),
+        "light-art.css",
+        light,
+        HERO_COVER_IMG,
+    );
+    assert_eq!(
+        album.color.as_deref(),
+        Some("rgb(4, 5, 6)"),
+        "the rule reached the picture"
+    );
+    assert_eq!(
+        album.border_radius, None,
+        "the album picture's corners stay TIDAL's"
+    );
+    assert_eq!(album.box_shadow, None, "and its shadow");
+    let (playlist, _) = style_on("playlist:pl0", None, "light-art.css", light, HERO_COVER_IMG);
+    assert_eq!(
+        playlist.border_radius, None,
+        "the playlist picture's corners stay"
+    );
+    assert_eq!(playlist.box_shadow, None, "and its shadow");
+    let (button, _) = style_on("playlist:pl0", None, "light-art.css", light, HERO_COVER);
+    assert_eq!(
+        button.border_radius, None,
+        "the playlist art button's corners stay"
+    );
+    let heavy = format!(
+        "{light}:is(._coverArtContainer_2eafdf9 ._coverArt_79d862c) img {{ border-radius: 6px; }}\n"
+    );
+    let (album, _) = style_on(
+        "album:alb0",
+        Some("queue"),
+        "heavy-art.css",
+        &heavy,
+        HERO_COVER_IMG,
+    );
+    assert_eq!(
+        album.border_radius.as_deref(),
+        Some("6px"),
+        "a rule as heavy wins"
+    );
+}

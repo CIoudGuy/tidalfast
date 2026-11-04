@@ -465,6 +465,14 @@
 					// a lighter rule (Synthwave '77's `* { border-radius: 0; box-shadow:
 					// none }`) does not reach those either.
 					"._actionItem_e0c1e65, ._activeButton_122ab25, ._artworkContainer_3cdbf46, ._artwork_1d717fe, ._badgeCounter_bd84d2f, ._badge_7b2911e, ._blendPlate_ffaa09d, ._button_3357ce6, ._button_6808704, ._cellContainer_182d240, ._cellImage_0ef8dd3, ._collapsed_f4061d3, ._container_080b5dc, ._container_aab70e3, ._container_b3e8f28, ._container_bb78f1d, ._container_f1be359, ._contentItem_684cbbe, ._contextMenu_8606b2d, ._coverArtContainer_2eafdf9, ._coverArt_79d862c, ._explicitBadge_b93510b, ._glare_fdbaeab, ._glowEffect_74c5e85, ._headerButton_6ea2754, ._imageWrapper_aecc0c5, ._item_8056dae, ._link_0c5cc7e, ._link_5308097, ._link_86815a7, ._marketButton_1d16h_1, ._marketLink_zmuq1_1, ._medium_1d16h_4, ._medium_c24bed2, ._nativeRange_7e12413, ._navigationItem_4e9deae, ._overlay_91ba65b, ._overlay_aab3645, ._player_8c80ae6, ._profilePicture_1786ea0, ._range_ce0e571, ._round_5776dee, ._shortcutItem_6c8e7b4, ._small_1d16h_3, ._subMenu_706d970, ._submenuItem_3d0e609, ._submenu_1951fe4, ._thumbnail_f82abfa { border-radius: revert; }\n" +
+					// The header art's corners and shadow, which TIDAL sets by
+					// rules heavier than one class (`._artwork_1d717fe._artwork_1d717fe`,
+					// `._image_d7a36dc img`, `:is(._coverArtContainer_2eafdf9
+					// ._coverArt_79d862c) img`): a theme's lighter rule (Meteor
+					// Night's `img` and `[class*="artwork"]` corners and shadow)
+					// does not reach them, a heavier one does.
+					"._artwork_1d717fe._artwork_1d717fe, ._image_d7a36dc img, :is(._coverArtContainer_2eafdf9 ._coverArt_79d862c) img { border-radius: revert; }\n" +
+					"._shadow_32a27bc img, :is(._coverArtContainer_2eafdf9 ._coverArt_79d862c) img { box-shadow: revert; }\n" +
 					"._artworkContainer_3cdbf46, ._artwork_b010eae, ._badge_7b2911e, ._container_b3e8f28, ._container_f1be359, ._contextMenu_8606b2d, ._coverArt_79d862c, ._nativeRange_7e12413, ._nowPlayingVisible_6285d60, ._searchInput_79eecb3, ._shortcutItem_6c8e7b4, ._smallHeader_f2c3791, ._subMenu_706d970, ._submenu_1951fe4, ._syncButton_8b33227 { box-shadow: revert; }",
 			);
 		}
