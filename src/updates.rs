@@ -464,6 +464,16 @@ impl Ord for Semver {
     }
 }
 
+/// The feeds a copy on `channel` reads: its own, then each channel above
+/// it (dev reads dev, beta and stable; beta reads beta and stable).
+pub fn followed(channel: UpdateChannel) -> Vec<UpdateChannel> {
+    let at = UpdateChannel::ALL
+        .iter()
+        .position(|candidate| *candidate == channel)
+        .unwrap_or(0);
+    UpdateChannel::ALL[..=at].iter().rev().copied().collect()
+}
+
 /// Whether `candidate` should be offered to a copy running `current` on
 /// `channel`: strictly newer by semver precedence, and on the stable channel
 /// never a pre-release.
@@ -1019,10 +1029,50 @@ impl DevaltTransport {
         Ok(bytes)
     }
 
-    /// The channel's manifest, signature verified. Asks with the last
-    /// ETag; `304 Not Modified` reuses the manifest already held.
+    /// The newest release the channel follows, signature verified: its own
+    /// feed's, or a channel above it whose release is newer (a dev or beta
+    /// copy also gets the stable release that passes its own). A feed with
+    /// nothing published is passed over; when none answers, the channel's
+    /// own error is returned.
     pub fn latest(&self, user_agent: &str) -> Result<Manifest> {
-        let channel = self.channel.as_str();
+        let mut newest: Option<Manifest> = None;
+        let mut own_error = None;
+        for channel in followed(self.channel) {
+            match self.latest_on(channel, user_agent) {
+                Ok(manifest) => {
+                    let newer = newest.as_ref().is_none_or(|held| {
+                        match (
+                            Semver::parse(&manifest.version),
+                            Semver::parse(&held.version),
+                        ) {
+                            (Some(candidate), Some(held)) => candidate > held,
+                            _ => false,
+                        }
+                    });
+                    if newer {
+                        newest = Some(manifest);
+                    }
+                }
+                Err(error) if channel == self.channel => own_error = Some(error),
+                // Another channel's feed failing leaves this one's answer.
+                Err(_) => {}
+            }
+        }
+        let manifest = match (newest, own_error) {
+            (Some(manifest), _) => manifest,
+            (None, Some(error)) => return Err(error),
+            (None, None) => return Err(anyhow::Error::new(NotPublished)),
+        };
+        if let Ok(mut held) = self.manifest.lock() {
+            *held = Some(manifest.clone());
+        }
+        Ok(manifest)
+    }
+
+    /// One channel's manifest, signature verified. Asks with the last
+    /// ETag; `304 Not Modified` reuses the manifest already held.
+    fn latest_on(&self, on: UpdateChannel, user_agent: &str) -> Result<Manifest> {
+        let channel = on.as_str();
         let url = format!("{}/channels/{channel}/latest.json", self.base);
         let not_published = |error: anyhow::Error| {
             if error.is::<NotFound>() {
@@ -1078,12 +1128,8 @@ impl DevaltTransport {
                 (bytes, signature)
             }
         };
-        let manifest = verify_manifest(&bytes, &signature, &self.public_key, self.channel)
-            .map_err(|_| anyhow::Error::new(KeyRejected))?;
-        if let Ok(mut held) = self.manifest.lock() {
-            *held = Some(manifest.clone());
-        }
-        Ok(manifest)
+        verify_manifest(&bytes, &signature, &self.public_key, on)
+            .map_err(|_| anyhow::Error::new(KeyRejected))
     }
 
     fn manifest_for(&self, version: &str, user_agent: &str) -> Result<Manifest> {
@@ -2455,6 +2501,70 @@ mod tests {
         let transport = transport(&published(&manifest, "beta"), UpdateChannel::Beta);
         assert!(get(&transport, &download_url("1.0.0", "nothing.zip")).is_err());
         assert!(get(&transport, "https://example.com/anything").is_err());
+    }
+
+    /// `host` with `manifest` published on `channel` too.
+    fn also(host: FakeHost, manifest: &Manifest, channel: &str) -> FakeHost {
+        let (bytes, signature) = signed(manifest);
+        host.serve(
+            &host_url(&format!("channels/{channel}/latest.json")),
+            &bytes,
+        )
+        .serve(
+            &host_url(&format!("channels/{channel}/latest.json.sig")),
+            &signature,
+        )
+    }
+
+    /// Dev and beta follow the channels above them: a stable (or beta)
+    /// release newer than the channel's own reaches them, and the channel's
+    /// own newer pre-release still wins. Stable reads only stable.
+    #[test]
+    fn dev_and_beta_also_get_a_newer_release_from_the_channels_above() {
+        let latest = |host: &FakeHost, channel| {
+            transport(host, channel)
+                .latest("Tidalfast/0.0.0")
+                .unwrap()
+                .version
+        };
+        let host = also(
+            published(&manifest("1.2.1-alpha.1", "dev"), "dev"),
+            &manifest("1.3.0", "stable"),
+            "stable",
+        );
+        assert_eq!(latest(&host, UpdateChannel::Dev), "1.3.0");
+        assert_eq!(latest(&host, UpdateChannel::Beta), "1.3.0");
+        assert_eq!(latest(&host, UpdateChannel::Stable), "1.3.0");
+        let host = also(
+            also(
+                published(&manifest("1.4.0-alpha.1", "dev"), "dev"),
+                &manifest("1.4.0-beta.1", "beta"),
+                "beta",
+            ),
+            &manifest("1.3.0", "stable"),
+            "stable",
+        );
+        assert_eq!(latest(&host, UpdateChannel::Dev), "1.4.0-beta.1");
+        assert_eq!(latest(&host, UpdateChannel::Beta), "1.4.0-beta.1");
+        assert_eq!(latest(&host, UpdateChannel::Stable), "1.3.0");
+        let host = also(
+            published(&manifest("1.4.0-alpha.2", "dev"), "dev"),
+            &manifest("1.3.0", "stable"),
+            "stable",
+        );
+        assert_eq!(latest(&host, UpdateChannel::Dev), "1.4.0-alpha.2");
+        // Only a channel above published: the dev copy is offered it, and
+        // the whole check sees an update.
+        let host = published(&manifest("1.3.0", "stable"), "stable");
+        assert_eq!(latest(&host, UpdateChannel::Dev), "1.3.0");
+        assert!(is_offered("1.3.0", "1.2.1-alpha.1", UpdateChannel::Dev));
+        // A feed above that fails its signature leaves the channel's own.
+        let host = published(&manifest("1.2.1-alpha.1", "dev"), "dev").serve(
+            &host_url("channels/stable/latest.json"),
+            &signed(&manifest("9.0.0", "stable")).0,
+        );
+        let host = host.serve(&host_url("channels/stable/latest.json.sig"), b"bad");
+        assert_eq!(latest(&host, UpdateChannel::Dev), "1.2.1-alpha.1");
     }
 
     #[test]

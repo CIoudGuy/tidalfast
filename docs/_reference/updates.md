@@ -58,7 +58,11 @@ There is no Settings toggle.
 The app (`src/updates.rs`):
 
 1. fetches the channel's `latest.json` and `.sig`, and verifies the signature
-   against `assets/update-public-key.hex` before reading anything else;
+   against `assets/update-public-key.hex` before reading anything else. Dev
+   also reads the beta and stable feeds, and beta the stable feed, and takes
+   the newest release among them, so a stable release newer than the last
+   dev or beta build reaches those channels without being published there
+   too. A feed with nothing published, or one that fails, is passed over;
 2. offers the release when its version is newer by semver precedence than
    the running one (on `stable`, never a pre-release) and it has a download
    for this computer;
