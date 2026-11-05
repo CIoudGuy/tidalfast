@@ -393,13 +393,21 @@ impl LunaHost for SweepHost {
                     if method.is_empty() { "GET" } else { method },
                     if live { "live" } else { "faked" }
                 ));
+                // TIDAL's API answers a list as a page of items.
+                let body = if host.ends_with("tidal.com") {
+                    json!({ "items": [], "totalNumberOfItems": 0, "offset": 0, "limit": 0, "data": [] })
+                        .to_string()
+                        .into_bytes()
+                } else {
+                    b"{}".to_vec()
+                };
                 if live {
                     NetVerdict::Allow
                 } else {
                     NetVerdict::Respond {
                         status: 200,
                         headers: vec![("content-type".into(), "application/json".into())],
-                        body: b"{}".to_vec(),
+                        body,
                     }
                 }
             }
@@ -769,8 +777,28 @@ fn exercise_settings(luna: &Luna, name: &str, tree: &SettingsNode, clicks: bool)
             }
             inputs.push((id.clone(), SettingValue::Number(v)))
         }
-        SettingsNode::Text { id, value, .. } => {
-            inputs.push((id.clone(), SettingValue::Text(format!("{value}x"))))
+        SettingsNode::Text {
+            id, value, meta, ..
+        } => {
+            // A file's or folder's location, or an address, gets its own
+            // value again: a made-up one (a font file "x") only tests the
+            // plugin's error message.
+            let about = format!(
+                "{} {}",
+                meta.title.as_deref().unwrap_or(""),
+                meta.desc.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
+            let keep = value.contains(['/', '\\', ':'])
+                || ["file", "path", "folder", "location", "url"]
+                    .iter()
+                    .any(|w| about.contains(w));
+            let v = if keep {
+                value.clone()
+            } else {
+                format!("{value}x")
+            };
+            inputs.push((id.clone(), SettingValue::Text(v)))
         }
         SettingsNode::Select {
             id, value, options, ..
