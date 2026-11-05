@@ -11995,6 +11995,98 @@ mod tests {
         );
     }
 
+    /// TIDAL's header is painted over the page that scrolls under it: with
+    /// Liked Songs scrolled, a right-click on the profile picture reaches the
+    /// document's `contextmenu` listener on the picture, not on the page
+    /// that lies under the bar.
+    #[test]
+    fn a_right_click_on_the_header_over_a_scrolled_page_reaches_the_header() {
+        use crate::luna::dom::{DomOverlay, DomTarget, HostOverride};
+        use crate::luna::dom_anchors::keys;
+        use crate::ui::plugin_dom;
+        let (ctx, mut app) = accessible_app("plugin-header-over-page");
+        apply_flags(&mut app, Some("home"), Some("playing-local"));
+        app.local.playback = crate::player::Playback::Paused;
+        app.open(Page::LikedSongs);
+        apply_flags(&mut app, None, Some("scrolled"));
+        let frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            plugin_dom::filter_raw_input(&mut input);
+            let mut out = ctx.run_ui(input, |ui| {
+                crate::ui::plugin_dom::test_page_frame();
+                crate::ui::show(app, ui);
+            });
+            out.textures_delta.clear();
+            crate::ui::plugin_dom::end_frame(ctx);
+            app.actions.clear();
+        };
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            hosts: [(
+                String::new(),
+                HostOverride {
+                    listens: vec!["contextmenu".into()],
+                    ..HostOverride::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..DomOverlay::default()
+        }));
+        plugin_dom::test_contextmenu_verdict(Some(true));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new());
+        }
+        let tree = plugin_dom::test_sent_tree().expect("a tree was sent");
+        let r = tree
+            .nodes
+            .iter()
+            .find(|n| n.key == keys::PROFILE_IMG)
+            .and_then(|n| n.rect)
+            .expect("the profile picture is laid out");
+        let pos = egui::pos2(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        let page_under = tree.nodes.iter().any(|n| {
+            n.key == keys::PAGE
+                && n.rect.is_some_and(|[x, y, w, h]| {
+                    pos.x >= x && pos.x < x + w && pos.y >= y && pos.y < y + h
+                })
+        });
+        assert!(page_under, "the scrolled page lies under the header");
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+        for _ in 0..2 {
+            frame(&ctx, &mut app, Vec::new());
+        }
+        plugin_dom::take_test_events();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![button(true)]);
+        frame(&ctx, &mut app, vec![button(false)]);
+        let targets: Vec<DomTarget> = plugin_dom::take_test_events()
+            .into_iter()
+            .filter(|e| e.kind == "contextmenu")
+            .map(|e| e.target)
+            .collect();
+        plugin_dom::test_contextmenu_verdict(None);
+        plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        assert_eq!(
+            targets,
+            [DomTarget::Host(keys::PROFILE_IMG.into())],
+            "the picture painted over the page"
+        );
+    }
+
     /// The open Collection flyout lies over the page: a right-click on one
     /// of its pages goes to that page's link
     /// (`a[data-test=sidebar-collection-tracks]`, where downloadmanager

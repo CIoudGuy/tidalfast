@@ -871,6 +871,26 @@ pub mod keys {
     }
 }
 
+/// How high TIDAL 2.47.0 paints the element `key` and what it holds over
+/// the page's flow, as its `position` and `z-index` stack it: a page's
+/// sticky small header over the page that scrolls under it, `#mainHeader`
+/// and `#footerPlayer` over `main`'s scrolled content, the now-playing
+/// view, the play queue's panel, menus and dialogs over all of those.
+/// `None` for an element that keeps its parent's level (the flow is 0).
+/// Hit testing goes by it ([`crate::ui::plugin_dom`]), as Chromium's
+/// follows paint order.
+pub fn stack_level(key: &str) -> Option<u8> {
+    use keys::*;
+    Some(match key {
+        PAGE_SMALL_HEADER | PINNED_ARTIST => 1,
+        HEADER => 2,
+        NOW_PLAYING => 3,
+        FOOTER | QUEUE_PANEL | NP_HEADER => 4,
+        CONTEXT_MENU_BOX | MODAL => 5,
+        _ => return None,
+    })
+}
+
 /// Hashed classes plugins hard-code; emitted exactly.
 const LITERAL_CLASSES: &[(&str, &str)] = &[
     // TIDAL's own hashes (desktop 2.43) for modules themes name exactly

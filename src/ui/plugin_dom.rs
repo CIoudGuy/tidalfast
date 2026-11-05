@@ -89,6 +89,9 @@ struct State {
     last_frame: Option<Frame>,
     /// The tree last sent, shared with the runtime that reconciles it.
     sent: Option<Arc<HostTree>>,
+    /// How high each of [`State::sent`]'s elements is painted
+    /// ([`stack_levels`]), by index.
+    sent_levels: Vec<u8>,
     sent_at: Option<Instant>,
     /// Boxes settle until then: rect-only changes go every frame.
     settle_until: Option<Instant>,
@@ -876,6 +879,7 @@ pub fn end_frame(ctx: &egui::Context) {
                 if let Some(luna) = &s.luna {
                     luna.sync_dom(Arc::clone(&tree));
                 }
+                s.sent_levels = stack_levels(&tree);
                 if let Some(old) = s.sent.replace(tree) {
                     free_later(old);
                 }
@@ -956,8 +960,60 @@ const DRAG_POINTS: f32 = 4.0;
 /// The anchor under `p` inside an anchor drawn over the page (the last
 /// float holding `p`): its deepest descendant whose rect holds `p`, else
 /// the float itself.
+/// How high each element of `tree` is painted, by index: the level
+/// [`dom_anchors::stack_level`] gives the element or, without one, its
+/// nearest ancestor that has one (what a positioned element holds is
+/// painted with it); 0 for the page's flow.
+fn stack_levels(tree: &HostTree) -> Vec<u8> {
+    let mut at: std::collections::HashMap<&str, u8> =
+        std::collections::HashMap::with_capacity(tree.nodes.len());
+    tree.nodes
+        .iter()
+        .map(|n| {
+            let level = dom_anchors::stack_level(&n.key).unwrap_or_else(|| {
+                n.parent
+                    .as_deref()
+                    .and_then(|p| at.get(p).copied())
+                    .unwrap_or(0)
+            });
+            at.insert(n.key.as_str(), level);
+            level
+        })
+        .collect()
+}
+
+/// The element of `tree` that a browser's hit test finds at `p` among those
+/// `keep` lets through: of the elements whose box holds `p`, the one
+/// painted on top, as Chromium paints them (the highest stacking level,
+/// [`stack_levels`], and within a level the last in document order). Not
+/// the last in document order alone: TIDAL's header and player bar are
+/// painted over the page that scrolls under them.
+fn host_at<'a>(
+    tree: &'a HostTree,
+    levels: &[u8],
+    p: egui::Pos2,
+    keep: impl Fn(&crate::luna::dom::HostNode) -> bool,
+) -> Option<&'a crate::luna::dom::HostNode> {
+    let mut best: Option<(u8, &crate::luna::dom::HostNode)> = None;
+    for (i, n) in tree.nodes.iter().enumerate() {
+        let Some([x, y, w, h]) = n.rect else {
+            continue;
+        };
+        if !(p.x >= x && p.x < x + w && p.y >= y && p.y < y + h && w > 0.0 && h > 0.0) {
+            continue;
+        }
+        let level = levels.get(i).copied().unwrap_or(0);
+        if best.is_some_and(|(b, _)| b > level) || !keep(n) {
+            continue;
+        }
+        best = Some((level, n));
+    }
+    best.map(|(_, n)| n)
+}
+
 fn float_under(
     sent: Option<&HostTree>,
+    levels: &[u8],
     floats: &[(String, Rect)],
     p: egui::Pos2,
 ) -> Option<String> {
@@ -978,16 +1034,13 @@ fn float_under(
         false
     }
     let (float, _) = floats.iter().rev().find(|(_, r)| r.contains(p))?;
-    let nodes = &sent?.nodes;
-    let parents: std::collections::HashMap<&str, Option<&str>> = nodes
+    let tree = sent?;
+    let parents: std::collections::HashMap<&str, Option<&str>> = tree
+        .nodes
         .iter()
         .map(|n| (n.key.as_str(), n.parent.as_deref()))
         .collect();
-    let deepest = nodes.iter().rev().find(|n| {
-        n.rect.is_some_and(|[x, y, w, h]| {
-            p.x >= x && p.x < x + w && p.y >= y && p.y < y + h && w > 0.0 && h > 0.0
-        }) && inside(&parents, &n.key, float)
-    });
+    let deepest = host_at(tree, levels, p, |n| inside(&parents, &n.key, float));
     Some(deepest.map_or_else(|| float.clone(), |n| n.key.clone()))
 }
 
@@ -1339,15 +1392,13 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)])
         if let Some(id) = node {
             return DomTarget::Node(id);
         }
-        if let Some(key) = pos.and_then(|p| float_under(s.sent.as_deref(), floats, p)) {
+        if let Some(key) =
+            pos.and_then(|p| float_under(s.sent.as_deref(), &s.sent_levels, floats, p))
+        {
             return DomTarget::Host(key);
         }
         let key = pos.and_then(|p| {
-            s.sent.as_ref()?.nodes.iter().rev().find_map(|n| {
-                let [x, y, w, h] = n.rect?;
-                (p.x >= x && p.x < x + w && p.y >= y && p.y < y + h && w > 0.0 && h > 0.0)
-                    .then(|| n.key.clone())
-            })
+            host_at(s.sent.as_deref()?, &s.sent_levels, p, |_| true).map(|n| n.key.clone())
         });
         DomTarget::Host(key.unwrap_or_default())
     };
@@ -7427,16 +7478,14 @@ const CLICK_WAIT: Duration = Duration::from_millis(50);
 fn target_at(s: &State, pos: egui::Pos2) -> DomTarget {
     if let Some((id, ..)) = s.last_pointer_node.filter(|(_, r, _)| r.contains(pos)) {
         DomTarget::Node(id)
-    } else if let Some(key) = float_under(s.sent.as_deref(), &s.last_floats, pos) {
+    } else if let Some(key) = float_under(s.sent.as_deref(), &s.sent_levels, &s.last_floats, pos) {
         DomTarget::Host(key)
     } else {
-        let key = s.sent.as_ref().and_then(|t| {
-            t.nodes.iter().rev().find_map(|n| {
-                let [x, y, w, h] = n.rect?;
-                (pos.x >= x && pos.x < x + w && pos.y >= y && pos.y < y + h && w > 0.0 && h > 0.0)
-                    .then(|| n.key.clone())
-            })
-        });
+        let key = s
+            .sent
+            .as_deref()
+            .and_then(|t| host_at(t, &s.sent_levels, pos, |_| true))
+            .map(|n| n.key.clone());
         DomTarget::Host(key.unwrap_or_default())
     }
 }
@@ -10871,7 +10920,10 @@ pub(crate) fn test_menu_rows() -> Vec<(String, String)> {
 
 #[cfg(test)]
 pub(crate) fn test_sent(tree: HostTree) {
-    with(|s| s.sent = Some(Arc::new(tree)));
+    with(|s| {
+        s.sent_levels = stack_levels(&tree);
+        s.sent = Some(Arc::new(tree));
+    });
 }
 
 /// Where the pointer was last sent as hovering (`:hover` rules).
@@ -12004,7 +12056,8 @@ mod tests {
         });
         let tab = Rect::from_min_size(egui::pos2(400.0, 36.0), egui::vec2(600.0, 56.0));
         let floats = [(dom_anchors::keys::HEADER.to_string(), tab)];
-        let key = float_under(Some(&tree), &floats, over).expect("the tab is under the pointer");
+        let key =
+            float_under(Some(&tree), &[], &floats, over).expect("the tab is under the pointer");
         let parents: std::collections::HashMap<_, _> = tree
             .nodes
             .iter()
@@ -12019,11 +12072,72 @@ mod tests {
         assert!(in_header, "{key} is in the header");
         assert_ne!(key, dom_anchors::keys::HEADER, "the deepest one: {key}");
         assert_eq!(
-            float_under(Some(&tree), &floats, egui::pos2(650.0, 300.0)),
+            float_under(Some(&tree), &[], &floats, egui::pos2(650.0, 300.0)),
             None,
             "below the tab the page is under the pointer"
         );
-        assert_eq!(float_under(Some(&tree), &[], over), None);
+        assert_eq!(float_under(Some(&tree), &[], &[], over), None);
+    }
+
+    /// The hit test goes by paint order: the now-playing view's header and
+    /// its tabs come before the view's content in the document, which is as
+    /// big as the view, and are painted over it; the player bar is painted
+    /// over the view.
+    #[test]
+    fn the_element_painted_on_top_is_the_one_under_the_pointer() {
+        let node = |key: &str, parent: Option<&str>, b: Rect| HostNode {
+            key: key.into(),
+            parent: parent.map(Into::into),
+            tag: "div".into(),
+            rect: rect(b),
+            ..HostNode::default()
+        };
+        let r = |x: f32, y: f32, w: f32, h: f32| {
+            Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+        };
+        let tab = "now-playing-tab:lyrics";
+        let tree = HostTree {
+            nodes: vec![
+                node(
+                    dom_anchors::keys::FOOTER,
+                    None,
+                    r(0.0, 700.0, 1280.0, 100.0),
+                ),
+                node(
+                    "next",
+                    Some(dom_anchors::keys::FOOTER),
+                    r(600.0, 720.0, 40.0, 40.0),
+                ),
+                node(
+                    dom_anchors::keys::NOW_PLAYING,
+                    None,
+                    r(0.0, 0.0, 1280.0, 800.0),
+                ),
+                node(
+                    dom_anchors::keys::NP_HEADER,
+                    Some(dom_anchors::keys::NOW_PLAYING),
+                    r(900.0, 10.0, 380.0, 40.0),
+                ),
+                node(
+                    tab,
+                    Some(dom_anchors::keys::NP_HEADER),
+                    r(1100.0, 10.0, 80.0, 40.0),
+                ),
+                node(
+                    dom_anchors::keys::NP_CONTENT,
+                    Some(dom_anchors::keys::NOW_PLAYING),
+                    r(0.0, 0.0, 1280.0, 800.0),
+                ),
+            ],
+            ..HostTree::default()
+        };
+        let levels = stack_levels(&tree);
+        let at = |x: f32, y: f32| {
+            host_at(&tree, &levels, egui::pos2(x, y), |_| true).map(|n| n.key.as_str())
+        };
+        assert_eq!(at(1120.0, 30.0), Some(tab));
+        assert_eq!(at(620.0, 740.0), Some("next"));
+        assert_eq!(at(300.0, 300.0), Some(dom_anchors::keys::NP_CONTENT));
     }
     use crate::luna::dom::{HostNode, HostTree};
     use std::sync::{Arc, Mutex};
