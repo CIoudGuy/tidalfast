@@ -3913,6 +3913,60 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 65 (the no-theme Play hover, a playlist's boxes, the badge's height, 2026-11-05)
+
+Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
+TIDAL, with the demo's own cover in TIDAL's header art box as in round 56
+(now also on the hover pages, so the header's pills are compared there).
+
+- **The hovered Play pill is TIDAL's white at 35 % with no theme too.**
+  TIDAL 2.47.0's dark-mode hover token turns the pill white at 35 %
+  (grey 89 over the black page); Tidalfast drew a near-white grey (217).
+  Test: `a_hovered_play_pill_is_tidals_white_at_35_percent_without_a_theme`.
+- **A playlist's heading and rows sit in TIDAL's virtual list boxes.**
+  TIDAL 2.47.0's playlist is `div[data-test=media-table] >
+  div[role=table][aria-label=Tracklist] > div` (the virtual list) `>
+  div` (a box per row, the first holding the heading and the first row).
+  Tidalfast labelled the media table itself and kept the heading outside
+  the rows' boxes, so Abyss Neptune macOS's `[data-test="media-table"] >
+  div > div { border; border-radius: 8px }` boxed each row where TIDAL
+  draws one rounded box round the heading and all rows. The role, label
+  and boxes are TIDAL's now (an album's and a playlist's role box also
+  holds the heading), and a theme's border on the virtual list's box is
+  drawn round the whole list. Tests:
+  `a_playlists_heading_and_rows_sit_in_tidals_virtual_list_boxes`,
+  `a_border_on_a_playlists_virtual_list_box_goes_round_the_whole_list`.
+- **The quality badge takes a theme's height.** The cotton candy family's
+  and Sugarcoat's `._badge_7b2911e { height: 33px }` make TIDAL's badge
+  111 x 33 at the bar's right end; Tidalfast kept it 40 high, its bottom 3
+  pixels lower than TIDAL's. Test:
+  `a_themes_height_for_the_quality_badge_sizes_it`.
+
+Numbers against the round's base (round 64's final), all 55 themes: with
+the cover laid in the header art box, dark 0.83 % -> 0.82 % of 362
+million (every cotton candy theme and Sugarcoat about 200 pixels fewer a
+page, Abyss Neptune's playlist 1.06 % -> 0.98 %), no page worse; no theme
+0.55 % as it was. Hover 1.09 % as it was; with the cover on the hover
+pages too, 1.07 % -> 1.06 % (no theme's hovered pill 0.89 % -> 0.57 %).
+Style items 138 as they were (Abyss Neptune macOS 2 fewer; Cotton Candy
+Nights Single and Meteor Night one more each, the colour of the textless
+row wrapper now that it is matched to TIDAL's). Tidal Light as it was.
+
+Looked at, not changed: under Sugarcoat the hover page's pointer lies 3
+pixels above the Play pill (the theme moves the header's row down), so
+neither TIDAL nor Tidalfast hovers it; the white Play there is right.
+Sugarcoat's dark row titles are not heavier through the text's colour:
+dark text against white keeps the same share of ink as TIDAL's (0.85
+against 0.82 over seven rows); Tidalfast's rows are semibold Hanken
+Grotesk standing for TIDAL's Square Sans at 500, and the replay draws
+TIDAL's 500 in Hanken Grotesk, which reads lighter (the same with no
+theme). Abyss Neptune macOS's rest is the blurred header art and TIDAL's
+scrollbars. With no theme the other hover states match TIDAL's; the bar's
+Play shows Tidalfast's tooltip there, which the replay's forced hover
+does not open.
+Still open: row lines at a fraction of a pixel in TIDAL (Sugarcoat, the
+astronaut themes).
+
 ### Round 64 (whole-pixel borders, the Tracklist role, the header pills' hover, row boxes, 2026-11-05)
 
 Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
