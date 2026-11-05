@@ -2727,6 +2727,10 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             ),
         );
         super::plugin_dom::list_panel(ui, panel);
+        // A theme's border on a playlist's virtual list box, round the
+        // heading and every row (Abyss Neptune macOS's `[data-test=
+        // "media-table"] > div > div`).
+        widgets::paint_list_sizer(ui, list_id, panel);
         // The table in the box, moved by its own `transform`.
         let shift = super::plugin_dom::list_inner_shift();
         if shift != 0.0 {

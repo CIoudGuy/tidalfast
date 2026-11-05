@@ -1847,8 +1847,9 @@ fn track_row_contents(
         }
         // The boxes TIDAL's virtual list holds the row in, then the row's own.
         for (sides, color, radius, slot) in row_wrapper_borders(list, row.index) {
-            // An album's first row shares its outer box with the heading.
-            let joined = (slot && row.index == 0 && list.starts_with("album:"))
+            // An album's or playlist's first row shares its outer box with
+            // the heading.
+            let joined = (slot && row.index == 0 && joins_heading(list))
                 .then(|| joined_header_top(ui.ctx(), list))
                 .flatten()
                 .filter(|top| *top < rect.top());
@@ -2871,8 +2872,8 @@ pub fn table_header(
     if let Some((sides, color, radius)) = border {
         paint_border(ui.painter(), outer, sides, color, radius);
     }
-    // An album's heading shares its first row's box, whose top border lies
-    // over the heading's words (the row draws the box, see
+    // An album's or playlist's heading shares its first row's box, whose
+    // top border lies over the heading's words (the row draws the box, see
     // [`joined_header_top`]).
     let joined = joined_header_box(list).map_or(0.0, |(sides, ..)| sides[0]);
     if let Some(list) = list {
@@ -3167,16 +3168,37 @@ pub(crate) fn row_wrapper_borders(list: &str, index: usize) -> Vec<([f32; 4], Co
         .collect()
 }
 
-/// A theme's border on the box an album's heading row shares with its
-/// first row (TIDAL 2.47.0's first `div._nativeRowWrapper_20e35be` holds
-/// `div._tableHeader_` and the first `div[data-type=mediaItem]`).
+/// Whether `list`'s heading row sits in its first row's box: TIDAL 2.47.0's
+/// album (the first `div._nativeRowWrapper_20e35be` holds `div._tableHeader_`
+/// and the first `div[data-type=mediaItem]`) and playlist (its virtual
+/// list's first `div[style]` holds the heading and the first
+/// `div[draggable]`).
+fn joins_heading(list: &str) -> bool {
+    list.starts_with("album:") || list.starts_with("playlist:")
+}
+
+/// A theme's border on the box an album's or playlist's heading row shares
+/// with its first row ([`joins_heading`]).
 pub(crate) fn joined_header_box(list: Option<&str>) -> Option<([f32; 4], Color32, f32)> {
-    let list = list.filter(|l| l.starts_with("album:"))?;
+    let list = list.filter(|l| joins_heading(l))?;
     super::plugin_dom::box_border(&crate::luna::dom_anchors::keys::row_cell(list, 0, "slot"))
 }
 
+/// A theme's border on the box TIDAL 2.47.0 lays a playlist's virtual list
+/// in (`div[role=table] > div[style]`, the heading and every row inside
+/// it), painted round `rect`, the heading and the rows.
+pub(crate) fn paint_list_sizer(ui: &Ui, list: &str, rect: Rect) {
+    if !list.starts_with("playlist:") {
+        return;
+    }
+    let key = format!("{}:sizer", crate::luna::dom_anchors::keys::list(list));
+    if let Some((sides, color, radius)) = super::plugin_dom::box_border(&key) {
+        paint_border(ui.painter(), rect, sides, color, radius);
+    }
+}
+
 fn joined_header_id(list: &str) -> egui::Id {
-    egui::Id::new(("album-heading-top", list))
+    egui::Id::new(("list-heading-top", list))
 }
 
 /// Where `list`'s heading row began this pass, for the box its first row

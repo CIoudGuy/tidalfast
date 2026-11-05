@@ -5125,12 +5125,14 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
     // read 12 px).
     let table = keys::list(&list.id);
     let native = list.id.starts_with("album:");
-    // TIDAL 2.47.0 (captured) labels the box inside an album's media table
-    // `div[aria-label=Tracklist][role=table]`, round the row wrappers.
+    // TIDAL 2.47.0 (captured) labels the box inside an album's and a
+    // playlist's media table `div[aria-label=Tracklist][role=table]`, round
+    // the row wrappers, and holds the heading in the first row's box.
+    let joined = native || list.id.starts_with("playlist:");
     let mut media = el(table.clone(), Some(parent), "div")
         .attr("data-type", "media-table")
         .test("media-table");
-    if !native {
+    if !joined {
         media = media.attr("role", "table").attr("aria-label", "Tracklist");
     }
     out.push(media.modules(&["table"]).at(list.rect));
@@ -5141,15 +5143,31 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
     // `[data-test=media-table] > div > div { border: 1px solid }` draws one
     // box round the heading and the first row, and its plain variant's
     // `> div > div > div` lines both.
+    // A playlist's virtual list sits in a box of its own inside that one
+    // (`div[role=table] > div[style] > div[style]`, each row's box placed
+    // in it, the first holding the heading and the first row).
     let header = format!("{table}:header");
     let body = format!("{table}:rows");
-    let header_parent = if native {
+    let rows_parent = if joined && !native {
+        format!("{table}:sizer")
+    } else {
+        body.clone()
+    };
+    let header_parent = if joined {
+        // Both boxes hold the heading too.
+        let whole = match (list.header_rect, list.rect) {
+            (Some(h), Some(r)) => Some(union(h, r)),
+            (h, r) => h.or(r),
+        };
         out.push(
             el(body.clone(), Some(&table), "div")
                 .attr("role", "table")
                 .attr("aria-label", "Tracklist")
-                .at(list.rect),
+                .at(whole),
         );
+        if rows_parent != body {
+            out.push(el(rows_parent.clone(), Some(&body), "div").at(whole));
+        }
         let first = keys::row_cell(&list.id, 0, "slot");
         let row0 = list
             .rows
@@ -5160,11 +5178,11 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
             (Some(h), Some(r)) => Some(union(h, r)),
             (h, r) => h.or(r),
         };
-        out.push(
-            el(first.clone(), Some(&body), "div")
-                .class("_nativeRowWrapper_20e35be")
-                .at(rect),
-        );
+        let mut slot = el(first.clone(), Some(&rows_parent), "div");
+        if native {
+            slot = slot.class("_nativeRowWrapper_20e35be");
+        }
+        out.push(slot.at(rect));
         first
     } else {
         table.clone()
@@ -5273,21 +5291,21 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
     // `div[style] > div[draggable] > div._tableRow_`. The cotton candy
     // family's `div:nth-child(1) > div > div { border-style: none }` takes
     // the line off the first rendered row only, as in TIDAL.
-    if !native {
+    if !joined {
         out.push(el(body.clone(), Some(&table), "div").at(list.rect));
     }
     for row in &list.rows {
         let key = keys::row(&list.id, row.index);
         let slot = format!("{key}:slot");
         let inner = format!("{key}:inner");
-        let mut wrapper = el(slot.clone(), Some(&body), "div");
+        let mut wrapper = el(slot.clone(), Some(&rows_parent), "div");
         let mut item = el(inner.clone(), Some(&slot), "div");
         if native {
             wrapper = wrapper.class("_nativeRowWrapper_20e35be");
             item = item.attr("data-type", "mediaItem");
         }
-        // An album's first row's wrapper holds the heading too (above).
-        if !(native && row.index == 0) {
+        // The first row's wrapper holds the heading too (above).
+        if !(joined && row.index == 0) {
             out.push(wrapper.at(row.wrapper_rects.map(|[slot, _]| slot).or(row.rect)));
         }
         out.push(
