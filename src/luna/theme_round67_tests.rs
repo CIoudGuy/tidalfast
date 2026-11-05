@@ -89,3 +89,34 @@ fn a_themes_colour_reaches_the_row_buttons_glyphs() {
         assert_eq!(got, vec![want; 3], "{name}");
     }
 }
+
+/// TIDAL 2.47.0's liked row heart is `button._button_c372e89.
+/// _favoriteButton_499c518`, with no liked class: a rule for the player
+/// bar's liked heart (`._favorite_e54272d`, which TIDAL's sheet colours in
+/// the accent, Tidalify's red) does not reach it, and the row's heart stays
+/// white, as TIDAL draws it. Tidalfast gave liked rows that class.
+#[test]
+fn a_liked_rows_heart_takes_no_accent() {
+    use crate::ui::plugin_dom as pd;
+    use egui::Color32;
+    let css = r#"/* {"name": "Red accent"} */
+:root { --wave-color-solid-accent-fill: rgb(255, 1, 1); }
+._favorite_e54272d { color: var(--wave-color-solid-accent-fill); }
+._player_8c80ae6 { color: rgb(1, 2, 3); }
+"#;
+    let frame = dom_anchors::sample_frame();
+    let list = frame.lists[0].id.clone();
+    let liked = frame.lists[0]
+        .rows
+        .iter()
+        .position(|r| r.saved == Some(true))
+        .expect("a liked row");
+    let o = overlay_when("red-accent.css", css, &frame, |o| {
+        o.hosts.contains_key(dom_anchors::keys::FOOTER)
+    });
+    pd::test_overlay(Some((*o).clone()));
+    let (own, hover) = (Color32::WHITE, Color32::WHITE);
+    let got = crate::ui::widgets::row_glyph_colors(&list, liked, "favorite", own, hover);
+    pd::test_overlay(None);
+    assert_eq!(got, (own, hover));
+}

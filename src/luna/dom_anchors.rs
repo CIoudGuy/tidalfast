@@ -5867,17 +5867,18 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
             .attr("data-type", "media-table__row--add-to-playlist")
             .at(add),
     );
-    // The heart says whether the song is in the collection; liked, it takes
-    // the liked class the player bar's heart has (`_favorite_e54272d`).
+    // The heart says whether the song is in the collection: TIDAL 2.47.0's
+    // is `._gray_c82f8e6` until liked and has no liked class after (not the
+    // player bar's `_favorite_e54272d`, which TIDAL's sheet colours in the
+    // accent).
     let saved = row.saved == Some(true);
+    let mut heart_button =
+        el(cell("favorite"), Some(&cell("actions")), "button").class("_button_c372e89");
+    if !saved {
+        heart_button = heart_button.class("_gray_c82f8e6");
+    }
     out.push(
-        el(cell("favorite"), Some(&cell("actions")), "button")
-            .class("_button_c372e89")
-            .class(if saved {
-                "_favorite_e54272d"
-            } else {
-                "_gray_c82f8e6"
-            })
+        heart_button
             .class("_favoriteButton_499c518")
             .test("add-to-favorites-button")
             .attr("role", "switch")
