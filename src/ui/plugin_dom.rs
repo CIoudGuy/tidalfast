@@ -2099,6 +2099,26 @@ pub fn queue_glass() -> bool {
     host(dom_anchors::keys::QUEUE_PANEL, |h, _| h.glass.then_some(())).is_some()
 }
 
+/// TIDAL's sidebar divider under a theme: `._sidebarWrapper_2f256ce::after
+/// { background: var(--market-core-divider-20-dark-mode-color) }`, which
+/// TIDAL 2.47.0 sets to `#ffffff14` on its dark-mode root whatever palette
+/// a theme gives the app. The theme's own colour for that token where it
+/// sets one. `None` while Luna is off.
+pub fn sidebar_divider() -> Option<Color32> {
+    if !on() {
+        return None;
+    }
+    let own = with(|s| {
+        let v = s
+            .overlay
+            .vars
+            .get("--market-core-divider-20-dark-mode-color")?;
+        let v = css::resolve_vars(v, &s.overlay.vars);
+        css::color(v.trim().trim_end_matches("!important").trim())
+    });
+    Some(own.unwrap_or(Color32::from_white_alpha(0x14)))
+}
+
 /// The play queue's fill under a theme that sets TIDAL's root
 /// `--wave-color-solid-base-fill` and leaves its window black (Rose Pine,
 /// the Catppuccin flavours): TIDAL 2.43.2 still reads that token for its

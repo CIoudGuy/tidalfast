@@ -2,6 +2,7 @@
 //! proved with made-up themes (their own colours, TIDAL's classes and
 //! anchors only).
 
+use super::dom::DomOverlay;
 use super::dom_anchors;
 
 /// TIDAL's title bar (`div._bar_5b9ac59`) is a flex item with `z-index:
@@ -61,4 +62,94 @@ fn a_themes_title_bar_shadow_falls_over_the_window_under_it() {
 "#,
     );
     assert_eq!(plain, 0, "no shadow, nothing drawn");
+}
+
+/// TIDAL's sidebar divider is `._sidebarWrapper_2f256ce::after { background:
+/// var(--market-core-divider-20-dark-mode-color) }`, `#ffffff14` on its
+/// dark-mode root, which a theme's palette does not reach (Solo v2's: the
+/// same 20 points over its black as with no theme). Tidalfast drew the
+/// themed palette's outline there (38 points under Solo v2). A theme that
+/// sets the token colours the divider.
+#[test]
+fn the_sidebar_divider_is_tidals_own_under_a_theme() {
+    use crate::ui::plugin_dom as pd;
+    let mut palette = crate::theme::Palette::dark();
+    palette.themed = true;
+    palette.own_surfaces = false;
+    palette.outline = egui::Color32::from_rgb(38, 38, 43);
+    assert_ne!(palette.hairline(), egui::Color32::from_white_alpha(0x14));
+    let divider = |name: &str, css: &str| {
+        let o = super::theme_round38_tests::overlay(
+            name,
+            css,
+            &dom_anchors::sample_frame(),
+            dom_anchors::keys::SIDEBAR,
+        );
+        pd::test_overlay(Some((*o).clone()));
+        let line = crate::ui::sidebar::divider(&palette);
+        pd::test_overlay(None);
+        line
+    };
+    assert_eq!(
+        divider(
+            "divider-plain.css",
+            r#"/* {"name": "Divider plain"} */
+:root { --wave-color-solid-base-fill: rgb(5, 5, 5); }
+._sidebarWrapper_2f256ce { color: rgb(9, 9, 9); }
+"#,
+        ),
+        egui::Color32::from_white_alpha(0x14),
+        "TIDAL's divider"
+    );
+    assert_eq!(
+        divider(
+            "divider-token.css",
+            r#"/* {"name": "Divider token"} */
+:root { --market-core-divider-20-dark-mode-color: rgb(200, 10, 20); }
+._sidebarWrapper_2f256ce { color: rgb(9, 9, 9); }
+"#,
+        ),
+        egui::Color32::from_rgb(200, 10, 20),
+        "the theme's token"
+    );
+}
+
+/// A theme's right border on TIDAL's navigation `aside` (the Catppuccin
+/// flavours' `[aria-label="Navigation sidebar"] { border-right: 1px solid
+/// }` beside the same border on the wrapper) lies under TIDAL's divider,
+/// which TIDAL lays over the wrapper's inside edge: Catppuccin Mocha Blue's
+/// grey border with the divider's white over it (65 points in TIDAL).
+/// Tidalfast left the navigation's border out, and the divider lay over the
+/// sidebar's fill.
+#[test]
+fn the_navigations_own_border_lies_under_the_sidebar_divider() {
+    use super::theme_round41_tests as r41;
+    use dom_anchors::keys;
+    let css = r#"/* {"name": "Bordered navigation"} */
+[class*="_sidebarWrapper_"], [aria-label="Navigation sidebar"] { border-right: 1px solid rgb(200, 0, 0) !important; }
+"#;
+    let (ctx, mut app) = r41::demo_app("album:alb0", None);
+    let plain = r41::drawn(
+        &ctx,
+        &mut app,
+        DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        },
+    );
+    let mut o = r41::styled("bordered-navigation.css", css, &plain, keys::SIDEBAR_NAV);
+    o.version = 2;
+    let wrapper = plain
+        .nodes
+        .iter()
+        .find(|n| n.key == keys::SIDEBAR)
+        .and_then(|n| n.rect)
+        .expect("the sidebar's box");
+    let right = wrapper[0] + wrapper[2];
+    let colour = r41::painted_at(&ctx, &mut app, o, &[[right - 1.5, 900.0]]);
+    app.backend.shutdown();
+    assert!(
+        colour[0].r() > 150 && colour[0].g() < 60,
+        "the navigation's red border under the divider: {colour:?}"
+    );
 }

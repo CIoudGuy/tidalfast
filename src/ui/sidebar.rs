@@ -1119,11 +1119,38 @@ fn edge_line(
     let border = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR)
         .and_then(|l| l.sides)
         .map_or(0.0, |(widths, _)| widths[1].max(0.0));
+    // The navigation's own right border (the Catppuccin flavours'
+    // `[aria-label="Navigation sidebar"] { border-right: 1px solid }`) lies
+    // under the divider, which TIDAL lays over the wrapper's inside edge.
+    if let Some(([_, width, _, _], color)) =
+        super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR_NAV)
+            .and_then(|l| l.sides)
+            .filter(|(widths, _)| widths[1] > 0.0)
+    {
+        let right = edge.right() - border;
+        ui.painter().rect_filled(
+            Rect::from_x_y_ranges((right - width)..=right, edge.y_range()),
+            0.0,
+            color,
+        );
+    }
     ui.painter().vline(
         edge.right() - border - 0.5,
         edge.y_range(),
-        egui::Stroke::new(1.0, palette.hairline()),
+        egui::Stroke::new(1.0, divider(palette)),
     );
+}
+
+/// The divider's colour: under a theme TIDAL's own
+/// ([`super::plugin_dom::sidebar_divider`]), which the theme's palette does
+/// not reach (Solo v2's grey outline was drawn for it); else the palette's
+/// hairline.
+pub(crate) fn divider(palette: &theme::Palette) -> egui::Color32 {
+    if palette.themed {
+        super::plugin_dom::sidebar_divider().unwrap_or_else(|| palette.hairline())
+    } else {
+        palette.hairline()
+    }
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
