@@ -3961,6 +3961,70 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 66 (header art in a padded page, the header tab, heading and queue boxes, 2026-11-05)
+
+Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
+TIDAL, with the demo's own cover in TIDAL's header art box as in round 56.
+
+- **A theme's border on the track list heading lies inside its 36
+  points.** TIDAL's `._tableHeader_ebaf366 { height: 36px }` under its
+  `* { box-sizing: border-box }` keeps a theme's border inside the 36;
+  Tidalfast made the heading 38 high under Abyss Neptune's lines, every
+  row 2 points low. Only a theme's `box-sizing: content-box` adds the
+  border now. Test:
+  `a_border_on_the_track_list_heading_lies_inside_its_36_points`.
+- **The header art shows in `#main`'s left padding.** Lunallena's visible
+  sidebar build pulls `#main` under the sidebar and pads its content 50
+  points clear; TIDAL clips `#main` at its padding box, so the cover shows
+  from the window's left edge. Tidalfast cut it at the content's left.
+  Test: `a_pages_left_padding_shows_its_header_art`.
+- **The Lunallena header tab is placed and sized as TIDAL's.**
+  `#mainHeader` is `position: fixed` in TIDAL, so its `left: 50%` is of
+  the window, not of the page beside the sidebar; its own padding is 14,
+  12, 10 and 16 under a theme's sides, round a 32-point bar and the
+  theme's border; and `#mainHeader > * { opacity: 0 }` hides its controls
+  until the pointer is on it. Tidalfast centred the tab on the page, gave
+  it no bottom padding and a 56-point bar, and showed the controls. Tests:
+  `lunallena_lifts_the_header_into_a_tab_and_slides_the_sidebar_out`,
+  `a_themes_header_tab_and_sliding_sidebar_are_drawn_only_while_it_is_applied`.
+- **An opaque sidebar hides its wrapper's inset glow.** CSS paints a
+  box's inset shadow under its children: Sugarcoat's opaque pink
+  `aside#sidebar` covers its wrapper's white `inset 0 0 6em` glow, one
+  flat pink in TIDAL. Tidalfast laid the glow over the pink. Test:
+  `an_opaque_child_hides_the_sidebars_inset_glow`.
+- **The queue panel's border lies inside its box** with no theme: TIDAL's
+  panel is 334 by 985 with its border inside; Tidalfast's ended a point
+  further right and lower. Test:
+  `the_queue_panels_border_lies_inside_its_box`.
+- **The playlist filter's outline takes the theme's token.** TIDAL draws
+  it in `--wave-color-opacity-contrast-fill-ultra-thin`: Tidal Light's
+  black at 9 %, where Tidalfast drew white at 10 %. Test:
+  `a_themes_contrast_token_outlines_the_filter_field`.
+- **A catch-all colour leaves the Collection row's arrow alone.** TIDAL's
+  `._arrowRight_f57b400:is(._navigationItem_4e9deae ._icon_b8b52c1)` rule
+  (white at 30 %) beats Meteor Night's `* { color }`; Tidalfast drew the
+  arrow in the theme's white. Test:
+  `a_catch_all_colour_leaves_the_collection_rows_arrow_alone`.
+
+Numbers against the round's base (round 65's final), all 55 themes: with
+the cover laid in the header art box, dark 0.82 % -> 0.77 % of 362
+million (Lunallena's visible sidebar album 40,545 -> 20,307 pixels, Abyss
+Neptune album 32,367 -> 16,219, every Lunallena page about 7,700 fewer,
+Sugarcoat about 5,600 fewer a page); no theme 0.55 % -> 0.48 %; old
+checker 0.82 % -> 0.78 %; style differences 138 -> 136. Hover 1.09 % ->
+1.01 % (with the cover 1.06 % -> 0.99 %); Tidal Light 0.67 % as it was
+(its playlist and collection pages about 160 pixels fewer). Counted
+worse, both the checker's masks: Lunallena's playlist pages (about 450
+pixels: the header's search words are hidden now, as in TIDAL, so they
+are no longer masked; their raw difference from TIDAL is lower) and
+Meteor Night's collection page (21 pixels, only the arrow changed).
+
+Looked at, not changed: TIDAL's always-shown OverlayScrollbars track at
+`main`'s right, which Meteor Night styles (Tidalfast has no always-shown
+scrollbar); the Lunallena header tab's fill, lighter than TIDAL's.
+Still open: row lines at a fraction of a pixel in TIDAL (Sugarcoat, the
+astronaut themes).
+
 ### Round 65 (the no-theme Play hover, a playlist's boxes, the badge's height, 2026-11-05)
 
 Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
