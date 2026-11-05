@@ -3879,6 +3879,60 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 64 (whole-pixel borders, the Tracklist role, the header pills' hover, row boxes, 2026-11-05)
+
+Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
+TIDAL, with the demo's own cover in TIDAL's header art box as in round 56.
+
+- **Border widths are whole device pixels.** Chromium rounds a border or
+  outline width of a device pixel or more down to whole device pixels and
+  leaves a thinner one as it is: Sugarcoat's and the astronaut themes'
+  `border-width: 1.5px` player bar line is one pixel row in TIDAL, the
+  cotton candy family's `.1em` and `.14em` lines one pixel. Tidalfast drew
+  the width as written, a second faint row. Theme border widths are now
+  snapped where they are read, at the window's scale. Test:
+  `a_border_width_is_whole_device_pixels`.
+- **An album's Tracklist role is on the box inside its media table.**
+  TIDAL 2.47.0 labels `div[data-test=media-table] > div[role=table]
+  [aria-label=Tracklist]`, round the row wrappers; Tidalfast had the role
+  and label on the media table itself, so a rule such as
+  `[data-test="media-table"] > [role="table"] > div` found nothing. A
+  playlist keeps them on its media table, as before. Test:
+  `an_albums_tracklist_role_is_inside_its_media_table`.
+- **TIDAL's hover fill for the header pills under a theme.** TIDAL 2.47.0
+  turns its hovered Play pill to white at 35 % (its dark-mode hover token,
+  `._primary_1d16h_6:not(._disabledFunctionally_1d16h_1):hover`), which a
+  theme's lighter fill gives way to and an `!important` one beats
+  (Catppuccin Mocha Blue's blue Play stays blue). Tidalfast drew its own
+  near-white hover and darkened a theme's fill by 15 %. Under a theme
+  TIDAL's rule now joins the cascade for both pills and the pill is drawn
+  in what it gives; with no theme the pills keep Tidalfast's own hover.
+  Test: `a_hovered_play_pill_takes_tidals_hover_rule_under_a_theme`.
+- **A bordered row's box holds the row inside its border.** Under Abyss
+  Neptune macOS's `[data-test="media-table"] > div > div { border: 1px
+  solid }` TIDAL's row wrapper is 50 high and the media item and row inside
+  it 48, a point in. Tidalfast reported the 50-point box for all three.
+  Test: `a_bordered_rows_box_holds_the_row_inside_its_border`.
+
+Numbers against the round's base (round 63's final), all 55 themes: with
+the cover laid in the header art box, dark 0.83 % -> 0.83 % of 362
+million (Sugarcoat about 37 pixels fewer per page, the astronaut themes a
+few), no theme 0.55 % as it was. Hover 1.11 % -> 1.09 % (Blur's and
+Catppuccin Mocha Blue's hovered Play about 6,000 pixels fewer each).
+Worse: Cotton Candy Nights Single 12 pixels a page and Cotton Candy Single
+6 (a box by the bar's right end lies 3 pixels lower than TIDAL's, so its
+now one-pixel line misses TIDAL's); a few cotton candy collection pages
+(up to 192 pixels) where Tidalfast's shot and anchors are the same as the
+base's, the replay's own variation. Style items 138 as they were. Tidal
+Light as it was.
+
+Looked at, not changed: under Sugarcoat TIDAL's recorded hover leaves the
+Play pill white, which the checker's forced hover does not explain (the
+theme sets no rule for it there); with no theme Tidalfast's own Play
+hover stays a near-white grey where TIDAL 2.47.0 shows white at 35 %.
+Still open: Sugarcoat's dark row titles heavier here at the same weight;
+row lines at a fraction of a pixel in TIDAL.
+
 ### Round 63 (row boxes, the album's details box and header buttons, the docked bar's glow, blurred spreads, TIDAL's sidebar words, 2026-11-05)
 
 Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
