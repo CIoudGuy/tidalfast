@@ -545,6 +545,19 @@ impl LunaHost for AppHost {
         })
     }
 
+    fn mix_items(&self, id: &str) -> Vec<Value> {
+        // Mix ids are letters and digits, as playlist UUIDs are.
+        let Some(id) = uuid(id) else {
+            return Vec::new();
+        };
+        all_items(|offset| {
+            self.get(
+                format!("mixes/{id}/items"),
+                vec![("limit", PAGE.to_string()), ("offset", offset.to_string())],
+            )
+        })
+    }
+
     fn lyrics(&self, id: &str) -> Option<Value> {
         // The off-screen Luna demo has no TIDAL: every song has the demo's
         // words, so lyrics plugins can be checked there.

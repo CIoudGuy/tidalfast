@@ -458,6 +458,11 @@ pub trait LunaHost: Send + Sync + 'static {
     fn playlist_items(&self, _uuid: &str) -> Vec<Value> {
         Vec::new()
     }
+    /// A mix's items as TIDAL's `mixes/{id}/items` lists them
+    /// (`[{ "item": track, "type": "track" }]`). May block.
+    fn mix_items(&self, _id: &str) -> Vec<Value> {
+        Vec::new()
+    }
     /// TIDAL lyrics JSON. May block.
     fn lyrics(&self, _id: &str) -> Option<Value> {
         None

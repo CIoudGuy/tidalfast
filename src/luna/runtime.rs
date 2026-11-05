@@ -3195,6 +3195,7 @@ fn op_async_run(
         "host.playlist" => Ok(host.playlist(id).unwrap_or(Value::Null)),
         "host.album_items" => Ok(Value::Array(host.album_items(id))),
         "host.playlist_items" => Ok(Value::Array(host.playlist_items(id))),
+        "host.mix_items" => Ok(Value::Array(host.mix_items(id))),
         "host.lyrics" => Ok(host.lyrics(id).unwrap_or(Value::Null)),
         "host.isrc" => Ok(host
             .track_by_isrc(str_of(a, "isrc"))

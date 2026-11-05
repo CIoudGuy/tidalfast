@@ -499,6 +499,7 @@
     "interceptors": {
       "kind": "object",
       "members": [
+        "mix/LOAD_TRACK_LIST_FOR_MIX_ID",
         "mix/LOAD_TRACK_MIX_ID",
         "playbackControls/SET_PLAYBACK_STATE"
       ]

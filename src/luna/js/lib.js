@@ -316,6 +316,19 @@
 		})();
 	});
 
+	// `mix/LOAD_TRACK_LIST_FOR_MIX_ID` (DownloadManager): TIDAL reads
+	// `mixes/{mixId}/items` and answers with the items as they came, the
+	// mix and the action's `reset`; nothing when the read fails.
+	intercept("mix/LOAD_TRACK_LIST_FOR_MIX_ID", null, (payload) => {
+		const mixId = payload?.mixId;
+		if (mixId === undefined || mixId === null || mixId === "") return;
+		(async () => {
+			const items = await hostGet("host.mix_items", { id: String(mixId) });
+			if (!Array.isArray(items) || items.length === 0) return;
+			L.internalTimeout(() => L.hostDispatch("mix/LOAD_ALL_MIX_MEDIA_ITEMS_SUCCESS", JSON.stringify({ mediaItems: items, mixId, reset: payload.reset })), 0);
+		})();
+	});
+
 	// ---------------------------------------------------------------- quality
 	class Quality {
 		constructor(idx, name, color) {

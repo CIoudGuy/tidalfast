@@ -640,7 +640,10 @@ exact `Range` (`selectBetween`). The selected words keep their colour.
   (the shuffle is the one Tidalfast draws for TIDAL's button; the others
   are Material glyphs). A bare `<button>` is drawn as TIDAL's stylesheet
   leaves it: no background or border, Chromium's `padding: 1px 6px`; `ContextMenu.getCurrent()` is the real menu node;
-  `mix/LOAD_TRACK_MIX_ID` answers `_SUCCESS {id, mixId}`; files dropped on the
+  `mix/LOAD_TRACK_MIX_ID` answers `_SUCCESS {id, mixId}`, and
+  `mix/LOAD_TRACK_LIST_FOR_MIX_ID` answers `mix/LOAD_ALL_MIX_MEDIA_ITEMS_SUCCESS
+  {mediaItems, mixId, reset}` with the items of `mixes/{id}/items`, as TIDAL
+  2.47.0's saga does (nothing when the read fails); files dropped on the
   window reach `drop` listeners with `dataTransfer.files` (`File` with
   `arrayBuffer()`, up to 64 MB); `MediaItem.coverUrl()` falls back to the
   album's plain image URL when the art is not on TIDAL's image server.

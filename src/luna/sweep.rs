@@ -325,6 +325,9 @@ impl LunaHost for SweepHost {
     fn playlist_items(&self, _uuid: &str) -> Vec<Value> {
         self.album_items("")
     }
+    fn mix_items(&self, _id: &str) -> Vec<Value> {
+        self.album_items("")
+    }
     fn lyrics(&self, id: &str) -> Option<Value> {
         Some(fixture_lyrics(id))
     }
