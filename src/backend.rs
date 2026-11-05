@@ -1152,6 +1152,8 @@ pub struct Backend {
     #[cfg(test)]
     network_statuses: Mutex<Vec<bool>>,
     #[cfg(test)]
+    playlist_requests: Mutex<Vec<(String, u64)>>,
+    #[cfg(test)]
     playlist_item_requests: Mutex<Vec<(String, u32, u64)>>,
     #[cfg(test)]
     playlist_sample_requests: Mutex<Vec<(String, u32, u64)>>,
@@ -1292,6 +1294,8 @@ impl Backend {
             #[cfg(test)]
             network_statuses: Mutex::new(Vec::new()),
             #[cfg(test)]
+            playlist_requests: Mutex::new(Vec::new()),
+            #[cfg(test)]
             playlist_item_requests: Mutex::new(Vec::new()),
             #[cfg(test)]
             playlist_sample_requests: Mutex::new(Vec::new()),
@@ -1431,6 +1435,9 @@ impl Backend {
             | ApiRequest::UpdatePlaylist { .. } => {
                 record(&self.playlist_add_requests, request.clone())
             }
+            ApiRequest::Playlist { id, generation } => {
+                record(&self.playlist_requests, (id.clone(), *generation));
+            }
             ApiRequest::PlaylistItems {
                 id,
                 offset,
@@ -1490,6 +1497,11 @@ impl Backend {
         &self,
     ) -> Vec<crate::account_cache::Cache<Vec<Playlist>>> {
         take(&self.library_cache_stores)
+    }
+
+    #[cfg(test)]
+    pub fn take_playlist_requests(&self) -> Vec<(String, u64)> {
+        take(&self.playlist_requests)
     }
 
     #[cfg(test)]

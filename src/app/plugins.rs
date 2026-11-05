@@ -1401,6 +1401,10 @@ impl App {
                     ctx.request_repaint();
                     return;
                 }
+                if let HostCommand::ReloadPlaylist { uuid, rows: false } = &command {
+                    self.recheck_playlist(uuid);
+                    return;
+                }
                 for action in self.host_command_actions(command) {
                     self.apply_cleared(action, ctx);
                 }
@@ -1594,6 +1598,24 @@ impl App {
         luna.event(LunaEvent::Action {
             kind: "search/SEARCH_RESULT_SUCCESS".into(),
             payload,
+        });
+    }
+
+    /// TIDAL's `content/LOAD_PLAYLIST`, which a plugin dispatches after
+    /// changing a playlist through TIDAL's API: the header of a playlist
+    /// the app holds is read again, and when it changed (another snapshot)
+    /// its rows are read again too. A write of the app's own in flight
+    /// reads it when it is confirmed.
+    fn recheck_playlist(&mut self, uuid: &str) {
+        let Some(page) = self.playlist_pages.get(uuid) else {
+            return;
+        };
+        if page.pending_writes > 0 || !self.network_reachable {
+            return;
+        }
+        self.backend.api(ApiRequest::Playlist {
+            id: uuid.to_string(),
+            generation: page.generation,
         });
     }
 
@@ -1824,6 +1846,15 @@ impl App {
                     ]);
                 }
                 pages.into_iter().map(Action::Reload).collect()
+            }
+            // Only a playlist the app holds; the header alone is read in
+            // `recheck_playlist`.
+            HostCommand::ReloadPlaylist { uuid, rows } => {
+                if rows && self.playlist_pages.contains_key(&uuid) {
+                    vec![Action::Reload(Page::Playlist(uuid))]
+                } else {
+                    Vec::new()
+                }
             }
             HostCommand::AddToPlaylist { playlist, ids } => {
                 let name = self
@@ -2727,6 +2758,51 @@ mod tests {
                 "{page:?} in {all:?}"
             );
         }
+        app.backend.shutdown();
+    }
+
+    /// A plugin that changed a playlist through TIDAL's API asks for it
+    /// again: `content/LOAD_PLAYLIST` reads the header of the playlist the
+    /// app holds (its rows follow when it changed), a reset
+    /// `content/LOAD_LIST_ITEMS_PAGE` its rows from the top. A playlist the
+    /// app does not hold is not loaded for it.
+    #[test]
+    fn a_plugins_playlist_reload_reads_the_held_playlist_again() {
+        let mut app = app("plugin-playlist-reload");
+        let ctx = egui::Context::default();
+        app.network_reachable = true;
+        app.playlist_pages.insert(
+            "held".into(),
+            crate::model::PlaylistPage {
+                generation: 7,
+                ..Default::default()
+            },
+        );
+        let reload = |uuid: &str, rows| {
+            HostRequest::Command(HostCommand::ReloadPlaylist {
+                uuid: uuid.into(),
+                rows,
+            })
+        };
+        app.handle_host_request(reload("held", false), &ctx);
+        assert_eq!(app.backend.take_playlist_requests(), [("held".into(), 7)]);
+        assert!(app.backend.take_playlist_item_requests().is_empty());
+        app.handle_host_request(reload("held", true), &ctx);
+        let generation = app.playlist_pages["held"].generation;
+        assert_eq!(
+            app.backend.take_playlist_item_requests(),
+            [("held".into(), 0, generation)]
+        );
+        app.handle_host_request(reload("other", false), &ctx);
+        app.handle_host_request(reload("other", true), &ctx);
+        assert!(
+            app.backend
+                .take_playlist_requests()
+                .iter()
+                .all(|(id, _)| id == "held")
+        );
+        assert!(app.backend.take_playlist_item_requests().is_empty());
+        assert!(!app.playlist_pages.contains_key("other"));
         app.backend.shutdown();
     }
 

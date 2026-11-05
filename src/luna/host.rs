@@ -230,6 +230,14 @@ pub enum HostCommand {
     ReloadFavorites {
         all: bool,
     },
+    /// Read a playlist again, as plugins ask after changing it through
+    /// TIDAL's API: its header (`content/LOAD_PLAYLIST`; the rows follow
+    /// when it changed), or with `rows` its songs from the top
+    /// (`content/LOAD_LIST_ITEMS_PAGE` of `playlists/<uuid>` with `reset`).
+    ReloadPlaylist {
+        uuid: String,
+        rows: bool,
+    },
     AddToPlaylist {
         playlist: String,
         ids: Vec<String>,

@@ -2675,6 +2675,41 @@ lib.redux.actions["content/LOAD_ALL_FAVORITES"]();
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A plugin that changed a playlist through TIDAL's API asks TIDAL to read
+/// it again, as true-taste and PlaylistRescue (`content/LOAD_PLAYLIST`) and
+/// Shazam (`content/LOAD_LIST_ITEMS_PAGE` of `playlists/<uuid>`, reset) do:
+/// the host reads it again. A next page (no reset) or another list is
+/// TIDAL's own loading. Both were dropped as loading Tidalfast does itself.
+#[test]
+fn a_playlist_reload_a_plugin_asks_for_reads_it_again() {
+    let (luna, host, dir) = start(
+        r#"
+const a = lib.redux.actions;
+a["content/LOAD_PLAYLIST"]({ playlistUUID: "u-1" });
+a["content/LOAD_LIST_ITEMS_PAGE"]({ listName: "playlists/u-2", listType: "mediaItems", reset: false });
+a["content/LOAD_LIST_ITEMS_PAGE"]({ listName: "favoriteAlbums", listType: "album", reset: true });
+a["content/LOAD_LIST_ITEMS_PAGE"]({ listName: "playlists/u-2", listType: "mediaItems", reset: true });
+"#,
+        PlaybackSnapshot::default(),
+    );
+    host.wait(&luna, "both reloads", |h| h.commands().len() >= 2);
+    assert_eq!(
+        host.commands(),
+        vec![
+            HostCommand::ReloadPlaylist {
+                uuid: "u-1".into(),
+                rows: false
+            },
+            HostCommand::ReloadPlaylist {
+                uuid: "u-2".into(),
+                rows: true
+            },
+        ]
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `router.currentParams` holds the open page's route parameters, as TIDAL's
 /// router reducer takes them from `router/NAVIGATED` (Deleter reads a
 /// playlist page's `playlistId` there); it stayed `{}`.

@@ -504,6 +504,32 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
         // dispatches so that TIDAL reads them again.
         "content/LOAD_FAVORITE_TRACKS" => one(C::ReloadFavorites { all: false }),
         "content/LOAD_ALL_FAVORITES" => one(C::ReloadFavorites { all: true }),
+        // TIDAL reads the playlist's header again (`content/LOAD_PLAYLIST`),
+        // or its rows from the top (`content/LOAD_LIST_ITEMS_PAGE` of
+        // `playlists/<uuid>` with `reset`), as plugins ask after changing
+        // it through TIDAL's API.
+        "content/LOAD_PLAYLIST" => match payload.get("playlistUUID").and_then(Value::as_str) {
+            Some(uuid) if !uuid.is_empty() => one(C::ReloadPlaylist {
+                uuid: uuid.to_string(),
+                rows: false,
+            }),
+            _ => Ignored,
+        },
+        "content/LOAD_LIST_ITEMS_PAGE"
+            if payload.get("reset").and_then(Value::as_bool) == Some(true) =>
+        {
+            match payload
+                .get("listName")
+                .and_then(Value::as_str)
+                .and_then(|name| name.strip_prefix("playlists/"))
+            {
+                Some(uuid) if !uuid.is_empty() && !uuid.contains('/') => one(C::ReloadPlaylist {
+                    uuid: uuid.to_string(),
+                    rows: true,
+                }),
+                _ => bookkeeping(kind).map_or(Unknown, Bookkeeping),
+            }
+        }
         "content/ADD_MEDIA_ITEMS_TO_PLAYLIST" => {
             match payload.get("playlistUUID").and_then(Value::as_str) {
                 Some(p) => one(C::AddToPlaylist {
