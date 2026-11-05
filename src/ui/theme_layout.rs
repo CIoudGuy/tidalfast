@@ -186,7 +186,7 @@ const HEADER_HEIGHT: f32 = 56.0;
 const HEADER_PADDING_TOP: f32 = 14.0;
 /// The header's first box (`div._container_cb5cbe4`) in TIDAL 2.47.0: 32
 /// high, its controls centred on it.
-const HEADER_BAR_HEIGHT: f32 = 32.0;
+pub(crate) const HEADER_BAR_HEIGHT: f32 = 32.0;
 /// The most a theme's margins move the shell's boxes, either way.
 const MAX_FLOW: f32 = 200.0;
 
@@ -532,19 +532,26 @@ pub struct HeaderTab {
     pub shift: f32,
     /// `margin-top`: negative, how far the tab is pulled up.
     pub margin_top: f32,
-    /// [top, right, bottom, left] room round the controls.
+    /// [top, right, bottom, left] room round the controls: the theme's,
+    /// else TIDAL's own `padding: 14px 12px 10px 16px`.
     pub padding: [f32; 4],
     pub radius: CornerRadius,
+    /// `position: fixed`, TIDAL's own for `#mainHeader`: `left` and its
+    /// percentage are of the window, not of the page beside the sidebar.
+    pub fixed: bool,
 }
 
 impl HeaderTab {
-    /// The tab's box in a page `page` wide whose top is at `page.top()`,
-    /// for controls `content` points tall. Part of it is above the page.
-    pub fn rect(&self, page: egui::Rect, content: f32) -> egui::Rect {
+    /// The tab's box over a page `page` whose top is at `page.top()`, in a
+    /// window `window` wide, for controls `content` points tall. Part of it
+    /// is above the page. A fixed tab's `left` is of the window, another's
+    /// of the page.
+    pub fn rect(&self, page: egui::Rect, window: egui::Rect, content: f32) -> egui::Rect {
         let [top, right, bottom, left] = self.padding;
         let width = self.width.max(left + right + 1.0);
-        let x = page.left()
-            + self.left_fraction * page.width()
+        let block = if self.fixed { window } else { page };
+        let x = block.left()
+            + self.left_fraction * block.width()
             + self.left
             + self.shift_fraction * width
             + self.shift;
@@ -773,14 +780,19 @@ fn header_tab(
         v.and_then(|v| css::length(&css::resolve_vars(v, vars), EM, 0.0, viewport))
             .filter(|n| n.is_finite())
     };
+    // TIDAL 2.47.0's `._header_3fe665f { padding: 14px
+    // var(--market-core-metrics-spacing-150) 10px
+    // var(--market-core-metrics-spacing-200) }`: 14 12 10 16.
     let base = style
         .padding
         .as_deref()
-        .map_or([0.0; 4], |v| css::sides(&css::resolve_vars(v, vars), EM));
+        .map_or([HEADER_PADDING_TOP, 12.0, 10.0, 16.0], |v| {
+            css::sides(&css::resolve_vars(v, vars), EM)
+        });
     let padding = [
         side(style.padding_top.as_ref()).unwrap_or(base[0]),
         side(style.padding_right.as_ref()).unwrap_or(base[1]),
-        base[2],
+        side(style.padding_bottom.as_ref()).unwrap_or(base[2]),
         side(style.padding_left.as_ref()).unwrap_or(base[3]),
     ]
     .map(|n| n.clamp(0.0, 200.0));
@@ -793,6 +805,12 @@ fn header_tab(
         margin_top: margin_top.max(-400.0),
         padding,
         radius: radii(style.border_radius.as_deref(), vars, viewport),
+        fixed: style.position.as_deref().is_none_or(|p| {
+            p.trim()
+                .trim_end_matches("!important")
+                .trim()
+                .eq_ignore_ascii_case("fixed")
+        }),
     })
 }
 
@@ -1113,19 +1131,42 @@ mod tests {
         assert!((tab.width - 0.3 * VIEW[0]).abs() < 0.01);
         assert_eq!((tab.left_fraction, tab.shift_fraction), (0.5, -0.5));
         assert_eq!(tab.margin_top, -80.0);
-        assert_eq!(tab.padding, [45.0, 20.0, 0.0, 20.0]);
+        // TIDAL's own bottom padding, 10, under the theme's sides.
+        assert_eq!(tab.padding, [45.0, 20.0, 10.0, 20.0]);
+        assert!(tab.fixed, "TIDAL's `position: fixed`");
         let page = egui::Rect::from_min_size(egui::pos2(240.0, 40.0), egui::vec2(1000.0, 700.0));
-        let rect = tab.rect(page, 56.0);
-        assert_eq!(rect.center().x, page.center().x, "centred on the page");
+        let window = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 740.0));
+        let rect = tab.rect(page, window, HEADER_BAR_HEIGHT);
+        assert_eq!(
+            rect.center().x,
+            window.center().x,
+            "centred on the window (fixed)"
+        );
         assert_eq!(rect.top(), page.top() - 80.0);
-        // 45 + 56 - 80: only the tab's foot shows until the pointer is on it.
-        assert_eq!(rect.bottom() - page.top(), 21.0);
+        // 45 + 32 + 10 - 80: only the tab's foot shows until the pointer
+        // is on it.
+        assert_eq!(rect.bottom() - page.top(), 7.0);
         assert_eq!(tab.content(rect).width(), rect.width() - 40.0);
         // Its `:hover` rule pulls it less far up: the controls show.
         let hovered = resolve(None, None, Some(&header("-30px")), None, &vars, VIEW);
         assert_eq!(
-            hovered.header.unwrap().rect(page, 56.0).bottom() - page.top(),
-            71.0
+            hovered
+                .header
+                .unwrap()
+                .rect(page, window, HEADER_BAR_HEIGHT)
+                .bottom()
+                - page.top(),
+            57.0
+        );
+        // A theme's own `position` other than fixed: of the page.
+        let mut placed = header("-80px");
+        placed.style.position = Some("absolute".into());
+        let own = resolve(None, None, Some(&placed), None, &vars, VIEW)
+            .header
+            .unwrap();
+        assert_eq!(
+            own.rect(page, window, HEADER_BAR_HEIGHT).center().x,
+            page.center().x
         );
         // Pulled up without a width of its own, or not pulled up: no tab.
         let plain = host(&[("margin-top", "-60px")]);

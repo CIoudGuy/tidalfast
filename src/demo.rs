@@ -21191,10 +21191,9 @@ mod tests {
                 .memory(|m| m.area_rect(tab_id))
                 .expect("the header is a tab over the page");
             assert!((tab.width() - 420.0).abs() < 1.0, "{tab:?}");
-            let sidebar = 240.0;
-            let page_centre = sidebar + (size.x - sidebar) / 2.0;
-            // Centred on the page (its scroll area, without the scroll bar).
-            assert!((tab.center().x - page_centre).abs() < 20.0, "{tab:?}");
+            // Centred on the window: TIDAL's `#mainHeader` is `position:
+            // fixed`, its `left: 50%` of the window.
+            assert!((tab.center().x - size.x / 2.0).abs() < 1.0, "{tab:?}");
             assert_eq!(tab.top(), -80.0, "pulled up over the window top");
         }
         let slid = explore(&themed);

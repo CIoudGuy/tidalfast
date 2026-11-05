@@ -604,17 +604,24 @@ pub fn show_tab(
     let ctx = ui.ctx().clone();
     let id = egui::Id::new("theme-header-tab");
     let margin = tab_margin(&ctx, &tab);
-    let shown = super::plugin_dom::opacity(keys::SEARCH)
+    // The header's box (`#mainHeader > *`, Lunallena's `opacity: 0`) or
+    // the controls in it.
+    let shown = super::plugin_dom::opacity(keys::HEADER_BAR)
+        .or_else(|| super::plugin_dom::opacity(keys::SEARCH))
         .or_else(|| super::plugin_dom::opacity(keys::NAV_ARROWS))
         .unwrap_or(1.0);
     let shown =
         ctx.animate_value_with_time(id.with("shown"), shown, crate::motion::seconds(&ctx, 0.3));
-    let content = theme::top_bar_height();
+    // TIDAL's header box holds its 32-point bar (`._container_cb5cbe4`)
+    // inside a theme's border round its padding.
+    let [border_top, border_right, border_bottom, border_left] =
+        super::plugin_dom::box_border(keys::HEADER).map_or([0.0; 4], |(sides, ..)| sides);
+    let content = super::theme_layout::HEADER_BAR_HEIGHT + border_top + border_bottom;
     let rect = super::theme_layout::HeaderTab {
         margin_top: margin,
         ..tab
     }
-    .rect(page, content);
+    .rect(page, ctx.content_rect(), content);
     let visible = rect.intersect(page);
     if visible.height() <= 0.0 || visible.width() <= 0.0 {
         return;
@@ -637,6 +644,10 @@ pub fn show_tab(
             super::plugin_dom::paint_host_layers(ui, key, rect);
             super::plugin_dom::float_host(key, visible);
             let inner = tab.content(rect);
+            let inner = egui::Rect::from_min_max(
+                inner.min + egui::vec2(border_left, border_top),
+                inner.max - egui::vec2(border_right, border_bottom),
+            );
             let mut bar = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(inner)
