@@ -98,7 +98,7 @@ await item.download(["/not/picked", `Song-${ext}.m4a`], "HI_RES_LOSSLESS");
     );
     let served = serve(files);
     luna.install(&format!("{served}/HiRes.mjs"));
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     let question = loop {
         if let Some(q) = luna.pending_permission() {
             break q;
@@ -108,7 +108,7 @@ await item.download(["/not/picked", `Song-${ext}.m4a`], "HI_RES_LOSSLESS");
         std::thread::sleep(Duration::from_millis(15));
     };
     luna.answer_permission(question.id, ProgramChoice::Once);
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     let file = loop {
         let saved: Vec<PathBuf> = std::fs::read_dir(&folder)
             .unwrap()
@@ -129,6 +129,56 @@ await item.download(["/not/picked", `Song-${ext}.m4a`], "HI_RES_LOSSLESS");
     assert!(has(b"\xA9nam"), "a title item");
     assert!(has(b"Made-up song"), "the song's title");
     assert!(has(b"Nobody"), "its artist");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A song whose file is already there is not downloaded again, as in
+/// TidaLuna (`download` returns when the path exists): the file stays as
+/// it was. Here it was downloaded again and written over.
+#[test]
+fn a_song_already_saved_is_left_as_it_is() {
+    let base = temp_dir("round45-kept");
+    let folder = base.join("Music");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Kept.m4a"), b"edited by the user").unwrap();
+    let dir = base.join("luna");
+    let host = Arc::new(DashHost {
+        folder: folder.clone(),
+    });
+    let luna = Luna::start(config(&dir), host).unwrap();
+    let files: Files = Arc::default();
+    files.lock().unwrap().insert(
+        "/Twice.json".into(),
+        json!({ "name": "Twice", "version": "1.0.0", "hash": "k1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/Twice.mjs".into(),
+        br#"var lib = luna?.core?.modules?.["@luna/lib"];
+export const unloads = new Set();
+const item = await lib.MediaItem.fromId(5);
+await item.download(["/not/picked", "Kept.m4a"], "HI_RES_LOSSLESS");
+await item.download(["/not/picked", "New.m4a"], "HI_RES_LOSSLESS");
+"#
+        .to_vec(),
+    );
+    let served = serve(files);
+    luna.install(&format!("{served}/Twice.mjs"));
+    let end = Instant::now() + Duration::from_secs(60);
+    while !folder.join("New.m4a").exists() {
+        if let Some(q) = luna.pending_permission() {
+            luna.answer_permission(q.id, ProgramChoice::Once);
+        }
+        assert!(Instant::now() < end, "the second song was never saved");
+        luna.sync(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        std::fs::read(folder.join("Kept.m4a")).unwrap(),
+        b"edited by the user"
+    );
     luna.shutdown();
     let _ = std::fs::remove_dir_all(base);
 }

@@ -3294,6 +3294,11 @@ fn audio_save(a: &Value, host: &dyn LunaHost, runtime: super::RuntimeId) -> Resu
         }
     };
     let target = super::audio::with_extension(&target, &source);
+    // Luna downloads nothing when the file is already there.
+    if target.exists() {
+        super::fsops::alias(runtime, plugin, wanted, &target);
+        return Ok(json!({ "path": target.to_string_lossy() }));
+    }
     if let Some(parent) = target.parent()
         && !parent.exists()
         && super::fsops::granted_for(runtime, plugin, &parent.to_string_lossy()).is_some()
