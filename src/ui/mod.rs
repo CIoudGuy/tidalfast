@@ -236,11 +236,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     // floats over the rest.
                     let mut room = ui.available_rect_before_wrap();
                     room.min.x = left.clamp(room.min.x, room.max.x);
+                    // `#main` clips at its padding box: what lies in its
+                    // left padding (the header art box, `left: 0` of
+                    // `main`) shows there, left of the content.
+                    let pad = inset.min(room.min.x - ui.available_rect_before_wrap().min.x);
                     let mut page = ui.new_child(egui::UiBuilder::new().max_rect(room));
-                    page.set_clip_rect(room.intersect(ui.clip_rect()));
-                    central(app, &mut page, under);
+                    page.set_clip_rect(padded(room, pad).intersect(ui.clip_rect()));
+                    central(app, &mut page, under, pad);
                 }
-                None => central(app, ui, under),
+                None => central(app, ui, under, 0.0),
             }
         }
         keep_room_for_panels(app, ctx);
@@ -593,7 +597,13 @@ const COVER_BACKDROP_BLUR: f32 = 50.0;
 /// album's cover is laid as it is under 60 % black; a playlist's, mix's or
 /// radio's is blurred 50 px under 40 %, painted from a pre-blurred small
 /// texture.
-fn paint_cover_backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, backdrop: &CoverBackdrop) {
+fn paint_cover_backdrop(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    page: Rect,
+    backdrop: &CoverBackdrop,
+    left_clip: f32,
+) {
     let header = cover_backdrop_rect(page);
     let key = crate::luna::dom_anchors::keys::PAGE_DATA;
     // A playlist's box is blurred as a whole, a theme's own `filter` on it
@@ -605,7 +615,9 @@ fn paint_cover_backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, backdrop: 
     });
     let reach = Rect::from_min_max(header.min, pos2(header.max.x, header.max.y + 3.0 * blur));
     let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(header));
-    let clip = ui.clip_rect();
+    // `main` clips at its padding box, left of the content's own clip.
+    let mut clip = ui.clip_rect();
+    clip.min.x = clip.min.x.min(left_clip);
     layer.set_clip_rect(if header.height() > COVER_BACKDROP_HEIGHT {
         // A box taller than the page moves up with it: what scrolls into
         // view from below is clipped to the page once the page's scroll is
@@ -736,9 +748,17 @@ fn main_box(app: &App, ctx: &egui::Context, page: Rect) -> Option<(f32, f32)> {
     Some((left, width))
 }
 
+/// `room` reaching `pad` points further left: `#main`'s padding box round
+/// its content.
+fn padded(mut room: Rect, pad: f32) -> Rect {
+    room.min.x -= pad.max(0.0);
+    room
+}
+
 /// The page, in the room `ui` has left, reaching `under` points further
-/// down (under a floating player bar).
-fn central(app: &mut App, ui: &mut egui::Ui, under: f32) {
+/// down (under a floating player bar); `pad` points of `#main`'s left
+/// padding lie left of that room, inside its clip.
+fn central(app: &mut App, ui: &mut egui::Ui, under: f32, pad: f32) {
     if under <= 0.0 {
         page_panel(app, ui, 0.0);
         return;
@@ -751,12 +771,15 @@ fn central(app: &mut App, ui: &mut egui::Ui, under: f32) {
     clip.min.y = ui.clip_rect().top();
     let clip = clip.intersect(ui.ctx().content_rect());
     let mut page = ui.new_child(egui::UiBuilder::new().max_rect(room));
-    page.set_clip_rect(clip.intersect(room));
+    page.set_clip_rect(clip.intersect(padded(room, pad)));
     page_panel(app, &mut page, under);
 }
 
 fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
     let palette = app.palette;
+    // Where `#main`'s padding box starts: the content's own panel clips at
+    // its content box.
+    let main_left = ui.clip_rect().left();
     egui::CentralPanel::default()
         .frame(Frame::new().fill(plugin_dom::surface(
             crate::luna::dom_anchors::keys::MAIN,
@@ -814,7 +837,7 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                     .map_or((0.0, None), |l| (l.main_top, l.main_height(row)));
                 art_rect.min.y += top;
                 art_rect.max.y = art_rect.min.y + height.unwrap_or(row - top);
-                paint_cover_backdrop(app, ui, art_rect, &backdrop);
+                paint_cover_backdrop(app, ui, art_rect, &backdrop, main_left);
             }
             if let Page::Artist(id) = app.page().clone() {
                 artist::backdrop(app, ui, backdrop_rect, &id);
@@ -1006,7 +1029,7 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                 backdrop_start,
                 backdrop_end,
                 scroll.state.offset.y,
-                rect,
+                Rect::from_min_max(pos2(rect.left().min(main_left), rect.top()), rect.max),
             );
             if header_tab.is_none() {
                 header_shadow(ui, scroll.inner_rect, scroll.state.offset.y, palette.dark);

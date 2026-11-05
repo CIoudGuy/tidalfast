@@ -79,3 +79,65 @@ fn a_border_on_the_track_list_heading_lies_inside_its_36_points() {
     }
     assert_eq!(crate::ui::widgets::table_header_height(Some(&list)), 36.0);
 }
+
+/// TIDAL's `#main` clips at its padding box, and the header art box
+/// (`._dataContainer_::before`, `position: absolute; left: 0` of `main`)
+/// lies over its left padding too: a theme that pulls `main` under the
+/// sidebar and pads its content clear of it (Lunallena's visible sidebar
+/// build, `left: calc(var(--sidebarWidth) * -1); padding-left: 50px`) shows
+/// the cover from the window's left edge, under the floating sidebar.
+/// Tidalfast cut the box at the content's left, 50 points in.
+#[test]
+fn a_pages_left_padding_shows_its_header_art() {
+    use super::theme_round41_tests as r41;
+    let css = r#"/* {"name": "Padded main"} */
+#main { min-width: 100vw; left: calc(var(--sidebarWidth) * -1); padding-left: 50px; --playQueueWidth: 0px; }
+[class*="playQueueWrapper"] { margin-left: calc(var(--playQueueWidth) * -1 - 480px); }
+[class^="_dataContainer_"]::before { height: 100%; }
+"#;
+    let (ctx, mut app) = r41::demo_app("album:alb0", Some("queue"));
+    let plain = r41::drawn(
+        &ctx,
+        &mut app,
+        DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        },
+    );
+    let mut o = r41::styled("padded-main.css", css, &plain, dom_anchors::keys::MAIN);
+    o.version = 2;
+    crate::ui::hold_cover_backdrop_for_test(&mut app, &ctx);
+    let s = super::theme_round56_tests::shapes(&ctx, &mut app, Some(o));
+    app.backend.shutdown();
+    fn meshes<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Mesh>) {
+        match shape {
+            egui::Shape::Mesh(m) => out.push(m),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| meshes(s, out)),
+            _ => {}
+        }
+    }
+    let art = s
+        .iter()
+        .flat_map(|c| {
+            let mut all = Vec::new();
+            meshes(&c.shape, &mut all);
+            all.into_iter()
+                .filter(|m| m.texture_id != egui::TextureId::default() && !m.vertices.is_empty())
+                .map(|m| {
+                    let r = egui::Rect::from_points(
+                        &m.vertices.iter().map(|v| v.pos).collect::<Vec<_>>(),
+                    );
+                    (r, c.clip_rect)
+                })
+                .filter(|(r, _)| r.width() >= 1000.0 && r.height() >= 300.0)
+                .collect::<Vec<_>>()
+        })
+        .max_by(|a, b| a.0.width().total_cmp(&b.0.width()));
+    let (rect, clip) = art.expect("the header art");
+    assert_eq!(rect.left().round(), 0.0, "{rect:?}");
+    assert_eq!(
+        clip.left().round(),
+        0.0,
+        "shown from the window's edge: {clip:?}"
+    );
+}
