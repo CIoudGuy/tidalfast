@@ -92,7 +92,7 @@ fn a_moved_box_is_drawn_where_its_transform_puts_it() {
     pd::test_overlay(Some(o));
     let mut shapes = Vec::new();
     for _ in 0..2 {
-        let output = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -109,6 +109,8 @@ fn a_moved_box_is_drawn_where_its_transform_puts_it() {
                 app.clear_frame_now();
             },
         );
+        // A cover that lands in these frames uploads its texture.
+        output.textures_delta.clear();
         shapes = output.shapes;
     }
     pd::test_overlay(None);
