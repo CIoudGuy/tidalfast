@@ -1395,6 +1395,16 @@ once the taskbar is clicked).
   the press (`plugin_dom::filter_raw_input`, waiting at most 150 ms for
   `Luna::dom_event_verdict`); when a listener cancels it, egui never sees
   the press or its release.
+- Plugin round 48: a left click goes to the plugins with its release, and
+  waits at most 50 ms for them, only on an app element whose widget egui
+  had under the resting pointer and whose overlay entry has
+  `cancels_click`: a `click` listener runs there before TIDAL's root
+  (`#wimp`) hears the click bubble (a capture listener up the tree, or any
+  listener between the element and the root). When one stopped it there,
+  egui sees the release as no click (the pointer travels away and back
+  within the frame), so the app does nothing, as TIDAL's handler never
+  runs. A document's bubbling listener runs after TIDAL's handler, so it
+  makes no click wait.
 
 ### Plugin round 9 (2026-10-24)
 

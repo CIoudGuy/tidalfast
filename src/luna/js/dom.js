@@ -4114,8 +4114,13 @@
 			dragFrom = null;
 			selectBetween(from.el, el, d.dragged === true, from.point, textPoint(d));
 		}
-		if (type === "click") clickWith(el, eventFor(type, d));
-		else {
+		if (type === "click") {
+			const ev = eventFor(type, d);
+			clickWith(el, ev);
+			// A click stopped before TIDAL's root heard it: TIDAL's own
+			// handler does not run (TidalEQ keeps Credits open this way).
+			return { cancelled: wimp.contains(el) && el !== wimp && !ev._root };
+		} else {
 			const ev = eventFor(type, d);
 			dispatch(el, ev);
 			// A right-click a listener cancelled, or stopped before TIDAL's
@@ -4423,6 +4428,26 @@
 			upCache.set(n, v);
 			return v;
 		};
+		// Whether a click on an element meets a `click` listener before
+		// TIDAL's root (`#wimp`, where React's handlers run) hears it
+		// bubble: a capture listener anywhere up the tree, or any listener
+		// between the element and the root. Only such a listener can stop
+		// what TIDAL does with the click; one that runs after (a document's
+		// bubbling listener closing a menu) cannot, and so costs no wait.
+		const earlyCache = new Map();
+		const earlyOn = (n) => {
+			if (!n) return [false, false];
+			let v = earlyCache.get(n);
+			if (v !== undefined) return v;
+			const up = parentForEvents(n);
+			const [above, aboveInside] = earlyOn(up);
+			const inside = up === wimp || aboveInside;
+			const ls = n._ls?.get("click");
+			const own = !!(ls?.some((l) => l.capture || inside) || (inside && typeof n._on?.click === "function"));
+			v = [above || own, inside];
+			earlyCache.set(n, v);
+			return v;
+		};
 		for (const [key, el] of hosts) {
 			// What the entry is made of. While all of it is as it was (the
 			// clock's second rewrites the tree every second, and the progress
@@ -4439,6 +4464,7 @@
 			const hostClass = el._hostAttrs.get("class") ?? "";
 			const curClass = el._attrs.get("class") ?? "";
 			const ls = listensOn(el);
+			const early = earlyOn(el)[0];
 			const memo = el._ovMemo;
 			if (
 				memo &&
@@ -4453,6 +4479,7 @@
 				memo.invisible === invisible &&
 				memo.hostClass === hostClass &&
 				memo.curClass === curClass &&
+				memo.early === early &&
 				sameTypes(memo.ls, ls)
 			) {
 				if (memo.keep) hostsOut[key] = memo.o;
@@ -4504,8 +4531,9 @@
 				if (own !== (el._hostTextVal ?? "")) o.text = own;
 			}
 			if (ls.length) o.listens = ls;
+			if (early) o.cancels_click = true;
 			const keep = Object.keys(o).length > 0;
-			el._ovMemo = { st, ps, sel, gone, up, hidden, invisible, hostClass, curClass, ls, keep, o };
+			el._ovMemo = { st, ps, sel, gone, up, hidden, invisible, hostClass, curClass, ls, early, keep, o };
 			if (keep) hostsOut[key] = o;
 		}
 		if (L.stat) L.stat("overlay hosts", th);

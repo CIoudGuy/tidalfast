@@ -462,6 +462,12 @@ pub struct HostOverride {
     /// `background` shorthand or `background-image` takes it away.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub glass: bool,
+    /// A `click` listener runs before TIDAL's root hears a click on the
+    /// element bubble (a capture listener up the tree, or any listener
+    /// between the element and the root), so a plugin may cancel what
+    /// TIDAL does with it: a left click there waits for the plugins.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cancels_click: bool,
 }
 
 impl HostOverride {

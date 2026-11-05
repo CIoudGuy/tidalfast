@@ -11661,6 +11661,124 @@ mod tests {
         assert_eq!(results, vec![(true, false, 1), (false, true, 1)]);
     }
 
+    /// A left click a plugin's listener stops before TIDAL's root (TidalEQ's
+    /// document capture listener on Credits) does nothing in the app, as
+    /// TIDAL's handler never runs; one the plugins let through reaches the
+    /// app as before. The click goes to the plugins with its
+    /// release, once; where no listener can stop it, nothing waits.
+    #[test]
+    fn a_left_click_a_plugin_stops_does_nothing_in_the_app() {
+        use crate::luna::dom::{DomOverlay, HostOverride};
+        use crate::luna::dom_anchors::keys;
+        use crate::ui::plugin_dom;
+        let (ctx, mut app) = accessible_app("plugin-lclick");
+        apply_flags(&mut app, Some("home"), Some("playing-local"));
+        app.local.playback = crate::player::Playback::Paused;
+        let frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            plugin_dom::filter_raw_input(&mut input);
+            let mut clicked = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                crate::ui::plugin_dom::test_page_frame();
+                crate::ui::show(app, ui);
+                clicked = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary));
+            });
+            out.textures_delta.clear();
+            crate::ui::plugin_dom::end_frame(ctx);
+            app.actions.clear();
+            clicked
+        };
+        let mut results = Vec::new();
+        app.open(Page::Home);
+        for (cancels, cancelled) in [(true, true), (true, false), (false, true)] {
+            let listening = DomOverlay {
+                version: 1,
+                hosts: [(
+                    keys::PROFILE.to_string(),
+                    HostOverride {
+                        listens: vec!["click".into()],
+                        cancels_click: cancels,
+                        ..HostOverride::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..DomOverlay::default()
+            };
+            plugin_dom::test_overlay(Some(listening));
+            plugin_dom::test_click_verdict(Some(cancelled));
+            for _ in 0..3 {
+                frame(&ctx, &mut app, Vec::new());
+            }
+            let tree = plugin_dom::test_sent_tree().expect("a tree was sent");
+            let profile = tree
+                .nodes
+                .iter()
+                .find(|n| n.key == keys::PROFILE)
+                .and_then(|n| n.rect)
+                .expect("the profile button is laid out");
+            let pos = egui::pos2(profile[0] + profile[2] / 2.0, profile[1] + profile[3] / 2.0);
+            plugin_dom::take_test_events();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+            // Until the button is what egui has under the pointer (something
+            // the demo shows at start may lie over it for a few frames).
+            for _ in 0..30 {
+                frame(&ctx, &mut app, Vec::new());
+                if !cancels || plugin_dom::test_click_hover().is_some() {
+                    break;
+                }
+            }
+            let mut clicked = frame(&ctx, &mut app, vec![button(true)]);
+            clicked |= frame(&ctx, &mut app, vec![button(false)]);
+            frame(&ctx, &mut app, Vec::new());
+            let sent = plugin_dom::take_test_events()
+                .iter()
+                .filter(|e| e.kind == "click")
+                .count();
+            results.push((cancels, cancelled, clicked, sent));
+            // Close what opened before the next round.
+            frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            frame(&ctx, &mut app, Vec::new());
+        }
+        plugin_dom::test_click_verdict(None);
+        plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        // Stopped: the app sees no click (no widget's `clicked`), one event.
+        // Let through: the app's click, one event. No listener that can
+        // stop it: no wait, the app's click and the widget's own event.
+        assert_eq!(
+            results,
+            vec![
+                (true, true, false, 1),
+                (true, false, true, 1),
+                (false, true, true, 1)
+            ]
+        );
+    }
+
     /// TIDAL 2.46.0 keeps `aside#playQueueSidebar` in the page whether the
     /// play queue is open or not, `_isOpen_` saying which, empty while
     /// closed: a plugin finds it to watch the queue open. Tidalfast's was

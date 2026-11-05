@@ -188,6 +188,20 @@ struct State {
     secondary_released: bool,
     /// A right-click a plugin cancelled: its release is dropped too.
     secondary_dropped: bool,
+    /// The app element a left press went down on, when a plugin's `click`
+    /// listener may cancel a click there ([`primary_release`]).
+    primary_press: Option<String>,
+    /// This frame's left click went to the plugins with its release: the
+    /// widget's own `click` sends none.
+    click_sent: bool,
+    /// Where the pointer rested last frame: a press elsewhere came with its
+    /// move, so last frame's widgets cannot say what it is on.
+    last_hover_pos: Option<egui::Pos2>,
+    /// The app element whose widget egui had under the pointer this frame
+    /// and last, when a plugin's `click` listener may cancel a click on it
+    /// ([`host_clicks`]).
+    click_hover_now: Option<String>,
+    click_hover: Option<String>,
     /// The page background, parsed for this overlay version.
     page_layers: Option<(u64, Arc<PageLayers>)>,
     /// Anchors' box layers, parsed for this overlay version and window size
@@ -772,6 +786,9 @@ pub fn end_frame(ctx: &egui::Context) {
         if std::mem::take(&mut s.secondary_released) {
             s.contextmenu_sent = false;
         }
+        s.click_sent = false;
+        s.last_hover_pos = ctx.input(|i| i.pointer.hover_pos());
+        s.click_hover = s.click_hover_now.take();
         paint_host_outlines(ctx, s);
         paint_host_labels(ctx, s);
         s.modal_open = s.frame.modal.is_some();
@@ -7229,29 +7246,69 @@ pub fn contextmenu_sent() -> bool {
 /// downloadmanager's own menus, a plugin taking over right-clicks), egui
 /// never sees the press or its release, so the app's own menu does not
 /// open, as TIDAL's does not.
+///
+/// A left click on an app element where a plugin's `click` listener runs
+/// before TIDAL's root does the same with its release
+/// ([`HostOverride::cancels_click`]): when the listener stopped the click
+/// there (TidalEQ keeps Credits open), egui sees a release that is no
+/// click, so the app does not act on it, as TIDAL's handler never runs.
+/// Elsewhere a click waits for nothing.
 pub fn filter_raw_input(raw: &mut egui::RawInput) {
     if !on() {
         return;
     }
     let mut dropping = with(|s| s.secondary_dropped);
-    raw.events.retain(|e| {
+    let mut events = Vec::with_capacity(raw.events.len());
+    for e in std::mem::take(&mut raw.events) {
         let egui::Event::PointerButton {
             pos,
-            button: egui::PointerButton::Secondary,
+            button,
             pressed,
             modifiers,
         } = e
         else {
-            return true;
+            events.push(e);
+            continue;
         };
-        if *pressed {
-            dropping = secondary_press(*pos, *modifiers);
-            !dropping
-        } else {
-            with(|s| s.secondary_released = true);
-            !std::mem::take(&mut dropping)
+        match (button, pressed) {
+            (egui::PointerButton::Secondary, true) => {
+                dropping = secondary_press(pos, modifiers);
+                if !dropping {
+                    events.push(e);
+                }
+            }
+            (egui::PointerButton::Secondary, false) => {
+                with(|s| s.secondary_released = true);
+                if !std::mem::take(&mut dropping) {
+                    events.push(e);
+                }
+            }
+            (egui::PointerButton::Primary, true) => {
+                with(|s| {
+                    // Only where the pointer rested: last frame's widgets
+                    // say what is there (a plugin's own button, say).
+                    let rested = s.last_hover_pos.is_some_and(|p| p.distance(pos) < 0.5);
+                    s.primary_press = s.click_hover.clone().filter(|_| rested);
+                });
+                events.push(e);
+            }
+            (egui::PointerButton::Primary, false) if primary_release(pos, modifiers) => {
+                // Further than a click may travel, released there and back:
+                // the press ends without a click, all within this frame.
+                let away = pos + egui::vec2(1.0e5, 1.0e5);
+                events.push(egui::Event::PointerMoved(away));
+                events.push(egui::Event::PointerButton {
+                    pos: away,
+                    button,
+                    pressed,
+                    modifiers,
+                });
+                events.push(egui::Event::PointerMoved(pos));
+            }
+            _ => events.push(e),
         }
-    });
+    }
+    raw.events = events;
     with(|s| s.secondary_dropped = dropping);
 }
 
@@ -7259,30 +7316,75 @@ pub fn filter_raw_input(raw: &mut egui::RawInput) {
 /// before the app's menu opens all the same.
 const CONTEXTMENU_WAIT: Duration = Duration::from_millis(150);
 
+/// How long a left click waits for the plugins' `click` listeners that may
+/// cancel it before the app acts on it all the same.
+const CLICK_WAIT: Duration = Duration::from_millis(50);
+
+/// What a press at `pos` goes to, from last frame's layout: the plugin
+/// element under the pointer, an anchor drawn over the page, or the
+/// deepest app element there.
+fn target_at(s: &State, pos: egui::Pos2) -> DomTarget {
+    if let Some((id, ..)) = s.last_pointer_node.filter(|(_, r, _)| r.contains(pos)) {
+        DomTarget::Node(id)
+    } else if let Some(key) = float_under(s.sent.as_deref(), &s.last_floats, pos) {
+        DomTarget::Host(key)
+    } else {
+        let key = s.sent.as_ref().and_then(|t| {
+            t.nodes.iter().rev().find_map(|n| {
+                let [x, y, w, h] = n.rect?;
+                (pos.x >= x && pos.x < x + w && pos.y >= y && pos.y < y + h && w > 0.0 && h > 0.0)
+                    .then(|| n.key.clone())
+            })
+        });
+        DomTarget::Host(key.unwrap_or_default())
+    }
+}
+
+/// Whether this frame's left click went to the plugins with its release.
+pub fn click_sent() -> bool {
+    on() && with(|s| s.click_sent)
+}
+
+/// A primary release at `pos`: when it ends a click on an app element where
+/// a plugin's `click` listener may cancel it, sends the click and waits
+/// briefly for the listeners; whether one stopped it before TIDAL's root.
+fn primary_release(pos: egui::Pos2, m: egui::Modifiers) -> bool {
+    let Some((luna, event)) = with(|s| {
+        let pressed = s.primary_press.take()?;
+        // Released on the widget it went down on.
+        let key = s.click_hover.clone().filter(|k| *k == pressed)?;
+        s.click_sent = true;
+        let event = DomEvent {
+            target: DomTarget::Host(key),
+            kind: "click".into(),
+            data: json!({
+                "clientX": pos.x, "clientY": pos.y, "pageX": pos.x, "pageY": pos.y,
+                "button": 0, "buttons": 0, "detail": 1,
+                "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+            }),
+        };
+        #[cfg(test)]
+        TEST_EVENTS.with(|e| e.borrow_mut().push(event.clone()));
+        Some((s.luna.clone(), event))
+    }) else {
+        return false;
+    };
+    #[cfg(test)]
+    if let Some(cancelled) = TEST_CLICK_VERDICT.with(std::cell::Cell::get) {
+        return cancelled;
+    }
+    let started = Instant::now();
+    let target = event.target.clone();
+    let cancelled = luna.is_some_and(|l| l.dom_event_verdict(event, CLICK_WAIT) == Some(true));
+    log::debug!(target: "luna", "click on {target:?}: cancelled {cancelled} in {:?}", started.elapsed());
+    cancelled
+}
+
 /// A secondary press at `pos`: when a plugin listens for `contextmenu` on
 /// what is there, sends the event; whether a listener cancelled it.
 fn secondary_press(pos: egui::Pos2, m: egui::Modifiers) -> bool {
     let Some((luna, event)) = with(|s| {
-        let target = if let Some((id, ..)) = s.last_pointer_node.filter(|(_, r, _)| r.contains(pos))
-        {
-            DomTarget::Node(id)
-        } else if let Some(key) = float_under(s.sent.as_deref(), &s.last_floats, pos) {
-            DomTarget::Host(key)
-        } else {
-            let key = s.sent.as_ref().and_then(|t| {
-                t.nodes.iter().rev().find_map(|n| {
-                    let [x, y, w, h] = n.rect?;
-                    (pos.x >= x
-                        && pos.x < x + w
-                        && pos.y >= y
-                        && pos.y < y + h
-                        && w > 0.0
-                        && h > 0.0)
-                        .then(|| n.key.clone())
-                })
-            });
-            DomTarget::Host(key.unwrap_or_default())
-        };
+        let target = target_at(s, pos);
         let heard = |listens: &[String]| listens.iter().any(|l| l == "contextmenu");
         let listened = s.overlay.hosts.get("").is_some_and(|h| heard(&h.listens))
             || match &target {
@@ -7336,6 +7438,21 @@ fn secondary_press(pos: egui::Pos2, m: egui::Modifiers) -> bool {
 thread_local! {
     /// What [`secondary_press`] hears back in tests without a runtime.
     static TEST_VERDICT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// What [`primary_release`] hears back in tests without a runtime.
+    static TEST_CLICK_VERDICT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: the plugins' answer to a left click's `click`.
+#[cfg(test)]
+pub(crate) fn test_click_verdict(cancelled: Option<bool>) {
+    TEST_CLICK_VERDICT.with(|v| v.set(cancelled));
+}
+
+/// Tests: the app element under the resting pointer whose click a plugin
+/// may cancel.
+#[cfg(test)]
+pub(crate) fn test_click_hover() -> Option<String> {
+    with(|s| s.click_hover.clone())
 }
 
 /// Tests: the plugins' answer to a right-click's `contextmenu`.
@@ -7421,6 +7538,11 @@ pub fn host_clicks(ui: &egui::Ui, key: &str, response: &egui::Response) -> bool 
     if !on() {
         return false;
     }
+    // Under the pointer, where a plugin may cancel a click: the next press
+    // here waits for its verdict (`filter_raw_input`).
+    if response.hovered() && host(key, |h, _| Some(h.cancels_click)) == Some(true) {
+        with(|s| s.click_hover_now = Some(key.to_string()));
+    }
     let mut heard = false;
     for (happened, kind) in [
         (response.clicked(), "click"),
@@ -7428,8 +7550,9 @@ pub fn host_clicks(ui: &egui::Ui, key: &str, response: &egui::Response) -> bool 
         (response.secondary_clicked(), "contextmenu"),
     ] {
         if happened && listens(key, kind) {
-            // A right-click whose `contextmenu` went with the press.
-            if kind == "contextmenu" && contextmenu_sent() {
+            // A right-click whose `contextmenu` went with the press, or a
+            // click that went with its release.
+            if (kind == "contextmenu" && contextmenu_sent()) || (kind == "click" && click_sent()) {
                 heard = true;
                 continue;
             }
