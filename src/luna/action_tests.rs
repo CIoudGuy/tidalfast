@@ -2705,7 +2705,9 @@ lib.redux.intercept("router/NAVIGATED", unloads, () => {
 /// kept on the native module's `globalThis`, closed with a callback after an
 /// await) closes it before the runtime tears the plugin's sockets down, as in
 /// TidaLuna, where nothing else closes it: the close failed with "Server is
-/// not running" and the next run found the dead server still there.
+/// not running" and the next run found the dead server still there. A run
+/// turned on while the last one still stops waits for it, as TidaLuna's load
+/// awaits the unload.
 #[test]
 fn a_plugins_async_unload_closes_its_own_server() {
     let (luna, host, dir) = start(
@@ -2736,18 +2738,18 @@ unloads.add(async () => {
         PlaybackSnapshot::default(),
     );
     host.wait(&luna, "the first run", |h| h.notes().len() == 1);
-    luna.set_enabled("Actions", false);
-    let end = Instant::now() + Duration::from_millis(400);
-    while Instant::now() < end {
-        luna.sync(Duration::from_millis(50));
-        std::thread::sleep(Duration::from_millis(10));
+    // Turned on again after it stopped, then at once (that run waits).
+    for (run, pause) in [(2, 400), (3, 0)] {
+        luna.set_enabled("Actions", false);
+        let end = Instant::now() + Duration::from_millis(pause);
+        while Instant::now() < end {
+            luna.sync(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        luna.set_enabled("Actions", true);
+        host.wait(&luna, "the next run", |h| h.notes().len() == run);
     }
-    luna.set_enabled("Actions", true);
-    host.wait(&luna, "the second run", |h| h.notes().len() == 2);
-    assert_eq!(
-        host.notes(),
-        vec!["start: new".to_string(), "start: new".to_string()]
-    );
+    assert_eq!(host.notes(), vec!["start: new".to_string(); 3]);
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }

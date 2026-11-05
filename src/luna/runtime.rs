@@ -240,6 +240,9 @@ struct Inner {
     /// once their unloads finished (TIDAL's runtime leaves those to the
     /// plugin), or at the deadline.
     closing: HashMap<String, Instant>,
+    /// Plugins turned on (or reloaded) while their last run was still
+    /// stopping: they load once it stopped, as TidaLuna awaits the unload.
+    load_after: HashSet<String>,
     /// Newest published hash per plugin, from update checks.
     latest: HashMap<String, String>,
     /// Import data waiting for the plugin's package: url -> (enabled, settings).
@@ -4140,6 +4143,25 @@ impl Engine {
                 break;
             }
         }
+        // Plugins turned on again while they stopped load now it is done.
+        let ready: Vec<String> = {
+            let mut i = self.inner.borrow_mut();
+            let ready: Vec<String> = i
+                .load_after
+                .iter()
+                .filter(|n| !i.closing.contains_key(*n))
+                .cloned()
+                .collect();
+            for n in &ready {
+                i.load_after.remove(n);
+            }
+            ready
+        };
+        for n in ready {
+            if self.inner.borrow().record(&n).is_some_and(|r| r.enabled) {
+                self.load_plugin(&n);
+            }
+        }
         let mut i = self.inner.borrow_mut();
         // Stopped plugins whose unloads ran past the deadline.
         let now = Instant::now();
@@ -4185,13 +4207,14 @@ impl Engine {
             self.apply_disables();
             return;
         }
-        // A new run: what the last one was allowed once or denied is over,
-        // and what the last one left open is closed.
         {
             let mut i = self.inner.borrow_mut();
-            if i.closing.remove(name).is_some() {
-                i.close_plugin_io(name);
+            // The last run is still stopping: this one waits for it.
+            if i.closing.contains_key(name) {
+                i.load_after.insert(name.to_string());
+                return;
             }
+            // A new run: what the last one was allowed once or denied is over.
             i.end_run(name);
         }
         // Its Settings mount at load only when its card is on screen with
@@ -4238,10 +4261,12 @@ impl Engine {
     fn unload_plugin(&self, name: &str) {
         // Its servers and sockets stay until its unloads (which may await
         // closing them) are done, as in TIDAL; see `closing`.
-        self.inner
-            .borrow_mut()
-            .closing
-            .insert(name.to_string(), Instant::now() + UNLOAD_GRACE);
+        {
+            let mut i = self.inner.borrow_mut();
+            i.load_after.remove(name);
+            i.closing
+                .insert(name.to_string(), Instant::now() + UNLOAD_GRACE);
+        }
         self.host_call("unload", json!({ "name": name }));
         self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, name));
         let mut i = self.inner.borrow_mut();
@@ -6004,6 +6029,7 @@ fn setup_with(
         plugin_http: None,
         to_disable: Vec::new(),
         closing: HashMap::new(),
+        load_after: HashSet::new(),
         latest: HashMap::new(),
         pending_import: HashMap::new(),
         dev_stamps: HashMap::new(),
