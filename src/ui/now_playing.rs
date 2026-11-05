@@ -487,6 +487,13 @@ fn header(
     for (shown, label) in tabs.iter().rev() {
         let selected = tab == Some(*shown);
         let key = luna.then(|| crate::luna::dom_anchors::keys::now_playing_tab(tab_name(*shown)));
+        // A plugin that took TIDAL's `_toggleButtonActive_` from the open
+        // tab (TidalEQ's tabs, showing their panel in Credits' place) shows
+        // it as TIDAL's stylesheet then does: not open.
+        let looks_open = selected
+            && !key
+                .as_deref()
+                .is_some_and(|key| super::plugin_dom::class_removed(key, "_toggleButtonActive_"));
         if let Some(key) = &key {
             super::plugin_slots::inline(&mut ui, key, crate::luna::dom::Position::After);
         }
@@ -508,9 +515,11 @@ fn header(
         };
         let response = match &key {
             Some(key) => super::plugin_dom::anchored(&mut ui, key, |ui| {
-                pill_holding(ui, &words, selected, extra, min, corners)
+                pill_holding(ui, &words, looks_open, extra, min, corners)
             }),
-            None => Some(pill_holding(&mut ui, &words, selected, extra, min, corners)),
+            None => Some(pill_holding(
+                &mut ui, &words, looks_open, extra, min, corners,
+            )),
         };
         if let (Some(key), Some(response)) = (&key, &response) {
             // On the open tab's white pill what the plugin drew in it is
@@ -520,7 +529,7 @@ fn header(
                 key,
                 crate::luna::dom::Position::Append,
                 response.rect,
-                selected.then_some(Color32::WHITE),
+                looks_open.then_some(Color32::WHITE),
             );
         }
         let by_plugin = key.as_deref().is_some_and(super::plugin_dom::take_click);

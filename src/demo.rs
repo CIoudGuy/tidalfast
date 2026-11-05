@@ -12690,6 +12690,48 @@ mod tests {
         );
     }
 
+    /// TidalEQ's tabs take TIDAL's `_toggleButtonActive_` class from the
+    /// Credits tab whose place their panel takes: TIDAL's stylesheet then
+    /// draws Credits as a closed tab, its word grey, and only the plugin's
+    /// own tab as open. Credits stayed a white pill beside it.
+    #[test]
+    fn an_open_tab_a_plugin_took_the_active_class_from_looks_closed() {
+        use crate::luna::dom::{DomOverlay, HostOverride};
+        use crate::luna::dom_anchors::keys;
+        let word = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Credits" => {
+                        Some(shape_text_color(t))
+                    }
+                    _ => None,
+                })
+                .expect("the Credits tab")
+        };
+        let open = word(&open_tab_shapes(
+            "np-tab-active",
+            DomOverlay {
+                version: 1,
+                ..DomOverlay::default()
+            },
+        ));
+        assert!(open.r() < 80, "the open tab's dark word: {open:?}");
+        let mut overlay = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        overlay.hosts.insert(
+            keys::now_playing_tab("credits"),
+            HostOverride {
+                removed: vec!["_toggleButtonActive_b595428".into()],
+                ..HostOverride::default()
+            },
+        );
+        let taken = word(&open_tab_shapes("np-tab-active-taken", overlay));
+        assert!(taken.r() > 120, "a closed tab's grey word: {taken:?}");
+    }
+
     /// While radiant-lyrics' options menu hangs under the Lyrics tab, the
     /// tab is `min-width: 150px` with `border-radius: 12px 12px 0 0` (and
     /// its 38-point padding for the sparkle): TIDAL draws it square at the
