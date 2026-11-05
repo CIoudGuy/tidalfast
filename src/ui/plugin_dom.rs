@@ -2021,9 +2021,28 @@ fn shadow_band(
 /// A theme's inset `box-shadow` on anchor `key` (its look's glow), inside
 /// the box `r`: for a box painted by its own part rather than through its
 /// look (the sidebar's card), over its fill and layers, under what it holds.
+///
+/// The boxes nested in it paint their backgrounds over it, as CSS paints
+/// a child over its parent's inset shadow: an opaque one hides the glow
+/// (Sugarcoat's opaque pink `aside#sidebar` over its wrapper's white
+/// `inset 0 0 6em`), a see-through one lets that much of it through.
 pub fn paint_glow(ui: &egui::Ui, key: &str, r: Rect, corner: egui::CornerRadius) {
     if let Some((color, blur, spread)) = anchor_look(key).and_then(|l| l.glow) {
-        paint_inset_glow(ui.painter(), r, corner, color, blur, spread);
+        let through = nested(key)
+            .iter()
+            .filter_map(|k| fill(k))
+            .map(|c| 1.0 - f32::from(c.a()) / 255.0)
+            .product::<f32>();
+        if through > 0.0 {
+            paint_inset_glow(
+                ui.painter(),
+                r,
+                corner,
+                color.gamma_multiply(through),
+                blur,
+                spread,
+            );
+        }
     }
 }
 

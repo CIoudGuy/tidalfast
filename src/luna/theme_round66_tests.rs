@@ -141,3 +141,44 @@ fn a_pages_left_padding_shows_its_header_art() {
         "shown from the window's edge: {clip:?}"
     );
 }
+
+/// CSS paints a box's inset `box-shadow` over its own background and
+/// under its children: Sugarcoat's sidebar wrapper glows white inside
+/// (`inset 0 0 6em`), but its opaque pink `aside#sidebar` fills the wrapper
+/// and hides the glow (TIDAL: one flat pink). Tidalfast laid the glow over
+/// the sidebar's fill, the stacked pink. A see-through `aside` lets part
+/// of it through.
+#[test]
+fn an_opaque_child_hides_the_sidebars_inset_glow() {
+    use crate::ui::plugin_dom as pd;
+    let glow_shapes = |name: &str, aside: &str| {
+        let css = format!(
+            "/* {{\"name\": \"{name}\"}} */\n\
+             ._sidebarWrapper_2f256ce {{ background-color: rgba(255, 255, 255, 0.2); box-shadow: inset 0 0 40px rgb(250, 250, 250); }}\n\
+             ._sidebar_4927556 {{ background-color: {aside}; }}\n"
+        );
+        let o = overlay_when(name, &css, &dom_anchors::sample_frame(), |o| {
+            o.hosts
+                .get(dom_anchors::keys::SIDEBAR_NAV)
+                .is_some_and(|h| h.style.background_color.is_some())
+                && o.hosts
+                    .get(dom_anchors::keys::SIDEBAR)
+                    .is_some_and(|h| h.style.box_shadow.is_some())
+        });
+        pd::test_overlay(Some((*o).clone()));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            pd::paint_glow(
+                ui,
+                dom_anchors::keys::SIDEBAR,
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 800.0)),
+                egui::CornerRadius::ZERO,
+            );
+        });
+        out.textures_delta.clear();
+        pd::test_overlay(None);
+        out.shapes.len()
+    };
+    assert_eq!(glow_shapes("opaque-aside.css", "rgb(255, 96, 157)"), 0);
+    assert!(glow_shapes("clear-aside.css", "rgba(255, 96, 157, 0.5)") > 0);
+}
