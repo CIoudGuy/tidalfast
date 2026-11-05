@@ -142,6 +142,46 @@ fn a_pages_left_padding_shows_its_header_art() {
     );
 }
 
+/// TIDAL 2.47.0's play queue panel with no theme: `#playQueueSidebar`,
+/// 334 by 985 `border-box` with its 1-point border inside (captured: its
+/// right line on x 2128, its foot on y 1074 in a 2137 by 1183 window).
+/// Tidalfast's frame laid its stroke outside the panel's box, a point
+/// past it each way, so the panel ended 2 points right and low.
+#[test]
+fn the_queue_panels_border_lies_inside_its_box() {
+    use super::theme_round41_tests as r41;
+    let (ctx, mut app) = r41::demo_app("album:alb0", Some("queue"));
+    let s = super::theme_round56_tests::shapes(&ctx, &mut app, None);
+    let panel = crate::ui::queue::floating_rect(&ctx, ctx.content_rect());
+    app.backend.shutdown();
+    fn rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Rect(r) => out.push(r.clone()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    for c in &s {
+        rects(&c.shape, &mut all);
+    }
+    let framed: Vec<_> = all
+        .iter()
+        .filter(|r| r.stroke.width > 0.0 && r.corner_radius == egui::CornerRadius::same(12))
+        .filter(|r| r.rect.width() > 300.0 && r.rect.height() > 600.0)
+        .collect();
+    assert!(!framed.is_empty(), "the panel's frame");
+    for r in framed {
+        // The stroke's outer edge, wherever the painter lays it.
+        let outer = match r.stroke_kind {
+            egui::StrokeKind::Inside => r.rect,
+            egui::StrokeKind::Middle => r.rect.expand(r.stroke.width / 2.0),
+            egui::StrokeKind::Outside => r.rect.expand(r.stroke.width),
+        };
+        assert_eq!(outer, panel, "{r:?}");
+    }
+}
+
 /// CSS paints a box's inset `box-shadow` over its own background and
 /// under its children: Sugarcoat's sidebar wrapper glows white inside
 /// (`inset 0 0 6em`), but its opaque pink `aside#sidebar` fills the wrapper

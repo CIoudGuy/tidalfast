@@ -766,17 +766,18 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                         .unwrap_or(egui::CornerRadius::same(12));
                 ui.painter().rect_filled(panel, corners, QUEUE_GLASS);
             }
+            let stroke = if themed {
+                egui::Stroke::NONE
+            } else {
+                egui::Stroke::new(1.0, floating_border(&palette, over_now_playing))
+            };
             let frame = Frame::new()
                 .fill(if themed {
                     egui::Color32::TRANSPARENT
                 } else {
                     floating_fill(&palette, over_now_playing)
                 })
-                .stroke(if themed {
-                    egui::Stroke::NONE
-                } else {
-                    egui::Stroke::new(1.0, floating_border(&palette, over_now_playing))
-                })
+                .stroke(stroke)
                 .corner_radius(12)
                 // Over the now-playing view the panel is see-through, and a
                 // shadow would show through it.
@@ -798,7 +799,12 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                     bottom: 16,
                 });
             frame.show(ui, |ui| {
-                let inner = rect.size() - egui::vec2(32.0, FLOATING_TOP_PAD + 16.0);
+                // The frame's stroke lies inside the panel's box, as TIDAL's
+                // `border-box` 1-point border does: the panel ends at its
+                // 334 by 985, not a point further each way.
+                let inner = rect.size()
+                    - egui::vec2(32.0, FLOATING_TOP_PAD + 16.0)
+                    - egui::Vec2::splat(2.0 * stroke.width);
                 ui.set_min_size(inner);
                 ui.set_max_size(inner);
                 // Under a theme the panel's words are TIDAL's own colours.
