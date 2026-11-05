@@ -854,7 +854,9 @@
 			case "router/REPLACE":
 			case "router/NAVIGATED": {
 				const path = typeof p === "string" ? p : (p?.pathname ?? p?.path ?? p?.location?.pathname);
-				if (typeof path === "string") set("router", { previousPath: local.router.currentPath, currentPath: path, currentSearch: p?.search ?? "", search: p?.search ?? "", history: [...local.router.history.slice(-49), path] });
+				// TIDAL's reducer takes the route's parameters from NAVIGATED.
+				const params = type === "router/NAVIGATED" && p?.params && typeof p.params === "object" ? { currentParams: { ...p.params } } : {};
+				if (typeof path === "string") set("router", { previousPath: local.router.currentPath, currentPath: path, currentSearch: p?.search ?? "", search: p?.search ?? "", history: [...local.router.history.slice(-49), path], ...params });
 				return;
 			}
 			case "search/SET_SEARCH_PHRASE":

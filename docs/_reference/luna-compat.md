@@ -932,7 +932,7 @@ cancel-and-redispatch cannot loop). The gate waits at most ~25 ms inline and
 | After an add, once the queue changed | `playQueue/ADD_LAST` (`ADD_NEXT`, `ADD_AT_INDEX`), then `playQueue/ADD_STREAMABLE_ITEMS_TO_QUEUE_SUCCESS` (notify) | `{ context, mediaItemIds[, index] }` / `{ offsetNumberOfItems }` |
 | A track is about to start | `playbackControls/PREFILL_MEDIA_PRODUCT_TRANSITION` (notify) | `{ mediaProduct: { productId, productType } }` |
 | Search | `search/SET_SEARCH_PHRASE` then `search/SEARCH_COMMIT` (cancel, or rewrite and re-dispatch `SEARCH_COMMIT`) | `{ searchPhrase }` / the phrase |
-| Open a page | `router/PUSH`, then (notify) `router/NAVIGATED` and `page/SET_PAGE_ID` | `{ pathname, search, replace }` / `{ pathname, path, search, hash }` |
+| Open a page | `router/PUSH`, then (notify) `router/NAVIGATED` and `page/SET_PAGE_ID` | `{ pathname, search, replace }` / `{ pathname, path, params, search, hash }`, `params` TIDAL 2.47.0's route parameters (`{ playlistId }`, `{ albumId[, trackId] }`, `{ artistId }`, `{ mixId }`...), which `router.currentParams` holds after it |
 | Like / unlike (the heart, Add to or Remove from My Collection), add to playlist | `content/TOGGLE_FAVORITE_ITEMS` (TIDAL 2.47.0's heart and collection items; its saga adds or removes), `content/ADD_MEDIA_ITEMS_TO_PLAYLIST` (+ `..._SUCCESS` notify) | `{ from: "heart"\|"contextMenu", items: [{ itemId, itemType }][, forceFavorite] }` / `{ playlistUUID, mediaItemIdsToAdd, onDupes, addToIndex }` |
 
 No `playQueue/RESET` follows these edits, as in TIDAL, which sends RESET only

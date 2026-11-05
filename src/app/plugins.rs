@@ -1264,7 +1264,7 @@ impl App {
         if seen.page.as_deref() != Some(route.as_str()) {
             events.push(LunaEvent::Action {
                 kind: "router/NAVIGATED".into(),
-                payload: json!({ "pathname": page, "path": page, "search": search, "hash": "" }),
+                payload: json!({ "pathname": page, "path": page, "params": route_params(&page), "search": search, "hash": "" }),
             });
             events.push(LunaEvent::Action {
                 kind: "page/SET_PAGE_ID".into(),
@@ -1838,6 +1838,31 @@ impl App {
             }
         }
     }
+}
+
+/// The route's parameters as TIDAL 2.47.0's router gives them
+/// (`router.currentParams`): `/playlist/:playlistId`, `/album/:albumId`,
+/// `/album/:albumId/track/:trackId`, `/artist/:artistId/video/:videoId`...
+fn route_params(path: &str) -> Value {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let mut params = serde_json::Map::new();
+    for pair in parts.windows(2) {
+        let name = match pair[0] {
+            "album" => "albumId",
+            "artist" => "artistId",
+            "playlist" => "playlistId",
+            "mix" => "mixId",
+            "track" => "trackId",
+            "video" => "videoId",
+            "folder" => "folderId",
+            "user" | "profile" => "userId",
+            _ => continue,
+        };
+        params
+            .entry(name)
+            .or_insert_with(|| Value::String(pair[1].to_string()));
+    }
+    Value::Object(params)
 }
 
 fn favorite_uris(kind: &str, ids: &[String]) -> Vec<String> {
@@ -2658,6 +2683,25 @@ mod tests {
         };
         assert_eq!(songs[0].1, "Happily Losing My Mind");
         app.backend.shutdown();
+    }
+
+    /// TIDAL's router parameters for the app's paths.
+    #[test]
+    fn routes_name_their_parameters_as_tidals_router() {
+        assert_eq!(
+            route_params("/playlist/u-1"),
+            json!({ "playlistId": "u-1" })
+        );
+        assert_eq!(
+            route_params("/album/5/track/9"),
+            json!({ "albumId": "5", "trackId": "9" })
+        );
+        assert_eq!(
+            route_params("/artist/3/top-tracks"),
+            json!({ "artistId": "3" })
+        );
+        assert_eq!(route_params("/my-collection/tracks"), json!({}));
+        assert_eq!(route_params("/"), json!({}));
     }
 
     /// A plugin's favourites reload reads the liked songs again, and with

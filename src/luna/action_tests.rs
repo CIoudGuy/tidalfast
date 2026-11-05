@@ -2674,3 +2674,29 @@ lib.redux.actions["content/LOAD_ALL_FAVORITES"]();
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `router.currentParams` holds the open page's route parameters, as TIDAL's
+/// router reducer takes them from `router/NAVIGATED` (Deleter reads a
+/// playlist page's `playlistId` there); it stayed `{}`.
+#[test]
+fn the_router_state_names_the_open_pages_parameters() {
+    let (luna, host, dir) = start(
+        r#"
+lib.redux.intercept("router/NAVIGATED", unloads, () => {
+	setTimeout(() => say("params=" + JSON.stringify(lib.redux.store.getState().router.currentParams)), 0);
+});
+"#,
+        PlaybackSnapshot::default(),
+    );
+    luna.event(LunaEvent::Action {
+        kind: "router/NAVIGATED".into(),
+        payload: json!({ "pathname": "/playlist/u-1", "path": "/playlist/u-1", "params": { "playlistId": "u-1" }, "search": "", "hash": "" }),
+    });
+    host.wait(&luna, "the params", |h| !h.notes().is_empty());
+    assert_eq!(
+        host.notes(),
+        vec![r#"params={"playlistId":"u-1"}"#.to_string()]
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
