@@ -6597,6 +6597,20 @@ pub fn width(key: &str) -> Option<f32> {
     })
 }
 
+/// The height a theme gave an anchor, in points (`height`, held between
+/// its `min-height` and `max-height`).
+pub fn height(key: &str) -> Option<f32> {
+    host(key, |h, vars| {
+        let read = |v: &Option<String>| {
+            let v = css::resolve_vars(v.as_deref()?, vars);
+            css::length(&v, 14.0, 0.0, [0.0, 0.0])
+        };
+        let height = read(&h.style.height)?;
+        let height = read(&h.style.min_height).map_or(height, |min| height.max(min));
+        Some(read(&h.style.max_height).map_or(height, |max| height.min(max)))
+    })
+}
+
 /// The box a theme's `width` and `height` give anchor `key`, each held by
 /// its `min-` side, in points: `native` for what no rule sets.
 pub fn box_size(key: &str, native: egui::Vec2) -> egui::Vec2 {

@@ -49,7 +49,7 @@ pub mod plugin_windows;
 pub mod plugins;
 pub mod profile;
 pub mod purchases;
-mod quality_pill;
+pub(crate) mod quality_pill;
 pub mod queue;
 pub mod radio;
 pub mod release_notes;

@@ -107,3 +107,72 @@ fn a_border_on_a_playlists_virtual_list_box_goes_round_the_whole_list() {
     );
     assert_eq!(row, None);
 }
+
+/// TIDAL 2.47.0's quality badge takes a theme's `height` (the cotton candy
+/// family's `._badge_7b2911e { height: 33px }`: TIDAL's badge is 111 x 33
+/// at the bar's right end, centred where the 40-point one was). Tidalfast
+/// kept the badge 40 high, so it reached 3 points lower than TIDAL's.
+#[test]
+fn a_themes_height_for_the_quality_badge_sizes_it() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::ui::plugin_dom as pd;
+    use crate::ui::quality_pill::{self, Parts, PillTone};
+    let css = r#"/* {"name": "Short badge"} */
+._badge_7b2911e { height: 33px; width: 111px; min-width: 111px; color: rgb(1, 2, 3); }
+"#;
+    let mut frame = super::dom_anchors::sample_frame();
+    frame.player.as_mut().expect("the bar").quality = Some("LOSSLESS".into());
+    let tree = super::dom_anchors::build(&frame);
+    let files: Files = Arc::default();
+    files
+        .lock()
+        .unwrap()
+        .insert("/short-badge.css".into(), css.as_bytes().to_vec());
+    let base = serve(files);
+    let data = temp_dir("short-badge.css");
+    let luna = Luna::start(config(&data), Arc::new(MockHost::default())).unwrap();
+    luna.install_theme(&format!("{base}/short-badge.css"));
+    let end = Instant::now() + Duration::from_secs(20);
+    let o = loop {
+        luna.sync_dom(tree.clone());
+        luna.sync(Duration::from_secs(5));
+        let o = luna.dom_overlay();
+        let styled = o
+            .hosts
+            .get(keys::QUALITY_BADGE)
+            .is_some_and(|h| h.style.height.is_some());
+        if o.css_bytes > 0 && styled {
+            break o;
+        }
+        assert!(Instant::now() < end, "the badge was never styled");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    luna.shutdown();
+    let size = |overlay: Option<super::dom::DomOverlay>| {
+        pd::test_overlay(overlay);
+        let ctx = egui::Context::default();
+        let mut size = egui::Vec2::ZERO;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let parts = Parts::of_plugins();
+            let pill = quality_pill::show(
+                ui,
+                "16-bit 44.1kHz",
+                "16-bit 44.1kHz",
+                "",
+                PillTone::Lossless,
+                None,
+                None,
+                parts,
+            );
+            size = pill.rect.size();
+        });
+        out.textures_delta.clear();
+        pd::test_overlay(None);
+        size
+    };
+    assert_eq!(size(Some((*o).clone())), egui::vec2(111.0, 33.0));
+    assert_eq!(size(None).y, 40.0);
+}

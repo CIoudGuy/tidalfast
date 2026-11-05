@@ -75,6 +75,9 @@ pub(crate) struct Parts {
     pub hide_label: bool,
     /// The width a plugin set on the badge, in points.
     pub width: Option<f32>,
+    /// The height a theme set on the badge, in points (the cotton candy
+    /// family's `height: 33px`: TIDAL's badge is 33 high then, not 40).
+    pub height: Option<f32>,
 }
 
 impl Parts {
@@ -88,6 +91,7 @@ impl Parts {
                 || super::plugin_slots::any(keys::QUALITY_TEXT),
             hide_label: super::plugin_dom::hidden(keys::QUALITY_LABEL),
             width: super::plugin_dom::width(keys::QUALITY_BADGE),
+            height: super::plugin_dom::height(keys::QUALITY_BADGE),
         }
     }
 }
@@ -154,7 +158,11 @@ pub(crate) fn show(
         Some(width) => width.clamp(1.0, MAX_WIDTH),
         None => (label_width + inside + 2.0 * PADDING).clamp(MIN_WIDTH, MAX_WIDTH),
     };
-    let size = vec2(width.round(), HEIGHT);
+    let height = parts
+        .height
+        .filter(|h| *h >= 1.0)
+        .map_or(HEIGHT, |h| h.min(HEIGHT * 2.0));
+    let size = vec2(width.round(), height.round());
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
@@ -164,8 +172,8 @@ pub(crate) fn show(
         // its corners, in place of TIDAL's gradients and shadows.
         let r = themed
             .radius
-            .unwrap_or(HEIGHT / 2.0)
-            .clamp(0.0, HEIGHT / 2.0);
+            .unwrap_or(rect.height() / 2.0)
+            .clamp(0.0, rect.height() / 2.0);
         let radius = CornerRadius::same(r.round() as u8);
         let painter = ui.painter();
         use super::plugin_dom::paint_themed_box;
@@ -191,7 +199,7 @@ pub(crate) fn show(
         }
         label_and_parts(ui, rect, galley, text_color, parts, inside_id);
     } else if ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same((HEIGHT / 2.0) as u8);
+        let radius = CornerRadius::same((rect.height() / 2.0) as u8);
         let painter = ui.painter();
         // `box-shadow: 0 1.29px 5.16px rgba(255,255,255,.08)`.
         painter.add(
