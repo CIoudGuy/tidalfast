@@ -4,7 +4,7 @@
 //! that stops the dispatch). Actions keep their order: a later action waits
 //! behind an earlier one whose answer is still on its way.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -100,8 +100,6 @@ pub struct GateEnv {
     pub lists: HashMap<String, Vec<String>>,
     /// The queue's rows as `(uid, track id)`, the playing one first.
     pub queue: Vec<(String, String)>,
-    /// Track ids saved to the library.
-    pub saved: HashSet<String>,
     /// A song is playing (what TIDAL's clear-queue saga asks).
     pub playing: bool,
 }
@@ -289,30 +287,31 @@ pub fn redux_actions(action: &Action, env: &GateEnv) -> Vec<(&'static str, Value
             ),
             ("search/SEARCH_COMMIT", json!(phrase)),
         ],
+        // TIDAL 2.47.0's heart and its "Add to / Remove from My Collection"
+        // items dispatch `content/TOGGLE_FAVORITE_ITEMS` (its saga then adds
+        // or removes); `ADD_MEDIA_ITEM_IDS_TO_FAVORITES` is only its drag
+        // onto the collection.
         Action::ToggleSaved(uri) => match id_of(uri, "track") {
-            Some(id) if env.saved.contains(&id) => vec![(
-                "content/REMOVE_MEDIA_ITEM_IDS_FROM_FAVORITES",
-                json!({ "mediaItemIds": [id_value(&id)], "from": "heart" }),
-            )],
             Some(id) => vec![(
-                "content/ADD_MEDIA_ITEM_IDS_TO_FAVORITES",
-                json!({ "mediaItemIds": [id_value(&id)], "from": "heart" }),
+                "content/TOGGLE_FAVORITE_ITEMS",
+                json!({ "from": "heart", "items": [{ "itemId": id_value(&id), "itemType": "track" }] }),
             )],
             None => Vec::new(),
         },
         Action::SetSavedMany { uris, saved } => {
-            let ids = track_ids(uris.iter().map(String::as_str));
-            if ids.is_empty() {
+            let items: Vec<Value> = track_ids(uris.iter().map(String::as_str))
+                .into_iter()
+                .map(|id| json!({ "itemId": id, "itemType": "track" }))
+                .collect();
+            if items.is_empty() {
                 Vec::new()
             } else {
-                vec![(
-                    if *saved {
-                        "content/ADD_MEDIA_ITEM_IDS_TO_FAVORITES"
-                    } else {
-                        "content/REMOVE_MEDIA_ITEM_IDS_FROM_FAVORITES"
-                    },
-                    json!({ "mediaItemIds": ids, "from": "menu" }),
-                )]
+                // A toggle that must add says so, as TIDAL's own adds do.
+                let mut payload = json!({ "from": "contextMenu", "items": items });
+                if *saved {
+                    payload["forceFavorite"] = json!(true);
+                }
+                vec![("content/TOGGLE_FAVORITE_ITEMS", payload)]
             }
         }
         Action::AddToPlaylist {
@@ -601,7 +600,6 @@ mod tests {
             ("6:0".into(), "6".into()),
             ("7:0".into(), "7".into()),
         ];
-        env.saved.insert("9".into());
         // A loaded album: the list action, starting where the row is.
         let play = redux_actions(
             &Action::PlayContext {
@@ -717,10 +715,37 @@ mod tests {
         let search = redux_actions(&Action::Search("ssg".into()), &env);
         assert_eq!(search[0].0, "search/SET_SEARCH_PHRASE");
         assert_eq!(search[1], ("search/SEARCH_COMMIT", json!("ssg")));
-        let unlike = redux_actions(&Action::ToggleSaved("tidal:track:9".into()), &env);
-        assert_eq!(unlike[0].0, "content/REMOVE_MEDIA_ITEM_IDS_FROM_FAVORITES");
-        let like = redux_actions(&Action::ToggleSaved("tidal:track:8".into()), &env);
-        assert_eq!(like[0].0, "content/ADD_MEDIA_ITEM_IDS_TO_FAVORITES");
+        // The heart and the collection items, as TIDAL 2.47.0 sends them.
+        let heart = redux_actions(&Action::ToggleSaved("tidal:track:9".into()), &env);
+        assert_eq!(
+            heart,
+            vec![(
+                "content/TOGGLE_FAVORITE_ITEMS",
+                json!({ "from": "heart", "items": [{ "itemId": 9, "itemType": "track" }] })
+            )]
+        );
+        let add = redux_actions(
+            &Action::SetSavedMany {
+                uris: vec!["tidal:track:8".into(), "tidal:track:9".into()],
+                saved: true,
+            },
+            &env,
+        );
+        assert_eq!(add[0].0, "content/TOGGLE_FAVORITE_ITEMS");
+        assert_eq!(add[0].1["forceFavorite"], json!(true));
+        assert_eq!(
+            add[0].1["items"][1],
+            json!({ "itemId": 9, "itemType": "track" })
+        );
+        let remove = redux_actions(
+            &Action::SetSavedMany {
+                uris: vec!["tidal:track:8".into()],
+                saved: false,
+            },
+            &env,
+        );
+        assert_eq!(remove[0].0, "content/TOGGLE_FAVORITE_ITEMS");
+        assert_eq!(remove[0].1.get("forceFavorite"), None);
         assert_eq!(
             starts_track(
                 &Action::PlayUris {
@@ -858,6 +883,69 @@ lib.redux.intercept("playQueue/ADD_ALREADY_LOADED_ITEMS_TO_QUEUE", unloads, (p) 
         };
         let out = gate.offer(Some(&luna), fine, &GateEnv::default());
         let out = wait_for(&mut gate, out);
+        assert!(matches!(out.as_slice(), [Outcome::Go(_)]), "{out:?}");
+        luna.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A heart is offered to plugins as TIDAL's `content/TOGGLE_FAVORITE_ITEMS`
+    /// (`{ from, items: [{ itemId, itemType }] }`), which a plugin that keeps
+    /// track of likes (as @visiuun/true-taste does) intercepts, and can stop.
+    #[test]
+    fn a_heart_reaches_plugins_as_tidals_favourite_toggle() {
+        let code = r#"
+const lib = luna.core.modules["@luna/lib"];
+export const unloads = new Set();
+lib.redux.intercept("content/TOGGLE_FAVORITE_ITEMS", unloads, (p) =>
+	p.from === "heart" && p.items.some(({ itemId, itemType }) => itemId === 13 && itemType === "track"));
+"#;
+        let base = serve(vec![
+            (
+                "/Hearts.json",
+                json!({ "name": "Hearts", "version": "1.0.0", "hash": "h1" }).to_string(),
+            ),
+            ("/Hearts.mjs", code.to_string()),
+        ]);
+        let dir = std::env::temp_dir().join(format!(
+            "tidalfast-gate-hearts-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let mut config = LunaConfig::new(dir.clone());
+        config.auto_update = false;
+        config.default_stores = false;
+        let luna = crate::luna::Luna::start(config, Arc::new(Host)).unwrap();
+        luna.install(&format!("{base}/Hearts"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while luna
+            .snapshot()
+            .plugins
+            .iter()
+            .find(|p| p.name == "Hearts")
+            .map(|p| p.status.clone())
+            != Some(PluginStatus::Running)
+        {
+            assert!(Instant::now() < deadline, "plugin did not start");
+            luna.sync(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut gate = Gate::default();
+        let mut offer = |uri: &str| {
+            let mut out = gate.offer(
+                Some(&luna),
+                Action::ToggleSaved(uri.into()),
+                &GateEnv::default(),
+            );
+            let until = Instant::now() + Duration::from_secs(5);
+            while out.is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+                out = gate.poll();
+            }
+            out
+        };
+        let out = offer("tidal:track:13");
+        assert!(matches!(out.as_slice(), [Outcome::Cancelled(_)]), "{out:?}");
+        let out = offer("tidal:track:14");
         assert!(matches!(out.as_slice(), [Outcome::Go(_)]), "{out:?}");
         luna.shutdown();
         let _ = std::fs::remove_dir_all(dir);

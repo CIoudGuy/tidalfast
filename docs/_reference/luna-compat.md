@@ -933,7 +933,7 @@ cancel-and-redispatch cannot loop). The gate waits at most ~25 ms inline and
 | A track is about to start | `playbackControls/PREFILL_MEDIA_PRODUCT_TRANSITION` (notify) | `{ mediaProduct: { productId, productType } }` |
 | Search | `search/SET_SEARCH_PHRASE` then `search/SEARCH_COMMIT` (cancel, or rewrite and re-dispatch `SEARCH_COMMIT`) | `{ searchPhrase }` / the phrase |
 | Open a page | `router/PUSH`, then (notify) `router/NAVIGATED` and `page/SET_PAGE_ID` | `{ pathname, search, replace }` / `{ pathname, path, search, hash }` |
-| Like / unlike, add to playlist | `content/ADD_MEDIA_ITEM_IDS_TO_FAVORITES`, `content/REMOVE_MEDIA_ITEM_IDS_FROM_FAVORITES`, `content/ADD_MEDIA_ITEMS_TO_PLAYLIST` (+ `..._SUCCESS` notify) | `{ mediaItemIds, from }` / `{ playlistUUID, mediaItemIdsToAdd, onDupes, addToIndex }` |
+| Like / unlike (the heart, Add to or Remove from My Collection), add to playlist | `content/TOGGLE_FAVORITE_ITEMS` (TIDAL 2.47.0's heart and collection items; its saga adds or removes), `content/ADD_MEDIA_ITEMS_TO_PLAYLIST` (+ `..._SUCCESS` notify) | `{ from: "heart"\|"contextMenu", items: [{ itemId, itemType }][, forceFavorite] }` / `{ playlistUUID, mediaItemIdsToAdd, onDupes, addToIndex }` |
 
 No `playQueue/RESET` follows these edits, as in TIDAL, which sends RESET only
 for a queue it loads (the cloud queue applied, the saved queue read at start,

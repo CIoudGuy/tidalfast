@@ -408,14 +408,6 @@ impl App {
                 .map(|e| (e.uid, e.id))
                 .collect();
         }
-        if matches!(action, Action::ToggleSaved(_)) {
-            env.saved = self
-                .saved
-                .iter()
-                .filter(|(_, saved)| **saved)
-                .filter_map(|(uri, _)| tidal_id(uri, "track"))
-                .collect();
-        }
         env
     }
 
