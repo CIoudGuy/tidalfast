@@ -182,6 +182,39 @@ fn the_queue_panels_border_lies_inside_its_box() {
     }
 }
 
+/// TIDAL 2.47.0's playlist filter field is `._container_080b5dc { border:
+/// 1px solid var(--wave-color-opacity-contrast-fill-ultra-thin) }`: a light
+/// theme that sets the token (Tidal Light's black at 9 %) outlines the field
+/// in it. Tidalfast drew TIDAL's dark-root white at 10 %, unseen on white.
+/// Without a theme the outline stays that white.
+#[test]
+fn a_themes_contrast_token_outlines_the_filter_field() {
+    use crate::theme::Palette;
+    use crate::ui::plugin_dom as pd;
+    let css = r#"/* {"name": "Light lines"} */
+:root { --wave-color-opacity-contrast-fill-ultra-thin: #00000017; --wave-color-solid-base-fill: rgb(255, 255, 255); }
+#main { background-color: rgb(255, 255, 255); }
+"#;
+    let o = super::theme_round38_tests::overlay(
+        "light-lines.css",
+        css,
+        &dom_anchors::sample_frame(),
+        dom_anchors::keys::MAIN,
+    );
+    let p = pd::themed(&Palette::light(), &o);
+    assert!(p.themed);
+    pd::test_overlay(Some((*o).clone()));
+    assert_eq!(
+        crate::ui::collection::filter_outline(&p, false),
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 0x17)
+    );
+    pd::test_overlay(None);
+    assert_eq!(
+        crate::ui::collection::filter_outline(&Palette::dark(), false),
+        egui::Color32::from_white_alpha(26)
+    );
+}
+
 /// CSS paints a box's inset `box-shadow` over its own background and
 /// under its children: Sugarcoat's sidebar wrapper glows white inside
 /// (`inset 0 0 6em`), but its opaque pink `aside#sidebar` fills the wrapper

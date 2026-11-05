@@ -1088,6 +1088,17 @@ fn compact_actions_id() -> egui::Id {
     egui::Id::new("tidal-compact-actions")
 }
 
+/// The filter field's outline: TIDAL's token (see [`filter_field`]), or
+/// white at 30 % while the field has the focus.
+pub(crate) fn filter_outline(palette: &theme::Palette, focused: bool) -> egui::Color32 {
+    if focused {
+        return egui::Color32::from_white_alpha(77);
+    }
+    super::plugin_dom::root_token("--wave-color-opacity-contrast-fill-ultra-thin")
+        .filter(|_| palette.themed)
+        .unwrap_or(egui::Color32::from_white_alpha(26))
+}
+
 /// TIDAL's playlist filter: 42 high across the column, radius 12, a 1-point
 /// white 10 % border, the search glyph 12 in and the text after it.
 pub(super) fn filter_field(
@@ -1107,15 +1118,15 @@ pub(super) fn filter_field(
     let focused = ui.memory(|memory| memory.has_focus(id));
     // Room under the field for a theme's panel round it and the list.
     super::plugin_dom::filter_panel_slot(ui, rect);
-    // A theme's pill replaces the outline.
+    // A theme's pill replaces the outline. TIDAL's is `._container_080b5dc
+    // { border: 1px solid var(--wave-color-opacity-contrast-fill-ultra-thin) }`,
+    // white at 10 % on its dark root, the theme's own token where it sets
+    // one (Tidal Light's black at 9 %).
     if !super::plugin_dom::filter_box(ui, rect) {
         ui.painter().rect_stroke(
             rect,
             egui::CornerRadius::same(12),
-            egui::Stroke::new(
-                1.0,
-                egui::Color32::from_white_alpha(if focused { 77 } else { 26 }),
-            ),
+            egui::Stroke::new(1.0, filter_outline(&palette, focused)),
             egui::StrokeKind::Inside,
         );
     }
