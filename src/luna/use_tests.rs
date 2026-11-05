@@ -526,11 +526,17 @@ R.ready = true;
 }
 
 /// A server counting what it receives: `hits` counts requests, `bytes` what
-/// connections write to it; "/slow" answers after `delay`.
+/// connections write to it; "/slow" answers after `delay`. `open` counts the
+/// connections it is still serving (a request not yet answered, a socket not
+/// yet closed). While `hold` is set, "/tick" waits to answer; `held`
+/// counts the requests waiting so.
 struct Counting {
     port: u16,
     hits: Arc<std::sync::atomic::AtomicUsize>,
     bytes: Arc<std::sync::atomic::AtomicUsize>,
+    open: Arc<std::sync::atomic::AtomicUsize>,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+    held: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn counting_server(delay: Duration) -> Counting {
@@ -538,36 +544,60 @@ fn counting_server(delay: Duration) -> Counting {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
-    let (hits, bytes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let (h, b) = (hits.clone(), bytes.clone());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(AtomicUsize::new(0));
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = Arc::new(AtomicUsize::new(0));
+    let (h, b, o) = (hits.clone(), bytes.clone(), open.clone());
+    let (hd, hn) = (hold.clone(), held.clone());
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(mut s) = s else { continue };
-            let (h, b) = (h.clone(), b.clone());
+            let (h, b, o) = (h.clone(), b.clone(), o.clone());
+            let (hd, hn) = (hd.clone(), hn.clone());
+            o.fetch_add(1, SeqCst);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
-                let Ok(n) = s.read(&mut buf) else { return };
-                if buf[..n].starts_with(b"GET ") {
-                    h.fetch_add(1, SeqCst);
-                    if buf[..n].windows(5).any(|w| w == b"/slow") {
-                        std::thread::sleep(delay);
+                match s.read(&mut buf) {
+                    Ok(n) if buf[..n].starts_with(b"GET ") => {
+                        h.fetch_add(1, SeqCst);
+                        if buf[..n].windows(5).any(|w| w == b"/slow") {
+                            std::thread::sleep(delay);
+                        }
+                        if buf[..n].windows(5).any(|w| w == b"/tick") && hd.load(SeqCst) {
+                            hn.fetch_add(1, SeqCst);
+                            while hd.load(SeqCst) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
                     }
-                    let _ = s.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    );
-                    return;
-                }
-                b.fetch_add(n, SeqCst);
-                while let Ok(n) = s.read(&mut buf) {
-                    if n == 0 {
-                        break;
+                    Ok(n) => {
+                        b.fetch_add(n, SeqCst);
+                        while let Ok(n) = s.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            b.fetch_add(n, SeqCst);
+                        }
                     }
-                    b.fetch_add(n, SeqCst);
+                    Err(_) => {}
                 }
+                o.fetch_sub(1, SeqCst);
             });
         }
     });
-    Counting { port, hits, bytes }
+    Counting {
+        port,
+        hits,
+        bytes,
+        open,
+        hold,
+        held,
+    }
 }
 
 /// Nothing keeps calling a disabled plugin: its repeating fetches and its
@@ -593,8 +623,12 @@ exports.open = () => {{
 	s.on("close", () => clearInterval(t));
 }};`);
 await n("open");
-fetch("http://127.0.0.1:{p}/slow").then((r) => r.text()).then(() => bump("slow" + run), () => bump("slowErr" + run));
-lib.safeInterval(unloads, () => fetch("http://127.0.0.1:{p}/tick").then(() => bump("tick"), () => {{}}), 40);
+bump("started");
+fetch("http://127.0.0.1:{p}/slow").then((r) => r.text()).then(() => bump("slow" + run), () => bump("slowErr" + run)).finally(() => bump("ended"));
+lib.safeInterval(unloads, () => {{
+	bump("started");
+	fetch("http://127.0.0.1:{p}/tick").then(() => bump("tick"), () => {{}}).finally(() => bump("ended"));
+}}, 40);
 R.ready = true;
 "##
         ),
@@ -603,29 +637,46 @@ R.ready = true;
     wait_for(&luna, &dir, "ready");
     std::thread::sleep(Duration::from_millis(400));
     assert!(srv.bytes.load(SeqCst) > 0, "the socket wrote nothing");
+    // A tick on its way when the plugin is disabled, answered only well
+    // after: it still reaches its caller, and nothing else follows.
+    srv.hold.store(true, SeqCst);
+    let end = Instant::now() + Duration::from_secs(10);
+    while srv.held.load(SeqCst) == 0 {
+        assert!(Instant::now() < end, "no tick reached the server");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     luna.set_enabled("Compat", false);
     wait_until(&luna, 10, |s| {
         plugin(s, "Compat").unwrap().status == PluginStatus::Disabled
+    });
+    let release = srv.hold.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        release.store(false, SeqCst);
     });
     let taken = || {
         (
             srv.hits.load(SeqCst),
             srv.bytes.load(SeqCst),
             count(&dir, "tick"),
+            count(&dir, "started"),
         )
     };
-    // A fetch already on its way may still answer: wait until nothing moves
-    // for 300 ms (a slow machine answers later), then check it stays so.
-    let mut before = taken();
-    let settle = Instant::now() + Duration::from_secs(5);
-    loop {
-        std::thread::sleep(Duration::from_millis(300));
-        let now = taken();
-        if now == before || Instant::now() >= settle {
-            break;
-        }
-        before = now;
+    // A fetch already on its way still answers: wait until every fetch the
+    // plugin started has ended and the server holds no connection, however
+    // long a loaded machine takes, then check that nothing moves.
+    let settle = Instant::now() + Duration::from_secs(30);
+    while count(&dir, "started") != count(&dir, "ended") || srv.open.load(SeqCst) != 0 {
+        assert!(
+            Instant::now() < settle,
+            "fetches or the socket never ended: {:?}, {} ended, {} open",
+            taken(),
+            count(&dir, "ended"),
+            srv.open.load(SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
+    let before = taken();
     assert!(before.0 > 2 && before.1 > 0 && before.2 > 0, "{before:?}");
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(
@@ -639,9 +690,9 @@ R.ready = true;
     wait_until(&luna, 20, |_| count(&dir, "runs") == 2);
     wait_for(&luna, &dir, "ready");
     std::thread::sleep(Duration::from_millis(600));
-    let (h0, b0, t0) = taken();
+    let (h0, b0, t0, _) = taken();
     std::thread::sleep(Duration::from_millis(1000));
-    let (h1, b1, t1) = taken();
+    let (h1, b1, t1, _) = taken();
     assert!(t1 - t0 <= 32, "ticks doubled: {}", t1 - t0);
     assert!(
         h1 - h0 <= 34 && b1 - b0 <= 4 * 36,
