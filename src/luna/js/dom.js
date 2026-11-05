@@ -4010,7 +4010,7 @@
 	const eventFor = (type, data) => {
 		const d = data && typeof data === "object" ? data : {};
 		const noBubble = /^(mouseenter|mouseleave|pointerenter|pointerleave|focus|blur|scroll|resize|load|error)$/.test(type);
-		const init = { ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|mouseenter|mouseleave)$/.test(type), composed: true };
+		const init = { ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), composed: true };
 		let ev;
 		if (type === "wheel") ev = new WheelEvent(type, init);
 		else if (/^key/.test(type)) ev = new KeyboardEvent(type, init);
@@ -4038,6 +4038,37 @@
 		Object.defineProperty(ev, "isTrusted", { value: true });
 		return ev;
 	};
+	// The pointer went from `from` to `to` (`null`: no element, outside the
+	// window): the events Chromium fires on the way, pointer events first,
+	// then mouse events. `*out` on the element left and `*over` on the one
+	// entered, which bubble and name each other as `relatedTarget`; `*leave`
+	// on each element left, innermost first, and `*enter` on each entered,
+	// outermost first, which do not bubble. A plugin's own elements get
+	// theirs from the UI where it draws them, so only TIDAL's get them here.
+	let crossListened = false;
+	const cross = (from, to, d) => {
+		if (!crossListened) return;
+		const app = (n) => n instanceof Element && n._hostKey !== undefined;
+		const up = (n) => {
+			const out = [];
+			for (let e = n; e instanceof Element; e = e.parentNode) out.push(e);
+			return out;
+		};
+		const above = up(from);
+		const below = up(to);
+		const inTo = new Set(below);
+		const inFrom = new Set(above);
+		const left = above.filter((e) => !inTo.has(e) && app(e));
+		const entered = below.filter((e) => !inFrom.has(e) && app(e)).reverse();
+		if (!app(from) && !app(to) && !left.length && !entered.length) return;
+		for (const kind of ["pointer", "mouse"]) {
+			const init = (related) => ({ ...d, relatedTarget: related, pointerId: 1, pointerType: "mouse", isPrimary: true });
+			if (app(from)) dispatch(from, eventFor(`${kind}out`, init(to)));
+			for (const e of left) dispatch(e, eventFor(`${kind}leave`, init(to)));
+			if (app(to)) dispatch(to, eventFor(`${kind}over`, init(from)));
+			for (const e of entered) dispatch(e, eventFor(`${kind}enter`, init(from)));
+		}
+	};
 	const handleEvent = ({ target, type, data }) => {
 		let el = null;
 		if (target?.kind === "node") el = vnodes.get(Number(target.id)) ?? null;
@@ -4059,6 +4090,7 @@
 				if (reach === "all") markDirty();
 				// One taken out of the document lost its hover as it went.
 				else if (reach) hoverMoved(was?.isConnected ? was : null, el, reach);
+				cross(was?.isConnected ? was : null, el, data && typeof data === "object" ? data : {});
 			}
 			return;
 		}
@@ -4145,6 +4177,8 @@
 		return out;
 	};
 	const NO_TYPES = [];
+	// The events the pointer fires crossing from one element to another.
+	const CROSSING = /^(mouse|pointer)(over|out|enter|leave)$/;
 	const sameTypes = (a, b) => a === b || (a?.length === b.length && a.every((t, i) => t === b[i]));
 	// Types listened for on `el` and every node an event on it reaches.
 	const listensUp = (el, stopAt) => {
@@ -4347,6 +4381,9 @@
 			return style;
 		};
 		const hostsOut = {};
+		// Some element or the document listens for the pointer crossing
+		// into or out of an element (`mouseover`, `mouseleave`, ...).
+		let crossings = false;
 		const injected = [];
 		const push = (anchor, position, node) => {
 			const last = injected.at(-1);
@@ -4464,6 +4501,7 @@
 			const hostClass = el._hostAttrs.get("class") ?? "";
 			const curClass = el._attrs.get("class") ?? "";
 			const ls = listensOn(el);
+			if (!crossings && ls.some((t) => CROSSING.test(t))) crossings = true;
 			const early = earlyOn(el)[0];
 			const memo = el._ovMemo;
 			if (
@@ -4539,6 +4577,7 @@
 		if (L.stat) L.stat("overlay hosts", th);
 		const docLs = [...new Set([...listenTypes(doc), ...listenTypes(winTarget), ...listenTypes(body), ...listenTypes(html)])].sort();
 		if (docLs.length) hostsOut[""] = { listens: docLs };
+		if (!crossings && docLs.some((t) => CROSSING.test(t))) crossings = true;
 		const ov = { vars: css.vars, page: css.page, hosts: hostsOut, injected, fonts: [...css.fonts, ...fontFaces()], scroll_to: scrollTo, css_bytes: css.bytes };
 		if (css.wimpFill) ov.wimp_fill = css.wimpFill;
 		if (scrollTop) ov.scroll_top = scrollTop;
@@ -4546,7 +4585,10 @@
 		if (ns.length) ov.node_scrolls = ns;
 		if (hostClicks.length) ov.clicks = hostClicks.slice();
 		if (css.keyframes && Object.keys(css.keyframes).length) ov.keyframes = css.keyframes;
-		if (css.hover) ov.hover = true;
+		// The pointer's element is wanted for `:hover` rules, and for the
+		// listeners of the events it fires crossing into another one.
+		crossListened = crossings;
+		if (css.hover || crossings) ov.hover = true;
 		const measure = [];
 		for (const el of wantRects) {
 			if (!el.isConnected || el._pluginRemoved) wantRects.delete(el);

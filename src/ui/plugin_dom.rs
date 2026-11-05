@@ -1411,7 +1411,16 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)])
                 DomEvent {
                     target: t.clone(),
                     kind: "hover".into(),
-                    data: serde_json::Value::Null,
+                    // Where the pointer is, for the events it fires crossing
+                    // into the element (`mouseover`, `mouseenter`).
+                    data: pos.map_or(serde_json::Value::Null, |p| {
+                        let m = ctx.input(|i| i.modifiers);
+                        json!({
+                            "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y,
+                            "screenX": p.x, "screenY": p.y, "button": 0, "buttons": 0,
+                            "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+                        })
+                    }),
                 },
             );
             s.hover_sent = Some(t.clone());
@@ -2218,7 +2227,6 @@ pub fn filter_box(ui: &egui::Ui, r: Rect) -> bool {
         return false;
     }
     let key = dom_anchors::keys::PAGE_FILTER_BOX;
-    host_hover(ui, key, r);
     // Rules that reach the box without painting one (a font, a text
     // colour: Meteor Night, Minimalist Black, Giorgeous) leave TIDAL's own
     // outline (TIDAL 2.46.0, captured: its 1-point 10 % white frame under
@@ -5703,7 +5711,6 @@ pub fn row(ui: &egui::Ui, list: &str, index: usize, r: Rect, fill: impl FnOnce(&
     if scroll {
         ui.scroll_to_rect(r, Some(egui::Align::Center));
     }
-    host_hover(ui, &key, r);
 }
 
 /// The title cell of a row [`row`] described: until it is known the cell
@@ -7671,34 +7678,6 @@ fn pointer_data(ui: &egui::Ui) -> serde_json::Value {
     })
 }
 
-/// mouseenter/mouseleave (and over/out) on a host anchor, when listened.
-pub fn host_hover(ui: &egui::Ui, key: &str, r: Rect) {
-    let kinds = ["mouseenter", "mouseleave", "mouseover", "mouseout"];
-    let wanted: Vec<&str> = match host(key, |h, _| {
-        Some(
-            kinds
-                .iter()
-                .copied()
-                .filter(|k| h.listens.iter().any(|l| l == k))
-                .collect::<Vec<_>>(),
-        )
-    }) {
-        Some(w) if !w.is_empty() => w,
-        _ => return,
-    };
-    let hovered = ui.rect_contains_pointer(r);
-    let fire = match hover_change(HoverKey::Host(key.to_string()), hovered) {
-        Some(true) => ["mouseenter", "mouseover"],
-        Some(false) => ["mouseleave", "mouseout"],
-        None => return,
-    };
-    for kind in fire {
-        if wanted.contains(&kind) {
-            send(DomTarget::Host(key.to_string()), kind, pointer_data(ui));
-        }
-    }
-}
-
 /// Click, double-click and right-click on a host anchor, when listened.
 /// Returns whether a plugin heard the click.
 pub fn host_clicks(ui: &egui::Ui, key: &str, response: &egui::Response) -> bool {
@@ -7731,7 +7710,6 @@ pub fn host_clicks(ui: &egui::Ui, key: &str, response: &egui::Response) -> bool 
             heard = true;
         }
     }
-    host_hover(ui, key, response.rect);
     heard
 }
 

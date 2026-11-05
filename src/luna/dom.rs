@@ -564,8 +564,9 @@ pub struct DomOverlay {
     /// in offset order; the UI interpolates them ([`Style::animation`]).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub keyframes: BTreeMap<String, Vec<(f32, Style)>>,
-    /// Some plugin rule uses `:hover`: the UI reports the element under the
-    /// pointer (`hover` events) so those rules can apply.
+    /// Some plugin rule uses `:hover`, or a listener waits for the pointer
+    /// to cross into or out of an element (`mouseover`, `mouseenter`, ...):
+    /// the UI reports the element under the pointer (`hover` events).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hover: bool,
     /// Plugin elements whose own box a script read (`getBoundingClientRect`

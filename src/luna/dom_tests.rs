@@ -539,6 +539,65 @@ document.addEventListener("contextmenu", (e) => {
     finish(luna, dir);
 }
 
+/// The pointer crossing from one app element to another fires what
+/// Chromium fires: `mouseover`/`mouseout` reach a document listener with
+/// each other as `relatedTarget` (AltPlay's quality-badge tooltip),
+/// `mouseenter`/`mouseleave` reach a listener on an element the pointer
+/// came into or left through a child, pointer events before mouse events.
+/// The overlay asks for the pointer's element once something listens.
+#[test]
+fn the_pointer_crossing_app_elements_fires_over_out_enter_and_leave() {
+    let (luna, _host, dir) = start(
+        r##"
+const log = [];
+const key = (n) => n?._hostKey ?? null;
+const note = (entry) => {
+	log.push(entry);
+	R.log = log.slice();
+};
+for (const t of ["mouseover", "mouseout", "pointerover"]) {
+	document.addEventListener(t, (e) => note([t, key(e.target), key(e.relatedTarget), e.clientX]), true);
+}
+lib.observe(unloads, "#footerPlayer", (bar) => {
+	bar.addEventListener("mouseenter", (e) => note(["mouseenter", key(e.target), e.bubbles]));
+	bar.addEventListener("mouseleave", (e) => note(["mouseleave", key(e.target), key(e.relatedTarget)]));
+	R.ready = true;
+});
+"##,
+    );
+    luna.sync_dom(tree());
+    results_until(&luna, &dir, 10, |r| r["ready"] == true);
+    overlay_until(&luna, 10, |o| o.hover);
+    let hover = |key: &str, x: f32| {
+        luna.dom_event(DomEvent {
+            target: DomTarget::Host(key.into()),
+            kind: "hover".into(),
+            data: json!({ "clientX": x, "clientY": 750 }),
+        });
+    };
+    hover(keys::FAVORITE, 10.0);
+    hover(keys::PLAY, 20.0);
+    hover("", 30.0);
+    let r = results_until(&luna, &dir, 10, |r| {
+        r["log"].as_array().is_some_and(|l| l.len() >= 8)
+    });
+    let (fav, play, bar) = (keys::FAVORITE, keys::PLAY, keys::FOOTER);
+    assert_eq!(
+        r["log"],
+        json!([
+            ["pointerover", fav, null, 10],
+            ["mouseover", fav, null, 10],
+            ["mouseenter", bar, false],
+            ["pointerover", play, fav, 20],
+            ["mouseout", fav, play, 20],
+            ["mouseover", play, fav, 20],
+            ["mouseout", play, null, 30],
+            ["mouseleave", bar, null],
+        ])
+    );
+    finish(luna, dir);
+}
+
 /// radiant-lyrics puts each word in a `display: inline-block` span and a
 /// `" "` text node between two words. The UI was never told of white space,
 /// so the words ran together ("Iwon'tleaveyou"). A space between siblings
