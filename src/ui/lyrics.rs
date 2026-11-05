@@ -455,6 +455,17 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     if let Some(top) = plugin_top {
         scroll_area = scroll_area.vertical_scroll_offset(top);
     }
+    // A plugin's `mask-image` on the lyrics box fades what it holds.
+    let mask = super::plugin_dom::on()
+        .then(|| super::plugin_dom::mask_image(keys::LYRICS))
+        .flatten()
+        .map(|m| {
+            (
+                m,
+                ui.ctx()
+                    .graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0),
+            )
+        });
     let scroll = scroll_area.show(ui, |ui| {
         let origin = ui.cursor().top();
         // Room for the first line to sit where a sung line sits, and for
@@ -721,6 +732,9 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             ]);
         }
     });
+    if let Some((mask, from)) = mask {
+        super::plugin_slots::apply_mask(ui.ctx(), ui.layer_id(), from, viewport, &mask);
+    }
     let verdict = lyrics_follow::after(
         ui.ctx(),
         scope,

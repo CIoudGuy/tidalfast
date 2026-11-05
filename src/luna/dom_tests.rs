@@ -53,7 +53,7 @@ pub(super) fn start(body: &str) -> (Luna, Arc<MockHost>, PathBuf) {
     (luna, host, dir)
 }
 
-fn overlay_until(
+pub(super) fn overlay_until(
     luna: &Luna,
     secs: u64,
     mut cond: impl FnMut(&DomOverlay) -> bool,

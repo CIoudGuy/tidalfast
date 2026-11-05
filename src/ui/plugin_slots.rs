@@ -4386,6 +4386,23 @@ fn draw_turned(
     parent: Inherit,
     cx: &Cx,
 ) -> bool {
+    // `mask-image`: the box is drawn as it is, then faded by its mask.
+    if let Some(mask) = style
+        .mask_image
+        .as_deref()
+        .map(|m| css::resolve_vars(m, cx.vars))
+        .filter(|m| mask_gradient(m).is_some())
+    {
+        let plain = Style {
+            mask_image: None,
+            ..style.clone()
+        };
+        let layer = ui.layer_id();
+        let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
+        let r = ui.scope(|ui| draw_turned(ui, node, &plain, rot, stretch, parent, cx));
+        apply_mask(ui.ctx(), layer, from, r.response.rect, &mask);
+        return r.inner;
+    }
     let holds = node.children.iter().any(|c| !c.tag.starts_with("::"))
         || node.text.as_deref().is_some_and(|t| !t.trim().is_empty());
     if holds
@@ -4488,6 +4505,151 @@ fn draw_clipped_to_text(
         }
     }
     r.inner
+}
+
+/// A `mask-image` this renderer can apply: one `linear-gradient()` running
+/// straight down, up, right or left (`to bottom`, `180deg`, none), with
+/// whether it runs across (`true`) and backwards. Anything else (a picture,
+/// a slanted or radial gradient, `none`) leaves the box unmasked.
+fn mask_gradient(value: &str) -> Option<(super::theme_gradient::Angled, bool, bool)> {
+    let value = value.trim();
+    if !value.to_ascii_lowercase().starts_with("linear-gradient(")
+        || css::split_top(value, ',').len() != 1
+    {
+        return None;
+    }
+    let g = super::theme_gradient::parse_any(value)?;
+    let angle = g.angle.rem_euclid(360.0);
+    let near = |a: f32| (angle - a).abs() < 0.01;
+    let (across, back) = if near(180.0) {
+        (false, false)
+    } else if near(0.0) {
+        (false, true)
+    } else if near(90.0) {
+        (true, false)
+    } else if near(270.0) {
+        (true, true)
+    } else {
+        return None;
+    };
+    Some((g, across, back))
+}
+
+/// The strips of `rect` a `mask-image` gradient lets through, each with the
+/// mask's alpha there: strips of about two points (at most 256 along the
+/// box) where the alpha changes, one strip for a run of the same alpha, none
+/// where it is 0.
+pub(crate) fn mask_bands(
+    rect: Rect,
+    pixels_per_point: f32,
+    value: &str,
+) -> Option<Vec<(Rect, f32)>> {
+    let (g, across, back) = mask_gradient(value)?;
+    let length = if across { rect.width() } else { rect.height() };
+    if length.is_nan() || length <= 0.0 {
+        return Some(Vec::new());
+    }
+    let g = super::theme_gradient::for_line(&g, length);
+    let strips = (length / 2.0).ceil().clamp(1.0, 256.0) as usize;
+    let step = length / strips as f32;
+    let mut runs: Vec<(f32, f32, u8)> = Vec::new();
+    for k in 0..strips {
+        let t = (k as f32 + 0.5) / strips as f32;
+        let along = if back { 1.0 - t } else { t };
+        let alpha = super::theme_gradient::color_at(&g, along).a();
+        let (a, b) = (step * k as f32, step * (k + 1) as f32);
+        match runs.last_mut() {
+            Some(run) if run.2 == alpha => run.1 = b,
+            _ => runs.push((a, b, alpha)),
+        }
+    }
+    let start = if across { rect.left() } else { rect.top() };
+    Some(
+        runs.into_iter()
+            .filter(|run| run.2 > 0)
+            .map(|(a, b, alpha)| {
+                // Strip edges on whole pixels, as the clip is cut: two
+                // strips meet with no gap and no overlap (an overlap drew
+                // a brighter line across faded words).
+                let snap = |x: f32| (x * pixels_per_point).round() / pixels_per_point;
+                let a = if a <= 0.0 { start } else { snap(start + a) };
+                let b = if b >= length - 1e-3 {
+                    start + length
+                } else {
+                    snap(start + b)
+                };
+                let band = if across {
+                    Rect::from_x_y_ranges(a..=b, rect.y_range())
+                } else {
+                    Rect::from_x_y_ranges(rect.x_range(), a..=b)
+                };
+                (band.intersect(rect), f32::from(alpha) / 255.0)
+            })
+            .collect(),
+    )
+}
+
+/// Apply `mask-image: value` to what was painted on `layer` from shape
+/// `from` on (a box and everything in it) over the box `rect`, as Chromium
+/// does: the mask's alpha fades the box's painting where it falls, and
+/// nothing shows outside the box. Each shape is painted again in each strip
+/// of [`mask_bands`] it reaches, at the strip's alpha. `false` (and nothing
+/// changed) when the value is not a mask this renderer applies.
+pub(crate) fn apply_mask(
+    ctx: &egui::Context,
+    layer: egui::LayerId,
+    from: usize,
+    rect: Rect,
+    value: &str,
+) -> bool {
+    let Some(bands) = mask_bands(rect, ctx.pixels_per_point(), value) else {
+        return false;
+    };
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        let to = list.next_idx().0;
+        let mut painted = Vec::new();
+        for i in from..to {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                if !matches!(c.shape, egui::Shape::Noop) {
+                    painted.push(c.clone());
+                    c.shape = egui::Shape::Noop;
+                }
+            });
+        }
+        for c in painted {
+            let bounds = c.shape.visual_bounding_rect();
+            for (band, alpha) in &bands {
+                let clip = c.clip_rect.intersect(*band);
+                if !clip.is_positive() || (bounds.is_finite() && !bounds.intersects(*band)) {
+                    continue;
+                }
+                let mut shape = c.shape.clone();
+                if *alpha < 1.0 {
+                    fade_shape(&mut shape, *alpha);
+                }
+                list.add(clip, shape);
+            }
+        }
+    });
+    true
+}
+
+/// `shape` at `alpha` of its opacity, as an element's `opacity` fades it.
+fn fade_shape(shape: &mut egui::Shape, alpha: f32) {
+    match shape {
+        egui::Shape::Vec(shapes) => {
+            for s in shapes {
+                fade_shape(s, alpha);
+            }
+        }
+        egui::Shape::Text(t) => t.opacity_factor *= alpha,
+        _ => egui::epaint::shape_transform::adjust_colors(shape, move |c| {
+            if *c != Color32::PLACEHOLDER {
+                *c = c.gamma_multiply(alpha);
+            }
+        }),
+    }
 }
 
 /// One background layer of a box painted through its words: where it lies
@@ -9284,6 +9446,158 @@ mod tests {
             _ => false,
         });
         assert!(!filled, "no box is filled");
+    }
+
+    /// `mask-image: linear-gradient(to bottom, transparent, #fff 50%)`
+    /// fades the box and its words in from its top, as in Chromium: at its
+    /// top edge nothing shows, at its middle and below all of it, between
+    /// them part of it; nothing is painted outside the box. The mask was
+    /// left out, so the box showed whole (radiant-lyrics fades the lyrics
+    /// in at the top of their box, tidal-genres its scrolling genres at
+    /// both ends).
+    #[test]
+    fn a_mask_image_fades_the_box_and_its_words() {
+        let red = Color32::from_rgb(0xff, 0, 0);
+        let boxed = VNode {
+            id: 1,
+            tag: "div".into(),
+            style: Style {
+                position: Some("fixed".into()),
+                top: Some("20px".into()),
+                left: Some("20px".into()),
+                width: Some("200px".into()),
+                height: Some("100px".into()),
+                background_color: Some("#ff0000".into()),
+                font_size: Some("20px".into()),
+                mask_image: Some("linear-gradient(to bottom, transparent 0%, #fff 50%)".into()),
+                ..Style::default()
+            },
+            children: vec![text_node(2, "Masked")],
+            ..VNode::default()
+        };
+        // The same box without a mask, beside it: the red it shows whole.
+        let mut twin = boxed.clone();
+        twin.id = 3;
+        twin.style.mask_image = None;
+        twin.style.left = Some("400px".into());
+        twin.children = vec![text_node(4, "Whole")];
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: String::new(),
+                position: Position::Append,
+                nodes: vec![boxed, twin],
+            }],
+            ..DomOverlay::default()
+        }));
+        plugin_dom::test_viewport([800.0, 600.0]);
+        let ctx = app_fonts_ctx();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                    ..egui::RawInput::default()
+                },
+                |ui| floating(ui),
+            );
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        plugin_dom::test_overlay(None);
+        // The red box's pieces: where each is shown and how opaque it is.
+        let fills: Vec<(Rect, u8)> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill.a() > 0 && same_hue(r.fill, red) => {
+                    Some((c.clip_rect.intersect(r.rect), r.fill.a()))
+                }
+                _ => None,
+            })
+            .filter(|(r, _)| r.is_positive())
+            .collect();
+        let (whole, fills): (Vec<_>, Vec<_>) =
+            fills.into_iter().partition(|(r, _)| r.left() > 300.0);
+        assert_eq!(whole.len(), 1, "the twin is one box: {whole:?}");
+        let full = whole[0].1;
+        assert!(fills.len() > 4, "painted in strips: {fills:?}");
+        let top = fills
+            .iter()
+            .map(|(r, _)| r.top())
+            .fold(f32::INFINITY, f32::min);
+        let bottom = fills.iter().map(|(r, _)| r.bottom()).fold(0.0, f32::max);
+        assert!((bottom - top - 100.0).abs() < 2.0, "{top} {bottom}");
+        let alpha_at = |y: f32| {
+            fills
+                .iter()
+                .find(|(r, _)| r.top() <= y && y < r.bottom())
+                .map_or(0, |(_, a)| *a)
+        };
+        assert!(alpha_at(top + 1.0) < full / 10, "{full}: {fills:?}");
+        let quarter = f32::from(alpha_at(top + 25.0)) / f32::from(full);
+        assert!((0.4..0.6).contains(&quarter), "{quarter}: {fills:?}");
+        assert_eq!(alpha_at(top + 60.0), full);
+        assert_eq!(alpha_at(top + 99.0), full);
+        // The words fade with the box.
+        let words: Vec<f32> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Masked" => Some(t.opacity_factor),
+                _ => None,
+            })
+            .collect();
+        assert!(words.len() > 1, "{words:?}");
+        assert!(words.iter().any(|o| *o < 0.5), "{words:?}");
+        assert!(
+            shapes
+                .iter()
+                .filter(|c| match &c.shape {
+                    egui::Shape::Text(t) => t.galley.text() == "Masked",
+                    egui::Shape::Rect(r) => same_hue(r.fill, red) && r.rect.left() < 300.0,
+                    _ => false,
+                })
+                .all(|c| c.clip_rect.top() >= top - 0.5 && c.clip_rect.bottom() <= bottom + 0.5),
+            "nothing outside the box"
+        );
+    }
+
+    /// The strips a mask lets through: a ramp `to right` across a box,
+    /// backwards `to top`, and none for what the renderer does not apply.
+    #[test]
+    fn a_mask_gradient_is_read_into_strips() {
+        let r = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 40.0));
+        let across = mask_bands(r, 1.0, "linear-gradient(to right, transparent 0px, black 12px, black calc(100% - 12px), transparent 100%)")
+            .expect("a horizontal mask");
+        // Strips meet on whole pixels, with no gap and no overlap.
+        let tall = Rect::from_min_size(Pos2::new(0.0, 10.3), vec2(50.0, 97.0));
+        let down = mask_bands(tall, 1.5, "linear-gradient(transparent, #fff)").unwrap();
+        assert!(down.len() > 10, "{down:?}");
+        assert_eq!(down.last().unwrap().0.bottom(), tall.bottom());
+        for pair in down.windows(2) {
+            let (top, next) = (pair[0].0, pair[1].0);
+            assert_eq!(top.bottom(), next.top(), "{down:?}");
+            let px = next.top() * 1.5;
+            assert!((px - px.round()).abs() < 1e-3, "{down:?}");
+        }
+        assert!(across.iter().all(|(b, _)| b.height() == 40.0));
+        let middle = across
+            .iter()
+            .find(|(b, _)| b.contains(Pos2::new(50.0, 20.0)));
+        assert_eq!(middle.map(|m| m.1), Some(1.0), "{across:?}");
+        assert!(across.iter().any(|(b, a)| b.left() < 4.0 && *a < 0.5));
+        assert!(across.iter().any(|(b, a)| b.right() > 96.0 && *a < 0.5));
+        let up = mask_bands(r, 1.0, "linear-gradient(to top, #fff, transparent)").unwrap();
+        let near_top = up.iter().find(|(b, _)| b.contains(Pos2::new(50.0, 1.0)));
+        assert!(near_top.is_none_or(|(_, a)| *a < 0.1), "{up:?}");
+        assert!(up.iter().any(|(b, a)| b.bottom() >= 40.0 && *a > 0.9));
+        for none in [
+            "none",
+            "url(a.png)",
+            "linear-gradient(45deg, #fff, transparent)",
+            "radial-gradient(#fff, transparent)",
+        ] {
+            assert!(mask_bands(r, 1.0, none).is_none(), "{none}");
+        }
     }
 
     /// An animation moves each layer of a `background-size` or

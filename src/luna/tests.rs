@@ -45,6 +45,8 @@ mod picked_path_tests;
 mod plugin_batch4_tests;
 #[path = "plugin_round42_tests.rs"]
 mod plugin_round42_tests;
+#[path = "plugin_round43_tests.rs"]
+mod plugin_round43_tests;
 #[cfg(feature = "demo")]
 #[path = "plugrec_tests.rs"]
 mod plugrec_tests;

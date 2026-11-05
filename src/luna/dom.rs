@@ -234,6 +234,10 @@ pub struct Style {
     /// `border-image` (`linear-gradient(...) 1`): the picture that paints
     /// the box's border in place of its colour.
     pub border_image: Option<String>,
+    /// `mask-image` (or Chromium's `-webkit-mask-image` alias): a
+    /// `linear-gradient()` whose alpha fades what the box paints
+    /// (`transparent 0%, #fff 10%`: a list fading in at its top edge).
+    pub mask_image: Option<String>,
     /// `fixed` elements under `body` float over the window.
     pub position: Option<String>,
     pub top: Option<String>,

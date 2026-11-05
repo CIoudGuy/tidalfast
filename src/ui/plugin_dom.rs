@@ -6593,6 +6593,16 @@ pub fn opacity(key: &str) -> Option<f32> {
     host_moved(key, "opacity", value, spec, |m| &mut m.numbers)
 }
 
+/// A plugin's `mask-image` for an anchor, its variables resolved
+/// (radiant-lyrics fades TIDAL's lyrics box in at its top and out at its
+/// foot), which `plugin_slots::apply_mask` paints.
+pub fn mask_image(key: &str) -> Option<String> {
+    host(key, |h, vars| {
+        let v = h.style.mask_image.as_deref()?;
+        Some(css::resolve_vars(v, vars))
+    })
+}
+
 /// A plugin's corner radius for an anchor, in points.
 pub fn radius(key: &str) -> Option<f32> {
     host(key, |h, vars| {
