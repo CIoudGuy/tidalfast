@@ -42,21 +42,31 @@
 				started = true;
 				emitterSetup++;
 				try {
+					// As @inrixia/helpers: every listener is called at once and
+					// the emit waits for all of them, so a slow listener does
+					// not hold back the next plugin's.
 					setup(async (value, onErr) => {
-						for (const l of [...listeners]) {
+						const fail = (err) => (onErr ? onErr(err) : L.reportError(err));
+						const pending = [];
+						for (const l of listeners) {
 							try {
-								await l(value);
+								const r = l(value);
+								if (r instanceof Promise) pending.push(r.catch(fail));
 							} catch (err) {
-								onErr ? onErr(err) : L.reportError(err);
+								fail(err);
 							}
 						}
+						await Promise.all(pending);
 					});
 				} finally {
 					emitterSetup--;
 				}
 			}
 			listeners.add(cb);
-			const unload = () => listeners.delete(cb);
+			const unload = () => {
+				listeners.delete(cb);
+				unloadsSet?.delete?.(unload);
+			};
 			unload.__lunaPlugin = plugin;
 			unloadsSet?.add(unload);
 			return unload;
