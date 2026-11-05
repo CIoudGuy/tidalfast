@@ -366,8 +366,9 @@ pub fn drain(runtime: RuntimeId, plugin: &str, source: AudioSource) -> Result<u6
 /// Write track `track` for `runtime`'s `plugin` to `target` (already
 /// checked to be where the user let this plugin write). Blocks: worker
 /// threads only.
-/// The tags `MediaItem.download` writes into a FLAC song, as Luna's
-/// downloads do (its `flacTags()` through `flac-stream-tagger`).
+/// The tags `MediaItem.download` writes into a song, as Luna's downloads
+/// do (its `flacTags()`: through `flac-stream-tagger` into a FLAC, as MP4
+/// tags into a DASH download, see [`super::mp4`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FlacTags {
     /// `KEY=value` Vorbis comments, in order.
@@ -510,6 +511,7 @@ pub fn save(
     tags: Option<&FlacTags>,
 ) -> Result<(), String> {
     let flac = source.extension == "flac";
+    let mp4 = source.extension == "m4a";
     let owner = owner(runtime, plugin);
     let job = Job::start(&owner);
     let key = (owner, track.to_string());
@@ -548,6 +550,11 @@ pub fn save(
         drop(file);
         if let Some(tags) = tags.filter(|_| flac) {
             tag_flac_file(&part, tags)?;
+        }
+        // A DASH stream comes as a fragmented MP4: Luna remuxes it to a
+        // standard one and writes its tags there (`finalizeDashDownload`).
+        if mp4 {
+            super::mp4::finalize_dash(&part, tags)?;
         }
         std::fs::rename(&part, target).map_err(|e| format!("EIO: {}: {e}", target.display()))
     })();

@@ -942,8 +942,17 @@
 			const r = await callOpAsync("audio.save", { plugin, id: String(this.id), quality: audioQuality ?? null, path: target, comments, cover });
 			return r?.path;
 		}
-		async fileExtension() {
-			return "flac";
+		// The extension Luna's download has for that quality: what the
+		// stream's manifest type makes it (a DASH stream is an MP4).
+		async fileExtension(audioQuality) {
+			const info = await this.playbackInfo(audioQuality);
+			if (!info) throw new Error(`Track ${this.id} is not available`);
+			switch (info.manifestMimeType) {
+				case "application/dash+xml":
+					return "m4a";
+				case "application/vnd.tidal.bts":
+					return "flac";
+			}
 		}
 		// The stream's format, as Luna's MediaItem reads it from TIDAL's
 		// manifest: { audioQuality, bitDepth, sampleRate, codec, bitrate,
