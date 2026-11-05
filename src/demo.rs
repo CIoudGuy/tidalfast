@@ -11780,6 +11780,166 @@ mod tests {
         );
     }
 
+    /// One left click on an app element in the demo: whether the app saw a
+    /// click, and the events the plugins heard. Pressed and released in
+    /// frames of their own after the pointer rested there.
+    fn left_click_on(
+        name: &str,
+        overlay: crate::luna::dom::DomOverlay,
+        verdict: Option<bool>,
+        key: &str,
+    ) -> (bool, Vec<crate::luna::dom::DomEvent>) {
+        use crate::ui::plugin_dom;
+        let (ctx, mut app) = accessible_app(name);
+        apply_flags(&mut app, Some("home"), Some("playing-local"));
+        app.local.playback = crate::player::Playback::Paused;
+        app.open(Page::Home);
+        let frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            plugin_dom::filter_raw_input(&mut input);
+            let mut clicked = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                crate::ui::plugin_dom::test_page_frame();
+                crate::ui::show(app, ui);
+                clicked = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary));
+            });
+            out.textures_delta.clear();
+            crate::ui::plugin_dom::end_frame(ctx);
+            app.actions.clear();
+            clicked
+        };
+        plugin_dom::test_overlay(Some(overlay));
+        plugin_dom::test_click_verdict(verdict);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new());
+        }
+        let tree = plugin_dom::test_sent_tree().expect("a tree was sent");
+        let r = tree
+            .nodes
+            .iter()
+            .find(|n| n.key == key)
+            .and_then(|n| n.rect)
+            .expect("the element is laid out");
+        let pos = egui::pos2(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new());
+        }
+        plugin_dom::take_test_events();
+        let mut clicked = frame(&ctx, &mut app, vec![button(true)]);
+        clicked |= frame(&ctx, &mut app, vec![button(false)]);
+        frame(&ctx, &mut app, Vec::new());
+        let events = plugin_dom::take_test_events();
+        plugin_dom::test_click_verdict(None);
+        plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        (clicked, events)
+    }
+
+    /// The clicks among a run's events.
+    fn clicks_in(events: Vec<crate::luna::dom::DomEvent>) -> Vec<crate::luna::dom::DomEvent> {
+        events.into_iter().filter(|e| e.kind == "click").collect()
+    }
+
+    /// A left click a plugin's document capture listener stops on an app
+    /// element that draws no widget of its own for plugins (AltPlay takes
+    /// the player bar's next button over this way) does nothing in the app;
+    /// one let through reaches the app. The click goes to the element (or
+    /// what lies deepest in it) with its release, once.
+    #[test]
+    fn a_left_click_a_plugin_stops_on_the_next_button_does_nothing() {
+        use crate::luna::dom::{DomOverlay, DomTarget, HostOverride};
+        use crate::luna::dom_anchors::keys;
+        let capture = HostOverride {
+            listens: vec!["click".into()],
+            cancels_click: true,
+            ..HostOverride::default()
+        };
+        let overlay = DomOverlay {
+            version: 1,
+            hosts: [keys::NEXT, "next:icon", "next:icon:use", keys::NEXT_WRAP]
+                .into_iter()
+                .map(|k| (k.to_string(), capture.clone()))
+                .collect(),
+            ..DomOverlay::default()
+        };
+        let mut results = Vec::new();
+        for cancelled in [true, false] {
+            let (clicked, events) = left_click_on(
+                "plugin-lclick-next",
+                overlay.clone(),
+                Some(cancelled),
+                keys::NEXT,
+            );
+            let clicks = clicks_in(events);
+            let on_next = clicks
+                .iter()
+                .all(|e| matches!(&e.target, DomTarget::Host(k) if k.starts_with("next")));
+            results.push((cancelled, clicked, clicks.len(), on_next));
+        }
+        assert_eq!(
+            results,
+            vec![(true, false, 1, true), (false, true, 1, true)]
+        );
+    }
+
+    /// The page's `click` listeners hear a left click on any app element,
+    /// as in a browser (radiant-lyrics and element-hider close their menus
+    /// on a click outside them): a click on the next button, which sends no
+    /// click of its own, goes to it once; one on the profile button, which
+    /// does, is not sent twice.
+    #[test]
+    fn a_left_click_anywhere_reaches_the_documents_click_listeners() {
+        use crate::luna::dom::{DomOverlay, DomTarget, HostOverride};
+        use crate::luna::dom_anchors::keys;
+        let document = HostOverride {
+            listens: vec!["click".into()],
+            ..HostOverride::default()
+        };
+        let overlay = DomOverlay {
+            version: 1,
+            hosts: [
+                String::new(),
+                keys::NEXT.to_string(),
+                keys::PROFILE.to_string(),
+            ]
+            .into_iter()
+            .map(|k| (k, document.clone()))
+            .collect(),
+            ..DomOverlay::default()
+        };
+        let mut results = Vec::new();
+        for key in [keys::NEXT, keys::PROFILE] {
+            let (clicked, events) = left_click_on("plugin-lclick-doc", overlay.clone(), None, key);
+            let clicks = clicks_in(events);
+            let targets: Vec<bool> = clicks
+                .iter()
+                .map(|e| matches!(&e.target, DomTarget::Host(k) if k.starts_with(key)))
+                .collect();
+            results.push((key, clicked, targets));
+        }
+        assert_eq!(
+            results,
+            vec![
+                (keys::NEXT, true, vec![true]),
+                (keys::PROFILE, true, vec![true])
+            ]
+        );
+    }
+
     /// TIDAL 2.46.0 keeps `aside#playQueueSidebar` in the page whether the
     /// play queue is open or not, `_isOpen_` saying which, empty while
     /// closed: a plugin finds it to watch the queue open. Tidalfast's was

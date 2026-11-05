@@ -194,6 +194,9 @@ struct State {
     /// This frame's left click went to the plugins with its release: the
     /// widget's own `click` sends none.
     click_sent: bool,
+    /// A widget sent this frame's left click to the plugins itself (an
+    /// app element's [`host_clicks`], a plugin element's own click).
+    click_heard: bool,
     /// Where the pointer rested last frame: a press elsewhere came with its
     /// move, so last frame's widgets cannot say what it is on.
     last_hover_pos: Option<egui::Pos2>,
@@ -787,6 +790,7 @@ pub fn end_frame(ctx: &egui::Context) {
             s.contextmenu_sent = false;
         }
         s.click_sent = false;
+        s.click_heard = false;
         s.last_hover_pos = ctx.input(|i| i.pointer.hover_pos());
         s.click_hover = s.click_hover_now.take();
         paint_host_outlines(ctx, s);
@@ -1390,6 +1394,42 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)])
                 }),
             },
         );
+    }
+    // A left click no widget sent goes to the element under the pointer
+    // when a `click` listener there or up the tree hears it: the page's
+    // listeners hear a click on any element, as in a browser (a plugin's
+    // menu closing on a click outside it, AltPlay's page closing on a
+    // sidebar link). One that may stop it went with its release.
+    if !s.click_sent
+        && !s.click_heard
+        && let Some(p) = pos
+        && ctx.input(|i| i.pointer.primary_clicked())
+    {
+        let t = hover_target.clone().unwrap_or_else(target);
+        let heard = doc_listens("click")
+            || match &t {
+                DomTarget::Host(key) => s
+                    .overlay
+                    .hosts
+                    .get(key)
+                    .is_some_and(|h| h.listens.iter().any(|l| l == "click")),
+                DomTarget::Node(_) => false,
+            };
+        if heard {
+            let m = ctx.input(|i| i.modifiers);
+            emit(
+                luna,
+                DomEvent {
+                    target: t,
+                    kind: "click".into(),
+                    data: json!({
+                        "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y,
+                        "button": 0, "buttons": 0, "detail": 1,
+                        "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+                    }),
+                },
+            );
+        }
     }
     // Document-level `mousedown` / `mouseup` (copy-lyrics selects text by
     // dragging): the primary button's press and release go to the element
@@ -7247,6 +7287,9 @@ pub fn send(target: DomTarget, kind: &str, data: serde_json::Value) {
     if matches!(target, DomTarget::Node(id) if id & super::plugin_slots::MEASURE_ID != 0) {
         return;
     }
+    if kind == "click" && on() {
+        with(|s| s.click_heard = true);
+    }
     let mut event = Some(DomEvent {
         target,
         kind: kind.to_string(),
@@ -7320,7 +7363,7 @@ pub fn filter_raw_input(raw: &mut egui::RawInput) {
                     // Only where the pointer rested: last frame's widgets
                     // say what is there (a plugin's own button, say).
                     let rested = s.last_hover_pos.is_some_and(|p| p.distance(pos) < 0.5);
-                    s.primary_press = s.click_hover.clone().filter(|_| rested);
+                    s.primary_press = rested.then(|| click_target(s, pos)).flatten();
                 });
                 events.push(e);
             }
@@ -7372,6 +7415,23 @@ fn target_at(s: &State, pos: egui::Pos2) -> DomTarget {
     }
 }
 
+/// The app element at `pos` whose click a plugin's listener may stop
+/// ([`HostOverride::cancels_click`]): the one egui's hovered widget draws
+/// ([`host_clicks`]), or else the deepest app element laid out there last
+/// frame (AltPlay's document capture listener takes the player bar's next
+/// button over, which draws no such widget).
+fn click_target(s: &State, pos: egui::Pos2) -> Option<String> {
+    if let Some(key) = &s.click_hover {
+        return Some(key.clone());
+    }
+    match target_at(s, pos) {
+        DomTarget::Host(key) if s.overlay.hosts.get(&key).is_some_and(|h| h.cancels_click) => {
+            Some(key)
+        }
+        _ => None,
+    }
+}
+
 /// Whether this frame's left click went to the plugins with its release.
 pub fn click_sent() -> bool {
     on() && with(|s| s.click_sent)
@@ -7383,8 +7443,8 @@ pub fn click_sent() -> bool {
 fn primary_release(pos: egui::Pos2, m: egui::Modifiers) -> bool {
     let Some((luna, event)) = with(|s| {
         let pressed = s.primary_press.take()?;
-        // Released on the widget it went down on.
-        let key = s.click_hover.clone().filter(|k| *k == pressed)?;
+        // Released on the element it went down on.
+        let key = click_target(s, pos).filter(|k| *k == pressed)?;
         s.click_sent = true;
         let event = DomEvent {
             target: DomTarget::Host(key),
