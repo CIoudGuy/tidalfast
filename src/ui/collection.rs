@@ -2712,9 +2712,11 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         }
         // A theme's panel behind the whole list, its header row included
         // (TIDAL's `.TRACK_LIST` holds both), painted before them.
-        let header_border = widgets::table_header_border(Some(list_id))
-            .map_or(0.0, |(sides, ..)| sides[0] + sides[2]);
-        let header = if grouped { 0.0 } else { 36.0 + header_border };
+        let header = if grouped {
+            0.0
+        } else {
+            widgets::table_header_height(Some(list_id))
+        };
         let panel = egui::Rect::from_min_size(
             ui.cursor().min,
             egui::vec2(

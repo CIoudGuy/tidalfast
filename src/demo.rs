@@ -3688,8 +3688,9 @@ mod tests {
 
     /// An album's rows lie in the page's flow: a border on the box round each
     /// (Abyss Neptune's, on `[data-test=media-table] > div > div > div`) makes
-    /// them 50 apart, and the one on the heading row moves them all down. A
-    /// playlist's rows are placed by its virtual list and stay 48 apart.
+    /// them 50 apart; the one on the heading row lies inside its 36 points
+    /// (TIDAL's `border-box`). A playlist's rows are placed by its virtual
+    /// list and stay 48 apart.
     #[test]
     fn a_border_on_an_albums_row_boxes_sets_the_rows_pitch() {
         use crate::luna::dom::{DomOverlay, HostOverride, Style};
@@ -3756,7 +3757,7 @@ mod tests {
         };
         assert_eq!(
             steps(&tops("album:alb0", "album:alb0", 1)),
-            (38.0, 50.0, 50.0)
+            (36.0, 50.0, 50.0)
         );
         assert_eq!(steps(&tops("playlist:pl0", "playlist:pl0", 2)).1, 48.0);
     }

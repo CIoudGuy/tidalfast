@@ -2864,11 +2864,12 @@ pub fn table_header(
     // headings, whose words a plugin may rewrite or hide (uwu-ifier's
     // "Titwe"); drawn in TIDAL's capitals.
     let list_key = list.map(crate::luna::dom_anchors::keys::list);
-    // A theme's border on the row is round its 36 points.
     let border = table_header_border(list);
     let [top, bottom] = border.as_ref().map_or([0.0; 2], |(s, ..)| [s[0], s[2]]);
-    // TIDAL: 36 high, 12-point semibold capitals in white at 60 %.
-    let (outer, _) = ui.allocate_exact_size(vec2(width, 36.0 + top + bottom), Sense::hover());
+    // TIDAL: 36 high, 12-point semibold capitals in white at 60 %; a theme's
+    // border lies inside the 36 (see [`table_header_height`]).
+    let outer_height = table_header_height(list);
+    let (outer, _) = ui.allocate_exact_size(vec2(width, outer_height), Sense::hover());
     if let Some((sides, color, radius)) = border {
         paint_border(ui.painter(), outer, sides, color, radius);
     }
@@ -2880,7 +2881,10 @@ pub fn table_header(
         let frame = ui.ctx().cumulative_pass_nr();
         ui.data_mut(|d| d.insert_temp(joined_header_id(list), (frame, outer.top())));
     }
-    let rect = Rect::from_min_size(outer.min + vec2(0.0, top + joined), vec2(width, 36.0));
+    let rect = Rect::from_min_size(
+        outer.min + vec2(0.0, top + joined),
+        vec2(width, (outer_height - top - bottom).max(0.0)),
+    );
     let mut time_rect = None;
     let mut album_rect = None;
     let mut added_rect = None;
@@ -3175,6 +3179,26 @@ pub(crate) fn row_wrapper_borders(list: &str, index: usize) -> Vec<([f32; 4], Co
 /// `div[draggable]`).
 fn joins_heading(list: &str) -> bool {
     list.starts_with("album:") || list.starts_with("playlist:")
+}
+
+/// The height of `list`'s heading row with a theme's border: TIDAL's
+/// `._tableHeader_ebaf366 { height: 36px }` under its `*, ::before, ::after
+/// { box-sizing: border-box }` holds the border inside the 36 (Abyss
+/// Neptune's 1-point lines round it leave its rows where TIDAL has them);
+/// only a theme's `box-sizing: content-box` adds the border to it.
+pub(crate) fn table_header_height(list: Option<&str>) -> f32 {
+    let Some((sides, ..)) = table_header_border(list) else {
+        return 36.0;
+    };
+    let key = format!(
+        "{}:header",
+        crate::luna::dom_anchors::keys::list(list.unwrap_or_default())
+    );
+    if super::plugin_dom::content_box(&key) {
+        36.0 + sides[0] + sides[2]
+    } else {
+        36.0_f32.max(sides[0] + sides[2])
+    }
 }
 
 /// A theme's border on the box an album's or playlist's heading row shares

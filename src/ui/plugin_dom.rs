@@ -6575,6 +6575,19 @@ pub fn color(key: &str) -> Option<Color32> {
     host_moved(key, "color", value, spec, |m| &mut m.colors)
 }
 
+/// Whether a theme sets `box-sizing: content-box` on anchor `key`, so its
+/// border and padding lie outside a height TIDAL gives it (TIDAL's own
+/// `*, ::before, ::after { box-sizing: border-box }` holds them inside).
+pub fn content_box(key: &str) -> bool {
+    host(key, |h, _| {
+        h.style
+            .box_sizing
+            .as_deref()
+            .map(|b| b.trim().trim_end_matches("!important").trim() == "content-box")
+    })
+    .unwrap_or(false)
+}
+
 /// The widest a theme lets anchor `key`'s contents be, in points: its
 /// `max-width`, less its padding and border `inset` (left and right) where
 /// `box-sizing: border-box` holds them inside it.
