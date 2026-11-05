@@ -11995,6 +11995,101 @@ mod tests {
         );
     }
 
+    /// The open Collection flyout lies over the page: a right-click on one
+    /// of its pages goes to that page's link
+    /// (`a[data-test=sidebar-collection-tracks]`, where downloadmanager
+    /// listens), not to the page beneath it.
+    #[test]
+    fn a_right_click_on_the_collection_flyout_reaches_its_page_link() {
+        use crate::luna::dom::{DomOverlay, DomTarget, HostOverride};
+        use crate::luna::dom_anchors::keys;
+        use crate::ui::plugin_dom;
+        let (ctx, mut app) = accessible_app("plugin-flyout-rclick");
+        apply_flags(&mut app, Some("home"), Some("playing-local"));
+        app.local.playback = crate::player::Playback::Paused;
+        app.open(Page::Home);
+        let frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            plugin_dom::filter_raw_input(&mut input);
+            let mut out = ctx.run_ui(input, |ui| {
+                crate::ui::plugin_dom::test_page_frame();
+                crate::ui::show(app, ui);
+            });
+            out.textures_delta.clear();
+            crate::ui::plugin_dom::end_frame(ctx);
+            app.actions.clear();
+        };
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            hosts: [(
+                String::new(),
+                HostOverride {
+                    listens: vec!["contextmenu".into()],
+                    ..HostOverride::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..DomOverlay::default()
+        }));
+        plugin_dom::test_contextmenu_verdict(Some(true));
+        let rect_of = |key: &str| {
+            plugin_dom::test_sent_tree()
+                .and_then(|t| t.nodes.iter().find(|n| n.key == key).and_then(|n| n.rect))
+        };
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new());
+        }
+        let row = rect_of(&keys::sidebar_item("sidebar-collection-menu"))
+            .expect("the Collection row is laid out");
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(
+                row[0] + row[2] / 2.0,
+                row[1] + row[3] / 2.0,
+            ))],
+        );
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new());
+        }
+        let tracks = keys::sidebar_item("sidebar-collection-tracks");
+        let r = rect_of(&tracks).expect("the open flyout's Tracks is laid out");
+        let pos = egui::pos2(r[0] + r[2] - 8.0, r[1] + r[3] / 2.0);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new());
+        }
+        plugin_dom::take_test_events();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![button(true)]);
+        frame(&ctx, &mut app, vec![button(false)]);
+        let targets: Vec<DomTarget> = plugin_dom::take_test_events()
+            .into_iter()
+            .filter(|e| e.kind == "contextmenu")
+            .map(|e| e.target)
+            .collect();
+        plugin_dom::test_contextmenu_verdict(None);
+        plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        assert!(
+            matches!(targets.as_slice(), [DomTarget::Host(k)] if k.starts_with(&tracks)),
+            "{targets:?}"
+        );
+    }
+
     /// TIDAL 2.46.0 keeps `aside#playQueueSidebar` in the page whether the
     /// play queue is open or not, `_isOpen_` saying which, empty while
     /// closed: a plugin finds it to watch the queue open. Tidalfast's was

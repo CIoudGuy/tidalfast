@@ -2213,6 +2213,12 @@ fn collection_flyout(
     ui.data_mut(|data| data.insert_temp(rect_id, area.response.rect));
     if in_page {
         note_submenu(app, &drawn, Some(area.response.rect));
+        // It lies over the page: the pointer on it is over the submenu for
+        // `:hover`, clicks and right-clicks, not over the page beneath.
+        super::plugin_dom::float_host(
+            crate::luna::dom_anchors::keys::COLLECTION_SUBMENU,
+            area.response.rect,
+        );
     }
 }
 
