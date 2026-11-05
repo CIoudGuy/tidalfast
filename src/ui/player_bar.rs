@@ -160,6 +160,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     paint_shade_on_bar(ui, behind);
                 }
             }
+            if floating.is_none() {
+                let pass = ui.ctx().cumulative_pass_nr();
+                ui.data_mut(|d| d.insert_temp(docked_bar_id(), (pass, behind)));
+            }
             if let Some(over_body) = column {
                 let left = super::queue::wrapper_left(ui.ctx().content_rect());
                 ui.painter().rect_filled(
@@ -385,6 +389,44 @@ pub fn paint_shade(ui: &egui::Ui, window: Rect, view: f32) {
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+fn docked_bar_id() -> egui::Id {
+    egui::Id::new("player-bar-docked-box")
+}
+
+/// A theme's outer `box-shadow` on TIDAL's docked bar (`#footerPlayer`, fixed
+/// over the page), painted over the page above it once the page is drawn:
+/// the astronaut ice cream themes' `0 0 22px 5px` light glow above the bar.
+/// The bar was drawn before the page here, so its shadow lay under the
+/// page. A floating bar lays its own (see [`show`]). Faded out with the
+/// now-playing view up.
+pub fn paint_docked_shadow(ui: &egui::Ui, view: f32) {
+    if view >= 1.0 || !plugin_dom::on() || floating(ui.ctx()).is_some() {
+        return;
+    }
+    let pass = ui.ctx().cumulative_pass_nr();
+    let Some(bar) = ui
+        .data(|d| d.get_temp::<(u64, Rect)>(docked_bar_id()))
+        .filter(|(drawn, _)| *drawn == pass)
+        .map(|(_, r)| r)
+    else {
+        return;
+    };
+    let Some(look) = plugin_dom::anchor_look(keys::FOOTER) else {
+        return;
+    };
+    let Some(mut shadow) = look.shadow else {
+        return;
+    };
+    shadow.color = shadow.color.gamma_multiply(1.0 - view.max(0.0));
+    let corners = look.corners.unwrap_or(egui::CornerRadius::ZERO);
+    // Above the bar only: the bar, drawn already, keeps its own edge.
+    let clip = ui.clip_rect();
+    let above = Rect::from_min_max(clip.min, pos2(clip.right(), bar.top().min(clip.bottom())));
+    ui.painter()
+        .with_clip_rect(above)
+        .add(plugin_dom::outer_shadow_shape(bar, corners, shadow));
 }
 
 /// The rest of that shade, over a see-through bar's own fill: `::before` lies

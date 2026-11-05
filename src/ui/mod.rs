@@ -245,9 +245,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         keep_room_for_panels(app, ctx);
         player_bar::paint_shade(ui, window, slide);
+        player_bar::paint_docked_shadow(ui, slide);
         if page_under_bar {
             let _part = part!("player bar");
             player_bar::show_over_page(app, ui, window);
+            player_bar::paint_docked_shadow(ui, slide);
         }
         if slide > 0.0 {
             now_playing_sliding(app, ui, window, above_bar, offset);

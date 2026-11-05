@@ -183,6 +183,36 @@ fn a_themes_box_on_a_header_button_is_painted_under_it() {
     assert_eq!(got[0], egui::Color32::from_rgb(9, 200, 30));
 }
 
+/// A theme's outer `box-shadow` on TIDAL's docked player bar falls over the
+/// page above it (the astronaut ice cream themes' `0 0 22px 5px` light glow,
+/// TIDAL 2.47.0: 29 grey 2 points above the bar where the page is 5).
+/// Tidalfast drew the docked bar before the page, which covered it.
+#[test]
+fn a_docked_bars_shadow_falls_over_the_page_above_it() {
+    let css = r#"/* {"name": "Bar glow"} */
+#footerPlayer { box-shadow: 0 0 22px 5px rgba(255, 255, 255, 0.5); }
+"#;
+    let (ctx, mut app, o, boxes) = themed_album("bar-glow.css", css, keys::FOOTER);
+    let bar = boxes[keys::FOOTER];
+    let above = [bar[0] + bar[2] / 2.0, bar[1] - 3.0];
+    let plain = r41::painted_at(
+        &ctx,
+        &mut app,
+        DomOverlay {
+            version: 3,
+            ..DomOverlay::default()
+        },
+        &[above],
+    );
+    let glow = r41::painted_at(&ctx, &mut app, o, &[above]);
+    assert!(
+        glow[0].r() > plain[0].r() + 20,
+        "{:?} -> {:?}",
+        plain[0],
+        glow[0]
+    );
+}
+
 /// The details box keeps to the theme's `max-width`, its padding inside it
 /// under `box-sizing: border-box` (TidalCustomTheme's 400-point tile, as
 /// Chromium sizes it): the box no wider than that, whatever the title.
