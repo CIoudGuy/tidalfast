@@ -508,6 +508,21 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
         // or its rows from the top (`content/LOAD_LIST_ITEMS_PAGE` of
         // `playlists/<uuid>` with `reset`), as plugins ask after changing
         // it through TIDAL's API.
+        // The account's playlists and folders read again, as a plugin that
+        // created a playlist through TIDAL's API asks for the sidebar's.
+        "content/LOAD_CREATED_PLAYLISTS" | "folders/LOAD_FOLDER_ITEMS" => one(C::ReloadPlaylists),
+        // A plugin removed rows through TIDAL's API and tells TIDAL's
+        // reducer, which drops them from the list: the playlist is read
+        // again, and the rows follow as it changed.
+        "content/REMOVE_MEDIA_ITEMS_FROM_PLAYLIST_SUCCESS" => {
+            match payload.get("playlistUUID").and_then(Value::as_str) {
+                Some(uuid) if !uuid.is_empty() => one(C::ReloadPlaylist {
+                    uuid: uuid.to_string(),
+                    rows: false,
+                }),
+                _ => Ignored,
+            }
+        }
         "content/LOAD_PLAYLIST" => match payload.get("playlistUUID").and_then(Value::as_str) {
             Some(uuid) if !uuid.is_empty() => one(C::ReloadPlaylist {
                 uuid: uuid.to_string(),

@@ -1847,6 +1847,7 @@ impl App {
                 }
                 pages.into_iter().map(Action::Reload).collect()
             }
+            HostCommand::ReloadPlaylists => vec![Action::Reload(Page::Playlists)],
             // Only a playlist the app holds; the header alone is read in
             // `recheck_playlist`.
             HostCommand::ReloadPlaylist { uuid, rows } => {
@@ -2758,6 +2759,19 @@ mod tests {
                 "{page:?} in {all:?}"
             );
         }
+        app.backend.shutdown();
+    }
+
+    /// A plugin that created a playlist through TIDAL's API asks for the
+    /// account's playlists and folders: the library's are read again.
+    #[test]
+    fn a_plugins_playlists_reload_reads_the_library_playlists_again() {
+        let mut app = app("plugin-playlists-reload");
+        let lists = app.host_command_actions(HostCommand::ReloadPlaylists);
+        assert!(
+            matches!(lists.as_slice(), [Action::Reload(Page::Playlists)]),
+            "{lists:?}"
+        );
         app.backend.shutdown();
     }
 

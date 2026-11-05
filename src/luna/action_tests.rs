@@ -2710,6 +2710,39 @@ a["content/LOAD_LIST_ITEMS_PAGE"]({ listName: "playlists/u-2", listType: "mediaI
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A plugin that changed playlists through TIDAL's API tells TIDAL, which
+/// shows the change: a playlist importer reads the sidebar's playlists
+/// and folders again after creating one (`folders/LOAD_FOLDER_ITEMS`,
+/// `content/LOAD_CREATED_PLAYLISTS`), and playlist-tools tells TIDAL's
+/// reducer the rows it removed (`content/REMOVE_MEDIA_ITEMS_FROM_PLAYLIST_SUCCESS`).
+/// The host reads them again; all three were dropped as TIDAL's own loading.
+#[test]
+fn playlists_a_plugin_changed_are_read_again() {
+    let (luna, host, dir) = start(
+        r#"
+const a = lib.redux.actions;
+a["content/REMOVE_MEDIA_ITEMS_FROM_PLAYLIST_SUCCESS"]({ currentDirection: "ASC", currentOrder: "INDEX", playlistUUID: "u-3", removeIndices: [1] });
+a["folders/LOAD_FOLDER_ITEMS"]({ context: "sidebar", reset: true, loadAll: true });
+a["content/LOAD_CREATED_PLAYLISTS"]({ reset: true, getAll: true });
+"#,
+        PlaybackSnapshot::default(),
+    );
+    host.wait(&luna, "the reloads", |h| h.commands().len() >= 3);
+    assert_eq!(
+        host.commands(),
+        vec![
+            HostCommand::ReloadPlaylist {
+                uuid: "u-3".into(),
+                rows: false
+            },
+            HostCommand::ReloadPlaylists,
+            HostCommand::ReloadPlaylists,
+        ]
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `router.currentParams` holds the open page's route parameters, as TIDAL's
 /// router reducer takes them from `router/NAVIGATED` (Deleter reads a
 /// playlist page's `playlistId` there); it stayed `{}`.

@@ -238,6 +238,10 @@ pub enum HostCommand {
         uuid: String,
         rows: bool,
     },
+    /// Read the account's playlists and folders again
+    /// (`content/LOAD_CREATED_PLAYLISTS`, `folders/LOAD_FOLDER_ITEMS`), as
+    /// plugins ask after creating a playlist through TIDAL's API.
+    ReloadPlaylists,
     AddToPlaylist {
         playlist: String,
         ids: Vec<String>,
