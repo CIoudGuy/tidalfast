@@ -9144,6 +9144,26 @@ fn document_fill(o: &DomOverlay) -> Color32 {
         .map_or(token, |own| layered(token, own))
 }
 
+/// The outer `box-shadow` a theme gives TIDAL's title bar
+/// (`div._bar_5b9ac59`, `z-index: 1000` in the main container's column),
+/// cast from `bar` over everything under it, as TIDAL lays it over its
+/// sidebar and page (Meteor Night's glass shadow on `[class^="_bar_"]`
+/// darkens the top of the page). Drawn on a layer over the app's panels,
+/// under its menus and popups, and cut to `window`.
+pub fn paint_title_bar_shadow(ctx: &egui::Context, window: Rect, bar: Rect) {
+    let Some(look) = anchor_look(dom_anchors::keys::BAR) else {
+        return;
+    };
+    let Some(shadow) = look.shadow else {
+        return;
+    };
+    let corner = look.corners_or(egui::CornerRadius::ZERO);
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("title-bar-shadow"));
+    ctx.layer_painter(layer)
+        .with_clip_rect(window)
+        .add(outer_shadow_shape(bar, corner, shadow));
+}
+
 /// Paint the page background plugins set on `html`/`body`/`#wimp`
 /// (StarryNight's sky, CoverTheme's cover gradients) behind the panels.
 pub fn paint_page(ui: &egui::Ui) {

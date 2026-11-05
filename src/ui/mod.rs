@@ -257,6 +257,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     queue::floating_panel(app, ui);
     // Positioned elements Luna plugins add to `body`.
     plugin_slots::floating(ui);
+    title_bar_shadow(ctx);
     plugins::editor_window(app, ctx);
     dialogs::show(app, ctx);
     dialogs::program_prompt(app, ctx);
@@ -1148,6 +1149,28 @@ pub(super) struct WindowControlsReservation {
 
 const fn windows_chrome_visible(on_windows: bool, fullscreen: bool) -> bool {
     on_windows && !fullscreen
+}
+
+/// A theme's shadow on TIDAL's title bar, over the window under it
+/// ([`plugin_dom::paint_title_bar_shadow`]): from Tidalfast's own title bar
+/// where it shows, else from TIDAL's 30-point bar just above the window,
+/// whose place the system's title bar takes ([`row_shift`]). Not in full
+/// screen, nor on macOS, where TIDAL draws no such bar.
+fn title_bar_shadow(ctx: &egui::Context) {
+    let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+    if cfg!(target_os = "macos") || fullscreen {
+        return;
+    }
+    let window = ctx.content_rect();
+    let bar = if titlebar::visible(ctx) {
+        Rect::from_min_size(window.min, vec2(window.width(), titlebar::HEIGHT))
+    } else {
+        Rect::from_min_max(
+            pos2(window.left(), window.top() - theme_layout::TITLE_BAR),
+            pos2(window.right(), window.top()),
+        )
+    };
+    plugin_dom::paint_title_bar_shadow(ctx, window, bar);
 }
 
 /// How far a theme moves TIDAL's content row from its title bar's foot
