@@ -114,6 +114,54 @@ fn the_sidebar_divider_is_tidals_own_under_a_theme() {
     );
 }
 
+/// TIDAL sizes My Collection's rows by the card's height to its width
+/// (`grid-template-rows` of 334.078 for 232-point cards, 327.766 for the
+/// 227.6-point cards of the cotton candy family's padded grid, Chromium on
+/// TIDAL 2.47.0's capture). Tidalfast kept the card's text height on top of
+/// a narrower card, and each row was about 2 points taller.
+#[test]
+fn a_narrowed_collection_grids_rows_keep_the_cards_proportion() {
+    use super::theme_round41_tests as r41;
+    use dom_anchors::keys;
+    let css = "/* {\"name\": \"Padded grid\"} */\n\
+        ._grid_97562f5 { padding: 11.2px 12.6px 12.6px; border: 2px solid rgb(1, 2, 3); }\n";
+    let (ctx, mut app) = r41::demo_app("albums", Some("many-albums"));
+    let plain = r41::drawn(
+        &ctx,
+        &mut app,
+        DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        },
+    );
+    let rect = |tree: &super::dom::HostTree, key: &str| {
+        tree.nodes
+            .iter()
+            .find(|n| n.key == key)
+            .and_then(|n| n.rect)
+            .unwrap_or_else(|| panic!("no box for {key}"))
+    };
+    let plain_cell = rect(&plain, &keys::card_cell(0));
+    let mut o = r41::styled("padded-grid.css", css, &plain, keys::CARD_GRID);
+    o.version = 2;
+    let themed = r41::drawn(&ctx, &mut app, o);
+    app.backend.shutdown();
+    let cell = rect(&themed, &keys::card_cell(0));
+    let below = rect(&themed, &keys::card_cell(6));
+    let near = |a: f32, b: f32| (a - b).abs() < 0.6;
+    assert!(
+        near(plain_cell[2], 232.0) && near(plain_cell[3], 334.0),
+        "no theme: {plain_cell:?}"
+    );
+    assert!(near(cell[2], 227.13), "the narrowed track: {cell:?}");
+    let row = cell[2] * plain_cell[3] / plain_cell[2];
+    assert!(near(cell[3], row), "the row {cell:?}, {row} for its width");
+    assert!(
+        near(below[1] - cell[1], row + 16.0),
+        "the next row {below:?}"
+    );
+}
+
 /// A theme's right border on TIDAL's navigation `aside` (the Catppuccin
 /// flavours' `[aria-label="Navigation sidebar"] { border-right: 1px solid
 /// }` beside the same border on the wrapper) lies under TIDAL's divider,

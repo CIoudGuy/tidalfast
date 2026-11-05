@@ -4689,7 +4689,19 @@ pub fn virtual_collection_cards(
     let width = cell.map_or(track, |(c, w, ..)| {
         (w - c.padding[1] - c.padding[3]).max(1.0)
     });
-    let row_height = cell.map_or(track + text_height, |(.., row)| row);
+    // TIDAL sizes its rows by the card's height to width: a grid a theme
+    // narrows (the cotton candy family's padded grid, 227.6-point cards)
+    // has rows shorter by that share, not by the cards' width alone. With
+    // no theme the cards are 232 wide and the row is the card's text more.
+    let plain = grid == super::plugin_dom::GridBox::plain(room);
+    let row_height = cell.map_or(
+        if plain {
+            track + text_height
+        } else {
+            track * aspect
+        },
+        |(.., row)| row,
+    );
     set_card_width(ui, width);
     let row_count = count.div_ceil(columns);
     // The whole grid, every row (TIDAL's `section` round the cells), for a
