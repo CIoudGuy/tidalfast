@@ -5119,15 +5119,16 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
     // [role=row]` (its 12-point small text: Tidal Tags' own headings there
     // read 12 px).
     let table = keys::list(&list.id);
-    out.push(
-        el(table.clone(), Some(parent), "div")
-            .attr("data-type", "media-table")
-            .test("media-table")
-            .attr("role", "table")
-            .attr("aria-label", "Tracklist")
-            .modules(&["table"])
-            .at(list.rect),
-    );
+    let native = list.id.starts_with("album:");
+    // TIDAL 2.47.0 (captured) labels the box inside an album's media table
+    // `div[aria-label=Tracklist][role=table]`, round the row wrappers.
+    let mut media = el(table.clone(), Some(parent), "div")
+        .attr("data-type", "media-table")
+        .test("media-table");
+    if !native {
+        media = media.attr("role", "table").attr("aria-label", "Tracklist");
+    }
+    out.push(media.modules(&["table"]).at(list.rect));
     // An album's heading row shares the first row's box (TIDAL 2.47.0,
     // captured: `div._tableContainer_ > div > div._nativeRowWrapper_20e35be
     // > div._tableHeader_ + div[data-type=mediaItem]`, the other rows each
@@ -5136,10 +5137,14 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
     // box round the heading and the first row, and its plain variant's
     // `> div > div > div` lines both.
     let header = format!("{table}:header");
-    let native = list.id.starts_with("album:");
     let body = format!("{table}:rows");
     let header_parent = if native {
-        out.push(el(body.clone(), Some(&table), "div").at(list.rect));
+        out.push(
+            el(body.clone(), Some(&table), "div")
+                .attr("role", "table")
+                .attr("aria-label", "Tracklist")
+                .at(list.rect),
+        );
         let first = keys::row_cell(&list.id, 0, "slot");
         let row0 = list.rows.iter().find(|r| r.index == 0).and_then(|r| r.rect);
         let rect = match (list.header_rect, row0) {

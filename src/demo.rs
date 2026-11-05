@@ -11484,7 +11484,14 @@ mod tests {
             };
             checks.push((
                 format!("the {kind} table is [aria-label=Tracklist], its header row is not"),
-                node(&table).is_some_and(|n| attr(&n, "aria-label") == Some("Tracklist"))
+                // An album's label is on the box inside its media table
+                // (TIDAL 2.47.0, captured).
+                node(&if sortable {
+                    table.clone()
+                } else {
+                    format!("{table}:rows")
+                })
+                .is_some_and(|n| attr(&n, "aria-label") == Some("Tracklist"))
                     && node(&format!("{table}:header"))
                         .is_some_and(|n| attr(&n, "aria-label").is_none()),
             ));

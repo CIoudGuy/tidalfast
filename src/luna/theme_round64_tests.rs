@@ -86,3 +86,30 @@ fn a_border_width_is_whole_device_pixels() {
     );
     assert_eq!(thin, one, "a 1.4-point border is one pixel, as 1px");
 }
+
+/// TIDAL 2.47.0 labels the box inside an album's media table, not the
+/// table itself, `div[aria-label=Tracklist][role=table]`
+/// (`div._tableContainer_[data-test=media-table] > div[role=table] >
+/// div._nativeRowWrapper_`): a theme's `[data-test="media-table"] >
+/// [role="table"] > div` reaches the row wrappers there. Tidalfast had the
+/// role on the media table, so the rule found nothing.
+#[test]
+fn an_albums_tracklist_role_is_inside_its_media_table() {
+    let frame = super::dom_anchors::sample_frame();
+    let list = frame.lists[0].id.clone();
+    assert!(list.starts_with("album:"), "{list}");
+    let css = r#"/* {"name": "Tracklist role"} */
+[data-test="media-table"] > [role="table"][aria-label="Tracklist"] > div { border: 1px solid rgb(7, 8, 9) !important; }
+"#;
+    let o = super::theme_round38_tests::overlay(
+        "tracklist-role.css",
+        css,
+        &frame,
+        &keys::row_cell(&list, 1, "slot"),
+    );
+    crate::ui::plugin_dom::test_overlay(Some((*o).clone()));
+    let ink = egui::Color32::from_rgb(7, 8, 9);
+    let second = crate::ui::widgets::row_wrapper_borders(&list, 1);
+    crate::ui::plugin_dom::test_overlay(None);
+    assert!(second.contains(&([1.0; 4], ink, 0.0, true)), "{second:?}");
+}
