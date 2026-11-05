@@ -1793,9 +1793,27 @@ fn track_row_contents(
         // `add-to-favorites-button`, `mt-index-col`).
         let saved = app.is_saved(row.item.uri());
         let number = row.numbered.then(|| row.number.unwrap_or(row.index + 1));
-        super::plugin_dom::row(ui, list, row.index, rect, |r| {
+        // A theme's borders on the boxes round the row take their room
+        // inside `rect`, as in TIDAL: the row is the box within them.
+        let walls = row_wrapper_borders(list, row.index);
+        let inset = |r: Rect, slot: bool| {
+            walls.iter().filter(|w| w.3 == slot).fold(r, |r, (s, ..)| {
+                Rect::from_min_max(
+                    pos2(r.left() + s[3], r.top() + s[0]),
+                    pos2(r.right() - s[1], r.bottom() - s[2]),
+                )
+            })
+        };
+        let inner = inset(rect, true);
+        let inside = inset(inner, false);
+        let row_rect = if walls.is_empty() { rect } else { inside };
+        super::plugin_dom::row(ui, list, row.index, row_rect, |r| {
             super::plugin_dom::fill_row(r, row.item, row.picked, is_current);
-            r.title_rect = super::plugin_dom::rect(rect);
+            r.title_rect = super::plugin_dom::rect(row_rect);
+            if !walls.is_empty() {
+                r.wrapper_rects =
+                    Some([rect, inner].map(|b| [b.left(), b.top(), b.width(), b.height()]));
+            }
             r.saved = saved;
             r.number = number;
         });

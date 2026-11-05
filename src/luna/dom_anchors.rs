@@ -2266,6 +2266,11 @@ pub struct TrackRow {
     pub explicit: bool,
     /// Where the row's "…", add to playlist and heart buttons are drawn.
     pub buttons: [Option<Rect>; 3],
+    /// The boxes TIDAL holds the row in, when a theme's border makes them
+    /// larger than the row (`div._nativeRowWrapper_` round
+    /// `div[data-type=mediaItem]` round `div._tableRow_`): the outer box
+    /// and the one inside it. `None` where they are the row's own rect.
+    pub wrapper_rects: Option<[Rect; 2]>,
 }
 
 /// One track table; only the rows on screen.
@@ -5146,7 +5151,11 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
                 .at(list.rect),
         );
         let first = keys::row_cell(&list.id, 0, "slot");
-        let row0 = list.rows.iter().find(|r| r.index == 0).and_then(|r| r.rect);
+        let row0 = list
+            .rows
+            .iter()
+            .find(|r| r.index == 0)
+            .and_then(|r| r.wrapper_rects.map(|[slot, _]| slot).or(r.rect));
         let rect = match (list.header_rect, row0) {
             (Some(h), Some(r)) => Some(union(h, r)),
             (h, r) => h.or(r),
@@ -5279,9 +5288,12 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
         }
         // An album's first row's wrapper holds the heading too (above).
         if !(native && row.index == 0) {
-            out.push(wrapper.at(row.rect));
+            out.push(wrapper.at(row.wrapper_rects.map(|[slot, _]| slot).or(row.rect)));
         }
-        out.push(item.attr("draggable", "true").at(row.rect));
+        out.push(
+            item.attr("draggable", "true")
+                .at(row.wrapper_rects.map(|[_, inner]| inner).or(row.rect)),
+        );
         track_row(out, &inner, &list.id, row);
     }
 }

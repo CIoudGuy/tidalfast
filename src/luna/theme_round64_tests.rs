@@ -192,3 +192,32 @@ fn a_hovered_play_pill_takes_tidals_hover_rule_under_a_theme() {
         (Some(green), Some(green))
     );
 }
+
+/// A theme's border on the box TIDAL holds an album's row in takes its
+/// room inside that box: TIDAL 2.47.0 under Abyss Neptune macOS's
+/// `[data-test="media-table"] > div > div { border: 1px solid }` has each
+/// `div._nativeRowWrapper_` 50 high and its `div[data-type=mediaItem]` and
+/// `div._tableRow_` 48, one point in. Tidalfast gave all three the 50-point
+/// box, so a plugin measuring a row read the border as part of it.
+#[test]
+fn a_bordered_rows_box_holds_the_row_inside_its_border() {
+    let slot_key = keys::row_cell("album:alb0", 1, "slot");
+    let css = r#"/* {"name": "Row boxes"} */
+[data-test="media-table"] > div > div { border: 1px solid rgb(7, 8, 9) !important; }
+"#;
+    let (ctx, mut app, o, _) = themed_album("row-boxes.css", css, &slot_key);
+    let boxes = r41::boxes(&r41::drawn(&ctx, &mut app, o));
+    let at = |part: &str| {
+        let key = if part.is_empty() {
+            super::dom_anchors::keys::row("album:alb0", 1)
+        } else {
+            keys::row_cell("album:alb0", 1, part)
+        };
+        *boxes.get(&key).unwrap_or_else(|| panic!("{key}"))
+    };
+    let slot = at("slot");
+    assert_eq!(slot[3], 50.0, "the box with its border: {slot:?}");
+    let inside = [slot[0] + 1.0, slot[1] + 1.0, slot[2] - 2.0, 48.0];
+    assert_eq!(at("inner"), inside);
+    assert_eq!(at(""), inside);
+}

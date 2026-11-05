@@ -109,7 +109,10 @@ fn an_albums_heading_shares_the_first_rows_box() {
             .expect("the first row's wrapper")
     };
     let slot_key = keys::row_cell("album:alb0", 0, "slot");
-    let (ctx, mut app, o, boxes) = themed_album("joined-heading.css", css, &slot_key);
+    let (ctx, mut app, o, _) = themed_album("joined-heading.css", css, &slot_key);
+    // Drawn again: the rows take the border's room from the frame after it
+    // is first seen.
+    let boxes = r41::boxes(&r41::drawn(&ctx, &mut app, o.clone()));
     let slot = first_slot(&boxes);
     let first = boxes
         .iter()
@@ -121,9 +124,10 @@ fn an_albums_heading_shares_the_first_rows_box() {
         "the box takes the heading: {slot:?} {first:?}"
     );
     let x = first[0] + first[2] / 2.0;
-    // Pixel centres: just inside the first row's top, and its last pixel
-    // row (the row is 48 high inside its box's two 1-point borders).
-    let points = [[x, first[1] + 0.5], [x, first[1] + first[3] + 2.0 - 0.5]];
+    // Pixel centres: just above the first row, where the heading meets it,
+    // and just under it, the box's foot (the row is 48 high inside its
+    // box's 1-point borders).
+    let points = [[x, first[1] - 0.5], [x, first[1] + first[3] + 0.5]];
     let got = r41::painted_at(&ctx, &mut app, o, &points);
     assert_ne!(got[0], ink, "no line where the heading meets the first row");
     assert_eq!(got[1], ink, "the box's foot under the first row");
