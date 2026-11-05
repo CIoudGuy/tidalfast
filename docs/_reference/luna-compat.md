@@ -3827,6 +3827,67 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 62 (the title bar's shadow, TIDAL's sidebar divider, collection rows by the card's shape, 2026-11-05)
+
+Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
+TIDAL, with the demo's own cover in TIDAL's header art box as in round 56.
+
+- **A theme's title bar shadow falls over the window under it.** TIDAL's
+  title bar (`div._bar_5b9ac59`) has `z-index: 1000` in its main
+  container's column, so a shadow a theme gives it lies over the sidebar
+  and the page. Meteor Night's glass rule for `[class^="_bar_"]` gives it
+  `0 8px 32px rgba(0, 0, 0, .25)`: the top 50 points of the page, the
+  playlist's header art among them, are darker in TIDAL. Tidalfast drew no
+  shadow for the bar. It now casts the bar's outer shadow from its own
+  title bar where that shows, else from TIDAL's 30-point bar just above
+  the window, whose place the system's title bar takes. Not in full
+  screen or on macOS. Test:
+  `a_themes_title_bar_shadow_falls_over_the_window_under_it`.
+- **The sidebar divider is TIDAL's own under a theme.** TIDAL draws it as
+  `._sidebarWrapper_2f256ce::after { background:
+  var(--market-core-divider-20-dark-mode-color) }`, `#ffffff14` on its
+  dark-mode root, which a theme's palette does not reach. Tidalfast drew
+  the themed palette's outline (Solo v2's 38 points where TIDAL shows 20).
+  The theme's own token colours it where it sets one. A right border a
+  theme gives the navigation `aside` (the Catppuccin flavours'
+  `[aria-label="Navigation sidebar"] { border-right }`) now lies under
+  the divider, as in TIDAL. Tests:
+  `the_sidebar_divider_is_tidals_own_under_a_theme`,
+  `the_navigations_own_border_lies_under_the_sidebar_divider`.
+- **A narrowed collection grid keeps the cards' row proportion.** TIDAL
+  sizes My Collection's rows by the card's height to width (334.1 for a
+  232-point card, 327.8 for the cotton candy family's 227.6-point cards
+  in their padded grid). Tidalfast added the card's text height to the
+  narrower card, about 2 points a row too tall, so the rows below drifted
+  down. With no theme nothing changes. Test:
+  `a_narrowed_collection_grids_rows_keep_the_cards_proportion`.
+- **Checker only:** the style report's border parser now reads `em`
+  (the element's own font size) and the `thin`, `medium` and `thick`
+  widths. It took `.14em solid` as the 3-point default before.
+
+Numbers against the round's base (round 61's final), all 55 themes: with
+the cover laid in the header art box, dark 0.91 % -> 0.88 % of 362
+million, no theme 0.55 % as it was. Meteor Night 1.76 % -> 1.42 % (its
+playlist 2.25 % -> 1.25 %), Solo v2 0.52 % -> 0.46 % (its collection
+page 0.73 % -> 0.64 %), Cotton Candy Nights Single 1.30 % -> 1.19 %, the
+cotton candy family's collection pages lower (Cotton Candy Nights 1.19 %
+-> 0.89 %, Pop Rocks 1.41 % -> 1.10 %, Astronaut Ice Cream 1.91 % ->
+1.61 %), Synthwave '77 0.68 % -> 0.62 %, Tidal AMOLED 0.64 % -> 0.59 %.
+Nothing worse. Catppuccin Mocha Blue as it was (0.92 %). The checker as
+it was: dark 0.90 % -> 0.87 %. Style items 146 as they were with the old
+border parser, 140 with the new one (Cotton Candy Nights Single 31 ->
+25). Hover 1.11 % and Tidal Light 0.67 % as they were.
+
+Looked at, not changed: Catppuccin Mocha Blue's collection page moved by
+cover pictures the checker's replay cannot show, seen through its frosted
+player bar (the cells under it changed in round 61). Black Glow's top
+rows differ from run to run in the replay (its animated glow).
+Still open: Chromium floors border widths to whole device pixels (Cotton
+Candy Nights Single's `.14em` thumbnail border is 1 point in TIDAL, 1.96
+in Tidalfast; it depends on the screen's scale). TIDAL's grey scrollbar
+thumb in the no-theme interface is left as it is. The no-theme residue
+is as round 59 left it.
+
 ### Round 61 (TIDAL's body under a cleared page, Oklab gradients, collection cells, the header art's own corners, 2026-11-05)
 
 Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
