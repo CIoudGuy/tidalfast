@@ -3265,12 +3265,20 @@ fn pixel_cover(strip: Rect, along_y: bool, ppp: f32) -> Vec<(Rect, f32)> {
 /// A border of `sides` (top, right, bottom, left) round `rect`: one stroke
 /// with `radius` corners when the sides match, else a line on each side
 /// that has one.
-fn paint_border(painter: &egui::Painter, rect: Rect, sides: [f32; 4], color: Color32, radius: f32) {
+pub(crate) fn paint_border(
+    painter: &egui::Painter,
+    rect: Rect,
+    sides: [f32; 4],
+    color: Color32,
+    radius: f32,
+) {
     let [top, right, bottom, left] = sides;
     if sides.iter().all(|w| (w - top).abs() < 0.01) {
         if top > 0.0 {
+            // `Inside` lays the stroke within `rect`, as CSS lays a
+            // border within its box.
             painter.rect_stroke(
-                rect.shrink(top / 2.0),
+                rect,
                 radius,
                 egui::Stroke::new(top, color),
                 egui::StrokeKind::Inside,
