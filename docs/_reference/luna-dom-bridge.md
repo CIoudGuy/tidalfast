@@ -1405,6 +1405,14 @@ once the taskbar is clicked).
   within the frame), so the app does nothing, as TIDAL's handler never
   runs. A document's bubbling listener runs after TIDAL's handler, so it
   makes no click wait.
+- Plugin round 50: a left click no widget sent goes to the element under
+  the pointer when a `click` listener there or on the document hears it,
+  and the release-and-wait path takes the deepest app element laid out
+  under the resting pointer when no `host_clicks` widget is hovered.
+  Document `pointerdown` / `pointerup` go with `mousedown` / `mouseup`,
+  the pointer event first. The open Collection flyout is a
+  `float_host(COLLECTION_SUBMENU)`, so the element under the pointer
+  there is its page link, not the page beneath.
 
 ### Plugin round 9 (2026-10-24)
 
