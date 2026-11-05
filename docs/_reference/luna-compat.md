@@ -1661,6 +1661,24 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 45 (2026-11-05).**
+  - Sweep: 49 of 59 at 100 %, mean 96 %, pooled 68 %, every row as
+    round 44 (uwu-ifier's item count varies with its random words).
+  - Stores: no new or changed plugin since round 44. Store sweep test:
+    93 plugins, every verdict as round 44; the ten partials come from
+    the test's surroundings (no mpv, no Last.fm, the made-up host's
+    answers, a `data:` page's storage refused as in Chromium) or the
+    plugin's own code (3d-cover drops a depth job when its model
+    changes).
+  - Fixed: a hi-res (DASH) download is remuxed to a standard MP4 and
+    tagged as TidaLuna's `finalizeDashDownload` does (sample tables,
+    the encoder delay as an edit list, node-taglib-sharp's MP4 tags,
+    ReplayGain included), and `fileExtension` answers `m4a` for it;
+    the file was the stream's fragments, untagged (`mp4::tests`,
+    `plugin_round45_tests`).
+  - Fixed: `MediaItem.download` leaves a file already there and
+    downloads nothing, as upstream; it downloaded the song again and
+    wrote over the file (`plugin_round45_tests`).
 - **Plugin round 44 (2026-11-05).**
   - Sweep: 49 of 59 at 100 %, mean 96 %, pooled 68 %, every row as
     round 43.
