@@ -448,6 +448,12 @@
 			themedTidal = new CSSStyleSheet();
 			themedTidal.replaceSync(
 				":is(._container_cb5cbe4 ._searchFieldWithPopover_267e090) .searchFieldWithinSearchFieldWithPopover { backdrop-filter: var(--frosted-glass-nav-blur, blur(20px) saturate(180%)); background: var(--frosted-glass-floating-surface, #282828bf); }\n" +
+					// The header pills' hover fill (TIDAL 2.47.0's `._primary_1d16h_6:not(
+					// ._disabledFunctionally_1d16h_1):hover`, its dark-mode tokens): a
+					// theme's lighter fill for the pill gives way to it while the pointer
+					// is over the pill, an `!important` one (Catppuccin's) stays.
+					"._primary_1d16h_6:not(._disabledFunctionally_1d16h_1):hover { background-color: var(--market-button-normal-variant-primary-rank-hover-state-background-color, rgba(255, 255, 255, 0.35)); }\n" +
+					"._secondary_1d16h_7:not(._disabledFunctionally_1d16h_1):hover { background-color: var(--market-button-normal-variant-secondary-rank-hover-state-background-color, rgba(255, 255, 255, 0.15)); }\n" +
 					// A caption's own colour token (TIDAL 2.47.0's `[data-wave-color=
 					// "textDefault"]` rule): a theme's text token colours it over the
 					// button's colour it would inherit (the Cotton Candy Nights family's

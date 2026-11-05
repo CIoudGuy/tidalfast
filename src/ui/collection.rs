@@ -1649,22 +1649,12 @@ pub(super) fn header_pill_width(
     let rect = Rect::from_center_size(rect.center(), rect.size() * scale);
     let (fill, ink) = native_pill(palette, primary, hovered);
     // A theme that styles TIDAL's header pills (`_marketButton_`) paints
-    // them; hover keeps TIDAL's slight change of fill.
+    // them. Their hover fill is the cascade's: under a theme TIDAL's own
+    // `:hover` rule joins it (css.js `themedTidalSheet`), which a theme's
+    // lighter fill loses to and an `!important` one beats, as in TIDAL.
     let themed = super::plugin_dom::header_pill(primary);
     let (fill, ink) = match themed {
-        Some(t) => (
-            t.fill.map_or(fill, |c| {
-                let dim = |v: u8| (f32::from(v) * 0.85) as u8;
-                let darker = egui::Color32::from_rgba_premultiplied(
-                    dim(c.r()),
-                    dim(c.g()),
-                    dim(c.b()),
-                    c.a(),
-                );
-                crate::motion::blend(c, darker, hovered)
-            }),
-            t.ink.unwrap_or(ink),
-        ),
+        Some(t) => (t.fill.unwrap_or(fill), t.ink.unwrap_or(ink)),
         None => (fill, ink),
     };
     let fill = if ui.is_enabled() {
@@ -1782,12 +1772,16 @@ pub(crate) fn native_pill(
     hovered: f32,
 ) -> (egui::Color32, egui::Color32) {
     if primary {
+        // Under a theme, TIDAL 2.47.0's hover fill: its dark-mode
+        // `--market-button-normal-variant-primary-rank-hover-state-
+        // background-color`, white at 35 %. With no theme, Tidalfast's own.
+        let over = if palette.themed {
+            egui::Color32::from_white_alpha(89)
+        } else {
+            egui::Color32::from_gray(0xd9)
+        };
         (
-            crate::motion::blend(
-                egui::Color32::WHITE,
-                egui::Color32::from_gray(0xd9),
-                hovered,
-            ),
+            crate::motion::blend(egui::Color32::WHITE, over, hovered),
             egui::Color32::from_rgb(0x10, 0x10, 0x10),
         )
     } else {

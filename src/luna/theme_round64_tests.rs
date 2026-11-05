@@ -113,3 +113,82 @@ fn an_albums_tracklist_role_is_inside_its_media_table() {
     crate::ui::plugin_dom::test_overlay(None);
     assert!(second.contains(&([1.0; 4], ink, 0.0, true)), "{second:?}");
 }
+
+/// Under a theme, TIDAL 2.47.0's own `:hover` rule for its Play pill
+/// (`._primary_1d16h_6:not(._disabledFunctionally_1d16h_1):hover {
+/// background-color: <hover token> }`, white at 35 % in dark mode) beats a
+/// theme's lighter fill for the pill, while an `!important` one stays
+/// (Catppuccin Mocha Blue's blue Play stays blue under the pointer).
+/// Tidalfast darkened the theme's fill by 15 % instead, and drew its own
+/// near-white hover where the theme left the pill alone.
+#[test]
+fn a_hovered_play_pill_takes_tidals_hover_rule_under_a_theme() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::dom::{DomEvent, DomTarget};
+    use super::*;
+    use crate::ui::plugin_dom as pd;
+    let play = keys::PAGE_PLAY;
+    let hovered_fill = |name: &str, css: &str| {
+        let files: Files = Arc::default();
+        files
+            .lock()
+            .unwrap()
+            .insert(format!("/{name}"), css.as_bytes().to_vec());
+        let base = serve(files);
+        let data = temp_dir(name);
+        let luna = Luna::start(config(&data), Arc::new(MockHost::default())).unwrap();
+        luna.install_theme(&format!("{base}/{name}"));
+        let tree = super::dom_anchors::build(&super::dom_anchors::sample_frame());
+        let wait = |want: &dyn Fn(&DomOverlay) -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                luna.sync_dom(tree.clone());
+                luna.sync(Duration::from_secs(5));
+                let o = luna.dom_overlay();
+                if o.css_bytes > 0 && want(&o) {
+                    return o;
+                }
+                assert!(Instant::now() < end, "the overlay never got there");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        let idle = wait(&|o| o.hosts.contains_key(play));
+        pd::test_overlay(Some((*idle).clone()));
+        let before = pd::header_pill(true).and_then(|p| p.fill);
+        luna.dom_event(DomEvent {
+            target: DomTarget::Host(play.to_string()),
+            kind: "hover".into(),
+            data: serde_json::Value::Null,
+        });
+        let start = Instant::now();
+        let mut after = before;
+        while start.elapsed() < Duration::from_secs(5) {
+            let o = wait(&|_| true);
+            pd::test_overlay(Some((*o).clone()));
+            after = pd::header_pill(true).and_then(|p| p.fill);
+            if after != before {
+                break;
+            }
+        }
+        pd::test_overlay(None);
+        luna.shutdown();
+        (before, after)
+    };
+    let green = egui::Color32::from_rgb(10, 200, 30);
+    let light = r#"/* {"name": "Light pill"} */
+[data-test="play-all"] { background-color: rgb(10, 200, 30); }
+"#;
+    assert_eq!(
+        hovered_fill("light-pill.css", light),
+        (Some(green), Some(egui::Color32::from_white_alpha(89)))
+    );
+    let important = r#"/* {"name": "Important pill"} */
+[class*="marketButton"] { background-color: rgb(10, 200, 30) !important; }
+"#;
+    assert_eq!(
+        hovered_fill("important-pill.css", important),
+        (Some(green), Some(green))
+    );
+}
