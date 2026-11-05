@@ -446,41 +446,59 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
             kind: "track".into(),
             ids: ids(&payload["mediaItemIds"]),
         }),
+        // TIDAL's saga (`handleFavoriteMultiple`): every item becomes a
+        // favourite when that is forced or any of them is not one yet,
+        // otherwise every item stops being one; each keeps its own kind.
         "content/TOGGLE_FAVORITE_ITEMS" => {
-            let items = payload["items"].as_array().cloned().unwrap_or_default();
-            let mut add = Vec::new();
-            let mut remove = Vec::new();
-            for it in &items {
-                let id = ids(&json!([it]))
-                    .pop()
-                    .or_else(|| ids(&json!([it["item"]])).pop());
-                let Some(id) = id else { continue };
-                if snap.favorite_tracks.contains(&id)
-                    && payload["forceFavorite"].as_bool() != Some(true)
-                {
-                    remove.push(id);
-                } else {
-                    add.push(id);
+            let items: Vec<(String, String)> = payload["items"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|it| {
+                            let id = ids(&json!([it]))
+                                .pop()
+                                .or_else(|| ids(&json!([it["item"]])).pop())?;
+                            let kind = it["itemType"]
+                                .as_str()
+                                .or_else(|| it["type"].as_str())
+                                .unwrap_or("track")
+                                .to_ascii_lowercase();
+                            Some((kind, id))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if items.is_empty() {
+                return Ignored;
+            }
+            let held = |kind: &str, id: &str| match kind {
+                "track" => snap.favorite_tracks.iter().any(|f| f == id),
+                "album" => snap.favorite_albums.iter().any(|f| f == id),
+                "artist" => snap.favorite_artists.iter().any(|f| f == id),
+                "playlist" => snap.favorite_playlists.iter().any(|f| f == id),
+                _ => false,
+            };
+            let add = payload["forceFavorite"].as_bool() == Some(true)
+                || items.iter().any(|(kind, id)| !held(kind, id));
+            let mut kinds: Vec<(String, Vec<String>)> = Vec::new();
+            for (kind, id) in items {
+                match kinds.iter_mut().find(|(k, _)| *k == kind) {
+                    Some((_, list)) => list.push(id),
+                    None => kinds.push((kind, vec![id])),
                 }
             }
-            let mut cmds = Vec::new();
-            if !add.is_empty() {
-                cmds.push(C::AddFavorites {
-                    kind: "track".into(),
-                    ids: add,
-                });
-            }
-            if !remove.is_empty() {
-                cmds.push(C::RemoveFavorites {
-                    kind: "track".into(),
-                    ids: remove,
-                });
-            }
-            if cmds.is_empty() {
-                Ignored
-            } else {
-                Commands(cmds)
-            }
+            Commands(
+                kinds
+                    .into_iter()
+                    .map(|(kind, ids)| {
+                        if add {
+                            C::AddFavorites { kind, ids }
+                        } else {
+                            C::RemoveFavorites { kind, ids }
+                        }
+                    })
+                    .collect(),
+            )
         }
         "content/ADD_MEDIA_ITEMS_TO_PLAYLIST" => {
             match payload.get("playlistUUID").and_then(Value::as_str) {

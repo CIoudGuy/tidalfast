@@ -2603,3 +2603,49 @@ say(JSON.stringify([a.n, b.n, c.n, d.n, typeof lib.TidalApi.queryArgs()]));
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `content/TOGGLE_FAVORITE_ITEMS` as TIDAL's saga runs it: every item
+/// becomes a favourite when any is not one yet (or when it is forced), else
+/// every item stops being one, and an album stays an album.
+#[test]
+fn a_favourite_toggle_keeps_each_items_kind_and_turns_them_together() {
+    let snap = PlaybackSnapshot {
+        favorite_tracks: std::sync::Arc::new(vec!["3".into()]),
+        favorite_albums: std::sync::Arc::new(vec!["7".into()]),
+        ..Default::default()
+    };
+    let (luna, host, dir) = start(
+        r#"
+const t = lib.redux.actions["content/TOGGLE_FAVORITE_ITEMS"];
+t({ from: "heart", items: [{ itemId: 7, itemType: "album" }] });
+t({ from: "contextMenu", items: [{ itemId: 3, itemType: "track" }, { itemId: 4, itemType: "track" }] });
+t({ from: "heart", items: [{ itemId: 3, itemType: "track" }], forceFavorite: true });
+t({ from: "heart", items: [{ itemId: 9, itemType: "artist" }] });
+"#,
+        snap,
+    );
+    host.wait(&luna, "all commands", |h| h.commands().len() >= 4);
+    assert_eq!(
+        host.commands(),
+        vec![
+            HostCommand::RemoveFavorites {
+                kind: "album".into(),
+                ids: vec!["7".into()]
+            },
+            HostCommand::AddFavorites {
+                kind: "track".into(),
+                ids: vec!["3".into(), "4".into()]
+            },
+            HostCommand::AddFavorites {
+                kind: "track".into(),
+                ids: vec!["3".into()]
+            },
+            HostCommand::AddFavorites {
+                kind: "artist".into(),
+                ids: vec!["9".into()]
+            },
+        ]
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
