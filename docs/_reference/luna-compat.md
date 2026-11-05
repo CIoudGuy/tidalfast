@@ -1661,6 +1661,31 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 49 (2026-11-05).**
+  - Stores: no new or changed plugin since round 48 (25 stores, 84
+    plugins). No runtime change, so no sweep this round.
+  - TidaLuna's own pages, compared with TidaLuna 1.20.2-beta's
+    `@luna/ui` sources (from its source maps): the settings components
+    (`LunaSetting`, `LunaSwitchSetting`, `LunaNumberSetting`,
+    `LunaTextSetting`, `LunaSecureTextSetting`, `LunaSelectSetting`,
+    `LunaButtonSetting`, `LunaSettings`), the plugin card (switch,
+    reload, live reload, hide settings, uninstall, `[DEV]`, load error)
+    and Install from URL behave as upstream; no generic difference
+    found. Known and kept: a text setting reports its value when the
+    field loses focus, not on every key; the Plugin Store tab is
+    Tidalfast's own page (shelves, sort, cards with buttons) where
+    TidaLuna lists each store's plugins as cards a click installs or
+    uninstalls, and a default store the user removed stays removed
+    (TidaLuna adds it back on the next start). Changing either would be
+    a redesign, not done.
+  - Tests: `use_tests::fetches_and_sockets_stop_with_the_plugin` took
+    300 ms without change as settled, so a fetch on its way at disable
+    that answered later failed it under load. It now waits until every
+    fetch the plugin started has ended and the server holds no
+    connection, and holds one fetch's answer past the disable every
+    run. `demo::tests::a_left_click_a_plugin_stops_does_nothing_in_the_app`:
+    not reproduced (100 runs under load, seven parallel demo runs, two
+    full runs); cause not found, test unchanged.
 - **Plugin round 48 (2026-11-05).**
   - Sweep: 49 of 59 at 100 %, mean 96 %, pooled 68 %, every row as
     round 47 but radiant-lyrics (86 % to 83 %: its lyrics service sent
