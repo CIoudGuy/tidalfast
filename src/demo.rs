@@ -12546,6 +12546,82 @@ mod tests {
         }
     }
 
+    /// A plugin that hides TIDAL's credits box and puts its own panel after
+    /// it (TidalEQ's tabs) has its panel drawn in the open tab, without the
+    /// credits under it.
+    #[test]
+    fn a_plugin_panel_takes_the_place_of_the_credits_it_hid() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Injected, Position, Style, VNode};
+        use crate::luna::dom_anchors::keys;
+        let mut overlay = DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: keys::NP_PANEL_CONTENT.into(),
+                position: Position::Append,
+                nodes: vec![VNode {
+                    id: 1,
+                    tag: "div".into(),
+                    children: vec![VNode {
+                        id: 2,
+                        tag: "#text".into(),
+                        text: Some("Equalizer panel".into()),
+                        ..VNode::default()
+                    }],
+                    ..VNode::default()
+                }],
+            }],
+            ..DomOverlay::default()
+        };
+        overlay.hosts.insert(
+            keys::NP_CREDITS.into(),
+            HostOverride {
+                style: Style {
+                    display: Some("none".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        let (ctx, mut app) = accessible_app("np-credits-panel");
+        apply_flags(&mut app, Some("home"), Some("playing-local"));
+        app.local.playback = crate::player::Playback::Paused;
+        app.now_playing_view = true;
+        app.now_playing_tab = Some(crate::model::NowPlayingTab::Credits);
+        app.credits_uri = app.now_playing().map(|now| now.uri);
+        app.credits = Loadable::Loaded(sample_credits());
+        crate::ui::plugin_dom::test_overlay(Some(overlay));
+        let mut shapes = Vec::new();
+        for _ in 0..5 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::show(&mut app, ui));
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        crate::ui::plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        let texts: Vec<String> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Equalizer panel")),
+            "the plugin's panel is drawn: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Producer"),
+            "the hidden credits are not: {texts:?}"
+        );
+    }
+
     /// radiant-lyrics' sparkle in the open Lyrics tab is `#1e1e1e` on the
     /// tab's white pill. It was read against the dark window, made white
     /// to stay readable there, and vanished into the white pill: it is

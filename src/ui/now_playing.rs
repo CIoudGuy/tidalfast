@@ -761,6 +761,30 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
         );
         return;
     }
+    // Luna: TIDAL's credits box is in the page; a plugin that hides it
+    // (TidalEQ's tabs) shows what it put after it in its place.
+    if super::plugin_dom::on() {
+        use crate::luna::dom::Position;
+        use crate::luna::dom_anchors::keys::{NP_CREDITS, NP_PANEL_CONTENT};
+        let column = ui.max_rect();
+        super::plugin_dom::note(|f| {
+            if let Some(np) = f.now_playing.as_mut() {
+                np.credits_rect = super::plugin_dom::rect(column);
+            }
+        });
+        if !super::plugin_dom::hidden(NP_CREDITS) {
+            credits_list(app, ui, &groups);
+        }
+        // After the box, which is the panel's last child: an append to it.
+        super::plugin_slots::column(ui, NP_CREDITS, Position::After);
+        super::plugin_slots::column(ui, NP_PANEL_CONTENT, Position::Append);
+    } else {
+        credits_list(app, ui, &groups);
+    }
+}
+
+/// The credits' roles and names, in the middle of the column.
+fn credits_list(app: &mut App, ui: &mut egui::Ui, groups: &[(String, Vec<ArtistRef>)]) {
     // A role, its names and the 22 before the next: 64 apart in TIDAL.
     let pitch = 64.0;
     let block = groups.len() as f32 * pitch - 22.0;
@@ -774,7 +798,7 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(((room - block) / 2.0 - 40.0).max(0.0));
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.spacing_mut().interact_size.y = 18.0;
-            for (role, people) in &groups {
+            for (role, people) in groups {
                 theme::text(ui, role, theme::bold(14.0), Color32::WHITE);
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {

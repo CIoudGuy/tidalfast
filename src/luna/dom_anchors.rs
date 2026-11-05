@@ -386,6 +386,16 @@ pub mod keys {
     pub const NP_ARTWORK_TILT: &str = "now-playing-artwork-tilt";
     pub const NP_ARTWORK_IMG: &str = "now-playing-artwork-img";
     pub const NP_ARTWORK_GLARE: &str = "now-playing-artwork-glare";
+    /// The open credits tab as TIDAL 2.47.0 has it: `div._panelWrapper_
+    /// ._panelWrapperActive_ > div._panelContent_ > div._container_
+    /// [data-test=now-playing-credits] > div._scrollArea_ > div._creditsList_`.
+    /// TidalEQ's tabs open the credits, hide this box and put their own
+    /// panel after it.
+    pub const NP_PANEL: &str = "now-playing-panel";
+    pub const NP_PANEL_CONTENT: &str = "now-playing-panel-content";
+    pub const NP_CREDITS: &str = "now-playing-credits";
+    pub const NP_CREDITS_SCROLL: &str = "now-playing-credits-scroll";
+    pub const NP_CREDITS_LIST: &str = "now-playing-credits-list";
     pub const LYRICS_CONTAINER: &str = "lyrics-container";
     pub const LYRICS: &str = "lyrics";
     /// The scroll area's viewport in [`LYRICS`] (TIDAL 2.46.0's
@@ -2376,6 +2386,9 @@ pub struct NowPlaying {
     pub video: bool,
     /// Lyrics shown (`None`: another tab or none).
     pub lyrics_rect: Option<Rect>,
+    /// The credits tab shown with credits in it (`None`: another tab, or
+    /// none to show, where TIDAL draws no box).
+    pub credits_rect: Option<Rect>,
     /// The lyrics' scroll position and content height: the lyrics box
     /// (`[data-test=now-playing-lyrics]`) is the scroll container plugins
     /// that place the sung line themselves scroll.
@@ -6688,6 +6701,34 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
             .modules(&["footer"])
             .at(np.footer_rect),
     );
+    if np.credits_rect.is_some() {
+        out.push(
+            el(NP_PANEL, Some(NP_CONTENT), "div")
+                .class("_panelWrapper_5734a06 _panelWrapperActive_404b577")
+                .at(np.credits_rect),
+        );
+        out.push(
+            el(NP_PANEL_CONTENT, Some(NP_PANEL), "div")
+                .class("_panelContent_912639b")
+                .at(np.credits_rect),
+        );
+        out.push(
+            el(NP_CREDITS, Some(NP_PANEL_CONTENT), "div")
+                .class("_container_217add2")
+                .test("now-playing-credits")
+                .at(np.credits_rect),
+        );
+        out.push(
+            el(NP_CREDITS_SCROLL, Some(NP_CREDITS), "div")
+                .class("_scrollArea_1b4c081")
+                .at(np.credits_rect),
+        );
+        out.push(
+            el(NP_CREDITS_LIST, Some(NP_CREDITS_SCROLL), "div")
+                .class("_creditsList_7124af4")
+                .at(np.credits_rect),
+        );
+    }
     if np.lyrics_rect.is_none() && np.lines.is_empty() {
         return;
     }

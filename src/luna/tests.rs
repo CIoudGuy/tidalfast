@@ -51,6 +51,8 @@ mod plugin_round43_tests;
 mod plugin_round44_tests;
 #[path = "plugin_round45_tests.rs"]
 mod plugin_round45_tests;
+#[path = "plugin_round46_tests.rs"]
+mod plugin_round46_tests;
 #[cfg(feature = "demo")]
 #[path = "plugrec_tests.rs"]
 mod plugrec_tests;
