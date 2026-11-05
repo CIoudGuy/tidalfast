@@ -3847,6 +3847,79 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 63 (row boxes, the album's details box and header buttons, the docked bar's glow, blurred spreads, TIDAL's sidebar words, 2026-11-05)
+
+Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
+TIDAL, with the demo's own cover in TIDAL's header art box as in round 56.
+
+- **A box border lies inside its box from the edge.** Tidalfast stroked a
+  theme's border on a track row's boxes half its width further in than
+  CSS lays it, so Abyss Neptune macOS's 1-point lines sat a pixel apart
+  between two rows where TIDAL's touch. Test:
+  `a_box_border_lies_inside_the_box_from_its_edge`.
+- **An album's heading shares its first row's box.** TIDAL 2.47.0 holds
+  the heading row and the first song in one `div._nativeRowWrapper_`, each
+  later song in a wrapper of its own. Tidalfast gave the heading a wrapper
+  of its own, so Abyss Neptune macOS's `[data-test="media-table"] > div >
+  div { border }` boxed it apart from the first row: a line between them
+  and every row 2 points lower than TIDAL's. The anchors now nest the
+  heading in the first row's wrapper and the row draws that box from the
+  heading's top. Test: `an_albums_heading_shares_the_first_rows_box`.
+- **A theme's boxes on the album header's details and buttons.** TIDAL's
+  `div._detailContainer_` holds the title, byline and meta lines;
+  TidalCustomTheme gives it a rounded tile with `padding: 20px` and
+  `max-width: 400px` under `box-sizing: border-box`, and tiles behind the
+  captioned header buttons. Tidalfast painted neither. The details now sit
+  in the theme's box, moved in by its padding and held to its
+  `max-width` (`box-sizing` is read now), and a theme's box on a header
+  button is painted under it. Tests:
+  `a_themes_box_round_an_albums_details_holds_them`,
+  `a_themes_details_box_keeps_to_its_max_width`,
+  `a_themes_box_on_a_header_button_is_painted_under_it`.
+- **A docked player bar's shadow falls over the page above.** TIDAL's bar
+  is fixed over the page, so the astronaut ice cream themes' `0 0 22px
+  5px` glow lights the page above it. Tidalfast drew the docked bar
+  before the page, which covered its shadow. Test:
+  `a_docked_bars_shadow_falls_over_the_page_above_it`.
+- **A box shadow's spread is blurred as CSS blurs it.** CSS blurs the
+  spread box by a Gaussian of half the blur radius, so a `0 0 22px 5px`
+  shadow is about two thirds of its colour at the casting box's edge.
+  Tidalfast drew the whole spread at full strength. Test:
+  `a_shadows_spread_is_blurred_too`.
+- **Idle sidebar rows take TIDAL's text-20 token.** TIDAL colours them
+  with its root's `--market-core-text-20-color`, white at 55 % on its dark
+  root. Sugarcoat darkens only `--market-core-text-10-color`, so TIDAL's
+  rows stay white there; Tidalfast took 55 % of the themed panel's dark
+  words. A theme that sets the token colours the rows, and the selected
+  row takes `--market-core-fill-white-color`. Test:
+  `idle_navigation_rows_take_tidals_text_20_token`.
+
+Numbers against the round's base (round 62's final), all 55 themes: with
+the cover laid in the header art box, dark 0.88 % -> 0.83 % of 362
+million, no theme 0.55 % as it was. Astronaut Ice Cream 1.51 % -> 0.86 %,
+its adaptive variant 1.76 % -> 1.06 %, TidalCustomTheme 1.74 % -> 1.10 %
+(album 2.28 % -> 0.63 %), Abyss Neptune macOS 1.66 % -> 1.31 %, Blueberry
+Lemon Poppyseed Muffin 0.80 % -> 0.77 %. Worse: TidalCustomTheme's
+playlist 1.24 % -> 2.20 %, the checker's data (TIDAL's recorded playlist
+"e2" has no description, the demo's has a long title and one, so the box
+now drawn round them is larger than TIDAL's); Sugarcoat 1.80 % -> 1.81 %
+(its album 2.11 % -> 2.15 %: the pixels above the bar are closer to
+TIDAL's, but the checker's one-pixel slack no longer hides the bar's top
+border row, 1.5 points in Tidalfast where Chromium floors it to 1).
+The checker as it was: dark 0.87 % -> 0.83 %. Style items 140 -> 138
+(Abyss Neptune macOS 12 -> 10). Hover 1.11 % as it was (Sugarcoat 2.36 %
+-> 2.35 %). Tidal Light 0.67 % as it was.
+
+Looked at, not changed: Sugarcoat's and the astronaut themes' row lines
+lie at a fraction of a pixel in TIDAL (2 points antialiased over three
+pixel rows), whole pixels here; where TIDAL's fraction comes from was not
+found. Their dark row titles look heavier here at the same weight.
+Still open: Chromium floors border widths to whole device pixels (the
+bar's 1.5-point top border above, Cotton Candy Nights Single's `.14em`
+thumbnail border); TIDAL 2.47.0 puts `role=table` and the Tracklist label
+on the box inside the media table, not on it. The no-theme residue is as
+round 59 left it.
+
 ### Round 62 (the title bar's shadow, TIDAL's sidebar divider, collection rows by the card's shape, 2026-11-05)
 
 Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
