@@ -569,6 +569,13 @@ pub struct DomOverlay {
     /// the UI reports the element under the pointer (`hover` events).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hover: bool,
+    /// A plugin's `keydown` listener hears a key before the app acts on it
+    /// (one capturing on the window, the document, `html` or `body`, or any
+    /// on `html` or `body`) and may stop it there, as AltPlay takes Space
+    /// while it plays: the UI asks the plugins about a key before acting on
+    /// it, and drops one they stopped.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keys_first: bool,
     /// Plugin elements whose own box a script read (`getBoundingClientRect`
     /// and the like on an element inside another one): the UI reports where
     /// it drew them ([`HostTree::node_rects`]).

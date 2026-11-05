@@ -598,6 +598,45 @@ lib.observe(unloads, "#footerPlayer", (bar) => {
     finish(luna, dir);
 }
 
+/// A document `keydown` listener that captures may stop a key before
+/// TIDAL's shortcuts hear it (AltPlay's Space while it plays): the overlay
+/// says keys wait for the plugins, and the verdict says which key was
+/// stopped. A listener that only bubbles there stops nothing.
+#[test]
+fn a_key_stopped_before_the_document_hears_it_is_cancelled() {
+    let (luna, _host, dir) = start(
+        r##"
+document.addEventListener("keydown", (e) => {
+	if (e.code !== "Space") return;
+	e.preventDefault();
+	e.stopImmediatePropagation();
+}, true);
+document.addEventListener("keydown", (e) => e.stopPropagation());
+R.ready = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    results_until(&luna, &dir, 10, |r| r["ready"] == true);
+    overlay_until(&luna, 10, |o| o.keys_first);
+    let key = |code: &str| {
+        luna.dom_event_verdict(
+            DomEvent {
+                target: DomTarget::Host(String::new()),
+                kind: "keydown".into(),
+                data: json!({ "key": code, "code": code }),
+            },
+            Duration::from_secs(5),
+        )
+    };
+    assert_eq!(key("Space"), Some(true));
+    assert_eq!(
+        key("KeyA"),
+        Some(false),
+        "a bubbling listener runs after TIDAL's"
+    );
+    finish(luna, dir);
+}
+
 /// radiant-lyrics puts each word in a `display: inline-block` span and a
 /// `" "` text node between two words. The UI was never told of white space,
 /// so the words ran together ("Iwon'tleaveyou"). A space between siblings

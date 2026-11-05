@@ -11995,6 +11995,79 @@ mod tests {
         );
     }
 
+    /// A key a plugin's capturing `keydown` listener stops before it bubbles
+    /// to the document (AltPlay takes Space while it plays) does nothing in
+    /// the app; one it lets through plays or pauses. Either goes to the
+    /// plugins once.
+    #[test]
+    fn a_key_a_plugin_stops_does_nothing_in_the_app() {
+        use crate::luna::dom::{DomOverlay, HostOverride};
+        use crate::ui::plugin_dom;
+        let (ctx, mut app) = accessible_app("plugin-key-stop");
+        apply_flags(&mut app, Some("home"), Some("playing-local"));
+        app.open(Page::Home);
+        let frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            plugin_dom::filter_raw_input(&mut input);
+            let mut out = ctx.run_ui(input, |ui| {
+                crate::ui::plugin_dom::test_page_frame();
+                crate::ui::show(app, ui);
+            });
+            out.textures_delta.clear();
+            crate::ui::plugin_dom::end_frame(ctx);
+            let toggled = app
+                .actions
+                .iter()
+                .any(|a| matches!(a, crate::model::Action::TogglePlay));
+            app.actions.clear();
+            toggled
+        };
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            keys_first: true,
+            hosts: [(
+                String::new(),
+                HostOverride {
+                    listens: vec!["keydown".into()],
+                    ..HostOverride::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..DomOverlay::default()
+        }));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new());
+        }
+        let space = || vec![keyboard(egui::Key::Space, egui::Modifiers::NONE)];
+        let keydowns = || {
+            plugin_dom::take_test_events()
+                .iter()
+                .filter(|e| e.kind == "keydown")
+                .count()
+        };
+        keydowns();
+        plugin_dom::test_key_verdict(Some(true));
+        let stopped = frame(&ctx, &mut app, space());
+        let stopped_sent = keydowns();
+        plugin_dom::test_key_verdict(Some(false));
+        let let_through = frame(&ctx, &mut app, space());
+        let through_sent = keydowns();
+        plugin_dom::test_key_verdict(None);
+        plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        assert!(!stopped, "the stopped Space did nothing");
+        assert!(let_through, "the Space let through plays or pauses");
+        assert_eq!((stopped_sent, through_sent), (1, 1), "each went once");
+    }
+
     /// TIDAL's header is painted over the page that scrolls under it: with
     /// Liked Songs scrolled, a right-click on the profile picture reaches the
     /// document's `contextmenu` listener on the picture, not on the page

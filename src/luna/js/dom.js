@@ -478,6 +478,9 @@
 	const invoke = (node, ev, phase) => {
 		// TIDAL's root (React's handlers run there) heard it bubble.
 		if (node === D.wimp && phase !== 1) ev._root = true;
+		// The document heard it bubble, where TIDAL's own key shortcuts run
+		// before the listeners plugins add there later.
+		else if (node === g.document && phase === 3) ev._docBubble = true;
 		const arr = node._ls?.get(ev.type);
 		const self = node === winTarget ? g : node;
 		ev.currentTarget = self;
@@ -4158,6 +4161,9 @@
 			// A right-click a listener cancelled, or stopped before TIDAL's
 			// root heard it: TIDAL's own menu does not open.
 			if (type === "contextmenu") return { cancelled: ev.defaultPrevented || (wimp.contains(el) && !ev._root) };
+			// A key stopped before it bubbled to the document: TIDAL's
+			// shortcuts there never hear it (AltPlay's Space while it plays).
+			if (type === "keydown") return { cancelled: !!ev._stopProp && !ev._docBubble };
 		}
 		if (type === "scroll") checkGeometry();
 	};
@@ -4589,6 +4595,11 @@
 		// listeners of the events it fires crossing into another one.
 		crossListened = crossings;
 		if (css.hover || crossings) ov.hover = true;
+		// A `keydown` listener that hears a key before TIDAL's shortcuts do
+		// (on the document, bubbling) may stop it: one that captures on the
+		// window or the document, or any on `html` or `body`.
+		const keyFirst = (n, any) => !!n._ls?.get("keydown")?.some((l) => any || l.capture) || (any && typeof n._on?.keydown === "function");
+		if (keyFirst(winTarget, false) || keyFirst(doc, false) || keyFirst(html, true) || keyFirst(body, true)) ov.keys_first = true;
 		const measure = [];
 		for (const el of wantRects) {
 			if (!el.isConnected || el._pluginRemoved) wantRects.delete(el);

@@ -200,6 +200,12 @@ struct State {
     /// A widget sent this frame's left click to the plugins itself (an
     /// app element's [`host_clicks`], a plugin element's own click).
     click_heard: bool,
+    /// This frame's pressed keys went to the plugins before the frame
+    /// ([`key_press`]): [`forward_keys`] sends them no more.
+    keydowns_sent: bool,
+    /// Last frame a text field had the keyboard: keys are typing, not for
+    /// the document's listeners.
+    typing: bool,
     /// Where the pointer rested last frame: a press elsewhere came with its
     /// move, so last frame's widgets cannot say what it is on.
     last_hover_pos: Option<egui::Pos2>,
@@ -794,6 +800,7 @@ pub fn end_frame(ctx: &egui::Context) {
         }
         s.click_sent = false;
         s.click_heard = false;
+        s.typing = ctx.egui_wants_keyboard_input();
         s.last_hover_pos = ctx.input(|i| i.pointer.hover_pos());
         s.click_hover = s.click_hover_now.take();
         paint_host_outlines(ctx, s);
@@ -7411,14 +7418,32 @@ pub fn contextmenu_sent() -> bool {
 /// ([`HostOverride::cancels_click`]): when the listener stopped the click
 /// there (TidalEQ keeps Credits open), egui sees a release that is no
 /// click, so the app does not act on it, as TIDAL's handler never runs.
-/// Elsewhere a click waits for nothing.
+/// Elsewhere a click waits for nothing. So does a key, outside a text field,
+/// while a plugin's `keydown` listener hears keys before TIDAL's shortcuts
+/// ([`DomOverlay::keys_first`]): a key it stopped there (AltPlay's Space
+/// while it plays) never reaches the app.
 pub fn filter_raw_input(raw: &mut egui::RawInput) {
     if !on() {
         return;
     }
-    let mut dropping = with(|s| s.secondary_dropped);
+    let (mut dropping, keys_first) =
+        with(|s| (s.secondary_dropped, s.overlay.keys_first && !s.typing));
     let mut events = Vec::with_capacity(raw.events.len());
     for e in std::mem::take(&mut raw.events) {
+        if keys_first
+            && let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = e
+        {
+            if !key_press(key, repeat, modifiers) {
+                events.push(e);
+            }
+            continue;
+        }
         let egui::Event::PointerButton {
             pos,
             button,
@@ -7554,6 +7579,37 @@ fn primary_release(pos: egui::Pos2, m: egui::Modifiers) -> bool {
     cancelled
 }
 
+/// How long a key waits for the plugins' `keydown` listeners that may stop
+/// it before the app acts on it all the same.
+const KEY_WAIT: Duration = Duration::from_millis(50);
+
+/// A key pressed outside a text field while a plugin's listener hears keys
+/// before TIDAL's shortcuts: sends its `keydown` and waits briefly for the
+/// listeners; whether one stopped it before it bubbled to the document.
+fn key_press(key: egui::Key, repeat: bool, m: egui::Modifiers) -> bool {
+    let Some((luna, event)) = with(|s| {
+        s.keydowns_sent = true;
+        let event = DomEvent {
+            target: DomTarget::Host(String::new()),
+            kind: "keydown".into(),
+            data: key_data(key, repeat, m),
+        };
+        #[cfg(test)]
+        TEST_EVENTS.with(|e| e.borrow_mut().push(event.clone()));
+        Some((s.luna.clone(), event))
+    }) else {
+        return false;
+    };
+    #[cfg(test)]
+    if let Some(cancelled) = TEST_KEY_VERDICT.with(std::cell::Cell::get) {
+        return cancelled;
+    }
+    let started = Instant::now();
+    let cancelled = luna.is_some_and(|l| l.dom_event_verdict(event, KEY_WAIT) == Some(true));
+    log::debug!(target: "luna", "keydown {key:?}: cancelled {cancelled} in {:?}", started.elapsed());
+    cancelled
+}
+
 /// A secondary press at `pos`: when a plugin listens for `contextmenu` on
 /// what is there, sends the event; whether a listener cancelled it.
 fn secondary_press(pos: egui::Pos2, m: egui::Modifiers) -> bool {
@@ -7614,6 +7670,14 @@ thread_local! {
     static TEST_VERDICT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// What [`primary_release`] hears back in tests without a runtime.
     static TEST_CLICK_VERDICT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// What [`key_press`] hears back in tests without a runtime.
+    static TEST_KEY_VERDICT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: the plugins' answer to a key's `keydown`.
+#[cfg(test)]
+pub(crate) fn test_key_verdict(cancelled: Option<bool>) {
+    TEST_KEY_VERDICT.with(|v| v.set(cancelled));
 }
 
 /// Tests: the plugins' answer to a left click's `click`.
@@ -7762,7 +7826,9 @@ pub fn take_wheel(ctx: &egui::Context) {
 /// keydown/keyup on the window go to `document` listeners (NativeFullscreen's
 /// F11, PlayerKeyScroller's Shift+arrows, Deleter's Delete).
 fn forward_keys(ctx: &egui::Context) {
-    let down = listens("", "keydown");
+    // Pressed keys that went before the frame ([`key_press`]) go no more.
+    let sent = with(|s| std::mem::take(&mut s.keydowns_sent));
+    let down = listens("", "keydown") && !sent;
     let up = listens("", "keyup");
     if !down && !up {
         return;
@@ -7790,16 +7856,21 @@ fn forward_keys(ctx: &egui::Context) {
         if (pressed && !down) || (!pressed && !up) {
             continue;
         }
-        let (dom_key, code) = dom_key(key, m.shift);
         send(
             DomTarget::Host(String::new()),
             if pressed { "keydown" } else { "keyup" },
-            json!({
-                "key": dom_key, "code": code, "repeat": repeat,
-                "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
-            }),
+            key_data(key, repeat, m),
         );
     }
+}
+
+/// A key event's `key`, `code`, `repeat` and modifier fields.
+fn key_data(key: egui::Key, repeat: bool, m: egui::Modifiers) -> serde_json::Value {
+    let (dom_key, code) = dom_key(key, m.shift);
+    json!({
+        "key": dom_key, "code": code, "repeat": repeat,
+        "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+    })
 }
 
 /// DOM `key` and `code` for an egui key.
