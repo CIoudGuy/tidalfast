@@ -2700,3 +2700,54 @@ lib.redux.intercept("router/NAVIGATED", unloads, () => {
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A plugin's unload that closes its server asynchronously (a shared server
+/// kept on the native module's `globalThis`, closed with a callback after an
+/// await) closes it before the runtime tears the plugin's sockets down, as in
+/// TidaLuna, where nothing else closes it: the close failed with "Server is
+/// not running" and the next run found the dead server still there.
+#[test]
+fn a_plugins_async_unload_closes_its_own_server() {
+    let (luna, host, dir) = start(
+        r#"
+const n = await native("Actions/shared.native.ts", `"use strict";
+const http = require("node:http");
+exports.start = () => new Promise((res, rej) => {
+	const g = globalThis;
+	if (g.__SHARED_SRV__) return res("reused, listening " + g.__SHARED_SRV__.server.listening);
+	const server = http.createServer((q, r) => r.end("ok"));
+	server.once("error", rej);
+	server.listen(0, "127.0.0.1", () => { g.__SHARED_SRV__ = { server }; res("new"); });
+});
+exports.stop = async () => {
+	await new Promise((r) => setTimeout(r, 20));
+	const g = globalThis, e = g.__SHARED_SRV__;
+	if (!e) return;
+	await new Promise((res, rej) => e.server.close((err) => (err ? rej(err) : res())));
+	g.__SHARED_SRV__ = undefined;
+};
+`);
+say("start: " + (await n("start")));
+unloads.add(async () => {
+	await Promise.resolve();
+	await n("stop").catch((e) => console.error("stop: " + e.message));
+});
+"#,
+        PlaybackSnapshot::default(),
+    );
+    host.wait(&luna, "the first run", |h| h.notes().len() == 1);
+    luna.set_enabled("Actions", false);
+    let end = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < end {
+        luna.sync(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    luna.set_enabled("Actions", true);
+    host.wait(&luna, "the second run", |h| h.notes().len() == 2);
+    assert_eq!(
+        host.notes(),
+        vec!["start: new".to_string(), "start: new".to_string()]
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}

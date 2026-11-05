@@ -236,6 +236,10 @@ struct Inner {
     plugin_http: Option<reqwest::blocking::Client>,
     /// Plugins that failed inside a JS call; disabled once it returns.
     to_disable: Vec<(String, String)>,
+    /// Stopped plugins whose servers, sockets, processes and streams end
+    /// once their unloads finished (TIDAL's runtime leaves those to the
+    /// plugin), or at the deadline.
+    closing: HashMap<String, Instant>,
     /// Newest published hash per plugin, from update checks.
     latest: HashMap<String, String>,
     /// Import data waiting for the plugin's package: url -> (enabled, settings).
@@ -320,6 +324,9 @@ const LOG_PUBLISH: Duration = Duration::from_millis(500);
 /// intervals while each overlay build takes a while) before the messages
 /// waiting get their turn.
 const TICK_BUDGET: Duration = Duration::from_millis(50);
+/// How long a stopping plugin's unloads (an `await` on closing its own
+/// server, say) may run before the runtime closes what it left open.
+const UNLOAD_GRACE: Duration = Duration::from_secs(3);
 /// The longest the loop takes messages that keep arriving before the
 /// timers get their turn (see [`TICK_BUDGET`] for the other way round).
 const DRAIN_BUDGET: Duration = Duration::from_millis(50);
@@ -2029,6 +2036,10 @@ It is installed and switched on; what it may do is asked when it does it, and it
                     i.to_disable.push((name, err));
                 }
                 "unloaded" => {
+                    // Its unloads are done: the runtime closes what they left.
+                    if i.closing.remove(&name).is_some() {
+                        i.close_plugin_io(&name);
+                    }
                     let rt = i.rt(&name);
                     rt.settings = None;
                     rt.has_settings = false;
@@ -4130,6 +4141,22 @@ impl Engine {
             }
         }
         let mut i = self.inner.borrow_mut();
+        // Stopped plugins whose unloads ran past the deadline.
+        let now = Instant::now();
+        let late: Vec<String> = i
+            .closing
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in late {
+            i.closing.remove(&n);
+            i.close_plugin_io(&n);
+        }
+        if let Some(at) = i.closing.values().min() {
+            let left = at.saturating_duration_since(now);
+            next = Some(next.map_or(left, |n| n.min(left)));
+        }
         i.publish();
         // Log lines still waiting are published when their interval is up.
         if i.logs_dirty {
@@ -4158,8 +4185,15 @@ impl Engine {
             self.apply_disables();
             return;
         }
-        // A new run: what the last one was allowed once or denied is over.
-        self.inner.borrow_mut().end_run(name);
+        // A new run: what the last one was allowed once or denied is over,
+        // and what the last one left open is closed.
+        {
+            let mut i = self.inner.borrow_mut();
+            if i.closing.remove(name).is_some() {
+                i.close_plugin_io(name);
+            }
+            i.end_run(name);
+        }
         // Its Settings mount at load only when its card is on screen with
         // them unfolded (a hide flag set by an import is told first).
         self.sync_settings_view();
@@ -4202,10 +4236,15 @@ impl Engine {
     }
 
     fn unload_plugin(&self, name: &str) {
+        // Its servers and sockets stay until its unloads (which may await
+        // closing them) are done, as in TIDAL; see `closing`.
+        self.inner
+            .borrow_mut()
+            .closing
+            .insert(name.to_string(), Instant::now() + UNLOAD_GRACE);
         self.host_call("unload", json!({ "name": name }));
         self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, name));
         let mut i = self.inner.borrow_mut();
-        i.close_plugin_io(name);
         i.boxes.retain(|b| b.plugin != name);
         i.dirty = true;
         i.codes
@@ -5964,6 +6003,7 @@ fn setup_with(
         http: None,
         plugin_http: None,
         to_disable: Vec::new(),
+        closing: HashMap::new(),
         latest: HashMap::new(),
         pending_import: HashMap::new(),
         dev_stamps: HashMap::new(),
