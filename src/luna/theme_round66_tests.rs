@@ -255,3 +255,34 @@ fn an_opaque_child_hides_the_sidebars_inset_glow() {
     assert_eq!(glow_shapes("opaque-aside.css", "rgb(255, 96, 157)"), 0);
     assert!(glow_shapes("clear-aside.css", "rgba(255, 96, 157, 0.5)") > 0);
 }
+
+/// TIDAL 2.47.0 colours the Collection row's arrow by a rule three classes
+/// deep (`._arrowRight_f57b400:is(._navigationItem_4e9deae ._icon_b8b52c1)
+/// { color: var(--market-core-text-30-color) }`), which a theme's
+/// catch-all (Meteor Night's `* { color: white }`) does not beat: the arrow
+/// stays white at 30 %. Tidalfast drew it in the catch-all's white. The
+/// row's own words still take it.
+#[test]
+fn a_catch_all_colour_leaves_the_collection_rows_arrow_alone() {
+    let css = r#"/* {"name": "Catch-all arrow"} */
+* { color: rgb(200, 100, 0); }
+._arrowRight_f57b400 { opacity: 0.9; }
+"#;
+    let mut frame = dom_anchors::sample_frame();
+    frame.sidebar.items.push(dom_anchors::SidebarItem {
+        test: "sidebar-collection-menu".into(),
+        label: "Collection".into(),
+        href: Some("/my-collection".into()),
+        selected: false,
+        rect: Some([16.0, 248.0, 208.0, 40.0]),
+    });
+    let arrow = dom_anchors::keys::sidebar_item_arrow("sidebar-collection-menu");
+    // The arrow's own `opacity` says the theme reached it.
+    let o = overlay_when("catch-all-arrow.css", css, &frame, |o| {
+        o.hosts
+            .get(&arrow)
+            .is_some_and(|h| h.style.opacity.is_some())
+    });
+    let color = o.hosts.get(&arrow).and_then(|h| h.style.color.clone());
+    assert_ne!(color.as_deref(), Some("rgb(200, 100, 0)"), "{color:?}");
+}
