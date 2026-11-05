@@ -138,7 +138,7 @@ fn a_border_on_an_albums_row_boxes_moves_the_rows() {
         Some(([1.0; 4], ink, 0.0))
     );
     let row = crate::ui::widgets::row_wrapper_borders(&list, 0);
-    assert!(row.contains(&([1.0; 4], ink, 0.0)), "{row:?}");
+    assert!(row.contains(&([1.0; 4], ink, 0.0, false)), "{row:?}");
     pd::test_overlay(None);
 }
 

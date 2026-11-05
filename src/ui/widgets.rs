@@ -1828,8 +1828,16 @@ fn track_row_contents(
             ui.painter().rect_filled(bar, corners, color);
         }
         // The boxes TIDAL's virtual list holds the row in, then the row's own.
-        for (sides, color, radius) in row_wrapper_borders(list, row.index) {
-            paint_border(ui.painter(), rect, sides, color, radius);
+        for (sides, color, radius, slot) in row_wrapper_borders(list, row.index) {
+            // An album's first row shares its outer box with the heading.
+            let joined = (slot && row.index == 0 && list.starts_with("album:"))
+                .then(|| joined_header_top(ui.ctx(), list))
+                .flatten()
+                .filter(|top| *top < rect.top());
+            let boxed = joined.map_or(rect, |top| {
+                Rect::from_min_max(pos2(rect.left(), top), rect.max)
+            });
+            paint_border(ui.painter(), boxed, sides, color, radius);
         }
         if let Some((sides, color)) = super::plugin_dom::outline_sides(key, app.palette.accent) {
             // A `border-image` paints the border's sides in its picture
@@ -2845,7 +2853,15 @@ pub fn table_header(
     if let Some((sides, color, radius)) = border {
         paint_border(ui.painter(), outer, sides, color, radius);
     }
-    let rect = Rect::from_min_size(outer.min + vec2(0.0, top), vec2(width, 36.0));
+    // An album's heading shares its first row's box, whose top border lies
+    // over the heading's words (the row draws the box, see
+    // [`joined_header_top`]).
+    let joined = joined_header_box(list).map_or(0.0, |(sides, ..)| sides[0]);
+    if let Some(list) = list {
+        let frame = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(joined_header_id(list), (frame, outer.top())));
+    }
+    let rect = Rect::from_min_size(outer.min + vec2(0.0, top + joined), vec2(width, 36.0));
     let mut time_rect = None;
     let mut album_rect = None;
     let mut added_rect = None;
@@ -3117,16 +3133,41 @@ pub(crate) fn table_header_border(list: Option<&str>) -> Option<([f32; 4], Color
 /// `[data-test="media-table"] > div > div > div { border: 1px solid ... }`
 /// lines each row and its macOS variant's `> div > div { border-radius:
 /// 8px; border: 1px solid ... }` boxes it, round the row's rect with the
-/// box's own corners. Empty without a theme.
-pub(crate) fn row_wrapper_borders(list: &str, index: usize) -> Vec<([f32; 4], Color32, f32)> {
+/// box's own corners; the last field is `true` for the outer box. Empty
+/// without a theme.
+pub(crate) fn row_wrapper_borders(list: &str, index: usize) -> Vec<([f32; 4], Color32, f32, bool)> {
     use crate::luna::dom_anchors::keys::row_cell;
     if !super::plugin_dom::on() {
         return Vec::new();
     }
     ["slot", "inner"]
         .into_iter()
-        .filter_map(|part| super::plugin_dom::box_border(&row_cell(list, index, part)))
+        .filter_map(|part| {
+            super::plugin_dom::box_border(&row_cell(list, index, part))
+                .map(|(sides, color, radius)| (sides, color, radius, part == "slot"))
+        })
         .collect()
+}
+
+/// A theme's border on the box an album's heading row shares with its
+/// first row (TIDAL 2.47.0's first `div._nativeRowWrapper_20e35be` holds
+/// `div._tableHeader_` and the first `div[data-type=mediaItem]`).
+pub(crate) fn joined_header_box(list: Option<&str>) -> Option<([f32; 4], Color32, f32)> {
+    let list = list.filter(|l| l.starts_with("album:"))?;
+    super::plugin_dom::box_border(&crate::luna::dom_anchors::keys::row_cell(list, 0, "slot"))
+}
+
+fn joined_header_id(list: &str) -> egui::Id {
+    egui::Id::new(("album-heading-top", list))
+}
+
+/// Where `list`'s heading row began this pass, for the box its first row
+/// shares with it: the first row draws that box from there.
+pub(crate) fn joined_header_top(ctx: &egui::Context, list: &str) -> Option<f32> {
+    let frame = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64, f32)>(joined_header_id(list)))
+        .filter(|(drawn, _)| *drawn == frame)
+        .map(|(_, top)| top)
 }
 
 /// A border of `sides` (top, right, bottom, left) round `rect` painted in

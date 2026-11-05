@@ -2047,9 +2047,11 @@ new MutationObserver(go).observe(document.body, { childList: true, subtree: true
     let r = results_until(&luna, &dir, 10, |r| r["done"] == json!(true));
     let c = &r["counts"];
     assert_eq!(c["has"], json!(3), "{c}");
-    // The header row in its box, and the rows inside TIDAL's list
-    // (`div > div[k] > div > row`).
-    assert_eq!(c["scope"], json!(4), "{c}");
+    // The rows inside TIDAL's list (`div > div[k] > div > row`); an
+    // album's header row lies a level up, in its first row's wrapper
+    // (TIDAL 2.47.0, captured: `div > div._nativeRowWrapper_ >
+    // div._tableHeader_[role=row]`).
+    assert_eq!(c["scope"], json!(3), "{c}");
     assert!(c["is"].as_u64().unwrap() >= 2, "{c}");
     assert_eq!(c["where"], json!(2), "{c}");
     assert_eq!(c["pseudo"], json!(0));
@@ -2849,7 +2851,7 @@ setInterval(() => {
 		album: q('[data-test^="album-card-"] img')?.className ?? null,
 		mix: q('[data-test^="mix-card-"] img')?.getAttribute("data-test") ?? null,
 		tile: q("#playlist-shortcut > img")?.className ?? null,
-		heading: q('[data-test="media-table"] > div > [role="row"]')?.className ?? null,
+		heading: q('[data-test="media-table"] > div > div > [role="row"]')?.className ?? null,
 		play: q('[data-test="play-all"]')?.getAttribute("aria-label") ?? "none",
 		shuffle: q('[data-test="shuffle-all"]')?.getAttribute("aria-label") ?? "none",
 		filter: q('[data-test="playlist-filter-input"]')?.getAttribute("aria-label") ?? null,

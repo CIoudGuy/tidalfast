@@ -5111,18 +5111,30 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
             .modules(&["table"])
             .at(list.rect),
     );
-    // An album's heading row has a box round it, as its rows have (TIDAL
-    // 2.47.0: `div._nativeRowWrapper_20e35be > div._tableHeader_`; Abyss
-    // Neptune's `[data-test=media-table] > div > div > div` lines both).
+    // An album's heading row shares the first row's box (TIDAL 2.47.0,
+    // captured: `div._tableContainer_ > div > div._nativeRowWrapper_20e35be
+    // > div._tableHeader_ + div[data-type=mediaItem]`, the other rows each
+    // in a wrapper of their own after it): Abyss Neptune macOS's
+    // `[data-test=media-table] > div > div { border: 1px solid }` draws one
+    // box round the heading and the first row, and its plain variant's
+    // `> div > div > div` lines both.
     let header = format!("{table}:header");
-    let header_parent = if list.id.starts_with("album:") {
-        let wrapper = format!("{table}:head");
+    let native = list.id.starts_with("album:");
+    let body = format!("{table}:rows");
+    let header_parent = if native {
+        out.push(el(body.clone(), Some(&table), "div").at(list.rect));
+        let first = keys::row_cell(&list.id, 0, "slot");
+        let row0 = list.rows.iter().find(|r| r.index == 0).and_then(|r| r.rect);
+        let rect = match (list.header_rect, row0) {
+            (Some(h), Some(r)) => Some(union(h, r)),
+            (h, r) => h.or(r),
+        };
         out.push(
-            el(wrapper.clone(), Some(&table), "div")
+            el(first.clone(), Some(&body), "div")
                 .class("_nativeRowWrapper_20e35be")
-                .at(list.header_rect),
+                .at(rect),
         );
-        wrapper
+        first
     } else {
         table.clone()
     };
@@ -5230,20 +5242,23 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
     // `div[style] > div[draggable] > div._tableRow_`. The cotton candy
     // family's `div:nth-child(1) > div > div { border-style: none }` takes
     // the line off the first rendered row only, as in TIDAL.
-    let body = format!("{table}:rows");
-    out.push(el(body.clone(), Some(&table), "div").at(list.rect));
+    if !native {
+        out.push(el(body.clone(), Some(&table), "div").at(list.rect));
+    }
     for row in &list.rows {
         let key = keys::row(&list.id, row.index);
         let slot = format!("{key}:slot");
         let inner = format!("{key}:inner");
-        let native = list.id.starts_with("album:");
         let mut wrapper = el(slot.clone(), Some(&body), "div");
         let mut item = el(inner.clone(), Some(&slot), "div");
         if native {
             wrapper = wrapper.class("_nativeRowWrapper_20e35be");
             item = item.attr("data-type", "mediaItem");
         }
-        out.push(wrapper.at(row.rect));
+        // An album's first row's wrapper holds the heading too (above).
+        if !(native && row.index == 0) {
+            out.push(wrapper.at(row.rect));
+        }
         out.push(item.attr("draggable", "true").at(row.rect));
         track_row(out, &inner, &list.id, row);
     }

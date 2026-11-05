@@ -1345,9 +1345,10 @@ fn a_themes_border_on_a_rows_wrappers_draws_round_the_row() {
             (
                 [1.0; 4],
                 egui::Color32::from_rgba_unmultiplied(255, 250, 250, 0x1a),
-                8.0
+                8.0,
+                true
             ),
-            ([1.0; 4], egui::Color32::from_rgb(25, 25, 25), 0.0),
+            ([1.0; 4], egui::Color32::from_rgb(25, 25, 25), 0.0, false),
         ]
     );
     assert!(row_wrapper_borders("album:55", 1).is_empty(), "no theme");
