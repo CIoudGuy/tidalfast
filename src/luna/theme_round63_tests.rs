@@ -225,3 +225,33 @@ fn a_themes_details_box_keeps_to_its_max_width() {
     let detail = themed[keys::PAGE_DETAIL];
     assert!(detail[2] <= 150.5, "{detail:?}");
 }
+
+/// CSS blurs a `box-shadow`'s spread box by a Gaussian of half its blur
+/// radius, so even inside the spread the shadow is soft: `0 0 22px 5px`
+/// is two thirds of its colour at the casting box's edge (Chromium on
+/// TIDAL 2.47.0 under the astronaut ice cream themes: 24 levels over the
+/// page where Tidalfast drew 40). Tidalfast drew the whole spread at full
+/// strength.
+#[test]
+fn a_shadows_spread_is_blurred_too() {
+    let r = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(400.0, 80.0));
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: 22,
+        spread: 5,
+        color: egui::Color32::from_white_alpha(200),
+    };
+    let shape = pd::outer_shadow_shape(r, egui::CornerRadius::ZERO, shadow);
+    let egui::Shape::Vec(rings) = shape else {
+        panic!("rings: {shape:?}");
+    };
+    let first = rings
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Rect(ring) => Some(ring.stroke.color.a()),
+            _ => None,
+        })
+        .expect("a ring");
+    // Two thirds of 200, give or take a ring's step.
+    assert!((120..=145).contains(&first), "{first}");
+}

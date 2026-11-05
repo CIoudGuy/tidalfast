@@ -1877,7 +1877,16 @@ pub(crate) fn outer_shadow_shape(
     for i in 0..steps as usize {
         let d = i as f32 * width;
         let coverage = if d < spread {
-            1.0
+            // Inside the spread box the blur still softens it, as CSS
+            // blurs the spread box by a Gaussian of half the blur radius:
+            // two thirds at the casting edge for `0 0 22px 5px` (the
+            // astronaut ice cream themes' bar glow), half at the spread
+            // box's edge, where the rings below take over.
+            if blur > 0.0 {
+                normal_cdf((spread - d) / (blur / 2.0))
+            } else {
+                1.0
+            }
         } else {
             let t = ((d - spread) / blur.max(1.0)).clamp(0.0, 1.0);
             0.5 * (1.0 - t) * (1.0 - t)
@@ -1900,6 +1909,20 @@ pub(crate) fn outer_shadow_shape(
         ));
     }
     egui::Shape::Vec(rings)
+}
+
+/// The standard normal distribution's share below `x` (Abramowitz and
+/// Stegun's 7.1.26 for `erf`, within 1.5e-7).
+fn normal_cdf(x: f32) -> f32 {
+    let z = f64::from(x) / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let erf = 1.0 - poly * (-z * z).exp();
+    let erf = if z < 0.0 { -erf } else { erf };
+    (0.5 * (1.0 + erf)) as f32
 }
 
 /// The rounded outline of `r`, clockwise from its left edge's top, with the
