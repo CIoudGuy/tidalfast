@@ -616,8 +616,8 @@
 	}
 	let lastTransitionId;
 	const qualityCache = {};
-	// Luna's FLAC tags for a song (MediaItem.tags.ts); nothing is written
-	// anywhere here, a plugin that tags its own files reads them.
+	// Luna's FLAC tags for a song (MediaItem.tags.ts): `download` writes
+	// them into a FLAC it saves, and a plugin that tags its own files reads them.
 	const makeTags = async (mediaItem) => {
 		const tags = {};
 		const [title, releaseDate, releaseDateStr, copyright, bpm, artistNames, brainzId, isrc, album, lyrics, coverUrl] = await Promise.all([
@@ -924,7 +924,22 @@
 			const target = Array.isArray(path) ? path.filter((p) => p !== undefined && p !== null && p !== "").map(String).join("/") : path;
 			if (typeof target !== "string" || target === "") throw new Error("MediaItem.download needs a file path");
 			await L.permit({ plugin, kind: "save_audio" });
-			const r = await callOpAsync("audio.save", { plugin, id: String(this.id), quality: audioQuality ?? null, path: target });
+			// Luna tags the FLAC it writes with flacTags() and the cover
+			// (flac-stream-tagger: upper-case keys, one comment per value).
+			const { tags, coverUrl } = await this.flacTags();
+			const comments = [];
+			for (const key in tags) {
+				const value = tags[key];
+				if (value === undefined || value === null) continue;
+				for (const v of Array.isArray(value) ? value : [value]) comments.push(`${key.toUpperCase()}=${v}`);
+			}
+			let cover = null;
+			if (coverUrl !== undefined)
+				cover = await fetch(coverUrl)
+					.then((res) => (res.ok ? res.arrayBuffer() : undefined))
+					.then((buf) => (buf === undefined ? null : L.b64enc(new Uint8Array(buf))))
+					.catch(() => null);
+			const r = await callOpAsync("audio.save", { plugin, id: String(this.id), quality: audioQuality ?? null, path: target, comments, cover });
 			return r?.path;
 		}
 		async fileExtension() {

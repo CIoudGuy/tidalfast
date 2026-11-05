@@ -3300,7 +3300,22 @@ fn audio_save(a: &Value, host: &dyn LunaHost, runtime: super::RuntimeId) -> Resu
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("EIO: {e}"))?;
     }
-    super::audio::save(runtime, plugin, id, source, &target)?;
+    // The tags Luna writes into the file (`flacTags()`), and its cover.
+    let tags = a
+        .get("comments")
+        .and_then(Value::as_array)
+        .map(|list| super::audio::FlacTags {
+            comments: list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+            cover: a
+                .get("cover")
+                .and_then(Value::as_str)
+                .and_then(|c| B64.decode(c).ok()),
+        });
+    super::audio::save(runtime, plugin, id, source, &target, tags.as_ref())?;
     // The plugin goes on naming the file by the path it gave (a program it
     // hands it to, its own `fs`): that path is this file.
     super::fsops::alias(runtime, plugin, wanted, &target);

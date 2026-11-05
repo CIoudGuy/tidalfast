@@ -366,13 +366,150 @@ pub fn drain(runtime: RuntimeId, plugin: &str, source: AudioSource) -> Result<u6
 /// Write track `track` for `runtime`'s `plugin` to `target` (already
 /// checked to be where the user let this plugin write). Blocks: worker
 /// threads only.
+/// The tags `MediaItem.download` writes into a FLAC song, as Luna's
+/// downloads do (its `flacTags()` through `flac-stream-tagger`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlacTags {
+    /// `KEY=value` Vorbis comments, in order.
+    pub comments: Vec<String>,
+    /// The cover's image file (front cover), when it could be fetched.
+    pub cover: Option<Vec<u8>>,
+}
+
+const FLAC_VORBIS_COMMENT: u8 = 4;
+const FLAC_PICTURE: u8 = 6;
+const FLAC_FRONT_COVER: u32 = 3;
+/// A metadata block's length is 24 bits.
+const FLAC_MAX_BLOCK: usize = 0xFF_FFFF;
+
+/// A PICTURE block's data for an image, as `flac-stream-tagger` writes it
+/// (mime type and size read from the image, no description, 24-bit colour,
+/// no palette); `None` for what is not an image or is too big for a block.
+fn flac_picture(image: &[u8]) -> Option<Vec<u8>> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(image))
+        .with_guessed_format()
+        .ok()?;
+    let mime = reader.format()?.to_mime_type();
+    let (width, height) = reader.into_dimensions().ok()?;
+    let mut out = Vec::with_capacity(image.len() + 64);
+    out.extend_from_slice(&FLAC_FRONT_COVER.to_be_bytes());
+    out.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+    out.extend_from_slice(mime.as_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    for v in [width, height, 24, 0, image.len() as u32] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.extend_from_slice(image);
+    (out.len() <= FLAC_MAX_BLOCK).then_some(out)
+}
+
+/// A FLAC file's metadata with Luna's tags: its Vorbis comment replaced by
+/// one with `tags.comments` (empty vendor string), the cover put in as its
+/// front-cover picture in place of the file's, the other blocks kept, all
+/// in block-type order. `header` is the file from its start; the answer is
+/// the new header and how many bytes of `header` it replaces, or `None`
+/// when `header` is no FLAC or its metadata does not end within it.
+fn flac_with_tags(header: &[u8], tags: &FlacTags) -> Option<(Vec<u8>, usize)> {
+    if header.get(..4)? != b"fLaC" {
+        return None;
+    }
+    let mut vorbis = Vec::new();
+    vorbis.extend_from_slice(&0u32.to_le_bytes());
+    vorbis.extend_from_slice(&(tags.comments.len() as u32).to_le_bytes());
+    for c in &tags.comments {
+        vorbis.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        vorbis.extend_from_slice(c.as_bytes());
+    }
+    let mut blocks: Vec<(u8, Vec<u8>)> = vec![(FLAC_VORBIS_COMMENT, vorbis)];
+    let picture = tags.cover.as_deref().and_then(flac_picture);
+    let mut picture_type = picture.as_ref().map(|_| FLAC_FRONT_COVER);
+    if let Some(p) = picture {
+        blocks.push((FLAC_PICTURE, p));
+    }
+    let mut at = 4;
+    loop {
+        let h = header.get(at..at + 4)?;
+        let kind = h[0] & 0x7F;
+        if kind == 0x7F {
+            break;
+        }
+        let len = usize::from(h[1]) << 16 | usize::from(h[2]) << 8 | usize::from(h[3]);
+        let data = header.get(at + 4..at + 4 + len)?;
+        at += 4 + len;
+        match kind {
+            FLAC_VORBIS_COMMENT => {}
+            // A picture of another type than the last one kept stays.
+            FLAC_PICTURE => {
+                let t = u32::from_be_bytes(data.get(..4)?.try_into().ok()?);
+                if picture_type != Some(t) {
+                    picture_type = Some(t);
+                    blocks.push((kind, data.to_vec()));
+                }
+            }
+            _ => blocks.push((kind, data.to_vec())),
+        }
+        if h[0] & 0x80 != 0 {
+            break;
+        }
+    }
+    blocks.sort_by_key(|(kind, _)| *kind);
+    if blocks.iter().any(|(_, d)| d.len() > FLAC_MAX_BLOCK) {
+        return None;
+    }
+    let mut out = b"fLaC".to_vec();
+    let last = blocks.len() - 1;
+    for (i, (kind, data)) in blocks.iter().enumerate() {
+        let len = data.len();
+        out.push(if i == last { kind | 0x80 } else { *kind });
+        out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        out.extend_from_slice(data);
+    }
+    Some((out, at))
+}
+
+/// Writes Luna's tags into the FLAC file at `path` (see [`flac_with_tags`]);
+/// a file that is no FLAC is left as it is.
+fn tag_flac_file(path: &Path, tags: &FlacTags) -> Result<(), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("EIO: {e}"))?;
+    let mut header = Vec::new();
+    // The metadata comes first and is small next to the audio; a cover
+    // of a few megabytes fits in what is read here.
+    (&mut file)
+        .take(32 * 1024 * 1024)
+        .read_to_end(&mut header)
+        .map_err(|e| format!("EIO: {e}"))?;
+    let Some((new_header, old_len)) = flac_with_tags(&header, tags) else {
+        return Ok(());
+    };
+    let mut tagged_name = path.as_os_str().to_os_string();
+    tagged_name.push(".tags");
+    let tagged = PathBuf::from(tagged_name);
+    let result = (|| {
+        let mut out = std::fs::File::create(&tagged).map_err(|e| format!("EIO: {e}"))?;
+        out.write_all(&new_header)
+            .and_then(|()| out.write_all(&header[old_len..]))
+            .and_then(|()| std::io::copy(&mut file, &mut out).map(drop))
+            .and_then(|()| out.sync_all())
+            .map_err(|e| format!("EIO: {e}"))?;
+        drop(out);
+        drop(file);
+        std::fs::rename(&tagged, path).map_err(|e| format!("EIO: {e}"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tagged);
+    }
+    result
+}
+
 pub fn save(
     runtime: RuntimeId,
     plugin: &str,
     track: &str,
     source: AudioSource,
     target: &Path,
+    tags: Option<&FlacTags>,
 ) -> Result<(), String> {
+    let flac = source.extension == "flac";
     let owner = owner(runtime, plugin);
     let job = Job::start(&owner);
     let key = (owner, track.to_string());
@@ -409,6 +546,9 @@ pub fn save(
         }
         file.sync_all().map_err(|e| format!("EIO: {e}"))?;
         drop(file);
+        if let Some(tags) = tags.filter(|_| flac) {
+            tag_flac_file(&part, tags)?;
+        }
         std::fs::rename(&part, target).map_err(|e| format!("EIO: {}: {e}", target.display()))
     })();
     if result.is_err() {
@@ -484,7 +624,7 @@ mod tests {
         let source = bytes(b"RIFF made-up");
         let target = with_extension(&dir.join("Song.flac"), &source);
         assert_eq!(target, dir.join("Song.wav"));
-        save(rt, "audio-d", "1", source, &target).unwrap();
+        save(rt, "audio-d", "1", source, &target, None).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"RIFF made-up");
         assert!(!dir.join("Song.wav.part").exists());
         assert!(progress(rt, "audio-d", "1").is_none());
@@ -492,6 +632,127 @@ mod tests {
             hub().jobs.values().all(|(o, _)| o.0 != rt),
             "the save is off the list"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A FLAC with a STREAMINFO, the stream's own Vorbis comment, a picture
+    /// and padding (the last block), then `audio`.
+    fn made_up_flac(audio: &[u8]) -> Vec<u8> {
+        let mut f = b"fLaC".to_vec();
+        f.extend_from_slice(&[0, 0, 0, 34]);
+        f.extend_from_slice(&[7; 34]);
+        let old = b"\x05\0\0\0TIDAL\x01\0\0\0\x09\0\0\0TITLE=Old";
+        f.extend_from_slice(&[4, 0, 0, old.len() as u8]);
+        f.extend_from_slice(old);
+        let pic = [0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0];
+        f.extend_from_slice(&[6, 0, 0, pic.len() as u8]);
+        f.extend_from_slice(&pic);
+        f.extend_from_slice(&[0x81, 0, 0, 2, 0, 0]);
+        f.extend_from_slice(audio);
+        f
+    }
+
+    /// A metadata block: its type, whether it is the last, its data.
+    type Block = (u8, bool, Vec<u8>);
+
+    /// The blocks of a FLAC's metadata, and the rest.
+    fn flac_blocks(f: &[u8]) -> (Vec<Block>, Vec<u8>) {
+        assert_eq!(&f[..4], b"fLaC");
+        let mut at = 4;
+        let mut out = Vec::new();
+        loop {
+            let h = &f[at..at + 4];
+            let len = usize::from(h[1]) << 16 | usize::from(h[2]) << 8 | usize::from(h[3]);
+            out.push((
+                h[0] & 0x7F,
+                h[0] & 0x80 != 0,
+                f[at + 4..at + 4 + len].to_vec(),
+            ));
+            at += 4 + len;
+            if h[0] & 0x80 != 0 {
+                return (out, f[at..].to_vec());
+            }
+        }
+    }
+
+    /// Luna's downloads tag a FLAC as `flac-stream-tagger` does: a Vorbis
+    /// comment with an empty vendor in place of the stream's, the cover as
+    /// its front-cover picture in place of the stream's (mime type and size
+    /// from the image, 24-bit colour), the other blocks kept, blocks in type
+    /// order with the last one marked, and the audio as it was. A file that
+    /// is no FLAC (the demo's WAV) is saved as it came.
+    #[test]
+    fn a_saved_flac_carries_lunas_tags_and_cover() {
+        let dir = std::env::temp_dir().join(format!("tf-audio-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = Vec::new();
+        image::RgbImage::new(2, 3)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let tags = FlacTags {
+            comments: vec![
+                "TITLE=Made-up song".into(),
+                "ARTIST=A".into(),
+                "ARTIST=B".into(),
+            ],
+            cover: Some(png.clone()),
+        };
+        let rt = RuntimeId::unique();
+        let source = AudioSource {
+            mime: "audio/flac".into(),
+            codec: "flac".into(),
+            extension: "flac".into(),
+            parts: AudioParts::Bytes(made_up_flac(b"frames")),
+        };
+        let target = dir.join("Song.flac");
+        save(rt, "audio-t", "1", source, &target, Some(&tags)).unwrap();
+        let (blocks, audio) = flac_blocks(&std::fs::read(&target).unwrap());
+        assert_eq!(audio, b"frames");
+        let kinds: Vec<_> = blocks.iter().map(|(k, last, _)| (*k, *last)).collect();
+        assert_eq!(kinds, [(0, false), (1, false), (4, false), (6, true)]);
+        assert_eq!(blocks[0].2, [7; 34]);
+        let mut vorbis = vec![0, 0, 0, 0, 3, 0, 0, 0];
+        for c in &tags.comments {
+            vorbis.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            vorbis.extend_from_slice(c.as_bytes());
+        }
+        assert_eq!(blocks[2].2, vorbis);
+        let mut picture = vec![0, 0, 0, 3, 0, 0, 0, 9];
+        picture.extend_from_slice(b"image/png");
+        for v in [0u32, 2, 3, 24, 0, png.len() as u32] {
+            picture.extend_from_slice(&v.to_be_bytes());
+        }
+        picture.extend_from_slice(&png);
+        assert_eq!(blocks[3].2, picture);
+        assert!(!dir.join("Song.flac.part").exists() && !dir.join("Song.flac.part.tags").exists());
+        // No cover: the stream's own picture stays.
+        let source = AudioSource {
+            mime: "audio/flac".into(),
+            codec: "flac".into(),
+            extension: "flac".into(),
+            parts: AudioParts::Bytes(made_up_flac(b"frames")),
+        };
+        let plain = FlacTags {
+            comments: vec!["TITLE=T".into()],
+            cover: None,
+        };
+        save(rt, "audio-t", "2", source, &target, Some(&plain)).unwrap();
+        let (blocks, _) = flac_blocks(&std::fs::read(&target).unwrap());
+        let kinds: Vec<_> = blocks.iter().map(|(k, last, _)| (*k, *last)).collect();
+        assert_eq!(kinds, [(0, false), (1, false), (4, false), (6, true)]);
+        assert_eq!(blocks[3].2, [0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // Not a FLAC: as it came.
+        let wav = dir.join("Song.wav");
+        save(
+            rt,
+            "audio-t",
+            "3",
+            bytes(b"RIFF made-up"),
+            &wav,
+            Some(&plain),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&wav).unwrap(), b"RIFF made-up");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
