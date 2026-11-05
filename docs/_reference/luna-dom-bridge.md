@@ -480,7 +480,14 @@ not drawn.
 with its own `background-size` and `background-position`, no repeat)
 through its words only, in narrow upright strips, under the words' own
 colour, which hides them unless it is `transparent`: radiant-lyrics' sung
-word, wiped by a gradient an animation widens. `var()` in
+word, wiped by a gradient an animation widens.
+`mask-image` (and Chromium's `-webkit-mask-image` alias) with one
+`linear-gradient()` running down, up, right or left fades what the box
+paints, its children included, by the gradient's alpha, and nothing of it
+shows outside the box; the box is painted again in strips of about two
+points where the alpha changes. It works on a plugin's own boxes and on
+TIDAL's lyrics box (`[data-test=now-playing-lyrics]`). A slanted, radial or
+picture mask leaves the box unmasked. `var()` in
 SVG markup is resolved before drawing (star-ratings' star colours). On a light backdrop (Light) an SVG `fill`
 or `stroke` that would not read takes dark ink with its own opacity, as
 plugin text does (star-ratings' 28 % white empty stars, OneClickLyrics'
