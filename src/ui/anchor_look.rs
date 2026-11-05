@@ -309,7 +309,7 @@ pub(super) fn some_sides(
         .border_width
         .as_deref()
         .map(|v| css::resolve_vars(v, vars))
-        .and_then(|v| four(&v, &|w| css::length(w, 14.0, 0.0, viewport)));
+        .and_then(|v| four(&v, &|w| css::border_length(w, 14.0, viewport)));
     let sides = widths.unwrap_or([width; 4]);
     let all = sides.iter().all(|w| (*w - sides[0]).abs() < 0.01);
     (!all && sides.iter().any(|w| *w > 0.0) && color.a() > 0).then_some((sides, color))

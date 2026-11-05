@@ -529,6 +529,7 @@ pub fn node_drawn(id: u64, r: Rect) {
 /// Start a frame: `luna` is the running runtime (None while Luna is off),
 /// `window` the window's rect, `page` what the main area shows.
 pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page: &Page) {
+    css::set_device_scale(ctx.pixels_per_point());
     let Some(luna) = luna else {
         if on() {
             ON.with(|o| o.set(false));
@@ -2085,7 +2086,7 @@ pub fn filter_box_borders() -> Option<f32> {
             let v = v.trim().trim_end_matches("!important").trim();
             let lengths: Vec<f32> = css::words(v)
                 .iter()
-                .filter_map(|w| css::length(w, 14.0, 0.0, [0.0, 0.0]))
+                .filter_map(|w| css::border_length(w, 14.0, [0.0, 0.0]))
                 .collect();
             return match lengths.as_slice() {
                 [a] | [a, _] => Some(2.0 * a),
@@ -6479,7 +6480,7 @@ pub fn outline_sides(key: &str, fallback: Color32) -> Option<([f32; 4], Color32)
         let v = css::resolve_vars(h.style.border_width.as_deref()?, vars);
         let lengths: Vec<f32> = css::words(&v)
             .iter()
-            .filter_map(|w| css::length(w, 14.0, 0.0, [0.0, 0.0]))
+            .filter_map(|w| css::border_length(w, 14.0, [0.0, 0.0]))
             .collect();
         match lengths.as_slice() {
             [a] => Some([*a; 4]),

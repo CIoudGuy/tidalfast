@@ -136,6 +136,8 @@ mod theme_round61_tests;
 mod theme_round62_tests;
 #[path = "theme_round63_tests.rs"]
 mod theme_round63_tests;
+#[path = "theme_round64_tests.rs"]
+mod theme_round64_tests;
 #[path = "theme_tests.rs"]
 mod theme_tests;
 #[path = "tidal247_tests.rs"]

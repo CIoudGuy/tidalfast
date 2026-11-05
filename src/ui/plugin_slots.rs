@@ -27,6 +27,40 @@ pub(crate) mod css {
 
     use egui::Color32;
 
+    std::thread_local! {
+        /// Device pixels per point of the window being drawn (1 until a
+        /// frame says otherwise).
+        static DEVICE_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    }
+
+    /// The window's device pixels per point, for [`border_px`].
+    pub fn set_device_scale(scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            DEVICE_SCALE.with(|s| s.set(scale));
+        }
+    }
+
+    /// A border (or outline) width as Chromium uses it: a width of a device
+    /// pixel or more is whole device pixels, rounded down (a `1.5px`
+    /// border is 1 pixel wide at scale 1, `.14em` of 14 points is 1); a
+    /// thinner one stays as it is (TIDAL 2.47.0's `.5px` queue panel line
+    /// is a faint pixel).
+    pub fn border_px(width: f32) -> f32 {
+        if width.is_nan() || width <= 0.0 {
+            return 0.0;
+        }
+        let scale = DEVICE_SCALE.with(std::cell::Cell::get);
+        if width * scale < 1.0 {
+            return width;
+        }
+        (width * scale).floor() / scale
+    }
+
+    /// A border width word ([`length`]) snapped as [`border_px`].
+    pub fn border_length(value: &str, font: f32, viewport: [f32; 2]) -> Option<f32> {
+        length(value, font, 0.0, viewport).map(border_px)
+    }
+
     /// Substitute `var(--x, fallback)` from `vars` (nested, a few levels).
     pub fn resolve_vars(value: &str, vars: &BTreeMap<String, String>) -> String {
         let mut out = value.to_string();
@@ -754,7 +788,7 @@ pub(crate) mod css {
         let mut styled = false;
         for w in words(v) {
             // `em` of TIDAL's 14-point text, as on its boxes.
-            if let Some(px) = length(w, 14.0, 0.0, [0.0, 0.0]) {
+            if let Some(px) = border_length(w, 14.0, [0.0, 0.0]) {
                 width = px;
             } else if let Some(c) = color(w) {
                 colour = Some(c);
@@ -3573,7 +3607,7 @@ fn frame_extent(style: &Style, font: f32, cx: &Cx) -> Vec2 {
     {
         let w: Vec<f32> = css::words(&css::resolve_vars(v, cx.vars))
             .iter()
-            .map(|w| css::length(w, font, 0.0, cx.viewport).unwrap_or(0.0))
+            .map(|w| css::border_length(w, font, cx.viewport).unwrap_or(0.0))
             .collect();
         if let [t, r, b, l] = w.as_slice() {
             bw = [*t, *r, *b, *l];
@@ -5276,7 +5310,7 @@ fn draw_box(
             let v = css::resolve_vars(style.border_width.as_deref()?, cx.vars);
             let widest = css::words(&v)
                 .iter()
-                .filter_map(|w| css::length(w, font, 0.0, cx.viewport))
+                .filter_map(|w| css::border_length(w, font, cx.viewport))
                 .fold(0.0_f32, f32::max);
             (widest > 0.0).then_some((widest, inherit.color))
         });
@@ -5312,7 +5346,7 @@ fn draw_box(
         let v = css::resolve_vars(style.border_width.as_deref()?, cx.vars);
         let w: Vec<f32> = css::words(&v)
             .iter()
-            .map(|w| css::length(w, font, 0.0, cx.viewport).unwrap_or(0.0))
+            .map(|w| css::border_length(w, font, cx.viewport).unwrap_or(0.0))
             .collect();
         let four = match w.as_slice() {
             [a] => [*a; 4],

@@ -1,0 +1,88 @@
+//! Round 64: what the parity checker showed against TIDAL 2.47.0's captures,
+//! proved with made-up themes (their own colours, TIDAL's classes and
+//! anchors only), drawn by the app on the demo's album page.
+
+use std::collections::BTreeMap;
+
+use super::dom::DomOverlay;
+use super::dom_anchors::keys;
+use super::theme_round41_tests as r41;
+use crate::ui::plugin_slots::css;
+
+/// The album page drawn with Luna on and no theme, then under `css` once
+/// it styles `key`: the second overlay and the boxes drawn under it.
+fn themed_album(
+    name: &str,
+    css: &str,
+    key: &str,
+) -> (
+    egui::Context,
+    crate::app::App,
+    DomOverlay,
+    BTreeMap<String, [f32; 4]>,
+) {
+    let (ctx, mut app) = r41::demo_app("album:alb0", Some("queue"));
+    let plain = r41::drawn(
+        &ctx,
+        &mut app,
+        DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        },
+    );
+    let mut o = r41::styled(name, css, &plain, key);
+    o.version = 2;
+    let boxes = r41::boxes(&r41::drawn(&ctx, &mut app, o.clone()));
+    (ctx, app, o, boxes)
+}
+
+/// Chromium draws a border in whole device pixels: a width of one pixel or
+/// more is rounded down, a thinner one is left as it is (TIDAL 2.47.0 under
+/// Sugarcoat: the player bar's `border-width: 1.5px` is one pixel row; the
+/// cotton candy family's `.14em` of 14 points is 1). Tidalfast drew the
+/// width as written, so those lines were two pixels, the second faint.
+#[test]
+fn a_border_width_is_whole_device_pixels() {
+    css::set_device_scale(1.0);
+    assert_eq!(css::border("1.5px solid red").map(|b| b.0), Some(1.0));
+    assert_eq!(css::border(".14em solid red").map(|b| b.0), Some(1.0));
+    assert_eq!(css::border(".2em solid red").map(|b| b.0), Some(2.0));
+    assert_eq!(css::border("0.5px solid red").map(|b| b.0), Some(0.5));
+    assert_eq!(css::border("0 solid red").map(|b| b.0), Some(0.0));
+    css::set_device_scale(2.0);
+    assert_eq!(css::border("1.5px solid red").map(|b| b.0), Some(1.5));
+    assert_eq!(css::border("0.25px solid red").map(|b| b.0), Some(0.25));
+    assert_eq!(css::border("1.2px solid red").map(|b| b.0), Some(1.0));
+    css::set_device_scale(1.0);
+
+    // Drawn: a `.1em` (1.4-point) box round the first row ends in the same
+    // pixels as a `1px` one: nothing of it shows on the pixel row above
+    // its last.
+    let slot_key = keys::row_cell("album:alb0", 0, "slot");
+    let shot = |name: &str, width: &str| {
+        let theme = format!(
+            "/* {{\"name\": \"{name}\"}} */\n\
+             [data-test=\"media-table\"] > div > div {{ border: {width} solid rgb(250, 7, 9) !important; }}\n"
+        );
+        let (ctx, mut app, o, _) = themed_album(&format!("{name}.css"), &theme, &slot_key);
+        // Drawn again: an album's rows take a border's room from the frame
+        // after it is first seen.
+        let boxes = r41::boxes(&r41::drawn(&ctx, &mut app, o.clone()));
+        let slot = boxes
+            .iter()
+            .find(|(k, _)| k.starts_with("row:album:") && k.ends_with(":0:slot"))
+            .map(|(_, r)| *r)
+            .expect("the first row's wrapper");
+        let x = slot[0] + slot[2] / 2.0;
+        let foot = slot[1] + slot[3];
+        r41::painted_at(&ctx, &mut app, o, &[[x, foot - 0.5], [x, foot - 1.5]])
+    };
+    let thin = shot("whole-pixel-a", ".1em");
+    let one = shot("whole-pixel-b", "1px");
+    assert_eq!(
+        thin[0],
+        egui::Color32::from_rgb(250, 7, 9),
+        "the line itself"
+    );
+    assert_eq!(thin, one, "a 1.4-point border is one pixel, as 1px");
+}
