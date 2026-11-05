@@ -224,6 +224,12 @@ pub enum HostCommand {
         kind: String,
         ids: Vec<String>,
     },
+    /// Read the account's favourites again (`content/LOAD_FAVORITE_TRACKS`:
+    /// the tracks; `content/LOAD_ALL_FAVORITES`: every kind), as plugins ask
+    /// after changing them through TIDAL's API.
+    ReloadFavorites {
+        all: bool,
+    },
     AddToPlaylist {
         playlist: String,
         ids: Vec<String>,

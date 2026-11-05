@@ -1812,6 +1812,19 @@ impl App {
                 uris: favorite_uris(&kind, &ids),
                 saved: false,
             }],
+            HostCommand::ReloadFavorites { all } => {
+                let mut pages = vec![Page::LikedSongs];
+                if all {
+                    pages.extend([
+                        Page::Albums,
+                        Page::Artists,
+                        Page::Playlists,
+                        Page::Mixes,
+                        Page::Videos,
+                    ]);
+                }
+                pages.into_iter().map(Action::Reload).collect()
+            }
             HostCommand::AddToPlaylist { playlist, ids } => {
                 let name = self
                     .known_playlist(&playlist)
@@ -2644,6 +2657,32 @@ mod tests {
             panic!("{actions:?}");
         };
         assert_eq!(songs[0].1, "Happily Losing My Mind");
+        app.backend.shutdown();
+    }
+
+    /// A plugin's favourites reload reads the liked songs again, and with
+    /// `LOAD_ALL_FAVORITES` the other favourite lists too.
+    #[test]
+    fn a_plugins_favourites_reload_reads_the_lists_again() {
+        let mut app = app("plugin-favourites-reload");
+        let tracks = app.host_command_actions(HostCommand::ReloadFavorites { all: false });
+        assert!(
+            matches!(tracks.as_slice(), [Action::Reload(Page::LikedSongs)]),
+            "{tracks:?}"
+        );
+        let all = app.host_command_actions(HostCommand::ReloadFavorites { all: true });
+        for page in [
+            Page::LikedSongs,
+            Page::Albums,
+            Page::Artists,
+            Page::Playlists,
+        ] {
+            assert!(
+                all.iter()
+                    .any(|a| matches!(a, Action::Reload(p) if *p == page)),
+                "{page:?} in {all:?}"
+            );
+        }
         app.backend.shutdown();
     }
 

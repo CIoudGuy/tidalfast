@@ -500,6 +500,10 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
                     .collect(),
             )
         }
+        // What a plugin that changed the favourites through TIDAL's API
+        // dispatches so that TIDAL reads them again.
+        "content/LOAD_FAVORITE_TRACKS" => one(C::ReloadFavorites { all: false }),
+        "content/LOAD_ALL_FAVORITES" => one(C::ReloadFavorites { all: true }),
         "content/ADD_MEDIA_ITEMS_TO_PLAYLIST" => {
             match payload.get("playlistUUID").and_then(Value::as_str) {
                 Some(p) => one(C::AddToPlaylist {

@@ -2649,3 +2649,28 @@ t({ from: "heart", items: [{ itemId: 9, itemType: "artist" }] });
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A plugin that changed the favourites through TIDAL's API (clear-favorites,
+/// TidalPlaylistRescue, a playlist sync) dispatches `content/LOAD_FAVORITE_TRACKS`
+/// and `content/LOAD_ALL_FAVORITES` so that they are read again, as TIDAL's
+/// saga reads them.
+#[test]
+fn a_favourites_reload_a_plugin_asks_for_reads_them_again() {
+    let (luna, host, dir) = start(
+        r#"
+lib.redux.actions["content/LOAD_FAVORITE_TRACKS"]({ reset: true });
+lib.redux.actions["content/LOAD_ALL_FAVORITES"]();
+"#,
+        PlaybackSnapshot::default(),
+    );
+    host.wait(&luna, "both reloads", |h| h.commands().len() >= 2);
+    assert_eq!(
+        host.commands(),
+        vec![
+            HostCommand::ReloadFavorites { all: false },
+            HostCommand::ReloadFavorites { all: true },
+        ]
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
