@@ -3934,6 +3934,15 @@ fn tidal_row_cells(
         );
     }
     let quiet = palette.text.gamma_multiply(0.6);
+    let glyph = |name: &str, color: Color32, hover: Color32| {
+        row_glyph_colors(
+            super::plugin_dom::list_id(row.context),
+            row.index,
+            name,
+            color,
+            hover,
+        )
+    };
     if drawn("menu") {
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -3946,11 +3955,12 @@ fn tidal_row_cells(
         {
             child.set_opacity(0.0);
         }
+        let (color, hover) = glyph("menu", quiet, palette.text);
         let more = row_icon_button(
             &mut child,
             Icon::Ellipsis,
-            quiet,
-            palette.text,
+            color,
+            hover,
             &gettext(app.locale, "More"),
         );
         egui::Popup::menu(&more)
@@ -3968,11 +3978,12 @@ fn tidal_row_cells(
                 .max_rect(button(1.0))
                 .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
         );
+        let (color, hover) = glyph("add", quiet, palette.text);
         let add = row_icon_button(
             &mut child,
             ROW_ADD,
-            quiet,
-            palette.text,
+            color,
+            hover,
             &gettext(app.locale, "Add to playlist"),
         );
         egui::Popup::menu(&add)
@@ -4004,11 +4015,36 @@ fn tidal_row_cells(
             gettext(app.locale, "Add to My Collection"),
         )
     };
-    if row_icon_button(&mut child, icon, color, palette.text, &tooltip).clicked() {
+    let (color, hover) = glyph("favorite", color, palette.text);
+    if row_icon_button(&mut child, icon, color, hover, &tooltip).clicked() {
         app.actions
             .push(Action::ToggleSaved(row.item.uri().to_string()));
     }
     number
+}
+
+/// The colours (idle, hovered) of row button `name`'s glyph in `list`'s
+/// row `index`, `color` and `hover` being Tidalfast's own. A theme's colour
+/// for the glyph (its `svg`, which TIDAL's own rules leave uncoloured:
+/// Meteor Night's `* { color }` reaches it) stays on it, hovered or not; a
+/// theme's colour for the button that beats TIDAL's class rule (Sugarcoat's
+/// nested `button { color }` in the table) is the glyph's until hovered.
+pub(crate) fn row_glyph_colors(
+    list: &str,
+    index: usize,
+    name: &str,
+    color: Color32,
+    hover: Color32,
+) -> (Color32, Color32) {
+    if !super::plugin_dom::on() {
+        return (color, hover);
+    }
+    let icon = crate::luna::dom_anchors::keys::row_cell(list, index, &format!("{name}-icon"));
+    let button = crate::luna::dom_anchors::keys::row_cell(list, index, name);
+    match super::plugin_dom::icon_fill(&icon, &icon) {
+        Some(c) => (c, c),
+        None => (super::plugin_dom::color(&button).unwrap_or(color), hover),
+    }
 }
 
 /// A row's "Add to playlist" glyph, TIDAL's `general__add`.

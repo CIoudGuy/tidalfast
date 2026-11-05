@@ -5604,6 +5604,25 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
             )
             .at(heart),
     );
+    row_button_icons(out, &cell, [row.actions_rect, add, heart]);
+}
+
+/// Each row button's glyph, TIDAL 2.47.0's `button > svg._icon_77f3f89`
+/// (`<cell>-icon`): TIDAL's class rules colour the button, and a theme's
+/// lighter rule (Meteor Night's `* { color }`) reaches the glyph in it,
+/// which has no colour of its own.
+fn row_button_icons(
+    out: &mut Vec<HostNode>,
+    cell: &dyn Fn(&str) -> String,
+    rects: [Option<Rect>; 3],
+) {
+    for (name, at) in ["menu", "add", "favorite"].into_iter().zip(rects) {
+        out.push(
+            el(cell(&format!("{name}-icon")), Some(&cell(name)), "svg")
+                .class("_icon_77f3f89")
+                .at(at),
+        );
+    }
 }
 
 /// `div[data-test=tracklist-row]` and its cells, in `parent`.
@@ -5875,6 +5894,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
             .attr("data-status", "closed")
             .at(heart),
     );
+    row_button_icons(out, &cell, [menu.or(row.actions_rect), add, heart]);
 }
 
 /// The modules on the player's quality badge for a TIDAL quality. As
