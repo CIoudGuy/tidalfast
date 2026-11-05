@@ -1772,16 +1772,15 @@ pub(crate) fn native_pill(
     hovered: f32,
 ) -> (egui::Color32, egui::Color32) {
     if primary {
-        // Under a theme, TIDAL 2.47.0's hover fill: its dark-mode
+        // TIDAL 2.47.0's hover fill, with or without a theme: its dark-mode
         // `--market-button-normal-variant-primary-rank-hover-state-
-        // background-color`, white at 35 %. With no theme, Tidalfast's own.
-        let over = if palette.themed {
-            egui::Color32::from_white_alpha(89)
-        } else {
-            egui::Color32::from_gray(0xd9)
-        };
+        // background-color`, white at 35 %.
         (
-            crate::motion::blend(egui::Color32::WHITE, over, hovered),
+            crate::motion::blend(
+                egui::Color32::WHITE,
+                egui::Color32::from_white_alpha(89),
+                hovered,
+            ),
             egui::Color32::from_rgb(0x10, 0x10, 0x10),
         )
     } else {
