@@ -1432,13 +1432,26 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)])
         }
     }
     // Document-level `mousedown` / `mouseup` (copy-lyrics selects text by
-    // dragging): the primary button's press and release go to the element
-    // under the pointer; the release says whether the pointer travelled, and
-    // the runtime selects the text from the pressed element to that one.
-    if doc_listens("mousedown") || doc_listens("mouseup") {
-        for (kind, happened) in [
-            ("mousedown", ctx.input(|i| i.pointer.primary_pressed())),
-            ("mouseup", ctx.input(|i| i.pointer.primary_released())),
+    // dragging) and `pointerdown` / `pointerup` (downloadmanager closes its
+    // menus on a press outside them): the primary button's press and
+    // release go to the element under the pointer, the pointer event
+    // first, as Chromium sends them; the release says whether the pointer
+    // travelled, and the runtime selects the text from the pressed element
+    // to that one.
+    let pointer = doc_listens("pointerdown") || doc_listens("pointerup");
+    let mouse = doc_listens("mousedown") || doc_listens("mouseup");
+    if pointer || mouse {
+        for (kinds, down, happened) in [
+            (
+                ["pointerdown", "mousedown"],
+                true,
+                ctx.input(|i| i.pointer.primary_pressed()),
+            ),
+            (
+                ["pointerup", "mouseup"],
+                false,
+                ctx.input(|i| i.pointer.primary_released()),
+            ),
         ] {
             let Some(p) = pos.filter(|_| happened) else {
                 continue;
@@ -1446,13 +1459,13 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)])
             let m = ctx.input(|i| i.modifiers);
             let mut data = json!({
                 "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y, "button": 0,
-                "buttons": u8::from(kind == "mousedown"),
+                "buttons": u8::from(down),
                 "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
             });
             if let Some((key, offset)) = &s.text_point {
                 data["textPoint"] = json!({ "key": key, "offset": offset });
             }
-            if kind == "mousedown" {
+            if down {
                 s.press_at = Some(p);
             } else {
                 data["dragged"] = json!(
@@ -1461,14 +1474,27 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)])
                         .is_some_and(|at| at.distance(p) > DRAG_POINTS)
                 );
             }
-            emit(
-                luna,
-                DomEvent {
-                    target: target(),
-                    kind: kind.into(),
-                    data,
-                },
-            );
+            let t = target();
+            if pointer {
+                emit(
+                    luna,
+                    DomEvent {
+                        target: t.clone(),
+                        kind: kinds[0].into(),
+                        data: data.clone(),
+                    },
+                );
+            }
+            if mouse {
+                emit(
+                    luna,
+                    DomEvent {
+                        target: t,
+                        kind: kinds[1].into(),
+                        data,
+                    },
+                );
+            }
         }
     }
     s.text_point = None;

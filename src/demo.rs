@@ -11940,6 +11940,61 @@ mod tests {
         );
     }
 
+    /// A document's `pointerdown` and `pointerup` listeners hear the left
+    /// button go down and up on any app element, before `mousedown` and
+    /// `mouseup` (downloadmanager closes its start menu, calendar and
+    /// context menu on a press outside them).
+    #[test]
+    fn a_press_reaches_the_documents_pointer_listeners() {
+        use crate::luna::dom::{DomOverlay, DomTarget, HostOverride};
+        use crate::luna::dom_anchors::keys;
+        let mut kinds = Vec::new();
+        for listens in [
+            vec!["pointerdown"],
+            vec!["mousedown", "mouseup", "pointerdown", "pointerup"],
+        ] {
+            let overlay = DomOverlay {
+                version: 1,
+                hosts: [(
+                    String::new(),
+                    HostOverride {
+                        listens: listens.iter().map(|l| l.to_string()).collect(),
+                        ..HostOverride::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..DomOverlay::default()
+            };
+            let (clicked, events) = left_click_on("plugin-pointerdown", overlay, None, keys::NEXT);
+            let sent: Vec<(String, bool)> = events
+                .iter()
+                .filter(|e| e.kind.starts_with("pointer") || e.kind.starts_with("mouse"))
+                .map(|e| {
+                    let on = matches!(&e.target, DomTarget::Host(k) if k.starts_with(keys::NEXT));
+                    (e.kind.clone(), on)
+                })
+                .collect();
+            kinds.push((clicked, sent));
+        }
+        let s = |k: &str| (k.to_string(), true);
+        assert_eq!(
+            kinds,
+            vec![
+                (true, vec![s("pointerdown"), s("pointerup")]),
+                (
+                    true,
+                    vec![
+                        s("pointerdown"),
+                        s("mousedown"),
+                        s("pointerup"),
+                        s("mouseup")
+                    ]
+                )
+            ]
+        );
+    }
+
     /// TIDAL 2.46.0 keeps `aside#playQueueSidebar` in the page whether the
     /// play queue is open or not, `_isOpen_` saying which, empty while
     /// closed: a plugin finds it to watch the queue open. Tidalfast's was
