@@ -1661,6 +1661,38 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 46 (2026-11-05).**
+  - Sweep: 49 of 59 at 100 %, mean 96 %, pooled 68 %, every row as
+    round 45 (uwu-ifier's item count varies with its random words).
+  - Stores: no new or changed plugin since round 45. Redux actions,
+    state paths and DOM anchors the 84 store plugins use were compared
+    with TIDAL 2.47.0's own. Store sweep test: 93 plugins, 60 show
+    something, 21 work, 8 partial, 3 refused, 1 fails (round 45: 59,
+    20, 10, 3, 1). The test now keeps a file's location in a text
+    setting and answers TIDAL's API with an empty page of items, so
+    custom-fonts and PlaylistRescue run their real paths. The partials
+    left come from the test's surroundings (no mpv, no Last.fm, a 503
+    from an outside host, a `data:` page's storage refused as in
+    Chromium) or the plugin's own code (streamer-tools' socket.io
+    closes its HTTP server before the plugin closes it again, which
+    fails in Node too; 3d-cover drops a depth job).
+  - Fixed: a heart and Add to or Remove from My Collection reach
+    plugins as TIDAL's `content/TOGGLE_FAVORITE_ITEMS`, each item with
+    its own kind (an album was saved as a track), and
+    `content/LOAD_FAVORITE_TRACKS` and `LOAD_ALL_FAVORITES` read the
+    favourites again (`gate::tests`, `action_tests`).
+  - Fixed: the now-playing Credits tab is TIDAL's
+    `[data-test=now-playing-credits]` box, which a plugin can hide and
+    put its own panel beside (`plugin_round46_tests`, `demo::tests`).
+  - Fixed: `router.currentParams` holds the open page's route
+    parameters (`playlistId`, `albumId`...) from `router/NAVIGATED`, as
+    TIDAL's router does; it stayed `{}` (`action_tests`).
+  - Fixed: a stopping plugin's unloads run before the runtime closes
+    its servers, sockets and processes (at most 3 s), and a plugin
+    turned on again meanwhile loads once they finished, as TidaLuna
+    awaits the unload; an unload that awaited closing its own server
+    failed with "Server is not running" and the next run found the dead
+    server (`action_tests`).
 - **Plugin round 45 (2026-11-05).**
   - Sweep: 49 of 59 at 100 %, mean 96 %, pooled 68 %, every row as
     round 44 (uwu-ifier's item count varies with its random words).
