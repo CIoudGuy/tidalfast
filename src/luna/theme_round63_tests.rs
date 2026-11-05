@@ -213,6 +213,49 @@ fn a_docked_bars_shadow_falls_over_the_page_above_it() {
     );
 }
 
+/// TIDAL colours an idle navigation row with its root's
+/// `--market-core-text-20-color` (`._navigationItem_ { color }`), white at
+/// 55 % on its dark root: a theme that darkens the page's words
+/// (Sugarcoat's `--market-core-text-10-color: black`) leaves the rows
+/// white there, and one that sets the token colours them. Tidalfast took
+/// 55 % of the themed panel's words, dark under Sugarcoat.
+#[test]
+fn idle_navigation_rows_take_tidals_text_20_token() {
+    let frame = dom_anchors::sample_frame();
+    let mut palette = crate::theme::Palette::dark();
+    palette.themed = true;
+    palette.text = egui::Color32::from_rgb(2, 0, 14);
+    let ink = |name: &str, css: &str| {
+        let o = super::theme_round38_tests::overlay(name, css, &frame, keys::SIDEBAR);
+        pd::test_overlay(Some((*o).clone()));
+        let ink = crate::ui::sidebar::idle_nav_ink(&palette, true);
+        pd::test_overlay(None);
+        ink
+    };
+    assert_eq!(
+        ink(
+            "nav-dark-words.css",
+            r#"/* {"name": "Dark words"} */
+:root { --market-core-text-10-color: rgb(2, 0, 14); }
+._sidebarWrapper_2f256ce { color: rgb(9, 9, 9); }
+"#,
+        ),
+        egui::Color32::from_white_alpha(0x8c),
+        "TIDAL's own token"
+    );
+    assert_eq!(
+        ink(
+            "nav-token.css",
+            r#"/* {"name": "Nav token"} */
+:root { --market-core-text-20-color: rgb(1, 200, 3); }
+._sidebarWrapper_2f256ce { color: rgb(9, 9, 9); }
+"#,
+        ),
+        egui::Color32::from_rgb(1, 200, 3),
+        "the theme's token"
+    );
+}
+
 /// The details box keeps to the theme's `max-width`, its padding inside it
 /// under `box-sizing: border-box` (TidalCustomTheme's 400-point tile, as
 /// Chromium sizes it): the box no wider than that, whatever the title.

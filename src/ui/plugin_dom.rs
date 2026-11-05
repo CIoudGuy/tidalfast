@@ -2142,15 +2142,21 @@ pub fn sidebar_divider() -> Option<Color32> {
     if !on() {
         return None;
     }
-    let own = with(|s| {
-        let v = s
-            .overlay
-            .vars
-            .get("--market-core-divider-20-dark-mode-color")?;
+    let own = root_token("--market-core-divider-20-dark-mode-color");
+    Some(own.unwrap_or(Color32::from_white_alpha(0x14)))
+}
+
+/// The colour a theme the user applied gives TIDAL's root token `name`
+/// (`--market-core-text-20-color`), `None` where it leaves it to TIDAL.
+pub fn root_token(name: &str) -> Option<Color32> {
+    if !on() {
+        return None;
+    }
+    with(|s| {
+        let v = s.overlay.vars.get(name)?;
         let v = css::resolve_vars(v, &s.overlay.vars);
         css::color(v.trim().trim_end_matches("!important").trim())
-    });
-    Some(own.unwrap_or(Color32::from_white_alpha(0x14)))
+    })
 }
 
 /// The play queue's fill under a theme that sets TIDAL's root

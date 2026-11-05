@@ -1750,7 +1750,9 @@ fn nav_row(
         );
         let (hover_fill, selected_fill) = row_fills(palette);
         let fill = crate::motion::blend(hover_fill.gamma_multiply(hover), selected_fill, selected);
-        let color = crate::motion::blend(idle_nav_ink(palette), palette.text, hover.max(selected));
+        let dark_root = ui.ctx().theme() == egui::Theme::Dark;
+        let color = crate::motion::blend(idle_nav_ink(palette, dark_root), palette.text, hover);
+        let color = crate::motion::blend(color, selected_nav_ink(palette, dark_root), selected);
         // The row, its icon, words and chevron as the theme scales the
         // row (the cotton candy family's `scale(.98)`).
         super::plugin_dom::scaled(ui, &key, rect, |ui| {
@@ -1816,15 +1818,34 @@ fn nav_row(
 }
 
 /// The words of an idle navigation row. Under a theme they are TIDAL's own
-/// 55 % of the panel's words, not the panel's second-line colour (Meteor
-/// Night's 70 % `[class*="subtitle"]` made them brighter than TIDAL's),
-/// unless the theme's rules colour the row.
-fn idle_nav_ink(palette: &Palette) -> egui::Color32 {
-    if palette.themed {
-        palette.text.gamma_multiply(0.55)
-    } else {
-        palette.secondary
+/// `--market-core-text-20-color` (`._navigationItem_ { color }`), `#ffffff8c`
+/// on its dark root unless the theme sets that token: not the panel's
+/// second-line colour (Meteor Night's 70 % `[class*="subtitle"]` made them
+/// brighter than TIDAL's), nor a share of the panel's words (Sugarcoat's
+/// black `--market-core-text-10-color` left TIDAL's rows white at 55 %),
+/// unless the theme's rules colour the row. `dark_root`: TIDAL's root is in
+/// its dark mode (a light one keeps 55 % of the panel's words).
+pub(crate) fn idle_nav_ink(palette: &Palette, dark_root: bool) -> egui::Color32 {
+    if !palette.themed {
+        return palette.secondary;
     }
+    let own = super::plugin_dom::root_token("--market-core-text-20-color");
+    match own {
+        Some(ink) => ink,
+        None if dark_root => egui::Color32::from_white_alpha(0x8c),
+        None => palette.text.gamma_multiply(0.55),
+    }
+}
+
+/// The words of the selected navigation row: TIDAL's
+/// `--market-core-fill-white-color` (`._navigationItem_._selected_`) under
+/// a theme on its dark root, unless the theme sets that token; else the
+/// panel's words.
+fn selected_nav_ink(palette: &Palette, dark_root: bool) -> egui::Color32 {
+    if !(palette.themed && dark_root) {
+        return palette.text;
+    }
+    super::plugin_dom::root_token("--market-core-fill-white-color").unwrap_or(egui::Color32::WHITE)
 }
 
 /// A navigation row of the icon rail: the icon alone in a 40 x 40 box.
@@ -4387,20 +4408,33 @@ mod rail_tests {
         assert_eq!(selected, egui::Color32::from_white_alpha(38));
     }
 
-    /// Under a theme an idle navigation row is TIDAL's 55 % of the panel's
-    /// words, whatever the panel's second lines are; without one it keeps
-    /// the palette's grey.
+    /// Under a theme an idle navigation row is TIDAL's own white at 55 %
+    /// (`--market-core-text-20-color` on its dark root), whatever the
+    /// panel's words and second lines are; without one it keeps the
+    /// palette's grey.
     #[test]
     fn idle_navigation_rows_keep_tidals_dim_words_under_a_theme() {
         let plain = Palette::dark();
-        assert_eq!(idle_nav_ink(&plain), plain.secondary);
+        assert_eq!(idle_nav_ink(&plain, true), plain.secondary);
         let themed = Palette {
             themed: true,
             text: egui::Color32::WHITE,
             secondary: egui::Color32::from_white_alpha(179),
             ..plain
         };
-        assert_eq!(idle_nav_ink(&themed), egui::Color32::from_white_alpha(140));
+        assert_eq!(
+            idle_nav_ink(&themed, true),
+            egui::Color32::from_white_alpha(140)
+        );
+        // TIDAL's own token, not a share of a dark panel's words.
+        let dark_words = Palette {
+            text: egui::Color32::from_rgb(2, 0, 14),
+            ..themed
+        };
+        assert_eq!(
+            idle_nav_ink(&dark_words, true),
+            egui::Color32::from_white_alpha(140)
+        );
     }
 
     /// tidal.com's collapsed sidebar: 72 wide, 40-wide navigation buttons
