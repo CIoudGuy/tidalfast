@@ -157,8 +157,28 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), cover_size), Sense::hover());
     let rect = Rect::from_min_size(row.min, Vec2::splat(cover_size));
     hero_cover(app, ui, &hero, rect, softened.as_ref());
-    let left = rect.right() + 32.0;
-    let width = (row.right() - left).max(0.0);
+    // A theme's box round the details (TIDAL's `div._detailContainer_`
+    // round the title, byline and meta lines: TidalCustomTheme's rounded
+    // tile with 20 points of padding) moves them in by its padding and
+    // border; the box is painted under them once their width is known.
+    let detail_key = crate::luna::dom_anchors::keys::PAGE_DETAIL;
+    let detail = super::plugin_dom::anchor_look(detail_key);
+    let [inset_top, inset_right, inset_bottom, inset_left] =
+        detail.as_ref().map_or([0.0; 4], |look| {
+            super::plugin_dom::card_inset(detail_key, look)
+        });
+    let detail_slot = detail
+        .as_ref()
+        .filter(|look| look.paints_box())
+        .map(|_| ui.painter().add(egui::Shape::Noop));
+    let left = rect.right() + 32.0 + inset_left;
+    let mut width = (row.right() - left - inset_right).max(0.0);
+    if detail.is_some()
+        && let Some(max) =
+            super::plugin_dom::content_max_width(detail_key, inset_left + inset_right)
+    {
+        width = width.min(max);
+    }
     let title_text = super::plugin_dom::page_title_text(hero.title).into_owned();
     // TIDAL's header title is an `h2`, not the page's `h1`.
     let kind = super::plugin_dom::Title::Header;
@@ -251,11 +271,13 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
             + metas.iter().map(|galley| meta_extra(galley)).sum::<f32>()
     };
     let block = 40.0 + title_extra + 10.0 + byline_height + description_height + meta_height;
-    let mut y = (rect.center().y - block / 2.0).max(rect.top());
+    let mut y =
+        (rect.center().y - (block + inset_top + inset_bottom) / 2.0).max(rect.top()) + inset_top;
     let block_top = y;
     // A theme's `translate` on the title moves its words, not the rest.
     let title_rect = Rect::from_min_size(pos2(left, y + (40.0 - title_row) / 2.0), title.size())
         .translate(super::plugin_dom::title_offset(kind));
+    let mut content_right = title_rect.right();
     ui.painter().galley(title_rect.min, title, title_color);
     super::plugin_dom::page_title(ui, hero.title, title_rect, false);
     // A description straight under the title sits 49 below its top
@@ -267,16 +289,18 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
             50.0
         };
     if !hero.byline.is_empty() {
-        hero_byline(
+        let right = hero_byline(
             app,
             ui,
             &hero,
             Rect::from_min_size(pos2(left, y), vec2(width, 20.0)),
         );
+        content_right = content_right.max(right);
         y += 44.0;
     }
     if let Some(description) = description {
         let height = description.size().y;
+        content_right = content_right.max(left + description.size().x);
         ui.painter().galley(pos2(left, y), description, DESCRIPTION);
         y += height + 12.0;
     }
@@ -298,6 +322,7 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
             meta_text = Some(Rect::from_min_size(pos, galley.size()));
         }
         if !hidden {
+            content_right = content_right.max(pos.x + galley.size().x);
             ui.painter().galley(pos, galley, meta_color);
         }
         // The quality badge closes the last line, 8 after its text.
@@ -322,9 +347,21 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
             } else {
                 quality_badge(ui, at, badge, &words)
             };
+            content_right = content_right.max(rect.right());
             badge_drawn = Some((rect, badge.tier()));
         }
         y += 31.0 + extra;
+    }
+    if let (Some(look), Some(slot)) = (&detail, detail_slot) {
+        let content = Rect::from_min_max(
+            pos2(left, block_top),
+            pos2(content_right.min(left + width), block_top + block),
+        );
+        super::plugin_dom::paint_card(ui, slot, detail_key, look, content);
+        super::plugin_dom::page_detail(Rect::from_min_max(
+            content.min - vec2(inset_left, inset_top),
+            content.max + vec2(inset_right, inset_bottom),
+        ));
     }
     if super::plugin_dom::on() {
         let data = Rect::from_min_max(pos2(left, block_top), pos2(left + width, y.max(block_top)));
@@ -506,7 +543,8 @@ fn byline_width(ui: &egui::Ui, hero: &Hero<'_>) -> f32 {
 /// The header's byline in `byline`, a 20-point row: the owner's picture,
 /// the names (links where they lead somewhere) and an own playlist's "Add
 /// collaborator".
-fn hero_byline(app: &mut App, ui: &mut egui::Ui, hero: &Hero<'_>, byline: Rect) {
+/// Returns where the byline's last part ends.
+fn hero_byline(app: &mut App, ui: &mut egui::Ui, hero: &Hero<'_>, byline: Rect) -> f32 {
     let palette = app.palette;
     let art = app.backend.art().clone();
     let mut child = ui.new_child(
@@ -588,6 +626,7 @@ fn hero_byline(app: &mut App, ui: &mut egui::Ui, hero: &Hero<'_>, byline: Rect) 
                 }));
         }
     }
+    child.min_rect().right()
 }
 
 /// A playlist's header in a page narrower than [`HEADER_NARROW`], stacked
@@ -1797,7 +1836,13 @@ pub(super) fn header_action(
         super::plugin_dom::shown(&label),
     ];
     let shown = super::plugin_dom::text(&label, caption);
-    let drawn = super::plugin_dom::anchored(ui, &keys::page_action(test), |ui| {
+    let key = keys::page_action(test);
+    let drawn = super::plugin_dom::anchored(ui, &key, |ui| {
+        // A theme's box on the button (TidalCustomTheme's rounded tiles
+        // behind Added, Credits, Share and More), under its icon and
+        // caption.
+        let card = super::plugin_dom::part_card(&key);
+        let slot = card.as_ref().map(|_| ui.painter().add(egui::Shape::Noop));
         let mut drawn = if stack == Shown::Drawn {
             captioned_parts(ui, icon, &shown, tint, parts)
         } else {
@@ -1807,6 +1852,9 @@ pub(super) fn header_action(
             })
             .inner
         };
+        if let (Some(look), Some(slot)) = (&card, slot) {
+            super::plugin_dom::paint_box_in(ui, slot, &key, look, drawn.response.rect);
+        }
         if icon_only(ui) {
             drawn.response = drawn.response.on_hover_text(shown.as_ref());
         }

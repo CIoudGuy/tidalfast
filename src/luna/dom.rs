@@ -248,6 +248,9 @@ pub struct Style {
     pub box_shadow: Option<String>,
     pub min_width: Option<String>,
     pub max_width: Option<String>,
+    /// `border-box` holds the padding and border inside `width` and
+    /// `max-width` (TidalCustomTheme's 400-point details tile).
+    pub box_sizing: Option<String>,
     pub min_height: Option<String>,
     pub max_height: Option<String>,
     pub text_align: Option<String>,
@@ -598,6 +601,7 @@ impl Style {
             height,
             min_width,
             max_width,
+            box_sizing,
             min_height,
             max_height,
             gap,

@@ -37,8 +37,9 @@ mod anchor_look;
 pub use anchor_look::{
     AnchorLook, MENU_BOX_MARK, SUBMENU_BOX_MARK, anchor_look, box_transform, card_inset,
     context_menu_line, look_text, mark_opacity, menu_box_looks, menu_see_through, paint_anchor_box,
-    paint_card, paint_look, paint_look_with_fill, paint_part, paint_sides, paint_words_box,
-    paints_beyond_fill, part_card, scale_shapes, scaled, shapes_mark, submenu_box_look,
+    paint_box_in, paint_card, paint_look, paint_look_with_fill, paint_part, paint_sides,
+    paint_words_box, paints_beyond_fill, part_card, scale_shapes, scaled, shapes_mark,
+    submenu_box_look,
 };
 #[cfg(any(test, feature = "demo"))]
 #[path = "look_dump.rs"]
@@ -1753,6 +1754,16 @@ pub fn page_header(
                     tier,
                 }),
             });
+        }
+    });
+}
+
+/// An album's or playlist's details box was drawn in `r` (a theme's box
+/// round the title, byline and meta lines).
+pub fn page_detail(r: Rect) {
+    note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.detail = rect(r);
         }
     });
 }
@@ -6515,6 +6526,31 @@ pub fn color(key: &str) -> Option<Color32> {
         ))
     })?;
     host_moved(key, "color", value, spec, |m| &mut m.colors)
+}
+
+/// The widest a theme lets anchor `key`'s contents be, in points: its
+/// `max-width`, less its padding and border `inset` (left and right) where
+/// `box-sizing: border-box` holds them inside it.
+pub fn content_max_width(key: &str, inset: f32) -> Option<f32> {
+    host(key, |h, vars| {
+        let v = css::resolve_vars(h.style.max_width.as_deref()?, vars);
+        let max = css::length(
+            v.trim().trim_end_matches("!important").trim(),
+            14.0,
+            0.0,
+            [0.0, 0.0],
+        )?;
+        let border_box = h
+            .style
+            .box_sizing
+            .as_deref()
+            .is_some_and(|b| b.trim().trim_end_matches("!important").trim() == "border-box");
+        Some(if border_box {
+            (max - inset).max(0.0)
+        } else {
+            max
+        })
+    })
 }
 
 /// The width a plugin gave an anchor, in points (`width`, held between its

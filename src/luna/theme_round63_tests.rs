@@ -128,3 +128,70 @@ fn an_albums_heading_shares_the_first_rows_box() {
     assert_ne!(got[0], ink, "no line where the heading meets the first row");
     assert_eq!(got[1], ink, "the box's foot under the first row");
 }
+
+/// A theme's box on an album's details (TIDAL's `div._detailContainer_`
+/// round the title, byline and meta lines: TidalCustomTheme's rounded tile
+/// with `padding: 20px`) is painted round them and moves them in by its
+/// padding, as Chromium lays it out (TIDAL 2.47.0: the title 20 right of
+/// the box's left edge). Tidalfast painted no box and left the title where
+/// it was.
+#[test]
+fn a_themes_box_round_an_albums_details_holds_them() {
+    let css = r#"/* {"name": "Detail tile"} */
+[class^="_detailContainer_"] { background-color: rgb(200, 10, 20); padding: 20px; border-radius: 15px; }
+"#;
+    let (plain, _) = r41::plain_and_themed("detail-tile.css", css, keys::PAGE_DETAIL);
+    let (ctx, mut app, o, themed) = themed_album("detail-tile.css", css, keys::PAGE_DETAIL);
+    let (before, after) = (plain[keys::PAGE_TITLE], themed[keys::PAGE_TITLE]);
+    assert!(
+        (after[0] - before[0] - 20.0).abs() < 0.5,
+        "title {before:?} -> {after:?}"
+    );
+    let detail = themed[keys::PAGE_DETAIL];
+    assert!((detail[0] - (after[0] - 20.0)).abs() < 0.5, "{detail:?}");
+    assert!(
+        detail[2] >= after[2] + 40.0 - 0.5,
+        "{detail:?} round {after:?}"
+    );
+    let got = r41::painted_at(
+        &ctx,
+        &mut app,
+        o,
+        &[[detail[0] + 10.0, detail[1] + detail[3] / 2.0]],
+    );
+    assert_eq!(got[0], egui::Color32::from_rgb(200, 10, 20));
+}
+
+/// A theme's box on a captioned header button (TidalCustomTheme's
+/// `[class^="_smallButtons_"] > div > button` tiles behind Added, Credits
+/// and Share) is painted under its icon and caption, as in TIDAL.
+/// Tidalfast drew the icon and caption alone.
+#[test]
+fn a_themes_box_on_a_header_button_is_painted_under_it() {
+    let key = keys::page_action("favorite-button");
+    let css = r#"/* {"name": "Button tile"} */
+[class^="_smallButtons_"] > div > button { background-color: rgb(9, 200, 30); border-radius: 15px; }
+"#;
+    let (ctx, mut app, o, boxes) = themed_album("button-tile.css", css, &key);
+    let button = boxes[&key];
+    let got = r41::painted_at(
+        &ctx,
+        &mut app,
+        o,
+        &[[button[0] + 8.0, button[1] + button[3] / 2.0]],
+    );
+    assert_eq!(got[0], egui::Color32::from_rgb(9, 200, 30));
+}
+
+/// The details box keeps to the theme's `max-width`, its padding inside it
+/// under `box-sizing: border-box` (TidalCustomTheme's 400-point tile, as
+/// Chromium sizes it): the box no wider than that, whatever the title.
+#[test]
+fn a_themes_details_box_keeps_to_its_max_width() {
+    let css = r#"/* {"name": "Narrow tile"} */
+[class^="_detailContainer_"] { background-color: rgb(200, 10, 20); padding: 20px; max-width: 150px; box-sizing: border-box; }
+"#;
+    let (_, _, _, themed) = themed_album("narrow-tile.css", css, keys::PAGE_DETAIL);
+    let detail = themed[keys::PAGE_DETAIL];
+    assert!(detail[2] <= 150.5, "{detail:?}");
+}

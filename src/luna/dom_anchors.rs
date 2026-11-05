@@ -1838,6 +1838,10 @@ pub struct Page {
     pub title_rect: Option<Rect>,
     /// Album/playlist header (`div._dataContainer_`).
     pub data: Option<Rect>,
+    /// Its details box (`div._detailContainer_`) round the title, byline
+    /// and meta lines, where a theme gives it a box of its own; else the
+    /// title's.
+    pub detail: Option<Rect>,
     /// The compact header pinned at the top once the big one has scrolled
     /// away (`div.content-header > div._smallHeader_._showHeader_`), while
     /// it shows.
@@ -4182,7 +4186,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         out.push(
             el(keys::PAGE_DETAIL, Some(PAGE_DATA), "div")
                 .class(detail)
-                .at(page.title_rect),
+                .at(page.detail.or(page.title_rect)),
         );
         out.push(
             el(PAGE_TITLE, Some(keys::PAGE_DETAIL), "h2")

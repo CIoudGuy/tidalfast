@@ -720,6 +720,20 @@ pub fn paint_card(
         content.min - egui::vec2(l, t),
         content.max + egui::vec2(right, b),
     );
+    paint_box_in(ui, slot, key, look, r);
+}
+
+/// Paints the whole look a theme gives anchor `key` (shadow, fill,
+/// gradients and pictures, borders, inset glow, in its corners) in `r`,
+/// into the paint slot `slot` kept under a part drawn before its box was
+/// known (a header button's, laid out by the button itself).
+pub fn paint_box_in(
+    ui: &egui::Ui,
+    slot: egui::layers::ShapeIdx,
+    key: &str,
+    look: &AnchorLook,
+    r: Rect,
+) {
     let ctx = ui.ctx();
     let layer = ui.layer_id();
     let scratch = egui::LayerId::new(
