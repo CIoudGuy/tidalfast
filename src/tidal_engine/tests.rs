@@ -1668,6 +1668,43 @@ fn a_plugin_source_replaces_the_playing_songs_audio_and_falls_back_when_it_fails
     assert!(!next.replace_failed);
 }
 
+/// MP3, the most common file in a listener's own library, plays from a
+/// plugin's source as it does in TidaLuna's `<audio>` (AltPlay's Jellyfin
+/// stream is the original file, `static=true`). Before, the engine could
+/// not decode it and fell back to TIDAL's stream.
+#[test]
+fn a_plugin_source_in_mp3_plays() {
+    // MPEG-1 Layer III, 128 kb/s, 44.1 kHz, mono, no padding: 417-byte
+    // frames of digital silence (no side information, no main data).
+    let mut frame = vec![0u8; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0xc4]);
+    let mp3: Vec<u8> = frame.repeat(115);
+    let catalog = FakeCatalog::new();
+    let (engine, states) = quiet_engine_with(config(), Arc::clone(&catalog) as Arc<dyn Catalog>);
+    load_album(&engine, Some("tidal:track:2"));
+    until(&states, paused_on("tidal:track:2"));
+    let own = serve(mp3, None);
+    engine
+        .command(PlayerCommand::ReplaceAudio {
+            uri: "tidal:track:2".into(),
+            url: Some(SourceUrl(own.url.clone())),
+            own: true,
+            carrier: None,
+        })
+        .unwrap();
+    let playing = until(&states, |state| {
+        state.replace_failed
+            || state
+                .format
+                .as_ref()
+                .is_some_and(|f| f.origin == AudioOrigin::Plugin)
+    });
+    assert!(!playing.replace_failed, "{:?}", playing.error);
+    let format = playing.format.unwrap();
+    assert_eq!((format.codec.as_str(), format.sample_rate), ("mp3", 44_100));
+    assert_eq!(format.bit_depth, None, "lossy");
+}
+
 /// A song of a plugin's own (AltPlay's Jellyfin library: a file that is not
 /// on TIDAL) takes the place of the TIDAL song that was loaded: it plays at
 /// once from its start, when it ends the engine stays on it, paused, and

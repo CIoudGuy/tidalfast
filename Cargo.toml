@@ -112,7 +112,9 @@ raw-window-handle = "0.6"
 rodio = { version = "0.21", default-features = false }
 # Decodes TIDAL streams for the local engine (src/tidal_engine/): FLAC, and
 # AAC or FLAC in MP4 (single files and DASH segments). `wav` is the decoder tests' fixture format.
-symphonia = { version = "0.5.5", default-features = false, features = ["flac", "aac", "isomp4", "alac", "pcm", "wav"] }
+# `mp3` decodes a plugin's own source (AltPlay: the listener's files, played as
+# TidaLuna's `<audio>` plays them); pure Rust, same crate family.
+symphonia = { version = "0.5.5", default-features = false, features = ["flac", "aac", "isomp4", "alac", "mp3", "pcm", "wav"] }
 # Decodes the AAC of TIDAL's Low and High (src/tidal_engine/decode.rs).
 # symphonia's AAC decoder is AAC-LC only: it plays HE-AAC, TIDAL's Low, as
 # its core at half the rate without the SBR band above 11 kHz. Pure Rust,
