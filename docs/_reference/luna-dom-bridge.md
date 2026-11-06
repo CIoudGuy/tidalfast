@@ -1413,6 +1413,27 @@ once the taskbar is clicked).
   the pointer event first. The open Collection flyout is a
   `float_host(COLLECTION_SUBMENU)`, so the element under the pointer
   there is its page link, not the page beneath.
+- Plugin round 51: the element under the pointer (hover, clicks,
+  presses, right-clicks) is the one painted on top, not the last laid
+  out: `dom_anchors::stack_level` gives TIDAL's positioned elements a
+  level (a page's sticky small header and pinned artist bar 1,
+  `#mainHeader` 2, the now-playing view 3, `#footerPlayer`, the play
+  queue's panel and the view's header 4, menus and dialogs 5), an
+  element without one takes its parent's, and the hit test takes the
+  highest level, then the last in document order. The pointer crossing
+  from one app element to another fires `pointerout`/`pointerleave`/
+  `pointerover`/`pointerenter`, then the `mouse*` four, in the runtime
+  from the `hover` events (with `relatedTarget` and the pointer's
+  position); the overlay asks for `hover` once any of them is listened
+  for. A plugin's own elements keep the events the UI sends where it
+  draws them. While a `keydown` listener hears keys before TIDAL's
+  shortcuts (`keys_first`: one capturing on the window or the document,
+  or any on `html` or `body`), a key pressed outside a text field goes
+  to the plugins before the frame and waits at most 50 ms; one stopped
+  before it bubbled to the document never reaches the app.
+  In the quality badge, what a plugin puts after one of TIDAL's
+  gradient layers (`after` at `quality-badge-gradient-*`, which are
+  positioned out of the flow) is drawn, measured, before the text.
 
 ### Plugin round 9 (2026-10-24)
 

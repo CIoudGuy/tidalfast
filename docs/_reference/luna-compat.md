@@ -1661,6 +1661,49 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 51 (2026-11-05).**
+  - Sweep: 49 of 59 at 100 %, mean 96 %, pooled 68 %, every row as
+    round 50 but uwu-ifier (38 % to 39 %, one extra element fewer).
+  - Stores: one changed plugin since round 50 (3d-cover 1.0.6 to
+    1.0.8; 25 stores, 84 plugins). Store sweep test: 93 plugins, 59 show something, 20 work,
+    10 partial, 3 refused, 1 fails (round 50: 61, 21, 7, 3, 1): after a
+    restart Windows reserved the ports LyricsPorter (1608, 1609) and
+    eddyapi (3665) listen on, and 3d-cover 1.0.8 drops a depth job in
+    flight when it is reloaded (its own `Depth engine disposed`).
+  - Fixed: the element under the pointer is the one painted on top.
+    With a page scrolled, every control of the header (search, profile,
+    navigation arrows) went to the page under it for hover, clicks and
+    right-clicks, and the now-playing tabs to the view's content; the
+    hit test now follows TIDAL's stacking (header, player bar, sticky
+    headers, the now-playing view and its header, the queue, menus).
+    The pointer crossing app elements fires `mouseover`, `mouseout`,
+    `mouseenter` and `mouseleave` (and the pointer events before them)
+    as Chromium does, so a document listener hears them (AltPlay's
+    quality badge tooltip); they were sent only to some anchors that
+    listened themselves. A key a plugin's capturing `keydown` listener
+    stops before the document hears it no longer acts in the app
+    (AltPlay's Space while it plays): while such a listener is there,
+    a key outside a text field waits for the plugins, 0.17 to 0.27 ms
+    in the demo with the eight key-listening store plugins loaded (at
+    most 50 ms). Tests:
+    `a_right_click_on_the_header_over_a_scrolled_page_reaches_the_header`,
+    `the_element_painted_on_top_is_the_one_under_the_pointer`,
+    `the_pointer_crossing_app_elements_fires_over_out_enter_and_leave`,
+    `a_key_a_plugin_stops_does_nothing_in_the_app`,
+    `a_key_stopped_before_the_document_hears_it_is_cancelled`.
+  - AltPlay's real bundle against a local stand-in Jellyfin (search,
+    item and stream answers, a signed-in provider in its settings), in
+    the demo: it matches the demo's song (title, artists, a duration
+    within 7 s), takes over and writes its badge. Fixed: its mark, put
+    in the badge after TIDAL's gradient layers and before the text, was
+    never drawn, so its `offsetWidth` was the badge's and AltPlay sized
+    the badge from that (400 points, the cap, for a pill of about
+    135); it is now drawn before the label with its own width. Test:
+    `a_mark_after_the_badges_gradients_is_drawn_before_its_label`.
+  - Open: AltPlay's Space and player bar takeover in its library mode
+    are proven by synthetic plugins only (the demo engine does not
+    fetch a plugin's stream). The sidebar's library rows give their
+    title and subtitle the whole row's box.
 - **Plugin round 50 (2026-11-05).**
   - Sweep: 49 of 59 at 100 %, mean 96 %, pooled 68 %, every row as
     round 48 but radiant-lyrics (83 % to 86 %, as round 47: its lyrics
