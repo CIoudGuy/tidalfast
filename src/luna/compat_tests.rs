@@ -1234,7 +1234,16 @@ R.done = true;
         luna.sync(std::time::Duration::from_secs(1));
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert_eq!(count(), 0, "no body is kept for nobody");
+    // Named, so a failure says which was kept: a `.part` file is a download
+    // still under way, the others a body that finished.
+    let left: Vec<String> = std::fs::read_dir(&spool)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(left.is_empty(), "no body is kept for nobody: {left:?}");
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
