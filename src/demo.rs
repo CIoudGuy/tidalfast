@@ -10966,6 +10966,58 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A library row's name and second line are their own boxes in the
+    /// page, as TIDAL lays out the row's `_textContent_` column beside its
+    /// art: the name's line above the second line's, both right of the art
+    /// and inside the row. A plugin that measures or hit-tests the words
+    /// (`getBoundingClientRect` on `._title_8b245d1`) got the whole row.
+    #[test]
+    fn a_library_rows_words_have_their_own_boxes() {
+        use crate::luna::dom_anchors::keys;
+        let (ctx, mut app) = accessible_app("plugin-lib-row-words");
+        app.open(Page::Home);
+        let tree = sent_plugin_tree(&ctx, &mut app);
+        let rect = |key: String| {
+            tree.nodes
+                .iter()
+                .find(|n| n.key == key)
+                .and_then(|n| n.rect)
+                .unwrap_or_else(|| panic!("{key} has a box"))
+        };
+        let row = rect(keys::lib_row(0));
+        let words = rect(keys::lib_row_words(0));
+        let title = rect(keys::lib_row_title(0));
+        let subtitle = rect(keys::lib_row_subtitle(0));
+        app.backend.shutdown();
+        let inside = |r: [f32; 4]| {
+            r[0] >= row[0] - 0.5
+                && r[1] >= row[1] - 0.5
+                && r[0] + r[2] <= row[0] + row[2] + 0.5
+                && r[1] + r[3] <= row[1] + row[3] + 0.5
+        };
+        assert!(
+            inside(words) && inside(title) && inside(subtitle),
+            "{row:?} {words:?} {title:?} {subtitle:?}"
+        );
+        assert!(
+            title[0] > row[0] + 40.0,
+            "right of the art: {row:?} {title:?}"
+        );
+        assert!(
+            (title[3] - 20.0).abs() < 0.5 && (subtitle[3] - 16.0).abs() < 0.5,
+            "{title:?} {subtitle:?}"
+        );
+        assert!(
+            title[1] + title[3] <= subtitle[1] + 0.5,
+            "the name above: {title:?} {subtitle:?}"
+        );
+        assert!(
+            (words[1] - title[1]).abs() < 0.5
+                && (words[1] + words[3] - subtitle[1] - subtitle[3]).abs() < 0.5,
+            "the column holds both lines: {words:?}"
+        );
+    }
+
     /// Home's own title (`div._pageHeader_1d2b3ad > h1._title_2d8da11`,
     /// "Home", which TIDAL's CSS shows only in a narrow window, so it has no
     /// box) and its vibe tabs (`div[data-test=vibe-tab-static|editorial|

@@ -2401,6 +2401,15 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// A line of a library row's words: the text column's width, `height` tall
+/// round the line's centre `y`.
+fn library_line(left: f32, right: f32, y: f32, height: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(left, y - height / 2.0),
+        pos2(right.max(left), y + height / 2.0),
+    )
+}
+
 /// A sidebar row's fill under the pointer and while its page is open: under
 /// a theme TIDAL's own, which the theme's colours do not change (with none,
 /// the app's own, as with Luna off).
@@ -2978,6 +2987,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             pos2(text_left, rect.top()),
                             pos2(text_right, rect.bottom()),
                         ));
+                        super::plugin_dom::library_row_text(
+                            library_line(text_left, text_right, rect.center().y - 9.0, 20.0),
+                            library_line(text_left, text_right, rect.center().y + 10.0, 16.0),
+                        );
                         crate::bidi::paint_line(
                             &painter,
                             text_left,
@@ -3028,8 +3041,12 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             pos2(text_left, rect.top()),
                             pos2(text_right, rect.bottom()),
                         ));
-                        // Title 14/22 and subtitle 12/18 stacked in the
+                        // Title 14/20 and subtitle 12/16 stacked in the
                         // 36-point box beside the cover.
+                        super::plugin_dom::library_row_text(
+                            library_line(text_left, text_right, rect.center().y - 8.0, 20.0),
+                            library_line(text_left, text_right, rect.center().y + 10.0, 16.0),
+                        );
                         crate::bidi::paint_line(
                             &painter,
                             text_left,

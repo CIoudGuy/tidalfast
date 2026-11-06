@@ -917,6 +917,7 @@ pub fn end_frame(ctx: &egui::Context) {
         next.sidebar.thumbs.clear();
         next.sidebar.rows.clear();
         next.sidebar.row_words.clear();
+        next.sidebar.row_text.clear();
         next.sidebar.submenu.clear();
         next.sidebar.submenu_rect = None;
         next.sidebar.collection = None;
@@ -3634,6 +3635,25 @@ pub fn library_row_words<'a>(title: &'a str, subtitle: &'a str) -> (Cow<'a, str>
         words(dom_anchors::keys::lib_row_title(i), title),
         words(dom_anchors::keys::lib_row_subtitle(i), subtitle),
     )
+}
+
+/// The library row [`library_row`] noted last has its name in `title` and
+/// its second line in `subtitle`: their own boxes in the page, as TIDAL lays
+/// out the row's `_textContent_` column, instead of the whole row's.
+pub fn library_row_text(title: Rect, subtitle: Rect) {
+    if !on() {
+        return;
+    }
+    note(|f| {
+        let Some(i) = f.sidebar.rows.len().checked_sub(1) else {
+            return;
+        };
+        let text = &mut f.sidebar.row_text;
+        if text.len() <= i {
+            text.resize(i + 1, None);
+        }
+        text[i] = rect(title).zip(rect(subtitle));
+    });
 }
 
 /// Paints the library row [`library_row`] noted last in `r`: the theme's

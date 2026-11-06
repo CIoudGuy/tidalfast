@@ -1839,6 +1839,11 @@ pub struct Sidebar {
     /// Each library row's name and second line, by row (the texts of its
     /// `_title_` and `_subtitle_` spans, which plugins read and rewrite).
     pub row_words: Vec<(String, String)>,
+    /// Each library row's name and second line boxes, by row, as TIDAL lays
+    /// out its `_textContent_` column beside the art: the name's line above
+    /// the second line's. `None` for a row whose words were not drawn (the
+    /// row's own box stands in).
+    pub row_text: Vec<Option<(Rect, Rect)>>,
     /// The library row whose playlist is playing: its name carries the
     /// playing song's quality class, whose TIDAL rule makes it teal.
     pub playing: Option<usize>,
@@ -3459,11 +3464,22 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
         for j in (0..side.thumbs.len()).filter(|j| home[*j] == Some(i)) {
             thumb(out, j, &row);
         }
+        // The words' column and its two lines have their own boxes, as
+        // TIDAL's flex column beside the art lays them out.
+        let text = side.row_text.get(i).copied().flatten();
+        let column = text
+            .map(|(t, s)| {
+                let (x, y) = (t[0].min(s[0]), t[1].min(s[1]));
+                let right = (t[0] + t[2]).max(s[0] + s[2]);
+                let bottom = (t[1] + t[3]).max(s[1] + s[3]);
+                Some([x, y, right - x, bottom - y])
+            })
+            .unwrap_or(*rect);
         let words = keys::lib_row_words(i);
         out.push(
             el(words.clone(), Some(&row), "div")
                 .class("_textContent_462c76e")
-                .at(*rect),
+                .at(column),
         );
         // TIDAL 2.46.0's names carry no `_textWhite_` class (2.43's did):
         // a theme's rule naming it leaves them alone there.
@@ -3480,7 +3496,11 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
         if let Some((name, _)) = side.row_words.get(i).filter(|(name, _)| !name.is_empty()) {
             title = title.text(name.clone());
         }
-        out.push(title.class("_title_8b245d1").at(*rect));
+        out.push(
+            title
+                .class("_title_8b245d1")
+                .at(text.map_or(*rect, |(t, _)| Some(t))),
+        );
         // The second line is a paragraph of market text: TidalCustomTheme's
         // `[class^="_marketText_"][class*="_paragraph"]` makes it its blue
         // `#6f9bfb` in TIDAL. Not `_paragraph20_`: Cotton Candy Nights'
@@ -3490,7 +3510,7 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
             .class("_paragraph10_1lyag_156")
             .class("_text20_1lyag_291")
             .class("_subtitle_c0fd197")
-            .at(*rect);
+            .at(text.map_or(*rect, |(_, s)| Some(s)));
         if let Some((_, second)) = side.row_words.get(i).filter(|(_, s)| !s.is_empty()) {
             subtitle = subtitle.text(second.clone());
         }
@@ -7228,6 +7248,7 @@ pub fn sample_frame() -> Frame {
             thumbs: Vec::new(),
             rows: Vec::new(),
             row_words: Vec::new(),
+            row_text: Vec::new(),
             playing: None,
             heading: None,
             feed_counter: None,
