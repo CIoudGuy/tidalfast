@@ -4039,6 +4039,42 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 67 (the track rows' button glyphs, a liked row's heart, 2026-11-06)
+
+Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
+TIDAL, with the demo's own cover in TIDAL's header art box as in round 56.
+
+- **A theme's colour reaches the track rows' button glyphs.** TIDAL
+  2.47.0's row buttons hold an `svg._icon_77f3f89`: TIDAL's class rules
+  colour the button, a theme's `* { color }` reaches the glyph itself
+  (Meteor Night's white over TIDAL's grey), and a theme rule that beats
+  TIDAL's class colours the button and the glyph through it (Sugarcoat's
+  nested table rule). Tidalfast drew its own grey always. Test:
+  `a_themes_colour_reaches_the_row_buttons_glyphs`.
+- **A liked row's heart has no liked class.** TIDAL's row heart is
+  `._gray_c82f8e6` until liked and has no liked class after; Tidalfast
+  gave it the player bar's `._favorite_e54272d`, so a theme's accent for
+  that heart (Tidalify's red) reached the rows. Test:
+  `a_liked_rows_heart_takes_no_accent`.
+
+Numbers against the round's base (round 66's final), all 55 themes: with
+the cover laid in the header art box, dark 0.77 % -> 0.76 % of 362
+million (52,000 fewer pixels: the cotton candy family's playlist pages
+700 to 950 fewer each, Meteor Night and Sugarcoat about 450 fewer a page);
+no theme 0.48 % as it was; old checker 0.78 % -> 0.76 %; style
+differences 136 -> 132 (Tidalify 4 -> 0). Hover 1.01 % -> 1.00 % (with
+the cover 0.99 % -> 0.97 %); Tidal Light 0.67 % -> 0.64 %. Nothing worse:
+Blur's album and menu pages counted 510 pixels more in the full run, where
+the queue panel was caught over the search field at another moment; run
+alone, the same build matches round 66 exactly.
+
+Looked at, not changed: the Lunallena header tab's fill (TIDAL blurs the
+rows of its own in-page title bar under it, which Tidalfast's window does
+not have); Sunken Tidal's player bar, which sets the time row first with
+`order: -1` and lays the scrubber absolutely along the bar's top
+(Tidalfast's player bar has no flex order or absolute scrubber; open);
+Sunken Tidal's rows (TIDAL's capture has a plugin's extra columns).
+
 ### Round 66 (header art in a padded page, the header tab, heading and queue boxes, 2026-11-05)
 
 Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
