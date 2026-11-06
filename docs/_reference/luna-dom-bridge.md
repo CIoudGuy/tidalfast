@@ -1434,6 +1434,11 @@ once the taskbar is clicked).
   In the quality badge, what a plugin puts after one of TIDAL's
   gradient layers (`after` at `quality-badge-gradient-*`, which are
   positioned out of the flow) is drawn, measured, before the text.
+- Plugin round 52: a library row's words (`lib-row:<i>:words`,
+  `div._textContent_462c76e`) are the text column beside the art, and
+  its `:title` and `:subtitle` spans are their own lines in it (the
+  name's 20 points above the second line's 16, as TIDAL's flex column
+  lays them out); all three had the whole row's box.
 
 ### Plugin round 9 (2026-10-24)
 
