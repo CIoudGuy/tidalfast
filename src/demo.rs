@@ -6189,6 +6189,76 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A plugin's mark put in the quality badge before its text, after
+    /// TIDAL's gradient layers (AltPlay's icon), is drawn before the label
+    /// and given its own width: it was never drawn, so it read the badge's
+    /// width and AltPlay sized the badge from that.
+    #[test]
+    fn a_mark_after_the_badges_gradients_is_drawn_before_its_label() {
+        use crate::luna::dom::{DomOverlay, Injected, Position, Style, VNode};
+        use crate::luna::dom_anchors::keys;
+        use crate::ui::plugin_dom;
+        let (ctx, mut app) = accessible_app("badge-mark");
+        app.open(Page::Home);
+        apply_flags(&mut app, None, Some("quality-pill"));
+        let pink = egui::Color32::from_rgb(0xff, 0x6b, 0x9d);
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: keys::QUALITY_GRADIENT_MAX.into(),
+                position: Position::After,
+                nodes: vec![VNode {
+                    id: 7,
+                    tag: "span".into(),
+                    style: Style {
+                        display: Some("inline-flex".into()),
+                        width: Some("21px".into()),
+                        height: Some("21px".into()),
+                        background_color: Some("#ff6b9d".into()),
+                        ..Style::default()
+                    },
+                    ..VNode::default()
+                }],
+            }],
+            ..DomOverlay::default()
+        }));
+        let mut marks = Vec::new();
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::show(&mut app, ui));
+            out.textures_delta.clear();
+            plugin_dom::end_frame(&ctx);
+            marks = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == pink => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+        }
+        let label: Option<egui::Rect> =
+            ctx.data(|d| d.get_temp(egui::Id::new("quality-pill-label")));
+        let measured = plugin_dom::take_test_events()
+            .into_iter()
+            .rev()
+            .filter(|e| e.kind == "measure")
+            .find_map(|e| e.data["rect"][2].as_f64());
+        plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        let mark = *marks.first().expect("the mark is drawn");
+        assert!((mark.width() - 21.0).abs() < 0.5, "{mark:?}");
+        let label = label.expect("the label is drawn");
+        assert!(mark.right() <= label.left() + 0.5, "{mark:?} {label:?}");
+        assert_eq!(measured.map(|w| w.round()), Some(21.0), "its own width");
+    }
+
     /// TIDAL 2.46.0's collapsed sidebar keeps its navigation rows (`Dqe`,
     /// their words hidden with `_hidden_7634c40`) and the Collection
     /// submenu, so the rail's rows are in the plugins' page too, where each

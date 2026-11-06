@@ -18,6 +18,13 @@ use egui::{Color32, CornerRadius, Rect, Sense, Vec2, vec2};
 
 use crate::theme;
 
+/// TIDAL's gradient layers inside the badge, positioned out of its flow.
+const GRADIENTS: [&str; 3] = [
+    crate::luna::dom_anchors::keys::QUALITY_GRADIENT_LOW,
+    crate::luna::dom_anchors::keys::QUALITY_GRADIENT_HIGH,
+    crate::luna::dom_anchors::keys::QUALITY_GRADIENT_MAX,
+];
+
 /// The pill's colour family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PillTone {
@@ -88,7 +95,10 @@ impl Parts {
         }
         Self {
             inside: super::plugin_slots::any(keys::QUALITY_BADGE)
-                || super::plugin_slots::any(keys::QUALITY_TEXT),
+                || super::plugin_slots::any(keys::QUALITY_TEXT)
+                || GRADIENTS
+                    .iter()
+                    .any(|k| super::plugin_slots::any_at(k, crate::luna::dom::Position::After)),
             hide_label: super::plugin_dom::hidden(keys::QUALITY_LABEL),
             width: super::plugin_dom::width(keys::QUALITY_BADGE),
             height: super::plugin_dom::height(keys::QUALITY_BADGE),
@@ -324,6 +334,11 @@ fn label_and_parts(
     child.add_space(((rect.width() - whole) / 2.0).max(0.0));
     let start = child.cursor().left();
     super::plugin_slots::inline_measured(&mut child, keys::QUALITY_BADGE, Position::Prepend);
+    // TIDAL's gradient layers are positioned out of the flow: what a plugin
+    // put after one of them (AltPlay's mark, before the text) comes next.
+    for layer in GRADIENTS {
+        super::plugin_slots::inline_measured(&mut child, layer, Position::After);
+    }
     super::plugin_slots::inline_measured(&mut child, keys::QUALITY_TEXT, Position::Prepend);
     if !parts.hide_label {
         let (label_rect, _) = child.allocate_exact_size(galley.size(), Sense::hover());
