@@ -218,11 +218,23 @@
 		}
 	}
 	class TextDecoder {
-		constructor(encoding = "utf-8") {
-			this.encoding = String(encoding).toLowerCase();
+		constructor(encoding = "utf-8", options = {}) {
+			const e = String(encoding).trim().toLowerCase();
+			this.encoding = e === "utf8" || e === "unicode-1-1-utf-8" ? "utf-8" : e;
+			this.fatal = !!options?.fatal;
+			this.ignoreBOM = !!options?.ignoreBOM;
 		}
 		decode(bytes) {
 			if (bytes === undefined) return "";
+			if (this.encoding === "utf-8") {
+				let u = toU8(bytes);
+				if (!this.ignoreBOM && u.length >= 3 && u[0] === 0xef && u[1] === 0xbb && u[2] === 0xbf) u = u.subarray(3);
+				const s = lunaInternal.utf8dec(u);
+				// A replacement character the bytes did not spell is a decoding
+				// error, which a fatal decoder reports.
+				if (this.fatal && s.includes("\ufffd") && lunaInternal.utf8enc(s).length !== u.length) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
+				return s;
+			}
 			if (this.encoding === "latin1" || this.encoding === "ascii" || this.encoding === "iso-8859-1") {
 				let s = "";
 				for (const c of toU8(bytes)) s += String.fromCharCode(c);
@@ -238,14 +250,17 @@
 		const u = new Uint8Array(s.length);
 		for (let i = 0; i < s.length; i++) {
 			const c = s.charCodeAt(i);
-			if (c > 255) throw new Error("btoa: character out of range");
+			if (c > 255) throw new g.DOMException("Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.", "InvalidCharacterError");
 			u[i] = c;
 		}
 		return lunaInternal.b64enc(u);
 	};
 	g.atob = (s) => {
+		let t = String(s).replace(/[\t\n\f\r ]+/g, "");
+		if (t.length % 4 === 0) t = t.replace(/==?$/, "");
+		if (t.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(t)) throw new g.DOMException("Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.", "InvalidCharacterError");
 		let out = "";
-		for (const c of lunaInternal.b64dec(String(s).replace(/\s+/g, ""))) out += String.fromCharCode(c);
+		for (const c of lunaInternal.b64dec(t + "===".slice((t.length + 3) % 4))) out += String.fromCharCode(c);
 		return out;
 	};
 
@@ -380,7 +395,7 @@
 	g.setTimeout = (cb, ms, ...args) => addTimer(cb, ms, args, false);
 	g.setInterval = (cb, ms, ...args) => addTimer(cb, ms, args, true);
 	g.setImmediate = (cb, ...args) => addTimer(cb, 0, args, false);
-	g.clearTimeout = g.clearInterval = g.clearImmediate = (t) => timers.delete(timerId(t));
+	g.clearTimeout = g.clearInterval = g.clearImmediate = (t) => void timers.delete(timerId(t));
 	g.requestAnimationFrame = (cb) => addTimer(() => cb(Date.now()), 16, [], false);
 	g.cancelAnimationFrame = g.clearTimeout;
 	g.requestIdleCallback = (cb) => addTimer(() => cb({ didTimeout: false, timeRemaining: () => 10 }), 1, [], false);
@@ -939,10 +954,20 @@
 				this._bytes.set(c, o);
 				o += c.length;
 			}
-			this.type = opts.type ?? "";
+			const type = String(opts?.type ?? "");
+			this.type = /^[\x20-\x7e]*$/.test(type) ? type.toLowerCase() : "";
 		}
 		get size() {
 			return this._bytes.length;
+		}
+		stream() {
+			const bytes = this._bytes.slice();
+			return new g.ReadableStream({
+				start(c) {
+					if (bytes.length) c.enqueue(bytes);
+					c.close();
+				},
+			});
 		}
 		async text() {
 			return lunaInternal.utf8dec(this._bytes);
@@ -972,13 +997,27 @@
 			if (init instanceof Headers || Array.isArray(init)) for (const [k, v] of init) this.append(k, v);
 			else for (const k of Object.keys(init)) this.append(k, init[k]);
 		}
+		#cookies = [];
+		static #name(k, what) {
+			k = String(k);
+			if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(k)) throw new TypeError(`Failed to execute '${what}' on 'Headers': Invalid name`);
+			return k.toLowerCase();
+		}
+		static #value(v) {
+			return String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+		}
 		append(k, v) {
-			k = String(k).toLowerCase();
+			k = Headers.#name(k, "append");
+			v = Headers.#value(v);
+			if (k === "set-cookie") this.#cookies.push(v);
 			const old = this.#h.get(k);
-			this.#h.set(k, old === undefined ? String(v) : `${old}, ${v}`);
+			this.#h.set(k, old === undefined ? v : `${old}, ${v}`);
 		}
 		set(k, v) {
-			this.#h.set(String(k).toLowerCase(), String(v));
+			k = Headers.#name(k, "set");
+			v = Headers.#value(v);
+			if (k === "set-cookie") this.#cookies = [v];
+			this.#h.set(k, v);
 		}
 		get(k) {
 			return this.#h.get(String(k).toLowerCase()) ?? null;
@@ -987,25 +1026,37 @@
 			return this.#h.has(String(k).toLowerCase());
 		}
 		delete(k) {
-			this.#h.delete(String(k).toLowerCase());
+			k = String(k).toLowerCase();
+			if (k === "set-cookie") this.#cookies = [];
+			this.#h.delete(k);
+		}
+		// Sorted by name, each Set-Cookie on its own, as the Fetch standard
+		// iterates them.
+		#list() {
+			const out = [];
+			for (const k of [...this.#h.keys()].sort()) {
+				if (k === "set-cookie") for (const c of this.#cookies) out.push([k, c]);
+				else out.push([k, this.#h.get(k)]);
+			}
+			return out;
 		}
 		forEach(cb, t) {
-			for (const [k, v] of this.#h) cb.call(t, v, k, this);
+			for (const [k, v] of this.#list()) cb.call(t, v, k, this);
 		}
 		keys() {
-			return this.#h.keys();
+			return this.#list().map((e) => e[0])[Symbol.iterator]();
 		}
 		values() {
-			return this.#h.values();
+			return this.#list().map((e) => e[1])[Symbol.iterator]();
 		}
 		entries() {
-			return this.#h.entries();
+			return this.#list()[Symbol.iterator]();
 		}
 		getSetCookie() {
-			return [];
+			return this.#cookies.slice();
 		}
 		[Symbol.iterator]() {
-			return this.#h.entries();
+			return this.entries();
 		}
 	}
 	g.Headers = Headers;
@@ -1023,9 +1074,16 @@
 	// unregister token strongly, so the token is an object of its own.
 	const unreadBodies = typeof g.FinalizationRegistry === "function" ? new g.FinalizationRegistry((token) => native.fetchDrop?.(token)) : null;
 	const spooled = Symbol("spooled");
+	const internalResponse = Symbol("internal");
 	class Response {
 		#unread;
 		constructor(body, init = {}) {
+			if (!init?.[internalResponse] && !init?.[spooled]) {
+				const st = init?.status ?? 200;
+				if (st < 200 || st > 599) throw new RangeError(`Failed to construct 'Response': The status provided (${st}) is outside the range [200, 599].`);
+				if ((body !== undefined && body !== null) && [101, 103, 204, 205, 304].includes(st)) throw new TypeError("Failed to construct 'Response': Response with null body status cannot have body");
+			}
+			this._null = body === undefined || body === null;
 			this._bytes = bodyBytes(body) ?? new Uint8Array(0);
 			// A large fetched body waits in a file until it is read.
 			this._file = init._file;
@@ -1037,9 +1095,10 @@
 			this.statusText = init.statusText ?? "";
 			this.headers = new Headers(init.headers);
 			this.url = init.url ?? "";
-			this.redirected = false;
-			this.type = "basic";
+			this.redirected = !!init?._redirected;
+			this.type = init?.[internalResponse] ?? (init?.[spooled] || init?._fetched ? "basic" : "default");
 			this.bodyUsed = false;
+			if (!this.headers.has("content-type") && typeof body === "string") this.headers.set("content-type", "text/plain;charset=UTF-8");
 		}
 		get ok() {
 			return this.status >= 200 && this.status < 300;
@@ -1077,26 +1136,82 @@
 			return new Blob([this.#use()], { type: this.headers.get("content-type") ?? "" });
 		}
 		clone() {
-			return new Response(this.#load().slice(), { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
+			if (this.bodyUsed) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+			return new Response(this._null ? null : this.#load().slice(), { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, [internalResponse]: this.type });
 		}
 		static json(data, init = {}) {
 			const h = new Headers(init.headers);
-			h.set("content-type", "application/json");
+			if (!h.has("content-type")) h.set("content-type", "application/json");
 			return new Response(JSON.stringify(data), { ...init, headers: h });
 		}
 		static error() {
-			return new Response(null, { status: 0 });
+			return new Response(null, { status: 0, [internalResponse]: "error" });
+		}
+		static redirect(url, status = 302) {
+			if (![301, 302, 303, 307, 308].includes(status)) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code");
+			const u = new URL(url, g.location?.href).href;
+			return new Response(null, { status, headers: { location: u }, [internalResponse]: "default" });
 		}
 	}
 	g.Response = Response;
 	class Request {
 		constructor(input, init = {}) {
+			if (arguments.length === 0) throw new TypeError("Failed to construct 'Request': 1 argument required, but only 0 present.");
+			init ??= {};
 			const base = input instanceof Request ? input : {};
-			this.url = input instanceof Request ? input.url : String(input);
-			this.method = (init.method ?? base.method ?? "GET").toUpperCase();
+			this.url = input instanceof Request ? input.url : new URL(String(input), g.location?.href).href;
+			const m = String(init.method ?? base.method ?? "GET");
+			this.method = /^(delete|get|head|options|post|put|patch)$/i.test(m) ? m.toUpperCase() : m;
 			this.headers = new Headers(init.headers ?? base.headers);
 			this._body = init.body ?? base._body;
-			this.signal = init.signal ?? base.signal;
+			if (this._body !== undefined && this._body !== null && (this.method === "GET" || this.method === "HEAD")) throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+			if (typeof this._body === "string" && !this.headers.has("content-type")) this.headers.set("content-type", "text/plain;charset=UTF-8");
+			this.signal = init.signal ?? base.signal ?? new g.AbortController().signal;
+			const pick = (k, d) => init[k] ?? base[k] ?? d;
+			Object.assign(this, { mode: pick("mode", "cors"), credentials: pick("credentials", "same-origin"), cache: pick("cache", "default"), redirect: pick("redirect", "follow"), referrer: init.referrer === "" ? "" : (base.referrer ?? "about:client"), referrerPolicy: pick("referrerPolicy", ""), integrity: pick("integrity", ""), keepalive: !!pick("keepalive", false), destination: "", isHistoryNavigation: false, isReloadNavigation: false, duplex: "half" });
+			this.bodyUsed = false;
+		}
+		#take() {
+			if (this.bodyUsed) throw new TypeError("Body has already been consumed.");
+			this.bodyUsed = true;
+			return bodyBytes(this._body) ?? new Uint8Array(0);
+		}
+		get body() {
+			if (this._body === undefined || this._body === null) return null;
+			const bytes = bodyBytes(this._body);
+			return new ReadableStream({
+				start(c) {
+					if (bytes.length) c.enqueue(bytes);
+					c.close();
+				},
+			});
+		}
+		async text() {
+			return lunaInternal.utf8dec(this.#take());
+		}
+		async json() {
+			return JSON.parse(await this.text());
+		}
+		async arrayBuffer() {
+			return this.#take().slice().buffer;
+		}
+		async bytes() {
+			return this.#take().slice();
+		}
+		async blob() {
+			return new Blob([this.#take()], { type: this.headers.get("content-type") ?? "" });
+		}
+		async formData() {
+			const type = this.headers.get("content-type") ?? "";
+			const text = lunaInternal.utf8dec(this.#take());
+			if (!/application\/x-www-form-urlencoded/i.test(type)) throw new TypeError("Failed to execute 'formData' on 'Request': Failed to fetch");
+			const f = new g.FormData();
+			for (const [k, v] of new URLSearchParams(text)) f.append(k, v);
+			return f;
+		}
+		clone() {
+			if (this.bodyUsed) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
+			return new Request(this);
 		}
 	}
 	g.Request = Request;
@@ -1171,10 +1286,11 @@
 			: work);
 		if (typeof res.file === "string") {
 			const r = new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers, url: res.url, _file: res.file, [spooled]: true });
+			r._null = false;
 			r._fromFile = true;
 			return r;
 		}
-		return new Response(lunaInternal.b64dec(res.body), { status: res.status, statusText: res.statusText, headers: res.headers, url: res.url });
+		return new Response(lunaInternal.b64dec(res.body), { status: res.status, statusText: res.statusText, headers: res.headers, url: res.url, [internalResponse]: "basic" });
 	};
 	const shimFetch = (input, ...rest) => fetchFor(undefined, input, rest[0]);
 	g.fetch = shimFetch;
@@ -1270,7 +1386,7 @@
 	// Response bodies are fully buffered; `body` streams them as one chunk.
 	Object.defineProperty(Response.prototype, "body", {
 		get() {
-			if (this.status === 204 || this.status === 304) return null;
+			if (this._null || this.status === 204 || this.status === 304) return null;
 			if (!this._stream) {
 				const bytes = this._bytes;
 				this._stream = new ReadableStream({
@@ -1290,18 +1406,69 @@
 	g.ReadableStreamDefaultReader ??= class ReadableStreamDefaultReader {};
 	g.ByteLengthQueuingStrategy ??= class ByteLengthQueuingStrategy {};
 	g.CountQueuingStrategy ??= class CountQueuingStrategy {};
+	// An entry's value is a string or a File (a Blob becomes a File named
+	// "blob"), as the standard's form data has them.
+	const formValue = (v, name) => {
+		if (v instanceof Blob) return v instanceof g.File && name === undefined ? v : new g.File([v], name ?? (v instanceof g.File ? v.name : "blob"), { type: v.type });
+		return String(v);
+	};
 	g.FormData ??= class FormData {
-		constructor() {
+		constructor(form, submitter) {
 			this._e = [];
+			if (form === undefined || form === null) return;
+			if (form.localName !== "form") throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+			for (const el of form.elements ?? form.querySelectorAll("input, select, textarea, button")) {
+				const name = el.getAttribute?.("name");
+				if (!name || el.disabled || el.closest?.("datalist")) continue;
+				const type = el.localName === "input" ? el.type : el.localName;
+				if (["button", "reset", "image"].includes(type) || ((type === "submit" || el.localName === "button") && el !== submitter)) continue;
+				if ((type === "checkbox" || type === "radio") && !el.checked) continue;
+				if (el.localName === "select") {
+					for (const o of el.querySelectorAll("option")) if (o.selected && !o.disabled) this.append(name, o.value);
+					continue;
+				}
+				if (type === "file") {
+					const files = el.files ?? [];
+					if (!files.length) this.append(name, new g.File([], "", { type: "application/octet-stream" }));
+					for (const f of files) this.append(name, f);
+					continue;
+				}
+				this.append(name, el.value);
+			}
 		}
-		append(k, v) {
-			this._e.push([k, v]);
+		append(k, v, filename) {
+			this._e.push([String(k), formValue(v, filename)]);
+		}
+		set(k, v, filename) {
+			k = String(k);
+			const i = this._e.findIndex((e) => e[0] === k);
+			const entry = [k, formValue(v, filename)];
+			if (i < 0) this._e.push(entry);
+			else this._e = this._e.filter((e, j) => j === i || e[0] !== k).map((e, j) => (j === i ? entry : e));
 		}
 		get(k) {
-			return this._e.find((e) => e[0] === k)?.[1] ?? null;
+			return this._e.find((e) => e[0] === String(k))?.[1] ?? null;
+		}
+		getAll(k) {
+			return this._e.filter((e) => e[0] === String(k)).map((e) => e[1]);
+		}
+		has(k) {
+			return this._e.some((e) => e[0] === String(k));
+		}
+		delete(k) {
+			this._e = this._e.filter((e) => e[0] !== String(k));
+		}
+		forEach(cb, t) {
+			for (const [k, v] of this._e.slice()) cb.call(t, v, k, this);
+		}
+		keys() {
+			return this._e.map((e) => e[0])[Symbol.iterator]();
+		}
+		values() {
+			return this._e.map((e) => e[1])[Symbol.iterator]();
 		}
 		entries() {
-			return this._e[Symbol.iterator]();
+			return this._e.slice()[Symbol.iterator]();
 		}
 		[Symbol.iterator]() {
 			return this.entries();

@@ -76,3 +76,86 @@ R.done = true;
     assert_eq!(r["noType"], "TypeError", "{r}");
     assert_eq!(r["defaults"], ",0,0,0,false,", "{r}");
 }
+
+/// Fetch's objects as Chromium's: a script's Response is "default" with
+/// its status checked and a null body null, `Response.redirect`/`error`,
+/// a Request carries and reads its body with the standard's defaults (a
+/// GET with a body throws), Headers iterate sorted with each Set-Cookie
+/// apart and refuse bad names, a Blob's type is lower-cased and it
+/// streams, FormData has every method, TextDecoder can be fatal, atob and
+/// btoa throw InvalidCharacterError. Expected values are real TIDAL's.
+#[test]
+fn fetch_objects_are_chromiums() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const E = (f) => {
+	try {
+		f();
+		return "ok";
+	} catch (e) {
+		return e.name;
+	}
+};
+const res = new Response("hello", { status: 201, headers: { "X-A": "1" } });
+R.response = [res.status, res.ok, res.type, res.bodyUsed, await res.clone().text(), await res.text(), res.bodyUsed].join(",");
+const j = Response.json({ a: 1 }, { status: 202 });
+const er = Response.error();
+const rd = Response.redirect("https://a.b/", 302);
+R.statics = [j.status, j.headers.get("content-type"), await j.text(), er.type, er.status, rd.status, rd.headers.get("location")].join(",");
+R.nullBody = [new Response(null).body, await new Response(null).text(), E(() => new Response("", { status: 99 }))].join(",");
+const req = new Request("https://a.b/c?d=1", { method: "post", body: "xy", headers: { "Content-Type": "text/plain" } });
+const rc = req.clone();
+R.request = [req.method, req.url, req.mode, req.credentials, req.cache, req.redirect, req.referrer, req.destination, req.bodyUsed, await req.text(), req.bodyUsed, await rc.text(), req.headers.get("content-type"), typeof req.signal].join(",");
+R.getBody = E(() => new Request("https://a.b/", { method: "GET", body: "x" }));
+const h = new Headers([["B", "2"], ["a", "1"]]);
+h.append("a", "3");
+h.append("Set-Cookie", "x=1");
+h.append("set-cookie", "y=2");
+R.headers = [[...h.keys()].join("/"), [...h].map(([k, v]) => k + "=" + v).join("/"), h.getSetCookie().join("/"), E(() => h.append("bad name", "x"))].join("|");
+const b = new Blob(["ab", new Uint8Array([99])], { type: "Text/Plain" });
+const chunks = [];
+for await (const c of b.stream()) chunks.push(c.length);
+R.blob = [b.type, typeof b.stream, chunks.join("/")].join(",");
+const f = new FormData();
+f.append("a", "1");
+f.append("a", "2");
+f.set("b", "3");
+const fd = [f.get("a"), f.has("b"), f.getAll("a").join("/")];
+f.delete("a");
+fd.push([...f.entries()].map((x) => x.join("=")).join("/"));
+R.formData = fd.join(",");
+const d = new TextDecoder();
+R.decoder = [d.fatal, d.ignoreBOM, new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x61])), E(() => new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xff])))].join(",");
+R.base64 = [atob(" YW I= "), E(() => atob("*")), E(() => btoa("é€")), clearTimeout(undefined)].join(",");
+R.done = true;
+"#,
+    );
+    assert_eq!(
+        r["response"], "201,true,default,false,hello,hello,true",
+        "{r}"
+    );
+    assert_eq!(
+        r["statics"], r#"202,application/json,{"a":1},error,0,302,https://a.b/"#,
+        "{r}"
+    );
+    assert_eq!(r["nullBody"], ",,RangeError", "{r}");
+    assert_eq!(
+        r["request"],
+        "POST,https://a.b/c?d=1,cors,same-origin,default,follow,about:client,,false,xy,true,xy,text/plain,object",
+        "{r}"
+    );
+    assert_eq!(r["getBody"], "TypeError", "{r}");
+    assert_eq!(
+        r["headers"],
+        "a/b/set-cookie/set-cookie|a=1, 3/b=2/set-cookie=x=1/set-cookie=y=2|x=1/y=2|TypeError",
+        "{r}"
+    );
+    assert_eq!(r["blob"], "text/plain,function,3", "{r}");
+    assert_eq!(r["formData"], "1,true,1/2,b=3", "{r}");
+    assert_eq!(r["decoder"], "false,false,a,TypeError", "{r}");
+    assert_eq!(
+        r["base64"], "ab,InvalidCharacterError,InvalidCharacterError,",
+        "{r}"
+    );
+}
