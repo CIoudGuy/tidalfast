@@ -3696,6 +3696,12 @@ fn tidal_row_cells(
         if let (Some(link), Some(title_cell)) = (link_key, cell_key("title")) {
             use crate::luna::dom::Position;
             super::plugin_slots::inline(&mut child, &link, Position::After);
+            // The end of TIDAL's `_textAndBadges_` box, which holds the
+            // title and its badges (tidal-genres' tags go there), then the
+            // end of the title cell.
+            if let Some(wrap) = cell_key("title-wrap") {
+                super::plugin_slots::inline(&mut child, &wrap, Position::Append);
+            }
             super::plugin_slots::inline(&mut child, &title_cell, Position::Append);
             let actions = cell_key("actions").unwrap_or_default();
             if let Some(drawn) = super::plugin_slots::at(
@@ -8196,6 +8202,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What a plugin appends to the box holding a row's title and badges
+    /// (TIDAL's `_textAndBadges_`) is drawn after the title, before what
+    /// it appends to the title cell (tidal-genres' tag, Tidal Tags' tag).
+    #[test]
+    fn what_a_plugin_appends_to_a_rows_title_box_is_drawn() {
+        use crate::luna::dom::{DomOverlay, Injected, Position, VNode};
+        use crate::luna::dom_anchors::keys::row_cell;
+        let item = song("tidal:track:1");
+        let context = RowContext::Queue;
+        let tag = |id: u64, text: &str| VNode {
+            id,
+            tag: "span".into(),
+            children: vec![VNode {
+                id: id + 100,
+                tag: "#text".into(),
+                text: Some(text.into()),
+                ..VNode::default()
+            }],
+            ..VNode::default()
+        };
+        crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![
+                Injected {
+                    anchor: row_cell("queue", 0, "title-wrap"),
+                    position: Position::Append,
+                    nodes: vec![tag(1, "GenreTag")],
+                },
+                Injected {
+                    anchor: row_cell("queue", 0, "title"),
+                    position: Position::Append,
+                    nodes: vec![tag(2, "QualityTag")],
+                },
+            ],
+            ..DomOverlay::default()
+        }));
+        let mut app = test_app();
+        app.backend.shutdown();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::apply(&ctx, &app.palette);
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1500.0, 520.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    track_row(
+                        ui,
+                        &mut app,
+                        TrackRow {
+                            index: 0,
+                            number: Some(1),
+                            item: &item,
+                            context: &context,
+                            show_cover: false,
+                            numbered: true,
+                            show_album: false,
+                            added_at: None,
+                            show_added: false,
+                            added_by: None,
+                            show_added_by: false,
+                            compact: false,
+                            shift: 0.0,
+                            picked: false,
+                            picked_songs: &[],
+                        },
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            words = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.x)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        crate::ui::plugin_dom::test_overlay(None);
+        let x = |word: &str| {
+            words
+                .iter()
+                .find(|(w, _)| w == word)
+                .map(|(_, x)| *x)
+                .unwrap_or_else(|| panic!("{word} drawn: {words:?}"))
+        };
+        assert!(x("GenreTag") < x("QualityTag"), "{words:?}");
     }
 
     #[test]
