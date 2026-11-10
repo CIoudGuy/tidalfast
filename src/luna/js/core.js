@@ -140,28 +140,76 @@
 	// ---------------------------------------------------------------- storage
 	// ReactiveStore: idb-keyval + oby in Luna; here JSON files written by Rust.
 	const proxies = new WeakMap();
+	// oby's store listeners (`oby.store.on`, `oby.effect`): reads made while
+	// one tracks are its dependencies; a write to one of them, or anywhere
+	// under a store it watches whole, calls it once, after the writes of
+	// that turn, as oby batches.
+	const storeParents = new WeakMap();
+	const proxyRaws = new WeakMap();
+	let storeTracking = null;
+	const storeWatchers = new Set();
+	let storeQueued = null;
+	const storeChanged = (t, k) => {
+		const roots = new Set();
+		const stack = [t];
+		while (stack.length) {
+			const o = stack.pop();
+			if (roots.has(o)) continue;
+			roots.add(o);
+			for (const p of storeParents.get(o) ?? []) stack.push(p);
+		}
+		for (const w of storeWatchers) {
+			if (w.deps.get(t)?.has(k) || w.roots.some((r) => roots.has(r))) {
+				if (!storeQueued) {
+					storeQueued = new Set();
+					queueMicrotask(() => {
+						const due = storeQueued;
+						storeQueued = null;
+						for (const x of due) if (storeWatchers.has(x)) x.run();
+					});
+				}
+				storeQueued.add(w);
+			}
+		}
+	};
 	const reactive = (target, save) => {
 		if (target === null || typeof target !== "object") return target;
 		if (proxies.has(target)) return proxies.get(target);
 		const p = new Proxy(target, {
 			get(t, k, r) {
 				const v = Reflect.get(t, k, r);
-				return typeof k === "symbol" ? v : reactive(v, save);
+				if (typeof k === "symbol") return v;
+				if (storeTracking) {
+					let keys = storeTracking.get(t);
+					if (!keys) storeTracking.set(t, (keys = new Set()));
+					keys.add(k);
+				}
+				if (v !== null && typeof v === "object") {
+					let ps = storeParents.get(v);
+					if (!ps) storeParents.set(v, (ps = new Set()));
+					ps.add(t);
+				}
+				return reactive(v, save);
 			},
 			set(t, k, v) {
 				const raw = v !== null && typeof v === "object" && v.__lunaRaw ? v.__lunaRaw : v;
+				const same = Object.is(t[k], raw) && k in t;
 				const ok = Reflect.set(t, k, raw);
 				save();
+				if (!same) storeChanged(t, k);
 				return ok;
 			},
 			deleteProperty(t, k) {
+				const had = k in t;
 				const ok = Reflect.deleteProperty(t, k);
 				save();
+				if (had) storeChanged(t, k);
 				return ok;
 			},
 		});
 		Object.defineProperty(target, "__lunaRaw", { value: target, enumerable: false, configurable: true });
 		proxies.set(target, p);
+		proxyRaws.set(p, target);
 		return p;
 	};
 	const unwrap = (v) => (v !== null && typeof v === "object" && v.__lunaRaw ? v.__lunaRaw : v);
@@ -1185,14 +1233,64 @@
 	// ---------------------------------------------------------------- oby (minimal)
 	const obyStore = (o) => o;
 	obyStore.unwrap = unwrap;
-	obyStore.on = () => () => {};
+	// A watcher: `track` runs what it reads under tracking (a selector, an
+	// effect), `roots` are stores watched whole; `run` answers a change.
+	const watch = (track, roots, onChange) => {
+		const w = { deps: new Map(), roots, run: null };
+		const retrack = () => {
+			if (!track) return;
+			const outer = storeTracking;
+			storeTracking = w.deps = new Map();
+			try {
+				track();
+			} catch (err) {
+				L.reportError(err);
+			} finally {
+				storeTracking = outer;
+			}
+		};
+		w.run = () => {
+			retrack();
+			try {
+				onChange();
+			} catch (err) {
+				L.reportError(err);
+			}
+		};
+		retrack();
+		storeWatchers.add(w);
+		return () => storeWatchers.delete(w);
+	};
+	// oby's `store.on(target, listener)`: target a store, a function reading
+	// stores, or an array of those.
+	obyStore.on = (target, listener) => {
+		if (typeof listener !== "function") return () => {};
+		const list = Array.isArray(target) ? target : [target];
+		const fns = list.filter((x) => typeof x === "function");
+		const roots = list.filter((x) => x !== null && typeof x === "object").map((x) => proxyRaws.get(x) ?? x);
+		return watch(fns.length ? () => fns.forEach((f) => f()) : null, roots, listener);
+	};
 	obyStore.reconcile = (a, b) => Object.assign(a, b);
 	const $ = (v) => {
 		const f = (...a) => (a.length ? (v = typeof a[0] === "function" ? a[0](v) : a[0]) : v);
 		return f;
 	};
-	const oby = { store: obyStore, $, effect: () => () => {}, memo: (f) => f, untrack: (f) => f(), batch: (f) => f(), root: (f) => f(() => {}), default: undefined };
-	oby.default = oby;
+	// oby's `effect(fn)`: runs now, and again when a store it read changes.
+	const effect = (fn) => {
+		if (typeof fn !== "function") return () => {};
+		let cleanup;
+		const run = () => {
+			if (typeof cleanup === "function") cleanup();
+			cleanup = fn();
+		};
+		const stop = watch(run, [], () => {});
+		return () => {
+			stop();
+			if (typeof cleanup === "function") cleanup();
+		};
+	};
+	// oby's default export is `$`, the observable.
+	const oby = { store: obyStore, $, effect, memo: (f) => f, untrack: (f) => f(), batch: (f) => f(), root: (f) => f(() => {}), default: $ };
 
 	// ---------------------------------------------------------------- ipc / native modules
 	const ipcListeners = new Map();

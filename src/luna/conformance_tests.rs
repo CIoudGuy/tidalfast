@@ -4,6 +4,7 @@
 
 use serde_json::json;
 
+use super::coverage_tests::run_catalogue;
 use super::redux::redux_state;
 use super::*;
 
@@ -26,4 +27,47 @@ fn queue_rows_name_their_track_by_number() {
     let rows = &state["playQueue"]["elements"];
     assert_eq!(rows[0]["mediaItemId"], json!(33823233), "{rows}");
     assert_eq!(rows[1]["mediaItemId"], json!("local-1"), "{rows}");
+}
+
+/// `oby` as TIDAL's Luna carries it: `store.on` calls its listener when a
+/// store it watches changes (a selector's reads, or a whole store), once a
+/// turn; `effect` runs at once and again when what it read changes; both
+/// stop when disposed; the default export is the observable `$`.
+/// DownloadManager's settings page keeps its fields in step this way.
+#[test]
+fn oby_store_listeners_hear_store_changes() {
+    let (r, _) = run_catalogue(
+        r#"
+const oby = luna.core.modules.oby;
+const s = await core.ReactiveStore.getPluginStorage("Compat.oby", { a: 1, nested: { b: 2 } });
+const seen = [];
+const off = oby.store.on(() => { s.a; }, () => seen.push("sel:" + s.a));
+const off2 = oby.store.on(s, () => seen.push("whole"));
+let runs = 0;
+const offE = oby.effect(() => { runs++; s.nested.b; });
+R.runsAtOnce = runs;
+s.a = 2;
+s.a = 3;
+await new Promise((r) => setTimeout(r, 30));
+s.nested.b = 5;
+await new Promise((r) => setTimeout(r, 30));
+s.a = 3;
+await new Promise((r) => setTimeout(r, 30));
+off(); off2(); offE();
+s.a = 9;
+s.nested.b = 6;
+await new Promise((r) => setTimeout(r, 30));
+R.seen = seen;
+R.runs = runs;
+R.def = typeof oby.default;
+R.obs = oby.default(4)();
+R.done = true;
+"#,
+        |_, _| {},
+    );
+    assert_eq!(r["runsAtOnce"], json!(1), "{r}");
+    assert_eq!(r["seen"], json!(["sel:3", "whole", "whole"]), "{r}");
+    assert_eq!(r["runs"], json!(2), "{r}");
+    assert_eq!(r["def"], json!("function"), "{r}");
+    assert_eq!(r["obs"], json!(4), "{r}");
 }
