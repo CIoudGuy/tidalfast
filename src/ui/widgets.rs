@@ -6075,6 +6075,19 @@ pub fn tidal_pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
 /// `lit`: TIDAL's search results leave their Top results pill grey while
 /// it is the one shown, and light only a narrower filter.
 pub fn tidal_pill_lit(ui: &mut Ui, label: &str, selected: bool, lit: bool) -> egui::Response {
+    tidal_pill_as(ui, None, label, selected, lit)
+}
+
+/// [`tidal_pill_lit`] for a pill that is one of TIDAL's elements (`key`): a
+/// theme's box for it replaces the pill's own fill, a fill the theme clears
+/// stays clear, and its words take the theme's colour.
+pub fn tidal_pill_as(
+    ui: &mut Ui,
+    key: Option<&str>,
+    label: &str,
+    selected: bool,
+    lit: bool,
+) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         theme::semibold(14.0),
@@ -6100,7 +6113,14 @@ pub fn tidal_pill_lit(ui: &mut Ui, label: &str, selected: bool, lit: bool) -> eg
         crate::motion::tidal::PILL,
     );
     let (fill, text) = pill_colors(ui.visuals().dark_mode, hover, chosen);
-    ui.painter().rect_filled(rect, CornerRadius::same(20), fill);
+    let look = match key.filter(|key| super::plugin_dom::anchor_look(key).is_some()) {
+        Some(key) => super::plugin_dom::paint_part(ui, key, rect, CornerRadius::same(20), fill),
+        None => {
+            ui.painter().rect_filled(rect, CornerRadius::same(20), fill);
+            None
+        }
+    };
+    let text = look.as_ref().and_then(|l| l.text).unwrap_or(text);
     ui.painter().galley(
         pos2(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0),
         galley,
@@ -6960,6 +6980,51 @@ fn repaint_when_relative_date_changes(ui: &egui::Ui, added: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pill that is one of TIDAL's elements takes a theme's box and its
+    /// words' colour; a pill with no element, and one no theme styles, keep
+    /// the pill's own.
+    #[test]
+    fn a_pill_that_is_tidals_element_takes_the_themes_box() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        let key = "pill-test:tab";
+        let mut o = DomOverlay {
+            version: 21,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            key.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(200, 0, 0)".into()),
+                    color: Some("rgb(0, 200, 0)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        super::super::plugin_dom::test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let fills = |key: Option<&'static str>| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                tidal_pill_as(ui, key, "Tracks", false, false);
+            });
+            output.textures_delta.clear();
+            let red = output.shapes.iter().any(|c| {
+                matches!(&c.shape, egui::Shape::Rect(r) if r.fill == Color32::from_rgb(200, 0, 0))
+            });
+            let green = output.shapes.iter().any(|c| {
+                matches!(&c.shape, egui::Shape::Text(t)
+                    if t.fallback_color == Color32::from_rgb(0, 200, 0))
+            });
+            (red, green)
+        };
+        assert_eq!(fills(Some(key)), (true, true));
+        assert_eq!(fills(None), (false, false));
+        assert_eq!(fills(Some("pill-test:other")), (false, false));
+        super::super::plugin_dom::test_overlay(None);
+    }
     use crate::app::{App, AppOptions};
 
     /// A row's `+` is TIDAL's own glyph in its 24-point box, a cross 12 long

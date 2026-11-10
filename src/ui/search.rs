@@ -234,7 +234,7 @@ fn filter_pills(
                         &crate::luna::dom_anchors::keys::search_pill_label(test),
                         label,
                     );
-                    let pill = widgets::tidal_pill_lit(ui, &words, selected, lit);
+                    let pill = widgets::tidal_pill_as(ui, Some(&key), &words, selected, lit);
                     super::plugin_dom::search_pill(test, label, Some(pill.rect), lit);
                     if pill.clicked() {
                         chosen = Some(*filter);
