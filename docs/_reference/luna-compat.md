@@ -1661,6 +1661,51 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 56 (2026-11-10).** The conformance probe gained about
+  65 read-only Web behaviour checks (event dispatch, timers, fetch's
+  objects, observers, CSSOM round trips, form controls, parsing,
+  selectors, ranges, geometry), run in TIDAL 2.47.0 and here. Each change
+  has a synthetic test in `plugin_round56_tests.rs` whose expected values
+  are TIDAL's answers:
+  - `@luna/dev` is a module, as TidaLuna's: its storage switches the IPC
+    and redux logs, its Settings is a component; native debugging needs
+    Electron's inspector and fails as a missing handler does.
+  - The state has TIDAL 2.47's other slices and fields (blocks, dialog,
+    the API caches, entity tables, settings, session fields); the
+    session's tokens are never there.
+  - `PlayState.activePlayer` is TIDAL's player object: its getters read
+    the app's playback (time, duration, volume 0 to 1, state, the playing
+    product), `play`, `pause` and `seek` drive the app, and what only
+    TIDAL's web player does (load, preload, event tracking, output
+    devices) fails with NotSupportedError instead of doing nothing.
+    `StyleTag.createElement`, `oby.observable`, and TidaLuna's arities for
+    `TidalApi.fetch`, `oby.for` and `LunaSelectItem`'s render;
+    `MediaItem.download` and `updateFormat` are the item's own members (a
+    download still asks the plugin's permission every time).
+  - A new shim, `webdom.js`, adds what Chromium's DOM has and this one did
+    not: interface constants, reflected attributes (ARIA reads null when
+    absent, `inert`, `contentEditable`, `maxLength`), the default tab
+    order, form controls (validity and messages, a select's and option's
+    selection, an input's type and number sanitising, selection ranges,
+    `stepUp`/`stepDown`, a form's `elements`, `reset` and
+    `requestSubmit`), `<dialog>`, an anchor's address parts, tables,
+    character data editing, attribute nodes, the document's collections,
+    doctype and legacy members, and the event classes' init dictionaries.
+  - Rules written down: TIDAL's internal web modules answer `undefined`
+    with TidaLuna's warning, as when no module matches; a Web feature the
+    app cannot have stays absent so feature detection says no
+    (picture-in-picture, pointer lock, popovers, view transitions, Typed
+    OM, XPath, device APIs); a member of a present feature that cannot do
+    one thing fails as Chromium does (`form.submit()` cannot navigate the
+    app, `setMediaKeys` never offers DRM).
+  - Left for the next round (notes in `.internal/PLUG56-PROGRESS.md`):
+    event dispatch order, fetch's objects, style shorthands, the HTML
+    parser's implied end tags, Range, DOMPoint, and the members that only
+    pretend (`Element.animate`, `ReadableStream.tee`, `TransformStream`,
+    `MessageChannel`, `customElements`). Store bundles use WebGL only in
+    the four plugins already drawn through the WebGL2 subset; none uses
+    WebGPU beyond a fallback check, MediaSource beyond hls.js's check,
+    OfflineAudioContext, indexedDB or XPath.
 - **Plugin round 55 (2026-11-10).** The conformance probe again, now
   aiming at the whole first-party surface (`@luna/*`, `oby`, React, the
   state) and with read-only behaviour checks for `oby` and Luna's Signal.

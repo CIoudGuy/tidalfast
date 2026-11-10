@@ -39,6 +39,13 @@ The same applies to all themes.
   `luna-compat.md`), so the unmodified plugin analyses songs itself once
   the user allows it to save songs and run ffmpeg.
 
+- What a plugin reaches that the app cannot provide follows one rule
+  (round 56): a Web feature the app cannot have is absent, as in a
+  browser without it, so feature detection says no; a member of a
+  present feature that cannot do one thing fails as Chromium does
+  (NotSupportedError); TIDAL's internal web modules answer `undefined`
+  with TidaLuna's warning. Never a member that pretends to work.
+
 ## Security
 
 Plugins and themes are other people's code. What the runtime guarantees, in
