@@ -1337,7 +1337,16 @@ once the taskbar is clicked).
   Text overrides, hiding and pictures are drawn by the floating queue.
 - `byline-pic` > `:images` > `:avatar` > `byline-pic-img`: the header byline's
   picture (`span._creatorImageContainer_274e19d > div._creatorImages_6cd6b4e >
-  div._avatar_7c6d39c > img._cellImage_`).
+  div._avatar_7c6d39c > img._cellImage_`); on an album it sits where TIDAL
+  2.47.0 has it, in `page-byline` (`div._detailsContainerWithContribution_`) >
+  `page-byline:text` (`span._details_._descriptionText_`) in the details box.
+- An album's and a playlist's header in TIDAL 2.47.0's order: `page-header-box`
+  > `page-data` (before `page-header-controls`) > `hero-cover`, then
+  `page-detail` > the title, the album's byline, `page-meta` (`div._meta_`) >
+  `page-meta-line`. An album's art cell is `hero-cover-art` > `:frame` >
+  `:fill` > `hero-cover-img` (`img._cellImage_[data-test=cover-art]`), and its
+  `page-small-header` is in `page-content-header` after the header box,
+  there (without `_showHeader_` and a box) while it is not pinned.
 - Input events carry the number of host trees sent before them; a tree sent
   after the event is reconciled once the listeners ran (a right-click's
   `contextmenu` before the menu it opens, as in Chromium).

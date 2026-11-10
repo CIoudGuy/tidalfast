@@ -101,6 +101,14 @@ pub mod keys {
     pub const PAGE_SMALL_HEADER_COVER: &str = "page-small-header-cover";
     pub const PAGE_SMALL_HEADER_COVER_IMG: &str = "page-small-header-cover-img";
     pub const PAGE_META: &str = "page-meta-line";
+    /// The box round the meta line in the details box (TIDAL 2.47.0: an
+    /// album's `div._meta_32e4194`, a playlist's `div._meta_e3bcec1`).
+    pub const PAGE_META_BOX: &str = "page-meta";
+    /// An album's byline under its title (TIDAL 2.47.0: `div.
+    /// _detailsContainerWithContribution_3630334 > span._details_e94875f
+    /// ._descriptionText_f6de630 > span._creatorImageContainer_`).
+    pub const PAGE_BYLINE: &str = "page-byline";
+    pub const PAGE_BYLINE_TEXT: &str = "page-byline:text";
     pub const PAGE_RELEASE: &str = "page-release-date";
     /// An album header's quality badge after its release date
     /// (`span.wave-badge[data-test=quality-badge-<tier>]`).
@@ -575,6 +583,10 @@ pub mod keys {
     pub const HERO_COVER: &str = "hero-cover";
     pub const HERO_COVER_ART: &str = "hero-cover-art";
     pub const HERO_COVER_IMG: &str = "hero-cover-img";
+    /// An album's art cell between its `_coverArt_` and the picture
+    /// (`div.css-1ksq8je > div.css-1tk08rl > img`, TIDAL 2.47.0).
+    pub const HERO_COVER_FRAME: &str = "hero-cover-art:frame";
+    pub const HERO_COVER_FILL: &str = "hero-cover-art:fill";
     /// The header byline's picture (the album's artist, the playlist's
     /// owner): `span._creatorImageContainer_274e19d > div.
     /// _creatorImages_6cd6b4e > div._avatar_7c6d39c > img._cellImage_`.
@@ -4299,9 +4311,19 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     // TIDAL 2.43: `div.content-header > div._smallHeader_f2c3791`, with
     // `_showHeader_1038dcf` while it is pinned; its `::before` holds the
     // blurred cover (NoPlaylistBackgroundImage tints it flat instead).
+    // TIDAL 2.47.0 keeps an album's pinned header in the DOM, after the
+    // header box in `div.content-header`, whether it shows or not.
+    let small_parent = if header_module {
+        keys::PAGE_CONTENT_HEADER
+    } else {
+        PAGE
+    };
+    if page.small_header.is_none() && header_module {
+        out.push(el(keys::PAGE_SMALL_HEADER, Some(small_parent), "div").modules(&["smallHeader"]));
+    }
     if let Some(bar) = page.small_header {
         out.push(
-            el(keys::PAGE_SMALL_HEADER, Some(PAGE), "div")
+            el(keys::PAGE_SMALL_HEADER, Some(small_parent), "div")
                 .modules(&["smallHeader", "showHeader"])
                 .at(Some(bar)),
         );
@@ -4338,9 +4360,24 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             );
         }
     }
+    // The meta line is in the details box, in a box of its own (TIDAL
+    // 2.47.0, captured on an album and a playlist).
+    let meta_box = match page.page_id.as_deref() {
+        Some("album") => Some("_meta_32e4194"),
+        Some("playlist") => Some("_meta_e3bcec1"),
+        _ => None,
+    }
+    .filter(|_| out.iter().any(|n| n.key == keys::PAGE_DETAIL));
+    let meta_parent = match meta_box {
+        Some(class) if page.meta.is_some() => {
+            out.push(el(keys::PAGE_META_BOX, Some(keys::PAGE_DETAIL), "div").class(class));
+            keys::PAGE_META_BOX
+        }
+        _ => PAGE_DATA,
+    };
     if let Some(meta) = &page.meta {
         out.push(
-            el(PAGE_META, Some(PAGE_DATA), "div")
+            el(PAGE_META, Some(meta_parent), "div")
                 .modules(&["metaLine"])
                 .at(meta.rect),
         );
@@ -4414,12 +4451,46 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             art_box.class("_coverArt_79d862c")
         };
         out.push(art_box);
-        out.push(el(keys::HERO_COVER_IMG, Some(keys::HERO_COVER_ART), "img").at(Some(art)));
+        if page.hero_radio {
+            out.push(el(keys::HERO_COVER_IMG, Some(keys::HERO_COVER_ART), "img").at(Some(art)));
+        } else {
+            // TIDAL 2.47.0's image cell (captured on an album).
+            out.push(
+                el(keys::HERO_COVER_FRAME, Some(keys::HERO_COVER_ART), "div").class("css-1ksq8je"),
+            );
+            out.push(
+                el(keys::HERO_COVER_FILL, Some(keys::HERO_COVER_FRAME), "div").class("css-1tk08rl"),
+            );
+            out.push(
+                el(keys::HERO_COVER_IMG, Some(keys::HERO_COVER_FILL), "img")
+                    .class("_cellImage_0ef8dd3")
+                    .class("_image_145331a")
+                    .test("cover-art")
+                    .at(Some(art)),
+            );
+        }
     }
     // TIDAL 2.46.0's byline picture (captured on an album).
     if let Some((r, url)) = &page.byline_picture {
+        let byline_parent = if page.page_id.as_deref() == Some("album")
+            && out.iter().any(|n| n.key == keys::PAGE_DETAIL)
+        {
+            out.push(
+                el(keys::PAGE_BYLINE, Some(keys::PAGE_DETAIL), "div")
+                    .class("_detailsContainerWithContribution_3630334"),
+            );
+            out.push(
+                el(keys::PAGE_BYLINE_TEXT, Some(keys::PAGE_BYLINE), "span")
+                    .class("wave-text-description-demi")
+                    .class("_details_e94875f")
+                    .class("_descriptionText_f6de630"),
+            );
+            keys::PAGE_BYLINE_TEXT
+        } else {
+            PAGE_DATA
+        };
         out.push(
-            el(keys::BYLINE_PIC, Some(PAGE_DATA), "span")
+            el(keys::BYLINE_PIC, Some(byline_parent), "span")
                 .class("_creatorImageContainer_274e19d")
                 .at(Some(*r)),
         );
@@ -4454,6 +4525,26 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             img = img.attr("src", url.clone());
         }
         out.push(img);
+    }
+    // TIDAL 2.47.0's order (captured on an album and a playlist): the
+    // header box before the controls in their box, the art before the
+    // details box in it, the byline before the meta in that.
+    if header_box.is_some() {
+        move_before(out, PAGE_DATA, PAGE_HEADER_CONTROLS);
+        move_before(out, keys::HERO_COVER, keys::PAGE_DETAIL);
+        move_before(out, keys::PAGE_BYLINE, keys::PAGE_META_BOX);
+    }
+}
+
+/// Moves the node `key` to just before `before` (a sibling that comes
+/// first in the list), so it is the earlier child, as in TIDAL's markup.
+fn move_before(out: &mut Vec<HostNode>, key: &str, before: &str) {
+    let at = |k: &str| out.iter().position(|n| n.key == k);
+    if let (Some(from), Some(to)) = (at(key), at(before))
+        && from > to
+    {
+        let node = out.remove(from);
+        out.insert(to, node);
     }
 }
 
@@ -8316,10 +8407,15 @@ mod tests {
         let release = find(&tree, keys::PAGE_RELEASE);
         assert_eq!(attr(release, "data-test"), Some("meta-release-date"));
         assert_eq!(release.text.as_deref(), Some("2020"));
+        // TIDAL 2.47.0 holds the meta line in `div._meta_32e4194` in the
+        // details box (an album's, captured).
         assert_eq!(
             find(&tree, keys::PAGE_META).parent.as_deref(),
-            Some(keys::PAGE_DATA)
+            Some(keys::PAGE_META_BOX)
         );
+        let meta = find(&tree, keys::PAGE_META_BOX);
+        assert_eq!(attr(meta, "class"), Some("_meta_32e4194"));
+        assert_eq!(meta.parent.as_deref(), Some(keys::PAGE_DETAIL));
         let filter = find(&tree, keys::PAGE_FILTER);
         assert_eq!(attr(filter, "data-test"), Some("playlist-filter-input"));
         assert_eq!(filter.value.as_deref(), Some("abc"));
