@@ -14,7 +14,7 @@
 # `closed` (the view closed), `album` and `playlist` (a page's header),
 # `explore` (Explore's link modules), `artist` (an artist's header and
 # sections), `queue` (the open play queue), `shelf` (a home shelf's
-# cards).
+# cards), `collection` (a My Collection grid cell).
 
 extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
 
@@ -110,3 +110,13 @@ shelf card-play-box:0 = button[play-button-1]
 shelf card-overlay:1 = div.playButtonContainer div.favoriteButtonContainer
 shelf card-play-box:1 = button[playlist-play-button-1]
 shelf card-favorite-box:1 = button[favorite-button-1]
+
+# A My Collection album cell's hover controls (TIDAL: collection albums).
+collection card-grid = div.staticCell
+collection card-cell:0 = div
+collection card-overlay:0 = div.tidal-ui__h-stack
+collection card-overlay:0:stack = div.fullWidth
+collection card-overlay:0:spacer = div.tidal-ui__h-stack
+collection card-overlay:0:row = button[play-button] div.tidal-ui__h-stack
+collection card-overlay:0:end = button[context-menu-button] div.tidal-ui__spacer button[favorite-button]
+collection card-menu:0 = svg.icon

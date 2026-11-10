@@ -1485,9 +1485,29 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
                 .class("fx-hover-controls _fxHoverControls_cb86dc6")
                 .at(Some(cover)),
         );
-        out.push(play("play-button".into(), &overlay).attr("data-type", "button__play"));
+        // TIDAL 2.47.0's stacks round them (captured): `fx-hover-controls >
+        // h-stack._hstackContainer_ > spacer._fullWidth_ > h-stack > play,
+        // h-stack > (menu, spacer, favourite)`, wrappers that paint nothing.
+        let part = |name: &str| format!("{overlay}:{name}");
+        for (key, parent, class) in [
+            (
+                part("stack"),
+                overlay.clone(),
+                "tidal-ui__h-stack css-v2ddo2 _hstackContainer_eeb2adf",
+            ),
+            (
+                part("spacer"),
+                part("stack"),
+                "tidal-ui__spacer css-1jmlup9 _fullWidth_8cc26cb",
+            ),
+            (part("row"), part("spacer"), "tidal-ui__h-stack css-v2ddo2"),
+        ] {
+            out.push(el(key, Some(&parent), "div").class(class));
+        }
+        out.push(play("play-button".into(), &part("row")).attr("data-type", "button__play"));
+        out.push(el(part("end"), Some(&part("row")), "div").class("tidal-ui__h-stack css-6p5vpy"));
         out.push(
-            el(keys::card_menu(i), Some(&overlay), "button")
+            el(keys::card_menu(i), Some(&part("end")), "button")
                 .class("tidal-ui__button css-bzw2lh")
                 .test("context-menu-button")
                 .attr("aria-label", "Show options")
@@ -1496,7 +1516,12 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
                 .attr("data-type", "contextmenu-open"),
         );
         out.push(
-            el(keys::card_favorite(i), Some(&overlay), "button")
+            el(part("menu-icon"), Some(&keys::card_menu(i)), "svg")
+                .class("_icon_77f3f89 _icon_028d232"),
+        );
+        out.push(el(part("gap"), Some(&part("end")), "div").class("tidal-ui__spacer css-1athhm5"));
+        out.push(
+            el(keys::card_favorite(i), Some(&part("end")), "button")
                 .class("tidal-ui__button css-bzw2lh _button_98ab3d0")
                 .test("favorite-button")
                 .attr("aria-label", "Remove from My Collection")
@@ -1504,6 +1529,10 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
                 .attr("type", "button")
                 .attr("aria-checked", "true")
                 .attr("role", "switch"),
+        );
+        out.push(
+            el(part("favorite-icon"), Some(&keys::card_favorite(i)), "svg")
+                .class("_icon_77f3f89 _icon_dc74fc7"),
         );
         return;
     }
@@ -3642,6 +3671,14 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
                 .attr("title", "Play")
                 .attr("type", "button"),
         );
+        out.push(
+            el(
+                format!("{overlay}:play:icon"),
+                Some(&format!("{overlay}:play")),
+                "svg",
+            )
+            .class("_icon_77f3f89 _playIcon_9cb789e"),
+        );
     };
     for (i, (rect, selected)) in side.rows.iter().enumerate() {
         // A link in TIDAL (`a[href*='/playlist/']`): Black Glow's `a,
@@ -3995,9 +4032,15 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             out.push(
                 el(keys::card_cell(i), Some(&parent), "div")
                     .class("_staticCell_d3a8e6a")
+                    .attr("role", "row")
                     .at(card.cell.or(card.rect)),
             );
-            out.push(el(keys::card_cell_inner(i), Some(&keys::card_cell(i)), "div").at(card.rect));
+            out.push(
+                el(keys::card_cell_inner(i), Some(&keys::card_cell(i)), "div")
+                    .attr("data-type", "cell")
+                    .attr("role", "gridcell")
+                    .at(card.rect),
+            );
             parent = keys::card_cell_inner(i);
         } else if card.shelf.is_some() && parent != keys::CARD_GRID {
             // TIDAL 2.47.0 holds a shelf's card in a box of its own
@@ -4034,7 +4077,8 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             node = node
                 .class("cell")
                 .class("_cellDragAndDropDefault_aac9411")
-                .class("_isCellSelectedDefault_cb7847e");
+                .class("_isCellSelectedDefault_cb7847e")
+                .attr("data-type", "cell");
             if let Some(word) = item.and_then(|item| item.kind.word()) {
                 node = node.class(&format!("cell-{word}"));
             }
@@ -6185,6 +6229,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
                 .attr("type", "button")
                 .at(row.number_rect),
         );
+        out.push(el(cell("play-icon"), Some(&cell("play")), "svg").class("_icon_77f3f89"));
     }
     // The thumbnail: `._rowContainer_ > ._imageColumn_ > ._imageContainer_
     // > img`, the classes themes name (Cotton Candy Nights' 8px corners).
@@ -9209,6 +9254,26 @@ mod tests {
                         card(true, CardKind::Artist, 304.0),
                         card(false, CardKind::Playlist, 512.0),
                     ],
+                    ..Page::default()
+                })
+            }
+            "collection" => {
+                frame.lists.clear();
+                frame.page = Some(Page {
+                    rect: r(240.0, 86.0, 1360.0, 726.0),
+                    page_id: Some("mycollection_albums".into()),
+                    grid: r(288.0, 252.0, 1264.0, 346.0),
+                    cards: vec![GridCard {
+                        rect: r(288.0, 252.0, 240.0, 314.0),
+                        cover: r(288.0, 252.0, 240.0, 240.0),
+                        item: Some(CardItem {
+                            kind: CardKind::Album,
+                            id: "1".into(),
+                            ..CardItem::default()
+                        }),
+                        play: r(304.0, 436.0, 40.0, 40.0),
+                        ..GridCard::default()
+                    }],
                     ..Page::default()
                 })
             }
