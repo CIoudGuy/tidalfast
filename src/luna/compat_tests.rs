@@ -25,6 +25,8 @@ mod permits_flow_tests;
 mod plugin_round55_tests;
 #[path = "plugin_round56_tests.rs"]
 mod plugin_round56_tests;
+#[path = "plugin_round57_tests.rs"]
+mod plugin_round57_tests;
 #[path = "wasm_tests.rs"]
 mod wasm_tests;
 

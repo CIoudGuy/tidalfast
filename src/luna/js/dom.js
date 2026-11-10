@@ -360,7 +360,7 @@
 	class UIEvent extends g.Event {
 		constructor(t, i = {}) {
 			super(t, i);
-			pick(this, i, { view: g, detail: 0, composed: false });
+			pick(this, i, { view: null, detail: 0, composed: false });
 		}
 	}
 	class MouseEvent extends UIEvent {
@@ -397,7 +397,7 @@
 		constructor(t, i = {}) {
 			super(t, i);
 			pick(this, i, { key: "", code: "", location: 0, repeat: false, isComposing: false, ...modKeys });
-			this.keyCode = i.keyCode ?? keyCodeOf(this.key);
+			this.keyCode = i.keyCode ?? 0;
 			this.which = i.which ?? this.keyCode;
 			this.charCode = i.charCode ?? 0;
 		}
@@ -421,7 +421,7 @@
 	g.PointerEvent = class PointerEvent extends MouseEvent {
 		constructor(t, i = {}) {
 			super(t, i);
-			pick(this, i, { pointerId: 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: 0 });
+			pick(this, i, { pointerId: 0, pointerType: "", isPrimary: false, width: 1, height: 1, pressure: 0 });
 		}
 	};
 	g.DragEvent = class DragEvent extends MouseEvent {
@@ -449,7 +449,7 @@
 			let arr = ls.get(type);
 			if (!arr) ls.set(type, (arr = []));
 			if (arr.some((l) => l.cb === cb && l.capture === capture)) return;
-			const l = { cb, capture, once: typeof opts === "object" && !!opts?.once, plugin: L.pluginFromStack() };
+			const l = { cb, capture, once: typeof opts === "object" && !!opts?.once, passive: typeof opts === "object" && !!opts?.passive, plugin: L.pluginFromStack() };
 			arr.push(l);
 			const signal = typeof opts === "object" ? opts?.signal : null;
 			if (signal) {
@@ -464,6 +464,7 @@
 			if (!arr) return;
 			const i = arr.findIndex((l) => l.cb === cb && l.capture === capture);
 			if (i < 0) return;
+			arr[i].removed = true;
 			arr.splice(i, 1);
 			if (!arr.length) this._ls.delete(type);
 			if (this instanceof Node || this === winTarget) listensChanged();
@@ -475,7 +476,9 @@
 	const listensChanged = () => contentDirty();
 	const winTarget = new Target();
 	const parentForEvents = (n) => n.parentNode ?? (n === g.document ? winTarget : n instanceof ShadowRoot ? n.host : null);
-	const invoke = (node, ev, phase) => {
+	// `phase` is the event's phase; at the target (2) `only` runs the
+	// capturing listeners first, then the others, as Chromium does.
+	const invoke = (node, ev, phase, only) => {
 		// TIDAL's root (React's handlers run there) heard it bubble.
 		if (node === D.wimp && phase !== 1) ev._root = true;
 		// The document heard it bubble, where TIDAL's own key shortcuts run
@@ -487,42 +490,38 @@
 		ev.eventPhase = phase;
 		if (arr)
 			for (const l of [...arr]) {
-				if (phase === 1 && !l.capture) continue;
-				if (phase === 3 && l.capture) continue;
+				if ((phase === 1 || only === "capture") && !l.capture) continue;
+				if ((phase === 3 || only === "bubble") && l.capture) continue;
+				if (l.removed) continue;
 				if (l.once) node.removeEventListener(ev.type, l.cb, { capture: l.capture });
+				ev._inPassive = l.passive;
 				try {
 					typeof l.cb === "function" ? l.cb.call(self, ev) : l.cb.handleEvent(ev);
 				} catch (err) {
 					L.reportError(err);
 				}
+				ev._inPassive = false;
 				if (ev._stop) return;
 			}
-		if (phase !== 1) {
-			const h = node._on?.[ev.type];
-			if (typeof h === "function")
-				try {
-					if (h.call(self, ev) === false) ev.preventDefault();
-				} catch (err) {
-					L.reportError(err);
-				}
-		}
 	};
 	const dispatch = (target, ev) => {
 		const path = [];
 		for (let n = target; n; n = parentForEvents(n)) path.push(n);
 		ev.target = target === winTarget ? g : target;
 		ev._path = path;
-		ev._stopProp = false;
-		ev._stop = false;
+		// A stop set before dispatching (cancelBubble) holds; the flags
+		// clear when the dispatch ends.
 		for (let i = path.length - 1; i > 0 && !ev._stopProp; i--) invoke(path[i], ev, 1);
-		if (!ev._stopProp) {
-			const arr = target._ls?.get(ev.type);
-			if (arr?.some((l) => l.capture)) invoke(target, ev, 1);
-			if (!ev._stopProp) invoke(target, ev, 2);
-		}
+		if (!ev._stopProp) invoke(target, ev, 2, "capture");
+		if (!ev._stopProp) invoke(target, ev, 2, "bubble");
 		if (ev.bubbles) for (let i = 1; i < path.length && !ev._stopProp; i++) invoke(path[i], ev, 3);
 		ev.currentTarget = null;
 		ev.eventPhase = 0;
+		// What the app's input reads after the dispatch (a key stopped
+		// before the document heard it).
+		ev._wasStopped = !!ev._stopProp;
+		ev._stopProp = false;
+		ev._stop = false;
 		return !ev.defaultPrevented;
 	};
 	// A click with the browser's activation behaviour: a checkbox or radio
@@ -573,27 +572,58 @@
 		if (control && control !== el && !control.hasAttribute("disabled")) control.click();
 		return ok;
 	};
-	const onTypes = ["click", "dblclick", "contextmenu", "wheel", "mousedown", "mouseup", "mousemove", "mouseenter", "mouseleave", "mouseover", "mouseout", "pointerdown", "pointerup", "pointermove", "pointerenter", "pointerleave", "keydown", "keyup", "keypress", "input", "change", "focus", "blur", "scroll", "resize", "load", "error", "submit", "fullscreenchange", "animationend", "transitionend", "dragstart", "drop", "dragover", "loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing", "pause", "ended", "seeking", "seeked", "timeupdate", "durationchange", "ratechange", "emptied"];
-	const defineOn = (obj, holder) => {
-		for (const t of onTypes)
+	const onTypes = ["click", "dblclick", "contextmenu", "wheel", "mousedown", "mouseup", "mousemove", "mouseenter", "mouseleave", "mouseover", "mouseout", "pointerdown", "pointerup", "pointermove", "pointerenter", "pointerleave", "keydown", "keyup", "keypress", "input", "change", "focus", "blur", "scroll", "resize", "load", "error", "submit", "fullscreenchange", "animationend", "transitionend", "dragstart", "drop", "dragover", "loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing", "pause", "ended", "seeking", "seeked", "timeupdate", "durationchange", "ratechange", "emptied", "abort", "afterprint", "animationcancel", "animationiteration", "animationstart", "appinstalled", "auxclick", "beforecopy", "beforecut", "beforeinput", "beforeinstallprompt", "beforematch", "beforepaste", "beforeprint", "beforetoggle", "beforeunload", "beforexrselect", "cancel", "close", "command", "contentvisibilityautostatechange", "contextlost", "contextrestored", "copy", "cuechange", "cut", "devicemotion", "deviceorientation", "deviceorientationabsolute", "drag", "dragend", "dragenter", "dragleave", "encrypted", "formdata", "freeze", "fullscreenerror", "gamepadconnected", "gamepaddisconnected", "gotpointercapture", "hashchange", "invalid", "languagechange", "lostpointercapture", "message", "messageerror", "mousewheel", "offline", "online", "pagehide", "pagereveal", "pageshow", "pageswap", "paste", "pointercancel", "pointerlockchange", "pointerlockerror", "pointerout", "pointerover", "pointerrawupdate", "popstate", "prerenderingchange", "progress", "readystatechange", "rejectionhandled", "reset", "resume", "scrollend", "scrollsnapchange", "scrollsnapchanging", "search", "securitypolicyviolation", "select", "selectionchange", "selectstart", "slotchange", "stalled", "storage", "suspend", "toggle", "transitioncancel", "transitionrun", "transitionstart", "unhandledrejection", "unload", "visibilitychange", "volumechange", "waiting", "waitingforkey", "webkitanimationend", "webkitanimationiteration", "webkitanimationstart", "webkitfullscreenchange", "webkitfullscreenerror", "webkittransitionend"];
+	// The window keeps its own definitions of the names added later.
+	const onTypesBase = new Set(["click", "dblclick", "contextmenu", "wheel", "mousedown", "mouseup", "mousemove", "mouseenter", "mouseleave", "mouseover", "mouseout", "pointerdown", "pointerup", "pointermove", "pointerenter", "pointerleave", "keydown", "keyup", "keypress", "input", "change", "focus", "blur", "scroll", "resize", "load", "error", "submit", "fullscreenchange", "animationend", "transitionend", "dragstart", "drop", "dragover", "loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing", "pause", "ended", "seeking", "seeked", "timeupdate", "durationchange", "ratechange", "emptied"]);
+	const defineOn = (obj, holder, skipOwn) => {
+		for (const t of onTypes) {
+			if (skipOwn && !onTypesBase.has(t) && Object.prototype.hasOwnProperty.call(obj, `on${t}`)) continue;
 			Object.defineProperty(obj, `on${t}`, {
 				get() {
 					return holder(this)._on?.[t] ?? null;
 				},
 				set(v) {
 					const h = holder(this);
-					(h._on ??= {})[t] = typeof v === "function" ? v : null;
+					const fn = typeof v === "function" ? v : null;
+					(h._on ??= {})[t] = fn;
+					h._onRec ??= {};
+					const ls = (h._ls ??= new Map());
+					if (fn && !h._onRec[t]) {
+						const rec = {
+							cb(ev) {
+								const f = h._on?.[t];
+								if (typeof f === "function" && f.call(this, ev) === false) ev.preventDefault();
+							},
+							capture: false,
+							once: false,
+							passive: false,
+							plugin: L.pluginFromStack(),
+						};
+						h._onRec[t] = rec;
+						if (!ls.has(t)) ls.set(t, []);
+						ls.get(t).push(rec);
+					} else if (!fn && h._onRec[t]) {
+						const arr = ls.get(t);
+						const i = arr ? arr.indexOf(h._onRec[t]) : -1;
+						if (i >= 0) {
+							arr[i].removed = true;
+							arr.splice(i, 1);
+							if (!arr.length) ls.delete(t);
+						}
+						delete h._onRec[t];
+					}
 					touch();
 					listensChanged();
 				},
 				configurable: true,
 			});
+		}
 	};
 	defineOn(Target.prototype, (x) => x);
 	g.addEventListener = (t, cb, o) => winTarget.addEventListener(t, cb, o);
 	g.removeEventListener = (t, cb, o) => winTarget.removeEventListener(t, cb, o);
 	g.dispatchEvent = (e) => dispatch(winTarget, e);
-	defineOn(g, () => winTarget);
+	defineOn(g, () => winTarget, true);
 
 	// ---------------------------------------------------------------- mutation observers
 	const observers = new Set();
@@ -4016,7 +4046,16 @@
 	const eventFor = (type, data) => {
 		const d = data && typeof data === "object" ? data : {};
 		const noBubble = /^(mouseenter|mouseleave|pointerenter|pointerleave|focus|blur|scroll|resize|load|error)$/.test(type);
-		const init = { ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), composed: true };
+		const init = { view: g, ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), composed: true };
+		if (/^key/.test(type)) {
+			init.keyCode ??= keyCodeOf(init.key);
+			init.which ??= init.keyCode;
+		}
+		if (/^pointer/.test(type)) {
+			init.pointerId ??= 1;
+			init.pointerType ??= "mouse";
+			init.isPrimary ??= true;
+		}
 		let ev;
 		if (type === "wheel") ev = new WheelEvent(type, init);
 		else if (/^key/.test(type)) ev = new KeyboardEvent(type, init);
@@ -4166,7 +4205,7 @@
 			if (type === "contextmenu") return { cancelled: ev.defaultPrevented || (wimp.contains(el) && !ev._root) };
 			// A key stopped before it bubbled to the document: TIDAL's
 			// shortcuts there never hear it (AltPlay's Space while it plays).
-			if (type === "keydown") return { cancelled: !!ev._stopProp && !ev._docBubble };
+			if (type === "keydown") return { cancelled: !!ev._wasStopped && !ev._docBubble };
 		}
 		if (type === "scroll") checkGeometry();
 	};

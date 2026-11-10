@@ -615,16 +615,24 @@
 	// ---------------------------------------------------------------- events
 	class Event {
 		constructor(type, init = {}) {
-			this.type = type;
-			this.bubbles = !!init.bubbles;
-			this.cancelable = !!init.cancelable;
+			// As Chromium's: the type is required, `isTrusted` is false for
+			// an event a script makes (the app's input sets it true), the
+			// time is milliseconds since the page started.
+			if (arguments.length === 0) throw new TypeError(`Failed to construct '${new.target?.name ?? "Event"}': 1 argument required, but only 0 present.`);
+			this.type = String(type);
+			this.bubbles = !!init?.bubbles;
+			this.cancelable = !!init?.cancelable;
+			this.composed = !!init?.composed;
 			this.defaultPrevented = false;
-			this.timeStamp = Date.now();
+			this.eventPhase = 0;
+			this.timeStamp = g.performance?.now?.() ?? Date.now();
 			this.target = null;
 			this.currentTarget = null;
+			Object.defineProperty(this, "isTrusted", { value: false, enumerable: true, configurable: true });
 		}
+		// A passive listener cannot cancel the event.
 		preventDefault() {
-			if (this.cancelable) this.defaultPrevented = true;
+			if (this.cancelable && !this._inPassive) this.defaultPrevented = true;
 		}
 		stopPropagation() {}
 		stopImmediatePropagation() {
