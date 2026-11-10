@@ -3838,7 +3838,12 @@ pub fn search_style(palette: &Palette) -> Option<NavStyle> {
     use dom_anchors::keys::{SEARCH, SEARCH_FIELD, SEARCH_INPUT};
     let mut style = nav_style(SEARCH_FIELD).unwrap_or_default();
     let wrap = nav_style(SEARCH);
-    style.fill = style.fill.or(wrap.and_then(|w| w.fill));
+    // A field the theme clears shows the wrapper's fill, or nothing.
+    style.fill = style
+        .fill
+        .filter(|f| f.a() > 0)
+        .or(wrap.and_then(|w| w.fill))
+        .or(style.fill);
     style.radius = style.radius.or(wrap.and_then(|w| w.radius));
     style.color = nav_style(SEARCH_INPUT)
         .and_then(|i| i.color)
@@ -4717,6 +4722,27 @@ pub fn home_tile_text_color(key: &str) -> Option<Color32> {
         .filter(|c| c.a() > 0)
         .or_else(|| color(&format!("tile-text:{index}")))
         .filter(|c| c.a() > 0)
+}
+
+/// A theme takes the part's own fill away and gives it none
+/// (`background: transparent`, `background: none`): the part paints none,
+/// as TIDAL's element shows what lies behind it.
+pub fn clears_fill(key: &str) -> bool {
+    host(key, |h, vars| {
+        let s = &h.style;
+        let no_picture = s.background_image.as_deref().is_none_or(|v| {
+            v.trim()
+                .trim_end_matches("!important")
+                .trim()
+                .eq_ignore_ascii_case("none")
+        });
+        let clear = match style_color(s, |s| s.background_color.as_ref(), vars) {
+            Some(c) => c.a() == 0,
+            None => s.background_image.is_some(),
+        };
+        Some(clear && no_picture)
+    })
+    .unwrap_or(false)
 }
 
 /// Whether a theme paints the box `key` (gradients, borders, glass).
@@ -11352,6 +11378,44 @@ mod tests {
         );
         assert_eq!(drawn([1280.0, 800.0]), wide);
         with(|s| s.sent = None);
+        test_overlay(None);
+    }
+
+    /// A theme that takes a part's fill away and gives none clears it; one
+    /// that gives a colour or a picture, or says nothing, does not.
+    #[test]
+    fn a_cleared_fill_is_told_from_a_given_one() {
+        use crate::luna::dom::{HostOverride, Style};
+        let key = "clear-test:part";
+        let cleared = |color: Option<&str>, image: Option<&str>, version: u64| {
+            let mut o = DomOverlay {
+                version,
+                ..DomOverlay::default()
+            };
+            o.hosts.insert(
+                key.into(),
+                HostOverride {
+                    style: Style {
+                        background_color: color.map(str::to_string),
+                        background_image: image.map(str::to_string),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+            test_overlay(Some(o));
+            clears_fill(key)
+        };
+        assert!(cleared(Some("transparent"), None, 11));
+        assert!(cleared(Some("rgba(0, 0, 0, 0)"), Some("none"), 12));
+        assert!(cleared(None, Some("none"), 13));
+        assert!(!cleared(Some("rgb(1, 2, 3)"), None, 14));
+        assert!(!cleared(
+            Some("transparent"),
+            Some("linear-gradient(red, blue)"),
+            15
+        ));
+        assert!(!cleared(None, None, 16));
         test_overlay(None);
     }
 

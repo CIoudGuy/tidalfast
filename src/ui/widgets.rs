@@ -5320,7 +5320,29 @@ fn section_header_parts(
                 Color32::from_white_alpha(51),
                 crate::motion::Transition::new(0.1, crate::motion::ease::ENTER),
             );
-            ui.painter().circle_filled(center, 12.0, fill);
+            // A theme's box for the arrow, or its clearing of TIDAL's disc.
+            let arrow = shelf.map(if index == 0 {
+                keys::shelf_previous
+            } else {
+                keys::shelf_next
+            });
+            match arrow
+                .as_deref()
+                .filter(|key| super::plugin_dom::anchor_look(key).is_some())
+            {
+                Some(key) => {
+                    super::plugin_dom::paint_part(
+                        ui,
+                        key,
+                        button,
+                        egui::CornerRadius::same(12),
+                        fill,
+                    );
+                }
+                None => {
+                    ui.painter().circle_filled(center, 12.0, fill);
+                }
+            }
             let color = if enabled {
                 Color32::from_rgb(0xaf, 0xaf, 0xb6)
             } else {
@@ -6343,9 +6365,9 @@ fn search_field_in(
     let corner = themed
         .and_then(|s| s.radius)
         .map_or(height / 2.0, |r| r.clamp(0.0, height / 2.0));
+    // A fill the theme clears stays clear, as TIDAL's field does.
     let fill = themed
         .and_then(|s| s.fill)
-        .filter(|f| f.a() > 0)
         .unwrap_or_else(|| palette.chip());
     match look {
         SearchLook::Header => super::plugin_dom::paint_search_pill(ui, rect, corner, fill),

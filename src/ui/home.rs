@@ -346,7 +346,10 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                         if let Some(fill) = style.fill {
                             ui.painter().rect_filled(rect, radius, fill);
                         }
-                    } else {
+                    } else if !themed
+                        .as_deref()
+                        .is_some_and(super::plugin_dom::clears_fill)
+                    {
                         ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
                     }
                     if let Some(key) = &themed {

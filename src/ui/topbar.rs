@@ -715,7 +715,10 @@ fn nav_arrows(
         .count();
     let (rect, _) = ui.allocate_exact_size(vec2(2.0 + 34.0 * room as f32, 36.0), Sense::hover());
     if room > 0 {
-        ui.painter().rect_filled(
+        // A theme's box for TIDAL's chip, or its clearing of it.
+        super::plugin_dom::paint_part(
+            ui,
+            keys::NAV_ARROWS,
             rect,
             CornerRadius::same(18),
             super::plugin_dom::frosted_chip(palette),
