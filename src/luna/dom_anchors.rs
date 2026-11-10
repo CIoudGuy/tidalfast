@@ -2727,11 +2727,17 @@ pub fn build(frame: &Frame) -> HostTree {
         .page
         .as_ref()
         .is_some_and(|p| p.page_id.as_deref() == Some("artist"));
+    // An album's and a playlist's panel holds TIDAL's media table itself.
+    let container = list_parent == keys::LIST_PANEL_INNER
+        && frame
+            .page
+            .as_ref()
+            .is_some_and(|p| matches!(p.page_id.as_deref(), Some("album" | "playlist")));
     for list in &frame.lists {
         if artist_page && list.id.starts_with("artist:") {
             artist_track_table(&mut out, list_parent, list);
         } else {
-            track_list(&mut out, list_parent, list);
+            track_list(&mut out, list_parent, list, container);
         }
     }
     // After the page: TIDAL's page box is `div.mainContent`'s first child.
@@ -5786,7 +5792,9 @@ fn search_pill_nodes(out: &mut Vec<HostNode>, page: &Page, row: Option<Rect>) {
 }
 
 /// `div[data-type=media-table]` with its header row and visible rows.
-pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
+/// `container`: `parent` is TIDAL's media table (an album's or playlist's
+/// list panel), and the list is the labelled box in it.
+pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, container: bool) {
     // TIDAL 2.46.0 (captured): the table is `div[aria-label=Tracklist]
     // [role=table]`, its header row `div._tableHeader_._smallText_a636ed6
     // [role=row]` (its 12-point small text: Tidal Tags' own headings there
@@ -5797,13 +5805,30 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
     // playlist's media table `div[aria-label=Tracklist][role=table]`, round
     // the row wrappers, and holds the heading in the first row's box.
     let joined = native || list.id.starts_with("playlist:");
-    let mut media = el(table.clone(), Some(parent), "div")
-        .attr("data-type", "media-table")
-        .test("media-table");
-    if !joined {
-        media = media.attr("role", "table").attr("aria-label", "Tracklist");
+    let container = container && joined;
+    if container {
+        // The page's panel is TIDAL's media table: the list is the box
+        // inside it, `div[role=table][aria-label=Tracklist]` (TIDAL 2.47.0,
+        // captured), not a second media table.
+        let whole = match (list.header_rect, list.rect) {
+            (Some(h), Some(r)) => Some(union(h, r)),
+            (h, r) => h.or(r),
+        };
+        out.push(
+            el(table.clone(), Some(parent), "div")
+                .attr("role", "table")
+                .attr("aria-label", "Tracklist")
+                .at(whole),
+        );
+    } else {
+        let mut media = el(table.clone(), Some(parent), "div")
+            .attr("data-type", "media-table")
+            .test("media-table");
+        if !joined {
+            media = media.attr("role", "table").attr("aria-label", "Tracklist");
+        }
+        out.push(media.modules(&["table"]).at(list.rect));
     }
-    out.push(media.modules(&["table"]).at(list.rect));
     // An album's heading row shares the first row's box (TIDAL 2.47.0,
     // captured: `div._tableContainer_ > div > div._nativeRowWrapper_20e35be
     // > div._tableHeader_ + div[data-type=mediaItem]`, the other rows each
@@ -5815,7 +5840,11 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
     // (`div[role=table] > div[style] > div[style]`, each row's box placed
     // in it, the first holding the heading and the first row).
     let header = format!("{table}:header");
-    let body = format!("{table}:rows");
+    let body = if container {
+        table.clone()
+    } else {
+        format!("{table}:rows")
+    };
     let rows_parent = if joined && !native {
         format!("{table}:sizer")
     } else {
@@ -5827,12 +5856,14 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
             (Some(h), Some(r)) => Some(union(h, r)),
             (h, r) => h.or(r),
         };
-        out.push(
-            el(body.clone(), Some(&table), "div")
-                .attr("role", "table")
-                .attr("aria-label", "Tracklist")
-                .at(whole),
-        );
+        if !container {
+            out.push(
+                el(body.clone(), Some(&table), "div")
+                    .attr("role", "table")
+                    .attr("aria-label", "Tracklist")
+                    .at(whole),
+            );
+        }
         if rows_parent != body {
             out.push(el(rows_parent.clone(), Some(&body), "div").at(whole));
         }

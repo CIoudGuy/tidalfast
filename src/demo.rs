@@ -11630,10 +11630,21 @@ mod tests {
             checks.push((
                 format!("the {kind} table is [aria-label=Tracklist], its header row is not"),
                 // The label is on the box inside the media table (TIDAL
-                // 2.47.0, captured: an album's and a playlist's).
-                node(&format!("{table}:rows"))
-                    .is_some_and(|n| attr(&n, "aria-label") == Some("Tracklist"))
-                    && node(&table).is_some_and(|n| attr(&n, "aria-label").is_none())
+                // 2.47.0, captured: an album's and a playlist's), which is
+                // the page's list panel: the list is that box, and there is
+                // one media table.
+                node(&table).is_some_and(|n| {
+                    attr(&n, "aria-label") == Some("Tracklist")
+                        && n.parent
+                            .as_deref()
+                            .and_then(node)
+                            .is_some_and(|p| attr(&p, "data-test") == Some("media-table"))
+                }) && tree
+                    .nodes
+                    .iter()
+                    .filter(|n| attr(n, "data-test") == Some("media-table"))
+                    .count()
+                    == 1
                     && node(&format!("{table}:header"))
                         .is_some_and(|n| attr(&n, "aria-label").is_none()),
             ));
