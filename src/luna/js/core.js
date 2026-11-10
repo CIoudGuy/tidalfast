@@ -1289,8 +1289,10 @@
 			if (typeof cleanup === "function") cleanup();
 		};
 	};
-	// oby's default export is `$`, the observable.
+	// oby's default export is `$`, the observable, which carries oby's
+	// functions too (`$.store.on`, `$.effect`).
 	const oby = { store: obyStore, $, effect, memo: (f) => f, untrack: (f) => f(), batch: (f) => f(), root: (f) => f(() => {}), default: $ };
+	Object.assign($, { store: obyStore, effect, memo: oby.memo, untrack: oby.untrack, batch: oby.batch, root: oby.root });
 
 	// ---------------------------------------------------------------- ipc / native modules
 	const ipcListeners = new Map();

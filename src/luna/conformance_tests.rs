@@ -61,6 +61,7 @@ R.seen = seen;
 R.runs = runs;
 R.def = typeof oby.default;
 R.obs = oby.default(4)();
+R.defStore = typeof oby.default.store.on + " " + typeof oby.default.effect;
 R.done = true;
 "#,
         |_, _| {},
@@ -70,4 +71,5 @@ R.done = true;
     assert_eq!(r["runs"], json!(2), "{r}");
     assert_eq!(r["def"], json!("function"), "{r}");
     assert_eq!(r["obs"], json!(4), "{r}");
+    assert_eq!(r["defStore"], json!("function function"), "{r}");
 }
