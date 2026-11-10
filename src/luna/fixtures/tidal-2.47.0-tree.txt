@@ -83,6 +83,8 @@ album hero-cover-art:fill = img.cellImage
 album page-detail = h2.titleText div.detailsContainerWithContribution div.meta
 album page-byline = span.details
 album page-byline:text = span.creatorImageContainer
+album byline-pic = div.creatorImages span.artist-link
+album byline-pic:names = a[grid-item-detail-text-title-artist]
 album page-meta = -div.metaLine div.metaLine
 
 # A playlist's header (TIDAL: a playlist).

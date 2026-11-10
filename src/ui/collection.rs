@@ -584,21 +584,40 @@ fn hero_byline(app: &mut App, ui: &mut egui::Ui, hero: &Hero<'_>, byline: Rect) 
     }
     child.spacing_mut().item_spacing.x = 0.0;
     let link = palette.text.gamma_multiply(0.8);
+    // Luna: the names' boxes, for their anchors.
+    let mut names = Vec::new();
     for (index, (text, page)) in hero.byline.iter().enumerate() {
         if index > 0 {
             theme::text(&mut child, ", ", theme::semibold(14.0), link);
         }
         match page {
             Some(page) => {
-                if theme::link(&mut child, text, theme::semibold(14.0), link).clicked() {
+                let response = theme::link(&mut child, text, theme::semibold(14.0), link);
+                names.push((
+                    text.to_string(),
+                    super::plugin_dom::rect(response.rect),
+                    true,
+                ));
+                if response.clicked() {
                     app.actions.push(Action::Open(page.clone()));
                 }
             }
             None => {
-                theme::text(&mut child, text, theme::semibold(14.0), palette.secondary);
+                let response =
+                    theme::text(&mut child, text, theme::semibold(14.0), palette.secondary);
+                names.push((
+                    text.to_string(),
+                    super::plugin_dom::rect(response.rect),
+                    false,
+                ));
             }
         }
     }
+    super::plugin_dom::note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.byline_names = names;
+        }
+    });
     // An own playlist's "Add collaborator": a 24-point round button 8
     // after the owner's name.
     if let Some(playlist_id) = &hero.add_collaborator {

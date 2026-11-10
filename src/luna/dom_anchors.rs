@@ -2068,6 +2068,9 @@ pub struct Sidebar {
     pub heading: Option<Rect>,
     /// Its create and sort buttons' boxes (their 16-point icons), as drawn.
     pub heading_buttons: [Option<Rect>; 2],
+    /// The heading's own box round its words and buttons (TIDAL's
+    /// `_sectionHeader_`, 54 high), where it is laid out.
+    pub heading_box: Option<Rect>,
     /// The header's mark and collapse arrow, as drawn.
     pub header: [Option<Rect>; 2],
     /// The Feed row's counter while some activity is unseen.
@@ -2132,6 +2135,9 @@ pub struct Page {
     pub hero_radio: bool,
     /// The header byline's picture and its address.
     pub byline_picture: Option<(Rect, Option<String>)>,
+    /// The byline's names after the picture, as drawn: words, box, and
+    /// whether the name is a link.
+    pub byline_names: Vec<(String, Option<Rect>, bool)>,
     /// A profile page's round picture.
     pub profile_picture: Option<Rect>,
     /// The home page's shortcut tiles, in drawing order.
@@ -3757,7 +3763,7 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
         out.push(
             el(LIB_HEADING, Some(LIST_INNER), "div")
                 .class("_sectionHeader_ca54638")
-                .at(Some(rect)),
+                .at(side.heading_box.or(Some(rect))),
         );
         out.push(
             el(LIB_HEADING_TITLE, Some(LIB_HEADING), "span")
@@ -4921,6 +4927,32 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             img = img.attr("src", url.clone());
         }
         out.push(img);
+        // An album's artists follow the picture in its box (TIDAL 2.47.0,
+        // captured): `span.artist-link._albumHeaderArtistLinks_4726853 >
+        // a._item_39605ae._link_6a45a19[data-test=grid-item-detail-text-
+        // title-artist]`.
+        let links: Vec<&(String, Option<Rect>, bool)> = page
+            .byline_names
+            .iter()
+            .filter(|(_, _, link)| *link)
+            .collect();
+        if page.page_id.as_deref() == Some("album") && !links.is_empty() {
+            let names = format!("{}:names", keys::BYLINE_PIC);
+            out.push(
+                el(names.clone(), Some(keys::BYLINE_PIC), "span")
+                    .class("artist-link _albumHeaderArtistLinks_4726853")
+                    .at(links.iter().filter_map(|(_, r, _)| *r).reduce(union)),
+            );
+            for (i, (text, r, _)) in links.iter().enumerate() {
+                out.push(
+                    el(format!("{names}:{i}"), Some(&names), "a")
+                        .class("_item_39605ae _link_6a45a19")
+                        .test("grid-item-detail-text-title-artist")
+                        .text(text.clone())
+                        .at(*r),
+                );
+            }
+        }
     }
     // TIDAL 2.47.0's order (captured on an album and a playlist): the
     // header box before the controls in their box, the art before the
@@ -8164,6 +8196,7 @@ pub fn sample_frame() -> Frame {
             playing: None,
             heading: None,
             heading_buttons: [None; 2],
+            heading_box: None,
             header: [
                 Some([24.0, 48.0, 24.0, 24.0]),
                 Some([212.0, 52.0, 16.0, 16.0]),
@@ -9514,6 +9547,7 @@ mod tests {
             }),
             // An album's byline picture (a playlist shows none).
             byline_picture: (page_id == "album").then_some(([560.0, 206.0, 22.0, 22.0], None)),
+            byline_names: vec![("Artist".into(), r(590.0, 208.0, 18.0, 18.0), true)],
             play: Some(HeaderButton {
                 rect: r(288.0, 398.0, 160.0, 48.0),
                 label: "Play".into(),

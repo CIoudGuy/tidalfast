@@ -2422,11 +2422,16 @@ fn row_fills(palette: &Palette) -> (egui::Color32, egui::Color32) {
 /// The box of the "All playlists" heading in `header`: TIDAL's
 /// `_sectionHeader_`, 10 in from the left, 12 from the right.
 fn heading_box(ui: &egui::Ui, palette: &Palette, header: Rect) {
-    if let Some(fill) = super::plugin_dom::library_heading_box(palette.dark) {
-        let r = Rect::from_min_max(
-            pos2(header.left() + 10.0, header.top()),
-            pos2(header.right() - 12.0, header.bottom()),
-        );
+    let r = Rect::from_min_max(
+        pos2(header.left() + 10.0, header.top()),
+        pos2(header.right() - 12.0, header.bottom()),
+    );
+    let noted = super::plugin_dom::rect(r);
+    super::plugin_dom::note(|f| f.sidebar.heading_box = noted);
+    // A heading a plugin hides draws no box.
+    let hidden = super::plugin_dom::on()
+        && super::plugin_dom::hidden(crate::luna::dom_anchors::keys::LIB_HEADING);
+    if !hidden && let Some(fill) = super::plugin_dom::library_heading_box(palette.dark) {
         ui.painter().rect_filled(r, 0.0, fill);
     }
 }
