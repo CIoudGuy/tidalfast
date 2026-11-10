@@ -1661,6 +1661,37 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 54 (2026-11-10).** A new method: one probe script,
+  run in TIDAL 2.47.0 with TidaLuna and as a plugin here, records the
+  types and shapes (never values) of every `@luna/*` export, `oby`,
+  React, the redux state and action types, the globals, about 200 Web
+  API interfaces (members checked on instances) and read-only behaviour
+  (intercept, observe, observePromise, StyleTag, MediaItem getters,
+  PlayState, MutationObserver, computed style). The sweep's element
+  counts are not used. Fixed, each with a synthetic test:
+  - `playQueue.elements[].mediaItemId` is a number, as TIDAL's (it was
+    text; `queue_rows_name_their_track_by_number`).
+  - `oby.store.on` calls its listener when a store it watches changes (a
+    selector's reads, or a whole store), once a turn; `oby.effect` runs
+    and runs again on a change; `oby.default` is `$`. They did nothing
+    (DownloadManager's settings page keeps its fields in step this way;
+    `oby_store_listeners_hear_store_changes`).
+  - What a plugin appends to a track row's title box (TIDAL's
+    `_textAndBadges_`) is drawn after the title: tidal-genres' tracklist
+    tags showed only on rows with an E badge
+    (`what_a_plugin_appends_to_a_rows_title_box_is_drawn`).
+  - Same as TIDAL: the behaviour checks; a plugin's own dispatch reaches
+    none of its own interceptors there either. Left as they are, no
+    store plugin's working path needs them: `XMLHttpRequest`, `FormData`
+    methods, `Request` bodies, `in` on a style for CSS properties,
+    `OfflineAudioContext`, `indexedDB`, `window.name` and other window
+    members; the `@luna/ui` settings components are functions here and
+    memo objects there (React draws both).
+  - Used, demo: Tidal Tags' pill and colours are TIDAL's ("16-bit
+    44.1kHz 951kb/s", `rgb(51, 255, 238)` on the pill and progress bar);
+    oneko chases the pointer; tidal-genres' player-bar and tracklist
+    tags; total-play-time draws nothing, as in TIDAL 2.47.0 (the class it
+    waits for is gone).
 - **Plugin round 52 (2026-11-06).**
   - Sweep: 49 of 59 at 100 %, mean 96 %, pooled 68 %, every row as
     round 51 but uwu-ifier (39 % to 38 %: the random pictures it picks).
