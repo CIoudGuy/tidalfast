@@ -5429,6 +5429,15 @@ fn function_factor(value: &str, name: &str) -> Option<f32> {
     None
 }
 
+/// The artist's name in the artist page's header, as drawn.
+pub fn artist_name(r: Rect) {
+    note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.artist_name = rect(r);
+        }
+    });
+}
+
 /// The artist page's header box, where the portrait is painted.
 pub fn artist_header(r: Rect) {
     note(|f| {

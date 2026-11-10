@@ -805,6 +805,22 @@ pub mod keys {
     }
     /// The artist page's header, behind which the portrait is painted.
     pub const PAGE_ARTIST_HEADER: &str = "page-artist-header";
+    /// TIDAL 2.47.0's boxes in it: `_headerContainer_d8ee9b4` round the
+    /// backdrop (`_profileBackground_`), the words' box (`_dataContainer_
+    /// 108ce86 > _detailContainer_32ed9f5 > _textGroup_3f26c24 >
+    /// _titleContainer_9fba00e > h2[data-test=artist-name]`) and the
+    /// controls.
+    pub const ARTIST_HEADER_BOX: &str = "page-artist-header-box";
+    pub const ARTIST_BACKGROUND: &str = "page-artist-background";
+    pub const ARTIST_DATA: &str = "page-artist-data";
+    pub const ARTIST_DETAIL: &str = "page-artist-detail";
+    pub const ARTIST_TEXT: &str = "page-artist-text";
+    pub const ARTIST_TITLE_BOX: &str = "page-artist-title-box";
+    pub const ARTIST_NAME: &str = "page-artist-name";
+    /// The sections after the header (`_moduleContainer_c7ad3d9`), the top
+    /// tracks' box in it (`_container_928ac6c`, its heading and table).
+    pub const ARTIST_MODULES: &str = "page-artist-modules";
+    pub const ARTIST_TOP_TRACKS: &str = "page-artist-top-tracks";
     /// `div[data-test=artist-meta]._metaText_`, the fan count's line.
     pub const PAGE_ARTIST_META: &str = "page-artist-meta";
     /// `button[data-test=follow-text-button]` on that line, and its words.
@@ -2008,6 +2024,8 @@ pub struct Page {
     pub open_shelf: Option<usize>,
     /// The artist page's header (`div._artistHeader_`): the portrait's box.
     pub artist_header: Option<Rect>,
+    /// The artist's name in that header, as drawn.
+    pub artist_name: Option<Rect>,
     /// The fan count's line and the biography under the artist's name.
     pub artist_meta: Option<ArtistMeta>,
     /// The heading of a section that is not a shelf (Top Tracks).
@@ -2596,6 +2614,9 @@ pub fn build(frame: &Frame) -> HostTree {
             page_root(&mut out, page);
             if page.list_panel.is_some() {
                 keys::LIST_PANEL_INNER
+            } else if out.iter().any(|n| n.key == keys::ARTIST_TOP_TRACKS) {
+                // An artist's top tracks' table, after their heading.
+                keys::ARTIST_TOP_TRACKS
             } else {
                 keys::PAGE
             }
@@ -3774,14 +3795,19 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         out.push(inner.at(Some(rect)));
     }
     if let Some(rect) = page.artist_header {
-        out.push(
-            el(PAGE_ARTIST_HEADER, Some(PAGE), "div")
-                .modules(&["artistHeader"])
-                .test("artist-profile-header")
-                .at(Some(rect)),
-        );
+        artist_header_nodes(out, page, rect);
     }
     artist_meta_nodes(out, page);
+    // TIDAL 2.47.0's box round an artist's sections, after the header.
+    let artist = page.page_id.as_deref() == Some("artist");
+    if artist {
+        out.push(
+            el(keys::ARTIST_MODULES, Some(PAGE), "div")
+                .class("_moduleContainer_c7ad3d9")
+                .class("_refreshed_b4cf9c0")
+                .class("_sectionHeadings_40f4027"),
+        );
+    }
     section_heading_nodes(out, page);
     search_nodes(out, page);
     // Shelves: `._feed_ > div > ._cardContainer_092d53a` on the home page
@@ -3804,7 +3830,8 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             (Some(h), Some(r)) => Some(union(h, r)),
             (h, r) => r.or(h),
         };
-        out.push(el(wrap.clone(), Some(PAGE), "div").at(span));
+        let wrap_parent = if artist { keys::ARTIST_MODULES } else { PAGE };
+        out.push(el(wrap.clone(), Some(wrap_parent), "div").at(span));
         if let Some(header) = header {
             shelf_header_nodes(out, i, &wrap, module.map(String::as_str), header);
         }
@@ -4177,7 +4204,11 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             );
             keys::PAGE_HEADER_BOX
         });
-    let header_parent = header_box.unwrap_or(PAGE);
+    let header_parent = header_box.unwrap_or(if page.artist_header.is_some() {
+        keys::ARTIST_HEADER_BOX
+    } else {
+        PAGE
+    });
     if has_controls {
         let mut all = [&page.play, &page.shuffle]
             .into_iter()
@@ -4951,6 +4982,69 @@ fn artist_action_nodes(out: &mut Vec<HostNode>, a: &HeaderAction, key: &str, par
 /// button[data-test=follow-text-button] > span._underline_zmuq1_1`, then
 /// `div > div[data-test=biography]._biography_3066ef2 > div > p` for each
 /// paragraph and "Read more" beside it.
+/// An artist's header as TIDAL 2.47.0 has it (captured):
+/// `div._wrapper_88ee7cb._header_b1aed07.content-header._refreshed_1d72b1c
+/// [data-test=artist-profile-header] > div._headerContainer_d8ee9b4 >
+/// div._profileBackground_87495fe, div._dataContainer_108ce86 >
+/// div._detailContainer_32ed9f5 > div._textGroup_3f26c24 >
+/// div._titleContainer_9fba00e > h2[data-test=artist-name], then the
+/// `[data-test=artist-meta]` line (the biography after it, which TIDAL
+/// 2.47.0 shows elsewhere), and the controls last in the header container;
+/// the pinned header after that container. The sections follow in
+/// `div._moduleContainer_c7ad3d9`. The header keeps 2.46.0's
+/// `_artistHeader_` class and the backdrop's box, the boxes in it are
+/// wrappers that paint nothing of their own.
+fn artist_header_nodes(out: &mut Vec<HostNode>, page: &Page, rect: Rect) {
+    use keys::*;
+    out.push(
+        el(PAGE_ARTIST_HEADER, Some(PAGE), "div")
+            .class("_wrapper_88ee7cb")
+            .class("_header_b1aed07")
+            .class("content-header")
+            .class("_refreshed_1d72b1c")
+            .modules(&["artistHeader"])
+            .test("artist-profile-header")
+            .at(Some(rect)),
+    );
+    out.push(
+        el(ARTIST_HEADER_BOX, Some(PAGE_ARTIST_HEADER), "div").class("_headerContainer_d8ee9b4"),
+    );
+    out.push(
+        el(ARTIST_BACKGROUND, Some(ARTIST_HEADER_BOX), "div")
+            .class("_profileBackground_87495fe")
+            .at(Some(rect)),
+    );
+    out.push(el(ARTIST_DATA, Some(ARTIST_HEADER_BOX), "div").class("_dataContainer_108ce86"));
+    out.push(el(ARTIST_DETAIL, Some(ARTIST_DATA), "div").class("_detailContainer_32ed9f5"));
+    out.push(el(ARTIST_TEXT, Some(ARTIST_DETAIL), "div").class("_textGroup_3f26c24"));
+    if let Some(name) = page.artist_name {
+        out.push(
+            el(ARTIST_TITLE_BOX, Some(ARTIST_TEXT), "div")
+                .class("_titleContainer_9fba00e")
+                .at(Some(name)),
+        );
+        out.push(
+            el(ARTIST_NAME, Some(ARTIST_TITLE_BOX), "h2")
+                .class("_marketText_1lyag_1")
+                .class("_display10_1lyag_39")
+                .class("_titleText_57f26b9")
+                .class("_selectableText_e3d7134")
+                .test("artist-name")
+                .at(Some(name)),
+        );
+    }
+}
+
+/// Where the artist header's words go: TIDAL 2.47.0's text group in the
+/// header, else the page.
+fn artist_words_parent(page: &Page) -> &'static str {
+    if page.artist_header.is_some() {
+        keys::ARTIST_TEXT
+    } else {
+        keys::PAGE
+    }
+}
+
 fn artist_meta_nodes(out: &mut Vec<HostNode>, page: &Page) {
     use keys::*;
     let Some(meta) = &page.artist_meta else {
@@ -4963,7 +5057,7 @@ fn artist_meta_nodes(out: &mut Vec<HostNode>, page: &Page) {
     };
     if let Some((label, rect)) = &meta.fans {
         out.push(
-            el(PAGE_ARTIST_META, Some(PAGE), "div")
+            el(PAGE_ARTIST_META, Some(artist_words_parent(page)), "div")
                 .test("artist-meta")
                 .class("_metaText_9f5231f")
                 .at(*rect),
@@ -4987,7 +5081,7 @@ fn artist_meta_nodes(out: &mut Vec<HostNode>, page: &Page) {
             .filter_map(|(rect, _)| *rect)
             .chain(meta.read_more.iter().filter_map(|(_, rect)| *rect))
             .reduce(union);
-        out.push(el(PAGE_ARTIST_ABOUT, Some(PAGE), "div").at(about));
+        out.push(el(PAGE_ARTIST_ABOUT, Some(artist_words_parent(page)), "div").at(about));
     }
     if let Some((rect, paragraphs)) = &meta.biography {
         out.push(
@@ -5028,8 +5122,16 @@ fn section_heading_nodes(out: &mut Vec<HostNode>, page: &Page) {
     let Some(head) = &page.section_heading else {
         return;
     };
+    // An artist's top tracks: their heading and table in TIDAL 2.47.0's
+    // `div._container_928ac6c`, the sections' first box.
+    let parent = if out.iter().any(|n| n.key == ARTIST_MODULES) {
+        out.push(el(ARTIST_TOP_TRACKS, Some(ARTIST_MODULES), "div").class("_container_928ac6c"));
+        ARTIST_TOP_TRACKS
+    } else {
+        PAGE
+    };
     out.push(
-        el(PAGE_SECTION_HEAD, Some(PAGE), "div")
+        el(PAGE_SECTION_HEAD, Some(parent), "div")
             .class("_headerContainer_ec27150")
             .at(head.rect),
     );
@@ -8965,6 +9067,32 @@ mod tests {
             "player" | "docked" => {}
             "closed" => frame.now_playing = None,
             "album" | "playlist" => frame.page = Some(header(scene)),
+            "artist" => {
+                frame.lists.truncate(1);
+                frame.lists[0].id = "artist:a1".into();
+                frame.page = Some(Page {
+                    rect: r(240.0, 86.0, 1360.0, 726.0),
+                    page_id: Some("artist".into()),
+                    artist_header: r(240.0, 30.0, 1360.0, 541.0),
+                    artist_name: r(304.0, 405.0, 109.0, 40.0),
+                    artist_meta: Some(ArtistMeta {
+                        fans: Some(("1M fans".into(), r(304.0, 449.0, 63.0, 22.0))),
+                        ..ArtistMeta::default()
+                    }),
+                    play: Some(HeaderButton {
+                        rect: r(304.0, 503.0, 48.0, 48.0),
+                        label: "Play".into(),
+                    }),
+                    section_heading: Some(SectionHeading {
+                        rect: r(304.0, 667.0, 1232.0, 26.0),
+                        title: "Top Tracks".into(),
+                        title_rect: r(304.0, 667.0, 87.0, 26.0),
+                        view_all: None,
+                    }),
+                    shelves: vec![r(298.0, 1017.0, 1244.0, 266.0); 2],
+                    ..Page::default()
+                })
+            }
             "explore" => {
                 frame.lists.clear();
                 frame.page = Some(Page {

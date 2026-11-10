@@ -11,7 +11,8 @@
 #
 # Scenes: `player` and `docked` (the player bar and the open docked view),
 # `closed` (the view closed), `album` and `playlist` (a page's header),
-# `explore` (Explore's link modules).
+# `explore` (Explore's link modules), `artist` (an artist's header and
+# sections).
 
 extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
 
@@ -74,3 +75,15 @@ explore cloud-module:0:items = div.item
 explore cloud-module:0:item = div.rowWrapper
 explore cloud-module:0:wrapper = div.row
 explore cloud-row:0 = a.button a.button
+
+# An artist's header and sections (TIDAL: an artist).
+artist page = -style div.header div.moduleContainer
+artist page-artist-header = div.headerContainer -div.smallHeader
+artist page-artist-header-box = div.profileBackground div.dataContainer div.actionContainer
+artist page-artist-background = -img.artworkImage -img.artworkImage
+artist page-artist-data = div.detailContainer
+artist page-artist-detail = div.textGroup
+artist page-artist-text = div.titleContainer div.metaText
+artist page-artist-title-box = h2[artist-name]
+artist page-artist-modules = -div.tabs div.container div div
+artist page-artist-top-tracks = div.headerContainer table.trackList

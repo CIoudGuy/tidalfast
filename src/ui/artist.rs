@@ -514,13 +514,14 @@ fn artist_hero_own(
     // under the top bar (TIDAL: 315 in a page starting at 56).
     ui.add_space(ARTIST_NAME_TOP);
     let (name_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    ui.painter().text(
+    let name_box = ui.painter().text(
         pos2(name_rect.left(), name_rect.center().y),
         egui::Align2::LEFT_CENTER,
         super::plugin_dom::title_case(super::plugin_dom::Title::ArtistName, &artist.name),
         super::plugin_dom::title_font(super::plugin_dom::Title::ArtistName, 32.0),
         super::plugin_dom::title_color(super::plugin_dom::Title::ArtistName, palette.text),
     );
+    super::plugin_dom::artist_name(name_box);
     let name_response = ui.interact(name_rect, ui.id().with("artist-name"), Sense::hover());
     let label = format!("{}: {}", gettext(locale, "Artist"), artist.name);
     name_response
