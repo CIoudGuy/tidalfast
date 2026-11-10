@@ -8690,4 +8690,123 @@ mod tests {
         assert_eq!(format_time(61.9), "1:01");
         assert_eq!(format_time(3725.0), "1:02:05");
     }
+
+    /// Whether `node` is the child a fixture names: `tag`, `tag.name` (a
+    /// module `_name_<hash>` or the plain class), `tag[test]` or `tag#id`.
+    fn is_named(node: &HostNode, spec: &str) -> bool {
+        let at = spec.find(['.', '[', '#']).unwrap_or(spec.len());
+        let (tag, name) = spec.split_at(at);
+        if node.tag != tag {
+            return false;
+        }
+        let classes = attr(node, "class").unwrap_or("");
+        match name.chars().next() {
+            None => true,
+            Some('.') => classes.split(' ').any(|c| {
+                c == &name[1..]
+                    || c.strip_prefix('_')
+                        .and_then(|c| c.strip_prefix(&name[1..]))
+                        .is_some_and(|hash| hash.starts_with('_'))
+            }),
+            Some('[') => attr(node, "data-test") == Some(name.trim_matches(['[', ']'])),
+            _ => attr(node, "id") == Some(&name[1..]),
+        }
+    }
+
+    /// The trees the fixture's scenes are of.
+    fn fixture_scene(scene: &str) -> HostTree {
+        let r = |x: f32, y: f32, w: f32, h: f32| Some([x, y, w, h]);
+        let mut frame = sample_frame();
+        if let Some(np) = frame.now_playing.as_mut() {
+            np.video = true;
+        }
+        let header = |page_id: &str| Page {
+            rect: r(240.0, 86.0, 1360.0, 726.0),
+            page_id: Some(page_id.into()),
+            title: Some("Title".into()),
+            title_rect: r(560.0, 158.0, 161.0, 40.0),
+            data: r(288.0, 110.0, 1264.0, 240.0),
+            detail: r(560.0, 158.0, 161.0, 144.0),
+            hero: r(288.0, 110.0, 240.0, 240.0),
+            meta: Some(MetaLine {
+                rect: r(560.0, 280.0, 161.0, 22.0),
+                release_date: "2022".into(),
+                ..MetaLine::default()
+            }),
+            // An album's byline picture (a playlist shows none).
+            byline_picture: (page_id == "album").then_some(([560.0, 206.0, 22.0, 22.0], None)),
+            play: Some(HeaderButton {
+                rect: r(288.0, 398.0, 160.0, 48.0),
+                label: "Play".into(),
+            }),
+            shuffle: Some(HeaderButton {
+                rect: r(464.0, 398.0, 160.0, 48.0),
+                label: "Shuffle".into(),
+            }),
+            ..Page::default()
+        };
+        match scene {
+            "player" | "docked" => {}
+            "closed" => frame.now_playing = None,
+            "album" | "playlist" => frame.page = Some(header(scene)),
+            other => panic!("no scene {other}"),
+        }
+        build(&frame)
+    }
+
+    /// The anchor tree has TIDAL 2.47.0's children, in TIDAL's order, where
+    /// it mirrors TIDAL's tree (`fixtures/tidal-2.47.0-tree.txt`, taken
+    /// from TIDAL's own DOM): a change that drifts from it fails here.
+    #[test]
+    fn the_tree_has_tidals_children_in_tidals_order() {
+        let fixture = include_str!("fixtures/tidal-2.47.0-tree.txt");
+        let lines = fixture
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let extra: Vec<&str> = lines
+            .clone()
+            .filter_map(|l| l.strip_prefix("extra "))
+            .flat_map(str::split_whitespace)
+            .collect();
+        let mut trees = std::collections::HashMap::new();
+        let mut checked = 0;
+        for line in lines.filter(|l| !l.starts_with("extra ")) {
+            let (head, children) = line.split_once(" = ").expect(line);
+            let (scene, key) = head.split_once(' ').expect(line);
+            let tree = trees.entry(scene).or_insert_with(|| fixture_scene(scene));
+            assert!(tree.nodes.iter().any(|n| n.key == key), "{scene}: no {key}");
+            let tidal: Vec<&str> = children
+                .split_whitespace()
+                .filter(|c| !c.starts_with('-'))
+                .collect();
+            let ours: Vec<&HostNode> = tree
+                .nodes
+                .iter()
+                .filter(|n| n.parent.as_deref() == Some(key))
+                .filter(|n| !extra.iter().any(|e| is_named(n, e)))
+                .collect();
+            let shown = |nodes: &[&HostNode]| {
+                nodes
+                    .iter()
+                    .map(|n| format!("{} {:?}", n.tag, attr(n, "class")))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                ours.len(),
+                tidal.len(),
+                "{scene} {key}: TIDAL {tidal:?}, ours {:?}",
+                shown(&ours)
+            );
+            for (node, spec) in ours.iter().zip(&tidal) {
+                assert!(
+                    is_named(node, spec),
+                    "{scene} {key}: {spec} expected, ours {:?}",
+                    shown(&ours)
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 30, "{checked} lines checked");
+    }
 }

@@ -1,0 +1,62 @@
+# TIDAL 2.47.0's element tree where the anchor tree mirrors it, from
+# TIDAL's own DOM on the desktop app (1600 by 900, dark), structure only.
+#
+# `SCENE ANCHOR = CHILD CHILD ...`: the anchor's children, in order, are
+# TIDAL's children of that element. A child is `tag`, `tag.module` (a
+# CSS-module class `_module_hash`, any hash), `tag[data-test]`, `tag#id` or
+# `tag.class`. `-child` is TIDAL's but has no anchor (no native part notes
+# where it is drawn); the comparison skips it. A line starting `extra`
+# names anchors that are not TIDAL 2.47.0's (older builds' markup kept for
+# themes written against it), which the comparison skips too.
+#
+# Scenes: `player` and `docked` (the player bar and the open docked view),
+# `closed` (the view closed), `album` and `playlist` (a page's header).
+
+extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
+
+# The player bar (TIDAL: any view).
+player player-content = div.trackInfo div.centerSection div.utilityContainer
+player center-section = div.playbackControls div.scrubberRow
+player player-controls = button.shuffleButton div.centerControls button.repeatButton
+player center-controls = div.skipButtonWrapper div.playButton div.skipButtonWrapper
+player progress = p.scrubberTime div.scrubberBar p.scrubberTime
+player scrubber-bar = div.progressBarWrapper
+player progress-bar = div.fillingBlock
+player progress-wrapper = div.knob div.fillingBlock div.interactionLayer -div.toolTip
+player progress-range = div.fillingBlock
+
+# The now-playing view, docked and open (TIDAL: now playing).
+docked now-playing = div.background header.header div.content
+docked now-playing-background = div.rotator div.scrim
+docked now-playing-background:rotator = div.fadeLayer
+docked now-playing-background:fade = div.overscan
+docked now-playing-background:overscan = img.artworkImage
+docked now-playing-content = div.contentInner
+docked now-playing-content-inner = div.artworkWrapper div.panelWrapper
+docked now-playing-artwork = div.artworkContainer
+docked now-playing-artwork-container = div.tilt
+docked now-playing-artwork-tilt = video.artworkImage div.glare
+docked now-playing-panel = div.panelContent
+docked now-playing-fullscreen-view = div.background
+
+# The view closed (TIDAL: home).
+closed now-playing = div.background
+closed now-playing-fullscreen-view = div.background
+
+# An album's header (TIDAL: an album).
+album page-content-header = div.headerContainer div.smallHeader
+album page-header-box = div.dataContainer div.actionContainer
+album page-data = div.coverArtContainer div.detailContainer
+album hero-cover = div.coverArt -button.buttonStates
+album hero-cover-art = div
+album hero-cover-art:frame = div
+album hero-cover-art:fill = img.cellImage
+album page-detail = h2.titleText div.detailsContainerWithContribution div.meta
+album page-byline = span.details
+album page-byline:text = span.creatorImageContainer
+album page-meta = -div.metaLine div.metaLine
+
+# A playlist's header (TIDAL: a playlist).
+playlist page-header-box = div.dataContainer div.actionContainer
+playlist page-data = button.artwork div.detailContainer
+playlist page-detail = h2.title -div.creatorWithCollaborators div.meta
