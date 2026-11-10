@@ -24,6 +24,14 @@
 //! its anchor's transform itself claims it. Where the pointer acts stays
 //! where the part is laid out.
 //!
+//! An element a theme filters (`filter: brightness() saturate()
+//! hue-rotate() contrast() sepia() invert() grayscale() opacity()`) has
+//! the colours of what the pass drew inside its box filtered, its own
+//! painted box included: flat colours and words exactly, a picture by the
+//! tint the filter makes of white (its brightness; a picture's own hues
+//! are the part's to filter). A part that filters its anchor itself
+//! claims it. `blur()` and `drop-shadow()` are not drawn here.
+//!
 //! A box goes under its element's content and over what lies behind the
 //! element, as the page's own boxes do: before the first thing the pass
 //! drew inside the element's box, else after the last thing drawn round
@@ -47,6 +55,11 @@ thread_local! {
     /// The anchors whose boxes native parts paint. Kept apart from the
     /// bridge's state: fills are resolved while that is borrowed.
     static CLAIMED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// The anchors whose `filter` native parts apply.
+    static FILTERED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// The filter being applied to shapes ([`filter_shape`]).
+    static FILTER: RefCell<Option<(Option<crate::css_filter::ColorFilter>, f32)>> =
+        const { RefCell::new(None) };
     /// The anchors whose transform native parts apply.
     static MOVED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// Resolving here, not for a native part.
@@ -152,6 +165,81 @@ pub(super) fn claim_transform() {
     if let Some(key) = READING.with(|r| r.borrow().clone()) {
         claim_transform_of(&key);
     }
+}
+
+/// A native part resolved the `filter` of the anchor it is reading.
+pub(super) fn claim_filter() {
+    if QUIET.with(Cell::get) > 0 {
+        return;
+    }
+    if let Some(key) = READING.with(|r| r.borrow().clone()) {
+        FILTERED.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 50_000 {
+                c.clear();
+            }
+            c.insert(key);
+        });
+    }
+}
+
+fn filter_claimed(key: &str) -> bool {
+    SHELL.contains(&key) || FILTERED.with(|c| c.borrow().contains(key))
+}
+
+/// The `opacity()` functions of a `filter`, multiplied.
+fn filter_opacity(value: &str) -> f32 {
+    let lower = value.to_ascii_lowercase();
+    let mut all = 1.0;
+    let mut rest = lower.as_str();
+    while let Some(at) = rest.find("opacity(") {
+        let args = &rest[at + 8..];
+        let Some(close) = args.find(')') else {
+            break;
+        };
+        let v = args[..close].trim();
+        let k = match v.strip_suffix('%') {
+            Some(p) => p.trim().parse::<f32>().ok().map(|p| p / 100.0),
+            None => v.parse::<f32>().ok(),
+        };
+        if let Some(k) = k.filter(|k| k.is_finite()) {
+            all *= k.clamp(0.0, 1.0);
+        }
+        rest = &args[close..];
+    }
+    all
+}
+
+/// `shape` draws a picture (a texture that is not the words' own).
+fn picture(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Mesh(m) => m.texture_id != egui::TextureId::default(),
+        egui::Shape::Rect(r) => r.brush.is_some(),
+        egui::Shape::Vec(all) => all.iter().any(picture),
+        _ => false,
+    }
+}
+
+/// One colour as the filter being applied leaves it.
+fn filter_color(c: &mut egui::Color32) {
+    FILTER.with(|f| {
+        let f = f.borrow();
+        let Some((filter, opacity)) = f.as_ref() else {
+            return;
+        };
+        // A see-through colour stays so, and so does the stand-in for
+        // "the words' own colour", which is no colour yet.
+        if c.a() == 0 || *c == egui::Color32::PLACEHOLDER {
+            return;
+        }
+        let [r, g, b, a] = c.to_srgba_unmultiplied();
+        let [r, g, b] = match filter {
+            Some(filter) => filter.apply_color([r, g, b]),
+            None => [r, g, b],
+        };
+        let a = (f32::from(a) * opacity).round().clamp(0.0, 255.0) as u8;
+        *c = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+    });
 }
 
 fn transform_claimed(key: &str) -> bool {
@@ -291,6 +379,8 @@ pub(super) fn flush(ctx: &egui::Context) {
         let mut boxes: Vec<(LayerId, Vec<Boxed>, Vec<Rect>)> = Vec::new();
         // The elements a theme transforms, innermost first.
         let mut movers: Vec<(LayerId, String, Rect)> = Vec::new();
+        // The elements a theme filters, with the filter as written.
+        let mut filters: Vec<(LayerId, Rect, String)> = Vec::new();
         for (i, node) in tree.nodes.iter().enumerate() {
             if scope[i].is_none() {
                 scope[i] = node
@@ -342,6 +432,11 @@ pub(super) fn flush(ctx: &egui::Context) {
             {
                 movers.push((layer, node.key.clone(), r));
             }
+            if let Some(f) = host.style.filter.as_deref()
+                && !filter_claimed(&node.key)
+            {
+                filters.push((layer, r, super::css::resolve_vars(f, &s.vars)));
+            }
             if claimed(&node.key) {
                 continue;
             }
@@ -367,12 +462,47 @@ pub(super) fn flush(ctx: &egui::Context) {
         }
         s.underlay.seen.clear();
         movers.reverse();
-        (!boxes.is_empty() || !movers.is_empty()).then_some((boxes, movers))
+        (!boxes.is_empty() || !movers.is_empty() || !filters.is_empty())
+            .then_some((boxes, movers, filters))
     });
-    let Some((boxes, movers)) = boxes else {
+    let Some((boxes, movers, filters)) = boxes else {
         return;
     };
     paint_boxes(ctx, boxes);
+    // What a theme filters, the boxes just painted too.
+    for (layer, r, value) in filters {
+        let filter = crate::css_filter::ColorFilter::parse(&value);
+        let opacity = filter_opacity(&value);
+        if filter.is_none() && opacity >= 0.999 {
+            continue;
+        }
+        let inverts = value.to_ascii_lowercase().contains("invert(");
+        FILTER.with(|f| *f.borrow_mut() = Some((filter, opacity)));
+        ctx.graphics_mut(|g| {
+            let list = g.entry(layer);
+            let inside: Vec<usize> = list
+                .all_entries()
+                .enumerate()
+                .filter(|(_, c)| {
+                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    b.is_positive() && r.expand(2.0).contains_rect(b)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in inside {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                    // A picture is tinted by what the filter makes of
+                    // white: right for its brightness, wrong for an
+                    // inversion, which is left to the picture's part.
+                    if inverts && picture(&c.shape) {
+                        return;
+                    }
+                    egui::epaint::shape_transform::adjust_colors(&mut c.shape, filter_color);
+                });
+            }
+        });
+        FILTER.with(|f| *f.borrow_mut() = None);
+    }
     // Then what a theme moves, with the boxes just painted.
     for (layer, key, r) in movers {
         let Some(t) = quiet(|| super::box_transform(ctx, &key, r)) else {

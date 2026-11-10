@@ -4861,6 +4861,7 @@ pub fn thumbnail(r: Rect) -> Option<ThumbStyle> {
         let mut filters = String::new();
         for key in [&key, &dom_anchors::keys::thumb_img(index)] {
             host(key, |h, vars| {
+                underlay::claim_filter();
                 if let Some(f) = h.style.filter.as_deref() {
                     filters.push(' ');
                     filters.push_str(&css::resolve_vars(f, vars));
@@ -5327,6 +5328,7 @@ fn cover_style_uncached(boxes: &[String]) -> Option<CoverStyle> {
             {
                 style.transition = Some(t);
             }
+            underlay::claim_filter();
             if let Some(f) = s.filter.as_deref() {
                 filters.push(' ');
                 filters.push_str(&css::resolve_vars(f, vars));
@@ -11564,6 +11566,78 @@ mod tests {
         assert_eq!(at(inside), Some(egui::pos2(30.0, 34.0)));
         assert_eq!(at(outside), Some(egui::pos2(200.0, 30.0)));
         assert_eq!(at(taken), Some(egui::pos2(20.0, 130.0)));
+        test_overlay(None);
+    }
+
+    /// The colours of what a part drew inside an element a theme filters
+    /// are filtered, and what lies outside is not.
+    #[test]
+    fn what_is_drawn_in_a_filtered_element_is_filtered() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let grey = Color32::from_rgb(200, 200, 200);
+        let mut o = DomOverlay {
+            version: 41,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "filter-test:dim".into(),
+            HostOverride {
+                style: Style {
+                    filter: Some("brightness(0.5) opacity(50%)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let node = |key: &str, parent: Option<&str>, rect: [f32; 4]| HostNode {
+            key: key.into(),
+            parent: parent.map(str::to_string),
+            tag: "div".into(),
+            rect: Some(rect),
+            ..HostNode::default()
+        };
+        let root = "filter-test:root";
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node(root, None, [0.0, 0.0, 400.0, 300.0]),
+                node("filter-test:dim", Some(root), [10.0, 20.0, 100.0, 40.0]),
+            ],
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let at = |x: f32, y: f32| Rect::from_min_size(egui::pos2(x, y), egui::vec2(50.0, 14.0));
+            ui.painter().rect_filled(at(20.0, 30.0), 0, grey);
+            ui.painter().rect_filled(at(200.0, 30.0), 0, grey);
+            // "The words' own colour" is no colour to filter.
+            ui.painter()
+                .rect_filled(at(21.0, 44.0), 0, Color32::PLACEHOLDER);
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        assert!(
+            output.shapes.iter().any(|c| matches!(&c.shape,
+                egui::Shape::Rect(r) if r.fill == Color32::PLACEHOLDER)),
+            "the stand-in colour is kept"
+        );
+        let fill_at = |x: f32| {
+            output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.rect.min.x == x && r.rect.width() == 50.0 => {
+                    Some(r.fill.to_srgba_unmultiplied())
+                }
+                _ => None,
+            })
+        };
+        let dim = fill_at(20.0).expect("the filtered box");
+        assert!(
+            (99..=101).contains(&dim[0]) && dim[0] == dim[1] && dim[1] == dim[2],
+            "half as bright: {dim:?}"
+        );
+        assert!((126..=129).contains(&dim[3]), "half see-through: {dim:?}");
+        assert_eq!(fill_at(200.0), Some([200, 200, 200, 255]));
         test_overlay(None);
     }
 
