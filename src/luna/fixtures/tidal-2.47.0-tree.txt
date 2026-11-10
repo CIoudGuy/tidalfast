@@ -19,6 +19,8 @@ extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-
 
 # The player bar (TIDAL: any view).
 player player-content = div.trackInfo div.centerSection div.utilityContainer
+player track-info = button.artworkContainer div.trackContent
+player now-playing-toggle = figure.artwork -svg.expandIcon
 player center-section = div.playbackControls div.scrubberRow
 player player-controls = button.shuffleButton div.centerControls button.repeatButton
 player center-controls = div.skipButtonWrapper div.playButton div.skipButtonWrapper

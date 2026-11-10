@@ -977,7 +977,8 @@ const LITERAL_CLASSES: &[(&str, &str)] = &[
     ("actionTextInner", "_actionTextInner_a14f37c"),
     ("albumColumn", "_albumColumn_907bff3"),
     ("artistName", "_artistName_a1d1fe6"),
-    // The bar's cover (`figure._artworkContainer_3cdbf46._artwork_941d1cf`).
+    // The bar's cover (`button._artworkContainer_3cdbf46 >
+    // figure._artwork_941d1cf`, 2.47.0's `_artwork_633cf14` with it).
     // TIDAL 2.46.0 has a dozen `_artwork_` modules (a playlist's header art
     // is `button._artwork_1d717fe`): a theme's rule for one of them (the
     // cotton candy family's `._artwork_b010eae { border-radius: 1em }`)
@@ -6514,17 +6515,24 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
         el(TRACK_INFO, Some(PLAYER_CONTENT), "div")
             .modules(&["trackInfo"])
             .test("track-info")
+            .attr("data-type", "mediaItem")
             .at(p.rect(P::TrackInfo)),
     );
+    // TIDAL 2.47.0 (captured): the toggle is `button._artworkContainer_
+    // 3cdbf46` round `figure._artwork_633cf14` (themes dim the cover under
+    // the pointer with `._artworkContainer_3cdbf46:hover ._artwork_633cf14`);
+    // the figure keeps 2.46.0's `_artwork_941d1cf` too.
     out.push(
         el(NOW_PLAYING_TOGGLE, Some(TRACK_INFO), "button")
+            .modules(&["artworkContainer"])
             .test("player-details-toggle-now-playing")
             .attr("aria-label", "Now Playing")
             .at(p.rect(P::Cover)),
     );
     out.push(
         el(COVER, Some(NOW_PLAYING_TOGGLE), "figure")
-            .modules(&["artworkContainer", "artwork"])
+            .modules(&["artwork"])
+            .class("_artwork_633cf14")
             .test("current-media-imagery")
             .at(p.rect(P::Cover)),
     );
