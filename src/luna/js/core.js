@@ -2445,6 +2445,63 @@
 	};
 	core.default = core;
 	modules["@luna/core"] = L.guardModule("@luna/core", core);
+	// @luna/dev, TidaLuna's developer tools: the IPC and redux logs (the
+	// same switches as the Plugins page's developer options, written to the
+	// plugin log). Native debugging needs Electron's inspector, which there
+	// is none of: it fails as a missing IPC handler does.
+	const devTrace = Tracer("[@luna/dev]");
+	const devStorage = {
+		get logIPCFromNative() {
+			return devLog.native;
+		},
+		set logIPCFromNative(v) {
+			devLog.native = !!v;
+		},
+		get logIPCFromRender() {
+			return devLog.render;
+		},
+		set logIPCFromRender(v) {
+			devLog.render = !!v;
+		},
+		get logReduxEvents() {
+			return devLog.redux !== null;
+		},
+		set logReduxEvents(v) {
+			devLog.redux = v ? new RegExp(devLogRegex || ".*") : null;
+		},
+		get logInterceptsRegex() {
+			return devLogRegex;
+		},
+		set logInterceptsRegex(v) {
+			devLogRegex = String(v ?? "");
+			if (devLog.redux !== null) devLog.redux = new RegExp(devLogRegex || ".*");
+		},
+	};
+	let devLogRegex = ".*";
+	const devModule = {
+		Settings: () => {
+			const { createElement: h, useState } = L.react.React;
+			const [, redraw] = useState(0);
+			const ui = modules["@luna/ui"];
+			const sw = (title, key) => h(ui.LunaSwitchSetting, { title, checked: devStorage[key], onChange: (_, checked) => ((devStorage[key] = checked), redraw((n) => n + 1)) });
+			return h(ui.LunaSettings, null, sw("Log IPC from native", "logIPCFromNative"), sw("Log IPC from render", "logIPCFromRender"), sw("Log redux events", "logReduxEvents"), h(ui.LunaTextSetting, { title: "Redux events to log (regex)", value: devStorage.logInterceptsRegex, onChange: (e) => ((devStorage.logInterceptsRegex = e.target.value), redraw((n) => n + 1)) }));
+		},
+		errSignal: devTrace.errSignal,
+		trace: devTrace.trace,
+		storage: devStorage,
+		unloads: new Set(),
+		getNativeIPCEvents: async () => Object.fromEntries([...ipcListeners.keys()].map((ch) => [ch, ch])),
+		getRenderIPCEvents: async () => Object.fromEntries([...ipcListeners.keys()].map((ch) => [ch, ch])),
+		startNativeDebugging: async () => {
+			throw new Error("Error invoking remote method 'startNativeDebugging': no native inspector in Tidalfast");
+		},
+		startNativeIPCLog: async () => void (devLog.native = true),
+		stopNativeIPCLog: () => void (devLog.native = false),
+		startRenderIpcLog: async () => void (devLog.render = true),
+		stopRenderIpcLog: async () => void (devLog.render = false),
+	};
+	modules["@luna/dev"] = L.guardModule("@luna/dev", devModule);
+
 	modules["oby"] = oby;
 	modules["react"] = L.react.React;
 	modules["react/jsx-runtime"] = L.react.jsxRuntime;

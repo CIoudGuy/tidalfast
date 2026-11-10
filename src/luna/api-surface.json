@@ -522,6 +522,7 @@
       "kind": "object",
       "members": [
         "@luna/core",
+        "@luna/dev",
         "@luna/lib",
         "@luna/lib.native",
         "@luna/ui",

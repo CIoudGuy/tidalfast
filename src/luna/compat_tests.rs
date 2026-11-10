@@ -23,6 +23,8 @@ mod page_flow_tests;
 mod permits_flow_tests;
 #[path = "plugin_round55_tests.rs"]
 mod plugin_round55_tests;
+#[path = "plugin_round56_tests.rs"]
+mod plugin_round56_tests;
 #[path = "wasm_tests.rs"]
 mod wasm_tests;
 
