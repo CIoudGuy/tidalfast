@@ -12,6 +12,11 @@
 //! about, a `background-color` resolved for it), and stays so: that part
 //! paints the box. Reading its words' colour or its room claims nothing.
 //!
+//! An element a theme hides (`display: none`, `visibility: hidden`) hides
+//! what it holds. A native part that asks ([`super::shown`]) draws
+//! nothing; what a part drew inside a hidden element without asking is
+//! taken out of the pass here, so hiding works on every element.
+//!
 //! A box goes under its element's content and over what lies behind the
 //! element, as the page's own boxes do: before the first thing the pass
 //! drew inside the element's box, else after the last thing drawn round
@@ -241,8 +246,10 @@ pub(super) fn flush(ctx: &egui::Context) {
                 held[*p] = Some(held[*p].map_or(r, |all| all.union(r)));
             }
         }
+        // Hidden elements, and everything in them.
+        let mut hidden = vec![false; tree.nodes.len()];
         // By layer, in the order the layers come up.
-        let mut boxes: Vec<(LayerId, Vec<Boxed>)> = Vec::new();
+        let mut boxes: Vec<(LayerId, Vec<Boxed>, Vec<Rect>)> = Vec::new();
         for (i, node) in tree.nodes.iter().enumerate() {
             if scope[i].is_none() {
                 scope[i] = node
@@ -252,23 +259,44 @@ pub(super) fn flush(ctx: &egui::Context) {
                     .filter(|p| **p < i)
                     .and_then(|p| scope[*p]);
             }
-            if claimed(&node.key) || !s.overlay.hosts.contains_key(&node.key) {
-                continue;
-            }
+            let above = node
+                .parent
+                .as_deref()
+                .and_then(|p| pos.get(p))
+                .filter(|p| **p < i)
+                .is_some_and(|p| hidden[*p]);
+            let own_hidden = s.overlay.hosts.get(&node.key).is_some_and(|h| h.hidden());
+            hidden[i] = above || own_hidden;
             let own = node
                 .rect
                 .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
-            let Some(r) = own.or(held[i]).filter(|r| r.is_positive()) else {
-                continue;
-            };
             let (layer, at) = scope[i].unwrap_or((LayerId::background(), 0));
-            let slot = match boxes.iter().position(|(l, _)| *l == layer) {
+            let slot_of = |boxes: &mut Vec<(LayerId, Vec<Boxed>, Vec<Rect>)>| match boxes
+                .iter()
+                .position(|(l, _, _)| *l == layer)
+            {
                 Some(slot) => slot,
                 None => {
-                    boxes.push((layer, Vec::new()));
+                    boxes.push((layer, Vec::new(), Vec::new()));
                     boxes.len() - 1
                 }
             };
+            if hidden[i] {
+                // What was drawn in its box, and in those of what it
+                // holds, is taken out.
+                if let Some(r) = own.filter(|r| r.is_positive()) {
+                    let slot = slot_of(&mut boxes);
+                    boxes[slot].2.push(r);
+                }
+                continue;
+            }
+            if claimed(&node.key) || !s.overlay.hosts.contains_key(&node.key) {
+                continue;
+            }
+            let Some(r) = own.or(held[i]).filter(|r| r.is_positive()) else {
+                continue;
+            };
+            let slot = slot_of(&mut boxes);
             // The styled elements it is in: their `opacity` is its own too.
             let mut within = Vec::new();
             let mut up = node.parent.as_deref();
@@ -294,8 +322,30 @@ pub(super) fn flush(ctx: &egui::Context) {
     let Some(boxes) = boxes else {
         return;
     };
-    for (layer, boxes) in boxes {
+    for (layer, boxes, gone) in boxes {
         let end = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+        // What the pass drew inside hidden elements goes first.
+        if !gone.is_empty() {
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                let inside: Vec<usize> = list
+                    .all_entries()
+                    .take(end)
+                    .enumerate()
+                    .filter(|(_, c)| {
+                        let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                        b.is_positive() && gone.iter().any(|r| r.expand(2.0).contains_rect(b))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in inside {
+                    list.reset_shape(egui::layers::ShapeIdx(i));
+                }
+            });
+        }
+        if boxes.is_empty() {
+            continue;
+        }
         let ui = egui::Ui::new(
             ctx.clone(),
             egui::Id::new(("theme-underlay", layer)),

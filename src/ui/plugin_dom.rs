@@ -11381,6 +11381,74 @@ mod tests {
         test_overlay(None);
     }
 
+    /// What a part drew inside an element a theme hides is taken out of
+    /// the pass, in the elements it holds too; the rest stays.
+    #[test]
+    fn what_is_drawn_in_a_hidden_element_is_taken_out() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let inside = Color32::from_rgb(9, 8, 7);
+        let outside = Color32::from_rgb(7, 8, 9);
+        let mut o = DomOverlay {
+            version: 9,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "hide-test:wrap".into(),
+            HostOverride {
+                style: Style {
+                    display: Some("none".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let node = |key: &str, parent: Option<&str>, rect: Option<[f32; 4]>| HostNode {
+            key: key.into(),
+            parent: parent.map(str::to_string),
+            tag: "div".into(),
+            rect,
+            ..HostNode::default()
+        };
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node("hide-test:root", None, Some([0.0, 0.0, 400.0, 300.0])),
+                // The hidden wrapper has no box of its own noted.
+                node("hide-test:wrap", Some("hide-test:root"), None),
+                node(
+                    "hide-test:held",
+                    Some("hide-test:wrap"),
+                    Some([10.0, 20.0, 100.0, 40.0]),
+                ),
+            ],
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let at = |x: f32, y: f32, w: f32, h: f32| {
+                Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+            };
+            ui.painter()
+                .rect_filled(at(20.0, 30.0, 50.0, 14.0), 0, inside);
+            ui.painter()
+                .rect_filled(at(200.0, 30.0, 50.0, 14.0), 0, outside);
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        let fills: Vec<Color32> = output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == inside || r.fill == outside => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, vec![outside]);
+        test_overlay(None);
+    }
+
     /// A theme that takes a part's fill away and gives none clears it; one
     /// that gives a colour or a picture, or says nothing, does not.
     #[test]
