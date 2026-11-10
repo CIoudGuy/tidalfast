@@ -166,8 +166,28 @@
       "searchResults",
       "selected"
     ],
+    "artists": [
+      "artists",
+      "folders",
+      "lists"
+    ],
     "auth": [
       "verificationUri"
+    ],
+    "blocks": [
+      "artists",
+      "artistsPersistent",
+      "etag",
+      "itemToBlock",
+      "tracks",
+      "tracksPersistent",
+      "videos",
+      "videosPersistent"
+    ],
+    "chromeCast": [
+      "available",
+      "castState",
+      "sessionState"
     ],
     "cloudQueue": [
       "currentItemId",
@@ -181,6 +201,19 @@
       "shuffled",
       "tailItemId",
       "tailPosition"
+    ],
+    "cloudQueueV2": [
+      "currentItemId",
+      "error",
+      "futureCursor",
+      "initialCheckComplete",
+      "isLoading",
+      "isLoadingFuture",
+      "isLoadingPast",
+      "itemIdMap",
+      "lastSyncedAt",
+      "pastCursor",
+      "queueId"
     ],
     "content": [
       "albumCredits",
@@ -210,8 +243,28 @@
       "videoContributors",
       "videos"
     ],
+    "contextMenu": [],
+    "dialog": [
+      "currentDialogs"
+    ],
     "entities": [
-      "lyrics"
+      "albumStatistics",
+      "albums",
+      "artistBiographies",
+      "artists",
+      "artworks",
+      "credits",
+      "folders",
+      "lyrics",
+      "playlists",
+      "priceConfigurations",
+      "reactions",
+      "shares",
+      "trackSourceFiles",
+      "trackStatistics",
+      "usageRules",
+      "userCollectionFolders",
+      "videos"
     ],
     "etag": [],
     "experimentationPlatform": [
@@ -237,7 +290,20 @@
     "feed": [
       "hasNewFeedItems",
       "status",
+      "unseenFeedItemsCount",
       "updates"
+    ],
+    "folders": [],
+    "homepage": [
+      "hasHydratedTrackedItems",
+      "previousArtistId",
+      "trackedHomePageItems",
+      "trackedItemIds"
+    ],
+    "lastFm": [
+      "accumulatedPlayingTime",
+      "isConnected",
+      "lastPlayingDatetime"
     ],
     "locale": [
       "bundles",
@@ -246,8 +312,26 @@
       "locale",
       "ready"
     ],
+    "marketplace": [
+      "purchases",
+      "purchasesLoading"
+    ],
     "modal": [
-      "activeModal"
+      "activeModal",
+      "canClose",
+      "currentModal"
+    ],
+    "musicAssistant": [
+      "conversationId",
+      "error",
+      "isLoading",
+      "lastResponse",
+      "suggestedPrompts"
+    ],
+    "navigationTrace": [
+      "byLocationKey",
+      "byQueueItemUid",
+      "current"
     ],
     "network": [
       "failedStartup",
@@ -257,6 +341,10 @@
       "items",
       "notifications"
     ],
+    "onboarding": [
+      "welcomeDialogSuppressed"
+    ],
+    "page": [],
     "playQueue": [
       "backupElements",
       "backupSource",
@@ -304,6 +392,14 @@
       "isConnected",
       "preloadedItem"
     ],
+    "playlistGenerationProgress": [],
+    "profileAppearance": [
+      "artists",
+      "order",
+      "previewSavedAt",
+      "previews",
+      "requests"
+    ],
     "remotePlayback": [
       "connectedDevice",
       "deviceToConnectTo",
@@ -326,7 +422,9 @@
       "didYouMeanByQueryMap",
       "genres",
       "isLoading",
+      "merch",
       "queryId",
+      "queryIdByQueryMap",
       "recentSearches",
       "results",
       "searchPhrase",
@@ -334,6 +432,13 @@
       "searchSession",
       "suggestionUuid",
       "topHit"
+    ],
+    "selection": [
+      "indices",
+      "isDragging",
+      "items",
+      "loadedFolders",
+      "openFolders"
     ],
     "selections": [
       "indices",
@@ -346,27 +451,66 @@
       "clientId",
       "clientUniqueKey",
       "countryCode",
+      "experimentationVisitorId",
       "facebookAccessToken",
       "isInitialized",
       "isLoading",
       "isPolling",
       "migrated",
+      "oAuthAccessToken",
+      "oAuthExpirationDate",
+      "oAuthRefreshToken",
+      "restoreUnavailable",
       "userId",
+      "username",
       "utmParameters"
     ],
+    "sessionApi": [
+      "config",
+      "mutations",
+      "provided",
+      "queries",
+      "subscriptions"
+    ],
     "settings": [
+      "adaptiveAudioStreamingEnabled",
+      "aiContentEnabled",
       "audioNormalization",
       "audioSpectrumEnabled",
       "autoPlay",
       "closeToTray",
+      "compactModeEnabled",
+      "compactPlayerSize",
       "crossfade",
+      "crossfadeEnabled",
+      "crossfadeInMs",
       "desktop",
+      "djMetadata",
+      "djMetadataKeyCamelot",
       "downloadQuality",
       "explicitContentEnabled",
+      "forceUpdateIfOlderThan",
+      "hasBeenPromptedForDesktopApp",
+      "hasDismissedHeadlinersAnnouncement",
+      "hasDismissedOnboardingBanner",
+      "hasDismissedOnboardingTasteCard",
+      "hasDismissedPrivacyDisclaimer",
+      "hasSeenUpsell",
+      "hasSeenUpsellPaywall",
+      "hideUploadTab",
+      "isPlayQueueOpen",
+      "isSidebarCollapsed",
       "language",
       "nowPlayingActiveView",
       "openLinksInDesktopApp",
+      "pinCollectionToSidebar",
+      "playerBackgroundStyle",
       "quality",
+      "showSearchQualityBadges",
+      "sidebarAlbumsSort",
+      "sidebarContentMode",
+      "sidebarPlaylistsSort",
+      "sidebarPlaylistsView",
       "startMinimized",
       "streamingQuality",
       "updateAvailable",
@@ -377,6 +521,28 @@
       "command",
       "recognitionActive",
       "recognitionSupported"
+    ],
+    "stripe": [
+      "errorMessage",
+      "linkingResult"
+    ],
+    "tidalApi": [
+      "config",
+      "mutations",
+      "provided",
+      "queries",
+      "subscriptions"
+    ],
+    "tidalOpenPlatformApi": [
+      "config",
+      "mutations",
+      "provided",
+      "queries",
+      "subscriptions"
+    ],
+    "upload": [
+      "pendingArtwork",
+      "pendingTracks"
     ],
     "user": [
       "clients",
@@ -391,15 +557,20 @@
     "view": [
       "appReady",
       "fullscreenAllowed",
+      "fullscreenControlsVisible",
+      "isCompactMode",
+      "isDesktopRedirectOverlayVisible",
       "isDragging",
       "isFeedSidebarShowing",
       "isFullscreen",
+      "isMusicAssistantSidebarShowing",
       "isNativeFullscreen",
       "isNowPlaying",
       "isNowPlayingVisible",
       "isPortal",
       "isSearchPopoverShowing",
       "modules",
+      "nowPlayingHasSimilar",
       "showNowPlaying",
       "showPlayQueueAside",
       "triggerSearchFocus"
