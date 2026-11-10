@@ -31,6 +31,11 @@ player progress-bar = div.fillingBlock
 player progress-wrapper = div.knob div.fillingBlock div.interactionLayer -div.toolTip
 player progress-range = div.fillingBlock
 
+# The content row's page boxes (TIDAL: any view).
+player content-area = div div[main-layout-header]
+player main-slot = main[main] -div.os-scrollbar -div.os-scrollbar
+player main = div.scrollSentinel div.mainContent -div.bottomSpace
+
 # The sidebar's header (TIDAL: any view).
 player sidebar-nav = div.header div#sidebar-content div.listSection +div
 player sidebar-header = div.logoWrapper button[sidebar-collapse]
@@ -103,8 +108,7 @@ artist page-artist-modules = -div.tabs div.container div div
 artist page-artist-top-tracks = div.headerContainer table.trackList
 
 # The open play queue (TIDAL: an album with the queue open).
-# TIDAL's `main` is in `div._scrollSlot_` there; ours is the row's own child.
-queue container-row = div.sidebarWrapper div.contentArea +main -div.musicAssistantWrapper div.playQueueWrapper
+queue container-row = div.sidebarWrapper div.contentArea div.scrollSlot div.musicAssistantWrapper div.playQueueWrapper
 queue queue-wrapper = aside#playQueueSidebar
 queue queue-panel = div.dropContainer
 queue queue-drop = div.playQueueItemsContainer

@@ -38,6 +38,14 @@ pub mod keys {
     pub const SIDEBAR_COLLAPSE: &str = "sidebar-collapse";
     pub const SIDEBAR_CONTENT: &str = "sidebar-content";
     pub const MAIN: &str = "main";
+    /// TIDAL 2.47.0's `div._scrollSlot_9510e9e._main_20ab8b1.
+    /// _hasDockedPlayer_b3ed021` round `main` in the content row (themes'
+    /// `[class*="_main_"]` boxes reach it and `main` both).
+    pub const SCROLL_SLOT: &str = "main-slot";
+    /// TIDAL 2.47.0's empty first child of the content area, before the
+    /// header, and the music assistant's empty wrapper after `main`'s slot.
+    pub const CONTENT_AREA_SPACER: &str = "content-area:spacer";
+    pub const MUSIC_ASSISTANT: &str = "music-assistant-wrapper";
     /// TIDAL 2.46.0's `div._contentArea_cf918f9` in the content row,
     /// between the sidebar and `main`'s slot: the header's box. A theme's
     /// padding on it holds the header down (Blur's and TidalCustomTheme's
@@ -3226,14 +3234,23 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
             .modules(&["contentArea"])
             .at(main_rect(frame)),
     );
-    // TIDAL's page box beside the sidebar, under the title bar, is
-    // `_hasDockedPlayer_` (`_nowPlayingVisible_` over the now-playing
-    // view): Tidal TUI labels it `Main` in its `::before`.
-    let mut main = el(MAIN, Some(CONTAINER_ROW), "main")
+    out.push(el(CONTENT_AREA_SPACER, Some(CONTENT_AREA), "div"));
+    // TIDAL 2.47.0's page box beside the sidebar, under the title bar, is
+    // `main`'s slot, `_hasDockedPlayer_` (`_nowPlayingVisible_` over the
+    // now-playing view): Tidal TUI labels it `Main` in its `::before`.
+    let mut slot = el(SCROLL_SLOT, Some(CONTAINER_ROW), "div")
+        .class("_scrollSlot_9510e9e")
+        .class("_main_20ab8b1")
+        .class("_hasDockedPlayer_b3ed021")
+        .at(main_rect(frame));
+    if docked_view {
+        slot = slot.class("_nowPlayingVisible_b1bf3e8");
+    }
+    out.push(slot);
+    let mut main = el(MAIN, Some(SCROLL_SLOT), "main")
         .id("main")
         .test("main")
         .modules(&["main"])
-        .class("_hasDockedPlayer_b3ed021")
         .at(main_rect(frame));
     if let Some(name) = frame
         .page
@@ -3243,11 +3260,11 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
     {
         main = main.attr("data-test-page-name", name);
     }
-    if docked_view {
-        main = main.class("_nowPlayingVisible_b1bf3e8");
-    }
     main.scroll = frame.main_scroll;
     out.push(main);
+    out.push(
+        el(MUSIC_ASSISTANT, Some(CONTAINER_ROW), "div").class("_musicAssistantWrapper_8ef6e77"),
+    );
     let mut header = el(HEADER, Some(CONTENT_AREA), "div")
         .id("mainHeader")
         .test("main-layout-header")

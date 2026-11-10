@@ -1209,23 +1209,37 @@ fn a_themes_cell_corners_shape_the_row_hover() {
 /// `[class*="_hasDockedPlayer_"]:not([class*="_nowPlayingVisible_"])::before
 /// { content: "Main" }`: TIDAL draws it at the page's corner beside the
 /// sidebar, and not over the now-playing view. No anchor carried TIDAL's
-/// `_hasDockedPlayer_b3ed021`, so the label was never drawn.
+/// `_hasDockedPlayer_b3ed021`, so the label was never drawn. TIDAL 2.47.0
+/// has that class on `main`'s slot, `div._scrollSlot_9510e9e`, round
+/// `main`.
 #[test]
 fn the_pages_box_is_tidals_docked_player_box() {
-    use dom_anchors::keys::MAIN;
+    use dom_anchors::keys::SCROLL_SLOT;
     let css = r#"/* {"name": "Main label"} */
 [class*="_hasDockedPlayer_"]::before { padding: 0 3px; z-index: 92; }
 [class*="_hasDockedPlayer_"]:not([class*="_nowPlayingVisible_"])::before { margin: 64px 5px; content: "Main"; position: absolute; }
 "#;
     let mut frame = dom_anchors::sample_frame();
     frame.now_playing = None;
-    let (luna, o) = overlay_with("main-label.css", css, dom_anchors::build(&frame), MAIN);
-    let before = o.hosts[MAIN].before.as_ref().expect("the label's box");
+    let (luna, o) = overlay_with(
+        "main-label.css",
+        css,
+        dom_anchors::build(&frame),
+        SCROLL_SLOT,
+    );
+    let before = o.hosts[SCROLL_SLOT]
+        .before
+        .as_ref()
+        .expect("the label's box");
     assert_eq!(before.content.as_deref(), Some("Main"));
     luna.shutdown();
     // Over the now-playing view the box is `_nowPlayingVisible_`: no label.
     let tree = dom_anchors::build(&dom_anchors::sample_frame());
-    let main = tree.nodes.iter().find(|n| n.key == MAIN).expect("main");
+    let main = tree
+        .nodes
+        .iter()
+        .find(|n| n.key == SCROLL_SLOT)
+        .expect("main's slot");
     let class = main
         .attrs
         .iter()
@@ -1553,20 +1567,28 @@ fn panel_words_follow_market_text_rules_not_a_variable_name() {
 /// as Tidal TUI's `Tabs` and `Main` do.
 #[test]
 fn pseudo_words_are_not_one_themes() {
-    use dom_anchors::keys::{FIXED_NAV, MAIN};
+    use dom_anchors::keys::{FIXED_NAV, SCROLL_SLOT};
     let css = r#"/* {"name": "Own words"} */
 [class*="_fixedNavigation_"]::after { content: 'Zone A'; position: absolute; }
 [class*="_hasDockedPlayer_"]:not([class*="_nowPlayingVisible_"])::before { content: "Seite " "1"; }
 "#;
     let mut frame = dom_anchors::sample_frame();
     frame.now_playing = None;
-    let (luna, o) = overlay_with("own-words.css", css, dom_anchors::build(&frame), MAIN);
+    let (luna, o) = overlay_with(
+        "own-words.css",
+        css,
+        dom_anchors::build(&frame),
+        SCROLL_SLOT,
+    );
     let after = o.hosts[FIXED_NAV]
         .after
         .as_ref()
         .expect("the nav's ::after");
     assert_eq!(after.content.as_deref(), Some("Zone A"));
-    let before = o.hosts[MAIN].before.as_ref().expect("main's ::before");
+    let before = o.hosts[SCROLL_SLOT]
+        .before
+        .as_ref()
+        .expect("main's slot's ::before");
     assert_eq!(before.content.as_deref(), Some("Seite 1"));
     luna.shutdown();
 }

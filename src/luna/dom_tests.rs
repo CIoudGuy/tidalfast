@@ -2616,8 +2616,8 @@ R.bg = getComputedStyle(p).backgroundImage;
 /// themes do: the player bar is `_player_8c80ae6 nowPlayingVisible
 /// _notFullscreen_60c5a14` over the docked view and carries the playback
 /// state, the docked view drops `_nowPlayingHidden_`, the sidebar wrapper,
-/// the header and the page box take their `_nowPlayingVisible_`, and the
-/// main container its `_isFullscreen_`.
+/// the header and the page box (TIDAL 2.47.0: `main`'s slot) take their
+/// `_nowPlayingVisible_`, and the main container its `_isFullscreen_`.
 #[test]
 fn observers_waiting_for_tidals_state_classes_see_them_change() {
     let (luna, _host, dir) = start(
@@ -2637,7 +2637,7 @@ const ready = () => {
 	watch("docked", '[class*="_nowPlayingContainer_"]');
 	watch("sidebar", '[data-test="main-layout-sidebar-wrapper"]');
 	watch("header", "#mainHeader");
-	watch("main", "#main");
+	watch("main", '[class*="_scrollSlot_"]');
 	watch("container", '[class*="_mainContainer_"]');
 };
 lib.observe(unloads, "#footerPlayer", ready);
