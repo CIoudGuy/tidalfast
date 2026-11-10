@@ -4099,6 +4099,61 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 68 (every element's box, measured in the real apps, 2026-11-10)
+
+The method changed. Rounds 36 to 67 compared four demo pages with TIDAL's
+recorded pages; this round compares the signed-in app with real TIDAL
+2.47.0 on the same twelve views (home, album, artist, playlist, two
+collection pages, explore, search, settings, the queue, now playing, a
+track menu), at the same window size, with probe themes that give every
+element TIDAL and Tidalfast both name a colour of its own. Where TIDAL
+shows an element's background, Tidalfast showed it for 249 of 987
+element-and-view pairs, and a border for 190 of 1128: each native part
+read only the properties wired up for it, and most of TIDAL's elements
+(wrappers, headers, cells, stacks) had no part at all.
+
+- **Every element's box is painted.** A theme's fill, gradient, border,
+  shadow and glow on an element no native part paints from are drawn at
+  the end of the pass, under what the pass drew inside the element and
+  over what it drew round it, in the layer of the nearest part above it
+  (`src/ui/underlay.rs`). A part that takes its anchor's fill or layers
+  from the theme claims the box and paints it itself, as before; reading
+  only the words' colour or the room claims nothing. The box takes the
+  `opacity` of the styled elements it is in. A wrapper with no box of its
+  own noted is as large as what it holds. A `::before` or `::after` TIDAL
+  makes and a theme only recolours is left to the part that knows its
+  place (the tabs' underline); a background clipped to the words
+  (`background-clip: text`) is no box. Backgrounds 249 -> 549, borders
+  190 -> 498. Tests: `a_box_no_part_paints_goes_under_its_elements_content`,
+  `a_background_clipped_to_the_words_is_no_box`.
+- **A fill a theme clears stays clear.** `background: transparent` or
+  `none` on the back and forward chip, the search field, a home tile, a
+  shelf's arrows and the search tabs now leaves them clear, as in TIDAL;
+  they kept their own grey. Tests: `a_cleared_fill_is_told_from_a_given_one`,
+  `a_pill_that_is_tidals_element_takes_the_themes_box`.
+- **An element a theme hides hides what it holds.** `display: none` or
+  `visibility: hidden` on an element takes out what any part drew inside
+  it and inside the elements it holds, whether or not the part asked.
+  Test: `what_is_drawn_in_a_hidden_element_is_taken_out`.
+- **A button, a link and a time draw their `::before` label.** Tidal TUI
+  makes Play's icon see-through and gives the button a `▶`: the button
+  was left blank. Test: `a_themes_box_labels_sit_where_its_margins_put_them`.
+- **TIDAL's element tree, first regions.** The player bar's centre
+  section and scrubber row, the now-playing view's backdrop and content
+  boxes and the album and playlist headers have TIDAL 2.47.0's elements
+  in its order, pinned by `src/luna/fixtures/tidal-2.47.0-tree.txt`; the
+  player bar's anchors report TIDAL's boxes (the 4-point progress bar,
+  the 32-point buttons).
+
+Open, with what measures each: 438 of 987 backgrounds; the elements
+TIDAL has and the tree does not (78 % have a same-named anchor on the
+twelve views, 191 named kinds are missing); box sizes (about half of the
+same-named elements have TIDAL's size); a theme's colour on words whose
+part does not ask for it, which needs TIDAL's own rules in the cascade
+to tell which rule wins; layout a theme changes (`order`, `position`,
+sizes, spacing); label glyphs in the symbol face before the emoji face;
+input on a part hidden by an element above it.
+
 ### Round 67 (the track rows' button glyphs, a liked row's heart, 2026-11-06)
 
 Found with the parity checker on TIDAL 2.47.0's recorded pages, no live
