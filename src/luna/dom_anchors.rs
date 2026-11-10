@@ -650,6 +650,18 @@ pub mod keys {
         format!("page-link-text:{index}")
     }
     pub const PAGE_LINKS: &str = "page-links";
+    /// The icon links' `section` and a link's icon.
+    pub fn page_links_list() -> String {
+        format!("{PAGE_LINKS}:list")
+    }
+    pub fn page_link_icon(index: usize) -> String {
+        format!("page-link-icon:{index}")
+    }
+    /// The `PAGE_LINKS_CLOUD` module round a row of pills; its wrappers
+    /// are `cloud-module:<index>:<part>`.
+    pub fn cloud_module(index: usize) -> String {
+        format!("cloud-module:{index}")
+    }
     /// A row of Explore's pills (`cloud-row:<index>`) and one of its pills
     /// (`cloud-btn:<index>`, numbered across the rows).
     pub fn cloud_row(index: usize) -> String {
@@ -1170,6 +1182,20 @@ fn header_title_markup(page_id: Option<&str>) -> Option<(&'static str, &'static 
 
 /// TIDAL 2.47.0's box round an album's or playlist's header box and its
 /// controls.
+/// A module of TIDAL 2.47.0's page (`div.tidal-ui__occlusion.<TYPE>.
+/// _defaultStyles_a1b9da9._occlusion_de6b9d3[data-test=occluded-module]
+/// [data-type=module]`), a wrapper that paints nothing of its own.
+fn page_module(key: &str, parent: &str, kind: &'static str) -> HostNode {
+    el(key, Some(parent), "div")
+        .class("tidal-ui__occlusion")
+        .class(kind)
+        .class("_defaultStyles_a1b9da9")
+        .class("_occlusion_de6b9d3")
+        .test("occluded-module")
+        .attr("data-test-module-type", kind)
+        .attr("data-type", "module")
+}
+
 /// TIDAL 2.47.0's header container's top padding above the header box.
 const HEADER_PAD_TOP: f32 = 24.0;
 
@@ -4018,58 +4044,19 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             );
         }
     }
-    // Explore's icon links: `div[data-test-module-type=PAGE_LINKS] >
-    // a._item_8056dae[data-test^=page-link-] > ._text_d2b2b39` (`item` and
-    // `text` are generic module names, so these carry TIDAL's hashes).
-    if !page.page_links.is_empty() {
-        let span = page.page_links.iter().filter_map(|l| l.0).reduce(|a, b| {
-            let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
-            let (x1, y1) = (
-                (a[0] + a[2]).max(b[0] + b[2]),
-                (a[1] + a[3]).max(b[1] + b[3]),
-            );
-            [x0, y0, x1 - x0, y1 - y0]
-        });
-        out.push(
-            el(keys::PAGE_LINKS, Some(PAGE), "div")
-                .attr("data-test-module-type", "PAGE_LINKS")
-                .at(span),
-        );
-        for (i, (link, text)) in page.page_links.iter().enumerate() {
-            out.push(
-                el(keys::page_link(i), Some(keys::PAGE_LINKS), "a")
-                    .class("_item_8056dae")
-                    .test(&format!("page-link-{i}"))
-                    .at(*link),
-            );
-            out.push(
-                el(keys::page_link_text(i), Some(&keys::page_link(i)), "span")
-                    .class("_text_d2b2b39")
-                    .at(*text),
-            );
-        }
-    }
-    // Explore's pills: `div[data-test=page-links-cloud-row] >
-    // a._button_3357ce6[data-test=page-links-cloud-btn]` (TidalCustomTheme
-    // and Abyss Neptune name the row and the pill; the cotton candy Nights
-    // family's `._button_3357ce6 { background-color: rgb(var(--card)) }` is
-    // the fill TIDAL shows on them).
-    for (i, row) in page.cloud_rows.iter().enumerate() {
-        out.push(
-            el(keys::cloud_row(i), Some(PAGE), "div")
-                .test("page-links-cloud-row")
-                .at(*row),
-        );
-    }
-    for (i, (row, pill)) in page.cloud_pills.iter().enumerate() {
-        if *row < page.cloud_rows.len() {
-            out.push(
-                el(keys::cloud_btn(i), Some(&keys::cloud_row(*row)), "a")
-                    .class("_button_3357ce6")
-                    .test("page-links-cloud-btn")
-                    .at(*pill),
-            );
-        }
+    // Explore's link modules, in the order the page draws them.
+    let links_first = page
+        .page_links
+        .iter()
+        .find_map(|l| l.0)
+        .zip(page.cloud_rows.iter().find_map(|r| *r))
+        .is_some_and(|(link, row)| link[1] < row[1]);
+    if links_first {
+        page_link_nodes(out, page);
+        cloud_nodes(out, page);
+    } else {
+        cloud_nodes(out, page);
+        page_link_nodes(out, page);
     }
     let has_data = page.data.is_some() || page.meta.is_some() || page.hero.is_some();
     let header_title = header_title_markup(page.page_id.as_deref()).filter(|_| has_data);
@@ -4567,6 +4554,105 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         move_before(out, PAGE_DATA, PAGE_HEADER_CONTROLS);
         move_before(out, keys::HERO_COVER, keys::PAGE_DETAIL);
         move_before(out, keys::PAGE_BYLINE, keys::PAGE_META_BOX);
+    }
+}
+
+fn page_link_nodes(out: &mut Vec<HostNode>, page: &Page) {
+    use keys::PAGE;
+    // Explore's icon links, TIDAL 2.47.0's `PAGE_LINKS` module (captured):
+    // `div.tidal-ui__occlusion.PAGE_LINKS[data-type=module] >
+    // section._list_9479dd1[role=menu] > a._item_8056dae[data-test^=page-link-]
+    // [role=menuitem] > svg._icon_, span._text_d2b2b39` (`item` and `text`
+    // are generic module names, so these carry TIDAL's hashes).
+    if !page.page_links.is_empty() {
+        let span = page.page_links.iter().filter_map(|l| l.0).reduce(union);
+        out.push(page_module(keys::PAGE_LINKS, PAGE, "PAGE_LINKS").at(span));
+        let list = keys::page_links_list();
+        out.push(
+            el(list.clone(), Some(keys::PAGE_LINKS), "section")
+                .class("_list_9479dd1")
+                .attr("role", "menu")
+                .at(span),
+        );
+        for (i, (link, text)) in page.page_links.iter().enumerate() {
+            out.push(
+                el(keys::page_link(i), Some(&list), "a")
+                    .class("_item_8056dae")
+                    .test(&format!("page-link-{i}"))
+                    .attr("role", "menuitem")
+                    .at(*link),
+            );
+            out.push(
+                el(keys::page_link_icon(i), Some(&keys::page_link(i)), "svg")
+                    .class("_icon_77f3f89")
+                    .class("_icon_87299e1"),
+            );
+            out.push(
+                el(keys::page_link_text(i), Some(&keys::page_link(i)), "span")
+                    .class("_text_d2b2b39")
+                    .at(*text),
+            );
+        }
+    }
+}
+
+fn cloud_nodes(out: &mut Vec<HostNode>, page: &Page) {
+    use keys::PAGE;
+    // Explore's pills, TIDAL 2.47.0's `PAGE_LINKS_CLOUD` module (captured):
+    // `div.tidal-ui__occlusion.PAGE_LINKS_CLOUD[data-type=module] > section >
+    // div._container_30f0b4b > div._itemContainer_e880595 > div._item_e224eae
+    // > div._rowWrapper_e46abd6[data-test=page-links-cloud] >
+    // div._row_a98eae2[data-test=page-links-cloud-row] >
+    // a._button_3357ce6[data-test=page-links-cloud-btn]` (TidalCustomTheme
+    // and Abyss Neptune name the row and the pill; the cotton candy Nights
+    // family's `._button_3357ce6 { background-color: rgb(var(--card)) }` is
+    // the fill TIDAL shows on them). The wrappers paint nothing of their own.
+    for (i, row) in page.cloud_rows.iter().enumerate() {
+        let module = keys::cloud_module(i);
+        out.push(page_module(&module, PAGE, "PAGE_LINKS_CLOUD"));
+        let mut parent = module;
+        for (part, tag, class, test) in [
+            ("section", "section", None, None),
+            ("container", "div", Some("_container_30f0b4b"), None),
+            ("items", "div", Some("_itemContainer_e880595"), None),
+            ("item", "div", Some("_item_e224eae"), None),
+            (
+                "wrapper",
+                "div",
+                Some("_rowWrapper_e46abd6"),
+                Some("page-links-cloud"),
+            ),
+        ] {
+            let key = format!("{}:{part}", keys::cloud_module(i));
+            let mut node = el(key.clone(), Some(&parent), tag);
+            if let Some(class) = class {
+                node = node.class(class);
+            }
+            if let Some(test) = test {
+                node = node.test(test);
+            }
+            out.push(node);
+            parent = key;
+        }
+        out.push(
+            el(keys::cloud_row(i), Some(&parent), "div")
+                .class("_row_a98eae2")
+                .test("page-links-cloud-row")
+                .at(*row),
+        );
+    }
+    for (i, (row, pill)) in page.cloud_pills.iter().enumerate() {
+        if *row < page.cloud_rows.len() {
+            out.push(
+                el(keys::cloud_btn(i), Some(&keys::cloud_row(*row)), "a")
+                    .class("_button_3357ce6")
+                    .class("_subtitle_9a4d361")
+                    .class("_button_11682af")
+                    .class("_link_6a45a19")
+                    .test("page-links-cloud-btn")
+                    .at(*pill),
+            );
+        }
     }
 }
 
@@ -8869,6 +8955,7 @@ mod tests {
 
     /// The trees the fixture's scenes are of.
     fn fixture_scene(scene: &str) -> HostTree {
+        let r = |x: f32, y: f32, w: f32, h: f32| Some([x, y, w, h]);
         let mut frame = sample_frame();
         if let Some(np) = frame.now_playing.as_mut() {
             np.video = true;
@@ -8878,6 +8965,22 @@ mod tests {
             "player" | "docked" => {}
             "closed" => frame.now_playing = None,
             "album" | "playlist" => frame.page = Some(header(scene)),
+            "explore" => {
+                frame.lists.clear();
+                frame.page = Some(Page {
+                    rect: r(240.0, 86.0, 1360.0, 726.0),
+                    page_links: vec![
+                        (r(288.0, 1094.0, 293.0, 48.0), r(336.0, 1108.0, 229.0, 20.0));
+                        2
+                    ],
+                    cloud_rows: vec![r(288.0, 618.0, 1264.0, 48.0)],
+                    cloud_pills: vec![
+                        (0, r(288.0, 618.0, 106.0, 48.0)),
+                        (0, r(414.0, 618.0, 72.0, 48.0)),
+                    ],
+                    ..Page::default()
+                })
+            }
             other => panic!("no scene {other}"),
         }
         build(&frame)
