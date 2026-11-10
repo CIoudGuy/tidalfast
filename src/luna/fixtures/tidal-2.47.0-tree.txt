@@ -5,14 +5,15 @@
 # TIDAL's children of that element. A child is `tag`, `tag.module` (a
 # CSS-module class `_module_hash`, any hash), `tag[data-test]`, `tag#id` or
 # `tag.class`. `-child` is TIDAL's but has no anchor (no native part notes
-# where it is drawn); the comparison skips it. A line starting `extra`
+# where it is drawn); the comparison skips it. `+child` is ours alone (a
+# hidden stand-in a theme's rules style), compared at its place. A line starting `extra`
 # names anchors that are not TIDAL 2.47.0's (older builds' markup kept for
 # themes written against it), which the comparison skips too.
 #
 # Scenes: `player` and `docked` (the player bar and the open docked view),
 # `closed` (the view closed), `album` and `playlist` (a page's header),
 # `explore` (Explore's link modules), `artist` (an artist's header and
-# sections).
+# sections), `queue` (the open play queue).
 
 extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
 
@@ -87,3 +88,9 @@ artist page-artist-text = div.titleContainer div.metaText
 artist page-artist-title-box = h2[artist-name]
 artist page-artist-modules = -div.tabs div.container div div
 artist page-artist-top-tracks = div.headerContainer table.trackList
+
+# The open play queue (TIDAL: an album with the queue open).
+queue queue-wrapper = div.dropContainer
+queue queue-drop = div.playQueueItemsContainer
+queue queue-roles = div.header -div.stickyHeader div.playQueueItems +div.playQueueItems
+queue queue-header = h2.title button[playqueue-save-button] button[playqueue-close-button]

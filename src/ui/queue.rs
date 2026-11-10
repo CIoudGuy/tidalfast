@@ -69,8 +69,18 @@ fn save_button(
     offer: bool,
     locale: Locale,
 ) -> bool {
-    offer
-        && theme::icon_button(
+    save_button_response(ui, palette, offer, locale).is_some_and(|r| r.clicked())
+}
+
+/// [`save_button`]'s response, where it is offered.
+fn save_button_response(
+    ui: &mut egui::Ui,
+    palette: &crate::theme::Palette,
+    offer: bool,
+    locale: Locale,
+) -> Option<egui::Response> {
+    offer.then(|| {
+        theme::icon_button(
             ui,
             Icon::ListPlus,
             18.0,
@@ -78,7 +88,7 @@ fn save_button(
             palette.text,
             &gettext(locale, "Save as a playlist"),
         )
-        .clicked()
+    })
 }
 
 /// Clears manual rows from the active local queue.
@@ -898,16 +908,23 @@ fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
             }
         },
         |ui| {
-            close = theme::icon_button(
+            let close_button = theme::icon_button(
                 ui,
                 Icon::X,
                 16.0,
                 palette.secondary,
                 palette.text,
                 &gettext(locale, "Close"),
-            )
-            .clicked();
-            save = save_button(ui, &palette, offer_save, locale);
+            );
+            close = close_button.clicked();
+            let save_button = save_button_response(ui, &palette, offer_save, locale);
+            save = save_button.as_ref().is_some_and(egui::Response::clicked);
+            if luna {
+                // The header's buttons, as TIDAL's `playqueue-header` holds them.
+                let rect = |r: &egui::Response| super::plugin_dom::rect(r.rect);
+                let buttons = [save_button.as_ref().and_then(rect), rect(&close_button)];
+                super::plugin_dom::note(|f| f.queue_header_buttons = buttons);
+            }
         },
     );
     if luna {

@@ -343,6 +343,14 @@ pub mod keys {
     pub const QUEUE_PANEL: &str = "queue-panel";
     /// `div._playQueueWrapper_cbf5aaa` inside it, around the title and rows.
     pub const QUEUE_WRAPPER: &str = "queue-wrapper";
+    /// TIDAL 2.47.0's boxes in it: `div._dropContainer_2e280ea` round the
+    /// items container, and its header (`div._header_f4bacf5
+    /// [data-test=playqueue-header]`) with the title and the Save and
+    /// Close buttons.
+    pub const QUEUE_DROP: &str = "queue-drop";
+    pub const QUEUE_HEADER: &str = "queue-header";
+    pub const QUEUE_SAVE: &str = "queue-save";
+    pub const QUEUE_CLOSE: &str = "queue-close";
     /// Hidden stand-ins for the queue rows' words (no rect): a title
     /// (`span._marketText_1lyag_1._medium20_1lyag_192`) and an artist line
     /// (`span._artistText_73966a1._text20_ ._paragraph20_ ._marketText_`)
@@ -2583,6 +2591,9 @@ pub struct Frame {
     pub now_playing: Option<NowPlaying>,
     /// The play queue panel's title, while the panel is open.
     pub queue_title: Option<(String, Option<Rect>)>,
+    /// The panel header's Save as a playlist (while offered) and Close
+    /// buttons, as drawn.
+    pub queue_header_buttons: [Option<Rect>; 2],
     /// The open play queue panel's box, and whether it is over the
     /// now-playing view.
     pub queue_panel: Option<(Option<Rect>, bool)>,
@@ -2685,7 +2696,7 @@ pub fn build(frame: &Frame) -> HostTree {
                 .modules(&["playQueueWrapper"])
                 .at(*rect),
         );
-        title_parent = keys::QUEUE_WRAPPER;
+        title_parent = keys::QUEUE_HEADER;
     }
     // TIDAL's queue rows' words as a theme's rules colour them
     // (`div._playQueueItemsContainer_01c88fe` round a title's market text
@@ -2693,7 +2704,10 @@ pub fn build(frame: &Frame) -> HostTree {
     // stand-ins wait in the main container, so the panel opens in the
     // theme's colours.
     let roles_parent = if frame.queue_panel.is_some() {
-        keys::QUEUE_WRAPPER
+        out.push(
+            el(keys::QUEUE_DROP, Some(keys::QUEUE_WRAPPER), "div").class("_dropContainer_2e280ea"),
+        );
+        keys::QUEUE_DROP
     } else {
         keys::MAIN_CONTAINER
     };
@@ -2770,19 +2784,64 @@ pub fn build(frame: &Frame) -> HostTree {
     // `._marketText_1lyag_1._heading20_1lyag_75 { color: white }` in the
     // queue, Lunallena's `[class*="heading"]` lime), not a section's
     // `headerContainer > h2`: Lunallena's 30px rule for those leaves it small.
-    if let Some((text, rect)) = &frame.queue_title {
+    // In the open panel the title and the buttons sit in TIDAL 2.47.0's
+    // header, the items container's first child (captured).
+    if frame.queue_panel.is_some() {
+        let [save, close] = frame.queue_header_buttons;
+        let span = [frame.queue_title.as_ref().and_then(|t| t.1), save, close]
+            .into_iter()
+            .flatten()
+            .reduce(union);
         out.push(
-            el(keys::QUEUE_TITLE, Some(title_parent), "h2")
-                .class("_marketText_1lyag_1")
-                .class("_heading20_1lyag_75")
-                .test("playqueue-title")
-                .text(text.clone())
-                .at(*rect),
+            el(keys::QUEUE_HEADER, Some(keys::QUEUE_ROLES), "div")
+                .class("_header_f4bacf5")
+                .test("playqueue-header")
+                .at(span),
         );
+    }
+    if let Some((text, rect)) = &frame.queue_title {
+        let mut title = el(keys::QUEUE_TITLE, Some(title_parent), "h2")
+            .class("_marketText_1lyag_1")
+            .class("_heading20_1lyag_75");
+        if title_parent == keys::QUEUE_HEADER {
+            title = title.class("_title_776ac91");
+        }
+        out.push(title.test("playqueue-title").text(text.clone()).at(*rect));
+    }
+    if frame.queue_panel.is_some() {
+        for (key, test, rect) in [
+            (
+                keys::QUEUE_SAVE,
+                "playqueue-save-button",
+                frame.queue_header_buttons[0],
+            ),
+            (
+                keys::QUEUE_CLOSE,
+                "playqueue-close-button",
+                frame.queue_header_buttons[1],
+            ),
+        ] {
+            if rect.is_none() {
+                continue;
+            }
+            out.push(
+                el(key, Some(keys::QUEUE_HEADER), "button")
+                    .class(
+                        "_marketButton_1d16h_1 _tertiary_1d16h_8 _small_1d16h_3 _iconOnly_1d16h_1",
+                    )
+                    .class("_headerButton_6b608c2")
+                    .test(test)
+                    .at(rect),
+            );
+        }
     }
     if frame.queue_panel.is_some() && !frame.queue_rows.is_empty() {
         queue_rows(&mut out, &frame.queue_rows);
     }
+    // TIDAL's order in the items container: the header, then the list; the
+    // hidden stand-ins for the rows' words follow them.
+    move_before(&mut out, keys::QUEUE_HEADER, keys::QUEUE_ROLE_ITEMS);
+    move_before(&mut out, keys::QUEUE_LIST, keys::QUEUE_ROLE_ITEMS);
     if let Some(player) = &frame.player {
         player_bar(&mut out, player, frame.shell.fullscreen);
     }
@@ -7746,6 +7805,7 @@ pub fn sample_frame() -> Frame {
             ..NowPlaying::default()
         }),
         queue_title: None,
+        queue_header_buttons: [None; 2],
         queue_panel: None,
         queue_sidebar: None,
         queue_rows: Vec::new(),
@@ -9067,6 +9127,19 @@ mod tests {
             "player" | "docked" => {}
             "closed" => frame.now_playing = None,
             "album" | "playlist" => frame.page = Some(header(scene)),
+            "queue" => {
+                frame.queue_panel = Some((r(1258.0, 60.0, 334.0, 732.0), false));
+                frame.queue_title = Some(("Play queue".into(), r(1275.0, 114.0, 204.0, 26.0)));
+                frame.queue_header_buttons =
+                    [r(1487.0, 107.0, 40.0, 40.0), r(1535.0, 107.0, 40.0, 40.0)];
+                frame.queue_rows = vec![QueueRow {
+                    id: "current".into(),
+                    priority: "priority_none",
+                    now_playing: true,
+                    rect: r(1275.0, 193.0, 300.0, 60.0),
+                    ..QueueRow::default()
+                }];
+            }
             "artist" => {
                 frame.lists.truncate(1);
                 frame.lists[0].id = "artist:a1".into();
@@ -9163,6 +9236,7 @@ mod tests {
             let tidal: Vec<&str> = children
                 .split_whitespace()
                 .filter(|c| !c.starts_with('-'))
+                .map(|c| c.trim_start_matches('+'))
                 .collect();
             let ours: Vec<&HostNode> = tree
                 .nodes

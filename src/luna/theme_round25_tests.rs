@@ -1484,11 +1484,18 @@ fn panel_words_follow_market_text_rules_not_a_variable_name() {
         .iter()
         .find(|n| n.key == QUEUE_ROLES)
         .expect("queue roles");
+    // TIDAL 2.47.0's drop container lies between the wrapper and them.
     assert_eq!(
         roles.parent.as_deref(),
-        Some(QUEUE_WRAPPER),
+        Some(dom_anchors::keys::QUEUE_DROP),
         "in the open panel"
     );
+    let drop = tree
+        .nodes
+        .iter()
+        .find(|n| n.key == dom_anchors::keys::QUEUE_DROP)
+        .expect("drop container");
+    assert_eq!(drop.parent.as_deref(), Some(QUEUE_WRAPPER));
     let (luna, o) = overlay_with("scoped-words.css", scoped, tree, "");
     let palette = themed(&Palette::dark(), &o);
     test_overlay(Some((*o).clone()));

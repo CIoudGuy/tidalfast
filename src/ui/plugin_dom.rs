@@ -940,6 +940,7 @@ pub fn end_frame(ctx: &egui::Context) {
         // a closed queue's must not stay in the page.
         next.queue_panel = None;
         next.queue_title = None;
+        next.queue_header_buttons = [None; 2];
         next.queue_sidebar = None;
         next.modal = None;
         next.main_scroll = None;
