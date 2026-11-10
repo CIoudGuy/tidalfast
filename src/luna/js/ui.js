@@ -270,7 +270,7 @@ export default theme;`;
 		LunaSecureTextSetting: memoMark("LunaSecureTextSetting", "secure"),
 		LunaSecureText: memoMark("LunaSecureText", "secure"),
 		LunaSelectSetting: memoMark("LunaSelectSetting", "select"),
-		LunaSelectItem: React.forwardRef(mark("LunaSelectItem", "item")),
+		LunaSelectItem: React.forwardRef(Object.defineProperty(mark("LunaSelectItem", "item"), "length", { value: 2 })),
 		LunaButtonSetting: memoMark("LunaButtonSetting", "button"),
 		LunaButton: memoMark("LunaButton", "button"),
 		SpinningButton: markWith("SpinningButton", "button", { defaultLabel: "Refresh" }),

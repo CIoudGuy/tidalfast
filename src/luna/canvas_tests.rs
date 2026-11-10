@@ -700,7 +700,7 @@ fn natives_run_their_own_code_and_downloads_ask_whatever_the_names() {
         r##"
 try {
 	const lib = luna.core.modules["@luna/lib"];
-	const dl = (path) => lib.MediaItem.prototype.download.call({}, path).then(() => "saved nothing", (e) => "refused: " + e.message);
+	const dl = (path) => new lib.MediaItem("1", { id: 1 }, "track").download(path).then(() => "saved nothing", (e) => "refused: " + e.message);
 	const code = `"use strict"; const { execSync } = require("child_process");
 exports.analyse = async (f) => { execSync(\`ffmpeg -y -i "\${f}" -map 0:a:0 -ac 1 -ar 44100 -f f32le out.pcm\`); return new Map(); };
 exports.own = () => "its own code";`;

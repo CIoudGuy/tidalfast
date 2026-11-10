@@ -127,6 +127,7 @@
     "@luna/lib StyleTag": [
       "_css",
       "add",
+      "createElement",
       "css",
       "id",
       "remove",
@@ -800,7 +801,6 @@
         "bestQuality",
         "bpm",
         "copyright",
-        "download",
         "downloadProgress",
         "duration",
         "fileExtension",
@@ -831,7 +831,6 @@
         "static supportsSpatialAudio",
         "static trace",
         "trackNumber",
-        "updateFormat",
         "url",
         "volumeNumber",
         "withFormat"
@@ -928,6 +927,7 @@
       "kind": "class",
       "members": [
         "add",
+        "createElement",
         "css",
         "remove"
       ]

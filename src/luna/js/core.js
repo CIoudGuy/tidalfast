@@ -1520,6 +1520,7 @@
 	};
 	const obyFns = {
 		$,
+		observable: $,
 		effect,
 		memo,
 		get,
@@ -1592,7 +1593,7 @@
 				for (const c of cases ?? []) if (c.length === 1 || Object.is(c[0], v)) return resolve(get(c.length === 1 ? c[0] : c[1]));
 				return resolve(get(fallback));
 			}),
-		for: (values, fn, fallback) =>
+		for: (values, fn, fallback = [], _options) =>
 			memo(() => {
 				const list = get(values) ?? [];
 				return list.length ? list.map((x, i) => resolve(fn(x, i))) : resolve(get(fallback));

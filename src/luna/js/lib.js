@@ -807,6 +807,11 @@
 			});
 			this.flacTags = memoize(() => makeTags(this));
 			this.formatListeners = new Set();
+			// The item's own members, as TidaLuna's. TidaLuna memoises
+			// them; here every download asks the plugin's permission
+			// again, so a repeated one is not handed the first answer.
+			this.download = (...args) => downloadItem.apply(this, args);
+			this.updateFormat = (...args) => updateItemFormat.apply(this, args);
 		}
 		static async fromId(itemId, contentType = "track") {
 			if (itemId === undefined || itemId === null) return;
@@ -943,7 +948,7 @@
 			if (plugin === null) return undefined;
 			return callOp("audio.progress", { plugin, id: String(this.id) }) ?? undefined;
 		}
-		async download(path, audioQuality) {
+		async _download(path, audioQuality) {
 			// A download needs the user's permission (asked here at first
 			// use) and goes only where the user picked for this plugin
 			// (otherwise the app asks for a folder first).
@@ -1017,7 +1022,7 @@
 			}
 			return unload;
 		}
-		async updateFormat(audioQuality, force) {
+		async _updateFormat(audioQuality, force) {
 			if (this.contentType !== "track") return undefined;
 			const id = String(this.id);
 			const playing = () => {
@@ -1068,6 +1073,10 @@
 			return fmt;
 		}
 	}
+	const downloadItem = MediaItem.prototype._download;
+	const updateItemFormat = MediaItem.prototype._updateFormat;
+	delete MediaItem.prototype._download;
+	delete MediaItem.prototype._updateFormat;
 	// Formats seen, by `id|audioQuality`.
 	const formatCache = new Map();
 	// The keys of formats the engine reported (they stay over a playback info's).
@@ -1169,26 +1178,109 @@
 		static cumulativePlaytime = 0;
 		static lastPlayStart = undefined;
 		static trace = libTrace.withSource(".PlayState").trace;
-		// TIDAL's player object. Playback is the app's: its controls are
-		// PlayState's; what only TIDAL's web player has throws.
-		static activePlayer = new (class NativePlayer {
-			name = "nativePlayer";
-			playbackEngineHandlerAttached = false;
-			getPosition() {
-				return reduxStore.getState().playbackControls?.latestCurrentTime ?? 0;
+		// TIDAL's player object (its web player's nativePlayer). Playback is
+		// the app's: the getters read the app's playback state as TIDAL's
+		// player reports its own, play/pause/seek drive the app. What only
+		// TIDAL's web player can do (load a stream, preload, report to
+		// TIDAL's event tracking, pick an output device) fails with
+		// NotSupportedError, as a missing feature does, never silently.
+		static activePlayer = (() => {
+			const st = () => reduxStore.getState();
+			const ctx = () => st().playbackControls?.playbackContext ?? null;
+			const unsupported = (name) => new DOMException(`activePlayer.${name}: TIDAL's web player is not part of Tidalfast; playback is the app's`, "NotSupportedError");
+			const fails = (name, n, isAsync) => {
+				const f = isAsync
+					? {
+							async [name]() {
+								throw unsupported(name);
+							},
+						}[name]
+					: {
+							[name]() {
+								throw unsupported(name);
+							},
+						}[name];
+				Object.defineProperty(f, "length", { value: n });
+				return f;
+			};
+			// TIDAL's base player (shared by its players).
+			class BasePlayer {
+				get currentTime() {
+					return st().playbackControls?.latestCurrentTime ?? 0;
+				}
+				get currentStreamingSessionId() {
+					return ctx()?.playbackSessionId ?? st().activePlayer?.currentStreamingSessionId ?? undefined;
+				}
+				get currentMediaProduct() {
+					const c = ctx();
+					if (!c?.actualProductId) return null;
+					const q = st().playQueue;
+					const el = q?.elements?.[q.currentIndex];
+					return { productId: String(c.actualProductId), productType: el?.context?.type === "video" ? "video" : "track", referenceId: el?.uid ?? String(c.actualProductId), sourceId: String(el?.context?.id ?? q?.sourceEntityId ?? ""), sourceType: String(el?.context?.type ?? q?.sourceEntityType ?? "").toUpperCase() };
+				}
+				get duration() {
+					return ctx()?.actualDuration ?? null;
+				}
+				get expired() {
+					return false;
+				}
+				get isActivePlayer() {
+					return true;
+				}
+				get nextItem() {
+					return undefined;
+				}
+				get playbackState() {
+					return st().playbackControls?.playbackState;
+				}
+				get prefetched() {
+					return false;
+				}
+				get preloadedStreamingSessionId() {
+					return undefined;
+				}
+				get startAssetPosition() {
+					return ctx()?.assetPosition ?? 0;
+				}
+				set outputDeviceType(_v) {
+					throw unsupported("outputDeviceType");
+				}
+				// Only on TIDAL's own development hosts does it log anything.
+				debugLog() {}
+				hasNextItem() {
+					return this.preloadedStreamingSessionId;
+				}
+				hasStarted() {
+					return !!this.currentStreamingSessionId && this.playbackState !== "IDLE";
+				}
 			}
-			play() {
-				return PlayState.play();
+			for (const [name, n, isAsync] of [["adjustedVolume", 1], ["attachPlaybackEngineEndedHandler", 0], ["cleanUpStoredPreloadInfo", 0], ["detachPlaybackEngineEndedHandler", 0], ["eventTrackingStreamingEnded", 2], ["eventTrackingStreamingStarted", 1], ["finishCurrentMediaProduct", 1], ["hardReload", 2, true], ["maybeHardReload", 0, true], ["mediaProductActuallyStarted", 1], ["mediaProductStarted", 1], ["overwriteMediaProduct", 2], ["seekEnd", 1], ["seekStart", 1], ["setStateToXIfNotYInZMs", 3, true], ["updateVolumeLevel", 0], ["updateVolumeLevelForNextProduct", 0]])
+				Object.defineProperty(BasePlayer.prototype, name, { value: fails(name, n, isAsync), writable: true, configurable: true });
+			class NativePlayer extends BasePlayer {
+				name = "nativePlayer";
+				playbackEngineHandlerAttached = false;
+				get ready() {
+					return Promise.resolve();
+				}
+				get volume() {
+					return (st().playbackControls?.volume ?? 100) / 100;
+				}
+				getPosition() {
+					return this.currentTime;
+				}
+				async play() {
+					return PlayState.play();
+				}
+				pause() {
+					PlayState.pause();
+				}
+				async seek(t) {
+					return PlayState.seek(t);
+				}
 			}
-			pause() {
-				return PlayState.pause();
-			}
-			seek(t) {
-				return PlayState.seek(t);
-			}
-			next() {
-				return PlayState.next();
-			}
+			for (const [name, n, isAsync] of [["abandon", 0], ["handleAutomaticTransitionToPreloadedMediaProduct", 0, true], ["load", 2, true], ["mediaStateChange", 1, true], ["nativeEvent", 1, true], ["next", 1, true], ["playbackEngineEndedHandler", 1, true], ["registerEventListeners", 0], ["reset", 0, true], ["skipToPreloadedMediaProduct", 0, true], ["unloadPreloadedMediaProduct", 0, true], ["updateDeviceMode", 0], ["updateOutputDevice", 0]])
+				Object.defineProperty(NativePlayer.prototype, name, { value: fails(name, n, isAsync), writable: true, configurable: true });
+			return new NativePlayer();
 		})();
 		static get playbackControls() {
 			return reduxStore.getState().playbackControls;
@@ -1476,10 +1568,14 @@
 	class StyleTag {
 		constructor(id, u, css) {
 			this.id = id;
-			this.styleTag = (id ? document.getElementById(id) : null) ?? document.createElement("style");
-			if (id) this.styleTag.id = id;
+			this.styleTag = (id ? document.getElementById(id) : null) ?? this.createElement();
 			this.css = css;
 			u?.add(this.remove.bind(this));
+		}
+		createElement() {
+			const tag = document.createElement("style");
+			if (this.id) tag.id = this.id;
+			return tag;
 		}
 		remove() {
 			this.styleTag.remove();
@@ -1543,7 +1639,8 @@
 		// TidaLuna's is memoised: an address asked again gets the first
 		// answer until `TidalApi.fetch.clear(url)`. Each plugin remembers
 		// its own answers, so none is handed what another's permission got.
-		fetch: (url) => {
+		fetch: (...args) => {
+			const [url] = args;
 			// Whose request it is, before an await leaves only this code on the stack.
 			const owner = L.pluginFromStack() ?? L.running ?? null;
 			let memo = tidalFetches.get(owner);
