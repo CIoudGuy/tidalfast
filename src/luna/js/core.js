@@ -64,30 +64,32 @@
 		Warn: (...d) => sendMessage("message/MESSAGE_WARN", "MESSAGE_WARN", d),
 		Error: (...d) => sendMessage("message/MESSAGE_ERROR", "ERROR", d),
 	};
-	// Same shape as @inrixia/helpers Signal, used for errSignal.
+	// @inrixia/helpers Signal, as Luna's: `value` and `_observers` are its
+	// own; setting the same value again tells nobody; an observer hears
+	// (next, previous) and is called with the current value as it
+	// subscribes (so `onSet` runs once at construction).
 	class Signal {
+		value;
+		_observers = new Set();
 		constructor(value, onSet) {
-			this._v = value;
-			this._l = new Set();
-			if (onSet) this._l.add(onSet);
+			this.value = value;
+			if (onSet) this.onValue(onSet);
 		}
 		get _() {
-			return this._v;
+			return this.value;
 		}
-		set _(v) {
-			this._v = v;
-			for (const l of [...this._l]) {
-				try {
-					l(v);
-				} catch (err) {
-					L.reportError(err);
-				}
-			}
+		set _(next) {
+			if (next === this.value) return;
+			const prev = this.value;
+			this.value = next;
+			for (const observer of this._observers) observer(next, prev);
 		}
 		onValue(cb) {
-			this._l.add(cb);
-			const unload = () => this._l.delete(cb);
-			return unload;
+			cb(this.value, this.value);
+			this._observers.add(cb);
+			return () => {
+				this._observers.delete(cb);
+			};
 		}
 	}
 	const createLogger = (source, consumer) => {
@@ -1596,9 +1598,7 @@
 			const url = String(init?.url ?? "").replace(/(\.mjs|\.json|\.mjs\.map)$/, "");
 			if (this.plugins[url]) return this.plugins[url];
 			const pkg = init.package ?? (await this.fetchPackage(url));
-			const plugin = new this(pkg.name, url, pkg);
-			plugin.store.installed = false;
-			plugin.store.enabled = false;
+			const plugin = new this(pkg.name, { enabled: false, url, package: pkg, liveReload: false, installed: false });
 			return (this.plugins[url] = plugin);
 		}
 		// TidaLuna's Plugin Store moves plugins installed from a store that
@@ -1621,15 +1621,38 @@
 			}
 			return out;
 		}
-		constructor(name, url, pkg) {
+		constructor(name, store) {
 			this.name = name;
-			this.store = { url, package: pkg, enabled: true, installed: true, liveReload: false, hideSettings: false };
+			this.store = store;
 			this.trace = LunaPlugin.trace.withSource(`[${name}]`).trace;
-			this.dependants = new Set();
-			this.loadError = new Signal(undefined);
+			this._reloadTimeout = undefined;
 			this.loading = new Signal(false);
 			this.fetching = new Signal(false);
-			this._liveReload = new Signal(false);
+			this.loadError = new Signal(undefined);
+			this._liveReload = new Signal(store.liveReload, (on) => {
+				(this.store.liveReload = on) ? this.startReloadLoop() : this.stopReloadLoop();
+			});
+			this.onSetLiveReload = this._liveReload.onValue.bind(this._liveReload);
+			this._enabled = new Signal(store.enabled, (on) => {
+				if (this.loadError._ === undefined) this.store.enabled = on;
+			});
+			this.onSetEnabled = this._enabled.onValue.bind(this._enabled);
+			this.dependants = new Set();
+			this._unloads = new Set();
+			this.loadSemaphore = new Semaphore(1);
+		}
+		// Live reload is the app's (the Plugins page's switch): the published
+		// build is checked about once a second and reinstalled when it changed.
+		startReloadLoop() {
+			if (this._reloadTimeout || !this.installed) return;
+			this._reloadTimeout = L.internalTimeout(() => {}, 0);
+			callOp("plugin.control", { name: this.name, action: "live_reload", on: true });
+		}
+		stopReloadLoop() {
+			if (!this._reloadTimeout) return;
+			clearTimeout(this._reloadTimeout);
+			this._reloadTimeout = undefined;
+			if (this.installed) callOp("plugin.control", { name: this.name, action: "live_reload", on: false });
 		}
 		get code() {
 			return this.store.package?.code;
@@ -1641,7 +1664,7 @@
 			return this._liveReload._;
 		}
 		set liveReload(v) {
-			this._liveReload._ = !!v;
+			this._liveReload._ = v;
 		}
 		// Enable, disable, reload and uninstall go to Tidalfast's plugin
 		// manager, as the Plugins page's switches do. A plugin may uninstall
@@ -1655,11 +1678,15 @@
 			return this;
 		}
 		async enable() {
+			this._enabled._ = true;
 			this.store.enabled = true;
 			this.control("enable");
 		}
 		async disable() {
+			this.stopReloadLoop();
+			this._enabled._ = false;
 			this.store.enabled = false;
+			this.loadError._ = undefined;
 			this.control("disable");
 		}
 		async reload() {
@@ -1691,30 +1718,108 @@
 		async uninstall() {
 			this.control("uninstall");
 		}
+		// As Luna's: runs the plugin's unloads (its dependants' first) and
+		// drops its exports; it stays enabled.
+		async unload() {
+			await unloadPlugin({ name: this.name });
+		}
+		// Fetches `<url>.json` (and the code when the hash changed); true when
+		// it changed.
+		async fetchPackage() {
+			try {
+				this.fetching._ = true;
+				const pkg = await LunaPlugin.fetchPackage(this.url);
+				delete pkg.code;
+				const changed = this.package?.hash !== pkg.hash;
+				if (!changed) pkg.code = this.package?.code;
+				this.package = pkg;
+				this.package.code ??= `${await LunaPlugin.fetchCode(this.url)}
+//# sourceURL=${this.url}.mjs`;
+				return changed;
+			} catch {
+			} finally {
+				this.fetching._ = false;
+			}
+			return false;
+		}
+		// The app loads plugins: a changed build (or `force`) is reinstalled
+		// by it, as the Plugins page's reload does.
+		async loadExports(force) {
+			const release = await this.loadSemaphore.obtain();
+			try {
+				const changed = await this.fetchPackage();
+				if (!force && !changed && this.exports !== undefined) return;
+				this.control("reload");
+			} finally {
+				release();
+			}
+		}
 		get url() {
 			return this.store.url;
 		}
 		get package() {
 			return this.store.package;
 		}
+		set package(pkg) {
+			this.store.package = pkg;
+		}
 		get installed() {
 			return this.store.installed !== false;
 		}
 		get enabled() {
-			return this.store.enabled;
+			return this._enabled._;
 		}
 		get exports() {
 			return modules[this.name];
+		}
+		set exports(ns) {
+			if (this._unloads.size !== 0 && ns?.unloads !== undefined) {
+				for (const u of this._unloads) ns.unloads.add(u);
+				this._unloads.clear();
+			}
+			modules[this.name] = ns;
+		}
+		get unloads() {
+			return this.exports?.unloads ?? this._unloads;
 		}
 		addDependant(plugin) {
 			if (!(plugin instanceof LunaPlugin)) throw new Error("Cannot add dependancy to non plugin!");
 			this.dependants.add(plugin);
 		}
-		onSetEnabled() {
-			return () => {};
+	}
+	// @inrixia/helpers Semaphore (LunaPlugin's loadSemaphore).
+	class Semaphore {
+		avalibleSlots;
+		_queue = [];
+		constructor(slots) {
+			this.avalibleSlots = slots;
 		}
-		onSetLiveReload() {
-			return () => {};
+		async obtain() {
+			let released = false;
+			const release = () => {
+				if (released) return;
+				released = true;
+				this.avalibleSlots++;
+				this._queue.shift()?.();
+			};
+			if (this.avalibleSlots > 0) {
+				this.avalibleSlots--;
+				return release;
+			}
+			return new Promise((resolve) =>
+				this._queue.push(() => {
+					this.avalibleSlots--;
+					resolve(release);
+				}),
+			);
+		}
+		async with(f) {
+			const release = await this.obtain();
+			try {
+				return await f();
+			} finally {
+				release();
+			}
 		}
 	}
 	// Luna's settings export format (`ExportData`, version 1): the plugin
@@ -1805,10 +1910,11 @@
 	const loadPlugin = async ({ name, spec, url, pkg }) => {
 		loadTokens[name] = spec;
 		const current = () => loadTokens[name] === spec;
-		const plugin = (LunaPlugin.plugins[url] ??= new LunaPlugin(name, url, pkg));
+		const plugin = (LunaPlugin.plugins[url] ??= new LunaPlugin(name, { enabled: true, url, package: pkg, liveReload: false, installed: true, hideSettings: false }));
 		plugin.store.package = pkg;
-		plugin.store.enabled = true;
 		plugin.store.installed = true;
+		plugin._enabled._ = true;
+		plugin.store.enabled = true;
 		plugin._installWait?.();
 		plugin.loadError._ = undefined;
 		try {
@@ -1817,18 +1923,21 @@
 			const ns = await import(spec);
 			if (!current()) return void (await discardStale(name, ns, loadTokens[name] === undefined));
 			modules[name] = ns;
-			const unloads = ns.unloads instanceof Set ? ns.unloads : (plugin._unloads = new Set());
+			// Luna's `unloads`: the plugin's exported set, else the plugin's own.
+			const unloads = ns.unloads instanceof Set ? ns.unloads : plugin._unloads;
 			if (typeof ns.onUnload === "function") unloads.add(ns.onUnload);
 			if (ns.errSignal && typeof ns.errSignal.onValue === "function") {
+				// Luna's Signal calls back at once with its value; a plugin
+				// with no error yet says nothing.
+				let first = true;
 				unloads.add(
 					ns.errSignal.onValue((next) => {
 						plugin.loadError._ = next;
+						if (first && ((first = false), next === undefined)) return;
 						status(name, "message", { error: next === undefined ? null : String(next) });
 					}),
 				);
-				if (ns.errSignal._ !== undefined) status(name, "message", { error: String(ns.errSignal._) });
 			}
-			plugin.unloads = unloads;
 			if (typeof ns.Settings === "function" || (ns.Settings && typeof ns.Settings === "object")) settingsRoots[name] = newSettingsRoot(name, ns.Settings);
 			status(name, "loaded", { hasSettings: !!settingsRoots[name] });
 			// Rendered now only when its card is on screen (a reload or an
@@ -1850,10 +1959,11 @@
 		settingsRoots[name]?.unmount();
 		delete settingsRoots[name];
 		for (const dep of plugin?.dependants ?? []) if (dep.name !== name && modules[dep.name]) await unloadPlugin({ name: dep.name });
-		if (ns || plugin?.unloads) await unloadSet(plugin?.unloads ?? ns?.unloads);
+		const unloads = ns?.unloads instanceof Set ? ns.unloads : plugin?._unloads;
+		await unloadSet(unloads);
+		unloads?.clear();
 		sweepPlugin(name);
 		delete modules[name];
-		if (plugin) plugin.unloads = undefined;
 		if (!quiet) status(name, "unloaded");
 	};
 	// Safety net: anything the plugin left behind.
@@ -1878,6 +1988,11 @@
 			case "unload":
 				// A load still in flight is cancelled with it.
 				delete loadTokens[arg.name];
+				// The app unloads a plugin it disabled or uninstalled.
+				for (const p of LunaPlugin.getAllByName(arg.name)) {
+					p._enabled._ = false;
+					p.store.enabled = false;
+				}
 				return void unloadPlugin(arg).catch(L.reportError);
 			case "forget_storage": {
 				// A removed plugin's settings and stores are deleted on disk:

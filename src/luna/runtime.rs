@@ -2105,6 +2105,11 @@ It is installed and switched on; what it may do is asked when it does it, and it
                 "enable" => Msg::SetEnabled(name, true),
                 "disable" => Msg::SetEnabled(name, false),
                 "reload" => Msg::Reload(name),
+                // `LunaPlugin#liveReload`, as the Plugins page's switch.
+                "live_reload" => {
+                    let on = a.get("on").and_then(Value::as_bool) == Some(true);
+                    Msg::SetLiveReload(name, on)
+                }
                 "uninstall" if from == Some(name.as_str()) => Msg::Uninstall(name),
                 "uninstall" => {
                     return Err(format!(

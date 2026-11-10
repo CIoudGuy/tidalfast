@@ -21,6 +21,8 @@ mod fork_tests;
 mod page_flow_tests;
 #[path = "permits_flow_tests.rs"]
 mod permits_flow_tests;
+#[path = "plugin_round55_tests.rs"]
+mod plugin_round55_tests;
 #[path = "wasm_tests.rs"]
 mod wasm_tests;
 
