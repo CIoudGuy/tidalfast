@@ -31,7 +31,7 @@ fn queue_rows_name_their_track_by_number() {
 
 /// `oby` as TIDAL's Luna carries it: `store.on` calls its listener when a
 /// store it watches changes (a selector's reads, or a whole store), once a
-/// turn; `effect` runs at once and again when what it read changes; both
+/// turn; `effect` runs on a later turn and again when what it read changes; both
 /// stop when disposed; the default export is the observable `$`.
 /// DownloadManager's settings page keeps its fields in step this way.
 #[test]
@@ -66,7 +66,7 @@ R.done = true;
 "#,
         |_, _| {},
     );
-    assert_eq!(r["runsAtOnce"], json!(1), "{r}");
+    assert_eq!(r["runsAtOnce"], json!(0), "{r}");
     assert_eq!(r["seen"], json!(["sel:3", "whole", "whole"]), "{r}");
     assert_eq!(r["runs"], json!(2), "{r}");
     assert_eq!(r["def"], json!("function"), "{r}");

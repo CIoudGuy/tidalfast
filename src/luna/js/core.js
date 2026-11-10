@@ -162,6 +162,12 @@
 		}
 		for (const w of storeWatchers) {
 			if (w.deps.get(t)?.has(k) || w.roots.some((r) => roots.has(r))) {
+				// oby's computations hear it at once (a memo is read fresh;
+				// an effect schedules itself).
+				if (w.sync) {
+					w.run();
+					continue;
+				}
 				if (!storeQueued) {
 					storeQueued = new Set();
 					queueMicrotask(() => {
@@ -194,7 +200,7 @@
 				return reactive(v, save);
 			},
 			set(t, k, v) {
-				const raw = v !== null && typeof v === "object" && v.__lunaRaw ? v.__lunaRaw : v;
+				const raw = unwrap(v);
 				const same = Object.is(t[k], raw) && k in t;
 				const ok = Reflect.set(t, k, raw);
 				save();
@@ -214,7 +220,8 @@
 		proxyRaws.set(p, target);
 		return p;
 	};
-	const unwrap = (v) => (v !== null && typeof v === "object" && v.__lunaRaw ? v.__lunaRaw : v);
+	// A store's plain object (what its proxy wraps).
+	const unwrap = (v) => (v !== null && typeof v === "object" ? (proxyRaws.get(v) ?? v) : v);
 
 	// ---------------------------------------------------------------- IndexedDB facade
 	// `ReactiveStore.idbStore` is idb-keyval's `UseStore`: `store(mode, (objectStore)
@@ -1273,28 +1280,311 @@
 		return watch(fns.length ? () => fns.forEach((f) => f()) : null, roots, listener);
 	};
 	obyStore.reconcile = (a, b) => Object.assign(a, b);
-	const $ = (v) => {
-		const f = (...a) => (a.length ? (v = typeof a[0] === "function" ? a[0](v) : a[0]) : v);
+
+	// oby itself (the reactive core TidaLuna's stores are built on):
+	// observables and computations (effects, memos) under owners (roots,
+	// contexts), with reads of stores tracked as the observables' are.
+	// Effects run on a later turn, as oby schedules them; memos are lazy.
+	const OBY_SYMBOLS = {};
+	for (const k of ["OBSERVABLE", "OBSERVABLE_BOOLEAN", "OBSERVABLE_FROZEN", "OBSERVABLE_READABLE", "OBSERVABLE_WRITABLE", "STORE", "STORE_KEYS", "STORE_OBSERVABLE", "STORE_TARGET", "STORE_VALUES", "UNCACHED", "UNTRACKED", "UNTRACKED_UNWRAPPED"]) OBY_SYMBOLS[`SYMBOL_${k}`] = Symbol(k[0] + k.slice(1).toLowerCase());
+	class ObyOwner {
+		constructor(parent, kind) {
+			this.isSuperRoot = kind === "super";
+			this.isRoot = kind === "root";
+			this.isSuspense = kind === "suspense";
+			this.isComputation = kind === "computation";
+			Object.defineProperties(this, {
+				parent: { value: parent, writable: true },
+				contexts: { value: parent?.contexts ?? {}, writable: true },
+				cleanups: { value: [], writable: true },
+				children: { value: new Set() },
+				gone: { value: false, writable: true },
+				goneObs: { value: undefined, writable: true },
+			});
+			parent?.children.add(this);
+		}
+		// Runs and forgets the children's and its own cleanups.
+		reset() {
+			for (const c of [...this.children]) c.dispose();
+			this.children.clear();
+			const list = this.cleanups;
+			this.cleanups = [];
+			for (let i = list.length - 1; i >= 0; i--) {
+				try {
+					list[i]();
+				} catch (err) {
+					L.reportError(err);
+				}
+			}
+		}
+		dispose() {
+			if (this.gone) return;
+			this.gone = true;
+			this.reset();
+			this.parent?.children.delete(this);
+			this.goneObs?.set(true);
+		}
+	}
+	const superRoot = new ObyOwner(null, "super");
+	let obyOwner = superRoot;
+	// The computation reads are recorded for.
+	let obyTracking = null;
+	let obyBatching = 0;
+	const obyDue = new Set();
+	let obyFlushQueued = false;
+	const obyFlush = () => {
+		obyFlushQueued = false;
+		for (let round = 0; obyDue.size && round < 100; round++) {
+			const due = [...obyDue];
+			obyDue.clear();
+			for (const c of due) if (!c.gone) c.run();
+		}
+	};
+	const obySchedule = (c) => {
+		obyDue.add(c);
+		if (obyFlushQueued || obyBatching) return;
+		obyFlushQueued = true;
+		L.internalTimeout(obyFlush, 0);
+	};
+	const withOwner = (owner, tracking, fn, ...args) => {
+		const [o, t, st] = [obyOwner, obyTracking, storeTracking];
+		obyOwner = owner;
+		obyTracking = tracking;
+		if (!tracking) storeTracking = null;
+		try {
+			return fn(...args);
+		} finally {
+			obyOwner = o;
+			obyTracking = t;
+			storeTracking = st;
+		}
+	};
+	class ObyObservable {
+		constructor(value, equals) {
+			this.value = value;
+			this.equals = equals === false ? () => false : typeof equals === "function" ? equals : Object.is;
+			this.observers = new Set();
+		}
+		read() {
+			if (obyTracking) {
+				this.observers.add(obyTracking);
+				obyTracking.sources.add(this);
+			}
+			return this.value;
+		}
+		set(next) {
+			if (this.equals(next, this.value)) return this.value;
+			this.value = next;
+			for (const c of [...this.observers]) c.stale();
+			return next;
+		}
+	}
+	const observableFn = (obs, writable) => {
+		const f = function (...a) {
+			if (!a.length) return obs.read();
+			if (!writable) throw new Error("A readonly Observable can not be updated");
+			return obs.set(typeof a[0] === "function" ? a[0](obs.value) : a[0]);
+		};
+		f[OBY_SYMBOLS.SYMBOL_OBSERVABLE] = true;
+		f[writable ? OBY_SYMBOLS.SYMBOL_OBSERVABLE_WRITABLE : OBY_SYMBOLS.SYMBOL_OBSERVABLE_READABLE] = obs;
 		return f;
 	};
-	// oby's `effect(fn)`: runs now, and again when a store it read changes.
-	const effect = (fn) => {
+	// An effect or a memo: what it read (observables, store keys) calls it
+	// again; its children and cleanups go before each run.
+	class ObyComputation extends ObyOwner {
+		constructor(fn, kind, equals) {
+			super(obyOwner, "computation");
+			Object.defineProperties(this, {
+				fn: { value: fn },
+				kind: { value: kind },
+				sources: { value: new Set() },
+				watcher: { value: undefined, writable: true },
+				dirty: { value: true, writable: true },
+				obs: { value: kind === "memo" ? new ObyObservable(undefined, equals) : undefined },
+			});
+		}
+		untrackAll() {
+			for (const s of this.sources) s.observers.delete(this);
+			this.sources.clear();
+			if (this.watcher) storeWatchers.delete(this.watcher);
+			this.watcher = undefined;
+		}
+		run() {
+			if (this.gone) return;
+			this.reset();
+			this.untrackAll();
+			const deps = new Map();
+			let result;
+			try {
+				result = withOwner(this, this, () => {
+					storeTracking = deps;
+					return this.fn();
+				});
+			} catch (err) {
+				L.reportError(err);
+			}
+			if (deps.size) storeWatchers.add((this.watcher = { deps, roots: [], sync: true, run: () => this.stale() }));
+			this.dirty = false;
+			if (this.kind === "effect") {
+				if (typeof result === "function") this.cleanups.push(result);
+			} else this.obs.set(result);
+		}
+		stale() {
+			if (this.gone) return;
+			if (this.kind === "effect") return obySchedule(this);
+			if (this.dirty) return;
+			this.dirty = true;
+			// Who read the memo reads it again.
+			for (const c of [...this.obs.observers]) c.stale();
+		}
+		dispose() {
+			this.untrackAll();
+			obyDue.delete(this);
+			super.dispose();
+		}
+	}
+	const isObservable = (v) => typeof v === "function" && v[OBY_SYMBOLS.SYMBOL_OBSERVABLE] === true;
+	const isStore = (v) => v !== null && typeof v === "object" && proxyRaws.has(v);
+	const $ = (value, options) => observableFn(new ObyObservable(value, options?.equals), true);
+	const effect = (fn, options) => {
 		if (typeof fn !== "function") return () => {};
-		let cleanup;
-		const run = () => {
-			if (typeof cleanup === "function") cleanup();
-			cleanup = fn();
-		};
-		const stop = watch(run, [], () => {});
-		return () => {
-			stop();
-			if (typeof cleanup === "function") cleanup();
-		};
+		const c = new ObyComputation(fn, "effect");
+		if (options?.sync) c.run();
+		else obySchedule(c);
+		return () => c.dispose();
 	};
-	// oby's default export is `$`, the observable, which carries oby's
+	const memo = (fn, options) => {
+		if (typeof fn !== "function") return fn;
+		const c = new ObyComputation(fn, "memo", options?.equals);
+		const f = function () {
+			if (c.dirty && !c.gone) c.run();
+			return c.obs.read();
+		};
+		f[OBY_SYMBOLS.SYMBOL_OBSERVABLE] = true;
+		f[OBY_SYMBOLS.SYMBOL_OBSERVABLE_READABLE] = c.obs;
+		return f;
+	};
+	const get = (v) => (typeof v === "function" ? v() : v);
+	const untrack = (fn) => (typeof fn === "function" ? withOwner(obyOwner, null, fn) : fn);
+	const resolve = (v) => {
+		if (typeof v === "function") return isObservable(v) ? v : memo(() => resolve(v()));
+		if (Array.isArray(v)) return v.map(resolve);
+		return v;
+	};
+	const batchDone = () => {
+		if (--obyBatching === 0 && obyDue.size && !obyFlushQueued) {
+			obyFlushQueued = true;
+			L.internalTimeout(obyFlush, 0);
+		}
+	};
+	const obyFns = {
+		$,
+		effect,
+		memo,
+		get,
+		untrack,
+		untracked: (fn) =>
+			function (...a) {
+				return untrack(() => fn.apply(this, a));
+			},
+		// Effects wait until the batch (and a promise it returns) is done.
+		batch: (fn) => {
+			obyBatching++;
+			let r;
+			try {
+				r = typeof fn === "function" ? fn() : fn;
+			} catch (err) {
+				batchDone();
+				throw err;
+			}
+			if (r && typeof r.then === "function") return Promise.resolve(r).finally(batchDone);
+			batchDone();
+			return r;
+		},
+		isBatching: () => obyBatching > 0,
+		root: (fn) => {
+			const owner = new ObyOwner(obyOwner, "root");
+			return withOwner(owner, null, fn, () => owner.dispose());
+		},
+		cleanup: (fn) => {
+			if (typeof fn === "function" && obyOwner !== superRoot) obyOwner.cleanups.push(fn);
+		},
+		context: (a, fn) => {
+			if (a !== null && typeof a === "object") {
+				const owner = new ObyOwner(obyOwner, "context");
+				owner.contexts = { ...obyOwner.contexts, ...a };
+				for (const k of Object.getOwnPropertySymbols(a)) owner.contexts[k] = a[k];
+				return withOwner(owner, obyTracking, fn);
+			}
+			return obyOwner.contexts[a];
+		},
+		owner: () => obyOwner,
+		disposed: () => {
+			const owner = obyOwner;
+			if (!owner.goneObs) owner.goneObs = new ObyObservable(owner.gone);
+			return observableFn(owner.goneObs, false);
+		},
+		// No suspense boundary ever suspends here.
+		suspended: () => observableFn(new ObyObservable(false), false),
+		suspense: (when, fn) => withOwner(new ObyOwner(obyOwner, "suspense"), obyTracking, fn),
+		with: () => {
+			const owner = obyOwner;
+			return (fn) => withOwner(owner, null, fn);
+		},
+		tick: () => {
+			obyFlush();
+		},
+		readonly: (obs) => {
+			if (!isObservable(obs)) return obs;
+			const inner = obs[OBY_SYMBOLS.SYMBOL_OBSERVABLE_WRITABLE] ?? obs[OBY_SYMBOLS.SYMBOL_OBSERVABLE_READABLE];
+			return inner ? observableFn(inner, false) : memo(() => obs());
+		},
+		isObservable,
+		isStore,
+		resolve,
+		boolean: (v) => memo(() => !!get(v)),
+		if: (when, valueTrue, valueFalse) => memo(() => resolve(get(get(when) ? valueTrue : valueFalse))),
+		ternary: (when, valueTrue, valueFalse) => memo(() => resolve(get(get(when) ? valueTrue : valueFalse))),
+		switch: (when, cases, fallback) =>
+			memo(() => {
+				const v = get(when);
+				for (const c of cases ?? []) if (c.length === 1 || Object.is(c[0], v)) return resolve(get(c.length === 1 ? c[0] : c[1]));
+				return resolve(get(fallback));
+			}),
+		for: (values, fn, fallback) =>
+			memo(() => {
+				const list = get(values) ?? [];
+				return list.length ? list.map((x, i) => resolve(fn(x, i))) : resolve(get(fallback));
+			}),
+		selector: (source) => {
+			const current = memo(() => get(source));
+			return (value) => memo(() => Object.is(current(), value));
+		},
+		tryCatch: (value, catchFn) =>
+			memo(() => {
+				try {
+					return resolve(get(value));
+				} catch (error) {
+					return resolve(catchFn({ error: error instanceof Error ? error : new Error(String(error)), reset: () => {} }));
+				}
+			}),
+		...OBY_SYMBOLS,
+	};
+	// `store(value)`: a reactive proxy over it (its reads are tracked as an
+	// observable's are); a store is its own store.
+	const store = function (value, _options) {
+		if (value === null || typeof value !== "object" || isStore(value)) return value;
+		return reactive(value, () => {});
+	};
+	Object.assign(store, obyStore, {
+		untrack: (v) => unwrap(v),
+		_onRoots: (target, listener) => obyStore.on(target, listener),
+	});
+	obyFns.store = store;
+	// oby's default export is `$`, the observable, which carries oby's other
 	// functions too (`$.store.on`, `$.effect`).
-	const oby = { store: obyStore, $, effect, memo: (f) => f, untrack: (f) => f(), batch: (f) => f(), root: (f) => f(() => {}), default: $ };
-	Object.assign($, { store: obyStore, effect, memo: oby.memo, untrack: oby.untrack, batch: oby.batch, root: oby.root });
+	const oby = { ...obyFns, default: $ };
+	for (const [k, v] of Object.entries(obyFns)) if (k !== "$") $[k] = v;
 
 	// ---------------------------------------------------------------- ipc / native modules
 	const ipcListeners = new Map();
