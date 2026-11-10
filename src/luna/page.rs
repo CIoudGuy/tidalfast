@@ -611,6 +611,7 @@ const PAGE_SHIMS: &[(&str, &str)] = &[
     ("prelude.js", include_str!("js/prelude.js")),
     ("dom.js", include_str!("js/dom.js")),
     ("css.js", include_str!("js/css.js")),
+    ("webdom.js", include_str!("js/webdom.js")),
     ("page.js", include_str!("js/page.js")),
 ];
 

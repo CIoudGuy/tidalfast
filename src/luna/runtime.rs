@@ -63,6 +63,7 @@ const SHIMS: &[(&str, &str)] = &[
     ("node.js", include_str!("js/node.js")),
     ("core.js", include_str!("js/core.js")),
     ("media.js", include_str!("js/media.js")),
+    ("webdom.js", include_str!("js/webdom.js")),
     ("lib.js", include_str!("js/lib.js")),
     ("ml.js", include_str!("js/ml.js")),
 ];
