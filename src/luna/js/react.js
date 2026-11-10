@@ -20,9 +20,19 @@
 	const SUSPENSE = Symbol.for("react.suspense");
 	const PROFILER = Symbol.for("react.profiler");
 	const LAZY = Symbol.for("react.lazy");
+	const ACTIVITY = Symbol.for("react.activity");
+	const MEMO_SENTINEL = Symbol.for("react.memo_cache_sentinel");
 
 	const mkElement = (type, key, ref, props) => ({ $$typeof: ELEMENT, type, key: key == null ? null : String(key), ref: ref ?? null, props });
-	function createElement(type, config, ...children) {
+	const withDefaults = (type, props) => {
+		if (!type || !type.defaultProps) return props;
+		const out = { ...props };
+		for (const k of Object.keys(type.defaultProps)) if (out[k] === undefined) out[k] = type.defaultProps[k];
+		return out;
+	};
+	// React's (type, config, children): further arguments are more children.
+	function createElement(type, config, children) {
+		children = Array.prototype.slice.call(arguments, 2);
 		const props = {};
 		let key = null;
 		let ref = null;
@@ -52,7 +62,8 @@
 		return mkElement(type, key, ref, props);
 	};
 	const isValidElement = (o) => typeof o === "object" && o !== null && (o.$$typeof === ELEMENT || o.$$typeof === TRANSITIONAL);
-	const cloneElement = (el, config, ...children) => {
+	const cloneElement = function (el, config, children) {
+		children = Array.prototype.slice.call(arguments, 2);
 		const props = { ...el.props };
 		let key = el.key;
 		let ref = el.ref;
@@ -82,8 +93,11 @@
 		},
 	};
 	class Component {
-		constructor(props) {
+		constructor(props, context, updater) {
 			this.props = props;
+			this.context = context;
+			this.refs = {};
+			this.updater = updater;
 			this.state = {};
 		}
 		setState(partial, cb) {
@@ -92,13 +106,21 @@
 			this.__root?.invalidate();
 			cb?.();
 		}
-		forceUpdate() {
+		forceUpdate(callback) {
 			this.__root?.invalidate();
+			callback?.();
 		}
 	}
 	Component.prototype.isReactComponent = {};
-	class PureComponent extends Component {}
-	const memo = (type, compare) => ({ $$typeof: MEMO, type, compare });
+	class PureComponent extends Component {
+		constructor(props, context, updater) {
+			super(props, context, updater);
+		}
+	}
+	PureComponent.prototype.isPureReactComponent = true;
+	const memo = (type, compare) => ({ $$typeof: MEMO, type, compare: compare === undefined ? null : compare });
+	// A memo's element renders its inner component with the inner one's defaults.
+	const unmemo = (node, props) => mkElement(node.type.type, node.key, node.ref, withDefaults(node.type.type, props));
 	const forwardRef = (render) => ({ $$typeof: FORWARD, render });
 	const createContext = (defaultValue) => {
 		const ctx = { $$typeof: CONTEXT, _currentValue: defaultValue, _default: defaultValue };
@@ -161,7 +183,7 @@
 	const useContext = (ctx) => (ctx?._consumer ?? ctx)?._currentValue;
 	let idSeq = 0;
 	const useId = () => hookSlot(() => ({ id: `:l${idSeq++}:` })).id;
-	const useSyncExternalStore = (subscribe, getSnapshot) => {
+	const useSyncExternalStore = (subscribe, getSnapshot, getServerSnapshot) => {
 		const root = frame.root;
 		const slot = hookSlot(() => ({ unsub: undefined }));
 		if (slot.unsub === undefined) {
@@ -176,11 +198,68 @@
 		return getSnapshot();
 	};
 	const useTransition = () => [false, (fn) => fn()];
-	const useDeferredValue = (v) => v;
-	const useImperativeHandle = () => {};
+	const useDeferredValue = (value, initialValue) => value;
+	// The ref gets what `create` returns once the component is drawn (a
+	// callback ref is called with it), and null when it goes.
+	const useImperativeHandle = (ref, create, deps) =>
+		useEffect(
+			() => {
+				if (ref === null || ref === undefined) return;
+				const handle = create();
+				if (typeof ref === "function") {
+					ref(handle);
+					return () => ref(null);
+				}
+				ref.current = handle;
+				return () => (ref.current = null);
+			},
+			deps === undefined || deps === null ? undefined : [...deps, ref],
+		);
 	const useDebugValue = () => {};
-	const useOptimistic = (v) => [v, () => {}];
-	const useActionState = (fn, init) => [init, () => {}, false];
+	// The value shown until the passed-through value changes; `add` shows
+	// `reducer(shown, action)` (or the action itself) at once.
+	const useOptimistic = (passthrough, reducer) => {
+		const root = frame.root;
+		const slot = hookSlot(() => ({ base: passthrough, shown: passthrough }));
+		if (!Object.is(slot.base, passthrough)) slot.base = slot.shown = passthrough;
+		slot.add ??= (action) => {
+			slot.shown = typeof reducer === "function" ? reducer(slot.shown, action) : action;
+			root.invalidate();
+		};
+		return [slot.shown, slot.add];
+	};
+	// [state, dispatch, isPending]: dispatch(payload) runs
+	// action(previousState, payload), awaited in order, and keeps its result.
+	const useActionState = (action, initialState, permalink) => {
+		const root = frame.root;
+		const slot = hookSlot(() => ({ state: initialState, pending: 0, chain: Promise.resolve() }));
+		slot.action = action;
+		slot.dispatch ??= (payload) => {
+			slot.pending++;
+			root.invalidate();
+			slot.chain = slot.chain
+				.then(() => slot.action(slot.state, payload))
+				.then(
+					(next) => {
+						slot.state = next;
+					},
+					(err) => L.reportError?.(err),
+				)
+				.finally(() => {
+					slot.pending--;
+					root.invalidate();
+				});
+		};
+		return [slot.state, slot.dispatch, slot.pending > 0];
+	};
+	// React Compiler's memo cache: one array per component, kept across
+	// renders, its slots empty (the sentinel) at first.
+	const useMemoCache = (size) => hookSlot(() => new Array(size).fill(MEMO_SENTINEL));
+	// Outside server components React's `cache` memoises nothing.
+	const cache = (fn) =>
+		function () {
+			return fn.apply(this, arguments);
+		};
 	const useEffectEvent = (fn) => fn;
 	const use = (v) => (v && v.$$typeof === CONTEXT ? useContext(v) : v);
 
@@ -557,6 +636,8 @@
 			if (!isValidElement(node)) return [];
 			const { type, props } = node;
 			if (type === FRAGMENT || type === STRICT || type === SUSPENSE || type === PROFILER) return this.renderChildren(props.children, path);
+			// <Activity mode="hidden"> draws nothing of its children.
+			if (type === ACTIVITY) return props.mode === "hidden" ? [] : this.renderChildren(props.children, path);
 			if (typeof type === "string") return this.renderHost(type, props ?? {}, path);
 			if (type && type.__luna) return this.guard(type, props, path, () => this.renderLuna(type.__luna, props ?? {}, path, type.displayName));
 			if (type && type.$$typeof === PROVIDER) {
@@ -570,7 +651,7 @@
 				}
 			}
 			if (type && type.$$typeof === CONTEXT && type._consumer) return this.renderNode(props.children?.(type._consumer._currentValue), `${path}.c`);
-			if (type && type.$$typeof === MEMO) return this.renderNode(mkElement(type.type, node.key, node.ref, props), path);
+			if (type && type.$$typeof === MEMO) return this.renderNode(unmemo(node, props), path);
 			if (type && type.$$typeof === FORWARD) return this.guard(type, props, path, () => this.renderNode(this.callComponent(type.render, props, path, node.ref), `${path}.0`));
 			if (type && type.$$typeof === LAZY) {
 				if (type._resolved) return this.renderNode(mkElement(type._resolved, node.key, node.ref, props), path);
@@ -611,7 +692,7 @@
 			// Anything else (a foreign wrapper object, a render-object): use
 			// its render/type, or fall back to the children it was given.
 			if (type && typeof type.render === "function") return this.guard(type, props, path, () => this.renderNode(this.callComponent(type.render, props, path, node.ref), `${path}.0`));
-			if (type && type.type) return this.renderNode(mkElement(type.type, node.key, node.ref, props), path);
+			if (type && type.type) return this.renderNode(unmemo(node, props), path);
 			return this.renderChildren(props?.children, path);
 		}
 		// ---- plain elements
@@ -1074,6 +1155,7 @@
 			if (typeof node?.then === "function" || !isValidElement(node)) return [];
 			const { type, props } = node;
 			if (type === FRAGMENT || type === STRICT || type === SUSPENSE || type === PROFILER) return this.build(props.children, path, svg);
+			if (type === ACTIVITY) return props.mode === "hidden" ? [] : this.build(props.children, path, svg);
 			if (typeof type === "string") return [this.host(node, path, svg)];
 			if (type && type.$$typeof === PROVIDER) {
 				const ctx = type._context;
@@ -1086,7 +1168,7 @@
 				}
 			}
 			if (type && type.$$typeof === CONTEXT && type._consumer) return this.build(props.children?.(type._consumer._currentValue), `${path}.c`, svg);
-			if (type && type.$$typeof === MEMO) return this.build(mkElement(type.type, node.key, node.ref, props), path, svg);
+			if (type && type.$$typeof === MEMO) return this.build(unmemo(node, props), path, svg);
 			if (type && type.$$typeof === FORWARD) return this.build(this.callComponent(type.render, props, path, node.ref), `${path}.0`, svg);
 			if (typeof type === "function") {
 				if (type.prototype && type.prototype.isReactComponent) {
@@ -1229,13 +1311,26 @@
 		useEffectEvent,
 		use,
 		startTransition: (fn) => fn(),
+		Activity: ACTIVITY,
+		cache,
+		cacheSignal: () => null,
+		unstable_useCacheRefresh: () => useCallback(() => {}, []),
+		__COMPILER_RUNTIME: { c: (size) => useMemoCache(size) },
 		version: "19.0.0-luna",
+	};
+	// React's shared internals, read by libraries bundled with their own
+	// React pieces: `H` the hooks (they throw outside a component's body).
+	React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE = {
+		H: { readContext: (ctx) => useContext(ctx), use: (v) => use(v), useActionState, useCacheRefresh: () => () => {}, useCallback, useContext, useDebugValue, useDeferredValue, useEffect, useEffectEvent, useFormState: useActionState, useHostTransitionStatus: () => null, useId, useImperativeHandle, useInsertionEffect: useEffect, useLayoutEffect: useEffect, useMemo, useMemoCache, useOptimistic, useReducer, useRef, useState, useSyncExternalStore, useTransition },
+		A: null,
+		T: null,
+		S: (transition, returnValue) => void [transition, returnValue],
 	};
 	React.default = React;
 	const jsxRuntime = { jsx, jsxs: jsx, jsxDEV: jsx, Fragment: FRAGMENT };
 	jsxRuntime.default = jsxRuntime;
 	const isNode = (c) => !!c && typeof c === "object" && typeof c.appendChild === "function";
-	const createRoot = (container) => {
+	const createRoot = (container, options) => {
 		// Without a DOM container (settings pages) there is nothing to draw.
 		if (!isNode(container)) return { render() {}, unmount() {} };
 		const root = new DomRoot(container);

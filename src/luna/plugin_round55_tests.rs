@@ -168,3 +168,60 @@ R.done = true;
     assert_eq!(r["unwrap"], "false|{\"nested\":{\"y\":3}}", "{r}");
     assert_eq!(r["disposed"], "1", "{r}");
 }
+
+/// React as TIDAL's (19): createElement, cloneElement, the class
+/// components and the hooks take React's arguments; useImperativeHandle
+/// hands the ref its handle, useActionState runs the action with the last
+/// state, the compiler runtime's cache keeps its slots, `<Activity
+/// mode="hidden">` draws nothing, memo's compare is null by default and
+/// PureComponent is marked pure.
+#[test]
+fn react_is_reacts_19_surface() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const React = luna.core.modules.react;
+const { createRoot } = luna.core.modules["react-dom/client"];
+const h = React.createElement;
+const tick = () => new Promise((res) => setTimeout(res, 20));
+R.arity = [h.length, React.cloneElement.length, React.Component.length, React.PureComponent.length, React.useImperativeHandle.length, React.useSyncExternalStore.length, React.useActionState.length, React.useDeferredValue.length, React.useOptimistic.length, createRoot.length, React.Component.prototype.forceUpdate.length].join(",");
+R.members = [typeof React.cache, React.cacheSignal(), typeof React.Activity, typeof React.__COMPILER_RUNTIME.c, typeof React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE.H.useState, React.PureComponent.prototype.isPureReactComponent, React.memo(() => null).compare].join(",");
+R.children = h("i", null, "a", "b").props.children.join("");
+const ref = React.createRef();
+let act;
+let compiled;
+const Child = React.forwardRef((props, r) => {
+	React.useImperativeHandle(r, () => ({ hello: () => "hi" }), []);
+	return h("b", null, "child");
+});
+const App = () => {
+	const [state, dispatch] = React.useActionState(async (prev, n) => prev + n, 1);
+	act = dispatch;
+	const c = React.__COMPILER_RUNTIME.c(1);
+	if (c[0] === Symbol.for("react.memo_cache_sentinel")) c[0] = {};
+	compiled ??= c[0];
+	R.sameCache = compiled === c[0];
+	return h("div", null, h(Child, { ref }), h("span", null, String(state)), h(React.Activity, { mode: "hidden" }, h("u", null, "hidden")));
+};
+const host = document.createElement("div");
+document.body.appendChild(host);
+createRoot(host).render(h(App));
+await tick();
+R.handle = ref.current?.hello?.();
+act(2);
+await tick();
+await tick();
+R.html = host.innerHTML;
+R.done = true;
+"#,
+    );
+    assert_eq!(r["arity"], "3,3,3,3,3,3,3,2,2,2,1", "{r}");
+    assert_eq!(
+        r["members"], "function,,symbol,function,function,true,",
+        "{r}"
+    );
+    assert_eq!(r["children"], "ab", "{r}");
+    assert_eq!(r["handle"], "hi", "{r}");
+    assert_eq!(r["sameCache"], true, "{r}");
+    assert_eq!(r["html"], "<div><b>child</b><span>3</span></div>", "{r}");
+}
