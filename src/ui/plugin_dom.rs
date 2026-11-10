@@ -931,6 +931,7 @@ pub fn end_frame(ctx: &egui::Context) {
         next.sidebar.collection = None;
         next.sidebar.playing = None;
         next.sidebar.heading = None;
+        next.sidebar.header = [None; 2];
         next.sidebar.feed_counter = None;
         next.player = None;
         next.now_playing = None;

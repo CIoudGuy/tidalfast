@@ -2546,28 +2546,37 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     // TIDAL's sidebar: the mark and the collapse arrow, the navigation
     // group, then "All playlists" and the account's playlists.
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
-    theme::logo(
-        ui,
-        pos2(head.left() + 36.0, head.top() + 30.0),
-        24.0,
-        palette.text,
-    );
+    let mark = pos2(head.left() + 36.0, head.top() + 30.0);
+    // A part a plugin hid paints nothing (its anchors are TIDAL's
+    // `sidebar-logo` and `sidebar-collapse`, the header's).
+    use crate::luna::dom_anchors::keys::{SIDEBAR_COLLAPSE, SIDEBAR_LOGO};
+    if !super::plugin_dom::hidden(SIDEBAR_LOGO) {
+        theme::logo(ui, mark, 24.0, palette.text);
+    }
     let collapse = Rect::from_min_size(
         pos2(head.right() - 28.0 - 6.0, head.top() + 22.0 - 6.0),
         Vec2::splat(28.0),
     );
-    if sidebar_icon_button(
-        ui,
-        &palette,
-        collapse,
-        Icon::ArrowLeftToLine,
-        super::keys::platform_shortcut(
-            &gettext(locale, "Hide sidebar (Ctrl+B)"),
-            &gettext(locale, "Hide sidebar (Cmd+B)"),
-        ),
-        None,
-    )
-    .clicked()
+    // The header's mark and arrow (the arrow's 16-point icon centred in
+    // its button) for TIDAL's sidebar header anchors.
+    let header = [
+        super::plugin_dom::rect(Rect::from_center_size(mark, Vec2::splat(24.0))),
+        super::plugin_dom::rect(Rect::from_center_size(collapse.center(), Vec2::splat(16.0))),
+    ];
+    super::plugin_dom::note(|f| f.sidebar.header = header);
+    if !super::plugin_dom::hidden(SIDEBAR_COLLAPSE)
+        && sidebar_icon_button(
+            ui,
+            &palette,
+            collapse,
+            Icon::ArrowLeftToLine,
+            super::keys::platform_shortcut(
+                &gettext(locale, "Hide sidebar (Ctrl+B)"),
+                &gettext(locale, "Hide sidebar (Cmd+B)"),
+            ),
+            None,
+        )
+        .clicked()
     {
         app.actions.push(Action::ToggleSidebar);
     }

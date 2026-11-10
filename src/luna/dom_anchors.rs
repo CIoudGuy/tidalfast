@@ -30,6 +30,12 @@ pub mod keys {
     pub const SIDEBAR: &str = "sidebar";
     /// `aside#sidebar[aria-label="Navigation sidebar"]` inside the wrapper.
     pub const SIDEBAR_NAV: &str = "sidebar-nav";
+    /// The aside's header (`div._header_82e98d0`), its mark
+    /// (`button[data-test=sidebar-logo]`) and its collapse arrow
+    /// (`button[data-test=sidebar-collapse]`).
+    pub const SIDEBAR_HEADER: &str = "sidebar-header";
+    pub const SIDEBAR_LOGO: &str = "sidebar-logo";
+    pub const SIDEBAR_COLLAPSE: &str = "sidebar-collapse";
     pub const SIDEBAR_CONTENT: &str = "sidebar-content";
     pub const MAIN: &str = "main";
     /// TIDAL 2.46.0's `div._contentArea_cf918f9` in the content row,
@@ -2010,6 +2016,8 @@ pub struct Sidebar {
     pub playing: Option<usize>,
     /// The "All playlists" heading's box.
     pub heading: Option<Rect>,
+    /// The header's mark and collapse arrow, as drawn.
+    pub header: [Option<Rect>; 2],
     /// The Feed row's counter while some activity is unseen.
     pub feed_counter: Option<FeedCounter>,
     /// The Collection submenu's pages, there whether it is open or not.
@@ -3389,6 +3397,57 @@ const PLAY_QUEUE_WIDTH: f32 = crate::ui::theme_layout::QUEUE_WRAPPER_WIDTH;
 
 /// The sidebar; `docked_view`: the docked now-playing view is open, which
 /// TIDAL 2.46.0 marks on the wrapper (`_nowPlayingVisible_03bf437`).
+/// The sidebar's header as TIDAL 2.47.0 has it (captured), the aside's
+/// first child: `div._header_82e98d0 > div._logoWrapper_0d415bd >
+/// button._logoButton_50502fc[data-test=sidebar-logo] > span._versionBadge_,
+/// svg._expandIcon_`, then `button._collapseButton_1c3c5e5
+/// [data-test=sidebar-collapse] > svg`, with the mark's and the arrow's
+/// boxes as drawn.
+fn sidebar_header(out: &mut Vec<HostNode>, side: &Sidebar) {
+    use keys::*;
+    let [logo, collapse] = side.header;
+    let span = [logo, collapse].into_iter().flatten().reduce(union);
+    out.push(
+        el(SIDEBAR_HEADER, Some(SIDEBAR_NAV), "div")
+            .class("_header_82e98d0")
+            .at(span),
+    );
+    let part = |name: &str| format!("{SIDEBAR_HEADER}:{name}");
+    out.push(
+        el(part("logo-wrapper"), Some(SIDEBAR_HEADER), "div")
+            .class("_logoWrapper_0d415bd")
+            .at(logo),
+    );
+    out.push(
+        el(SIDEBAR_LOGO, Some(&part("logo-wrapper")), "button")
+            .class("_logoButton_50502fc")
+            .test("sidebar-logo")
+            .attr("type", "button")
+            .at(logo),
+    );
+    out.push(
+        el(part("badge"), Some(SIDEBAR_LOGO), "span")
+            .class("_versionBadge_9689d63 _typeProd_485d2e8")
+            .at(logo),
+    );
+    out.push(
+        el(part("expand-icon"), Some(SIDEBAR_LOGO), "svg")
+            .class("_icon_77f3f89 _expandIcon_66ba3b9"),
+    );
+    out.push(
+        el(SIDEBAR_COLLAPSE, Some(SIDEBAR_HEADER), "button")
+            .class("_collapseButton_1c3c5e5")
+            .test("sidebar-collapse")
+            .attr("type", "button")
+            .at(collapse),
+    );
+    out.push(
+        el(part("collapse-icon"), Some(SIDEBAR_COLLAPSE), "svg")
+            .class("_icon_77f3f89")
+            .at(collapse),
+    );
+}
+
 pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
     use keys::*;
     // TIDAL's wrapper and the navigation `aside` in it are two elements:
@@ -3423,6 +3482,7 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
             .attr("aria-label", "Navigation sidebar")
             .at(side.rect),
     );
+    sidebar_header(out, side);
     // TIDAL's box round the navigation rows, `div#sidebar-content.
     // _fixedNavigation_00842ee` (Tidal TUI labels it `Tabs` at its corner;
     // the cotton candy family's `[class="_fixedNavigation_00842ee"] {
@@ -7872,6 +7932,10 @@ pub fn sample_frame() -> Frame {
             row_text: Vec::new(),
             playing: None,
             heading: None,
+            header: [
+                Some([24.0, 48.0, 24.0, 24.0]),
+                Some([212.0, 52.0, 16.0, 16.0]),
+            ],
             feed_counter: None,
             submenu: Vec::new(),
             submenu_rect: None,

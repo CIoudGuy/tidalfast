@@ -31,6 +31,12 @@ player progress-bar = div.fillingBlock
 player progress-wrapper = div.knob div.fillingBlock div.interactionLayer -div.toolTip
 player progress-range = div.fillingBlock
 
+# The sidebar's header (TIDAL: any view).
+player sidebar-nav = div.header div#sidebar-content div.listSection +div
+player sidebar-header = div.logoWrapper button[sidebar-collapse]
+player sidebar-header:logo-wrapper = button[sidebar-logo]
+player sidebar-logo = span.versionBadge svg.expandIcon
+
 # The now-playing view, docked and open (TIDAL: now playing).
 docked now-playing = div.background header.header div.content
 docked now-playing-background = div.rotator div.scrim
