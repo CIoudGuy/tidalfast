@@ -1170,6 +1170,9 @@ fn header_title_markup(page_id: Option<&str>) -> Option<(&'static str, &'static 
 
 /// TIDAL 2.47.0's box round an album's or playlist's header box and its
 /// controls.
+/// TIDAL 2.47.0's header container's top padding above the header box.
+const HEADER_PAD_TOP: f32 = 24.0;
+
 fn header_container_class(page_id: Option<&str>) -> Option<&'static str> {
     match page_id {
         Some("album") => Some("_headerContainer_e0cf17f"),
@@ -4146,6 +4149,16 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     // `_headerContainer_2aeeef7`): the Cotton Candy Nights family nests
     // its caption colours in it (`[class^="_headerContainer_e0cf17f"] {
     // [data-wave-color="textDefault"] { color } }`).
+    // TIDAL 2.47.0's header box (`_dataContainer_`) holds the art and the
+    // details box, as tall as the art (1264 by 240 at 1600 by 900), and the
+    // header container that box and the controls under its 24 points of top
+    // padding (1264 by 360), the space the native header leaves above the
+    // art too.
+    let in_container = header_container_class(page.page_id.as_deref()).is_some();
+    let data_rect = match (page.data, page.hero.filter(|_| in_container)) {
+        (Some(data), Some(hero)) => Some(union(data, hero)),
+        (data, hero) => data.or(hero),
+    };
     let header_box = header_container_class(page.page_id.as_deref())
         .filter(|_| has_data || has_controls)
         .map(|class| {
@@ -4154,7 +4167,11 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 .flatten()
                 .filter_map(|b| b.rect)
                 .chain(page.actions.iter().filter_map(|a| a.rect))
-                .chain(page.data);
+                .chain(data_rect)
+                .chain(
+                    page.hero
+                        .map(|[x, y, w, _]| [x, y - HEADER_PAD_TOP, w, HEADER_PAD_TOP]),
+                );
             let rect = around(&mut rects);
             let parent = if header_module {
                 for n in out.iter_mut().filter(|n| {
@@ -4277,7 +4294,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     if has_data {
         let mut data = el(PAGE_DATA, Some(header_parent), "div")
             .class(&page_data_class(page.page_id.as_deref()))
-            .at(page.data);
+            .at(data_rect);
         // A playlist's header box is `[data-test=header-background]` in
         // TIDAL 2.46.0 (the cotton candy family nests its playlist title
         // rules in it).
@@ -4291,10 +4308,23 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     // [data-wave-color="textDefault"] { transform: translateY(-.4em) } }`
     // and `._title_c9bc1b1 { font-size: 30px }` are for it.
     if let (Some((detail, class)), Some(title)) = (header_title, &page.title) {
+        // TIDAL's details box is as wide as its widest line and holds the
+        // title, the byline and the meta line (161 by 144 on an album).
+        let words = page
+            .title_rect
+            .into_iter()
+            .chain(page.byline_picture.as_ref().map(|b| b.0))
+            .chain(page.meta.iter().flat_map(|m| {
+                // The meta line's height; its width is its words'.
+                let line = m.rect.map(|[x, y, _, h]| [x, y, 0.0, h]);
+                line.into_iter()
+                    .chain(m.words)
+                    .chain(m.badge.as_ref().and_then(|b| b.rect))
+            }));
         out.push(
             el(keys::PAGE_DETAIL, Some(PAGE_DATA), "div")
                 .class(detail)
-                .at(page.detail.or(page.title_rect)),
+                .at(page.detail.or_else(|| words.reduce(union))),
         );
         out.push(
             el(PAGE_TITLE, Some(keys::PAGE_DETAIL), "h2")
@@ -4448,7 +4478,11 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 .class("_coverArt_88c4d74")
                 .class("_coverArt_68a3984")
         } else {
-            art_box.class("_coverArt_79d862c")
+            // TIDAL 2.47.0's classes on an album's art (captured).
+            art_box
+                .class("tidal-ui__geometry")
+                .class("css-szds1q")
+                .class("_coverArt_79d862c")
         };
         out.push(art_box);
         if page.hero_radio {
@@ -8802,14 +8836,11 @@ mod tests {
         }
     }
 
-    /// The trees the fixture's scenes are of.
-    fn fixture_scene(scene: &str) -> HostTree {
+    /// An album's or a playlist's page with its header, as the fixture's
+    /// scenes have it.
+    fn fixture_page(page_id: &str) -> Page {
         let r = |x: f32, y: f32, w: f32, h: f32| Some([x, y, w, h]);
-        let mut frame = sample_frame();
-        if let Some(np) = frame.now_playing.as_mut() {
-            np.video = true;
-        }
-        let header = |page_id: &str| Page {
+        Page {
             rect: r(240.0, 86.0, 1360.0, 726.0),
             page_id: Some(page_id.into()),
             title: Some("Title".into()),
@@ -8833,7 +8864,16 @@ mod tests {
                 label: "Shuffle".into(),
             }),
             ..Page::default()
-        };
+        }
+    }
+
+    /// The trees the fixture's scenes are of.
+    fn fixture_scene(scene: &str) -> HostTree {
+        let mut frame = sample_frame();
+        if let Some(np) = frame.now_playing.as_mut() {
+            np.video = true;
+        }
+        let header = fixture_page;
         match scene {
             "player" | "docked" => {}
             "closed" => frame.now_playing = None,
@@ -8841,6 +8881,30 @@ mod tests {
             other => panic!("no scene {other}"),
         }
         build(&frame)
+    }
+
+    /// An album's header boxes are TIDAL 2.47.0's (1600 by 900): the header
+    /// box as tall as the art and from it to the page's edge, the details
+    /// box round the title and the meta line, as wide as the title, the
+    /// container round them and the controls under TIDAL's top padding.
+    #[test]
+    fn the_album_headers_anchors_have_tidals_boxes() {
+        let mut frame = sample_frame();
+        let mut page = fixture_page("album");
+        page.data = Some([560.0, 158.0, 992.0, 144.0]);
+        page.detail = None;
+        page.meta.as_mut().unwrap().rect = Some([560.0, 280.0, 992.0, 22.0]);
+        frame.page = Some(page);
+        let tree = build(&frame);
+        let rect = |key: &str| find(&tree, key).rect.unwrap();
+        assert_eq!(rect(keys::PAGE_DATA), [288.0, 110.0, 1264.0, 240.0]);
+        assert_eq!(rect(keys::PAGE_DETAIL), [560.0, 158.0, 161.0, 144.0]);
+        assert_eq!(rect(keys::PAGE_HEADER_BOX), [288.0, 86.0, 1264.0, 360.0]);
+        let art = find(&tree, keys::HERO_COVER_ART);
+        assert_eq!(
+            attr(art, "class"),
+            Some("tidal-ui__geometry css-szds1q _coverArt_79d862c")
+        );
     }
 
     /// The anchor tree has TIDAL 2.47.0's children, in TIDAL's order, where
