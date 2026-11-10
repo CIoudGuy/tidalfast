@@ -225,3 +225,49 @@ R.done = true;
     assert_eq!(r["sameCache"], true, "{r}");
     assert_eq!(r["html"], "<div><b>child</b><span>3</span></div>", "{r}");
 }
+
+/// @luna/ui's components are React.memo objects as TIDAL's are
+/// (LunaSelectItem a forwardRef), and a plugin's Settings built from them
+/// still renders: a memo'd switch and a select with forwardRef items.
+#[test]
+fn luna_ui_components_are_memo_objects() {
+    let (r, ..) = run(
+        "Compat",
+        r##"
+const ui = luna.core.modules["@luna/ui"];
+const memo = Symbol.for("react.memo");
+R.kinds = ["LunaSettings", "LunaSwitchSetting", "LunaTextSetting", "LunaSelectSetting", "LunaButtonSetting", "LunaTrashButton", "LunaTitle", "LunaLink", "LunaStack"].map((k) => typeof ui[k] === "object" && ui[k].$$typeof === memo && typeof ui[k].type === "function" && ui[k].type.length === 1 && ui[k].compare === null).join(",");
+R.item = [typeof ui.LunaSelectItem, ui.LunaSelectItem.$$typeof === Symbol.for("react.forward_ref"), typeof ui.LunaSelectItem.render].join(",");
+R.functions = [typeof ui.Page, typeof ui.SpinningButton, typeof ui.confirm, ui.confirm.length].join(",");
+const t = ui.lunaMuiTheme;
+R.theme = [t.alpha("#ff0000", 0.5), t.alpha("rgb(1, 2, 3)", 0.2), t.darken("#808080", 0.5), t.lighten("rgb(0, 0, 0)", 0.5), t.darken("hsl(10, 20%, 40%)", 0.5), t.containerQueries.up("sm"), t.containerQueries("side").down("md"), t.containerQueries.between("sm", "md"), JSON.stringify(t.unstable_sx({ color: "red" })), t.motion.reducedMotion, t.breakpoints.internal_mediaKeys[1]];
+R.source = t.toRuntimeSource().startsWith("import { unstable_createBreakpoints as createBreakpoints, createTransitions } from '@mui/material/styles';");
+R.done = true;
+"##,
+    );
+    assert_eq!(
+        r["kinds"], "true,true,true,true,true,true,true,true,true",
+        "{r}"
+    );
+    assert_eq!(r["item"], "object,true,function", "{r}");
+    assert_eq!(r["functions"], "function,function,function,1", "{r}");
+    // TIDAL's own answers to the same calls.
+    assert_eq!(
+        r["theme"],
+        json!([
+            "rgba(255, 0, 0, 0.5)",
+            "rgba(1, 2, 3, 0.2)",
+            "rgb(64, 64, 64)",
+            "rgb(127, 127, 127)",
+            "hsl(10, 20%, 20%)",
+            "@container (min-width:600px)",
+            "@container side (max-width:899.95px)",
+            "@container (min-width:600px) and (max-width:899.95px)",
+            "{\"color\":\"red\"}",
+            "never",
+            "@media (min-width:600px)"
+        ]),
+        "{r}"
+    );
+    assert_eq!(r["source"], true, "{r}");
+}

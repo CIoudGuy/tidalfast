@@ -11,6 +11,9 @@
 		C.displayName = name;
 		return C;
 	};
+	// As TidaLuna's: React.memo components (LunaSelectItem a forwardRef);
+	// the renderer unwraps them to the marker inside.
+	const memoMark = (name, kind) => React.memo(mark(name, kind));
 	// A marker that also supplies default props (a label for icon buttons).
 	const markWith = (name, kind, defaults) => {
 		const C = mark(name, kind);
@@ -121,6 +124,73 @@
 				return i === 0 ? `@media (min-width:${val(keys[1])}px)` : `@media (max-width:${val(k) - 0.05}px), (min-width:${val(keys[i + 1] ?? k)}px)`;
 			},
 		};
+		breakpoints.internal_mediaKeys = keys.map((k) => breakpoints.up(k));
+		// MUI's container queries: `theme.containerQueries(name).up("sm")`,
+		// or unnamed through its own up/down/between/only/not.
+		const containerQueriesOf = (name) => {
+			const toContainer = (q) => q.replace(/^@media ?/, name ? `@container ${name} ` : "@container ");
+			return Object.fromEntries(["up", "down", "between", "only", "not"].map((m) => [m, (...a) => toContainer(breakpoints[m](...a))]));
+		};
+		const containerQueries = Object.assign((name) => containerQueriesOf(name), containerQueriesOf(""));
+		// MUI's colour manipulators (`theme.alpha`, `lighten`, `darken`).
+		const decompose = (c) => {
+			c = String(c).trim();
+			if (c[0] === "#") {
+				const h = c.slice(1);
+				const parts = h.length <= 4 ? [...h].map((x) => x + x) : h.match(/.{2}/g);
+				const v = parts.map((x, i) => (i < 3 ? parseInt(x, 16) : Math.round((parseInt(x, 16) / 255) * 1000) / 1000));
+				return { type: v.length === 4 ? "rgba" : "rgb", values: v };
+			}
+			const m = c.match(/^(rgba?|hsla?|color)\((.*)\)$/);
+			if (!m) throw new Error(`MUI: Unsupported \`${c}\` color.`);
+			return { type: m[1], values: m[2].split(/[\s,/]+/).filter(Boolean).map((x) => parseFloat(x)) };
+		};
+		const recompose = ({ type, values }) => {
+			let v = values;
+			if (type.startsWith("rgb")) v = v.map((n, i) => (i < 3 ? parseInt(n, 10) : n));
+			else if (type.startsWith("hsl")) v = v.map((n, i) => (i === 1 || i === 2 ? `${n}%` : n));
+			return `${type}(${v.join(", ")})`;
+		};
+		const clamp01 = (n) => Math.min(Math.max(Number(n), 0), 1);
+		const muiAlpha = (color, value) => {
+			const c = decompose(color);
+			if (c.type === "rgb" || c.type === "hsl") c.type += "a";
+			c.values[3] = clamp01(value);
+			return recompose(c);
+		};
+		const muiDarken = (color, k) => {
+			const c = decompose(color);
+			k = clamp01(k);
+			if (c.type.startsWith("hsl")) c.values[2] *= 1 - k;
+			else for (let i = 0; i < 3; i++) c.values[i] *= 1 - k;
+			return recompose(c);
+		};
+		const muiLighten = (color, k) => {
+			const c = decompose(color);
+			k = clamp01(k);
+			if (c.type.startsWith("hsl")) c.values[2] += (100 - c.values[2]) * k;
+			else for (let i = 0; i < 3; i++) c.values[i] += (255 - c.values[i]) * k;
+			return recompose(c);
+		};
+		// MUI's `toRuntimeSource`: the theme as module source, without its
+		// functions and its unstable_/internal_ fields.
+		const toRuntimeSource = function () {
+			const plain = (o) => {
+				if (Array.isArray(o)) return o.filter((x) => typeof x !== "function").map(plain);
+				if (o === null || typeof o !== "object") return o;
+				const out = {};
+				for (const [k, v] of Object.entries(o)) if (typeof v !== "function" && v !== undefined && !k.startsWith("unstable_") && !k.startsWith("internal_")) out[k] = plain(v);
+				return out;
+			};
+			return `import { unstable_createBreakpoints as createBreakpoints, createTransitions } from '@mui/material/styles';
+
+const theme = ${JSON.stringify(plain(this ?? theme), null, 2)};
+
+theme.breakpoints = createBreakpoints(theme.breakpoints || {});
+theme.transitions = createTransitions(theme.transitions || {});
+
+export default theme;`;
+		};
 		const shadow = (a, b, c) => `0px ${a}px ${b}px ${c < 0 ? c : 0}px rgba(0,0,0,0.2),0px ${a}px ${a * 2}px 0px rgba(0,0,0,0.14),0px 1px ${a + 2}px 0px rgba(0,0,0,0.12)`;
 		const shadows = ["none", ...Array.from({ length: 24 }, (_, i) => shadow(Math.ceil((i + 1) / 2), i + 2, -1))];
 		const duration = { shortest: 150, shorter: 200, short: 250, standard: 300, complex: 375, enteringScreen: 225, leavingScreen: 195 };
@@ -154,7 +224,15 @@
 			zIndex: { mobileStepper: 1000, fab: 1050, speedDial: 1050, appBar: 1100, drawer: 1200, modal: 1300, snackbar: 1400, tooltip: 1500 },
 			applyStyles: (mode, styles) => (mode === theme.palette.mode ? styles : {}),
 			unstable_sxConfig: {},
-			unstable_sx: () => ({}),
+			// MUI's sx resolver: function values get the theme.
+			unstable_sx: (styles) => (typeof styles === "function" ? styles(theme) : Object.fromEntries(Object.entries(styles ?? {}).map(([k, v]) => [k, typeof v === "function" ? v(theme) : v]))),
+			internal_cache: {},
+			motion: { reducedMotion: "never" },
+			containerQueries,
+			toRuntimeSource,
+			alpha: (color, value) => muiAlpha(color, value),
+			lighten: (color, k) => muiLighten(color, k),
+			darken: (color, k) => muiDarken(color, k),
 			vars: undefined,
 		};
 		// Luna's overrides, as the settings page sets them.
@@ -181,26 +259,26 @@
 		return theme;
 	};
 	const ui = {
-		LunaSettings: mark("LunaSettings", "group"),
-		LunaStack: mark("LunaStack", "group"),
-		LunaSetting: mark("LunaSetting", "setting"),
-		LunaSwitchSetting: mark("LunaSwitchSetting", "switch"),
-		LunaSwitch: mark("LunaSwitch", "switch"),
-		LunaNumberSetting: mark("LunaNumberSetting", "number"),
-		LunaNumber: mark("LunaNumber", "number"),
-		LunaTextSetting: mark("LunaTextSetting", "text"),
-		LunaSecureTextSetting: mark("LunaSecureTextSetting", "secure"),
-		LunaSecureText: mark("LunaSecureText", "secure"),
-		LunaSelectSetting: mark("LunaSelectSetting", "select"),
-		LunaSelectItem: mark("LunaSelectItem", "item"),
-		LunaButtonSetting: mark("LunaButtonSetting", "button"),
-		LunaButton: mark("LunaButton", "button"),
+		LunaSettings: memoMark("LunaSettings", "group"),
+		LunaStack: memoMark("LunaStack", "group"),
+		LunaSetting: memoMark("LunaSetting", "setting"),
+		LunaSwitchSetting: memoMark("LunaSwitchSetting", "switch"),
+		LunaSwitch: memoMark("LunaSwitch", "switch"),
+		LunaNumberSetting: memoMark("LunaNumberSetting", "number"),
+		LunaNumber: memoMark("LunaNumber", "number"),
+		LunaTextSetting: memoMark("LunaTextSetting", "text"),
+		LunaSecureTextSetting: memoMark("LunaSecureTextSetting", "secure"),
+		LunaSecureText: memoMark("LunaSecureText", "secure"),
+		LunaSelectSetting: memoMark("LunaSelectSetting", "select"),
+		LunaSelectItem: React.forwardRef(mark("LunaSelectItem", "item")),
+		LunaButtonSetting: memoMark("LunaButtonSetting", "button"),
+		LunaButton: memoMark("LunaButton", "button"),
 		SpinningButton: markWith("SpinningButton", "button", { defaultLabel: "Refresh" }),
-		LunaTrashButton: markWith("LunaTrashButton", "button", { defaultLabel: "Delete" }),
-		LunaLink: mark("LunaLink", "link"),
-		LunaTitle: mark("LunaTitle", "title"),
+		LunaTrashButton: React.memo(markWith("LunaTrashButton", "button", { defaultLabel: "Delete" })),
+		LunaLink: memoMark("LunaLink", "link"),
+		LunaTitle: memoMark("LunaTitle", "title"),
 		LunaAuthor: mark("LunaAuthor", "author"),
-		LunaAuthorDisplay: mark("LunaAuthorDisplay", "author"),
+		LunaAuthorDisplay: memoMark("LunaAuthorDisplay", "author"),
 		lunaMuiTheme: buildLunaTheme(),
 		// The sx LunaSettings applies to its stack (plugins reuse it on
 		// their own MUI boxes; the settings renderer ignores styling).
@@ -208,7 +286,8 @@
 		unloads: new Set(),
 		// material-ui-confirm's `confirm(options)`: a dialog over the app that
 		// resolves { confirmed, reason } (Esc and the cancel button are "cancel").
-		confirm: async (o = {}) => {
+		confirm: async (options) => {
+			const o = options ?? {};
 			const text = (n) => (n == null || typeof n === "boolean" ? "" : Array.isArray(n) ? n.map(text).join("") : typeof n === "object" ? text(n.props?.children) : String(n));
 			const buttons = [text(o.confirmationText ?? "Ok")];
 			if (!o.hideCancelButton) buttons.unshift(text(o.cancellationText ?? "Cancel"));
