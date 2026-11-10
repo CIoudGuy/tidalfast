@@ -3435,9 +3435,9 @@ pub fn row_text(list: &str, index: usize, window: Color32) -> Option<RowText> {
         title: read(&["title-text", "title-wrap", "title"]).or_else(row_token),
         artist: read(&["artist:0", "artist"]),
         album: read(&["album-link", "album"]),
-        time: read(&["duration"]).or_else(row_token),
+        time: read(&["duration-time", "duration"]).or_else(row_token),
         added_by: read(&["added-by"]),
-        added: read(&["date-added"]),
+        added: read(&["added-time", "date-added"]),
     };
     let made = (made != RowText::default()).then_some(made);
     theme_boxes(|b| {

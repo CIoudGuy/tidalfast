@@ -15,7 +15,7 @@
 # `explore` (Explore's link modules), `artist` (an artist's header and
 # sections), `queue` (the open play queue), `shelf` (a home shelf's
 # cards), `collection` (a My Collection grid cell), `sidebar` (the
-# playlists heading).
+# playlists heading), `songs` (a song row with its cover and date).
 
 extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
 
@@ -85,6 +85,18 @@ album page-meta = -div.metaLine div.metaLine
 playlist page-header-box = div.dataContainer div.actionContainer
 playlist page-data = button.artwork div.detailContainer
 playlist page-detail = h2.title -div.creatorWithCollaborators div.meta
+
+# A song table's heading and a row's cells (TIDAL: an album, a playlist,
+# the songs; Tidal Tags' columns left out).
+album list:album:55:header = span.indexColumn span.titleColumn span.artistColumn span.timeColumn div.contextColumn
+album row:album:55:0 = div.indexColumn -div.coverColumn div.titleColumn div.artistColumn div.albumColumn div.timeColumn div.contextColumn
+album row:album:55:0:album = a[table-cell-album]
+album row:album:55:0:duration = time
+songs row:album:55:0 = div.indexColumn div.coverColumn div.titleColumn div.artistColumn div.albumColumn div[track-row-date-added] div.timeColumn div.contextColumn
+songs row:album:55:0:image-col = figure[mt-cover-col]
+songs row:album:55:0:image = img.coverImage div.overlayIconWrapperAlbum
+songs row:album:55:0:image-overlay = button[play-button]
+songs row:album:55:0:date-added = time
 
 # A song row's artists (TIDAL: an album, a playlist, the songs).
 album row:album:55:0:artist = span.artistText

@@ -1004,6 +1004,8 @@ const LITERAL_CLASSES: &[(&str, &str)] = &[
     ("actionItem", "_actionItem_e0c1e65"),
     ("actionTextInner", "_actionTextInner_a14f37c"),
     ("albumColumn", "_albumColumn_907bff3"),
+    ("artistColumn", "_artistColumn_1e5bae0"),
+    ("contextColumn", "_contextColumn_e03c0a9"),
     ("artistName", "_artistName_a1d1fe6"),
     // The bar's cover (`button._artworkContainer_3cdbf46 >
     // figure._artwork_941d1cf`, 2.47.0's `_artwork_633cf14` with it).
@@ -5914,6 +5916,28 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
             list.time_header_rect,
         )),
     ];
+    // TIDAL 2.47.0's heading row starts with the number's heading, `span.
+    // _indexColumn_3ac64ab[role=columnheader]` with its `#`, and ends with
+    // the buttons' empty `div._contextColumn_e03c0a9` (captured).
+    let index = format!("{table}:index-col");
+    out.push(
+        el(index.clone(), Some(&header), "span")
+            .class("_indexColumn_3ac64ab")
+            .attr("role", "columnheader"),
+    );
+    let mut index_sort = el(format!("{index}:sort"), Some(&index), "span");
+    if sortable {
+        index_sort = index_sort.class("_headerColumnSortable_8d4c2d3");
+    }
+    out.push(index_sort.class("_headerColumn_fed0322 _trackcells-sort_ecf19dd _overline_70ce5b5"));
+    out.push(
+        el(
+            format!("{index}:label"),
+            Some(&format!("{index}:sort")),
+            "span",
+        )
+        .text("#"),
+    );
     for (cell, module, classes, test, label, rect) in columns.into_iter().flatten() {
         let key = format!("{table}:{cell}");
         let mut node = el(key.clone(), Some(&header), "span")
@@ -5922,6 +5946,10 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
             .at(rect);
         for class in classes {
             node = node.class(class);
+        }
+        // 2.47.0's time class beside 2.46.0's, which themes name.
+        if module == "timeColumn" {
+            node = node.class("_timeColumn_f70e963");
         }
         if let Some(test) = test {
             node = node.attr("id", format!("headerColumn-{test}")).test(test);
@@ -5948,6 +5976,7 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
                 .at(rect),
         );
     }
+    out.push(el(format!("{table}:context-col"), Some(&header), "div").modules(&["contextColumn"]));
     // TIDAL's list holds each row two boxes down, in a box of its own
     // after the header. An album's rows are all there (TIDAL 2.47.0,
     // captured): `div._nativeRowWrapper_20e35be > div[data-type=mediaItem]
@@ -6351,20 +6380,55 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
         );
         out.push(el(cell("play-icon"), Some(&cell("play")), "svg").class("_icon_77f3f89"));
     }
-    // The thumbnail: `._rowContainer_ > ._imageColumn_ > ._imageContainer_
-    // > img`, the classes themes name (Cotton Candy Nights' 8px corners).
-    if row.image_rect.is_some() {
+    // The thumbnail, TIDAL 2.47.0's (captured on a playlist and the
+    // songs): `div._coverColumn_0ef67fe[role=cell] > figure[data-test=
+    // mt-cover-col] > img._coverImage_1b29507._image_145331a` and the
+    // cover's own play button, `div._overlayIconWrapperAlbum_1b1a609 >
+    // button._invisiblePlayButton_53eb685`. The column and the figure keep
+    // 2.46.0's `_imageColumn_b092fce` and `_imageContainer_c364a1f`, which
+    // themes name (Cotton Candy Nights' 8px corners).
+    if let Some(image) = row.image_rect {
+        let column = cell("image-col");
+        let figure = cell("image");
+        let overlay = cell("image-overlay");
+        // The column as high as the row, the figure the picture.
+        let column_rect = row
+            .rect
+            .map(|r| [image[0], r[1], image[2], r[3]])
+            .or(Some(image));
         out.push(
-            el(cell("image-col"), Some(&key), "div")
+            el(column.clone(), Some(&key), "div")
+                .class("_coverColumn_0ef67fe")
                 .class("_imageColumn_b092fce")
-                .at(row.image_rect),
+                .attr("role", "cell")
+                .at(column_rect),
         );
         out.push(
-            el(cell("image"), Some(&cell("image-col")), "div")
+            el(figure.clone(), Some(&column), "figure")
+                .test("mt-cover-col")
                 .class("_imageContainer_c364a1f")
-                .at(row.image_rect),
+                .at(Some(image)),
         );
-        out.push(el(cell("image-img"), Some(&cell("image")), "img").at(row.image_rect));
+        out.push(
+            el(cell("image-img"), Some(&figure), "img")
+                .class("_coverImage_1b29507 _image_145331a")
+                .at(Some(image)),
+        );
+        out.push(
+            el(overlay.clone(), Some(&figure), "div").class("_overlayIconWrapperAlbum_1b1a609"),
+        );
+        out.push(
+            el(cell("image-play"), Some(&overlay), "button")
+                .class("_playButton_4942431 _invisiblePlayButton_53eb685 _noPadding_9cb3eea _iconButton_4b3ed40 _notCircleIcon_dad7d82")
+                .test("play-button")
+                .attr("data-type", "button__play")
+                .attr("aria-label", "Play")
+                .attr("title", "Play")
+                .attr("type", "button"),
+        );
+        out.push(
+            el(cell("image-play-icon"), Some(&cell("image-play")), "svg").class("_icon_77f3f89"),
+        );
     }
     let title = cell("title");
     out.push(
@@ -6376,7 +6440,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
             // apart.
             .attr("id", format!("titleCell-{}", row.index))
             .test("table-row-title")
-            .attr("role", "gridcell")
+            .attr("role", "cell")
             .at(row.title_rect),
     );
     // TIDAL 2.46.0 holds the title one box further down, in
@@ -6423,10 +6487,10 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
     let artist = cell("artist");
     out.push(
         el(artist.clone(), Some(&key), "div")
-            .modules(&["artistColumn", "artistsInTrackCell"])
+            .modules(&["artistColumn"])
             .attr("id", format!("contributionText-{}", row.index))
             .test("track-row-artist")
-            .attr("role", "gridcell")
+            .attr("role", "cell")
             .at(row.artist_rect),
     );
     // TIDAL 2.47.0 (captured on an album, a playlist and the songs): the
@@ -6453,10 +6517,12 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
                 .modules(&["albumColumn"])
                 .attr("id", format!("albumText-{}", row.index))
                 .test("track-row-album")
-                .attr("role", "gridcell"),
+                .attr("role", "cell"),
         );
         out.push(
             el(cell("album-link"), Some(&cell("album")), "a")
+                .test("table-cell-album")
+                .class("_albumText_ddf6a0e _link_6a45a19")
                 .attr("href", format!("/album/{}", album.id))
                 .text(album.name.clone()),
         );
@@ -6468,7 +6534,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
         out.push(
             el(cell("added-by"), Some(&key), "div")
                 .modules(&["addedByColumn"])
-                .attr("role", "gridcell")
+                .attr("role", "cell")
                 .text(by.clone()),
         );
     }
@@ -6476,24 +6542,31 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
         out.push(
             el(cell("date-added"), Some(&key), "div")
                 .modules(&["dateAddedColumn"])
-                .attr("role", "gridcell")
-                .text(added.clone()),
+                .class("_ellipsisText_9e99400")
+                .test("track-row-date-added")
+                .attr("role", "cell"),
         );
+        // The words in a `time` (TIDAL 2.47.0, captured).
+        out.push(el(cell("added-time"), Some(&cell("date-added")), "time").text(added.clone()));
     }
     out.push(
         el(cell("duration"), Some(&key), "div")
             .modules(&["timeColumn"])
+            .class("_timeColumn_f70e963")
             .attr("id", format!("timeColumn-{}", row.index))
             .test("duration")
-            .attr("role", "gridcell")
-            .text(row.duration.map(format_time).unwrap_or_default())
+            .attr("role", "cell")
             .at(row.duration_rect),
+    );
+    out.push(
+        el(cell("duration-time"), Some(&cell("duration")), "time")
+            .text(row.duration.map(format_time).unwrap_or_default()),
     );
     let context = cell("context");
     out.push(
         el(context.clone(), Some(&key), "div")
             .modules(&["contextColumn"])
-            .attr("role", "gridcell")
+            .attr("role", "cell")
             .at(row.actions_rect),
     );
     out.push(
@@ -9365,6 +9438,11 @@ mod tests {
         let header = fixture_page;
         match scene {
             "player" | "docked" => {}
+            "songs" => {
+                let row = &mut frame.lists[0].rows[0];
+                row.image_rect = r(330.0, 607.0, 42.0, 42.0);
+                row.added = Some("Date".into());
+            }
             "sidebar" => {
                 frame.sidebar.heading = r(18.0, 312.0, 160.0, 22.0);
                 frame.sidebar.heading_buttons =

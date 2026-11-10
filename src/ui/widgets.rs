@@ -2989,7 +2989,7 @@ pub fn table_header(
             "#",
             SortColumn::Index,
             gettext(locale, "Sort by playlist order").into_owned(),
-            None,
+            Some("index-col"),
         );
         // TITLE heads the cover cell too.
         x += cols.number;
