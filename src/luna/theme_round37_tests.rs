@@ -182,12 +182,15 @@ fn an_older_tidal_builds_hash_names_neither_the_header_nor_the_bars_title() {
     }
 }
 
-/// A header's meta words are TIDAL 2.46.0's `span.wave-text-capital-demi
+/// A header's meta words are TIDAL's `span.wave-text-capital-demi
 /// ._metaItem_ed501cd[data-wave-color=textSecondary]` (the release date's
 /// anchor stands for them): the cotton candy family's `[class=
 /// "_dataContainer_66f4f40"] { [data-wave-color=textSecondary] { color;
-/// font-weight: 700 } }` makes the album's meta line dark and bold in
-/// TIDAL, and the header paints its meta words in that look.
+/// font-weight: 700 } }` made the album's meta line dark and bold in TIDAL
+/// 2.46.0. TIDAL 2.47.0 colours the meta items by three classes (measured:
+/// a rule of two classes leaves them TIDAL's 80 % white), so the rule's
+/// weight applies and its colour does not; a rule as heavy as TIDAL's
+/// colours them. The header paints its meta words in that look.
 #[test]
 fn a_headers_meta_words_take_the_rules_for_tidals_meta_items() {
     use crate::ui::plugin_dom as pd;
@@ -208,6 +211,18 @@ fn a_headers_meta_words_take_the_rules_for_tidals_meta_items() {
     }
     let tree = dom_anchors::build(&frame);
     let luna = themed_luna("meta-words.css", css);
+    let o = wait(&luna, &tree, &|o| o.hosts.contains_key(PAGE_RELEASE));
+    luna.shutdown();
+    pd::test_overlay(Some((*o).clone()));
+    let style = crate::ui::collection::meta_style(&crate::theme::Palette::dark());
+    pd::test_overlay(None);
+    assert_ne!(style.0, egui::Color32::from_rgb(10, 20, 30));
+    assert_eq!(style.1, 700);
+    let css = r#"/* {"name": "Heavy meta words"} */
+[data-test="meta-release-date"] { opacity: 0.99; }
+[class="_dataContainer_66f4f40"] { [data-wave-color=textSecondary]._metaItem_ed501cd { color: rgb(10, 20, 30); font-weight: 700; } }
+"#;
+    let luna = themed_luna("heavy-meta-words.css", css);
     let o = wait(&luna, &tree, &|o| o.hosts.contains_key(PAGE_RELEASE));
     luna.shutdown();
     pd::test_overlay(Some((*o).clone()));

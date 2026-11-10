@@ -1447,7 +1447,8 @@ fn a_themes_box_on_a_shelf_row_is_drawn_under_its_cards() {
 /// TIDAL's market text in each panel, never a variable by its name: a root
 /// `--text-default` that no rule reads leaves TIDAL's white (Tidalfast
 /// read that one theme's variable), a bare `._marketText_` rule recolours
-/// both panels, and a rule scoped to TIDAL's queue rows
+/// both panels' names (their secondary lines take a rule as heavy as
+/// TIDAL's two classes), and a rule scoped to TIDAL's queue rows
 /// (`[class="_playQueueItemsContainer_01c88fe"]`, Sugarcoat's white queue
 /// over its dark sidebar names) reaches the queue only.
 #[test]
@@ -1511,8 +1512,25 @@ fn panel_words_follow_market_text_rules_not_a_variable_name() {
     test_overlay(None);
     luna.shutdown();
     assert_eq!(sidebar.text, rgb(20, 0, 40));
-    assert_eq!(sidebar.secondary, rgb(20, 0, 40));
     assert_eq!(queue.text, rgb(250, 240, 230));
+    // The secondary lines are TIDAL's `._marketText_._text20_` words, which
+    // its sheet colours by two classes (TIDAL 2.47.0, measured: a rule for
+    // one of their classes leaves them 55 % white): the bare rule does not
+    // reach them, one as heavy does, in both panels.
+    assert_eq!(sidebar.secondary, egui::Color32::from_white_alpha(140));
+    assert_eq!(queue.secondary, egui::Color32::from_white_alpha(140));
+    let heavy = format!(
+        "{scoped}._marketText_1lyag_1._text20_1lyag_291 {{ color: var(--plum); }}
+"
+    );
+    let (luna, o) = overlay_with("heavy-words.css", &heavy, dom_anchors::build(&frame), "");
+    let palette = themed(&Palette::dark(), &o);
+    test_overlay(Some((*o).clone()));
+    let sidebar = tidal_panel_text(palette, SidePanel::Sidebar);
+    let queue = tidal_panel_text(palette, SidePanel::Queue);
+    test_overlay(None);
+    luna.shutdown();
+    assert_eq!(sidebar.secondary, rgb(20, 0, 40));
     assert_eq!(queue.secondary, rgb(20, 0, 40));
 
     // A catch-all colour loses to TIDAL's own grey on a queue row's artist

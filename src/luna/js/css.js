@@ -832,6 +832,11 @@
 		let bytes = 0;
 		// Rules of `looksSheet`: plugin elements only.
 		let pluginOnly = false;
+		// Rules of Tidalfast's stand-ins for TIDAL's own sheet (and the
+		// browser's): TIDAL's measured rules do not compete with them.
+		let own = false;
+		// A rule of a theme's or plugin's sheet was read.
+		let author = false;
 		const add = (m, k, r) => {
 			let a = m.get(k);
 			if (!a) m.set(k, (a = []));
@@ -913,7 +918,8 @@
 							ix = p;
 							p.size++;
 						}
-						const entry = { steps, spec: sel.spec, order: order++, decls, pluginOnly };
+						const entry = { steps, spec: sel.spec, order: order++, decls, pluginOnly, own };
+						if (!own) author = true;
 						if (!last.pe) ownReads(steps.at(-1).c);
 						const key = keyOf(last);
 						if (!key) ix.any.push(entry);
@@ -957,6 +963,7 @@
 			if (!sh || sh.disabled) continue;
 			if (sh._media && !D.evalMedia(sh._media)) continue;
 			pluginOnly = sh === looks;
+			own = sh === tidal || sh === themedTidal || sh === looks || sh === userAgentSheet;
 			if (sh !== tidal && sh !== themedTidal && sh !== looks) {
 				const size = (sh._src ?? "").length || sh.cssRules.reduce((n, r) => n + (r.cssText?.length ?? 0), 0);
 				if (bytes + size > MAX_CSS_BYTES) {
@@ -975,7 +982,7 @@
 		for (const x of siblingSubjects.values()) ownReads(x.steps[0].c);
 		if (skipped && !warnedCss) L.callOp("log", { plugin: null, level: "warn", msg: `${skipped} style sheet(s) left out: plugin and theme CSS is capped at ${MAX_CSS_BYTES >> 20} MB` });
 		warnedCss = skipped > 0;
-		index = { byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect };
+		index = { byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page };
 		return index;
 	};
 	// `@keyframes` body -> [[offset 0..1, Map name -> value]], sorted.
@@ -1226,6 +1233,100 @@
 		}
 		m.set(name, value);
 	};
+	// ------------------------------------------------------- TIDAL's own rules
+	// What TIDAL's own sheet declares for an element, as far as a theme's or
+	// plugin's rule competes with it (`tidal_cascade.js`, measured in TIDAL
+	// 2.47.0's pages): by the element's tag, and its classes (exact, or the
+	// module whatever its hash), `data-test` and id each with its tag (a
+	// rule for TIDAL's buttons says nothing of an anchor that carries a
+	// button's class on another element), the lowest specificity and
+	// importance TIDAL's winning declaration had for each property on every
+	// element of that name. A theme's declaration that ranks below it loses
+	// to TIDAL's in Chromium (`span { color }` under TIDAL's `._title_ {
+	// color }`), and is left out here: the anchor keeps TIDAL's value, which
+	// Tidalfast draws itself, or the colour around it where TIDAL's own
+	// declaration is `inherit`. A rule as heavy wins, as the later sheet.
+	// Tidalfast's stand-ins for TIDAL's rules (above) are not filtered.
+	const CASCADE = L.tidalCascade ?? null;
+	let tidalNames = null;
+	const tidalNamesOf = () => {
+		if (tidalNames) return tidalNames;
+		tidalNames = new Map();
+		if (!CASCADE) return tidalNames;
+		const props = CASCADE.props;
+		for (const [name, row] of Object.entries(CASCADE.names)) {
+			const facts = [];
+			row.split(",").forEach((cell, i) => {
+				const m = /^(\d+)\.(\d+)\.(\d+)(!?)(i?)$/.exec(cell);
+				if (m) facts.push({ prop: props[i], spec: [+m[1], +m[2], +m[3]], imp: m[4] === "!", inherit: m[5] === "i" });
+			});
+			if (facts.length) tidalNames.set(name, facts);
+		}
+		return tidalNames;
+	};
+	// The strongest of each property's facts an element's names give: each
+	// holds for every element with that name, so the strongest holds too.
+	const tidalMemo = new Map();
+	const NO_RULES = new Map();
+	const rank = (f) => (f.imp ? 1e9 : 0) + f.spec[0] * 1e6 + f.spec[1] * 1e3 + f.spec[2];
+	const tidalRulesOf = (el) => {
+		// Tidalfast's text-role stand-ins ask what a theme gives a role of
+		// TIDAL's (its secondary words, its headlines), not one element.
+		if (typeof el._hostKey === "string" && el._hostKey.startsWith("theme-roles")) return NO_RULES;
+		const tag = el.localName;
+		const cls = el._attrs?.get("class") ?? "";
+		const test = el._attrs?.get("data-test") ?? "";
+		const id = el._attrs?.get("id") ?? "";
+		const key = `${tag}|${cls}|${test}|${id}`;
+		let out = tidalMemo.get(key);
+		if (out !== undefined) return out;
+		const names = tidalNamesOf();
+		out = null;
+		const take = (name) => {
+			const facts = names.get(name);
+			if (!facts) return;
+			out ??= new Map();
+			for (const f of facts) {
+				const had = out.get(f.prop);
+				if (!had || rank(f) > rank(had)) out.set(f.prop, f);
+			}
+		};
+		take(tag);
+		for (const c of cls.split(/\s+/)) {
+			if (!c) continue;
+			take(`${tag}.${c}`);
+			const k = D.canonClass(c);
+			if (k !== c) take(tag + k);
+		}
+		if (test) take(`${tag}@${test}`);
+		if (id) take(`${tag}#${id}`);
+		out ??= NO_RULES;
+		if (tidalMemo.size > 8192) tidalMemo.clear();
+		tidalMemo.set(key, out);
+		return out;
+	};
+	// Whether TIDAL's own declaration for `d`'s property beats `d` (a rule of
+	// specificity `spec`), and what stands instead: nothing (`put` false:
+	// TIDAL's value, drawn by Tidalfast), `inherit`, or what is left of a
+	// `background` shorthand once its colour lost (its image).
+	// The border's colour, written for all sides or one (a `border`
+	// shorthand also sets its width and style, which TIDAL's colour rule
+	// does not decide: it is left to compete as it is).
+	const BORDER_COLORS = new Set(["border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color"]);
+	const loses = (rules, d, spec) => {
+		if (rules === NO_RULES) return null;
+		const prop = d.name === "background" ? "background-color" : BORDER_COLORS.has(d.name) ? "border-color" : d.name;
+		const f = rules.get(prop);
+		if (!f) return null;
+		const ahead = D.sel.cmpSpec(spec, f.spec) >= 0;
+		const wins = f.imp ? d.important && ahead : d.important || ahead;
+		if (wins) return null;
+		if (d.name === "background") {
+			const v = String(d.value);
+			return { put: true, imp: d.important, name: "background-image", value: isImage(v) ? v : "none" };
+		}
+		return f.inherit ? { put: true, imp: f.imp, name: d.name, value: "inherit" } : { put: false };
+	};
 	const cascade = (ix, el) => {
 		// The hovered element left the document: what lost `:hover` with it
 		// is handed over with the hover changes (below).
@@ -1356,7 +1457,18 @@
 		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
 		const normal = new Map();
 		const imp = new Map();
-		for (const r of matched) for (const d of r.decls) put(d.important ? imp : normal, d.name, d.value);
+		const tidalOwn = ix.tidalRules ? tidalRulesOf(el) : null;
+		for (const r of matched)
+			for (const d of r.decls) {
+				if (tidalOwn !== null && !r.own) {
+					const lost = loses(tidalOwn, d, r.spec);
+					if (lost) {
+						if (lost.put) put(lost.imp ? imp : normal, lost.name, lost.value);
+						continue;
+					}
+				}
+				put(d.important ? imp : normal, d.name, d.value);
+			}
 		if (inline) for (const [k, d] of inline) put(d.important ? imp : normal, k, d.value);
 		for (const [k, v] of imp) put(normal, k, v);
 		return normal;

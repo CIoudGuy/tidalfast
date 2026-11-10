@@ -237,8 +237,19 @@ fn a_universal_colour_loses_to_tidals_own_colours() {
         color(&o, SEARCH_FIELD).is_some_and(|c| c.contains("9, 8, 7")),
         "a part with no colour of its own in TIDAL takes it"
     );
+    // TIDAL 2.47.0 colours the bar's artist line by two of its classes
+    // (`._marketText_1lyag_1._text20_1lyag_291`; measured: a rule for one
+    // of its classes leaves it TIDAL's grey, a rule for two colours it): a
+    // rule for TIDAL's market text alone reaches the words with no heavier
+    // colour (the sidebar's), and one as heavy as TIDAL's the artist line.
     let css = "/* {\"name\": \"Words\"} */ ._marketText_1lyag_1 { color: rgb(9, 8, 7); }";
     let o = overlay_when("words.css", css, &dom_anchors::sample_frame(), |o| {
+        o.hosts.contains_key(dom_anchors::keys::SIDEBAR_TEXT)
+    });
+    assert!(color(&o, dom_anchors::keys::SIDEBAR_TEXT).is_some_and(|c| c.contains("9, 8, 7")));
+    assert_eq!(color(&o, ARTIST), None);
+    let css = "/* {\"name\": \"Grey words\"} */ ._marketText_1lyag_1._text20_1lyag_291 { color: rgb(9, 8, 7); }";
+    let o = overlay_when("grey-words.css", css, &dom_anchors::sample_frame(), |o| {
         o.hosts.contains_key(ARTIST)
     });
     assert!(color(&o, ARTIST).is_some_and(|c| c.contains("9, 8, 7")));

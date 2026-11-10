@@ -1,0 +1,187 @@
+//! A theme's declarations against TIDAL's own rules (`js/tidal_cascade.js`):
+//! in Chromium a theme's rule wins over TIDAL's sheet only when it is at
+//! least as specific (it comes later) or `!important`. Proved with made-up
+//! themes over the sample anchors, whose names are TIDAL 2.47.0's.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::dom::DomOverlay;
+use super::dom_anchors;
+use super::*;
+
+/// Installs `css` as a theme over the sample anchors and returns the
+/// overlay once `ready` holds for it.
+fn overlay_when(
+    name: &str,
+    css: &str,
+    frame: &dom_anchors::Frame,
+    ready: impl Fn(&DomOverlay) -> bool,
+) -> Arc<DomOverlay> {
+    let tree = dom_anchors::build(frame);
+    let files: Files = Arc::default();
+    files
+        .lock()
+        .unwrap()
+        .insert(format!("/{name}"), css.as_bytes().to_vec());
+    let base = serve(files);
+    let data = temp_dir(name);
+    let luna = Luna::start(config(&data), Arc::new(MockHost::default())).unwrap();
+    luna.install_theme(&format!("{base}/{name}"));
+    let end = Instant::now() + Duration::from_secs(20);
+    let o = loop {
+        luna.sync_dom(tree.clone());
+        luna.sync(Duration::from_secs(5));
+        let o = luna.dom_overlay();
+        if o.css_bytes > 0 && ready(&o) {
+            break o;
+        }
+        assert!(Instant::now() < end, "{name} never took");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&data);
+    o
+}
+
+fn theme(name: &str, rules: &str) -> String {
+    format!("/* {{\"name\": \"{name}\"}} */\n{rules}\n")
+}
+
+/// The colour a theme leaves on the anchor at `key`, `None` for none.
+fn color_at(o: &DomOverlay, key: &str) -> Option<String> {
+    o.hosts.get(key).and_then(|h| h.style.color.clone())
+}
+
+const READY: &str = "html { --casc-ready: 1; }";
+
+fn overlay_of(name: &str, rules: &str) -> Arc<DomOverlay> {
+    overlay_in(name, rules, &dom_anchors::sample_frame())
+}
+
+fn overlay_in(name: &str, rules: &str, frame: &dom_anchors::Frame) -> Arc<DomOverlay> {
+    overlay_when(
+        name,
+        &theme(name, &format!("{READY}\n{rules}")),
+        frame,
+        |o| o.vars.contains_key("--casc-ready"),
+    )
+}
+
+/// The player bar's artist line is TIDAL's `span[data-test=footer-artist-
+/// name]._marketText_1lyag_1._paragraph10_1lyag_156._text20_1lyag_291
+/// ._artist_20c7124`, whose colour and weight TIDAL's sheet sets by two
+/// classes: a theme's rule naming one of them (`[class*="_artist_"]`)
+/// loses on both in TIDAL 2.47.0 (measured), one naming two ties and wins
+/// as the later sheet, and so does `!important`. Tidalfast gave the line
+/// the lighter rule's colour and weight.
+#[test]
+fn a_themes_lighter_rule_loses_to_tidals_class_rule() {
+    use dom_anchors::keys::ARTIST;
+    let look = |o: &DomOverlay| {
+        o.hosts
+            .get(ARTIST)
+            .map(|h| (h.style.color.clone(), h.style.font_weight.clone()))
+            .unwrap_or_default()
+    };
+    let ours = (
+        Some("rgb(200, 100, 0)".to_string()),
+        Some("800".to_string()),
+    );
+    for (name, rules, want) in [
+        (
+            "one-class.css",
+            "[class*=\"_artist_\"] { color: rgb(200, 100, 0); font-weight: 800; }",
+            (None, None),
+        ),
+        (
+            "two-classes.css",
+            "[class*=\"_artist_\"][class*=\"_text20_\"] { color: rgb(200, 100, 0); font-weight: 800; }",
+            ours.clone(),
+        ),
+        (
+            "one-class-important.css",
+            "[class*=\"_artist_\"] { color: rgb(200, 100, 0) !important; font-weight: 800 !important; }",
+            ours.clone(),
+        ),
+    ] {
+        let o = overlay_of(name, rules);
+        assert_eq!(look(&o), want, "{name}");
+    }
+}
+
+/// TIDAL's sheet clears a link's fill by its tag (`a { background-color }`,
+/// one tag) and fills the open page's navigation row by two classes
+/// (`._navigationItem_._selected_`): a theme's `* { background }` loses to
+/// the first on a sidebar row, a rule for `a` ties it and wins as the later
+/// sheet, and loses to the second on the selected row (TIDAL 2.47.0,
+/// measured). Tidalfast filled the rows with the theme's colour.
+#[test]
+fn a_lighter_fill_loses_to_tidals_rules_for_links() {
+    let key = dom_anchors::keys::sidebar_item("sidebar-music");
+    let fill = |o: &DomOverlay| {
+        o.hosts
+            .get(&key)
+            .and_then(|h| h.style.background_color.clone())
+    };
+    let ours = Some("rgb(4, 5, 6)".to_string());
+    let mut frame = dom_anchors::sample_frame();
+    frame.sidebar.items[0].selected = false;
+    let o = overlay_in("all-fill.css", "* { background: rgb(4, 5, 6); }", &frame);
+    assert_eq!(fill(&o), None, "a universal fill");
+    let o = overlay_in("link-fill.css", "a { background: rgb(4, 5, 6); }", &frame);
+    assert_eq!(fill(&o), ours, "a rule for links, on a row not selected");
+    frame.sidebar.items[0].selected = true;
+    let o = overlay_in(
+        "link-fill-selected.css",
+        "a { background: rgb(4, 5, 6); }",
+        &frame,
+    );
+    assert_eq!(fill(&o), None, "a rule for links, on the selected row");
+    let o = overlay_in(
+        "row-fill-selected.css",
+        "[class*=\"_navigationItem_\"][class*=\"_selected_\"] { background: rgb(4, 5, 6); }",
+        &frame,
+    );
+    assert_eq!(fill(&o), ours, "as heavy a rule");
+}
+
+/// A card's title link is TIDAL's `a._titleLink_3c0fcd3`, whose own rule
+/// is `color: inherit` (one class): a theme's `a { color }` loses to it,
+/// and the link takes the colour of the words round it, which a theme's
+/// rule for TIDAL's market text gives them (TIDAL 2.47.0, measured).
+/// Tidalfast gave the link the colour of the rule for links.
+#[test]
+fn a_lighter_rule_gives_way_to_tidals_inherit() {
+    let mut frame = dom_anchors::sample_frame();
+    let page = frame.page.get_or_insert_default();
+    page.cards = vec![dom_anchors::GridCard {
+        rect: Some([240.0, 120.0, 180.0, 240.0]),
+        words: Some(dom_anchors::CardWords {
+            title: "Card".into(),
+            title_rect: Some([240.0, 310.0, 180.0, 20.0]),
+            subtitle: "Artist".into(),
+            subtitle_rect: Some([240.0, 330.0, 180.0, 20.0]),
+            ..dom_anchors::CardWords::default()
+        }),
+        ..dom_anchors::GridCard::default()
+    }];
+    let key = dom_anchors::keys::card_title_link(0);
+    let words = Some("rgb(10, 20, 30)".to_string());
+    let o = overlay_in(
+        "card-link.css",
+        "a { color: rgb(200, 100, 0); } [class*=\"_marketText_\"] { color: rgb(10, 20, 30); }",
+        &frame,
+    );
+    assert_eq!(color_at(&o, &key), words);
+    let o = overlay_in(
+        "card-link-own.css",
+        "[class*=\"_titleLink_\"] { color: rgb(200, 100, 0); } [class*=\"_marketText_\"] { color: rgb(10, 20, 30); }",
+        &frame,
+    );
+    assert_eq!(
+        color_at(&o, &key),
+        Some("rgb(200, 100, 0)".to_string()),
+        "as heavy a rule"
+    );
+}

@@ -57,6 +57,7 @@ const SHIMS: &[(&str, &str)] = &[
     ("prelude.js", include_str!("js/prelude.js")),
     ("wasm.js", include_str!("js/wasm.js")),
     ("dom.js", include_str!("js/dom.js")),
+    ("tidal_cascade.js", include_str!("js/tidal_cascade.js")),
     ("css.js", include_str!("js/css.js")),
     ("react.js", include_str!("js/react.js")),
     ("ui.js", include_str!("js/ui.js")),
