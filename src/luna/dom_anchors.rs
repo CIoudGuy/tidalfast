@@ -6309,9 +6309,20 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
             .attr("role", "gridcell")
             .at(row.artist_rect),
     );
+    // TIDAL 2.47.0 (captured on an album, a playlist and the songs): the
+    // artists' links in `span._artistText_a1c7611`, each
+    // `a._item_39605ae._link_6a45a19[data-test=grid-item-detail-text-title-artist]`.
+    let artist_text = cell("artist-text");
+    out.push(
+        el(artist_text.clone(), Some(&artist), "span")
+            .class("_artistText_a1c7611")
+            .at(row.artist_rect),
+    );
     for (i, a) in row.artists.iter().enumerate() {
         out.push(
-            el(format!("{artist}:{i}"), Some(&artist), "a")
+            el(format!("{artist}:{i}"), Some(&artist_text), "a")
+                .class("_item_39605ae _link_6a45a19")
+                .test("grid-item-detail-text-title-artist")
                 .attr("href", format!("/artist/{}", a.id))
                 .text(a.name.clone()),
         );

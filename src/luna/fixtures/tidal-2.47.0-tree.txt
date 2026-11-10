@@ -67,6 +67,10 @@ playlist page-header-box = div.dataContainer div.actionContainer
 playlist page-data = button.artwork div.detailContainer
 playlist page-detail = h2.title -div.creatorWithCollaborators div.meta
 
+# A song row's artists (TIDAL: an album, a playlist, the songs).
+album row:album:55:0:artist = span.artistText
+album row:album:55:0:artist-text = a[grid-item-detail-text-title-artist]
+
 # Explore's link modules (TIDAL: explore).
 explore page = -div.container -div.headers -div.FEATURED_PROMOTIONS -div.headers div.PAGE_LINKS_CLOUD -div.headers div.PAGE_LINKS
 explore page-links = section.list
