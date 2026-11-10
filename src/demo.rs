@@ -2663,6 +2663,20 @@ pub fn control(app: &mut App, ctx: &egui::Context, control: crate::dev_script::D
             ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(size));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
+        DemoControl::Go(page) => {
+            let action = match page.as_str() {
+                "queue" => Some(Action::ToggleQueuePanel),
+                "nowplaying" => Some(Action::ToggleNowPlaying),
+                other => match other.strip_prefix("search:") {
+                    Some(query) => Some(Action::Search(query.replace('+', " "))),
+                    None => Page::decode(other).map(Action::Open),
+                },
+            };
+            match action {
+                Some(action) => app.actions.push(action),
+                None => log::warn!("dev script: no such page"),
+            }
+        }
         DemoControl::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
     }
 }

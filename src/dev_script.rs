@@ -48,6 +48,12 @@
 //!                   `--demo-show SHOW`
 //! size W H          the window's inner size, in points, held there as
 //!                   `--demo-size` holds it
+//! go PAGE           open a page as a click on its link does, in a demo or
+//!                   a signed-in window: a page as the session file names
+//!                   it (`home`, `albums`, `album:ID`, `artist:ID`,
+//!                   `shelf:PATH`, `settings`), `search:WORDS` (`+` for a
+//!                   space), or `queue` and `nowplaying`, which open or
+//!                   close that panel
 //! quit              close the window
 //! ```
 //!
@@ -86,6 +92,8 @@ pub enum DemoControl {
     Page { page: String, show: Option<String> },
     /// `size`: the inner size, in points.
     Size(egui::Vec2),
+    /// `go`: the page to open, as a click on its link opens it.
+    Go(String),
     /// `quit`.
     Quit,
 }
@@ -489,6 +497,12 @@ impl DevScript {
                         .push_back(Step::Control(DemoControl::Size(egui::vec2(
                             nums[0], nums[1],
                         ))))
+                }
+                "go" => {
+                    if let Some(page) = words.next() {
+                        self.steps
+                            .push_back(Step::Control(DemoControl::Go(page.to_string())));
+                    }
                 }
                 "quit" => self.steps.push_back(Step::Control(DemoControl::Quit)),
                 _ => log::warn!("dev script: cannot read {line:?}"),
