@@ -9572,8 +9572,16 @@ mod tests {
             ..DomOverlay::default()
         };
         let mut failed = Vec::new();
-        for page in [Page::Home, Page::Album("alb0".into())] {
+        // An artist's header, and an album with the play queue open (its
+        // header's Save and Close).
+        for (page, queue) in [
+            (Page::Home, false),
+            (Page::Album("alb0".into()), false),
+            (Page::Artist("art0".into()), false),
+            (Page::Album("alb0".into()), true),
+        ] {
             app.open(page.clone());
+            app.show_queue_panel = queue;
             plugin_dom::test_overlay(Some(plain.clone()));
             for _ in 0..3 {
                 painted_frame(&ctx, &mut app);

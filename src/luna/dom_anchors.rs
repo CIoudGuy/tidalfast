@@ -201,6 +201,8 @@ pub mod keys {
     pub const LIB_HEADING_TITLE: &str = "sidebar-lib-heading:title";
     /// The heading's create ("+") and sort buttons and their icons
     /// (`button > svg._icon_77f3f89`, which Tidal Light colours black).
+    /// TIDAL 2.47.0's `div._action_52b79ab` round the heading's buttons.
+    pub const LIB_ACTION: &str = "sidebar-lib-heading:action";
     pub const LIB_CREATE: &str = "sidebar-lib-heading:create";
     pub const LIB_CREATE_ICON: &str = "sidebar-lib-heading:create:svg";
     pub const LIB_SORT: &str = "sidebar-lib-heading:sort";
@@ -2024,6 +2026,8 @@ pub struct Sidebar {
     pub playing: Option<usize>,
     /// The "All playlists" heading's box.
     pub heading: Option<Rect>,
+    /// Its create and sort buttons' boxes (their 16-point icons), as drawn.
+    pub heading_buttons: [Option<Rect>; 2],
     /// The header's mark and collapse arrow, as drawn.
     pub header: [Option<Rect>; 2],
     /// The Feed row's counter while some activity is unseen.
@@ -3447,6 +3451,12 @@ fn sidebar_header(out: &mut Vec<HostNode>, side: &Sidebar) {
             .class("_versionBadge_9689d63 _typeProd_485d2e8")
             .at(logo),
     );
+    // The mark itself, the badge's `svg._logoIcon_d04088f._logoIcon_895f95f`.
+    out.push(
+        el(part("logo-icon"), Some(&part("badge")), "svg")
+            .class("_logoIcon_d04088f _logoIcon_895f95f")
+            .at(logo),
+    );
     out.push(
         el(part("expand-icon"), Some(SIDEBAR_LOGO), "svg")
             .class("_icon_77f3f89 _expandIcon_66ba3b9"),
@@ -3690,15 +3700,48 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
                 .text("All playlists")
                 .at(Some(rect)),
         );
-        // The "+" and sort buttons beside it, each `button >
-        // svg._icon_77f3f89` as TIDAL's.
-        for (button, icon, label) in [
-            (LIB_CREATE, LIB_CREATE_ICON, "Create a playlist"),
-            (LIB_SORT, LIB_SORT_ICON, "Sort playlists"),
-        ] {
-            out.push(el(button, Some(LIB_HEADING), "button").attr("aria-label", label));
-            out.push(el(icon, Some(button), "svg").modules(&["icon"]));
-        }
+        // The "+" and sort buttons beside it in TIDAL 2.47.0's `div.
+        // _action_52b79ab` (captured): `button[data-test=create-folder-or-
+        // playlist]._actionButton_cc5dee6 > svg._icon_77f3f89._icon_46e8aba`
+        // and `button._actionButton_94d13f9._sortButton_38442a7 > svg.
+        // _marketIcon_1664p_1._icon_797d521`, each 16 points. The sort icon
+        // keeps 2.46.0's `_icon_77f3f89` too (Tidal Light colours it so).
+        let [create, sort] = side.heading_buttons;
+        out.push(
+            el(LIB_ACTION, Some(LIB_HEADING), "div")
+                .class("_action_52b79ab")
+                .at(create.into_iter().chain(sort).reduce(union)),
+        );
+        out.push(
+            el(LIB_CREATE, Some(LIB_ACTION), "button")
+                .test("create-folder-or-playlist")
+                .class("_actionButton_cc5dee6")
+                .attr("aria-label", "Create a playlist")
+                .at(create),
+        );
+        out.push(
+            el(LIB_CREATE_ICON, Some(LIB_CREATE), "svg")
+                .modules(&["icon"])
+                .class("_icon_46e8aba")
+                .at(create),
+        );
+        out.push(
+            el(LIB_SORT, Some(LIB_ACTION), "button")
+                .class("_actionButton_94d13f9")
+                .class("_sortButton_38442a7")
+                .attr("aria-label", "Sort playlists")
+                .at(sort),
+        );
+        out.push(
+            el(LIB_SORT_ICON, Some(LIB_SORT), "svg")
+                .attr("role", "img")
+                .class("_marketIcon_1664p_1")
+                .class("_icon_797d521")
+                .class("_singleColor_1664p_6")
+                .class("_small_1664p_11")
+                .modules(&["icon"])
+                .at(sort),
+        );
     }
     out.push(
         el(LIB_NAV, Some(LIST_INNER), "nav")
@@ -7949,6 +7992,7 @@ pub fn sample_frame() -> Frame {
             row_text: Vec::new(),
             playing: None,
             heading: None,
+            heading_buttons: [None; 2],
             header: [
                 Some([24.0, 48.0, 24.0, 24.0]),
                 Some([212.0, 52.0, 16.0, 16.0]),
@@ -9321,6 +9365,11 @@ mod tests {
         let header = fixture_page;
         match scene {
             "player" | "docked" => {}
+            "sidebar" => {
+                frame.sidebar.heading = r(18.0, 312.0, 160.0, 22.0);
+                frame.sidebar.heading_buttons =
+                    [r(184.0, 315.0, 16.0, 16.0), r(212.0, 315.0, 16.0, 16.0)];
+            }
             "closed" => frame.now_playing = None,
             "album" | "playlist" => frame.page = Some(header(scene)),
             "shelf" => {

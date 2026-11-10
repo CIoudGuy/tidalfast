@@ -2904,13 +2904,10 @@ pub fn table_header(
         |ui: &mut Ui, x: f32, text: &str, column: SortColumn, label: String, cell: Option<&str>| {
             let anchor = list_key.as_ref().zip(cell).map(|(l, c)| format!("{l}:{c}"));
             let label_key = anchor.as_ref().map(|a| format!("{a}:label"));
-            if anchor
+            let hidden = anchor
                 .iter()
                 .chain(label_key.iter())
-                .any(|k| super::plugin_dom::hidden(k))
-            {
-                return;
-            }
+                .any(|k| super::plugin_dom::hidden(k));
             let own = label_key
                 .as_deref()
                 .and_then(|k| match super::plugin_dom::text(k, "") {
@@ -2929,17 +2926,21 @@ pub fn table_header(
             let top_left = pos2(x, rect.center().y - size.y / 2.0);
             let head =
                 Rect::from_min_size(top_left, size + vec2(arrow_room, 0.0)).expand2(vec2(4.0, 8.0));
-            let response = ui.interact(head, ui.id().with(("table-header", text)), Sense::click());
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label.clone())
-            });
-            theme::focus_ring(ui, &response);
+            // A hidden heading keeps its box, so its element stays.
             match cell {
                 Some("time-col") => time_rect = Some(head),
                 Some("album-col") => album_rect = Some(head),
                 Some("added-col") => added_rect = Some(head),
                 _ => {}
             }
+            if hidden {
+                return;
+            }
+            let response = ui.interact(head, ui.id().with(("table-header", text)), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label.clone())
+            });
+            theme::focus_ring(ui, &response);
             let color = if active.is_some() {
                 palette.accent
             } else if response.hovered() {

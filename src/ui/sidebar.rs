@@ -2463,15 +2463,25 @@ fn list_header(app: &mut App, ui: &mut egui::Ui, filter: Filter, sort: LibrarySo
         pos2(header.left() + 192.0, header.top() + 35.0),
         Vec2::splat(24.0),
     );
+    // A button a plugin hides keeps its room and draws nothing.
+    let hidden = |key: &str| super::plugin_dom::on() && super::plugin_dom::hidden(key);
+    use crate::luna::dom_anchors::keys::{LIB_CREATE, LIB_SORT};
     // TIDAL's plus offers a playlist or a folder.
-    let create_button = sidebar_icon_button(
-        ui,
-        &palette,
-        create,
-        Icon::CirclePlusFilled,
-        &gettext(locale, "Create a playlist"),
-        super::plugin_dom::color(crate::luna::dom_anchors::keys::LIB_CREATE_ICON),
-    );
+    let create_button = ui
+        .scope(|ui| {
+            if hidden(LIB_CREATE) {
+                ui.set_invisible();
+            }
+            sidebar_icon_button(
+                ui,
+                &palette,
+                create,
+                Icon::CirclePlusFilled,
+                &gettext(locale, "Create a playlist"),
+                super::plugin_dom::color(crate::luna::dom_anchors::keys::LIB_CREATE_ICON),
+            )
+        })
+        .inner;
     egui::Popup::menu(&create_button)
         .frame(super::widgets::menu_frame(&palette))
         .show(|ui| {
@@ -2507,14 +2517,26 @@ fn list_header(app: &mut App, ui: &mut egui::Ui, filter: Filter, sort: LibrarySo
         pos2(header.left() + 220.0, header.top() + 35.0),
         Vec2::splat(24.0),
     );
-    let sort_button = sidebar_icon_button(
-        ui,
-        &palette,
-        sort_rect,
-        Icon::ArrowUpDown,
-        &gettext(locale, "Sort playlists"),
-        super::plugin_dom::color(crate::luna::dom_anchors::keys::LIB_SORT_ICON),
-    );
+    // The buttons' boxes as TIDAL's: their 16-point icons.
+    let icon_box =
+        |r: Rect| super::plugin_dom::rect(Rect::from_center_size(r.center(), Vec2::splat(16.0)));
+    let boxes = [icon_box(create), icon_box(sort_rect)];
+    super::plugin_dom::note(|f| f.sidebar.heading_buttons = boxes);
+    let sort_button = ui
+        .scope(|ui| {
+            if hidden(LIB_SORT) {
+                ui.set_invisible();
+            }
+            sidebar_icon_button(
+                ui,
+                &palette,
+                sort_rect,
+                Icon::ArrowUpDown,
+                &gettext(locale, "Sort playlists"),
+                super::plugin_dom::color(crate::luna::dom_anchors::keys::LIB_SORT_ICON),
+            )
+        })
+        .inner;
     sort_menu(app, &sort_button, filter, sort);
 }
 

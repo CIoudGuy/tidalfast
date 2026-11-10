@@ -14,7 +14,8 @@
 # `closed` (the view closed), `album` and `playlist` (a page's header),
 # `explore` (Explore's link modules), `artist` (an artist's header and
 # sections), `queue` (the open play queue), `shelf` (a home shelf's
-# cards), `collection` (a My Collection grid cell).
+# cards), `collection` (a My Collection grid cell), `sidebar` (the
+# playlists heading).
 
 extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
 
@@ -41,6 +42,13 @@ player sidebar-nav = div.header div#sidebar-content div.listSection +div
 player sidebar-header = div.logoWrapper button[sidebar-collapse]
 player sidebar-header:logo-wrapper = button[sidebar-logo]
 player sidebar-logo = span.versionBadge svg.expandIcon
+player sidebar-header:badge = svg.logoIcon
+
+# The sidebar's playlists heading (TIDAL: any view).
+sidebar sidebar-lib-heading = span.titleText div.action
+sidebar sidebar-lib-heading:action = button[create-folder-or-playlist] button.sortButton
+sidebar sidebar-lib-heading:create = svg.icon
+sidebar sidebar-lib-heading:sort = svg.icon
 
 # The now-playing view, docked and open (TIDAL: now playing).
 docked now-playing = div.background header.header div.content

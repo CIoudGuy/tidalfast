@@ -597,7 +597,15 @@ fn artist_bio(app: &mut App, ui: &mut egui::Ui, id: &str, page: &crate::model::A
         Some(2),
     );
     let text_top = ui.cursor().top();
-    let (truncated, target) = bio_text(ui, job, &links, palette.text.gamma_multiply(0.8));
+    // A plugin that hides the biography keeps its room, as CSS does.
+    let (truncated, target) = ui
+        .scope(|ui| {
+            if super::plugin_dom::hidden(keys::PAGE_BIOGRAPHY) {
+                ui.set_invisible();
+            }
+            bio_text(ui, job, &links, palette.text.gamma_multiply(0.8))
+        })
+        .inner;
     open_target(app, target, false);
     let text_box = Rect::from_min_max(
         pos2(ui.cursor().left(), text_top),
@@ -607,7 +615,16 @@ fn artist_bio(app: &mut App, ui: &mut egui::Ui, id: &str, page: &crate::model::A
     let label = gettext(app.locale, "Read more");
     if truncated {
         let words = super::plugin_dom::text(keys::PAGE_READ_MORE_TEXT, &label);
-        let response = theme::link(ui, words.as_ref(), theme::semibold(16.0), palette.text);
+        let response = ui
+            .scope(|ui| {
+                if super::plugin_dom::hidden(keys::PAGE_READ_MORE)
+                    || super::plugin_dom::hidden(keys::PAGE_READ_MORE_TEXT)
+                {
+                    ui.set_invisible();
+                }
+                theme::link(ui, words.as_ref(), theme::semibold(16.0), palette.text)
+            })
+            .inner;
         read_more = Some((label.as_ref(), response.rect));
         if response.clicked() {
             app.actions
