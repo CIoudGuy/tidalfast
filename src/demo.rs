@@ -11194,7 +11194,7 @@ mod tests {
                         && attr(n, "title") == Some("Play")
                         && attr(n, "aria-label") == Some("Play")
                         && n.rect.is_some()
-                        && n.parent.as_deref() == Some(keys::card_overlay(*i).as_str())
+                        && n.parent.as_deref() == Some(keys::card_play_box(*i).as_str())
                 }),
             ));
             let fav = node(&keys::card_favorite(*i));

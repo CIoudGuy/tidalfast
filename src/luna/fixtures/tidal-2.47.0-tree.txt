@@ -13,7 +13,8 @@
 # Scenes: `player` and `docked` (the player bar and the open docked view),
 # `closed` (the view closed), `album` and `playlist` (a page's header),
 # `explore` (Explore's link modules), `artist` (an artist's header and
-# sections), `queue` (the open play queue).
+# sections), `queue` (the open play queue), `shelf` (a home shelf's
+# cards).
 
 extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
 
@@ -99,3 +100,13 @@ queue queue-panel = div.dropContainer
 queue queue-drop = div.playQueueItemsContainer
 queue queue-roles = div.header -div.stickyHeader div.playQueueItems +div.playQueueItems
 queue queue-header = h2.title button[playqueue-save-button] button[playqueue-close-button]
+
+# A home shelf's cards, an artist's and a playlist's (TIDAL: home).
+shelf shelf:0 = div._card_039393f div._card_039393f
+shelf card-box:0 = div.card
+shelf card-cover:0 = div.imageWrapper div.overlay
+shelf card-overlay:0 = div.playButtonContainer
+shelf card-play-box:0 = button[play-button-1]
+shelf card-overlay:1 = div.playButtonContainer div.favoriteButtonContainer
+shelf card-play-box:1 = button[playlist-play-button-1]
+shelf card-favorite-box:1 = button[favorite-button-1]

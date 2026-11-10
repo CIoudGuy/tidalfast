@@ -716,6 +716,18 @@ pub mod keys {
     /// button (`card-play:<index>`), and where TIDAL has them its options
     /// button (`card-menu:<index>`) and its favourite button
     /// (`card-favorite:<index>`).
+    /// A shelf card's outer box (`div._card_039393f`, TIDAL 2.47.0).
+    pub fn card_box(index: usize) -> String {
+        format!("card-box:{index}")
+    }
+    /// The play button's and the favourite button's boxes in a shelf
+    /// card's overlay (`_playButtonContainer_`, `_favoriteButtonContainer_`).
+    pub fn card_play_box(index: usize) -> String {
+        format!("card-play-box:{index}")
+    }
+    pub fn card_favorite_box(index: usize) -> String {
+        format!("card-favorite-box:{index}")
+    }
     pub fn card_overlay(index: usize) -> String {
         format!("card-overlay:{index}")
     }
@@ -1455,8 +1467,8 @@ fn page_module_header_nodes(
 /// being in the collection.
 fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: bool, cover: Rect) {
     let overlay = keys::card_overlay(i);
-    let play = |test: String| {
-        el(keys::card_play(i), Some(&overlay), "button")
+    let play = |test: String, parent: &str| {
+        el(keys::card_play(i), Some(parent), "button")
             .class("_noPadding_9cb3eea _iconButton_4b3ed40")
             .test(&test)
             .attr("aria-label", "Play")
@@ -1473,7 +1485,7 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
                 .class("fx-hover-controls _fxHoverControls_cb86dc6")
                 .at(Some(cover)),
         );
-        out.push(play("play-button".into()).attr("data-type", "button__play"));
+        out.push(play("play-button".into(), &overlay).attr("data-type", "button__play"));
         out.push(
             el(keys::card_menu(i), Some(&overlay), "button")
                 .class("tidal-ui__button css-bzw2lh")
@@ -1511,10 +1523,29 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
             .class("_overlay_91ba65b")
             .at(Some(cover)),
     );
-    out.push(play(test));
+    // TIDAL 2.47.0 (captured): the play button in its box, centred over an
+    // artist's picture (the box the picture's), at the foot of another
+    // cover (the box the button's); the favourite button in its own.
+    let play_box = keys::card_play_box(i);
+    out.push(
+        el(play_box.clone(), Some(&overlay), "div")
+            .class("_playButtonContainer_5ab95ff")
+            .class(if card.artist {
+                "_playButtonCentered_0941dc7"
+            } else {
+                "_playButtonBottomLeft_96b9bbf"
+            })
+            .at(if card.artist { Some(cover) } else { card.play }),
+    );
+    out.push(play(test, &play_box).attr("data-type", "button__play"));
     if favorite {
+        let favorite_box = keys::card_favorite_box(i);
         out.push(
-            el(keys::card_favorite(i), Some(&overlay), "button")
+            el(favorite_box.clone(), Some(&overlay), "div")
+                .class("_favoriteButtonContainer_9320e1a"),
+        );
+        out.push(
+            el(keys::card_favorite(i), Some(&favorite_box), "button")
                 .class("_button_c372e89")
                 .test(&format!("favorite-button-{}", item.id))
                 .attr(
@@ -1639,15 +1670,21 @@ fn card_word_nodes(out: &mut Vec<HostNode>, i: usize, card: &GridCard, words: &C
         (Some(a), Some(b)) => Some(union(a, b)),
         (a, b) => a.or(b),
     };
+    // TIDAL's words' box and title line are as wide as the card (192 on
+    // a shelf at 1600 by 900), the words in them as wide as they are.
+    let card_wide = |r: Option<Rect>| match (r, card.rect) {
+        (Some([_, y, _, h]), Some([x, _, w, _])) => Some([x, y, w, h]),
+        (r, _) => r,
+    };
     out.push(
         el(content.clone(), Some(&keys::card(i)), "div")
             .class("_contentContainer_6f8427a")
-            .at(span),
+            .at(card_wide(span)),
     );
     out.push(
         el(keys::card_title(i), Some(&content), "div")
             .class("_title_3b8740e")
-            .at(words.title_rect),
+            .at(card_wide(words.title_rect)),
     );
     out.push(
         el(keys::card_title_text(i), Some(&keys::card_title(i)), "span")
@@ -3962,6 +3999,16 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             );
             out.push(el(keys::card_cell_inner(i), Some(&keys::card_cell(i)), "div").at(card.rect));
             parent = keys::card_cell_inner(i);
+        } else if card.shelf.is_some() && parent != keys::CARD_GRID {
+            // TIDAL 2.47.0 holds a shelf's card in a box of its own
+            // (`._cardContainer_ > div._card_039393f > div._card_38c6c04`,
+            // captured on home and an artist).
+            out.push(
+                el(keys::card_box(i), Some(&parent), "div")
+                    .class("_card_039393f")
+                    .at(card.rect),
+            );
+            parent = keys::card_box(i);
         }
         let item = card.item.as_ref();
         let id = item.and_then(|item| {
@@ -9139,6 +9186,32 @@ mod tests {
             "player" | "docked" => {}
             "closed" => frame.now_playing = None,
             "album" | "playlist" => frame.page = Some(header(scene)),
+            "shelf" => {
+                frame.lists.clear();
+                let card = |artist: bool, kind: CardKind, x: f32| GridCard {
+                    rect: r(x, 384.0, 192.0, 222.0),
+                    artist,
+                    cover: r(x, 384.0, 192.0, 192.0),
+                    shelf: Some(0),
+                    item: Some(CardItem {
+                        kind,
+                        id: "1".into(),
+                        ..CardItem::default()
+                    }),
+                    play: r(x + 78.0, 462.0, 36.0, 36.0),
+                    ..GridCard::default()
+                };
+                frame.page = Some(Page {
+                    rect: r(240.0, 86.0, 1360.0, 726.0),
+                    feed: true,
+                    shelves: vec![r(298.0, 384.0, 1244.0, 222.0)],
+                    cards: vec![
+                        card(true, CardKind::Artist, 304.0),
+                        card(false, CardKind::Playlist, 512.0),
+                    ],
+                    ..Page::default()
+                })
+            }
             "queue" => {
                 frame.queue_panel = Some((r(1258.0, 60.0, 334.0, 732.0), false));
                 frame.queue_title = Some(("Play queue".into(), r(1275.0, 114.0, 204.0, 26.0)));
