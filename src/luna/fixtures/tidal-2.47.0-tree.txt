@@ -92,7 +92,10 @@ artist page-artist-modules = -div.tabs div.container div div
 artist page-artist-top-tracks = div.headerContainer table.trackList
 
 # The open play queue (TIDAL: an album with the queue open).
-queue queue-wrapper = div.dropContainer
+# TIDAL's `main` is in `div._scrollSlot_` there; ours is the row's own child.
+queue container-row = div.sidebarWrapper div.contentArea +main -div.musicAssistantWrapper div.playQueueWrapper
+queue queue-wrapper = aside#playQueueSidebar
+queue queue-panel = div.dropContainer
 queue queue-drop = div.playQueueItemsContainer
 queue queue-roles = div.header -div.stickyHeader div.playQueueItems +div.playQueueItems
 queue queue-header = h2.title button[playqueue-save-button] button[playqueue-close-button]

@@ -2655,9 +2655,21 @@ pub fn build(frame: &Frame) -> HostTree {
     // TIDAL 2.46.0 keeps `aside#playQueueSidebar._container_` in the page
     // whether the queue is open or not: `_isOpen_` says which, and what it
     // holds is there while it shows (a closed one is empty).
+    // TIDAL 2.47.0 (captured, open and closed): `div._playQueueWrapper_` is
+    // the container row's last child and holds the aside.
     let open = frame.queue_sidebar.unwrap_or(frame.queue_panel.is_some());
+    let row = if out.iter().any(|n| n.key == keys::CONTAINER_ROW) {
+        keys::CONTAINER_ROW
+    } else {
+        keys::MAIN_CONTAINER
+    };
     if frame.queue_sidebar.is_some() && frame.queue_panel.is_none() {
-        let mut panel = el(keys::QUEUE_PANEL, Some(keys::MAIN_CONTAINER), "aside")
+        // The wrapper is there closed too, 0 wide, round the empty aside:
+        // a theme's margins on it still move `main`'s slot (Lunallena's
+        // `margin-left: calc(var(--playQueueWidth) * -1 - 480px)`, -480
+        // closed).
+        out.push(el(keys::QUEUE_WRAPPER, Some(row), "div").modules(&["playQueueWrapper"]));
+        let mut panel = el(keys::QUEUE_PANEL, Some(keys::QUEUE_WRAPPER), "aside")
             .modules(&["container"])
             .id("playQueueSidebar");
         if open {
@@ -2667,20 +2679,17 @@ pub fn build(frame: &Frame) -> HostTree {
             panel = panel.modules(&["nowPlayingVisible"]);
         }
         out.push(panel);
-        // Its wrapper is there closed too, 0 wide, beside the empty aside:
-        // a theme's margins on it still move `main`'s slot (Lunallena's
-        // `margin-left: calc(var(--playQueueWidth) * -1 - 480px)`, -480
-        // closed).
-        out.push(
-            el(keys::QUEUE_WRAPPER, Some(keys::MAIN_CONTAINER), "div")
-                .modules(&["playQueueWrapper"]),
-        );
     }
     if let Some((rect, over_now_playing)) = &frame.queue_panel {
         // TIDAL 2.46.0's `aside#playQueueSidebar[data-type=module]` (a
         // theme's `div`-chain rule, the cotton candy family's `div:nth-child(1)
         // > div > div { border-style: none }`, leaves it alone).
-        let mut panel = el(keys::QUEUE_PANEL, Some(keys::MAIN_CONTAINER), "aside")
+        out.push(
+            el(keys::QUEUE_WRAPPER, Some(row), "div")
+                .modules(&["playQueueWrapper"])
+                .at(*rect),
+        );
+        let mut panel = el(keys::QUEUE_PANEL, Some(keys::QUEUE_WRAPPER), "aside")
             .modules(&["container"])
             .id("playQueueSidebar")
             .attr("data-type", "module")
@@ -2692,11 +2701,6 @@ pub fn build(frame: &Frame) -> HostTree {
             panel = panel.modules(&["nowPlayingVisible"]);
         }
         out.push(panel);
-        out.push(
-            el(keys::QUEUE_WRAPPER, Some(keys::QUEUE_PANEL), "div")
-                .modules(&["playQueueWrapper"])
-                .at(*rect),
-        );
         title_parent = keys::QUEUE_HEADER;
     }
     // TIDAL's queue rows' words as a theme's rules colour them
@@ -2706,7 +2710,7 @@ pub fn build(frame: &Frame) -> HostTree {
     // theme's colours.
     let roles_parent = if frame.queue_panel.is_some() {
         out.push(
-            el(keys::QUEUE_DROP, Some(keys::QUEUE_WRAPPER), "div").class("_dropContainer_2e280ea"),
+            el(keys::QUEUE_DROP, Some(keys::QUEUE_PANEL), "div").class("_dropContainer_2e280ea"),
         );
         keys::QUEUE_DROP
     } else {
