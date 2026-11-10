@@ -473,6 +473,40 @@ found exactly the 29 installed on the test machine, DejaVu, Liberation and Noto
 included and Helvetica, Palatino, Ubuntu and the macOS families left out; a
 chosen one loads from the system).
 
+### TIDAL's own rules
+
+In TIDAL a theme's declaration competes with TIDAL's own stylesheet:
+`span { color }` loses to TIDAL's `._title_ { color }`, a rule as heavy
+as TIDAL's wins as the later sheet, `!important` wins. Tidalfast does not
+carry TIDAL's stylesheet. `src/luna/js/tidal_cascade.js` holds what the
+cascade needs of it, generated from TIDAL's pages: for each name an
+anchor carries (its tag, and an exact class, a module class whatever its
+hash, a `data-test` or an id, each with the tag) and each of `color`, `background-color`,
+`border-color`, `opacity`, `font-weight` and `display`, the lowest
+specificity (and importance) of TIDAL's winning declaration on every
+element with that name, and whether that declaration is `inherit`. A
+theme's or plugin's declaration that ranks below the strongest of an
+element's facts is left out (TIDAL's value stands, which Tidalfast draws),
+or becomes `inherit`; a losing `background` keeps only its image. A name
+with no fact (some element of that name had no rule of TIDAL's for the
+property) leaves the theme's declaration as it is. No theme and no plugin
+CSS: nothing of it applies.
+
+Regenerating for a new TIDAL version: run TIDAL (without plugins or a
+theme), visit the same twelve views as the parity checker (home, an
+album, an artist, a playlist, two collection pages, explore, search,
+settings, the queue, now playing, a track menu), and for each element
+under `body` record its tag, id, `data-test` and classes, and TIDAL's
+winning declaration for each property above (from TIDAL's own sheets,
+with its specificity and importance; Chromium's `CSS.getMatchedStylesForNode`
+or the CSSOM). Take, per name and property, the lowest winner over all
+elements with that name (none if one had none), keep only the names the
+anchor tree carries, and write the file in the same format. Nothing of
+TIDAL's selectors or values is kept. The specificity probe (a probe
+theme per property and selector strength, its computed value read on
+every element in TIDAL and its resolved style read on every anchor in a
+demo window) checks the result: round 69 below.
+
 ## API changes for the app (read first)
 
 All backward compatible; nothing in the app has to change to keep building,
@@ -4181,7 +4215,45 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 69 (a theme's rules against TIDAL's own, 2026-11-10)
+
+A specificity probe: one probe theme for each selector strength (`*`, a
+tag, `[class*="_name_"]`, an exact class, `[data-test]`, an id, two
+classes, and each with `!important`) giving every element a colour,
+fill, border colour, opacity and weight of its own, read as computed on
+every element of TIDAL 2.47.0's twelve views and as resolved on every
+anchor of a demo window on the same views. For each element name, view,
+property and strength: does the theme's value win in both? Before, they
+agreed on 47355 of 49810 (95.1 %): a universal fill won on TIDAL's links
+and nav rows (`a { background-color }` in TIDAL's sheet), a one-class
+colour or weight on TIDAL's market text that TIDAL sets by two classes,
+a `*` or tag weight on TIDAL's spans.
+
+- **A theme's declaration loses where TIDAL's own rule outranks it.**
+  The cascade weighs each theme or plugin declaration against TIDAL's
+  winning declaration for that element, from generated facts (see
+  "TIDAL's own rules"): a lighter one is left out, one TIDAL answers with
+  `inherit` takes the colour round it, a `background` that loses keeps
+  its image. Tests: `a_themes_lighter_rule_loses_to_tidals_class_rule`,
+  `a_lighter_fill_loses_to_tidals_rules_for_links`,
+  `a_lighter_rule_gives_way_to_tidals_inherit`. Agreement 47355 -> 49364
+  of 49810 (95.1 % -> 99.1 %); counted by exact element (same tag,
+  `data-test` and classes on both sides) 96.3 % -> 99.5 %. Fills under
+  `*` 495 -> 951 of 979, weights under `*` 796 -> 956. Still differing:
+  a name Tidalfast's anchor carries on another kind of element than TIDAL
+  does, and an `inherit` that reaches a different parent in the anchor
+  tree than in TIDAL's (the queue's and cards' title links, the track
+  list's number spans).
+- Three tests held what TIDAL 2.46.0 or a guess showed and TIDAL 2.47.0
+  does not, measured: a bare `._marketText_1lyag_1` rule does not reach
+  the sidebar's and queue's secondary lines or the bar's artist line
+  (TIDAL colours them by `._marketText_._text20_`), and the cotton candy
+  family's two-class rule for a header's meta words sets their weight but
+  not their colour (TIDAL's is three classes deep). Each now also proves
+  that a rule as heavy as TIDAL's reaches them.
+
 ### Round 68 (every element's box, measured in the real apps, 2026-11-10)
+
 
 The method changed. Rounds 36 to 67 compared four demo pages with TIDAL's
 recorded pages; this round compares the signed-in app with real TIDAL
