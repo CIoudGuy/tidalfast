@@ -59,11 +59,20 @@
 			messageDepth--;
 		}
 	};
-	const Messager = {
-		Info: (...d) => sendMessage("message/MESSAGE_INFO", "INFO", d),
-		Warn: (...d) => sendMessage("message/MESSAGE_WARN", "MESSAGE_WARN", d),
-		Error: (...d) => sendMessage("message/MESSAGE_ERROR", "ERROR", d),
-	};
+	class Messager {
+		static async dispatch(action) {
+			return L.reduxStore.dispatch(action);
+		}
+		static Info(...d) {
+			sendMessage("message/MESSAGE_INFO", "INFO", d);
+		}
+		static Warn(...d) {
+			sendMessage("message/MESSAGE_WARN", "MESSAGE_WARN", d);
+		}
+		static Error(...d) {
+			sendMessage("message/MESSAGE_ERROR", "ERROR", d);
+		}
+	}
 	// @inrixia/helpers Signal, as Luna's: `value` and `_observers` are its
 	// own; setting the same value again tells nobody; an observer hears
 	// (next, previous) and is called with the current value as it
@@ -712,8 +721,23 @@
 			} catch {}
 		}
 	}
+	// Luna's memoize: the same arguments get the first answer until clear().
+	const memoizeArgs = (fn) => {
+		const cache = new Map();
+		const keyOf = (args) => (args.length === 1 && (typeof args[0] !== "object" || args[0] === null) ? args[0] : args.map((a) => (typeof a === "function" ? a : JSON.stringify(a))).join("\u0000"));
+		const memo = (...args) => {
+			const key = keyOf(args);
+			if (cache.has(key)) return cache.get(key);
+			const v = fn(...args);
+			cache.set(key, v);
+			if (v instanceof Promise) v.catch(() => cache.delete(key));
+			return v;
+		};
+		memo.clear = (...args) => (args.length === 0 ? cache.clear() : cache.delete(keyOf(args)));
+		return memo;
+	};
 	const missedSelectors = new Set();
-	const findModuleProperty = (selector) => {
+	const findModulePropertyOnce = (selector) => {
 		const found = recursiveSearch(tidalModules, selector).next().value;
 		// TIDAL's own web modules do not exist here: say so (once per selector)
 		// instead of handing back undefined without a word.
@@ -723,14 +747,15 @@
 		}
 		return found;
 	};
-	const findModuleByProperty = (selector) => {
+	const findModuleProperty = memoizeArgs(findModulePropertyOnce);
+	const findModuleByProperty = memoizeArgs((selector) => {
 		const found = recursiveSearch(tidalModules, selector).next().value;
 		if (found === undefined) return void coreTrace.warn("findModuleByProperty", "Unable to find module using selector:", String(selector));
 		let m = tidalModules;
 		found.path.pop();
 		for (const k of found.path) m = m[k];
 		return m;
-	};
+	});
 
 	// ---------------------------------------------------------------- redux
 	const interceptors = {};
@@ -1217,7 +1242,11 @@
 				return subscribers.delete(fn);
 			};
 		},
-		replaceReducer() {},
+		// TIDAL's reducers are the app's: a plugin cannot replace them.
+		replaceReducer(nextReducer) {
+			if (typeof nextReducer !== "function") throw new Error("Expected the nextReducer to be a function.");
+			throw new Error("replaceReducer is not supported: TIDAL's state belongs to the app");
+		},
 		[Symbol.observable ?? "@@observable"]() {
 			return { subscribe: (o) => ({ unsubscribe: reduxStore.subscribe(() => o.next?.(getState())) }) };
 		},
@@ -1488,7 +1517,7 @@
 				return untrack(() => fn.apply(this, a));
 			},
 		// Effects wait until the batch (and a promise it returns) is done.
-		batch: (fn) => {
+		batch: async (fn) => {
 			obyBatching++;
 			let r;
 			try {
@@ -1497,7 +1526,7 @@
 				batchDone();
 				throw err;
 			}
-			if (r && typeof r.then === "function") return Promise.resolve(r).finally(batchDone);
+			if (r && typeof r.then === "function") return await Promise.resolve(r).finally(batchDone);
 			batchDone();
 			return r;
 		},
@@ -1727,32 +1756,48 @@
 	};
 	const nativeExports = {};
 	const libNative = {
-		pkg: { name: "luna", version: g.__lunaVersions.luna },
+		pkg: async () => ({ name: "luna", version: g.__lunaVersions.luna }),
+		// TidaLuna's native FetchProgress is a class: called over IPC it
+		// fails as a class called without `new` does.
+		FetchProgress: async () => {
+			throw new TypeError("Class constructor FetchProgress cannot be invoked without 'new'");
+		},
 		update: async () => {},
 		relaunch: async () => {},
 		needsElevation: async () => false,
 		runElevatedInstall: async () => {},
-		sendToRender: (ch, ...a) => ipcEmit(ch, ...a),
-		showOpenDialog: (a, b) => L.fileDialog("open", a, b),
-		showSaveDialog: (a, b) => L.fileDialog("save", a, b),
+		sendToRender: async (...a) => ipcEmit(...a),
+		showOpenDialog: async (...a) => L.fileDialog("open", ...a),
+		showSaveDialog: async (...a) => L.fileDialog("save", ...a),
 		// Electron's dialog.showMessageBox([window,] options): a dialog over the app.
-		showMessageBox: async (a, b) => {
+		showMessageBox: async (...args) => {
+			const [a, b] = args;
 			const o = b !== undefined ? b : a;
 			const { response } = await L.askUser({ title: o?.title, message: o?.message, detail: o?.detail, buttons: o?.buttons, defaultId: o?.defaultId, cancelId: o?.cancelId });
 			return { response, checkboxChecked: false };
 		},
 		// Electron's dialog.showErrorBox(title, content): a modal with one OK
 		// button, over the app; it returns nothing and the plugin goes on.
-		showErrorBox: (title, content) => void L.askUser({ title: String(title ?? "Error"), message: String(content ?? ""), buttons: ["OK"] }),
-		clipboardWriteText: async (text) => callOp("clipboard", { text: String(text) }),
-		openExternal: async (url) => callOp("open_url", { url: String(url) }),
+		showErrorBox: async (...args) => {
+			const [title, content] = args;
+			return void L.askUser({ title: String(title ?? "Error"), message: String(content ?? ""), buttons: ["OK"] });
+		},
+		clipboardWriteText: async (...args) => {
+			const [text] = args;
+			return callOp("clipboard", { text: String(text) });
+		},
+		openExternal: async (...args) => {
+			const [url] = args;
+			return callOp("open_url", { url: String(url) });
+		},
 		// A track's TIDAL audio as a Node Readable. Its bytes go only to a
 		// plugin the user allowed to save TIDAL audio (asked when it first
 		// reads them); a stream consumed only by sinks that drop every chunk
 		// is read to its end by the app instead, and asks nothing (see
 		// `AudioStream` in node.js). Only an unencrypted stream; the plugin
 		// never sees a stream URL.
-		fetchMediaItemStream: async (playbackInfo, opts) => {
+		fetchMediaItemStream: async (...args) => {
+			const [playbackInfo, opts] = args;
 			const plugin = L.pluginFromStack() ?? L.running ?? null;
 			const id = playbackInfo?.trackId ?? playbackInfo?.id ?? playbackInfo?.mediaItemId;
 			if (id === undefined || id === null) throw new Error("fetchMediaItemStream needs a track's playback info");
@@ -2115,16 +2160,16 @@
 	// Luna's settings export format (`ExportData`, version 1): the plugin
 	// settings, the plugin records and Luna's own storage.
 	class SettingsTransfer {
-		static exportableStores() {
+		static get exportableStores() {
 			return [ReactiveStore.getStore("@luna/pluginStorage"), LunaPlugin.pluginStorage, ReactiveStore.getStore("@luna/storage")];
 		}
 		static async dump(stripCode = true, featureFlags = null) {
 			const stores = {};
-			for (const store of this.exportableStores()) stores[store.idbName] = store === LunaPlugin.pluginStorage ? await LunaPlugin.dumpStorage(stripCode) : await store.dump();
+			for (const store of this.exportableStores) stores[store.idbName] = store === LunaPlugin.pluginStorage ? await LunaPlugin.dumpStorage(stripCode) : await store.dump();
 			return { version: 1, timestamp: new Date().toISOString(), stores, featureFlags };
 		}
 		static async restore(data) {
-			for (const store of this.exportableStores()) {
+			for (const store of this.exportableStores) {
 				const storeData = data.stores[store.idbName];
 				if (!storeData) continue;
 				// Plugins are installed from Tidalfast's Plugin Store and
@@ -2420,4 +2465,5 @@
 	L.Signal = Signal;
 	L.Tracer = Tracer;
 	L.unloadSet = unloadSet;
+	L.Semaphore = Semaphore;
 })();

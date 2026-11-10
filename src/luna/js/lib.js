@@ -261,7 +261,8 @@
 		await before;
 		return release;
 	};
-	const interceptActionResp = async (trigger, unloadsSet, resTypes, rejTypes = [], { timeoutMs = 5000, cancel } = {}) => {
+	const interceptActionResp = async (trigger, unloadsSet, resTypes, rejTypes, { timeoutMs = 5000, cancel } = {}) => {
+		rejTypes ??= [];
 		const local = new Set();
 		local.add(await obtainResponseLock(resTypes[0]));
 		const res = resTypes.map((t) => interceptPromise(t, local, cancel));
@@ -344,6 +345,7 @@
 		static Low = new Quality(1, "Low", "#b9b9b9");
 		static Lowest = new Quality(0, "Lowest", "#b9b9b9");
 		static Max = Quality.HiRes;
+		static idxLookup = { 0: Quality.Lowest, 1: Quality.Low, 2: Quality.High, 3: Quality.Sony630, 4: Quality.Atmos, 5: Quality.MQA, 6: Quality.HiRes };
 		static lookups = {
 			metadataTags: { HIRES_LOSSLESS: Quality.HiRes, 6: "HIRES_LOSSLESS", MQA: Quality.MQA, 5: "MQA", DOLBY_ATMOS: Quality.Atmos, 4: "DOLBY_ATMOS", SONY_360RA: Quality.Sony630, 3: "SONY_360RA", LOSSLESS: Quality.High, 2: "LOSSLESS" },
 			audioQuality: { HI_RES_LOSSLESS: Quality.HiRes, 6: "HI_RES_LOSSLESS", HI_RES: Quality.MQA, 5: "HI_RES", LOSSLESS: Quality.High, 2: "LOSSLESS", HIGH: Quality.Low, 1: "HIGH", LOW: Quality.Lowest, 0: "LOW" },
@@ -398,7 +400,9 @@
 		}
 	};
 	class ContentBase {
-		static fromStore(id, kind, make) {
+		// Luna's instances by store kind, shared by its subclasses.
+		static _instances = instances;
+		static async fromStore(id, kind, make) {
 			return fromStore(kind, id, make);
 		}
 		static getItemFromStore(kind, id) {
@@ -684,7 +688,17 @@
 		static get supportsSpatialAudio() {
 			return MediaItem._supportsSpatialAudio;
 		}
-		constructor(id, tidalMediaItem, contentType) {
+		static cache = L.core.ReactiveStore.getStore("@luna/MediaItemCache");
+		// TIDAL's item for an id (`{ item, type }`), fetched when the store
+		// does not hold it; undefined when it is gone.
+		static async fetchMediaItem(itemId, contentType) {
+			contentType ??= "track";
+			const m = await hostGet("host.track", { id: String(itemId), type: contentType });
+			if (m === undefined || m === null) return;
+			const item = m.item ?? m;
+			return (L.content.mediaItems[itemId] = { item, type: contentType });
+		}
+		constructor(id, tidalMediaItem, contentType, cache) {
 			super();
 			this.id = id;
 			this.contentType = contentType;
@@ -762,7 +776,7 @@
 			this.coverUrl = memoize(async (opts) => ContentBase.getAlbumCoverUrl(this.tidalItem.album, opts) ?? (await this.album())?.coverUrl(opts));
 			// What a spatial-only track really is, once its playback info
 			// has been asked for (Luna keeps it in a persistent cache).
-			Object.defineProperty(this, "cache", { value: (qualityCache[id] ??= {}), enumerable: false });
+			Object.defineProperty(this, "cache", { value: cache ?? (qualityCache[id] ??= {}), enumerable: false });
 			this.fetchBestQuality = memoize(async () => {
 				const allTags = Quality.fromMetaTags(this.tidalItem.mediaMetadata?.tags);
 				const spatialOnly = allTags.some((q) => q === Quality.Atmos || q === Quality.Sony630) && !allTags.some((q) => q !== Quality.Atmos && q !== Quality.Sony630);
@@ -797,7 +811,7 @@
 		static async fromId(itemId, contentType = "track") {
 			if (itemId === undefined || itemId === null) return;
 			const mediaItem = await fromStore("mediaItems", itemId, async (m) => {
-				m ??= await hostGet("host.track", { id: String(itemId), type: contentType });
+				m ??= await MediaItem.fetchMediaItem(itemId, contentType);
 				if (m === undefined || m === null) return;
 				const item = m.item ?? m;
 				L.content.mediaItems[itemId] = { item, type: contentType };
@@ -1155,6 +1169,27 @@
 		static cumulativePlaytime = 0;
 		static lastPlayStart = undefined;
 		static trace = libTrace.withSource(".PlayState").trace;
+		// TIDAL's player object. Playback is the app's: its controls are
+		// PlayState's; what only TIDAL's web player has throws.
+		static activePlayer = new (class NativePlayer {
+			name = "nativePlayer";
+			playbackEngineHandlerAttached = false;
+			getPosition() {
+				return reduxStore.getState().playbackControls?.latestCurrentTime ?? 0;
+			}
+			play() {
+				return PlayState.play();
+			}
+			pause() {
+				return PlayState.pause();
+			}
+			seek(t) {
+				return PlayState.seek(t);
+			}
+			next() {
+				return PlayState.next();
+			}
+		})();
 		static get playbackControls() {
 			return reduxStore.getState().playbackControls;
 		}
@@ -1466,8 +1501,10 @@
 	}
 
 	// ---------------------------------------------------------------- TidalApi / misc
-	const TidalApi = {
+	const tidalApi = {
 		trace: libTrace.withSource("TidalApi").trace,
+		unavailableTracks: new Set(),
+		playbackInfoSemaphore: new L.Semaphore(1),
 		track: (id) => hostGet("host.track", { id: String(id) }),
 		album: (id) => hostGet("host.album", { id: String(id) }),
 		artist: (id) => hostGet("host.artist", { id: String(id) }),
@@ -1522,6 +1559,9 @@
 			return memo(url);
 		},
 	};
+	// Luna's TidalApi is a class of statics.
+	class TidalApi {}
+	Object.assign(TidalApi, tidalApi);
 	const tidalFetches = new Map();
 	TidalApi.fetch.clear = (...args) => {
 		for (const memo of tidalFetches.values()) memo.clear(...args);
@@ -1541,16 +1581,16 @@
 	};
 	// Luna's `Tidal`: PlayState, and TIDAL's feature flags from the store
 	// with the user's overrides applied.
-	const Tidal = {
-		PlayState,
-		get featureFlags() {
+	class Tidal {
+		static PlayState = PlayState;
+		static get featureFlags() {
 			const { flags = {}, userOverrides = {} } = redux.store.getState().featureFlags ?? {};
 			const out = {};
 			for (const [k, f] of Object.entries(flags)) out[k] = { ...f };
 			for (const [k, v] of Object.entries(userOverrides)) out[k] = { ...(out[k] ?? { name: k, type: "BOOLEAN", created: 0 }), value: v };
 			return out;
-		},
-	};
+		}
+	}
 	const ipcRenderer = {
 		invoke: (...a) => g.__ipcRenderer.invoke(...a),
 		send: (...a) => g.__ipcRenderer.send(...a),
@@ -1572,7 +1612,8 @@
 	// getPlaybackInfo never hands out manifests). The same plain-JSON shape:
 	// { duration, tracks: { all, videos, audios, subtitles } }, each track
 	// with id, type, codec, bitrate { bps, kbps, mbps, gbps } and segments.
-	const parseDasha = async (text, manifestUrl = "", fallbackLanguage) => {
+	const parseDasha = async (...args) => {
+		let [text, manifestUrl = "", fallbackLanguage] = args;
 		text = String(text ?? "");
 		if (!text.includes("<MPD")) throw new Error(text.includes("#EXTM3U") ? "HLS manifests are not parsed in Tidalfast's Luna" : "Invalid manifest");
 		const root = { tag: "#root", attrs: {}, kids: [] };
@@ -1703,7 +1744,7 @@
 		safeInterval,
 		parseDate,
 		getCredentials,
-		getPlaybackInfo: (id, q) => hostGet("host.playback_info", { id: String(id), quality: q ?? null }),
+		getPlaybackInfo: async (id, q) => hostGet("host.playback_info", { id: String(id), quality: q ?? null }),
 		// Luna saves a text through the browser's download; here the user
 		// picks the file in a save dialog (cancelling saves nothing).
 		downloadObject: (content, filename, type) => {

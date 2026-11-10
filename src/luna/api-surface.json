@@ -447,11 +447,12 @@
       ]
     },
     "Messager": {
-      "kind": "object",
+      "kind": "class",
       "members": [
-        "Error",
-        "Info",
-        "Warn"
+        "static Error",
+        "static Info",
+        "static Warn",
+        "static dispatch"
       ]
     },
     "ReactiveStore": {
@@ -571,6 +572,7 @@
         "recordLabel",
         "releaseDate",
         "releaseYear",
+        "static _instances",
         "static artistNames",
         "static formatCoverUrl",
         "static formatTitle",
@@ -586,6 +588,7 @@
       "members": [
         "coverUrl",
         "name",
+        "static _instances",
         "static artistNames",
         "static formatCoverUrl",
         "static formatTitle",
@@ -599,6 +602,7 @@
     "ContentBase": {
       "kind": "class",
       "members": [
+        "static _instances",
         "static artistNames",
         "static formatCoverUrl",
         "static formatTitle",
@@ -633,9 +637,12 @@
         "qualityTags",
         "replayGain",
         "replayGainPeak",
+        "static _instances",
         "static _supportsSpatialAudio",
         "static artistNames",
         "static availableTags",
+        "static cache",
+        "static fetchMediaItem",
         "static formatCoverUrl",
         "static formatTitle",
         "static fromId",
@@ -674,6 +681,7 @@
         "static MIN_SCROBBLE_DURATION",
         "static MIN_SCROBBLE_PERCENTAGE",
         "static RepeatMode",
+        "static activePlayer",
         "static cumulativePlaytime",
         "static currentTime",
         "static desiredState",
@@ -709,6 +717,7 @@
         "count",
         "coverUrl",
         "mediaItems",
+        "static _instances",
         "static artistNames",
         "static formatCoverUrl",
         "static formatTitle",
@@ -736,6 +745,7 @@
         "static fromAudioQuality",
         "static fromIdx",
         "static fromMetaTags",
+        "static idxLookup",
         "static lookups",
         "static max",
         "static min",
@@ -751,29 +761,31 @@
       ]
     },
     "Tidal": {
-      "kind": "object",
+      "kind": "class",
       "members": [
-        "PlayState",
-        "featureFlags"
+        "static PlayState",
+        "static featureFlags"
       ]
     },
     "TidalApi": {
-      "kind": "object",
+      "kind": "class",
       "members": [
-        "album",
-        "albumItems",
-        "artist",
-        "fetch",
-        "getAuthHeaders",
-        "getCredentials",
-        "isrc",
-        "lyrics",
-        "playbackInfo",
-        "playlist",
-        "playlistItems",
-        "queryArgs",
-        "trace",
-        "track"
+        "static album",
+        "static albumItems",
+        "static artist",
+        "static fetch",
+        "static getAuthHeaders",
+        "static getCredentials",
+        "static isrc",
+        "static lyrics",
+        "static playbackInfo",
+        "static playbackInfoSemaphore",
+        "static playlist",
+        "static playlistItems",
+        "static queryArgs",
+        "static trace",
+        "static track",
+        "static unavailableTracks"
       ]
     },
     "downloadObject": {
@@ -858,6 +870,10 @@
     }
   },
   "@luna/lib.native": {
+    "FetchProgress": {
+      "kind": "function",
+      "members": []
+    },
     "clipboardWriteText": {
       "kind": "function",
       "members": []
@@ -875,11 +891,8 @@
       "members": []
     },
     "pkg": {
-      "kind": "object",
-      "members": [
-        "name",
-        "version"
-      ]
+      "kind": "function",
+      "members": []
     },
     "relaunch": {
       "kind": "function",

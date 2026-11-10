@@ -271,3 +271,65 @@ R.done = true;
     );
     assert_eq!(r["source"], true, "{r}");
 }
+
+/// @luna/lib and @luna/core as TIDAL's: `Tidal`, `TidalApi` and
+/// `Messager` are classes of statics; `SettingsTransfer.exportableStores`
+/// is an array; the module finders are memoised with `clear`; the store
+/// readers are async; `MediaItem` takes (id, item, contentType, cache)
+/// and has `cache`, `fetchMediaItem` and the shared `_instances`;
+/// `Quality.idxLookup` and `PlayState.activePlayer` exist; every
+/// `luna.native` member answers with a promise; `replaceReducer` refuses.
+#[test]
+fn luna_lib_and_core_have_tidals_shapes() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const isClass = (f) => typeof f === "function" && /^class[\s{]/.test(Function.prototype.toString.call(f));
+const AsyncFunction = (async () => {}).constructor;
+R.classes = [isClass(lib.Tidal), isClass(lib.TidalApi), isClass(core.Messager), typeof lib.Tidal.featureFlags, lib.Tidal.PlayState === lib.PlayState, typeof lib.TidalApi.track, lib.TidalApi.unavailableTracks instanceof Set, typeof lib.TidalApi.playbackInfoSemaphore.obtain, typeof core.Messager.dispatch].join(",");
+R.exportable = Array.isArray(core.SettingsTransfer.exportableStores) && core.SettingsTransfer.exportableStores.map((s) => s.idbName).join(",");
+R.finders = [core.findModuleProperty.length, typeof core.findModuleProperty.clear, core.findModuleByProperty.length, typeof core.findModuleByProperty.clear].join(",");
+R.async = [lib.ContentBase.fromStore, lib.MediaItem.fromStore, lib.getPlaybackInfo, luna.core.modules.oby.batch].map((f) => f instanceof AsyncFunction).join(",");
+R.mediaItem = [lib.MediaItem.length, typeof lib.MediaItem.cache.getReactive, typeof lib.MediaItem.fetchMediaItem, lib.MediaItem.fetchMediaItem.length, lib.MediaItem._instances === lib.ContentBase._instances, typeof lib.ContentBase._instances.mediaItems].join(",");
+R.quality = Object.keys(lib.Quality.idxLookup).map((k) => lib.Quality.idxLookup[k].name).join(",");
+R.player = [lib.PlayState.activePlayer.name, lib.PlayState.activePlayer.playbackEngineHandlerAttached, typeof lib.PlayState.activePlayer.getPosition()].join(",");
+R.arity = [lib.redux.interceptActionResp.length, lib.parseDasha.length, lib.redux.store.replaceReducer.length].join(",");
+const n = luna.native;
+R.native = Object.keys(n).sort().map((k) => `${k}:${n[k].length}`).join(",");
+R.pkg = (await n.pkg()).name;
+R.fetchProgress = await n.FetchProgress().then(() => "resolved", (e) => e.constructor.name);
+try {
+	lib.redux.store.replaceReducer((s) => s);
+	R.replace = "replaced";
+} catch (e) {
+	R.replace = "throws";
+}
+R.done = true;
+"#,
+    );
+    assert_eq!(
+        r["classes"], "true,true,true,object,true,function,true,function,function",
+        "{r}"
+    );
+    assert_eq!(
+        r["exportable"], "@luna/pluginStorage,@luna/plugins,@luna/storage",
+        "{r}"
+    );
+    assert_eq!(r["finders"], "0,function,0,function", "{r}");
+    assert_eq!(r["async"], "true,true,true,true", "{r}");
+    assert_eq!(r["mediaItem"], "4,function,function,2,true,object", "{r}");
+    assert_eq!(
+        r["quality"], "Lowest,Low,High,Sony630,Atmos,MQA,HiRes",
+        "{r}"
+    );
+    assert_eq!(r["player"], "nativePlayer,false,number", "{r}");
+    assert_eq!(r["arity"], "4,0,1", "{r}");
+    assert_eq!(
+        r["native"],
+        "FetchProgress:0,clipboardWriteText:0,fetchMediaItemStream:0,needsElevation:0,openExternal:0,pkg:0,relaunch:0,runElevatedInstall:0,sendToRender:0,showErrorBox:0,showMessageBox:0,showOpenDialog:0,showSaveDialog:0,update:0",
+        "{r}"
+    );
+    assert_eq!(r["pkg"], "luna", "{r}");
+    assert_eq!(r["fetchProgress"], "TypeError", "{r}");
+    assert_eq!(r["replace"], "throws", "{r}");
+}

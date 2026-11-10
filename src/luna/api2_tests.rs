@@ -25,8 +25,10 @@ Messager.Info("hidden");
 Messager.Warn("careful");
 Messager.Error(new Error("boom"));
 R.seen = seen.join(";");
-// showErrorBox is a modal with an OK button and returns at once.
-R.boxReturn = String(lnative.showErrorBox("Oops", "It broke"));
+// showErrorBox is a modal with an OK button; as every luna.native call
+// (an IPC call in TidaLuna) it answers with a promise, of nothing.
+const box = lnative.showErrorBox("Oops", "It broke");
+R.boxReturn = (box instanceof Promise) + " " + String(await box);
 R.ready = true;
 await new Promise((r) => setTimeout(r, 100));
 R.done = true;
@@ -54,7 +56,7 @@ R.done = true;
         "info|shown {\"a\":1}|OTHER|INFO;info|hidden|OTHER|INFO;warn|careful|MESSAGE_WARN;error|boom|ERROR",
         "{r}"
     );
-    assert_eq!(r["boxReturn"], "undefined", "{r}");
+    assert_eq!(r["boxReturn"], "true undefined", "{r}");
     let notes = host.notes.lock().unwrap().clone();
     assert_eq!(
         notes,
