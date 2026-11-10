@@ -6374,10 +6374,32 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     // Centre: transport and progress, in TIDAL 2.47.0's centre section
     // (captured: `div._centerSection_d198fed > div#playbackControlBar,
     // div._scrubberRow_ab735c5`).
-    let center_section = match (p.rect(P::Controls), p.rect(P::Progress)) {
-        (Some(a), Some(b)) => Some(union(a, b)),
-        (a, b) => a.or(b),
-    };
+    //
+    // The boxes are TIDAL's: the transport's is its buttons' (224 by 40
+    // in TIDAL's bar, where the native part's cell is the whole centre),
+    // shuffle and repeat are 32-point squares in their 40-point cells, the
+    // scrubber row runs from the clock to the length and the bar in it is
+    // its 4-point rail, centred in the row the native bar takes clicks in.
+    let any = |rects: &[Option<Rect>]| rects.iter().flatten().copied().reduce(union);
+    let square =
+        |r: Option<Rect>| r.map(|[x, y, w, h]| [x, y + (h - w).max(0.0) / 2.0, w, w.min(h)]);
+    let transport = any(&[
+        square(p.rect(P::Shuffle)),
+        p.rect(P::Previous),
+        p.rect(P::Play),
+        p.rect(P::Next),
+        square(p.rect(P::Repeat)),
+    ])
+    .or(p.rect(P::Controls));
+    let rail = p
+        .rect(P::Progress)
+        .map(|[x, y, w, h]| [x, y + (h - 4.0).max(0.0) / 2.0, w, h.min(4.0)]);
+    let scrubber_row = any(&[
+        p.rect(P::CurrentTime),
+        p.rect(P::Progress),
+        p.rect(P::Duration),
+    ]);
+    let center_section = any(&[transport, scrubber_row]);
     out.push(
         el(CENTER_SECTION, Some(PLAYER_CONTENT), "div")
             .modules(&["centerSection"])
@@ -6390,7 +6412,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             // Catppuccin) and its test id.
             .id("playbackControlBar")
             .test("play-controls")
-            .at(p.rect(P::Controls)),
+            .at(transport),
     );
     let button = |key: &str, test: &str, label: &str, rect| {
         el(key, Some(CONTROLS), "button")
@@ -6404,7 +6426,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     // `aria-checked`, captured).
     let titled = |node: HostNode, label: &str| node.attr("title", label);
     out.push(
-        button(SHUFFLE, "shuffle", "Shuffle", p.rect(P::Shuffle))
+        button(SHUFFLE, "shuffle", "Shuffle", square(p.rect(P::Shuffle)))
             .modules(&["shuffleButton"])
             .attr("role", "switch")
             .attr("aria-checked", p.shuffle.to_string())
@@ -6475,7 +6497,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
         )
     });
     out.push(
-        button(REPEAT, "repeat", "Repeat", p.rect(P::Repeat))
+        button(REPEAT, "repeat", "Repeat", square(p.rect(P::Repeat)))
             .modules(&["repeatButton"])
             .attr(
                 "data-type",
@@ -6504,7 +6526,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     out.push(
         el(PROGRESS, Some(CENTER_SECTION), "div")
             .modules(&["scrubberRow"])
-            .at(p.rect(P::Progress)),
+            .at(scrubber_row),
     );
     // The clock: `p._marketText_._paragraph10_._scrubberTime_` round
     // `time._text_518b2d4._scrubberTimeText_` (Cotton Candy Twilight
@@ -6536,7 +6558,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     out.push(
         el(SCRUBBER_BAR, Some(PROGRESS), "div")
             .modules(&["scrubberBar"])
-            .at(p.rect(P::Progress)),
+            .at(rail),
     );
     out.push(
         el(PROGRESS_BAR, Some(SCRUBBER_BAR), "div")
@@ -6548,7 +6570,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .attr("aria-valuemax", format!("{}", p.duration.round() as u64))
             .attr("aria-valuenow", format!("{}", whole as u64))
             .attr("style", format!("--progress: {:.4}", fraction))
-            .at(p.rect(P::Progress)),
+            .at(rail),
     );
     // In the bar (TIDAL 2.47.0, captured): `div._fillingBlock_._wrapper_ >
     // div._knob_, div._fillingBlock_._range_ > div._indicator_, div.
@@ -6557,21 +6579,21 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
         el(PROGRESS_WRAPPER, Some(PROGRESS_BAR), "div")
             .class("_fillingBlock_4ec6ec0")
             .modules(&["wrapper"])
-            .at(p.rect(P::Progress)),
+            .at(rail),
     );
     out.push(el(PROGRESS_KNOB, Some(PROGRESS_WRAPPER), "div").modules(&["knob"]));
     out.push(
         el(PROGRESS_RANGE, Some(PROGRESS_WRAPPER), "div")
             .class("_fillingBlock_4ec6ec0")
             .modules(&["range"])
-            .at(p.rect(P::Progress)),
+            .at(rail),
     );
     out.push(
         el(PROGRESS_INDICATOR, Some(PROGRESS_RANGE), "div")
             .class("_fillingBlock_4ec6ec0")
             .modules(&["indicator"])
             .test("progress-indicator")
-            .at(p.rect(P::Progress)),
+            .at(rail),
     );
     // The layer that takes the pointer: the bar's own box, which the
     // native bar takes clicks and drags in too.
@@ -8689,6 +8711,73 @@ mod tests {
         assert_eq!(format_time(0.0), "0:00");
         assert_eq!(format_time(61.9), "1:01");
         assert_eq!(format_time(3725.0), "1:02:05");
+    }
+
+    /// The player bar's anchors report TIDAL 2.47.0's boxes where the
+    /// native part notes a larger cell (captured: the rail 547 by 4 in its
+    /// row, shuffle and repeat 32-point squares, the transport 224 by 40).
+    #[test]
+    fn the_player_bars_anchors_have_tidals_boxes() {
+        use PlayerPart as P;
+        let mut frame = sample_frame();
+        // The cells the native bar notes at 1600 by 900 (the demo's).
+        let p = frame.player.as_mut().unwrap();
+        for (part, rect) in [
+            (P::Controls, [478.5, 812.0, 643.0, 88.0]),
+            (P::Shuffle, [688.0, 824.0, 32.0, 40.0]),
+            (P::Previous, [732.0, 824.0, 40.0, 40.0]),
+            (P::Play, [780.0, 824.0, 40.0, 40.0]),
+            (P::Next, [828.0, 824.0, 40.0, 40.0]),
+            (P::Repeat, [880.0, 824.0, 32.0, 40.0]),
+            (P::Progress, [526.5, 871.0, 547.0, 16.0]),
+            (P::CurrentTime, [486.5, 872.0, 32.0, 14.0]),
+            (P::Duration, [1089.5, 872.0, 32.0, 14.0]),
+        ] {
+            p.rects[part as usize] = Some(rect);
+        }
+        let p = frame.player.as_ref().unwrap();
+        let tree = build(&frame);
+        assert_eq!(
+            find(&tree, keys::CONTROLS).rect,
+            Some([688.0, 824.0, 224.0, 40.0])
+        );
+        let progress = p.rect(P::Progress).unwrap();
+        for key in [
+            keys::SCRUBBER_BAR,
+            keys::PROGRESS_BAR,
+            keys::PROGRESS_WRAPPER,
+            keys::PROGRESS_RANGE,
+            keys::PROGRESS_INDICATOR,
+        ] {
+            let [x, y, w, h] = find(&tree, key).rect.unwrap();
+            assert_eq!([x, w, h], [progress[0], progress[2], 4.0], "{key}");
+            assert_eq!(
+                y + h / 2.0,
+                progress[1] + progress[3] / 2.0,
+                "{key} centred"
+            );
+        }
+        // The pointer's layer keeps the row the native bar takes clicks in.
+        assert_eq!(find(&tree, keys::PROGRESS_INTERACTION).rect, Some(progress));
+        for (key, part) in [(keys::SHUFFLE, P::Shuffle), (keys::REPEAT, P::Repeat)] {
+            let cell = p.rect(part).unwrap();
+            let [x, y, w, h] = find(&tree, key).rect.unwrap();
+            assert_eq!(w, h, "{key} square");
+            assert_eq!([x, w], [cell[0], cell[2]]);
+            assert_eq!(y + h / 2.0, cell[1] + cell[3] / 2.0, "{key} centred");
+        }
+        let controls = find(&tree, keys::CONTROLS).rect.unwrap();
+        let buttons = [keys::SHUFFLE, keys::CENTER_CONTROLS, keys::REPEAT]
+            .map(|k| find(&tree, k).rect.unwrap())
+            .into_iter()
+            .reduce(union)
+            .unwrap();
+        assert_eq!(controls, buttons, "the transport is its buttons' box");
+        let section = find(&tree, keys::CENTER_SECTION).rect.unwrap();
+        assert_eq!(
+            section,
+            union(controls, find(&tree, keys::PROGRESS).rect.unwrap())
+        );
     }
 
     /// Whether `node` is the child a fixture names: `tag`, `tag.name` (a
