@@ -181,7 +181,16 @@ pub(super) fn look_of(
         own_fill(h, vars)
     }
     .or_else(cleared);
-    let layers = !super::box_layers(h, vars, viewport).is_empty();
+    // A background clipped to the words (`background-clip: text`) paints
+    // the words, not the box.
+    let on_words = s.background_clip.as_deref().is_some_and(|v| {
+        v.trim()
+            .trim_end_matches("!important")
+            .trim()
+            .eq_ignore_ascii_case("text")
+    });
+    let fill = fill.filter(|_| !on_words);
+    let layers = !on_words && !super::box_layers(h, vars, viewport).is_empty();
     let font_size = s.font_size.as_deref().and_then(|v| {
         let v = css::resolve_vars(v, vars);
         css::length(&v, 14.0, 14.0, viewport).filter(|n| *n > 0.0)
@@ -877,7 +886,7 @@ fn paint_box(
     if let Some((color, blur, spread)) = look.glow {
         super::paint_inset_glow(painter, r, corner, color, blur, spread);
     }
-    super::underlay::paint(ui, key, r);
+    super::underlay::part_painted(ui, key);
 }
 
 /// A border on the sides that have one, inside `r`.

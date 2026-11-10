@@ -795,7 +795,6 @@ pub fn end_frame(ctx: &egui::Context) {
     with(|s| {
         super::css_motion::wake(ctx, s.host_motion.wake.take());
         s.hovered = std::mem::take(&mut s.hovered_now);
-        s.underlay.end_frame();
         let floats = std::mem::take(&mut s.floats_now);
         s.last_pointer_node = s.pointer_node;
         pointer_events(ctx, s, &floats);
@@ -857,13 +856,18 @@ pub fn end_frame(ctx: &egui::Context) {
                 unchanged = true;
             }
         }
+        // The boxes themes give unpainted elements go where this pass drew
+        // them: the tree sent, unless this pass made a newer one.
+        s.underlay.now = s.sent.clone();
         if !unchanged || ack.is_some() {
             #[cfg(test)]
             TREE_BUILDS.with(|n| n.set(n.get() + 1));
             let mut tree = dom_anchors::build(&frame);
             tree.laid_out = s.laid_out;
+            let tree = Arc::new(tree);
+            s.underlay.now = Some(Arc::clone(&tree));
             let send = match &s.sent {
-                Some(old) if **old == tree => false,
+                Some(old) if **old == *tree => false,
                 Some(old) if same_but_rects(old, &tree) => {
                     let since = s.sent_at.map_or(RECT_THROTTLE, |t| t.elapsed());
                     if since >= RECT_THROTTLE || force || settling {
@@ -887,7 +891,6 @@ pub fn end_frame(ctx: &egui::Context) {
                     && s.sent.as_ref().is_none_or(|old| !same_boxes(old, &tree));
                 // The runtime reconciles the tree kept here to compare the
                 // next frame's with: one tree, not a copy per send.
-                let tree = Arc::new(tree);
                 if let Some(luna) = &s.luna {
                     luna.sync_dom(Arc::clone(&tree));
                 }
@@ -944,6 +947,7 @@ pub fn end_frame(ctx: &egui::Context) {
         next.shell = Default::default();
         s.frame = next;
     });
+    underlay::flush(ctx);
 }
 
 /// Frees a tree the window sent and no longer needs on a thread of its
@@ -9079,7 +9083,7 @@ fn paint_layers(
 ) {
     underlay::claim_key(key);
     paint_own_layers(ui, key, rect, fallback, over_backdrop, glass);
-    underlay::paint(ui, key, rect);
+    underlay::part_painted(ui, key);
 }
 
 fn paint_own_layers(
@@ -9326,6 +9330,7 @@ pub fn box_layers(
         .into_iter()
         .flatten()
         .filter(|p| !p.hidden())
+        .filter(|p| !underlay::painting() || p.content.is_some())
         .collect();
     // A see-through box (no fill of its own, or a clear one) whose backdrop
     // filter is drawn ([`super::backdrop`]) shows the filtered window
@@ -9356,7 +9361,7 @@ pub fn box_layers(
         out.push(BoxLayer::Veil(tint, radius));
     }
     image_layers(&h.style, vars, &mut out);
-    for p in pseudo {
+    for p in pseudo.iter().copied() {
         let opacity = p.opacity.as_deref().and_then(css::opacity).unwrap_or(1.0);
         if let Some(c) = p
             .background_color
@@ -9372,12 +9377,7 @@ pub fn box_layers(
         }
     }
     // Borders go over the fills (rows draw their own).
-    for s in std::iter::once(&h.style).chain(
-        [h.before.as_ref(), h.after.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter(|p| !p.hidden()),
-    ) {
+    for s in std::iter::once(&h.style).chain(pseudo.iter().copied()) {
         // A border on some sides only (`border-top`) is drawn on those.
         if let Some((sides, color)) = anchor_look::some_sides(s, vars, viewport) {
             out.push(BoxLayer::Sides(sides, color));
@@ -11355,14 +11355,44 @@ mod tests {
         test_overlay(None);
     }
 
-    /// A theme's box on an element no native part paints from is painted
-    /// with the part above it, and moves as that part moved since the
-    /// boxes were sent; one a part paints itself is left to that part.
+    /// A background clipped to an element's words is not its box's fill.
     #[test]
-    fn a_box_no_part_paints_is_painted_with_the_part_above_it() {
+    fn a_background_clipped_to_the_words_is_no_box() {
+        use crate::luna::dom::{HostOverride, Style};
+        let key = "clip-test:input";
+        let host = |clip: Option<&str>| HostOverride {
+            style: Style {
+                background_color: Some("rgb(1, 0, 12)".into()),
+                background_clip: clip.map(str::to_string),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let look = |clip: Option<&str>, version: u64| {
+            let mut o = DomOverlay {
+                version,
+                ..DomOverlay::default()
+            };
+            o.hosts.insert(key.into(), host(clip));
+            test_overlay(Some(o));
+            anchor_look(key).map(|l| l.fill)
+        };
+        assert_eq!(look(None, 7), Some(Some(Color32::from_rgb(1, 0, 12))));
+        assert_eq!(look(Some("text"), 8), None, "the words' paint, not a fill");
+        test_overlay(None);
+    }
+
+    /// A theme's box on an element no native part paints from is painted
+    /// at the end of the pass, under what the pass drew inside the element
+    /// and over what it drew round it; one a part paints itself is left
+    /// to that part.
+    #[test]
+    fn a_box_no_part_paints_goes_under_its_elements_content() {
         use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
         let red = Color32::from_rgb(200, 0, 0);
         let blue = Color32::from_rgb(0, 0, 200);
+        let behind = Color32::from_rgb(1, 2, 3);
+        let content = Color32::from_rgb(4, 5, 6);
         let fill = |c: &str| HostOverride {
             style: Style {
                 background_color: Some(c.into()),
@@ -11387,46 +11417,51 @@ mod tests {
             ..HostNode::default()
         };
         let root = "underlay-test:root";
-        with(|s| {
-            s.sent = Some(Arc::new(HostTree {
-                nodes: vec![
-                    node(root, None, [0.0, 0.0, 400.0, 300.0]),
-                    node("underlay-test:free", Some(root), [10.0, 20.0, 100.0, 40.0]),
-                    node("underlay-test:taken", Some(root), [10.0, 80.0, 100.0, 40.0]),
-                ],
-                ..HostTree::default()
-            }));
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node(root, None, [0.0, 0.0, 400.0, 300.0]),
+                node("underlay-test:free", Some(root), [10.0, 20.0, 100.0, 40.0]),
+                node("underlay-test:taken", Some(root), [10.0, 80.0, 100.0, 40.0]),
+            ],
+            ..HostTree::default()
         });
         claim_box("underlay-test:taken");
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
-        let drawn = |at: egui::Pos2| {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint_host_layers(ui, root, Rect::from_min_size(at, egui::vec2(400.0, 300.0)));
-            });
-            output.textures_delta.clear();
-            with(|s| s.underlay.end_frame());
-            output
-                .shapes
-                .iter()
-                .filter_map(|c| match &c.shape {
-                    egui::Shape::Rect(r) if r.fill == red || r.fill == blue => {
-                        Some((r.fill, r.rect.min))
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let at = |x: f32, y: f32, w: f32, h: f32| {
+                Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+            };
+            // The part's own fill, then the element's words.
+            ui.painter()
+                .rect_filled(at(0.0, 0.0, 400.0, 300.0), 0, behind);
+            ui.painter()
+                .rect_filled(at(20.0, 30.0, 50.0, 14.0), 0, content);
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        fn fills(shape: &egui::Shape, out: &mut Vec<(Color32, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push((r.fill, r.rect.min)),
+                egui::Shape::Vec(all) => all.iter().for_each(|s| fills(s, out)),
+                _ => {}
+            }
+        }
+        let mut drawn = Vec::new();
+        output
+            .shapes
+            .iter()
+            .for_each(|c| fills(&c.shape, &mut drawn));
+        drawn.retain(|(c, _)| [red, blue, behind, content].contains(c));
         assert_eq!(
-            drawn(egui::pos2(0.0, 0.0)),
-            vec![(red, egui::pos2(10.0, 20.0))]
+            drawn,
+            vec![
+                (behind, egui::pos2(0.0, 0.0)),
+                (red, egui::pos2(10.0, 20.0)),
+                (content, egui::pos2(20.0, 30.0)),
+            ]
         );
-        assert_eq!(
-            drawn(egui::pos2(0.0, -50.0)),
-            vec![(red, egui::pos2(10.0, -30.0))],
-            "moved with the part"
-        );
-        with(|s| s.sent = None);
         test_overlay(None);
     }
 

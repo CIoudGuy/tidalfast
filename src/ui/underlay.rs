@@ -4,25 +4,26 @@
 //! (the sidebar's rows, the player bar's cards). Most of TIDAL's elements
 //! have no painted part of their own: the wrappers, headers, cells and
 //! stacks themes also give a fill, a border or a shadow. Those boxes are
-//! painted here, for every such element at once: when a part paints its
-//! anchor's layers ([`super::paint_host_layers`], an anchor look's box),
-//! the boxes of the elements under it that nothing reads follow, in
-//! document order, under the content the part draws after.
+//! painted here, for every such element at once, at the end of the pass,
+//! where the elements were drawn in it.
 //!
 //! An element's box is claimed once a native part took its fill, its
 //! layers or its backdrop from the theme (a look's box painted or asked
 //! about, a `background-color` resolved for it), and stays so: that part
 //! paints the box. Reading its words' colour or its room claims nothing.
-//! One whose own layers are painted here takes its own elements with it.
 //!
-//! The boxes are the ones last sent to the runtime, moved by as much as
-//! the painting part's box moved since.
+//! A box goes under its element's content and over what lies behind the
+//! element, as the page's own boxes do: before the first thing the pass
+//! drew inside the element's box, else after the last thing drawn round
+//! it. It is drawn in the layer of the nearest part above it that painted
+//! its own theme layers (a menu's elements in the menu's layer), else in
+//! the window's.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use egui::{CornerRadius, Rect};
+use egui::{CornerRadius, LayerId, Rect};
 
 use super::{on, with};
 use crate::luna::dom::HostTree;
@@ -36,6 +37,16 @@ thread_local! {
     static CLAIMED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// Resolving here, not for a native part.
     static QUIET: Cell<u32> = const { Cell::new(0) };
+    /// Painting an unclaimed element's box.
+    static PAINTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// An unclaimed element's box is being painted. Its `::before` and
+/// `::after` are drawn only where the theme makes them (`content`): one
+/// TIDAL makes and a theme recolours (the tabs' underline) has TIDAL's
+/// place and size, which only its own part knows.
+pub(super) fn painting() -> bool {
+    PAINTING.with(Cell::get)
 }
 
 /// The shell's boxes: the window's layout paints them from the theme
@@ -107,158 +118,275 @@ fn claimed(key: &str) -> bool {
     SHELL.contains(&key) || CLAIMED.with(|c| c.borrow().contains(key))
 }
 
-/// Where each of a tree's elements is, and where its own elements end.
-pub(super) struct Index {
-    pos: HashMap<String, usize>,
-    parent: Vec<Option<usize>>,
-    /// One past the last element under this one (elements are in document
-    /// order).
-    end: Vec<usize>,
-}
-
-impl Index {
-    fn of(tree: &HostTree) -> Self {
-        let pos: HashMap<String, usize> = tree
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.key.clone(), i))
-            .collect();
-        let parent: Vec<Option<usize>> = tree
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                n.parent
-                    .as_deref()
-                    .and_then(|p| pos.get(p).copied())
-                    .filter(|p| *p < i)
-            })
-            .collect();
-        let mut end: Vec<usize> = (1..=tree.nodes.len()).collect();
-        for i in (0..tree.nodes.len()).rev() {
-            if let Some(p) = parent[i] {
-                end[p] = end[p].max(end[i]);
-            }
-        }
-        Self { pos, parent, end }
-    }
-
-    fn under(&self, mut i: usize, root: usize) -> bool {
-        while let Some(p) = self.parent[i] {
-            if p == root {
-                return true;
-            }
-            i = p;
-        }
-        false
-    }
+/// An element whose box is painted here.
+struct Boxed {
+    key: String,
+    rect: Rect,
+    /// The styled elements it is in.
+    within: Vec<String>,
 }
 
 /// What the bridge's state keeps for this.
 #[derive(Default)]
 pub(super) struct Underlay {
-    /// The elements whose own elements were painted from them, this frame
-    /// and the last.
-    hooked: HashSet<String>,
-    hooked_before: HashSet<String>,
-    /// Painting here: what it reads is not a native part's reading.
-    painting: bool,
-    index: Option<(usize, Arc<Index>)>,
-    /// The elements whose boxes were painted here, this frame and the
-    /// last (for the looks report).
+    /// The parts that painted their own theme layers this pass: the layer
+    /// they drew in and how much of it was drawn by then.
+    parts: Vec<(String, LayerId, usize)>,
+    seen: HashSet<String>,
+    /// The elements as this pass drew them.
+    pub(super) now: Option<Arc<HostTree>>,
+    /// The elements whose boxes were painted here last pass (for the looks
+    /// report).
     #[cfg(any(test, feature = "demo"))]
     painted: HashSet<String>,
-    #[cfg(any(test, feature = "demo"))]
-    painted_before: HashSet<String>,
 }
 
 impl Underlay {
-    pub(super) fn end_frame(&mut self) {
-        self.hooked_before = std::mem::take(&mut self.hooked);
-        #[cfg(any(test, feature = "demo"))]
-        {
-            self.painted_before = std::mem::take(&mut self.painted);
-        }
-    }
-
-    /// For the looks report: a native part read `key`'s style, its own
-    /// elements were painted from it last frame, its box was painted here.
+    /// For the looks report: a native part paints `key`'s box, a part
+    /// painted its own layers from it, its box was painted here.
     #[cfg(any(test, feature = "demo"))]
     pub(super) fn status(&self, key: &str) -> [bool; 3] {
         [
             claimed(key),
-            self.hooked_before.contains(key),
-            self.painted_before.contains(key),
+            self.seen.contains(key),
+            self.painted.contains(key),
         ]
     }
 }
 
-/// Paints the boxes themes give the elements under `key` that no native
-/// part reads, `key`'s own box being `r` now.
-pub(super) fn paint(ui: &egui::Ui, key: &str, r: Rect) {
+/// A native part painted `key`'s own theme layers in `ui`'s layer: the
+/// elements under it are drawn there.
+pub(super) fn part_painted(ui: &egui::Ui, key: &str) {
+    if !on() || QUIET.with(Cell::get) > 0 {
+        return;
+    }
+    let layer = ui.layer_id();
+    let at = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
+    with(|s| {
+        if s.underlay.seen.insert(key.to_string()) {
+            s.underlay.parts.push((key.to_string(), layer, at));
+        }
+    });
+}
+
+/// `shape` was drawn inside the element's box `r`: its content.
+fn inside(shape: Rect, r: Rect) -> bool {
+    shape.is_positive()
+        && r.expand(1.0).contains(shape.center())
+        && shape.width() <= r.width() + 6.0
+        && shape.height() <= r.height() + 10.0
+}
+
+/// Most of `shape` lies in the element's box `r`, which it does not cover:
+/// content that runs past the box (words wider than their element).
+fn mostly_in(shape: Rect, r: Rect) -> bool {
+    let shared = shape.intersect(r);
+    shape.is_positive()
+        && shared.is_positive()
+        && !round(shape, r)
+        && shared.area() >= 0.5 * shape.area()
+}
+
+/// `shape` was drawn round the element's box `r`: what lies behind it.
+fn round(shape: Rect, r: Rect) -> bool {
+    shape.is_positive() && shape.expand(1.0).contains_rect(r)
+}
+
+/// Paints the boxes themes give the elements no native part paints, at
+/// the end of the pass.
+pub(super) fn flush(ctx: &egui::Context) {
     if !on() {
         return;
     }
     let boxes = with(|s| {
-        if s.underlay.painting
-            || s.overlay.hosts.is_empty()
-            || !s.underlay.hooked.insert(key.to_string())
-        {
+        let parts = std::mem::take(&mut s.underlay.parts);
+        #[cfg(any(test, feature = "demo"))]
+        s.underlay.painted.clear();
+        let tree = s.underlay.now.clone();
+        if s.overlay.hosts.is_empty() {
+            s.underlay.seen.clear();
             return None;
         }
-        let tree = s.sent.clone()?;
-        let id = Arc::as_ptr(&tree) as usize;
-        let index = match &s.underlay.index {
-            Some((at, index)) if *at == id => index.clone(),
-            _ => {
-                let index = Arc::new(Index::of(&tree));
-                s.underlay.index = Some((id, index.clone()));
-                index
+        let tree = tree?;
+        let pos: HashMap<&str, usize> = tree
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.key.as_str(), i))
+            .collect();
+        // The layer of the nearest part above each element (elements are
+        // in document order, a parent before its own).
+        let mut scope: Vec<Option<(LayerId, usize)>> = vec![None; tree.nodes.len()];
+        for (key, layer, at) in &parts {
+            if let Some(i) = pos.get(key.as_str()) {
+                scope[*i] = Some((*layer, *at));
             }
-        };
-        let root = *index.pos.get(key)?;
-        let moved = tree.nodes[root].rect.map_or(egui::Vec2::ZERO, |b| {
-            egui::vec2(r.left() - b[0], r.top() - b[1])
-        });
-        let mut boxes = Vec::new();
-        let mut i = root + 1;
-        while i < index.end[root] {
-            let node = &tree.nodes[i];
-            if !index.under(i, root) {
-                i += 1;
-                continue;
-            }
-            if s.underlay.hooked_before.contains(&node.key) {
-                i = index.end[i].max(i + 1);
-                continue;
-            }
-            if let Some(b) = node.rect
-                && !claimed(&node.key)
-                && s.overlay.hosts.contains_key(&node.key)
-            {
-                boxes.push((
-                    node.key.clone(),
-                    Rect::from_min_size(egui::pos2(b[0], b[1]) + moved, egui::vec2(b[2], b[3])),
-                ));
-            }
-            i += 1;
         }
+        // An element with no box of its own noted (a wrapper nothing is
+        // drawn for) is as large as what it holds.
+        let mut held: Vec<Option<Rect>> = vec![None; tree.nodes.len()];
+        for (i, node) in tree.nodes.iter().enumerate().rev() {
+            let own = node
+                .rect
+                .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
+            let r = own.or(held[i]).filter(|r| r.is_positive());
+            held[i] = r;
+            if let (Some(r), Some(p)) = (
+                r,
+                node.parent
+                    .as_deref()
+                    .and_then(|p| pos.get(p))
+                    .filter(|p| **p < i),
+            ) {
+                held[*p] = Some(held[*p].map_or(r, |all| all.union(r)));
+            }
+        }
+        // By layer, in the order the layers come up.
+        let mut boxes: Vec<(LayerId, Vec<Boxed>)> = Vec::new();
+        for (i, node) in tree.nodes.iter().enumerate() {
+            if scope[i].is_none() {
+                scope[i] = node
+                    .parent
+                    .as_deref()
+                    .and_then(|p| pos.get(p))
+                    .filter(|p| **p < i)
+                    .and_then(|p| scope[*p]);
+            }
+            if claimed(&node.key) || !s.overlay.hosts.contains_key(&node.key) {
+                continue;
+            }
+            let own = node
+                .rect
+                .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
+            let Some(r) = own.or(held[i]).filter(|r| r.is_positive()) else {
+                continue;
+            };
+            let (layer, at) = scope[i].unwrap_or((LayerId::background(), 0));
+            let slot = match boxes.iter().position(|(l, _)| *l == layer) {
+                Some(slot) => slot,
+                None => {
+                    boxes.push((layer, Vec::new()));
+                    boxes.len() - 1
+                }
+            };
+            // The styled elements it is in: their `opacity` is its own too.
+            let mut within = Vec::new();
+            let mut up = node.parent.as_deref();
+            while let Some(p) = up {
+                if s.overlay.hosts.contains_key(p) {
+                    within.push(p.to_string());
+                }
+                up = pos
+                    .get(p)
+                    .and_then(|i| tree.nodes[*i].parent.as_deref())
+                    .filter(|next| *next != p);
+            }
+            let _ = at;
+            boxes[slot].1.push(Boxed {
+                key: node.key.clone(),
+                rect: r,
+                within,
+            });
+        }
+        s.underlay.seen.clear();
         (!boxes.is_empty()).then_some(boxes)
     });
     let Some(boxes) = boxes else {
         return;
     };
-    with(|s| s.underlay.painting = true);
-    for (key, r) in boxes {
-        let look = quiet(|| super::anchor_look(&key).filter(|l| l.paints_box()));
-        if let Some(look) = look
-            && r.is_positive()
+    for (layer, boxes) in boxes {
+        let end = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+        let ui = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::new(("theme-underlay", layer)),
+            egui::UiBuilder::new()
+                .layer_id(layer)
+                .max_rect(ctx.content_rect()),
+        );
+        // Each box's shapes, drawn after everything else for now.
+        let mut drawn: Vec<(Rect, f32, std::ops::Range<usize>)> = Vec::new();
+        for Boxed {
+            key,
+            rect: r,
+            within,
+        } in boxes
         {
-            quiet(|| super::paint_look(ui, &key, &look, r, CornerRadius::ZERO));
-            #[cfg(any(test, feature = "demo"))]
-            with(|s| s.underlay.painted.insert(key.clone()));
+            let look = quiet(|| super::anchor_look(&key).filter(|l| l.paints_box()));
+            let Some(look) = look else {
+                continue;
+            };
+            let opacity = quiet(|| {
+                within
+                    .iter()
+                    .filter_map(|k| super::anchor_look(k)?.opacity)
+                    .fold(look.opacity.unwrap_or(1.0), |all, o| all * o)
+            })
+            .clamp(0.0, 1.0);
+            if opacity < 0.004 {
+                continue;
+            }
+            let from = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+            PAINTING.with(|p| p.set(true));
+            quiet(|| super::paint_look(&ui, &key, &look, r, CornerRadius::ZERO));
+            PAINTING.with(|p| p.set(false));
+            let to = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+            if to > from {
+                drawn.push((r, opacity, from..to));
+                #[cfg(any(test, feature = "demo"))]
+                with(|s| s.underlay.painted.insert(key.clone()));
+            }
         }
+        if drawn.is_empty() {
+            continue;
+        }
+        ctx.graphics_mut(|g| {
+            let list = g.entry(layer);
+            let bounds: Vec<Rect> = list
+                .all_entries()
+                .take(end)
+                .map(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect))
+                .collect();
+            // Where each box goes: before a shape, or after one.
+            let mut before: BTreeMap<usize, Vec<egui::Shape>> = BTreeMap::new();
+            let mut after: BTreeMap<usize, Vec<egui::Shape>> = BTreeMap::new();
+            for (r, opacity, range) in drawn {
+                let mut shapes = Vec::with_capacity(range.len());
+                for i in range {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                        let mut shape = std::mem::replace(&mut c.shape, egui::Shape::Noop);
+                        if opacity < 1.0 {
+                            egui::epaint::shape_transform::adjust_colors(&mut shape, move |c| {
+                                *c = c.gamma_multiply(opacity);
+                            });
+                        }
+                        shapes.push(shape);
+                    });
+                }
+                if let Some(i) = (0..end).find(|i| inside(bounds[*i], r)) {
+                    before.entry(i).or_default().extend(shapes);
+                } else if let Some(i) = (0..end).find(|i| mostly_in(bounds[*i], r)) {
+                    before.entry(i).or_default().extend(shapes);
+                } else if let Some(i) = (0..end).rev().find(|i| round(bounds[*i], r)) {
+                    after.entry(i).or_default().extend(shapes);
+                } else {
+                    // Nothing was drawn in this layer: the boxes alone.
+                    list.extend(Rect::EVERYTHING, shapes);
+                }
+            }
+            let mut slots: Vec<usize> = before.keys().chain(after.keys()).copied().collect();
+            slots.sort_unstable();
+            slots.dedup();
+            for i in slots {
+                let under = before.remove(&i).unwrap_or_default();
+                let over = after.remove(&i).unwrap_or_default();
+                list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                    let own = std::mem::replace(&mut c.shape, egui::Shape::Noop);
+                    let mut all = under;
+                    all.push(own);
+                    all.extend(over);
+                    c.shape = egui::Shape::Vec(all);
+                });
+            }
+        });
     }
-    with(|s| s.underlay.painting = false);
 }
