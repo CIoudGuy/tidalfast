@@ -333,3 +333,19 @@ R.done = true;
     assert_eq!(r["fetchProgress"], "TypeError", "{r}");
     assert_eq!(r["replace"], "throws", "{r}");
 }
+
+/// A style answers `in` for every property Chromium has (scripts
+/// feature-detect a property so), set or not, in either spelling; a name
+/// that is no CSS property is not in it.
+#[test]
+fn a_style_has_every_chromium_property() {
+    let (r, ..) = run(
+        "Compat",
+        r#"
+const st = document.createElement("div").style;
+R.style = ["backdropFilter" in st, "background-color" in st, "transform" in st, "webkitTransform" in st, "cssFloat" in st, "notAProperty" in st, st.backdropFilter].join(",");
+R.done = true;
+"#,
+    );
+    assert_eq!(r["style"], "true,true,true,true,true,false,", "{r}");
+}
