@@ -1661,6 +1661,43 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 55 (2026-11-10).** The conformance probe again, now
+  aiming at the whole first-party surface (`@luna/*`, `oby`, React, the
+  state) and with read-only behaviour checks for `oby` and Luna's Signal.
+  Each change has a synthetic test in `plugin_round55_tests.rs`:
+  - Luna's Signal is TIDAL's: `value` and `_observers` are its own, an
+    observer is called at once with the value and then with (next,
+    previous), and an equal value tells nobody. A plugin's record is
+    built from (name, store) and has `_enabled`, `onSetEnabled`,
+    `_unloads`, `loadSemaphore`, the `unloads` getter, `unload`,
+    `fetchPackage`, `loadExports` and the reload loop; setting
+    `liveReload` turns on the Plugins page's live reload.
+  - `oby` is a reactive core, as TIDAL's: observables, effects (run on a
+    later turn), lazy memos, stores, roots, cleanups, contexts,
+    `readonly`, `selector`, `if`/`ternary`/`switch`/`for`, `tryCatch`,
+    `batch` and the `SYMBOL_*` exports. Before, observables tracked
+    nothing and an effect ran at once.
+  - React has React 19's arities and members (`cache`, `cacheSignal`,
+    `Activity`, the compiler runtime's `c`, the client internals' hooks);
+    `useImperativeHandle`, `useActionState` and `useOptimistic` work;
+    `memo`'s compare is null by default.
+  - `@luna/ui`'s components are `React.memo` objects (`LunaSelectItem` a
+    `forwardRef`), and `lunaMuiTheme` has `alpha`, `lighten`, `darken`,
+    `motion`, `containerQueries`, `toRuntimeSource`, `internal_cache` and
+    the breakpoints' `internal_mediaKeys`.
+  - `@luna/lib` and `@luna/core` have TIDAL's kinds: `Tidal`, `TidalApi`
+    and `Messager` are classes, `SettingsTransfer.exportableStores` an
+    array, the module finders memoised with `clear`, `MediaItem` takes
+    (id, item, contentType, cache) and has `cache` and `fetchMediaItem`,
+    `Quality.idxLookup` and `PlayState.activePlayer` exist, and every
+    `luna.native` member answers with a promise (an IPC call in
+    TidaLuna); `replaceReducer` refuses, TIDAL's reducers being the app's.
+  - `'backdropFilter' in el.style` is true for every property Chromium
+    has, set or not (it answered only for set ones).
+  - Left for the next round (see the notes): `@luna/dev`, TIDAL 2.47's
+    other state slices, `document`'s missing members, MUI's sx table,
+    the Web API long tail. WebGL, WebGPU and MediaSource are engine-sized
+    and not faked.
 - **Plugin round 54 (2026-11-10).** A new method: one probe script,
   run in TIDAL 2.47.0 with TidaLuna and as a plugin here, records the
   types and shapes (never values) of every `@luna/*` export, `oby`,
