@@ -369,7 +369,25 @@ pub mod keys {
 
     pub const NOW_PLAYING: &str = "now-playing";
     pub const NP_HEADER: &str = "now-playing-header";
+    /// The view's first child, `div._background_42cea4e`; while the view
+    /// shows, TIDAL 2.47.0's blurred backdrop (`[data-test=player-blur-bg]
+    /// ._blurRoot_01cdb8f > div._rotator_ > div._fadeLayer_ > div._overscan_
+    /// > img._artworkImage_._blurImage_`, then `div._scrim_`).
     pub const NP_BACKGROUND: &str = "now-playing-background";
+    pub const NP_BLUR_ROTATOR: &str = "now-playing-background:rotator";
+    pub const NP_BLUR_FADE: &str = "now-playing-background:fade";
+    pub const NP_BLUR_OVERSCAN: &str = "now-playing-background:overscan";
+    pub const NP_BLUR_IMG: &str = "now-playing-background:img";
+    pub const NP_SCRIM: &str = "now-playing-background:scrim";
+    /// The `_background_` of the fullscreen section while the view is not
+    /// in it (TIDAL 2.47.0 keeps one there).
+    pub const NP_FULLSCREEN_BACKGROUND: &str = "now-playing-fullscreen-background";
+    /// `div._contentInner_66693f5` in the view's `div._content_760a535`,
+    /// round the artwork's column and the tab panel.
+    pub const NP_CONTENT_INNER: &str = "now-playing-content-inner";
+    /// `div._artworkContainer_a3f2f92` between the artwork's column and
+    /// its tilting box.
+    pub const NP_ARTWORK_CONTAINER: &str = "now-playing-artwork-container";
     /// TIDAL's three backdrop layers of the view, by their plain classes
     /// (`.now-playing-background-image`): the black, the blurred cover over
     /// it and the gradient over that.
@@ -2967,8 +2985,17 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
     // bar, which has no lyrics button there; this one stays before the
     // bar, so the first `[data-test^=toggle-lyrics]` is still the view's
     // tab (LangRomanizer).
+    // TIDAL 2.47.0 keeps a `div._background_42cea4e` in each section the
+    // view's parts are not in (captured).
+    if !fullscreen_view {
+        out.push(
+            el(NP_FULLSCREEN_BACKGROUND, Some(NP_FULLSCREEN_VIEW), "div")
+                .class("_background_42cea4e"),
+        );
+    }
     if frame.now_playing.is_none() {
         out.push(docked_now_playing(None).class("_nowPlayingHidden_7e74506"));
+        out.push(el(NP_BACKGROUND, Some(NOW_PLAYING), "div").class("_background_42cea4e"));
     }
     let mut row = el(CONTAINER_ROW, Some(MAIN_CONTAINER), "div")
         .modules(&["containerRow"])
@@ -6710,6 +6737,33 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
     if !fullscreen {
         out.push(docked_now_playing(np.rect));
     }
+    // TIDAL 2.47.0's backdrop, the view's first child (captured): the
+    // blurred cover in its rotating, fading, overscanned boxes, then the
+    // scrim over it. The native view paints both over its whole box; the
+    // picture takes no box, as the native backdrop does not draw another
+    // picture a plugin sets on it.
+    out.push(
+        el(NP_BACKGROUND, Some(host), "div")
+            .test("player-blur-bg")
+            .class("_background_42cea4e")
+            .class("_blurRoot_01cdb8f")
+            .at(np.rect),
+    );
+    out.push(el(NP_BLUR_ROTATOR, Some(NP_BACKGROUND), "div").class("_rotator_1569b11"));
+    out.push(el(NP_BLUR_FADE, Some(NP_BLUR_ROTATOR), "div").class("_fadeLayer_16bf3a0"));
+    out.push(el(NP_BLUR_OVERSCAN, Some(NP_BLUR_FADE), "div").class("_overscan_3897128"));
+    let mut blur = el(NP_BLUR_IMG, Some(NP_BLUR_OVERSCAN), "img")
+        .class("_artworkImage_5bde5a4")
+        .class("_blurImage_8268cde");
+    if let Some(url) = &np.cover_url {
+        blur = blur.attr("src", url.clone());
+    }
+    out.push(blur);
+    out.push(
+        el(NP_SCRIM, Some(NP_BACKGROUND), "div")
+            .class("_scrim_a7f4543")
+            .at(np.rect),
+    );
     // TIDAL 2.46.0's header is a plain `header._header_` (its bundle's
     // now-playing header component, and its page): no id or `data-test`
     // of its own. 2.43.2's `#nowPlayingHeader[data-test=header-container]`
@@ -6781,11 +6835,83 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
             .attr("aria-label", "Close")
             .at(np.close_rect),
     );
+    // TIDAL 2.47.0 (captured): `div._content_760a535 > div._contentInner_
+    // 66693f5 > div._artworkWrapper_ > div._artworkContainer_ > div._tilt_
+    // ._artworkTilt_ > (img|video)[data-test=now-playing-artwork], div.
+    // _glare_`, then the tab panel `div._panelWrapper_ > div._panelContent_`,
+    // there whether a tab is open or not.
     out.push(
-        el(NP_BACKGROUND, Some(host), "div")
-            .modules(&["background"])
+        el(NP_CONTENT, Some(host), "div")
+            .modules(&["content"])
             .at(np.rect),
     );
+    out.push(el(NP_CONTENT_INNER, Some(NP_CONTENT), "div").class("_contentInner_66693f5"));
+    // The tilting box leans in perspective under the pointer; the picture
+    // is an `img`, or a `video` for an animated cover.
+    out.push(
+        el(NP_ARTWORK, Some(NP_CONTENT_INNER), "div")
+            .modules(&["artworkWrapper"])
+            .at(np.artwork_rect),
+    );
+    out.push(el(NP_ARTWORK_CONTAINER, Some(NP_ARTWORK), "div").class("_artworkContainer_a3f2f92"));
+    let [rx, ry] = np.tilt.map(|d| (d * 100.0).round() / 100.0);
+    out.push(
+        el(NP_ARTWORK_TILT, Some(NP_ARTWORK_CONTAINER), "div")
+            .modules(&["tilt", "artworkTilt"])
+            .attr(
+                "style",
+                format!("transform: perspective(1000px) rotateX({rx}deg) rotateY({ry}deg);"),
+            )
+            .at(np.artwork_rect),
+    );
+    let mut img = el(
+        NP_ARTWORK_IMG,
+        Some(NP_ARTWORK_TILT),
+        if np.video { "video" } else { "img" },
+    )
+    .class("_artworkImage_5bde5a4")
+    .class("_artwork_b010eae")
+    .test("now-playing-artwork")
+    .at(np.artwork_rect);
+    if let Some(url) = &np.cover_url {
+        img = img.attr("src", url.clone());
+    }
+    out.push(img);
+    out.push(
+        el(NP_ARTWORK_GLARE, Some(NP_ARTWORK_TILT), "div")
+            .modules(&["glare"])
+            .at(np.artwork_rect),
+    );
+    let mut panel = el(NP_PANEL, Some(NP_CONTENT_INNER), "div").class("_panelWrapper_5734a06");
+    if np.credits_rect.is_some() {
+        panel = panel.class("_panelWrapperActive_404b577");
+    }
+    out.push(panel.at(np.credits_rect));
+    out.push(
+        el(NP_PANEL_CONTENT, Some(NP_PANEL), "div")
+            .class("_panelContent_912639b")
+            .at(np.credits_rect),
+    );
+    if np.credits_rect.is_some() {
+        out.push(
+            el(NP_CREDITS, Some(NP_PANEL_CONTENT), "div")
+                .class("_container_217add2")
+                .test("now-playing-credits")
+                .at(np.credits_rect),
+        );
+        out.push(
+            el(NP_CREDITS_SCROLL, Some(NP_CREDITS), "div")
+                .class("_scrollArea_1b4c081")
+                .at(np.credits_rect),
+        );
+        out.push(
+            el(NP_CREDITS_LIST, Some(NP_CREDITS_SCROLL), "div")
+                .class("_creditsList_7124af4")
+                .at(np.credits_rect),
+        );
+    }
+    // TIDAL 2.43.2's backdrop layers and footer, which TIDAL 2.47.0 no
+    // longer has, after its own parts (so they keep TIDAL's child indexes).
     for (key, class) in [
         (NP_BG_BLACK, "now-playing-black-bg"),
         (NP_BG_IMAGE, "now-playing-background-image"),
@@ -6807,83 +6933,15 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
         );
     }
     out.push(
-        el(NP_CONTENT, Some(host), "div")
-            .modules(&["innerContainer", "content"])
-            .at(np.rect),
-    );
-    // TIDAL: the wrapper, the tilting box (leaning in perspective under
-    // the pointer), and in it the picture (`img`, or `video` for an
-    // animated cover) and the glare.
-    out.push(
-        el(NP_ARTWORK, Some(NP_CONTENT), "div")
-            .modules(&["artworkWrapper"])
-            .at(np.artwork_rect),
-    );
-    let [rx, ry] = np.tilt.map(|d| (d * 100.0).round() / 100.0);
-    out.push(
-        el(NP_ARTWORK_TILT, Some(NP_ARTWORK), "div")
-            .modules(&["tilt", "artworkTilt"])
-            .attr(
-                "style",
-                format!("transform: perspective(1000px) rotateX({rx}deg) rotateY({ry}deg);"),
-            )
-            .at(np.artwork_rect),
-    );
-    let mut img = el(
-        NP_ARTWORK_IMG,
-        Some(NP_ARTWORK_TILT),
-        if np.video { "video" } else { "img" },
-    )
-    .modules(&["image"])
-    .test("now-playing-artwork")
-    .at(np.artwork_rect);
-    if let Some(url) = &np.cover_url {
-        img = img.attr("src", url.clone());
-    }
-    out.push(img);
-    out.push(
-        el(NP_ARTWORK_GLARE, Some(NP_ARTWORK_TILT), "div")
-            .modules(&["glare"])
-            .at(np.artwork_rect),
-    );
-    out.push(
         el(NP_FOOTER, Some(host), "div")
             .modules(&["footer"])
             .at(np.footer_rect),
     );
-    if np.credits_rect.is_some() {
-        out.push(
-            el(NP_PANEL, Some(NP_CONTENT), "div")
-                .class("_panelWrapper_5734a06 _panelWrapperActive_404b577")
-                .at(np.credits_rect),
-        );
-        out.push(
-            el(NP_PANEL_CONTENT, Some(NP_PANEL), "div")
-                .class("_panelContent_912639b")
-                .at(np.credits_rect),
-        );
-        out.push(
-            el(NP_CREDITS, Some(NP_PANEL_CONTENT), "div")
-                .class("_container_217add2")
-                .test("now-playing-credits")
-                .at(np.credits_rect),
-        );
-        out.push(
-            el(NP_CREDITS_SCROLL, Some(NP_CREDITS), "div")
-                .class("_scrollArea_1b4c081")
-                .at(np.credits_rect),
-        );
-        out.push(
-            el(NP_CREDITS_LIST, Some(NP_CREDITS_SCROLL), "div")
-                .class("_creditsList_7124af4")
-                .at(np.credits_rect),
-        );
-    }
     if np.lyrics_rect.is_none() && np.lines.is_empty() {
         return;
     }
     out.push(
-        el(LYRICS_CONTAINER, Some(NP_CONTENT), "div")
+        el(LYRICS_CONTAINER, Some(NP_CONTENT_INNER), "div")
             .modules(&["lyricsContainer"])
             .at(np.lyrics_rect),
     );
@@ -8087,7 +8145,13 @@ mod tests {
             attr(tilt, "style"),
             Some("transform: perspective(1000px) rotateX(3.26deg) rotateY(-1.5deg);")
         );
-        assert_eq!(tilt.parent.as_deref(), Some(keys::NP_ARTWORK));
+        // TIDAL 2.47.0 has `div._artworkContainer_a3f2f92` between the
+        // artwork's column and the tilting box.
+        assert_eq!(tilt.parent.as_deref(), Some(keys::NP_ARTWORK_CONTAINER));
+        assert_eq!(
+            find(&tree, keys::NP_ARTWORK_CONTAINER).parent.as_deref(),
+            Some(keys::NP_ARTWORK)
+        );
         let wrapper = find(&tree, keys::NP_ARTWORK);
         assert_eq!(attr(wrapper, "data-test"), None);
         assert!(
@@ -8352,18 +8416,23 @@ mod tests {
             find(&tree, keys::NP_HEADER).parent.as_deref(),
             Some(keys::NP_FULLSCREEN_VIEW)
         );
-        // Closed: the docked view stays, hidden and empty, fullscreen or not.
+        // Closed: the docked view stays, hidden and holding only TIDAL
+        // 2.47.0's bare `div._background_42cea4e`, fullscreen or not.
         frame.now_playing = None;
         for fullscreen in [true, false] {
             frame.shell.fullscreen = fullscreen;
             let tree = build(&frame);
             assert!(classes(&tree, keys::NOW_PLAYING).ends_with(" _nowPlayingHidden_7e74506"));
             assert_eq!(find(&tree, keys::NOW_PLAYING).rect, None);
-            assert!(
-                tree.nodes
-                    .iter()
-                    .all(|n| n.parent.as_deref() != Some(keys::NOW_PLAYING))
-            );
+            let held: Vec<&HostNode> = tree
+                .nodes
+                .iter()
+                .filter(|n| n.parent.as_deref() == Some(keys::NOW_PLAYING))
+                .collect();
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].key, keys::NP_BACKGROUND);
+            assert_eq!(attr(held[0], "class"), Some("_background_42cea4e"));
+            assert_eq!(held[0].rect, None);
             assert_eq!(find(&tree, keys::NP_FULLSCREEN).rect, None);
         }
     }
