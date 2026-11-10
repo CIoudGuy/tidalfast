@@ -1150,10 +1150,11 @@ fn host_labels(
     for (key, h) in &o.hosts {
         if h.style.hidden()
             || tags.get(key.as_str()).is_none_or(|(t, _)| {
-                matches!(
-                    *t,
-                    "button" | "a" | "input" | "img" | "svg" | "use" | "time" | "textarea"
-                )
+                // Replaced elements have no `::before`; a button, a link
+                // and a time have, beside their own icon or words (Tidal
+                // TUI's `▶` on Play, whose icon it makes see-through, and
+                // its ` / ` after the elapsed time).
+                matches!(*t, "input" | "img" | "svg" | "use" | "textarea")
             })
         {
             continue;
@@ -11600,8 +11601,8 @@ mod tests {
     /// A theme's `::before` words sit at the element's corner moved by the
     /// box's margins and `translate` (Tidal TUI's `Tabs`: `margin: -10px
     /// -8px`; `Playing`: `margin: 10px 4px; transform: translateY(-20px)`),
-    /// in the element's colour when the box names none; a button's glyph is
-    /// left to its native icon, and a transparent label draws nothing.
+    /// in the element's colour when the box names none; a button has its
+    /// label too (`▶` on Play), and a transparent label draws nothing.
     #[test]
     fn a_themes_box_labels_sit_where_its_margins_put_them() {
         use crate::luna::dom::{HostOverride, Style};
@@ -11693,7 +11694,7 @@ mod tests {
             ("nav", ("div", false)),
             ("bar", ("div", false)),
             ("play", ("button", false)),
-            ("next", ("div", false)),
+            ("next", ("button", false)),
         ]);
         let labels = host_labels(&o, &tags, &BTreeMap::new(), [1280.0, 800.0]);
         let find = |k: &str| labels.iter().find(|l| l.key == k);
@@ -11709,7 +11710,10 @@ mod tests {
             "after the name"
         );
         assert!(!nav.after_words && !bar.after_words);
-        assert!(find("play").is_none(), "Play keeps its icon");
+        assert!(
+            find("play").is_some(),
+            "a button's own label, as Chromium draws it"
+        );
         assert!(find("next").is_none(), "a transparent label");
     }
 
