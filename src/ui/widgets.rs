@@ -6265,6 +6265,9 @@ pub fn search_field_style(
         SearchLook::Own(field, input) => {
             let boxed = super::plugin_dom::anchor_look(field);
             let typed = super::plugin_dom::anchor_look(input);
+            if let Some(look) = &boxed {
+                look.claim();
+            }
             let style = super::plugin_dom::NavStyle {
                 fill: boxed.as_ref().and_then(|l| l.fill),
                 radius: boxed

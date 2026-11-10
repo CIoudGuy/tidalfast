@@ -64,6 +64,10 @@ pub fn looks_report(tree: &HostTree) -> Value {
                 o.insert("rect".into(), json!(r));
             }
             if luna {
+                let [read, hooked, painted] = with(|s| s.underlay.status(&n.key));
+                o.insert("under".into(), json!([read, hooked, painted]));
+            }
+            if luna {
                 with(|s| {
                     let Some(h) = s.overlay.hosts.get(&n.key) else {
                         return;

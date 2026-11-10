@@ -23,9 +23,21 @@ use egui::{Color32, CornerRadius, Rect};
 use super::{css, host, host_moved, moving, on, own_fill, style_color, theme_boxes, viewport};
 use crate::luna::dom::{HostOverride, Style};
 
+/// The anchor a look was read for. Every look compares alike in it.
+#[derive(Clone, Debug, Default)]
+pub struct LookKey(Option<Arc<str>>);
+
+impl PartialEq for LookKey {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// Everything a theme's rules give one anchor, resolved.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnchorLook {
+    /// The anchor, for [`AnchorLook::claim`].
+    pub key: LookKey,
     /// The box's `background-color` (with its backdrop filter's veil folded
     /// in where the filter is not drawn, see [`super::super::backdrop`]).
     /// `Some(TRANSPARENT)` when the theme clears the part's own fill
@@ -73,8 +85,18 @@ pub struct AnchorLook {
 }
 
 impl AnchorLook {
-    /// The look paints a box: a fill, layers, a border or a shadow.
+    /// The part that asks paints the anchor's box from this look itself,
+    /// so it is not painted for it (the pass-end painter of unclaimed boxes).
+    pub fn claim(&self) {
+        if let Some(key) = &self.key.0 {
+            super::underlay::claim_key(key);
+        }
+    }
+
+    /// The look paints a box: a fill, layers, a border or a shadow. A part
+    /// that asks paints it.
     pub fn paints_box(&self) -> bool {
+        self.claim();
         self.fill.is_some()
             || self.backdrop.is_some()
             || self.layers
@@ -91,6 +113,7 @@ impl AnchorLook {
     /// The fill to draw instead of the part's own `native` one: the theme's
     /// (see-through when it clears it), else the native fill.
     pub fn fill_or(&self, native: Color32) -> Color32 {
+        self.claim();
         self.fill.unwrap_or(native)
     }
 
@@ -116,7 +139,13 @@ pub fn anchor_look(key: &str) -> Option<Arc<AnchorLook>> {
         return hit;
     }
     let viewport = viewport();
-    let made = host(key, |h, vars| look_of(h, vars, viewport)).map(Arc::new);
+    // The look is read for more than its box: what paints the box claims it.
+    let made = super::underlay::quiet(|| {
+        host(key, |h, vars| look_of(h, vars, viewport)).map(|mut look| {
+            look.key = LookKey(Some(Arc::from(key)));
+            Arc::new(look)
+        })
+    });
     theme_boxes(|b| b.looks.insert(key.to_string(), made.clone()));
     made
 }
@@ -196,6 +225,7 @@ pub(super) fn look_of(
         .as_deref()
         .map_or(egui::Vec2::ZERO, |t| super::translation_em(t, em));
     let look = AnchorLook {
+        key: LookKey::default(),
         fill,
         backdrop,
         layers,
@@ -819,6 +849,7 @@ fn paint_box(
     native: CornerRadius,
     native_fill: Color32,
 ) {
+    super::underlay::claim_key(key);
     let corner = look.corners_or(native);
     let painter = ui.painter();
     // What lies behind the box, filtered, before anything of the box.
@@ -846,6 +877,7 @@ fn paint_box(
     if let Some((color, blur, spread)) = look.glow {
         super::paint_inset_glow(painter, r, corner, color, blur, spread);
     }
+    super::underlay::paint(ui, key, r);
 }
 
 /// A border on the sides that have one, inside `r`.

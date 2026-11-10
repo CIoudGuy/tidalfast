@@ -44,6 +44,8 @@ pub use anchor_look::{
 #[cfg(any(test, feature = "demo"))]
 #[path = "look_dump.rs"]
 mod look_dump;
+#[path = "underlay.rs"]
+mod underlay;
 #[cfg(any(test, feature = "demo"))]
 pub use look_dump::{dump_looks, looks_report, paint_runs, write_looks};
 
@@ -184,6 +186,8 @@ struct State {
     /// the page, for a press read before the frame ([`secondary_press`]).
     last_pointer_node: Option<(u64, Rect, bool)>,
     last_floats: Vec<(String, Rect)>,
+    /// The boxes of elements no native part paints from ([`underlay`]).
+    underlay: underlay::Underlay,
     /// The right-click's `contextmenu` went to the plugins with the press:
     /// its release sends none.
     contextmenu_sent: bool,
@@ -791,6 +795,7 @@ pub fn end_frame(ctx: &egui::Context) {
     with(|s| {
         super::css_motion::wake(ctx, s.host_motion.wake.take());
         s.hovered = std::mem::take(&mut s.hovered_now);
+        s.underlay.end_frame();
         let floats = std::mem::take(&mut s.floats_now);
         s.last_pointer_node = s.pointer_node;
         pointer_events(ctx, s, &floats);
@@ -2161,6 +2166,7 @@ fn shadow_band(
 /// (Sugarcoat's opaque pink `aside#sidebar` over its wrapper's white
 /// `inset 0 0 6em`), a see-through one lets that much of it through.
 pub fn paint_glow(ui: &egui::Ui, key: &str, r: Rect, corner: egui::CornerRadius) {
+    claim_box(key);
     if let Some((color, blur, spread)) = anchor_look(key).and_then(|l| l.glow) {
         let through = nested(key)
             .iter()
@@ -3505,6 +3511,7 @@ fn nav_style_now(key: &str) -> Option<NavStyle> {
     }
     // The row's whole look, of which the sidebar's parts read these.
     let look = anchor_look(key)?;
+    look.claim();
     let style = NavStyle {
         fill: look.fill,
         radius: look.corners.map(|c| f32::from(c.nw)),
@@ -6199,7 +6206,15 @@ fn host<R>(
     if !on() {
         return None;
     }
-    with(|s| s.overlay.hosts.get(key).and_then(|h| f(h, &s.vars)))
+    underlay::reading(key, || {
+        with(|s| s.overlay.hosts.get(key).and_then(|h| f(h, &s.vars)))
+    })
+}
+
+/// A native part paints `key`'s box from the theme itself (it took the
+/// look's fill, shadow or glow by hand): the box is not painted for it.
+pub fn claim_box(key: &str) {
+    underlay::claim_key(key);
 }
 
 /// The margins a theme gives the anchor, top right bottom left, in points
@@ -6440,6 +6455,17 @@ fn style_color(
     value: impl Fn(&Style) -> Option<&String>,
     vars: &BTreeMap<String, String>,
 ) -> Option<Color32> {
+    // A part that asks for an anchor's `background-color` paints its box,
+    // whether or not the theme gives one (its picture may follow).
+    thread_local! {
+        static FILL_ONLY: Style = Style {
+            background_color: Some(String::new()),
+            ..Style::default()
+        };
+    }
+    if FILL_ONLY.with(|only| value(only).is_some()) {
+        underlay::claim();
+    }
     let v = value(style)?;
     css::color(&css::resolve_vars(v, vars))
 }
@@ -6500,6 +6526,7 @@ fn unveiled_fill(h: &HostOverride, vars: &BTreeMap<String, String>) -> Option<Co
 /// it (the theme's colour, no veil folded in): the player bar lays its
 /// fill so. `None` while Luna is off or the box has no such filter.
 pub fn backdrop_fill(key: &str) -> Option<(Arc<super::backdrop::Backdrop>, Option<Color32>)> {
+    claim_box(key);
     let look = anchor_look(key)?;
     let backdrop = look.backdrop.clone()?;
     Some((backdrop, look.fill))
@@ -6539,6 +6566,7 @@ pub(crate) fn backdrop_of(
     h: &HostOverride,
     vars: &BTreeMap<String, String>,
 ) -> Option<super::backdrop::Backdrop> {
+    underlay::claim();
     if !super::backdrop::available() || h.hidden() {
         return None;
     }
@@ -9049,6 +9077,19 @@ fn paint_layers(
     over_backdrop: bool,
     glass: Option<Color32>,
 ) {
+    underlay::claim_key(key);
+    paint_own_layers(ui, key, rect, fallback, over_backdrop, glass);
+    underlay::paint(ui, key, rect);
+}
+
+fn paint_own_layers(
+    ui: &egui::Ui,
+    key: &str,
+    rect: Rect,
+    fallback: Option<egui::CornerRadius>,
+    over_backdrop: bool,
+    glass: Option<Color32>,
+) {
     if !on() {
         return;
     }
@@ -9276,6 +9317,7 @@ pub fn box_layers(
     vars: &BTreeMap<String, String>,
     viewport: [f32; 2],
 ) -> Vec<BoxLayer> {
+    underlay::claim();
     let mut out = Vec::new();
     if h.hidden() {
         return out;
@@ -11309,6 +11351,81 @@ mod tests {
             "the old window's lengths"
         );
         assert_eq!(drawn([1280.0, 800.0]), wide);
+        with(|s| s.sent = None);
+        test_overlay(None);
+    }
+
+    /// A theme's box on an element no native part paints from is painted
+    /// with the part above it, and moves as that part moved since the
+    /// boxes were sent; one a part paints itself is left to that part.
+    #[test]
+    fn a_box_no_part_paints_is_painted_with_the_part_above_it() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let red = Color32::from_rgb(200, 0, 0);
+        let blue = Color32::from_rgb(0, 0, 200);
+        let fill = |c: &str| HostOverride {
+            style: Style {
+                background_color: Some(c.into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let mut o = DomOverlay {
+            version: 5,
+            ..DomOverlay::default()
+        };
+        o.hosts
+            .insert("underlay-test:free".into(), fill("rgb(200, 0, 0)"));
+        o.hosts
+            .insert("underlay-test:taken".into(), fill("rgb(0, 0, 200)"));
+        test_overlay(Some(o));
+        let node = |key: &str, parent: Option<&str>, rect: [f32; 4]| HostNode {
+            key: key.into(),
+            parent: parent.map(str::to_string),
+            tag: "div".into(),
+            rect: Some(rect),
+            ..HostNode::default()
+        };
+        let root = "underlay-test:root";
+        with(|s| {
+            s.sent = Some(Arc::new(HostTree {
+                nodes: vec![
+                    node(root, None, [0.0, 0.0, 400.0, 300.0]),
+                    node("underlay-test:free", Some(root), [10.0, 20.0, 100.0, 40.0]),
+                    node("underlay-test:taken", Some(root), [10.0, 80.0, 100.0, 40.0]),
+                ],
+                ..HostTree::default()
+            }));
+        });
+        claim_box("underlay-test:taken");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let drawn = |at: egui::Pos2| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_host_layers(ui, root, Rect::from_min_size(at, egui::vec2(400.0, 300.0)));
+            });
+            output.textures_delta.clear();
+            with(|s| s.underlay.end_frame());
+            output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill == red || r.fill == blue => {
+                        Some((r.fill, r.rect.min))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            drawn(egui::pos2(0.0, 0.0)),
+            vec![(red, egui::pos2(10.0, 20.0))]
+        );
+        assert_eq!(
+            drawn(egui::pos2(0.0, -50.0)),
+            vec![(red, egui::pos2(10.0, -30.0))],
+            "moved with the part"
+        );
         with(|s| s.sent = None);
         test_overlay(None);
     }
