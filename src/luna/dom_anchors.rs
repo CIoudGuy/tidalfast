@@ -270,10 +270,21 @@ pub mod keys {
     pub const NEXT_WRAP: &str = "next-wrap";
     pub const NEXT: &str = "next";
     pub const REPEAT: &str = "repeat";
+    /// TIDAL 2.47.0's `div._centerSection_d198fed` round the transport
+    /// and the scrubber row.
+    pub const CENTER_SECTION: &str = "center-section";
+    /// The scrubber row, `div._scrubberRow_ab735c5`: the clock, the bar's
+    /// box `div._scrubberBar_471abcd` ([`SCRUBBER_BAR`]) and the length.
     pub const PROGRESS: &str = "progress";
+    pub const SCRUBBER_BAR: &str = "scrubber-bar";
     pub const CURRENT_TIME_WRAP: &str = "current-time-wrap";
     pub const CURRENT_TIME: &str = "current-time";
     pub const PROGRESS_BAR: &str = "progress-bar";
+    /// `div._fillingBlock_4ec6ec0._wrapper_0453bd0` in the bar, round the
+    /// knob, the rail, the pointer's layer and the tooltip.
+    pub const PROGRESS_WRAPPER: &str = "progress-wrapper";
+    /// `div._interactionLayer_ca5d470[data-test=interaction-layer]`.
+    pub const PROGRESS_INTERACTION: &str = "progress-interaction";
     /// The rail, `._range_`, and the part played inside it,
     /// `._indicator_[data-test=progress-indicator]`.
     pub const PROGRESS_RANGE: &str = "progress-range";
@@ -6242,9 +6253,20 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .attr("data-type", "contextmenu-open"),
     );
 
-    // Centre: transport and progress.
+    // Centre: transport and progress, in TIDAL 2.47.0's centre section
+    // (captured: `div._centerSection_d198fed > div#playbackControlBar,
+    // div._scrubberRow_ab735c5`).
+    let center_section = match (p.rect(P::Controls), p.rect(P::Progress)) {
+        (Some(a), Some(b)) => Some(union(a, b)),
+        (a, b) => a.or(b),
+    };
     out.push(
-        el(CONTROLS, Some(PLAYER_CONTENT), "div")
+        el(CENTER_SECTION, Some(PLAYER_CONTENT), "div")
+            .modules(&["centerSection"])
+            .at(center_section),
+    );
+    out.push(
+        el(CONTROLS, Some(CENTER_SECTION), "div")
             .modules(&["playbackControls"])
             // TIDAL's id for the transport (`#playbackControlBar button`,
             // Catppuccin) and its test id.
@@ -6358,18 +6380,28 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
                 (!p.repeat.is_empty() && p.repeat != "off").to_string(),
             ),
     );
+    // TIDAL 2.47.0's scrubber row after the transport (captured): `div.
+    // _scrubberRow_ > p._scrubberTime_ > time, div._scrubberBar_ >
+    // div#progressBar, p._scrubberTime_ > time`.
     out.push(
-        el(PROGRESS, Some(CONTROLS), "div")
-            .modules(&["progressContainer"])
+        el(PROGRESS, Some(CENTER_SECTION), "div")
+            .modules(&["scrubberRow"])
             .at(p.rect(P::Progress)),
     );
-    // TIDAL 2.43.2's clock: `._scrubberTime_` round
-    // `._scrubberTimeText_` (Cotton Candy Twilight colours them).
-    out.push(el(CURRENT_TIME_WRAP, Some(PROGRESS), "p").modules(&["time", "scrubberTime"]));
+    // The clock: `p._marketText_._paragraph10_._scrubberTime_` round
+    // `time._text_518b2d4._scrubberTimeText_` (Cotton Candy Twilight
+    // colours them).
+    let clock = |key: &'static str| {
+        el(key, Some(PROGRESS), "p")
+            .class("_marketText_1lyag_1")
+            .class("_paragraph10_1lyag_156")
+            .modules(&["scrubberTime"])
+    };
+    out.push(clock(CURRENT_TIME_WRAP));
     out.push(
         el(CURRENT_TIME, Some(CURRENT_TIME_WRAP), "time")
-            .modules(&["scrubberTimeText"])
             .class("_text_518b2d4")
+            .modules(&["scrubberTimeText"])
             .test("current-time")
             .text(format_time(p.position))
             .at(p.rect(P::CurrentTime)),
@@ -6384,8 +6416,13 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
         0.0
     };
     out.push(
-        el(PROGRESS_BAR, Some(PROGRESS), "div")
-            .modules(&["progressBarWrapper", "wrapper"])
+        el(SCRUBBER_BAR, Some(PROGRESS), "div")
+            .modules(&["scrubberBar"])
+            .at(p.rect(P::Progress)),
+    );
+    out.push(
+        el(PROGRESS_BAR, Some(SCRUBBER_BAR), "div")
+            .modules(&["progressBarWrapper"])
             .id("progressBar")
             .test("progress-bar")
             .attr("role", "slider")
@@ -6395,8 +6432,18 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .attr("style", format!("--progress: {:.4}", fraction))
             .at(p.rect(P::Progress)),
     );
+    // In the bar (TIDAL 2.47.0, captured): `div._fillingBlock_._wrapper_ >
+    // div._knob_, div._fillingBlock_._range_ > div._indicator_, div.
+    // _interactionLayer_[data-test=interaction-layer]`.
     out.push(
-        el(PROGRESS_RANGE, Some(PROGRESS_BAR), "div")
+        el(PROGRESS_WRAPPER, Some(PROGRESS_BAR), "div")
+            .class("_fillingBlock_4ec6ec0")
+            .modules(&["wrapper"])
+            .at(p.rect(P::Progress)),
+    );
+    out.push(el(PROGRESS_KNOB, Some(PROGRESS_WRAPPER), "div").modules(&["knob"]));
+    out.push(
+        el(PROGRESS_RANGE, Some(PROGRESS_WRAPPER), "div")
             .class("_fillingBlock_4ec6ec0")
             .modules(&["range"])
             .at(p.rect(P::Progress)),
@@ -6408,12 +6455,19 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .test("progress-indicator")
             .at(p.rect(P::Progress)),
     );
-    out.push(el(PROGRESS_KNOB, Some(PROGRESS_BAR), "div").modules(&["knob"]));
-    out.push(el(DURATION_WRAP, Some(PROGRESS), "p").modules(&["time", "scrubberTime"]));
+    // The layer that takes the pointer: the bar's own box, which the
+    // native bar takes clicks and drags in too.
+    out.push(
+        el(PROGRESS_INTERACTION, Some(PROGRESS_WRAPPER), "div")
+            .modules(&["interactionLayer"])
+            .test("interaction-layer")
+            .at(p.rect(P::Progress)),
+    );
+    out.push(clock(DURATION_WRAP));
     out.push(
         el(DURATION, Some(DURATION_WRAP), "time")
-            .modules(&["scrubberTimeText"])
             .class("_text_518b2d4")
+            .modules(&["scrubberTimeText"])
             .test("duration")
             .text(format_time(p.duration))
             .at(p.rect(P::Duration)),
