@@ -66,6 +66,7 @@ pub mod keys {
     pub const SEARCH: &str = "search";
     pub const SEARCH_FIELD: &str = "search-field";
     pub const SEARCH_INPUT: &str = "search-input";
+    pub const SEARCH_ICON: &str = "search-field:icon";
     /// `div._scrollSentinel_a7a9ac2`, `main`'s first child.
     pub const MAIN_SENTINEL: &str = "main-sentinel";
     pub const MAIN_CONTENT: &str = "main-content";
@@ -1483,6 +1484,41 @@ fn page_module_header_nodes(
 /// (`div.fx-hover-controls._fxHoverControls_cb86dc6`): `play-button`,
 /// `context-menu-button` (Show options) and `favorite-button`, its item
 /// being in the collection.
+/// What a card's play button holds in TIDAL 2.47.0 (captured on Home and
+/// My Collection): `div.tidal-ui__geometry._geometry_ade1caf > div > div >
+/// div._fx_e9c441f > svg._icon_77f3f89`, the boxes the button's and the
+/// 14-point glyph centred in them. The `css-` names are a 36- or 40-point
+/// button's.
+fn play_glyph(out: &mut Vec<HostNode>, button: &str, at: Option<Rect>) {
+    let (geometry, frame) = match at.map(|r| r[2].round() as i32) {
+        Some(40) => ("css-691jpp", "css-9r2xyy"),
+        _ => ("css-1x5i68c", "css-bvq98r"),
+    };
+    let part = |name: &str| format!("{button}:{name}");
+    for (key, parent, class) in [
+        (part("geometry"), button.to_string(), geometry),
+        (part("frame"), part("geometry"), frame),
+        (part("layer"), part("frame"), "css-gbkia9"),
+        (part("fx"), part("layer"), "css-75d7zy _fx_e9c441f"),
+    ] {
+        let mut node = el(key, Some(&parent), "div");
+        if class == geometry {
+            node = node
+                .class("tidal-ui__geometry")
+                .class(class)
+                .class("_geometry_ade1caf");
+        } else {
+            node = node.class(class);
+        }
+        out.push(node.at(at));
+    }
+    out.push(
+        el(part("icon"), Some(&part("fx")), "svg")
+            .class("_icon_77f3f89")
+            .at(at.map(|[x, y, w, h]| [x + (w - 14.0) / 2.0, y + (h - 14.0) / 2.0, 14.0, 14.0])),
+    );
+}
+
 fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: bool, cover: Rect) {
     let overlay = keys::card_overlay(i);
     let play = |test: String, parent: &str| {
@@ -1523,6 +1559,7 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
             out.push(el(key, Some(&parent), "div").class(class));
         }
         out.push(play("play-button".into(), &part("row")).attr("data-type", "button__play"));
+        play_glyph(out, &keys::card_play(i), card.play);
         out.push(el(part("end"), Some(&part("row")), "div").class("tidal-ui__h-stack css-6p5vpy"));
         out.push(
             el(keys::card_menu(i), Some(&part("end")), "button")
@@ -1585,6 +1622,7 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
             .at(if card.artist { Some(cover) } else { card.play }),
     );
     out.push(play(test, &play_box).attr("data-type", "button__play"));
+    play_glyph(out, &keys::card_play(i), card.play);
     if favorite {
         let favorite_box = keys::card_favorite_box(i);
         out.push(
@@ -2932,6 +2970,15 @@ pub fn build(frame: &Frame) -> HostTree {
                     .test(test)
                     .at(rect),
             );
+            // Its 16-point glyph, centred: `span._icon_1d16h_1` (TIDAL
+            // 2.47.0, captured).
+            out.push(
+                el(format!("{key}:icon"), Some(key), "span")
+                    .class("_icon_1d16h_1")
+                    .at(rect.map(|[x, y, w, h]| {
+                        [x + (w - 16.0) / 2.0, y + (h - 16.0) / 2.0, 16.0, 16.0]
+                    })),
+            );
         }
     }
     if frame.queue_panel.is_some() && !frame.queue_rows.is_empty() {
@@ -3322,6 +3369,12 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
             button = button.attr("disabled", "");
         }
         out.push(button);
+        // Its arrow, TIDAL 2.47.0's market icon (captured).
+        out.push(
+            el(format!("{key}:icon"), Some(key), "svg")
+                .attr("role", "img")
+                .class("_marketIcon_1664p_1 _singleColor_1664p_6 _small_1664p_11"),
+        );
     }
     out.push(
         el(SEARCH, Some(HEADER_BAR), "div")
@@ -3336,6 +3389,12 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
             .class("searchFieldWithinSearchFieldWithPopover")
             .modules(&["searchField"])
             .at(s.search),
+    );
+    // The magnifier before it, TIDAL 2.47.0's market icon (captured).
+    out.push(
+        el(SEARCH_ICON, Some(SEARCH_FIELD), "svg")
+            .attr("role", "img")
+            .class("_marketIcon_1664p_1 _searchIcon_4f33772 _singleColor_1664p_6 _small_1664p_11"),
     );
     // TIDAL 2.46.0's input is `input._searchField_4b7fbda`, 2 points inside
     // the pill top and bottom (its `padding: 2px 0`): a theme's
@@ -4570,9 +4629,11 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             node = node.class(class);
         }
         out.push(node);
-        // The icon before the label: TIDAL's `svg._icon_77f3f89` with its
-        // sprite `use`.
-        out.push(el(icon, Some(key), "svg").modules(&["icon"]));
+        // The icon before the label: TIDAL 2.47.0's `span._icon_1d16h_1 >
+        // svg._icon_77f3f89` (captured), the svg with its sprite `use`.
+        let icon_box = format!("{key}:icon-box");
+        out.push(el(icon_box.clone(), Some(key), "span").class("_icon_1d16h_1"));
+        out.push(el(icon, Some(&icon_box), "svg").modules(&["icon"]));
         out.push(el(icon_use, Some(icon), "use"));
         out.push(
             el(label_key, Some(key), "span")
@@ -5646,6 +5707,7 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
                 .test("explicit-badge")
                 .attr("title", "Explicit"),
         );
+        out.push(el(part("explicit-icon"), Some(&part("explicit")), "svg"));
     }
     search_hit_detail(out, hit);
     out.push(
@@ -6200,6 +6262,7 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
                 .test("explicit-badge")
                 .attr("title", "Explicit"),
         );
+        out.push(el(cell("explicit-icon"), Some(&cell("explicit")), "svg"));
     }
     // The title cell's own copy of the artists, which TIDAL shows only in a
     // narrow window.
@@ -6514,6 +6577,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
                 .test("explicit-badge")
                 .attr("title", "Explicit"),
         );
+        out.push(el(cell("explicit-icon"), Some(&cell("explicit")), "svg"));
     }
     let artist = cell("artist");
     out.push(
@@ -6930,9 +6994,12 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .class("_text20_1lyag_291")
             .at(p.rect(P::Artist)),
     );
+    // Each artist's link as TIDAL 2.47.0's (captured).
     for (i, a) in p.artists.iter().enumerate() {
         out.push(
             el(format!("{ARTIST}:{i}"), Some(ARTIST), "a")
+                .class("_item_39605ae _link_6a45a19")
+                .test("grid-item-detail-text-title-artist")
                 .attr("href", format!("/artist/{}", a.id))
                 .text(a.name.clone()),
         );

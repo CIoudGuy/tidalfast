@@ -32,6 +32,10 @@ player progress-bar = div.fillingBlock
 player progress-wrapper = div.knob div.fillingBlock div.interactionLayer -div.toolTip
 player progress-range = div.fillingBlock
 
+# The header's arrows and search field (TIDAL: any view).
+player navigation-arrows:back = svg.marketIcon
+player search-field = svg.searchIcon input[search-popover-search-field]
+
 # The content row's page boxes (TIDAL: any view).
 player content-area = div div[main-layout-header]
 player main-slot = main[main] -div.os-scrollbar -div.os-scrollbar
@@ -134,6 +138,7 @@ queue queue-panel = div.dropContainer
 queue queue-drop = div.playQueueItemsContainer
 queue queue-roles = div.header -div.stickyHeader div.playQueueItems +div.playQueueItems
 queue queue-header = h2.title button[playqueue-save-button] button[playqueue-close-button]
+queue queue-save = span.icon
 
 # A home shelf's cards, an artist's and a playlist's (TIDAL: home).
 shelf shelf:0 = div._card_039393f div._card_039393f
@@ -141,6 +146,8 @@ shelf card-box:0 = div.card
 shelf card-cover:0 = div.imageWrapper div.overlay
 shelf card-overlay:0 = div.playButtonContainer
 shelf card-play-box:0 = button[play-button-1]
+shelf card-play:0 = div.geometry
+shelf card-play:0:fx = svg.icon
 shelf card-overlay:1 = div.playButtonContainer div.favoriteButtonContainer
 shelf card-play-box:1 = button[playlist-play-button-1]
 shelf card-favorite-box:1 = button[favorite-button-1]
