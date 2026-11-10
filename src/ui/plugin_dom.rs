@@ -2898,7 +2898,7 @@ pub fn list_panel(ui: &egui::Ui, r: Rect) {
     // What is inside lies on whole pixels from a moved box's top (see
     // `list_panel_inset`): the box keeps its own place round it.
     let top = anchor_look(key).map_or(pad[0] + border[0], |l| {
-        list_panel_inset(ui, pad[0] + border[0], l.translate)
+        list_panel_inset(ui, pad[0] + border[0], l.moved())
     });
     let round = |inner: Rect| {
         Rect::from_min_max(
@@ -2963,7 +2963,7 @@ pub fn list_panel_push(ui: &egui::Ui, above_filter: bool) -> f32 {
     let pad = look.padding.map_or(0.0, |p| p[0].clamp(0.0, 32.0));
     let border =
         outline_sides(key, Color32::TRANSPARENT).map_or(0.0, |(s, _)| s[0].clamp(0.0, 8.0));
-    gap + (list_panel_inset(ui, pad + border, look.translate) + look.translate.y).clamp(-64.0, 64.0)
+    gap + (list_panel_inset(ui, pad + border, look.moved()) + look.translate.y).clamp(-64.0, 64.0)
 }
 
 /// TIDAL's `--pageBottomMargin`: the room under each of a page's modules.
@@ -3005,8 +3005,7 @@ pub fn list_inner_shift() -> f32 {
     if !on() {
         return 0.0;
     }
-    anchor_look(dom_anchors::keys::LIST_PANEL_INNER)
-        .map_or(0.0, |l| l.translate.y.clamp(-64.0, 64.0))
+    anchor_look(dom_anchors::keys::LIST_PANEL_INNER).map_or(0.0, |l| l.moved().y.clamp(-64.0, 64.0))
 }
 
 const FILTER_SLOT: &str = "plugin-dom-filter-panel-slot";
@@ -3161,6 +3160,7 @@ pub fn collection_grid_box(room: f32) -> GridBox {
         if let Some(min) = len(s.min_width.as_ref(), room) {
             width = width.max(min);
         }
+        underlay::claim_transform();
         let translate = s.transform.as_deref().map_or(egui::Vec2::ZERO, |t| {
             translation(&css::resolve_vars(t, vars))
         });
@@ -3260,7 +3260,7 @@ pub fn collection_cell_box() -> Option<CellBox> {
             padding: look.padding.unwrap_or([0.0; 4]).map(|p| p.clamp(0.0, 64.0)),
             max_width: share(s.max_width.as_ref()),
             max_height: share(s.max_height.as_ref()),
-            translate: look.translate,
+            translate: look.moved(),
         })
     })
 }
@@ -3330,6 +3330,7 @@ pub fn collection_page(natural: f32, room: f32) -> Option<PageBox> {
         };
         let max = len(s.max_width.as_ref());
         let min = len(s.min_width.as_ref());
+        underlay::claim_transform();
         let translate = s.transform.as_deref().map_or(egui::Vec2::ZERO, |t| {
             translation(&css::resolve_vars(t, vars))
         });
@@ -5339,6 +5340,7 @@ fn cover_style_uncached(boxes: &[String]) -> Option<CoverStyle> {
                 found = true;
             }
             if let Some(t) = s.transform.as_deref() {
+                underlay::claim_transform();
                 let moved = translation(&css::resolve_vars(t, vars));
                 if moved != egui::Vec2::ZERO {
                     style.offset += moved;
@@ -7190,7 +7192,7 @@ pub fn title_color(title: Title, native: Color32) -> Color32 {
 /// Where a theme moves `title` (`transform: translate()` on the header's
 /// title, `em` of its 32 points), else nothing.
 pub fn title_offset(title: Title) -> egui::Vec2 {
-    header_title_look(title).map_or(egui::Vec2::ZERO, |l| l.translate)
+    header_title_look(title).map_or(egui::Vec2::ZERO, |l| l.moved())
 }
 
 /// [`headline_case`] for `title`.
@@ -8650,7 +8652,7 @@ impl FooterBox {
 /// The theme's [`FooterBox`], `None` while it leaves the bar's box alone.
 pub fn footer_box(viewport: egui::Vec2) -> Option<FooterBox> {
     use dom_anchors::keys::FOOTER;
-    let translate = anchor_look(FOOTER).map_or(egui::Vec2::ZERO, |l| l.translate);
+    let translate = anchor_look(FOOTER).map_or(egui::Vec2::ZERO, |l| l.moved());
     let width = host(FOOTER, |h, vars| {
         let v = css::resolve_vars(h.style.width.as_deref()?, vars);
         css::length(&v, 14.0, viewport.x, [viewport.x, viewport.y])
@@ -11499,6 +11501,69 @@ mod tests {
             15
         ));
         assert!(!cleared(None, None, 16));
+        test_overlay(None);
+    }
+
+    /// What a part drew inside an element a theme moves goes with it, and
+    /// what lies outside stays; an element whose part moves it itself is
+    /// left to that part.
+    #[test]
+    fn what_is_drawn_in_a_moved_element_moves_with_it() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let inside = Color32::from_rgb(9, 8, 7);
+        let outside = Color32::from_rgb(7, 8, 9);
+        let taken = Color32::from_rgb(8, 8, 8);
+        let moved = || HostOverride {
+            style: Style {
+                transform: Some("translate(10px, 4px)".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let mut o = DomOverlay {
+            version: 31,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert("move-test:free".into(), moved());
+        o.hosts.insert("move-test:taken".into(), moved());
+        test_overlay(Some(o));
+        let node = |key: &str, parent: Option<&str>, rect: [f32; 4]| HostNode {
+            key: key.into(),
+            parent: parent.map(str::to_string),
+            tag: "div".into(),
+            rect: Some(rect),
+            ..HostNode::default()
+        };
+        let root = "move-test:root";
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node(root, None, [0.0, 0.0, 400.0, 300.0]),
+                node("move-test:free", Some(root), [10.0, 20.0, 100.0, 40.0]),
+                node("move-test:taken", Some(root), [10.0, 120.0, 100.0, 40.0]),
+            ],
+            ..HostTree::default()
+        });
+        underlay::claim_transform_of("move-test:taken");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let at = |x: f32, y: f32| Rect::from_min_size(egui::pos2(x, y), egui::vec2(50.0, 14.0));
+            ui.painter().rect_filled(at(20.0, 30.0), 0, inside);
+            ui.painter().rect_filled(at(200.0, 30.0), 0, outside);
+            ui.painter().rect_filled(at(20.0, 130.0), 0, taken);
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        let at = |fill: Color32| {
+            output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect.min),
+                _ => None,
+            })
+        };
+        assert_eq!(at(inside), Some(egui::pos2(30.0, 34.0)));
+        assert_eq!(at(outside), Some(egui::pos2(200.0, 30.0)));
+        assert_eq!(at(taken), Some(egui::pos2(20.0, 130.0)));
         test_overlay(None);
     }
 

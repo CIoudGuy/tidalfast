@@ -17,6 +17,13 @@
 //! nothing; what a part drew inside a hidden element without asking is
 //! taken out of the pass here, so hiding works on every element.
 //!
+//! An element a theme moves or scales (`transform`, `scale`, `translate`,
+//! also on the way through a transition or an animation) is moved with
+//! what it holds: what the pass drew inside its box, its own painted box
+//! included, is transformed about the box's origin. A part that applies
+//! its anchor's transform itself claims it. Where the pointer acts stays
+//! where the part is laid out.
+//!
 //! A box goes under its element's content and over what lies behind the
 //! element, as the page's own boxes do: before the first thing the pass
 //! drew inside the element's box, else after the last thing drawn round
@@ -40,6 +47,8 @@ thread_local! {
     /// The anchors whose boxes native parts paint. Kept apart from the
     /// bridge's state: fills are resolved while that is borrowed.
     static CLAIMED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// The anchors whose transform native parts apply.
+    static MOVED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// Resolving here, not for a native part.
     static QUIET: Cell<u32> = const { Cell::new(0) };
     /// Painting an unclaimed element's box.
@@ -117,6 +126,36 @@ pub(super) fn quiet<R>(f: impl FnOnce() -> R) -> R {
     let out = f();
     QUIET.with(|q| q.set(q.get() - 1));
     out
+}
+
+/// A native part moves or scales `key`'s box as the theme transforms it.
+pub(super) fn claim_transform_of(key: &str) {
+    if QUIET.with(Cell::get) > 0 {
+        return;
+    }
+    MOVED.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.contains(key) {
+            if c.len() > 50_000 {
+                c.clear();
+            }
+            c.insert(key.to_string());
+        }
+    });
+}
+
+/// A native part resolved the transform of the anchor it is reading.
+pub(super) fn claim_transform() {
+    if QUIET.with(Cell::get) > 0 {
+        return;
+    }
+    if let Some(key) = READING.with(|r| r.borrow().clone()) {
+        claim_transform_of(&key);
+    }
+}
+
+fn transform_claimed(key: &str) -> bool {
+    SHELL.contains(&key) || MOVED.with(|c| c.borrow().contains(key))
 }
 
 fn claimed(key: &str) -> bool {
@@ -250,6 +289,8 @@ pub(super) fn flush(ctx: &egui::Context) {
         let mut hidden = vec![false; tree.nodes.len()];
         // By layer, in the order the layers come up.
         let mut boxes: Vec<(LayerId, Vec<Boxed>, Vec<Rect>)> = Vec::new();
+        // The elements a theme transforms, innermost first.
+        let mut movers: Vec<(LayerId, String, Rect)> = Vec::new();
         for (i, node) in tree.nodes.iter().enumerate() {
             if scope[i].is_none() {
                 scope[i] = node
@@ -290,12 +331,20 @@ pub(super) fn flush(ctx: &egui::Context) {
                 }
                 continue;
             }
-            if claimed(&node.key) || !s.overlay.hosts.contains_key(&node.key) {
+            let Some(host) = s.overlay.hosts.get(&node.key) else {
                 continue;
-            }
+            };
             let Some(r) = own.or(held[i]).filter(|r| r.is_positive()) else {
                 continue;
             };
+            if (host.style.transform.is_some() || host.style.animation.is_some())
+                && !transform_claimed(&node.key)
+            {
+                movers.push((layer, node.key.clone(), r));
+            }
+            if claimed(&node.key) {
+                continue;
+            }
             let slot = slot_of(&mut boxes);
             // The styled elements it is in: their `opacity` is its own too.
             let mut within = Vec::new();
@@ -317,11 +366,45 @@ pub(super) fn flush(ctx: &egui::Context) {
             });
         }
         s.underlay.seen.clear();
-        (!boxes.is_empty()).then_some(boxes)
+        movers.reverse();
+        (!boxes.is_empty() || !movers.is_empty()).then_some((boxes, movers))
     });
-    let Some(boxes) = boxes else {
+    let Some((boxes, movers)) = boxes else {
         return;
     };
+    paint_boxes(ctx, boxes);
+    // Then what a theme moves, with the boxes just painted.
+    for (layer, key, r) in movers {
+        let Some(t) = quiet(|| super::box_transform(ctx, &key, r)) else {
+            continue;
+        };
+        ctx.graphics_mut(|g| {
+            let list = g.entry(layer);
+            let inside: Vec<usize> = list
+                .all_entries()
+                .enumerate()
+                .filter(|(_, c)| {
+                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    b.is_positive() && r.expand(2.0).contains_rect(b)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in inside {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                    c.shape.transform(t);
+                    // A clip that is the element's own, or of something
+                    // in it, moves with it; one from outside stays.
+                    if r.expand(2.0).contains_rect(c.clip_rect) {
+                        c.clip_rect = t.mul_rect(c.clip_rect);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// The hidden elements' content out, the unclaimed boxes in.
+fn paint_boxes(ctx: &egui::Context, boxes: Vec<(LayerId, Vec<Boxed>, Vec<Rect>)>) {
     for (layer, boxes, gone) in boxes {
         let end = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
         // What the pass drew inside hidden elements goes first.

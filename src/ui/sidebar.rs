@@ -2227,7 +2227,7 @@ fn collection_flyout(
 /// the rows 7 points), its room kept.
 fn navigation_moved(app: &mut App, ui: &mut egui::Ui) {
     let shift = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR_CONTENT)
-        .map_or(Vec2::ZERO, |l| l.translate);
+        .map_or(Vec2::ZERO, |l| l.moved());
     super::topbar::moved(ui, shift, |ui| navigation(app, ui));
 }
 

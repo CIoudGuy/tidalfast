@@ -305,8 +305,7 @@ fn bar_contents(
     // TIDAL.
     // A theme's `transform: translate()` on the pill moves it and keeps its
     // room (the cotton candy family lifts it out of the window).
-    let shift =
-        super::plugin_dom::anchor_look(keys::NAV_ARROWS).map_or(Vec2::ZERO, |l| l.translate);
+    let shift = super::plugin_dom::anchor_look(keys::NAV_ARROWS).map_or(Vec2::ZERO, |l| l.moved());
     let (back, forward) = super::plugin_dom::anchored(ui, keys::NAV_ARROWS, |ui| {
         moved(ui, shift, |ui| {
             nav_arrows(
@@ -676,7 +675,7 @@ pub fn show_tab(
 fn shell_shift(keys: &[&str]) -> Vec2 {
     keys.iter()
         .filter_map(|key| super::plugin_dom::anchor_look(key))
-        .map(|look| look.translate)
+        .map(|look| look.moved())
         .fold(Vec2::ZERO, |a, b| a + b)
 }
 

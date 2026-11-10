@@ -110,6 +110,14 @@ impl AnchorLook {
         self.corners.unwrap_or(native)
     }
 
+    /// How far the theme moves the box, for a part that moves it itself.
+    pub fn moved(&self) -> egui::Vec2 {
+        if let Some(key) = &self.key.0 {
+            super::underlay::claim_transform_of(key);
+        }
+        self.translate
+    }
+
     /// The fill to draw instead of the part's own `native` one: the theme's
     /// (see-through when it clears it), else the native fill.
     pub fn fill_or(&self, native: Color32) -> Color32 {
@@ -446,6 +454,7 @@ pub fn scale_shapes(
     range: std::ops::Range<egui::layers::ShapeIdx>,
     r: Rect,
 ) {
+    super::underlay::claim_transform_of(key);
     let Some(t) = box_transform(ui.ctx(), key, r) else {
         return;
     };
