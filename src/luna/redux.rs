@@ -921,7 +921,8 @@ fn redux_state_with(snap: &PlaybackSnapshot, include: impl Fn(Part) -> bool) -> 
     let elements: Option<Vec<Value>> = include(Part::Queue).then(|| {
         snap.queue
             .iter()
-            .map(|e| json!({ "mediaItemId": e.id, "uid": e.uid, "priority": "priority_none", "context": { "type": source_type(snap), "id": snap.source.as_ref().map(|s| s.id.clone()) } }))
+            // TIDAL's rows name a track by its number (`mediaItemId: 123`).
+            .map(|e| json!({ "mediaItemId": id_value(&e.id), "uid": e.uid, "priority": "priority_none", "context": { "type": source_type(snap), "id": snap.source.as_ref().map(|s| s.id.clone()) } }))
             .collect()
     });
     let media_items = include(Part::Songs).then(|| {

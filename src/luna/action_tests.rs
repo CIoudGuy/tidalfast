@@ -524,7 +524,7 @@ lib.redux.intercept("playQueue/ADD_ALREADY_LOADED_ITEMS_TO_QUEUE", unloads, () =
     let note: Value = serde_json::from_str(&host.notes()[0]).unwrap();
     assert_eq!(
         note,
-        json!({ "bad": "2", "before": 3, "after": 2, "left": ["1", "3"] })
+        json!({ "bad": 2, "before": 3, "after": 2, "left": [1, 3] })
     );
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
@@ -584,7 +584,7 @@ lib.redux.intercept("playQueue/ADD_ALREADY_LOADED_ITEMS_TO_QUEUE", unloads, () =
     let note: Value = serde_json::from_str(&host.notes()[0]).unwrap();
     assert_eq!(
         note,
-        json!({ "afterContextRow": ["1", "2", "3", "4"], "afterQueuedRow": ["1", "3", "4"] })
+        json!({ "afterContextRow": [1, 2, 3, 4], "afterQueuedRow": [1, 3, 4] })
     );
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
@@ -619,16 +619,16 @@ lib.redux.intercept("tidalfast/TEST_READ", unloads, () => say(left()));
         host.wait(&luna, kind, |h| h.notes().len() > n);
         serde_json::from_str(&host.notes()[n]).unwrap()
     };
-    assert_eq!(ask("tidalfast/TEST_READ"), json!(["1", "2", "3"]));
+    assert_eq!(ask("tidalfast/TEST_READ"), json!([1, 2, 3]));
     assert_eq!(
         ask("tidalfast/TEST_REMOVE"),
-        json!(["1", "3"]),
+        json!([1, 3]),
         "the edit shows"
     );
     // The app applied it and queued a song.
     host.snap.lock().unwrap().queue =
         vec![entry("1", "1:0"), entry("3", "3:0"), entry("4", "4:0")].into();
-    assert_eq!(ask("tidalfast/TEST_READ"), json!(["1", "3", "4"]));
+    assert_eq!(ask("tidalfast/TEST_READ"), json!([1, 3, 4]));
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }

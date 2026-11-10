@@ -27,6 +27,8 @@ mod api3_tests;
 mod canvas_tests;
 #[path = "compat_tests.rs"]
 mod compat_tests;
+#[path = "conformance_tests.rs"]
+mod conformance_tests;
 #[path = "coverage_tests.rs"]
 mod coverage_tests;
 #[path = "depth_tests.rs"]
