@@ -507,6 +507,36 @@ theme per property and selector strength, its computed value read on
 every element in TIDAL and its resolved style read on every anchor in a
 demo window) checks the result: round 69 below.
 
+**Module classes.** TIDAL's CSS-module classes are `_name_<7 hex>`, and
+the hash changes between TIDAL builds and between modules that share a
+name (TIDAL 2.47.0 has five `_detailContainer_` modules). In TIDAL a
+theme's rule matches an element only under that element's exact class.
+Most anchors carry TIDAL's exact classes; some carry a stand-in hash of
+their own. The end of `tidal_cascade.js` (`tidalClasses`) lists every
+module class TIDAL 2.47.0 defines (`now`) and those of older builds
+(2.43.2, 2.46.0) that 2.47.0 no longer has (`old`). The selector engine
+(`dom.js`, `canonClass`) matches a theme's module class this way:
+
+- a class of the current build matches an element carrying that class,
+  or one whose class of that module is a stand-in; not an element that
+  carries another current class of the same name;
+- a class of an older build matches only an element carrying it exactly,
+  which none of TIDAL's elements do: the rule is dead, as in TIDAL;
+- a hash in neither list (a theme updated for a TIDAL build newer than
+  this table) matches the module's anchors whatever their hash, so such a
+  theme keeps working until the table is regenerated. Very generic module
+  names (`_container_`, `_button_`, ...) and the modules listed in
+  `dom_anchors.rs` (`literal_module_names`) are matched exactly, as before.
+
+Regenerating the class lists for a new TIDAL build: in TIDAL's page (CDP,
+read-only), fetch every `assets/*.js` chunk reachable from the page's
+scripts (chunk names appear quoted in the chunks) and every
+`assets/*.css` they name, and collect each `_name_<7 hex>` token: the
+chunks map every module class (2.47.0: 132 chunks, 38 sheets, 3194
+classes; every class on the twelve captured views is among them). Keep
+the previous build's list as an older one, and write `now` and `old`
+(older classes the new build lacks) in the same format.
+
 ## API changes for the app (read first)
 
 All backward compatible; nothing in the app has to change to keep building,
@@ -4237,6 +4267,33 @@ while a menu is open: Tidalfast has no place for in-flow inline content
 above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
+
+### Round 70 (TIDAL's module classes matched exactly, 2026-11-11)
+
+A theme's hashed class (`._detailContainer_32ed9f5`) matched the anchor
+of any module of that name whatever the hash. In TIDAL 2.47.0 it matches
+only its own module: `_detailContainer_32ed9f5` is another module than an
+album's details box (`_detailContainer_5b36b6c`), so the cotton candy
+family's `translateY(-4em)` for it does not lift the album's details
+there. A probe (each element's 2.47.0 classes; the other 2.47.0 classes
+of the same module names; 667 classes of 2.43.2 and 2.46.0 that 2.47.0
+lacks; a made-up hash), counted per exact class and view, agreed with
+TIDAL on the other modules' classes 837 -> 1113 of 1115 and on the older
+builds' 1030 -> 1114 of 1115; the own classes stay at 1012 of 1115 (the
+rest is TIDAL keeping its colour on the playing title under a one-class
+`!important` probe, not class matching).
+
+- **A theme's class names one module of TIDAL's, as in TIDAL.** See
+  "Module classes" under "TIDAL's own rules". 93 % of the anchors'
+  module classes are TIDAL's exact ones; the rest keep the lenient match.
+  A hash in no list still matches, so a theme updated for a newer TIDAL
+  keeps working. Over the catalogue, 261 selectors that named another
+  module of a name the anchors carry no longer reach those anchors (the
+  cotton candy bases 14 to 40 each, Tidal Light 12, Sugarcoat 3, Tidal
+  TUI and Solo Milky Way 2, each colourway 1 or 2); no selector of the
+  catalogue names an older build's class on an element the twelve views
+  have. Tests: `another_module_of_the_same_name_does_not_match`,
+  `an_older_builds_hash_matches_nothing_and_an_unknown_one_still_does`.
 
 ### Round 69 (a theme's rules against TIDAL's own, 2026-11-10)
 

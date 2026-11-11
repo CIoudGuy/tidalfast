@@ -185,3 +185,76 @@ fn a_lighter_rule_gives_way_to_tidals_inherit() {
         "as heavy a rule"
     );
 }
+
+/// TIDAL's module classes are `_name_<hash>`, one hash per module and build.
+/// In TIDAL 2.47.0 an album's details box is `div._detailContainer_
+/// 5b36b6c`; `_detailContainer_32ed9f5` is another module of the same name,
+/// and the cotton candy family's `._detailContainer_32ed9f5 { transform:
+/// translateY(-4em) }` matches nothing on an album there (measured). The
+/// anchor carries TIDAL's exact class, so a theme's other hash of the
+/// module must not reach it; the anchor's own hash still does.
+#[test]
+fn another_module_of_the_same_name_does_not_match() {
+    let mut frame = dom_anchors::sample_frame();
+    if let Some(p) = frame.page.as_mut() {
+        p.page_id = Some("album".into());
+        p.title = Some("Fragments".into());
+        p.title_rect = Some([560.0, 120.0, 300.0, 40.0]);
+        p.data = Some([240.0, 92.0, 1040.0, 300.0]);
+    }
+    let key = dom_anchors::keys::PAGE_DETAIL;
+    let bg = |o: &DomOverlay| {
+        o.hosts
+            .get(key)
+            .and_then(|h| h.style.background_color.clone())
+    };
+    let o = overlay_in(
+        "other-module.css",
+        "._detailContainer_32ed9f5 { background-color: rgb(1, 2, 3) !important; }",
+        &frame,
+    );
+    assert_eq!(bg(&o), None);
+    let o = overlay_in(
+        "own-module.css",
+        "._detailContainer_5b36b6c { background-color: rgb(1, 2, 3) !important; }",
+        &frame,
+    );
+    assert_eq!(bg(&o), Some("rgb(1, 2, 3)".to_string()));
+}
+
+/// A hash of an older TIDAL build (`_artist_3d525c0`, 2.43.2 and 2.46.0)
+/// names a module TIDAL 2.47.0 renamed: in TIDAL it matches nothing, and a
+/// theme still carrying it no longer styles the player bar's artist line
+/// (`_artist_20c7124`), nor by `[class=...]`. A hash in no list (a TIDAL
+/// build newer than this app's table) still matches the module's anchor
+/// whatever its hash, so a theme updated for the next TIDAL keeps working.
+#[test]
+fn an_older_builds_hash_matches_nothing_and_an_unknown_one_still_does() {
+    use dom_anchors::keys::ARTIST;
+    let probe = Some("rgb(1, 2, 3)".to_string());
+    let o = overlay_of(
+        "old-hash.css",
+        "._artist_3d525c0 { color: rgb(1, 2, 3) !important; }",
+    );
+    assert_eq!(color_at(&o, ARTIST), None);
+    let o = overlay_of(
+        "old-hash-attr.css",
+        "[class*=\"_artist_3d525c0\"] { color: rgb(1, 2, 3) !important; }",
+    );
+    assert_eq!(color_at(&o, ARTIST), None);
+    let o = overlay_of(
+        "other-hash-attr.css",
+        "[class~=\"_artist_97d91a6\"] { color: rgb(1, 2, 3) !important; }",
+    );
+    assert_eq!(color_at(&o, ARTIST), None, "another 2.47.0 module");
+    let o = overlay_of(
+        "new-hash.css",
+        "._artist_0ac1d2e { color: rgb(1, 2, 3) !important; }",
+    );
+    assert_eq!(color_at(&o, ARTIST), probe, "a hash in no list");
+    let o = overlay_of(
+        "own-hash.css",
+        "._artist_20c7124 { color: rgb(1, 2, 3) !important; }",
+    );
+    assert_eq!(color_at(&o, ARTIST), probe);
+}

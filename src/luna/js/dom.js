@@ -2486,15 +2486,75 @@
 	// Single classes kept exact where their module's other anchors are not
 	// (an album's and a playlist's header container, TIDAL's hash).
 	const literalClasses = new Set(g.__lunaClassLiterals ?? []);
+	// TIDAL's own module classes (`tidalClasses` in tidal_cascade.js, which
+	// loads after this file): those of the build the anchor tree follows, and
+	// those of older builds it no longer has, as `name:hash,hash;...`. A
+	// theme's class of an older build names a module TIDAL renamed since:
+	// it matches nothing in TIDAL, so it stays exact here (no anchor carries
+	// it). A class of the current build names one module: it matches an
+	// element carrying that very class, or a stand-in of its module (an
+	// anchor whose hash is not TIDAL's), not another module of the same name
+	// (`._detailContainer_32ed9f5` is not an album's `_detailContainer_
+	// 5b36b6c`). A hash in neither list (a TIDAL build newer than this table)
+	// keeps the lenient match.
+	let tidalTable;
+	const tidalClasses = () => {
+		if (tidalTable !== undefined) return tidalTable;
+		const src = L.tidalClasses;
+		if (!src) return null;
+		const parse = (s) => {
+			const out = new Map();
+			for (const part of String(s ?? "").split(";")) {
+				const i = part.indexOf(":");
+				if (i > 0) out.set(part.slice(0, i), new Set(part.slice(i + 1).split(",")));
+			}
+			return out;
+		};
+		return (tidalTable = { now: parse(src.now), old: parse(src.old) });
+	};
+	// "now", "old" or null for a module class `_name_hash` of TIDAL's.
+	const tidalBuildOf = (name, hash) => {
+		const t = tidalClasses();
+		if (!t) return null;
+		return t.now.get(name)?.has(hash) ? "now" : t.old.get(name)?.has(hash) ? "old" : null;
+	};
 	const canonCache = new Map();
 	const canonClass = (t) => {
 		let c = canonCache.get(t);
 		if (c === undefined) {
 			const m = MODULE_RE.exec(t);
-			c = m && !GENERIC_MODULES.has(m[1]) && !literalModules.has(m[1]) && !literalClasses.has(t) ? `_${m[1]}_*` : t;
-			if (canonCache.size < 8192) canonCache.set(t, c);
+			c = m && !GENERIC_MODULES.has(m[1]) && !literalModules.has(m[1]) && !literalClasses.has(t) && tidalBuildOf(m[1], t.slice(-7)) !== "old" ? `_${m[1]}_*` : t;
+			if (canonCache.size < 8192 && tidalTable !== undefined) canonCache.set(t, c);
 		}
 		return c;
+	};
+	// The current-build classes among `classes` that canonClass widened, as
+	// [class, module name]: each must be on the element itself unless the
+	// element only has a stand-in of that module.
+	const exactOf = (classes) => {
+		let out = null;
+		for (const t of classes) {
+			const m = MODULE_RE.exec(t);
+			if (m && canonClass(t) !== t && tidalBuildOf(m[1], t.slice(-7)) === "now") (out ??= []).push([t, m[1]]);
+		}
+		return out ?? NO_EXACT;
+	};
+	const NO_EXACT = [];
+	const exactHolds = (e, exact) => {
+		if (!exact.length) return true;
+		const cc = elClasses(e);
+		if (!cc.raw) {
+			cc.raw = new Set(cc.src.split(/\s+/).filter(Boolean));
+			// Modules the element has a stand-in of: a class whose hash is
+			// not one of TIDAL's current build.
+			cc.stand = new Set();
+			for (const k of cc.raw) {
+				const m = MODULE_RE.exec(k);
+				if (m && tidalBuildOf(m[1], k.slice(-7)) !== "now") cc.stand.add(m[1]);
+			}
+		}
+		for (const [t, name] of exact) if (!cc.raw.has(t) && !cc.stand.has(name)) return false;
+		return true;
 	};
 	const canonClasses = (v) =>
 		String(v)
@@ -2611,7 +2671,9 @@
 		let v = t.val;
 		if (t.name === "class" && t.op !== "|=" && t.op !== "$=" && (t.hashed ??= /_[0-9a-f]{7}/.test(v))) {
 			a = elClasses(e).str;
+			const exact = (t.exact ??= exactOf(String(v).split(/\s+/).filter(Boolean)));
 			v = t.cval ??= canonClasses(v) + (/\s$/.test(v) ? " " : "");
+			return valueTest(a, v, t) && exactHolds(e, exact);
 		}
 		return valueTest(a, v, t);
 	};
@@ -2780,6 +2842,7 @@
 		if (c.classes.length) {
 			const cls = elClasses(e).set;
 			for (const k of (c.cclasses ??= c.classes.map(canonClass))) if (!cls.has(k)) return false;
+			if (!exactHolds(e, (c.exact ??= exactOf(c.classes)))) return false;
 		}
 		for (const a of c.attrs) if (!attrTest(e, a)) return false;
 		for (const p of c.pseudos) if (!pseudoTest(e, p, scope)) return false;
