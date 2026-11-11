@@ -353,3 +353,26 @@ fn a_lighter_size_and_padding_lose_to_tidals() {
         assert_eq!(look(&o), want, "{name}");
     }
 }
+
+/// A `::before` rule without a `content` makes no box where TIDAL's own
+/// sheet makes none (`tidal_pseudo.json`): Chromium has no box for the rule
+/// to restyle. On the player's artist line (TIDAL gives spans none) the
+/// rule draws nothing, with `content: ''` it draws its box, and on the
+/// player bar, which has TIDAL's own `::before`, the same rule restyles it.
+#[test]
+fn a_pseudo_rule_without_content_restyles_only_tidals_own_box() {
+    use dom_anchors::keys::{ARTIST, FOOTER};
+    let o = overlay_of(
+        "pseudo-none.css",
+        "[data-test=\"footer-artist-name\"]::before { background-color: rgb(1, 2, 3); }\n\
+         [data-test=\"footer-artist-name\"]::after { content: ''; background-color: rgb(4, 5, 6); }\n\
+         #footerPlayer::before { background-color: rgb(7, 8, 9); }",
+    );
+    let artist = &o.hosts[ARTIST];
+    assert!(artist.before.is_none(), "{:?}", artist.before);
+    assert!(artist.after.is_some(), "a content makes the box");
+    assert!(
+        o.hosts[FOOTER].before.is_some(),
+        "TIDAL's own box takes the fill"
+    );
+}

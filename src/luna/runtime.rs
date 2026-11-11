@@ -58,6 +58,15 @@ const SHIMS: &[(&str, &str)] = &[
     ("wasm.js", include_str!("js/wasm.js")),
     ("dom.js", include_str!("js/dom.js")),
     ("tidal_cascade.js", include_str!("js/tidal_cascade.js")),
+    // TIDAL's own `::before`/`::after` boxes for css.js (`tidal_pseudo`).
+    (
+        "tidal_pseudo.js",
+        concat!(
+            "globalThis.__lunaInternal.tidalPseudo = ",
+            include_str!("tidal_pseudo.json"),
+            ";"
+        ),
+    ),
     ("css.js", include_str!("js/css.js")),
     ("react.js", include_str!("js/react.js")),
     ("ui.js", include_str!("js/ui.js")),

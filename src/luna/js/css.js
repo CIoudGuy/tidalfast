@@ -2030,11 +2030,37 @@
 		const c = (decls.get("content") ?? "").trim();
 		return c !== "" && !/^(none|normal)$/i.test(c);
 	};
-	// Anchors TIDAL's stylesheet generates no `::before`/`::after` for.
-	const ownsNoPseudo = (el) => /(^|\s)_artistHeader_/.test(el.getAttribute?.("class") ?? "");
-	// TIDAL's shortcut tile keeps its `::after` see-through at rest: Tidal
-	// Light's `linear-gradient(#0000, #fff)` there leaves its tiles flat grey.
-	const restsHidden = (el, kind) => kind === "after" && /(^|\s)_shortcutItem_/.test(el.getAttribute?.("class") ?? "");
+	// Whether TIDAL's own stylesheet makes no `::before`/`::after` (`kind`)
+	// for the anchor `el`: TIDAL's own boxes by name (`tidal_pseudo.json`,
+	// the names of `tidal_pseudo::of`: id, `data-test`, each class, the
+	// tag). A name with the box says TIDAL makes one; a name without it
+	// (`0`, or with neither) that it makes none. A module's name whatever
+	// its hash is not asked: it was measured on other modules of that name
+	// (the pinned compact header's module was not on the captured pages).
+	// Nothing measured: false.
+	const PSEUDO = L.tidalPseudo ?? null;
+	const PSEUDO_BARE = new Set(PSEUDO?.bare ?? []);
+	const tidalMakesNone = (el, kind) => {
+		if (!PSEUDO || el._hostKey === undefined) return false;
+		const tag = el.localName;
+		const at = (n) => el._attrs?.get(n) ?? "";
+		const cls = at("class").split(/\s+/).filter(Boolean);
+		const names = [];
+		if (at("id")) names.push(`${tag}#${at("id")}`);
+		if (at("data-test")) names.push(`${tag}@${at("data-test")}`);
+		for (const c of cls) names.push(`${tag}.${c}`);
+		names.push(tag);
+		let none = false;
+		for (const n of names) {
+			const row = PSEUDO.boxes[n];
+			if (row) {
+				const side = row[kind];
+				if (side && typeof side === "object") return false;
+				if (side === 0) none = true;
+			} else if (PSEUDO_BARE.has(n)) none = true;
+		}
+		return none;
+	};
 	// What a theme's `::before` and `::after` rules say for the anchor `el`.
 	const pseudoOf = (ix, el) => {
 		D.pseudoRuns = (D.pseudoRuns ?? 0) + 1;
@@ -2050,12 +2076,11 @@
 				continue;
 			}
 			// A pseudo-element exists only with a `content`. TIDAL's own
-			// stylesheet gives most anchors theirs (`_dataContainer_::before`,
+			// stylesheet gives many anchors theirs (`_dataContainer_::before`,
 			// `_smallHeader_::before`), which a theme restyles without one;
-			// the artist header has none, so `[class*="Header"]::before`
-			// (Mocha Blue's top-bar fill) draws no box over the portrait.
-			if (!hasContent(decls) && ownsNoPseudo(el)) continue;
-			if (restsHidden(el, kind)) continue;
+			// where TIDAL makes none (the artist header, the shortcut tiles'
+			// `::after`) a rule without `content` draws no box, as in Chromium.
+			if (!hasContent(decls) && tidalMakesNone(el, kind)) continue;
 			let vars = el._cc?.myVars ?? NO_VARS;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {

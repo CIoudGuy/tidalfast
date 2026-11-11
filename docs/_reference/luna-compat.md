@@ -524,7 +524,11 @@ properties that were the same on all of them and not at their initial
 value (position, insets, size with `100%` for the host's, fill, image,
 border, corners, shadow, filter, opacity, transform, `z-index`, ...); a
 name only some elements had the box on is left out. `tidal_pseudo::of`
-reads it for an anchor, its most specific name first. TIDAL 2.47.0: 62
+reads it for an anchor, its most specific name first; css.js has the
+same table (`tidalPseudo`): where it says TIDAL makes none, a theme's
+`::before` or `::after` rule without a `content` draws no box, as in
+Chromium (the artist header, the shortcut tiles); a module's name whatever
+its hash is not asked there. TIDAL 2.47.0: 62
 names with a box, 1036 with neither. Regenerating: in TIDAL with no
 theme, on the twelve views, read `getComputedStyle(el, "::before")` and
 `"::after"` for every visible element whose `content` is not `none`.
@@ -4353,6 +4357,18 @@ while a menu is open: Tidalfast has no place for in-flow inline content
 above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
+
+### Round 72 (TIDAL's own rules, stage 4, 2026-11-11)
+
+Tested on Windows only (unit tests).
+
+- **No `::before` or `::after` box where TIDAL makes none.** A theme's
+  pseudo-element rule without a `content` restyles only a box TIDAL's
+  own sheet makes; where the table of TIDAL's own boxes says it makes
+  none, the rule draws nothing, as in Chromium. This replaces two
+  hand-written cases (the artist header, the shortcut tiles' `::after`),
+  which the table covers. Test:
+  `a_pseudo_rule_without_content_restyles_only_tidals_own_box`.
 
 ### Round 71 (TIDAL's own rules, stage 3, 2026-11-11)
 
