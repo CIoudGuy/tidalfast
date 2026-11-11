@@ -132,7 +132,15 @@ fn heading(ui: &mut egui::Ui, app: &App, title: &str) {
         super::plugin_dom::headline_color(app.palette.text),
     );
     let at = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    let width = galley.size().x;
     ui.painter().galley(at, galley, app.palette.text);
+    // TIDAL's `h1`, its words' width on the 32-point line.
+    super::plugin_dom::page_title(
+        ui,
+        title,
+        Rect::from_min_size(rect.min, vec2(width, rect.height())),
+        false,
+    );
 }
 
 /// Each module of a page, in TIDAL's order.
@@ -701,5 +709,90 @@ mod tests {
         );
         assert_eq!(shadowed_fills.len(), 2, "each fill once");
         assert!(shadowed > flat + 8, "two shadows: {flat} -> {shadowed}");
+    }
+
+    /// Explore's title is TIDAL 2.47.0's (captured): `div[data-test=
+    /// page-title-container] > div._header_d2e600f > h1._title_d3f5c62`,
+    /// the `h1` as wide as its words on the 32-point line; its words had
+    /// no element of their own.
+    #[test]
+    fn explores_title_is_tidals_heading_at_its_words() {
+        use crate::luna::dom::DomOverlay;
+        use crate::luna::dom_anchors::keys;
+        let root =
+            std::env::temp_dir().join(format!("tidalfast-explore-title-{}", std::process::id()));
+        let app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        }));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut drawn = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::plugin_dom::test_page_frame_for(&page());
+            heading(ui, &app, "Explore");
+            drawn = Some(ui.min_rect());
+            crate::ui::plugin_dom::end_frame(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let tree = crate::ui::plugin_dom::test_sent_tree().expect("a tree");
+        crate::ui::plugin_dom::test_overlay(None);
+        let _ = std::fs::remove_dir_all(&root);
+        let words = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Explore" => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .expect("the title drawn");
+        let node = |key: &str| {
+            tree.nodes
+                .iter()
+                .find(|n| n.key == key)
+                .unwrap_or_else(|| panic!("{key}"))
+        };
+        let title = node(keys::PAGE_TITLE);
+        assert_eq!(title.tag, "h1");
+        assert_eq!(title.text.as_deref(), Some("Explore"));
+        assert!(
+            title
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v.contains("_title_d3f5c62"))
+        );
+        assert_eq!(title.parent.as_deref(), Some(keys::PAGE_TITLE_HEADER));
+        let header = node(keys::PAGE_TITLE_HEADER);
+        assert_eq!(header.parent.as_deref(), Some(keys::PAGE_TITLE_BOX));
+        assert!(
+            node(keys::PAGE_TITLE_BOX)
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "data-test" && v == "page-title-container")
+        );
+        let [x, y, w, h] = title.rect.expect("the title's box");
+        assert_eq!(h, 32.0);
+        assert!((x - words.left()).abs() < 0.5 && (x + w - words.right()).abs() < 0.5);
+        assert!(
+            (y + h / 2.0 - words.center().y).abs() < 0.5,
+            "centred on the line"
+        );
+        assert!(drawn.is_some());
     }
 }

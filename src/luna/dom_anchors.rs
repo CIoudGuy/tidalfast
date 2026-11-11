@@ -113,6 +113,8 @@ pub mod keys {
     }
     /// A collection page's `div._header_d2e600f` round its title.
     pub const PAGE_TITLE_HEADER: &str = "page-title-header";
+    /// Explore's `div[data-test=page-title-container]` round that header.
+    pub const PAGE_TITLE_BOX: &str = "page-title-box";
     /// The header's details box round an album's or playlist's title
     /// (TIDAL 2.46.0: `div._detailContainer_5b36b6c` on an album,
     /// `_detailContainer_105eeff` on a playlist, in the header box).
@@ -5264,10 +5266,36 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     }
     let has_data = page.data.is_some() || page.meta.is_some() || page.hero.is_some();
     let header_title = header_title_markup(page.page_id.as_deref()).filter(|_| has_data);
+    // TIDAL 2.47.0's Explore (captured) titles the page as its collection
+    // pages do, in a box of its own: `div[data-test=page-title-container]
+    // ._defaultStyles_a1b9da9._container_d43f21d > div._header_d2e600f >
+    // h1.wave-text-headline-bold._title_d3f5c62`.
+    let explore = page.page_id.as_deref() == Some("explore");
+    if let Some(title) = page.title.as_ref().filter(|_| explore) {
+        out.push(
+            el(keys::PAGE_TITLE_BOX, Some(PAGE), "div")
+                .test("page-title-container")
+                .class("_defaultStyles_a1b9da9 _container_d43f21d")
+                .at(page.title_rect),
+        );
+        out.push(
+            el(PAGE_TITLE_HEADER, Some(keys::PAGE_TITLE_BOX), "div")
+                .class("_header_d2e600f")
+                .at(page.title_rect),
+        );
+        out.push(
+            el(PAGE_TITLE, Some(PAGE_TITLE_HEADER), "h1")
+                .class("wave-text-headline-bold")
+                .class("_title_d3f5c62")
+                .attr("data-wave-color", "textDefault")
+                .text(title.clone())
+                .at(page.title_rect),
+        );
+    }
     if let Some(title) = page
         .title
         .as_ref()
-        .filter(|_| !collection && header_title.is_none())
+        .filter(|_| !collection && !explore && header_title.is_none())
     {
         out.push(
             el(PAGE_TITLE, Some(PAGE), "h1")
