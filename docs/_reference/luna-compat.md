@@ -1695,6 +1695,29 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 57 (2026-11-11).** Two of round 56's prepared batches
+  and the first store plugins used end to end in the demo. Tests are in
+  `plugin_round57_tests.rs`, with TIDAL's answers as expected values:
+  - Events dispatch as Chromium's: capturing listeners at the target run
+    first and once, an `on*` handler runs where it was first set among the
+    listeners, a stop set before dispatching holds and the stop flags
+    clear when the dispatch ends, a passive listener cannot cancel, and a
+    script's events have Chromium's defaults (`new Event()` needs a type,
+    `isTrusted` false, no view, key code 0, pointer 0). The app's own
+    input keeps its view, key codes and primary pointer.
+  - Fetch's objects as Chromium's: a script's `Response` (type, status
+    checks, null body, `Response.redirect`/`error`), a `Request` that
+    carries and reads its body (a GET with a body throws), `Headers`
+    sorted with each Set-Cookie apart and bad names refused, `Blob` type
+    and `stream()`, every `FormData` method, a fatal `TextDecoder`, and
+    `atob`/`btoa` throwing InvalidCharacterError.
+  - TIDAL's volume range (`input.native-range`) has the popup's box while
+    it is open and none otherwise, and the speaker button has its own:
+    a plugin that hides the range (HorizontalVolumeSlider) no longer took
+    the speaker with it.
+  - Probe after this round: 10,763 compared, 3,040 missing, 15 wrong type,
+    35 arity, 17 null-vs, 20 behaviour (2 deliberate). Plugins used and
+    what is still open are in `.internal/PLUG57-PROGRESS.md`.
 - **Plugin round 56 (2026-11-10).** The conformance probe gained about
   65 read-only Web behaviour checks (event dispatch, timers, fetch's
   objects, observers, CSSOM round trips, form controls, parsing,
