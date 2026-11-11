@@ -1725,6 +1725,40 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 58 (2026-11-11).** Gaps found by using store plugins in
+  the demo, each measured in TIDAL 2.47.0 on elements of the test's own.
+  Tests are in `plugin_round58_tests.rs` and `plugin_slots.rs`:
+  - A plugin's text field hears the user as a field in Chromium does:
+    `focus`/`focusin` as it takes the focus, per key `keydown`, `keypress`
+    for a character, `beforeinput` and `textInput` before the text lands,
+    `input` after it, then `keyup`; Backspace and Delete send their delete
+    edits, Enter `beforeinput` (insertLineBreak) and keeps the focus, and
+    paste, cut and copy their clipboard event with a `DataTransfer`. A key
+    whose `keydown`, `keypress` or `beforeinput` a listener cancels types
+    nothing (HorizontalVolumeSlider's digit filter). `change` comes on
+    Enter and when the field loses focus, once, and only after the user
+    edited it; leaving sends `blur` and `focusout`, then the next field's
+    `focus` and `focusin`; `document.activeElement` is the field. Not yet:
+    a script's `focus()` does not move the keyboard to the field, Escape
+    leaves the field (egui), modifier keys report only as Left, an input
+    method's text has no key events, Ctrl+A sends no `select`.
+  - `DataTransfer` (with its item list and items), `FileList` and
+    `TextEvent` as Chromium's; an `InputEvent` keeps the `dataTransfer` it
+    was made with; `input`, `change`, `focusin`, `focusout` and `select`
+    cannot be cancelled.
+  - A plugin element put straight into one of TIDAL's elements (a button
+    in a player-bar row, a menu item) reads its own box from
+    `getBoundingClientRect`, and `elementFromPoint` finds it, instead of
+    the box of the element round it.
+  - A `<style>`'s `disabled` is its sheet's flag, as in Chromium (no
+    attribute), turning a sheet off and on restyles, and new text is an
+    enabled sheet: a style turned off and back on with new text applied
+    nothing again.
+  - A worker's message (and error) runs its `onmessage` (`onerror`) once;
+    it ran twice, so a worker that closed what it was sent met it closed.
+  - Open: `localStorage` is not yet a Storage object (stored items are not
+    its properties); plugins used and what is still open are in
+    `.internal/PLUG58-PROGRESS.md`.
 - **Plugin round 57 (2026-11-11).** Two of round 56's prepared batches
   and the first store plugins used end to end in the demo. Tests are in
   `plugin_round57_tests.rs`, with TIDAL's answers as expected values:
