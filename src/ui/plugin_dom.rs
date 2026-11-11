@@ -6073,6 +6073,20 @@ fn tidal_menu_id(
 /// A row of an open context menu: becomes a `[data-type=contextmenu-item]`
 /// whose link's `data-test` is TIDAL's for that row (`TIDAL_MENU_IDS`).
 /// Clicks go to plugins listening on the item (track-radio).
+/// The context menu's header as drawn in `ui`.
+pub fn menu_header(ui: &egui::Ui, header: dom_anchors::MenuHeader) {
+    if !on() {
+        return;
+    }
+    let layer = ui.layer_id();
+    with(|s| {
+        let menu = s.frame.context_menu.get_or_insert_with(Default::default);
+        if *s.menu_layer.get_or_insert(layer) == layer {
+            menu.header = Some(header);
+        }
+    });
+}
+
 pub fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool, response: &egui::Response) {
     if !on() {
         return;

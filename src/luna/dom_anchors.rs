@@ -600,6 +600,11 @@ pub mod keys {
     /// container while a menu is open (captured).
     pub const CONTEXT_MENU_LINE: &str = "context-menu-line";
     pub const CONTEXT_MENU_BOX: &str = "contextmenu-box";
+    pub const CONTEXT_MENU_HEADER: &str = "contextmenu-header";
+    pub const CONTEXT_MENU_IMAGE: &str = "contextmenu-header:image";
+    pub const CONTEXT_MENU_TITLES: &str = "contextmenu-header:titles";
+    pub const CONTEXT_MENU_TITLE: &str = "contextmenu-header:title";
+    pub const CONTEXT_MENU_SUBTITLE: &str = "contextmenu-header:subtitle";
 
     /// `sidebar:<data-test>`
     pub fn sidebar_item(test: &str) -> String {
@@ -3132,6 +3137,8 @@ pub struct MenuItem {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContextMenu {
     pub rect: Option<Rect>,
+    /// The header over the rows (the item's picture, title and subtitle).
+    pub header: Option<MenuHeader>,
     pub items: Vec<MenuItem>,
 }
 
@@ -9221,6 +9228,62 @@ fn queue_heading(out: &mut Vec<HostNode>, h: &QueueHeading, slot: &str) {
     }
 }
 
+/// A context menu's header as drawn: its box, the picture's, and the title
+/// and subtitle with their lines' boxes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuHeader {
+    pub rect: Option<Rect>,
+    pub image: Option<Rect>,
+    pub title: String,
+    pub title_rect: Option<Rect>,
+    pub subtitle: String,
+    pub subtitle_rect: Option<Rect>,
+}
+
+/// TIDAL 2.47.0's menu header (captured): `div._header_2f58a49 >
+/// img[data-test=context-menu-album-image]._image_fc5372d._image_145331a,
+/// div._titleGroup_208d294 > div[data-test=contextmenu-title]._title_2bc5e10,
+/// div[data-test=contextmenu-subtitle]._subTitle_193bdcb`.
+fn context_menu_header(out: &mut Vec<HostNode>, header: &MenuHeader) {
+    use keys::*;
+    out.push(
+        el(CONTEXT_MENU_HEADER, Some(CONTEXT_MENU), "div")
+            .class("_header_2f58a49")
+            .at(header.rect),
+    );
+    out.push(
+        el(CONTEXT_MENU_IMAGE, Some(CONTEXT_MENU_HEADER), "img")
+            .class("_image_fc5372d _image_145331a")
+            .test("context-menu-album-image")
+            .at(header.image),
+    );
+    let group = match (header.title_rect, header.subtitle_rect) {
+        (Some(a), Some(b)) => Some(union(a, b)),
+        (a, b) => a.or(b),
+    };
+    out.push(
+        el(CONTEXT_MENU_TITLES, Some(CONTEXT_MENU_HEADER), "div")
+            .class("_titleGroup_208d294")
+            .at(group),
+    );
+    out.push(
+        el(CONTEXT_MENU_TITLE, Some(CONTEXT_MENU_TITLES), "div")
+            .class("_title_2bc5e10")
+            .test("contextmenu-title")
+            .text(header.title.clone())
+            .at(header.title_rect),
+    );
+    if !header.subtitle.is_empty() {
+        out.push(
+            el(CONTEXT_MENU_SUBTITLE, Some(CONTEXT_MENU_TITLES), "div")
+                .class("_subTitle_193bdcb")
+                .test("contextmenu-subtitle")
+                .text(header.subtitle.clone())
+                .at(header.subtitle_rect),
+        );
+    }
+}
+
 /// `[data-test=contextmenu]` with `[data-type=contextmenu-item]` rows.
 pub fn context_menu(out: &mut Vec<HostNode>, menu: &ContextMenu) {
     out.push(
@@ -9237,6 +9300,9 @@ pub fn context_menu(out: &mut Vec<HostNode>, menu: &ContextMenu) {
             .attr("role", "menu")
             .at(menu.rect),
     );
+    if let Some(header) = &menu.header {
+        context_menu_header(out, header);
+    }
     for (i, item) in menu.items.iter().enumerate() {
         let row = keys::menu_item(i);
         let mut node = el(row.clone(), Some(keys::CONTEXT_MENU), "div")
@@ -9280,7 +9346,8 @@ pub fn context_menu(out: &mut Vec<HostNode>, menu: &ContextMenu) {
         out.push(
             el(format!("{row}:label"), Some(&format!("{row}:a")), "span")
                 .modules(&["actionTextInner"])
-                .text(item.label.clone()),
+                .text(item.label.clone())
+                .at(item.rect),
         );
     }
 }
@@ -9460,6 +9527,7 @@ pub fn sample_frame() -> Frame {
         queue_rows: Vec::new(),
         context_menu: Some(ContextMenu {
             rect: r(400.0, 300.0, 220.0, 120.0),
+            header: None,
             items: vec![MenuItem {
                 action: "track-radio".into(),
                 label: "Go to track radio".into(),
@@ -9723,6 +9791,45 @@ mod tests {
         assert_eq!(first.parent.as_deref(), Some("queue-item:next:0:artists"));
         let second = find(&tree, "queue-item:next:0:artist:1");
         assert_eq!(second.rect, Some([1395.0, 175.0, 49.0, 18.0]));
+    }
+
+    /// The context menu's header is TIDAL 2.47.0's, its title and
+    /// subtitle leaves at their lines' boxes; each row's label is a leaf at
+    /// the row's box.
+    #[test]
+    fn context_menu_header_and_labels_hold_their_words() {
+        let mut frame = sample_frame();
+        let menu = frame.context_menu.as_mut().unwrap();
+        menu.items[0].rect = Some([592.0, 168.0, 232.0, 42.0]);
+        menu.header = Some(MenuHeader {
+            rect: Some([588.0, 98.0, 240.0, 70.0]),
+            image: Some([604.0, 114.0, 38.0, 38.0]),
+            title: "Leave Me Alone".into(),
+            title_rect: Some([654.0, 114.0, 158.0, 20.0]),
+            subtitle: "NF".into(),
+            subtitle_rect: Some([654.0, 134.0, 158.0, 18.0]),
+        });
+        let tree = build(&frame);
+        let header = find(&tree, keys::CONTEXT_MENU_HEADER);
+        assert_eq!(header.parent.as_deref(), Some(keys::CONTEXT_MENU));
+        assert_eq!(
+            attr(find(&tree, keys::CONTEXT_MENU_IMAGE), "data-test"),
+            Some("context-menu-album-image")
+        );
+        assert_eq!(
+            find(&tree, keys::CONTEXT_MENU_TITLES).rect,
+            Some([654.0, 114.0, 158.0, 38.0])
+        );
+        let title = find(&tree, keys::CONTEXT_MENU_TITLE);
+        assert_eq!(attr(title, "data-test"), Some("contextmenu-title"));
+        assert_eq!(title.text.as_deref(), Some("Leave Me Alone"));
+        let subtitle = find(&tree, keys::CONTEXT_MENU_SUBTITLE);
+        assert_eq!(attr(subtitle, "class"), Some("_subTitle_193bdcb"));
+        assert_eq!(subtitle.rect, Some([654.0, 134.0, 158.0, 18.0]));
+        let row = &frame.context_menu.as_ref().unwrap().items[0];
+        let label = find(&tree, &format!("{}:label", keys::menu_item(0)));
+        assert_eq!(label.rect, row.rect);
+        assert!(label.rect.is_some());
     }
 
     #[test]

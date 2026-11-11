@@ -142,6 +142,7 @@ fn head(
     round: bool,
 ) {
     let palette = app.palette;
+    let (title_words, subtitle_words) = (title, subtitle);
     let width = ui.available_width().max(MENU_WIDTH);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 74.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -183,6 +184,27 @@ fn head(
         subtitle,
         secondary,
     );
+    if super::plugin_dom::on() {
+        let line = |top: f32, height: f32| {
+            super::plugin_dom::rect(Rect::from_min_size(
+                pos2(left, top),
+                vec2(text_width, height),
+            ))
+        };
+        super::plugin_dom::menu_header(
+            ui,
+            crate::luna::dom_anchors::MenuHeader {
+                rect: super::plugin_dom::rect(rect),
+                image: super::plugin_dom::rect(cover),
+                title: title_words.to_string(),
+                title_rect: line(cover.top(), 20.0),
+                subtitle: subtitle_words.to_string(),
+                subtitle_rect: (!subtitle_words.is_empty())
+                    .then(|| line(cover.top() + 20.0, 18.0))
+                    .flatten(),
+            },
+        );
+    }
 }
 
 fn subtitle_color(palette: &Palette) -> Color32 {
