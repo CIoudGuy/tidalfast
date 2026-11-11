@@ -967,6 +967,8 @@ fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
         area = area.vertical_scroll_offset(top);
     }
     let output = area.show(ui, |ui| {
+        // A heading whose row was not drawn last frame is no row's.
+        take_heading(ui);
         floating_history(app, ui);
         let top = ui.cursor().top() - ui.min_rect().top();
         // The queue's own rows keep their drag and drop.
@@ -1016,12 +1018,10 @@ fn floating_history(app: &mut App, ui: &mut egui::Ui) {
     // History: the songs played before this one in this context, newest
     // last. Hidden while empty. Part of the panel's one list.
     if !app.queue_history.is_empty() {
-        theme::text(
-            ui,
-            gettext(locale, "History"),
-            theme::bold(14.0),
-            palette.text,
-        );
+        let label = gettext(locale, "History");
+        let words = theme::text(ui, label.as_ref(), theme::bold(14.0), palette.text).rect;
+        let line = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), words.y_range());
+        pend_heading(ui, true, &label, line, words, None, None);
         ui.add_space(10.0);
         let gap = ui.spacing().item_spacing.y;
         let count = app.queue_history.len();
@@ -1053,13 +1053,18 @@ fn from_heading(
     if from.is_none() && !clear && label == gettext(app.locale, "Playing from") {
         return false;
     }
+    // Luna: the words' box, the link's and Clear's.
+    let mut words = egui::Rect::NOTHING;
+    let mut link_box = None;
+    let mut clear_box = None;
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             match from {
                 Some(from) => {
-                    theme::text(ui, format!("{label}: "), theme::bold(14.0), palette.text);
+                    words =
+                        theme::text(ui, format!("{label}: "), theme::bold(14.0), palette.text).rect;
                     let link = egui::RichText::new(&from.name)
                         .font(theme::bold(14.0))
                         .color(source_link_ink(&palette))
@@ -1069,6 +1074,8 @@ fn from_heading(
                             .truncate()
                             .sense(egui::Sense::click()),
                     );
+                    words = words.union(response.rect);
+                    link_box = Some((from.name.clone(), response.rect));
                     if let Some(page) = from.page
                         && response.clicked()
                     {
@@ -1076,7 +1083,7 @@ fn from_heading(
                     }
                 }
                 None => {
-                    theme::text(ui, label, theme::bold(14.0), palette.text);
+                    words = theme::text(ui, label, theme::bold(14.0), palette.text).rect;
                 }
             }
         },
@@ -1097,10 +1104,16 @@ fn from_heading(
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref())
                 });
+                clear_box = Some(response.rect);
                 cleared = response.clicked();
             }
         },
     );
+    let line = egui::Rect::from_x_y_ranges(
+        ui.max_rect().x_range(),
+        clear_box.map_or(words, |c| words.union(c)).y_range(),
+    );
+    pend_heading(ui, false, label, line, words, link_box, clear_box);
     ui.add_space(10.0);
     cleared
 }
@@ -1167,7 +1180,8 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
     // takes no input; it is still described, so the rule that hides it
     // keeps matching it.
     if !drawn(key.clone()) {
-        note_queue_row(app, item, kind, key.as_deref(), rect, [None; 4]);
+        let heading = take_heading(ui);
+        note_queue_row(app, item, kind, key.as_deref(), rect, [None; 4], heading);
         return;
     }
     response.widget_info(|| {
@@ -1297,6 +1311,8 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
     if drawn(part("title-link")) && drawn(part("title")) {
         title_ui.add(egui::Label::new(title).selectable(false));
     }
+    // The title's words, TIDAL's link and `p` (the line is its box's).
+    let title_words = title_ui.min_rect();
     let PlayableItem::Track(track) = item;
     let artists = match &key {
         Some(key) => {
@@ -1356,6 +1372,7 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
             .frame(widgets::menu_frame(&palette))
             .show(|ui| widgets::item_menu(ui, app, item, None, None));
     }
+    let heading = take_heading(ui);
     note_queue_row(
         app,
         item,
@@ -1368,7 +1385,16 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
             Some(line(30.0)),
             Some(action_rect),
         ],
+        heading,
     );
+    if title_words.is_positive() {
+        let words = super::plugin_dom::rect(title_words);
+        super::plugin_dom::note(|f| {
+            if let Some(row) = f.queue_rows.last_mut() {
+                row.title_words = words;
+            }
+        });
+    }
     let menu_key = match kind {
         FloatingRow::History(index) => ("history", index),
         FloatingRow::Current => ("current", 0),
@@ -1418,6 +1444,7 @@ fn note_queue_row(
     key: Option<&str>,
     rect: egui::Rect,
     rects: [Option<egui::Rect>; 4],
+    heading: Option<crate::luna::dom_anchors::QueueHeading>,
 ) {
     let Some(key) = key else {
         return;
@@ -1440,10 +1467,47 @@ fn note_queue_row(
         rect: super::plugin_dom::rect(rect),
         cover_rect: cover,
         title_rect: title,
+        title_words: None,
         artist_rect: artists,
         action_rect: action,
+        heading,
     };
     super::plugin_dom::note(|f| f.queue_rows.push(row));
+}
+
+/// Where a heading of the open queue waits for the row drawn under it.
+const PENDING_HEADING: &str = "floating-queue-heading";
+
+/// Notes for Luna's document that the heading `label` was drawn on the
+/// line `line`: its words in `words`, the context's link and Clear in
+/// their boxes. The next row drawn carries it.
+fn pend_heading(
+    ui: &egui::Ui,
+    sticky: bool,
+    label: &str,
+    line: egui::Rect,
+    words: egui::Rect,
+    link: Option<(String, egui::Rect)>,
+    clear: Option<egui::Rect>,
+) {
+    if !super::plugin_dom::on() {
+        return;
+    }
+    let rect = super::plugin_dom::rect;
+    let heading = crate::luna::dom_anchors::QueueHeading {
+        sticky,
+        rect: rect(line),
+        words: rect(words),
+        label: label.to_string(),
+        link: link.map(|(name, r)| (name, rect(r))),
+        clear: clear.and_then(rect),
+    };
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(PENDING_HEADING), heading));
+}
+
+/// The heading drawn just above the row being drawn, if any.
+fn take_heading(ui: &egui::Ui) -> Option<crate::luna::dom_anchors::QueueHeading> {
+    ui.data_mut(|d| d.remove_temp(egui::Id::new(PENDING_HEADING)))
 }
 
 #[cfg(test)]

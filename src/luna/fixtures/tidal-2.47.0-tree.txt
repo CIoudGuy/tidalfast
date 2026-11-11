@@ -139,9 +139,21 @@ queue container-row = div.sidebarWrapper div.contentArea div.scrollSlot div.musi
 queue queue-wrapper = aside#playQueueSidebar
 queue queue-panel = div.dropContainer
 queue queue-drop = div.playQueueItemsContainer
-queue queue-roles = div.header -div.stickyHeader div.playQueueItems +div.playQueueItems
+queue queue-roles = div.header div.stickyHeader div.playQueueItems +div.playQueueItems
 queue queue-header = h2.title button[playqueue-save-button] button[playqueue-close-button]
 queue queue-save = span.icon
+queue queue-sticky = p
+queue queue-list = div
+queue queue-list:viewport = div
+queue queue-table = div div
+queue queue-item:history:0:slot = div
+queue queue-item:history:0:box = div
+queue queue-item:history:0:inner = div.fxContainer
+queue queue-item:current:slot = div.groupTitle div
+queue queue-item:current:slot:group = div[playing-from-container] button[playqueue-clear-playing-from]
+queue queue-item:current:slot:from = p
+queue queue-item:current:slot:from-text = a[playing-from-links]
+queue queue-item:current:slot:clear = p
 
 # A home shelf's cards, an artist's and a playlist's (TIDAL: home).
 shelf shelf:0 = div._card_039393f div._card_039393f

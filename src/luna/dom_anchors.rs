@@ -416,6 +416,8 @@ pub mod keys {
     /// look of the queue's other rows.
     pub const QUEUE_ROLE_ROW: &str = "queue-roles:row";
     pub const QUEUE_ROLE_HOVER_ROW: &str = "queue-roles:hover-row";
+    /// The open queue's History heading (`div._stickyHeader_0f9c6bc`).
+    pub const QUEUE_STICKY: &str = "queue-sticky";
     /// The open queue's list (`div[data-test=playqueue-scroll]
     /// ._playQueueItems_84488b2 > div[role=table]`) round its drawn rows.
     pub const QUEUE_LIST: &str = "queue-list";
@@ -2009,8 +2011,31 @@ pub struct QueueRow {
     pub rect: Option<Rect>,
     pub cover_rect: Option<Rect>,
     pub title_rect: Option<Rect>,
+    /// The title's words in its line.
+    pub title_words: Option<Rect>,
     pub artist_rect: Option<Rect>,
     pub action_rect: Option<Rect>,
+    /// The heading drawn just above this row: History above the first
+    /// song played, "Playing from" above the playing song, "Next up from"
+    /// above the first song still to come.
+    pub heading: Option<QueueHeading>,
+}
+
+/// A heading of the open queue's list, as drawn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueueHeading {
+    /// History, which TIDAL 2.47.0 keeps in `div._stickyHeader_0f9c6bc >
+    /// p` above the scroll box; the others are group titles in the list.
+    pub sticky: bool,
+    /// The heading's line, as wide as the list.
+    pub rect: Option<Rect>,
+    /// Its words (with the context's link after them).
+    pub words: Option<Rect>,
+    pub label: String,
+    /// The context's name and its link's box.
+    pub link: Option<(String, Option<Rect>)>,
+    /// Clear's box, when it is shown.
+    pub clear: Option<Rect>,
 }
 
 /// The app frame around pages.
@@ -3284,6 +3309,7 @@ pub fn build(frame: &Frame) -> HostTree {
     // TIDAL's order in the items container: the header, then the list; the
     // hidden stand-ins for the rows' words follow them.
     move_before(&mut out, keys::QUEUE_HEADER, keys::QUEUE_ROLE_ITEMS);
+    move_before(&mut out, keys::QUEUE_STICKY, keys::QUEUE_ROLE_ITEMS);
     move_before(&mut out, keys::QUEUE_LIST, keys::QUEUE_ROLE_ITEMS);
     if let Some(player) = &frame.player {
         player_bar(&mut out, player, frame.shell.fullscreen);
@@ -8584,8 +8610,12 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
             .attr("aria-label", "Play queue")
             .at(span),
     );
+    // The virtual list's box between the scroll box and the table (TIDAL
+    // 2.47.0, captured).
+    let viewport = format!("{QUEUE_LIST}:viewport");
+    out.push(el(viewport.clone(), Some(QUEUE_LIST), "div").at(span));
     out.push(
-        el(QUEUE_TABLE, Some(QUEUE_LIST), "div")
+        el(QUEUE_TABLE, Some(&viewport), "div")
             .attr("role", "table")
             .attr("aria-label", "Play queue")
             .at(span),
@@ -8598,13 +8628,25 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
     for (index, row) in order.into_iter().enumerate() {
         let key = queue_item(&row.id);
         let part = |name: &str| format!("{key}:{name}");
+        let heading = row.heading.as_ref();
+        let slot = match heading.filter(|h| !h.sticky).and_then(|h| h.rect) {
+            Some(h) => row.rect.map(|r| union(h, r)),
+            None => row.rect,
+        };
         out.push(
             el(part("slot"), Some(QUEUE_TABLE), "div")
                 .attr("data-index", index.to_string())
-                .at(row.rect),
+                .at(slot),
         );
+        if let Some(h) = heading {
+            queue_heading(out, h, &part("slot"));
+        }
+        // The row's two boxes in its slot (TIDAL 2.47.0, captured: as
+        // large as the row they hold).
+        out.push(el(part("box"), Some(&part("slot")), "div"));
+        out.push(el(part("inner"), Some(&part("box")), "div"));
         out.push(
-            el(part("fx"), Some(&part("slot")), "div")
+            el(part("fx"), Some(&part("inner")), "div")
                 .class("_fxContainer_c9d502b")
                 .at(row.rect),
         );
@@ -8677,7 +8719,7 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
                 .test("playqueue-item-title")
                 .attr("title", row.title.clone())
                 .attr("href", format!("/track/{}", row.track_id))
-                .at(row.title_rect),
+                .at(row.title_words.or(row.title_rect)),
         );
         out.push(
             el(part("title"), Some(&part("title-link")), "p")
@@ -8685,7 +8727,7 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
                 .class("_medium20_1lyag_192")
                 .class("_titleText_6563d98")
                 .text(row.title.clone())
-                .at(row.title_rect),
+                .at(row.title_words.or(row.title_rect)),
         );
         out.push(
             el(part("artists"), Some(&part("group")), "span")
@@ -8727,6 +8769,71 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
                 .attr("title", "Show options")
         };
         out.push(button.at(row.action_rect));
+    }
+}
+
+/// A heading of the open queue's list as TIDAL 2.47.0 has it (captured):
+/// History in `div._stickyHeader_0f9c6bc > p` before the scroll box; a
+/// group title first in its row's slot, `div._container_60cded1.
+/// _groupTitle_b03ad4c > div[data-test=playing-from-container] > p >
+/// a[data-test=playing-from-links]`, then `button[data-test=
+/// playqueue-clear-playing-from]._clearButton_d479282 > p`.
+fn queue_heading(out: &mut Vec<HostNode>, h: &QueueHeading, slot: &str) {
+    use keys::*;
+    if h.sticky {
+        out.push(
+            el(QUEUE_STICKY, Some(QUEUE_ROLES), "div")
+                .class("_stickyHeader_0f9c6bc")
+                .at(h.rect),
+        );
+        out.push(
+            el(format!("{QUEUE_STICKY}:text"), Some(QUEUE_STICKY), "p")
+                .class("_marketText_1lyag_1 _medium20_1lyag_192")
+                .text(h.label.clone())
+                .at(h.words),
+        );
+        return;
+    }
+    let part = |name: &str| format!("{slot}:{name}");
+    out.push(
+        el(part("group"), Some(slot), "div")
+            .class("_container_60cded1 _groupTitle_b03ad4c")
+            .at(h.rect),
+    );
+    out.push(
+        el(part("from"), Some(&part("group")), "div")
+            .class("_container_14bcbd4")
+            .test("playing-from-container")
+            .at(h.words),
+    );
+    let mut words = el(part("from-text"), Some(&part("from")), "p")
+        .class("_marketText_1lyag_1 _medium20_1lyag_192 _text_15008b2")
+        .at(h.words);
+    if h.link.is_none() {
+        words = words.text(h.label.clone());
+    }
+    out.push(words);
+    if let Some((name, rect)) = &h.link {
+        out.push(
+            el(part("from-link"), Some(&part("from-text")), "a")
+                .test("playing-from-links")
+                .text(name.clone())
+                .at(*rect),
+        );
+    }
+    if let Some(clear) = h.clear {
+        out.push(
+            el(part("clear"), Some(&part("group")), "button")
+                .class("_clearButton_d479282")
+                .test("playqueue-clear-playing-from")
+                .at(Some(clear)),
+        );
+        out.push(
+            el(part("clear-text"), Some(&part("clear")), "p")
+                .class("_marketText_1lyag_1 _medium20_1lyag_192 _text20_1lyag_291")
+                .text("Clear")
+                .at(Some(clear)),
+        );
     }
 }
 
@@ -10477,13 +10584,36 @@ mod tests {
                 frame.queue_title = Some(("Play queue".into(), r(1275.0, 114.0, 204.0, 26.0)));
                 frame.queue_header_buttons =
                     [r(1487.0, 107.0, 40.0, 40.0), r(1535.0, 107.0, 40.0, 40.0)];
-                frame.queue_rows = vec![QueueRow {
-                    id: "current".into(),
-                    priority: "priority_none",
-                    now_playing: true,
-                    rect: r(1275.0, 193.0, 300.0, 60.0),
-                    ..QueueRow::default()
-                }];
+                frame.queue_rows = vec![
+                    QueueRow {
+                        id: "history:0".into(),
+                        priority: "priority_history",
+                        rect: r(1275.0, 193.0, 300.0, 44.0),
+                        heading: Some(QueueHeading {
+                            sticky: true,
+                            rect: r(1275.0, 163.0, 300.0, 22.0),
+                            words: r(1275.0, 163.0, 46.0, 22.0),
+                            label: "History".into(),
+                            ..QueueHeading::default()
+                        }),
+                        ..QueueRow::default()
+                    },
+                    QueueRow {
+                        id: "current".into(),
+                        priority: "priority_none",
+                        now_playing: true,
+                        rect: r(1275.0, 529.0, 300.0, 44.0),
+                        heading: Some(QueueHeading {
+                            rect: r(1275.0, 491.0, 300.0, 22.0),
+                            words: r(1275.0, 491.0, 100.0, 22.0),
+                            label: "Playing from".into(),
+                            link: Some(("Album".into(), r(1360.0, 493.0, 16.0, 18.0))),
+                            clear: r(1542.0, 491.0, 33.0, 22.0),
+                            ..QueueHeading::default()
+                        }),
+                        ..QueueRow::default()
+                    },
+                ];
             }
             "artist" => {
                 frame.lists.truncate(1);
