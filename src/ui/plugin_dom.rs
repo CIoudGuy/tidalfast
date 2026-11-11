@@ -814,6 +814,7 @@ pub fn end_frame(ctx: &egui::Context) {
         s.menu_layer = None;
         s.menu_subject = None;
         let mut frame = std::mem::take(&mut s.frame);
+        dom_anchors::keep_under_now_playing(&mut frame, s.last_frame.as_ref());
         let mut unchanged = s.last_frame.as_ref() == Some(&frame);
         // Transition and animation events due now go after the boxes as
         // they are now, whatever the throttles say: radiant-lyrics measures

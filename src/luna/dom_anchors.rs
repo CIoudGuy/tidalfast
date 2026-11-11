@@ -2941,6 +2941,48 @@ pub struct Frame {
     /// Where plugin elements whose box a script read were drawn
     /// ([`HostTree::node_rects`]).
     pub node_rects: Vec<(u64, [f32; 4])>,
+    /// The page and the sidebar are the ones drawn before the now-playing
+    /// view covered them ([`keep_under_now_playing`]): their anchors are
+    /// there with no boxes.
+    pub under_now_playing: bool,
+}
+
+/// TIDAL 2.47.0 keeps the page and the sidebar mounted under the open
+/// now-playing view (captured: an album's header and rows, the sidebar's
+/// rows), so a theme's rules for them, and its sibling rules across the
+/// view, match as in TIDAL. Tidalfast draws neither while the view covers
+/// them: the last frame's notes of the same page stand in, and [`build`]
+/// gives their anchors no boxes, so nothing is painted or hit for them.
+pub fn keep_under_now_playing(frame: &mut Frame, last: Option<&Frame>) {
+    frame.under_now_playing = false;
+    let Some(last) = last else {
+        return;
+    };
+    if frame.now_playing.is_none() || last.path != frame.path {
+        return;
+    }
+    // Only while the view covers the page (nothing of it drawn).
+    if frame.page.as_ref().is_some_and(|p| p.rect.is_some()) || !frame.lists.is_empty() {
+        return;
+    }
+    if last.page.as_ref().is_some_and(|p| p.rect.is_some()) {
+        frame.page.clone_from(&last.page);
+        frame.lists.clone_from(&last.lists);
+        frame.under_now_playing = true;
+    }
+    if frame.sidebar.items.is_empty() && !last.sidebar.items.is_empty() {
+        let (rect, width) = (frame.sidebar.rect, frame.sidebar.width);
+        frame.sidebar.clone_from(&last.sidebar);
+        (frame.sidebar.rect, frame.sidebar.width) = (rect, width);
+        frame.under_now_playing = true;
+    }
+}
+
+/// Takes the boxes off `nodes` (anchors kept under the now-playing view).
+fn unboxed(nodes: &mut [HostNode]) {
+    for n in nodes {
+        n.rect = None;
+    }
 }
 
 impl Frame {
@@ -2955,6 +2997,7 @@ pub fn build(frame: &Frame) -> HostTree {
     let mut out =
         Vec::with_capacity(64 + frame.lists.iter().map(|l| l.rows.len() * 8).sum::<usize>());
     shell(&mut out, frame);
+    let page_start = out.len();
     // A page's track list sits in its list panel's
     // `div._tableContainer_556e9aa` (TIDAL 2.46.0), so a theme's rules
     // nested in that container reach its rows (the cotton candy family's
@@ -2989,6 +3032,9 @@ pub fn build(frame: &Frame) -> HostTree {
         } else {
             track_list(&mut out, list_parent, list, container);
         }
+    }
+    if frame.under_now_playing {
+        unboxed(&mut out[page_start..]);
     }
     // After the page: TIDAL's page box is `div.mainContent`'s first child.
     theme_roles(&mut out);
@@ -3496,7 +3542,17 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
         );
     }
     out.push(row);
+    let start = out.len();
     sidebar(out, &frame.sidebar, docked_view);
+    if frame.under_now_playing {
+        // The sidebar's wrapper and aside keep the boxes noted this frame;
+        // what they hold was drawn before the view covered it.
+        for n in &mut out[start..] {
+            if n.key != keys::SIDEBAR && n.key != keys::SIDEBAR_NAV {
+                n.rect = None;
+            }
+        }
+    }
     // TIDAL 2.46.0 keeps the header out of `main`: `div._contentArea_` in
     // the row, before `main`'s slot, holds it, and `main` keeps room for it
     // by its top padding.
@@ -8850,6 +8906,7 @@ pub fn sample_frame() -> Frame {
         modal: None,
         main_scroll: Some([0.0, 1600.0]),
         node_rects: Vec::new(),
+        under_now_playing: false,
     }
 }
 
@@ -10419,6 +10476,60 @@ mod tests {
             attr(art, "class"),
             Some("tidal-ui__geometry css-szds1q _coverArt_79d862c")
         );
+    }
+
+    /// TIDAL keeps the page and the sidebar mounted under the open
+    /// now-playing view: the last frame's page, rows and sidebar rows stand
+    /// in, with no boxes; a page drawn this frame, or another page, does not.
+    #[test]
+    fn the_page_stays_under_the_now_playing_view_without_boxes() {
+        let drawn = {
+            let mut f = sample_frame();
+            f.page = Some(fixture_page("album"));
+            f
+        };
+        assert!(drawn.now_playing.is_some() && !drawn.sidebar.items.is_empty());
+        // The view open: nothing of the page or the sidebar's rows drawn.
+        let covered = || {
+            let mut f = drawn.clone();
+            f.page = Some(Page {
+                page_id: Some("album".into()),
+                ..Page::default()
+            });
+            f.lists.clear();
+            f.sidebar.items.clear();
+            f
+        };
+        let mut frame = covered();
+        keep_under_now_playing(&mut frame, Some(&drawn));
+        assert!(frame.under_now_playing);
+        let tree = build(&frame);
+        let full = build(&drawn);
+        let row = keys::row("album:55", 0);
+        let item = keys::sidebar_item("sidebar-music");
+        for key in [keys::PAGE, row.as_str(), item.as_str()] {
+            let node = tree.nodes.iter().find(|n| n.key == key);
+            assert!(node.is_some(), "{key} kept");
+            assert_eq!(node.and_then(|n| n.rect), None, "{key} has no box");
+        }
+        assert!(tree.nodes.len() + 2 >= full.nodes.len());
+        // The aside keeps its own box.
+        let aside = |t: &HostTree| t.nodes.iter().find(|n| n.key == keys::SIDEBAR_NAV)?.rect;
+        assert_eq!(aside(&tree), aside(&full));
+        // Every node under the page has no box.
+        let page_nodes = tree.nodes.iter().skip_while(|n| n.key != keys::PAGE);
+        for n in page_nodes.take_while(|n| n.key != keys::THEME_ROLES) {
+            assert_eq!(n.rect, None, "{}", n.key);
+        }
+        // Another page, or the page drawn: nothing carried.
+        let mut other = covered();
+        other.path = "/playlist/1".into();
+        keep_under_now_playing(&mut other, Some(&drawn));
+        assert!(!other.under_now_playing && other.lists.is_empty());
+        let mut shown = drawn.clone();
+        keep_under_now_playing(&mut shown, Some(&drawn));
+        assert!(!shown.under_now_playing);
+        assert_eq!(build(&shown), full);
     }
 
     /// The anchor tree has TIDAL 2.47.0's children, in TIDAL's order, where
