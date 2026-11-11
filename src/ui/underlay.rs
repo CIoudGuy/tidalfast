@@ -45,6 +45,15 @@
 //! the pass drew in its box drawn in that colour, each shape keeping its
 //! own opacity. A part that reads the icon's colour claims it.
 //!
+//! What these passes take out, filter or move is what was drawn in the
+//! element's box by its own part, by one it is in or by one inside it:
+//! what another part drew in its own box over the element (the player bar
+//! over the page's list) is that part's, and stays.
+//!
+//! An element a theme moves whose box no part paints is laid out by the
+//! theme too: its left and top margin move the box, and its border and
+//! padding there move what it holds farther, the box drawn round that.
+//!
 //! A box goes under its element's content and over what lies behind the
 //! element, as the page's own boxes do: before the first thing the pass
 //! drew inside the element's box, else after the last thing drawn round
@@ -326,6 +335,74 @@ fn claimed(key: &str) -> bool {
     SHELL.contains(&key) || CLAIMED.with(|c| c.borrow().contains(key))
 }
 
+/// The parts the pass drew, in paint order, and the tree's shape: whose
+/// each drawn shape is.
+struct Drawn {
+    /// Layer, the layer's shape count when the part began, the part's
+    /// element and that element's box.
+    parts: Vec<(LayerId, usize, usize, Option<Rect>)>,
+    /// Each element's parent.
+    up: Vec<Option<usize>>,
+}
+
+impl Drawn {
+    /// Element `a` is `b` or inside it.
+    fn within(&self, mut a: usize, b: usize) -> bool {
+        loop {
+            if a == b {
+                return true;
+            }
+            match self.up.get(a).copied().flatten() {
+                Some(parent) => a = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Shape `idx` of `layer`, drawn in `bounds`, is not the element
+    /// `node`'s: the part that drew it is neither round `node` nor in it,
+    /// and drew it in its own box.
+    fn foreign(&self, layer: LayerId, idx: usize, bounds: Rect, node: usize) -> bool {
+        let Some((_, _, part, rect)) = self
+            .parts
+            .iter()
+            .filter(|(l, at, ..)| *l == layer && *at <= idx)
+            .max_by_key(|(_, at, ..)| *at)
+        else {
+            return false;
+        };
+        if self.within(*part, node) || self.within(node, *part) {
+            return false;
+        }
+        rect.is_some_and(|r| r.expand(2.0).contains_rect(bounds))
+    }
+}
+
+/// How far a theme's own layout moves an element no part lays out, and
+/// what it holds: its left and top margin, and its border and padding
+/// (top, right, bottom, left as CSS gives them).
+fn laid_out(key: &str) -> Option<(egui::Vec2, [f32; 4])> {
+    if claimed(key) {
+        return None;
+    }
+    quiet(|| {
+        let margin = super::margins(key).map(|m| m.unwrap_or(0.0).clamp(-64.0, 64.0));
+        let pad = super::anchor_look(key)
+            .and_then(|l| l.padding)
+            .unwrap_or([0.0; 4])
+            .map(|p| p.clamp(0.0, 64.0));
+        let border = super::outline_sides(key, egui::Color32::TRANSPARENT)
+            .map_or([0.0; 4], |(sides, _)| sides.map(|w| w.clamp(0.0, 8.0)));
+        let inset = [0, 1, 2, 3].map(|i| pad[i] + border[i]);
+        let shift = egui::vec2(margin[3] + inset[3], margin[0] + inset[0]);
+        (shift != egui::Vec2::ZERO || inset != [0.0; 4]).then_some((shift, inset))
+    })
+}
+
+/// By layer: the boxes to paint, and the hidden elements (each box with
+/// its element) whose content goes.
+type Layered = Vec<(LayerId, Vec<Boxed>, Vec<(Rect, usize)>)>;
+
 /// An element whose box is painted here.
 struct Boxed {
     key: String,
@@ -458,12 +535,34 @@ pub(super) fn flush(ctx: &egui::Context) {
                 holds[*p] = true;
             }
         }
+        // Whose each shape is.
+        let drawn = Drawn {
+            parts: parts
+                .iter()
+                .filter_map(|(key, layer, at)| {
+                    let i = *pos.get(key.as_str())?;
+                    Some((*layer, *at, i, held[i]))
+                })
+                .collect(),
+            up: tree
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    n.parent
+                        .as_deref()
+                        .and_then(|p| pos.get(p))
+                        .copied()
+                        .filter(|p| *p < i)
+                })
+                .collect(),
+        };
         // By layer, in the order the layers come up.
-        let mut boxes: Vec<(LayerId, Vec<Boxed>, Vec<Rect>)> = Vec::new();
+        let mut boxes: Layered = Vec::new();
         // The elements a theme transforms, innermost first.
-        let mut movers: Vec<(LayerId, String, Rect)> = Vec::new();
+        let mut movers: Vec<(LayerId, String, Rect, usize)> = Vec::new();
         // The elements a theme filters, with the filter as written.
-        let mut filters: Vec<(LayerId, Rect, String)> = Vec::new();
+        let mut filters: Vec<(LayerId, Rect, String, usize)> = Vec::new();
         // Every drawn element's box, and whether its words are to colour.
         let mut inked: Vec<(LayerId, Rect, Option<String>)> = Vec::new();
         let mut any_ink = false;
@@ -491,9 +590,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 .rect
                 .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
             let (layer, at) = scope[i].unwrap_or((LayerId::background(), 0));
-            let slot_of = |boxes: &mut Vec<(LayerId, Vec<Boxed>, Vec<Rect>)>| match boxes
-                .iter()
-                .position(|(l, _, _)| *l == layer)
+            let slot_of = |boxes: &mut Layered| match boxes.iter().position(|(l, _, _)| *l == layer)
             {
                 Some(slot) => slot,
                 None => {
@@ -506,7 +603,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 // holds, is taken out.
                 if let Some(r) = own.filter(|r| r.is_positive()) {
                     let slot = slot_of(&mut boxes);
-                    boxes[slot].2.push(r);
+                    boxes[slot].2.push((r, i));
                 }
                 continue;
             }
@@ -559,12 +656,12 @@ pub(super) fn flush(ctx: &egui::Context) {
             if (host.style.transform.is_some() || host.style.animation.is_some())
                 && !transform_claimed(&node.key)
             {
-                movers.push((layer, node.key.clone(), r));
+                movers.push((layer, node.key.clone(), r, i));
             }
             if let Some(f) = host.style.filter.as_deref()
                 && !filter_claimed(&node.key)
             {
-                filters.push((layer, r, super::css::resolve_vars(f, &s.vars)));
+                filters.push((layer, r, super::css::resolve_vars(f, &s.vars), i));
             }
             if claimed(&node.key) {
                 continue;
@@ -599,12 +696,35 @@ pub(super) fn flush(ctx: &egui::Context) {
             || !filters.is_empty()
             || !inked.is_empty()
             || !icons.is_empty())
-        .then_some((boxes, movers, filters, inked, icons))
+        .then_some((boxes, movers, filters, inked, icons, drawn))
     });
-    let Some((boxes, movers, filters, inked, icons)) = boxes else {
+    let Some((mut boxes, movers, filters, inked, icons, drawn)) = boxes else {
         return;
     };
-    paint_boxes(ctx, boxes);
+    // A moved element no part lays out: the theme's margin, border and
+    // padding move what it holds, and its box is drawn round that.
+    let movers: Vec<_> = movers
+        .into_iter()
+        .map(|(layer, key, r, node)| {
+            let laid = laid_out(&key);
+            let around = laid.map_or(r, |(_, inset)| {
+                Rect::from_min_max(
+                    r.min - egui::vec2(inset[3], inset[0]),
+                    r.max + egui::vec2(inset[1], inset[2]),
+                )
+            });
+            if around != r {
+                for (_, all, _) in &mut boxes {
+                    for b in all.iter_mut().filter(|b| b.key == key) {
+                        b.rect = around;
+                    }
+                }
+            }
+            let shift = laid.map_or(egui::Vec2::ZERO, |(shift, _)| shift);
+            (layer, key, r, node, around, shift)
+        })
+        .collect();
+    paint_boxes(ctx, boxes, &drawn);
     // The icons a theme colours and no part reads.
     for (layer, r, icon, filled) in icons {
         let Some(colour) = quiet(|| super::icon_fill(&icon, &filled)).filter(|c| c.a() > 0) else {
@@ -676,7 +796,7 @@ pub(super) fn flush(ctx: &egui::Context) {
         });
     }
     // What a theme filters, the boxes just painted too.
-    for (layer, r, value) in filters {
+    for (layer, r, value, node) in filters {
         let filter = crate::css_filter::ColorFilter::parse(&value);
         let opacity = filter_opacity(&value);
         if filter.is_none() && opacity >= 0.999 {
@@ -689,9 +809,11 @@ pub(super) fn flush(ctx: &egui::Context) {
             let inside: Vec<usize> = list
                 .all_entries()
                 .enumerate()
-                .filter(|(_, c)| {
+                .filter(|(i, c)| {
                     let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
-                    b.is_positive() && r.expand(2.0).contains_rect(b)
+                    b.is_positive()
+                        && r.expand(2.0).contains_rect(b)
+                        && !drawn.foreign(layer, *i, b, node)
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -710,18 +832,21 @@ pub(super) fn flush(ctx: &egui::Context) {
         FILTER.with(|f| *f.borrow_mut() = None);
     }
     // Then what a theme moves, with the boxes just painted.
-    for (layer, key, r) in movers {
+    for (layer, key, r, node, around, shift) in movers {
         let Some(t) = quiet(|| super::box_transform(ctx, &key, r)) else {
             continue;
         };
+        let t = egui::emath::TSTransform::from_translation(shift) * t;
         ctx.graphics_mut(|g| {
             let list = g.entry(layer);
             let inside: Vec<usize> = list
                 .all_entries()
                 .enumerate()
-                .filter(|(_, c)| {
+                .filter(|(i, c)| {
                     let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
-                    b.is_positive() && r.expand(2.0).contains_rect(b)
+                    b.is_positive()
+                        && around.expand(2.0).contains_rect(b)
+                        && !drawn.foreign(layer, *i, b, node)
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -730,7 +855,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                     c.shape.transform(t);
                     // A clip that is the element's own, or of something
                     // in it, moves with it; one from outside stays.
-                    if r.expand(2.0).contains_rect(c.clip_rect) {
+                    if around.expand(2.0).contains_rect(c.clip_rect) {
                         c.clip_rect = t.mul_rect(c.clip_rect);
                     }
                 });
@@ -740,7 +865,7 @@ pub(super) fn flush(ctx: &egui::Context) {
 }
 
 /// The hidden elements' content out, the unclaimed boxes in.
-fn paint_boxes(ctx: &egui::Context, boxes: Vec<(LayerId, Vec<Boxed>, Vec<Rect>)>) {
+fn paint_boxes(ctx: &egui::Context, boxes: Layered, drawn: &Drawn) {
     for (layer, boxes, gone) in boxes {
         let end = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
         // What the pass drew inside hidden elements goes first.
@@ -751,9 +876,13 @@ fn paint_boxes(ctx: &egui::Context, boxes: Vec<(LayerId, Vec<Boxed>, Vec<Rect>)>
                     .all_entries()
                     .take(end)
                     .enumerate()
-                    .filter(|(_, c)| {
+                    .filter(|(i, c)| {
                         let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
-                        b.is_positive() && gone.iter().any(|r| r.expand(2.0).contains_rect(b))
+                        b.is_positive()
+                            && gone.iter().any(|(r, node)| {
+                                r.expand(2.0).contains_rect(b)
+                                    && !drawn.foreign(layer, *i, b, *node)
+                            })
                     })
                     .map(|(i, _)| i)
                     .collect();

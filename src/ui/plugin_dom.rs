@@ -11646,6 +11646,76 @@ mod tests {
         test_overlay(None);
     }
 
+    /// A moved element no part lays out takes the theme's margin, border
+    /// and padding too (TIDAL 2.47.0, measured: a table with a 14-point
+    /// margin, 12.6 of padding and a 2-point border under `translateX(
+    /// -2.2em)` has its rows 2.2 left of where they are with no theme);
+    /// what another part drew in its own box over the element stays.
+    #[test]
+    fn a_moved_element_is_laid_out_and_leaves_other_parts_alone() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let own = Color32::from_rgb(9, 8, 7);
+        let other = Color32::from_rgb(7, 8, 9);
+        let mut o = DomOverlay {
+            version: 61,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "own-test:list".into(),
+            HostOverride {
+                style: Style {
+                    transform: Some("translateX(-20px)".into()),
+                    margin: Some("10px".into()),
+                    padding: Some("5px 6px".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let node = |key: &str, parent: Option<&str>, rect: [f32; 4]| HostNode {
+            key: key.into(),
+            parent: parent.map(str::to_string),
+            tag: "div".into(),
+            rect: Some(rect),
+            ..HostNode::default()
+        };
+        let root = "own-test:root";
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node(root, None, [0.0, 0.0, 600.0, 400.0]),
+                node("own-test:list", Some(root), [40.0, 20.0, 400.0, 300.0]),
+                // A bar over the list's lower end, drawn by its own part.
+                node("own-test:bar", Some(root), [0.0, 250.0, 600.0, 60.0]),
+            ],
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let at = |x: f32, y: f32| Rect::from_min_size(egui::pos2(x, y), egui::vec2(50.0, 14.0));
+            ui.painter().rect_filled(at(60.0, 30.0), 0, own);
+            underlay::part_painted(ui, "own-test:bar");
+            ui.painter().rect_filled(at(60.0, 270.0), 0, other);
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        let at = |fill: Color32| {
+            output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect.min),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            at(own),
+            Some(egui::pos2(60.0 - 20.0 + 10.0 + 6.0, 30.0 + 10.0 + 5.0)),
+            "the move, the margin and the padding"
+        );
+        assert_eq!(at(other), Some(egui::pos2(60.0, 270.0)), "the bar's own");
+        test_overlay(None);
+    }
+
     /// The colours of what a part drew inside an element a theme filters
     /// are filtered, and what lies outside is not.
     #[test]
