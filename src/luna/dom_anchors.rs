@@ -2958,7 +2958,8 @@ pub struct TrackRow {
 /// One track table; only the rows on screen.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackList {
-    /// Stable list id (`album:<id>`, `collection`, `queue`, ...).
+    /// Stable list id (`album:<id>`, `collection`, `queue`, ...); a page's
+    /// second table under the same id is `<id>#2`, and so on.
     pub id: String,
     pub rect: Option<Rect>,
     pub header_rect: Option<Rect>,

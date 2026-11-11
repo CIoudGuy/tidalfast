@@ -3367,11 +3367,7 @@ pub fn row_image(list: &str, index: usize, r: Rect) -> Option<CoverStyle> {
         return None;
     }
     with(|s| {
-        if let Some(row) = s
-            .frame
-            .lists
-            .iter_mut()
-            .find(|l| l.id == list)
+        if let Some(row) = last_table(&mut s.frame.lists, list)
             .and_then(|l| l.rows.iter_mut().rev().find(|row| row.index == index))
         {
             row.image_rect = rect(r);
@@ -5754,6 +5750,47 @@ pub struct ListHeadings {
     pub key: Option<Rect>,
 }
 
+/// The table drawn last under the app's list id `list`: the app names
+/// every list of songs given one by one `tracks`, and a page can draw
+/// several (Home's top tracks and recommendations, a page's song
+/// shelves), each a table of its own (`tracks`, `tracks#2`, ...).
+fn last_table<'a>(
+    lists: &'a mut [dom_anchors::TrackList],
+    list: &str,
+) -> Option<&'a mut dom_anchors::TrackList> {
+    lists.iter_mut().rev().find(|l| table_of(&l.id, list))
+}
+
+/// Whether the table `id` is (one of) the app's list `list`.
+fn table_of(id: &str, list: &str) -> bool {
+    id.strip_prefix(list)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
+}
+
+/// The table under `list` this pass's drawing adds to: a new one when
+/// `fresh` says the last one is done (another table's heading or rows).
+fn table_slot(
+    lists: &mut Vec<dom_anchors::TrackList>,
+    list: &str,
+    fresh: impl Fn(&dom_anchors::TrackList) -> bool,
+) -> usize {
+    let tables = lists.iter().filter(|l| table_of(&l.id, list)).count();
+    match lists.iter().rposition(|l| table_of(&l.id, list)) {
+        Some(pos) if !fresh(&lists[pos]) => pos,
+        _ => {
+            lists.push(dom_anchors::TrackList {
+                id: if tables == 0 {
+                    list.to_string()
+                } else {
+                    format!("{list}#{}", tables + 1)
+                },
+                ..Default::default()
+            });
+            lists.len() - 1
+        }
+    }
+}
+
 /// The column headings above `list`'s rows (`list:<l>:header`), each where
 /// the table drew it.
 pub fn list_header(list: &str, header: Rect, headings: ListHeadings) {
@@ -5761,16 +5798,10 @@ pub fn list_header(list: &str, header: Rect, headings: ListHeadings) {
         return;
     }
     with(|s| {
-        let pos = match s.frame.lists.iter().position(|l| l.id == list) {
-            Some(pos) => pos,
-            None => {
-                s.frame.lists.push(dom_anchors::TrackList {
-                    id: list.to_string(),
-                    ..Default::default()
-                });
-                s.frame.lists.len() - 1
-            }
-        };
+        // A heading after a table's heading or rows starts another table.
+        let pos = table_slot(&mut s.frame.lists, list, |l| {
+            l.header_rect.is_some() || !l.rows.is_empty()
+        });
         let l = &mut s.frame.lists[pos];
         l.header_rect = rect(header);
         l.time_header_rect = headings.time.and_then(rect);
@@ -5794,16 +5825,11 @@ pub fn row(ui: &egui::Ui, list: &str, index: usize, r: Rect, fill: impl FnOnce(&
         if hit {
             s.scroll_pending = None;
         }
-        let pos = match s.frame.lists.iter().position(|l| l.id == list) {
-            Some(pos) => pos,
-            None => {
-                s.frame.lists.push(dom_anchors::TrackList {
-                    id: list.to_string(),
-                    ..Default::default()
-                });
-                s.frame.lists.len() - 1
-            }
-        };
+        // A table draws its rows in order: a row at or above the last
+        // one's index is another table's under the same name.
+        let pos = table_slot(&mut s.frame.lists, list, |l| {
+            l.rows.last().is_some_and(|last| last.index >= index)
+        });
         let l = &mut s.frame.lists[pos];
         let mut row = TrackRow {
             index,
@@ -5836,11 +5862,7 @@ pub fn row_title_rect(list: &str, index: usize, r: Rect) {
         return;
     }
     with(|s| {
-        if let Some(row) = s
-            .frame
-            .lists
-            .iter_mut()
-            .find(|l| l.id == list)
+        if let Some(row) = last_table(&mut s.frame.lists, list)
             .and_then(|l| l.rows.iter_mut().rev().find(|row| row.index == index))
         {
             row.title_rect = rect(r);
@@ -5855,11 +5877,7 @@ pub fn row_note(list: &str, index: usize, f: impl FnOnce(&mut dom_anchors::Track
         return;
     }
     with(|s| {
-        if let Some(row) = s
-            .frame
-            .lists
-            .iter_mut()
-            .find(|l| l.id == list)
+        if let Some(row) = last_table(&mut s.frame.lists, list)
             .and_then(|l| l.rows.iter_mut().rev().find(|row| row.index == index))
         {
             f(row);
@@ -5874,11 +5892,7 @@ pub fn row_controls(list: &str, index: usize, number: Option<Rect>, buttons: [Op
         return;
     }
     with(|s| {
-        if let Some(row) = s
-            .frame
-            .lists
-            .iter_mut()
-            .find(|l| l.id == list)
+        if let Some(row) = last_table(&mut s.frame.lists, list)
             .and_then(|l| l.rows.iter_mut().rev().find(|row| row.index == index))
         {
             row.number_rect = number.and_then(rect);
@@ -5894,11 +5908,7 @@ pub fn row_added(list: &str, index: usize, added_by: Option<&str>, added: Option
         return;
     }
     with(|s| {
-        if let Some(row) = s
-            .frame
-            .lists
-            .iter_mut()
-            .find(|l| l.id == list)
+        if let Some(row) = last_table(&mut s.frame.lists, list)
             .and_then(|l| l.rows.iter_mut().rev().find(|row| row.index == index))
         {
             row.added_by = added_by.map(str::to_string);
@@ -13915,6 +13925,69 @@ mod tests {
             .find(|n| n.key == key)
             .expect("the title cell");
         assert_eq!(node.rect, Some([40.0, 100.0, 400.0, 48.0]));
+    }
+
+    /// The app names every list of songs given one by one `tracks` (live
+    /// Home's top tracks and recommendations, a page's song shelves): two
+    /// on a page are two tables, each with all its rows at their boxes,
+    /// not one table whose second rows' keys repeat the first's (the page
+    /// script kept only the first of a repeated key).
+    #[test]
+    fn two_tables_of_songs_given_one_by_one_are_two_tables() {
+        test_overlay(Some(DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        }));
+        let ctx = egui::Context::default();
+        let at = |y: f32| Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(1000.0, 48.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            note(|f| f.viewport = [1200.0, 1000.0]);
+            for (table, top) in [(0, 100.0), (1, 500.0)] {
+                for i in 0..2 {
+                    let r = at(top + 48.0 * i as f32);
+                    row(ui, "tracks", i, r, |row| {
+                        row.track_id = format!("{table}{i}");
+                    });
+                    row_title_rect("tracks", i, r.shrink(4.0));
+                }
+            }
+            end_frame(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let sent = with(|s| s.sent.clone()).expect("a tree");
+        test_overlay(None);
+        let mut seen = std::collections::HashSet::new();
+        for n in &sent.nodes {
+            assert!(seen.insert(n.key.as_str()), "repeated key {}", n.key);
+        }
+        let rect_of = |key: &str| {
+            sent.nodes
+                .iter()
+                .find(|n| n.key == key)
+                .unwrap_or_else(|| panic!("{key}"))
+                .rect
+        };
+        use dom_anchors::keys;
+        assert_eq!(
+            rect_of(&keys::row("tracks", 0)),
+            Some([0.0, 100.0, 1000.0, 48.0])
+        );
+        assert_eq!(
+            rect_of(&keys::row("tracks#2", 0)),
+            Some([0.0, 500.0, 1000.0, 48.0])
+        );
+        assert_eq!(
+            rect_of(&keys::row_cell("tracks#2", 1, "title")),
+            Some([4.0, 552.0, 992.0, 40.0])
+        );
+        assert_eq!(
+            rect_of(&keys::list("tracks")),
+            Some([0.0, 100.0, 1000.0, 96.0])
+        );
+        assert_eq!(
+            rect_of(&keys::list("tracks#2")),
+            Some([0.0, 500.0, 1000.0, 96.0])
+        );
     }
 
     /// A theme's hover fill on a row with `transition: background-color
