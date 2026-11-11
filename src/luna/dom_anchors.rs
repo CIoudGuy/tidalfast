@@ -1405,8 +1405,8 @@ fn shelf_header_nodes(
         let Some((rect, enabled)) = button else {
             continue;
         };
-        let mut node = el(part, Some(&keys::shelf_buttons(i)), "button")
-            .class("_scrollingButton_6c853a9")
+        let mut node = el(part.clone(), Some(&keys::shelf_buttons(i)), "button")
+            .class("tidal-ui__button _scrollingButton_6c853a9")
             .attr("title", title)
             .attr("type", "button")
             .at(rect);
@@ -1414,6 +1414,13 @@ fn shelf_header_nodes(
             node = node.attr("disabled", "");
         }
         out.push(node);
+        // Its 16-point chevron, centred (TIDAL 2.47.0, captured).
+        out.push(
+            el(format!("{part}:icon"), Some(&part), "svg")
+                .class("_icon_77f3f89 _scrollingIcon_9649996")
+                .at(rect
+                    .map(|[x, y, w, h]| [x + (w - 16.0) / 2.0, y + (h - 16.0) / 2.0, 16.0, 16.0])),
+        );
     }
     if let Some((label, rect)) = &header.view_all {
         out.push(
@@ -10591,6 +10598,15 @@ mod tests {
                     rect: r(240.0, 86.0, 1360.0, 726.0),
                     feed: true,
                     shelves: vec![r(298.0, 384.0, 1244.0, 222.0)],
+                    shelf_headers: vec![Some(ShelfHeader {
+                        rect: r(304.0, 342.0, 1232.0, 26.0),
+                        title: "Your favorite artists".into(),
+                        title_rect: r(304.0, 342.0, 168.0, 26.0),
+                        previous: Some((r(1411.0, 343.0, 24.0, 24.0), false)),
+                        next: Some((r(1445.0, 343.0, 24.0, 24.0), true)),
+                        view_all: Some(("View all".into(), r(1479.0, 343.0, 57.0, 25.0))),
+                        page_module: None,
+                    })],
                     cards: vec![
                         card(true, CardKind::Artist, 304.0),
                         card(false, CardKind::Playlist, 512.0),

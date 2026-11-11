@@ -166,6 +166,10 @@ shelf card-play:0:fx = svg.icon
 shelf card-overlay:1 = div.playButtonContainer div.favoriteButtonContainer
 shelf card-play-box:1 = button[playlist-play-button-1]
 shelf card-favorite-box:1 = button[favorite-button-1]
+shelf shelf-header:0 = h2.headerText div.buttonContainer
+shelf shelf-buttons:0 = button.scrollingButton button.scrollingButton a[view-all-link]
+shelf shelf-previous:0 = svg.scrollingIcon
+shelf shelf-view-all:0 = span
 
 # A My Collection album cell's hover controls (TIDAL: collection albums).
 collection card-grid = div.staticCell

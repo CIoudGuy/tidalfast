@@ -5317,16 +5317,18 @@ fn section_header_parts(
     } else {
         rect
     };
-    let title_rect = Rect::from_min_size(rect.min, vec2(rect.width(), 26.0));
+    let mut title_rect = Rect::from_min_size(rect.min, vec2(rect.width(), 26.0));
     if !hidden(shelf.map(keys::shelf_title)) {
         let words = worded(shelf.map(keys::shelf_title), title);
-        ui.painter().text(
+        // The title's box is its words', on the 26-point line (TIDAL's h2).
+        let drawn = ui.painter().text(
             pos2(rect.left(), rect.center().y),
             egui::Align2::LEFT_CENTER,
             super::plugin_dom::subheadline_case(&words),
             super::plugin_dom::subheadline_font(19.0),
             super::plugin_dom::subheadline_color(palette.text),
         );
+        title_rect = Rect::from_x_y_ranges(drawn.x_range(), title_rect.y_range());
     }
     let mut pressed = 0;
     let mut buttons = [None, None];
