@@ -2500,6 +2500,12 @@ pub struct SearchHit {
     /// The line under them: a year, a track count, a length.
     pub meta: Option<String>,
     pub meta_rect: Option<Rect>,
+    /// The meta words' own box in that line.
+    pub meta_words: Option<Rect>,
+    /// The title's words, and the words with the badges after them (the
+    /// link's box).
+    pub title_words: Option<Rect>,
+    pub title_box: Option<Rect>,
 }
 
 /// An artist's pinned header: boxes only while it shows (TIDAL keeps it in
@@ -5168,10 +5174,21 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         _ => PAGE_DATA,
     };
     if let Some(meta) = &page.meta {
+        // The line is as wide as what it holds (TIDAL 2.47.0, measured: the
+        // words and the badge), on its own height.
+        let held = meta
+            .words
+            .into_iter()
+            .chain(meta.badge.as_ref().and_then(|b| b.rect))
+            .reduce(union);
+        let line = match (meta.rect, held) {
+            (Some([_, y, _, h]), Some([x, _, w, _])) => Some([x, y, w, h]),
+            (rect, _) => rect,
+        };
         out.push(
             el(PAGE_META, Some(meta_parent), "div")
                 .modules(&["metaLine"])
-                .at(meta.rect),
+                .at(line),
         );
         out.push(
             // TIDAL 2.46.0's markup: the cotton candy family colours it by
@@ -6503,12 +6520,12 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
             .attr("aria-label", hit.title.clone())
             .attr("title", hit.title.clone())
             .attr("href", hit.href.clone())
-            .at(hit.title_rect),
+            .at(hit.title_box.or(hit.title_rect)),
     );
     out.push(
         el(part("title-box"), Some(&part("title-link")), "div")
             .class("_titleContainer_7908df3")
-            .at(hit.title_rect),
+            .at(hit.title_box.or(hit.title_rect)),
     );
     let quality = format!(
         "audio-quality--{}",
@@ -6520,7 +6537,7 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
             .class(&quality)
             .class("_title_e58df15")
             .text(hit.title.clone())
-            .at(hit.title_rect),
+            .at(hit.title_words.or(hit.title_rect)),
     );
     if hit.explicit {
         out.push(
@@ -6541,7 +6558,7 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
     out.push(
         el(part("meta-box"), Some(&part("spacer")), "div")
             .class("_metaContainer_3980a6e")
-            .at(hit.meta_rect),
+            .at(hit.meta_words.or(hit.meta_rect)),
     );
     if let Some(meta) = &hit.meta {
         let mut line = el(part("meta"), Some(&part("meta-box")), "span")
@@ -6552,7 +6569,7 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
             "playlist" => line = line.test("grid-item-meta-item-count"),
             _ => {}
         }
-        out.push(line.text(meta.clone()).at(hit.meta_rect));
+        out.push(line.text(meta.clone()).at(hit.meta_words.or(hit.meta_rect)));
     }
     out.push(el(part("buttons"), Some(&part("article")), "div").class("_buttonContainer_18edbb9"));
     out.push(

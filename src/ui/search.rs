@@ -805,6 +805,10 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
     let title_rect = line_rect(y);
     let mut detail_rect = None;
     let mut meta_rect = None;
+    let mut meta_words = None;
+    // The title's words, and the words with their badges.
+    let title_words: Rect;
+    let title_box: Rect;
     let say = |name: &str, native: &str| -> String {
         if luna {
             super::plugin_dom::text(&part(name), native).into_owned()
@@ -825,12 +829,13 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         } else {
             palette.text
         };
-        theme::text(
+        title_words = theme::text(
             &mut child,
             say("title", row.title),
             theme::semibold(14.0),
             ink,
-        );
+        )
+        .rect;
         if row.explicit {
             widgets::explicit_badge(&mut child, &palette);
         }
@@ -841,6 +846,7 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
             let (badge, _) = child.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
             theme::paint_icon(&child, Icon::ArrowUp, badge, 12.0, secondary);
         }
+        title_box = child.min_rect();
     }
     y += 20.0;
     if let Some(kind) = &row.kind {
@@ -893,10 +899,14 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         );
         let galley = ui.painter().layout_job(job);
         let top = y + (16.0 - galley.size().y) / 2.0;
+        meta_words = Some(Rect::from_min_size(
+            pos2(left, y),
+            vec2(galley.size().x.min(width), 16.0),
+        ));
         ui.painter().galley(pos2(left, top), galley, secondary);
     }
     if luna {
-        super::plugin_dom::search_hit(hit_of(
+        let mut hit = hit_of(
             index,
             &row,
             Some(rect),
@@ -904,7 +914,18 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
             Some(title_rect),
             detail_rect,
             meta_rect,
-        ));
+        );
+        // The meta words' box (TIDAL's `_metaContainer_` and span); the
+        // line is the spacer's.
+        hit.meta_words = meta_words.and_then(super::plugin_dom::anchor_rect);
+        let words = |r: Rect| {
+            r.is_positive()
+                .then(|| super::plugin_dom::anchor_rect(r))
+                .flatten()
+        };
+        hit.title_words = words(title_words);
+        hit.title_box = words(title_box);
+        super::plugin_dom::search_hit(hit);
     }
     if response.clicked() {
         match row.action {
@@ -968,6 +989,9 @@ fn hit_of(
         detail_rect: detail.and_then(anchor_rect),
         meta: row.meta.as_ref().map(|meta| meta.to_uppercase()),
         meta_rect: meta.and_then(anchor_rect),
+        meta_words: None,
+        title_words: None,
+        title_box: None,
     }
 }
 
