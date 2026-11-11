@@ -4262,6 +4262,15 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     } else if collection {
         node = node.test("page-title-container");
     }
+    // TIDAL 2.47.0's page boxes (captured): an album's, a mix's and
+    // Explore's `div[data-type=page]`, a playlist's `div[data-test=
+    // playlist-page]`, home's feed `[data-test=home-page-feed]`.
+    match page.page_id.as_deref() {
+        Some("album" | "mix" | "explore" | "view") => node = node.attr("data-type", "page"),
+        Some("playlist") if page.test.is_none() => node = node.test("playlist-page"),
+        Some("home") if page.test.is_none() => node = node.test("home-page-feed"),
+        _ => {}
+    }
     if page.feed {
         // Home's own title, before its feed; TIDAL's CSS shows it only in a
         // narrow window, so it has no box here (korean-translation
@@ -10476,6 +10485,29 @@ mod tests {
             attr(art, "class"),
             Some("tidal-ui__geometry css-szds1q _coverArt_79d862c")
         );
+    }
+
+    /// The page box carries TIDAL 2.47.0's own marks: an album's
+    /// `data-type=page`, a playlist's `data-test=playlist-page`, home's
+    /// `data-test=home-page-feed`.
+    #[test]
+    fn the_page_box_is_marked_as_tidals() {
+        let page = |id: &str| {
+            let mut f = sample_frame();
+            f.page = Some(Page {
+                page_id: Some(id.into()),
+                feed: id == "home",
+                ..Page::default()
+            });
+            let tree = build(&f);
+            let node = tree.nodes.iter().find(|n| n.key == keys::PAGE).cloned();
+            node.expect("a page box")
+        };
+        assert_eq!(attr(&page("album"), "data-type"), Some("page"));
+        assert_eq!(attr(&page("explore"), "data-type"), Some("page"));
+        assert_eq!(attr(&page("playlist"), "data-test"), Some("playlist-page"));
+        assert_eq!(attr(&page("home"), "data-test"), Some("home-page-feed"));
+        assert_eq!(attr(&page("artist"), "data-type"), None);
     }
 
     /// TIDAL keeps the page and the sidebar mounted under the open
