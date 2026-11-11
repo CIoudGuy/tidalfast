@@ -110,3 +110,30 @@ setTimeout(go, 300);
     assert_eq!(numbers, [140.0, 720.0, 30.0, 30.0], "{r}");
     assert_eq!(r["hit"], "a", "{r}");
 }
+
+/// A worker's message reaches the worker's `onmessage` once, and its reply
+/// the page's `onmessage` once, as in Chromium. Each ran twice (called
+/// directly and again as the target's event handler), so a worker that
+/// closes what it was sent met it closed on the second run.
+#[test]
+fn a_worker_message_is_handled_once() {
+    let (luna, _host, dir) = start(
+        r#"
+const src = "let n = 0; self.onmessage = (e) => { n++; postMessage([e.data, n]); };";
+const w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })), { type: "module" });
+const got = [];
+w.onmessage = (e) => {
+	got.push(JSON.stringify(e.data));
+	R.log = got.join("|");
+};
+w.postMessage("a");
+setTimeout(() => {
+	R.done = got.join("|");
+	w.terminate();
+}, 1500);
+"#,
+    );
+    let r = results_until(&luna, &dir, 20, |r| !r["done"].is_null());
+    finish(luna, dir);
+    assert_eq!(r["done"], "[\"a\",1]", "{r}");
+}

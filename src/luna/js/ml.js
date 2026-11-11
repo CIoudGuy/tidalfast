@@ -73,13 +73,15 @@
 	const deliver = (target, data, isDead, onError) =>
 		g.setTimeout(() => {
 			if (isDead()) return;
+			// The `onmessage` handler runs as one of the target's listeners
+			// (EventTarget's `on*` handlers): calling it here as well ran it
+			// twice for every message.
 			const ev = new g.MessageEvent("message", { data });
 			try {
-				if (typeof target.onmessage === "function") target.onmessage.call(target, ev);
+				target.dispatchEvent(ev);
 			} catch (err) {
 				onError(err);
 			}
-			target.dispatchEvent(ev);
 		}, 0);
 
 	class WorkerGlobalScope extends g.EventTarget {}
@@ -97,7 +99,6 @@
 		const raise = (err) => {
 			L.reportError(err);
 			if (!worker._dead) worker.dispatchEvent(new g.ErrorEvent("error", { message: String(err?.message ?? err), error: err }));
-			if (typeof worker.onerror === "function") worker.onerror(new g.ErrorEvent("error", { message: String(err?.message ?? err), error: err }));
 		};
 		scope._raise = raise;
 		scope.postMessage = (data, transfer) => {
@@ -139,7 +140,6 @@
 			const fail = (msg, err) => {
 				if (this._dead) return;
 				const ev = new g.ErrorEvent("error", { message: msg, error: err });
-				if (typeof this.onerror === "function") this.onerror(ev);
 				this.dispatchEvent(ev);
 				L.callOp("log", { plugin: L.pluginFromStack(), level: "warn", msg: `Worker ${href}: ${msg}` });
 			};
