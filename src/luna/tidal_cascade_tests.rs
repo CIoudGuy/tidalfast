@@ -395,3 +395,17 @@ fn a_lighter_padding_loses_to_tidals_shorthand_with_a_variable() {
     let o = overlay_of("pad-class.css", "a[class] { padding: 9px; }");
     assert_eq!(pad(&o).as_deref(), Some("9px"));
 }
+
+/// TIDAL rounds the player bar only while the now playing panel is open
+/// (`._player_8c80ae6.nowPlayingVisible`); at rest a theme's
+/// `* { border-radius }` reaches it in TIDAL 2.47.0 (measured). A part
+/// TIDAL rounds by a class of its own (the quality badge) keeps TIDAL's
+/// corners, now by the facts.
+#[test]
+fn a_themes_corners_reach_the_player_bar_tidal_leaves_square() {
+    use dom_anchors::keys::{FOOTER, QUALITY_BADGE};
+    let o = overlay_of("corners.css", "* { border-radius: 7px; }");
+    let radius = |k: &str| o.hosts.get(k).and_then(|h| h.style.border_radius.clone());
+    assert_eq!(radius(FOOTER).as_deref(), Some("7px"));
+    assert_eq!(radius(QUALITY_BADGE), None);
+}

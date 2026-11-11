@@ -4378,6 +4378,12 @@ Tested on Windows only (unit tests).
   winner: 108 corner, 93 padding, 16 margin, 14 border colour and 11 fill
   facts that were missing, 31 that were too light. Test:
   `a_lighter_padding_loses_to_tidals_shorthand_with_a_variable`.
+- **TIDAL's own rules replace 47 corner and shadow stand-ins.** The
+  `border-radius: revert` and `box-shadow: revert` lists keep the 16
+  classes the facts do not cover. One was wrong for TIDAL 2.47.0: TIDAL
+  rounds the player bar only while the now playing panel is open, so a
+  theme's `* { border-radius }` now rounds it at rest, as in TIDAL. Test:
+  `a_themes_corners_reach_the_player_bar_tidal_leaves_square`.
 
 ### Round 71 (TIDAL's own rules, stage 3, 2026-11-11)
 
