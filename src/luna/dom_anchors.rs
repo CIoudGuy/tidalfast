@@ -73,7 +73,7 @@ pub mod keys {
     pub const PAGE: &str = "page";
     pub const PAGE_TITLE: &str = "page-title";
     /// The settings page's header with its title, its row of tabs and the
-    /// open tab's box ([`super::settings_nodes`]); the tabs are
+    /// open tab's box (`settings_nodes`); the tabs are
     /// `settings:tab:<n>`, the sections `settings:section:<n>` and their
     /// rows `settings:row:<section>:<n>`.
     pub const SETTINGS_HEADER: &str = "settings:header";
@@ -5370,7 +5370,7 @@ fn settings_nodes(out: &mut Vec<HostNode>, s: &SettingsPage) {
     }
 }
 
-/// One settings row ([`settings_nodes`]).
+/// One settings row (`settings_nodes`).
 fn settings_row(
     out: &mut Vec<HostNode>,
     card: &str,
