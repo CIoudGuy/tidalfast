@@ -9157,6 +9157,12 @@ pub fn paint_layers_over_backdrop(
     paint_layers(ui, key, rect, fallback, true, None);
 }
 
+/// The part drawing in `ui` draws `key` and what it holds: what themes
+/// give those elements and no part paints is painted in `ui`'s layer.
+pub fn part_layer(ui: &egui::Ui, key: &str) {
+    underlay::part_painted(ui, key);
+}
+
 fn paint_layers(
     ui: &egui::Ui,
     key: &str,
@@ -11764,6 +11770,98 @@ mod tests {
         assert_eq!(ink_at(310.0, 30.0), Some(None), "a smaller element's words");
         assert_eq!(ink_at(20.0, 130.0), Some(None), "a part colours these");
         assert_eq!(ink_at(20.0, 230.0), Some(None), "outside");
+        test_overlay(None);
+    }
+
+    /// An icon a theme colours and no part reads is drawn in the colour: its
+    /// own `color`, or the `fill` of what it holds; each shape as
+    /// see-through as it was, a claimed icon left to its part.
+    #[test]
+    fn an_icon_a_theme_colours_takes_the_colour() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let pink = Color32::from_rgb(250, 10, 200);
+        let green = Color32::from_rgb(10, 200, 50);
+        let mut o = DomOverlay {
+            version: 52,
+            ..DomOverlay::default()
+        };
+        let coloured = || HostOverride {
+            style: Style {
+                color: Some("rgb(250, 10, 200)".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        o.hosts.insert("icon-test:own".into(), coloured());
+        o.hosts.insert("icon-test:taken".into(), coloured());
+        o.hosts.insert(
+            "icon-test:use".into(),
+            HostOverride {
+                style: Style {
+                    fill: Some("rgb(10, 200, 50)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let node =
+            |key: &str, parent: Option<&str>, tag: &'static str, rect: Option<[f32; 4]>| HostNode {
+                key: key.into(),
+                parent: parent.map(str::to_string),
+                tag: tag.into(),
+                rect,
+                ..HostNode::default()
+            };
+        let root = "icon-test:root";
+        let at = |x: f32| Some([x, 10.0, 20.0, 20.0]);
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node(root, None, "div", Some([0.0, 0.0, 600.0, 100.0])),
+                node("icon-test:own", Some(root), "svg", at(10.0)),
+                node("icon-test:sprite", Some(root), "svg", at(110.0)),
+                node("icon-test:use", Some("icon-test:sprite"), "use", None),
+                node("icon-test:taken", Some(root), "svg", at(210.0)),
+                node("icon-test:plain", Some(root), "svg", at(310.0)),
+            ],
+            ..HostTree::default()
+        });
+        underlay::claim_words_of("icon-test:taken");
+        let faint = Color32::from_white_alpha(128);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let draw = |x: f32, colour: Color32| {
+                ui.painter().line_segment(
+                    [egui::pos2(x, 20.0), egui::pos2(x + 12.0, 20.0)],
+                    egui::Stroke::new(1.0, colour),
+                );
+            };
+            draw(14.0, Color32::WHITE);
+            draw(114.0, faint);
+            draw(214.0, Color32::WHITE);
+            draw(314.0, Color32::WHITE);
+            draw(414.0, Color32::WHITE);
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        let ink_at = |x: f32| {
+            output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::LineSegment { points, stroke } if points[0].x == x => {
+                    Some(stroke.color)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(ink_at(14.0), Some(pink), "the icon's own colour");
+        assert_eq!(
+            ink_at(114.0),
+            Some(green.gamma_multiply(128.0 / 255.0)),
+            "the fill of what it holds, as see-through as it was"
+        );
+        assert_eq!(ink_at(214.0), Some(Color32::WHITE), "a part colours this");
+        assert_eq!(ink_at(314.0), Some(Color32::WHITE), "no colour given");
+        assert_eq!(ink_at(414.0), Some(Color32::WHITE), "outside");
         test_overlay(None);
     }
 

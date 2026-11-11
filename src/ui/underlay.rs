@@ -40,6 +40,11 @@
 //! cascade says whether the theme's colour wins over TIDAL's own for that
 //! element; a part that reads its anchor's colour claims the words.
 //!
+//! An icon (`svg`) a theme colours (its `fill` or `color`, or the `fill`
+//! of what it holds) that no native part colours from the theme has what
+//! the pass drew in its box drawn in that colour, each shape keeping its
+//! own opacity. A part that reads the icon's colour claims it.
+//!
 //! A box goes under its element's content and over what lies behind the
 //! element, as the page's own boxes do: before the first thing the pass
 //! drew inside the element's box, else after the last thing drawn round
@@ -72,6 +77,8 @@ thread_local! {
         const { RefCell::new(None) };
     /// The anchors whose transform native parts apply.
     static MOVED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// The colour being given to an icon's shapes ([`icon_color`]).
+    static ICON: Cell<egui::Color32> = const { Cell::new(egui::Color32::TRANSPARENT) };
     /// Resolving here, not for a native part.
     static QUIET: Cell<u32> = const { Cell::new(0) };
     /// Painting an unclaimed element's box.
@@ -223,6 +230,17 @@ fn words(shape: &egui::Shape) -> bool {
         egui::Shape::Vec(all) => !all.is_empty() && all.iter().all(words),
         _ => false,
     }
+}
+
+/// One colour of an icon's shape as the icon's theme colour: the colour,
+/// as see-through as the shape was.
+fn icon_color(c: &mut egui::Color32) {
+    if *c == egui::Color32::PLACEHOLDER || c.a() == 0 {
+        return;
+    }
+    *c = ICON
+        .with(Cell::get)
+        .gamma_multiply(f32::from(c.a()) / 255.0);
 }
 
 /// A native part resolved the `filter` of the anchor it is reading.
@@ -449,6 +467,9 @@ pub(super) fn flush(ctx: &egui::Context) {
         // Every drawn element's box, and whether its words are to colour.
         let mut inked: Vec<(LayerId, Rect, Option<String>)> = Vec::new();
         let mut any_ink = false;
+        // The icons a theme colours and no part reads: the `svg`, and
+        // what it holds that the theme fills.
+        let mut icons: Vec<(LayerId, Rect, String, String)> = Vec::new();
         for (i, node) in tree.nodes.iter().enumerate() {
             if scope[i].is_none() {
                 scope[i] = node
@@ -498,6 +519,36 @@ pub(super) fn flush(ctx: &egui::Context) {
                     .map(|_| node.key.clone());
                 any_ink |= key.is_some();
                 inked.push((layer, r, key));
+                let free = |key: &str| !claimed(key) && !words_claimed(key);
+                let inks = |key: &str| {
+                    s.overlay
+                        .hosts
+                        .get(key)
+                        .is_some_and(|h| h.style.fill.is_some() || h.style.color.is_some())
+                };
+                if node.tag == "svg" && free(&node.key) && inks(&node.key) {
+                    icons.push((layer, r, node.key.clone(), node.key.clone()));
+                }
+            }
+            // What an `svg` holds (`use`, `path`) with a fill of its own.
+            if let Some(p) = node.parent.as_deref().and_then(|p| pos.get(p))
+                && tree.nodes[*p].tag == "svg"
+                && !hidden[*p]
+                && !claimed(&node.key)
+                && !claimed(&tree.nodes[*p].key)
+                && !words_claimed(&tree.nodes[*p].key)
+                && s.overlay
+                    .hosts
+                    .get(&node.key)
+                    .is_some_and(|h| h.style.fill.is_some())
+                && let Some(b) = tree.nodes[*p].rect
+            {
+                let r = Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3]));
+                let icon = tree.nodes[*p].key.clone();
+                icons.retain(|(_, _, key, _)| *key != icon);
+                if r.is_positive() {
+                    icons.push((layer, r, icon, node.key.clone()));
+                }
             }
             let Some(host) = s.overlay.hosts.get(&node.key) else {
                 continue;
@@ -543,13 +594,42 @@ pub(super) fn flush(ctx: &egui::Context) {
         if !any_ink {
             inked.clear();
         }
-        (!boxes.is_empty() || !movers.is_empty() || !filters.is_empty() || !inked.is_empty())
-            .then_some((boxes, movers, filters, inked))
+        (!boxes.is_empty()
+            || !movers.is_empty()
+            || !filters.is_empty()
+            || !inked.is_empty()
+            || !icons.is_empty())
+        .then_some((boxes, movers, filters, inked, icons))
     });
-    let Some((boxes, movers, filters, inked)) = boxes else {
+    let Some((boxes, movers, filters, inked, icons)) = boxes else {
         return;
     };
     paint_boxes(ctx, boxes);
+    // The icons a theme colours and no part reads.
+    for (layer, r, icon, filled) in icons {
+        let Some(colour) = quiet(|| super::icon_fill(&icon, &filled)).filter(|c| c.a() > 0) else {
+            continue;
+        };
+        ctx.graphics_mut(|g| {
+            let list = g.entry(layer);
+            let inside: Vec<usize> = list
+                .all_entries()
+                .enumerate()
+                .filter(|(_, c)| {
+                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    b.is_positive() && r.expand(2.0).contains_rect(b)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in inside {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                    colour_words(&mut c.shape, colour);
+                    ICON.with(|to| to.set(colour));
+                    egui::epaint::shape_transform::adjust_colors(&mut c.shape, icon_color);
+                });
+            }
+        });
+    }
     // The words of elements a theme colours and no part reads: each run
     // of words belongs to the smallest element whose box holds it.
     let mut layers: Vec<LayerId> = inked
