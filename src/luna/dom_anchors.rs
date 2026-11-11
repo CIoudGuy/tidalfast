@@ -1213,6 +1213,19 @@ fn header_markup(page_id: Option<&str>) -> HeaderMarkup {
             small: &["_smallButtons_1da13ba", "_actionSmallButtons_6ce346a"],
             overflow: "_overflowButtons_aee4e69",
         },
+        // The Tracks page's Play and Shuffle sit in `div._headerButtons_
+        // 8292d93`, no `data-test` (TIDAL 2.47.0, captured).
+        Some("mycollection_tracks") => HeaderMarkup {
+            controls_test: "",
+            small_test: None,
+            artist: false,
+            controls: Some("_headerButtons_8292d93"),
+            primary: None,
+            pills: None,
+            pill: None,
+            small: &["_smallButtons_5c1ea50"],
+            overflow: "_overflowButtons_246e699",
+        },
         _ => HeaderMarkup {
             controls_test: "header-controls",
             small_test: None,
@@ -3108,10 +3121,12 @@ pub fn build(frame: &Frame) -> HostTree {
         .is_some_and(|p| p.page_id.as_deref() == Some("artist"));
     // An album's and a playlist's panel holds TIDAL's media table itself.
     let container = list_parent == keys::LIST_PANEL_INNER
-        && frame
-            .page
-            .as_ref()
-            .is_some_and(|p| matches!(p.page_id.as_deref(), Some("album" | "playlist")));
+        && frame.page.as_ref().is_some_and(|p| {
+            matches!(
+                p.page_id.as_deref(),
+                Some("album" | "playlist" | "mycollection_tracks")
+            )
+        });
     for list in &frame.lists {
         if artist_page && list.id.starts_with("artist:") {
             artist_track_table(&mut out, list_parent, list);
@@ -4510,14 +4525,27 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         };
         let panel = match page.page_id.as_deref() {
             Some("playlist") => el(LIST_PANEL, Some(PAGE), "div").class("_items_8615603"),
+            // The Tracks page's `div._myTracks_cf06933` holds the filter
+            // and the media table (TIDAL 2.47.0, captured).
+            Some("mycollection_tracks") => {
+                el(LIST_PANEL, Some(PAGE), "div").class("_myTracks_cf06933")
+            }
             Some("album") => module("ALBUM_ITEMS")
                 .test("occluded-module")
                 .attr("data-test-module-type", "ALBUM_ITEMS"),
             _ => module("TRACK_LIST"),
         };
-        out.push(panel.at(Some(rect)));
+        let tracks = page.page_id.as_deref() == Some("mycollection_tracks");
+        let held = match &page.filter {
+            Some(filter) if tracks => filter.rect.map_or(rect, |f| union(f, rect)),
+            _ => rect,
+        };
+        out.push(panel.at(Some(held)));
         let mut inner = el(LIST_PANEL_INNER, Some(LIST_PANEL), "div");
-        if matches!(page.page_id.as_deref(), Some("album" | "playlist")) {
+        if matches!(
+            page.page_id.as_deref(),
+            Some("album" | "playlist" | "mycollection_tracks")
+        ) {
             inner = inner
                 .class("_tableContainer_556e9aa")
                 .test("media-table")
@@ -4859,12 +4887,22 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             Some(id) if id.starts_with("mycollection_") => "_contentFilter_2d85a1d",
             _ => "_filter_f2e5a33",
         };
+        // The Tracks page's filter is the first thing in its list's box.
+        let tracks = page.page_id.as_deref() == Some("mycollection_tracks")
+            && out.iter().any(|n| n.key == keys::LIST_PANEL);
         out.push(
-            el(PAGE_FILTER_BOX, Some(PAGE), "div")
-                .class("_container_080b5dc")
-                .class(kind)
-                .at(filter.rect),
+            el(
+                PAGE_FILTER_BOX,
+                Some(if tracks { keys::LIST_PANEL } else { PAGE }),
+                "div",
+            )
+            .class("_container_080b5dc")
+            .class(kind)
+            .at(filter.rect),
         );
+        if tracks {
+            move_before(out, PAGE_FILTER_BOX, keys::LIST_PANEL_INNER);
+        }
         out.push(
             // TIDAL 2.46.0's filter field is named Search
             // (korean-translation translates it).
@@ -4963,14 +5001,20 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             .flatten()
             .filter_map(|b| b.rect)
             .chain(page.actions.iter().filter_map(|a| a.rect));
-        let mut controls = el(PAGE_HEADER_CONTROLS, Some(header_parent), "div")
-            .test(markup.controls_test)
-            .at(around(&mut all));
+        let mut controls =
+            el(PAGE_HEADER_CONTROLS, Some(header_parent), "div").at(around(&mut all));
+        if !markup.controls_test.is_empty() {
+            controls = controls.test(markup.controls_test);
+        }
         if let Some(class) = markup.controls {
             controls = controls.class(class);
         }
         let rect = controls.rect;
         out.push(controls);
+        // The Tracks page's buttons come before its list's box.
+        if page.page_id.as_deref() == Some("mycollection_tracks") {
+            move_before(out, PAGE_HEADER_CONTROLS, keys::LIST_PANEL);
+        }
         // TIDAL 2.47.0 wraps an album's pills and captioned buttons in a box
         // of their own: `div[data-test=header-controls]._actionContainer_
         // 5bb1c14 > div._primaryActions_097c7f3 > div._container_84abbc3`,
@@ -6705,7 +6749,10 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
     // TIDAL 2.47.0 (captured) labels the box inside an album's and a
     // playlist's media table `div[aria-label=Tracklist][role=table]`, round
     // the row wrappers, and holds the heading in the first row's box.
-    let joined = native || list.id.starts_with("playlist:");
+    // The Tracks page's (`collection`) the same, its rows' boxes TIDAL's
+    // `div[data-type=mediaItem]`.
+    let liked = list.id == "collection";
+    let joined = native || liked || list.id.starts_with("playlist:");
     let container = container && joined;
     if container {
         // The page's panel is TIDAL's media table: the list is the box
@@ -6929,6 +6976,8 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
         let mut item = el(inner.clone(), Some(&slot), "div");
         if native {
             wrapper = wrapper.class("_nativeRowWrapper_20e35be");
+        }
+        if native || liked {
             item = item.attr("data-type", "mediaItem");
         }
         // The first row's wrapper holds the heading too (above).
@@ -10619,6 +10668,33 @@ mod tests {
                 let row = &mut frame.lists[0].rows[0];
                 row.image_rect = r(330.0, 607.0, 42.0, 42.0);
                 row.added = Some("Date".into());
+            }
+            "tracks" => {
+                frame.lists.truncate(1);
+                let list = &mut frame.lists[0];
+                list.id = "collection".into();
+                list.header_rect = r(288.0, 336.0, 1264.0, 36.0);
+                list.rows.truncate(2);
+                frame.page = Some(Page {
+                    rect: r(240.0, 86.0, 1360.0, 726.0),
+                    page_id: Some("mycollection_tracks".into()),
+                    title: Some("Tracks".into()),
+                    title_rect: r(288.0, 110.0, 82.0, 32.0),
+                    list_panel: r(288.0, 336.0, 1264.0, 476.0),
+                    filter: Some(FilterInput {
+                        rect: r(288.0, 254.0, 1264.0, 42.0),
+                        ..FilterInput::default()
+                    }),
+                    play: Some(HeaderButton {
+                        rect: r(288.0, 174.0, 160.0, 48.0),
+                        label: "Play".into(),
+                    }),
+                    shuffle: Some(HeaderButton {
+                        rect: r(464.0, 174.0, 160.0, 48.0),
+                        label: "Shuffle".into(),
+                    }),
+                    ..Page::default()
+                });
             }
             "sidebar" => {
                 frame.sidebar.heading = r(18.0, 312.0, 160.0, 22.0);

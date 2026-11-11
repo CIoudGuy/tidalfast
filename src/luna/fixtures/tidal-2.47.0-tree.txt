@@ -16,7 +16,7 @@
 # sections), `queue` (the open play queue), `shelf` (a home shelf's
 # cards), `collection` (a My Collection grid cell), `sidebar` (the
 # playlists heading), `songs` (a song row with its cover and date),
-# `settings` (the settings page).
+# `settings` (the settings page), `tracks` (the Tracks page).
 
 extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
 
@@ -188,6 +188,14 @@ collection card-overlay:0:end = button[context-menu-button] div.tidal-ui__spacer
 collection card-menu:0 = svg.icon
 collection card-title-text:0 = span.title i[explicit-badge]
 collection card-title-text:0:explicit = svg
+
+# The Tracks page (TIDAL: collection tracks).
+tracks page = div.header div.headerButtons div.myTracks
+tracks list-panel = div.container div[media-table]
+tracks list-panel-inner = div
+tracks list:collection = div
+tracks list:collection:sizer = div div
+tracks row:collection:0:slot = div.tableHeader div
 
 # The settings page (TIDAL: General tab; Tidalfast's own rows take the
 # markup of TIDAL's row of the same kind).
