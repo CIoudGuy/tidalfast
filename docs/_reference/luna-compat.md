@@ -513,6 +513,18 @@ theme per property and selector strength, its computed value read on
 every element in TIDAL and its resolved style read on every anchor in a
 demo window) checks the result: round 69 below.
 
+**TIDAL's own boxes.** `src/luna/tidal_pseudo.json` says, for the same
+names, which `::before` and `::after` boxes TIDAL itself makes: none on
+any element of that name, or the box every one has, as its computed
+properties that were the same on all of them and not at their initial
+value (position, insets, size with `100%` for the host's, fill, image,
+border, corners, shadow, filter, opacity, transform, `z-index`, ...); a
+name only some elements had the box on is left out. `tidal_pseudo::of`
+reads it for an anchor, its most specific name first. TIDAL 2.47.0: 62
+names with a box, 1036 with neither. Regenerating: in TIDAL with no
+theme, on the twelve views, read `getComputedStyle(el, "::before")` and
+`"::after"` for every visible element whose `content` is not `none`.
+
 **Module classes.** TIDAL's CSS-module classes are `_name_<7 hex>`, and
 the hash changes between TIDAL builds and between modules that share a
 name (TIDAL 2.47.0 has five `_detailContainer_` modules). In TIDAL a
@@ -4341,6 +4353,13 @@ bar on the collection page.
 ### Round 71 (TIDAL's own rules, stage 3, 2026-11-11)
 
 Tested on Windows only (unit tests and the probe walk in a demo window).
+
+- **What TIDAL draws in its own `::before` and `::after`, by name.** See
+  "TIDAL's own boxes" under "TIDAL's own rules": the player bar's
+  frosted fill and the shade above it, the artwork frames' inset line,
+  the sidebar's divider, and the names that have no such box, for the
+  painter to draw a theme's change to one of TIDAL's own boxes. Test:
+  `tidals_own_boxes_by_an_anchors_names`.
 
 - **A theme's colour reaches the words that inherit it, as in TIDAL.**
   TIDAL 2.47.0 gives 77 % of its elements no colour of their own (45 % of

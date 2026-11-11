@@ -68,6 +68,7 @@ mod sweep;
 #[cfg(test)]
 mod tests;
 pub mod themes;
+pub mod tidal_pseudo;
 pub mod versions;
 pub mod video;
 mod wasm;
