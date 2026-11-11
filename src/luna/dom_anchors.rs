@@ -2885,10 +2885,12 @@ pub enum PlayerPart {
     /// The volume popup while it is open: TIDAL's `input.native-range`
     /// shows above the speaker, never over it.
     VolumeRange,
+    /// The "..." after the heart (`[data-test=footer-context-menu]`).
+    TrackMore,
 }
 
 impl PlayerPart {
-    pub const COUNT: usize = PlayerPart::VolumeRange as usize + 1;
+    pub const COUNT: usize = PlayerPart::TrackMore as usize + 1;
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -7994,7 +7996,8 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .attr("title", "Show options")
             .attr("type", "button")
             .attr("aria-haspopup", "true")
-            .attr("data-type", "contextmenu-open"),
+            .attr("data-type", "contextmenu-open")
+            .at(p.rect(P::TrackMore)),
     );
 
     // Centre: transport and progress, in TIDAL 2.47.0's centre section

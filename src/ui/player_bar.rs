@@ -1263,7 +1263,12 @@ fn now_playing_block(
     ) {
         reach = reach.max(r.right());
     }
-    if let Some(item) = song.as_ref().filter(|_| rules.track_menu) {
+    // A plugin that hides it (`display: none`, `visibility: hidden`)
+    // leaves nothing there, as in TIDAL.
+    if let Some(item) = song
+        .as_ref()
+        .filter(|_| rules.track_menu && !plugin_dom::hidden(keys::TRACK_MORE))
+    {
         let more_rect = heart_rect.translate(vec2(more_shift, 0.0));
         let mut more_ui = ui.new_child(
             UiBuilder::new()
@@ -1283,6 +1288,13 @@ fn now_playing_block(
             themed_more.unwrap_or(palette.text),
             &gettext(app.locale, "More"),
         );
+        plugin_dom::player_part(PlayerPart::TrackMore, more.rect);
+        // A plugin's `click()` on it opens its menu, as in TIDAL
+        // (right-click-context-menu clicks it on a right-click of the
+        // track info).
+        if plugin_dom::take_click(keys::TRACK_MORE) {
+            egui::Popup::toggle_id(ui.ctx(), egui::Popup::default_response_id(&more));
+        }
         egui::Popup::menu(&more)
             .frame(super::widgets::menu_frame(&app.palette))
             .show(|ui| {
@@ -2792,6 +2804,21 @@ mod narrow_tests {
             }
         }
         crate::ui::plugin_dom::test_overlay(None);
+    }
+
+    /// A plugin's `click()` on TIDAL's "..." in the bar
+    /// (`[data-test=footer-context-menu]`) opens its menu, as in TIDAL:
+    /// right-click-context-menu clicks it when the track info is
+    /// right-clicked. The click reached nothing.
+    #[test]
+    fn a_script_click_on_the_bars_more_button_opens_its_menu() {
+        let (ctx, mut app) = setup();
+        let menu = |found: &[(String, Rect)]| found.iter().any(|(t, _)| t == "Go to album");
+        let before = menu(&settled(&ctx, &mut app, 1600.0));
+        crate::ui::plugin_dom::test_click(keys::TRACK_MORE);
+        let after = menu(&settled(&ctx, &mut app, 1600.0));
+        crate::ui::plugin_dom::test_overlay(None);
+        assert_eq!((before, after), (false, true));
     }
 
     /// tidal-genres puts its badge after the heart and "..." row

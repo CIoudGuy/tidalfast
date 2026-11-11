@@ -103,3 +103,27 @@ R.log = out.join(",") + "|" + log.join(",");
     assert_eq!(r["log"], "-1,-1,-1,2,0|focus:2,blur:2,focus:0", "{r}");
     assert_eq!(marked, [true, false, false, false, false]);
 }
+
+/// TIDAL's "..." in the player bar (`[data-test=footer-context-menu]`) has
+/// its own box, so a plugin reading it gets the button, not the whole track
+/// info round it (right-click-context-menu clicks it and places the menu).
+#[test]
+fn the_bars_more_button_has_its_own_box() {
+    use crate::luna::dom_anchors::{self, Frame, PlayerBar, PlayerPart, keys};
+    let info = [18.0, 812.0, 429.0, 88.0];
+    let more = [270.0, 845.0, 24.0, 24.0];
+    let mut bar = PlayerBar::default();
+    bar.rects[PlayerPart::TrackInfo as usize] = Some(info);
+    bar.rects[PlayerPart::TrackMore as usize] = Some(more);
+    let frame = Frame {
+        player: Some(bar),
+        ..Frame::default()
+    };
+    let tree = dom_anchors::build(&frame);
+    let rect = tree
+        .nodes
+        .iter()
+        .find(|n| n.key == keys::TRACK_MORE)
+        .and_then(|n| n.rect);
+    assert_eq!(rect, Some(more));
+}
