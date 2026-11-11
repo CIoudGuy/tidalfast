@@ -5417,35 +5417,110 @@
 			throw err;
 		}
 	};
-	g.localStorage = {
-		getItem: (k) => lsGet()[k] ?? null,
-		setItem: (k, v) => {
+	// Storage, as Chromium's: the methods on Storage.prototype and each
+	// stored item a named property of the object (`localStorage.k`,
+	// `"k" in localStorage`, `Object.keys(localStorage)`, `delete
+	// localStorage.k`, `JSON.stringify(localStorage)`), which never hides a
+	// member of the prototype chain; assigning any string-named property
+	// stores an item. `backend`: get/has/set/remove/clear/keys.
+	const storageAreas = new WeakMap();
+	const area = (s) => {
+		const b = storageAreas.get(s);
+		if (!b) throw new TypeError("Illegal invocation");
+		return b;
+	};
+	const needArgs = (name, n, got) => {
+		if (got < n) throw new TypeError(`Failed to execute '${name}' on 'Storage': ${n} argument${n > 1 ? "s" : ""} required, but only ${got} present.`);
+	};
+	class Storage {
+		constructor() {
+			throw new TypeError("Illegal constructor");
+		}
+		get length() {
+			return area(this).keys().length;
+		}
+		key(i) {
+			needArgs("key", 1, arguments.length);
+			return area(this).keys()[Number(i) >>> 0] ?? null;
+		}
+		getItem(k) {
+			needArgs("getItem", 1, arguments.length);
+			const b = area(this);
+			return b.has(String(k)) ? b.get(String(k)) : null;
+		}
+		setItem(k, v) {
+			needArgs("setItem", 2, arguments.length);
+			area(this).set(String(k), String(v));
+		}
+		removeItem(k) {
+			needArgs("removeItem", 1, arguments.length);
+			area(this).remove(String(k));
+		}
+		clear() {
+			area(this).clear();
+		}
+	}
+	Object.defineProperty(Storage.prototype, Symbol.toStringTag, { value: "Storage", configurable: true });
+	g.Storage = Storage;
+	D.makeStorage = (backend) => {
+		const target = Object.create(Storage.prototype);
+		const visible = (p) => typeof p === "string" && !(p in target) && backend.has(p);
+		const proxy = new Proxy(target, {
+			get: (t, p, rc) => (visible(p) ? backend.get(p) : Reflect.get(t, p, rc)),
+			set: (t, p, v, rc) => {
+				if (typeof p !== "string") return Reflect.set(t, p, v, rc);
+				backend.set(p, String(v));
+				return true;
+			},
+			has: (t, p) => visible(p) || Reflect.has(t, p),
+			deleteProperty: (t, p) => {
+				if (visible(p)) {
+					backend.remove(p);
+					return true;
+				}
+				return Reflect.deleteProperty(t, p);
+			},
+			ownKeys: (t) => [...backend.keys().filter((k) => !(k in t)), ...Reflect.ownKeys(t)],
+			getOwnPropertyDescriptor: (t, p) => (visible(p) ? { value: backend.get(p), writable: true, enumerable: true, configurable: true } : Reflect.getOwnPropertyDescriptor(t, p)),
+			defineProperty: (t, p, d) => {
+				if (typeof p !== "string" || !("value" in d)) return Reflect.defineProperty(t, p, d);
+				backend.set(p, String(d.value));
+				return true;
+			},
+		});
+		storageAreas.set(proxy, backend);
+		return proxy;
+	};
+	D.mapStorage = () => {
+		const m = new Map();
+		return D.makeStorage({
+			get: (k) => m.get(k),
+			has: (k) => m.has(k),
+			set: (k, v) => void m.set(k, v),
+			remove: (k) => void m.delete(k),
+			clear: () => m.clear(),
+			keys: () => [...m.keys()],
+		});
+	};
+	const own = Object.prototype.hasOwnProperty;
+	g.localStorage = D.makeStorage({
+		get: (k) => lsGet()[k],
+		has: (k) => own.call(lsGet(), k),
+		set: (k, v) => {
 			const d = lsGet();
-			d[k] = String(v);
+			d[k] = v;
 			lsPut(d);
 		},
-		removeItem: (k) => {
+		remove: (k) => {
 			const d = lsGet();
+			if (!own.call(d, k)) return;
 			delete d[k];
 			lsPut(d);
 		},
 		clear: () => lsPut({}),
-		key: (i) => Object.keys(lsGet())[i] ?? null,
-		get length() {
-			return Object.keys(lsGet()).length;
-		},
-	};
-	const ss = new Map();
-	g.sessionStorage = {
-		getItem: (k) => ss.get(k) ?? null,
-		setItem: (k, v) => ss.set(k, String(v)),
-		removeItem: (k) => ss.delete(k),
-		clear: () => ss.clear(),
-		key: (i) => [...ss.keys()][i] ?? null,
-		get length() {
-			return ss.size;
-		},
-	};
+		keys: () => Object.keys(lsGet()),
+	});
+	g.sessionStorage = D.mapStorage();
 
 	// <canvas>, Path2D, ImageData, Image loading and createImageBitmap are
 	// in media.js.

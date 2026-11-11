@@ -300,3 +300,52 @@ setTimeout(() => {
     finish(luna, dir);
     assert_eq!(r["done"], "[\"a\",1]", "{r}");
 }
+
+/// `localStorage` and `sessionStorage` are Chromium's Storage objects: the
+/// methods live on `Storage.prototype`, each stored item is a property of
+/// the object (`localStorage.k`, `"k" in localStorage`, `Object.keys`,
+/// `delete`, `JSON.stringify`), an assignment stores an item, an item
+/// never hides a method, and `Storage` cannot be constructed. They were
+/// plain objects: `Object.keys(localStorage)` listed their methods and a
+/// stored item could only be read with `getItem`.
+#[test]
+fn local_storage_is_a_storage_object() {
+    let (luna, _host, dir) = start(
+        r#"
+const out = [];
+for (const s of [localStorage, sessionStorage]) {
+	s.setItem("t58a", "1");
+	s.t58b = 2;
+	const keys = Object.keys(s).filter((k) => k.startsWith("t58")).sort().join("+");
+	const json = JSON.parse(JSON.stringify(s));
+	s.setItem("getItem", "x");
+	const shadow = typeof s.getItem + "/" + s.getItem("getItem") + "/" + Object.keys(s).includes("getItem");
+	const before = s.length;
+	delete s.t58b;
+	const r = [keys, s.t58a, "t58b" in s, json.t58b, Object.getPrototypeOf(s) === Storage.prototype, Object.prototype.toString.call(s), shadow, before - s.length, s.t58b];
+	s.removeItem("t58a");
+	s.removeItem("getItem");
+	out.push(r.join(","));
+}
+let made;
+try {
+	new Storage();
+	made = "made";
+} catch (e) {
+	made = e.name;
+}
+let missing;
+try {
+	localStorage.getItem();
+	missing = "ok";
+} catch (e) {
+	missing = e.name;
+}
+R.log = out.join("|") + "|" + made + "," + missing;
+"#,
+    );
+    let r = results_until(&luna, &dir, 10, |r| !r["log"].is_null());
+    finish(luna, dir);
+    let one = "t58a+t58b,1,false,2,true,[object Storage],function/x/false,1,";
+    assert_eq!(r["log"], format!("{one}|{one}|TypeError,TypeError"), "{r}");
+}

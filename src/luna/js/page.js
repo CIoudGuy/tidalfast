@@ -76,20 +76,7 @@
 	// with an opaque origin (`data:`, `about:`): reading `localStorage`
 	// there throws a SecurityError. Others keep it in memory while the
 	// window is open.
-	const memoryStorage = () => {
-		const m = new Map();
-		const s = {
-			getItem: (k) => (m.has(String(k)) ? m.get(String(k)) : null),
-			setItem: (k, v) => void m.set(String(k), String(v)),
-			removeItem: (k) => void m.delete(String(k)),
-			clear: () => m.clear(),
-			key: (i) => [...m.keys()][i] ?? null,
-			get length() {
-				return m.size;
-			},
-		};
-		return s;
-	};
+	const memoryStorage = () => L.dom.mapStorage();
 	const storageFor = (kind) => {
 		let store = null;
 		return () => {
