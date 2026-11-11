@@ -3278,10 +3278,16 @@ pub fn build(frame: &Frame) -> HostTree {
         let mut title = el(keys::QUEUE_TITLE, Some(title_parent), "h2")
             .class("_marketText_1lyag_1")
             .class("_heading20_1lyag_75");
+        let mut rect = *rect;
         if title_parent == keys::QUEUE_HEADER {
             title = title.class("_title_776ac91");
+            // In the open panel's header the title fills the row up to the
+            // buttons, 8 before them (TIDAL 2.47.0, measured: 204 of 300).
+            if let (Some([x, y, _, h]), Some([bx, ..])) = (rect, frame.queue_header_buttons[0]) {
+                rect = Some([x, y, (bx - 8.0 - x).max(0.0), h]);
+            }
         }
-        out.push(title.test("playqueue-title").text(text.clone()).at(*rect));
+        out.push(title.test("playqueue-title").text(text.clone()).at(rect));
     }
     if frame.queue_panel.is_some() {
         for (key, test, rect) in [
@@ -8740,7 +8746,19 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
                 .attr("role", "group")
                 .at(row.cover_rect),
         );
-        let mut img = el(part("img"), Some(&part("cover")), "img")
+        // The picture in TIDAL 2.47.0's geometry box (captured): `div.
+        // tidal-ui__geometry > div > div > img`, then the hover controls,
+        // `div.fx-hover-controls._fxHoverControls_ > div.tidal-ui__h-stack.
+        // _fullRadius_ > button[data-test=play-button] > svg`, which the
+        // queue does not draw (no box).
+        out.push(
+            el(part("geometry"), Some(&part("cover")), "div")
+                .class("tidal-ui__geometry")
+                .at(row.cover_rect),
+        );
+        out.push(el(part("frame"), Some(&part("geometry")), "div").at(row.cover_rect));
+        out.push(el(part("picture"), Some(&part("frame")), "div").at(row.cover_rect));
+        let mut img = el(part("img"), Some(&part("picture")), "img")
             .class("_cellImage_0ef8dd3")
             .class("_image_145331a")
             .at(row.cover_rect);
@@ -8748,6 +8766,23 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
             img = img.attr("src", url.clone());
         }
         out.push(img);
+        out.push(
+            el(part("hover"), Some(&part("cover")), "div")
+                .class("fx-hover-controls _fxHoverControls_cb86dc6"),
+        );
+        out.push(
+            el(part("hover-stack"), Some(&part("hover")), "div")
+                .class("tidal-ui__h-stack _fullRadius_0e8cc9a"),
+        );
+        out.push(
+            el(part("play"), Some(&part("hover-stack")), "button")
+                .class("_noPadding_9cb3eea _iconButton_4b3ed40 _notCircleIcon_dad7d82")
+                .test("play-button")
+                .attr("aria-label", "Play")
+                .attr("title", "Play")
+                .attr("type", "button"),
+        );
+        out.push(el(part("play-icon"), Some(&part("play")), "svg").class("_icon_77f3f89"));
         if row.now_playing {
             out.push(
                 el(part("playing-cell"), Some(&part("cell")), "div")
