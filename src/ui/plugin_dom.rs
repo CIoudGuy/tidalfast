@@ -5832,6 +5832,25 @@ pub fn row_title_rect(list: &str, index: usize, r: Rect) {
     });
 }
 
+/// Notes something more about the row [`row`] described in `list` at
+/// `index` (the boxes of its words).
+pub fn row_note(list: &str, index: usize, f: impl FnOnce(&mut dom_anchors::TrackRow)) {
+    if !on() {
+        return;
+    }
+    with(|s| {
+        if let Some(row) = s
+            .frame
+            .lists
+            .iter_mut()
+            .find(|l| l.id == list)
+            .and_then(|l| l.rows.iter_mut().rev().find(|row| row.index == index))
+        {
+            f(row);
+        }
+    });
+}
+
 /// Where a row [`row`] described drew its index column (`None`: it has
 /// none) and its "…", add to playlist and heart buttons.
 pub fn row_controls(list: &str, index: usize, number: Option<Rect>, buttons: [Option<Rect>; 3]) {

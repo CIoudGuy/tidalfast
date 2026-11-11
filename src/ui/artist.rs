@@ -61,7 +61,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
             // TIDAL's heading and View all are elements: a plugin's words on
             // them are drawn.
             let title = gettext(locale, "Top Tracks");
-            ui.painter().text(
+            let title_box = ui.painter().text(
                 pos2(heading.left(), heading.center().y),
                 egui::Align2::LEFT_CENTER,
                 super::plugin_dom::subheadline_case(&super::plugin_dom::text(
@@ -108,10 +108,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                         .push(Action::Open(Page::ArtistTopTracks(id.to_string())));
                 }
             }
+            // The title's box is its words', as TIDAL's h2 (the line's
+            // height).
+            let title_rect = egui::Rect::from_x_y_ranges(title_box.x_range(), heading.y_range());
             super::plugin_dom::section_heading(
                 heading,
                 &title,
-                heading,
+                title_rect,
                 view_all_rect.map(|r| (all_label.as_ref(), r)),
             );
             ui.add_space(16.0);
@@ -536,16 +539,18 @@ fn artist_hero_own(
         };
         // TIDAL's count is an element: a plugin's words are drawn, and one
         // that hides it leaves its room empty.
+        let galley = ui.painter().layout_no_wrap(
+            super::plugin_dom::text(keys::PAGE_ARTIST_FANS_TEXT, &label).to_string(),
+            theme::semibold(16.0),
+            palette.secondary,
+        );
+        // The count's box is its words', as TIDAL's button.
+        let words = egui::Align2::LEFT_CENTER
+            .anchor_size(pos2(fans.left(), fans.center().y), galley.size());
         if !super::plugin_dom::hidden(keys::PAGE_ARTIST_FANS_TEXT) {
-            ui.painter().text(
-                pos2(fans.left(), fans.center().y),
-                egui::Align2::LEFT_CENTER,
-                super::plugin_dom::text(keys::PAGE_ARTIST_FANS_TEXT, &label),
-                theme::semibold(16.0),
-                palette.secondary,
-            );
+            ui.painter().galley(words.min, galley, palette.secondary);
         }
-        super::plugin_dom::artist_fans(fans, &label);
+        super::plugin_dom::artist_fans(words, &label);
     } else {
         ui.add_space(24.0);
     }

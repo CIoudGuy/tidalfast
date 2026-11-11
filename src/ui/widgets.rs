@@ -3560,6 +3560,23 @@ fn tidal_row_cells(
             },
         );
     }
+    // The number's words, TIDAL's `span[data-test=mt-index-col]`, on its
+    // 20-point line.
+    if let Some(l) = list
+        && cols.number > 0.0
+    {
+        let width = painter
+            .layout_no_wrap(
+                row.number.unwrap_or(row.index + 1).to_string(),
+                theme::medium(14.0),
+                Color32::PLACEHOLDER,
+            )
+            .size()
+            .x;
+        let words =
+            super::plugin_dom::rect(Rect::from_center_size(number.center(), vec2(width, 20.0)));
+        super::plugin_dom::row_note(l, row.index, |r| r.number_words = words);
+    }
     x += cols.number;
     if cols.cover > 0.0 {
         let cover = Rect::from_min_size(pos2(x, rect.center().y - 21.0), Vec2::splat(42.0));
@@ -3673,12 +3690,14 @@ fn tidal_row_cells(
             None => std::borrow::Cow::Borrowed(app.row_title(row.item)),
         };
         // A plugin hid the title's text (`display: none`): the badges stay.
+        let mut title_words = None;
         if !link_key.as_deref().is_some_and(super::plugin_dom::hidden) {
             let right = link_key.as_deref().map_or(0.0, |key| {
                 let font = text_font.clone();
                 super::plugin_dom::paint_words_box(&mut child, key, &title, font, color)
             });
-            theme::text(&mut child, title.as_ref(), text_font.clone(), color);
+            title_words =
+                Some(theme::text(&mut child, title.as_ref(), text_font.clone(), color).rect);
             if right > 0.0 {
                 child.add_space(right);
             }
@@ -3694,6 +3713,18 @@ fn tidal_row_cells(
             upload_badge(&mut child, &palette);
         }
         offline_badge(&mut child, &app.downloads, &palette, row.item.uri());
+        // The words' box and the box round them and their badges, TIDAL's
+        // `span._titleText_` and `div._flexWrapper_`.
+        if super::plugin_dom::on() {
+            let wrap = child.min_rect();
+            super::plugin_dom::row_note(super::plugin_dom::list_id(row.context), row.index, |r| {
+                r.title_words = title_words.and_then(super::plugin_dom::rect);
+                r.title_wrap = wrap
+                    .is_positive()
+                    .then(|| super::plugin_dom::rect(wrap))
+                    .flatten();
+            });
+        }
         if let (Some(link), Some(title_cell)) = (link_key, cell_key("title")) {
             use crate::luna::dom::Position;
             super::plugin_slots::inline(&mut child, &link, Position::After);
@@ -3735,6 +3766,18 @@ fn tidal_row_cells(
             None => std::borrow::Cow::Borrowed(track.artists.as_slice()),
         };
         artist_links_clipped(&mut child, app, &artists, text_font.clone(), artist_color);
+        // The cell and its words, TIDAL's `div._artistColumn_ >
+        // span._artistText_`.
+        if let Some(list) = &list {
+            let words = child.min_rect();
+            super::plugin_dom::row_note(list, row.index, |r| {
+                r.artist_rect = super::plugin_dom::rect(artist_rect);
+                r.artist_words = words
+                    .is_positive()
+                    .then(|| super::plugin_dom::rect(words))
+                    .flatten();
+            });
+        }
         x += cols.artist;
     }
     // Album.

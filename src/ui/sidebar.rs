@@ -2456,13 +2456,18 @@ fn list_header(app: &mut App, ui: &mut egui::Ui, filter: Filter, sort: LibrarySo
     let title_key = crate::luna::dom_anchors::keys::LIB_HEADING_TITLE;
     if super::plugin_dom::shown(title_key) == super::plugin_dom::Shown::Drawn {
         let native = gettext(locale, "All playlists");
-        ui.painter().text(
+        let words = ui.painter().text(
             pos2(header.left() + 18.0, header.top() + 24.0 + 11.0),
             egui::Align2::LEFT_CENTER,
             super::plugin_dom::text(title_key, &native),
             theme::medium(14.0),
             color,
         );
+        // The title's box is its words', on TIDAL's 22-point line.
+        let line =
+            Rect::from_x_y_ranges(words.x_range(), header.top() + 24.0..=header.top() + 46.0);
+        let noted = super::plugin_dom::rect(line);
+        super::plugin_dom::note(|f| f.sidebar.heading = noted);
     }
     let create = Rect::from_center_size(
         pos2(header.left() + 192.0, header.top() + 35.0),

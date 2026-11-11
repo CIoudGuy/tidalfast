@@ -2759,7 +2759,12 @@ pub struct TrackRow {
     pub playing: bool,
     pub rect: Option<Rect>,
     pub title_rect: Option<Rect>,
+    /// The title's words, and the words with the badges after them.
+    pub title_words: Option<Rect>,
+    pub title_wrap: Option<Rect>,
     pub artist_rect: Option<Rect>,
+    /// The artists' words in their cell.
+    pub artist_words: Option<Rect>,
     pub duration_rect: Option<Rect>,
     /// The actions column (`_contextColumn_`).
     pub actions_rect: Option<Rect>,
@@ -2776,6 +2781,8 @@ pub struct TrackRow {
     pub number: Option<usize>,
     /// The index column, where the number and its play button are drawn.
     pub number_rect: Option<Rect>,
+    /// The number's words in it.
+    pub number_words: Option<Rect>,
     /// Whether the song is in the collection, when known (the row's heart).
     pub saved: Option<bool>,
     /// The song is explicit (TIDAL's `explicit-badge` after the title).
@@ -7247,17 +7254,20 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
                 .attr("tabindex", "0")
                 .at(row.number_rect),
         );
+        // The span and the number are the number's words (TIDAL 2.47.0,
+        // measured); the play button's box is the column's.
+        let words = row.number_words.or(row.number_rect);
         out.push(
             el(index.clone(), Some(&column), "span")
                 .test("mt-index-col")
-                .at(row.number_rect),
+                .at(words),
         );
         out.push(
             el(cell("index-number"), Some(&index), "span")
                 .class("_indexNumber_de640b9")
                 .attr("data-test-is-playing", row.playing.to_string())
                 .text(number.to_string())
-                .at(row.number_rect),
+                .at(words),
         );
         out.push(
             el(overlay.clone(), Some(&index), "div")
@@ -7347,7 +7357,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
     out.push(
         el(title_wrap.clone(), Some(&title), "div")
             .modules(&["flexWrapper", "titleCell"])
-            .at(row.title_rect),
+            .at(row.title_wrap.or(row.title_rect)),
     );
     // The title's words sit in the span itself, not in a link (TIDAL
     // 2.46.0: `span._titleText_51cccae.table--inactive-title[data-id]
@@ -7367,7 +7377,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
             .attr("data-id", row.track_id.clone())
             .attr("title", row.title.clone())
             .text(row.title.clone())
-            .at(row.title_rect),
+            .at(row.title_words.or(row.title_rect)),
     );
     // An explicit song's badge follows the title in its wrapper (TIDAL
     // 2.46.0: `i._badge_57d1ccb._explicitBadge_b93510b[data-test=
@@ -7397,15 +7407,20 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
     out.push(
         el(artist_text.clone(), Some(&artist), "span")
             .class("_artistText_a1c7611")
-            .at(row.artist_rect),
+            .at(row.artist_words.or(row.artist_rect)),
     );
+    // A lone artist's link is the words' box.
+    let lone = (row.artists.len() == 1)
+        .then_some(row.artist_words)
+        .flatten();
     for (i, a) in row.artists.iter().enumerate() {
         out.push(
             el(format!("{artist}:{i}"), Some(&artist_text), "a")
                 .class("_item_39605ae _link_6a45a19")
                 .test("grid-item-detail-text-title-artist")
                 .attr("href", format!("/artist/{}", a.id))
-                .text(a.name.clone()),
+                .text(a.name.clone())
+                .at(lone),
         );
     }
     if let Some(album) = &row.album {
