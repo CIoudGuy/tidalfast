@@ -1833,7 +1833,7 @@
 			this.scrollIntoView({ block: center === false ? "nearest" : "center" });
 		}
 		focus() {
-			moveFocus(this, false);
+			if (focusable(this)) moveFocus(this, false);
 		}
 		blur() {
 			if (focused === this) moveFocus(null, false);
@@ -3108,6 +3108,9 @@
 	const moveFocus = (to, trusted) => {
 		const from = focused;
 		if (from === to) return;
+		// The overlay marks the focused element: the UI gives a field the
+		// script focused the keyboard.
+		markDirty();
 		const fev = (type, related) => {
 			const ev = new FocusEvent(type, { relatedTarget: related ?? null, bubbles: type === "focusin" || type === "focusout", composed: true, view: g });
 			if (trusted) Object.defineProperty(ev, "isTrusted", { value: true });
@@ -3126,6 +3129,24 @@
 		if (!to._userEdit) to._changeBase = to.value;
 		dispatch(to, fev("focus", from));
 		dispatch(to, fev("focusin", from));
+	};
+	// What a script's `focus()` can focus, as in Chromium (measured in TIDAL
+	// 2.47.0): a field or button that is not disabled, a link with an
+	// address, an element with a `tabindex` or editable content, while it
+	// is in the document and shown; a plain `<div>`, a hidden field and a
+	// disabled one stay as they are. TIDAL's own elements keep taking it
+	// (the mirror does not carry every `tabindex` TIDAL's markup has).
+	const focusable = (el) => {
+		if (el._hostKey !== undefined) return true;
+		if (!el.isConnected) return false;
+		const t = el.localName;
+		const control = /^(input|select|textarea|button)$/.test(t);
+		if (control && el.hasAttribute("disabled")) return false;
+		if (t === "input" && String(el.getAttribute("type")).toLowerCase() === "hidden") return false;
+		const ce = String(el.getAttribute("contenteditable") ?? "false").toLowerCase();
+		if (!(control || el.hasAttribute("tabindex") || ((t === "a" || t === "area") && el.hasAttribute("href")) || /^(iframe|summary)$/.test(t) || ce === "" || ce === "true" || ce === "plaintext-only")) return false;
+		for (let n = el; n instanceof Element; n = n.parentNode) if (String(L.css?.cascaded(n)?.props?.get("display") ?? "").trim() === "none") return false;
+		return true;
 	};
 	// See `handleEvent`'s "keystroke". `d`: the key's fields (none for text
 	// that came without a key, an input method's), `text` (what it types),
@@ -4189,7 +4210,7 @@
 	const eventFor = (type, data) => {
 		const d = data && typeof data === "object" ? data : {};
 		const noBubble = /^(mouseenter|mouseleave|pointerenter|pointerleave|focus|blur|scroll|resize|load|error)$/.test(type);
-		const init = { view: g, ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|focusin|focusout|input|change|select|selectionchange|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), composed: !/^(change|select)$/.test(type) };
+		const init = { view: g, ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|focusin|focusout|input|change|search|select|selectionchange|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), composed: !/^(change|select)$/.test(type) };
 		if (/^key/.test(type)) {
 			init.keyCode ??= keyCodeOf(init.key);
 			init.which ??= init.keyCode;
@@ -4431,6 +4452,7 @@
 		}
 		if (!(n instanceof Element) || SKIP.has(n.localName)) return null;
 		const v = { id: vidOf(n), tag: n.localName };
+		if (n === focused) v.focused = true;
 		shownNodes.set(n, v);
 		const attrs = [];
 		for (const k of n._attrs.keys()) if (k !== "style") attrs.push([k, n.getAttribute(k)]);

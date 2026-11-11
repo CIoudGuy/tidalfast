@@ -391,6 +391,10 @@ pub struct VNode {
     /// A range input's thumb as its `::-webkit-slider-thumb` rules style it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb: Option<Style>,
+    /// The page's focused element (`document.activeElement`): a field a
+    /// script focused takes the keyboard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focused: bool,
 }
 
 /// Where an injected element sits relative to its host anchor.

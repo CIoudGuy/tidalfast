@@ -7554,7 +7554,8 @@ const KEY_CANCELLERS: [&str; 7] = [
 /// each edit's `input` follows its own keys. Modifier keys send their own
 /// `keydown` and `keyup` when they go down and up. Returns the edit made
 /// (its `inputType` and `data`) and the `keyup`s, which go after the
-/// field's `input`.
+/// field's `input`. Escape in a search field is the edit `""`: the field
+/// clears its text, as Chromium's does.
 fn field_keys(
     ui: &egui::Ui,
     node: &VNode,
@@ -7575,6 +7576,7 @@ fn field_keys(
         });
     }
     let target = DomTarget::Node(node.id);
+    let search = !multiline && attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("search"));
     let listened = KEY_CANCELLERS
         .iter()
         .any(|k| node.listens.iter().any(|l| l == k) || plugin_dom::listens("", k));
@@ -7685,6 +7687,8 @@ fn field_keys(
                     }
                     if let Some(t) = input_type {
                         edited = Some((t, text.clone()));
+                    } else if search && *key == Key::Escape && !modifiers.any() {
+                        edited = Some(("", None));
                     }
                 }
                 i += if text.is_some() { 2 } else { 1 };
@@ -7755,6 +7759,17 @@ fn text_input(
 ) -> bool {
     let id = egui::Id::new(("luna-text", node.id));
     let field = egui::Id::new(("luna-field", node.id));
+    // A script's `focus()` gives the field the keyboard and its `blur()`
+    // takes it away (the overlay marks the page's focused element).
+    let marked = egui::Id::new(("luna-focused", node.id));
+    if ui.data(|d| d.get_temp::<bool>(marked)).unwrap_or(false) != node.focused {
+        ui.data_mut(|d| d.insert_temp(marked, node.focused));
+        if node.focused {
+            ui.memory_mut(|m| m.request_focus(field));
+        } else if ui.memory(|m| m.has_focus(field)) {
+            ui.memory_mut(|m| m.surrender_focus(field));
+        }
+    }
     // A focused field hears its keys before it acts on them.
     let (edited, ups) = if ui.memory(|m| m.has_focus(field)) {
         field_keys(ui, node, multiline)
@@ -7764,13 +7779,26 @@ fn text_input(
     let mut text = ui
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| node.value.clone().unwrap_or_default());
+    // Escape in a search field with text clears it (Chromium sends `input`
+    // and `search`).
+    let cleared = matches!(edited, Some(("", _))) && !text.is_empty();
+    if cleared {
+        text.clear();
+    }
     let mut edit = if multiline {
         // Tab leaves a text area, as in Chromium.
         egui::TextEdit::multiline(&mut text).lock_focus(false)
     } else {
         egui::TextEdit::singleline(&mut text).return_key(None)
     };
-    edit = edit.id(field);
+    // Escape leaves the focus in the field, as in Chromium (egui's would
+    // give it up).
+    edit = edit.id(field).event_filter(egui::EventFilter {
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        tab: false,
+        escape: true,
+    });
     if let Some(p) = attr(node, "placeholder") {
         edit = edit.hint_text(p);
     }
@@ -7822,7 +7850,14 @@ fn text_input(
         ui.data_mut(|d| d.insert_temp(told, true));
         plugin_dom::send(target.clone(), "focus", json!({}));
     }
-    if response.changed() {
+    if cleared {
+        plugin_dom::send(
+            target.clone(),
+            "input",
+            json!({ "value": "", "inputType": "", "data": null }),
+        );
+        plugin_dom::send(target.clone(), "search", json!({}));
+    } else if response.changed() {
         let (input_type, data) = edited.unwrap_or(("insertText", None));
         plugin_dom::send(
             target.clone(),
@@ -10247,6 +10282,112 @@ mod tests {
                 "keyup:a:",
                 "keystroke:b:insertText",
                 "keystroke:Enter:insertLineBreak",
+                "blur",
+            ],
+            "{events:?}"
+        );
+    }
+    /// A field a script focused (`focus()`, the overlay's mark) takes the
+    /// keyboard, and gives it up when the script blurs it. Escape leaves
+    /// the focus where it is, as in Chromium, and in a search field with
+    /// text clears it with an `input` and a `search`; in an empty one it
+    /// does nothing more (measured in TIDAL 2.47.0). The field took the
+    /// keyboard only from a click, and Escape took the focus away.
+    #[test]
+    fn a_script_focused_field_takes_the_keyboard_and_keeps_it_on_escape() {
+        let overlay = |version: u64, focused: bool| {
+            plugin_dom::test_overlay(Some(DomOverlay {
+                version,
+                injected: vec![Injected {
+                    anchor: "x".into(),
+                    position: Position::Append,
+                    nodes: vec![VNode {
+                        id: 9,
+                        tag: "input".into(),
+                        attrs: vec![("type".into(), "search".into())],
+                        value: Some("ab".into()),
+                        focused,
+                        ..VNode::default()
+                    }],
+                }],
+                ..DomOverlay::default()
+            }));
+        };
+        overlay(1, false);
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                inline(ui, "x", Position::Append);
+                plugin_dom::end_frame(ui.ctx());
+            });
+            out.textures_delta.clear();
+        };
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let id = egui::Id::new(("luna-field", 9u64));
+        let focus = || ctx.memory(|m| m.has_focus(id));
+        frame(Vec::new());
+        frame(Vec::new());
+        let before = focus();
+        plugin_dom::take_test_events();
+        overlay(2, true);
+        frame(Vec::new());
+        frame(Vec::new());
+        let took = focus();
+        plugin_dom::test_key_verdict(Some(false));
+        frame(vec![key(egui::Key::Escape, true)]);
+        frame(vec![key(egui::Key::Escape, false)]);
+        frame(Vec::new());
+        let kept = focus();
+        frame(vec![key(egui::Key::Escape, true)]);
+        frame(vec![key(egui::Key::Escape, false)]);
+        frame(Vec::new());
+        overlay(3, false);
+        frame(Vec::new());
+        frame(Vec::new());
+        let left = focus();
+        plugin_dom::test_key_verdict(None);
+        let events = plugin_dom::take_test_events();
+        plugin_dom::test_overlay(None);
+        let mine: Vec<String> = events
+            .iter()
+            .filter(|e| e.target == DomTarget::Node(9))
+            .map(|e| match e.kind.as_str() {
+                "keystroke" | "keyup" => {
+                    format!("{}:{}", e.kind, e.data["key"].as_str().unwrap_or(""))
+                }
+                "input" => format!(
+                    "input:{}:{}",
+                    e.data["value"].as_str().unwrap_or("-"),
+                    e.data["inputType"].as_str().unwrap_or("-")
+                ),
+                other => other.to_string(),
+            })
+            .collect();
+        assert_eq!(
+            (before, took, kept, left),
+            (false, true, true, false),
+            "{mine:?}"
+        );
+        assert_eq!(
+            mine,
+            [
+                "focus",
+                "keystroke:Escape",
+                "input::",
+                "search",
+                "keyup:Escape",
+                "keystroke:Escape",
+                "keyup:Escape",
                 "blur",
             ],
             "{events:?}"
