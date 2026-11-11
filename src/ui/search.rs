@@ -804,6 +804,12 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
     let line_rect = |y: f32| Rect::from_min_size(pos2(left, y), vec2(width, 20.0));
     let title_rect = line_rect(y);
     let mut detail_rect = None;
+    // The detail line's words: all, the kind's, the dot's, the names' and
+    // each name's.
+    let mut detail_words = None;
+    let mut kind_rect = None;
+    let mut dot_rect = None;
+    let mut name_rects = Vec::new();
     let mut meta_rect = None;
     let mut meta_words = None;
     // The title's words, and the words with their badges.
@@ -864,24 +870,27 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         } else {
             "kind-words"
         };
-        theme::text(&mut child, say(kind_part, kind), font.clone(), secondary);
-        theme::text(&mut child, "  ·  ", font.clone(), secondary);
+        kind_rect =
+            Some(theme::text(&mut child, say(kind_part, kind), font.clone(), secondary).rect);
+        dot_rect = Some(theme::text(&mut child, "  ·  ", font.clone(), secondary).rect);
         for (position, (name, page)) in row.names.iter().enumerate() {
             if position > 0 {
                 theme::text(&mut child, ", ", font.clone(), secondary);
             }
             let name = say(&format!("name:{position}"), name);
-            match page {
+            let drawn = match page {
                 Some(page) => {
-                    if theme::link(&mut child, name, font.clone(), secondary).clicked() {
+                    let link = theme::link(&mut child, name, font.clone(), secondary);
+                    if link.clicked() {
                         app.actions.push(Action::Open(page.clone()));
                     }
+                    link.rect
                 }
-                None => {
-                    theme::text(&mut child, &name, font.clone(), secondary);
-                }
-            }
+                None => theme::text(&mut child, &name, font.clone(), secondary).rect,
+            };
+            name_rects.push(drawn);
         }
+        detail_words = Some(child.min_rect());
         y += 28.0;
     }
     if let Some(meta) = &row.meta {
@@ -925,6 +934,15 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         };
         hit.title_words = words(title_words);
         hit.title_box = words(title_box);
+        hit.detail_words = detail_words.and_then(words);
+        hit.kind_rect = kind_rect.and_then(words);
+        hit.dot_rect = dot_rect.and_then(words);
+        hit.names_rect = name_rects
+            .iter()
+            .copied()
+            .reduce(Rect::union)
+            .and_then(words);
+        hit.name_rects = name_rects.into_iter().map(words).collect();
         super::plugin_dom::search_hit(hit);
     }
     if response.clicked() {
@@ -992,6 +1010,7 @@ fn hit_of(
         meta_words: None,
         title_words: None,
         title_box: None,
+        ..Default::default()
     }
 }
 

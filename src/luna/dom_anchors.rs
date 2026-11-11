@@ -2604,6 +2604,13 @@ pub struct SearchHit {
     /// link's box).
     pub title_words: Option<Rect>,
     pub title_box: Option<Rect>,
+    /// The line's words as drawn: all of them, the kind's, the dot's, the
+    /// names' and each name's.
+    pub detail_words: Option<Rect>,
+    pub kind_rect: Option<Rect>,
+    pub dot_rect: Option<Rect>,
+    pub names_rect: Option<Rect>,
+    pub name_rects: Vec<Option<Rect>>,
 }
 
 /// An artist's pinned header: boxes only while it shows (TIDAL keeps it in
@@ -6786,20 +6793,26 @@ fn search_hit_detail(out: &mut Vec<HostNode>, hit: &SearchHit) {
         el(part("description"), Some(parent), "span")
             .class("wave-text-description-demi")
             .class("_descriptionText_f6de630")
-            .at(hit.detail_rect)
+            .at(hit.detail_words.or(hit.detail_rect))
     };
+    let name_rect = |i: usize| hit.name_rects.get(i).copied().flatten();
     if hit.kind == "playlist" {
         out.push(grid.text(hit.kind_words.clone().unwrap_or_default()));
-        out.push(el(part("dot"), Some(&part("kind")), "span").text("·"));
-        out.push(description(&part("kind")));
-        out.push(el(part("names"), Some(&part("description")), "span"));
+        out.push(
+            el(part("dot"), Some(&part("kind")), "span")
+                .text("·")
+                .at(hit.dot_rect),
+        );
+        out.push(description(&part("kind")).at(hit.names_rect));
+        out.push(el(part("names"), Some(&part("description")), "span").at(hit.names_rect));
         if let Some((name, _)) = hit.names.first() {
             out.push(
                 el(part("name:0"), Some(&part("names")), "span")
                     .class("playlist-creator")
                     .class("_artistCreatorText_b699bdf")
                     .test("playlist-creator-text")
-                    .text(name.clone()),
+                    .text(name.clone())
+                    .at(name_rect(0)),
             );
         }
         return;
@@ -6816,17 +6829,26 @@ fn search_hit_detail(out: &mut Vec<HostNode>, hit: &SearchHit) {
             el(part("detail"), Some(&parent), "div")
                 .class("detailHighlightCell")
                 .class("_detailContainer_bdc1262")
-                .at(hit.detail_rect),
+                .at(hit.detail_words.or(hit.detail_rect)),
         );
         parent = part("detail");
         out.push(
             el(part("kind-words"), Some(&parent), "span")
-                .text(hit.kind_words.clone().unwrap_or_default()),
+                .text(hit.kind_words.clone().unwrap_or_default())
+                .at(hit.kind_rect),
         );
-        out.push(el(part("dot"), Some(&parent), "span").text("·"));
+        out.push(
+            el(part("dot"), Some(&parent), "span")
+                .text("·")
+                .at(hit.dot_rect),
+        );
     }
-    out.push(el(part("names"), Some(&parent), "span"));
-    out.push(el(part("names-link"), Some(&part("names")), "span").class("artist-link"));
+    out.push(el(part("names"), Some(&parent), "span").at(hit.names_rect));
+    out.push(
+        el(part("names-link"), Some(&part("names")), "span")
+            .class("artist-link")
+            .at(hit.names_rect),
+    );
     for (i, (name, href)) in hit.names.iter().enumerate() {
         let mut link = el(part(&format!("name:{i}")), Some(&part("names-link")), "a")
             .class("_item_39605ae")
@@ -6834,7 +6856,8 @@ fn search_hit_detail(out: &mut Vec<HostNode>, hit: &SearchHit) {
             .test("grid-item-detail-text-title-artist")
             .attr("aria-label", name.clone())
             .attr("title", name.clone())
-            .text(name.clone());
+            .text(name.clone())
+            .at(name_rect(i));
         if let Some(href) = href {
             link = link.attr("href", href.clone());
         }
@@ -9621,6 +9644,46 @@ mod tests {
             tree.nodes
                 .iter()
                 .all(|n| n.parent.as_deref() != Some(title.key.as_str()))
+        );
+    }
+
+    /// A search hit's detail line holds each of its words in a leaf at
+    /// the words' box: the kind, the dot and each artist's link
+    /// (`div._detailContainer_ > span, span, span > span.artist-link > a`),
+    /// the container as wide as the words.
+    #[test]
+    fn search_hit_detail_words_have_their_boxes() {
+        let mut frame = sample_frame();
+        let page = frame.page.as_mut().unwrap();
+        page.search_hits = vec![SearchHit {
+            index: 0,
+            id: "9".into(),
+            kind: "album",
+            rect: Some([276.0, 200.0, 1288.0, 80.0]),
+            title: "NF".into(),
+            kind_words: Some("Album".into()),
+            names: vec![("NF".into(), Some("/artist/1".into()))],
+            detail_rect: Some([364.0, 228.0, 1140.0, 20.0]),
+            detail_words: Some([364.0, 228.0, 77.0, 20.0]),
+            kind_rect: Some([364.0, 228.0, 42.0, 20.0]),
+            dot_rect: Some([406.0, 228.0, 17.0, 20.0]),
+            names_rect: Some([423.0, 228.0, 18.0, 20.0]),
+            name_rects: vec![Some([423.0, 228.0, 18.0, 20.0])],
+            ..SearchHit::default()
+        }];
+        let tree = build(&frame);
+        let part = |name: &str| find(&tree, &keys::search_hit_part(0, name));
+        assert_eq!(part("detail").rect, Some([364.0, 228.0, 77.0, 20.0]));
+        assert_eq!(part("description").rect, Some([364.0, 228.0, 77.0, 20.0]));
+        assert_eq!(part("kind").rect, Some([364.0, 228.0, 1140.0, 20.0]));
+        assert_eq!(part("kind-words").rect, Some([364.0, 228.0, 42.0, 20.0]));
+        assert_eq!(part("dot").rect, Some([406.0, 228.0, 17.0, 20.0]));
+        assert_eq!(part("names-link").rect, Some([423.0, 228.0, 18.0, 20.0]));
+        let name = part("name:0");
+        assert_eq!(name.rect, Some([423.0, 228.0, 18.0, 20.0]));
+        assert_eq!(
+            name.parent.as_deref(),
+            Some(keys::search_hit_part(0, "names-link").as_str())
         );
     }
 
