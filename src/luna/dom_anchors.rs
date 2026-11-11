@@ -2914,6 +2914,9 @@ pub struct TrackRow {
     /// The artists' words in their cell, and each artist's link.
     pub artist_words: Option<Rect>,
     pub artist_links: Vec<Option<Rect>>,
+    /// The album cell and its link's words, as drawn.
+    pub album_rect: Option<Rect>,
+    pub album_words: Option<Rect>,
     pub duration_rect: Option<Rect>,
     /// The duration's words in its cell.
     pub duration_words: Option<Rect>,
@@ -7378,10 +7381,15 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
         out.push(link(format!("{artist}:{i}"), &artist_text, a));
     }
     if let Some(album) = &row.album {
-        out.push(el(cell("album"), Some(&key), "td").class("_albumColumn_06244a0"));
+        out.push(
+            el(cell("album"), Some(&key), "td")
+                .class("_albumColumn_06244a0")
+                .at(row.album_rect),
+        );
         out.push(
             el(cell("album-text"), Some(&cell("album")), "span")
-                .class("wave-text-description-medium"),
+                .class("wave-text-description-medium")
+                .at(row.album_words),
         );
         out.push(
             el(cell("album-link"), Some(&cell("album-text")), "a")
@@ -7390,7 +7398,8 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
                 .attr("aria-label", album.name.clone())
                 .attr("title", album.name.clone())
                 .attr("href", format!("/album/{}", album.id))
-                .text(album.name.clone()),
+                .text(album.name.clone())
+                .at(row.album_words),
         );
     }
     out.push(
@@ -7705,14 +7714,16 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
                 .modules(&["albumColumn"])
                 .attr("id", format!("albumText-{}", row.index))
                 .test("track-row-album")
-                .attr("role", "cell"),
+                .attr("role", "cell")
+                .at(row.album_rect),
         );
         out.push(
             el(cell("album-link"), Some(&cell("album")), "a")
                 .test("table-cell-album")
                 .class("_albumText_ddf6a0e _link_6a45a19")
                 .attr("href", format!("/album/{}", album.id))
-                .text(album.name.clone()),
+                .text(album.name.clone())
+                .at(row.album_words),
         );
     }
     // A playlist's Added by and Date added cells, between the album and the
@@ -9830,6 +9841,24 @@ mod tests {
         let label = find(&tree, &format!("{}:label", keys::menu_item(0)));
         assert_eq!(label.rect, row.rect);
         assert!(label.rect.is_some());
+    }
+
+    /// A song row's album cell has its box and its link the words' box:
+    /// TIDAL 2.47.0's `div._albumColumn_907bff3[track-row-album] >
+    /// a._albumText_ddf6a0e` (148 x 48 round a 99 x 20 link).
+    #[test]
+    fn song_rows_album_cell_and_link_have_their_boxes() {
+        let mut frame = sample_frame();
+        let row = &mut frame.lists[0].rows[0];
+        row.album_rect = Some([786.0, 300.0, 115.0, 48.0]);
+        row.album_words = Some([786.0, 314.0, 99.0, 20.0]);
+        let list = frame.lists[0].id.clone();
+        let tree = build(&frame);
+        let cell = find(&tree, &keys::row_cell(&list, 0, "album"));
+        assert_eq!(cell.rect, Some([786.0, 300.0, 115.0, 48.0]));
+        let link = find(&tree, &keys::row_cell(&list, 0, "album-link"));
+        assert_eq!(link.rect, Some([786.0, 314.0, 99.0, 20.0]));
+        assert_eq!(link.text.as_deref(), Some("Album"));
     }
 
     #[test]

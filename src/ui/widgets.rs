@@ -3863,12 +3863,21 @@ fn tidal_row_cells(
                     row.index,
                     "album-link",
                 ));
-            if !hidden
-                && theme::link(&mut child, name, text_font.clone(), album_color).clicked()
-                && !album.id.is_empty()
-            {
-                app.actions
-                    .push(Action::Open(Page::Album(album.id.clone())));
+            if !hidden {
+                let link = theme::link(&mut child, name, text_font.clone(), album_color);
+                if link.clicked() && !album.id.is_empty() {
+                    app.actions
+                        .push(Action::Open(Page::Album(album.id.clone())));
+                }
+                // The cell and its link's words, TIDAL's `div._albumColumn_
+                // > a._albumText_`.
+                if super::plugin_dom::on() {
+                    let list = super::plugin_dom::list_id(row.context);
+                    super::plugin_dom::row_note(list, row.index, |r| {
+                        r.album_rect = super::plugin_dom::rect(album_rect);
+                        r.album_words = super::plugin_dom::rect(link.rect);
+                    });
+                }
             }
         }
         x += cols.album;
