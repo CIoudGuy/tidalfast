@@ -122,13 +122,15 @@ fn rules_for_tidals_icons_reach_the_navigation_rows_icons() {
 /// A relative font size is of the parent's, so nested ones compound: the
 /// cotton candy family's `font-size: 91%` on the bar's time and on its
 /// wrapper makes TIDAL 2.46.0's time 91 % of 91 % of 14 (11.6 px).
-/// Tidalfast took each against 14, so the time stayed 12.7.
+/// Tidalfast took each against 14, so the time stayed 12.7. (TIDAL
+/// 2.47.0 sizes the wrapper by two classes, which a one-class size loses
+/// to: `!important` here, so both take it.)
 #[test]
 fn nested_relative_font_sizes_compound() {
     use crate::ui::plugin_dom as pd;
     use dom_anchors::keys::{CURRENT_TIME, CURRENT_TIME_WRAP};
     let css = r#"/* {"name": "Small times"} */
-[class*="_scrubberTime"] { font-size: 50%; }
+[class*="_scrubberTime"] { font-size: 50% !important; }
 "#;
     let o = overlay_for("small-times.css", css, CURRENT_TIME);
     pd::test_overlay(Some((*o).clone()));

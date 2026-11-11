@@ -1331,9 +1331,18 @@
 	// shorthand also sets its width and style, which TIDAL's colour rule
 	// does not decide: it is left to compete as it is).
 	const BORDER_COLORS = new Set(["border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color"]);
+	// A side's or a corner's declaration against the fact for all four:
+	// TIDAL's winner on each of them is at least that strong.
+	const FACT_OF = new Map();
+	for (const [fact, parts] of [
+		["padding", ["padding", "padding-top", "padding-right", "padding-bottom", "padding-left"]],
+		["margin", ["margin", "margin-top", "margin-right", "margin-bottom", "margin-left"]],
+		["border-radius", ["border-radius", "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]],
+	])
+		for (const x of parts) FACT_OF.set(x, fact);
 	const loses = (rules, d, spec) => {
 		if (rules === NO_RULES) return null;
-		const prop = d.name === "background" ? "background-color" : BORDER_COLORS.has(d.name) ? "border-color" : d.name;
+		const prop = d.name === "background" ? "background-color" : BORDER_COLORS.has(d.name) ? "border-color" : (FACT_OF.get(d.name) ?? d.name);
 		const f = rules.get(prop);
 		if (!f || f.none) return null;
 		const ahead = D.sel.cmpSpec(spec, f.spec) >= 0;

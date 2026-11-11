@@ -511,7 +511,7 @@ fn the_playing_playlists_name_takes_the_themes_name_colour() {
     );
     assert_eq!(
         name_colour(
-            r#"/* {"name": "White"} */ ._marketText_1lyag_1 { font-size: 15px; } ._textWhite_1lyag_319 { color: rgb(9, 0, 26); }"#,
+            r#"/* {"name": "White"} */ ._marketText_1lyag_1 { font-size: 15px !important; } ._textWhite_1lyag_319 { color: rgb(9, 0, 26); }"#,
             "playing-white.css",
         ),
         None,
@@ -1089,7 +1089,7 @@ fn an_older_sidebar_item_class_misses_the_navigation_rows() {
     use dom_anchors::keys::sidebar_item_label;
     let css = r#"/* {"name": "Old rows"} */
 [class^="_sidebarItem"] > span { color: rgb(128, 128, 128); }
-[class^="_marketText_"] { font-size: 15px; }
+[class^="_marketText_"] { font-size: 15px !important; }
 "#;
     let label = sidebar_item_label("sidebar-music");
     let (luna, o) = overlay_with(
@@ -1148,7 +1148,7 @@ fn a_rule_for_links_reaches_the_library_rows() {
     use crate::ui::plugin_dom as pd;
     let css = r#"/* {"name": "No link fills"} */
 a, button { background: none !important; }
-._title_8b245d1 { font-size: 15px; }
+._title_8b245d1 { font-size: 15px !important; }
 "#;
     let mut frame = dom_anchors::sample_frame();
     frame

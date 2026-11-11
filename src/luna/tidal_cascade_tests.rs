@@ -309,3 +309,47 @@ fn a_rows_colour_reaches_its_label_through_tidals_inherit() {
     );
     assert_eq!(color_at(&o, &sidebar_item_label("sidebar-music")), None);
 }
+
+/// TIDAL's sheet sizes the player bar's artist line's words by two
+/// classes and pads it by one (TIDAL 2.47.0, measured): a theme's
+/// `font-size` by one of its classes and its `padding` by the tag lose
+/// there, as `padding-left` alone does (TIDAL's rule holds on each side);
+/// as heavy a rule or `!important` wins. Tidalfast gave the line the
+/// lighter rules' size and padding.
+#[test]
+fn a_lighter_size_and_padding_lose_to_tidals() {
+    use dom_anchors::keys::ARTIST;
+    let look = |o: &DomOverlay| {
+        o.hosts
+            .get(ARTIST)
+            .map(|h| {
+                (
+                    h.style.font_size.clone(),
+                    h.style.padding.clone().or(h.style.padding_left.clone()),
+                )
+            })
+            .unwrap_or_default()
+    };
+    let ours = (Some("19px".to_string()), Some("5px".to_string()));
+    for (name, rules, want) in [
+        (
+            "light.css",
+            "._artist_20c7124 { font-size: 19px; } span { padding: 5px; }",
+            (None, None),
+        ),
+        ("side.css", "span { padding-left: 5px; }", (None, None)),
+        (
+            "heavy.css",
+            "._artist_20c7124._text20_1lyag_291 { font-size: 19px; } ._artist_20c7124 { padding: 5px; }",
+            ours.clone(),
+        ),
+        (
+            "important.css",
+            "._artist_20c7124 { font-size: 19px !important; } span { padding: 5px !important; }",
+            ours.clone(),
+        ),
+    ] {
+        let o = overlay_of(name, rules);
+        assert_eq!(look(&o), want, "{name}");
+    }
+}

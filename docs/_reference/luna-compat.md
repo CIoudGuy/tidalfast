@@ -482,7 +482,11 @@ carry TIDAL's stylesheet. `src/luna/js/tidal_cascade.js` holds what the
 cascade needs of it, generated from TIDAL's pages: for each name an
 anchor carries (its tag, and an exact class, a module class whatever its
 hash, a `data-test` or an id, each with the tag) and each of `color`, `background-color`,
-`border-color`, `opacity`, `font-weight` and `display`, the lowest
+`border-color`, `opacity`, `font-weight`, `display`, `border-radius`,
+`box-shadow`, `font-size`, `letter-spacing`, `padding`, `margin`, `width`,
+`height`, `transform`, `filter` and `visibility` (for `padding`, `margin`
+and `border-radius` the lowest over all four sides or corners, so a side's
+declaration is weighed against it too), the lowest
 specificity (and importance) of TIDAL's winning declaration on every
 element with that name, and whether that declaration is `inherit`
 (for `color`, also `n` where no element of that name had a colour of its
@@ -4362,6 +4366,19 @@ Tested on Windows only (unit tests and the probe walk in a demo window).
   in TIDAL (the open page's row keeps TIDAL's). The specificity probe:
   50715 -> 50750 of 51190 by token, 47976 -> 47998 of 48520 by exact
   element kind. Test: `a_rows_colour_reaches_its_label_through_tidals_inherit`.
+- **TIDAL's own rules for sizes, spacing and effects.** The facts now
+  cover `border-radius`, `box-shadow`, `font-size`, `letter-spacing`,
+  `padding`, `margin`, `width`, `height`, `transform`, `filter` and
+  `visibility` too: a theme's lighter `font-size` for a word TIDAL sizes
+  by two classes (checked in TIDAL: `._title_8b245d1 { font-size: 15px }`
+  leaves a card title at 14 px) no longer applies. The probe for those
+  properties: 99656 -> 103575 of 111096 (font-size 91.9 -> 99.1 %,
+  letter-spacing 93.9 -> 99.4 %, padding 89.3 -> 94.3 %, margin
+  92.3 -> 97.9 %, width 75.4 -> 85.5 %, height 74.2 -> 82.3 %,
+  border-radius 97.5 -> 98.0 %; box-shadow, transform, filter and
+  visibility were 98.5 % or more). Four older tests sized words by one
+  class to wait for a theme; they use `!important` now. Test:
+  `a_lighter_size_and_padding_lose_to_tidals`.
 - **What TIDAL draws in its own `::before` and `::after`, by name.** See
   "TIDAL's own boxes" under "TIDAL's own rules": the player bar's
   frosted fill and the shade above it, the artwork frames' inset line,
