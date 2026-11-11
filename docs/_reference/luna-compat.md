@@ -484,13 +484,19 @@ anchor carries (its tag, and an exact class, a module class whatever its
 hash, a `data-test` or an id, each with the tag) and each of `color`, `background-color`,
 `border-color`, `opacity`, `font-weight` and `display`, the lowest
 specificity (and importance) of TIDAL's winning declaration on every
-element with that name, and whether that declaration is `inherit`. A
+element with that name, and whether that declaration is `inherit`
+(for `color`, also `n` where no element of that name had a colour of its
+own: it shows what it inherits). A
 theme's or plugin's declaration that ranks below the strongest of an
 element's facts is left out (TIDAL's value stands, which Tidalfast draws),
 or becomes `inherit`; a losing `background` keeps only its image. A name
 with no fact (some element of that name had no rule of TIDAL's for the
-property) leaves the theme's declaration as it is. No theme and no plugin
-CSS: nothing of it applies.
+property) leaves the theme's declaration as it is. An element no theme
+colour reaches by a rule of its own, with `n` or `inherit` for `color`,
+is given the colour it inherits from a theme's rule further out, for the
+painter, which colours words by their element's own style; an element
+TIDAL colours itself stops that colour for what is inside it. No theme
+and no plugin CSS: nothing of it applies.
 
 Regenerating for a new TIDAL version: run TIDAL (without plugins or a
 theme), visit the same twelve views as the parity checker (home, an
@@ -4331,6 +4337,22 @@ while a menu is open: Tidalfast has no place for in-flow inline content
 above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
+
+### Round 71 (TIDAL's own rules, stage 3, 2026-11-11)
+
+Tested on Windows only (unit tests and the probe walk in a demo window).
+
+- **A theme's colour reaches the words that inherit it, as in TIDAL.**
+  TIDAL 2.47.0 gives 77 % of its elements no colour of their own (45 % of
+  its text elements: most `span`s and links, table cells, track times),
+  so a theme's colour on a box shows on the words inside it. The facts
+  mark those names (`n`); such an element now carries the colour it
+  inherits, and one TIDAL colours itself (a card's title text) keeps
+  TIDAL's colour for what is inside it. A probe colouring every text tag
+  (with and without `!important`) agreed with TIDAL on 1125 -> 1227 and
+  1116 -> 1220 of 1308 classes; the specificity probe by exact element
+  kind 47972 -> 47976 of 48520. An icon's parts are left to the painter's
+  own `fill` and `color` rules. Test: `an_inherited_colour_stops_at_tidals_own`.
 
 ### Round 70 (TIDAL's module classes matched exactly, 2026-11-11)
 

@@ -258,3 +258,24 @@ fn an_older_builds_hash_matches_nothing_and_an_unknown_one_still_does() {
     );
     assert_eq!(color_at(&o, ARTIST), probe);
 }
+
+/// TIDAL gives the player bar's title box (`div._titleContainer_` holding
+/// the title link) no colour of its own and the artist line its own by two
+/// classes (TIDAL 2.47.0, measured): a theme's colour on `#footerPlayer`
+/// shows on the title box's words, and the artist's links, which inherit,
+/// show TIDAL's artist colour, not the theme's from further out.
+/// Tidalfast's painter colours words by their element's own style, so the
+/// inherited colour is said on the element. Tidalfast left the title box
+/// without it and gave an `inherit` under the artist line the theme's
+/// colour.
+#[test]
+fn an_inherited_colour_stops_at_tidals_own() {
+    use dom_anchors::keys::{ARTIST, TITLE};
+    let o = overlay_of(
+        "inherit.css",
+        "#footerPlayer { color: rgb(1, 2, 3); } [data-test=\"grid-item-detail-text-title-artist\"] { color: inherit; }",
+    );
+    assert_eq!(color_at(&o, TITLE), Some("rgb(1, 2, 3)".to_string()));
+    assert_eq!(color_at(&o, ARTIST), None);
+    assert_eq!(color_at(&o, &format!("{ARTIST}:0")), None);
+}

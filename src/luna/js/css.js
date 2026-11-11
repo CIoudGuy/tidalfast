@@ -1269,6 +1269,8 @@
 		for (const [name, row] of Object.entries(CASCADE.names)) {
 			const facts = [];
 			row.split(",").forEach((cell, i) => {
+				// `n`: no element of that name has a colour of its own.
+				if (cell === "n") return facts.push({ prop: props[i], none: true });
 				const m = /^(\d+)\.(\d+)\.(\d+)(!?)(i?)$/.exec(cell);
 				if (m) facts.push({ prop: props[i], spec: [+m[1], +m[2], +m[3]], imp: m[4] === "!", inherit: m[5] === "i" });
 			});
@@ -1278,6 +1280,8 @@
 	};
 	// The strongest of each property's facts an element's names give: each
 	// holds for every element with that name, so the strongest holds too.
+	// A name with no colour of its own says nothing against another name's
+	// rule: it stands only where no name gives one.
 	const tidalMemo = new Map();
 	const NO_RULES = new Map();
 	const rank = (f) => (f.imp ? 1e9 : 0) + f.spec[0] * 1e6 + f.spec[1] * 1e3 + f.spec[2];
@@ -1300,7 +1304,7 @@
 			out ??= new Map();
 			for (const f of facts) {
 				const had = out.get(f.prop);
-				if (!had || rank(f) > rank(had)) out.set(f.prop, f);
+				if (!had || (had.none && !f.none) || (!f.none && rank(f) > rank(had))) out.set(f.prop, f);
 			}
 		};
 		take(tag);
@@ -1329,7 +1333,7 @@
 		if (rules === NO_RULES) return null;
 		const prop = d.name === "background" ? "background-color" : BORDER_COLORS.has(d.name) ? "border-color" : d.name;
 		const f = rules.get(prop);
-		if (!f) return null;
+		if (!f || f.none) return null;
 		const ahead = D.sel.cmpSpec(spec, f.spec) >= 0;
 		const wins = f.imp ? d.important && ahead : d.important || ahead;
 		if (wins) return null;
@@ -2171,9 +2175,30 @@
 	// Same declarations, variables and inherited style as last time: the
 	// same result, and the same objects, so the children's cache holds too.
 	// Only what changed is resolved again.
+	// An element no theme colour reaches by a rule of its own shows what it
+	// inherits where TIDAL gives it no colour either (`n` or `inherit` in
+	// `tidal_cascade.js`): a theme's colour on an element round it, so it
+	// is said here for the painter, which colours words by their element's
+	// own style. Where TIDAL colours the element itself (or a stand-in's
+	// `revert` keeps TIDAL's look), what is inside inherits that, not a
+	// theme's colour from further out. A name with no fact says neither.
+	// An icon's parts are left as they are: the painter colours a glyph by
+	// its own and its `svg`'s `fill`, then `color`.
+	const inSvg = (el) => {
+		for (let x = el; x; x = x.parentElement) if (x.localName === "svg") return true;
+		return false;
+	};
+	const inkOf = (el, decls, st, parentStyle) => {
+		if (st?.color !== undefined) return 0;
+		if (decls && /^\s*revert(-layer)?\s*$/i.test(String(decls.get("color") ?? ""))) return -1;
+		const f = tidalRulesOf(el).get("color");
+		if (!f) return 0;
+		if (f.none || f.inherit) return parentStyle?.color !== undefined && !inSvg(el) ? 1 : 0;
+		return -1;
+	};
 	const resolved = (el, decls, vars, parentStyle) => {
 		const cc = el._cc;
-		if (cc && cc.decls === decls && cc.vars === vars && cc.parent === parentStyle) return cc;
+		if (cc && cc.decls === decls && cc.vars === vars && cc.parent === parentStyle && cc.cls === el._attrs?.get("class")) return cc;
 		let myVars = vars;
 		if (decls) {
 			let own = null;
@@ -2184,9 +2209,15 @@
 				}
 			if (own) myVars = own;
 		}
-		const st = decls ? toStyle(decls, myVars, parentStyle) : null;
-		const inh = st ? { ...(parentStyle ?? {}), ...pickInherited(st) } : parentStyle;
-		return (el._cc = { decls, vars, parent: parentStyle, myVars, st, inh });
+		let st = decls ? toStyle(decls, myVars, parentStyle) : null;
+		let inh = st ? { ...(parentStyle ?? {}), ...pickInherited(st) } : parentStyle;
+		const ink = inkOf(el, decls, st, parentStyle);
+		if (ink > 0) st = { ...(st ?? {}), color: parentStyle.color };
+		else if (ink < 0 && inh?.color !== undefined) {
+			inh = { ...inh };
+			delete inh.color;
+		}
+		return (el._cc = { decls, vars, parent: parentStyle, cls: el._attrs?.get("class"), myVars, st, inh });
 	};
 	// The last `compute`'s index and what `restyle` keeps up to date in it.
 	let computed = null;
