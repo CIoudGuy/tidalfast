@@ -72,6 +72,14 @@ pub mod keys {
     pub const MAIN_CONTENT: &str = "main-content";
     pub const PAGE: &str = "page";
     pub const PAGE_TITLE: &str = "page-title";
+    /// The settings page's header with its title, its row of tabs and the
+    /// open tab's box ([`super::settings_nodes`]); the tabs are
+    /// `settings:tab:<n>`, the sections `settings:section:<n>` and their
+    /// rows `settings:row:<section>:<n>`.
+    pub const SETTINGS_HEADER: &str = "settings:header";
+    pub const SETTINGS_TITLE: &str = "settings:title";
+    pub const SETTINGS_TABS: &str = "settings:tabs";
+    pub const SETTINGS_PANEL: &str = "settings:panel";
     /// Home's own header and title (TIDAL 2.46.0: `div._pageHeader_1d2b3ad >
     /// h1._title_2d8da11`, "Home", before its feed in the main content; its
     /// CSS shows it only in a window up to 576 points wide).
@@ -972,6 +980,15 @@ pub mod keys {
         format!("contextmenu:{index}")
     }
     /// `confirm-modal:button:<index>`
+    pub fn settings_tab(index: usize) -> String {
+        format!("settings:tab:{index}")
+    }
+    pub fn settings_section(index: usize) -> String {
+        format!("settings:section:{index}")
+    }
+    pub fn settings_row_key(section: usize, index: usize) -> String {
+        format!("settings:row:{section}:{index}")
+    }
     pub fn modal_button(index: usize) -> String {
         format!("confirm-modal:button:{index}")
     }
@@ -2185,6 +2202,185 @@ pub struct Page {
     pub cloud_pills: Vec<(usize, Option<Rect>)>,
     /// Home's vibe tabs, as drawn.
     pub vibe_tabs: Vec<VibeTab>,
+    /// The settings page, as drawn.
+    pub settings: Option<SettingsPage>,
+}
+
+/// Tidalfast's settings page as drawn, which the tree marks up as TIDAL
+/// 2.47.0's (captured): `div[data-test=settings-page]._container_9884061 >
+/// div._header_385c52d > h1`, the tabs' `div._container_f0930d0 >
+/// a[data-test=settings-tab--NAME]._tab_8819e3e._link_6a45a19 > span`, and
+/// the open tab's `div[data-test=settings-page-NAME]` with its sections.
+/// Tidalfast's rows are its own; each takes TIDAL's row markup for its kind.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsPage {
+    /// The settings column.
+    pub column: Option<Rect>,
+    /// The title's words and box.
+    pub title: Option<(String, Option<Rect>)>,
+    /// The row of tabs (the filter field sits at its right).
+    pub tab_row: Option<Rect>,
+    pub tabs: Vec<SettingsTab>,
+    /// The open tab's name (`general`, `account`, ...).
+    pub panel: &'static str,
+    pub sections: Vec<SettingsSection>,
+    /// A row is being drawn: what its control draws is noted in it.
+    pub open_row: bool,
+}
+
+/// A settings tab: its name, words, box, the words' box, and whether it is
+/// the open one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsTab {
+    pub name: &'static str,
+    pub words: String,
+    pub rect: Option<Rect>,
+    pub words_rect: Option<Rect>,
+    pub active: bool,
+}
+
+/// A settings section: its heading (none over a card drawn on its own),
+/// its card and the card's rows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsSection {
+    pub heading: Option<(String, Option<Rect>)>,
+    pub card: Option<Rect>,
+    /// The card has been started (its rows go in this section).
+    pub carded: bool,
+    /// TIDAL wraps the section in `div._sectionScrollTarget_5939b6e` (its
+    /// Playback section, which a link scrolls to).
+    pub scroll_target: bool,
+    pub rows: Vec<SettingsRow>,
+}
+
+/// A row in a settings card, as drawn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsRow {
+    /// The row's box: the card's width, between the lines round it.
+    pub rect: Option<Rect>,
+    pub title: Option<(String, Option<Rect>)>,
+    pub description: Option<(String, Option<Rect>)>,
+    /// The `data-test` of TIDAL's same setting, where TIDAL has it.
+    pub test: Option<&'static str>,
+    pub controls: Vec<SettingsControl>,
+}
+
+/// What a settings row's control is, where the UI says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsControlKind {
+    /// A switch, on or off.
+    Switch(bool),
+    /// An audio quality choice (the whole row): selected, and TIDAL's
+    /// level (`Low`, `High`, `Max`).
+    Radio(bool, &'static str),
+    /// A dropdown.
+    Select,
+    /// One of a picker's choices: selected, and its name.
+    Option(bool, &'static str),
+}
+
+/// A settings row's control: its kind, box, the box of its glyph (a
+/// dropdown's chevron, a choice's swatch) and its words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsControl {
+    pub kind: SettingsControlKind,
+    pub rect: Option<Rect>,
+    pub glyph: Option<Rect>,
+    pub words: Option<(String, Option<Rect>)>,
+}
+
+impl SettingsPage {
+    /// A section with a heading starts.
+    pub fn section(&mut self, heading: String, rect: Option<Rect>) {
+        self.sections.push(SettingsSection {
+            heading: Some((heading, rect)),
+            ..SettingsSection::default()
+        });
+    }
+
+    /// A card starts: the open section's, or a section of its own.
+    pub fn card(&mut self) {
+        match self.sections.last_mut() {
+            Some(s) if !s.carded => s.carded = true,
+            _ => self.sections.push(SettingsSection {
+                carded: true,
+                ..SettingsSection::default()
+            }),
+        }
+    }
+
+    /// The card drawn last ends at `rect`.
+    pub fn card_rect(&mut self, rect: Option<Rect>) {
+        if let Some(s) = self.sections.last_mut() {
+            s.card = rect;
+        }
+    }
+
+    /// A row starts in the last card.
+    pub fn row(&mut self, test: Option<&'static str>) {
+        if self.sections.last().is_none_or(|s| !s.carded) {
+            self.card();
+        }
+        if let Some(s) = self.sections.last_mut() {
+            s.rows.push(SettingsRow {
+                test,
+                ..SettingsRow::default()
+            });
+        }
+        self.open_row = true;
+    }
+
+    /// The row being drawn.
+    pub fn open(&mut self) -> Option<&mut SettingsRow> {
+        if !self.open_row {
+            return None;
+        }
+        self.sections.last_mut()?.rows.last_mut()
+    }
+
+    /// The control drawn last in the open row.
+    pub fn control(&mut self, kind: SettingsControlKind, rect: Option<Rect>) {
+        if let Some(row) = self.open() {
+            row.controls.push(SettingsControl {
+                kind,
+                rect,
+                glyph: None,
+                words: None,
+            });
+        }
+    }
+
+    /// A dropdown's chevron, drawn while the dropdown is (before its box
+    /// is known).
+    pub fn chevron(&mut self, rect: Option<Rect>) {
+        self.select_part(|c| c.glyph = rect);
+    }
+
+    /// A dropdown's box, once drawn.
+    pub fn select(&mut self, rect: Option<Rect>) {
+        self.select_part(|c| c.rect = rect);
+    }
+
+    fn select_part(&mut self, f: impl FnOnce(&mut SettingsControl)) {
+        let Some(row) = self.open() else {
+            return;
+        };
+        let pending = row
+            .controls
+            .last()
+            .is_some_and(|c| c.kind == SettingsControlKind::Select && c.rect.is_none());
+        if !pending {
+            row.controls.push(SettingsControl {
+                kind: SettingsControlKind::Select,
+                rect: None,
+                glyph: None,
+                words: None,
+            });
+        }
+        if let Some(c) = row.controls.last_mut() {
+            f(c);
+        }
+    }
 }
 
 /// An artist's fan count and biography, as drawn.
@@ -2745,6 +2941,13 @@ pub struct Frame {
     /// Where plugin elements whose box a script read were drawn
     /// ([`HostTree::node_rects`]).
     pub node_rects: Vec<(u64, [f32; 4])>,
+}
+
+impl Frame {
+    /// The settings page drawn this frame.
+    pub fn settings(&mut self) -> Option<&mut SettingsPage> {
+        self.page.as_mut()?.settings.as_mut()
+    }
 }
 
 /// The anchor tree for `frame`, parents before children.
@@ -4016,6 +4219,18 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 .text("Home"),
         );
     }
+    if let Some(settings) = &page.settings {
+        // TIDAL 2.47.0's settings page is the main content's box itself.
+        out.push(
+            el(PAGE, Some(MAIN_CONTENT), "div")
+                .class("_container_9884061")
+                .test("settings-page")
+                .attr("data-track--page-id", "settings")
+                .at(settings.column.or(page.rect)),
+        );
+        settings_nodes(out, settings);
+        return;
+    }
     out.push(node);
     // TIDAL 2.47.0 lays an album's header in its `ALBUM_HEADER` module,
     // the page's first, whose bottom margin (`var(--pageBottomMargin)`,
@@ -4964,6 +5179,374 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         move_before(out, PAGE_DATA, PAGE_HEADER_CONTROLS);
         move_before(out, keys::HERO_COVER, keys::PAGE_DETAIL);
         move_before(out, keys::PAGE_BYLINE, keys::PAGE_META_BOX);
+    }
+}
+
+/// The settings page in TIDAL 2.47.0's markup (captured, General tab):
+/// header and title, the tabs, then the open tab's sections, each
+/// `div._container_d308b95._collectionOffset_cf5366e > h2._text_7013572,
+/// div._container_b4f1e20._fillDark_a1e5896` (the card) round its rows
+/// `div._container_9fe9c00`. A switch row holds its words' `div` and
+/// `label._label_12bd8cc._checked_3422d33 > input._switch_93e68c7`; a
+/// dropdown's row `div._container_9a0abb9 > select._select_ef84104,
+/// svg._icon_ca2e100`; an audio quality row the choice's `button`; the
+/// player background's row is `div[data-test=appearance-settings]
+/// ._container_aa39eba` with its picker.
+fn settings_nodes(out: &mut Vec<HostNode>, s: &SettingsPage) {
+    use keys::*;
+    let words_union = |a: Option<Rect>, b: Option<Rect>| match (a, b) {
+        (Some(a), Some(b)) => Some(union(a, b)),
+        (a, b) => a.or(b),
+    };
+    let title_rect = s.title.as_ref().and_then(|t| t.1);
+    out.push(
+        el(SETTINGS_HEADER, Some(PAGE), "div")
+            .class("_header_385c52d")
+            .at(title_rect
+                .zip(s.column)
+                .map(|([_, y, _, h], [x, _, w, _])| [x, y, w, h])),
+    );
+    if let Some((words, rect)) = &s.title {
+        out.push(
+            el(SETTINGS_TITLE, Some(SETTINGS_HEADER), "h1")
+                .class("wave-text-body-medium")
+                .class("_titleSmallBold_7a76b65")
+                .text(words.clone())
+                .at(*rect),
+        );
+    }
+    out.push(
+        el(SETTINGS_TABS, Some(PAGE), "div")
+            .class("_container_f0930d0")
+            .at(s.tab_row),
+    );
+    for (i, tab) in s.tabs.iter().enumerate() {
+        let key = settings_tab(i);
+        let mut a = el(key.clone(), Some(SETTINGS_TABS), "a")
+            .class("_tab_8819e3e")
+            .test(&format!("settings-tab--{}", tab.name))
+            .attr("href", format!("/settings/{}", tab.name));
+        let mut span = el(format!("{key}:text"), Some(key.as_str()), "span")
+            .class("wave-text-description-demi")
+            .class("_text_f3f8751");
+        if tab.active {
+            a = a.class("_active_669b28d");
+            span = span.class("_active_669b28d");
+        }
+        out.push(a.class("_link_6a45a19").at(tab.rect));
+        out.push(span.text(tab.words.clone()).at(tab.words_rect));
+    }
+    let panel_rect = s
+        .sections
+        .iter()
+        .flat_map(|sec| [sec.heading.as_ref().and_then(|h| h.1), sec.card])
+        .flatten()
+        .reduce(union);
+    out.push(
+        el(SETTINGS_PANEL, Some(PAGE), "div")
+            .test(&format!("settings-page-{}", s.panel))
+            .at(panel_rect),
+    );
+    for (i, sec) in s.sections.iter().enumerate() {
+        let key = settings_section(i);
+        let parent = if sec.scroll_target {
+            let wrap = format!("{key}:target");
+            let rect = words_union(sec.heading.as_ref().and_then(|h| h.1), sec.card);
+            out.push(
+                el(wrap.clone(), Some(SETTINGS_PANEL), "div")
+                    .class("_sectionScrollTarget_5939b6e")
+                    .at(rect),
+            );
+            wrap
+        } else {
+            SETTINGS_PANEL.to_string()
+        };
+        let heading = sec.heading.as_ref().and_then(|h| h.1);
+        out.push(
+            el(key.clone(), Some(parent.as_str()), "div")
+                .class("_container_d308b95")
+                .class("_collectionOffset_cf5366e")
+                .at(words_union(heading, sec.card)),
+        );
+        if let Some((words, rect)) = &sec.heading {
+            out.push(
+                el(format!("{key}:heading"), Some(key.as_str()), "h2")
+                    .class("wave-text-body-demi")
+                    .class("_text_7013572")
+                    .text(words.clone())
+                    .at(*rect),
+            );
+        }
+        let card = format!("{key}:card");
+        out.push(
+            el(card.clone(), Some(key.as_str()), "div")
+                .class("_container_b4f1e20")
+                .class("_fillDark_a1e5896")
+                .at(sec.card),
+        );
+        // The rows fill the card between its border and the lines between
+        // them, as TIDAL's do.
+        for (j, row) in sec.rows.iter().enumerate() {
+            let next_top = sec.rows.get(j + 1).and_then(|r| r.rect).map(|r| r[1]);
+            let rect = row.rect.map(|[x, y, w, h]| {
+                let top = match (j, sec.card) {
+                    (0, Some(card)) => card[1] + 1.0,
+                    _ => y,
+                };
+                let bottom = match (next_top, sec.card) {
+                    (Some(next), _) => next - 1.0,
+                    (None, Some(card)) => card[1] + card[3] - 1.0,
+                    (None, None) => y + h,
+                };
+                [x, top, w, (bottom - top).max(0.0)]
+            });
+            settings_row(out, &card, &settings_row_key(i, j), row, rect);
+        }
+    }
+}
+
+/// One settings row ([`settings_nodes`]).
+fn settings_row(
+    out: &mut Vec<HostNode>,
+    card: &str,
+    key: &str,
+    row: &SettingsRow,
+    rect: Option<Rect>,
+) {
+    let words = |out: &mut Vec<HostNode>, parent: &str, title: &[&str], description: &[&str]| {
+        if let Some((text, rect)) = &row.title {
+            let mut n = el(format!("{key}:title"), Some(parent), "span");
+            for c in title {
+                n = n.class(c);
+            }
+            out.push(n.text(text.clone()).at(*rect));
+        }
+        if let Some((text, rect)) = &row.description {
+            let mut n = el(format!("{key}:description"), Some(parent), "span");
+            for c in description {
+                n = n.class(c);
+            }
+            out.push(n.text(text.clone()).at(*rect));
+        }
+    };
+    let words_box = [&row.title, &row.description]
+        .into_iter()
+        .filter_map(|w| w.as_ref().and_then(|w| w.1))
+        .reduce(union);
+    // An audio quality choice: the whole row is TIDAL's choice button.
+    if let Some(SettingsControl {
+        kind: SettingsControlKind::Radio(selected, level),
+        rect: circle,
+        ..
+    }) = row.controls.first()
+    {
+        // A choice that is not one of TIDAL's audio levels (a video
+        // quality) has no level's classes.
+        let (gradient, radio) = match *level {
+            "Max" => ("_gradientMax_0b20874", "_radioButtonMax_8828a54"),
+            "High" => ("_gradientHigh_f54df85", "_radioButtonHigh_18cf923"),
+            "Low" => ("_gradientLow_e4707e1", "_radioButtonLow_5a6ee43"),
+            _ => ("", ""),
+        };
+        out.push(
+            el(key, Some(card), "div")
+                .class("_container_9fe9c00")
+                .at(rect),
+        );
+        if !gradient.is_empty() {
+            out.push(el(format!("{key}:gradient"), Some(key), "div").class(gradient));
+        }
+        let button = format!("{key}:choice");
+        let mut b = el(button.clone(), Some(key), "button").class("_button_14b57a9");
+        if let Some(test) = row.test {
+            b = b.test(test);
+        }
+        out.push(b.at(rect));
+        let label = format!("{key}:label");
+        out.push(
+            el(label.clone(), Some(button.as_str()), "label")
+                .class("_label_c2ffdcf")
+                .at(*circle),
+        );
+        let mut input = el(format!("{key}:input"), Some(label.as_str()), "input")
+            .class("_radioButton_11d9ac2")
+            .attr("type", "radio");
+        if *selected {
+            input = input.attr("checked", "");
+        }
+        if let Some(test) = row.test {
+            input = input.id(test);
+        }
+        out.push(input);
+        let mut custom = el(format!("{key}:radio"), Some(label.as_str()), "span")
+            .class("_customRadioButton_10a3695");
+        if !radio.is_empty() {
+            custom = custom.class(radio);
+        }
+        out.push(custom.at(*circle));
+        let text = format!("{key}:text");
+        out.push(
+            el(text.clone(), Some(button.as_str()), "div")
+                .class("_audioQualityTextContainer_d5b5755")
+                .at(words_box),
+        );
+        words(
+            out,
+            &text,
+            &["wave-text-description-demi"],
+            &["wave-text-body-medium", "_footnoteThin_fa61f81"],
+        );
+        return;
+    }
+    // The player background's picker: TIDAL's appearance row.
+    if row
+        .controls
+        .iter()
+        .any(|c| matches!(c.kind, SettingsControlKind::Option(..)))
+    {
+        let mut n = el(key, Some(card), "div").class("_container_aa39eba");
+        if let Some(test) = row.test {
+            n = n.test(test);
+        }
+        out.push(n.at(rect));
+        let info = format!("{key}:text");
+        out.push(
+            el(info.clone(), Some(key), "div")
+                .class("_info_194664c")
+                .at(words_box),
+        );
+        words(
+            out,
+            &info,
+            &["_marketText_1lyag_1", "_semibold20_1lyag_246"],
+            &[
+                "_marketText_1lyag_1",
+                "_medium10_1lyag_210",
+                "_description_00ef9f1",
+            ],
+        );
+        let picker = format!("{key}:picker");
+        let options = row.controls.iter().filter_map(|c| c.rect).reduce(union);
+        out.push(
+            el(picker.clone(), Some(key), "div")
+                .class("_picker_00eded8")
+                .attr("role", "radiogroup")
+                .at(options),
+        );
+        for (k, c) in row.controls.iter().enumerate() {
+            let SettingsControlKind::Option(selected, name) = c.kind else {
+                continue;
+            };
+            let option = format!("{key}:option:{k}");
+            out.push(
+                el(option.clone(), Some(picker.as_str()), "button")
+                    .class("_option_9754b5d")
+                    .test(&format!("appearance-{name}"))
+                    .attr("role", "radio")
+                    .attr("aria-checked", if selected { "true" } else { "false" })
+                    .at(c.rect),
+            );
+            let mut preview = el(format!("{option}:preview"), Some(option.as_str()), "span")
+                .class("_preview_b484edb");
+            if selected {
+                preview = preview.class("_previewSelected_b2b1bc8");
+            }
+            out.push(preview.at(c.glyph));
+            let inner = if name == "blur" {
+                "_previewBlur_850f60e"
+            } else {
+                "_previewColor_226dacb"
+            };
+            out.push(
+                el(
+                    format!("{option}:inner"),
+                    Some(format!("{option}:preview").as_str()),
+                    "span",
+                )
+                .class("_previewInner_bf087c1")
+                .class(inner)
+                .at(c.glyph),
+            );
+            if let Some((text, rect)) = &c.words {
+                out.push(
+                    el(format!("{option}:text"), Some(option.as_str()), "span")
+                        .class("_marketText_1lyag_1")
+                        .class("_medium20_1lyag_192")
+                        .class(if selected {
+                            "_text10_1lyag_287"
+                        } else {
+                            "_text20_1lyag_291"
+                        })
+                        .text(text.clone())
+                        .at(*rect),
+                );
+            }
+        }
+        return;
+    }
+    out.push(
+        el(key, Some(card), "div")
+            .class("_container_9fe9c00")
+            .at(rect),
+    );
+    let text = format!("{key}:text");
+    out.push(el(text.clone(), Some(key), "div").at(words_box));
+    words(
+        out,
+        &text,
+        &["wave-text-description-demi"],
+        &["wave-text-body-medium", "_footnoteThin_fa61f81"],
+    );
+    for (k, c) in row.controls.iter().enumerate() {
+        let control = format!("{key}:control:{k}");
+        match c.kind {
+            SettingsControlKind::Switch(on) => {
+                out.push(
+                    el(control.clone(), Some(key), "label")
+                        .class("_label_12bd8cc")
+                        .class(if on {
+                            "_checked_3422d33"
+                        } else {
+                            "_unchecked_a1bcc16"
+                        })
+                        .at(c.rect),
+                );
+                let mut input = el(format!("{control}:input"), Some(control.as_str()), "input")
+                    .class("_switch_93e68c7")
+                    .attr("type", "checkbox");
+                if on {
+                    input = input.attr("checked", "");
+                }
+                if let Some(test) = row.test {
+                    input = input.test(test);
+                }
+                out.push(input.at(c.rect));
+            }
+            SettingsControlKind::Select => {
+                out.push(
+                    el(control.clone(), Some(key), "div")
+                        .class("_container_9a0abb9")
+                        .at(c.rect),
+                );
+                let mut select = el(
+                    format!("{control}:select"),
+                    Some(control.as_str()),
+                    "select",
+                )
+                .class("_select_ef84104");
+                if let Some(test) = row.test {
+                    select = select.test(test);
+                }
+                out.push(select.at(c.rect));
+                out.push(
+                    el(format!("{control}:icon"), Some(control.as_str()), "svg")
+                        .class("_icon_77f3f89")
+                        .class("_icon_ca2e100")
+                        .at(c.glyph),
+                );
+            }
+            SettingsControlKind::Radio(..) | SettingsControlKind::Option(..) => {}
+        }
     }
 }
 
@@ -9531,6 +10114,125 @@ mod tests {
         }
     }
 
+    /// The settings page as the fixture's scene has it: TIDAL's three tabs,
+    /// an audio quality choice, the Playback section's switch and
+    /// dropdown, and the player background's picker.
+    fn fixture_settings() -> Page {
+        let r = |x: f32, y: f32, w: f32, h: f32| Some([x, y, w, h]);
+        let words = |w: &str, rect: Option<Rect>| Some((w.to_string(), rect));
+        let tab = |name: &'static str, x: f32, active: bool| SettingsTab {
+            name,
+            words: name.into(),
+            rect: r(x, 173.0, 49.0, 35.0),
+            words_rect: r(x, 173.0, 49.0, 20.0),
+            active,
+        };
+        let row =
+            |y: f32, test: Option<&'static str>, controls: Vec<SettingsControl>| SettingsRow {
+                rect: r(513.0, y, 814.0, 74.0),
+                title: words("Title", r(530.0, y + 16.0, 200.0, 20.0)),
+                description: words("Description", r(530.0, y + 40.0, 200.0, 18.0)),
+                test,
+                controls,
+            };
+        let control = |kind, rect, glyph, label: Option<&str>| SettingsControl {
+            kind,
+            rect,
+            glyph,
+            words: label.map(|l| (l.to_string(), r(1171.0, 1287.0, 34.0, 22.0))),
+        };
+        let section = |heading: &str, y: f32, rows: Vec<SettingsRow>| SettingsSection {
+            heading: words(heading, r(529.0, y, 798.0, 24.0)),
+            card: r(513.0, y + 40.0, 816.0, 76.0 * rows.len() as f32),
+            carded: true,
+            scroll_target: false,
+            rows,
+        };
+        let mut playback = section(
+            "Playback",
+            568.0,
+            vec![
+                row(
+                    609.0,
+                    Some("switch-volume-normalization"),
+                    vec![control(
+                        SettingsControlKind::Switch(false),
+                        r(1270.0, 633.0, 42.0, 26.0),
+                        None,
+                        None,
+                    )],
+                ),
+                row(
+                    683.0,
+                    Some("select-sound-output"),
+                    vec![control(
+                        SettingsControlKind::Select,
+                        r(1033.0, 704.0, 279.0, 32.0),
+                        r(1288.0, 713.0, 14.0, 14.0),
+                        None,
+                    )],
+                ),
+            ],
+        );
+        playback.scroll_target = true;
+        Page {
+            rect: r(240.0, 86.0, 1360.0, 726.0),
+            page_id: Some("settings".into()),
+            settings: Some(SettingsPage {
+                column: r(485.0, 86.0, 870.0, 2390.0),
+                title: words("Settings", r(513.0, 114.0, 104.0, 34.0)),
+                tab_row: r(513.0, 172.0, 814.0, 36.0),
+                tabs: vec![
+                    tab("general", 513.0, true),
+                    tab("account", 586.0, false),
+                    tab("about", 663.0, false),
+                ],
+                panel: "general",
+                sections: vec![
+                    section(
+                        "Audio quality",
+                        256.0,
+                        vec![row(
+                            297.0,
+                            Some("audio-quality-low"),
+                            vec![control(
+                                SettingsControlKind::Radio(true, "Low"),
+                                r(534.0, 324.0, 20.0, 20.0),
+                                None,
+                                None,
+                            )],
+                        )],
+                    ),
+                    playback,
+                    section(
+                        "Display",
+                        1174.0,
+                        vec![row(
+                            1215.0,
+                            Some("appearance-settings"),
+                            vec![
+                                control(
+                                    SettingsControlKind::Option(false, "color"),
+                                    r(1152.0, 1231.0, 72.0, 78.0),
+                                    r(1152.0, 1231.0, 72.0, 48.0),
+                                    Some("Color"),
+                                ),
+                                control(
+                                    SettingsControlKind::Option(true, "blur"),
+                                    r(1240.0, 1231.0, 72.0, 78.0),
+                                    r(1240.0, 1231.0, 72.0, 48.0),
+                                    Some("Blur"),
+                                ),
+                            ],
+                        )],
+                    ),
+                ],
+                open_row: false,
+            }),
+            ..Page::default()
+        }
+    }
+
     /// An album's or a playlist's page with its header, as the fixture's
     /// scenes have it.
     fn fixture_page(page_id: &str) -> Page {
@@ -9584,6 +10286,10 @@ mod tests {
                     [r(184.0, 315.0, 16.0, 16.0), r(212.0, 315.0, 16.0, 16.0)];
             }
             "closed" => frame.now_playing = None,
+            "settings" => {
+                frame.lists.clear();
+                frame.page = Some(fixture_settings());
+            }
             "album" | "playlist" => frame.page = Some(header(scene)),
             "shelf" => {
                 frame.lists.clear();

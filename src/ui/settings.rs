@@ -10,6 +10,7 @@ use crate::settings::{LanguageChoice, ProxyMode, ThemeChoice};
 use crate::theme::{self, Icon, Palette};
 
 use super::{skeleton, widgets};
+use crate::luna::dom_anchors::{SettingsControlKind, SettingsPage, SettingsTab as TabNote};
 
 const PLAYBACK_DIRTY_ID: &str = "playback-settings-dirty";
 const SETTINGS_FILTER_ID: &str = "settings-filter";
@@ -31,6 +32,9 @@ struct RowText<'a> {
     title: std::borrow::Cow<'a, str>,
     description: std::borrow::Cow<'a, str>,
     available: bool,
+    /// The `data-test` of TIDAL's own same setting's control, if TIDAL has
+    /// it.
+    test: Option<&'static str>,
 }
 
 impl<'a> RowText<'a> {
@@ -42,7 +46,14 @@ impl<'a> RowText<'a> {
             title: title.into(),
             description: description.into(),
             available: true,
+            test: None,
         }
+    }
+
+    /// TIDAL's `data-test` for its own same setting.
+    fn test(mut self, test: &'static str) -> Self {
+        self.test = Some(test);
+        self
     }
 
     fn when(mut self, available: bool) -> Self {
@@ -72,6 +83,8 @@ fn filtered_row(
     control: impl FnOnce(&mut egui::Ui),
 ) {
     if row.matches(needle, section) {
+        let test = row.test;
+        note(|s| s.row(test));
         widgets::setting_row(ui, palette, &row.title, &row.description, control);
     }
 }
@@ -87,6 +100,8 @@ fn filtered_row_sized(
     control: impl FnOnce(&mut egui::Ui),
 ) {
     if row.matches(needle, section) {
+        let test = row.test;
+        note(|s| s.row(test));
         widgets::setting_row_sized(
             ui,
             palette,
@@ -185,17 +200,29 @@ pub(crate) fn section(
     title: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        theme::text(ui, title, theme::semibold(16.0), palette.text);
-    });
+    let heading = ui
+        .horizontal(|ui| {
+            ui.add_space(16.0);
+            theme::text(ui, title, theme::semibold(16.0), palette.text);
+        })
+        .response
+        .rect;
+    // TIDAL's heading is a block 16 in from the card's edge to its right.
+    let heading = egui::Rect::from_min_max(
+        egui::pos2(heading.left() + 16.0, heading.top()),
+        egui::pos2(ui.max_rect().right(), heading.bottom()),
+    );
+    let noted = super::plugin_dom::rect(heading);
+    let words = title.to_string();
+    note(|s| s.section(words, noted));
     ui.add_space(17.0);
     card(ui, palette, add_contents);
 }
 
 /// [`section`]'s card, for rows that sit under a heading drawn elsewhere.
 fn card(ui: &mut egui::Ui, palette: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
-    Frame::new()
+    note(SettingsPage::card);
+    let card = Frame::new()
         .fill(widgets::setting_card_fill(palette))
         .stroke(Stroke::new(1.0, widgets::setting_card_line(palette)))
         .corner_radius(CornerRadius::same(16))
@@ -207,7 +234,11 @@ fn card(ui: &mut egui::Ui, palette: &Palette, add_contents: impl FnOnce(&mut egu
             ui.set_width(ui.available_width());
             widgets::start_setting_card(ui);
             add_contents(ui);
-        });
+        })
+        .response
+        .rect;
+    let noted = super::plugin_dom::rect(card);
+    note(|s| s.card_rect(noted));
     ui.add_space(48.0);
 }
 
@@ -225,6 +256,20 @@ pub(crate) enum SettingsTab {
     Downloads,
     Account,
     About,
+}
+
+impl SettingsTab {
+    /// The tab's name in TIDAL's `data-test=settings-tab--NAME` (TIDAL
+    /// has General, Account and About).
+    fn name(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Playback => "playback",
+            Self::Downloads => "downloads",
+            Self::Account => "account",
+            Self::About => "about",
+        }
+    }
 }
 
 const SETTINGS_TAB_ID: &str = "settings-tab";
@@ -253,7 +298,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let full = ui.available_width();
     let width = full.min(COLUMN_WIDTH);
     let top_left = egui::pos2(ui.cursor().left() + (full - width) / 2.0, ui.cursor().top());
-    ui.scope_builder(
+    super::plugin_dom::note(|f| {
+        if let Some(page) = f.page.as_mut() {
+            page.settings = Some(SettingsPage::default());
+        }
+    });
+    let column = ui.scope_builder(
         egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
             top_left,
             Vec2::new(width, f32::INFINITY),
@@ -263,6 +313,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             page(app, ui);
         },
     );
+    let noted = super::plugin_dom::rect(column.response.rect);
+    note(|s| s.column = noted);
+}
+
+/// Notes a dropdown's box in the row being drawn.
+fn note_select(response: &egui::Response) {
+    let noted = super::plugin_dom::rect(response.rect);
+    note(|s| s.select(noted));
+}
+
+/// Notes something about this page's anchors ([`SettingsPage`]).
+fn note(f: impl FnOnce(&mut SettingsPage)) {
+    widgets::note_settings(f);
 }
 
 /// The title, the tabs with the settings filter at their right, and the
@@ -289,6 +352,7 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
             (SettingsTab::Account, gettext(locale, "Account")),
             (SettingsTab::About, gettext(locale, "About")),
         ] {
+            let name = choice.name();
             let selected = tab == choice && filter.trim().is_empty();
             // Laid out without a colour, so the tab's own (grey at rest)
             // applies when it is painted.
@@ -302,6 +366,16 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
             tabs_bottom = Some(rect.bottom());
             // TIDAL's paging tabs: `color .1s` on the enter curve, and the
             // underline grows in (`height .1s`).
+            let words_rect =
+                egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 6.0), galley.size());
+            let tab_note = TabNote {
+                name,
+                words: label.to_string(),
+                rect: super::plugin_dom::rect(rect),
+                words_rect: super::plugin_dom::rect(words_rect),
+                active: selected,
+            };
+            note(|s| s.tabs.push(tab_note));
             let tab_fade = crate::motion::Transition::new(0.1, crate::motion::ease::ENTER);
             let lit = crate::motion::progress(
                 ui.ctx(),
@@ -351,6 +425,12 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
             );
         });
     });
+    let noted = super::plugin_dom::rect(row.response.rect);
+    let panel = tab.name();
+    note(|s| {
+        s.tab_row = noted;
+        s.panel = panel;
+    });
     if let Some(bottom) = tabs_bottom {
         ui.painter().set(
             hairline,
@@ -374,12 +454,16 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
     // TIDAL desktop: the title 64 from the top of the page, its tabs 52
     // under it and the first heading 84 under those.
     ui.add_space(19.0);
-    theme::text(
+    let words = gettext(locale, "Settings").into_owned();
+    let title = theme::text(
         ui,
-        super::plugin_dom::headline_case(&gettext(locale, "Settings")),
+        super::plugin_dom::headline_case(&words),
         super::plugin_dom::headline_font(28.0),
         super::plugin_dom::headline_color(palette.text),
-    );
+    )
+    .rect;
+    let noted = super::plugin_dom::rect(title);
+    note(|s| s.title = Some((words, noted)));
     ui.add_space(11.0);
     let (tab, needle) = tabs_row(app, ui);
     let general = !needle.is_empty() || tab == SettingsTab::General;
@@ -497,7 +581,9 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
             if quality_rows[0].matches(&needle, &audio_quality) {
                 for (name, label, detail) in &quality_choices {
                     let selected = app.settings.tidal_quality == *name;
-                    if quality_choice(ui, &palette, label, detail, selected) && !selected {
+                    if quality_choice(ui, &palette, label, detail, selected, tidal_quality(name))
+                        && !selected
+                    {
                         app.settings.tidal_quality = (*name).to_string();
                         changed = true;
                         app.actions.push(Action::RestartEngine);
@@ -566,7 +652,8 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                     other => (other.label().into(), std::borrow::Cow::Borrowed("")),
                 };
                 let selected = app.settings.video_quality == choice;
-                if quality_choice(ui, &palette, &label, &detail, selected) && !selected {
+                if quality_choice(ui, &palette, &label, &detail, selected, (None, "")) && !selected
+                {
                     app.settings.video_quality = choice;
                     changed = true;
                     app.actions.push(Action::RestartEngine);
@@ -617,7 +704,8 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         RowText::new(
             normalize_volume.clone(),
             gettext(locale, "Set the same volume level for all tracks."),
-        ),
+        )
+        .test("switch-volume-normalization"),
         RowText::new(
             crossfade.clone(),
             gettext(
@@ -628,7 +716,8 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         RowText::new(
             output_device.clone(),
             gettext(locale, "The speakers or headphones to play on."),
-        ),
+        )
+        .test("select-sound-output"),
         RowText::new(
             report_plays.clone(),
             gettext(
@@ -639,7 +728,8 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         RowText::new(
             autoplay.clone(),
             gettext(locale, "Keep playing similar content when your queue ends."),
-        ),
+        )
+        .test("switch-autoplay"),
         RowText::new(
             gapless.clone(),
             gettext(locale, "Play tracks without silence between them."),
@@ -660,14 +750,16 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 locale,
                 "When on, music labeled with the E badge will be playable. To prevent explicit music from playing, switch this off. Videos aren't included. (Tracks will appear greyed out.)",
             ),
-        ),
+        )
+        .test("switch-explicit-content"),
         RowText::new(
             allow_ai.clone(),
             gettext(
                 locale,
                 "When on, music labeled with the AI badge will be playable. To prevent AI-labeled music from playing, switch this off. (Tracks will appear greyed out.)",
             ),
-        ),
+        )
+        .test("switch-ai-content"),
     ];
     if playback_tab && section_matches(&needle, &playback, &playback_rows) {
         any_visible = true;
@@ -814,6 +906,12 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 });
             }
         });
+        // TIDAL's Playback section is a scroll target (its links scroll to it).
+        note(|s| {
+            if let Some(section) = s.sections.last_mut() {
+                section.scroll_target = true;
+            }
+        });
     }
 
     // TIDAL's Settings has "Blocked: View and edit your blocked content."
@@ -858,7 +956,8 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 locale,
                 "System follows your computer's language. Untranslated text stays in English.",
             ),
-        ),
+        )
+        .test("select-language"),
         RowText::new(
             accent_from_art.clone(),
             gettext(
@@ -898,25 +997,29 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         RowText::new(
             audio_metadata.clone(),
             gettext(locale, "Show additional fields (e.g. BPM) in track lists."),
-        ),
+        )
+        .test("switch-dj-metadata"),
         RowText::new(
             hide_uploads.clone(),
             gettext(locale, "Hide the Uploads tab from the navigation."),
-        ),
+        )
+        .test("switch-hide-upload-tab"),
         RowText::new(
             collection_in_sidebar.clone(),
             gettext(
                 locale,
                 "Show all collection items directly in the sidebar instead of a submenu.",
             ),
-        ),
+        )
+        .test("switch-pin-collection-to-sidebar"),
         RowText::new(
             gettext(locale, "Player background"),
             gettext(
                 locale,
                 "Choose your preferred look for the player background.",
             ),
-        ),
+        )
+        .test("appearance-settings"),
     ];
     if general && section_matches(&needle, &appearance, &appearance_rows) {
         any_visible = true;
@@ -948,6 +1051,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                                     }
                                 }
                             });
+                        note_select(&response.response);
                         response.response.widget_info(|| {
                             let mut info = egui::WidgetInfo::labeled(
                                 egui::WidgetType::ComboBox,
@@ -1163,7 +1267,8 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 ),
             )
             .to_owned(),
-        ),
+        )
+        .test("switch-close-to-tray"),
         RowText::new(
             notch_widget.clone(),
             gettext(
@@ -1176,6 +1281,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
             launch_login.clone(),
             gettext(locale, "Open Tidalfast when you log in to this computer."),
         )
+        .test("switch-startup")
         .when(crate::autostart::supported()),
         RowText::new(
             start_minimized.clone(),
@@ -1593,7 +1699,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                         .find(|(name, _, _)| app.settings.download_quality == *name)
                         .map_or(same.clone(), |(_, label, _)| label.clone());
                     widgets::tidal_combo_style(ui, &palette);
-                    egui::ComboBox::from_id_salt("settings-download-quality")
+                    let response = egui::ComboBox::from_id_salt("settings-download-quality")
                         .icon(widgets::combo_chevron)
                         .selected_text(selected.as_ref())
                         .width(200.0)
@@ -1612,6 +1718,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                                 changed = true;
                             }
                         });
+                    note_select(&response.response);
                 },
             );
             filtered_row(
@@ -1638,7 +1745,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 |ui| {
                     let current = app.settings.download_concurrency();
                     widgets::tidal_combo_style(ui, &palette);
-                    egui::ComboBox::from_id_salt("settings-download-concurrency")
+                    let response = egui::ComboBox::from_id_salt("settings-download-concurrency")
                         .icon(widgets::combo_chevron)
                         .selected_text(current.to_string())
                         .width(80.0)
@@ -1652,6 +1759,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                                 changed = true;
                             }
                         });
+                    note_select(&response.response);
                 },
             );
             filtered_row(
@@ -2106,6 +2214,7 @@ fn output_device_picker(app: &mut App, ui: &mut egui::Ui, changed: &mut bool, di
                 *dirty = true;
             }
         });
+    note_select(&response.response);
     if response.inner.is_none() {
         ui.data_mut(|data| data.remove::<bool>(opened_id));
     }
@@ -2248,10 +2357,16 @@ fn quality_choice(
     label: &str,
     detail: &str,
     selected: bool,
+    (test, level): (Option<&'static str>, &'static str),
 ) -> bool {
     widgets::setting_row_separator(ui, palette);
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), egui::Sense::click());
+    let circle = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        Vec2::splat(20.0),
+    );
+    let mut words = [None; 2];
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() {
@@ -2269,14 +2384,14 @@ fn quality_choice(
             painter.circle_stroke(center, 9.0, Stroke::new(1.5, palette.secondary));
         }
         let x = rect.left() + 36.0;
-        painter.text(
+        words[0] = Some(painter.text(
             egui::pos2(x, rect.top() + 1.0),
             egui::Align2::LEFT_TOP,
             label,
             theme::semibold(14.0),
             palette.text,
-        );
-        painter.text(
+        ));
+        words[1] = Some(painter.text(
             egui::pos2(x, rect.top() + 25.0),
             egui::Align2::LEFT_TOP,
             detail,
@@ -2286,13 +2401,38 @@ fn quality_choice(
             } else {
                 palette.secondary
             },
-        );
+        ));
+    }
+    if super::plugin_dom::on() {
+        let [title, description] = words.map(|r| r.and_then(super::plugin_dom::rect));
+        let (label, detail) = (label.to_string(), detail.to_string());
+        let circle = super::plugin_dom::rect(circle);
+        note(|s| {
+            s.row(test);
+            s.control(SettingsControlKind::Radio(selected, level), circle);
+            if let Some(row) = s.open() {
+                row.title = Some((label, title));
+                row.description = Some((detail, description));
+            }
+        });
+        widgets::end_setting_row_note(ui, rect.top());
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
     });
     theme::focus_ring(ui, &response);
     response.clicked()
+}
+
+/// TIDAL's `data-test` and level for a streaming quality: its Low covers
+/// AAC (96 and 320 kbps), High is 16-bit lossless and Max hi-res.
+fn tidal_quality(name: &str) -> (Option<&'static str>, &'static str) {
+    match name {
+        "LOW" => (Some("audio-quality-low"), "Low"),
+        "LOSSLESS" => (Some("audio-quality-high"), "High"),
+        "HI_RES_LOSSLESS" => (Some("audio-quality-max"), "Max"),
+        _ => (None, "Low"),
+    }
 }
 
 /// A band's frequency the short way: 60, 170, 1K, 16K.
@@ -2329,6 +2469,7 @@ fn language_picker(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
         });
+    note_select(&response.response);
     let name = gettext(locale, "Language");
     response.response.widget_info(|| {
         let mut info =

@@ -592,13 +592,39 @@ pub fn picker(
                 egui::StrokeKind::Middle,
             );
         }
-        ui.painter().text(
+        let words = ui.painter().text(
             pos2(swatch.center().x, swatch.bottom() + 4.0 + CAPTION_GAP),
             egui::Align2::CENTER_TOP,
             label,
             caption.clone(),
             if selected { ring } else { text },
         );
+        // On the settings page, TIDAL's picker's choice (`button._option_`
+        // round its `_preview_` swatch and its words).
+        if super::plugin_dom::on() {
+            let name = match choice {
+                PlayerBackground::Color => "color",
+                PlayerBackground::Blur => "blur",
+            };
+            let (area, swatch, words) = (
+                super::plugin_dom::rect(area),
+                super::plugin_dom::rect(swatch),
+                (label.to_string(), super::plugin_dom::rect(words)),
+            );
+            super::widgets::note_settings(|s| {
+                if let Some(row) = s.open() {
+                    row.controls
+                        .push(crate::luna::dom_anchors::SettingsControl {
+                            kind: crate::luna::dom_anchors::SettingsControlKind::Option(
+                                selected, name,
+                            ),
+                            rect: area,
+                            glyph: swatch,
+                            words: Some(words),
+                        });
+                }
+            });
+        }
         crate::theme::focus_ring(ui, &response);
     }
     changed

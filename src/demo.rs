@@ -9524,9 +9524,11 @@ mod tests {
             // The page's anchors, as `begin_frame` starts them.
             crate::ui::plugin_dom::test_page_frame();
             crate::ui::show(app, ui);
+            // In the pass, as the app ends it: what was drawn in a hidden
+            // element is taken out of this pass's shapes.
+            crate::ui::plugin_dom::end_frame(ui.ctx());
         });
         out.textures_delta.clear();
-        crate::ui::plugin_dom::end_frame(ctx);
         out.shapes
     }
 
@@ -9572,13 +9574,14 @@ mod tests {
             ..DomOverlay::default()
         };
         let mut failed = Vec::new();
-        // An artist's header, and an album with the play queue open (its
-        // header's Save and Close).
+        // An artist's header, an album with the play queue open (its
+        // header's Save and Close), and the settings page.
         for (page, queue) in [
             (Page::Home, false),
             (Page::Album("alb0".into()), false),
             (Page::Artist("art0".into()), false),
             (Page::Album("alb0".into()), true),
+            (Page::Settings, false),
         ] {
             app.open(page.clone());
             app.show_queue_panel = queue;

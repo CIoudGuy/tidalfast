@@ -15,7 +15,8 @@
 # `explore` (Explore's link modules), `artist` (an artist's header and
 # sections), `queue` (the open play queue), `shelf` (a home shelf's
 # cards), `collection` (a My Collection grid cell), `sidebar` (the
-# playlists heading), `songs` (a song row with its cover and date).
+# playlists heading), `songs` (a song row with its cover and date),
+# `settings` (the settings page).
 
 extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
 
@@ -163,3 +164,32 @@ collection card-overlay:0:spacer = div.tidal-ui__h-stack
 collection card-overlay:0:row = button[play-button] div.tidal-ui__h-stack
 collection card-overlay:0:end = button[context-menu-button] div.tidal-ui__spacer button[favorite-button]
 collection card-menu:0 = svg.icon
+
+# The settings page (TIDAL: General tab; Tidalfast's own rows take the
+# markup of TIDAL's row of the same kind).
+settings page = div.header div.container div[settings-page-general]
+settings settings:header = h1.titleSmallBold
+settings settings:tabs = a[settings-tab--general] a[settings-tab--account] a[settings-tab--about]
+settings settings:tab:0 = span.text
+settings settings:panel = div.container div.sectionScrollTarget div.container
+settings settings:section:0 = h2.text div.fillDark
+settings settings:section:0:card = div.container
+settings settings:row:0:0 = div.gradientLow button[audio-quality-low] -div.select
+settings settings:row:0:0:choice = label.label div.audioQualityTextContainer
+settings settings:row:0:0:label = input#audio-quality-low span.customRadioButton
+settings settings:row:0:0:text = span.wave-text-description-demi span.footnoteThin
+settings settings:section:1:target = div.collectionOffset
+settings settings:section:1 = h2.text div.fillDark
+settings settings:section:1:card = div.container div.container
+settings settings:row:1:0 = div label.unchecked
+settings settings:row:1:0:text = span.wave-text-description-demi span.footnoteThin
+settings settings:row:1:0:control:0 = input[switch-volume-normalization]
+settings settings:row:1:1 = div -div.row div.container
+settings settings:row:1:1:control:0 = select[select-sound-output] svg.icon
+settings settings:section:2 = h2.text div.fillDark
+settings settings:section:2:card = div[appearance-settings]
+settings settings:row:2:0 = div.info div.picker
+settings settings:row:2:0:text = span.marketText span.description
+settings settings:row:2:0:picker = button[appearance-color] button[appearance-blur]
+settings settings:row:2:0:option:1 = span.previewSelected span.marketText
+settings settings:row:2:0:option:1:preview = span.previewBlur

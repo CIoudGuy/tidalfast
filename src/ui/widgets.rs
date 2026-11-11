@@ -6561,6 +6561,14 @@ pub fn switch(ui: &mut Ui, palette: &Palette, label: &str, on: &mut bool) -> egu
         ui.painter()
             .circle_filled(pos2(knob_x, rect.center().y), 9.0, palette.window);
     }
+    let noted = super::plugin_dom::rect(rect);
+    let state = *on;
+    note_settings(|s| {
+        s.control(
+            crate::luna::dom_anchors::SettingsControlKind::Switch(state),
+            noted,
+        );
+    });
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, label)
     });
@@ -6602,6 +6610,14 @@ pub fn setting_row_sized(
 ) {
     let reserved = (control_width + 16.0).max(SETTING_CONTROL_WIDTH);
     setting_row_separator(ui, palette);
+    // On the settings page the row is noted: the caller may have started
+    // it with TIDAL's name for the setting.
+    note_settings(|s| {
+        if !s.open_row {
+            s.row(None);
+        }
+    });
+    let top = ui.cursor().top();
     let description_color = if palette.dark {
         Color32::from_rgb(175, 175, 182)
     } else {
@@ -6609,16 +6625,30 @@ pub fn setting_row_sized(
     };
     let text = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        theme::text(ui, label, theme::semibold(14.0), palette.text);
+        let title = theme::text(ui, label, theme::semibold(14.0), palette.text).rect;
+        let title = (label.to_string(), super::plugin_dom::rect(title));
+        note_settings(|s| {
+            if let Some(row) = s.open() {
+                row.title = Some(title);
+            }
+        });
         if !description.is_empty() {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(description)
-                        .font(theme::medium(12.0))
-                        .color(description_color),
+            let rect = ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new(description)
+                            .font(theme::medium(12.0))
+                            .color(description_color),
+                    )
+                    .wrap(),
                 )
-                .wrap(),
-            );
+                .rect;
+            let words = (description.to_string(), super::plugin_dom::rect(rect));
+            note_settings(|s| {
+                if let Some(row) = s.open() {
+                    row.description = Some(words);
+                }
+            });
         }
     };
     if ui.available_width() - reserved < SETTING_TEXT_MIN_WIDTH {
@@ -6641,6 +6671,44 @@ pub fn setting_row_sized(
             ui.with_layout(Layout::right_to_left(Align::Center), control);
         });
     }
+    end_setting_row_note(ui, top);
+}
+
+/// Notes the settings row drawn from `top` down to here: its box is the
+/// card's inside width with the padding round the row, between the lines.
+pub(crate) fn end_setting_row_note(ui: &Ui, top: f32) {
+    if !super::plugin_dom::on() {
+        return;
+    }
+    let inner = ui.max_rect();
+    let bottom = ui.min_rect().bottom();
+    let rect = Rect::from_min_max(
+        pos2(
+            inner.left() - SETTING_CARD_MARGIN_X,
+            top - SETTING_ROW_PADDING,
+        ),
+        pos2(
+            inner.right() + SETTING_CARD_MARGIN_X,
+            bottom + SETTING_ROW_PADDING,
+        ),
+    );
+    let noted = super::plugin_dom::rect(rect);
+    note_settings(|s| {
+        if let Some(row) = s.open() {
+            row.rect = noted;
+        }
+        s.open_row = false;
+    });
+}
+
+/// Notes something about the settings page drawn this frame (nothing on
+/// another page, or while Luna is off).
+pub(crate) fn note_settings(f: impl FnOnce(&mut crate::luna::dom_anchors::SettingsPage)) {
+    super::plugin_dom::note(|frame| {
+        if let Some(s) = frame.settings() {
+            f(s);
+        }
+    });
 }
 
 /// TIDAL: settings rows sit in a bordered card, 16 above and below each,
@@ -6715,13 +6783,10 @@ pub fn combo_chevron(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, 
     } else {
         Icon::ChevronDown
     };
-    theme::paint_icon(
-        ui,
-        icon,
-        Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
-        14.0,
-        visuals.fg_stroke.color,
-    );
+    let glyph = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
+    let noted = super::plugin_dom::rect(glyph);
+    note_settings(|s| s.chevron(noted));
+    theme::paint_icon(ui, icon, glyph, 14.0, visuals.fg_stroke.color);
 }
 
 /// A settings card's fill: TIDAL desktop's #0e0e10 under its rows.
