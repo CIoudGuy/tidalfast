@@ -1678,7 +1678,11 @@
 		},
 	});
 	const IEP = P("InputEvent");
-	add(IEP, "dataTransfer", { get: () => null });
+	add(IEP, "dataTransfer", {
+		get() {
+			return this._dataTransfer ?? null;
+		},
+	});
 	addFn(IEP, "getTargetRanges", () => []);
 	// Event classes with their init dictionaries, as Chromium makes them.
 	const evClass = (name, fields, base = g.Event) => {
@@ -1729,6 +1733,168 @@
 			if (sh) sh.disabled = !!v;
 		},
 	});
+	// DataTransfer, as Chromium's (the clipboard data of a `paste`, `cut` or
+	// `copy`, an InputEvent's `dataTransfer`): string items keyed by their
+	// lower-cased type ("text" is "text/plain", "url" is "text/uri-list"),
+	// files after them, `types` a frozen list in insertion order.
+	const ILLEGAL = (n) => new TypeError(`Failed to construct '${n}': Illegal constructor`);
+	const MAKE = Symbol("make");
+	const fmt = (f) => {
+		const t = String(f).toLowerCase();
+		return t === "text" ? "text/plain" : t === "url" ? "text/uri-list" : t;
+	};
+	if (!g.FileList) {
+		g.FileList = class FileList {
+			constructor(key, files) {
+				if (key !== MAKE) throw ILLEGAL("FileList");
+				Object.defineProperty(this, "_files", { value: files });
+			}
+			get length() {
+				return this._files.length;
+			}
+			item(i) {
+				return this._files[i >>> 0] ?? null;
+			}
+			*[Symbol.iterator]() {
+				yield* this._files;
+			}
+		};
+		Object.defineProperty(g.FileList.prototype, Symbol.toStringTag, { value: "FileList", configurable: true });
+	}
+	if (!g.DataTransfer) {
+		class DataTransferItem {
+			constructor(key, owner, kind, type, value) {
+				if (key !== MAKE) throw ILLEGAL("DataTransferItem");
+				Object.defineProperties(this, { _owner: { value: owner }, _kind: { value: kind }, _type: { value: type }, _v: { value: value } });
+			}
+			get kind() {
+				return this._kind;
+			}
+			get type() {
+				return this._type;
+			}
+			getAsString(cb) {
+				if (this._kind === "string" && typeof cb === "function") setTimeout(() => cb(this._v), 0);
+			}
+			getAsFile() {
+				return this._kind === "file" ? this._v : null;
+			}
+			getAsFileSystemHandle() {
+				return Promise.resolve(null);
+			}
+			webkitGetAsEntry() {
+				return null;
+			}
+		}
+		class DataTransferItemList {
+			constructor(key, owner) {
+				if (key !== MAKE) throw ILLEGAL("DataTransferItemList");
+				Object.defineProperty(this, "_owner", { value: owner });
+			}
+			get length() {
+				return this._owner._items.length;
+			}
+			add(data, type) {
+				const o = this._owner;
+				if (data instanceof g.File) {
+					o._items.push(new DataTransferItem(MAKE, o, "file", data.type ?? "", data));
+				} else {
+					if (type === undefined) throw new TypeError("Failed to execute 'add' on 'DataTransferItemList': parameter 2 is not of type 'DOMString'.");
+					const t = fmt(type);
+					if (o._items.some((i) => i._kind === "string" && i._type === t)) throw new DOMException(`Failed to execute 'add' on 'DataTransferItemList': An item already exists for type '${t}'.`, "NotSupportedError");
+					o._items.push(new DataTransferItem(MAKE, o, "string", t, String(data)));
+				}
+				o._sync();
+				return o._items[o._items.length - 1];
+			}
+			remove(i) {
+				this._owner._items.splice(i >>> 0, 1);
+				this._owner._sync();
+			}
+			clear() {
+				this._owner._items.length = 0;
+				this._owner._sync();
+			}
+		}
+		class DataTransfer {
+			constructor() {
+				Object.defineProperties(this, { _items: { value: [] }, _list: { value: null, writable: true }, _types: { value: Object.freeze([]), writable: true }, _drop: { value: "none", writable: true }, _allowed: { value: "none", writable: true } });
+				this._list = new DataTransferItemList(MAKE, this);
+			}
+			_sync() {
+				const l = this._list;
+				for (let i = 0; i in l; i++) delete l[i];
+				this._items.forEach((it, i) => Object.defineProperty(l, i, { value: it, enumerable: true, configurable: true }));
+				const types = this._items.filter((i) => i._kind === "string").map((i) => i._type);
+				if (this._items.some((i) => i._kind === "file")) types.push("Files");
+				this._types = Object.freeze(types);
+			}
+			get types() {
+				return this._types;
+			}
+			get items() {
+				return this._list;
+			}
+			get files() {
+				return new g.FileList(MAKE, this._items.filter((i) => i._kind === "file").map((i) => i._v));
+			}
+			get dropEffect() {
+				return this._drop;
+			}
+			set dropEffect(v) {
+				if (["none", "copy", "link", "move"].includes(v)) this._drop = v;
+			}
+			get effectAllowed() {
+				return this._allowed;
+			}
+			set effectAllowed(v) {
+				if (["none", "copy", "copyLink", "copyMove", "link", "linkMove", "move", "all", "uninitialized"].includes(v)) this._allowed = v;
+			}
+			getData(f) {
+				const t = fmt(f);
+				return this._items.find((i) => i._kind === "string" && i._type === t)?._v ?? "";
+			}
+			setData(f, v) {
+				const t = fmt(f);
+				const at = this._items.findIndex((i) => i._kind === "string" && i._type === t);
+				const it = new DataTransferItem(MAKE, this, "string", t, String(v));
+				if (at >= 0) this._items.splice(at, 1);
+				this._items.push(it);
+				this._sync();
+			}
+			clearData(f) {
+				const t = f === undefined ? null : fmt(f);
+				for (let i = this._items.length - 1; i >= 0; i--) if (this._items[i]._kind === "string" && (t === null || this._items[i]._type === t)) this._items.splice(i, 1);
+				this._sync();
+			}
+			setDragImage() {}
+		}
+		Object.assign(g, { DataTransfer, DataTransferItemList, DataTransferItem });
+	}
+	// TextEvent: `textInput` before typed text lands, as Chromium sends it;
+	// scripts cannot construct one.
+	if (!g.TextEvent) {
+		const TextEvent = class TextEvent extends g.UIEvent {
+			constructor(...a) {
+				if (a[2] !== MAKE) throw ILLEGAL("TextEvent");
+				super(a[0], a[1]);
+				Object.defineProperty(this, "_data", { value: a[1]?.data ?? "", writable: true });
+			}
+			get data() {
+				return this._data;
+			}
+			initTextEvent(type, bubbles, cancelable, view, data) {
+				Object.assign(this, { type: String(type), bubbles: !!bubbles, cancelable: !!cancelable, view: view ?? null });
+				this._data = data === undefined ? "undefined" : String(data);
+			}
+		};
+		D.textEvent = (data) => {
+			const ev = new TextEvent("textInput", { bubbles: true, cancelable: true, composed: true, view: g, data }, MAKE);
+			Object.defineProperty(ev, "isTrusted", { value: true });
+			return ev;
+		};
+		g.TextEvent = TextEvent;
+	}
 	g.PromiseRejectionEvent ??= class PromiseRejectionEvent extends g.Event {
 		constructor(t, i) {
 			if (!i || !("promise" in i)) throw new TypeError("Failed to construct 'PromiseRejectionEvent': required member promise is undefined.");

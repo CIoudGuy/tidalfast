@@ -415,6 +415,7 @@
 		constructor(t, i = {}) {
 			super(t, i);
 			pick(this, i, { data: null, inputType: "", isComposing: false });
+			if (i?.dataTransfer) Object.defineProperty(this, "_dataTransfer", { value: i.dataTransfer });
 		}
 	}
 	Object.assign(g, { UIEvent, MouseEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent });
@@ -1832,16 +1833,10 @@
 			this.scrollIntoView({ block: center === false ? "nearest" : "center" });
 		}
 		focus() {
-			if (focused === this) return;
-			const prev = focused;
-			focused = this;
-			if (prev) dispatch(prev, new FocusEvent("blur", { relatedTarget: this }));
-			dispatch(this, new FocusEvent("focus", { relatedTarget: prev }));
+			moveFocus(this, false);
 		}
 		blur() {
-			if (focused !== this) return;
-			focused = null;
-			dispatch(this, new FocusEvent("blur"));
+			if (focused === this) moveFocus(null, false);
 		}
 		click() {
 			const ok = clickWith(this, new MouseEvent("click", { bubbles: true, cancelable: true }));
@@ -1890,6 +1885,9 @@
 		}
 		set value(v) {
 			this._value = v === null || v === undefined ? "" : String(v);
+			// A script's value is no edit of the user's: no `change` for it.
+			this._userEdit = false;
+			this._changeBase = this._value;
 			markDirty();
 		}
 		get valueAsNumber() {
@@ -3092,6 +3090,76 @@
 
 	// ---------------------------------------------------------------- document
 	let focused = null;
+	// A text field's `change`, as Chromium sends it on Enter and when the
+	// field loses focus: only after the user edited it, and only when its
+	// value differs from the one at its last `change` (or the script's).
+	const changeIfEdited = (el) => {
+		if (!el._userEdit) return;
+		el._userEdit = false;
+		if (el.value === el._changeBase) return;
+		el._changeBase = el.value;
+		dispatch(el, eventFor("change", {}));
+	};
+	// Focus going from the focused element to `to` (null: to nobody), with
+	// Chromium's events: the old one's `change` (an edited field) once it
+	// is no longer the active element, `blur` and `focusout`, then the new
+	// one's `focus` and `focusin`, each naming the other as relatedTarget.
+	// `trusted`: the user moved it (the UI's report), not a script.
+	const moveFocus = (to, trusted) => {
+		const from = focused;
+		if (from === to) return;
+		const fev = (type, related) => {
+			const ev = new FocusEvent(type, { relatedTarget: related ?? null, bubbles: type === "focusin" || type === "focusout", composed: true, view: g });
+			if (trusted) Object.defineProperty(ev, "isTrusted", { value: true });
+			return ev;
+		};
+		focused = null;
+		if (from) {
+			changeIfEdited(from);
+			dispatch(from, fev("blur", to));
+			dispatch(from, fev("focusout", to));
+		}
+		// A listener above may have moved focus itself.
+		if (focused !== null) return;
+		focused = to;
+		if (!to) return;
+		if (!to._userEdit) to._changeBase = to.value;
+		dispatch(to, fev("focus", from));
+		dispatch(to, fev("focusin", from));
+	};
+	// See `handleEvent`'s "keystroke". `d`: the key's fields (none for text
+	// that came without a key, an input method's), `text` (what it types),
+	// `inputType` (the edit it makes), `clipboard` ("paste", "cut", "copy").
+	const keystroke = (el, d) => {
+		const mods = { shiftKey: !!d.shiftKey, ctrlKey: !!d.ctrlKey, altKey: !!d.altKey, metaKey: !!d.metaKey };
+		const send = (ev) => {
+			dispatch(el, ev);
+			return ev.defaultPrevented;
+		};
+		let cancelled = false;
+		if (d.key !== undefined) cancelled = send(eventFor("keydown", { key: d.key, code: d.code ?? "", repeat: !!d.repeat, ...mods }));
+		const text = typeof d.text === "string" ? d.text : null;
+		// A character key's `keypress`, its code the character's (Enter's 13);
+		// none for a shortcut with Ctrl, Alt or Meta.
+		if (!cancelled && d.key !== undefined && (text !== null || d.inputType === "insertLineBreak") && !d.clipboard) {
+			const cc = text !== null ? (text.codePointAt(0) ?? 0) : 13;
+			cancelled = send(eventFor("keypress", { key: d.key, code: d.code ?? "", repeat: !!d.repeat, ...mods, keyCode: cc, charCode: cc, which: cc }));
+		}
+		if (!cancelled && d.clipboard) {
+			const data = new g.DataTransfer();
+			if (d.clipboard === "paste" && text !== null) data.setData("text/plain", text);
+			const ev = new g.ClipboardEvent(d.clipboard, { bubbles: true, cancelable: true, composed: true, clipboardData: data });
+			Object.defineProperty(ev, "isTrusted", { value: true });
+			cancelled = send(ev);
+		}
+		if (!cancelled && d.inputType) {
+			const data = /^insert(Text|FromPaste|ReplacementText)$/.test(d.inputType) ? text : null;
+			cancelled = send(eventFor("beforeinput", { inputType: d.inputType, data }));
+			if (!cancelled && d.inputType === "insertText" && text !== null && D.textEvent) cancelled = send(D.textEvent(text));
+		}
+		if (!cancelled && d.inputType === "insertLineBreak" && el.localName === "input") changeIfEdited(el);
+		return { cancelled };
+	};
 	// The element under the pointer, as the UI reports it (`hover` events),
 	// so `:hover` rules apply to it and its ancestors.
 	let hovered = null;
@@ -4121,7 +4189,7 @@
 	const eventFor = (type, data) => {
 		const d = data && typeof data === "object" ? data : {};
 		const noBubble = /^(mouseenter|mouseleave|pointerenter|pointerleave|focus|blur|scroll|resize|load|error)$/.test(type);
-		const init = { view: g, ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), composed: true };
+		const init = { view: g, ...d, bubbles: !noBubble, cancelable: !/^(scroll|resize|focus|blur|focusin|focusout|input|change|select|selectionchange|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), composed: !/^(change|select)$/.test(type) };
 		if (/^key/.test(type)) {
 			init.keyCode ??= keyCodeOf(init.key);
 			init.which ??= init.keyCode;
@@ -4137,7 +4205,7 @@
 		else if (/^(click|dblclick|contextmenu|auxclick|mouse)/.test(type)) ev = new MouseEvent(type, init);
 		else if (/^pointer/.test(type)) ev = new g.PointerEvent(type, init);
 		else if (type === "focus" || type === "blur" || type === "focusin" || type === "focusout") ev = new FocusEvent(type, init);
-		else if (type === "input") ev = new InputEvent(type, init);
+		else if (type === "input" || type === "beforeinput") ev = new InputEvent(type, init);
 		// The UI's transition and animation events: `propertyName`,
 		// `animationName`, `elapsedTime` as the event's own fields; they
 		// bubble and cannot be cancelled, as in Chromium.
@@ -4248,16 +4316,34 @@
 			// `:checked` styles follow it), whatever else is or is not
 			// changing the page.
 			if (el.checked !== was[0] || el.value !== was[1]) markDirty();
+			// The user typed in a text field: its `change` comes on Enter
+			// or when it loses focus (`changeIfEdited`), not from the UI.
+			if (type === "input" && d.inputType !== undefined) el._userEdit = true;
 		}
+		// The user moved focus (a click in a field, Tab): Chromium's
+		// focus events. A field the user leaves reports `blur`.
+		if (type === "focus") {
+			moveFocus(el, true);
+			return;
+		}
+		if (type === "blur") {
+			if (focused === el) moveFocus(null, true);
+			return;
+		}
+		// A key typed in a focused text field, before the field acts on it:
+		// `keydown`, then for a character `keypress`, for a clipboard
+		// shortcut its `paste`/`cut`/`copy`, then for an edit `beforeinput`
+		// (and `textInput` for typed text), stopping at the first a listener
+		// cancels; the UI then leaves the field as it was. Enter in a
+		// one-line field sends its `change`. The `input` comes from the UI
+		// with the new value once the field changed.
+		if (type === "keystroke") return keystroke(el, d);
 		if (type === "scroll" && d.scrollTop !== undefined) {
 			el._scroll = [Number(d.scrollTop) || 0, d.scrollHeight !== undefined ? Number(d.scrollHeight) || 0 : (el._scroll?.[1] ?? 0)];
 			el._scrollTop = undefined;
 			// What the box holds changed, or its first report: no scroll happened.
 			if (d.quiet === true) return;
 		}
-		if (type === "focus") {
-			focused = el;
-		} else if (type === "blur" && focused === el) focused = null;
 		if (type === "mousedown" && !(d.button > 0)) {
 			dragFrom = { el, point: textPoint(d) };
 			selection.removeAllRanges();

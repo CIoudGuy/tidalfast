@@ -7533,6 +7533,219 @@ fn borderless(value: &str) -> bool {
             .is_some_and(|w| w <= 0.0)
 }
 
+/// Event types a listener may cancel before a text field acts on a key.
+const KEY_CANCELLERS: [&str; 7] = [
+    "keydown",
+    "keypress",
+    "beforeinput",
+    "textInput",
+    "paste",
+    "cut",
+    "copy",
+];
+
+/// What a focused plugin text field hears of this frame's keys, as Chromium
+/// sends them: each key's `keydown`, then for a character its `keypress`,
+/// for a clipboard shortcut its `paste`, `cut` or `copy`, then for an edit
+/// its `beforeinput` (and `textInput`), all before the field acts on the
+/// key (one `keystroke` event, `dom.js` `keystroke`). A key a listener
+/// cancelled is taken out of the frame's input, so the field leaves it.
+/// One edit goes per frame: the keys after it wait for the next frame, so
+/// each edit's `input` follows its own keys. Modifier keys send their own
+/// `keydown` and `keyup` when they go down and up. Returns the edit made
+/// (its `inputType` and `data`) and the `keyup`s, which go after the
+/// field's `input`.
+fn field_keys(
+    ui: &egui::Ui,
+    node: &VNode,
+    multiline: bool,
+) -> (
+    Option<(&'static str, Option<String>)>,
+    Vec<serde_json::Value>,
+) {
+    use egui::{Event, Key};
+    let ctx = ui.ctx();
+    let later_id = egui::Id::new(("luna-keys-later", node.id));
+    let mods_id = egui::Id::new(("luna-keys-mods", node.id));
+    if let Some(later) = ui.data_mut(|d| d.remove_temp::<Vec<Event>>(later_id)) {
+        ctx.input_mut(|i| {
+            let now = std::mem::take(&mut i.events);
+            i.events = later;
+            i.events.extend(now);
+        });
+    }
+    let target = DomTarget::Node(node.id);
+    let listened = KEY_CANCELLERS
+        .iter()
+        .any(|k| node.listens.iter().any(|l| l == k) || plugin_dom::listens("", k));
+    let stroke = |data: serde_json::Value| {
+        if listened {
+            plugin_dom::send_key_verdict(target.clone(), data)
+        } else {
+            plugin_dom::send(target.clone(), "keystroke", data);
+            false
+        }
+    };
+    let fields = |key: &str, code: &str, repeat: bool, m: egui::Modifiers| {
+        json!({
+            "key": key, "code": code, "repeat": repeat,
+            "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+        })
+    };
+    let mut ups = Vec::new();
+    // Modifier keys: Chromium's `keydown` when one goes down (before the
+    // keys pressed with it), `keyup` when it comes up.
+    let (was, now) = (
+        ui.data(|d| d.get_temp::<egui::Modifiers>(mods_id))
+            .unwrap_or_default(),
+        ui.input(|i| i.modifiers),
+    );
+    ui.data_mut(|d| d.insert_temp(mods_id, now));
+    for (name, code, a, b) in [
+        ("Shift", "ShiftLeft", was.shift, now.shift),
+        ("Control", "ControlLeft", was.ctrl, now.ctrl),
+        ("Alt", "AltLeft", was.alt, now.alt),
+        ("Meta", "MetaLeft", was.mac_cmd, now.mac_cmd),
+    ] {
+        let mut data = fields(name, code, false, now);
+        data["location"] = json!(1);
+        if b && !a {
+            plugin_dom::send(target.clone(), "keystroke", data);
+        } else if a && !b {
+            ups.push(data);
+        }
+    }
+    let events = ui.input(|i| i.events.clone());
+    let mut keep = Vec::with_capacity(events.len());
+    let mut later = Vec::new();
+    let mut edited: Option<(&'static str, Option<String>)> = None;
+    let mut i = 0;
+    while i < events.len() {
+        let event = &events[i];
+        let keyish = matches!(
+            event,
+            Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Copy
+        );
+        if !keyish {
+            keep.push(event.clone());
+            i += 1;
+            continue;
+        }
+        if edited.is_some() {
+            later.push(event.clone());
+            i += 1;
+            continue;
+        }
+        match event {
+            Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                let text = match events.get(i + 1) {
+                    Some(Event::Text(t)) => Some(t.clone()),
+                    _ => None,
+                };
+                let input_type = match key {
+                    Key::Backspace if modifiers.ctrl => Some("deleteWordBackward"),
+                    Key::Backspace => Some("deleteContentBackward"),
+                    Key::Delete if modifiers.ctrl => Some("deleteWordForward"),
+                    Key::Delete => Some("deleteContentForward"),
+                    Key::Enter => Some("insertLineBreak"),
+                    Key::Z if modifiers.command && modifiers.shift => Some("historyRedo"),
+                    Key::Z | Key::Y if modifiers.command => Some(if *key == Key::Z {
+                        "historyUndo"
+                    } else {
+                        "historyRedo"
+                    }),
+                    _ if text.is_some() => Some("insertText"),
+                    _ => None,
+                };
+                let (dom, code) = plugin_dom::dom_key(*key, modifiers.shift);
+                // A character key's `key` is the character it types.
+                let shown = text.clone().filter(|t| t.chars().count() == 1);
+                let mut data = fields(shown.as_deref().unwrap_or(&dom), &code, *repeat, *modifiers);
+                if let Some(t) = &text {
+                    data["text"] = json!(t);
+                }
+                if let Some(t) = input_type {
+                    data["inputType"] = json!(t);
+                }
+                let cancelled = stroke(data);
+                if !cancelled {
+                    // Enter leaves a one-line field focused, as in Chromium
+                    // (egui's would give the focus up).
+                    if multiline || *key != Key::Enter {
+                        keep.push(event.clone());
+                    }
+                    if let Some(t) = &text {
+                        keep.push(Event::Text(t.clone()));
+                    }
+                    if let Some(t) = input_type {
+                        edited = Some((t, text.clone()));
+                    }
+                }
+                i += if text.is_some() { 2 } else { 1 };
+            }
+            Event::Key {
+                key,
+                pressed: false,
+                modifiers,
+                ..
+            } => {
+                let (dom, code) = plugin_dom::dom_key(*key, modifiers.shift);
+                ups.push(fields(&dom, &code, false, *modifiers));
+                keep.push(event.clone());
+                i += 1;
+            }
+            Event::Text(t) => {
+                // Text without a key (an input method's): no key events.
+                if !stroke(json!({ "text": t, "inputType": "insertText" })) {
+                    keep.push(event.clone());
+                    edited = Some(("insertText", Some(t.clone())));
+                }
+                i += 1;
+            }
+            Event::Paste(_) | Event::Cut | Event::Copy => {
+                let (key, clipboard, input_type, text) = match event {
+                    Event::Paste(t) => ("v", "paste", Some("insertFromPaste"), Some(t.clone())),
+                    Event::Cut => ("x", "cut", Some("deleteByCut"), None),
+                    _ => ("c", "copy", None, None),
+                };
+                let m = ui.input(|i| i.modifiers);
+                let code = format!("Key{}", key.to_ascii_uppercase());
+                let mut data = fields(key, &code, false, m);
+                data["clipboard"] = json!(clipboard);
+                if let Some(t) = &text {
+                    data["text"] = json!(t);
+                }
+                if let Some(t) = input_type {
+                    data["inputType"] = json!(t);
+                }
+                if !stroke(data) {
+                    keep.push(event.clone());
+                    if let Some(t) = input_type {
+                        edited = Some((t, text));
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                keep.push(event.clone());
+                i += 1;
+            }
+        }
+    }
+    if !later.is_empty() {
+        ui.data_mut(|d| d.insert_temp(later_id, later));
+        ctx.request_repaint();
+    }
+    ctx.input_mut(|i| i.events = keep);
+    (edited, ups)
+}
+
 fn text_input(
     ui: &mut egui::Ui,
     node: &VNode,
@@ -7541,14 +7754,23 @@ fn text_input(
     multiline: bool,
 ) -> bool {
     let id = egui::Id::new(("luna-text", node.id));
+    let field = egui::Id::new(("luna-field", node.id));
+    // A focused field hears its keys before it acts on them.
+    let (edited, ups) = if ui.memory(|m| m.has_focus(field)) {
+        field_keys(ui, node, multiline)
+    } else {
+        (None, Vec::new())
+    };
     let mut text = ui
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| node.value.clone().unwrap_or_default());
     let mut edit = if multiline {
-        egui::TextEdit::multiline(&mut text)
+        // Tab leaves a text area, as in Chromium.
+        egui::TextEdit::multiline(&mut text).lock_focus(false)
     } else {
-        egui::TextEdit::singleline(&mut text)
+        egui::TextEdit::singleline(&mut text).return_key(None)
     };
+    edit = edit.id(field);
     if let Some(p) = attr(node, "placeholder") {
         edit = edit.hint_text(p);
     }
@@ -7589,18 +7811,31 @@ fn text_input(
         _ => {}
     }
     let response = ui.add(edit.desired_width(width.unwrap_or(120.0)));
-    if response.changed() {
-        plugin_dom::send(DomTarget::Node(node.id), "input", json!({ "value": text }));
+    let target = DomTarget::Node(node.id);
+    // Chromium's order: `focus` and `focusin` as the field takes the focus,
+    // each edit's `input` with the new value, the keys' `keyup`s, and as it
+    // gives the focus up `blur` and `focusout` (after its `change`, which
+    // the document sends when the user edited the value).
+    // Once each way: egui can report the loss again on the next frame.
+    let told = egui::Id::new(("luna-told-focus", node.id));
+    if response.gained_focus() {
+        ui.data_mut(|d| d.insert_temp(told, true));
+        plugin_dom::send(target.clone(), "focus", json!({}));
     }
-    if response.lost_focus() {
-        plugin_dom::send(DomTarget::Node(node.id), "change", json!({ "value": text }));
-        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            plugin_dom::send(
-                DomTarget::Node(node.id),
-                "keydown",
-                json!({ "key": "Enter", "code": "Enter" }),
-            );
-        }
+    if response.changed() {
+        let (input_type, data) = edited.unwrap_or(("insertText", None));
+        plugin_dom::send(
+            target.clone(),
+            "input",
+            json!({ "value": text, "inputType": input_type, "data": data }),
+        );
+    }
+    for up in ups {
+        plugin_dom::send(target.clone(), "keyup", up);
+    }
+    if response.lost_focus() && ui.data_mut(|d| d.remove_temp::<bool>(told)) == Some(true) {
+        plugin_dom::send(target, "blur", json!({}));
+        ui.data_mut(|d| d.remove::<egui::Modifiers>(egui::Id::new(("luna-keys-mods", node.id))));
     }
     if response.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, text));
@@ -9915,6 +10150,107 @@ mod tests {
             .find(|e| e.kind == "mousemove")
             .expect("a move");
         assert_eq!(moved.target, DomTarget::Node(3), "{events:?}");
+    }
+    /// HorizontalVolumeSlider's number box filters keys in a `keydown`
+    /// listener. A plugin text field sends each key to the document before
+    /// it acts on it, leaves a key a listener cancelled, keeps the focus on
+    /// Enter, and reports focus and blur (the document sends `change`). It
+    /// sent only `input`, and `change` when it lost the focus.
+    #[test]
+    fn a_text_field_sends_keys_before_it_acts_on_them() {
+        let field = VNode {
+            id: 7,
+            tag: "input".into(),
+            attrs: vec![("type".into(), "text".into())],
+            listens: vec!["keydown".into()],
+            ..VNode::default()
+        };
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: "x".into(),
+                position: Position::Append,
+                nodes: vec![field],
+            }],
+            ..DomOverlay::default()
+        }));
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                inline(ui, "x", Position::Append);
+                plugin_dom::end_frame(ui.ctx());
+            });
+            out.textures_delta.clear();
+        };
+        frame(Vec::new());
+        frame(Vec::new());
+        let id = egui::Id::new(("luna-field", 7u64));
+        let at = ctx.read_response(id).expect("the field").rect.center();
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        plugin_dom::take_test_events();
+        frame(vec![egui::Event::PointerMoved(at), press(at, true)]);
+        frame(vec![press(at, false)]);
+        frame(Vec::new());
+        plugin_dom::test_key_verdict(Some(false));
+        frame(vec![key(egui::Key::A, true), egui::Event::Text("a".into())]);
+        frame(vec![key(egui::Key::A, false)]);
+        plugin_dom::test_key_verdict(Some(true));
+        frame(vec![key(egui::Key::B, true), egui::Event::Text("b".into())]);
+        plugin_dom::test_key_verdict(Some(false));
+        frame(vec![key(egui::Key::Enter, true)]);
+        frame(Vec::new());
+        let focused = ctx.memory(|m| m.has_focus(id));
+        let away = at + vec2(0.0, 300.0);
+        frame(vec![egui::Event::PointerMoved(away), press(away, true)]);
+        frame(vec![press(away, false)]);
+        frame(Vec::new());
+        plugin_dom::test_key_verdict(None);
+        let events = plugin_dom::take_test_events();
+        plugin_dom::test_overlay(None);
+        let mine: Vec<String> = events
+            .iter()
+            .filter(|e| e.target == DomTarget::Node(7))
+            .map(|e| match e.kind.as_str() {
+                "keystroke" | "keyup" => format!(
+                    "{}:{}:{}",
+                    e.kind,
+                    e.data["key"].as_str().unwrap_or(""),
+                    e.data["inputType"].as_str().unwrap_or("")
+                ),
+                "input" => format!("input:{}", e.data["value"].as_str().unwrap_or("")),
+                other => other.to_string(),
+            })
+            .collect();
+        assert!(focused, "Enter keeps the focus: {mine:?}");
+        assert_eq!(
+            mine,
+            [
+                "focus",
+                "keystroke:a:insertText",
+                "input:a",
+                "keyup:a:",
+                "keystroke:b:insertText",
+                "keystroke:Enter:insertLineBreak",
+                "blur",
+            ],
+            "{events:?}"
+        );
     }
     #[test]
     fn svg_markup_gets_a_namespace_and_colour() {

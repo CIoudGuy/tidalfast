@@ -7507,6 +7507,33 @@ pub fn send(target: DomTarget, kind: &str, data: serde_json::Value) {
     with(|s| emit(&s.luna, event));
 }
 
+/// [`send`] for a key typed in a plugin's text field, waiting briefly for
+/// the listeners ([`KEY_WAIT`]): whether one cancelled it, so the field
+/// leaves the key as Chromium does. In a plugin's own page the event goes
+/// with the page's others, unanswered.
+pub fn send_key_verdict(target: DomTarget, data: serde_json::Value) -> bool {
+    let mut event = Some(DomEvent {
+        target,
+        kind: "keystroke".into(),
+        data,
+    });
+    if in_page(|p| p.events.extend(event.take())).is_some() || !on() {
+        return false;
+    }
+    let Some(event) = event else {
+        return false;
+    };
+    #[cfg(test)]
+    {
+        TEST_EVENTS.with(|e| e.borrow_mut().push(event.clone()));
+        if let Some(cancelled) = TEST_KEY_VERDICT.with(std::cell::Cell::get) {
+            return cancelled;
+        }
+    }
+    let luna = with(|s| s.luna.clone());
+    luna.is_some_and(|l| l.dom_event_verdict(event, KEY_WAIT) == Some(true))
+}
+
 /// Whether this right-click's `contextmenu` already went to the plugins,
 /// with its press (`secondary_press`).
 pub fn contextmenu_sent() -> bool {
