@@ -6121,7 +6121,7 @@ pub fn tidal_pill_as(
             None
         }
     };
-    let text = look.as_ref().and_then(|l| l.text).unwrap_or(text);
+    let text = look.as_ref().and_then(|l| l.words()).unwrap_or(text);
     ui.painter().galley(
         pos2(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0),
         galley,
@@ -6319,8 +6319,8 @@ pub fn search_field_style(
                     .map(|c| f32::from(c.nw)),
                 color: typed
                     .as_ref()
-                    .and_then(|l| l.text)
-                    .or_else(|| boxed.as_ref().and_then(|l| l.text))
+                    .and_then(|l| l.words())
+                    .or_else(|| boxed.as_ref().and_then(|l| l.words()))
                     .map(|ink| {
                         let under = boxed
                             .as_ref()

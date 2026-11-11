@@ -785,7 +785,7 @@ pub(crate) fn meta_style(palette: &theme::Palette) -> (egui::Color32, u16) {
     let look = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::PAGE_RELEASE);
     let look = look.as_deref();
     (
-        look.and_then(|l| l.text)
+        look.and_then(|l| l.words())
             .unwrap_or_else(|| palette.text.gamma_multiply(0.8)),
         look.and_then(|l| l.font_weight).unwrap_or(600),
     )

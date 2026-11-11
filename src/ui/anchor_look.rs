@@ -127,7 +127,15 @@ impl AnchorLook {
 
     /// The words' colour: the theme's, else `native`.
     pub fn text_or(&self, native: Color32) -> Color32 {
-        self.text.unwrap_or(native)
+        self.words().unwrap_or(native)
+    }
+
+    /// The colour of the box's words, for a part that colours them itself.
+    pub fn words(&self) -> Option<Color32> {
+        if let Some(key) = &self.key.0 {
+            super::underlay::claim_words_of(key);
+        }
+        self.text
     }
 
     /// The icons' colour: the theme's, else `native`.
@@ -815,6 +823,7 @@ pub fn paint_box_in(
 /// The colour of anchor `key`'s words: the look's, on its way there by the
 /// anchor's `transition` for `color`, else `native`.
 pub fn look_text(key: &str, look: Option<&AnchorLook>, native: Color32) -> Color32 {
+    super::underlay::claim_words_of(key);
     let Some(look) = look else {
         return native;
     };

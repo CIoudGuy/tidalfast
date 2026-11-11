@@ -3528,7 +3528,7 @@ fn nav_style_now(key: &str) -> Option<NavStyle> {
     let style = NavStyle {
         fill: look.fill,
         radius: look.corners.map(|c| f32::from(c.nw)),
-        color: look.text,
+        color: look.words(),
         ..NavStyle::default()
     };
     (style != NavStyle::default()).then_some(style)
@@ -6517,6 +6517,16 @@ fn style_color(
     if FILL_ONLY.with(|only| value(only).is_some()) {
         underlay::claim();
     }
+    // And one that asks for its `color` colours its words.
+    thread_local! {
+        static COLOR_ONLY: Style = Style {
+            color: Some(String::new()),
+            ..Style::default()
+        };
+    }
+    if COLOR_ONLY.with(|only| value(only).is_some()) {
+        underlay::claim_words();
+    }
     let v = value(style)?;
     css::color(&css::resolve_vars(v, vars))
 }
@@ -7188,7 +7198,7 @@ pub fn title_font(title: Title, size: f32) -> egui::FontId {
 pub fn title_color(title: Title, native: Color32) -> Color32 {
     let (text, heading) = title.keys();
     header_title_look(title)
-        .and_then(|l| l.text)
+        .and_then(|l| l.words())
         .or_else(|| heading_color(text, heading))
         .unwrap_or(native)
 }
@@ -11640,6 +11650,93 @@ mod tests {
         );
         assert!((126..=129).contains(&dim[3]), "half see-through: {dim:?}");
         assert_eq!(fill_at(200.0), Some([200, 200, 200, 255]));
+        test_overlay(None);
+    }
+
+    /// Words drawn in an element a theme colours take the colour, where no
+    /// part colours them from the theme and the element holds no other
+    /// element: an element that holds others leaves its words to them, and
+    /// a claimed one to its part.
+    #[test]
+    fn words_in_an_element_a_theme_colours_take_the_colour() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let pink = Color32::from_rgb(250, 10, 200);
+        let coloured = || HostOverride {
+            style: Style {
+                color: Some("rgb(250, 10, 200)".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let mut o = DomOverlay {
+            version: 51,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert("ink-test:row".into(), coloured());
+        o.hosts.insert("ink-test:title".into(), coloured());
+        o.hosts.insert("ink-test:taken".into(), coloured());
+        test_overlay(Some(o));
+        let node = |key: &str, parent: Option<&str>, rect: [f32; 4]| HostNode {
+            key: key.into(),
+            parent: parent.map(str::to_string),
+            tag: "div".into(),
+            rect: Some(rect),
+            ..HostNode::default()
+        };
+        let root = "ink-test:root";
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node(root, None, [0.0, 0.0, 600.0, 300.0]),
+                node("ink-test:row", Some(root), [10.0, 20.0, 400.0, 40.0]),
+                // An element in the row: the row's words are its elements'.
+                node(
+                    "ink-test:cell",
+                    Some("ink-test:row"),
+                    [300.0, 20.0, 100.0, 40.0],
+                ),
+                // An element with words of its own.
+                node("ink-test:title", Some(root), [10.0, 70.0, 400.0, 30.0]),
+                node("ink-test:taken", Some(root), [10.0, 120.0, 400.0, 40.0]),
+            ],
+            ..HostTree::default()
+        });
+        underlay::claim_words_of("ink-test:taken");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let write = |x: f32, y: f32| {
+                ui.painter().text(
+                    egui::pos2(x, y),
+                    egui::Align2::LEFT_TOP,
+                    "Words",
+                    egui::FontId::proportional(14.0),
+                    Color32::WHITE,
+                );
+            };
+            write(20.0, 30.0);
+            write(310.0, 30.0);
+            write(20.0, 75.0);
+            write(20.0, 130.0);
+            write(20.0, 230.0);
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        let ink_at = |x: f32, y: f32| {
+            output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.pos == egui::pos2(x, y) => Some(t.override_text_color),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            ink_at(20.0, 75.0),
+            Some(Some(pink)),
+            "the title's own words"
+        );
+        assert_eq!(ink_at(20.0, 30.0), Some(None), "words in a row of elements");
+        assert_eq!(ink_at(310.0, 30.0), Some(None), "a smaller element's words");
+        assert_eq!(ink_at(20.0, 130.0), Some(None), "a part colours these");
+        assert_eq!(ink_at(20.0, 230.0), Some(None), "outside");
         test_overlay(None);
     }
 

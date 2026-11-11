@@ -32,6 +32,14 @@
 //! are the part's to filter). A part that filters its anchor itself
 //! claims it. `blur()` and `drop-shadow()` are not drawn here.
 //!
+//! An element a theme gives a `color` whose words no native part colours
+//! from the theme has them coloured here: the words the pass drew in the
+//! element's box and in no smaller element's, where the element holds no
+//! other element (the words are its own: in an element that holds others
+//! they belong to one of those, which TIDAL may colour itself). The
+//! cascade says whether the theme's colour wins over TIDAL's own for that
+//! element; a part that reads its anchor's colour claims the words.
+//!
 //! A box goes under its element's content and over what lies behind the
 //! element, as the page's own boxes do: before the first thing the pass
 //! drew inside the element's box, else after the last thing drawn round
@@ -55,6 +63,8 @@ thread_local! {
     /// The anchors whose boxes native parts paint. Kept apart from the
     /// bridge's state: fills are resolved while that is borrowed.
     static CLAIMED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// The anchors whose words native parts colour from the theme.
+    static WORDS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The anchors whose `filter` native parts apply.
     static FILTERED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The filter being applied to shapes ([`filter_shape`]).
@@ -164,6 +174,54 @@ pub(super) fn claim_transform() {
     }
     if let Some(key) = READING.with(|r| r.borrow().clone()) {
         claim_transform_of(&key);
+    }
+}
+
+/// A native part colours `key`'s words from the theme.
+pub(super) fn claim_words_of(key: &str) {
+    if QUIET.with(Cell::get) > 0 {
+        return;
+    }
+    WORDS.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.contains(key) {
+            if c.len() > 50_000 {
+                c.clear();
+            }
+            c.insert(key.to_string());
+        }
+    });
+}
+
+/// A native part resolved the `color` of the anchor it is reading.
+pub(super) fn claim_words() {
+    if QUIET.with(Cell::get) > 0 {
+        return;
+    }
+    if let Some(key) = READING.with(|r| r.borrow().clone()) {
+        claim_words_of(&key);
+    }
+}
+
+fn words_claimed(key: &str) -> bool {
+    SHELL.contains(&key) || WORDS.with(|c| c.borrow().contains(key))
+}
+
+/// The words in `shape` take `color`.
+fn colour_words(shape: &mut egui::Shape, color: egui::Color32) {
+    match shape {
+        egui::Shape::Text(t) => t.override_text_color = Some(color),
+        egui::Shape::Vec(all) => all.iter_mut().for_each(|s| colour_words(s, color)),
+        _ => {}
+    }
+}
+
+/// `shape` is words and nothing else.
+fn words(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Text(_) => true,
+        egui::Shape::Vec(all) => !all.is_empty() && all.iter().all(words),
+        _ => false,
     }
 }
 
@@ -375,12 +433,22 @@ pub(super) fn flush(ctx: &egui::Context) {
         }
         // Hidden elements, and everything in them.
         let mut hidden = vec![false; tree.nodes.len()];
+        // The elements that hold other elements.
+        let mut holds = vec![false; tree.nodes.len()];
+        for node in &tree.nodes {
+            if let Some(p) = node.parent.as_deref().and_then(|p| pos.get(p)) {
+                holds[*p] = true;
+            }
+        }
         // By layer, in the order the layers come up.
         let mut boxes: Vec<(LayerId, Vec<Boxed>, Vec<Rect>)> = Vec::new();
         // The elements a theme transforms, innermost first.
         let mut movers: Vec<(LayerId, String, Rect)> = Vec::new();
         // The elements a theme filters, with the filter as written.
         let mut filters: Vec<(LayerId, Rect, String)> = Vec::new();
+        // Every drawn element's box, and whether its words are to colour.
+        let mut inked: Vec<(LayerId, Rect, Option<String>)> = Vec::new();
+        let mut any_ink = false;
         for (i, node) in tree.nodes.iter().enumerate() {
             if scope[i].is_none() {
                 scope[i] = node
@@ -420,6 +488,16 @@ pub(super) fn flush(ctx: &egui::Context) {
                     boxes[slot].2.push(r);
                 }
                 continue;
+            }
+            if let Some(r) = own.filter(|r| r.is_positive()) {
+                let key = s
+                    .overlay
+                    .hosts
+                    .get(&node.key)
+                    .filter(|h| h.style.color.is_some() && !holds[i] && !words_claimed(&node.key))
+                    .map(|_| node.key.clone());
+                any_ink |= key.is_some();
+                inked.push((layer, r, key));
             }
             let Some(host) = s.overlay.hosts.get(&node.key) else {
                 continue;
@@ -462,13 +540,61 @@ pub(super) fn flush(ctx: &egui::Context) {
         }
         s.underlay.seen.clear();
         movers.reverse();
-        (!boxes.is_empty() || !movers.is_empty() || !filters.is_empty())
-            .then_some((boxes, movers, filters))
+        if !any_ink {
+            inked.clear();
+        }
+        (!boxes.is_empty() || !movers.is_empty() || !filters.is_empty() || !inked.is_empty())
+            .then_some((boxes, movers, filters, inked))
     });
-    let Some((boxes, movers, filters)) = boxes else {
+    let Some((boxes, movers, filters, inked)) = boxes else {
         return;
     };
     paint_boxes(ctx, boxes);
+    // The words of elements a theme colours and no part reads: each run
+    // of words belongs to the smallest element whose box holds it.
+    let mut layers: Vec<LayerId> = inked
+        .iter()
+        .filter(|(_, _, key)| key.is_some())
+        .map(|(l, _, _)| *l)
+        .collect();
+    layers.dedup();
+    for layer in layers {
+        let colours: Vec<(Rect, Option<egui::Color32>)> = inked
+            .iter()
+            .filter(|(l, _, _)| *l == layer)
+            .map(|(_, r, key)| {
+                let colour = key
+                    .as_deref()
+                    .and_then(|k| quiet(|| super::color(k)))
+                    .filter(|c| c.a() > 0);
+                (*r, colour)
+            })
+            .collect();
+        ctx.graphics_mut(|g| {
+            let list = g.entry(layer);
+            let found: Vec<(usize, egui::Color32)> = list
+                .all_entries()
+                .enumerate()
+                .filter(|(_, c)| words(&c.shape))
+                .filter_map(|(i, c)| {
+                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    if !b.is_positive() {
+                        return None;
+                    }
+                    let owner = colours
+                        .iter()
+                        .filter(|(r, _)| r.expand(2.0).contains(b.center()))
+                        .min_by(|a, b| a.0.area().total_cmp(&b.0.area()))?;
+                    owner.1.map(|colour| (i, colour))
+                })
+                .collect();
+            for (i, colour) in found {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                    colour_words(&mut c.shape, colour);
+                });
+            }
+        });
+    }
     // What a theme filters, the boxes just painted too.
     for (layer, r, value) in filters {
         let filter = crate::css_filter::ColorFilter::parse(&value);
