@@ -1169,12 +1169,14 @@ fn host_labels(
             .into_iter()
             .filter_map(|(a, p)| Some((a, p?)))
         {
-            let Some(text) = p
-                .content
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-            else {
+            // Words only: a picture (`url()`), a counter or an attribute
+            // is not a label to write out.
+            let Some(text) = p.content.as_deref().map(str::trim).filter(|t| {
+                !t.is_empty()
+                    && !["url(", "counter(", "counters(", "attr(", "image-set("]
+                        .iter()
+                        .any(|f| t.to_ascii_lowercase().contains(f))
+            }) else {
                 continue;
             };
             if p.hidden() {
@@ -11841,7 +11843,19 @@ mod tests {
                 Style::default(),
             ),
         );
+        // A picture for content is not words to write out.
+        o.hosts.insert(
+            "pic".into(),
+            label(
+                Style {
+                    content: Some("url(\"data:image/svg+xml,%3Csvg\")".into()),
+                    ..Style::default()
+                },
+                Style::default(),
+            ),
+        );
         let tags = BTreeMap::from([
+            ("pic", ("div", false)),
             ("main", ("main", false)),
             ("title", ("div", true)),
             ("nav", ("div", false)),
@@ -11868,6 +11882,7 @@ mod tests {
             "a button's own label, as Chromium draws it"
         );
         assert!(find("next").is_none(), "a transparent label");
+        assert!(find("pic").is_none(), "a picture is no label");
     }
 
     /// An outline follows its box's corners: the cotton candy family rings
