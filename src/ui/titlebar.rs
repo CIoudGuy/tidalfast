@@ -97,6 +97,13 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     let label = gettext(locale, "Menu");
     let (rect, response) = ui.allocate_exact_size(vec2(MENU_BUTTON, MENU_BUTTON), Sense::click());
     let open = egui::Popup::menu(&response).is_open();
+    // TIDAL's menu button, its three lines the button's `svg`.
+    super::plugin_dom::note(|f| {
+        let icon = egui::Rect::from_center_size(rect.center(), vec2(14.0, 12.0));
+        f.shell.bar_menu = super::plugin_dom::rect(rect)
+            .zip(super::plugin_dom::rect(icon))
+            .map(|(b, i)| [b, i]);
+    });
     if ui.is_rect_visible(rect) {
         if response.hovered() || open {
             ui.painter()

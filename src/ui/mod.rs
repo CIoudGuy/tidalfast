@@ -1414,6 +1414,26 @@ pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette, locale: crat
                             )
                         })
                         .inner;
+                    // TIDAL's window button, the glyph its `svg`.
+                    let slot = match command {
+                        egui::ViewportCommand::Minimized(_) => 0,
+                        egui::ViewportCommand::Maximized(_) => 1,
+                        _ => 2,
+                    };
+                    let glyph = egui::Rect::from_center_size(
+                        response.rect.center(),
+                        egui::Vec2::splat(if cfg!(target_os = "linux") {
+                            16.0
+                        } else {
+                            12.0
+                        }),
+                    );
+                    plugin_dom::part_layer(ui, crate::luna::dom_anchors::keys::BAR_CONTROLS);
+                    plugin_dom::note(|f| {
+                        f.shell.bar_buttons[slot] = plugin_dom::rect(response.rect)
+                            .zip(plugin_dom::rect(glyph))
+                            .map(|(b, i)| [b, i]);
+                    });
                     let response = response.on_hover_text(tooltip.as_ref());
                     if response.clicked() {
                         ui.ctx().send_viewport_cmd(command);

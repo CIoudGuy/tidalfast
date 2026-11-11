@@ -25,6 +25,19 @@ pub mod keys {
     /// The title bar's app name (`._title_a453dad`): custom-fonts rewrites
     /// it to "TIDALuna" and appends its Comic Sans tag.
     pub const BAR_TITLE: &str = "bar-title";
+    /// The title bar's menu button (`button._button_8536ec0`, the bar's
+    /// first) and its `svg`.
+    pub const BAR_MENU: &str = "bar-menu";
+    pub const BAR_MENU_ICON: &str = "bar-menu:icon";
+    /// The title bar's window buttons (`div._controls_7a73a1e`): minimize,
+    /// maximize and close (`button._button_8536ec0`, the last one
+    /// `._closeButton_560a9f3` too), each with its `svg`.
+    pub const BAR_CONTROLS: &str = "bar-controls";
+    pub const BAR_BUTTONS: [(&str, &str); 3] = [
+        ("bar-minimize", "bar-minimize:icon"),
+        ("bar-maximize", "bar-maximize:icon"),
+        ("bar-close", "bar-close:icon"),
+    ];
     pub const MAIN_CONTAINER: &str = "main-container";
     pub const CONTAINER_ROW: &str = "container-row";
     pub const SIDEBAR: &str = "sidebar";
@@ -1990,6 +2003,11 @@ pub struct Shell {
     pub bar: Option<Rect>,
     /// The app's name in it (`._title_a453dad`).
     pub bar_title: Option<Rect>,
+    /// The bar's menu button and its icon, where the app draws them.
+    pub bar_menu: Option<[Rect; 2]>,
+    /// The bar's minimize, maximize and close buttons, each with its
+    /// icon, where the app draws its own.
+    pub bar_buttons: [Option<[Rect; 2]>; 3],
     /// Sidebar + page row.
     pub main: Option<Rect>,
     /// The page header (`[data-test=main-layout-header]`).
@@ -3472,6 +3490,15 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
             .class("_smallText_a636ed6")
             .at(s.bar),
     );
+    // Its menu button comes first, `button._button_8536ec0 > svg`.
+    if let Some([button, icon]) = s.bar_menu {
+        out.push(
+            el(BAR_MENU, Some(BAR), "button")
+                .class("_button_8536ec0")
+                .at(Some(button)),
+        );
+        out.push(el(BAR_MENU_ICON, Some(BAR_MENU), "svg").at(Some(icon)));
+    }
     // TIDAL's title bar names the app in `div._title_a453dad`.
     out.push(
         el(BAR_TITLE, Some(BAR), "div")
@@ -3480,6 +3507,21 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
             .text("Tidalfast")
             .at(s.bar_title),
     );
+    // The window's buttons end the bar, in `div._controls_7a73a1e`.
+    if s.bar_buttons.iter().any(Option::is_some) {
+        out.push(el(BAR_CONTROLS, Some(BAR), "div").class("_controls_7a73a1e"));
+        for (i, (key, icon_key)) in BAR_BUTTONS.iter().enumerate() {
+            let Some([button, icon]) = s.bar_buttons[i] else {
+                continue;
+            };
+            let mut node = el(*key, Some(BAR_CONTROLS), "button");
+            if i == 2 {
+                node = node.modules(&["closeButton"]);
+            }
+            out.push(node.class("_button_8536ec0").at(Some(button)));
+            out.push(el(*icon_key, Some(key), "svg").at(Some(icon)));
+        }
+    }
     // TIDAL 2.46.0's fullscreen view, after the main container: always
     // there, covering the window (`position: fixed; inset: 0`) while the
     // view is fullscreen, its `section#nowPlaying` then holding the view's
