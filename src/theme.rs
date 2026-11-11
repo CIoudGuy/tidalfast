@@ -1148,6 +1148,12 @@ pub fn pill_button_named(
     let padding = Vec2::new(18.0, 8.0);
     let size = galley.size() + padding * 2.0;
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    crate::ui::widgets::note_settings_button(
+        rect,
+        egui::Rect::from_center_size(rect.center(), galley.size()),
+        label,
+        primary,
+    );
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
     if ui.is_rect_visible(rect) {
@@ -1239,6 +1245,18 @@ fn soft_button_inner(
     let padding = Vec2::new(12.0, 7.0);
     let size = Vec2::new(galley.size().x + icon_width, galley.size().y) + padding * 2.0;
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    crate::ui::widgets::note_settings_button(
+        rect,
+        egui::Rect::from_min_size(
+            egui::pos2(
+                rect.left() + padding.x + icon_width,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley.size(),
+        ),
+        label,
+        false,
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });

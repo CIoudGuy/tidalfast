@@ -6706,6 +6706,29 @@ pub(crate) fn end_setting_row_note(ui: &Ui, top: f32) {
     });
 }
 
+/// A button with `label` drawn in `rect`, its words in `words`: noted as a
+/// control of the settings row being drawn, if any.
+pub(crate) fn note_settings_button(rect: Rect, words: Rect, label: &str, primary: bool) {
+    if !super::plugin_dom::on() {
+        return;
+    }
+    let (rect, words) = (
+        super::plugin_dom::rect(rect),
+        super::plugin_dom::rect(words),
+    );
+    note_settings(|s| {
+        if let Some(row) = s.open() {
+            row.controls
+                .push(crate::luna::dom_anchors::SettingsControl {
+                    kind: crate::luna::dom_anchors::SettingsControlKind::Button(primary),
+                    rect,
+                    glyph: None,
+                    words: Some((label.to_string(), words)),
+                });
+        }
+    });
+}
+
 /// Notes something about the settings page drawn this frame (nothing on
 /// another page, or while Luna is off).
 pub(crate) fn note_settings(f: impl FnOnce(&mut crate::luna::dom_anchors::SettingsPage)) {

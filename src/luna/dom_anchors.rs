@@ -2339,6 +2339,8 @@ pub enum SettingsControlKind {
     Select,
     /// One of a picker's choices: selected, and its name.
     Option(bool, &'static str),
+    /// A button with words (TIDAL's Last.fm Connect): primary or not.
+    Button(bool),
 }
 
 /// A settings row's control: its kind, box, the box of its glyph (a
@@ -5698,6 +5700,34 @@ fn settings_row(
                         .class("_icon_ca2e100")
                         .at(c.glyph),
                 );
+            }
+            // TIDAL 2.47.0 (captured, its Last.fm row): `button._button_94c5125
+            // ._medium_c24bed2._secondary_ff6dcd8._customButton_e043d7d >
+            // span.wave-text-body-medium`.
+            SettingsControlKind::Button(primary) => {
+                let mut button = el(control.clone(), Some(key), "button")
+                    .class("_button_94c5125")
+                    .class("_medium_c24bed2");
+                if !primary {
+                    button = button.class("_secondary_ff6dcd8");
+                }
+                if let Some(test) = row.test.filter(|t| t.starts_with("button-")) {
+                    button = button.test(test);
+                }
+                out.push(
+                    button
+                        .class("_customButton_e043d7d")
+                        .attr("type", "button")
+                        .at(c.rect),
+                );
+                if let Some((text, rect)) = &c.words {
+                    out.push(
+                        el(format!("{control}:text"), Some(control.as_str()), "span")
+                            .class("wave-text-body-medium")
+                            .text(text.clone())
+                            .at(*rect),
+                    );
+                }
             }
             SettingsControlKind::Radio(..) | SettingsControlKind::Option(..) => {}
         }
