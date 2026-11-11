@@ -159,3 +159,50 @@ R.done = true;
         "{r}"
     );
 }
+
+/// A plugin that hides TIDAL's volume range (HorizontalVolumeSlider:
+/// `._nativeRange_ { display: none !important }`, its own slider in its
+/// place) keeps the speaker. TIDAL's range is the popup above the speaker,
+/// so its box is the open popup's and never the speaker's: what is drawn in
+/// a hidden element's box is taken out of the pass, and the speaker was
+/// drawn in the range's box.
+#[test]
+fn the_volume_range_box_is_the_popup_not_the_speaker() {
+    use crate::luna::dom_anchors::{self, Frame, PlayerBar, PlayerPart, keys};
+    let speaker = [1200.0, 850.0, 32.0, 32.0];
+    let popup = [1200.0, 730.0, 32.0, 98.0];
+    let tree = |open: bool| {
+        let mut bar = PlayerBar::default();
+        bar.rects[PlayerPart::Slider as usize] = Some(if open {
+            [1200.0, 730.0, 32.0, 152.0]
+        } else {
+            speaker
+        });
+        bar.rects[PlayerPart::Mute as usize] = Some(speaker);
+        if open {
+            bar.rects[PlayerPart::VolumeRange as usize] = Some(popup);
+        }
+        let frame = Frame {
+            player: Some(bar),
+            ..Frame::default()
+        };
+        let tree = dom_anchors::build(&frame);
+        let rect = |key: &str| {
+            tree.nodes
+                .iter()
+                .find(|n| n.key == key)
+                .and_then(|n| n.rect)
+        };
+        (rect(keys::VOLUME_RANGE), rect(keys::MUTE))
+    };
+    assert_eq!(
+        tree(false),
+        (None, Some(speaker)),
+        "closed: no range box over the speaker"
+    );
+    assert_eq!(
+        tree(true),
+        (Some(popup), Some(speaker)),
+        "open: the popup's box"
+    );
+}

@@ -2576,10 +2576,13 @@ pub enum PlayerPart {
     /// Where the quality pill's label is drawn (its own width, not the
     /// pill's): plugins size the badge from `offsetWidth` of the label span.
     QualityLabel,
+    /// The volume popup while it is open: TIDAL's `input.native-range`
+    /// shows above the speaker, never over it.
+    VolumeRange,
 }
 
 impl PlayerPart {
-    pub const COUNT: usize = PlayerPart::QualityLabel as usize + 1;
+    pub const COUNT: usize = PlayerPart::VolumeRange as usize + 1;
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -7394,7 +7397,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .attr("aria-label", "Volume")
             .attr("style", format!("--volume-percentage: {volume}%"))
             .value(volume.to_string())
-            .at(p.rect(P::Slider)),
+            .at(p.rect(P::VolumeRange)),
     );
     out.push(
         el(MUTE, Some(SLIDER), "button")

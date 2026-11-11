@@ -2049,6 +2049,13 @@ fn extras(
             popup.union(controls.button.rect)
         });
         plugin_dom::player_part(PlayerPart::Slider, slider_rect);
+        // The speaker is TIDAL's mute button; its range is the popup alone,
+        // so a plugin hiding the range (HorizontalVolumeSlider) keeps the
+        // speaker.
+        plugin_dom::player_part(PlayerPart::Mute, controls.button.rect);
+        if let Some(popup) = controls.popup {
+            plugin_dom::player_part(PlayerPart::VolumeRange, popup);
+        }
         plugin_dom::wheel(ui, keys::SLIDER, controls.button.rect);
     }
     run.slot(ui, 10, keys::SLIDER, Position::Prepend);
