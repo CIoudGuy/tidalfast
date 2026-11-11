@@ -2117,6 +2117,8 @@ pub struct QueueRow {
     /// The title's words in its line.
     pub title_words: Option<Rect>,
     pub artist_rect: Option<Rect>,
+    /// Each artist's name as drawn (none past the ones that fit).
+    pub artist_links: Vec<Option<Rect>>,
     pub action_rect: Option<Rect>,
     /// The heading drawn just above this row: History above the first
     /// song played, "Playing from" above the playing song, "Next up from"
@@ -9127,7 +9129,8 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
                     .attr("aria-label", a.name.clone())
                     .attr("title", a.name.clone())
                     .attr("href", format!("/artist/{}", a.id))
-                    .text(a.name.clone()),
+                    .text(a.name.clone())
+                    .at(row.artist_links.get(i).copied().flatten()),
             );
         }
         out.push(
@@ -9685,6 +9688,41 @@ mod tests {
             name.parent.as_deref(),
             Some(keys::search_hit_part(0, "names-link").as_str())
         );
+    }
+
+    /// A queue row's artists are links at their names' boxes, as TIDAL's
+    /// `span._artistText_ > a[grid-item-detail-text-title-artist]`.
+    #[test]
+    fn queue_artist_links_have_their_boxes() {
+        let mut frame = sample_frame();
+        frame.queue_panel = Some((Some([1258.0, 60.0, 334.0, 732.0]), false));
+        frame.queue_rows = vec![QueueRow {
+            id: "next:0".into(),
+            priority: "priority_none",
+            artists: vec![
+                Link {
+                    id: "1".into(),
+                    name: "Jeremih".into(),
+                },
+                Link {
+                    id: "2".into(),
+                    name: "50 Cent".into(),
+                },
+            ],
+            rect: Some([1275.0, 151.0, 300.0, 60.0]),
+            artist_rect: Some([1333.0, 173.0, 210.0, 20.0]),
+            artist_links: vec![
+                Some([1333.0, 175.0, 57.0, 18.0]),
+                Some([1395.0, 175.0, 49.0, 18.0]),
+            ],
+            ..QueueRow::default()
+        }];
+        let tree = build(&frame);
+        let first = find(&tree, "queue-item:next:0:artist:0");
+        assert_eq!(first.rect, Some([1333.0, 175.0, 57.0, 18.0]));
+        assert_eq!(first.parent.as_deref(), Some("queue-item:next:0:artists"));
+        let second = find(&tree, "queue-item:next:0:artist:1");
+        assert_eq!(second.rect, Some([1395.0, 175.0, 49.0, 18.0]));
     }
 
     #[test]

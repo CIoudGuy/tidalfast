@@ -1326,9 +1326,11 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
             .max_rect(line(30.0))
             .layout(Layout::left_to_right(Align::Center)),
     );
+    let mut artist_links = Vec::new();
     if drawn(part("artists")) {
         let colors = super::now_playing::queue_name_colors(&app.palette);
-        super::now_playing::names_in(app, &mut artists_ui, &artists, artist_font, colors);
+        artist_links =
+            super::now_playing::names_in(app, &mut artists_ui, &artists, artist_font, colors);
     }
     let mut right = ui.new_child(
         egui::UiBuilder::new()
@@ -1387,11 +1389,19 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
         ],
         heading,
     );
-    if title_words.is_positive() {
-        let words = super::plugin_dom::rect(title_words);
+    if key.is_some() {
+        let words = title_words
+            .is_positive()
+            .then(|| super::plugin_dom::rect(title_words))
+            .flatten();
+        let links: Vec<_> = artist_links
+            .iter()
+            .map(|r| super::plugin_dom::rect(*r))
+            .collect();
         super::plugin_dom::note(|f| {
             if let Some(row) = f.queue_rows.last_mut() {
                 row.title_words = words;
+                row.artist_links = links;
             }
         });
     }
@@ -1469,6 +1479,7 @@ fn note_queue_row(
         title_rect: title,
         title_words: None,
         artist_rect: artists,
+        artist_links: Vec::new(),
         action_rect: action,
         heading,
     };

@@ -825,7 +825,7 @@ fn credits_list(app: &mut App, ui: &mut egui::Ui, groups: &[(String, Vec<ArtistR
 /// (a name cut half way, or one "…" per name left over, would run on past
 /// the line's end).
 pub(super) fn names(app: &mut App, ui: &mut egui::Ui, people: &[ArtistRef], font: egui::FontId) {
-    names_in(app, ui, people, font, (GREY, CYAN));
+    let _ = names_in(app, ui, people, font, (GREY, CYAN));
 }
 
 /// The play queue's artist names in `palette` (the queue's own): the
@@ -852,8 +852,10 @@ pub(super) fn names_in(
     people: &[ArtistRef],
     font: egui::FontId,
     colors: (Color32, Color32),
-) {
+) -> Vec<egui::Rect> {
     let (plain, follow) = colors;
+    // Each name's box, in order (the ones that fit).
+    let mut drawn = Vec::new();
     // egui keeps laid-out text in its cache, so measuring each frame is a
     // lookup, not a new layout.
     let width = |text: &str| {
@@ -886,12 +888,14 @@ pub(super) fn names_in(
             Some(id) => {
                 let followed = app.is_saved(&format!("tidal:artist:{id}")).unwrap_or(false);
                 let color = if followed { follow } else { plain };
-                if theme::link(ui, &person.name, font.clone(), color).clicked() {
+                let link = theme::link(ui, &person.name, font.clone(), color);
+                if link.clicked() {
                     app.actions.push(Action::Open(Page::Artist(id.clone())));
                 }
+                drawn.push(link.rect);
             }
             None => {
-                theme::text(ui, &person.name, font.clone(), plain);
+                drawn.push(theme::text(ui, &person.name, font.clone(), plain).rect);
             }
         }
     }
@@ -899,6 +903,7 @@ pub(super) fn names_in(
         theme::text(ui, ", \u{2026}", font, plain);
     }
     ui.spacing_mut().item_spacing.x = spacing;
+    drawn
 }
 
 /// Similar tracks: "Mixes & Radio" (the artist's and the song's radio),

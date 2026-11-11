@@ -6081,6 +6081,7 @@ go();
         title_rect: Some([954.0, y + 10.0, 260.0, 20.0]),
         title_words: None,
         artist_rect: Some([954.0, y + 30.0, 260.0, 20.0]),
+        artist_links: Vec::new(),
         action_rect: Some([1230.0, y + 14.0, 28.0, 28.0]),
         heading: None,
     };
