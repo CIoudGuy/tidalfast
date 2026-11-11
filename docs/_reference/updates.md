@@ -90,8 +90,8 @@ installed (no `handoff.json`) and handoffs without a result older than a
 day. The folder of the update that just relaunched the app, and any folder
 with a mounted disk image, stay.
 
-Load on the host is kept low: the first check runs a random 0–30 minutes
-after startup and later ones every 24 hours ±20%; the manifest is asked for
+Load on the host is kept low: the first check runs as the app opens (people
+open it at their own times) and later ones every 24 hours ±20%; the manifest is asked for
 with `If-None-Match` and a `304` reuses the one already held (still
 verified); `429`, `5xx` and failed connections back off exponentially (from
 1 minute up to 6 hours, honouring `Retry-After`) with no request in

@@ -1517,16 +1517,6 @@ fn tidy_staging(dir: &Path, receipt: Option<&Path>, now: std::time::SystemTime) 
 
 // ---- when to check ---------------------------------------------------------
 
-/// The first automatic check runs 5 to 30 seconds after startup, so a new
-/// release is found on launch without every copy asking the host at once.
-const STARTUP_DELAY_MIN: Duration = Duration::from_secs(5);
-const STARTUP_DELAY_SPREAD: Duration = Duration::from_secs(25);
-
-/// How long after startup the first automatic check waits, `unit` in `[0, 1)`.
-pub fn first_check_delay(unit: f64) -> Duration {
-    STARTUP_DELAY_MIN + STARTUP_DELAY_SPREAD.mul_f64(unit.clamp(0.0, 1.0))
-}
-
 /// `interval` moved by up to ±20%, `unit` in `[0, 1)`.
 pub fn jittered(interval: Duration, unit: f64) -> Duration {
     interval.mul_f64(0.8 + 0.4 * unit.clamp(0.0, 1.0))
@@ -1542,41 +1532,27 @@ pub fn retry_delay(failures: u32, unit: f64) -> Duration {
 }
 
 /// Whether the automatic check is due, given when the last one started.
-/// The first waits a random 5–30 seconds after startup and each later one
-/// [`CHECK_INTERVAL`] ±20%, so copies do not all ask the host at once.
+/// The first is due at startup, so a new release shows as the app opens
+/// (people open the app at their own times, which spreads those checks);
+/// each later one waits [`CHECK_INTERVAL`] ±20%, so copies left running do
+/// not all ask the host at once.
 pub fn check_due(last_check: Option<Instant>) -> bool {
-    struct Schedule {
-        first: Instant,
-        interval: Option<(Instant, Duration)>,
-    }
-    static SCHEDULE: Mutex<Option<Schedule>> = Mutex::new(None);
-    let Ok(mut schedule) = SCHEDULE.lock() else {
-        return last_check.is_none_or(|at| at.elapsed() >= CHECK_INTERVAL);
+    static INTERVAL: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
+    let Some(at) = last_check else {
+        return true;
     };
-    let schedule = schedule.get_or_insert_with(|| Schedule {
-        // Tests drive the check directly and expect it at once.
-        first: Instant::now()
-            + if cfg!(test) {
-                Duration::ZERO
-            } else {
-                first_check_delay(random_unit())
-            },
-        interval: None,
-    });
-    match last_check {
-        None => Instant::now() >= schedule.first,
-        Some(at) => {
-            let interval = match schedule.interval {
-                Some((started, interval)) if started == at => interval,
-                _ => {
-                    let interval = jittered(CHECK_INTERVAL, random_unit());
-                    schedule.interval = Some((at, interval));
-                    interval
-                }
-            };
-            at.elapsed() >= interval
+    let Ok(mut held) = INTERVAL.lock() else {
+        return at.elapsed() >= CHECK_INTERVAL;
+    };
+    let interval = match *held {
+        Some((started, interval)) if started == at => interval,
+        _ => {
+            let interval = jittered(CHECK_INTERVAL, random_unit());
+            *held = Some((at, interval));
+            interval
         }
-    }
+    };
+    at.elapsed() >= interval
 }
 
 // ---- the app's handle ------------------------------------------------------
@@ -1943,11 +1919,9 @@ mod tests {
     }
 
     #[test]
-    fn the_first_check_comes_within_thirty_seconds_of_startup() {
-        for unit in [0.0, 0.5, 0.999] {
-            let delay = first_check_delay(unit);
-            assert!(delay >= Duration::from_secs(5) && delay <= Duration::from_secs(30));
-        }
+    fn the_first_check_is_due_at_startup_and_later_ones_wait() {
+        assert!(check_due(None), "no check yet: due as the app opens");
+        assert!(!check_due(Some(Instant::now())), "one just ran");
     }
 
     #[test]
