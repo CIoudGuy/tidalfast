@@ -6762,7 +6762,9 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
     // the row wrappers, and holds the heading in the first row's box.
     // The Tracks page's (`collection`) the same, its rows' boxes TIDAL's
     // `div[data-type=mediaItem]`.
-    let liked = list.id == "collection";
+    // The app names a list of songs given one by one `tracks`: on the
+    // Tracks page that is its media table.
+    let liked = list.id == "collection" || (container && list.id == "tracks");
     let joined = native || liked || list.id.starts_with("playlist:");
     let container = container && joined;
     if container {
@@ -10710,10 +10712,16 @@ mod tests {
                 row.image_rect = r(330.0, 607.0, 42.0, 42.0);
                 row.added = Some("Date".into());
             }
-            "tracks" => {
+            "tracks" | "tracks-by-uri" => {
                 frame.lists.truncate(1);
                 let list = &mut frame.lists[0];
-                list.id = "collection".into();
+                // The app's two names for the page's list.
+                list.id = if scene == "tracks" {
+                    "collection"
+                } else {
+                    "tracks"
+                }
+                .into();
                 list.header_rect = r(288.0, 336.0, 1264.0, 36.0);
                 list.rows.truncate(2);
                 frame.page = Some(Page {
@@ -10991,6 +10999,26 @@ mod tests {
         keep_under_now_playing(&mut shown, Some(&drawn));
         assert!(!shown.under_now_playing);
         assert_eq!(build(&shown), full);
+    }
+
+    /// The Tracks page's list is TIDAL's media table under either name the
+    /// app gives it (songs given one by one are `tracks`): the labelled
+    /// box in the panel, round the heading and the rows.
+    #[test]
+    fn the_tracks_pages_list_is_the_media_table_under_both_names() {
+        let table = |scene: &str, key: &str| {
+            let tree = fixture_scene(scene);
+            let list = tree.nodes.iter().find(|n| n.key == key).expect(key);
+            (
+                attr(list, "role").map(str::to_string),
+                attr(list, "class").map(str::to_string),
+                list.rect,
+            )
+        };
+        let by_uri = table("tracks-by-uri", "list:tracks");
+        assert_eq!(by_uri.0.as_deref(), Some("table"));
+        assert_eq!(by_uri.1, None, "no table module class");
+        assert_eq!(by_uri, table("tracks", "list:collection"));
     }
 
     /// The anchor tree has TIDAL 2.47.0's children, in TIDAL's order, where
