@@ -4369,6 +4369,15 @@ Tested on Windows only (unit tests).
   hand-written cases (the artist header, the shortcut tiles' `::after`),
   which the table covers. Test:
   `a_pseudo_rule_without_content_restyles_only_tidals_own_box`.
+- **TIDAL's shorthands written with a variable count.** TIDAL writes many
+  corners, sides and fills as a shorthand with a variable
+  (`border-radius: var(--x)`, `padding: 0 var(--x)`, `background:
+  var(--x)`), which the stylesheet's object model, and so the captures,
+  leave without longhands. The facts now also match TIDAL's own
+  stylesheets against the captured pages' trees and take the heavier
+  winner: 108 corner, 93 padding, 16 margin, 14 border colour and 11 fill
+  facts that were missing, 31 that were too light. Test:
+  `a_lighter_padding_loses_to_tidals_shorthand_with_a_variable`.
 
 ### Round 71 (TIDAL's own rules, stage 3, 2026-11-11)
 

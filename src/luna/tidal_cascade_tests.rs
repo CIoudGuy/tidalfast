@@ -376,3 +376,22 @@ fn a_pseudo_rule_without_content_restyles_only_tidals_own_box() {
         "TIDAL's own box takes the fill"
     );
 }
+
+/// TIDAL writes many of its sides and corners as a shorthand with a
+/// variable (`._badge_7b2911e { padding: 0 var(--x) }`), which the
+/// stylesheet's object model leaves without longhands; the facts now have
+/// them. A theme's `a { padding }` loses on the quality badge, as in
+/// TIDAL 2.47.0; a rule as heavy as TIDAL's wins.
+#[test]
+fn a_lighter_padding_loses_to_tidals_shorthand_with_a_variable() {
+    use dom_anchors::keys::QUALITY_BADGE;
+    let pad = |o: &DomOverlay| {
+        o.hosts
+            .get(QUALITY_BADGE)
+            .and_then(|h| h.style.padding.clone())
+    };
+    let o = overlay_of("pad-tag.css", "a { padding: 9px; }");
+    assert_eq!(pad(&o), None);
+    let o = overlay_of("pad-class.css", "a[class] { padding: 9px; }");
+    assert_eq!(pad(&o).as_deref(), Some("9px"));
+}
