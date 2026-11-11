@@ -7241,7 +7241,14 @@ fn artist_track_table(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
             continue;
         }
         let key = format!("{table}:{cell}");
-        let mut heading = el(key.clone(), Some(&head_row), "th").at(rect);
+        // The heading as drawn: its box and its words' (TIDAL's `th` round
+        // the label's `span`).
+        let drawn = list
+            .header_cells
+            .iter()
+            .find(|(c, ..)| c == cell)
+            .map(|(_, head, words)| (*head, *words));
+        let mut heading = el(key.clone(), Some(&head_row), "th").at(rect.or(drawn.map(|d| d.0)));
         if let Some(class) = class {
             heading = heading.class(class);
         }
@@ -7251,7 +7258,7 @@ fn artist_track_table(out: &mut Vec<HostNode>, parent: &str, list: &TrackList) {
                 el(format!("{key}:label"), Some(&key), "span")
                     .class("wave-text-caption-demi")
                     .text(words)
-                    .at(rect),
+                    .at(drawn.map(|d| d.1).or(rect)),
             );
         }
     }
@@ -7378,7 +7385,13 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
             .at(row.artist_rect),
     );
     for (i, a) in row.artists.iter().enumerate() {
-        out.push(link(format!("{artist}:{i}"), &artist_text, a));
+        out.push(
+            link(format!("{artist}:{i}"), &artist_text, a).at(row
+                .artist_links
+                .get(i)
+                .copied()
+                .flatten()),
+        );
     }
     if let Some(album) = &row.album {
         out.push(
@@ -9859,6 +9872,31 @@ mod tests {
         let link = find(&tree, &keys::row_cell(&list, 0, "album-link"));
         assert_eq!(link.rect, Some([786.0, 314.0, 99.0, 20.0]));
         assert_eq!(link.text.as_deref(), Some("Album"));
+    }
+
+    /// An artist's Top Tracks: the headings as drawn (`th` round its
+    /// label's words) and each artist link at its name's box.
+    #[test]
+    fn artist_top_tracks_headings_and_artists_have_their_boxes() {
+        let mut frame = sample_frame();
+        frame.page.as_mut().unwrap().page_id = Some("artist".into());
+        let list = &mut frame.lists[0];
+        list.id = "artist:art0".into();
+        list.header_cells = vec![(
+            "title-col".into(),
+            [380.0, 700.0, 50.0, 30.0],
+            [384.0, 708.0, 42.0, 14.0],
+        )];
+        list.rows[0].artist_links = vec![Some([720.0, 314.0, 50.0, 19.0])];
+        let tree = build(&frame);
+        let table = keys::list("artist:art0");
+        let heading = find(&tree, &format!("{table}:title-col"));
+        assert_eq!(heading.rect, Some([380.0, 700.0, 50.0, 30.0]));
+        let label = find(&tree, &format!("{table}:title-col:label"));
+        assert_eq!(label.text.as_deref(), Some("TITLE"));
+        assert_eq!(label.rect, Some([384.0, 708.0, 42.0, 14.0]));
+        let artist = find(&tree, &keys::row_cell("artist:art0", 0, "artist:0"));
+        assert_eq!(artist.rect, Some([720.0, 314.0, 50.0, 19.0]));
     }
 
     #[test]
