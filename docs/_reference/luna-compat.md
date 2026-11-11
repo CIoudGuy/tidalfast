@@ -1725,6 +1725,37 @@ review pass of the compatibility audit.
   playlist's cover came only with the next read, a saved name showed only
   after TIDAL's answer, and a cleared description was refused for a limit of
   the old v1 call.
+- **Plugin round 59 (2026-11-11).** Round 58's open items and more store
+  plugins in the demo, each difference measured in TIDAL 2.47.0 on
+  elements of the test's own. Tests are in `plugin_round58_tests.rs`,
+  `plugin_round59_tests.rs`, `plugin_slots.rs` and `player_bar.rs`:
+  - `localStorage` and `sessionStorage` are Storage objects: the methods
+    on `Storage.prototype`, each stored item a property of the object
+    (`localStorage.k`, `in`, `Object.keys`, `delete`, `JSON.stringify`),
+    an assignment stores an item, an item never hides a method, and
+    `Storage` cannot be constructed.
+  - `getComputedStyle(el).color` (and `backgroundColor`) is a resolved
+    colour, `rgb()` or `rgba()`: a named or hex colour, TIDAL's own colour
+    on its classes, a variable nobody defines (the parent's colour), and
+    TIDAL's colour tokens, which read their values on TIDAL's root
+    (`--wave-color-solid-accent-fill` is `#3fe`). They came back as
+    written (`red`, `var(...)`, `initial`).
+  - A script's `focus()` focuses only what Chromium can (a field, a
+    button, a link, an element with `tabindex`, when shown and not
+    disabled), and a field a script focused takes the keyboard; `blur()`
+    gives it back. Escape leaves the focus in a field, and in a search
+    field with text clears it with `input` and `search`.
+  - TIDAL's "..." in the player bar has its own box and opens its menu
+    when a plugin clicks it (right-click-context-menu does so when the
+    track info is right-clicked).
+  - Used in the demo: NoPlaylistBackgroundImage, Deleter, CoverFetcher's
+    menu items, Tidal Tags, PersistSettings (its exclusive-mode request
+    asks first), total-play-time (nothing, as in TIDAL 2.47.0). Plugins
+    that need a third party or TIDAL's servers were loaded with the
+    network blocked and not exercised. Probe after this round: 10,771
+    compared, 3,032 missing, 15 wrong type, 35 arity, 17 null-vs, 20
+    behaviour. What is still open is in `.internal/PLUG59-PROGRESS.md`.
+    Tested on Windows only.
 - **Plugin round 58 (2026-11-11).** Gaps found by using store plugins in
   the demo, each measured in TIDAL 2.47.0 on elements of the test's own.
   Tests are in `plugin_round58_tests.rs` and `plugin_slots.rs`:
@@ -1756,9 +1787,8 @@ review pass of the compatibility audit.
     nothing again.
   - A worker's message (and error) runs its `onmessage` (`onerror`) once;
     it ran twice, so a worker that closed what it was sent met it closed.
-  - Open: `localStorage` is not yet a Storage object (stored items are not
-    its properties); plugins used and what is still open are in
-    `.internal/PLUG58-PROGRESS.md`.
+  - `localStorage` as a Storage object followed in round 59. Plugins used
+    and what is still open are in `.internal/PLUG58-PROGRESS.md`.
 - **Plugin round 57 (2026-11-11).** Two of round 56's prepared batches
   and the first store plugins used end to end in the demo. Tests are in
   `plugin_round57_tests.rs`, with TIDAL's answers as expected values:
