@@ -1526,18 +1526,32 @@ pub(crate) fn artist_links(
         if index + 1 == artists.len() {
             ui.spacing_mut().item_spacing = spacing;
         }
-        if let Some(id) = &artist.id {
-            if theme::link(ui, &artist.name, font.clone(), color).clicked() {
+        let drawn = if let Some(id) = &artist.id {
+            let response = theme::link(ui, &artist.name, font.clone(), color);
+            if response.clicked() {
                 app.actions.push(Action::Open(Page::Artist(id.clone())));
                 clicked = true;
             }
+            response.rect
         } else {
-            theme::text(ui, &artist.name, font.clone(), color);
-        }
+            theme::text(ui, &artist.name, font.clone(), color).rect
+        };
+        // Each name's box, for a caller that notes them (Luna's links).
+        // Only while a caller collects them.
+        ui.data_mut(|d| {
+            let id = egui::Id::new(ARTIST_LINK_RECTS);
+            if let Some(mut links) = d.get_temp::<Vec<Rect>>(id) {
+                links.push(drawn);
+                d.insert_temp(id, links);
+            }
+        });
     }
     ui.spacing_mut().item_spacing = spacing;
     clicked
 }
+
+/// Where [`artist_links`] leaves the boxes of the names it drew.
+const ARTIST_LINK_RECTS: &str = "artist-link-rects";
 
 /// [`artist_links`] in a cell of fixed width: when every name does not fit,
 /// the whole names that do are kept and an ellipsis ends the line, so no
@@ -2536,9 +2550,10 @@ pub fn drag_ghost(ctx: &egui::Context, palette: &Palette, locale: Locale) {
 /// TIDAL's explicit badge: 16 x 16, radius 4. The logged-in player draws it
 /// as a light square behind a dark bold "E" (the stylesheet's #141414 fill
 /// with a white 35 % glyph only shows logged out).
-pub fn explicit_badge(ui: &mut Ui, palette: &Palette) {
+pub fn explicit_badge(ui: &mut Ui, palette: &Palette) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
     paint_explicit(ui, palette, rect);
+    rect
 }
 
 /// [`explicit_badge`] painted in a 16 x 16 `rect` the caller placed.
@@ -2900,6 +2915,7 @@ pub fn table_header(
         show_added_by,
     );
     let mut clicked = None;
+    let mut header_cells: Vec<(String, Rect, Rect)> = Vec::new();
     let mut heading =
         |ui: &mut Ui, x: f32, text: &str, column: SortColumn, label: String, cell: Option<&str>| {
             let anchor = list_key.as_ref().zip(cell).map(|(l, c)| format!("{l}:{c}"));
@@ -2926,6 +2942,10 @@ pub fn table_header(
             let top_left = pos2(x, rect.center().y - size.y / 2.0);
             let head =
                 Rect::from_min_size(top_left, size + vec2(arrow_room, 0.0)).expand2(vec2(4.0, 8.0));
+            // The heading's box and its words', for Luna's document.
+            if let Some(cell) = cell {
+                header_cells.push((cell.to_string(), head, Rect::from_min_size(top_left, size)));
+            }
             // A hidden heading keeps its box, so its element stays.
             match cell {
                 Some("time-col") => time_rect = Some(head),
@@ -3140,6 +3160,21 @@ pub fn table_header(
                 key: music_rects[1],
             },
         );
+        let cells: Vec<_> = header_cells
+            .into_iter()
+            .filter_map(|(cell, head, words)| {
+                Some((
+                    cell,
+                    super::plugin_dom::rect(head)?,
+                    super::plugin_dom::rect(words)?,
+                ))
+            })
+            .collect();
+        super::plugin_dom::note(|f| {
+            if let Some(l) = f.lists.iter_mut().find(|l| l.id == list) {
+                l.header_cells = cells;
+            }
+        });
     }
     clicked
 }
@@ -3703,9 +3738,7 @@ fn tidal_row_cells(
             }
         }
         let PlayableItem::Track(track) = row.item;
-        if track.explicit {
-            explicit_badge(&mut child, &palette);
-        }
+        let explicit = track.explicit.then(|| explicit_badge(&mut child, &palette));
         if track.ai {
             ai_badge(&mut child, &palette);
         }
@@ -3718,6 +3751,7 @@ fn tidal_row_cells(
         if super::plugin_dom::on() {
             let wrap = child.min_rect();
             super::plugin_dom::row_note(super::plugin_dom::list_id(row.context), row.index, |r| {
+                r.explicit_rect = explicit.and_then(super::plugin_dom::rect);
                 r.title_words = title_words.and_then(super::plugin_dom::rect);
                 r.title_wrap = wrap
                     .is_positive()
@@ -3765,13 +3799,18 @@ fn tidal_row_cells(
             }),
             None => std::borrow::Cow::Borrowed(track.artists.as_slice()),
         };
+        child.data_mut(|d| d.insert_temp(egui::Id::new(ARTIST_LINK_RECTS), Vec::<Rect>::new()));
         artist_links_clipped(&mut child, app, &artists, text_font.clone(), artist_color);
+        let links: Vec<Rect> = child
+            .data_mut(|d| d.remove_temp(egui::Id::new(ARTIST_LINK_RECTS)))
+            .unwrap_or_default();
         // The cell and its words, TIDAL's `div._artistColumn_ >
         // span._artistText_`.
         if let Some(list) = &list {
             let words = child.min_rect();
             super::plugin_dom::row_note(list, row.index, |r| {
                 r.artist_rect = super::plugin_dom::rect(artist_rect);
+                r.artist_links = links.iter().map(|l| super::plugin_dom::rect(*l)).collect();
                 r.artist_words = words
                     .is_positive()
                     .then(|| super::plugin_dom::rect(words))
@@ -3853,6 +3892,27 @@ fn tidal_row_cells(
     if cols.added > 0.0 {
         if let Some(label) = &shown_added {
             let added_rect = cell(x, cols.added);
+            // The cell and its words, TIDAL's `div[track-row-date-added] >
+            // time`, on a 20-point line.
+            if let Some(l) = list {
+                let width = painter
+                    .layout_no_wrap(label.clone(), text_font.clone(), Color32::PLACEHOLDER)
+                    .size()
+                    .x
+                    .min(added_rect.width());
+                let words = Rect::from_min_size(
+                    pos2(added_rect.left(), added_rect.center().y - 10.0),
+                    vec2(width, 20.0),
+                );
+                let (cell_box, words) = (
+                    super::plugin_dom::rect(added_rect),
+                    super::plugin_dom::rect(words),
+                );
+                super::plugin_dom::row_note(l, row.index, |r| {
+                    r.added_rect = cell_box;
+                    r.added_words = words;
+                });
+            }
             crate::bidi::paint_line(
                 &painter.with_clip_rect(added_rect.intersect(ui.clip_rect())),
                 added_rect.left(),
@@ -3891,14 +3951,34 @@ fn tidal_row_cells(
                 row.index,
                 "duration",
             ));
-        if !hidden {
-            painter.text(
+        let words = if hidden {
+            None
+        } else {
+            Some(painter.text(
                 pos2(x, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 util::format_duration_ms(row.item.duration_ms()),
                 text_font,
                 time_color,
-            );
+            ))
+        };
+        // The cell and the words' 20-point line (TIDAL's `div[data-test=
+        // duration] > time`).
+        if let Some(l) = list {
+            let cell_box = super::plugin_dom::rect(Rect::from_min_size(
+                pos2(x, rect.top()),
+                vec2(cols.time, rect.height()),
+            ));
+            let words = words.and_then(|w| {
+                super::plugin_dom::rect(Rect::from_min_size(
+                    pos2(w.left(), w.center().y - 10.0),
+                    vec2(w.width(), 20.0),
+                ))
+            });
+            super::plugin_dom::row_note(l, row.index, |r| {
+                r.duration_rect = cell_box;
+                r.duration_words = words;
+            });
         }
         x += cols.time;
     }

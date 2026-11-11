@@ -2789,9 +2789,17 @@ pub struct TrackRow {
     pub title_words: Option<Rect>,
     pub title_wrap: Option<Rect>,
     pub artist_rect: Option<Rect>,
-    /// The artists' words in their cell.
+    /// The artists' words in their cell, and each artist's link.
     pub artist_words: Option<Rect>,
+    pub artist_links: Vec<Option<Rect>>,
     pub duration_rect: Option<Rect>,
+    /// The duration's words in its cell.
+    pub duration_words: Option<Rect>,
+    /// The Date added cell and its words.
+    pub added_rect: Option<Rect>,
+    pub added_words: Option<Rect>,
+    /// The explicit badge after the title.
+    pub explicit_rect: Option<Rect>,
     /// The actions column (`_contextColumn_`).
     pub actions_rect: Option<Rect>,
     /// The row's thumbnail (`_imageColumn_ > _imageContainer_ > img`), when
@@ -2838,6 +2846,9 @@ pub struct TrackList {
     /// The BPM and KEY headings, on a table that shows them.
     pub bpm_header_rect: Option<Rect>,
     pub key_header_rect: Option<Rect>,
+    /// Each heading drawn (`index-col`, `title-col`, ...): its box and its
+    /// words' box.
+    pub header_cells: Vec<(String, Rect, Rect)>,
     pub rows: Vec<TrackRow>,
 }
 
@@ -6898,27 +6909,45 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
     // TIDAL 2.47.0's heading row starts with the number's heading, `span.
     // _indexColumn_3ac64ab[role=columnheader]` with its `#`, and ends with
     // the buttons' empty `div._contextColumn_e03c0a9` (captured).
+    // A heading the table drew: its box and its words' (the sort span and
+    // the label are the words', TIDAL 2.47.0, measured).
+    let drawn = |cell: &str| {
+        list.header_cells
+            .iter()
+            .find(|(c, ..)| *c == cell)
+            .map(|(_, head, words)| (*head, *words))
+    };
     let index = format!("{table}:index-col");
+    let index_box = drawn("index-col");
     out.push(
         el(index.clone(), Some(&header), "span")
             .class("_indexColumn_3ac64ab")
-            .attr("role", "columnheader"),
+            .attr("role", "columnheader")
+            .at(index_box.map(|b| b.0)),
     );
     let mut index_sort = el(format!("{index}:sort"), Some(&index), "span");
     if sortable {
         index_sort = index_sort.class("_headerColumnSortable_8d4c2d3");
     }
-    out.push(index_sort.class("_headerColumn_fed0322 _trackcells-sort_ecf19dd _overline_70ce5b5"));
+    out.push(
+        index_sort
+            .class("_headerColumn_fed0322 _trackcells-sort_ecf19dd _overline_70ce5b5")
+            .at(index_box.map(|b| b.1)),
+    );
     out.push(
         el(
             format!("{index}:label"),
             Some(&format!("{index}:sort")),
             "span",
         )
-        .text("#"),
+        .text("#")
+        .at(index_box.map(|b| b.1)),
     );
     for (cell, module, classes, test, label, rect) in columns.into_iter().flatten() {
         let key = format!("{table}:{cell}");
+        let boxes = drawn(cell);
+        let rect = rect.or(boxes.map(|b| b.0));
+        let words = boxes.map(|b| b.1).or(rect);
         let mut node = el(key.clone(), Some(&header), "span")
             .modules(&[module])
             .attr("role", "columnheader")
@@ -6947,12 +6976,12 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
         out.push(
             inner
                 .class("_headerColumn_fed0322 _trackcells-sort_ecf19dd _overline_70ce5b5")
-                .at(rect),
+                .at(words),
         );
         out.push(
             el(format!("{key}:label"), Some(&sort), "span")
                 .text(label)
-                .at(rect),
+                .at(words),
         );
     }
     out.push(el(format!("{table}:context-col"), Some(&header), "div").modules(&["contextColumn"]));
@@ -7341,12 +7370,17 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
                 .test("mt-index-col")
                 .at(words),
         );
+        // The number itself 18 high in the span's 20 (measured).
+        let number_box = match row.number_words {
+            Some([x, y, w, _]) => Some([x, y + 1.0, w, 18.0]),
+            None => row.number_rect,
+        };
         out.push(
             el(cell("index-number"), Some(&index), "span")
                 .class("_indexNumber_de640b9")
                 .attr("data-test-is-playing", row.playing.to_string())
                 .text(number.to_string())
-                .at(words),
+                .at(number_box),
         );
         out.push(
             el(overlay.clone(), Some(&index), "div")
@@ -7466,9 +7500,10 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
             el(cell("explicit"), Some(&title_wrap), "i")
                 .class("_badge_57d1ccb _explicitBadge_b93510b")
                 .test("explicit-badge")
-                .attr("title", "Explicit"),
+                .attr("title", "Explicit")
+                .at(row.explicit_rect),
         );
-        out.push(el(cell("explicit-icon"), Some(&cell("explicit")), "svg"));
+        out.push(el(cell("explicit-icon"), Some(&cell("explicit")), "svg").at(row.explicit_rect));
     }
     let artist = cell("artist");
     out.push(
@@ -7499,7 +7534,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
                 .test("grid-item-detail-text-title-artist")
                 .attr("href", format!("/artist/{}", a.id))
                 .text(a.name.clone())
-                .at(lone),
+                .at(row.artist_links.get(i).copied().flatten().or(lone)),
         );
     }
     if let Some(album) = &row.album {
@@ -7535,10 +7570,15 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
                 .modules(&["dateAddedColumn"])
                 .class("_ellipsisText_9e99400")
                 .test("track-row-date-added")
-                .attr("role", "cell"),
+                .attr("role", "cell")
+                .at(row.added_rect),
         );
         // The words in a `time` (TIDAL 2.47.0, captured).
-        out.push(el(cell("added-time"), Some(&cell("date-added")), "time").text(added.clone()));
+        out.push(
+            el(cell("added-time"), Some(&cell("date-added")), "time")
+                .text(added.clone())
+                .at(row.added_words),
+        );
     }
     out.push(
         el(cell("duration"), Some(&key), "div")
@@ -7551,7 +7591,8 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
     );
     out.push(
         el(cell("duration-time"), Some(&cell("duration")), "time")
-            .text(row.duration.map(format_time).unwrap_or_default()),
+            .text(row.duration.map(format_time).unwrap_or_default())
+            .at(row.duration_words),
     );
     let context = cell("context");
     out.push(
