@@ -273,6 +273,10 @@ pub mod keys {
     pub const TITLE_SPAN: &str = "footer-track-link:span";
     pub const ARTIST_ROW: &str = "artist-row";
     pub const ARTIST: &str = "footer-artist-name";
+    pub const PLAYING_FROM: &str = "footer-playing-from";
+    pub const SOURCE_ICON: &str = "footer-playing-from:icon";
+    pub const SOURCE_TEXT: &str = "footer-playing-from:text";
+    pub const SOURCE_LINK: &str = "footer-playing-from:link";
     pub const QUALITY: &str = "quality";
     pub const QUALITY_BADGE: &str = "quality-badge";
     pub const QUALITY_TEXT: &str = "quality-badge-text";
@@ -2887,10 +2891,15 @@ pub enum PlayerPart {
     VolumeRange,
     /// The "..." after the heart (`[data-test=footer-context-menu]`).
     TrackMore,
+    /// The "playing from" line under the artists (TIDAL's
+    /// `span._playingFrom_`), its source icon and its words' link.
+    PlayingFrom,
+    SourceIcon,
+    SourceText,
 }
 
 impl PlayerPart {
-    pub const COUNT: usize = PlayerPart::TrackMore as usize + 1;
+    pub const COUNT: usize = PlayerPart::SourceText as usize + 1;
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2929,6 +2938,10 @@ pub struct PlayerBar {
     /// The sound output list is open (its button is pressed).
     pub sound_output_open: bool,
     pub rects: [Option<Rect>; PlayerPart::COUNT],
+    /// Each artist's name on the artist line, as drawn.
+    pub artist_links: Vec<Option<Rect>>,
+    /// What plays from (a playlist's or album's name) and its address.
+    pub playing_from: Option<(String, Option<String>)>,
 }
 
 impl PlayerBar {
@@ -7942,8 +7955,41 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
                 .class("_item_39605ae _link_6a45a19")
                 .test("grid-item-detail-text-title-artist")
                 .attr("href", format!("/artist/{}", a.id))
-                .text(a.name.clone()),
+                .text(a.name.clone())
+                .at(p.artist_links.get(i).copied().flatten()),
         );
+    }
+    // TIDAL 2.47.0 (captured): `span._playingFrom_27443b0 >
+    // svg[data-test=source-type-icon]._sourceTypeIcon_16ea49f,
+    // span._playingFromText_ba18302 > a` under the artist row.
+    if let Some((name, href)) = &p.playing_from {
+        out.push(
+            el(PLAYING_FROM, Some(TITLE_STACK), "span")
+                .class("_playingFrom_27443b0")
+                .at(p.rect(P::PlayingFrom)),
+        );
+        out.push(
+            el(SOURCE_ICON, Some(PLAYING_FROM), "svg")
+                .test("source-type-icon")
+                .class("_icon_77f3f89")
+                .class("_sourceTypeIcon_16ea49f")
+                .at(p.rect(P::SourceIcon)),
+        );
+        out.push(
+            el(SOURCE_TEXT, Some(PLAYING_FROM), "span")
+                .class("_marketText_1lyag_1")
+                .class("_paragraph10_1lyag_156")
+                .class("_text20_1lyag_291")
+                .class("_playingFromText_ba18302")
+                .at(p.rect(P::SourceText)),
+        );
+        let mut link = el(SOURCE_LINK, Some(SOURCE_TEXT), "a")
+            .text(name.clone())
+            .at(p.rect(P::SourceText));
+        if let Some(href) = href {
+            link = link.attr("href", href.clone());
+        }
+        out.push(link);
     }
     // The heart and the "..." sit inside `._trackContent_` in TIDAL 2.43.2:
     // Cotton Candy Twilight colours them by `[class="_trackContent_7b758a9"]
@@ -9362,6 +9408,45 @@ mod tests {
             find(&tree, &keys::tile_play(0)).rect,
             Some([500.0, 114.0, 32.0, 32.0])
         );
+    }
+
+    /// The bar's artist names and "playing from" line are TIDAL 2.47.0's
+    /// leaves with their words' boxes: `span._playingFrom_27443b0 > svg
+    /// [source-type-icon], span._playingFromText_ba18302 > a`.
+    #[test]
+    fn player_bar_artists_and_source_line_hold_their_words() {
+        let mut frame = sample_frame();
+        let player = frame.player.as_mut().unwrap();
+        player.artist_links = vec![Some([100.0, 747.0, 40.0, 15.0])];
+        player.playing_from = Some(("e2".into(), Some("/playlist/abc".into())));
+        player.rects[PlayerPart::PlayingFrom as usize] = Some([100.0, 768.0, 30.0, 18.0]);
+        player.rects[PlayerPart::SourceIcon as usize] = Some([100.0, 771.0, 12.0, 12.0]);
+        player.rects[PlayerPart::SourceText as usize] = Some([116.0, 768.0, 14.0, 18.0]);
+        let tree = build(&frame);
+        let artist = find(&tree, &format!("{}:0", keys::ARTIST));
+        assert_eq!(artist.rect, Some([100.0, 747.0, 40.0, 15.0]));
+        let line = find(&tree, keys::PLAYING_FROM);
+        assert_eq!(line.parent.as_deref(), Some(keys::TITLE_STACK));
+        assert_eq!(attr(line, "class"), Some("_playingFrom_27443b0"));
+        let icon = find(&tree, keys::SOURCE_ICON);
+        assert_eq!(attr(icon, "data-test"), Some("source-type-icon"));
+        assert_eq!(icon.rect, Some([100.0, 771.0, 12.0, 12.0]));
+        let text = find(&tree, keys::SOURCE_TEXT);
+        assert!(
+            attr(text, "class")
+                .unwrap()
+                .contains("_playingFromText_ba18302")
+        );
+        let link = find(&tree, keys::SOURCE_LINK);
+        assert_eq!(link.parent.as_deref(), Some(keys::SOURCE_TEXT));
+        assert_eq!(link.text.as_deref(), Some("e2"));
+        assert_eq!(attr(link, "href"), Some("/playlist/abc"));
+        assert_eq!(link.rect, Some([116.0, 768.0, 14.0, 18.0]));
+        // Nothing playing from anywhere: no line.
+        let mut frame = sample_frame();
+        frame.player.as_mut().unwrap().playing_from = None;
+        let tree = build(&frame);
+        assert!(tree.nodes.iter().all(|n| n.key != keys::PLAYING_FROM));
     }
 
     #[test]

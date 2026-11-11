@@ -1553,6 +1553,22 @@ pub(crate) fn artist_links(
 /// Where [`artist_links`] leaves the boxes of the names it drew.
 const ARTIST_LINK_RECTS: &str = "artist-link-rects";
 
+/// Runs `draw` and returns the boxes of the names [`artist_links`] drew in
+/// it.
+pub(crate) fn collect_artist_links(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) -> Vec<Rect> {
+    let id = egui::Id::new(ARTIST_LINK_RECTS);
+    let outer = ui.data_mut(|d| d.remove_temp::<Vec<Rect>>(id));
+    ui.data_mut(|d| d.insert_temp(id, Vec::<Rect>::new()));
+    draw(ui);
+    let links = ui
+        .data_mut(|d| d.remove_temp::<Vec<Rect>>(id))
+        .unwrap_or_default();
+    if let Some(outer) = outer {
+        ui.data_mut(|d| d.insert_temp(id, outer));
+    }
+    links
+}
+
 /// [`artist_links`] in a cell of fixed width: when every name does not fit,
 /// the whole names that do are kept and an ellipsis ends the line, so no
 /// name is cut off half way after a comma.

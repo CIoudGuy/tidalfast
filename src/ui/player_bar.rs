@@ -689,6 +689,12 @@ fn note_player_bar(app: &App, rect: Rect, now: Option<&NowPlaying>, view_open: b
             // song (one on another device too).
             bar.expected_quality = Some(app.badge_quality(now).api_name().to_string());
         }
+        bar.playing_from = app.playing_from().map(|from| {
+            (
+                from.name.clone(),
+                from.page.as_ref().map(plugin_dom::tidal_path),
+            )
+        });
         f.player = Some(bar);
     });
 }
@@ -1058,7 +1064,16 @@ fn now_playing_block(
         } else {
             let artists =
                 plugin_dom::artist_names(&now.artists, |i| format!("{}:{i}", keys::ARTIST));
-            super::widgets::artist_links(ui, app, &artists, theme::regular(12.0), artist_color);
+            let links = super::widgets::collect_artist_links(ui, |ui| {
+                super::widgets::artist_links(ui, app, &artists, theme::regular(12.0), artist_color);
+            });
+            if plugin_dom::on() {
+                plugin_dom::note(|f| {
+                    if let Some(p) = f.player.as_mut() {
+                        p.artist_links = links.iter().map(|r| plugin_dom::rect(*r)).collect();
+                    }
+                });
+            }
         }
     });
     if plugin_dom::on() {
@@ -1384,16 +1399,22 @@ fn source_line(app: &mut App, ui: &mut egui::Ui, from: &crate::model::PlayingFro
     let row = ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-        Icon::Link.image(color, 12.0).paint_at(
-            ui,
-            Rect::from_center_size(icon_rect.center() + vec2(0.0, 1.0), Vec2::splat(12.0)),
-        );
-        if page.is_some() {
+        let icon = Rect::from_center_size(icon_rect.center() + vec2(0.0, 1.0), Vec2::splat(12.0));
+        Icon::Link.image(color, 12.0).paint_at(ui, icon);
+        let words = if page.is_some() {
             theme::link(ui, from.name.as_str(), theme::regular(12.0), color)
         } else {
             theme::text(ui, from.name.as_str(), theme::regular(12.0), color)
+        };
+        if plugin_dom::on() {
+            plugin_dom::player_part(PlayerPart::SourceIcon, icon);
+            plugin_dom::player_part(PlayerPart::SourceText, words.rect);
         }
+        words
     });
+    if plugin_dom::on() {
+        plugin_dom::player_part(PlayerPart::PlayingFrom, row.response.rect);
+    }
     if row.inner.clicked()
         && let Some(page) = page
     {
