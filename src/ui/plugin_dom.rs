@@ -11665,6 +11665,7 @@ mod tests {
             HostOverride {
                 style: Style {
                     transform: Some("translateX(-20px)".into()),
+                    background_color: Some("rgb(1, 2, 3)".into()),
                     margin: Some("10px".into()),
                     padding: Some("5px 6px".into()),
                     ..Style::default()
@@ -11701,12 +11702,21 @@ mod tests {
             underlay::flush(ui.ctx());
         });
         output.textures_delta.clear();
-        let at = |fill: Color32| {
-            output.shapes.iter().find_map(|c| match &c.shape {
+        fn find(shape: &egui::Shape, fill: Color32) -> Option<egui::Pos2> {
+            match shape {
                 egui::Shape::Rect(r) if r.fill == fill => Some(r.rect.min),
+                egui::Shape::Vec(all) => all.iter().find_map(|s| find(s, fill)),
                 _ => None,
-            })
-        };
+            }
+        }
+        let at = |fill: Color32| output.shapes.iter().find_map(|c| find(&c.shape, fill));
+        // The box lies round the padding, and moves by the move and the
+        // margin: its words lie the padding farther in.
+        assert_eq!(
+            at(Color32::from_rgb(1, 2, 3)),
+            Some(egui::pos2(40.0 - 6.0 - 20.0 + 10.0, 20.0 - 5.0 + 10.0)),
+            "the element's own box"
+        );
         assert_eq!(
             at(own),
             Some(egui::pos2(60.0 - 20.0 + 10.0 + 6.0, 30.0 + 10.0 + 5.0)),

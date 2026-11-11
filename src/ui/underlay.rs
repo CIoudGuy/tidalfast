@@ -406,9 +406,22 @@ type Layered = Vec<(LayerId, Vec<Boxed>, Vec<(Rect, usize)>)>;
 /// An element whose box is painted here.
 struct Boxed {
     key: String,
+    /// Its element.
+    node: usize,
     rect: Rect,
     /// The styled elements it is in.
     within: Vec<String>,
+}
+
+/// Where painted boxes went: a shape of the pass that now holds them, as
+/// a list with itself.
+struct Placed {
+    layer: LayerId,
+    idx: usize,
+    /// Each box's element and its shapes' places in the list.
+    boxes: Vec<(usize, std::ops::Range<usize>)>,
+    /// The pass's own shape's place in the list.
+    own: usize,
 }
 
 /// What the bridge's state keeps for this.
@@ -682,6 +695,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             let _ = at;
             boxes[slot].1.push(Boxed {
                 key: node.key.clone(),
+                node: i,
                 rect: r,
                 within,
             });
@@ -721,10 +735,14 @@ pub(super) fn flush(ctx: &egui::Context) {
                 }
             }
             let shift = laid.map_or(egui::Vec2::ZERO, |(shift, _)| shift);
-            (layer, key, r, node, around, shift)
+            // The margin alone moves the box itself.
+            let margin = laid.map_or(egui::Vec2::ZERO, |(shift, inset)| {
+                shift - egui::vec2(inset[3], inset[0])
+            });
+            (layer, key, r, node, around, shift, margin)
         })
         .collect();
-    paint_boxes(ctx, boxes, &drawn);
+    let placed = paint_boxes(ctx, boxes, &drawn);
     // The icons a theme colours and no part reads.
     for (layer, r, icon, filled) in icons {
         let Some(colour) = quiet(|| super::icon_fill(&icon, &filled)).filter(|c| c.a() > 0) else {
@@ -832,30 +850,75 @@ pub(super) fn flush(ctx: &egui::Context) {
         FILTER.with(|f| *f.borrow_mut() = None);
     }
     // Then what a theme moves, with the boxes just painted.
-    for (layer, key, r, node, around, shift) in movers {
+    for (layer, key, r, node, around, shift, margin) in movers {
         let Some(t) = quiet(|| super::box_transform(ctx, &key, r)) else {
             continue;
         };
-        let t = egui::emath::TSTransform::from_translation(shift) * t;
+        use egui::emath::TSTransform;
+        // The element's own box moves by the theme's move and margin; what
+        // it holds by its border and padding too.
+        let boxed = TSTransform::from_translation(margin) * t;
+        let t = TSTransform::from_translation(shift) * t;
         ctx.graphics_mut(|g| {
             let list = g.entry(layer);
-            let inside: Vec<usize> = list
-                .all_entries()
-                .enumerate()
-                .filter(|(i, c)| {
-                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
-                    b.is_positive()
-                        && around.expand(2.0).contains_rect(b)
-                        && !drawn.foreign(layer, *i, b, node)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            for i in inside {
+            let mine = |i: usize, shape: &egui::Shape, clip: Rect| {
+                let b = shape.visual_bounding_rect().intersect(clip);
+                b.is_positive()
+                    && around.expand(2.0).contains_rect(b)
+                    && !drawn.foreign(layer, i, b, node)
+            };
+            // Each shape to move: whole, or the parts of a list that holds
+            // painted boxes (each by its own element).
+            let mut whole: Vec<usize> = Vec::new();
+            type Parts = Vec<(usize, Vec<(usize, TSTransform)>, bool)>;
+            let mut parts: Parts = Vec::new();
+            for (i, c) in list.all_entries().enumerate() {
+                let held = placed.iter().find(|p| p.layer == layer && p.idx == i);
+                match (held, &c.shape) {
+                    (Some(p), egui::Shape::Vec(all)) => {
+                        let mut moves = Vec::new();
+                        let own = all.get(p.own).is_some_and(|s| mine(i, s, c.clip_rect));
+                        if own {
+                            moves.push((p.own, t));
+                        }
+                        for (of, range) in &p.boxes {
+                            let by = if *of == node {
+                                boxed
+                            } else if drawn.within(*of, node) {
+                                t
+                            } else {
+                                continue;
+                            };
+                            moves.extend(range.clone().map(|k| (k, by)));
+                        }
+                        if !moves.is_empty() {
+                            parts.push((i, moves, own));
+                        }
+                    }
+                    _ if mine(i, &c.shape, c.clip_rect) => whole.push(i),
+                    _ => {}
+                }
+            }
+            // A clip that is the element's own, or of something in it,
+            // moves with it; one from outside stays.
+            for i in whole {
                 list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
                     c.shape.transform(t);
-                    // A clip that is the element's own, or of something
-                    // in it, moves with it; one from outside stays.
                     if around.expand(2.0).contains_rect(c.clip_rect) {
+                        c.clip_rect = t.mul_rect(c.clip_rect);
+                    }
+                });
+            }
+            for (i, moves, own) in parts {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                    if let egui::Shape::Vec(all) = &mut c.shape {
+                        for (k, by) in moves {
+                            if let Some(shape) = all.get_mut(k) {
+                                shape.transform(by);
+                            }
+                        }
+                    }
+                    if own && around.expand(2.0).contains_rect(c.clip_rect) {
                         c.clip_rect = t.mul_rect(c.clip_rect);
                     }
                 });
@@ -865,7 +928,8 @@ pub(super) fn flush(ctx: &egui::Context) {
 }
 
 /// The hidden elements' content out, the unclaimed boxes in.
-fn paint_boxes(ctx: &egui::Context, boxes: Layered, drawn: &Drawn) {
+fn paint_boxes(ctx: &egui::Context, boxes: Layered, drawn: &Drawn) -> Vec<Placed> {
+    let mut placed = Vec::new();
     for (layer, boxes, gone) in boxes {
         let end = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
         // What the pass drew inside hidden elements goes first.
@@ -902,9 +966,10 @@ fn paint_boxes(ctx: &egui::Context, boxes: Layered, drawn: &Drawn) {
                 .max_rect(ctx.content_rect()),
         );
         // Each box's shapes, drawn after everything else for now.
-        let mut drawn: Vec<(Rect, f32, std::ops::Range<usize>)> = Vec::new();
+        let mut made: Vec<(Rect, f32, std::ops::Range<usize>, usize)> = Vec::new();
         for Boxed {
             key,
+            node,
             rect: r,
             within,
         } in boxes
@@ -929,12 +994,12 @@ fn paint_boxes(ctx: &egui::Context, boxes: Layered, drawn: &Drawn) {
             PAINTING.with(|p| p.set(false));
             let to = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
             if to > from {
-                drawn.push((r, opacity, from..to));
+                made.push((r, opacity, from..to, node));
                 #[cfg(any(test, feature = "demo"))]
                 with(|s| s.underlay.painted.insert(key.clone()));
             }
         }
-        if drawn.is_empty() {
+        if made.is_empty() {
             continue;
         }
         ctx.graphics_mut(|g| {
@@ -945,9 +1010,10 @@ fn paint_boxes(ctx: &egui::Context, boxes: Layered, drawn: &Drawn) {
                 .map(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect))
                 .collect();
             // Where each box goes: before a shape, or after one.
-            let mut before: BTreeMap<usize, Vec<egui::Shape>> = BTreeMap::new();
-            let mut after: BTreeMap<usize, Vec<egui::Shape>> = BTreeMap::new();
-            for (r, opacity, range) in drawn {
+            type Slots = BTreeMap<usize, Vec<(usize, Vec<egui::Shape>)>>;
+            let mut before: Slots = BTreeMap::new();
+            let mut after: Slots = BTreeMap::new();
+            for (r, opacity, range, node) in made {
                 let mut shapes = Vec::with_capacity(range.len());
                 for i in range {
                     list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
@@ -961,11 +1027,11 @@ fn paint_boxes(ctx: &egui::Context, boxes: Layered, drawn: &Drawn) {
                     });
                 }
                 if let Some(i) = (0..end).find(|i| inside(bounds[*i], r)) {
-                    before.entry(i).or_default().extend(shapes);
+                    before.entry(i).or_default().push((node, shapes));
                 } else if let Some(i) = (0..end).find(|i| mostly_in(bounds[*i], r)) {
-                    before.entry(i).or_default().extend(shapes);
+                    before.entry(i).or_default().push((node, shapes));
                 } else if let Some(i) = (0..end).rev().find(|i| round(bounds[*i], r)) {
-                    after.entry(i).or_default().extend(shapes);
+                    after.entry(i).or_default().push((node, shapes));
                 } else {
                     // Nothing was drawn in this layer: the boxes alone.
                     list.extend(Rect::EVERYTHING, shapes);
@@ -977,14 +1043,32 @@ fn paint_boxes(ctx: &egui::Context, boxes: Layered, drawn: &Drawn) {
             for i in slots {
                 let under = before.remove(&i).unwrap_or_default();
                 let over = after.remove(&i).unwrap_or_default();
+                let mut all = Vec::new();
+                let mut held = Vec::new();
+                for (node, shapes) in under {
+                    let from = all.len();
+                    all.extend(shapes);
+                    held.push((node, from..all.len()));
+                }
+                let own = all.len();
+                all.push(egui::Shape::Noop);
+                for (node, shapes) in over {
+                    let from = all.len();
+                    all.extend(shapes);
+                    held.push((node, from..all.len()));
+                }
                 list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                    let own = std::mem::replace(&mut c.shape, egui::Shape::Noop);
-                    let mut all = under;
-                    all.push(own);
-                    all.extend(over);
+                    all[own] = std::mem::replace(&mut c.shape, egui::Shape::Noop);
                     c.shape = egui::Shape::Vec(all);
+                });
+                placed.push(Placed {
+                    layer,
+                    idx: i,
+                    boxes: held,
+                    own,
                 });
             }
         });
     }
+    placed
 }
