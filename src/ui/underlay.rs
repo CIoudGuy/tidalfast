@@ -54,6 +54,14 @@
 //! theme too: its left and top margin move the box, and its border and
 //! padding there move what it holds farther, the box drawn round that.
 //!
+//! A `::before` or `::after` with a place of its own (`position:
+//! absolute` or `fixed` with its sides or size) on an element no part
+//! paints is a box of its own there, not a layer over the whole element:
+//! one a theme makes (`content`), and one of TIDAL's own that a theme
+//! restyles, which keeps what TIDAL gives it (`luna::tidal_pseudo`) where
+//! the theme says nothing. What a theme moves such a box by moves the box
+//! alone.
+//!
 //! A box goes under its element's content and over what lies behind the
 //! element, as the page's own boxes do: before the first thing the pass
 //! drew inside the element's box, else after the last thing drawn round
@@ -343,6 +351,9 @@ struct Drawn {
     parts: Vec<(LayerId, usize, usize, Option<Rect>)>,
     /// Each element's parent.
     up: Vec<Option<usize>>,
+    /// How many are the tree's own: the rest are `::before` and `::after`
+    /// boxes, which hold nothing.
+    real: usize,
 }
 
 impl Drawn {
@@ -376,6 +387,96 @@ impl Drawn {
         }
         rect.is_some_and(|r| r.expand(2.0).contains_rect(bounds))
     }
+}
+
+/// Where a `::before` or `::after` styled `st` lies on its element's box
+/// `host`: `None` unless it is placed there by its sides or size.
+fn pseudo_rect(
+    st: &crate::luna::dom::Style,
+    host: Rect,
+    vars: &BTreeMap<String, String>,
+    viewport: [f32; 2],
+) -> Option<Rect> {
+    let placed = st
+        .position
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase());
+    let within = match placed.as_deref() {
+        Some("absolute") => host,
+        Some("fixed") => {
+            Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(viewport[0], viewport[1]))
+        }
+        _ => return None,
+    };
+    let len = |v: &Option<String>, of: f32| {
+        let v = super::css::resolve_vars(v.as_deref()?, vars);
+        super::css::length(&v, 14.0, of, viewport).filter(|l| l.is_finite())
+    };
+    let span = |from: Option<f32>, to: Option<f32>, size: Option<f32>, min: f32, max: f32| match (
+        from, to, size,
+    ) {
+        (Some(a), _, Some(s)) => Some((min + a, min + a + s)),
+        (None, Some(b), Some(s)) => Some((max - b - s, max - b)),
+        (Some(a), Some(b), None) => Some((min + a, max - b)),
+        (None, None, Some(s)) => Some((min, min + s)),
+        _ => None,
+    };
+    let (w, h) = (within.width(), within.height());
+    let x = span(
+        len(&st.left, w),
+        len(&st.right, w),
+        len(&st.width, w),
+        within.left(),
+        within.right(),
+    )?;
+    let y = span(
+        len(&st.top, h),
+        len(&st.bottom, h),
+        len(&st.height, h),
+        within.top(),
+        within.bottom(),
+    )?;
+    let r = Rect::from_min_max(egui::pos2(x.0, y.0), egui::pos2(x.1, y.1));
+    r.is_positive().then_some(r)
+}
+
+/// A theme's `::before` or `::after` with a place of its own: drawn as a
+/// box there, not as a layer over its whole element.
+pub(super) fn placed(st: &crate::luna::dom::Style) -> bool {
+    st.position
+        .as_deref()
+        .is_some_and(|p| matches!(p.trim().to_ascii_lowercase().as_str(), "absolute" | "fixed"))
+        && [
+            &st.left, &st.right, &st.top, &st.bottom, &st.width, &st.height,
+        ]
+        .iter()
+        .any(|side| side.is_some())
+}
+
+/// The style of an element's `::before` or `::after` as a box of its own:
+/// the theme's `st` as it is where the theme makes the box (`content`),
+/// else TIDAL's own box for `node` with the theme's declarations over it,
+/// and `None` where TIDAL makes no such box or nothing is known.
+fn pseudo_style(
+    node: &crate::luna::dom::HostNode,
+    after: bool,
+    st: &crate::luna::dom::Style,
+) -> Option<crate::luna::dom::Style> {
+    use crate::luna::tidal_pseudo::{self, TidalPseudo};
+    if st.content.is_some() {
+        return Some(st.clone());
+    }
+    let TidalPseudo::Box(own) = tidal_pseudo::of(node, after)? else {
+        return None;
+    };
+    let mut all = serde_json::to_value(own).ok()?;
+    let theme = serde_json::to_value(st).ok()?;
+    for (k, v) in theme.as_object()? {
+        if !v.is_null() {
+            all.as_object_mut()?.insert(k.clone(), v.clone());
+        }
+    }
+    serde_json::from_value(all).ok()
 }
 
 /// How far a theme's own layout moves an element no part lays out, and
@@ -433,6 +534,9 @@ pub(super) struct Underlay {
     seen: HashSet<String>,
     /// The elements as this pass drew them.
     pub(super) now: Option<Arc<HostTree>>,
+    /// Each `::before` and `::after` as a box of its own, for the overlay
+    /// they were made of: its key to its style, `None` for no box.
+    pseudo: (u64, HashMap<String, Option<crate::luna::dom::Style>>),
     /// The elements whose boxes were painted here last pass (for the looks
     /// report).
     #[cfg(any(test, feature = "demo"))]
@@ -549,7 +653,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             }
         }
         // Whose each shape is.
-        let drawn = Drawn {
+        let mut drawn = Drawn {
             parts: parts
                 .iter()
                 .filter_map(|(key, layer, at)| {
@@ -569,7 +673,13 @@ pub(super) fn flush(ctx: &egui::Context) {
                         .filter(|p| *p < i)
                 })
                 .collect(),
+            real: tree.nodes.len(),
         };
+        // The `::before` and `::after` boxes of this overlay.
+        if s.underlay.pseudo.0 != s.overlay.version {
+            s.underlay.pseudo = (s.overlay.version, HashMap::new());
+        }
+        let mut made: Vec<(String, crate::luna::dom::Style)> = Vec::new();
         // By layer, in the order the layers come up.
         let mut boxes: Layered = Vec::new();
         // The elements a theme transforms, innermost first.
@@ -693,12 +803,57 @@ pub(super) fn flush(ctx: &egui::Context) {
                     .filter(|next| *next != p);
             }
             let _ = at;
+            // Its `::before` and `::after` with places of their own.
+            for (after, st) in [(false, host.before.as_ref()), (true, host.after.as_ref())] {
+                let Some(st) = st else {
+                    continue;
+                };
+                let key = format!("{}::{}", node.key, if after { "after" } else { "before" });
+                let style = s
+                    .underlay
+                    .pseudo
+                    .1
+                    .entry(key.clone())
+                    .or_insert_with(|| pseudo_style(node, after, st));
+                let Some(style) = style.as_ref().filter(|st| !st.hidden()) else {
+                    continue;
+                };
+                let Some(at) = pseudo_rect(style, r, &s.vars, s.frame.viewport) else {
+                    continue;
+                };
+                let of = drawn.up.len();
+                drawn.up.push(Some(i));
+                if style.transform.is_some() || style.animation.is_some() {
+                    movers.push((layer, key.clone(), at, of));
+                }
+                let mut inside = within.clone();
+                inside.insert(0, node.key.clone());
+                made.push((key.clone(), style.clone()));
+                boxes[slot].1.push(Boxed {
+                    key,
+                    node: of,
+                    rect: at,
+                    within: inside,
+                });
+            }
             boxes[slot].1.push(Boxed {
                 key: node.key.clone(),
                 node: i,
                 rect: r,
                 within,
             });
+        }
+        // Each such box is styled as an element of its own.
+        for (key, style) in made {
+            if s.overlay.hosts.get(&key).is_none_or(|h| h.style != style) {
+                Arc::make_mut(&mut s.overlay).hosts.insert(
+                    key,
+                    crate::luna::dom::HostOverride {
+                        style,
+                        ..Default::default()
+                    },
+                );
+            }
         }
         s.underlay.seen.clear();
         movers.reverse();
@@ -863,7 +1018,9 @@ pub(super) fn flush(ctx: &egui::Context) {
             let list = g.entry(layer);
             let mine = |i: usize, shape: &egui::Shape, clip: Rect| {
                 let b = shape.visual_bounding_rect().intersect(clip);
-                b.is_positive()
+                // A `::before` or `::after` holds nothing.
+                node < drawn.real
+                    && b.is_positive()
                     && around.expand(2.0).contains_rect(b)
                     && !drawn.foreign(layer, i, b, node)
             };

@@ -9476,7 +9476,7 @@ pub fn box_layers(
         .into_iter()
         .flatten()
         .filter(|p| !p.hidden())
-        .filter(|p| !underlay::painting() || p.content.is_some())
+        .filter(|p| !underlay::painting() || (p.content.is_some() && !underlay::placed(p)))
         .collect();
     // A see-through box (no fill of its own, or a clear one) whose backdrop
     // filter is drawn ([`super::backdrop`]) shows the filtered window
@@ -11747,6 +11747,113 @@ mod tests {
             "the move, the margin and the padding"
         );
         assert_eq!(at(other), Some(egui::pos2(60.0, 270.0)), "the bar's own");
+        test_overlay(None);
+    }
+
+    /// A `::before` or `::after` placed by its sides and size is a box
+    /// there, not a layer over its whole element: one a theme makes, and
+    /// one of TIDAL's own a theme only restyles (a tab's line under it,
+    /// `button._button_wl3o7_17::after`, across the tab's bottom), which
+    /// keeps TIDAL's place. Where TIDAL makes no such box, a rule without
+    /// `content` draws nothing.
+    #[test]
+    fn a_placed_pseudo_element_is_a_box_of_its_own() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let red = Color32::from_rgb(200, 10, 10);
+        let green = Color32::from_rgb(10, 200, 10);
+        let blue = Color32::from_rgb(10, 10, 200);
+        let mut o = DomOverlay {
+            version: 71,
+            ..DomOverlay::default()
+        };
+        // A theme's own box: a 2-point line along the bottom.
+        o.hosts.insert(
+            "ps-test:made".into(),
+            HostOverride {
+                before: Some(Style {
+                    content: Some("\"\"".into()),
+                    position: Some("absolute".into()),
+                    left: Some("0".into()),
+                    bottom: Some("0".into()),
+                    width: Some("100%".into()),
+                    height: Some("2px".into()),
+                    background_color: Some("rgb(200, 10, 10)".into()),
+                    ..Style::default()
+                }),
+                ..HostOverride::default()
+            },
+        );
+        // TIDAL's own box, recoloured and given a height.
+        let restyled = |color: &str| HostOverride {
+            after: Some(Style {
+                height: Some("3px".into()),
+                background_color: Some(color.into()),
+                ..Style::default()
+            }),
+            ..HostOverride::default()
+        };
+        o.hosts
+            .insert("ps-test:tab".into(), restyled("rgb(10, 200, 10)"));
+        o.hosts
+            .insert("ps-test:plain".into(), restyled("rgb(10, 10, 200)"));
+        test_overlay(Some(o));
+        let node = |key: &str, tag: &'static str, class: &str, rect: [f32; 4]| HostNode {
+            key: key.into(),
+            parent: (key != "ps-test:root").then(|| "ps-test:root".to_string()),
+            tag: tag.into(),
+            attrs: if class.is_empty() {
+                Vec::new()
+            } else {
+                vec![("class".into(), class.to_string())]
+            },
+            rect: Some(rect),
+            ..HostNode::default()
+        };
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node("ps-test:root", "div", "", [0.0, 0.0, 600.0, 400.0]),
+                node("ps-test:made", "div", "", [10.0, 10.0, 200.0, 100.0]),
+                node(
+                    "ps-test:tab",
+                    "button",
+                    "_button_wl3o7_17",
+                    [10.0, 150.0, 80.0, 40.0],
+                ),
+                // No such box in TIDAL: a name the table has none for.
+                node(
+                    "ps-test:plain",
+                    "div",
+                    "_trackContent_7b758a9",
+                    [10.0, 250.0, 80.0, 40.0],
+                ),
+            ],
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        fn find(shape: &egui::Shape, fill: Color32) -> Option<Rect> {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                egui::Shape::Vec(all) => all.iter().find_map(|s| find(s, fill)),
+                _ => None,
+            }
+        }
+        let at = |fill: Color32| output.shapes.iter().find_map(|c| find(&c.shape, fill));
+        let boxed = |x: f32, y: f32, w: f32, h: f32| {
+            Some(Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)))
+        };
+        assert_eq!(at(red), boxed(10.0, 108.0, 200.0, 2.0), "the theme's own");
+        assert_eq!(
+            at(green),
+            boxed(10.0, 187.0, 80.0, 3.0),
+            "TIDAL's, restyled"
+        );
+        assert_eq!(at(blue), None, "no such box in TIDAL");
         test_overlay(None);
     }
 
