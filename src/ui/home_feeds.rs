@@ -12,6 +12,7 @@ use crate::api::models::{
 };
 use crate::app::App;
 use crate::i18n::gettext;
+use crate::luna::dom_anchors;
 use crate::model::{Action, Loadable, Page};
 use crate::theme::{self, Icon, Palette};
 
@@ -537,6 +538,22 @@ fn promo_card(app: &mut App, ui: &mut egui::Ui, promo: &Promo) {
                 .rect_filled(image_rect, corner, egui::Color32::from_black_alpha(40));
         }
         let mut y = image_rect.bottom() + 16.0;
+        // Each line's box and its words', for Luna's tree.
+        let noting = super::plugin_dom::on();
+        let line = |words: &str, top: f32, height: f32, width: f32| {
+            (noting && !words.trim().is_empty()).then(|| dom_anchors::PromoLine {
+                words: words.to_string(),
+                line: super::plugin_dom::rect(Rect::from_min_size(
+                    pos2(rect.left(), top),
+                    vec2(rect.width(), height),
+                )),
+                rect: super::plugin_dom::rect(Rect::from_min_size(
+                    pos2(rect.left(), top),
+                    vec2(width.min(rect.width()), height),
+                )),
+            })
+        };
+        let mut lines: [Option<dom_anchors::PromoLine>; 3] = Default::default();
         if !promo.kicker.is_empty() {
             let kicker = promo.kicker.to_uppercase();
             let mut x = rect.left();
@@ -555,10 +572,12 @@ fn promo_card(app: &mut App, ui: &mut egui::Ui, promo: &Promo) {
                 );
                 x += advance;
             }
+            lines[0] = line(&kicker, y, 12.0, x - 1.2 - rect.left());
         }
         y += 12.0 + 8.0;
         let title_block = 24.0 * title_lines as f32;
         let title_height = title.size().y;
+        lines[1] = line(&promo.title, y, title_block, title.size().x);
         ui.painter().galley(
             pos2(rect.left(), y + (title_block - title_height) / 2.0),
             title,
@@ -568,11 +587,24 @@ fn promo_card(app: &mut App, ui: &mut egui::Ui, promo: &Promo) {
         if text_lines > 0 {
             let text_block = 20.0 * text_lines as f32;
             let text_height = text.size().y;
+            lines[2] = line(&promo.text, y, text_block, text.size().x);
             ui.painter().galley(
                 pos2(rect.left(), y + (text_block - text_height) / 2.0),
                 text,
                 palette.secondary,
             );
+        }
+        if noting {
+            super::plugin_dom::promo_card(dom_anchors::PromoCard {
+                shelf: None,
+                rect: super::plugin_dom::rect(rect),
+                image: super::plugin_dom::rect(image_rect),
+                text: super::plugin_dom::rect(Rect::from_min_max(
+                    pos2(rect.left(), image_rect.bottom()),
+                    rect.max,
+                )),
+                lines,
+            });
         }
     }
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);

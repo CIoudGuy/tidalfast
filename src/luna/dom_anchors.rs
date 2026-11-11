@@ -764,6 +764,12 @@ pub mod keys {
     pub fn card_box(index: usize) -> String {
         format!("card-box:{index}")
     }
+    /// A Featured promotion's part (`promo:<index>:<part>`; `cell`, `link`
+    /// and `card` round it, `image`, `text`, `stack`, then each line's
+    /// `<line>-box` and `<line>` for `kicker`, `title` and `words`).
+    pub fn promo(index: usize, part: &str) -> String {
+        format!("promo:{index}:{part}")
+    }
     /// The play button's and the favourite button's boxes in a shelf
     /// card's overlay (`_playButtonContainer_`, `_favoriteButtonContainer_`).
     pub fn card_play_box(index: usize) -> String {
@@ -1282,6 +1288,79 @@ fn header_title_markup(page_id: Option<&str>) -> Option<(&'static str, &'static 
         Some("album") => Some(("_detailContainer_5b36b6c", "_titleText_7494646")),
         Some("playlist") => Some(("_detailContainer_105eeff", "_title_c9bc1b1")),
         _ => None,
+    }
+}
+
+/// Explore's and home's Featured promotions as TIDAL 2.47.0's (captured):
+/// `div.tidal-ui__occlusion > a._link_1510a6a._link_6a45a19 >
+/// article[data-test=promo-cell]._promotionCell_a3b3a98 >
+/// img._image_c235f90, div > div.tidal-ui__v-stack > div.tidal-ui__spacer
+/// > span` for the capital label (`wave-text-capital-demi._header_1e461f6`),
+/// the title (`wave-text-subheadline-bold-small._title_66d3d0b`) and the
+/// line of text (`wave-text-description-medium`).
+fn promo_nodes(out: &mut Vec<HostNode>, page: &Page) {
+    const LINES: [(&str, &str, &str); 3] = [
+        (
+            "kicker",
+            "css-uztxzd",
+            "wave-text-capital-demi _header_1e461f6",
+        ),
+        (
+            "title",
+            "css-u1kl8k",
+            "wave-text-subheadline-bold-small _title_66d3d0b",
+        ),
+        ("words", "css-1feu2hp", "wave-text-description-medium"),
+    ];
+    for (i, promo) in page.promos.iter().enumerate() {
+        let parent = promo
+            .shelf
+            .filter(|s| *s < page.shelves.len())
+            .map_or_else(|| keys::PAGE.to_string(), keys::shelf);
+        let part = |name: &str| keys::promo(i, name);
+        out.push(
+            el(part("cell"), Some(&parent), "div")
+                .class("tidal-ui__occlusion _occlusion_de6b9d3")
+                .at(promo.rect),
+        );
+        out.push(
+            el(part("link"), Some(&part("cell")), "a")
+                .class("_link_1510a6a _link_6a45a19")
+                .at(promo.rect),
+        );
+        out.push(
+            el(part("card"), Some(&part("link")), "article")
+                .class("_promotionCell_a3b3a98")
+                .test("promo-cell")
+                .at(promo.rect),
+        );
+        out.push(
+            el(part("image"), Some(&part("card")), "img")
+                .class("_image_c235f90 _image_145331a")
+                .at(promo.image),
+        );
+        out.push(el(part("text"), Some(&part("card")), "div").at(promo.text));
+        out.push(
+            el(part("stack"), Some(&part("text")), "div")
+                .class("tidal-ui__v-stack css-1716k3v")
+                .at(promo.text),
+        );
+        for ((name, spacer, words), line) in LINES.iter().zip(&promo.lines) {
+            let Some(line) = line else { continue };
+            let boxed = format!("{name}-box");
+            out.push(
+                el(part(&boxed), Some(&part("stack")), "div")
+                    .class("tidal-ui__spacer")
+                    .class(spacer)
+                    .at(line.line),
+            );
+            out.push(
+                el(part(name), Some(&part(&boxed)), "span")
+                    .class(words)
+                    .text(line.words.clone())
+                    .at(line.rect),
+            );
+        }
     }
 }
 
@@ -2290,6 +2369,8 @@ pub struct Page {
     pub vibe_tabs: Vec<VibeTab>,
     /// The settings page, as drawn.
     pub settings: Option<SettingsPage>,
+    /// The Featured promotions on screen, in drawing order.
+    pub promos: Vec<PromoCard>,
 }
 
 /// Tidalfast's settings page as drawn, which the tree marks up as TIDAL
@@ -2568,6 +2649,29 @@ pub struct VibeTab {
     pub label: String,
     pub rect: Option<Rect>,
     pub selected: bool,
+}
+
+/// A Featured promotion as drawn (TIDAL's `article[data-test=promo-cell]`):
+/// its card, picture and lines of words, each with its box.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PromoCard {
+    /// The shelf whose row holds it.
+    pub shelf: Option<usize>,
+    pub rect: Option<Rect>,
+    pub image: Option<Rect>,
+    /// The words' block under the picture.
+    pub text: Option<Rect>,
+    /// The capital label, the title and the line of text, each with the
+    /// line's box and the words' box, as drawn; empty words are left out.
+    pub lines: [Option<PromoLine>; 3],
+}
+
+/// A line of a [`PromoCard`]: its words, the line's box and the words'.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PromoLine {
+    pub words: String,
+    pub line: Option<Rect>,
+    pub rect: Option<Rect>,
 }
 
 /// A shortcut tile of the home page: `a._disableUnderline_8e517ad._link_ >
@@ -4620,14 +4724,23 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         if let Some(header) = header {
             shelf_header_nodes(out, i, &wrap, module.map(String::as_str), header);
         }
-        let mut row = el(keys::shelf(i), Some(&wrap), "div")
-            .class(container(page.feed))
-            .at(*rect);
-        if let Some(module) = module {
+        // A row of promotions is TIDAL 2.47.0's `section[data-test=
+        // occluded-hscroll]`, not a row of cards.
+        let promos = page.promos.iter().any(|p| p.shelf == Some(i));
+        let mut row = if promos {
+            el(keys::shelf(i), Some(&wrap), "section")
+                .class("tidal-ui__occlusion tidal-ui__hscroll _occlusion_de6b9d3")
+                .test("occluded-hscroll")
+        } else {
+            el(keys::shelf(i), Some(&wrap), "div").class(container(page.feed))
+        }
+        .at(*rect);
+        if let Some(module) = module.filter(|_| !promos) {
             row = row.test(&format!("horizontal-list--{module}-scroll"));
         }
         out.push(row);
     }
+    promo_nodes(out, page);
     // The collection's album, playlist and artist grids are TIDAL's
     // `_cellContainer_` cells (Solo's rounded, padded, hover-filled cells).
     let collection = page
@@ -9447,6 +9560,68 @@ mod tests {
         frame.player.as_mut().unwrap().playing_from = None;
         let tree = build(&frame);
         assert!(tree.nodes.iter().all(|n| n.key != keys::PLAYING_FROM));
+    }
+
+    /// A row of Featured promotions is TIDAL 2.47.0's `section
+    /// [occluded-hscroll]`, each promotion its `promo-cell` with each line of
+    /// words in a leaf at the words' box.
+    #[test]
+    fn featured_promotions_hold_their_words() {
+        let mut frame = sample_frame();
+        let page = frame.page.as_mut().unwrap();
+        page.shelves = vec![Some([288.0, 178.0, 1264.0, 254.0])];
+        page.shelf_modules = vec![String::new()];
+        page.shelf_headers = vec![None];
+        let line = |words: &str, y: f32, h: f32, w: f32| {
+            Some(PromoLine {
+                words: words.into(),
+                line: Some([288.0, y, 234.0, h]),
+                rect: Some([288.0, y, w, h]),
+            })
+        };
+        page.promos = vec![PromoCard {
+            shelf: Some(0),
+            rect: Some([288.0, 178.0, 234.0, 254.0]),
+            image: Some([288.0, 178.0, 234.0, 170.0]),
+            text: Some([288.0, 348.0, 234.0, 84.0]),
+            lines: [
+                line("LISTEN", 364.0, 12.0, 41.0),
+                line("Uploads", 384.0, 24.0, 90.0),
+                None,
+            ],
+        }];
+        let tree = build(&frame);
+        let row = find(&tree, &keys::shelf(0));
+        assert_eq!(row.tag, "section");
+        assert_eq!(attr(row, "data-test"), Some("occluded-hscroll"));
+        let card = find(&tree, &keys::promo(0, "card"));
+        assert_eq!(attr(card, "data-test"), Some("promo-cell"));
+        assert_eq!(
+            card.parent.as_deref(),
+            Some(keys::promo(0, "link").as_str())
+        );
+        assert_eq!(
+            find(&tree, &keys::promo(0, "cell")).parent.as_deref(),
+            Some(keys::shelf(0).as_str())
+        );
+        let kicker = find(&tree, &keys::promo(0, "kicker"));
+        assert_eq!(kicker.text.as_deref(), Some("LISTEN"));
+        assert_eq!(kicker.rect, Some([288.0, 364.0, 41.0, 12.0]));
+        assert_eq!(
+            attr(kicker, "class"),
+            Some("wave-text-capital-demi _header_1e461f6")
+        );
+        let title = find(&tree, &keys::promo(0, "title"));
+        assert_eq!(
+            title.parent.as_deref(),
+            Some(keys::promo(0, "title-box").as_str())
+        );
+        assert!(tree.nodes.iter().all(|n| n.key != keys::promo(0, "words")));
+        assert!(
+            tree.nodes
+                .iter()
+                .all(|n| n.parent.as_deref() != Some(title.key.as_str()))
+        );
     }
 
     #[test]

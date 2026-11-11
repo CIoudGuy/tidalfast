@@ -4929,6 +4929,16 @@ pub fn thumbnail(r: Rect) -> Option<ThumbStyle> {
     }
 }
 
+/// A Featured promotion as drawn, in the shelf being drawn.
+pub fn promo_card(mut promo: dom_anchors::PromoCard) {
+    note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            promo.shelf = p.open_shelf;
+            p.promos.push(promo);
+        }
+    });
+}
+
 /// A shelf's row of cards drawn at `r`: its key, for [`shelf_spacing`].
 pub fn shelf_row(r: Rect) {
     note(|f| {
