@@ -1457,6 +1457,71 @@ fn a_themes_box_on_a_shelf_row_is_drawn_under_its_cards() {
     assert_eq!(at(&draw(), glass), None, "without a theme");
 }
 
+/// A shelf on a page (in its scrolling column, unbounded below) is the
+/// row of its cards: its anchor has that box and a theme's box round it
+/// (Meteor Night's glass) is painted there, not down to no end (the row's
+/// box was the scroll area's, infinitely tall, so the tree dropped it).
+#[test]
+fn a_shelf_row_in_a_scrolling_page_has_its_cards_box() {
+    use crate::ui::plugin_dom as pd;
+    let css = r#"/* {"name": "Shelf glass"} */
+[class*="card"] { background: rgba(10, 15, 30, 0.3) !important; border: 1px solid #ffffff14 !important; border-radius: 12px; }
+"#;
+    let mut frame = dom_anchors::sample_frame();
+    if let Some(p) = frame.page.as_mut() {
+        p.feed = true;
+        p.shelves = vec![Some([260.0, 300.0, 1000.0, 260.0])];
+    }
+    let key = dom_anchors::keys::shelf(0);
+    let (luna, o) = overlay_with("shelf-glass.css", css, dom_anchors::build(&frame), &key);
+    let glass = egui::Color32::from_rgba_unmultiplied(10, 15, 30, 77);
+    pd::test_overlay(Some((*o).clone()));
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        pd::test_page_frame();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            crate::ui::widgets::shelf(
+                ui,
+                &crate::theme::Palette::dark(),
+                "glass-shelf",
+                "Shelf",
+                |ui| {
+                    ui.allocate_exact_size(egui::vec2(100.0, 120.0), egui::Sense::hover());
+                },
+            );
+        });
+        pd::end_frame(ui.ctx());
+    });
+    out.textures_delta.clear();
+    let tree = pd::test_sent_tree().expect("a tree");
+    pd::test_overlay(None);
+    luna.shutdown();
+    let mut stack: Vec<egui::Shape> = out.shapes.into_iter().map(|c| c.shape).collect();
+    let mut painted = None;
+    while let Some(shape) = stack.pop() {
+        match shape {
+            egui::Shape::Vec(inner) => stack.extend(inner),
+            egui::Shape::Rect(r) if r.fill == glass => painted = Some(r.rect),
+            _ => {}
+        }
+    }
+    let painted = painted.expect("the row's glass");
+    assert!(painted.is_finite(), "{painted:?}");
+    assert_eq!(painted.height(), 120.0, "{painted:?}");
+    let row = tree.nodes.iter().find(|n| n.key == key).expect("the row");
+    let [x, y, w, h] = row.rect.expect("the row's box");
+    assert_eq!(
+        [x, y, w, h],
+        [
+            painted.left(),
+            painted.top(),
+            painted.width(),
+            painted.height()
+        ]
+    );
+}
+
 /// The sidebar's and the play queue's words take what a theme's rules give
 /// TIDAL's market text in each panel, never a variable by its name: a root
 /// `--text-default` that no rule reads leaves TIDAL's white (Tidalfast

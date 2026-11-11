@@ -5668,11 +5668,17 @@ pub fn shelf_sized_arrows(
     });
     // A theme's box round the row (Meteor Night's glass), under the cards:
     // its size is known only once they are laid out.
+    // The row is the view of the cards, as tall as they are: on a page the
+    // scroll area's own box runs down without end (the column scrolls).
+    let row = egui::Rect::from_min_size(
+        output.inner_rect.min,
+        vec2(output.inner_rect.width(), output.content_size.y),
+    );
     let box_start = paint_list_end(ui);
-    if super::plugin_dom::paint_shelf_box(ui, output.inner_rect) {
+    if super::plugin_dom::paint_shelf_box(ui, row) {
         paint_first(ui, cards_start, box_start, paint_list_end(ui));
     }
-    super::plugin_dom::shelf_row(output.inner_rect);
+    super::plugin_dom::shelf_row(row);
     ui.add_space((40.0 + below).max(0.0));
     more_clicked
 }
