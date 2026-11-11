@@ -3286,6 +3286,9 @@ pub fn collection_cell(ui: &egui::Ui, r: Rect) {
         return;
     };
     let key = dom_anchors::keys::card_cell(index);
+    // Every cell is laid out by the first one's box
+    // ([`collection_cell_box`]): its padding is applied.
+    underlay::claim_layout_of(&key);
     if let Some(look) = anchor_look(&key) {
         paint_look(ui, &key, &look, r, egui::CornerRadius::ZERO);
     }
@@ -11929,6 +11932,73 @@ mod tests {
         };
         assert_eq!(at(free), Some(egui::pos2(60.0 - 14.0 + 15.0, 30.0)));
         assert_eq!(at(read), Some(egui::pos2(60.0 - 14.0, 230.0)));
+        test_overlay(None);
+    }
+
+    /// Every collection cell is laid out by the first one's box, so the
+    /// theme's padding on a later cell is not applied again to what a moved
+    /// cell holds (the cotton candy singles' cells: `padding: 1.2em` under
+    /// `translatex(.5em)`).
+    #[test]
+    fn a_later_collection_cells_padding_is_applied_once() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let inside = Color32::from_rgb(9, 8, 7);
+        let mut o = DomOverlay {
+            version: 91,
+            ..DomOverlay::default()
+        };
+        for i in 0..2 {
+            o.hosts.insert(
+                dom_anchors::keys::card_cell(i),
+                HostOverride {
+                    style: Style {
+                        transform: Some("translateX(7px)".into()),
+                        padding: Some("17px".into()),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+        }
+        test_overlay(Some(o));
+        note(|f| f.page = Some(dom_anchors::Page::default()));
+        let cell = |i: usize| {
+            Rect::from_min_size(
+                egui::pos2(20.0 + 300.0 * i as f32, 20.0),
+                egui::vec2(240.0, 300.0),
+            )
+        };
+        let node = |key: String, rect: Rect| HostNode {
+            key,
+            tag: "div".into(),
+            rect: super::rect(rect),
+            ..HostNode::default()
+        };
+        let tree = Arc::new(HostTree {
+            nodes: (0..2)
+                .map(|i| node(dom_anchors::keys::card_cell(i), cell(i)))
+                .collect(),
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for i in 0..2 {
+                collection_cell(ui, cell(i));
+                grid_card(cell(i).shrink(17.0), false);
+            }
+            let at =
+                Rect::from_min_size(cell(1).min + egui::vec2(30.0, 30.0), egui::vec2(50.0, 14.0));
+            ui.painter().rect_filled(at, 0, inside);
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        let at = output.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r) if r.fill == inside => Some(r.rect.min),
+            _ => None,
+        });
+        assert_eq!(at, Some(cell(1).min + egui::vec2(30.0 + 7.0, 30.0)));
         test_overlay(None);
     }
 
