@@ -50,8 +50,9 @@
 //! what another part drew in its own box over the element (the player bar
 //! over the page's list) is that part's, and stays.
 //!
-//! An element a theme moves whose box no part paints is laid out by the
-//! theme too: its left and top margin move the box, and its border and
+//! An element a theme moves that no part lays out by the theme's padding
+//! (a part that reads the padding claims it) is laid out by the theme
+//! too: its left and top margin move the box, and its border and
 //! padding there move what it holds farther, the box drawn round that.
 //!
 //! A `::before` or `::after` with a place of its own (`position:
@@ -94,6 +95,8 @@ thread_local! {
         const { RefCell::new(None) };
     /// The anchors whose transform native parts apply.
     static MOVED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// The anchors native parts lay out by the theme's padding.
+    static LAID: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The colour being given to an icon's shapes ([`icon_color`]).
     static ICON: Cell<egui::Color32> = const { Cell::new(egui::Color32::TRANSPARENT) };
     /// Resolving here, not for a native part.
@@ -173,6 +176,36 @@ pub(super) fn quiet<R>(f: impl FnOnce() -> R) -> R {
     let out = f();
     QUIET.with(|q| q.set(q.get() - 1));
     out
+}
+
+/// A native part lays `key` out by the theme's padding.
+pub(super) fn claim_layout_of(key: &str) {
+    if QUIET.with(Cell::get) > 0 {
+        return;
+    }
+    LAID.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.contains(key) {
+            if c.len() > 50_000 {
+                c.clear();
+            }
+            c.insert(key.to_string());
+        }
+    });
+}
+
+/// A native part resolved the padding of the anchor it is reading.
+pub(super) fn claim_layout() {
+    if QUIET.with(Cell::get) > 0 {
+        return;
+    }
+    if let Some(key) = READING.with(|r| r.borrow().clone()) {
+        claim_layout_of(&key);
+    }
+}
+
+fn layout_claimed(key: &str) -> bool {
+    SHELL.contains(&key) || LAID.with(|c| c.borrow().contains(key))
 }
 
 /// A native part moves or scales `key`'s box as the theme transforms it.
@@ -483,7 +516,7 @@ fn pseudo_style(
 /// what it holds: its left and top margin, and its border and padding
 /// (top, right, bottom, left as CSS gives them).
 fn laid_out(key: &str) -> Option<(egui::Vec2, [f32; 4])> {
-    if claimed(key) {
+    if layout_claimed(key) {
         return None;
     }
     quiet(|| {

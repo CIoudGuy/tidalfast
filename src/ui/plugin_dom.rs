@@ -1190,6 +1190,7 @@ fn host_labels(
                 .as_deref()
                 .map_or([0.0; 4], |m| css::sides(&css::resolve_vars(m, vars), size));
             // The words start inside the box's left padding.
+            underlay::claim_layout();
             let padding = p
                 .padding
                 .as_deref()
@@ -2892,7 +2893,7 @@ pub fn list_panel(ui: &egui::Ui, r: Rect) {
     // 2-point border: the glass 15 points out from the album's songs).
     let key = dom_anchors::keys::LIST_PANEL;
     let pad = anchor_look(key)
-        .and_then(|l| l.padding)
+        .and_then(|l| l.pad())
         .unwrap_or([0.0; 4])
         .map(|p| p.clamp(0.0, 32.0));
     let border = outline_sides(key, Color32::TRANSPARENT)
@@ -2962,7 +2963,7 @@ pub fn list_panel_push(ui: &egui::Ui, above_filter: bool) -> f32 {
     let Some(look) = anchor_look(key) else {
         return gap;
     };
-    let pad = look.padding.map_or(0.0, |p| p[0].clamp(0.0, 32.0));
+    let pad = look.pad().map_or(0.0, |p| p[0].clamp(0.0, 32.0));
     let border =
         outline_sides(key, Color32::TRANSPARENT).map_or(0.0, |(s, _)| s[0].clamp(0.0, 8.0));
     gap + (list_panel_inset(ui, pad + border, look.moved()) + look.translate.y).clamp(-64.0, 64.0)
@@ -3141,7 +3142,7 @@ pub fn collection_grid_box(room: f32) -> GridBox {
     }
     let key = dom_anchors::keys::CARD_GRID;
     let padding = anchor_look(key)
-        .and_then(|look| look.padding)
+        .and_then(|look| look.pad())
         .unwrap_or([0.0; 4])
         .map(|p| p.clamp(0.0, 64.0));
     let border = outline_sides(key, Color32::TRANSPARENT)
@@ -3259,7 +3260,7 @@ pub fn collection_cell_box() -> Option<CellBox> {
         Some(CellBox {
             margins: super::theme_layout::margins(s, vars, 14.0, viewport)
                 .map(|m| m.clamp(-200.0, 200.0)),
-            padding: look.padding.unwrap_or([0.0; 4]).map(|p| p.clamp(0.0, 64.0)),
+            padding: look.pad().unwrap_or([0.0; 4]).map(|p| p.clamp(0.0, 64.0)),
             max_width: share(s.max_width.as_ref()),
             max_height: share(s.max_height.as_ref()),
             translate: look.moved(),
@@ -4810,6 +4811,7 @@ pub fn feed_card() -> Option<FeedCard> {
         let width = len(s.max_width.as_ref())
             .or_else(|| len(s.min_width.as_ref()))
             .filter(|w| *w > 200.0);
+        underlay::claim_layout();
         let base = s
             .padding
             .as_deref()
@@ -5525,6 +5527,7 @@ fn grid_card_style_uncached(key: &str) -> Option<GridCardStyle> {
             .and_then(|v| css::length(&css::resolve_vars(v, vars), 14.0, 0.0, [0.0, 0.0]))
             .unwrap_or(0.0);
         // At most a fifth of a card's side, so the cover stays a cover.
+        underlay::claim_layout();
         let padding = h
             .style
             .padding
@@ -9213,6 +9216,12 @@ pub fn paint_layers_over_backdrop(
     paint_layers(ui, key, rect, fallback, true, None);
 }
 
+/// The native part reading an anchor now lays it out by the theme's
+/// padding.
+pub fn layout_read() {
+    underlay::claim_layout();
+}
+
 /// The part drawing in `ui` draws `key` and what it holds: what themes
 /// give those elements and no part paints is painted in `ui`'s layer.
 pub fn part_layer(ui: &egui::Ui, key: &str) {
@@ -11854,6 +11863,72 @@ mod tests {
             "TIDAL's, restyled"
         );
         assert_eq!(at(blue), None, "no such box in TIDAL");
+        test_overlay(None);
+    }
+
+    /// A moved element whose box a part paints is still laid out by the
+    /// theme's padding where no part reads that padding (a shelf's 1.1em
+    /// under `translateX(-1em)`: its cards 3.4 right of where they are with
+    /// no theme, TIDAL 2.47.0); a part that reads the padding lays it out
+    /// itself.
+    #[test]
+    fn padding_no_part_reads_moves_what_a_moved_element_holds() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let free = Color32::from_rgb(9, 8, 7);
+        let read = Color32::from_rgb(7, 8, 9);
+        let padded = || HostOverride {
+            style: Style {
+                transform: Some("translateX(-14px)".into()),
+                padding_left: Some("15px".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let mut o = DomOverlay {
+            version: 81,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert("pad-test:free".into(), padded());
+        o.hosts.insert("pad-test:read".into(), padded());
+        test_overlay(Some(o));
+        let node = |key: &str, parent: Option<&str>, rect: [f32; 4]| HostNode {
+            key: key.into(),
+            parent: parent.map(str::to_string),
+            tag: "div".into(),
+            rect: Some(rect),
+            ..HostNode::default()
+        };
+        let root = "pad-test:root";
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node(root, None, [0.0, 0.0, 600.0, 400.0]),
+                node("pad-test:free", Some(root), [40.0, 20.0, 400.0, 100.0]),
+                node("pad-test:read", Some(root), [40.0, 220.0, 400.0, 100.0]),
+            ],
+            ..HostTree::default()
+        });
+        // A part paints both boxes; one of them reads the padding too.
+        underlay::claim_key("pad-test:free");
+        underlay::claim_key("pad-test:read");
+        underlay::claim_layout_of("pad-test:read");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let at = |x: f32, y: f32| Rect::from_min_size(egui::pos2(x, y), egui::vec2(50.0, 14.0));
+            ui.painter().rect_filled(at(60.0, 30.0), 0, free);
+            ui.painter().rect_filled(at(60.0, 230.0), 0, read);
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        output.textures_delta.clear();
+        let at = |fill: Color32| {
+            output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect.min),
+                _ => None,
+            })
+        };
+        assert_eq!(at(free), Some(egui::pos2(60.0 - 14.0 + 15.0, 30.0)));
+        assert_eq!(at(read), Some(egui::pos2(60.0 - 14.0, 230.0)));
         test_overlay(None);
     }
 

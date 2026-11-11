@@ -783,6 +783,7 @@ fn header_tab(
     // TIDAL 2.47.0's `._header_3fe665f { padding: 14px
     // var(--market-core-metrics-spacing-150) 10px
     // var(--market-core-metrics-spacing-200) }`: 14 12 10 16.
+    super::plugin_dom::layout_read();
     let base = style
         .padding
         .as_deref()
