@@ -164,6 +164,8 @@ collection card-overlay:0:spacer = div.tidal-ui__h-stack
 collection card-overlay:0:row = button[play-button] div.tidal-ui__h-stack
 collection card-overlay:0:end = button[context-menu-button] div.tidal-ui__spacer button[favorite-button]
 collection card-menu:0 = svg.icon
+collection card-title-text:0 = span.title i[explicit-badge]
+collection card-title-text:0:explicit = svg
 
 # The settings page (TIDAL: General tab; Tidalfast's own rows take the
 # markup of TIDAL's row of the same kind).

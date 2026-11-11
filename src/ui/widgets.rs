@@ -4180,13 +4180,15 @@ pub fn card_marks_width(mark: crate::api::models::CardMark) -> f32 {
 
 /// Paints a card's badges after the title in `after`: TIDAL's E first, 8
 /// after the title (as on its compact song cards), then [`paint_marks`].
+/// Returns the E's box, when there is one.
 pub fn paint_card_marks(
     ui: &Ui,
     palette: &Palette,
     mark: crate::api::models::CardMark,
     after: Rect,
-) {
+) -> Option<Rect> {
     let mut after = after;
+    let mut explicit = None;
     if mark.explicit {
         let badge = Rect::from_min_size(
             pos2(after.right() + 8.0, after.center().y - 8.0),
@@ -4194,8 +4196,10 @@ pub fn paint_card_marks(
         );
         paint_explicit(ui, palette, badge);
         after = badge;
+        explicit = Some(badge);
     }
     paint_marks(ui, palette, &mark_icons(mark), after);
+    explicit
 }
 
 /// Paints [`mark_icons`] as TIDAL's 16-point badges: the first 11 points
@@ -5094,7 +5098,8 @@ pub fn collection_card(
         if shown.title.is_some() {
             ui.painter()
                 .galley(title_rect.min, title_galley, palette.text);
-            paint_card_marks(ui, &palette, mark, title_rect);
+            let explicit = paint_card_marks(ui, &palette, mark, title_rect);
+            super::plugin_dom::card_explicit(card_key.as_deref(), explicit);
         }
         top += 21.0;
         let mut subtitle_rect = Rect::NOTHING;

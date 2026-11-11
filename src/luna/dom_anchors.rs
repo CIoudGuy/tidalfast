@@ -1689,12 +1689,18 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
 fn cell_word_nodes(out: &mut Vec<HostNode>, i: usize, card: &GridCard, words: &CardWords) {
     let item = card.item.as_ref();
     let href = item.and_then(|item| Some(format!("/{}/{}", item.kind.word()?, item.id)));
+    // The link and its box are the cell's width on the title's 20-point
+    // line, the span the words (TIDAL 2.47.0, measured).
+    let line = match (card.cover, words.title_rect) {
+        (Some(c), Some(t)) => Some([c[0], t[1] + t[3] / 2.0 - 10.0, c[2], 20.0]),
+        _ => words.title_rect,
+    };
     let mut link = el(keys::card_title(i), Some(&keys::card(i)), "a")
         .class("_header_c7b694c _link_6a45a19")
         .test("grid-item-detail-text-title-link")
         .attr("aria-label", words.title.clone())
         .attr("title", words.title.clone())
-        .at(words.title_rect);
+        .at(line);
     if let Some(href) = href {
         link = link.attr("href", href);
     }
@@ -1702,7 +1708,7 @@ fn cell_word_nodes(out: &mut Vec<HostNode>, i: usize, card: &GridCard, words: &C
     out.push(
         el(keys::card_title_text(i), Some(&keys::card_title(i)), "div")
             .class("_titleContainer_7908df3")
-            .at(words.title_rect),
+            .at(line),
     );
     out.push(
         el(
@@ -1716,6 +1722,19 @@ fn cell_word_nodes(out: &mut Vec<HostNode>, i: usize, card: &GridCard, words: &C
         .text(words.title.clone())
         .at(words.title_rect),
     );
+    // TIDAL's E after the title (captured, 2.47.0): `i._badge_57d1ccb.
+    // _badge_4b2a5b6._explicitBadge_b93510b[data-test=explicit-badge] > svg`.
+    if let Some(badge) = card.explicit {
+        let key = format!("{}:explicit", keys::card_title_text(i));
+        out.push(
+            el(key.clone(), Some(&keys::card_title_text(i)), "i")
+                .class("_badge_57d1ccb _badge_4b2a5b6 _explicitBadge_b93510b")
+                .test("explicit-badge")
+                .attr("title", "Explicit")
+                .at(Some(badge)),
+        );
+        out.push(el(format!("{key}-icon"), Some(&key), "svg").at(Some(badge)));
+    }
     if !words.subtitle.is_empty() {
         let subtitle = keys::card_subtitle(i);
         out.push(
@@ -2551,6 +2570,8 @@ pub struct GridCard {
     pub play: Option<Rect>,
     /// A My Collection card's grid cell, round the card.
     pub cell: Option<Rect>,
+    /// The explicit badge drawn after its title.
+    pub explicit: Option<Rect>,
 }
 
 /// What a card shows: TIDAL's card id is `<kind>-card-<id>`, and its
@@ -10440,6 +10461,12 @@ mod tests {
                             ..CardItem::default()
                         }),
                         play: r(304.0, 436.0, 40.0, 40.0),
+                        words: Some(CardWords {
+                            title: "Album".into(),
+                            title_rect: r(288.0, 506.0, 188.0, 20.0),
+                            ..CardWords::default()
+                        }),
+                        explicit: r(484.0, 508.0, 16.0, 16.0),
                         ..GridCard::default()
                     }],
                     ..Page::default()

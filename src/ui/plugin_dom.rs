@@ -4344,6 +4344,7 @@ pub fn grid_card(r: Rect, artist: bool) -> Option<String> {
                 words: None,
                 play: None,
                 cell,
+                explicit: None,
             });
         }
     });
@@ -4587,6 +4588,18 @@ pub fn card_meta(key: Option<&str>, meta: &str, r: Rect) {
         {
             words.meta = meta.to_string();
             words.meta_rect = rect(r);
+        }
+    });
+}
+
+/// The card whose anchor is `key` drew its explicit badge at `r`.
+pub fn card_explicit(key: Option<&str>, r: Option<Rect>) {
+    let Some(i) = key.and_then(|k| k.strip_prefix("card:")?.parse::<usize>().ok()) else {
+        return;
+    };
+    note(|f| {
+        if let Some(card) = f.page.as_mut().and_then(|p| p.cards.get_mut(i)) {
+            card.explicit = r.and_then(rect);
         }
     });
 }
