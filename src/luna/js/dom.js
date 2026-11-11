@@ -1745,11 +1745,13 @@
 		// ------------------------------------------------ geometry
 		getBoundingClientRect() {
 			touch();
-			// A plugin element inside another one, or one floating over the
+			// A plugin element inside another one or inside an app element
+			// (a button in the player bar's row), or one floating over the
 			// page whose size is its content's, has no box of its own yet:
 			// the UI is asked where it draws it, and this read waits for that.
+			// It is not the box of the element round it.
 			const up = this.parentNode;
-			const nested = up instanceof Element && up._hostKey === undefined && up !== html && up !== body && up !== wimp;
+			const nested = up instanceof Element && up !== html && up !== body && up !== wimp;
 			if (this._hostKey === undefined && !this._rect && this.isConnected && !this._pluginRemoved && (nested || floatsUnsized(this))) D.wantRect(this);
 			forceLayout();
 			const r = rectOf(this);
@@ -3236,6 +3238,16 @@
 			return this.elementsFromPoint(x, y)[0] ?? null;
 		}
 		elementsFromPoint(x, y) {
+			// A plugin element has a box of its own once the UI said where it
+			// drew it: ask for those it has not said yet, and wait, as a read
+			// of one box does (not the box of the app element round them).
+			let asked = false;
+			for (const e of descendants(this))
+				if (e._hostKey === undefined && !e._rect && e._vid !== undefined && vnodes.get(e._vid) === e && !e._pluginRemoved && !wantRects.has(e)) {
+					D.wantRect(e);
+					asked = true;
+				}
+			if (asked) forceLayout();
 			const out = [];
 			for (const e of descendants(this)) {
 				const r = e._rect;

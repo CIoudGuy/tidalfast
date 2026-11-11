@@ -19,7 +19,7 @@ export const unloads = new Set();
 const R = await core.ReactiveStore.getPluginStorage("Dom.results", {});
 "#;
 
-fn dom_results(dir: &Path) -> Value {
+pub(super) fn dom_results(dir: &Path) -> Value {
     super::storage::read_json(
         &dir.join("settings")
             .join(format!("{}.json", super::storage::safe_name("Dom.results"))),
@@ -111,11 +111,11 @@ pub(super) fn results_until(
     }
 }
 
-fn tree() -> HostTree {
+pub(super) fn tree() -> HostTree {
     dom_anchors::sample_tree()
 }
 
-fn node<'a>(t: &'a mut HostTree, key: &str) -> &'a mut super::dom::HostNode {
+pub(super) fn node<'a>(t: &'a mut HostTree, key: &str) -> &'a mut super::dom::HostNode {
     t.nodes.iter_mut().find(|n| n.key == key).unwrap()
 }
 
