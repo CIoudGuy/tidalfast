@@ -7508,7 +7508,7 @@ pub fn send(target: DomTarget, kind: &str, data: serde_json::Value) {
 }
 
 /// [`send`] for a key typed in a plugin's text field, waiting briefly for
-/// the listeners ([`KEY_WAIT`]): whether one cancelled it, so the field
+/// the listeners (`KEY_WAIT`): whether one cancelled it, so the field
 /// leaves the key as Chromium does. In a plugin's own page the event goes
 /// with the page's others, unanswered.
 pub fn send_key_verdict(target: DomTarget, data: serde_json::Value) -> bool {
