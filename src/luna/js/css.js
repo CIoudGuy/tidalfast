@@ -349,7 +349,7 @@
 		constructor(opts = {}) {
 			super();
 			this.cssRules = [];
-			this.disabled = !!opts.disabled;
+			this._disabled = !!opts.disabled;
 			this.ownerNode = null;
 			this.ownerRule = null;
 			this.href = null;
@@ -359,6 +359,15 @@
 		}
 		get rules() {
 			return this.cssRules;
+		}
+		// Turning a sheet off or on restyles the page, as in Chromium.
+		get disabled() {
+			return this._disabled;
+		}
+		set disabled(v) {
+			if (!!v === this._disabled) return;
+			this._disabled = !!v;
+			ruleChanged();
 		}
 		get media() {
 			return { mediaText: String(this._media), length: this._media ? 1 : 0, item: () => this._media, appendMedium() {}, deleteMedium() {} };
@@ -416,8 +425,11 @@
 			sh._src = text;
 			sh.cssRules = text.length > MAX_CSS_BYTES ? [] : parseRules(text, sh, null);
 			sh._cssom = false;
+			// New text is a new sheet in Chromium: it starts on.
+			if (el.localName === "style") sh._disabled = false;
 		}
-		sh.disabled = sh.disabled || el.hasAttribute("disabled");
+		// A `<link disabled>` is off; a `<style>` has no such attribute.
+		if (el.localName === "link") sh._disabled = sh._disabled || el.hasAttribute("disabled");
 		return sh;
 	};
 	const styleElements = () => {

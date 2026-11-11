@@ -1719,6 +1719,16 @@
 			throw new TypeError("Illegal constructor");
 		}
 	};
+	// A `<style>`'s `disabled` is its sheet's (no attribute), as in Chromium.
+	put(P("HTMLStyleElement"), "disabled", {
+		get() {
+			return this.sheet?.disabled ?? false;
+		},
+		set(v) {
+			const sh = this.sheet;
+			if (sh) sh.disabled = !!v;
+		},
+	});
 	g.PromiseRejectionEvent ??= class PromiseRejectionEvent extends g.Event {
 		constructor(t, i) {
 			if (!i || !("promise" in i)) throw new TypeError("Failed to construct 'PromiseRejectionEvent': required member promise is undefined.");
