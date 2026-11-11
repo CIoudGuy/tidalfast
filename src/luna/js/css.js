@@ -2420,7 +2420,15 @@
 	// each element once instead of its whole chain of ancestors on every
 	// call. While nothing changed at all (`csToken`), not even the chain is
 	// checked again.
-	const ROOT_CS = { props: new Map(), vars: new Map(TIDAL_VARS) };
+	// TIDAL's colour tokens on its root (TIDAL 2.47.0, measured), for
+	// `getComputedStyle` only: the overlay keeps them unresolved, for the
+	// UI's theme.
+	const TIDAL_COLOR_VARS = [
+		["--wave-color-solid-accent-fill", "#3fe"],
+		["--wave-color-solid-contrast-fill", "#fff"],
+		["--wave-color-solid-base-fill", "#000"],
+	];
+	const ROOT_CS = { props: new Map(), vars: new Map([...TIDAL_VARS, ...TIDAL_COLOR_VARS]) };
 	let csTok = null;
 	let csIx = null;
 	let csGens = "";
@@ -2934,14 +2942,45 @@
 			});
 		}
 		if (props.has("background")) m.set(isImage(props.get("background")) ? "background-image" : "background-color", v(props.get("background")));
+		// Colours as Chromium computes them, `rgb()` or `rgba()`. One whose
+		// variable nobody defines is invalid at computed-value time: `color`
+		// inherits, a background is transparent. The layer's `initial` for
+		// TIDAL's own colour (its sheet's rules above) reads TIDAL's look,
+		// else what the element inherits; `currentcolor` the element's colour.
+		for (const k of ["color", "background-color"]) {
+			const x = m.get(k)?.value;
+			if (typeof x !== "string") continue;
+			const s = x.trim();
+			let c = s;
+			if (/^currentcolor$/i.test(s)) c = k === "color" ? parentColor(el) : m.get("color").value;
+			else if (/var\(/i.test(s) || /^initial$/i.test(s)) c = k === "color" ? ((/^initial$/i.test(s) && res.look?.get("color")) || parentColor(el)) : "rgba(0, 0, 0, 0)";
+			m.set(k, v(rgbOf(c)));
+		}
 		for (const [k, x] of varsOut(vars)) m.set(k, x);
 		return m;
 	};
+	const baseOf = (el) => {
+		const res = cascaded(el);
+		return (res.base ??= computedBase(el, res));
+	};
+	const parentColor = (el) => {
+		const p = el.parentNode;
+		return p instanceof g.Element ? baseOf(p).get("color").value : "rgb(255, 255, 255)";
+	};
+	// A colour as Chromium serialises a computed one (left as it is when it
+	// cannot be read).
+	const rgbOf = (s) => {
+		const c = L.media?.parseColor?.(s);
+		if (!c) return s;
+		const [r, gr, b] = c.slice(0, 3).map((x) => Math.round(x * 255));
+		if (c[3] >= 1) return `rgb(${r}, ${gr}, ${b})`;
+		const a2 = Math.round(c[3] * 100) / 100;
+		const a = Math.round(a2 * 255) === Math.round(c[3] * 255) ? a2 : Math.round(c[3] * 1000) / 1000;
+		return `rgba(${r}, ${gr}, ${b}, ${a})`;
+	};
 	const computedStyle = (el, pseudo) => {
 		if (!(el instanceof g.Element) || (pseudo && /::?(before|after|marker|placeholder|selection|-webkit-scrollbar)/.test(String(pseudo)))) return declProxy(new CSSStyleDeclaration());
-		const res = cascaded(el);
-		res.base ??= computedBase(el, res);
-		return declProxy(new CSSStyleDeclaration(null, res.base));
+		return declProxy(new CSSStyleDeclaration(null, baseOf(el)));
 	};
 
 	// Whether any selector names attribute `k` (from the last index; a sheet

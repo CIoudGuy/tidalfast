@@ -1730,7 +1730,8 @@ lib.observe(unloads, "._utilityButtons_4d7aaf9", (el) => {
     assert_eq!(pill.style.border_radius.as_deref(), Some("9px"));
     assert_eq!(pill.children[0].text.as_deref(), Some("00:01:00"));
     let r = results_until(&luna, &dir, 10, |r| r["computed"].is_string());
-    assert_eq!(r["computed"], json!("#ff0000"));
+    // A computed colour reads as Chromium's, `rgb()`.
+    assert_eq!(r["computed"], json!("rgb(255, 0, 0)"));
     assert_eq!(r["rootVar"], json!("#ff0000"));
     assert!(o.css_bytes > 100);
     finish(luna, dir);
