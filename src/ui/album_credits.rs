@@ -133,10 +133,14 @@ fn tabs(app: &App, ui: &mut egui::Ui, open: CreditsTab) -> Option<CreditsTab> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let mut x = rect.left();
     let mut clicked = None;
-    for (tab, label) in [
+    let mut noted: [(String, Option<crate::luna::dom::Rect>, bool); 2] = Default::default();
+    for (i, (tab, label)) in [
         (CreditsTab::Credits, gettext(app.locale, "Credits")),
         (CreditsTab::Info, gettext(app.locale, "Info")),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let selected = tab == open;
         let galley = ui.painter().layout_no_wrap(
             label.to_string(),
@@ -176,8 +180,18 @@ fn tabs(app: &App, ui: &mut egui::Ui, open: CreditsTab) -> Option<CreditsTab> {
         if response.clicked() && !selected {
             clicked = Some(tab);
         }
+        if super::plugin_dom::on() {
+            noted[i] = (label.to_string(), super::plugin_dom::rect(hit), selected);
+        }
         x += width + 40.0;
     }
+    super::plugin_dom::note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            let credits = p.credits.get_or_insert_default();
+            credits.tabs = super::plugin_dom::rect(rect);
+            credits.tab = noted;
+        }
+    });
     clicked
 }
 
@@ -504,6 +518,8 @@ fn credits_tab(app: &mut App, ui: &mut egui::Ui, id: &str, credits: &Loadable<Ar
         }
     };
     let (rect, _) = ui.allocate_exact_size(vec2(width, cards.height), Sense::hover());
+    let noting = super::plugin_dom::on();
+    let mut noted = Vec::new();
     let colors = CardColors::of(&palette);
     let clip = ui.clip_rect();
     let quiet = palette.text.gamma_multiply(0.6);
@@ -578,6 +594,138 @@ fn credits_tab(app: &mut App, ui: &mut egui::Ui, id: &str, credits: &Loadable<Ar
             ui.id().with(("album-credits-cell", index)),
             colors.divider,
         );
+        if noting {
+            noted.push(noted_card(credits, card, frame, cards.column));
+        }
+    }
+    super::plugin_dom::note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            let page = p.credits.get_or_insert_default();
+            page.grid = super::plugin_dom::rect(rect);
+            page.cards = noted;
+        }
+    });
+}
+
+/// A card as the tree marks it up (TIDAL's `div[data-test=album-info-item]`):
+/// its band's number, title, artists and menu, and each role's label,
+/// people and line, at the boxes [`credits_tab`] and [`paint_cells`] draw
+/// them in.
+fn noted_card(
+    credits: &AlbumCredits,
+    card: &Card,
+    frame: Rect,
+    column: f32,
+) -> crate::luna::dom_anchors::CreditsCard {
+    use super::plugin_dom::rect as at;
+    let song = &credits.tracks[card.track];
+    let band = Rect::from_min_size(frame.min, vec2(column, BAND));
+    let line_width = (band.right() - MENU_RIGHT - 24.0 - (band.left() + card.title_x)).max(0.0);
+    let line = |top: f32| {
+        Rect::from_min_size(
+            pos2(band.left() + card.title_x, band.top() + top),
+            vec2(line_width, 20.0),
+        )
+    };
+    let artists = song
+        .track
+        .as_ref()
+        .map(|track| {
+            track
+                .artists
+                .iter()
+                .map(|artist| artist.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let left = frame.left() + BODY_LEFT;
+    let width = column - BODY_LEFT - BODY_RIGHT;
+    let mut y = band.bottom() + 18.0;
+    let mut cells = Vec::with_capacity(card.cells.len());
+    for (index, (cell, credit)) in card.cells.iter().zip(&song.roles).enumerate() {
+        let height = cell.height();
+        let last = index + 1 == card.cells.len();
+        let value_at = pos2(left, y + 22.0);
+        let text = cell.value.text();
+        let artists = cell
+            .links
+            .iter()
+            .map(|(range, _)| {
+                let name: String = text.chars().skip(range.start).take(range.len()).collect();
+                let from = cell
+                    .value
+                    .pos_from_cursor(egui::text::CCursor::new(range.start));
+                let to = cell
+                    .value
+                    .pos_from_cursor(egui::text::CCursor::new(range.end));
+                let r = if from.top() == to.top() {
+                    Rect::from_min_max(from.min, pos2(to.left(), from.bottom()))
+                } else {
+                    Rect::from_min_max(
+                        pos2(0.0, from.top()),
+                        pos2(cell.value.size().x, to.bottom()),
+                    )
+                };
+                (name, at(r.translate(value_at.to_vec2())))
+            })
+            .collect();
+        cells.push(crate::luna::dom_anchors::CreditsCell {
+            rect: at(Rect::from_min_size(
+                pos2(left, y),
+                vec2(width, if last { height } else { height + 12.0 }),
+            )),
+            role: (
+                role_label(&credit.role),
+                at(Rect::from_min_size(pos2(left, y), vec2(width, 16.0))),
+            ),
+            names: at(Rect::from_min_size(
+                value_at,
+                vec2(width, cell.value.size().y),
+            )),
+            artists,
+            divider: (!last)
+                .then(|| {
+                    at(Rect::from_min_size(
+                        pos2(left, y + height + 11.0),
+                        vec2(width, 1.0),
+                    ))
+                })
+                .flatten(),
+        });
+        y += height + 24.0;
+    }
+    crate::luna::dom_anchors::CreditsCard {
+        index: card.track,
+        rect: at(frame),
+        band: at(band),
+        number: (
+            song.number.to_string(),
+            at(Rect::from_min_size(
+                pos2(band.left() + 24.0, band.top() + 26.0),
+                card.number.size(),
+            )),
+        ),
+        title_line: at(line(19.0)),
+        title: (
+            song.title.clone(),
+            at(Rect::from_min_size(
+                pos2(band.left() + card.title_x, band.top() + 19.0),
+                card.title.size(),
+            )),
+        ),
+        artists: (artists, at(line(39.0))),
+        menu: song.track.as_ref().and_then(|_| {
+            at(Rect::from_min_size(
+                pos2(band.right() - MENU_RIGHT - 24.0, band.top() + 24.0),
+                vec2(24.0, 24.0),
+            ))
+        }),
+        body: at(Rect::from_min_max(
+            pos2(frame.left(), band.bottom()),
+            frame.max,
+        )),
+        cells,
     }
 }
 

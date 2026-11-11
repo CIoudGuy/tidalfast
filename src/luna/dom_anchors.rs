@@ -1296,6 +1296,191 @@ fn header_title_markup(page_id: Option<&str>) -> Option<(&'static str, &'static 
     }
 }
 
+/// An album's credits page's tabs and cards ([`CreditsPage`]), under the
+/// page after its header, as TIDAL 2.47.0 draws them (captured).
+fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
+    let part = |name: &str| format!("credits:{name}");
+    let whole = match (credits.tabs, credits.grid) {
+        (Some(t), Some(g)) => Some(union(t, g)),
+        (t, g) => t.or(g),
+    };
+    out.push(
+        el(part("wrap"), Some(keys::PAGE), "div")
+            .class("_defaultStyles_a1b9da9")
+            .at(whole),
+    );
+    out.push(
+        el(part("tabs-box"), Some(&part("wrap")), "div")
+            .class("_tabs_4428a34")
+            .at(whole),
+    );
+    out.push(
+        el(part("react-tabs"), Some(&part("tabs-box")), "div")
+            .class("react-tabs")
+            .at(whole),
+    );
+    out.push(
+        el(part("tablist"), Some(&part("react-tabs")), "ul")
+            .attr("role", "tablist")
+            .class("_tabs_4428a34 _tabs_bd5998e _subtitle_9a4d361")
+            .at(credits.tabs),
+    );
+    let tests = ["album-info-tab-credits", "album-info-tab-info"];
+    for (i, (test, (words, rect, open))) in tests.into_iter().zip(&credits.tab).enumerate() {
+        let mut tab = el(part(&format!("tab:{i}")), Some(&part("tablist")), "li")
+            .attr("role", "tab")
+            .attr("aria-selected", if *open { "true" } else { "false" })
+            .test(test)
+            .class("_tab_de655ff");
+        if *open {
+            tab = tab.class("_tabActive_a5f6bf0");
+        }
+        out.push(tab.text(words.clone()).at(*rect));
+    }
+    for (i, (_, _, open)) in credits.tab.iter().enumerate() {
+        let mut panel = el(
+            part(&format!("panel:{i}")),
+            Some(&part("react-tabs")),
+            "div",
+        )
+        .attr("role", "tabpanel")
+        .class("_tabContentWrapper_b7436c3");
+        if *open {
+            panel = panel
+                .class("react-tabs__tab-panel--selected")
+                .at(credits.grid);
+        }
+        out.push(panel);
+    }
+    if credits.grid.is_none() {
+        return;
+    }
+    let grid = part("grid");
+    out.push(
+        el(grid.clone(), Some(&part("panel:0")), "div")
+            .test("album-info-track-credits")
+            .class("_creditsTab_224737c")
+            .at(credits.grid),
+    );
+    for card in &credits.cards {
+        let part = |name: &str| format!("credits:{}:{name}", card.index);
+        out.push(
+            el(part("item"), Some(&grid), "div")
+                .test("album-info-item")
+                .class("_item_e08d6d4")
+                .at(card.rect),
+        );
+        out.push(el(part("outer"), Some(&part("item")), "div").at(card.rect));
+        out.push(el(part("inner"), Some(&part("outer")), "div").at(card.rect));
+        out.push(
+            el(part("credits"), Some(&part("inner")), "div")
+                .class("_credits_935a1bc")
+                .at(card.rect),
+        );
+        out.push(
+            el(part("header"), Some(&part("credits")), "div")
+                .class("_header_08270d6")
+                .at(card.band),
+        );
+        out.push(
+            el(part("number"), Some(&part("header")), "div")
+                .class("_trackNumber_fdb61dc")
+                .text(card.number.0.clone())
+                .at(card.number.1),
+        );
+        let lines = match (card.title_line, card.artists.1) {
+            (Some(t), Some(a)) => Some(union(t, a)),
+            (t, a) => t.or(a),
+        };
+        out.push(
+            el(part("text"), Some(&part("header")), "div")
+                .class("_titleAndArtistName_9f451e9")
+                .at(lines),
+        );
+        out.push(
+            el(part("title"), Some(&part("text")), "div")
+                .class("_title_46662dc")
+                .at(card.title_line),
+        );
+        out.push(
+            el(part("title-text"), Some(&part("title")), "span")
+                .class("_clipText_2333e9d")
+                .text(card.title.0.clone())
+                .at(card.title.1),
+        );
+        out.push(
+            el(part("names"), Some(&part("text")), "div")
+                .class("_nameContainer_859f7a9")
+                .at(card.artists.1),
+        );
+        out.push(
+            el(part("artists"), Some(&part("names")), "div")
+                .class("_artistName_a1d1fe6 _clipText_2333e9d")
+                .text(card.artists.0.clone())
+                .at(card.artists.1),
+        );
+        if card.menu.is_some() {
+            out.push(
+                el(part("menu"), Some(&part("header")), "button")
+                    .class("_button_a3412d0")
+                    .at(card.menu),
+            );
+            out.push(
+                el(part("menu:icon"), Some(&part("menu")), "svg")
+                    .class("_icon_77f3f89")
+                    .at(card.menu),
+            );
+        }
+        out.push(
+            el(part("cells"), Some(&part("credits")), "div")
+                .class("_mediaCreditsPadded_aa84d38 _mediaCredits_568fa50")
+                .at(card.body),
+        );
+        for (c, cell) in card.cells.iter().enumerate() {
+            let key = part(&format!("cell:{c}"));
+            let names = format!("{key}:names");
+            out.push(
+                el(key.clone(), Some(&part("cells")), "div")
+                    .class("_creditsCell_baf4240")
+                    .at(cell.rect),
+            );
+            out.push(
+                el(format!("{key}:role"), Some(&key), "span")
+                    .class("wave-text-capital-demi")
+                    .text(cell.role.0.clone())
+                    .at(cell.role.1),
+            );
+            out.push(
+                el(names.clone(), Some(&key), "span")
+                    .class("wave-text-description-medium _creditsCellText_a9d5ff3")
+                    .at(cell.names),
+            );
+            for (a, (name, rect)) in cell.artists.iter().enumerate() {
+                out.push(
+                    el(format!("{key}:artist:{a}"), Some(&names), "a")
+                        .test("grid-item-detail-text-title-artist")
+                        .class("_item_39605ae _link_6a45a19")
+                        .text(name.clone())
+                        .at(*rect),
+                );
+            }
+            if cell.divider.is_some() {
+                let divider = format!("{key}:divider");
+                out.push(
+                    el(divider.clone(), Some(&key), "ul")
+                        .class("_container_e7f3ee2")
+                        .at(cell.divider),
+                );
+                out.push(
+                    el(format!("{divider}:li"), Some(&divider), "li")
+                        .class("_divider_244b269")
+                        .at(cell.divider),
+                );
+            }
+        }
+    }
+}
+
 /// Explore's and home's Featured promotions as TIDAL 2.47.0's (captured):
 /// `div.tidal-ui__occlusion > a._link_1510a6a._link_6a45a19 >
 /// article[data-test=promo-cell]._promotionCell_a3b3a98 >
@@ -2378,6 +2563,60 @@ pub struct Page {
     pub settings: Option<SettingsPage>,
     /// The Featured promotions on screen, in drawing order.
     pub promos: Vec<PromoCard>,
+    /// An album's credits page's tabs and cards, as drawn.
+    pub credits: Option<CreditsPage>,
+}
+
+/// An album's credits page below its header, which the tree marks up as
+/// TIDAL 2.47.0's (captured): `div._defaultStyles_a1b9da9 >
+/// div._tabs_4428a34 > div.react-tabs`, its `ul[role=tablist]` of
+/// `li[role=tab][data-test=album-info-tab-*]` and a `div[role=tabpanel]`
+/// for each tab, the open Credits one holding
+/// `div[data-test=album-info-track-credits]` with a card per song.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CreditsPage {
+    /// The tabs' row.
+    pub tabs: Option<Rect>,
+    /// Credits and Info: the words, the tab's box and whether it is open.
+    pub tab: [(String, Option<Rect>, bool); 2],
+    /// The open Credits tab's grid of cards.
+    pub grid: Option<Rect>,
+    /// The cards on screen, in drawing order.
+    pub cards: Vec<CreditsCard>,
+}
+
+/// A song's card on the credits tab: TIDAL's `div[data-test=
+/// album-info-item]` with its band (number, title, artists, menu) and a
+/// cell per role.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CreditsCard {
+    /// The song's index in the credits.
+    pub index: usize,
+    pub rect: Option<Rect>,
+    /// The band over the cells.
+    pub band: Option<Rect>,
+    pub number: (String, Option<Rect>),
+    /// The title's line and the title's words.
+    pub title_line: Option<Rect>,
+    pub title: (String, Option<Rect>),
+    /// The artists' line, with their names.
+    pub artists: (String, Option<Rect>),
+    /// The "..." button.
+    pub menu: Option<Rect>,
+    /// The cells' block under the band.
+    pub body: Option<Rect>,
+    pub cells: Vec<CreditsCell>,
+}
+
+/// A role on a [`CreditsCard`]: its label, its people's line, the artists
+/// among them (name, box), and the line under it before the next role.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CreditsCell {
+    pub rect: Option<Rect>,
+    pub role: (String, Option<Rect>),
+    pub names: Option<Rect>,
+    pub artists: Vec<(String, Option<Rect>)>,
+    pub divider: Option<Rect>,
 }
 
 /// Tidalfast's settings page as drawn, which the tree marks up as TIDAL
@@ -4761,6 +5000,9 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         out.push(row);
     }
     promo_nodes(out, page);
+    if let Some(credits) = &page.credits {
+        credits_nodes(out, credits);
+    }
     // The collection's album, playlist and artist grids are TIDAL's
     // `_cellContainer_` cells (Solo's rounded, padded, hover-filled cells).
     let collection = page

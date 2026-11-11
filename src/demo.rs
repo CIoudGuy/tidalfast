@@ -22332,6 +22332,134 @@ mod tests {
         app.backend.shutdown();
     }
 
+    fn album_credits_tree_frame(app: &mut App, ui: &mut egui::Ui) {
+        crate::ui::plugin_dom::test_page_frame();
+        album_credits_page(app, ui);
+        crate::ui::plugin_dom::end_frame(ui.ctx());
+    }
+
+    /// Under Luna the Credits page is TIDAL 2.47.0's tree (captured): the
+    /// tabs a `ul[role=tablist]` of `li[role=tab]`, each card a
+    /// `div[data-test=album-info-item]` whose band holds its number and
+    /// title and whose roles are `div._creditsCell_` cells, each label a
+    /// `span`, each TIDAL artist an `a` over its own name, a line between
+    /// two roles, all at the boxes the page draws them in.
+    #[test]
+    fn the_album_credits_page_is_tidals_tree_at_its_boxes() {
+        use crate::luna::dom::DomOverlay;
+        let (ctx, mut app) = accessible_app("album-credits-tree");
+        app.open(Page::AlbumCredits("alb0".into()));
+        crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        }));
+        view_frame(&ctx, &mut app, vec![], album_credits_tree_frame);
+        let painted = view_frame(&ctx, &mut app, vec![], album_credits_tree_frame);
+        let tree = crate::ui::plugin_dom::test_sent_tree().expect("a tree");
+        crate::ui::plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        let node = |key: &str| {
+            tree.nodes
+                .iter()
+                .find(|n| n.key == key)
+                .unwrap_or_else(|| panic!("{key} missing"))
+        };
+        let attr = |key: &str, name: &str| {
+            node(key)
+                .attrs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        let drawn = |words: &str| {
+            painted
+                .iter()
+                .find(|(text, _)| text == words)
+                .unwrap_or_else(|| panic!("{words} not drawn"))
+                .1
+        };
+        let rect = |key: &str| {
+            let [x, y, w, h] = node(key).rect.unwrap_or_else(|| panic!("{key} has no box"));
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+        };
+        assert_eq!(attr("credits:tablist", "role").as_deref(), Some("tablist"));
+        assert_eq!(
+            attr("credits:tab:0", "data-test").as_deref(),
+            Some("album-info-tab-credits")
+        );
+        assert_eq!(
+            attr("credits:tab:0", "aria-selected").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            attr("credits:tab:1", "aria-selected").as_deref(),
+            Some("false")
+        );
+        assert!(rect("credits:tab:1").contains_rect(drawn("Info")));
+        assert_eq!(
+            attr("credits:grid", "data-test").as_deref(),
+            Some("album-info-track-credits")
+        );
+        assert_eq!(
+            node("credits:grid").parent.as_deref(),
+            Some("credits:panel:0")
+        );
+        assert_eq!(
+            attr("credits:0:item", "data-test").as_deref(),
+            Some("album-info-item")
+        );
+        assert_eq!(
+            node("credits:0:title-text").text.as_deref(),
+            Some("Rosewood")
+        );
+        assert!(rect("credits:0:title-text").contains_rect(drawn("Rosewood")));
+        assert!(rect("credits:0:header").contains_rect(rect("credits:0:menu")));
+        // The first role: its label, its one artist a link over the name.
+        assert_eq!(
+            node("credits:0:cell:0:role").text.as_deref(),
+            Some("Producer")
+        );
+        assert!(rect("credits:0:cell:0:role").contains_rect(drawn("PRODUCER")));
+        let link = "credits:0:cell:0:artist:0";
+        assert_eq!(node(link).tag, "a");
+        assert_eq!(node(link).text.as_deref(), Some("Bonobo"));
+        let name = rect(link);
+        let words = painted
+            .iter()
+            .filter(|(text, r)| text == "Bonobo" && rect("credits:0:cell:0").contains_rect(*r))
+            .map(|(_, r)| *r)
+            .next()
+            .expect("the producer's name");
+        assert!(
+            (name.left() - words.left()).abs() < 1.0,
+            "{name:?} {words:?}"
+        );
+        assert!(
+            (name.right() - words.right()).abs() < 1.0,
+            "{name:?} {words:?}"
+        );
+        // A line between two roles, none after the last.
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|n| n.key == "credits:0:cell:0:divider")
+        );
+        let last = (0..)
+            .take_while(|c| {
+                tree.nodes
+                    .iter()
+                    .any(|n| n.key == format!("credits:0:cell:{c}"))
+            })
+            .last()
+            .expect("cells");
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.key == format!("credits:0:cell:{last}:divider"))
+        );
+    }
+
     /// Info: TIDAL's review in full with where it comes from, then
     /// "Additional Credits", the release's own roles over their people.
     #[test]
