@@ -4354,6 +4354,14 @@ bar on the collection page.
 
 Tested on Windows only (unit tests and the probe walk in a demo window).
 
+- **TIDAL's own rules replace 47 hand-written colour stand-ins.** The
+  `color: revert` list for parts TIDAL colours by a class of its own keeps
+  the 9 the facts in `tidal_cascade.js` do not cover; for the other 47 the
+  facts say the same, and where they say otherwise TIDAL agrees with them:
+  a theme's colour for a navigation row now shows on the row's words, as
+  in TIDAL (the open page's row keeps TIDAL's). The specificity probe:
+  50715 -> 50750 of 51190 by token, 47976 -> 47998 of 48520 by exact
+  element kind. Test: `a_rows_colour_reaches_its_label_through_tidals_inherit`.
 - **What TIDAL draws in its own `::before` and `::after`, by name.** See
   "TIDAL's own boxes" under "TIDAL's own rules": the player bar's
   frosted fill and the shade above it, the artwork frames' inset line,

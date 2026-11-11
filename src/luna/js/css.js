@@ -478,7 +478,9 @@
 					// a theme's lighter rule (Meteor Night's `* { color }`) does
 					// not reach them, where it does the elements inside with no
 					// colour of their own. Tidalfast draws those colours itself.
-					"button, ._utilityButtons_4d7aaf9 button, ._navigationItem_4e9deae ._title_f46b277, ._submenuItem_3d0e609 ._label_cd5bc9e, div._searchField_b2eb7f7 input, ._marketText_1lyag_1, ._text_518b2d4, ._scrubberTimeText_5696619, ._tableHeader_ebaf366, ._trackcells-sort_ecf19dd, ._iconButton_4b3ed40, ._button_6808704, ._primary_1d16h_6, ._button_c25ce4d, ._button_c372e89, ._button_a3412d0, ._contextMenuButton_4c9ff38, ._indexNumber_de640b9, ._explicitBadge_b93510b, ._playButton_eb70a43, .wave-badge-color-high, ._actionTextInner_a14f37c, ._activeButton_122ab25, ._active_c099c70, ._artistCreatorText_b699bdf, ._badgeCounter_bd84d2f, ._button_94c5125, ._button_98ab3d0, ._button_wl3o7_17, ._clean_af1ce7e, ._contentItem_684cbbe, ._contextMenuButton_5f2de86, ._contextMenuButton_9741d3a, ._favoriteButton_27f1fac, ._gray_c82f8e6, ._iconOnly_1d16h_1, ._item_8056dae, ._marketLink_zmuq1_1, ._marketPagingTab_wl3o7_1, ._progressBarWrapper_f1fad6d, ._qualityHigh_39ef787, ._searchFieldFilter_0f926aa, ._searchField_4b7fbda, ._searchField_d9ef617, ._secondary_1d16h_7, ._sectionHeader_f4932eb, ._selected_29027d1, ._selected_ae83ba5, ._selected_wl3o7_125, ._skipButton_abe89ff, ._subMenuIcon_fbc18e3, ._tableRow_299a426, ._tertiary_1d16h_8, ._text20_1lyag_291, ._textWhite_1lyag_319, ._titleText_1d0e44e { color: revert; }\n" +
+					// TIDAL's own rules (tidal_cascade.js) say this for the
+					// others; these have no fact there.
+					"._utilityButtons_4d7aaf9 button, ._submenuItem_3d0e609 ._label_cd5bc9e, div._searchField_b2eb7f7 input, ._button_wl3o7_17, .wave-badge-color-high, ._artistCreatorText_b699bdf, ._badgeCounter_bd84d2f, ._sectionHeader_f4932eb, ._textWhite_1lyag_319 { color: revert; }\n" +
 					// The Collection row's arrow, TIDAL 2.47.0's `._arrowRight_f57b400:is(
 					// ._navigationItem_4e9deae ._icon_b8b52c1) { color: var(--market-core-
 					// text-30-color) }`, three classes deep.

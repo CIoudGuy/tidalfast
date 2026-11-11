@@ -279,3 +279,33 @@ fn an_inherited_colour_stops_at_tidals_own() {
     assert_eq!(color_at(&o, ARTIST), None);
     assert_eq!(color_at(&o, &format!("{ARTIST}:0")), None);
 }
+
+/// A navigation row's label (`span._marketText_1lyag_1._semibold20_1lyag_246
+/// ._title_f46b277` in the row's `a._navigationItem_`): TIDAL colours it by
+/// `color: inherit` two classes deep, so a theme's colour for the row
+/// shows on the label of a row that is not the open page (TIDAL 2.47.0,
+/// measured; the open page's row keeps TIDAL's own colour by two classes).
+/// A hand-written `color: revert` for the label, older than the generated
+/// facts, kept it TIDAL's grey.
+#[test]
+fn a_rows_colour_reaches_its_label_through_tidals_inherit() {
+    use dom_anchors::{SidebarItem, keys::sidebar_item_label};
+    let mut frame = dom_anchors::sample_frame();
+    frame.sidebar.items.push(SidebarItem {
+        test: "sidebar-explore".into(),
+        label: "Explore".into(),
+        href: Some("/explore".into()),
+        selected: false,
+        rect: Some([0.0, 120.0, 200.0, 40.0]),
+    });
+    let o = overlay_in(
+        "nav-label.css",
+        "[class*=\"_navigationItem_\"] { color: rgb(1, 2, 3); }",
+        &frame,
+    );
+    assert_eq!(
+        color_at(&o, &sidebar_item_label("sidebar-explore")),
+        Some("rgb(1, 2, 3)".to_string())
+    );
+    assert_eq!(color_at(&o, &sidebar_item_label("sidebar-music")), None);
+}
