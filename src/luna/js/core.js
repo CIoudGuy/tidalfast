@@ -2291,6 +2291,7 @@
 			// Rendered now only when its card is on screen (a reload or an
 			// enable from the Plugins tab).
 			syncSettings();
+			loadDependants(plugin);
 		} catch (err) {
 			// A stale load's failure (its code was replaced meanwhile) is no
 			// failure of the plugin.
@@ -2299,6 +2300,34 @@
 			plugin.loadError._ = msg;
 			await unloadPlugin({ name, quiet: true });
 			status(name, "error", { error: msg, stack: err?.stack ?? null });
+		}
+	};
+	// TidaLuna's `pendingDependencyOf` (1.20.7-beta): another enabled plugin
+	// `dependant` uses that has not loaded yet.
+	const pendingDependencyOf = (plugin, dependant) => {
+		for (const other of Object.values(LunaPlugin.plugins)) {
+			if (other === plugin || other === dependant || !other.dependants.has(dependant)) continue;
+			if (other._enabled._ && other.store.installed !== false && modules[other.name] === undefined) return other;
+		}
+		return undefined;
+	};
+	// As TidaLuna's `loadExports` once a plugin loaded: its enabled
+	// dependants that are not loaded (its reload or update unloaded them)
+	// load again. One that also uses another plugin still loading is left
+	// to that plugin, which loads it when it is done; loading it now would
+	// fail with "Cannot find module ... in luna.core.modules". A dependant
+	// that is loaded stays in the set, so the next reload unloads it.
+	const loadDependants = (plugin) => {
+		for (const dependant of [...plugin.dependants]) {
+			if (dependant === plugin || modules[dependant.name] !== undefined) continue;
+			if (pendingDependencyOf(plugin, dependant) !== undefined) continue;
+			plugin.dependants.delete(dependant);
+			if (!dependant._enabled._ || dependant.store.installed === false) continue;
+			try {
+				callOp("plugin.control", { name: dependant.name, action: "reload" });
+			} catch (err) {
+				L.reportError(err);
+			}
 		}
 	};
 	const unloadPlugin = async ({ name, quiet }) => {
