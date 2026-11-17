@@ -48,7 +48,11 @@
 //! What these passes take out, filter or move is what was drawn in the
 //! element's box by its own part, by one it is in or by one inside it:
 //! what another part drew in its own box over the element (the player bar
-//! over the page's list) is that part's, and stays.
+//! over the page's list) is that part's, and stays. And what was drawn
+//! there belongs to the smallest element whose box holds it: an element
+//! as large as the view behind the rest (TIDAL's blurred now-playing
+//! backdrop) holds only what lies in no smaller element beside it, not
+//! the cover, tabs and lyrics drawn over it.
 //!
 //! An element a theme moves that no part lays out by the theme's padding
 //! (a part that reads the padding claims it) is laid out by the theme
@@ -387,6 +391,8 @@ struct Drawn {
     /// How many are the tree's own: the rest are `::before` and `::after`
     /// boxes, which hold nothing.
     real: usize,
+    /// The tree's elements with boxes of their own, smallest first.
+    sized: Vec<(Rect, usize)>,
 }
 
 impl Drawn {
@@ -401,6 +407,19 @@ impl Drawn {
                 None => return false,
             }
         }
+    }
+
+    /// Shape `idx` of `layer`, drawn in `bounds`, is the element `node`'s
+    /// or of something in it: no other part drew it in its own box, and
+    /// the smallest element whose box holds it is `node` or in `node`.
+    fn mine(&self, layer: LayerId, idx: usize, bounds: Rect, node: usize) -> bool {
+        if self.foreign(layer, idx, bounds, node) {
+            return false;
+        }
+        self.sized
+            .iter()
+            .find(|(r, _)| r.expand(2.0).contains_rect(bounds))
+            .is_none_or(|(_, owner)| self.within(*owner, node))
     }
 
     /// Shape `idx` of `layer`, drawn in `bounds`, is not the element
@@ -707,6 +726,21 @@ pub(super) fn flush(ctx: &egui::Context) {
                 })
                 .collect(),
             real: tree.nodes.len(),
+            sized: {
+                let mut sized: Vec<(Rect, usize)> = tree
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| {
+                        let b = n.rect?;
+                        let r = Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3]));
+                        r.is_positive().then_some((r, i))
+                    })
+                    .collect();
+                // Of boxes the same size, the one deeper in the tree.
+                sized.sort_by(|a, b| a.0.area().total_cmp(&b.0.area()).then(b.1.cmp(&a.1)));
+                sized
+            },
         };
         // The `::before` and `::after` boxes of this overlay.
         if s.underlay.pseudo.0 != s.overlay.version {
@@ -1019,7 +1053,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                     let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
                     b.is_positive()
                         && r.expand(2.0).contains_rect(b)
-                        && !drawn.foreign(layer, *i, b, node)
+                        && drawn.mine(layer, *i, b, node)
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -1055,7 +1089,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 node < drawn.real
                     && b.is_positive()
                     && around.expand(2.0).contains_rect(b)
-                    && !drawn.foreign(layer, i, b, node)
+                    && drawn.mine(layer, i, b, node)
             };
             // Each shape to move: whole, or the parts of a list that holds
             // painted boxes (each by its own element).
@@ -1134,8 +1168,7 @@ fn paint_boxes(ctx: &egui::Context, boxes: Layered, drawn: &Drawn) -> Vec<Placed
                         let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
                         b.is_positive()
                             && gone.iter().any(|(r, node)| {
-                                r.expand(2.0).contains_rect(b)
-                                    && !drawn.foreign(layer, *i, b, *node)
+                                r.expand(2.0).contains_rect(b) && drawn.mine(layer, *i, b, *node)
                             })
                     })
                     .map(|(i, _)| i)

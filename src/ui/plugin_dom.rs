@@ -11581,6 +11581,94 @@ mod tests {
         test_overlay(None);
     }
 
+    /// An element as large as the view behind the rest (TIDAL's blurred
+    /// now-playing backdrop, `[data-test=player-blur-bg]`) holds only what
+    /// lies in no smaller element beside it: hidden or filtered, it takes
+    /// out or dims its own picture, not the cover drawn over it by the
+    /// same part.
+    #[test]
+    fn a_backdrop_hidden_or_filtered_leaves_what_lies_over_it() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let backdrop = Color32::from_rgb(90, 80, 70);
+        let cover = Color32::from_rgb(200, 200, 200);
+        let node = |key: &str, parent: Option<&str>, rect: [f32; 4]| HostNode {
+            key: key.into(),
+            parent: parent.map(str::to_string),
+            tag: "div".into(),
+            rect: Some(rect),
+            ..HostNode::default()
+        };
+        let root = "bg-test:view";
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node(root, None, [0.0, 0.0, 600.0, 400.0]),
+                node("bg-test:backdrop", Some(root), [0.0, 0.0, 600.0, 400.0]),
+                node("bg-test:cover", Some(root), [200.0, 100.0, 200.0, 200.0]),
+            ],
+            ..HostTree::default()
+        });
+        for (style, want_backdrop) in [
+            (
+                Style {
+                    display: Some("none".into()),
+                    ..Style::default()
+                },
+                None,
+            ),
+            (
+                Style {
+                    filter: Some("brightness(0.5)".into()),
+                    ..Style::default()
+                },
+                Some(Color32::from_rgb(45, 40, 35)),
+            ),
+        ] {
+            let mut o = DomOverlay {
+                version: 101,
+                ..DomOverlay::default()
+            };
+            o.hosts.insert(
+                "bg-test:backdrop".into(),
+                HostOverride {
+                    style,
+                    ..HostOverride::default()
+                },
+            );
+            test_overlay(Some(o));
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                // The view's part draws the backdrop, then the cover over it.
+                underlay::part_painted(ui, root);
+                let at = |x: f32, y: f32, w: f32, h: f32| {
+                    Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+                };
+                ui.painter()
+                    .rect_filled(at(0.0, 0.0, 600.0, 400.0), 0, backdrop);
+                ui.painter()
+                    .rect_filled(at(220.0, 120.0, 160.0, 160.0), 0, cover);
+                with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+                underlay::flush(ui.ctx());
+            });
+            output.textures_delta.clear();
+            let found = |size: f32| {
+                output.shapes.iter().find_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.rect.width() == size => Some(r.fill),
+                    _ => None,
+                })
+            };
+            assert_eq!(found(160.0), Some(cover), "the cover stays as it is");
+            match want_backdrop {
+                None => assert!(
+                    found(600.0).is_none_or(|c| c == Color32::TRANSPARENT),
+                    "the hidden backdrop is gone"
+                ),
+                Some(dim) => assert_eq!(found(600.0), Some(dim), "the backdrop is dimmed"),
+            }
+            test_overlay(None);
+        }
+    }
+
     /// A theme that takes a part's fill away and gives none clears it; one
     /// that gives a colour or a picture, or says nothing, does not.
     #[test]
