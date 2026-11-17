@@ -7750,6 +7750,12 @@ fn field_keys(
     (edited, ups)
 }
 
+/// How long after the user moved a field's focus an overlay that still
+/// marks the focus the other way is taken as one built before the page
+/// heard of it (an overlay round trip is about 33 ms; this leaves room for
+/// a busy page).
+const USER_FOCUS_GRACE: f64 = 0.5;
+
 fn text_input(
     ui: &mut egui::Ui,
     node: &VNode,
@@ -7762,11 +7768,29 @@ fn text_input(
     // A script's `focus()` gives the field the keyboard and its `blur()`
     // takes it away (the overlay marks the page's focused element).
     let marked = egui::Id::new(("luna-focused", node.id));
-    if ui.data(|d| d.get_temp::<bool>(marked)).unwrap_or(false) != node.focused {
+    // What the user did to the field's focus last, and when. An overlay
+    // built before the page heard of it still marks the focus as it was
+    // (a click, then Tab within one round trip): that stale mark must not
+    // pull the focus back. The page's answer to the user's change, or a
+    // script's change after it, is taken as before.
+    let by_user = egui::Id::new(("luna-user-focus", node.id));
+    // A change the mark itself made (a script's `focus()` or `blur()`) is
+    // not the user's.
+    let by_script = egui::Id::new(("luna-script-focus", node.id));
+    let now = ui.input(|i| i.time);
+    let stale = ui
+        .data(|d| d.get_temp::<(f64, bool)>(by_user))
+        .is_some_and(|(at, told)| now - at < USER_FOCUS_GRACE && told != node.focused);
+    if !stale && ui.data(|d| d.get_temp::<bool>(marked)).unwrap_or(false) != node.focused {
         ui.data_mut(|d| d.insert_temp(marked, node.focused));
+        let has = ui.memory(|m| m.has_focus(field));
         if node.focused {
+            if !has {
+                ui.data_mut(|d| d.insert_temp(by_script, true));
+            }
             ui.memory_mut(|m| m.request_focus(field));
-        } else if ui.memory(|m| m.has_focus(field)) {
+        } else if has {
+            ui.data_mut(|d| d.insert_temp(by_script, false));
             ui.memory_mut(|m| m.surrender_focus(field));
         }
     }
@@ -7847,7 +7871,12 @@ fn text_input(
     // Once each way: egui can report the loss again on the next frame.
     let told = egui::Id::new(("luna-told-focus", node.id));
     if response.gained_focus() {
-        ui.data_mut(|d| d.insert_temp(told, true));
+        ui.data_mut(|d| {
+            d.insert_temp(told, true);
+            if d.remove_temp::<bool>(by_script) != Some(true) {
+                d.insert_temp(by_user, (now, true));
+            }
+        });
         plugin_dom::send(target.clone(), "focus", json!({}));
     }
     if cleared {
@@ -7869,6 +7898,11 @@ fn text_input(
         plugin_dom::send(target.clone(), "keyup", up);
     }
     if response.lost_focus() && ui.data_mut(|d| d.remove_temp::<bool>(told)) == Some(true) {
+        ui.data_mut(|d| {
+            if d.remove_temp::<bool>(by_script) != Some(false) {
+                d.insert_temp(by_user, (now, false));
+            }
+        });
         plugin_dom::send(target, "blur", json!({}));
         ui.data_mut(|d| d.remove::<egui::Modifiers>(egui::Id::new(("luna-keys-mods", node.id))));
     }
@@ -10287,6 +10321,96 @@ mod tests {
             "{events:?}"
         );
     }
+    /// A click on one plugin field, then Tab to the next before the page
+    /// answered: the overlay built before the page heard of the Tab still
+    /// marks the first field focused, and that stale mark must not pull
+    /// the focus back (in Chromium the focus stays where Tab put it). The
+    /// page's answer (the second field marked) keeps it there. The stale
+    /// mark took the focus back to the first field.
+    #[test]
+    fn a_stale_focus_mark_does_not_pull_the_focus_back_after_tab() {
+        let overlay = |version: u64, first: bool, second: bool| {
+            let field = |id: u64, focused: bool| VNode {
+                id,
+                tag: "input".into(),
+                attrs: vec![("type".into(), "text".into())],
+                value: Some(String::new()),
+                focused,
+                ..VNode::default()
+            };
+            plugin_dom::test_overlay(Some(DomOverlay {
+                version,
+                injected: vec![Injected {
+                    anchor: "x".into(),
+                    position: Position::Append,
+                    nodes: vec![field(21, first), field(22, second)],
+                }],
+                ..DomOverlay::default()
+            }));
+        };
+        overlay(1, false, false);
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                inline(ui, "x", Position::Append);
+                plugin_dom::end_frame(ui.ctx());
+            });
+            out.textures_delta.clear();
+        };
+        frame(Vec::new());
+        frame(Vec::new());
+        let first = egui::Id::new(("luna-field", 21u64));
+        let second = egui::Id::new(("luna-field", 22u64));
+        let at = ctx
+            .read_response(first)
+            .expect("the first field")
+            .rect
+            .center();
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        plugin_dom::test_key_verdict(Some(false));
+        frame(vec![egui::Event::PointerMoved(at), press(at, true)]);
+        frame(vec![press(at, false)]);
+        frame(Vec::new());
+        let clicked = ctx.memory(|m| m.has_focus(first));
+        frame(vec![key(egui::Key::Tab, true)]);
+        frame(vec![key(egui::Key::Tab, false)]);
+        frame(Vec::new());
+        let tabbed = ctx.memory(|m| m.has_focus(second));
+        // The page's overlay from before the Tab: the click's focus.
+        overlay(2, true, false);
+        frame(Vec::new());
+        frame(Vec::new());
+        let after_stale = ctx.memory(|m| m.has_focus(second));
+        // Its answer to the Tab.
+        overlay(3, false, true);
+        frame(Vec::new());
+        frame(Vec::new());
+        let after_answer = ctx.memory(|m| m.has_focus(second));
+        plugin_dom::test_key_verdict(None);
+        plugin_dom::take_test_events();
+        plugin_dom::test_overlay(None);
+        assert_eq!(
+            (clicked, tabbed, after_stale, after_answer),
+            (true, true, true, true)
+        );
+    }
+
     /// A field a script focused (`focus()`, the overlay's mark) takes the
     /// keyboard, and gives it up when the script blurs it. Escape leaves
     /// the focus where it is, as in Chromium, and in a search field with
