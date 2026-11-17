@@ -114,7 +114,7 @@ impl RuntimeId {
 /// The store list TidaLuna ships with (`@luna/ui` PluginStoreTab), in its
 /// order and with its release channels: Inrixia's store and wont-stream's are
 /// the `dev` build, the rest `latest`. Read from the `addToStores(...)` calls
-/// of TidaLuna 1.20.2-beta, where meowarex's store is at its own address
+/// of TidaLuna 1.20.7-beta, where meowarex's store is at its own address
 /// (`release.radiant-lyrics.org`, not a GitHub release). The `dev` builds are what TidaLuna users run and
 /// what the plugin comparisons were made against. A store added to the end
 /// is offered once to a list saved before it (`offer_new_default_stores`).
@@ -144,6 +144,8 @@ pub const DEFAULT_STORES: &[&str] = &[
     "https://github.com/Kisakay/luna-plugins/releases/download/latest",
     "https://github.com/BaeHyolyn/luna-plugins/releases/latest/download",
     "https://github.com/Drousis3/Tidaluna-nice-to-have-plugins/releases/download/latest",
+    "https://github.com/pimull/tidaluna-album-editions/releases/latest/download",
+    "https://github.com/Solomag/lunatic-ui/releases/download/latest",
 ];
 
 /// How many of [`DEFAULT_STORES`] a store list saved before Tidalfast kept a

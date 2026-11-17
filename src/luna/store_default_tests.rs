@@ -6,7 +6,7 @@
 
 use super::*;
 
-/// TidaLuna 1.20.2-beta's `PluginStoreTab` list, in its order, copied from
+/// TidaLuna 1.20.7-beta's `PluginStoreTab` list, in its order, copied from
 /// its `addToStores("...")` calls (the `/store.json` ending is what the tab
 /// strips before it saves one).
 const TIDALUNA_STORES: &[&str] = &[
@@ -35,6 +35,8 @@ const TIDALUNA_STORES: &[&str] = &[
     "https://github.com/Kisakay/luna-plugins/releases/download/latest/store.json",
     "https://github.com/BaeHyolyn/luna-plugins/releases/latest/download/store.json",
     "https://github.com/Drousis3/Tidaluna-nice-to-have-plugins/releases/download/latest/store.json",
+    "https://github.com/pimull/tidaluna-album-editions/releases/latest/download/store.json",
+    "https://github.com/Solomag/lunatic-ui/releases/download/latest/store.json",
 ];
 
 const OLD_INRIXIA: &str = "https://github.com/Inrixia/luna-plugins/releases/download/latest";
@@ -282,6 +284,43 @@ fn a_new_default_store_is_offered_once_to_a_saved_list() {
     let after: Vec<&str> = after.iter().map(String::as_str).collect();
     let (luna, s) = start_with_list(&dir, &after, true);
     assert!(!store_urls(&s).iter().any(|u| u == new), "offered once");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TidaLuna 1.20.7-beta adds pimull's album-editions store and Solomag's
+/// lunatic-ui store to the end of its list: a list given 1.20.2-beta's
+/// defaults gets both once, after the user's own stores, in TidaLuna's
+/// order.
+#[test]
+fn tidalunas_1_20_7_stores_reach_a_list_given_the_1_20_2_defaults() {
+    let dir = temp_dir("store-1207");
+    let mine = "https://example.invalid/mine";
+    let owner = PINNED_STORES[0];
+    let before = &DEFAULT_STORES[..25];
+    let added = [
+        "https://github.com/pimull/tidaluna-album-editions/releases/latest/download",
+        "https://github.com/Solomag/lunatic-ui/releases/download/latest",
+    ];
+    assert_eq!(&DEFAULT_STORES[25..], added.as_slice());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("default-stores.json"),
+        serde_json::to_string(before).unwrap(),
+    )
+    .unwrap();
+    let mut saved: Vec<&str> = before.to_vec();
+    saved.push(mine);
+    let (luna, s) = start_with_list(&dir, &saved, true);
+    let mut want = saved.clone();
+    want.extend_from_slice(&added);
+    want.push(owner);
+    assert_eq!(store_urls(&s), want, "the new stores after the user's");
+    luna.shutdown();
+    let after: Vec<String> = saved_stores(&dir);
+    let after: Vec<&str> = after.iter().map(String::as_str).collect();
+    let (luna, s) = start_with_list(&dir, &after, true);
+    assert_eq!(store_urls(&s), want, "given once");
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
