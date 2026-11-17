@@ -550,15 +550,6 @@ pub const CATALOG: &[CatalogEntry] = &[
         path: "adaptive/colorways/astronaut_icecream-adaptive.css",
         base: Some(&COTTON_CANDY_TWILIGHT_ADAPTIVE),
     },
-    // A patch over another author's base (no licence).
-    CatalogEntry {
-        name: "Solo v2",
-        author: "Solo",
-        description: "Solo's dark patch for Cotton Candy Nights, applied over its base.",
-        repo: "Solomag/tidaluna-overrides",
-        path: "solo-milkyway.css",
-        base: Some(&COTTON_CANDY_NIGHTS),
-    },
 ];
 
 /// `path` in `repo` (default branch) as a raw GitHub URL, each path segment
