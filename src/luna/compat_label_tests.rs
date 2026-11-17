@@ -217,6 +217,29 @@ const STORE_INDEX: &[(&str, &str, &str)] = &[
         "visiuun.tidal-genres.mjs",
         "@visiuun/tidal-genres",
     ),
+    // Round 61 (2026-11-17): visiuun's new plugins and TidaLuna 1.20.7-beta's
+    // new stores.
+    ("visiuun/tidaluna-plugins", "visiuun.dj.mjs", "@visiuun/dj"),
+    (
+        "visiuun/tidaluna-plugins",
+        "visiuun.optimizer.mjs",
+        "@visiuun/optimizer",
+    ),
+    (
+        "pimull/tidaluna-album-editions",
+        "album-editions.mjs",
+        "album-editions",
+    ),
+    (
+        "Solomag/lunatic-ui",
+        "solomag.lunatic-ui.mjs",
+        "@solomag/lunatic-ui",
+    ),
+    (
+        "Solomag/lunatic-ui",
+        "solomag.lunatic-appearance.mjs",
+        "@solomag/lunatic-appearance",
+    ),
 ];
 
 /// The install URL a store entry has (spaces in a file name become dots).
@@ -226,7 +249,7 @@ fn store_url(repo: &str, file: &str) -> String {
 }
 
 /// The labels hit exactly the store entries they name and no other entry of
-/// those stores: 18 of the 55 listed here (one entry that only needs an outside account is left out of the list).
+/// those stores: 23 of the 60 listed here (one entry that only needs an outside account is left out of the list).
 #[test]
 fn labels_match_their_store_entries_and_nothing_else() {
     let mut got: Vec<&str> = STORE_INDEX
@@ -238,7 +261,7 @@ fn labels_match_their_store_entries_and_nothing_else() {
     got.sort_unstable();
     want.sort_unstable();
     assert_eq!(got, want);
-    assert_eq!(got.len(), 18);
+    assert_eq!(got.len(), 23);
     // Every row targets an entry of the index, in the repository it names.
     for row in COMPAT {
         assert!(
@@ -298,7 +321,11 @@ fn labels_are_keyed_by_store_and_package_name() {
             "@jxnxsdev/lyrics-everywhere",
             "Avatar",
             "@visiuun/true-taste",
-            "Themer"
+            "Themer",
+            "album-editions",
+            "@solomag/lunatic-appearance",
+            "@visiuun/dj",
+            "@visiuun/optimizer"
         ]
     );
     assert!(
@@ -402,6 +429,11 @@ const NEW_REASONS: &[&str] = &[
     "@jxnxsdev/miniplayer",
     "@jxnxsdev/lyrics-everywhere",
     "@visiuun/true-taste",
+    "album-editions",
+    "@solomag/lunatic-ui",
+    "@solomag/lunatic-appearance",
+    "@visiuun/dj",
+    "@visiuun/optimizer",
 ];
 
 /// The plugins that run once the user gives them a permission are labelled

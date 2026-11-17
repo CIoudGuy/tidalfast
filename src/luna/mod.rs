@@ -810,6 +810,46 @@ const COMPAT: &[CompatRow] = &[
             reason: "Your CSS applies as you type in an editor inside Tidalfast; its Monaco editor window needs a browser engine.",
         },
     },
+    CompatRow {
+        repo: "pimull/tidaluna-album-editions",
+        name: "album-editions",
+        note: CompatNote {
+            level: Compat::PartlySupported,
+            reason: "Its Versions button and panel are drawn in a shadow root, which Tidalfast does not draw yet.",
+        },
+    },
+    CompatRow {
+        repo: "Solomag/lunatic-ui",
+        name: "@solomag/lunatic-ui",
+        note: CompatNote {
+            level: Compat::NotSupported,
+            reason: "It replaces TidaLuna's settings page and profile menu, which Tidalfast draws itself, so it changes nothing.",
+        },
+    },
+    CompatRow {
+        repo: "Solomag/lunatic-ui",
+        name: "@solomag/lunatic-appearance",
+        note: CompatNote {
+            level: Compat::PartlySupported,
+            reason: "Its colour editor belongs to Lunatic's settings page, which Tidalfast does not have.",
+        },
+    },
+    CompatRow {
+        repo: "visiuun/tidaluna-plugins",
+        name: "@visiuun/dj",
+        note: CompatNote {
+            level: Compat::PartlySupported,
+            reason: "Its mixer and online voices need a browser engine inside TIDAL, so it cannot mix or talk here.",
+        },
+    },
+    CompatRow {
+        repo: "visiuun/tidaluna-plugins",
+        name: "@visiuun/optimizer",
+        note: CompatNote {
+            level: Compat::PartlySupported,
+            reason: "Its frame limit works; its memory guard and recovery need TIDAL's Electron window and developer tools.",
+        },
+    },
 ];
 
 /// What is known about a plugin that is not fully working here, by the
