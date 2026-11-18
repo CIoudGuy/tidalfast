@@ -1193,21 +1193,55 @@ impl Who {
 /// nodes and css.js the CSS well below this).
 const MAX_OVERLAY_BYTES: usize = 32 << 20;
 
-/// Lowers QuickJS's collection point to `cap` when it lies above it (see
-/// the runtime's interrupt handler). `raw` is the runtime's `JSRuntime`, 0
-/// before there is one; a `cap` of 0 (no limit) leaves it.
-fn keep_gc_inside_limit(raw: usize, cap: usize) {
-    if raw == 0 || cap == 0 {
-        return;
+/// Keeps QuickJS's collection point inside a runtime's memory limit.
+/// QuickJS collects cycles once its heap passes half again what was live
+/// after the last collection. With more than two thirds of the limit live,
+/// that point lies past the limit: garbage piles up and an allocation
+/// fails with "out of memory" though a collection would free room (many
+/// plugins together, each well within it). V8 collects before it gives up;
+/// here the point is kept at seven eighths of the limit, checked as the
+/// interrupt check runs while scripts do. Every runtime the plugins run in
+/// has one: the plugins' own, a forked script's (src/luna/fork.rs) and a
+/// plugin window's page (src/luna/page.rs).
+#[derive(Clone)]
+pub(super) struct GcCap {
+    raw: Rc<Cell<usize>>,
+    cap: usize,
+}
+
+impl GcCap {
+    /// For a runtime limited to `limit` bytes (0: no limit).
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            raw: Rc::new(Cell::new(0)),
+            cap: limit - limit / 8,
+        }
     }
-    let rt = raw as *mut rquickjs::qjs::JSRuntime;
-    // SAFETY: called on the runtime's own thread from its interrupt check,
-    // while the runtime is alive; both calls only read or write its
-    // collection threshold.
-    let cap = cap as rquickjs::qjs::size_t;
-    unsafe {
-        if rquickjs::qjs::JS_GetGCThreshold(rt) > cap {
-            rquickjs::qjs::JS_SetGCThreshold(rt, cap);
+
+    /// The runtime, from its first context (before it there is nothing to
+    /// collect).
+    pub(super) fn attach(&self, ctx: &Context) {
+        // SAFETY: the context is alive; QuickJS hands back its runtime.
+        self.raw
+            .set(unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) } as usize);
+    }
+
+    /// Lowers the collection point to the cap when it lies above it; run
+    /// from the runtime's interrupt handler.
+    pub(super) fn check(&self) {
+        let raw = self.raw.get();
+        if raw == 0 || self.cap == 0 {
+            return;
+        }
+        let rt = raw as *mut rquickjs::qjs::JSRuntime;
+        // SAFETY: called on the runtime's own thread from its interrupt
+        // check, while the runtime is alive; both calls only read or write
+        // its collection threshold.
+        let cap = self.cap as rquickjs::qjs::size_t;
+        unsafe {
+            if rquickjs::qjs::JS_GetGCThreshold(rt) > cap {
+                rquickjs::qjs::JS_SetGCThreshold(rt, cap);
+            }
         }
     }
 }
@@ -5989,20 +6023,12 @@ fn setup_with(
     rt.set_memory_limit(cfg.memory_limit);
     rt.set_max_stack_size(8 * 1024 * 1024);
     let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
-    // QuickJS collects cycles once its heap passes half again what was
-    // live after the last collection. With more than two thirds of the
-    // limit live, that point lies past the limit: garbage piles up and an
-    // allocation fails with "out of memory" though a collection would free
-    // room (many plugins together, each well within it). V8 collects
-    // before it gives up; here the point is kept inside the limit, checked
-    // as the interrupt check runs while scripts do.
-    let raw_rt: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+    let gc = GcCap::new(cfg.memory_limit);
     {
         let d = deadline.clone();
-        let raw = raw_rt.clone();
-        let cap = cfg.memory_limit - cfg.memory_limit / 8;
+        let gc = gc.clone();
         rt.set_interrupt_handler(Some(Box::new(move || {
-            keep_gc_inside_limit(raw.get(), cap);
+            gc.check();
             d.get().is_some_and(|t| Instant::now() > t) && super::caller::interrupt_now()
         })));
     }
@@ -6153,8 +6179,7 @@ fn setup_with(
     )));
     let ctx = Context::full(&rt)?;
     super::caller::set_context(Some(ctx.as_raw()));
-    // SAFETY: the context is alive; QuickJS hands back its runtime.
-    raw_rt.set(unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) } as usize);
+    gc.attach(&ctx);
     // The engine exists before any shim runs: when one throws, dropping it
     // lets go of what the natives keep (the wasm host function, the module
     // entry, the caller's context) before the runtime goes, as QuickJS

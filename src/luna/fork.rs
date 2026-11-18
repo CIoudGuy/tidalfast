@@ -615,14 +615,18 @@ fn run(spawn: &Spawn, state: &Rc<State>, rx: &Receiver<ToChild>) -> Result<i32, 
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(spawn.memory_limit);
     rt.set_max_stack_size(8 * 1024 * 1024);
+    let gc = super::runtime::GcCap::new(spawn.memory_limit);
     {
         let killer = state.killer.clone();
         let exiting = state.exiting.clone();
+        let gc = gc.clone();
         rt.set_interrupt_handler(Some(Box::new(move || {
+            gc.check();
             killer.flag.load(Ordering::Acquire) || exiting.load(Ordering::Acquire)
         })));
     }
     let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+    gc.attach(&ctx);
     let entries = install(&ctx, state)?;
     let code = drive(spawn, state, rx, &rt, &ctx, &entries);
     // Everything JS holds goes before the runtime.

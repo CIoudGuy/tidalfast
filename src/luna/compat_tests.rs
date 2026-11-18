@@ -33,6 +33,9 @@ mod wasm_tests;
 #[path = "harden_tests.rs"]
 mod harden_tests;
 
+#[path = "gc_limit_tests.rs"]
+mod gc_limit_tests;
+
 #[path = "security_tests.rs"]
 mod security_tests;
 

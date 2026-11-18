@@ -632,14 +632,18 @@ fn run(spawn: Spawn, load: Load, rx: Receiver<ToPage>) -> Result<(), String> {
     rt.set_memory_limit(PAGE_MEMORY);
     rt.set_max_stack_size(8 * 1024 * 1024);
     let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let gc = super::runtime::GcCap::new(PAGE_MEMORY);
     {
         let d = deadline.clone();
         let stop = spawn.stop.clone();
+        let gc = gc.clone();
         rt.set_interrupt_handler(Some(Box::new(move || {
+            gc.check();
             stop.load(Ordering::Acquire) || d.get().is_some_and(|t| Instant::now() > t)
         })));
     }
     let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+    gc.attach(&ctx);
     let state = Rc::new(State {
         window: spawn.window.clone(),
         luna: spawn.luna.clone(),
@@ -1236,3 +1240,7 @@ fn drive(
 #[cfg(test)]
 #[path = "page_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "page_gc_tests.rs"]
+mod page_gc_tests;
