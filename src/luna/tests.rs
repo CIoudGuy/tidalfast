@@ -168,6 +168,8 @@ mod theme_round67_tests;
 mod theme_tests;
 #[path = "tidal247_tests.rs"]
 mod tidal247_tests;
+#[path = "tidal_cascade8_tests.rs"]
+mod tidal_cascade8_tests;
 #[path = "tidal_cascade_tests.rs"]
 mod tidal_cascade_tests;
 #[path = "use_tests.rs"]

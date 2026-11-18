@@ -1,0 +1,104 @@
+//! A theme's declarations against TIDAL's own rules, stage 8: TIDAL's
+//! inline sizes and classes on the demo's pages, and TIDAL's own value on a
+//! side the theme loses. Proved with made-up themes (their own values,
+//! TIDAL's classes and anchors only).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::dom::{DomOverlay, HostTree};
+use super::theme_round41_tests as r41;
+use super::*;
+
+/// The overlay a theme's `css` gives `tree`, once the theme is in (it sets
+/// `--casc8-ready`).
+fn themed(name: &str, css: &str, tree: &HostTree) -> DomOverlay {
+    let css = format!("/* {{\"name\": \"{name}\"}} */\nhtml {{ --casc8-ready: 1; }}\n{css}\n");
+    let files: Files = Arc::default();
+    files
+        .lock()
+        .unwrap()
+        .insert(format!("/{name}"), css.into_bytes());
+    let base = serve(files);
+    let data = temp_dir(name);
+    let luna = Luna::start(config(&data), Arc::new(MockHost::default())).unwrap();
+    luna.install_theme(&format!("{base}/{name}"));
+    let end = Instant::now() + Duration::from_secs(20);
+    let o = loop {
+        luna.sync_dom(tree.clone());
+        luna.sync(Duration::from_secs(5));
+        let o = luna.dom_overlay();
+        if o.css_bytes > 0 && o.vars.contains_key("--casc8-ready") {
+            break o;
+        }
+        assert!(Instant::now() < end, "{name} never took");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&data);
+    (*o).clone()
+}
+
+/// The tree the demo's `page` sends.
+fn page_tree(page: &str) -> HostTree {
+    let (ctx, mut app) = r41::demo_app(page, None);
+    let tree = r41::drawn(
+        &ctx,
+        &mut app,
+        DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        },
+    );
+    app.backend.shutdown();
+    tree
+}
+
+/// The key of the first anchor in `tree` whose class list holds all of
+/// `classes` and none of `not`.
+fn key_with(tree: &HostTree, classes: &[&str], not: &[&str]) -> String {
+    tree.nodes
+        .iter()
+        .find(|n| {
+            n.attrs.iter().any(|(k, v)| {
+                k == "class"
+                    && classes.iter().all(|c| v.split(' ').any(|x| x == *c))
+                    && !not.iter().any(|c| v.split(' ').any(|x| x == *c))
+            })
+        })
+        .unwrap_or_else(|| panic!("no anchor with {classes:?}"))
+        .key
+        .clone()
+}
+
+/// TIDAL 2.47.0's own script writes an icon button's size inline where it
+/// is not a circle (`button._notCircleIcon_dad7d82`, `style: {height,
+/// width}`, 40 points unless the call gives another; captured 40 by 40 on
+/// song rows, 16 by 16 in the queue's hover controls): a theme's ordinary
+/// width or height loses there, as in TIDAL, and an `!important` one wins.
+/// Tidalfast gave the ordinary rule.
+#[test]
+fn a_themes_size_loses_to_a_play_buttons_inline_size() {
+    let tree = page_tree("album:alb0");
+    let key = key_with(
+        &tree,
+        &["_playButton_4942431", "_notCircleIcon_dad7d82"],
+        &["_invisiblePlayButton_53eb685"],
+    );
+    let o = themed(
+        "play-size.css",
+        "[data-test=\"play-button\"] { width: 50px; height: 50px; }",
+        &tree,
+    );
+    let s = &o.hosts[&key].style;
+    assert_eq!(
+        [s.width.as_deref(), s.height.as_deref()],
+        [Some("40px"), Some("40px")]
+    );
+    let o = themed(
+        "play-size-imp.css",
+        "[data-test=\"play-button\"] { width: 50px !important; }",
+        &tree,
+    );
+    assert_eq!(o.hosts[&key].style.width.as_deref(), Some("50px"));
+}

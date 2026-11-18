@@ -4440,6 +4440,15 @@ const TIDAL_SIDEBAR_WIDTH: f32 = 240.0;
 /// `0px` while the queue is closed, which the cotton candy singles'
 /// collection grid, `calc(100.2% - var(--playQueueWidth) * .85)`, shows
 /// 1474.9 of 1472 points wide in TIDAL's collection capture).
+/// The size TIDAL 2.47.0's own script writes inline on an icon button
+/// that is not a circle (`button._notCircleIcon_dad7d82`, `style: {height,
+/// width}` from its size, 40 by default): a theme's ordinary width or
+/// height loses there, an `!important` one wins. Captured 40 by 40 on song
+/// rows and shortcut tiles.
+const ICON_BUTTON_SIZE: &str = "height: 40px; width: 40px;";
+/// The same in a search result's or the queue's hover controls (captured
+/// 16 by 16 there).
+const SMALL_ICON_BUTTON_SIZE: &str = "height: 16px; width: 16px;";
 const PLAY_QUEUE_WIDTH: f32 = crate::ui::theme_layout::QUEUE_WRAPPER_WIDTH;
 
 /// The sidebar; `docked_view`: the docked now-playing view is open, which
@@ -5451,6 +5460,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             out.push(
                 el(keys::tile_play(i), Some(&keys::tile_item(i)), "button")
                     .class("_playButton_19e2b1e _noPadding_9cb3eea _iconButton_4b3ed40 _notCircleIcon_dad7d82")
+                    .attr("style", ICON_BUTTON_SIZE)
                     .test("shortcut-play-button")
                     .attr("aria-label", "Play")
                     .attr("title", "Play")
@@ -7285,6 +7295,7 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
             .class("_noPadding_9cb3eea")
             .class("_iconButton_4b3ed40")
             .class("_notCircleIcon_dad7d82")
+            .attr("style", SMALL_ICON_BUTTON_SIZE)
             .test("play-button")
             .attr("aria-label", "Play")
             .attr("title", "Play")
@@ -8159,6 +8170,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
         out.push(
             el(cell("play"), Some(&overlay), "button")
                 .class("_playButton_4942431 _noPadding_9cb3eea _iconButton_4b3ed40 _notCircleIcon_dad7d82")
+                .attr("style", ICON_BUTTON_SIZE)
                 .test("play-button")
                 .attr("data-type", "button__play")
                 .attr("aria-label", "Play")
@@ -8208,6 +8220,7 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
         out.push(
             el(cell("image-play"), Some(&overlay), "button")
                 .class("_playButton_4942431 _invisiblePlayButton_53eb685 _noPadding_9cb3eea _iconButton_4b3ed40 _notCircleIcon_dad7d82")
+                .attr("style", ICON_BUTTON_SIZE)
                 .test("play-button")
                 .attr("data-type", "button__play")
                 .attr("aria-label", "Play")
@@ -9692,6 +9705,7 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
         out.push(
             el(part("play"), Some(&part("hover-stack")), "button")
                 .class("_noPadding_9cb3eea _iconButton_4b3ed40 _notCircleIcon_dad7d82")
+                .attr("style", SMALL_ICON_BUTTON_SIZE)
                 .test("play-button")
                 .attr("aria-label", "Play")
                 .attr("title", "Play")
