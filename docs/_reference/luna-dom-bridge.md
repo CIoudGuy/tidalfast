@@ -1388,9 +1388,21 @@ once the taskbar is clicked).
   (`div.tidal-ui__h-stack`) > `shelf-title-stack:<i>` (`div.tidal-ui__v-stack`)
   > `shelf-title:<i>` (`h2.wave-text-subheadline-bold[data-wave-color=textDefault]`
   with TIDAL's own title, "Related Artists", "More Albums by ..."), and
-  `shelf-buttons:<i>` (`div._arrowsContainer_6d3c121`) > `shelf-view-all-spacer:<i>`
-  (`div.tidal-ui__spacer`) > `shelf-view-all:<i>`; no Previous and Next
-  there. The heading draws the app's words until a plugin changes them.
+  `shelf-buttons:<i>` (`div._arrowsContainer_6d3c121`, there even when
+  empty) > `shelf-previous:<i>` and `shelf-next:<i>` where the app draws
+  them, and `shelf-view-all-spacer:<i>` (`div.tidal-ui__spacer`) >
+  `shelf-view-all:<i>`. The `h2` is a block from the row's start to the
+  arrows, as TIDAL's. The heading draws the app's words until a plugin
+  changes them. On Explore and the pages it opens, TIDAL 2.47.0's pages of
+  modules, every shelf has that header as the page's child before
+  `shelf-wrap:<i>` (a promotions row's wrap is `div.FEATURED_PROMOTIONS
+  [data-test=occluded-module]`), the header of a module that is not a
+  shelf (Genres over its pills, a song table's title) is `module-header:<i>`
+  with the same parts as `module-header:<i>:row`, `:title-stack`, `:title`,
+  `:buttons`, `:view-all-spacer`, `:view-all`, `:view-all-label`, and the
+  page's children run in the order shown. Explore's icon links are
+  `a[data-test=page-link-<title>]` (`page-link-New`), their words in
+  `span._text_d2b2b39`.
 - `list:<l>:album-col` and `list:<l>:added-col` (with their `:label`) where
   the list shows those columns (TIDAL's ids for them are not known, so
   they carry none); `page-release-date` has the box of its words.

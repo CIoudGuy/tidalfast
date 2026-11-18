@@ -5524,9 +5524,10 @@ fn section_header_parts(
             }
         }
     }
-    if shelf.is_some() {
+    // The header's anchors (a shelf's, or another module's), while Luna is on.
+    if super::plugin_dom::on() {
         let r = super::plugin_dom::rect;
-        super::plugin_dom::shelf_header(crate::luna::dom_anchors::ShelfHeader {
+        let header = crate::luna::dom_anchors::ShelfHeader {
             rect: r(full),
             title: title.to_string(),
             title_rect: r(title_rect),
@@ -5534,7 +5535,12 @@ fn section_header_parts(
             next: buttons[1].map(|(b, e)| (r(b), e)),
             view_all: view_all.map(|(label, link)| (label, r(link))),
             page_module: None,
-        });
+        };
+        if shelf.is_some() {
+            super::plugin_dom::shelf_header(header);
+        } else {
+            super::plugin_dom::section_header(header);
+        }
     }
     (pressed, more_clicked)
 }

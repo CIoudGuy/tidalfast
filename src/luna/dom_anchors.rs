@@ -13,6 +13,7 @@
 //! around them. `docs/_reference/luna-dom-bridge.md` lists every anchor.
 
 use super::dom::{HostNode, HostTree, Rect};
+use std::collections::HashMap;
 
 /// Stable host keys.
 pub mod keys {
@@ -880,6 +881,16 @@ pub mod keys {
     pub fn shelf_view_all_spacer(index: usize) -> String {
         format!("shelf-view-all-spacer:{index}")
     }
+    /// The header of a page module that is not a shelf (Explore's Genres
+    /// over its pills, a song table's title): `module-header:<index>`,
+    /// its parts `module-header:<index>:<part>` (`title` the `h2`,
+    /// `view-all` the link, `view-all-label` its words).
+    pub fn module_header(index: usize) -> String {
+        format!("module-header:{index}")
+    }
+    pub fn module_header_part(index: usize, part: &str) -> String {
+        format!("module-header:{index}:{part}")
+    }
     /// The artist page's header, behind which the portrait is painted.
     pub const PAGE_ARTIST_HEADER: &str = "page-artist-header";
     /// TIDAL 2.47.0's boxes in it: `_headerContainer_d8ee9b4` round the
@@ -1572,6 +1583,12 @@ fn page_module(key: &str, parent: &str, kind: &'static str) -> HostNode {
         .attr("data-type", "module")
 }
 
+/// A page of TIDAL's page modules (Explore and the pages it links to),
+/// whose modules' headers are TIDAL's `div._headers_` before each module.
+fn is_modules_page(page: &Page) -> bool {
+    matches!(page.page_id.as_deref(), Some("explore" | "view"))
+}
+
 /// TIDAL 2.47.0's header container's top padding above the header box.
 const HEADER_PAD_TOP: f32 = 24.0;
 
@@ -1659,7 +1676,7 @@ fn shelf_header_nodes(
     header: &ShelfHeader,
 ) {
     if let Some(words) = &header.page_module {
-        page_module_header_nodes(out, i, wrap, words, header);
+        page_module_header_nodes(out, &ModuleHeaderKeys::shelf(i), wrap, words, header);
         return;
     }
     let key = keys::shelf_header(i);
@@ -1730,74 +1747,150 @@ fn shelf_header_nodes(
     }
 }
 
-/// A page module's header as TIDAL 2.46.0's album page has it (captured):
-/// `div._defaultStyles_a1b9da9._headers_44301eb > div.tidal-ui__h-stack >
-/// div.tidal-ui__v-stack > h2.wave-text-subheadline-bold` with TIDAL's own
-/// title, then `div.tidal-ui__h-stack._arrowsContainer_6d3c121 >
-/// div.tidal-ui__spacer > a._viewAllButton_4b4f90c[data-test=view-all-link]
-/// > span` (no Previous and Next there).
+/// The keys of a page module's header's parts: a shelf's
+/// (`shelf-header:<index>`, ...) or another module's
+/// (`module-header:<index>`, ...).
+struct ModuleHeaderKeys {
+    header: String,
+    row: String,
+    stack: String,
+    title: String,
+    buttons: String,
+    previous: String,
+    next: String,
+    spacer: String,
+    view_all: String,
+    view_all_label: String,
+}
+
+impl ModuleHeaderKeys {
+    fn shelf(i: usize) -> Self {
+        Self {
+            header: keys::shelf_header(i),
+            row: keys::shelf_header_row(i),
+            stack: keys::shelf_title_stack(i),
+            title: keys::shelf_title(i),
+            buttons: keys::shelf_buttons(i),
+            previous: keys::shelf_previous(i),
+            next: keys::shelf_next(i),
+            spacer: keys::shelf_view_all_spacer(i),
+            view_all: keys::shelf_view_all(i),
+            view_all_label: keys::shelf_view_all_label(i),
+        }
+    }
+
+    fn section(i: usize) -> Self {
+        let part = |name: &str| keys::module_header_part(i, name);
+        Self {
+            header: keys::module_header(i),
+            row: part("row"),
+            stack: part("title-stack"),
+            title: part("title"),
+            buttons: part("buttons"),
+            previous: part("previous"),
+            next: part("next"),
+            spacer: part("view-all-spacer"),
+            view_all: part("view-all"),
+            view_all_label: part("view-all-label"),
+        }
+    }
+}
+
+/// A page module's header as TIDAL has it (2.46.0's album page and 2.47.0's
+/// Explore, captured): `div._defaultStyles_a1b9da9._headers_44301eb >
+/// div.tidal-ui__h-stack > div.tidal-ui__v-stack >
+/// h2.wave-text-subheadline-bold` with the title (a block as wide as its
+/// stack), then `div.tidal-ui__h-stack._arrowsContainer_6d3c121` (there,
+/// empty, when the module has neither arrows nor View all) holding the
+/// app's Previous and Next, where drawn, and `div.tidal-ui__spacer >
+/// a._viewAllButton_4b4f90c[data-test=view-all-link] > span`.
 fn page_module_header_nodes(
     out: &mut Vec<HostNode>,
-    i: usize,
-    wrap: &str,
+    k: &ModuleHeaderKeys,
+    parent: &str,
     words: &str,
     header: &ShelfHeader,
 ) {
-    let key = keys::shelf_header(i);
     out.push(
-        el(key.clone(), Some(wrap), "div")
+        el(k.header.clone(), Some(parent), "div")
             .class("_defaultStyles_a1b9da9 _headers_44301eb")
             .at(header.rect),
     );
-    let row = keys::shelf_header_row(i);
     out.push(
-        el(row.clone(), Some(&key), "div")
+        el(k.row.clone(), Some(&k.header), "div")
             .class("tidal-ui__h-stack css-1cjsosq")
             .at(header.rect),
     );
-    let stack = keys::shelf_title_stack(i);
+    let arrows = [header.previous, header.next]
+        .iter()
+        .filter_map(|b| b.and_then(|(r, _)| r))
+        .chain(header.view_all.as_ref().and_then(|(_, r)| *r))
+        .reduce(union);
+    // The title's stack runs from the row's start to the arrows' box.
+    let stack = header.rect.map(|[x, y, w, h]| {
+        let end = arrows.map_or(x + w, |a| a[0].max(x));
+        [x, y, end - x, h]
+    });
     out.push(
-        el(stack.clone(), Some(&row), "div")
+        el(k.stack.clone(), Some(&k.row), "div")
             .class("tidal-ui__v-stack css-1716k3v")
-            .at(header.title_rect),
+            .at(stack),
     );
     out.push(
-        el(keys::shelf_title(i), Some(&stack), "h2")
+        el(k.title.clone(), Some(&k.stack), "h2")
             .class("wave-text-subheadline-bold")
             .attr("data-wave-color", "textDefault")
             .attr("style", "font-weight: 600;")
             .text(words)
-            .at(header.title_rect),
+            .at(stack),
     );
+    out.push(
+        el(k.buttons.clone(), Some(&k.row), "div")
+            .class("tidal-ui__h-stack css-6p5vpy _arrowsContainer_6d3c121")
+            .at(arrows),
+    );
+    for (button, part, title) in [
+        (header.previous, &k.previous, "Previous"),
+        (header.next, &k.next, "Next"),
+    ] {
+        let Some((rect, enabled)) = button else {
+            continue;
+        };
+        let mut node = el(part.clone(), Some(&k.buttons), "button")
+            .class("tidal-ui__button _scrollingButton_6c853a9")
+            .attr("title", title)
+            .attr("type", "button")
+            .at(rect);
+        if !enabled {
+            node = node.attr("disabled", "");
+        }
+        out.push(node);
+        out.push(
+            el(format!("{part}:icon"), Some(part), "svg")
+                .class("_icon_77f3f89 _scrollingIcon_9649996")
+                .at(rect
+                    .map(|[x, y, w, h]| [x + (w - 16.0) / 2.0, y + (h - 16.0) / 2.0, 16.0, 16.0])),
+        );
+    }
     let Some((label, rect)) = &header.view_all else {
         return;
     };
     out.push(
-        el(keys::shelf_buttons(i), Some(&row), "div")
-            .class("tidal-ui__h-stack css-6p5vpy _arrowsContainer_6d3c121")
-            .at(*rect),
-    );
-    let spacer = keys::shelf_view_all_spacer(i);
-    out.push(
-        el(spacer.clone(), Some(&keys::shelf_buttons(i)), "div")
+        el(k.spacer.clone(), Some(&k.buttons), "div")
             .class("tidal-ui__spacer css-1athhm5")
             .at(*rect),
     );
     out.push(
-        el(keys::shelf_view_all(i), Some(&spacer), "a")
+        el(k.view_all.clone(), Some(&k.spacer), "a")
             .class("_viewAllButton_4b4f90c")
             .test("view-all-link")
             .at(*rect),
     );
     out.push(
-        el(
-            keys::shelf_view_all_label(i),
-            Some(&keys::shelf_view_all(i)),
-            "span",
-        )
-        .class("_marketText_1lyag_1 _semibold20_1lyag_246 _text20_1lyag_291")
-        .text(label.clone())
-        .at(*rect),
+        el(k.view_all_label.clone(), Some(&k.view_all), "span")
+            .class("_marketText_1lyag_1 _semibold20_1lyag_246 _text20_1lyag_291")
+            .text(label.clone())
+            .at(*rect),
     );
 }
 
@@ -2556,6 +2649,9 @@ pub struct Page {
     /// Explore's icon links (`PAGE_LINKS`): each link's box, its words'
     /// and its title (TIDAL's `data-test=page-link-<title>`).
     pub page_links: Vec<(Option<Rect>, Option<Rect>, String)>,
+    /// The headers of the page's modules that are not shelves (Explore's
+    /// Genres over its pills, a song table's title), in drawing order.
+    pub section_headers: Vec<ShelfHeader>,
     /// Explore's rows of pills (genres, moods, decades): each row's box.
     pub cloud_rows: Vec<Option<Rect>>,
     /// The pills of those rows: the row each sits in and its box.
@@ -3469,6 +3565,51 @@ pub fn keep_under_now_playing(frame: &mut Frame, last: Option<&Frame>) {
     }
 }
 
+/// Puts the children of `parent` among `out[from..]` in the order of their
+/// places on the page, top to bottom: each child's place is the top of the
+/// highest box in it; one with no box keeps the place of the child before
+/// it. The children move up to where the first of them was, before all
+/// that they hold.
+fn order_by_place(out: &mut Vec<HostNode>, from: usize, parent: &str) {
+    let mut top: HashMap<&str, f32> = HashMap::new();
+    for n in out[from..].iter().rev() {
+        let mut y = top.get(n.key.as_str()).copied();
+        if let Some(r) = n.rect {
+            y = Some(y.map_or(r[1], |t| t.min(r[1])));
+        }
+        if let (Some(y), Some(p)) = (y, n.parent.as_deref()) {
+            top.entry(p).and_modify(|t| *t = t.min(y)).or_insert(y);
+        }
+        if let Some(y) = y {
+            top.insert(n.key.as_str(), y);
+        }
+    }
+    let at: Vec<usize> = (from..out.len())
+        .filter(|&i| out[i].parent.as_deref() == Some(parent))
+        .collect();
+    let Some(&first) = at.first() else {
+        return;
+    };
+    let mut place = f32::MIN;
+    let mut order: Vec<(f32, usize)> = at
+        .iter()
+        .map(|&i| {
+            place = top.get(out[i].key.as_str()).copied().unwrap_or(place);
+            (place, i)
+        })
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if order.iter().map(|o| o.1).eq(at.iter().copied()) {
+        return;
+    }
+    let mut moved: HashMap<usize, HostNode> = HashMap::new();
+    for &i in at.iter().rev() {
+        moved.insert(i, out.remove(i));
+    }
+    let children: Vec<HostNode> = order.iter().filter_map(|(_, i)| moved.remove(i)).collect();
+    out.splice(first..first, children);
+}
+
 /// Takes the boxes off `nodes` (anchors kept under the now-playing view).
 fn unboxed(nodes: &mut [HostNode]) {
     for n in nodes {
@@ -3525,6 +3666,11 @@ pub fn build(frame: &Frame) -> HostTree {
         } else {
             track_list(&mut out, list_parent, list, container);
         }
+    }
+    // A page of TIDAL's modules has them in the order it shows them
+    // (Explore, captured: its title, then each module's header and module).
+    if frame.page.as_ref().is_some_and(is_modules_page) {
+        order_by_place(&mut out, page_start, keys::PAGE);
     }
     if frame.under_now_playing {
         unboxed(&mut out[page_start..]);
@@ -4973,22 +5119,47 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             "_cardContainer_8d57d95"
         }
     };
+    let modules_page = is_modules_page(page);
     for (i, rect) in page.shelves.iter().enumerate() {
         let wrap = format!("shelf-wrap:{i}");
         let module = page.shelf_modules.get(i).filter(|m| !m.is_empty());
         let header = page.shelf_headers.get(i).and_then(Option::as_ref);
-        let span = match (header.and_then(|h| h.rect), *rect) {
-            (Some(h), Some(r)) => Some(union(h, r)),
-            (h, r) => r.or(h),
-        };
         let wrap_parent = if artist { keys::ARTIST_MODULES } else { PAGE };
-        out.push(el(wrap.clone(), Some(wrap_parent), "div").at(span));
-        if let Some(header) = header {
-            shelf_header_nodes(out, i, &wrap, module.map(String::as_str), header);
-        }
         // A row of promotions is TIDAL 2.47.0's `section[data-test=
         // occluded-hscroll]`, not a row of cards.
         let promos = page.promos.iter().any(|p| p.shelf == Some(i));
+        if modules_page {
+            // A page of TIDAL's modules (Explore, captured): the module's
+            // header is the page's child before the module, the module
+            // (`div.FEATURED_PROMOTIONS[data-test=occluded-module]` round
+            // promotions) holds the row alone.
+            if let Some(header) = header {
+                let words = header.page_module.as_deref().unwrap_or(&header.title);
+                page_module_header_nodes(
+                    out,
+                    &ModuleHeaderKeys::shelf(i),
+                    wrap_parent,
+                    words,
+                    header,
+                );
+            }
+            let node = if promos {
+                page_module(&wrap, wrap_parent, "FEATURED_PROMOTIONS")
+                    .class("_FEATURED_PROMOTIONS_27fbcd2")
+            } else {
+                el(wrap.clone(), Some(wrap_parent), "div")
+            };
+            out.push(node.at(*rect));
+        } else {
+            let span = match (header.and_then(|h| h.rect), *rect) {
+                (Some(h), Some(r)) => Some(union(h, r)),
+                (h, r) => r.or(h),
+            };
+            out.push(el(wrap.clone(), Some(wrap_parent), "div").at(span));
+            if let Some(header) = header {
+                shelf_header_nodes(out, i, &wrap, module.map(String::as_str), header);
+            }
+        }
         let mut row = if promos {
             el(keys::shelf(i), Some(&wrap), "section")
                 .class("tidal-ui__occlusion tidal-ui__hscroll _occlusion_de6b9d3")
@@ -5264,6 +5435,19 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     } else {
         cloud_nodes(out, page);
         page_link_nodes(out, page);
+    }
+    // The headers of the modules that are not shelves (Explore's Genres,
+    // Moods & Activities and Decades over their pills).
+    if is_modules_page(page) {
+        for (i, header) in page.section_headers.iter().enumerate() {
+            page_module_header_nodes(
+                out,
+                &ModuleHeaderKeys::section(i),
+                PAGE,
+                &header.title,
+                header,
+            );
+        }
     }
     let has_data = page.data.is_some() || page.meta.is_some() || page.hero.is_some();
     let header_title = header_title_markup(page.page_id.as_deref()).filter(|_| has_data);
@@ -11923,6 +12107,79 @@ mod tests {
         assert_eq!(
             find(&tree, &keys::page_link_text(1)).text.as_deref(),
             Some("Clean Content")
+        );
+    }
+
+    /// On Explore (TIDAL 2.47.0, captured) a shelf's header is the page's
+    /// `div._headers_44301eb` before its module, the Featured row's module
+    /// `div.FEATURED_PROMOTIONS[data-test=occluded-module]` round the row
+    /// alone, and the page's children run in the order shown; the app's
+    /// Previous and Next sit in the header's `div._arrowsContainer_`.
+    #[test]
+    fn explores_shelves_are_headed_as_tidals_modules() {
+        let mut frame = sample_frame();
+        frame.lists.clear();
+        frame.page = Some(Page {
+            page_id: Some("explore".into()),
+            title: Some("Explore".into()),
+            title_rect: Some([288.0, 80.0, 97.0, 32.0]),
+            shelves: vec![Some([288.0, 178.0, 1264.0, 254.0])],
+            shelf_headers: vec![Some(ShelfHeader {
+                rect: Some([288.0, 136.0, 1264.0, 26.0]),
+                title: "Featured".into(),
+                title_rect: Some([288.0, 136.0, 80.0, 26.0]),
+                previous: Some((Some([1494.0, 137.0, 24.0, 24.0]), false)),
+                next: Some((Some([1528.0, 137.0, 24.0, 24.0]), true)),
+                ..ShelfHeader::default()
+            })],
+            shelf_modules: vec![String::new()],
+            promos: vec![PromoCard {
+                shelf: Some(0),
+                rect: Some([288.0, 178.0, 300.0, 254.0]),
+                ..PromoCard::default()
+            }],
+            ..Page::default()
+        });
+        let tree = build(&frame);
+        let children: Vec<&str> = tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent.as_deref() == Some(keys::PAGE))
+            .map(|n| n.key.as_str())
+            .collect();
+        assert_eq!(
+            children,
+            [keys::PAGE_TITLE_BOX, "shelf-header:0", "shelf-wrap:0"]
+        );
+        let header = find(&tree, &keys::shelf_header(0));
+        assert_eq!(
+            attr(header, "class"),
+            Some("_defaultStyles_a1b9da9 _headers_44301eb")
+        );
+        let title = find(&tree, &keys::shelf_title(0));
+        assert_eq!(title.text.as_deref(), Some("Featured"));
+        // The title is a block from the row's start to the arrows.
+        assert_eq!(title.rect, Some([288.0, 136.0, 1206.0, 26.0]));
+        let wrap = find(&tree, "shelf-wrap:0");
+        assert_eq!(attr(wrap, "data-test"), Some("occluded-module"));
+        assert!(attr(wrap, "class").is_some_and(|c| c.contains("FEATURED_PROMOTIONS")));
+        assert_eq!(
+            find(&tree, &keys::shelf(0)).parent.as_deref(),
+            Some("shelf-wrap:0")
+        );
+        for key in [keys::shelf_previous(0), keys::shelf_next(0)] {
+            assert_eq!(
+                find(&tree, &key).parent.as_deref(),
+                Some(keys::shelf_buttons(0).as_str())
+            );
+        }
+        assert_eq!(
+            attr(find(&tree, &keys::shelf_previous(0)), "disabled"),
+            Some("")
+        );
+        assert!(
+            attr(find(&tree, &keys::shelf_buttons(0)), "class")
+                .is_some_and(|c| c.contains("_arrowsContainer_6d3c121"))
         );
     }
 }

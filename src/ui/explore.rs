@@ -795,4 +795,115 @@ mod tests {
         );
         assert!(drawn.is_some());
     }
+
+    /// Explore's headers over its pills are TIDAL 2.47.0's (captured): the
+    /// page's `div._headers_44301eb` before the `PAGE_LINKS_CLOUD` module,
+    /// `h2.wave-text-subheadline-bold` with the title and View all in
+    /// `div._arrowsContainer_ > div.tidal-ui__spacer >
+    /// a[data-test=view-all-link] > span`, at the boxes drawn. They had no
+    /// element, so the words "Genres" and "View all" had none.
+    #[test]
+    fn explores_pill_headers_are_tidals_module_headers() {
+        use crate::luna::dom::DomOverlay;
+        use crate::luna::dom_anchors::keys;
+        let root =
+            std::env::temp_dir().join(format!("tidalfast-explore-heads-{}", std::process::id()));
+        let app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        }));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::plugin_dom::test_page_frame_for(&page());
+            heading(ui, &app, "Explore");
+            widgets::section_header_link(ui, &app.palette, "Genres", Some("View all"));
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+            crate::ui::plugin_dom::cloud_row(row);
+            crate::ui::plugin_dom::end_frame(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let tree = crate::ui::plugin_dom::test_sent_tree().expect("a tree");
+        crate::ui::plugin_dom::test_overlay(None);
+        let _ = std::fs::remove_dir_all(&root);
+        let drawn = |words: &str| {
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == words => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{words} drawn"))
+        };
+        let node = |key: &str| {
+            tree.nodes
+                .iter()
+                .find(|n| n.key == key)
+                .unwrap_or_else(|| panic!("{key}"))
+        };
+        let class = |key: &str| {
+            node(key)
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "class")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let head = keys::module_header(0);
+        let part = |name: &str| keys::module_header_part(0, name);
+        assert!(class(&head).contains("_headers_44301eb"));
+        assert_eq!(node(&head).parent.as_deref(), Some(keys::PAGE));
+        let title = node(&part("title"));
+        assert_eq!(
+            (title.tag.as_ref(), title.text.as_deref()),
+            ("h2", Some("Genres"))
+        );
+        assert!(class(&part("title")).contains("wave-text-subheadline-bold"));
+        assert!(class(&part("buttons")).contains("_arrowsContainer_6d3c121"));
+        assert_eq!(
+            node(&part("view-all-label")).text.as_deref(),
+            Some("View all")
+        );
+        // The words sit in their elements' boxes.
+        for (words, key) in [("Genres", part("title")), ("View all", part("view-all"))] {
+            let [x, y, w, h] = node(&key).rect.expect("a box");
+            let at = drawn(words).center();
+            assert!(
+                (x..=x + w).contains(&at.x) && (y..=y + h).contains(&at.y),
+                "{words} in {key}"
+            );
+        }
+        // The page's children in TIDAL's order: the title, the header, the
+        // pills' module.
+        let children: Vec<&str> = tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent.as_deref() == Some(keys::PAGE))
+            .map(|n| n.key.as_str())
+            .collect();
+        assert_eq!(
+            children,
+            [
+                keys::PAGE_TITLE_BOX,
+                head.as_str(),
+                keys::cloud_module(0).as_str()
+            ]
+        );
+    }
 }

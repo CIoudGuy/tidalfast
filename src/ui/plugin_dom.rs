@@ -4633,6 +4633,17 @@ pub fn shelf_header(mut header: dom_anchors::ShelfHeader) {
     });
 }
 
+/// The header of a module that is not a shelf, as drawn (Explore's Genres
+/// over its pills): on a page of TIDAL's modules it is that module's
+/// `div._headers_`.
+pub fn section_header(header: dom_anchors::ShelfHeader) {
+    note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.section_headers.push(header);
+        }
+    });
+}
+
 /// The shelf about to be drawn is a module of TIDAL's page (an album's),
 /// `words` being TIDAL's own title for it: its header has that module's
 /// markup and words ([`dom_anchors::ShelfHeader::page_module`]); the words
