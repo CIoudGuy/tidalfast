@@ -4192,9 +4192,10 @@ R.done = true;
     assert_eq!(r["resets2"], json!(0), "{r}");
     // A sibling rule: the siblings are matched again, not the page.
     assert_eq!(r["resets3"], json!(0), "{r}");
+    // Unset, `font-style` reads its initial value, as Chromium's.
     assert_eq!(
         r["italic"],
-        json!(["", "italic", "italic", "italic"]),
+        json!(["normal", "italic", "italic", "italic"]),
         "{r}"
     );
     finish(luna, dir);

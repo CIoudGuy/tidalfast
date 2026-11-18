@@ -297,3 +297,31 @@ go();
     assert_eq!(r["color"], json!("rgb(4, 5, 6)"), "{r}");
     finish(luna, dir);
 }
+
+/// A computed style answers a property nothing sets as Chromium does (each
+/// value measured in Chrome 157 on the same page): its initial value
+/// (`backgroundImage` "none", also under `background: <colour>`), and for an
+/// inherited one what the parent has. They read "" (uwu-ifier tells an
+/// element without a picture by "none").
+#[test]
+fn a_computed_style_reads_what_nothing_sets_as_chromium_does() {
+    let (luna, _host, dir) = start(
+        r##"
+const pe = document.createElement("div");
+pe.style.cssText = "letter-spacing: 2px; text-transform: uppercase; background: rgb(1, 2, 3)";
+const ce = document.createElement("span");
+pe.append(ce);
+document.body.append(pe);
+const p = getComputedStyle(pe), c = getComputedStyle(ce);
+Object.assign(R, { pBg: p.backgroundImage, cBg: c.backgroundImage, cBgDash: c.getPropertyValue("background-image"), cLs: c.letterSpacing, cTt: c.textTransform, cShadow: c.boxShadow, cFilter: c.filter, cMask: c.maskImage, cAnim: c.animationName, pFs: p.fontStyle, cRad: c.borderTopLeftRadius, cList: c.listStyleType, cPe: c.pointerEvents, cWs: c.whiteSpaceCollapse, cTs: c.textShadow, cClip: c.clipPath });
+R.done = true;
+"##,
+    );
+    let r = results_until(&luna, &dir, 30, |r| r["done"] == json!(true));
+    // Chrome 157, measured on the same page.
+    let chrome = json!({"pBg":"none","cBg":"none","cBgDash":"none","cLs":"2px","cTt":"uppercase","cShadow":"none","cFilter":"none","cMask":"none","cAnim":"none","pFs":"normal","cRad":"0px","cList":"disc","cPe":"auto","cWs":"collapse","cTs":"none","cClip":"none"});
+    for (k, v) in chrome.as_object().unwrap() {
+        assert_eq!(&r[k], v, "{k}: {r}");
+    }
+    finish(luna, dir);
+}

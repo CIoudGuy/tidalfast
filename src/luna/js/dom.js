@@ -1464,6 +1464,70 @@
 		if (m === undefined || m.tok !== q.tok || fresh.size !== 0 || q.sum !== domGen + structGen + styleGen + hoverGen || q.w !== g.innerWidth || q.h !== g.innerHeight || q.scheme !== D.colorScheme || q.rm !== !!D.reducedMotion) return null;
 		return m.res.base;
 	};
+	// What Chromium's computed style reads for a property no rule, inline
+	// style or other part of the cascade gives the element (each measured
+	// on plain elements in Chrome 157, the same for every kind): its initial
+	// value, and for an inherited property the parent's, up to the initial
+	// value at the root. Such a property read "" (uwu-ifier tests
+	// `backgroundImage` against "none", as Chromium answers). A shorthand
+	// that holds the property without writing it out (`background`,
+	// `font`, `border-radius`) leaves it "" as before: what it says is not
+	// worked out here.
+	const tableOf = (s) =>
+		new Map(
+			s.split("|").map((x) => {
+				const i = x.indexOf(":");
+				return [x.slice(0, i), x.slice(i + 1)];
+			}),
+		);
+	const INITIAL = tableOf("-webkit-border-image:none|-webkit-box-align:stretch|-webkit-box-decoration-break:slice|-webkit-box-direction:normal|-webkit-box-flex:0|-webkit-box-ordinal-group:1|-webkit-box-orient:horizontal|-webkit-box-pack:start|-webkit-box-reflect:none|-webkit-line-clamp:none|-webkit-mask-box-image:none|-webkit-mask-box-image-outset:0|-webkit-mask-box-image-repeat:stretch|-webkit-mask-box-image-slice:0 fill|-webkit-mask-box-image-source:none|-webkit-mask-box-image-width:auto|-webkit-mask-position-x:0%|-webkit-mask-position-y:0%|-webkit-user-drag:auto|align-content:normal|align-items:normal|align-self:auto|alignment-baseline:auto|anchor-name:none|anchor-scope:none|animation-composition:replace|animation-delay:0s|animation-direction:normal|animation-duration:0s|animation-fill-mode:none|animation-iteration-count:1|animation-name:none|animation-play-state:running|animation-range-end:normal|animation-range-start:normal|animation-timeline:auto|animation-timing-function:ease|app-region:none|aspect-ratio:auto|backdrop-filter:none|backface-visibility:visible|background-attachment:scroll|background-blend-mode:normal|background-clip:border-box|background-image:none|background-origin:padding-box|background-position:0% 0%|background-repeat:repeat|background-size:auto|baseline-shift:0px|baseline-source:auto|border-bottom-left-radius:0px|border-bottom-right-radius:0px|border-end-end-radius:0px|border-end-start-radius:0px|border-image-outset:0|border-image-repeat:stretch|border-image-slice:100%|border-image-source:none|border-image-width:1|border-start-end-radius:0px|border-start-start-radius:0px|border-top-left-radius:0px|border-top-right-radius:0px|box-decoration-break:slice|box-shadow:none|break-after:auto|break-before:auto|break-inside:auto|buffered-rendering:auto|clear:none|clip:auto|clip-path:none|column-count:auto|column-fill:balance|column-gap:normal|column-rule-style:none|column-rule-width:3px|column-span:none|column-width:auto|contain:none|contain-intrinsic-block-size:none|contain-intrinsic-height:none|contain-intrinsic-inline-size:none|contain-intrinsic-size:none|contain-intrinsic-width:none|container-name:none|container-type:normal|content:normal|content-visibility:visible|counter-increment:none|counter-reset:none|counter-set:none|cx:0px|cy:0px|d:none|field-sizing:fixed|filter:none|flex-basis:auto|flex-direction:row|flex-grow:0|flex-shrink:1|flex-wrap:nowrap|float:none|flood-color:rgb(0, 0, 0)|flood-opacity:1|grid-auto-columns:auto|grid-auto-flow:row|grid-auto-rows:auto|grid-column-end:auto|grid-column-start:auto|grid-row-end:auto|grid-row-start:auto|grid-template-areas:none|grid-template-columns:none|grid-template-rows:none|initial-letter:normal|interpolate-size:numeric-only|isolation:auto|justify-content:normal|justify-items:normal|justify-self:auto|lighting-color:rgb(255, 255, 255)|margin-inline-end:0px|margin-inline-start:0px|margin-left:0px|margin-right:0px|mask-clip:border-box|mask-composite:add|mask-image:none|mask-mode:match-source|mask-origin:border-box|mask-position:0% 0%|mask-repeat:repeat|mask-size:auto|mask-type:luminance|max-block-size:none|max-height:none|max-inline-size:none|max-width:none|mix-blend-mode:normal|object-fit:fill|object-position:50% 50%|object-view-box:none|offset-anchor:auto|offset-distance:0px|offset-path:none|offset-position:normal|offset-rotate:auto 0deg|order:0|outline-offset:0px|outline-style:none|outline-width:3px|overflow-anchor:auto|overlay:none|overscroll-behavior-block:auto|overscroll-behavior-inline:auto|overscroll-behavior-x:auto|overscroll-behavior-y:auto|perspective:none|position-anchor:normal|position-area:none|position-try-fallbacks:none|position-try-order:normal|position-visibility:anchor-visible|r:0px|reading-flow:normal|reading-order:0|resize:none|rotate:none|row-gap:normal|rx:auto|ry:auto|scale:none|scroll-behavior:auto|scroll-margin-block-end:0px|scroll-margin-block-start:0px|scroll-margin-bottom:0px|scroll-margin-inline-end:0px|scroll-margin-inline-start:0px|scroll-margin-left:0px|scroll-margin-right:0px|scroll-margin-top:0px|scroll-padding-block-end:auto|scroll-padding-block-start:auto|scroll-padding-bottom:auto|scroll-padding-inline-end:auto|scroll-padding-inline-start:auto|scroll-padding-left:auto|scroll-padding-right:auto|scroll-padding-top:auto|scroll-snap-align:none|scroll-snap-stop:normal|scroll-snap-type:none|scroll-timeline-axis:block|scroll-timeline-name:none|scrollbar-color:auto|scrollbar-gutter:auto|scrollbar-width:auto|shape-image-threshold:0|shape-margin:0px|shape-outside:none|stop-color:rgb(0, 0, 0)|stop-opacity:1|table-layout:auto|text-decoration-style:solid|text-decoration-thickness:auto|text-overflow:clip|timeline-scope:none|touch-action:auto|transform-box:view-box|transform-style:flat|transition-behavior:normal|transition-delay:0s|transition-duration:0s|transition-property:all|transition-timing-function:ease|translate:none|user-select:auto|vector-effect:none|vertical-align:baseline|view-timeline-axis:block|view-timeline-inset:auto|view-timeline-name:none|view-transition-class:none|view-transition-group:normal|view-transition-name:none|will-change:auto|x:0px|y:0px|zoom:1");
+	const INHERITED_INITIAL = tableOf("-webkit-border-horizontal-spacing:0px|-webkit-border-vertical-spacing:0px|-webkit-font-smoothing:auto|-webkit-line-break:auto|-webkit-locale:auto|-webkit-rtl-ordering:logical|-webkit-ruby-position:before|-webkit-tap-highlight-color:rgba(0, 0, 0, 0.18)|-webkit-text-combine:none|-webkit-text-orientation:vertical-right|-webkit-text-security:none|-webkit-text-stroke-width:0px|-webkit-user-modify:read-only|-webkit-writing-mode:horizontal-tb|accent-color:auto|border-collapse:separate|caption-side:top|clip-rule:nonzero|color-interpolation:srgb|color-interpolation-filters:linearrgb|color-rendering:auto|color-scheme:normal|direction:ltr|dominant-baseline:auto|empty-cells:show|fill:rgb(0, 0, 0)|fill-opacity:1|fill-rule:nonzero|font-feature-settings:normal|font-kerning:auto|font-language-override:normal|font-optical-sizing:auto|font-palette:normal|font-size-adjust:none|font-stretch:100%|font-style:normal|font-synthesis-small-caps:auto|font-synthesis-style:auto|font-synthesis-weight:auto|font-variant-alternates:normal|font-variant-caps:normal|font-variant-east-asian:normal|font-variant-emoji:normal|font-variant-ligatures:normal|font-variant-numeric:normal|font-variant-position:normal|font-variation-settings:normal|forced-color-adjust:auto|hyphenate-character:auto|hyphenate-limit-chars:auto|hyphens:manual|image-orientation:from-image|image-rendering:auto|letter-spacing:normal|line-break:auto|list-style-image:none|list-style-position:outside|list-style-type:disc|marker-end:none|marker-mid:none|marker-start:none|math-depth:0|math-shift:normal|math-style:normal|orphans:2|overflow-wrap:normal|paint-order:normal|pointer-events:auto|print-color-adjust:economy|quotes:auto|ruby-align:space-around|ruby-position:over|shape-rendering:auto|speak:normal|stroke:none|stroke-dasharray:none|stroke-dashoffset:0px|stroke-linecap:butt|stroke-linejoin:miter|stroke-miterlimit:4|stroke-opacity:1|stroke-width:1px|tab-size:8|text-align-last:auto|text-anchor:start|text-autospace:no-autospace|text-combine-upright:none|text-decoration-skip-ink:auto|text-emphasis-position:over|text-emphasis-style:none|text-indent:0px|text-justify:auto|text-orientation:mixed|text-rendering:auto|text-shadow:none|text-size-adjust:auto|text-spacing-trim:normal|text-transform:none|text-underline-offset:auto|text-underline-position:auto|text-wrap-mode:wrap|text-wrap-style:auto|white-space-collapse:collapse|widows:2|word-break:normal|word-spacing:0px|writing-mode:horizontal-tb");
+	// Shorthands not named by a leading part of the property's name, and
+	// leading parts that are properties of their own, not shorthands.
+	const SHORTHAND_OF = new Map([
+		...["border-top-left-radius", "border-top-right-radius", "border-bottom-left-radius", "border-bottom-right-radius", "border-start-start-radius", "border-start-end-radius", "border-end-start-radius", "border-end-end-radius"].map((k) => [k, ["border-radius"]]),
+		["row-gap", ["gap"]],
+		["column-gap", ["gap"]],
+		["align-content", ["place-content"]],
+		["justify-content", ["place-content"]],
+		["align-items", ["place-items"]],
+		["justify-items", ["place-items"]],
+		["align-self", ["place-self"]],
+		["justify-self", ["place-self"]],
+		["white-space-collapse", ["white-space"]],
+		["text-wrap-mode", ["white-space", "text-wrap"]],
+		["column-count", ["columns"]],
+		["column-width", ["columns"]],
+		["grid-row-start", ["grid-area"]],
+		["grid-row-end", ["grid-area"]],
+		["grid-column-start", ["grid-area"]],
+		["grid-column-end", ["grid-area"]],
+		["-webkit-mask-position-x", ["mask", "mask-position"]],
+		["-webkit-mask-position-y", ["mask", "mask-position"]],
+		["-webkit-border-horizontal-spacing", ["border-spacing"]],
+		["-webkit-border-vertical-spacing", ["border-spacing"]],
+	]);
+	const NOT_SHORTHANDS = new Set(["transform", "stroke", "contain", "fill", "color", "position", "text-align", "clip", "overflow", "perspective", "content"]);
+	// Worked out from the `background` shorthand already (css.js).
+	const FROM_SHORTHAND = new Set(["background-image", "background-color"]);
+	const coveredBy = (m, key) => {
+		if (FROM_SHORTHAND.has(key)) return false;
+		for (let i = key.indexOf("-", 1); i > 0; i = key.indexOf("-", i + 1)) {
+			const head = key.slice(0, i);
+			if (m.has(head) && !NOT_SHORTHANDS.has(head)) return true;
+		}
+		return SHORTHAND_OF.get(key)?.some((s) => m.has(s)) ?? false;
+	};
+	const computedRead = (el, m, key) => {
+		const d = m.get(key);
+		if (d !== undefined) return d.value;
+		const initial = INITIAL.get(key);
+		if (initial !== undefined) return coveredBy(m, key) ? "" : initial;
+		const inherited = INHERITED_INITIAL.get(key);
+		if (inherited === undefined || coveredBy(m, key)) return "";
+		const up = D.flatParent?.(el) ?? el.parentNode;
+		return up instanceof Element ? computedRead(up, quickBase(up) ?? D.computedOf(up), key) : inherited;
+	};
 	const computedProto = ComputedStyle.prototype;
 	Object.setPrototypeOf(computedProto, declProto);
 	const fixed = (value) => ({ value, writable: true, configurable: true });
@@ -1473,6 +1537,10 @@
 		_shared: { value: false, configurable: true },
 		_own: fixed(() => {}),
 		_setSilently: fixed(() => {}),
+		getPropertyValue: fixed(function (k) {
+			k = String(k);
+			return computedRead(this[CS_EL], quickBase(this[CS_EL]) ?? this._m, k.startsWith("--") ? k : canonical(k.toLowerCase()));
+		}),
 		setProperty: fixed(function (k) {
 			readOnly("execute 'setProperty'", String(k));
 		}),
@@ -1497,7 +1565,7 @@
 			const key = readKeyOf(name);
 			Object.defineProperty(computedProto, name, {
 				get() {
-					return ((quickBase(this[CS_EL]) ?? this._m).get(key)?.value ?? "");
+					return computedRead(this[CS_EL], quickBase(this[CS_EL]) ?? this._m, key);
 				},
 				set() {
 					readOnly(`set the '${name}' property`, name);
