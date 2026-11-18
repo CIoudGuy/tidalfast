@@ -234,3 +234,52 @@ R.done = true;
     assert!(anim.contains("tw62-blink"), "{after:?}");
     assert!(keyframes.contains_key("tw62-blink"), "{keyframes:?}");
 }
+
+/// A `position: fixed` box inside a plain element appended to `body` is
+/// drawn where Chromium draws it, over the window: the overlay hands it to
+/// the window's level after its element, with what it inherits on the way
+/// (the wrapper's colour). An `absolute` box inside a positioned element
+/// stays where it is. Before, it stayed inside its element, which the UI
+/// does not draw (unpositioned at the window's level): album-editions'
+/// "Versions" button and every fixed box in a plain wrapper never showed.
+#[test]
+fn a_fixed_box_in_a_plain_wrapper_floats_over_the_window() {
+    let (luna, _host, dir) = start(
+        r#"
+const wrap = document.createElement("div");
+wrap.id = "wrap62";
+wrap.style.color = "rgb(1, 2, 3)";
+const inner = document.createElement("div");
+const fixed = document.createElement("div");
+fixed.id = "fixed62";
+fixed.textContent = "Versions";
+fixed.style.cssText = "position: fixed; right: 24px; bottom: 112px;";
+const rel = document.createElement("div");
+rel.style.position = "relative";
+const abs = document.createElement("div");
+abs.id = "abs62";
+abs.style.position = "absolute";
+rel.append(abs);
+inner.append(fixed, rel);
+wrap.append(inner);
+document.body.append(wrap);
+R.done = true;
+"#,
+    );
+    results_until(&luna, &dir, 10, |r| r["done"] == true);
+    let o = overlay_until(&luna, 10, |o| {
+        o.at("", Position::Append)
+            .any(|n| find(n, "wrap62").is_some())
+    });
+    let tops: Vec<VNode> = o.at("", Position::Append).cloned().collect();
+    finish(luna, dir);
+    let wrap = tops.iter().find(|n| find(n, "wrap62").is_some()).unwrap();
+    assert!(find(wrap, "fixed62").is_none(), "{wrap:?}");
+    assert!(find(wrap, "abs62").is_some(), "{wrap:?}");
+    let fixed = tops
+        .iter()
+        .find(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "fixed62"))
+        .unwrap();
+    assert_eq!(fixed.style.position.as_deref(), Some("fixed"));
+    assert_eq!(fixed.style.color.as_deref(), Some("rgb(1, 2, 3)"));
+}

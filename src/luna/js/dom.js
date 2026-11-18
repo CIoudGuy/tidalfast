@@ -4683,6 +4683,8 @@
 		return out;
 	};
 	const NO_TYPES = [];
+	const POSITIONED = /^(fixed|absolute|sticky|relative)$/;
+	const LIFT_INHERITED = ["color", "font-family", "font-size", "font-weight", "font-style", "line-height", "letter-spacing", "text-align", "text-transform", "white-space", "cursor", "visibility"];
 	// The events the pointer fires crossing from one element to another.
 	const CROSSING = /^(mouse|pointer)(over|out|enter|leave)$/;
 	const sameTypes = (a, b) => a === b || (a?.length === b.length && a.every((t, i) => t === b[i]));
@@ -4897,6 +4899,43 @@
 			if (invisibleAt(parent) && (!(el instanceof Element) || ownVisibility(el) === undefined)) return { ...(style ?? {}), visibility: "hidden" };
 			return style;
 		};
+		// The boxes inside an unpositioned element in `body` whose box is
+		// the window's: `position: fixed` (no `transform` or `filter` on the
+		// way), and `absolute` with no positioned element on the way. The UI
+		// draws only positioned elements at the window's level, so these
+		// are taken out and drawn there, after their element, with what
+		// they inherit on the way (album-editions' "Versions" button, fixed
+		// inside a plain host).
+		const liftFixed = (v) => {
+			const out = [];
+			const walk = (node, inh, positionedAbove) => {
+				if (!node.children || String(node.style?.display ?? "").trim() === "none") return;
+				node.children = node.children.filter((c) => {
+					if (c.tag.startsWith("#") || c.tag.startsWith("::")) return true;
+					const st = c.style ?? {};
+					const pos = String(st.position ?? "").trim();
+					if (pos === "fixed" || (pos === "absolute" && !positionedAbove)) {
+						const add = {};
+						for (const k of LIFT_INHERITED) if (inh[k] !== undefined && st[k] === undefined) add[k] = inh[k];
+						if (Object.keys(add).length) c.style = { ...add, ...st };
+						out.push(c);
+						return false;
+					}
+					if (st.transform || st.filter) return true;
+					const next = { ...inh };
+					for (const k of LIFT_INHERITED) if (st[k] !== undefined) next[k] = st[k];
+					walk(c, next, positionedAbove || POSITIONED.test(pos));
+					return true;
+				});
+				if (!node.children.length) delete node.children;
+			};
+			if (!v.style?.transform && !v.style?.filter) {
+				const inh = {};
+				for (const k of LIFT_INHERITED) if (v.style?.[k] !== undefined) inh[k] = v.style[k];
+				walk(v, inh, String(v.style?.position ?? "").trim() === "relative");
+			}
+			return out;
+		};
 		const hostsOut = {};
 		// Some element or the document listens for the pointer crossing
 		// into or out of an element (`mouseover`, `mouseleave`, ...).
@@ -4954,6 +4993,7 @@
 					shownNodes.delete(k);
 				}
 				push(anchor, pos, v);
+				if (anchor === "" && !/^(fixed|absolute|sticky)$/.test(String(v.style?.position ?? "").trim())) for (const f of liftFixed(v)) push(anchor, pos, f);
 			});
 		};
 		// A plugin window's page is drawn whole, from its root element, as
