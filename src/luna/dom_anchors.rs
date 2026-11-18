@@ -5967,10 +5967,11 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         }
     }
     // The header's art: `._coverArtContainer_2eafdf9 > ._coverArt_79d862c > img`
-    // on an album; on a playlist TIDAL 2.46.0's `button._artwork_1d717fe >
-    // div._image_d7a36dc._shadow_32a27bc > div > div >
-    // img._resourceImage_4beb8bc[data-test=cover-art]` (captured), which
-    // the album's rules do not reach.
+    // on an album; on a playlist TIDAL 2.47.0's `button._artwork_1d717fe >
+    // div._image_d7a36dc._shadow_32a27bc > img._artworkImage_5bde5a4
+    // ._coverImage_2169055[data-test=cover-art]` (captured), which the
+    // album's rules do not reach (TIDAL shades it by `._shadow_32a27bc
+    // ._coverImage_2169055`).
     if let Some(art) = page.hero
         && !page.hero_radio
         && page.page_id.as_deref() == Some("playlist")
@@ -5994,8 +5995,8 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         );
         out.push(
             el(keys::HERO_COVER_IMG, Some(keys::HERO_COVER_ART), "img")
-                .class("_resourceImage_4beb8bc")
-                .class("_image_145331a")
+                .class("_artworkImage_5bde5a4")
+                .class("_coverImage_2169055")
                 .test("cover-art")
                 .at(Some(art)),
         );

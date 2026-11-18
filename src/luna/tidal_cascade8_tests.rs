@@ -102,3 +102,29 @@ fn a_themes_size_loses_to_a_play_buttons_inline_size() {
     );
     assert_eq!(o.hosts[&key].style.width.as_deref(), Some("50px"));
 }
+
+/// TIDAL 2.47.0 marks a playlist's header art up as
+/// `div._image_d7a36dc._shadow_32a27bc > img._artworkImage_5bde5a4
+/// ._coverImage_2169055[data-test=cover-art]` (captured): a theme's rule
+/// for those classes reaches it. Tidalfast's art had TIDAL 2.46.0's
+/// `_resourceImage_4beb8bc` instead.
+#[test]
+fn a_themes_rule_for_the_playlist_covers_classes_reaches_it() {
+    use super::dom_anchors::keys::HERO_COVER_IMG;
+    let tree = page_tree("playlist:pl0");
+    let o = themed(
+        "cover-classes.css",
+        "._shadow_32a27bc > img._coverImage_2169055 { box-shadow: 0 4px 9px 0 rgb(20, 200, 40); }",
+        &tree,
+    );
+    let shadow = o
+        .hosts
+        .get(HERO_COVER_IMG)
+        .and_then(|h| h.style.box_shadow.clone());
+    assert!(
+        shadow
+            .as_deref()
+            .is_some_and(|s| s.contains("rgb(20, 200, 40)")),
+        "the playlist's header art has {shadow:?}"
+    );
+}
