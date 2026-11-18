@@ -3191,7 +3191,8 @@
 			case "root":
 				return e === g.document.documentElement;
 			case "checked":
-				return !!e.checked || (e.localName === "option" && e.hasAttribute("selected"));
+				// An option by its selectedness (a select's pick), as Chromium.
+				return e.localName === "option" ? !!(e.selected ?? e.hasAttribute("selected")) : !!e.checked;
 			case "disabled":
 				return e.hasAttribute("disabled");
 			case "enabled":

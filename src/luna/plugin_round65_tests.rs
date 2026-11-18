@@ -160,3 +160,39 @@ R.done = true;
     assert_eq!(r, want);
     finish(luna, dir);
 }
+
+/// An option matches `:checked` by its selectedness, as in Chromium: a
+/// single select's first option before any pick, and the one a script
+/// picks (`select.value`, `selectedIndex`) after. Only an option with a
+/// `selected` attribute matched, so a picked option kept the look of an
+/// unpicked one.
+#[test]
+fn a_picked_option_is_checked() {
+    let (luna, _host, dir) = start(
+        r##"
+const st = document.createElement("style");
+st.textContent = "option:checked { color: rgb(1, 2, 3); }";
+document.head.append(st);
+const sel = document.createElement("select");
+for (const v of ["a", "b", "c"]) {
+	const o = document.createElement("option");
+	o.value = v;
+	sel.append(o);
+}
+document.body.append(sel);
+const c = () => [...sel.options].map((o) => (getComputedStyle(o).color === "rgb(1, 2, 3)" ? 1 : 0)).join("");
+R.first = c();
+sel.value = "b";
+R.value = c();
+sel.selectedIndex = 2;
+R.index = c();
+R.done = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 30, |r| r["done"] == json!(true));
+    assert_eq!(r["first"], json!("100"), "{r}");
+    assert_eq!(r["value"], json!("010"), "{r}");
+    assert_eq!(r["index"], json!("001"), "{r}");
+    finish(luna, dir);
+}
