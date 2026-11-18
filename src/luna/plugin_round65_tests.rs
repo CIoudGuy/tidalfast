@@ -196,3 +196,64 @@ R.done = true;
     assert_eq!(r["index"], json!("001"), "{r}");
     finish(luna, dir);
 }
+
+/// A script setting a field's value or checkedness (visiuun.dj sets its
+/// panel's select once a second) matches again only what can read it: the
+/// field, what is inside it, its siblings, and what holds it; the rest of
+/// the page keeps its cascade. Each such set made every element of the page
+/// be matched again.
+#[test]
+fn a_field_set_by_a_script_rematches_only_round_it() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const st = document.createElement("style");
+st.textContent = "option:checked { color: rgb(1, 2, 3); } input:checked + b { color: rgb(4, 5, 6); } .f65:has(input:checked) { font-weight: 700; } .p65 i { color: rgb(7, 8, 9); }";
+document.head.append(st);
+const page = document.createElement("div");
+page.className = "p65";
+for (let i = 0; i < 300; i++) page.append(document.createElement("i"));
+const form = document.createElement("div");
+form.className = "f65";
+const sel = document.createElement("select");
+for (const v of ["a", "b"]) {
+	const o = document.createElement("option");
+	o.value = v;
+	o.textContent = v;
+	sel.append(o);
+}
+const box = document.createElement("input");
+box.type = "checkbox";
+const label = document.createElement("b");
+form.append(sel, box, label);
+document.body.append(page, form);
+const scan = () => [...document.querySelectorAll("*")].map((e) => getComputedStyle(e).color).length;
+scan();
+let n = D.styleResolves;
+sel.value = "b";
+scan();
+R.afterValue = D.styleResolves - n;
+R.optB = getComputedStyle(sel.lastChild).color;
+R.optA = getComputedStyle(sel.firstChild).color;
+n = D.styleResolves;
+box.checked = true;
+scan();
+R.afterChecked = D.styleResolves - n;
+R.label = getComputedStyle(label).color;
+R.form = getComputedStyle(form).fontWeight;
+R.elements = document.querySelectorAll("*").length;
+R.done = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 30, |r| r["done"] == json!(true));
+    assert_eq!(r["optB"], json!("rgb(1, 2, 3)"), "{r}");
+    assert_ne!(r["optA"], json!("rgb(1, 2, 3)"), "{r}");
+    assert_eq!(r["label"], json!("rgb(4, 5, 6)"), "{r}");
+    assert_eq!(r["form"], json!("700"), "{r}");
+    assert!(r["elements"].as_u64().unwrap() > 300, "{r}");
+    for k in ["afterValue", "afterChecked"] {
+        assert!(r[k].as_u64().unwrap() < 30, "{k}: {r}");
+    }
+    finish(luna, dir);
+}

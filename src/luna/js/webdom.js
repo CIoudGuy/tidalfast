@@ -594,7 +594,7 @@
 		s._picked = true;
 		s._value = undefined;
 		s._hostValue = undefined;
-		D.markDirty?.();
+		(D.markFormState ?? D.markDirty)?.(s);
 	};
 	Object.defineProperty(SelP, "selectedIndex", {
 		get() {
@@ -778,7 +778,7 @@
 				for (const o of optionsOf(e)) o._selected = undefined;
 			}
 		}
-		D.markDirty?.();
+		(D.markFormState ?? D.markDirty)?.(this);
 	});
 	// Submitting navigates the page in a browser; Tidalfast's page is the
 	// app and cannot be navigated. A plugin hears `submit` (requestSubmit)

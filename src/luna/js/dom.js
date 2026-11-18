@@ -254,6 +254,14 @@
 		structGen++;
 		contentDirty();
 	};
+	// A field's value or checkedness set by a script (a select's pick, a
+	// form's reset): what reads it (`:checked`, `:placeholder-shown`, a
+	// `:has()` round it) is the field, what is inside it, its siblings and
+	// its ancestors, as for a changed class; every other element keeps its
+	// cascade. visiuun.dj sets its panel's select once a second, and each
+	// time the whole page was matched again.
+	const markFormState = (el) => (el?.isConnected ? markMatchDirty(el) : contentDirty());
+	D.markFormState = markFormState;
 	// Nodes inserted or removed: css.js keeps the cascades of every element
 	// a change cannot reach and redoes the inserted subtrees, the siblings a
 	// sibling or position rule reads and the ancestors a `:has` rule may
@@ -2120,7 +2128,7 @@
 			// A script's value is no edit of the user's: no `change` for it.
 			this._userEdit = false;
 			this._changeBase = this._value;
-			markDirty();
+			markFormState(this);
 		}
 		get valueAsNumber() {
 			return Number(this.value);
@@ -2133,7 +2141,7 @@
 		}
 		set checked(v) {
 			this._checked = !!v;
-			markDirty();
+			markFormState(this);
 		}
 		get disabled() {
 			return this._attrs.has("disabled");
