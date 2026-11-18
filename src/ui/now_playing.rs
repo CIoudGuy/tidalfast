@@ -105,11 +105,38 @@ pub(crate) fn backdrop_layers(
         let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         layer.set_clip_rect(clip);
         super::plugin_dom::paint_host_layers(&layer, host, rect);
+        beside_backdrop(ui, rect, clip, crate::luna::dom::Position::Before);
+        beside_backdrop(ui, rect, clip, crate::luna::dom::Position::After);
         return;
     }
     // The theme's own layers on `#nowPlaying` lie under the cover, which
     // is opaque: nothing of them shows.
+    if super::plugin_dom::on() {
+        beside_backdrop(ui, rect, clip, crate::luna::dom::Position::Before);
+    }
     cover(ui);
+    if super::plugin_dom::on() {
+        beside_backdrop(ui, rect, clip, crate::luna::dom::Position::After);
+    }
+}
+
+/// Positioned boxes a plugin puts beside TIDAL's backdrop box, in the
+/// view's box (their containing block): before it under the cover, after
+/// it over the cover and under the view's content (radiant-lyrics' WebGL
+/// backdrop after the box it hides).
+fn beside_backdrop(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    clip: Rect,
+    position: crate::luna::dom::Position,
+) {
+    let key = crate::luna::dom_anchors::keys::NP_BACKGROUND;
+    if !super::plugin_slots::any_at(key, position) {
+        return;
+    }
+    let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    layer.set_clip_rect(clip);
+    super::plugin_slots::positioned_over(&mut layer, key, position, rect);
 }
 
 /// Where the view's parts go in a window of `area` (the view's rect with

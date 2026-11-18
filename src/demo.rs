@@ -21935,6 +21935,81 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// radiant-lyrics hides TIDAL's now-playing backdrop box and puts its
+    /// own box after it, positioned over the view (its WebGL backdrop's
+    /// container): that box is drawn. Before, nothing put beside the box
+    /// was drawn, so the view stayed black.
+    #[test]
+    fn a_box_after_the_now_playing_backdrop_is_drawn() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Injected, Position, VNode};
+        use crate::luna::dom_anchors::keys;
+        use crate::ui::plugin_dom;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        fn colours(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| colours(s, out)),
+                egui::Shape::Rect(r) => out.push(r.fill),
+                egui::Shape::Mesh(m) => out.extend(m.vertices.iter().map(|v| v.color)),
+                _ => {}
+            }
+        }
+        let (ctx, mut app) = accessible_app("np-beside");
+        // The view up at once (no slide), so its whole box is on screen.
+        crate::motion::set_still(true);
+        apply_flags(&mut app, None, Some("now-playing"));
+        let mut boxed = VNode {
+            id: 7,
+            tag: "div".into(),
+            ..Default::default()
+        };
+        boxed.style.position = Some("absolute".into());
+        boxed.style.left = Some("0".into());
+        boxed.style.top = Some("0".into());
+        boxed.style.width = Some("100%".into());
+        boxed.style.height = Some("100%".into());
+        boxed.style.background_color = Some("rgb(1, 200, 3)".into());
+        let found_with = |hide: bool, ctx: &egui::Context, app: &mut App| {
+            let mut o = DomOverlay {
+                version: 1,
+                ..DomOverlay::default()
+            };
+            if hide {
+                let mut hidden = HostOverride::default();
+                hidden.style.display = Some("none".into());
+                o.hosts.insert(keys::NP_BACKGROUND.into(), hidden);
+            }
+            o.injected.push(Injected {
+                anchor: keys::NP_BACKGROUND.into(),
+                position: Position::After,
+                nodes: vec![boxed.clone()],
+            });
+            plugin_dom::test_overlay(Some(o));
+            let mut found = Vec::new();
+            for _ in 0..4 {
+                let mut out = ctx.run_ui(input.clone(), |ui| crate::ui::show(app, ui));
+                out.textures_delta.clear();
+                found.clear();
+                out.shapes
+                    .iter()
+                    .for_each(|s| colours(&s.shape, &mut found));
+            }
+            found.contains(&egui::Color32::from_rgb(1, 200, 3))
+        };
+        let hidden = found_with(true, &ctx, &mut app);
+        let shown = found_with(false, &ctx, &mut app);
+        crate::motion::set_still(false);
+        plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        assert!(hidden, "drawn where TIDAL's box is hidden");
+        assert!(shown, "drawn over TIDAL's box");
+    }
+
     /// StarryNight hides the now-playing view's cover backdrop and gives
     /// `#nowPlaying` its sky gradient: the view shows the gradient, not only
     /// its first colour (black, where TIDAL shows the sky's blue foot).
