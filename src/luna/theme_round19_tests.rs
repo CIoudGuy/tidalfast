@@ -186,6 +186,7 @@ fn theme_rules_reach_explores_icon_links() {
         page.page_links = vec![(
             Some([248.0, 300.0, 200.0, 36.0]),
             Some([295.0, 308.0, 90.0, 20.0]),
+            "New".into(),
         )];
     }
     let tree = dom_anchors::build(&frame);
@@ -206,12 +207,13 @@ fn theme_rules_reach_explores_icon_links() {
     let style = page_link(
         egui::Rect::from_min_size(egui::pos2(248.0, 300.0), egui::vec2(200.0, 36.0)),
         egui::Rect::from_min_size(egui::pos2(295.0, 308.0), egui::vec2(90.0, 20.0)),
+        "New",
     )
     .expect("a themed icon link");
     assert_eq!(style.fill, Some(egui::Color32::from_rgb(0x09, 0x09, 0x0b)));
     assert_eq!(style.color, Some(egui::Color32::from_rgb(0xee, 0xee, 0xee)));
     test_overlay(None);
-    assert!(page_link(egui::Rect::NOTHING, egui::Rect::NOTHING).is_none());
+    assert!(page_link(egui::Rect::NOTHING, egui::Rect::NOTHING, "New").is_none());
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&data);
 }

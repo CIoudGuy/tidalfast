@@ -516,7 +516,7 @@ fn link_grid(app: &mut App, ui: &mut egui::Ui, links: &[PageLink]) {
         );
         // A theme's rules for the link (`a._item_8056dae[data-test^=page-link-]
         // { background; color }` and its `:hover`).
-        let themed = super::plugin_dom::page_link(hit, words);
+        let themed = super::plugin_dom::page_link(hit, words, &link.title);
         let mut fill = app.palette.nav_hover().gamma_multiply(hover);
         let mut ink = app.palette.text;
         if let Some(style) = themed {

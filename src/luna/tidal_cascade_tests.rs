@@ -604,10 +604,11 @@ fn a_themes_font_reaches_words_tidal_leaves_to_inherit() {
         .push((
             Some([300.0, 100.0, 200.0, 40.0]),
             Some([340.0, 110.0, 100.0, 20.0]),
+            "New".into(),
         ));
     let o = overlay_in(
         "inherit-font.css",
-        "[data-test=\"page-link-0\"], [class*=\"_navigationItem_\"] { font-family: \"Probe Sans\"; }",
+        "[data-test=\"page-link-New\"], [class*=\"_navigationItem_\"] { font-family: \"Probe Sans\"; }",
         &frame,
     );
     let font = |k: &str| o.hosts.get(k).and_then(|h| h.style.font_family.clone());

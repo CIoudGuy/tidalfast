@@ -2553,8 +2553,9 @@ pub struct Page {
     pub pinned_artist: Option<PinnedArtist>,
     /// The search page's top results, the rows on screen.
     pub search_hits: Vec<SearchHit>,
-    /// Explore's icon links (`PAGE_LINKS`): each link's box and its words'.
-    pub page_links: Vec<(Option<Rect>, Option<Rect>)>,
+    /// Explore's icon links (`PAGE_LINKS`): each link's box, its words'
+    /// and its title (TIDAL's `data-test=page-link-<title>`).
+    pub page_links: Vec<(Option<Rect>, Option<Rect>, String)>,
     /// Explore's rows of pills (genres, moods, decades): each row's box.
     pub cloud_rows: Vec<Option<Rect>>,
     /// The pills of those rows: the row each sits in and its box.
@@ -6261,11 +6262,11 @@ fn page_link_nodes(out: &mut Vec<HostNode>, page: &Page) {
                 .attr("role", "menu")
                 .at(span),
         );
-        for (i, (link, text)) in page.page_links.iter().enumerate() {
+        for (i, (link, text, title)) in page.page_links.iter().enumerate() {
             out.push(
                 el(keys::page_link(i), Some(&list), "a")
                     .class("_item_8056dae")
-                    .test(&format!("page-link-{i}"))
+                    .test(&format!("page-link-{title}"))
                     .attr("role", "menuitem")
                     .at(*link),
             );
@@ -6277,6 +6278,7 @@ fn page_link_nodes(out: &mut Vec<HostNode>, page: &Page) {
             out.push(
                 el(keys::page_link_text(i), Some(&keys::page_link(i)), "span")
                     .class("_text_d2b2b39")
+                    .text(title.clone())
                     .at(*text),
             );
         }
@@ -11693,7 +11695,11 @@ mod tests {
                 frame.page = Some(Page {
                     rect: r(240.0, 86.0, 1360.0, 726.0),
                     page_links: vec![
-                        (r(288.0, 1094.0, 293.0, 48.0), r(336.0, 1108.0, 229.0, 20.0));
+                        (
+                            r(288.0, 1094.0, 293.0, 48.0),
+                            r(336.0, 1108.0, 229.0, 20.0),
+                            "New".into()
+                        );
                         2
                     ],
                     cloud_rows: vec![r(288.0, 618.0, 1264.0, 48.0)],
@@ -11885,5 +11891,38 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 30, "{checked} lines checked");
+    }
+
+    /// Explore's icon links are named by their titles as TIDAL 2.47.0's
+    /// (captured: `a[data-test="page-link-New"]`, `page-link-Clean
+    /// Content`), their words in the link's `span._text_`.
+    #[test]
+    fn explores_icon_links_are_named_by_their_titles() {
+        let mut frame = sample_frame();
+        frame.page = Some(Page {
+            page_id: Some("explore".into()),
+            page_links: vec![
+                (Some([288.0, 1094.0, 293.0, 48.0]), None, "New".into()),
+                (
+                    Some([591.0, 1152.0, 293.0, 48.0]),
+                    Some([639.0, 1166.0, 229.0, 20.0]),
+                    "Clean Content".into(),
+                ),
+            ],
+            ..Page::default()
+        });
+        let tree = build(&frame);
+        assert_eq!(
+            attr(find(&tree, &keys::page_link(0)), "data-test"),
+            Some("page-link-New")
+        );
+        assert_eq!(
+            attr(find(&tree, &keys::page_link(1)), "data-test"),
+            Some("page-link-Clean Content")
+        );
+        assert_eq!(
+            find(&tree, &keys::page_link_text(1)).text.as_deref(),
+            Some("Clean Content")
+        );
     }
 }

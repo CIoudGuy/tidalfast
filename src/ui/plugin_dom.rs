@@ -3700,12 +3700,12 @@ pub fn paint_library_row(
     }
 }
 
-/// One of Explore's icon links is drawn in `hit`, its words in `text`: gives
+/// One of Explore's icon links, `title`, is drawn in `hit`, its words in `text`: gives
 /// it its anchor and returns what a theme's rules for it ask
 /// (`a._item_8056dae[data-test^="page-link-"] { background; color }`, its
 /// `:hover`, and the colour on its words and icon). `None` while Luna is off
 /// or no theme styles the link.
-pub fn page_link(hit: Rect, text: Rect) -> Option<NavStyle> {
+pub fn page_link(hit: Rect, text: Rect, title: &str) -> Option<NavStyle> {
     if !on() {
         return None;
     }
@@ -3713,7 +3713,8 @@ pub fn page_link(hit: Rect, text: Rect) -> Option<NavStyle> {
     note(|f| {
         if let Some(p) = f.page.as_mut() {
             index = p.page_links.len();
-            p.page_links.push((rect(hit), rect(text)));
+            p.page_links
+                .push((rect(hit), rect(text), title.to_string()));
         }
     });
     let mut style = nav_style(&dom_anchors::keys::page_link(index)).unwrap_or_default();
