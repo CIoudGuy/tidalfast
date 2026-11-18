@@ -1347,6 +1347,9 @@ once the taskbar is clicked).
   `:fill` > `hero-cover-img` (`img._cellImage_[data-test=cover-art]`), and its
   `page-small-header` is in `page-content-header` after the header box,
   there (without `_showHeader_` and a box) while it is not pinned.
+  An album's credits page has the album's header, its
+  `page-content-header` (`div.content-header._creditsPage_69809ea`) the
+  page's child with no `ALBUM_HEADER` module round it.
 - Input events carry the number of host trees sent before them; a tree sent
   after the event is reconciled once the listeners ran (a right-click's
   `contextmenu` before the menu it opens, as in Chromium).

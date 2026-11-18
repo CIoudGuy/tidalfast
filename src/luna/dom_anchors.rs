@@ -4967,19 +4967,35 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         return;
     }
     out.push(node);
+    // An album's credits page has the album's header (TIDAL 2.47.0,
+    // captured): its markup is the album page's.
+    let credits_page = page.page_id.as_deref() == Some("album_credits");
+    let header_id = if credits_page {
+        Some("album")
+    } else {
+        page.page_id.as_deref()
+    };
     // TIDAL 2.47.0 lays an album's header in its `ALBUM_HEADER` module,
     // the page's first, whose bottom margin (`var(--pageBottomMargin)`,
     // 48) lies between the header and the songs' module: Tidalify's
     // `._defaultStyles_a1b9da9 { margin-bottom: 65px }` moves the songs 17
     // down. Its box is the header box's, set once that is laid out below.
-    let header_module = page.page_id.as_deref() == Some("album")
+    // The credits page has no module: its `div.content-header.
+    // _creditsPage_69809ea` is the page's child.
+    let header_module = header_id == Some("album")
         && (page.data.is_some()
             || page.meta.is_some()
             || page.hero.is_some()
             || page.play.is_some()
             || page.shuffle.is_some()
             || !page.actions.is_empty());
-    if header_module {
+    if header_module && credits_page {
+        out.push(
+            el(keys::PAGE_CONTENT_HEADER, Some(PAGE), "div")
+                .class("content-header")
+                .class("_creditsPage_69809ea"),
+        );
+    } else if header_module {
         out.push(
             el(keys::PAGE_HEADER_MODULE, Some(PAGE), "div")
                 .class("tidal-ui__occlusion")
@@ -5450,7 +5466,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         }
     }
     let has_data = page.data.is_some() || page.meta.is_some() || page.hero.is_some();
-    let header_title = header_title_markup(page.page_id.as_deref()).filter(|_| has_data);
+    let header_title = header_title_markup(header_id).filter(|_| has_data);
     // TIDAL 2.47.0's Explore (captured) titles the page as its collection
     // pages do, in a box of its own: `div[data-test=page-title-container]
     // ._defaultStyles_a1b9da9._container_d43f21d > div._header_d2e600f >
@@ -5541,7 +5557,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     // `aria-label` (their label's words name them), so a rule for the
     // player bar's `[aria-label="Shuffle"]` (Lunallena's corners) leaves
     // the pill round there.
-    let markup = header_markup(page.page_id.as_deref());
+    let markup = header_markup(header_id);
     let around = |rects: &mut dyn Iterator<Item = Rect>| {
         rects.reduce(|a, b| {
             let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
@@ -5568,12 +5584,12 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     // header container that box and the controls under its 24 points of top
     // padding (1264 by 360), the space the native header leaves above the
     // art too.
-    let in_container = header_container_class(page.page_id.as_deref()).is_some();
+    let in_container = header_container_class(header_id).is_some();
     let data_rect = match (page.data, page.hero.filter(|_| in_container)) {
         (Some(data), Some(hero)) => Some(union(data, hero)),
         (data, hero) => data.or(hero),
     };
-    let header_box = header_container_class(page.page_id.as_deref())
+    let header_box = header_container_class(header_id)
         .filter(|_| has_data || has_controls)
         .map(|class| {
             let mut rects = [&page.play, &page.shuffle]
@@ -5719,7 +5735,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     }
     if has_data {
         let mut data = el(PAGE_DATA, Some(header_parent), "div")
-            .class(&page_data_class(page.page_id.as_deref()))
+            .class(&page_data_class(header_id))
             .at(data_rect);
         // A playlist's header box is `[data-test=header-background]` in
         // TIDAL 2.46.0 (the cotton candy family nests its playlist title
@@ -5790,7 +5806,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         // is other markup (`_bar_ > _artwork_ > _smallCoverArt_`), which
         // those rules do not reach.
         if let Some(cover) = page.small_header_cover
-            && page.page_id.as_deref() == Some("album")
+            && header_id == Some("album")
         {
             out.push(
                 el(
@@ -5818,7 +5834,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     }
     // The meta line is in the details box, in a box of its own (TIDAL
     // 2.47.0, captured on an album and a playlist).
-    let meta_box = match page.page_id.as_deref() {
+    let meta_box = match header_id {
         Some("album") => Some("_meta_32e4194"),
         Some("playlist") => Some("_meta_e3bcec1"),
         _ => None,
@@ -5943,23 +5959,22 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     }
     // TIDAL 2.46.0's byline picture (captured on an album).
     if let Some((r, url)) = &page.byline_picture {
-        let byline_parent = if page.page_id.as_deref() == Some("album")
-            && out.iter().any(|n| n.key == keys::PAGE_DETAIL)
-        {
-            out.push(
-                el(keys::PAGE_BYLINE, Some(keys::PAGE_DETAIL), "div")
-                    .class("_detailsContainerWithContribution_3630334"),
-            );
-            out.push(
-                el(keys::PAGE_BYLINE_TEXT, Some(keys::PAGE_BYLINE), "span")
-                    .class("wave-text-description-demi")
-                    .class("_details_e94875f")
-                    .class("_descriptionText_f6de630"),
-            );
-            keys::PAGE_BYLINE_TEXT
-        } else {
-            PAGE_DATA
-        };
+        let byline_parent =
+            if header_id == Some("album") && out.iter().any(|n| n.key == keys::PAGE_DETAIL) {
+                out.push(
+                    el(keys::PAGE_BYLINE, Some(keys::PAGE_DETAIL), "div")
+                        .class("_detailsContainerWithContribution_3630334"),
+                );
+                out.push(
+                    el(keys::PAGE_BYLINE_TEXT, Some(keys::PAGE_BYLINE), "span")
+                        .class("wave-text-description-demi")
+                        .class("_details_e94875f")
+                        .class("_descriptionText_f6de630"),
+                );
+                keys::PAGE_BYLINE_TEXT
+            } else {
+                PAGE_DATA
+            };
         out.push(
             el(keys::BYLINE_PIC, Some(byline_parent), "span")
                 .class("_creatorImageContainer_274e19d")
@@ -6005,7 +6020,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             .iter()
             .filter(|(_, _, link)| *link)
             .collect();
-        if page.page_id.as_deref() == Some("album") && !links.is_empty() {
+        if header_id == Some("album") && !links.is_empty() {
             let names = format!("{}:names", keys::BYLINE_PIC);
             out.push(
                 el(names.clone(), Some(keys::BYLINE_PIC), "span")
@@ -12180,6 +12195,42 @@ mod tests {
         assert!(
             attr(find(&tree, &keys::shelf_buttons(0)), "class")
                 .is_some_and(|c| c.contains("_arrowsContainer_6d3c121"))
+        );
+    }
+
+    /// An album's credits page has the album's header (TIDAL 2.47.0,
+    /// captured): `div.content-header._creditsPage_69809ea`, the page's
+    /// child, round `div._headerContainer_e0cf17f > div._dataContainer_
+    /// 66f4f40` and the title `h2._titleText_7494646`, with the pinned
+    /// header after the header box. It had a page's plain `h1`.
+    #[test]
+    fn the_credits_page_has_the_albums_header() {
+        let mut frame = sample_frame();
+        frame.lists.clear();
+        let mut page = fixture_page("album");
+        page.page_id = Some("album_credits".into());
+        frame.page = Some(page);
+        let tree = build(&frame);
+        let header = find(&tree, keys::PAGE_CONTENT_HEADER);
+        assert_eq!(header.parent.as_deref(), Some(keys::PAGE));
+        assert_eq!(
+            attr(header, "class"),
+            Some("content-header _creditsPage_69809ea")
+        );
+        assert!(!tree.nodes.iter().any(|n| n.key == keys::PAGE_HEADER_MODULE));
+        let boxed = find(&tree, keys::PAGE_HEADER_BOX);
+        assert_eq!(boxed.parent.as_deref(), Some(keys::PAGE_CONTENT_HEADER));
+        assert_eq!(attr(boxed, "class"), Some("_headerContainer_e0cf17f"));
+        assert_eq!(
+            attr(find(&tree, keys::PAGE_DATA), "class"),
+            Some("_dataContainer_66f4f40")
+        );
+        let title = find(&tree, keys::PAGE_TITLE);
+        assert_eq!(title.tag, "h2");
+        assert!(attr(title, "class").is_some_and(|c| c.contains("_titleText_7494646")));
+        assert_eq!(
+            find(&tree, keys::PAGE_SMALL_HEADER).parent.as_deref(),
+            Some(keys::PAGE_CONTENT_HEADER)
         );
     }
 }
