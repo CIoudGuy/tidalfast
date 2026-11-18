@@ -4492,6 +4492,48 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 74 (TIDAL's own rules, stage 6, 2026-11-18)
+
+Tested on Windows only (unit tests, and the probe sheets walked in the
+demo window).
+
+- **A press held.** A sheet's `:active` rule holds while the primary
+  button is held on the element or on one inside it, as in Chromium;
+  it never held before. The UI reports the press and its release when
+  a rule reads `:active` or TIDAL's rules for a press weigh against a
+  theme's, and the facts carry TIDAL's rules for a press (a theme's
+  one-attribute transform for the compact mode button loses while it is
+  held, to TIDAL's three-class `:active` rule). `:focus-visible` needs
+  nothing more: focus reaches only text fields here, where Chromium
+  matches it too. The focus facts all come from TIDAL's `:focus-within`
+  rules, so standing in `:focus-within` for them claims nothing extra.
+  Tests: `a_themes_active_rule_holds_while_the_press_is_held`,
+  `a_lighter_rule_loses_to_tidals_rule_while_pressed`,
+  `a_press_held_reaches_the_document_for_active_rules`.
+- **The player's utility buttons take a theme's padding and fill.**
+  Tidalfast's stand-in for the bare utility button set its padding,
+  border and fill at two classes' weight; TIDAL's compact mode button
+  has the browser's padding and a one-tag fill, so a theme's `button`
+  rule sets them now. Test:
+  `a_themes_button_rule_pads_and_fills_a_utility_button`.
+- **The facts regenerate in one step.** The table now comes whole from
+  the generator, with stage 4's modifier rows; it adds the names whose
+  facts are all `n` (a song row's `time`, icons), so a theme's type on
+  a row's duration cell reaches its words. Test:
+  `a_themes_font_reaches_a_rows_time`.
+
+Measured again with the reference completed: the captures miss TIDAL's
+shorthands written with a variable (`padding: var(--x) var(--y)`,
+`border-radius: var(--x)`), which TIDAL's own stylesheets on the
+captured pages now supply. Against that, stage 5 already agreed on
+`padding` 95.1 % (89.1 % read before), `border-radius` 98.5 % (91.5 %),
+all twelve size and effect properties 99.0 %. What is left is mostly
+by design: a fact holds for every element of a name, so where TIDAL
+sets one side only (`#main`'s top padding) or a rule needs an ancestor
+(the search box's padding off the search page), a theme's rule wins
+here and loses in TIDAL. For a press, the facts agree with TIDAL's
+cascade on 67 % -> 88 % of the cases a press changes.
+
 ### Round 73 (TIDAL's own rules, stage 5, 2026-11-18)
 
 Tested on Windows only (unit tests).
