@@ -374,7 +374,7 @@ Notes that apply to every plugin:
 | @visiuun/true-taste | visiuun/tidaluna-plugins | ❌ open | Published after plugin round 15 (version 1.1.1). Builds a daily "discovery" playlist in the user's TIDAL account from the account's favourites, history and mixes (TIDAL's v1, v2 and openapi endpoints with the account's own sign-in, and Last.fm's public API), learning from how long songs are played, and puts thumbs up and down buttons before the player bar's queue button (copies of its class). Plugin round 16, sweep and demo only: it loads without errors, its settings (five switches, three numbers, five buttons; "Open playlist" disabled until it has made one) render, and its two buttons, which rate the song in the player, are drawn in the player bar before the queue button. Its playlist was not built: that needs a signed-in account, and it writes a playlist there; not run on the owner's account. Plugin round 18 (demo, and its code): 45 seconds after it loads it starts its daily playlist by itself; its reads of the library through TIDAL's v1 API go through the app, but its home-feed read (`api.tidal.com/v2/home/feed/static`) and everything that makes the playlist (`openapi.tidal.com/v2`: similar tracks and artists, `POST playlists`, `playlists/{id}/relationships/items`) carry the placeholder sign-in plugins get and TIDAL refuses them (401), as the app opens only v1 and the v2 playlist folders to plugins as the account. So it builds no playlist here; the app labels it "Partly supported". Plugin round 28: the maintainer opened TIDAL's openapi behind a permission (see "Permissions a plugin asks for"). The published plugin, unmodified, with that permission and a made-up TIDAL behind the host (nothing sent to TIDAL): asked once, 285 requests in 76 s, created its playlist and added 15 songs. Live on the test account through the same client call, GETs only: `tracks?filter[id]=`, `similarTracks`, `similarArtists` and `userCollectionArtists/me/relationships/items` (no `countryCode`) answer 200. Its writes were not run live here; the API round made the same `POST playlists` and `relationships/items` calls live. Plugin round 29: its read of `v2/home/feed/static` opens with that same permission, through the app with the app's session (a synthetic plugin proves it, and a GET of the same address on the test account answered 200 with 17 modules, among them `CONTINUE_LISTEN_TO` and `HISTORY_MIXES`). Plugin round 30: the published 1.1.1, unmodified, with that permission and a made-up TIDAL whose Home feed has the shape the test account's has (its `HISTORY_MIXES` module, ids replaced): asked once, read the feed, found 10 "My Most Listened" mixes, read the all-time mix's songs, created its playlist and added 15 songs (Done in 60 s, 225 requests). The same run with no feed logs `No listening history yet`, so the read is what ends that message. Its exact query (`deviceType=DESKTOP&platform=DESKTOP&limit=40`) answers 200 on the test account, history mixes included. As in TIDAL, its reader takes a month from a string on the mix itself and the feed has it in `titleTextInfo`, so the nine monthly mixes are skipped and the all-time one is read; its `home/pages/.../view-all` read asks for an address it spelled itself and fails, and it goes on. Still labelled "Partly supported": a whole run on a real account writes a playlist, which no test here does. |
 | @visiuun/dj | visiuun/tidaluna-plugins | ❌ open r61 | Published in round 61 (1.11.4). Its DJ button (orb, more, full screen) is drawn in the player bar and its stage and panel are in the page (demo, muted). Its picks come from TIDAL's API and its TrueTaste store (offline in the demo, not exercised). Its mixer is a hidden Electron `WebContentsView` with a protocol of its own, which says it cannot run without one; its online voice (Edge read-aloud) is an `https.request` upgraded to a WebSocket, and its voice separator loads onnxruntime-web and a model from the network. The mixer's native code also decrypts TIDAL's old encrypted streams, which Tidalfast never does. Labelled. |
 | @visiuun/optimizer | visiuun/tidaluna-plugins | ❌ open r61 | Published in round 61 (1.2.1). Loads; its frame limit replaces `requestAnimationFrame` and works. Its window watching, memory guard and page recovery use Electron's `BrowserWindow`, `WebContentsView` and the developer-tools protocol, which Tidalfast does not have (`status()` fails). Labelled. |
-| album-editions | pimull/tidaluna-album-editions | ❌ open r61 | Published in TidaLuna 1.20.7-beta's store list (0.1.0). On an album page it shows a "Versions" button (bottom right) that opens a panel of the album's other releases from TIDAL's API. Its button and panel live in an open shadow root; Tidalfast's `attachShadow` keeps a fragment that is never drawn (seen in the demo: no button). Generic gap: Shadow DOM is not drawn or styled. Labelled. |
+| album-editions | pimull/tidaluna-album-editions | ✅ demo r62 | Published in TidaLuna 1.20.7-beta's store list (0.1.0). On an album page it shows a "Versions" button (bottom right) that opens a panel of the album's other releases from TIDAL's API. Its button and panel live in an open shadow root. Round 62 (demo): Tidalfast draws shadow trees and their styles, so the button shows and the panel opens, styled by its own sheet; the panel's releases were not loaded (the lab blocks every request, TIDAL's included). The panel's backdrop (`#0005`) did not visibly dim the page in the capture: not reduced. Label removed. |
 | @solomag/lunatic-ui | Solomag/lunatic-ui | ⛔ by design | Published in TidaLuna 1.20.7-beta's store list (0.42.3). It replaces TidaLuna's React settings page (`Page.pages.LunaSettings` or a SettingsTabs API) and confirms Log out from the profile menu (`ContextMenu.onOpen` of `USER_PROFILE`, then `session/LOGOUT`). Tidalfast's Luna settings and avatar menu are its own, so it loads and changes nothing. Labelled. |
 | @solomag/lunatic-appearance | Solomag/lunatic-ui | ❌ open r61 | Published in TidaLuna 1.20.7-beta's store list (0.2.3). Loads and sets its page palette (`html[data-lunatic-appearance]`); its colour editor belongs to Lunatic's settings page. Not used further. Labelled. |
 | @cioudguy/no-remix | CIoudGuy/TidaLuna-Plugins | ✅ live r10 | Removes remixes the user queued and skips one that starts playing (also from a playlist or album); took 2 remixes out of Next up at once; context menu entry marks and unmarks. |
@@ -1827,6 +1827,42 @@ review pass of the compatibility audit.
     visualisers. Probe unchanged: 10,771 compared, 3,032 missing, 15 wrong
     type, 35 arity, 17 null-vs, 20 behaviour. What is still open is in
     `.internal/PLUG60-PROGRESS.md`. Tested on Windows only.
+- **Plugin round 62 (2026-11-18).** Shadow trees, and store plugins
+  updated since round 61, used in the demo with every request to a third
+  party blocked. Tests are in `plugin_round62_tests.rs`; the shadow tree's
+  behaviour was measured in Chromium on a page of the test's own:
+  - Shadow trees: `attachShadow` (open and closed, Chromium's errors) and
+    the tree drawn as its host's content, slots showing what is assigned to
+    them; the tree's own `<style>` elements and adopted sheets style it and
+    the document's rules do not reach in; `:host`, `:host(...)`,
+    `:host-context(...)`, `::slotted(...)` and `::part(...)` with
+    Chromium's order between trees; `all: initial`; `getRootNode`,
+    `isConnected`, `assignedSlot`, `assignedNodes`, `slotchange`; events
+    retargeted to the host outside the tree, not `composed` ones staying
+    inside, `composedPath()` without a closed tree's nodes; the focus seen
+    as the host from outside. album-editions' Versions button and panel
+    now show; its label is removed.
+  - A `position: fixed` box inside a plain element appended to `body` is
+    drawn over the window, where Chromium draws it (it was lost with its
+    undrawn element).
+  - An animated `::before` or `::after` box of a plugin's element gets its
+    `@keyframes` (StarryNight's twinkle had none). Seen in the demo: the
+    stars draw and frames differ; not compared with TIDAL.
+  - A template's `innerHTML` parses into `template.content`:
+    @imp/local-files was disabled by the error this caused (not run again
+    in the demo since). It still needs
+    the maintainer's decision to play anything (see its row).
+  - Updated or new plugins loaded without errors: playlist-tools,
+    spotify-sync, tidal-genres, LangRomanizer, TidalPlaylistRescue,
+    true-taste, DeviceDisconnectFix, TidalAPI, Shazam, 3d-cover,
+    radiant-lyrics. Their network use was blocked by the lab, so their
+    data features were not exercised. Not run: TidalPresence (it talks to
+    Discord's local socket), TidalMediaControls (its native helper can
+    restart the app), DiscordRPC.
+  - Still open: radiant-lyrics' backdrop canvases stay black; the context
+    menu right-click-context-menu moves with `style.left` opens at the
+    "..." button (the native menu does not read the box's position).
+    Tested on Windows only.
 - **Plugin round 61 (2026-11-17).** TidaLuna 1.20.7-beta, its two new
   stores and the new and updated store plugins, used in the demo with
   every request to a third party blocked. Tests are in
