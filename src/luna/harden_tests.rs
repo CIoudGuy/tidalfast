@@ -1057,3 +1057,53 @@ fn names_of_runtime_modules_and_installed_plugins_are_not_taken() {
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A heap with more than two thirds of the limit live still collects its
+/// cyclic garbage before it runs out, as V8 does. QuickJS sets its next
+/// collection at half again what a collection left live, which then lies
+/// past the limit: plugins that together kept that much (sixty store
+/// plugins with a theme, plugin round 64) failed with "out of memory" in
+/// any allocation, though most of the heap was garbage.
+#[test]
+fn cyclic_garbage_is_collected_before_the_heap_runs_out() {
+    let code = r#"var core = luna.core.modules["@luna/core"];
+export const unloads = new Set();
+const R = await core.ReactiveStore.getPluginStorage("Gc.results", {});
+setTimeout(() => {
+	try {
+		// About 42 MB kept for good: with the runtime's own, well over two
+		// thirds of the 64 MB limit.
+		const keep = [];
+		for (let i = 0; i < 2600; i++) keep.push(new Array(1000).fill(i));
+		globalThis.__keep = keep;
+		// Then far more than the rest of the limit in pairs that only
+		// point at each other, all garbage, in one task.
+		let n = 0;
+		for (let i = 0; i < 600000; i++) {
+			const a = { i, pad: [i, i, i, i] };
+			const b = { a, pad: [i, i, i, i] };
+			a.b = b;
+			n++;
+		}
+		R.made = n;
+	} catch (e) {
+		R.err = String(e?.message ?? e);
+	}
+}, 50);
+"#;
+    let (_files, url) = one_plugin("Gc", code, "g1", std::time::Duration::ZERO);
+    let dir = temp_dir("gc64");
+    let mut cfg = config(&dir);
+    cfg.memory_limit = 64 * 1024 * 1024;
+    cfg.watchdog = std::time::Duration::from_secs(20);
+    let luna = Luna::start(cfg, Arc::new(CompatHost::default())).unwrap();
+    luna.install(&url);
+    wait_until(&luna, 60, |_| {
+        let r = stored(&dir, "Gc.results");
+        !r["made"].is_null() || !r["err"].is_null()
+    });
+    let r = stored(&dir, "Gc.results");
+    assert_eq!(r["made"], 600000, "{r}");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
