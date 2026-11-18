@@ -14501,6 +14501,34 @@ mod tests {
         assert_eq!(window_gradient(ramp(), Some("100% 100%")), ramp());
     }
 
+    /// The page ids the anchor tree keys its markup on are the ones these
+    /// pages give, the pages the demo does not show too: a mix's and a
+    /// radio's `mix` (`data-type=page`), the Feed's `feed`, an album's
+    /// credits page's `album_credits` (the album's header), Explore's
+    /// `explore` and the pages it opens' `view` (module headers), and the
+    /// collection's `mycollection_` pages (the collection's grid and title).
+    #[test]
+    fn the_page_ids_the_tree_keys_on_are_the_pages() {
+        let id = |page: Page| page_root(&page).page_id.expect("an id");
+        assert_eq!(id(Page::Mix("m".into())), "mix");
+        assert_eq!(id(Page::Radio("tidal:track:1".into())), "mix");
+        assert_eq!(id(Page::Feed), "feed");
+        assert_eq!(id(Page::AlbumCredits("1".into())), "album_credits");
+        assert_eq!(id(super::super::explore::page()), "explore");
+        assert_eq!(id(Page::Shelf("pages/genre_hip_hop".into())), "view");
+        for page in [
+            Page::Mixes,
+            Page::Videos,
+            Page::Downloaded,
+            Page::SaveForLater,
+            Page::Purchases,
+        ] {
+            assert!(id(page.clone()).starts_with("mycollection_"), "{page:?}");
+        }
+        assert_eq!(id(Page::Uploads), "your_uploads");
+        assert_eq!(id(Page::Profile("7".into())), "profile");
+    }
+
     /// The search page is TIDAL's results box for plugins (KoreanSearch puts
     /// its section first in `[data-test=search-results-top]`).
     #[test]
