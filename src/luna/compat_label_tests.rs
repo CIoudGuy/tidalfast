@@ -440,7 +440,6 @@ fn plugins_behind_a_permission_say_so() {
         "@jxnxsdev/discord-utils",
         "MediaKeysFixer",
         "@vmohammad/mpv",
-        "TidalEQ",
         "DownloadManager",
         "@jxnxsdev/audiovisualiser",
     ] {
@@ -451,6 +450,9 @@ fn plugins_behind_a_permission_say_so() {
         "TidalMediaControls",
         "ScrobbleFix",
         "@squadgazzz/playlist-indicator",
+        // Its equalizer plays TIDAL's stream address in mpv; plugins get
+        // the stream's format, never its address (plugin round 64).
+        "TidalEQ",
     ] {
         assert_eq!(level(name), Some(Compat::NotSupported), "{name}");
     }

@@ -758,10 +758,10 @@ const COMPAT: &[CompatRow] = &[
         "@vmohammad/mpv",
         "It plays through mpv, which needs your permission to start mpv, talk to it over its pipe and get TIDAL's audio.",
     ),
-    needs_permission(
+    not_supported(
         "BaeHyolyn/luna-plugins",
         "TidalEQ",
-        "It plays through mpv, which needs your permission to start mpv, talk to it over its pipe and get TIDAL's audio.",
+        "It plays each song in mpv from TIDAL's stream address, which Tidalfast never gives plugins (it has its own equalizer).",
     ),
     not_supported(
         "squadgazzz/luna-plugins",
