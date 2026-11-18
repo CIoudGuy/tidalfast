@@ -2501,9 +2501,17 @@
 				if (decls.has("animation-timing-function")) (frame.custom ??= {})["animation-timing-function"] = timingWord(resolveVars(decls.get("animation-timing-function"), vars));
 				return [off, frame];
 			});
-		if (ix.keyframes.size)
-			for (const [el, st] of styles) {
-				if (!st.animation) continue;
+		// What animates: the elements, and their own `::before` /
+		// `::after` boxes (each set back where it came from when renamed).
+		const animated = [];
+		if (ix.keyframes.size) {
+			for (const [el, st] of styles) if (st.animation) animated.push([el, st, (n) => styles.set(el, n)]);
+			for (const [el, o] of boxes)
+				for (const kind of ["before", "after"])
+					if (o[kind]?.style?.animation) animated.push([el, o[kind].style, (n) => boxes.set(el, { ...boxes.get(el), [kind]: { ...boxes.get(el)[kind], style: n } })]);
+		}
+		if (animated.length)
+			for (const [el, st, setStyle] of animated) {
 				const list = splitTop(st.animation);
 				let renamed = false;
 				for (let i = 0; i < list.length; i++) {
@@ -2539,7 +2547,7 @@
 					keyframes[name] = framesWith(frames, rootVars);
 					kfCache.set(name, { frames, out: keyframes[name] });
 				}
-				if (renamed) styles.set(el, { ...st, animation: list.join(",") });
+				if (renamed) setStyle({ ...st, animation: list.join(",") });
 			}
 		if (L.stat) L.stat("css: keyframes", t4);
 		// The hosts whose text can be selected: the nearest `user-select`

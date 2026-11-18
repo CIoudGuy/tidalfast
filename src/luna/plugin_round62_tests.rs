@@ -197,3 +197,40 @@ setTimeout(() => {
     });
     assert_eq!(r["o"], want, "{r}");
 }
+
+/// A plugin element's own `::after` box that animates (`animation: 5s
+/// infinite`, its name from a second rule) has its `@keyframes` in the
+/// overlay, as an element's animation has: the box twinkles. Before, the
+/// keyframes went out only for elements, so a box's animation named
+/// keyframes the painter never had and stood still (StarryNight's stars).
+#[test]
+fn an_animated_pseudo_box_has_its_keyframes() {
+    let (luna, _host, dir) = start(
+        r#"
+const st = document.createElement("style");
+st.textContent = `.tw62 { position: absolute; width: 4px; height: 4px; } .tw62::after { content: ""; position: absolute; inset: 0; animation: 5s infinite; } .tw62.one::after { animation-name: tw62-blink; } @keyframes tw62-blink { 0% { opacity: 1; } 50% { opacity: 0; } 100% { opacity: 1; } }`;
+document.head.append(st);
+const star = document.createElement("div");
+star.className = "tw62 one";
+star.id = "star62";
+document.body.append(star);
+R.done = true;
+"#,
+    );
+    results_until(&luna, &dir, 10, |r| r["done"] == true);
+    let o = overlay_until(&luna, 10, |o| {
+        o.at("", Position::Append)
+            .any(|n| find(n, "star62").is_some())
+    });
+    let star = o
+        .at("", Position::Append)
+        .find_map(|n| find(n, "star62"))
+        .cloned()
+        .unwrap();
+    let keyframes = o.keyframes.clone();
+    finish(luna, dir);
+    let after = star.children.iter().find(|c| c.tag == "::after").unwrap();
+    let anim = after.style.animation.clone().unwrap_or_default();
+    assert!(anim.contains("tw62-blink"), "{after:?}");
+    assert!(keyframes.contains_key("tw62-blink"), "{keyframes:?}");
+}
