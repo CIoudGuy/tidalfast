@@ -1827,6 +1827,45 @@ review pass of the compatibility audit.
     visualisers. Probe unchanged: 10,771 compared, 3,032 missing, 15 wrong
     type, 35 arity, 17 null-vs, 20 behaviour. What is still open is in
     `.internal/PLUG60-PROGRESS.md`. Tested on Windows only.
+- **Plugin round 65 (2026-11-18).** Speed with many plugins at once, in
+  the demo with every request to a third party blocked. Tests are in
+  `plugin_round65_tests.rs`, `gc_limit_tests.rs`, `page_gc_tests.rs` and
+  `dom_tests.rs`; Chromium's answers were measured on pages of the tests'
+  own:
+  - A query asked again while nothing in the page changed hands back a
+    copy of its last answer instead of walking the page again, and a query
+    of single compounds (`*`, `img`, `.row`) walks without tracking what
+    the ancestors matched. `getComputedStyle` hands out what Chromium's
+    does: a new object each call, live (a later read gives the value at
+    that time), read only (a write throws `NoModificationAllowedError`;
+    it took the write before), with its properties by every name
+    (`backgroundImage`, `background-image`, `WebkitTransform`), by index,
+    and `undefined` for a name that is no style's (it read an empty
+    string). uwu-ifier, which walks the whole page with both for each
+    element added, runs with StarryNight (one walk of the album page took
+    38 ms and now takes 7 ms; Chromium about 1.4 ms; the watchdog stopped
+    the plugin before).
+  - An option matches `:checked` by its selectedness (the first of a
+    single select before any pick, then the one a script picks); only an
+    option with a `selected` attribute matched.
+  - A field's value or checkedness set by a script matches again only the
+    field, what is inside it, its siblings and what holds it, as a changed
+    class does; it made every element of the page be matched again
+    (visiuun's dj sets its panel's select about once a second).
+  - A forked script's runtime and a plugin window's page keep QuickJS's
+    collection point inside their memory limit, as the plugins' own
+    runtime does since round 64.
+  - The dev script's `rclick` on a track row opens the track menu (with
+    and without the queue open and the right-click-context-menu plugin);
+    the case where it did not was not reproduced.
+  - All 60 store plugins together but uwu-ifier (which now runs and
+    walks the page for every element any plugin adds): no plugin restyles
+    the whole page any more (DownloadManager, visiuun's optimizer and
+    colorama-lyrics did too), but the runtime is still busy about 55 to
+    65 % of a core, as before: each change still builds the overlay of
+    plugin elements whole (13 to 14 every 10 s, about 300 ms each with the
+    measuring on) and sends it whole (about 1.2 MB). Open.
+  - Tested on Windows only.
 - **Plugin round 64 (2026-11-18).** Round 63's open items, and store
   plugins loaded together in sets with a theme, in the demo with every
   request to a third party blocked. Tests are in `plugin_round64_tests.rs`,
