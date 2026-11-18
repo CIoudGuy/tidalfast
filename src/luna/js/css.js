@@ -1393,17 +1393,56 @@
 	// The states of TIDAL's that `el` is in now: under the pointer (or
 	// inside an element under it, `^hover`), focused, an attribute TIDAL's
 	// rules read (`[aria-checked=true]`, `:disabled`), inside an element
-	// with one of TIDAL's state classes (`^._tableRowSelected_fb04c2a`).
+	// with one of TIDAL's state classes (`^._tableRowSelected_fb04c2a`), or
+	// inside the elements a rule of TIDAL's names before its subject (the
+	// header's search box, `^._container_cb5cbe4._searchFieldWithPopover_267e090`).
 	let hoverSel = null;
 	let focusSel = null;
 	let activeSel = null;
+	// The states read from the element itself, and those read from the
+	// classes above it (`^.a.b`: inside elements with each of TIDAL's
+	// classes, as written or as its module where TIDAL's hash is not the
+	// anchor's: `_searchFieldWithPopover_*`), with every class they need.
+	let stateKinds = null;
+	const stateKindsOf = () => {
+		if (stateKinds) return stateKinds;
+		const own = [];
+		const anc = [];
+		const need = new Set();
+		for (const state of tidalStatesOf().keys()) {
+			if (!state.startsWith("^.")) own.push(state);
+			else {
+				const cls = state.slice(2).split(".").map(D.canonClass);
+				for (const c of cls) need.add(c);
+				anc.push([state, cls]);
+			}
+		}
+		return (stateKinds = { own, anc, need });
+	};
+	// The classes of `x` some `^.` state needs, kept until its class
+	// attribute changes.
+	const ctxClassesOf = (x, need) => {
+		const src = x._attrs?.get("class") ?? "";
+		let cc = x._ctxCls;
+		if (!cc || cc.src !== src) {
+			const list = [];
+			for (const c of src.split(/\s+/)) {
+				if (!c) continue;
+				if (need.has(c)) list.push(c);
+				const k = D.canonClass(c);
+				if (k !== c && need.has(k)) list.push(k);
+			}
+			cc = x._ctxCls = { src, list };
+		}
+		return cc.list;
+	};
 	const statesOf = (el) => {
 		// How often an element's states are worked out (the cascade's
 		// work per element, for the tests).
 		D.cssStatesRead = (D.cssStatesRead ?? 0) + 1;
 		const out = [];
-		let up = null;
-		for (const state of tidalStatesOf().keys()) {
+		const { own, anc, need } = stateKindsOf();
+		for (const state of own) {
 			if (state === "hover" || state === "^hover") {
 				hoverSel ??= D.sel.compile(":hover");
 				const at = state === "hover" ? el : el.parentElement;
@@ -1419,13 +1458,12 @@
 				if (D.sel.matches(el, activeSel)) out.push(state);
 			} else if (state === "disabled") {
 				if (el._attrs?.has("disabled")) out.push(state);
-			} else if (state.startsWith("^.")) {
-				if (!up) {
-					up = new Set();
-					for (let x = el.parentElement; x; x = x.parentElement) for (const c of (x._attrs?.get("class") ?? "").split(/\s+/)) up.add(c);
-				}
-				if (up.has(state.slice(2))) out.push(state);
 			} else if (el._attrs?.get(state) === "true") out.push(state);
+		}
+		if (anc.length) {
+			let up = null;
+			for (let x = el.parentElement; x; x = x.parentElement) for (const c of ctxClassesOf(x, need)) (up ??= new Set()).add(c);
+			if (up) for (const [state, cls] of anc) if (cls.every((c) => up.has(c))) out.push(state);
 		}
 		return out;
 	};

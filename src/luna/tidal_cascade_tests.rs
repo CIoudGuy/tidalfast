@@ -434,6 +434,28 @@ fn a_lighter_padding_loses_only_on_the_side_tidal_pads() {
     assert_eq!(sides(&o)[0], six, "a value with a variable is not split");
 }
 
+/// TIDAL pads the header's search box by a rule that names its header
+/// (`:is(._container_cb5cbe4 ._searchFieldWithPopover_267e090)
+/// .searchFieldWithinSearchFieldWithPopover`, three classes), which the
+/// search page's own box is not under: a theme's one-class `padding` loses
+/// in the header, as in TIDAL 2.47.0, and a heavier rule wins. Tidalfast
+/// gave the header's box the lighter rule's padding.
+#[test]
+fn a_lighter_padding_loses_to_tidals_rule_under_the_header() {
+    use dom_anchors::keys::SEARCH_FIELD;
+    let pad = |o: &DomOverlay| o.hosts[SEARCH_FIELD].style.padding.clone();
+    let o = overlay_of(
+        "search-pad.css",
+        ".searchFieldWithinSearchFieldWithPopover { padding: 4px; }",
+    );
+    assert_eq!(pad(&o), None);
+    let o = overlay_of(
+        "search-pad-heavy.css",
+        "div._container_f1be359.searchFieldWithinSearchFieldWithPopover._searchField_b2eb7f7 { padding: 4px; }",
+    );
+    assert_eq!(pad(&o).as_deref(), Some("4px"));
+}
+
 /// TIDAL rounds the player bar only while the now playing panel is open
 /// (`._player_8c80ae6.nowPlayingVisible`); at rest a theme's
 /// `* { border-radius }` reaches it in TIDAL 2.47.0 (measured). A part

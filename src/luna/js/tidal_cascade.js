@@ -930,7 +930,8 @@ globalThis.__lunaInternal.tidalCascade = {
 		// with the state forced: for each name, the cells (as above) where TIDAL's winner is then heavier
 		// than at rest. `hover`: the element under the pointer; `^hover`: inside an element under it;
 		// `focus`: focused; `active`: a press held on it or inside it; `^.class`: inside an element with
-		// that class of TIDAL's; the others: its attribute (`disabled`, `aria-checked="true"`).
+		// that class of TIDAL's (`^.a.b`: with each of them), a state class or one a rule names before
+		// its subject (the header's search box); the others: its attribute (`disabled`, `aria-checked="true"`).
 		"hover": {
 			"a._button_3357ce6": ",0.2.0",
 			"a._item_8056dae": ",0.2.1",
@@ -1327,6 +1328,333 @@ globalThis.__lunaInternal.tidalCascade = {
 			"button_repeatButton_*": "0.2.0,0.2.0,,,,,0.2.0",
 			"button_shuffleButton_*": "0.2.0,0.2.0,,,,,0.2.0",
 		},
+		"^._actionButton_94d13f9": {
+			"svg_icon_*": ",,,,,,,,,,,,0.2.0,0.2.0",
+		},
+		"^._actions_9d49a0b": {
+			"button": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+			"button._button_a3412d0": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+			"button._button_c372e89": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+			"button_button_*": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+			"button_contextMenuButton_*": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+			"button_favoriteButton_*": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+			"svg": ",,,,,,,,,,,,0.1.2,0.1.2",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.2,0.1.2",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.2,0.1.2",
+		},
+		"^._artwork_1d717fe": {
+			"div_overlay_*": "0.2.0,0.2.0,,0.2.0,,0.2.0,0.2.0,,,,,,0.2.0,0.2.0",
+		},
+		"^._artwork_471d0a0": {
+			"img": ",,,,,,0.1.1",
+			"img._artworkImage_5bde5a4": ",,,,,,0.1.1",
+			"img@cover-art": ",,,,,,0.1.1",
+			"img_artworkImage_*": ",,,,,,0.1.1",
+		},
+		"^._badge_57d1ccb": {
+			"svg": "0.1.1,,,,,,,,,,,,,0.1.1",
+		},
+		"^._buttonColumn_8079e7d._rowContainer_ebb4cfc": {
+			"button": "0.2.1",
+			"button._button_a3412d0": "0.2.1",
+			"button._button_c25ce4d": "0.2.1",
+			"button._button_c372e89": "0.2.1",
+			"button._gray_c82f8e6": "0.2.1",
+			"button_addButton_*": "0.2.1",
+			"button_button_*": "0.2.1",
+			"button_favoriteButton_*": "0.2.1",
+			"button_gray_*": "0.2.1",
+		},
+		"^._buttonContainer_a07db07": {
+			"svg": "0.1.1",
+			"svg._icon_77f3f89": "0.1.1",
+			"svg_icon_*": "0.1.1",
+		},
+		"^._buttonStates_91bed47": {
+			"svg": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._button_6808704": {
+			"svg": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._button_94c5125": {
+			"span": "0.1.2i",
+			"svg": "0.1.2i",
+			"svg._icon_77f3f89": "0.1.2i",
+			"svg_icon_*": "0.1.2i",
+		},
+		"^._button_98ab3d0": {
+			"svg_icon_*": ",,,,,,,,,,,,0.2.0,0.2.0",
+		},
+		"^._button_f3463fe": {
+			"svg": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1,0.1.1",
+		},
+		"^._cellContainer_182d240": {
+			"svg": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._collapseButton_1c3c5e5": {
+			"svg": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._container_5a08754": {
+			"button_button_*": ",,,,,,,,,,,,0.2.0",
+			"svg": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._container_84abbc3": {
+			"button_button_*": ",,,,,,,,,,,,0.2.0",
+			"svg": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._container_9a0abb9": {
+			"svg_icon_*": "0.2.2,,,,,,,,,,,,0.2.2,0.2.2",
+		},
+		"^._container_9fe9c00": {
+			"a": ",,,,,0.1.2,,,,,0.1.2,,0.1.2,0.1.2,,,,,,,0.1.2",
+			"a._link_6a45a19": ",,,,,0.1.2,,,,,0.1.2,,0.1.2,0.1.2,,,,,,,0.1.2",
+			"a_link_*": ",,,,,0.1.2,,,,,0.1.2,,0.1.2,0.1.2,,,,,,,0.1.2",
+			"div_gradientHigh_*": ",,,,,0.2.3",
+			"div_gradientLow_*": ",,,,,0.2.3",
+			"div_gradientMax_*": ",,,,,0.2.3",
+			"span.wave-text-description-demi": "0.3.4,,,,0.3.4,,,,0.3.4,0.3.4,,,,,,,,,0.3.4",
+		},
+		"^._container_cb5cbe4._searchFieldWithPopover_267e090": {
+			"div.searchFieldWithinSearchFieldWithPopover": ",0.3.0,,,,,,0.3.0,,,0.3.0",
+		},
+		"^._container_cb5cbe4._searchFieldWithPopover_267e090.searchFieldWithinSearchFieldWithPopover": {
+			"input": ",,,,,,,,,,,,,0.3.1",
+			"input._searchField_4b7fbda": ",,,,,,,,,,,,,0.3.1",
+			"input@search-popover-search-field": ",,,,,,,,,,,,,0.3.1",
+			"input_searchField_*": ",,,,,,,,,,,,,0.3.1",
+		},
+		"^._contextColumn_e03c0a9": {
+			"button_favoriteButton_*": ",,,,,,,,,,,///0.2.0",
+		},
+		"^._contextColumn_e03c0a9._favoriteButton_499c518": {
+			"svg": ",,,,,,,,,,,,0.2.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.2.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.2.1",
+		},
+		"^._contextMenuButton_4c9ff38": {
+			"svg": ",,,,,,,,,,,,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1",
+		},
+		"^._coverArtContainer_2eafdf9._coverArt_79d862c": {
+			"img": ",,,,,,0.2.1,0.2.1",
+			"img._cellImage_0ef8dd3": ",,,,,,0.2.1,0.2.1",
+			"img._image_145331a": ",,,,,,0.2.1,0.2.1",
+			"img@cover-art": ",,,,,,0.2.1,0.2.1",
+			"img_cellImage_*": ",,,,,,0.2.1,0.2.1",
+			"img_image_*": ",,,,,,0.2.1,0.2.1",
+		},
+		"^._coverArt_79d862c._smallHeader_f2c3791": {
+			"img": ",,,,,,0.2.1",
+			"img._cellImage_0ef8dd3": ",,,,,,0.2.1",
+			"img._image_145331a": ",,,,,,0.2.1",
+			"img@cover-art": ",,,,,,0.2.1",
+			"img_cellImage_*": ",,,,,,0.2.1",
+			"img_image_*": ",,,,,,0.2.1",
+		},
+		"^._creatorWithCollaborators_b27ade1": {
+			"button": ",,,,,,,,,,,,0.1.0",
+			"span": ",,,,,,,,,,,,0.1.0",
+			"span@playlist-creator-text": ",,,,,,,,,,,,0.1.0",
+			"span_details_*": ",,,,,,,,,,,,0.2.0",
+			"svg": ",,,,,,,,,,,,0.1.0",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.0",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.0",
+		},
+		"^._dataContainer_108ce86": {
+			"div_detailContainer_*": ",,,,,0.2.0",
+		},
+		"^._dataContainer_66f4f40": {
+			"div_meta_*": ",,,,,0.2.0,,,,,,0.2.0///",
+		},
+		"^._dataContainer_66f4f40._details_e94875f": {
+			"span.artist-link": "0.3.0",
+		},
+		"^._dataContainer_66f4f40._meta_32e4194": {
+			"div_metaLine_*": ",,,,,0.3.0",
+			"span_metaItem_*": "0.3.0",
+		},
+		"^._dialog_148b5df": {
+			"header_header_*": ",,,,,0.2.0,,,,,//0.2.0/",
+		},
+		"^._favoriteButtonContainer_9320e1a": {
+			"button": ",0.1.1,,,,0.1.1,0.1.1,,,,0.1.1,,0.1.1,0.1.1",
+			"button._button_c372e89": ",0.1.1,,,,0.1.1,0.1.1,,,,0.1.1,,0.1.1,0.1.1",
+			"button_button_*": ",0.1.1,,,,0.1.1,0.1.1,,,,0.1.1,,0.1.1,0.1.1",
+			"svg": ",,,,,,,,,,,,0.1.2,0.1.2",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.2,0.1.2",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.2,0.1.2",
+		},
+		"^._favoriteButton_4a8bf40": {
+			"svg": ",,,,,,,,,,,,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1",
+		},
+		"^._flexWrapper_9d7a784": {
+			"i": ",,,,,,,,,,,0.1.1",
+			"i._badge_57d1ccb": ",,,,,,,,,,,0.1.1",
+			"i._explicitBadge_b93510b": ",,,,,,,,,,,0.1.1",
+			"i@explicit-badge": ",,,,,,,,,,,0.1.1",
+			"i_badge_*": ",,,,,,,,,,,0.1.1",
+			"i_explicitBadge_*": ",,,,,,,,,,,0.1.1",
+			"span_titleText_*": ",,,,,,,,,,,/0.2.0//",
+		},
+		"^._geometry_ade1caf": {
+			"svg": ",,,,,,,,,,,0.1.1,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,0.1.1,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,0.1.1,0.1.1,0.1.1",
+		},
+		"^._headerContainer_5618a8d": {
+			"h2_headerText_*": ",,,,,,,,,,,//0.2.0/",
+		},
+		"^._header_385c52d": {
+			"h1": ",,,,,,,,,,,//0.1.1/",
+		},
+		"^._header_d2e600f": {
+			"h1_title_*": ",,,,,,,,0.2.0,,,,,0.2.0,,,,,0.2.0",
+		},
+		"^._high_4b5525b": {
+			"div_gradientHigh_*": ",,,0.2.0",
+			"div_gradientLow_*": ",,,0.2.0",
+		},
+		"^._iconButton_4b3ed40": {
+			"svg": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._iconButton_fe68160": {
+			"svg": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._icon_1d16h_1._marketButton_1d16h_1": {
+			"svg": ",,,,,0.2.1",
+			"svg._icon_77f3f89": ",,,,,0.2.1",
+			"svg_icon_*": ",,,,,0.2.1",
+		},
+		"^._imageContainer_aa04376": {
+			"img": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"img._image_145331a": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"img_image_*": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._imageContainer_c364a1f": {
+			"img": ",,,,,,0.1.1,,,,,,0.1.1,0.1.1",
+			"img._image_145331a": ",,,,,,0.1.1,,,,,,0.1.1,0.1.1",
+			"img_image_*": ",,,,,,0.1.1,,,,,,0.1.1,0.1.1",
+		},
+		"^._imageWrapper_aecc0c5": {
+			"img": ",,,,,0.1.0,,,,,,,0.1.0,0.1.0",
+			"img._image_145331a": ",,,,,,,,,,,,0.1.0,0.1.0",
+			"img_image_*": ",,,,,,,,,,,,0.1.0,0.1.0",
+		},
+		"^._indexColumn_3ac64ab": {
+			"span._headerColumn_fed0322": ",,,,,0.2.0",
+			"span_headerColumn_*": ",,,,,0.2.0",
+		},
+		"^._medium_c24bed2": {
+			"span": ",,,,0.1.1,,,,0.1.1,0.1.1,,,,,,,,,0.1.1",
+		},
+		"^._mobileTabBar_b6e8ee2": {
+			"a": ",,,,,,0.1.1,,,,0.1.1,,,0.1.1",
+			"a_link_*": ",,,,,,0.1.1,,,,0.1.1,,,0.1.1",
+			"svg": "0.1.2,,,,,,,,,,,,0.1.2,0.1.2",
+			"svg._icon_77f3f89": "0.1.2,,,,,,,,,,,,0.1.2,0.1.2",
+			"svg_icon_*": "0.1.2,,,,,,,,,,,,0.1.2,0.1.2",
+		},
+		"^._navigationItem_4e9deae": {
+			"span_title_*": "0.2.0i,,,0.2.0",
+		},
+		"^._notCircleIcon_dad7d82": {
+			"svg": "0.1.1",
+			"svg._icon_77f3f89": "0.1.1",
+			"svg_icon_*": "0.1.1",
+		},
+		"^._overflowButtons_246e699": {
+			"button": ",,,,,,,,,,,,0.1.1",
+			"button@favorite-button": ",,,,,,,,,,,,0.1.1",
+			"button@play-all": ",,,,,,,,,,,,0.1.1",
+			"button@share-button": ",,,,,,,,,,,,0.1.1",
+			"button@shuffle-all": ",,,,,,,,,,,,0.1.1",
+		},
+		"^._overflowButtons_aee4e69": {
+			"button": ",,,,,,,,,,,,0.1.1",
+			"button@play-all": ",,,,,,,,,,,,0.1.1",
+			"button@share-button": ",,,,,,,,,,,,0.1.1",
+			"button@shuffle-all": ",,,,,,,,,,,,0.1.1",
+		},
+		"^._playButton_3afff86": {
+			"button": "0.1.1,,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+		},
+		"^._promotionCell_a3b3a98": {
+			"span_title_*": ",,,,0.2.0",
+		},
+		"^._refreshed_1d72b1c": {
+			"div_actionContainer_*": ",,,,,,,,,,,0.2.0///",
+			"div_smallHeader_*": ",0.2.0",
+			"h2_titleText_*": ",,,,,0.2.0,,,,,,0.2.0",
+		},
+		"^._rowContainer_ebb4cfc._titleColumn_6ea01af": {
+			"span_title_*": ",,,,,,,,,,,/0.3.0//",
+		},
+		"^._searchField_b2eb7f7": {
+			"input": "0.1.2",
+			"input_searchField_*": "0.1.2",
+			"svg": "0.1.2",
+		},
+		"^._shortcutItem_6c8e7b4": {
+			"img": ",,,,,,0.1.1,,,,,,0.1.1,0.1.1",
+			"img._image_145331a": ",,,,,,0.1.1,,,,,,0.1.1,0.1.1",
+			"img_image_*": ",,,,,,0.1.1,,,,,,0.1.1,0.1.1",
+		},
+		"^._skipButton_abe89ff": {
+			"svg": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg._icon_77f3f89": ",,,,,,,,,,,,0.1.1,0.1.1",
+			"svg_icon_*": ",,,,,,,,,,,,0.1.1,0.1.1",
+		},
+		"^._smallButtons_1da13ba": {
+			"button": ",,,,,,,,,,,,0.1.1",
+			"button@play-all": ",,,,,,,,,,,,0.1.1",
+			"button@share-button": ",,,,,,,,,,,,0.1.1",
+			"button@shuffle-all": ",,,,,,,,,,,,0.1.1",
+		},
+		"^._smallButtons_5c1ea50": {
+			"button": ",,,,,,,,,,,,0.1.1",
+			"button@favorite-button": ",,,,,,,,,,,,0.1.1",
+			"button@play-all": ",,,,,,,,,,,,0.1.1",
+			"button@share-button": ",,,,,,,,,,,,0.1.1",
+			"button@shuffle-all": ",,,,,,,,,,,,0.1.1",
+		},
+		"^._smallHeader_383424b": {
+			"div_textContainer_*": ",,,,,0.2.0",
+			"h2._titleText_57f26b9": ",,,,,,,,,,/0.2.0//",
+			"h2_titleText_*": ",,,,,,,,0.2.0,,/0.2.0//,,,,,,,,0.2.0",
+			"img_image_*": ",,,,,,0.2.0,,,,,,0.2.0,0.2.0",
+		},
+		"^._smallHeader_f2c3791": {
+			"div._coverArt_79d862c": ",,,,,,0.2.0,0.2.0",
+			"div_coverArt_*": ",,,,,,0.2.0,0.2.0",
+			"div_textContainer_*": ",,,,,0.2.0",
+			"h2._titleText_7494646": ",,,,,,,,0.2.0,,/0.2.0//,//0.2.0/,,,,,,,0.2.0",
+			"h2_titleText_*": ",,,,,,,,0.2.0,,/0.2.0//,//0.2.0/,,,,,,,0.2.0",
+		},
+		"^._small_wl3o7_73": {
+			"button_button_*": ",,,,,,,,,,0.2.0",
+		},
+		"^._submenuItem_3d0e609": {
+			"span_label_*": "0.2.0i",
+		},
 		"^._tableRowIsPlaying_a59b9fa": {
 			"span._indexNumber_de640b9": ",,,0.2.0",
 			"span_indexNumber_*": ",,,0.2.0",
@@ -1350,6 +1678,41 @@ globalThis.__lunaInternal.tidalCascade = {
 			"div_indexColumn_*": ",0.1.1",
 			"div_timeColumn_*": ",0.1.1",
 			"div_titleColumn_*": ",0.1.1",
+		},
+		"^._tableRow_299a426": {
+			"div_contextColumn_*": ",,,,,,,,,,,,,0.1.1",
+		},
+		"^._textContainer_04b4e77": {
+			"div_headerTitleContainer_*": ",,,,,0.2.0",
+		},
+		"^._thumbnail_f82abfa": {
+			"img": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+			"img._artworkImage_5bde5a4": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+			"img_artworkImage_*": ",,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+		},
+		"^._title_3b8740e": {
+			"a": ",,,,,,,,,,,0.1.0",
+			"a_titleLink_*": ",,,,,,,,,,,0.1.0",
+			"i": ",,,,,,,,,,,0.1.0",
+			"i._badge_57d1ccb": ",,,,,,,,,,,0.1.0",
+			"i._explicitBadge_b93510b": ",,,,,,,,,,,0.1.0/0.1.0/0.1.0/",
+			"i@explicit-badge": ",,,,,,,,,,,0.1.0/0.1.0/0.1.0/",
+			"i_badge_*": ",,,,,,,,,,,0.1.0",
+			"i_explicitBadge_*": ",,,,,,,,,,,0.1.0/0.1.0/0.1.0/",
+			"span": ",,,,,,,,,,,0.1.0",
+			"span_titleText_*": ",,,,,,,,,,,0.1.0//0.1.0/0.1.0",
+			"svg": ",,,,,,,,,,,0.1.0",
+			"use": ",,,,,,,,,,,0.1.0",
+		},
+		"^._utilityButtons_4d7aaf9": {
+			"button": "0.1.1,,,,,0.1.1,,,,,,,0.1.1,0.1.1",
+			"svg": ",,,,,0.1.2,,,,,,,0.1.2,0.1.2",
+			"svg._icon_77f3f89": ",,,,,0.1.2,,,,,,,0.1.2,0.1.2",
+			"svg_icon_*": ",,,,,0.1.2,,,,,,,0.1.2,0.1.2",
+		},
+		"^.nowPlayingVisible": {
+			"nav._mobileTabBar_b6e8ee2": ",,,,,0.2.0",
+			"nav_mobileTabBar_*": ",,,,,0.2.0",
 		},
 	},
 };
