@@ -586,8 +586,11 @@
 					'.is-fullscreen [class^="_fullscreen_"], .is-compact-mode [class^="_fullscreen_"] { opacity: 1; pointer-events: auto; }\n' +
 					// TIDAL's own `withBackground` buttons (the queue button) keep
 					// their disc: the bare button's look is for plugin buttons
-					// that copy its class.
-					'[class^="_utilityButtons_"] > button:where(:not(.withBackground)) { display: flex; width: 32px; height: 32px; padding: 1px 6px; border: 0; background-color: transparent; align-items: center; justify-content: center; cursor: pointer; }\n' +
+					// that copy its class. Its padding, border and fill weigh
+					// nothing: TIDAL's button has the browser's padding and lighter
+					// rules of its own, so a theme's `button` or `*` rule sets them.
+					'[class^="_utilityButtons_"] > button:where(:not(.withBackground)) { display: flex; width: 32px; height: 32px; align-items: center; justify-content: center; cursor: pointer; }\n' +
+					':where([class^="_utilityButtons_"] > button:not(.withBackground)) { padding: 1px 6px; border: 0; background-color: transparent; }\n' +
 					'[class^="_utilityButtons_"] > button svg { width: 16px; height: 16px; }\n' +
 					// The badge's words take the tier's colour over a theme's rule
 					// on all of TIDAL's text (`._marketText_ { color }`).

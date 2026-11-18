@@ -616,6 +616,28 @@ fn a_themes_font_reaches_words_tidal_leaves_to_inherit() {
     assert_eq!(font(&sidebar_item_label("sidebar-music")), None);
 }
 
+/// A theme's `button` rule sets the player's utility buttons' padding and
+/// fill, as in TIDAL 2.47.0, whose compact mode button has the browser's
+/// padding and no fill heavier than one tag. Tidalfast's stand-in for the
+/// bare button held them at two classes' weight.
+#[test]
+fn a_themes_button_rule_pads_and_fills_a_utility_button() {
+    use dom_anchors::keys::MINI_PLAYER;
+    let frame = dom_anchors::sample_frame();
+    let o = overlay_in(
+        "utility-button.css",
+        "button { padding: 3px; background-color: rgb(4, 5, 6); }",
+        &frame,
+    );
+    let style = &o
+        .hosts
+        .get(MINI_PLAYER)
+        .expect("the compact mode button")
+        .style;
+    assert_eq!(style.padding.as_deref(), Some("3px"));
+    assert_eq!(style.background_color.as_deref(), Some("rgb(4, 5, 6)"));
+}
+
 /// A theme's type on a song row's duration cell reaches the time's words
 /// (TIDAL's bare `time`, which no rule of TIDAL's gives a font, size or
 /// weight), the painter reading the words' own style.
