@@ -1337,16 +1337,37 @@
 	// Tidalfast's stand-ins for TIDAL's rules (above) are not filtered.
 	const CASCADE = L.tidalCascade ?? null;
 	let tidalNames = null;
+	// `padding`, `margin` and `border-radius` are weighed side by side (corner
+	// by corner): a cell holds for all four, or for each (`top/right/bottom/
+	// left`, empty where TIDAL has no rule on that side: `#main`'s top padding).
+	const FACT_SIDES = new Map([
+		["padding", ["padding-top", "padding-right", "padding-bottom", "padding-left"]],
+		["margin", ["margin-top", "margin-right", "margin-bottom", "margin-left"]],
+		["border-radius", ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]],
+	]);
 	const factsOf = (table) => {
 		const out = new Map();
 		const props = CASCADE.props;
+		const fact = (prop, cell) => {
+			const m = /^(\d+)\.(\d+)\.(\d+)(!?)(i?)$/.exec(cell);
+			return m ? { prop, spec: [+m[1], +m[2], +m[3]], imp: m[4] === "!", inherit: m[5] === "i" } : null;
+		};
 		for (const [name, row] of Object.entries(table)) {
 			const facts = [];
 			row.split(",").forEach((cell, i) => {
 				// `n`: no element of that name has a value of its own.
 				if (cell === "n") return facts.push({ prop: props[i], none: true });
-				const m = /^(\d+)\.(\d+)\.(\d+)(!?)(i?)$/.exec(cell);
-				if (m) facts.push({ prop: props[i], spec: [+m[1], +m[2], +m[3]], imp: m[4] === "!", inherit: m[5] === "i" });
+				const sides = FACT_SIDES.get(props[i]);
+				if (sides) {
+					const cells = cell.split("/");
+					sides.forEach((side, j) => {
+						const f = fact(side, cells.length === 4 ? cells[j] : cell);
+						if (f) facts.push(f);
+					});
+					return;
+				}
+				const f = fact(props[i], cell);
+				if (f) facts.push(f);
 			});
 			if (facts.length) out.set(name, facts);
 		}
@@ -1468,23 +1489,52 @@
 	// shorthand also sets its width and style, which TIDAL's colour rule
 	// does not decide: it is left to compete as it is).
 	const BORDER_COLORS = new Set(["border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color"]);
-	// A side's or a corner's declaration against the fact for all four:
-	// TIDAL's winner on each of them is at least that strong.
-	const FACT_OF = new Map();
-	for (const [fact, parts] of [
-		["padding", ["padding", "padding-top", "padding-right", "padding-bottom", "padding-left"]],
-		["margin", ["margin", "margin-top", "margin-right", "margin-bottom", "margin-left"]],
-		["border-radius", ["border-radius", "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]],
-	])
-		for (const x of parts) FACT_OF.set(x, fact);
+	// A shorthand's values for its four sides (`1px 2px` -> 1px 2px 1px 2px),
+	// or null where they cannot be told before variables are substituted
+	// (`padding: var(--x)`) or a radius is elliptical.
+	const fourSides = (value) => {
+		const v = String(value).trim().replace(/\s+/g, " ");
+		if (/var\(|\//i.test(v)) return null;
+		const parts = [];
+		for (let i = 0; i <= v.length; ) {
+			const [p, j] = readUntil(v, i, " ");
+			if (p.trim()) parts.push(p.trim());
+			i = j + 1;
+		}
+		if (!parts.length || parts.length > 4) return null;
+		const [a, b = a, c = a, d = b] = parts;
+		return [a, b, c, d];
+	};
 	// Facts TIDAL's stylesheets alone gave (no capture read them): they carry
 	// an inherited value (`inkOf`), not weighed against a theme's rule.
 	const INHERIT_ONLY = new Set(["font-family", "line-height", "text-transform", "cursor"]);
 	const loses = (rules, d, spec) => {
 		if (rules === NO_RULES) return null;
-		const prop = d.name === "background" ? "background-color" : BORDER_COLORS.has(d.name) ? "border-color" : (FACT_OF.get(d.name) ?? d.name);
-		const f = rules.get(prop);
-		if (!f || f.none || INHERIT_ONLY.has(prop)) return null;
+		const sides = FACT_SIDES.get(d.name);
+		if (sides) {
+			// Each side against TIDAL's rule on it: where some lose and some
+			// win, the winning sides are written alone, as in Chromium.
+			const lost = sides.map((side) => losesTo(rules, side, d, spec));
+			if (lost.every((x) => x === null)) return null;
+			if (lost.every((x) => x !== null)) return lost[0];
+			const values = fourSides(d.value);
+			if (!values) {
+				// Not to be split: the weakest side's rule decides for all.
+				let weak = null;
+				for (const side of sides) {
+					const f = rules.get(side);
+					if (!f || f.none) return null;
+					if (!weak || rank(f) < rank(weak)) weak = f;
+				}
+				return verdict(weak, d, spec);
+			}
+			return { put: true, imp: d.important, sides: sides.map((side, i) => (lost[i] ? null : [side, values[i]])).filter(Boolean) };
+		}
+		return losesTo(rules, d.name === "background" ? "background-color" : BORDER_COLORS.has(d.name) ? "border-color" : d.name, d, spec);
+	};
+	const losesTo = (rules, prop, d, spec) => verdict(rules.get(prop), d, spec, prop);
+	const verdict = (f, d, spec, prop) => {
+		if (!f || f.none || INHERIT_ONLY.has(prop ?? f.prop)) return null;
 		const ahead = D.sel.cmpSpec(spec, f.spec) >= 0;
 		const wins = f.imp ? d.important && ahead : d.important || ahead;
 		if (wins) return null;
@@ -1637,7 +1687,8 @@
 				if (tidalOwn !== null && !r.own) {
 					const lost = loses(tidalOwn, d, r.spec);
 					if (lost) {
-						if (lost.put) put(lost.imp ? imp : normal, lost.name, lost.value);
+						if (lost.sides) for (const [k, v] of lost.sides) put(lost.imp ? imp : normal, k, v);
+						else if (lost.put) put(lost.imp ? imp : normal, lost.name, lost.value);
 						continue;
 					}
 				}

@@ -396,6 +396,44 @@ fn a_lighter_padding_loses_to_tidals_shorthand_with_a_variable() {
     assert_eq!(pad(&o).as_deref(), Some("9px"));
 }
 
+/// TIDAL pads its main area at the top only (`._main_a5d9f44 {
+/// padding-top: var(--headerHeight) }`, one class): a theme's `main {
+/// padding }` loses there and wins on the other three sides, as in TIDAL
+/// 2.47.0; `padding-right` alone wins. Tidalfast gave the theme all four.
+#[test]
+fn a_lighter_padding_loses_only_on_the_side_tidal_pads() {
+    use dom_anchors::keys::MAIN;
+    let sides = |o: &DomOverlay| {
+        let s = &o.hosts[MAIN].style;
+        [
+            s.padding.clone(),
+            s.padding_top.clone(),
+            s.padding_right.clone(),
+            s.padding_bottom.clone(),
+            s.padding_left.clone(),
+        ]
+    };
+    let six = Some("6px".to_string());
+    let o = overlay_of("main-pad.css", "main { padding: 6px 7px 6px; }");
+    assert_eq!(
+        sides(&o),
+        [
+            None,
+            None,
+            Some("7px".to_string()),
+            six.clone(),
+            Some("7px".to_string())
+        ]
+    );
+    let o = overlay_of(
+        "main-side.css",
+        "main { padding-right: 6px; padding-top: 6px; }",
+    );
+    assert_eq!(sides(&o), [None, None, six.clone(), None, None]);
+    let o = overlay_of("main-var.css", "main { --p: 6px; padding: var(--p); }");
+    assert_eq!(sides(&o)[0], six, "a value with a variable is not split");
+}
+
 /// TIDAL rounds the player bar only while the now playing panel is open
 /// (`._player_8c80ae6.nowPlayingVisible`); at rest a theme's
 /// `* { border-radius }` reaches it in TIDAL 2.47.0 (measured). A part
