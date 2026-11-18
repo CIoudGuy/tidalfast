@@ -811,14 +811,6 @@ const COMPAT: &[CompatRow] = &[
         },
     },
     CompatRow {
-        repo: "pimull/tidaluna-album-editions",
-        name: "album-editions",
-        note: CompatNote {
-            level: Compat::PartlySupported,
-            reason: "Its Versions button and panel are drawn in a shadow root, which Tidalfast does not draw yet.",
-        },
-    },
-    CompatRow {
         repo: "Solomag/lunatic-ui",
         name: "@solomag/lunatic-ui",
         note: CompatNote {

@@ -226,11 +226,6 @@ const STORE_INDEX: &[(&str, &str, &str)] = &[
         "@visiuun/optimizer",
     ),
     (
-        "pimull/tidaluna-album-editions",
-        "album-editions.mjs",
-        "album-editions",
-    ),
-    (
         "Solomag/lunatic-ui",
         "solomag.lunatic-ui.mjs",
         "@solomag/lunatic-ui",
@@ -261,7 +256,7 @@ fn labels_match_their_store_entries_and_nothing_else() {
     got.sort_unstable();
     want.sort_unstable();
     assert_eq!(got, want);
-    assert_eq!(got.len(), 23);
+    assert_eq!(got.len(), 22);
     // Every row targets an entry of the index, in the repository it names.
     for row in COMPAT {
         assert!(
@@ -322,7 +317,6 @@ fn labels_are_keyed_by_store_and_package_name() {
             "Avatar",
             "@visiuun/true-taste",
             "Themer",
-            "album-editions",
             "@solomag/lunatic-appearance",
             "@visiuun/dj",
             "@visiuun/optimizer"
@@ -429,7 +423,6 @@ const NEW_REASONS: &[&str] = &[
     "@jxnxsdev/miniplayer",
     "@jxnxsdev/lyrics-everywhere",
     "@visiuun/true-taste",
-    "album-editions",
     "@solomag/lunatic-ui",
     "@solomag/lunatic-appearance",
     "@visiuun/dj",
