@@ -615,6 +615,45 @@ fn a_themes_font_reaches_words_tidal_leaves_to_inherit() {
     assert_eq!(font(&sidebar_item_label("sidebar-music")), None);
 }
 
+/// The cascade looks up an element's TIDAL rules (and works out its
+/// states) once per element, not once for each inherited property: with
+/// nine of them it took the artist page longer than five seconds to take a
+/// theme's styles.
+#[test]
+fn an_elements_tidal_rules_are_looked_up_once() {
+    use super::dom_tests::{finish, results_until, start};
+    let (luna, _host, dir) = start(
+        r#"
+const st = document.createElement("style");
+st.textContent = `body { color: red; font-family: Probe; letter-spacing: 1px; cursor: pointer; }`;
+document.head.append(st);
+let at = document.body;
+for (let i = 0; i < 200; i++) {
+	const d = document.createElement("div");
+	d.className = "row" + (i % 7);
+	at.append(d);
+	at = d;
+}
+const L = globalThis.__lunaTestDom;
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+	await pause(400);
+	const before = L.cssStatesRead ?? 0;
+	st.textContent += ` .row3 { color: blue; }`;
+	await pause(600);
+	R.log = String((L.cssStatesRead ?? 0) - before);
+})();
+"#,
+    );
+    let r = results_until(&luna, &dir, 10, |r| !r["log"].is_null());
+    finish(luna, dir);
+    let reads: u64 = r["log"].as_str().unwrap_or("0").parse().unwrap_or(u64::MAX);
+    assert!(
+        reads <= 3 * 201,
+        "states worked out {reads} times for 201 elements"
+    );
+}
+
 /// A `background` shorthand without an image reads back the colour it
 /// names in `getComputedStyle`, as in Chromium: none for `0 0` (TIDAL's
 /// own sheets and plugins write it to clear a fill) or `none`, the colour

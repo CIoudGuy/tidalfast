@@ -1370,6 +1370,9 @@
 	let hoverSel = null;
 	let focusSel = null;
 	const statesOf = (el) => {
+		// How often an element's states are worked out (the cascade's
+		// work per element, for the tests).
+		D.cssStatesRead = (D.cssStatesRead ?? 0) + 1;
 		const out = [];
 		let up = null;
 		for (const state of tidalStatesOf().keys()) {
@@ -2425,10 +2428,10 @@
 		for (let x = el; x; x = x.parentElement) if (x.localName === "svg") return true;
 		return false;
 	};
-	const inkOf = (el, decls, st, parentStyle, prop) => {
+	const inkOf = (el, decls, st, parentStyle, prop, rules) => {
 		if (st?.[prop] !== undefined) return 0;
 		if (decls && /^\s*revert(-layer)?\s*$/i.test(String(decls.get(prop) ?? ""))) return -1;
-		const f = tidalRulesOf(el).get(prop);
+		const f = rules?.get(prop);
 		if (!f) return 0;
 		if (f.none || f.inherit) return parentStyle?.[prop] !== undefined && !inSvg(el) ? 1 : 0;
 		return -1;
@@ -2452,8 +2455,14 @@
 		}
 		let st = decls ? toStyle(decls, myVars, parentStyle) : null;
 		let inh = st ? { ...(parentStyle ?? {}), ...pickInherited(st) } : parentStyle;
+		// TIDAL's rules for the element are looked up once, and only for a
+		// property something above it carries: with nothing to inherit or
+		// to hold back, there is nothing to decide.
+		let rules;
 		for (const prop of INKS) {
-			const ink = inkOf(el, decls, st, parentStyle, prop);
+			if (st?.[prop] !== undefined || (parentStyle?.[prop] === undefined && inh?.[prop] === undefined)) continue;
+			rules ??= tidalRulesOf(el);
+			const ink = inkOf(el, decls, st, parentStyle, prop, rules);
 			if (ink > 0) st = { ...(st ?? {}), [prop]: parentStyle[prop] };
 			else if (ink < 0 && inh?.[prop] !== undefined) {
 				inh = { ...inh };
