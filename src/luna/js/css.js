@@ -3108,8 +3108,8 @@
 	// TIDAL's page its normalize sheet (`audio, canvas, video {
 	// display: inline-block }`, `audio:not([controls])` and `[hidden]` not
 	// shown, `details`, `summary` and the like blocks). A picture and an
-	// SVG are inline in Chromium.
-	const TAG_DISPLAY = { li: "list-item", table: "table", caption: "table-caption", thead: "table-header-group", tbody: "table-row-group", tfoot: "table-footer-group", tr: "table-row", td: "table-cell", th: "table-cell", col: "table-column", colgroup: "table-column-group", button: "inline-block", input: "inline-block", select: "inline-block", textarea: "inline-block", meter: "inline-block", progress: "inline-block" };
+	// SVG are inline in Chromium, a slot `contents`.
+	const TAG_DISPLAY = { li: "list-item", table: "table", caption: "table-caption", thead: "table-header-group", tbody: "table-row-group", tfoot: "table-footer-group", tr: "table-row", td: "table-cell", th: "table-cell", col: "table-column", colgroup: "table-column-group", button: "inline-block", input: "inline-block", select: "inline-block", textarea: "inline-block", meter: "inline-block", progress: "inline-block", slot: "contents" };
 	const TIDAL_TAG_BLOCK = new Set(["details", "figcaption", "hgroup", "summary", "dialog", "fieldset", "legend", "hr", "address", "blockquote", "dl", "dt", "dd", "menu"]);
 	const tagDisplay = (el) => {
 		const t = el.localName;

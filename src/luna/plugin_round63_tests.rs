@@ -12,6 +12,14 @@ fn find<'a>(n: &'a VNode, id: &str) -> Option<&'a VNode> {
     n.children.iter().find_map(|c| find(c, id))
 }
 
+/// The node whose child is the text `text`.
+fn text_parent<'a>(n: &'a VNode, text: &str) -> Option<&'a VNode> {
+    if n.children.iter().any(|c| c.text.as_deref() == Some(text)) {
+        return Some(n);
+    }
+    n.children.iter().find_map(|c| text_parent(c, text))
+}
+
 /// A part a nested shadow tree names is a part of each tree round it that
 /// `exportparts` passes it to, under its exported name ("b2: other"); the
 /// rule of the outermost tree wins; a part not exported is not reached,
@@ -111,4 +119,56 @@ R.o = o;
         "onHost": "",
     });
     assert_eq!(r["o"], want, "{r}");
+}
+
+/// A slot drawn as its contents (`display: contents`) passes on what it
+/// inherits: the text it shows takes the slot's colour and weight, and so
+/// does an element it shows, while the slot's background and padding are
+/// not drawn. Before, both were drawn with the host's colour.
+#[test]
+fn a_flattened_slot_passes_on_its_inherited_style() {
+    let (luna, _host, dir) = start(
+        r#"
+const s = document.createElement("div");
+s.id = "s63";
+s.style.color = "rgb(3, 3, 3)";
+document.body.append(s);
+const sr = s.attachShadow({ mode: "open" });
+sr.innerHTML = `<style>slot { color: rgb(200, 0, 0); font-weight: 700; background: rgb(0, 0, 200); padding: 9px; }</style><slot></slot>`;
+s.append("slotted text");
+const sp = document.createElement("span");
+sp.id = "sp";
+sp.textContent = "span";
+s.append(sp);
+R.o = { color: getComputedStyle(sp).color, weight: getComputedStyle(sp).fontWeight, slot: getComputedStyle(sr.querySelector("slot")).display };
+R.done = true;
+"#,
+    );
+    let r = results_until(&luna, &dir, 10, |r| r["done"] == true);
+    let o = overlay_until(&luna, 10, |o| {
+        o.at("", Position::Append).any(|n| find(n, "sp").is_some())
+    });
+    let host = o
+        .at("", Position::Append)
+        .find_map(|n| find(n, "s63"))
+        .cloned()
+        .unwrap();
+    finish(luna, dir);
+    assert_eq!(
+        r["o"],
+        serde_json::json!({ "color": "rgb(200, 0, 0)", "weight": "700", "slot": "contents" }),
+        "{r}"
+    );
+    let text = text_parent(&host, "slotted text").unwrap();
+    assert_eq!(
+        text.style.color.as_deref(),
+        Some("rgb(200, 0, 0)"),
+        "{host:?}"
+    );
+    assert_eq!(text.style.font_weight.as_deref(), Some("700"), "{host:?}");
+    assert_eq!(text.style.background_color, None, "{host:?}");
+    assert_eq!(text.style.padding, None, "{host:?}");
+    let sp = find(&host, "sp").unwrap();
+    assert_eq!(sp.style.color.as_deref(), Some("rgb(200, 0, 0)"), "{sp:?}");
+    assert_eq!(sp.style.font_weight.as_deref(), Some("700"), "{sp:?}");
 }

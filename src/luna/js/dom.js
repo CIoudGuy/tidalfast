@@ -4809,17 +4809,37 @@
 		// The flat tree: a host draws its shadow tree; a slot there draws
 		// what it is assigned, in its place (`display: contents`, as
 		// Chromium's slots are unless a rule gives them a box).
-		const addKids = (of) => {
+		// A slot drawn as its contents still passes on what it inherits:
+		// its own inherited properties go on the boxes it shows, and its
+		// text goes in an inline box of their own (Chromium's slotted text
+		// takes the slot's colour and weight, not its background).
+		const addKids = (of, inh) => {
 			for (const c of D.flatKids(of)) {
 				if (c instanceof Element && c.localName === "slot" && treeOf(c) && (comp.get(c)?.display ?? "contents") === "contents") {
-					addKids(c);
+					const st = comp.get(c);
+					let next = inh;
+					for (const k of LIFT_INHERITED) if (st?.[k] !== undefined) next = { ...next, [k]: st[k] };
+					addKids(c, next);
 					continue;
 				}
 				const k = buildVNode(c, comp, anchor);
-				if (k) kids.push(k);
+				if (!k) continue;
+				if (inh && k.tag === "#text" && k.text.trim() !== "") {
+					c._slotVid ??= vidSeq++;
+					vnodes.set(c._slotVid, c.parentNode);
+					kids.push({ id: c._slotVid, tag: "span", style: { ...inh, display: "inline" }, children: [k] });
+					continue;
+				}
+				if (inh && !k.tag.startsWith("#")) {
+					const add = {};
+					for (const [p, x] of Object.entries(inh)) if (k.style?.[p] === undefined) add[p] = x;
+					k.style = { ...add, ...k.style };
+					slotStyled.add(c);
+				}
+				kids.push(k);
 			}
 		};
-		addKids(n);
+		addKids(n, null);
 		// Its own `::before` and `::after` boxes, as its first and last child
 		// (ids of their own, kept with the element; events go to it).
 		const boxes = curBoxes?.get(n);
@@ -4839,6 +4859,9 @@
 		return v;
 	};
 	let curBoxes = null;
+	// Elements drawn with what a slot passes on (a style patch alone would
+	// lose it: they are built again).
+	let slotStyled = new WeakSet();
 	const vidOf = (n) => {
 		n._vid ??= vidSeq++;
 		vnodes.set(n._vid, n);
@@ -4857,7 +4880,7 @@
 		const out = [];
 		for (const [el, st] of changed) {
 			const v = shownNodes.get(el);
-			if (!v || /^(svg|input|textarea|select)$/.test(v.tag)) return false;
+			if (!v || slotStyled.has(el) || /^(svg|input|textarea|select)$/.test(v.tag)) return false;
 			if (L.stringify(v.style ?? null) === L.stringify(st ?? null)) continue;
 			if (st) v.style = st;
 			else delete v.style;
@@ -4876,6 +4899,7 @@
 		// Counted for the tests that check what a change builds again.
 		D.overlayBuilds = (D.overlayBuilds ?? 0) + 1;
 		shownNodes = new Map();
+		slotStyled = new WeakSet();
 		// Elements this build shows for the first time get their first style
 		// here: no earlier pass to start a transition from.
 		fresh.clear();
