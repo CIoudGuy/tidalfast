@@ -680,7 +680,13 @@
 	let warnedCss = false;
 	let indexGen = -1;
 	let indexSize = "";
+	// What the index was built for, compared without building the key
+	// (`getComputedStyle` asks once per element of a page walk).
+	let indexAt = [];
 	const buildIndex = () => {
+		const at = indexAt;
+		if (index && at[0] === D.domGen() && at[1] === g.innerWidth && at[2] === g.innerHeight && at[3] === D.colorScheme && at[4] === !!D.reducedMotion) return index;
+		indexAt = [D.domGen(), g.innerWidth, g.innerHeight, D.colorScheme, !!D.reducedMotion];
 		const size = `${g.innerWidth}x${g.innerHeight}|${D.colorScheme}|${D.reducedMotion ? "reduce" : ""}`;
 		if (index && indexGen === D.domGen() && indexSize === size) return index;
 		indexGen = D.domGen();
@@ -2822,9 +2828,9 @@
 	const ROOT_CS = { props: new Map(), vars: new Map([...TIDAL_VARS, ...TIDAL_COLOR_VARS]) };
 	let csTok = null;
 	let csIx = null;
-	let csGens = "";
+	let csGens = -1;
 	const csToken = (ix) => {
-		const gens = `${D.domGen()}|${D.structGen()}|${D.styleGen()}|${D.hoverGen()}`;
+		const gens = D.genSum();
 		if (csTok === null || csIx !== ix || csGens !== gens) {
 			csTok = {};
 			csIx = ix;
@@ -3469,7 +3475,26 @@
 	};
 	const computedStyle = (el, pseudo) => {
 		if (!(el instanceof g.Element) || (pseudo && /::?(before|after|marker|placeholder|selection|-webkit-scrollbar)/.test(String(pseudo)))) return declProxy(new CSSStyleDeclaration());
-		return declProxy(new CSSStyleDeclaration(null, baseOf(el)));
+		return D.computedDecl(el);
+	};
+	// A read of a computed style: while nothing a cascade depends on has
+	// moved since the last one (the generations, the window and its
+	// preferences) the element's own result is used without asking the
+	// index and the token again.
+	// (`D.quick`, read by dom.js's computed style).
+	const stateNow = () => [D.genSum(), g.innerWidth, g.innerHeight, D.colorScheme, !!D.reducedMotion];
+	D.computedOf = (el) => {
+		if (D.freshCount()) D.styleTick();
+		const q = D.quick;
+		const m = el._cs;
+		if (m !== undefined && m.tok === q.tok && q.sum === D.genSum() && q.w === g.innerWidth && q.h === g.innerHeight && q.scheme === D.colorScheme && q.rm === !!D.reducedMotion) return (m.res.base ??= computedBase(el, m.res));
+		const before = stateNow();
+		const base = baseOf(el);
+		const after = stateNow();
+		const same = before.every((x, i) => x === after[i]);
+		q.tok = same ? csTok : null;
+		[q.sum, q.w, q.h, q.scheme, q.rm] = after;
+		return base;
 	};
 
 	// Whether any selector names attribute `k` (from the last index; a sheet

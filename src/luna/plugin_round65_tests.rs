@@ -87,3 +87,76 @@ go();
     assert_eq!(r["hostLater"], json!(1), "the app's attribute: {r}");
     finish(luna, dir);
 }
+
+/// `getComputedStyle` hands out what Chromium's does (each measured in
+/// Chromium on a page of the test's own): a new object each call, live (a
+/// style changed later reads the new value), read only (a write throws
+/// NoModificationAllowedError, a property of a name no style has is the
+/// script's own), the dashed and webkit-cased names, the names by index,
+/// `undefined` for a name that is no style's. It was a copy made on every
+/// call that a script could write to, and the copy cost a page walk most
+/// of its time.
+#[test]
+fn computed_styles_are_live_and_read_only() {
+    let (luna, _host, dir) = start(
+        r##"
+const a = document.createElement("div");
+a.style.color = "red";
+document.body.append(a);
+const c = getComputedStyle(a);
+R.same = getComputedStyle(a) === c;
+const t = (k, f) => {
+	try {
+		f();
+		R[k] = "ok";
+	} catch (e) {
+		R[k] = e.name;
+	}
+};
+t("setProperty", () => c.setProperty("color", "blue"));
+t("assign", () => {
+	c.color = "blue";
+});
+t("cssText", () => {
+	c.cssText = "color: blue";
+});
+t("remove", () => c.removeProperty("color"));
+t("expando", () => {
+	c.foo = 1;
+});
+R.foo = c.foo;
+R.fooFresh = getComputedStyle(a).foo === undefined;
+R.colorAfter = c.color;
+a.style.color = "rgb(0, 128, 0)";
+R.live = c.color;
+R.dash = c["font-size"] === c.fontSize && c.fontSize !== "";
+R.webkit = c.WebkitTransform === c.transform;
+R.inDash = "font-size" in c;
+R.idx0 = typeof c[0];
+R.isDecl = c instanceof CSSStyleDeclaration;
+R.done = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 30, |r| r["done"] == json!(true));
+    let want = json!({
+        "same": false,
+        "setProperty": "NoModificationAllowedError",
+        "assign": "NoModificationAllowedError",
+        "cssText": "NoModificationAllowedError",
+        "remove": "NoModificationAllowedError",
+        "expando": "ok",
+        "foo": 1,
+        "fooFresh": true,
+        "colorAfter": "rgb(255, 0, 0)",
+        "live": "rgb(0, 128, 0)",
+        "dash": true,
+        "webkit": true,
+        "inDash": true,
+        "idx0": "string",
+        "isDecl": true,
+        "done": true,
+    });
+    assert_eq!(r, want);
+    finish(luna, dir);
+}

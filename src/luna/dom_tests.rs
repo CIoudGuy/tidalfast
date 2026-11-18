@@ -6227,8 +6227,13 @@ st2.textContent = ".scan i { font-weight: 300; }";
 document.head.append(st2);
 R.sheet = getComputedStyle(moved).fontWeight;
 const cs = getComputedStyle(chain[0]);
-cs.setProperty("color", "rgb(9, 9, 9)");
-R.written = cs.color;
+// Read only, as Chromium's (measured): a write throws.
+try {
+	cs.setProperty("color", "rgb(9, 9, 9)");
+	R.written = cs.color;
+} catch (e) {
+	R.written = e.name;
+}
 R.fresh = getComputedStyle(chain[0]).color;
 R.done = true;
 "##,
@@ -6250,7 +6255,7 @@ R.done = true;
     assert_eq!(r["aboveInline"], json!("rgb(4, 5, 6)"), "{r}");
     assert_eq!(r["moved"], json!("rgb(4, 5, 6)"), "{r}");
     assert_eq!(r["sheet"], json!("300"), "{r}");
-    assert_eq!(r["written"], json!("rgb(9, 9, 9)"), "{r}");
+    assert_eq!(r["written"], json!("NoModificationAllowedError"), "{r}");
     assert_eq!(r["fresh"], json!("rgb(4, 5, 6)"), "{r}");
     finish(luna, dir);
 }

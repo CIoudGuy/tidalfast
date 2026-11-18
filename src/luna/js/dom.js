@@ -175,6 +175,7 @@
 	// the style it had at its first pass goes with it (`VNode.from`), only
 	// for elements with a `transition`.
 	const fresh = new Set();
+	D.freshCount = () => fresh.size;
 	let freshArmed = false;
 	let shownBefore = new Map();
 	const noteFresh = (el) => {
@@ -340,6 +341,8 @@
 		hoverGen++;
 	};
 	D.hoverGen = () => hoverGen;
+	// Moves when any of the four generations does (each only grows).
+	D.genSum = () => domGen + structGen + styleGen + hoverGen;
 	D.takeHoverTops = () => {
 		const out = [...hoverTops];
 		hoverTops.clear();
@@ -1374,8 +1377,9 @@
 				const v = Reflect.get(t, k, t);
 				return typeof v === "function" ? v.bind(t) : v;
 			}
-			if (/^\d+$/.test(k)) return t.item(Number(k));
-			return t.getPropertyValue(kebabOf(k));
+			const c0 = k.charCodeAt(0);
+			if (c0 >= 48 && c0 <= 57 && /^\d+$/.test(k)) return t.item(Number(k));
+			return t._m.get(readKeyOf(k))?.value ?? "";
 		},
 		set(t, k, v) {
 			if (typeof k !== "string") return true;
@@ -1407,7 +1411,102 @@
 		}
 		return s;
 	};
+	// The key `getPropertyValue` looks a property read as `style[k]` up by,
+	// worked out once per name (a page walk reads one per element).
+	const readKeys = new Map();
+	const readKeyOf = (k) => {
+		let s = readKeys.get(k);
+		if (s === undefined) {
+			if (readKeys.size > 4096) readKeys.clear();
+			const kk = kebabOf(k);
+			s = kk.startsWith("--") ? kk : canonical(kk.toLowerCase());
+			readKeys.set(k, s);
+		}
+		return s;
+	};
 	const declProxy = (decl) => new Proxy(decl, DECL_HANDLER);
+	// What `getComputedStyle` hands out, as Chromium's: a new object each
+	// call, live (each read asks for the element's computed values as they
+	// are then, `D.computedOf`, set by css.js) and read only (a write throws
+	// NoModificationAllowedError). Its properties are accessors on its
+	// prototype, as a browser's are, not a proxy's traps: it was a proxy
+	// over a copy of the values made on every call, which a script walking
+	// the page (uwu-ifier reads each element's background image for every
+	// element added) paid for on every element.
+	const readOnly = (what, k) => {
+		throw new g.DOMException(`Failed to ${what} on 'CSSStyleDeclaration': These styles are computed, and therefore the '${k}' property is read-only.`, "NoModificationAllowedError");
+	};
+	const declProto = CSSStyleDeclaration.prototype;
+	const CS_EL = Symbol("element");
+	class ComputedStyle {
+		constructor(el) {
+			this[CS_EL] = el;
+		}
+		get _m() {
+			return D.computedOf(this[CS_EL]);
+		}
+	}
+	// What css.js last confirmed the cascade token for (`D.computedOf`): while
+	// the document, the window and its preferences are as they were then, an
+	// element whose result carries that token reads it at once.
+	const quick = (D.quick = { tok: null, sum: -1, w: -1, h: -1, scheme: null, rm: null });
+	const quickBase = (el) => {
+		const m = el._cs;
+		const q = quick;
+		if (m === undefined || m.tok !== q.tok || fresh.size !== 0 || q.sum !== domGen + structGen + styleGen + hoverGen || q.w !== g.innerWidth || q.h !== g.innerHeight || q.scheme !== D.colorScheme || q.rm !== !!D.reducedMotion) return null;
+		return m.res.base;
+	};
+	const computedProto = ComputedStyle.prototype;
+	Object.setPrototypeOf(computedProto, declProto);
+	const fixed = (value) => ({ value, writable: true, configurable: true });
+	Object.defineProperties(computedProto, {
+		constructor: fixed(CSSStyleDeclaration),
+		_owner: { value: null, configurable: true },
+		_shared: { value: false, configurable: true },
+		_own: fixed(() => {}),
+		_setSilently: fixed(() => {}),
+		setProperty: fixed(function (k) {
+			readOnly("execute 'setProperty'", String(k));
+		}),
+		removeProperty: fixed(function (k) {
+			readOnly("execute 'removeProperty'", String(k));
+		}),
+		cssText: {
+			get: Object.getOwnPropertyDescriptor(declProto, "cssText").get,
+			set() {
+				readOnly("set the 'cssText' property", "cssText");
+			},
+			configurable: true,
+		},
+	});
+	// Each property by its names (`backgroundImage`, `background-image`,
+	// `webkitTransform`, `WebkitTransform`), and the names by index.
+	for (const n of STYLE_NAMES) {
+		const names = [n, kebab(n)];
+		if (n.startsWith("webkit")) names.push(`W${n.slice(1)}`);
+		for (const name of names) {
+			if (name in computedProto) continue;
+			const key = readKeyOf(name);
+			Object.defineProperty(computedProto, name, {
+				get() {
+					return ((quickBase(this[CS_EL]) ?? this._m).get(key)?.value ?? "");
+				},
+				set() {
+					readOnly(`set the '${name}' property`, name);
+				},
+				enumerable: true,
+				configurable: true,
+			});
+		}
+	}
+	for (let i = 0; i < 512; i++)
+		Object.defineProperty(computedProto, String(i), {
+			get() {
+				return i < this._m.size ? [...this._m.keys()][i] : undefined;
+			},
+			configurable: true,
+		});
+	D.computedDecl = (el) => new ComputedStyle(el);
 	D.CSSStyleDeclaration = CSSStyleDeclaration;
 	D.declProxy = declProxy;
 	D.kebab = kebab;
@@ -6091,6 +6190,7 @@
 	g.getComputedStyle = (el, pseudo) => {
 		// Asking for a style runs the style pass a frame would.
 		if (fresh.size) D.styleTick();
+		if (pseudo == null && el instanceof Element && L.css) return new ComputedStyle(el);
 		return L.css ? L.css.computedStyle(el, pseudo) : declProxy(new CSSStyleDeclaration());
 	};
 })();
