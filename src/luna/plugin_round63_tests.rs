@@ -172,3 +172,31 @@ R.done = true;
     assert_eq!(sp.style.color.as_deref(), Some("rgb(200, 0, 0)"), "{sp:?}");
     assert_eq!(sp.style.font_weight.as_deref(), Some("700"), "{sp:?}");
 }
+
+/// A `position: fixed` box in a shadow tree sized by `inset: 0` alone
+/// covers the window, as Chromium measures it; so does one in the
+/// document between two sides (`left` and `right`, no width). Before, the
+/// box in the shadow tree measured 0 by 0 (the walk up stopped at the
+/// shadow root) and `inset` gave no size (album-editions' backdrop).
+#[test]
+fn a_fixed_box_between_its_sides_measures_the_space_they_leave() {
+    let (luna, _host, dir) = start(
+        r#"
+const h = document.createElement("div");
+document.body.append(h);
+const sr = h.attachShadow({ mode: "open" });
+sr.innerHTML = `<style>.b { position: fixed; inset: 0; background: #0005; } .c { position: fixed; inset: 10px 20px; }</style><div class="b"></div><div class="c"></div>`;
+const d = document.createElement("div");
+d.style.cssText = "position: fixed; left: 10px; right: 20px; top: 0; height: 5px";
+document.body.append(d);
+const r = (e) => { const x = e.getBoundingClientRect(); return [x.left, x.top, x.width, x.height]; };
+const W = innerWidth, H = innerHeight;
+R.o = { b: r(sr.querySelector(".b")), c: r(sr.querySelector(".c")), d: r(d) };
+R.want = { b: [0, 0, W, H], c: [20, 10, W - 40, H - 20], d: [10, 0, W - 30, 5] };
+R.done = true;
+"#,
+    );
+    let r = results_until(&luna, &dir, 10, |r| r["done"] == true);
+    finish(luna, dir);
+    assert_eq!(r["o"], r["want"], "{r}");
+}

@@ -1504,16 +1504,27 @@
 	// A size its style leaves to its content (a menu's rows) is the size the
 	// UI laid it out at (`_rect`, see `floatsUnsized`); its place is always
 	// its style's, so a script that moves it reads the new place at once.
+	// The parent, and from a shadow root its host: a box in a shadow tree
+	// is placed as its host's content.
+	const upFlat = (n) => n.parentNode ?? (n instanceof ShadowRoot ? n.host : null);
 	const floatingRect = (el) => {
-		for (let n = el; n && n !== html && n !== body && n !== wimp; n = n.parentNode) {
+		for (let n = el; n && n !== html && n !== body && n !== wimp; n = upFlat(n)) {
 			if (n.nodeType !== 1 || n._hostKey !== undefined) continue;
 			// The declared style only: a computed width asks for this very box.
 			const props = L.css?.cascaded(n).props;
 			if (!props) continue;
 			const pos = String(props.get("position") ?? "").trim();
 			if (pos !== "fixed" && pos !== "absolute") continue;
+			// A side from its own property or from `inset` (one to four values).
+			const side = (name) => {
+				const own = props.get(name);
+				if (own !== undefined) return own;
+				const all = String(props.get("inset") ?? "").trim().split(/\s+/).filter(Boolean);
+				const [t, r = t, bt = t, l = r] = all;
+				return { top: t, right: r, bottom: bt, left: l }[name];
+			};
 			const len = (name, base) => {
-				const m = /^(-?[\d.]+)(px|%|vw|vh|em|rem)?$/.exec(String(props.get(name) ?? "").trim());
+				const m = /^(-?[\d.]+)(px|%|vw|vh|em|rem)?$/.exec(String((/^(top|right|bottom|left)$/.test(name) ? side(name) : props.get(name)) ?? "").trim());
 				if (!m) return null;
 				const v = parseFloat(m[1]);
 				if (m[2] === "%") return (base * v) / 100;
@@ -1523,10 +1534,16 @@
 				return m[2] === "rem" ? v * 14 : m[2] === "em" ? v * 16 : v;
 			};
 			const laid = n._rect;
-			const w = len("width", g.innerWidth) ?? laid?.[2] ?? len("min-width", g.innerWidth);
-			const h = len("height", g.innerHeight) ?? laid?.[3] ?? len("min-height", g.innerHeight);
+			const [left, right, top, bottom] = [len("left", g.innerWidth), len("right", g.innerWidth), len("top", g.innerHeight), len("bottom", g.innerHeight)];
+			// A fixed box with no size of its own between two sides: the
+			// space they leave in the window (a backdrop at `inset: 0`).
+			const fixed = pos === "fixed";
+			const across = fixed && left !== null && right !== null ? Math.max(0, g.innerWidth - left - right) : null;
+			const down = fixed && top !== null && bottom !== null ? Math.max(0, g.innerHeight - top - bottom) : null;
+			const w = len("width", g.innerWidth) ?? across ?? laid?.[2] ?? len("min-width", g.innerWidth);
+			const h = len("height", g.innerHeight) ?? down ?? laid?.[3] ?? len("min-height", g.innerHeight);
 			if (w === null && h === null) continue;
-			return [len("left", g.innerWidth) ?? 0, len("top", g.innerHeight) ?? 0, w ?? 0, h ?? 0];
+			return [left ?? (right !== null ? g.innerWidth - right - (w ?? 0) : 0), top ?? (bottom !== null ? g.innerHeight - bottom - (h ?? 0) : 0), w ?? 0, h ?? 0];
 		}
 		return null;
 	};
@@ -1553,7 +1570,7 @@
 			const r = floatingRect(el);
 			if (r) return r;
 		}
-		for (let n = el; n; n = n.parentNode) {
+		for (let n = el; n; n = upFlat(n)) {
 			if (n._rect && n !== html && n !== body && n !== wimp) return n._rect;
 			if (n === html || n === body || n === wimp) {
 				return floatingRect(el) ?? n._rect ?? [0, 0, g.innerWidth, g.innerHeight];
