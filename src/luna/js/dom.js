@@ -522,17 +522,34 @@
 	};
 	const dispatch = (target, ev) => {
 		const path = [];
-		// An event that is not `composed` stays in the shadow tree it
-		// started in (its root is the last node it reaches).
-		for (let n = target; n; n = n instanceof ShadowRoot && !ev.composed ? null : parentForEvents(n)) path.push(n);
 		const own = target === winTarget ? g : target;
+		// A related target (mouseover's, focusin's) in a shadow tree, or
+		// the target in one: each listener sees it as its own tree does.
+		const rel = ev.relatedTarget instanceof Node && (treeOf(ev.relatedTarget) || (own instanceof Node && treeOf(own))) ? ev.relatedTarget : null;
+		// One that is the target as the target's own tree sees it (moving
+		// from a host's shadow tree onto the host) is not dispatched.
+		if (rel && own instanceof Node && own !== rel && retarget(rel, own) === own) return true;
+		// An event that is not `composed` stays in the shadow tree it
+		// started in (its root is the last node it reaches); one with a
+		// related target in a shadow tree ends where it would leave that
+		// tree for a host that holds them both (Chromium: moving between
+		// two nodes of one shadow tree does not reach the host).
+		for (let n = target; n; ) {
+			path.push(n);
+			if (n instanceof ShadowRoot && !ev.composed) break;
+			const p = parentForEvents(n);
+			if (rel && n instanceof ShadowRoot && p === n.host && retarget(rel, p) === p) break;
+			n = p;
+		}
 		ev.target = own;
 		ev._path = path;
 		// Inside a shadow tree, each listener sees the target as its own
 		// tree does: the host of each shadow tree it is not inside.
 		const shadowed = own instanceof Node && treeOf(own) !== null;
 		const at = (i, phase, only) => {
-			if (shadowed) ev.target = path[i] === winTarget ? retarget(own, g.document) : retarget(own, path[i]);
+			const seen = path[i] === winTarget ? g.document : path[i];
+			if (shadowed) ev.target = retarget(own, seen);
+			if (rel) ev.relatedTarget = retarget(rel, seen);
 			invoke(path[i], ev, phase, only);
 		};
 		// A stop set before dispatching (cancelBubble) holds; the flags
@@ -543,10 +560,14 @@
 		if (ev.bubbles) for (let i = 1; i < path.length && !ev._stopProp; i++) at(i, 3);
 		// Afterwards the target is what the document sees, and none when
 		// that is still inside a shadow tree (Chromium).
+		const last = path.at(-1) === winTarget ? g.document : path.at(-1);
 		if (shadowed) {
-			const last = path.at(-1);
-			const t = retarget(own, last === winTarget ? g.document : last);
+			const t = retarget(own, last);
 			ev.target = treeOf(t) ? null : t;
+		}
+		if (rel) {
+			const r = retarget(rel, last);
+			ev.relatedTarget = treeOf(r) ? null : r;
 		}
 		ev.currentTarget = null;
 		ev.eventPhase = 0;

@@ -60,3 +60,55 @@ R.done = true;
     let m = find(&host, "m").unwrap();
     assert_eq!(m.style.font_weight.as_deref(), Some("100"), "{m:?}");
 }
+
+/// A related target in a shadow tree is seen by each listener as its own
+/// tree sees it (the host outside), and an event between two nodes of one
+/// shadow tree ends at that tree's root: the host and the document do not
+/// hear it, and nothing of the tree is left on the event after it. One
+/// dispatched on a host from inside its own tree is not dispatched. Before,
+/// listeners outside saw the inner node and heard moves inside the tree.
+#[test]
+fn a_related_target_is_seen_as_each_listeners_tree_sees_it() {
+    let (luna, _host, dir) = start(
+        r#"
+const o = {};
+const h = document.createElement("div");
+h.id = "h";
+document.body.append(h);
+const sr = h.attachShadow({ mode: "open" });
+sr.innerHTML = `<i id="a">a</i><i id="b">b</i>`;
+const a = sr.getElementById("a");
+const b = sr.getElementById("b");
+const x = document.createElement("p");
+x.id = "x";
+document.body.append(x);
+let seen = [];
+const nm = (n) => (n ? n.id || n.nodeName : "null");
+for (const [n, name] of [[b, "b"], [sr, "root"], [h, "host"], [document, "doc"], [x, "x"]]) n.addEventListener("mouseover", (e) => seen.push(name + ":" + nm(e.target) + "<" + nm(e.relatedTarget)));
+const send = (to, rel) => {
+	const e = new MouseEvent("mouseover", { bubbles: true, composed: true, relatedTarget: rel });
+	to.dispatchEvent(e);
+	const out = [seen.join(","), nm(e.target) + "<" + nm(e.relatedTarget)];
+	seen = [];
+	return out;
+};
+[o.within, o.withinAfter] = send(b, a);
+[o.fromOutside, o.fromOutsideAfter] = send(b, x);
+[o.toOutside, o.toOutsideAfter] = send(x, b);
+[o.onHost] = send(h, a);
+R.o = o;
+"#,
+    );
+    let r = results_until(&luna, &dir, 10, |r| !r["o"].is_null());
+    finish(luna, dir);
+    let want = serde_json::json!({
+        "within": "b:b<a,root:b<a",
+        "withinAfter": "null<null",
+        "fromOutside": "b:b<x,root:b<x,host:h<x,doc:h<x",
+        "fromOutsideAfter": "h<x",
+        "toOutside": "x:x<h,doc:x<h",
+        "toOutsideAfter": "x<h",
+        "onHost": "",
+    });
+    assert_eq!(r["o"], want, "{r}");
+}
