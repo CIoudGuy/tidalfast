@@ -939,6 +939,62 @@ try {
     finish(luna, dir);
 }
 
+/// A vertex buffer the plugin keeps no reference to, still named by a
+/// vertex attribute, stays: WebGL's vertex array holds it. Before, it was
+/// collected and freed, and every later draw failed with INVALID_OPERATION
+/// and drew nothing (a plugin that makes its quad's buffers in a function).
+#[test]
+fn a_buffer_only_a_vertex_attribute_names_is_kept() {
+    let (luna, dir) = start(
+        "CanvasGlKeep",
+        r##"
+try {
+	const c = document.createElement("canvas");
+	c.width = c.height = 8;
+	document.body.appendChild(c);
+	const gl = c.getContext("webgl");
+	const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; };
+	const p = gl.createProgram();
+	gl.attachShader(p, sh(gl.VERTEX_SHADER, "attribute vec2 a_position;\nattribute vec2 a_uv;\nvarying vec2 v;\nvoid main() { v = a_uv; gl_Position = vec4(a_position, 0.0, 1.0); }\n"));
+	gl.attachShader(p, sh(gl.FRAGMENT_SHADER, "precision mediump float;\nvarying vec2 v;\nvoid main() { gl_FragColor = vec4(v, 0.0, 1.0); }\n"));
+	gl.linkProgram(p);
+	gl.useProgram(p);
+	const attrib = (name) => {
+		const b = gl.createBuffer();
+		gl.bindBuffer(gl.ARRAY_BUFFER, b);
+		gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+		const loc = gl.getAttribLocation(p, name);
+		gl.enableVertexAttribArray(loc);
+		gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+	};
+	attrib("a_uv");
+	attrib("a_position");
+	setTimeout(() => {
+		gl.drawArrays(gl.TRIANGLES, 0, 3);
+		R.id = gl._id;
+		requestAnimationFrame(() => (R.err = gl.getError()));
+	}, 50);
+} catch (e) { fail("main", e); }
+"##,
+    );
+    let r = until(&luna, &dir, 20, |r| {
+        !r["err"].is_null() || !r["main"].is_null()
+    });
+    assert_eq!(r["main"], Value::Null, "{r}");
+    assert_eq!(r["err"], json!(0), "{r}");
+    let id = r["id"].as_u64().unwrap();
+    let Some(Frame::Gl(f)) = canvas::frame(id) else {
+        panic!("no GL frame")
+    };
+    let draws = f
+        .cmds
+        .iter()
+        .filter(|c| matches!(c, GlCmd::Draw(d) if d.attribs.len() == 2))
+        .count();
+    assert_eq!(draws, 1, "{:?}", f.cmds);
+    finish(luna, dir);
+}
+
 #[test]
 fn oversized_image_data_and_gradient_counts_end_quickly() {
     // An ImageData claiming a billion rows: the Rust loop behind it used to

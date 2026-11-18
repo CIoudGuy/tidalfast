@@ -1348,7 +1348,12 @@
 		}
 		vertexAttribPointer(i, size, type, norm, stride, offset) {
 			if (type !== GL.FLOAT || !this._array) return;
-			this._attrib(i).ptr = { loc: i, buffer: this._array._key, size, stride, offset };
+			const a = this._attrib(i);
+			a.ptr = { loc: i, buffer: this._array._key, size, stride, offset };
+			// The vertex array holds the buffer, as WebGL's does: one the
+			// plugin keeps no reference to is not collected (and freed) while
+			// draws still read it.
+			a.buf = this._array;
 		}
 		// state
 		enable(cap) {
