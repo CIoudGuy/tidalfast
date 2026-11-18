@@ -1028,24 +1028,30 @@
 			}
 			walk(sh.cssRules);
 		}
-		// TIDAL's own rules under the pointer (its `states.hover` names): a
-		// theme's declaration may lose to them only while hovered, so a
-		// hover change restyles those anchors as a theme's `X:hover` would.
+		// TIDAL's own rules under the pointer (its `states.hover` names) or
+		// inside an element under it (`states["^hover"]`, `.row:hover
+		// .title`): a theme's declaration may lose to them only then, so a
+		// hover change restyles those anchors as a theme's `X:hover` or
+		// `:hover X` would.
 		if (author && !L.page)
-			for (const name of Object.keys(CASCADE?.states?.hover ?? {})) {
-				const m = /^([a-z][a-z0-9-]*)(?:\.(.+)|(_[A-Za-z0-9]+_)\*|@(.+)|#(.+))?$/.exec(name);
-				if (!m) continue;
-				const q = (v) => JSON.stringify(v);
-				const sel = m[2] !== undefined ? `${m[1]}[class~=${q(m[2])}]` : m[3] ? `${m[1]}[class*=${q(m[3])}]` : m[4] !== undefined ? `${m[1]}[data-test=${q(m[4])}]` : m[5] !== undefined ? `${m[1]}[id=${q(m[5])}]` : m[1];
-				let list;
-				try {
-					list = D.sel.parse(`${sel}:hover`);
-				} catch (_) {
-					continue;
+			for (const [state, how] of [
+				["hover", "self"],
+				["^hover", "down"],
+			])
+				for (const name of Object.keys(CASCADE?.states?.[state] ?? {})) {
+					const m = /^([a-z][a-z0-9-]*)(?:\.(.+)|(_[A-Za-z0-9]+_)\*|@(.+)|#(.+))?$/.exec(name);
+					if (!m) continue;
+					const q = (v) => JSON.stringify(v);
+					const sel = m[2] !== undefined ? `${m[1]}[class~=${q(m[2])}]` : m[3] ? `${m[1]}[class*=${q(m[3])}]` : m[4] !== undefined ? `${m[1]}[data-test=${q(m[4])}]` : m[5] !== undefined ? `${m[1]}[id=${q(m[5])}]` : m[1];
+					let list;
+					try {
+						list = D.sel.parse(how === "self" ? `${sel}:hover` : `:hover ${sel}`);
+					} catch (_) {
+						continue;
+					}
+					hover = true;
+					for (const s of list) hoverAt(s.steps[0].c, how, hoverSubject(s.steps.at(-1).c), false, { n: 0 });
 				}
-				hover = true;
-				for (const s of list) hoverAt(s.steps[0].c, "self", hoverSubject(s.steps[0].c), false, { n: 0 });
-			}
 		for (const st of hasSteps) ownReads(st.at(-1).c);
 		for (const h of hoverReach.values()) {
 			ownReads(h.c);
@@ -1357,17 +1363,33 @@
 		for (const [state, table] of Object.entries(CASCADE?.states ?? {})) tidalStates.set(state, factsOf(table));
 		return tidalStates;
 	};
-	// The states of TIDAL's that `el` is in now: under the pointer, an
-	// attribute TIDAL's rules read (`[aria-checked=true]`, `:disabled`).
+	// The states of TIDAL's that `el` is in now: under the pointer (or
+	// inside an element under it, `^hover`), focused, an attribute TIDAL's
+	// rules read (`[aria-checked=true]`, `:disabled`), inside an element
+	// with one of TIDAL's state classes (`^._tableRowSelected_fb04c2a`).
 	let hoverSel = null;
+	let focusSel = null;
 	const statesOf = (el) => {
 		const out = [];
+		let up = null;
 		for (const state of tidalStatesOf().keys()) {
-			if (state === "hover") {
+			if (state === "hover" || state === "^hover") {
 				hoverSel ??= D.sel.compile(":hover");
-				if (D.sel.matches(el, hoverSel)) out.push(state);
+				const at = state === "hover" ? el : el.parentElement;
+				if (at && D.sel.matches(at, hoverSel)) out.push(state);
+			} else if (state === "focus") {
+				// Focused, or holding the focused element (TIDAL's search
+				// field box by `:focus-within`).
+				focusSel ??= D.sel.compile(":focus-within");
+				if (D.sel.matches(el, focusSel)) out.push(state);
 			} else if (state === "disabled") {
 				if (el._attrs?.has("disabled")) out.push(state);
+			} else if (state.startsWith("^.")) {
+				if (!up) {
+					up = new Set();
+					for (let x = el.parentElement; x; x = x.parentElement) for (const c of (x._attrs?.get("class") ?? "").split(/\s+/)) up.add(c);
+				}
+				if (up.has(state.slice(2))) out.push(state);
 			} else if (el._attrs?.get(state) === "true") out.push(state);
 		}
 		return out;

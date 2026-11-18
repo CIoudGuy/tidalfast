@@ -487,3 +487,102 @@ fn a_lighter_rule_loses_to_tidals_rules_for_a_state() {
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// A step of [`state_case`]: the event to send first (its kind and the
+/// anchor), the anchor to read and the value it must come to.
+type Step<'a> = (Option<(&'a str, &'a str)>, &'a str, Option<&'a str>);
+
+/// Runs a made-up theme over `frame`'s anchors and waits until `got`
+/// reads `want` for `key`, sending `event` (`hover`, `focus`) to `at`
+/// first when given.
+fn state_case(
+    name: &str,
+    css: &str,
+    frame: &dom_anchors::Frame,
+    steps: &[Step],
+    got: impl Fn(&super::dom::Style) -> Option<String>,
+) {
+    let tree = dom_anchors::build(frame);
+    let files: Files = Arc::default();
+    files
+        .lock()
+        .unwrap()
+        .insert(format!("/{name}"), format!("{READY}\n{css}").into_bytes());
+    let base = serve(files);
+    let data = temp_dir(name);
+    let luna = Luna::start(config(&data), Arc::new(MockHost::default())).unwrap();
+    luna.install_theme(&format!("{base}/{name}"));
+    for (event, key, want) in steps {
+        if let Some((kind, at)) = event {
+            luna.dom_event(super::dom::DomEvent {
+                target: super::dom::DomTarget::Host((*at).to_string()),
+                kind: (*kind).into(),
+                data: serde_json::Value::Null,
+            });
+        }
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            luna.sync_dom(tree.clone());
+            luna.sync(Duration::from_secs(5));
+            let o = luna.dom_overlay();
+            let now = o.hosts.get(*key).and_then(|h| got(&h.style));
+            if o.vars.contains_key("--casc-ready") && now.as_deref() == *want {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "{name}: {key} never read {want:?} after {event:?}: {now:?}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// TIDAL's rules that hold inside an element in a state: a track row's
+/// cells take TIDAL's fill while the pointer is on the row
+/// (`[role=row]:hover ._indexColumn_`, the cell itself not hovered) and
+/// while the row is selected (`._tableRowSelected_ ._indexColumn_`), so a
+/// theme's one-class fill for the cell wins only otherwise; the search
+/// field takes TIDAL's colour while focused, so a theme's rule heavier
+/// than TIDAL's resting one loses then, as in TIDAL 2.47.0 (its own
+/// stylesheets).
+#[test]
+fn a_lighter_rule_loses_to_tidals_rules_inside_a_state() {
+    use dom_anchors::keys::{SEARCH_INPUT, row, row_cell};
+    let fill = |s: &super::dom::Style| s.background_color.clone();
+    let cell = row_cell("album:55", 1, "index-col");
+    let css = "[class*=\"_indexColumn_\"] { background-color: rgb(4, 5, 6); }";
+    let mut frame = dom_anchors::sample_frame();
+    state_case(
+        "anc-hover.css",
+        css,
+        &frame,
+        &[
+            (None, &cell, Some("rgb(4, 5, 6)")),
+            (Some(("hover", &row("album:55", 1))), &cell, None),
+        ],
+        fill,
+    );
+    frame.lists[0].rows[1].selected = true;
+    state_case(
+        "anc-selected.css",
+        css,
+        &frame,
+        &[(None, &cell, None)],
+        fill,
+    );
+
+    let colour = |s: &super::dom::Style| s.color.clone();
+    state_case(
+        "focus.css",
+        "input[data-test=\"search-popover-search-field\"][type=\"search\"] { color: rgb(1, 2, 3); }",
+        &dom_anchors::sample_frame(),
+        &[
+            (None, SEARCH_INPUT, Some("rgb(1, 2, 3)")),
+            (Some(("focus", SEARCH_INPUT)), SEARCH_INPUT, None),
+        ],
+        colour,
+    );
+}

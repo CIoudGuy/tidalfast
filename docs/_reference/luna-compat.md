@@ -4471,6 +4471,15 @@ Tested on Windows only (unit tests).
   the shuffle switch loses while the switch is on, a theme's fill for a
   sidebar row loses while the pointer is on the row. Test:
   `a_lighter_rule_loses_to_tidals_rules_for_a_state`.
+- **TIDAL's rules inside an element in a state, and for focus.** The
+  facts also hold for an element inside one under the pointer
+  (`[role=row]:hover ._indexColumn_`), inside one with TIDAL's state
+  class (a selected or playing track row, `._tableRowSelected_`; kept only
+  where the class itself makes TIDAL's rule heavier) and for a focused
+  element or one holding the focus (the search field). `:active` and
+  `:focus-visible` are left out: a press is a click here, and focus
+  comes from the pointer. Test:
+  `a_lighter_rule_loses_to_tidals_rules_inside_a_state`.
 
 ### Round 72 (TIDAL's own rules, stage 4, 2026-11-11)
 
