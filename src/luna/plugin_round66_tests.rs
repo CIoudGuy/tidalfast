@@ -248,3 +248,52 @@ R.done = true;
     assert!(r.get("lc").is_none() || r["lc"].is_null(), "{r}");
     finish(luna, dir);
 }
+
+/// A style sheet in a tree that is not in the document styles nothing, so
+/// making one there (a plugin's panel built before it goes in, its
+/// `<style>` written with it, as radiant-lyrics and others do) leaves every
+/// element's cascade as it was, as Chromium does; the sheet counts once the
+/// tree goes in. Each such write threw every cascade of the page away, a
+/// whole recascade (about a second with 60 plugins) several times in ten
+/// seconds.
+#[test]
+fn a_style_sheet_outside_the_document_restyles_nothing() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const probe = document.createElement("b");
+document.body.append(probe);
+const go = () => {
+	if (!document.querySelector('[data-test="footer-player"]')) return setTimeout(go, 20);
+	D.flush();
+	getComputedStyle(probe).color;
+	const r0 = D.cascadeResets ?? 0;
+	const box = document.createElement("div");
+	box.innerHTML = "<style>.r66s { color: rgb(1, 2, 3) }</style><i class=r66s></i>";
+	const st = box.querySelector("style");
+	st.textContent = ".r66s { color: rgb(4, 5, 6) }";
+	st.append(" .r66t { color: red }");
+	const extra = document.createElement("style");
+	box.append(extra);
+	extra.remove();
+	const shadowHost = document.createElement("div");
+	shadowHost.attachShadow({ mode: "open" }).innerHTML = "<style>i { color: red }</style>";
+	box.append(shadowHost);
+	D.flush();
+	getComputedStyle(probe).color;
+	R.detached = (D.cascadeResets ?? 0) - r0;
+	document.body.append(box);
+	R.color = getComputedStyle(box.querySelector("i")).color;
+	R.attached = (D.cascadeResets ?? 0) - r0;
+	R.done = true;
+};
+go();
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 30, |r| r["done"] == json!(true));
+    assert_eq!(r["detached"], json!(0), "{r}");
+    assert_eq!(r["attached"], json!(1), "{r}");
+    assert_eq!(r["color"], json!("rgb(4, 5, 6)"), "{r}");
+    finish(luna, dir);
+}

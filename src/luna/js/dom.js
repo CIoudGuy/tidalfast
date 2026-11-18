@@ -809,7 +809,7 @@
 		return [c, ...descendants(c)].some((e) => e._shadow && (e._shadow._adopted.length > 0 || e._shadow.childNodes.some((k) => isStyleish(k) || holdsSheets(k))));
 	};
 	const textChangedIn = (parent) => {
-		for (let p = parent; p; p = p.parentNode) if (isStyleish(p)) return cssChanged();
+		for (let p = parent; p; p = p.parentNode) if (isStyleish(p)) return p.isConnected ? cssChanged() : undefined;
 	};
 	class Node extends Target {
 		constructor() {
@@ -894,7 +894,7 @@
 				if (this !== c._hostParent) c._pluginMoved = true;
 			}
 			record("childList", this, { addedNodes: [c], previousSibling: this.childNodes[at - 1] ?? null, nextSibling: this.childNodes[at + 1] ?? null });
-			if (isStyleish(c) || holdsSheets(c)) cssChanged();
+			if (this.isConnected && (isStyleish(c) || holdsSheets(c))) cssChanged();
 			else if (c instanceof CharacterData) textChangedIn(this);
 			D.connected?.(c);
 			if (c instanceof Element && c._hostKey === undefined && !reconciling && this.isConnected) noteFresh(c);
@@ -913,7 +913,7 @@
 			if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
 			if (c === this._hostText && !reconciling) this._textTouched = true;
 			record("childList", this, { removedNodes: [c], previousSibling: prev, nextSibling: next });
-			if (isStyleish(c) || holdsSheets(c)) cssChanged();
+			if (this.isConnected && (isStyleish(c) || holdsSheets(c))) cssChanged();
 			else if (c instanceof CharacterData) textChangedIn(this);
 			if (this instanceof Element) detachedFrom.add(this);
 			reshaped.add(this);
@@ -1912,7 +1912,7 @@
 			}
 			if (this._hostKey !== undefined && !reconciling) this._textTouched = true;
 			record("childList", this, { removedNodes: removed, addedNodes: [...nodes] });
-			if (isStyleish(this) || nodes.some((n) => isStyleish(n) || (n instanceof Element && n.querySelector("style")))) cssChanged();
+			if (this.isConnected && (isStyleish(this) || nodes.some((n) => isStyleish(n) || (n instanceof Element && n.querySelector("style"))))) cssChanged();
 			for (const n of nodes) D.connected?.(n);
 			for (const n of nodes) inserted.add(n);
 			if (removed.length) detachedFrom.add(this);
