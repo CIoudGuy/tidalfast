@@ -3191,6 +3191,90 @@
 		if (b === d) return `${a} ${b} ${c}`;
 		return `${a} ${b} ${c} ${d}`;
 	};
+	// A length as pixels (`0`, `px`, `em` against the element's font,
+	// `rem`, `vw`, `vh`); null for anything else (`auto`, `%`, `calc()`).
+	const lengthPx = (s, fontPx) => {
+		const m = /^(-?(?:\d+\.?\d*|\.\d+))(px|em|rem|vw|vh)?$/i.exec(s);
+		if (!m || (!m[2] && Number(m[1]) !== 0)) return null;
+		const n = Number(m[1]);
+		const u = (m[2] ?? "px").toLowerCase();
+		return u === "px" ? n : u === "em" ? n * fontPx : u === "rem" ? n * ROOT_FONT_PX : u === "vw" ? (n * g.innerWidth) / 100 : (n * g.innerHeight) / 100;
+	};
+	const pxText = (n) => `${Math.round(n * 1000) / 1000 || 0}px`;
+	// Words apart at the top level (`calc(1px + 2px) 3px` is two).
+	const spaceWords = (s) => {
+		const out = [];
+		let depth = 0;
+		let cur = "";
+		for (const ch of String(s).trim()) {
+			if (ch === "(") depth++;
+			if (ch === ")") depth--;
+			if (/\s/.test(ch) && depth === 0) {
+				if (cur) out.push(cur);
+				cur = "";
+			} else cur += ch;
+		}
+		if (cur) out.push(cur);
+		return out;
+	};
+	const SIDES = ["top", "right", "bottom", "left"];
+	// The box a positioned element is placed in: the window for a fixed
+	// one, the nearest positioned ancestor's (in the flat tree) for an
+	// absolute one, else the window.
+	const containingBox = (el, pos) => {
+		if (pos === "absolute")
+			for (let n = el.parentNode ?? null; n; n = n.parentNode ?? n.host ?? null) {
+				if (!(n instanceof g.Element)) continue;
+				const p = word(cascaded(n).props.get("position"));
+				if (p && p !== "static") return n.getBoundingClientRect();
+			}
+		return { top: 0, left: 0, right: g.innerWidth, bottom: g.innerHeight };
+	};
+	// The insets as Chromium resolves them (CSSOM): a box positioned
+	// `fixed` or `absolute` reports its used values, its box's distance
+	// from its containing block's sides; a `relative` one its offsets, an
+	// `auto` side the opposite one negated (or 0); any other, and one not
+	// shown, its computed values, lengths in pixels (`0` is `0px`) and
+	// `auto` kept. `inset` is the four, written as briefly as they read.
+	const insetsOf = (el, props, vars, fontPx, box) => {
+		const spec = { top: "auto", right: "auto", bottom: "auto", left: "auto" };
+		const clean = (x) => resolveVars(String(x), vars).replace(/!important/i, "").trim();
+		// In the cascade's order: a later `inset` sets the four again.
+		for (const [k, x] of props) {
+			if (k === "inset") {
+				const p = spaceWords(clean(x));
+				if (!p.length) continue;
+				const [t, r = t, b = t, l = r] = p;
+				Object.assign(spec, { top: t, right: r, bottom: b, left: l });
+			} else if (SIDES.includes(k)) spec[k] = clean(x);
+		}
+		const pos = word(props.get("position"));
+		const shown = el.isConnected && displayOf(el) !== "none";
+		if (shown && (pos === "fixed" || pos === "absolute")) {
+			const r = box();
+			const cb = containingBox(el, pos);
+			return { top: pxText(r.top - cb.top), right: pxText(cb.right - r.right), bottom: pxText(cb.bottom - r.bottom), left: pxText(r.left - cb.left) };
+		}
+		if (shown && pos === "relative") {
+			let up = null;
+			const base = (across) => {
+				up ??= el.parentNode instanceof g.Element ? el.parentNode.getBoundingClientRect() : { width: g.innerWidth, height: g.innerHeight };
+				return across ? up.width : up.height;
+			};
+			const at = (side) => {
+				const pct = /^(-?[\d.]+)%$/.exec(spec[side]);
+				return pct ? (Number(pct[1]) * base(side === "left" || side === "right")) / 100 : lengthPx(spec[side], fontPx);
+			};
+			const off = (side, other) => at(side) ?? (at(other) === null ? 0 : -at(other));
+			return { top: pxText(off("top", "bottom")), right: pxText(off("right", "left")), bottom: pxText(off("bottom", "top")), left: pxText(off("left", "right")) };
+		}
+		const out = {};
+		for (const side of SIDES) {
+			const n = lengthPx(spec[side], fontPx);
+			out[side] = n === null ? spec[side] : pxText(n);
+		}
+		return out;
+	};
 	const computedBase = (el, res) => {
 		const { props, vars } = res;
 		const m = new Map();
@@ -3225,6 +3309,14 @@
 		// An opacity is its number between 0 and 1 (`.75` reads `0.75`).
 		const opacity = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%?)$/i.exec(String(props.get("opacity") ?? "").trim());
 		if (opacity) m.set("opacity", v(String(Math.min(1, Math.max(0, Number(opacity[1]) / (opacity[2] ? 100 : 1))))));
+		for (const side of SIDES) m.set(side, { get value() { return insetsOf(el, props, vars, size, box)[side]; }, important: false });
+		m.set("inset", {
+			get value() {
+				const { top: a, right: b, bottom: c, left: d } = insetsOf(el, props, vars, size, box);
+				return b === d ? (a === c ? (a === b ? a : `${a} ${b}`) : `${a} ${b} ${c}`) : `${a} ${b} ${c} ${d}`;
+			},
+			important: false,
+		});
 		const image = props.get("background-image");
 		if (image !== undefined) m.set("background-image", v(String(image).replace(/url\(\s*([^"')\s][^)]*?)\s*\)/g, 'url("$1")')));
 		// A transform resolves to the matrix a browser reports.
