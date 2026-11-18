@@ -616,6 +616,24 @@ fn a_themes_font_reaches_words_tidal_leaves_to_inherit() {
     assert_eq!(font(&sidebar_item_label("sidebar-music")), None);
 }
 
+/// A theme's type on a song row's duration cell reaches the time's words
+/// (TIDAL's bare `time`, which no rule of TIDAL's gives a font, size or
+/// weight), the painter reading the words' own style.
+#[test]
+fn a_themes_font_reaches_a_rows_time() {
+    use dom_anchors::keys::row_cell;
+    let frame = dom_anchors::sample_frame();
+    let o = overlay_in(
+        "inherit-time.css",
+        "[data-test=\"duration\"] { font-family: \"Probe Sans\"; font-size: 17px; }",
+        &frame,
+    );
+    let words = row_cell("album:55", 0, "duration-time");
+    let style = &o.hosts.get(&words).expect("the duration's words").style;
+    assert_eq!(style.font_family.as_deref(), Some("\"Probe Sans\""));
+    assert_eq!(style.font_size.as_deref(), Some("17px"));
+}
+
 /// The cascade looks up an element's TIDAL rules (and works out its
 /// states) once per element, not once for each inherited property: with
 /// nine of them it took the artist page longer than five seconds to take a
