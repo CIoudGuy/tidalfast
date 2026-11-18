@@ -3091,10 +3091,12 @@
 			case "focus-within":
 			case "focus-visible":
 				return focused !== null && (p.name === "focus-within" ? flatContains(e, focused) : retarget(focused, e) === e);
+			case "active":
+				return pressed !== null && pressed.isConnected && flatContains(e, pressed);
 			case "hover":
 				return hovered !== null && hovered.isConnected && flatContains(e, hovered);
 			default:
-				// :active, :visited, :target, ...: states that never hold here.
+				// :visited, :target, ...: states that never hold here.
 				return false;
 		}
 	};
@@ -3505,6 +3507,9 @@
 	// The element under the pointer, as the UI reports it (`hover` events),
 	// so `:hover` rules apply to it and its ancestors.
 	let hovered = null;
+	// The element the primary button was pressed on, while it is held
+	// (`:active` on it and the elements round it, as in Chromium).
+	let pressed = null;
 	class Document extends Node {
 		constructor() {
 			super();
@@ -4624,6 +4629,16 @@
 			}
 			return;
 		}
+		if (type === "active") {
+			// The primary button pressed (`down`) or let go: `:active` rules
+			// and TIDAL's rules for a press change what they reach.
+			const now = data?.down === true ? el : null;
+			if (pressed !== now) {
+				pressed = now;
+				markDirty();
+			}
+			return;
+		}
 		if (target?.kind === "node" && !el) return;
 		if (target?.kind === "host" && target.id && !el) return;
 		const d = data && typeof data === "object" ? data : {};
@@ -5215,6 +5230,8 @@
 		// listeners of the events it fires crossing into another one.
 		crossListened = crossings;
 		if (css.hover || crossings) ov.hover = true;
+		// A press held is wanted for `:active` rules.
+		if (css.active) ov.active = true;
 		// A `keydown` listener that hears a key before TIDAL's shortcuts do
 		// (on the document, bubbling) may stop it: one that captures on the
 		// window or the document, or any on `html` or `body`.

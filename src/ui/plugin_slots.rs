@@ -10220,6 +10220,77 @@ mod tests {
             .expect("a move");
         assert_eq!(moved.target, DomTarget::Node(3), "{events:?}");
     }
+    /// A sheet with an `:active` rule: the primary button's press on an
+    /// element and its release reach the document (`active` events), so
+    /// the rule holds while the press is held, as in Chromium.
+    #[test]
+    fn a_press_held_reaches_the_document_for_active_rules() {
+        let button = VNode {
+            id: 1,
+            tag: "button".into(),
+            style: Style {
+                width: Some("40px".into()),
+                height: Some("20px".into()),
+                ..Style::default()
+            },
+            listens: vec!["click".into()],
+            ..VNode::default()
+        };
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            active: true,
+            injected: vec![Injected {
+                anchor: "x".into(),
+                position: Position::Append,
+                nodes: vec![button],
+            }],
+            ..DomOverlay::default()
+        }));
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                inline(ui, "x", Position::Append);
+                plugin_dom::end_frame(ui.ctx());
+            });
+            out.textures_delta.clear();
+        };
+        frame(Vec::new());
+        frame(Vec::new());
+        let at = ctx
+            .read_response(egui::Id::new(("luna-node", 1u64)))
+            .expect("the button")
+            .rect
+            .center();
+        frame(vec![egui::Event::PointerMoved(at)]);
+        plugin_dom::take_test_events();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![press(true)]);
+        frame(vec![press(false)]);
+        let events = plugin_dom::take_test_events();
+        plugin_dom::test_overlay(None);
+        let active: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "active")
+            .map(|e| (e.target.clone(), e.data["down"].clone()))
+            .collect();
+        assert_eq!(
+            active,
+            [
+                (DomTarget::Node(1), json!(true)),
+                (DomTarget::Host(String::new()), json!(false))
+            ],
+            "{events:?}"
+        );
+    }
     /// HorizontalVolumeSlider's number box filters keys in a `keydown`
     /// listener. A plugin text field sends each key to the document before
     /// it acts on it, leaves a key a listener cancelled, keeps the focus on

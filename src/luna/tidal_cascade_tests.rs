@@ -493,7 +493,7 @@ fn a_lighter_rule_loses_to_tidals_rules_for_a_state() {
 type Step<'a> = (Option<(&'a str, &'a str)>, &'a str, Option<&'a str>);
 
 /// Runs a made-up theme over `frame`'s anchors and waits until `got`
-/// reads `want` for `key`, sending `event` (`hover`, `focus`) to `at`
+/// reads `want` for `key`, sending `event` (`hover`, `focus`, `active`) to `at`
 /// first when given.
 fn state_case(
     name: &str,
@@ -517,7 +517,12 @@ fn state_case(
             luna.dom_event(super::dom::DomEvent {
                 target: super::dom::DomTarget::Host((*at).to_string()),
                 kind: (*kind).into(),
-                data: serde_json::Value::Null,
+                // A press held (`active`) names the button's state.
+                data: if *kind == "active" {
+                    serde_json::json!({ "down": true })
+                } else {
+                    serde_json::Value::Null
+                },
             });
         }
         let end = Instant::now() + Duration::from_secs(20);
@@ -614,6 +619,42 @@ fn a_themes_font_reaches_words_tidal_leaves_to_inherit() {
     let font = |k: &str| o.hosts.get(k).and_then(|h| h.style.font_family.clone());
     assert_eq!(font(&page_link_text(0)).as_deref(), Some("\"Probe Sans\""));
     assert_eq!(font(&sidebar_item_label("sidebar-music")), None);
+}
+
+/// A theme's `:active` rule holds while the primary button is held on
+/// the element (Chromium's `:active`); it never held in Tidalfast.
+#[test]
+fn a_themes_active_rule_holds_while_the_press_is_held() {
+    use dom_anchors::keys::MINI_PLAYER;
+    state_case(
+        "active.css",
+        "[data-test=\"enter-compact-mode\"]:active { opacity: 0.5; }",
+        &dom_anchors::sample_frame(),
+        &[
+            (None, MINI_PLAYER, None),
+            (Some(("active", MINI_PLAYER)), MINI_PLAYER, Some("0.5")),
+        ],
+        |s| s.opacity.clone(),
+    );
+}
+
+/// TIDAL's rules while a press is held: the compact mode button's
+/// `transform` comes from a three-class `:active` rule then (TIDAL 2.47.0's
+/// own stylesheets), so a theme's one-attribute transform for it holds at
+/// rest and loses while the button is held, as in TIDAL.
+#[test]
+fn a_lighter_rule_loses_to_tidals_rule_while_pressed() {
+    use dom_anchors::keys::MINI_PLAYER;
+    state_case(
+        "active-tidal.css",
+        "[data-test=\"enter-compact-mode\"] { transform: translate(3px, 4px); }",
+        &dom_anchors::sample_frame(),
+        &[
+            (None, MINI_PLAYER, Some("translate(3px, 4px)")),
+            (Some(("active", MINI_PLAYER)), MINI_PLAYER, None),
+        ],
+        |s| s.transform.clone(),
+    );
 }
 
 /// A theme's `button` rule sets the player's utility buttons' padding and

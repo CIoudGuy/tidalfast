@@ -720,6 +720,8 @@
 		const initials = new Map();
 		registered.clear();
 		let hover = false;
+		// A rule reads `:active`: the UI reports a press held (`active` events).
+		let active = false;
 		// A `:hover` inside `:has(...)`: it may reach any ancestor, and so
 		// anything.
 		let hoverHas = false;
@@ -890,6 +892,7 @@
 				if (r instanceof CSSStyleRule) {
 					const list = r.selectors;
 					if (!list) continue;
+					if (r._sel.includes(":active")) active = true;
 					if (r._sel.includes(":hover")) {
 						hover = true;
 						if (r._sel.includes(":has(")) hoverHas = true;
@@ -1063,7 +1066,7 @@
 		for (const x of siblingSubjects.values()) ownReads(x.steps[0].c);
 		if (skipped && !warnedCss) L.callOp("log", { plugin: null, level: "warn", msg: `${skipped} style sheet(s) left out: plugin and theme CSS is capped at ${MAX_CSS_BYTES >> 20} MB` });
 		warnedCss = skipped > 0;
-		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page };
+		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, active: active || (author && !L.page && !!CASCADE?.states?.active) };
 		return index;
 	};
 	// `@keyframes` body -> [[offset 0..1, Map name -> value]], sorted.
@@ -1372,6 +1375,7 @@
 	// with one of TIDAL's state classes (`^._tableRowSelected_fb04c2a`).
 	let hoverSel = null;
 	let focusSel = null;
+	let activeSel = null;
 	const statesOf = (el) => {
 		// How often an element's states are worked out (the cascade's
 		// work per element, for the tests).
@@ -1388,6 +1392,10 @@
 				// field box by `:focus-within`).
 				focusSel ??= D.sel.compile(":focus-within");
 				if (D.sel.matches(el, focusSel)) out.push(state);
+			} else if (state === "active") {
+				// A press held on it or on an element inside it.
+				activeSel ??= D.sel.compile(":active");
+				if (D.sel.matches(el, activeSel)) out.push(state);
 			} else if (state === "disabled") {
 				if (el._attrs?.has("disabled")) out.push(state);
 			} else if (state.startsWith("^.")) {
@@ -2689,7 +2697,7 @@
 			for (const el of D.hosts.values()) if (el.isConnected && saysSelectable(el)) selectable.add(el);
 		}
 		computed = { ix, styles, boxes };
-		return { styles, vars, page, wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, pseudo, boxes, selectable };
+		return { styles, vars, page, wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo, boxes, selectable };
 	};
 	// For the tests that count what a build works out again.
 	D.computeOverlayStyles = compute;

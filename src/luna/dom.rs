@@ -573,6 +573,11 @@ pub struct DomOverlay {
     /// the UI reports the element under the pointer (`hover` events).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hover: bool,
+    /// Some rule uses `:active`, or TIDAL's rules for a press weigh against a
+    /// theme's: the UI reports the primary button's press on an element and
+    /// its release (`active` events).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
     /// A plugin's `keydown` listener hears a key before the app acts on it
     /// (one capturing on the window, the document, `html` or `body`, or any
     /// on `html` or `body`) and may stop it there, as AltPlay takes Space

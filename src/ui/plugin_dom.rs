@@ -1453,6 +1453,30 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)])
         }
         hover_target = Some(t);
     }
+    // A press held (`:active`): the primary button's press on the element
+    // under the pointer and its release.
+    if s.overlay.active {
+        for (down, happened) in [
+            (true, ctx.input(|i| i.pointer.primary_pressed())),
+            (false, ctx.input(|i| i.pointer.primary_released())),
+        ] {
+            if happened {
+                let t = if down {
+                    hover_target.clone().unwrap_or_else(target)
+                } else {
+                    DomTarget::Host(String::new())
+                };
+                emit(
+                    luna,
+                    DomEvent {
+                        target: t,
+                        kind: "active".into(),
+                        data: json!({ "down": down }),
+                    },
+                );
+            }
+        }
+    }
     // A right-click anywhere reaches document-level `contextmenu` listeners
     // (element-hider) on the element under the pointer.
     let doc_listens = |kind: &str| {
