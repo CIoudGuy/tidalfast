@@ -138,12 +138,27 @@
 	};
 	// Plugin elements whose own box a script read: the overlay lists them
 	// (`measure`) and the UI's tree says where it drew them (`node_rects`).
+	// A read that asks for one such box asks for all of them (`build`):
+	// Chromium lays the whole page out once for a read and answers every
+	// later read from that layout until something changes, so a script
+	// that reads the box of each element in the page (DownloadManager walks
+	// `body *`) waits for the UI once, not once per element.
 	const wantRects = new Set();
+	let askedRects = false;
 	D.wantRect = (el) => {
 		if (wantRects.has(el)) return;
 		wantRects.add(el);
+		askedRects = true;
 		layoutDirty = true;
 		contentDirty();
+	};
+	// A plugin element whose box only the UI knows, not measured yet: one
+	// inside another element, or one floating over the page whose size is
+	// its content's.
+	const unmeasured = (el) => {
+		if (el.nodeType !== 1 || el._hostKey !== undefined || el._rect || !el.isConnected || el._pluginRemoved) return false;
+		const up = el.parentNode;
+		return (up instanceof Element && up !== html && up !== body && up !== wimp) || floatsUnsized(el);
 	};
 	// ---------------------------------------------------------------- style passes
 	// A browser works out the style of an element it was given at its next
@@ -1844,9 +1859,7 @@
 			// page whose size is its content's, has no box of its own yet:
 			// the UI is asked where it draws it, and this read waits for that.
 			// It is not the box of the element round it.
-			const up = this.parentNode;
-			const nested = up instanceof Element && up !== html && up !== body && up !== wimp;
-			if (this._hostKey === undefined && !this._rect && this.isConnected && !this._pluginRemoved && (nested || floatsUnsized(this))) D.wantRect(this);
+			if (unmeasured(this)) D.wantRect(this);
 			forceLayout();
 			const r = rectOf(this);
 			if (!r || this._pluginRemoved || !this.isConnected) return rectObj(null);
@@ -5238,6 +5251,10 @@
 		const keyFirst = (n, any) => !!n._ls?.get("keydown")?.some((l) => any || l.capture) || (any && typeof n._on?.keydown === "function");
 		if (keyFirst(winTarget, false) || keyFirst(doc, false) || keyFirst(html, true) || keyFirst(body, true)) ov.keys_first = true;
 		const measure = [];
+		if (askedRects) {
+			askedRects = false;
+			for (const el of new Set(vnodes.values())) if (!wantRects.has(el) && unmeasured(el)) wantRects.add(el);
+		}
 		for (const el of wantRects) {
 			if (!el.isConnected || el._pluginRemoved) wantRects.delete(el);
 			else if (el._vid !== undefined && vnodes.get(el._vid) === el) measure.push(el._vid);

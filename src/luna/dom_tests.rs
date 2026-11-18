@@ -5245,7 +5245,13 @@ setTimeout(go, 300);
         std::thread::sleep(Duration::from_millis(1));
     };
     let r = results_until(&luna, &dir, 10, |r| !r["again"].is_null());
-    assert_eq!(asked.len(), 1, "the line read is measured: {asked:?}");
+    // With the line read, every plugin element only the UI can place is
+    // measured: the list and its three lines.
+    assert_eq!(
+        asked.len(),
+        4,
+        "the page is measured with the line read: {asked:?}"
+    );
     assert_eq!(r["top"].as_f64(), Some(745.0));
     assert_eq!(r["again"].as_f64(), Some(745.0));
     finish(luna, dir);

@@ -697,8 +697,12 @@ impl DomOverlay {
                     || a.before != b.before
                     || a.after != b.after
             });
-        // A script waits for the boxes of elements it newly reads.
-        let measured = new.measure.iter().any(|id| !self.measure.contains(id));
+        // A script waits for the boxes of elements it newly reads. Both
+        // lists are sorted (`dom.js`), and can hold every plugin element.
+        let measured = new
+            .measure
+            .iter()
+            .any(|id| self.measure.binary_search(id).is_err());
         hosts
             || measured
             || self.injected.len() != new.injected.len()
