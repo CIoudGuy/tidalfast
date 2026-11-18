@@ -4580,6 +4580,69 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 76 (TIDAL's own rules, stage 8, 2026-11-18)
+
+Tested on Windows only (unit tests, and the probe sheets walked in the
+demo window).
+
+- **A play button's inline size.** TIDAL's own script writes the size of
+  an icon button that is not a circle (`button._notCircleIcon_dad7d82`)
+  inline, 40 points unless the call gives another: the stand-ins of the
+  song rows' and shortcut tiles' play buttons carry 40 by 40, those in a
+  search result's and the queue's hover controls 16 by 16, as TIDAL
+  2.47.0's captured pages measure them. A theme's ordinary width or
+  height loses there, an `!important` one wins. Test:
+  `a_themes_size_loses_to_a_play_buttons_inline_size`.
+- **A playlist's header art.** It has TIDAL 2.47.0's classes
+  (`div._image_d7a36dc._shadow_32a27bc > img._artworkImage_5bde5a4
+  ._coverImage_2169055`), not TIDAL 2.46.0's `_resourceImage_4beb8bc`,
+  so TIDAL's own `._shadow_32a27bc ._coverImage_2169055` shadow weighs
+  there: a theme's lighter `._shadow_32a27bc img` shadow loses, as in
+  TIDAL. Tests: `a_themes_rule_for_the_playlist_covers_classes_reaches_it`,
+  `a_lighter_shadow_loses_to_tidals_on_the_playlist_cover`.
+- **Facts for the newer anchors.** The facts now cover every name the
+  anchor tree carries today (908 names before, 1261 now): the anchors
+  added since the facts were first taken (Explore's links and headers,
+  the search pills, the settings tabs, the credits page and others) had
+  no row, so a theme's rule always won on them.
+- **TIDAL's side keeps TIDAL's value.** Where a theme's `padding` or
+  `margin` wins on some sides only, the sides TIDAL keeps now have
+  TIDAL's own value where every element of that name has the same one
+  (a settings tab's 14-point bottom padding, a song row's heart's
+  4-point left margin), so the box and the composed `margin` are
+  TIDAL's there instead of none (Round 75's open item). A side whose
+  value differs between TIDAL's elements, or is a variable, is left as
+  before. Test: `a_side_tidal_keeps_has_tidals_own_value`.
+
+Measured and not changed:
+
+- The song rows' `div[data-test=duration]` cells are there. The probe
+  sheets hide every box, and Tidalfast then lays out no cells in a row,
+  so the comparison counted only the player's time; it now takes
+  Tidalfast's boxes as laid out without a theme, as it takes TIDAL's.
+  It also reads `padding` and `margin` by their top side (TIDAL's
+  facts are its top), where a split `margin` holds the theme's value on
+  the other sides.
+- A fact that TIDAL's rules give only under an ancestor stays dropped
+  from the name for the sides alone. Dropping it for every property
+  (1897 facts) took `width`, `height` and `display` from 98.1 %, 97.8 %
+  and 99.3 % to 96.7 %, 96.5 % and 97.9 % and helped no property.
+- The largest groups left are majorities over a page's elements, not a
+  rule weighed wrong: two asides, TIDAL's two titles or release dates
+  split one and one, the cover button's `inherit` font size showing its
+  parent's value, and the covers' geometry boxes the demo's pages hold
+  in other numbers than TIDAL's.
+
+Against the reference (the comparison above), the twelve size and
+effect properties and the other sides agree 99.4 % -> 99.6 %:
+`width` 97.4 % -> 98.1 %, `height` 97.1 % -> 97.8 %, `display`
+98.8 % -> 99.3 %, `padding` 98.7 % -> 99.0 %, `padding-right`, `-bottom`
+and `-left` 98.2 %, 98.8 %, 98.9 % -> 98.5 %, 99.1 %, 99.2 %,
+`border-radius` 98.7 % -> 98.9 %, `box-shadow` 99.4 % -> 99.3 % (the
+geometry boxes); colour and paint 99.5 % both. With no theme the
+demo's twelve pages draw as before. Restyling the demo's artist page
+with a theme takes as long as before, with as many cascades.
+
 ### Round 75 (TIDAL's own rules, stage 7, 2026-11-18)
 
 Tested on Windows only (unit tests, and the probe sheets walked in the
