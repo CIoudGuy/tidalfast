@@ -80,7 +80,7 @@ pub fn options_button(app: &mut App, ui: &mut Ui, page: &Page, heading: Rect, ti
     };
     theme::paint_icon(ui, Icon::Ellipsis, rect, 24.0, color);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    egui::Popup::menu(&response)
+    crate::ui::widgets::menu_popup(&response)
         .frame(widgets::menu_frame(&palette))
         .show(|ui| menu(app, ui, shelf));
 }

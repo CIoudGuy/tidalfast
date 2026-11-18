@@ -486,14 +486,14 @@ fn buttons(app: &mut App, ui: &mut egui::Ui, note: &ActionsNote, fit: &Fit, loca
     if !note.pills_only() {
         let more =
             collection::captioned_button(ui, &palette, Icon::Ellipsis, &gettext(locale, "More"));
-        egui::Popup::menu(&more)
+        crate::ui::widgets::menu_popup(&more)
             .frame(widgets::menu_frame(&palette))
             .show(|ui| collection::more_menu(ui, app, uri, &actions));
     }
     if fit.share && note.has_share() {
         let share =
             collection::captioned_button(ui, &palette, Icon::Share, &gettext(locale, "Share"));
-        egui::Popup::menu(&share)
+        crate::ui::widgets::menu_popup(&share)
             .frame(widgets::menu_frame(&palette))
             .show(|ui| collection::share_menu(ui, app, uri, &actions));
     }

@@ -872,7 +872,7 @@ fn account_button(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     let response = response.on_hover_text(&name);
-    egui::Popup::menu(&response)
+    crate::ui::widgets::menu_popup(&response)
         .frame(super::widgets::menu_frame(&palette))
         .align(egui::RectAlign::BOTTOM_END)
         // TIDAL's menu hangs from the bar's lower edge, 10 under the avatar.

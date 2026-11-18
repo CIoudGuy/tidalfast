@@ -1310,7 +1310,7 @@ fn now_playing_block(
         if plugin_dom::take_click(keys::TRACK_MORE) {
             egui::Popup::toggle_id(ui.ctx(), egui::Popup::default_response_id(&more));
         }
-        egui::Popup::menu(&more)
+        crate::ui::widgets::menu_popup(&more)
             .frame(super::widgets::menu_frame(&app.palette))
             .show(|ui| {
                 let context = app.editable_context_playlist();

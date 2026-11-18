@@ -1281,7 +1281,7 @@ fn actions_row_contents(
                     None,
                 )
             {
-                egui::Popup::menu(&more)
+                crate::ui::widgets::menu_popup(&more)
                     .frame(widgets::menu_frame(&palette))
                     .show(|ui| more_menu(ui, app, uri, &actions));
             }
@@ -1300,7 +1300,7 @@ fn actions_row_contents(
                 // invite and the link, everything else the link and embed.
                 let opts = super::menus::ShareOpts::for_uri(uri, actions.owned_playlist.is_some())
                     .named(actions.name, "", 0);
-                egui::Popup::menu(&share)
+                crate::ui::widgets::menu_popup(&share)
                     .frame(widgets::menu_frame(&palette))
                     .show(|ui| super::menus::share_items(ui, app, uri, &opts));
             }

@@ -519,7 +519,7 @@ fn sort_menu(app: &mut App, response: &egui::Response, shelf: Filter, selected: 
         (LibrarySort::Local, gettext(locale, "Local custom order")),
         (LibrarySort::Tidal, gettext(locale, "TIDAL order")),
     ];
-    egui::Popup::menu(response)
+    crate::ui::widgets::menu_popup(response)
         .frame(super::widgets::menu_frame(&app.palette))
         .show(|ui| {
             let width = labels
@@ -2492,7 +2492,7 @@ fn list_header(app: &mut App, ui: &mut egui::Ui, filter: Filter, sort: LibrarySo
             )
         })
         .inner;
-    egui::Popup::menu(&create_button)
+    crate::ui::widgets::menu_popup(&create_button)
         .frame(super::widgets::menu_frame(&palette))
         .show(|ui| {
             ui.set_min_width(super::menus::MENU_WIDTH);

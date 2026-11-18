@@ -1370,7 +1370,7 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
             &gettext(app.locale, "More"),
         );
         action_rect = more.rect;
-        egui::Popup::menu(&more)
+        crate::ui::widgets::menu_popup(&more)
             .frame(widgets::menu_frame(&palette))
             .show(|ui| widgets::item_menu(ui, app, item, None, None));
     }

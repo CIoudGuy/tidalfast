@@ -1162,7 +1162,7 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
         &gettext(app.locale, "More"),
     );
     let item = PlayableItem::Track(song.clone());
-    egui::Popup::menu(&more)
+    crate::ui::widgets::menu_popup(&more)
         .frame(widgets::menu_frame(&app.palette))
         .show(|ui| widgets::item_menu(ui, app, &item, None, None));
     if theme::icon_button(

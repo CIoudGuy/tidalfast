@@ -311,7 +311,7 @@ fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], 
         Color32::WHITE,
         &gettext(app.locale, "More"),
     );
-    egui::Popup::menu(&more)
+    crate::ui::widgets::menu_popup(&more)
         .frame(widgets::menu_frame(&app.palette))
         .show(|ui| super::videos::menu(ui, app, video, list));
     if theme::icon_button(

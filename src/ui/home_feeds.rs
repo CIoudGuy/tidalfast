@@ -364,7 +364,7 @@ fn song(
             index: position as u32,
         });
     }
-    egui::Popup::menu(&menu)
+    crate::ui::widgets::menu_popup(&menu)
         .id(ui.make_persistent_id(("home-song-popup", id, &track.uri)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None));

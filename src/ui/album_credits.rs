@@ -578,7 +578,7 @@ fn credits_tab(app: &mut App, ui: &mut egui::Ui, id: &str, credits: &Loadable<Ar
             };
             theme::paint_icon(ui, Icon::Ellipsis, button, 16.0, color);
             theme::focus_ring(ui, &response);
-            egui::Popup::menu(&response)
+            crate::ui::widgets::menu_popup(&response)
                 .id(ui.make_persistent_id(("album-credits-popup", index)))
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| {

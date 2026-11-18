@@ -994,7 +994,7 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
                 None,
             )
         {
-            egui::Popup::menu(&more)
+            crate::ui::widgets::menu_popup(&more)
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| widgets::artist_menu(ui, app, artist));
         }
@@ -1009,7 +1009,7 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
             )
         {
             let opts = super::menus::ShareOpts::for_uri(&artist.uri, false);
-            egui::Popup::menu(&share)
+            crate::ui::widgets::menu_popup(&share)
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| super::menus::share_items(ui, app, &artist.uri, &opts));
         }
@@ -1856,7 +1856,7 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
             pinned_button(ui, test, icon, caption, palette.text)
         };
         if let Some(more) = button(ui, "more-button", Icon::Ellipsis, &gettext(locale, "More")) {
-            egui::Popup::menu(&more)
+            crate::ui::widgets::menu_popup(&more)
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| widgets::artist_menu(ui, app, &artist));
         }
@@ -1864,7 +1864,7 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
             && let Some(share) = button(ui, "share-button", Icon::Share, &gettext(locale, "Share"))
         {
             let opts = super::menus::ShareOpts::for_uri(&artist.uri, false);
-            egui::Popup::menu(&share)
+            crate::ui::widgets::menu_popup(&share)
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| super::menus::share_items(ui, app, &artist.uri, &opts));
         }
@@ -2293,14 +2293,14 @@ fn own_buttons(app: &mut App, ui: &mut egui::Ui, artist: &Artist, share: bool, m
     let locale = app.locale;
     if more {
         let more = captioned_button(ui, &palette, Icon::Ellipsis, &gettext(locale, "More"));
-        egui::Popup::menu(&more)
+        crate::ui::widgets::menu_popup(&more)
             .frame(widgets::menu_frame(&palette))
             .show(|ui| widgets::artist_menu(ui, app, artist));
     }
     if share {
         let share = captioned_button(ui, &palette, Icon::Share, &gettext(locale, "Share"));
         let opts = super::menus::ShareOpts::for_uri(&artist.uri, false);
-        egui::Popup::menu(&share)
+        crate::ui::widgets::menu_popup(&share)
             .frame(widgets::menu_frame(&palette))
             .show(|ui| super::menus::share_items(ui, app, &artist.uri, &opts));
     }

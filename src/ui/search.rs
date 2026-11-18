@@ -2005,7 +2005,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
             app.actions.push(Action::RememberOpened(entry));
         }
     };
-    egui::Popup::menu(&more)
+    crate::ui::widgets::menu_popup(&more)
         .id(ui.make_persistent_id(("search-hit-menu", index)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| menu(ui, app));

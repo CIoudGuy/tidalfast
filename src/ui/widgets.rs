@@ -1091,7 +1091,7 @@ fn submenu<R>(
     let is_open = if is_in_menu {
         egui::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(submenu_id))
     } else {
-        egui::Popup::menu(&response).is_open()
+        crate::ui::widgets::menu_popup(&response).is_open()
     };
 
     if ui.is_rect_visible(rect) {
@@ -1173,7 +1173,7 @@ fn submenu<R>(
         }
         shown
     } else {
-        egui::Popup::menu(&response)
+        crate::ui::widgets::menu_popup(&response)
             .close_behavior(config.close_behavior)
             .style(config.style.clone())
             .info(
@@ -1191,6 +1191,20 @@ pub fn menu_separator(ui: &mut Ui, palette: &Palette) {
         rect.center().y,
         Stroke::new(1.0, palette.menu_separator()),
     );
+}
+
+/// The popup menu of `button`: where a plugin or theme places the open
+/// menu's box ([`super::plugin_dom::menu_box_place`]), else under the
+/// button as egui lays it.
+pub fn menu_popup(button: &egui::Response) -> egui::Popup<'_> {
+    let popup = egui::Popup::menu(button);
+    match super::plugin_dom::menu_box_place(button.rect) {
+        Some(at) => popup
+            .anchor(at)
+            .align(egui::RectAlign::BOTTOM_START)
+            .align_alternatives(&[]),
+        None => popup,
+    }
 }
 
 /// How far inside a menu's edge its rows start (TIDAL's 4).
@@ -2372,7 +2386,7 @@ fn classic_row_cells(
             palette.text,
             &gettext(app.locale, "More"),
         );
-        egui::Popup::menu(&more)
+        crate::ui::widgets::menu_popup(&more)
             .id(menu_id)
             .frame(menu_frame(&palette))
             .show(|ui| item_menu(ui, app, row.item, Some(row.context), Some(row.index)));
@@ -4118,7 +4132,7 @@ fn tidal_row_cells(
             hover,
             &gettext(app.locale, "More"),
         );
-        egui::Popup::menu(&more)
+        crate::ui::widgets::menu_popup(&more)
             .id(menu_id)
             .frame(menu_frame(&palette))
             .show(|ui| item_menu(ui, app, row.item, Some(row.context), Some(row.index)));
@@ -4141,7 +4155,7 @@ fn tidal_row_cells(
             hover,
             &gettext(app.locale, "Add to playlist"),
         );
-        egui::Popup::menu(&add)
+        crate::ui::widgets::menu_popup(&add)
             .id(add_id)
             .frame(menu_frame(&palette))
             .show(|ui| {
@@ -8787,7 +8801,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 let res = ui.allocate_response(vec2(100.0, 40.0), Sense::click());
-                egui::Popup::menu(&res)
+                crate::ui::widgets::menu_popup(&res)
                     .open(true)
                     .frame(menu_frame(&palette))
                     .show(|ui| {
@@ -8883,7 +8897,7 @@ mod tests {
         };
         let mut output1 = ctx.run_ui(input1, |ui| {
             let res = ui.allocate_response(vec2(100.0, 100.0), Sense::click());
-            egui::Popup::menu(&res).open(true).show(|ui| {
+            crate::ui::widgets::menu_popup(&res).open(true).show(|ui| {
                 let prev_id = ui.next_auto_id();
                 target_id = Some(prev_id);
                 menu_submenu(ui, &palette, None, "Submenu", |ui| {
@@ -8914,7 +8928,7 @@ mod tests {
         };
         let mut output2 = ctx.run_ui(input2, |ui| {
             let res = ui.allocate_response(vec2(100.0, 100.0), Sense::click());
-            egui::Popup::menu(&res).open(true).show(|ui| {
+            crate::ui::widgets::menu_popup(&res).open(true).show(|ui| {
                 menu_submenu(ui, &palette, None, "Submenu", |ui| {
                     child_rendered = true;
                     ui.label("Child content");
@@ -8943,7 +8957,7 @@ mod tests {
         child_rendered = false;
         let mut output3 = ctx.run_ui(input3, |ui| {
             let res = ui.allocate_response(vec2(100.0, 100.0), Sense::click());
-            egui::Popup::menu(&res).open(true).show(|ui| {
+            crate::ui::widgets::menu_popup(&res).open(true).show(|ui| {
                 menu_submenu(ui, &palette, None, "Submenu", |ui| {
                     child_rendered = true;
                     ui.label("Child content");
@@ -8971,7 +8985,7 @@ mod tests {
         child_rendered = false;
         let mut output4 = ctx.run_ui(input4, |ui| {
             let res = ui.allocate_response(vec2(100.0, 100.0), Sense::click());
-            egui::Popup::menu(&res).open(true).show(|ui| {
+            crate::ui::widgets::menu_popup(&res).open(true).show(|ui| {
                 menu_submenu(ui, &palette, None, "Submenu", |ui| {
                     child_rendered = true;
                     ui.label("Child content");

@@ -1005,7 +1005,7 @@ fn dropdown<T: Copy + PartialEq>(
     }
     let mut picked = None;
     if enabled {
-        egui::Popup::menu(&response)
+        crate::ui::widgets::menu_popup(&response)
             .id(popup_id)
             .width(width)
             .frame(widgets::menu_frame(palette))
@@ -1545,7 +1545,7 @@ fn edit(app: &mut App, ui: &mut egui::Ui, mut draft: EditDraft) {
                     egui::Popup::open_id(ui.ctx(), menu_id);
                     demo_used.set(true);
                 }
-                egui::Popup::menu(&more)
+                crate::ui::widgets::menu_popup(&more)
                     .id(menu_id)
                     .frame(widgets::menu_frame(&palette))
                     .show(|ui| {

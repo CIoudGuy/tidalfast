@@ -7099,6 +7099,29 @@ pub struct MenuLook {
 }
 
 /// [`MenuLook`] while a theme styles the menu box, else `None`.
+/// Where a plugin or theme puts the open menu's box (`[data-test=
+/// contextmenu]`'s parent): its `left` and `top`, in window points, the
+/// other taken from where the menu opens under `button`. A plugin that
+/// opens TIDAL's menu for a right-click and moves it to the pointer
+/// (`style.left`) has the menu there. `None` while nothing places it.
+pub fn menu_box_place(button: Rect) -> Option<Rect> {
+    let viewport = viewport();
+    host(dom_anchors::keys::CONTEXT_MENU_BOX, |h, vars| {
+        let len = |v: &Option<String>| {
+            let v = css::resolve_vars(v.as_deref()?, vars);
+            css::length(&v, 14.0, 0.0, viewport).filter(|n| n.is_finite())
+        };
+        let (x, y) = (len(&h.style.left), len(&h.style.top));
+        if x.is_none() && y.is_none() {
+            return None;
+        }
+        Some(Rect::from_min_size(
+            egui::pos2(x.unwrap_or(button.left()), y.unwrap_or(button.bottom())),
+            egui::Vec2::ZERO,
+        ))
+    })
+}
+
 pub fn menu_look() -> Option<MenuLook> {
     if !on() {
         return None;
@@ -12098,6 +12121,65 @@ mod tests {
         });
         assert_eq!(at, Some(cell(1).min + egui::vec2(30.0 + 7.0, 30.0)));
         test_overlay(None);
+    }
+
+    /// A plugin that moves the open menu's box (`style.left`, as
+    /// right-click-context-menu does to bring TIDAL's menu to the pointer)
+    /// has the menu drawn there; with nothing set it opens under its
+    /// button as before.
+    #[test]
+    fn a_menu_opens_where_a_plugin_puts_its_box() {
+        use crate::luna::dom::{HostOverride, Style};
+        let open_at = |left: Option<&str>| {
+            let mut o = DomOverlay {
+                version: 111,
+                ..DomOverlay::default()
+            };
+            if let Some(left) = left {
+                o.hosts.insert(
+                    dom_anchors::keys::CONTEXT_MENU_BOX.into(),
+                    HostOverride {
+                        style: Style {
+                            left: Some(left.into()),
+                            ..Style::default()
+                        },
+                        ..HostOverride::default()
+                    },
+                );
+            }
+            test_overlay(Some(o));
+            let ctx = egui::Context::default();
+            let id = egui::Id::new("menu-place-test");
+            let mut at = None;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let button = ui.put(
+                        Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(30.0, 20.0)),
+                        egui::Button::new("..."),
+                    );
+                    super::super::widgets::menu_popup(&button)
+                        .id(id)
+                        .open(true)
+                        .show(|ui| ui.label("Play next"));
+                });
+                output.textures_delta.clear();
+                at = egui::Popup::position_of_id(&ctx, id)
+                    .or_else(|| ctx.memory(|m| m.area_rect(id)).map(|r| r.min));
+            }
+            test_overlay(None);
+            at
+        };
+        let native = open_at(None).expect("the menu opens");
+        assert!(
+            (native.x - 40.0).abs() < 1.0,
+            "under its button: {native:?}"
+        );
+        let moved = open_at(Some("300px")).expect("the menu opens");
+        assert!(
+            (moved.x - 300.0).abs() < 1.0,
+            "where the plugin put it: {moved:?}"
+        );
+        assert!((moved.y - native.y).abs() < 1.0, "at the same height");
     }
 
     /// The colours of what a part drew inside an element a theme filters
