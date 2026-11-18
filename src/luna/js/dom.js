@@ -202,7 +202,7 @@
 		const name = String(k).toLowerCase();
 		// Which slot a host's child goes to, and what `::part` reaches:
 		// the whole page is matched again (shadow trees are few).
-		if (el && (name === "slot" || name === "part" || (name === "name" && el.localName === "slot")) && D.shadowRoots().length) {
+		if (el && (name === "slot" || name === "part" || name === "exportparts" || (name === "name" && el.localName === "slot")) && D.shadowRoots().length) {
 			markDirty();
 			D.slotsMayChange();
 		} else if (!MATCH_ATTRS.has(name) && !L.css?.attrMatters(name)) markContentDirty();

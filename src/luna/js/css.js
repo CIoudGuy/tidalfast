@@ -1647,18 +1647,35 @@
 			for (const r of ix.slotted) if (r.tree === t && r.slotted.some((x) => D.sel.matchSteps(el, x.steps, null)) && D.sel.matchSteps(slot, r.steps, null)) inner.push(r);
 		}
 		if (tree && ix.parts.length && el._attrs.has("part")) {
-			const names = String(el._attrs.get("part")).split(/\s+/);
-			const host = tree.host;
-			const t = D.treeOf(host);
-			for (const r of ix.parts) if (r.tree === t && r.parts.every((n) => names.includes(n)) && D.sel.matchSteps(host, r.steps, null)) outer.push(r);
+			let names = String(el._attrs.get("part")).split(/\s+/).filter(Boolean);
+			// A host's `exportparts` makes its tree's parts parts of the
+			// tree round it too, under their exported names; each tree
+			// further out wins over the one inside it.
+			for (let host = tree.host, level = 2; host && names.length; level++) {
+				const t = D.treeOf(host);
+				for (const r of ix.parts) if (r.tree === t && r.parts.every((n) => names.includes(n)) && D.sel.matchSteps(host, r.steps, null)) outer.push([r, level]);
+				if (!t || !host._attrs.has("exportparts")) break;
+				names = exportedParts(names, host._attrs.get("exportparts"));
+				host = t.host;
+			}
 		}
 		return inner.length || outer.length ? { inner, outer } : null;
 	};
 	// The cascade with rules of other trees: between trees, the outer
 	// tree's normal declarations win and the inner tree's `!important`
 	// ones; the element's inline style is its own tree's, after its rules.
+	// The names `exportparts` gives the parts `names` ("a, b: c": a as a,
+	// b as c).
+	const exportedParts = (names, list) => {
+		const out = [];
+		for (const item of String(list ?? "").split(",")) {
+			const [inner, outerName = inner] = item.split(":").map((x) => x.trim());
+			if (inner && outerName && names.includes(inner) && !out.includes(outerName)) out.push(outerName);
+		}
+		return out;
+	};
 	const shadowCascade = (matched, { inner, outer }, inline) => {
-		const all = [...inner.map((r) => [r, 0]), ...matched.map((r) => [r, 1]), ...outer.map((r) => [r, 2])];
+		const all = [...inner.map((r) => [r, 0]), ...matched.map((r) => [r, 1]), ...outer];
 		if (inline?.size) all.push([{ spec: [1e9, 0, 0], order: 0, decls: [...inline].map(([name, d]) => ({ name, value: d.value, important: d.important })) }, 1]);
 		const bySpec = (a, b) => D.sel.cmpSpec(a[0].spec, b[0].spec) || a[0].order - b[0].order;
 		const normal = new Map();
