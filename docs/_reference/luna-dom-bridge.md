@@ -605,8 +605,11 @@ exact `Range` (`selectBetween`). The selected words keep their colour.
   its width, as in TIDAL's flex row); `div._dataContainer_` (TIDAL 2.46.0's
   `_dataContainer_66f4f40` on an album, `_dataContainer_9f47346` on a
   playlist) with `_metaLine_ > span.wave-text-capital-demi._metaItem_ed501cd
-  [data-test=meta-release-date][data-wave-color=textSecondary]`, whose look
-  (colour, weight) the header's meta words take, then on an album
+  [data-test=meta-release-date][data-wave-color=textSecondary]` on an
+  album (a playlist's line holds `div[data-test=meta-row-item]._item_136d9af
+  > span._metaItem_1dfecf9`, a mix's a plain `span._metaItem_`, neither a
+  release date), whose look (colour, weight) the header's meta words take,
+  then on an album
   `page-quality-badge` (`span.wave-badge.wave-badge-text.wave-text-badge-bold
   .wave-badge-color-<max|high|default>[data-test=quality-badge-<max|high|low>]`
   with TIDAL's word, `Max`, `High` or `Low`; the badge draws a plugin's

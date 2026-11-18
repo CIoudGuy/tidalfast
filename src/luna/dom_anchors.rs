@@ -5864,13 +5864,29 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 .modules(&["metaLine"])
                 .at(line),
         );
+        // TIDAL 2.46.0's markup: the cotton candy family colours it by
+        // `[data-wave-color=textSecondary]` inside the album's header. Only
+        // an album's line is its release date; a playlist's holds its
+        // items in `div[data-test=meta-row-item]._item_136d9af` boxes
+        // (TIDAL 2.47.0, captured: `span._metaItem_1dfecf9` with "569
+        // tracks"), here one for the words drawn as one run.
+        let mut words = el(PAGE_RELEASE, Some(PAGE_META), "span").class("wave-text-capital-demi");
+        match header_id {
+            Some("album") => words = words.modules(&["metaItem"]).test("meta-release-date"),
+            Some("playlist") => {
+                let item = format!("{PAGE_RELEASE}:item");
+                out.push(
+                    el(item.clone(), Some(PAGE_META), "div")
+                        .class("_item_136d9af")
+                        .test("meta-row-item"),
+                );
+                words = words.class("_metaItem_1dfecf9");
+                words.parent = Some(item);
+            }
+            _ => words = words.modules(&["metaItem"]),
+        }
         out.push(
-            // TIDAL 2.46.0's markup: the cotton candy family colours it by
-            // `[data-wave-color=textSecondary]` inside the album's header.
-            el(PAGE_RELEASE, Some(PAGE_META), "span")
-                .class("wave-text-capital-demi")
-                .modules(&["metaItem"])
-                .test("meta-release-date")
+            words
                 .attr("data-wave-color", "textSecondary")
                 .text(meta.release_date.clone())
                 .at(meta.words.or(meta.rect)),
@@ -12232,5 +12248,44 @@ mod tests {
             find(&tree, keys::PAGE_SMALL_HEADER).parent.as_deref(),
             Some(keys::PAGE_CONTENT_HEADER)
         );
+    }
+
+    /// Only an album's meta line is its release date: a playlist's holds
+    /// its items as TIDAL 2.47.0's (captured: `div[data-test=meta-row-item]
+    /// ._item_136d9af > span._metaItem_1dfecf9` "569 tracks"), a mix's is
+    /// no `meta-release-date` either. Both carried that `data-test`, so a
+    /// plugin reading the release date got the track count.
+    #[test]
+    fn only_an_albums_meta_line_is_its_release_date() {
+        let words = |page_id: &str| {
+            let mut frame = sample_frame();
+            frame.lists.clear();
+            let mut page = fixture_page(if page_id == "album" {
+                "album"
+            } else {
+                "playlist"
+            });
+            page.page_id = Some(page_id.into());
+            page.meta = Some(MetaLine {
+                rect: Some([560.0, 270.0, 400.0, 16.0]),
+                words: Some([560.0, 270.0, 136.0, 16.0]),
+                release_date: "30 TRACKS (2:27:15)".into(),
+                badge: None,
+            });
+            frame.page = Some(page);
+            let tree = build(&frame);
+            let node = find(&tree, keys::PAGE_RELEASE).clone();
+            (tree, node)
+        };
+        let (_, album) = words("album");
+        assert_eq!(attr(&album, "data-test"), Some("meta-release-date"));
+        let (tree, playlist) = words("playlist");
+        assert_eq!(attr(&playlist, "data-test"), None);
+        assert!(attr(&playlist, "class").is_some_and(|c| c.contains("_metaItem_1dfecf9")));
+        let item = find(&tree, playlist.parent.as_deref().unwrap());
+        assert_eq!(attr(item, "data-test"), Some("meta-row-item"));
+        assert_eq!(item.parent.as_deref(), Some(keys::PAGE_META));
+        let (_, mix) = words("mix");
+        assert_eq!(attr(&mix, "data-test"), None);
     }
 }
