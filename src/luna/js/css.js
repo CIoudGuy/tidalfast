@@ -444,6 +444,14 @@
 		}
 		return out;
 	};
+	// A shadow tree's own sheets: its `<style>` elements, then the sheets
+	// adopted into it, as Chromium orders them.
+	const treeSheets = (root) => {
+		const list = D.descendants(root)
+			.filter((e) => e.localName === "style")
+			.map(sheetOf);
+		return Object.assign(list, { item: (i) => list[i] ?? null });
+	};
 	const documentSheets = () => {
 		const list = styleElements().map(sheetOf);
 		return Object.assign(list, { item: (i) => list[i] ?? null });
@@ -680,6 +688,14 @@
 		// app page's.
 		const themed = !L.page && els.some((el) => el.hasAttribute?.("data-luna-theme"));
 		const sheets = [...(L.page ? [userAgentSheet].filter(Boolean) : [tidalSheet(), looksSheet()]), ...(themed ? [themedTidalSheet()] : []), ...els.map(sheetOf), ...(g.document.adoptedStyleSheets ?? [])];
+		// The sheets of each shadow tree in the document, whose rules match
+		// in that tree alone (and its host, slotted nodes and parts).
+		const treeOfSheet = new Map();
+		for (const root of D.shadowRoots?.() ?? [])
+			for (const sh of [...treeSheets(root), ...root.adoptedStyleSheets]) {
+				treeOfSheet.set(sh, root);
+				sheets.push(sh);
+			}
 		const srcKey = `${key}|${els.length}|${sheets.map((s) => (s._src ?? "").length).join(",")}`;
 		if (index && srcKey === indexKey) return index;
 		indexKey = srcKey;
@@ -853,6 +869,14 @@
 		let own = false;
 		// A rule of a theme's or plugin's sheet was read.
 		let author = false;
+		// The shadow tree whose sheet this is (null: the document's), and
+		// the rules that reach out of a tree: `:host` rules (matched on the
+		// host), `::slotted` rules (on the nodes a slot shows) and `::part`
+		// rules (on the parts of a shadow tree in this one).
+		let tree = null;
+		const hostRules = [];
+		const slotted = [];
+		const parts = [];
 		const add = (m, k, r) => {
 			let a = m.get(k);
 			if (!a) m.set(k, (a = []));
@@ -926,6 +950,19 @@
 						const last = sel.steps.at(-1).c;
 						let ix = { byId, byClass, byTag, byAttr, any, root };
 						let steps = sel.steps;
+						if (last.peName === "slotted" || last.peName === "part") {
+							if (last.peName === "slotted" && !tree) continue;
+							const at = [...steps.slice(0, -1), { ...steps.at(-1), c: { ...last, pe: false, peName: undefined, slotted: undefined, parts: undefined } }];
+							const entry = { steps: at, spec: sel.spec, order: order++, decls, pluginOnly: false, own: false, tree, slotted: last.slotted, parts: last.parts };
+							author = true;
+							(last.peName === "slotted" ? slotted : parts).push(entry);
+							continue;
+						}
+						if (tree && last.pseudos.some((p) => p.name === "host" || p.name === "host-context")) {
+							hostRules.push({ steps, spec: sel.spec, order: order++, decls, pluginOnly: false, own: false, tree });
+							author = true;
+							continue;
+						}
 						if (last.pe) {
 							const p = last.peName && pseudo[last.peName];
 							if (!p) continue;
@@ -934,7 +971,7 @@
 							ix = p;
 							p.size++;
 						}
-						const entry = { steps, spec: sel.spec, order: order++, decls, pluginOnly, own };
+						const entry = { steps, spec: sel.spec, order: order++, decls, pluginOnly, own, tree };
 						if (!own) author = true;
 						if (!last.pe) ownReads(steps.at(-1).c);
 						const key = keyOf(last);
@@ -979,6 +1016,7 @@
 			if (!sh || sh.disabled) continue;
 			if (sh._media && !D.evalMedia(sh._media)) continue;
 			pluginOnly = sh === looks;
+			tree = treeOfSheet.get(sh) ?? null;
 			own = sh === tidal || sh === themedTidal || sh === looks || sh === userAgentSheet;
 			if (sh !== tidal && sh !== themedTidal && sh !== looks) {
 				const size = (sh._src ?? "").length || sh.cssRules.reduce((n, r) => n + (r.cssText?.length ?? 0), 0);
@@ -998,7 +1036,7 @@
 		for (const x of siblingSubjects.values()) ownReads(x.steps[0].c);
 		if (skipped && !warnedCss) L.callOp("log", { plugin: null, level: "warn", msg: `${skipped} style sheet(s) left out: plugin and theme CSS is capped at ${MAX_CSS_BYTES >> 20} MB` });
 		warnedCss = skipped > 0;
-		index = { byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page };
+		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page };
 		return index;
 	};
 	// `@keyframes` body -> [[offset 0..1, Map name -> value]], sorted.
@@ -1179,6 +1217,7 @@
 		pmemo.delete(n);
 		into?.add(n);
 		for (const c of n.childNodes ?? []) forgetSubtree(c, into);
+		if (n._shadow) for (const c of n._shadow.childNodes) forgetSubtree(c, into);
 	};
 	// The elements whose `:hover` state changed (each one a `:hover`
 	// compound matches): what each compound's change reaches (`hoverReach`
@@ -1240,6 +1279,9 @@
 	// the `background`, `margin` and `padding` shorthands reset their
 	// longhands, as in CSS.
 	const put = (m, name, value) => {
+		// `all` takes the place of every property said before it (custom
+		// properties, `direction` and `unicode-bidi` stay).
+		if (name === "all") for (const k of [...m.keys()]) if (!k.startsWith("--") && k !== "direction" && k !== "unicode-bidi") m.delete(k);
 		m.delete(name);
 		if (name === "background") {
 			m.delete("background-color");
@@ -1480,8 +1522,15 @@
 		const tried = ix.size ? kindCandidates(ix, el) : [];
 		// The rules matched against an element, counted for the same tests.
 		D.candidatesTried = (D.candidatesTried ?? 0) + tried.length;
-		const matched = tried.filter((r) => !(r.pluginOnly && el._hostKey !== undefined) && (!live || D.sel.ancestorsMayMatch(el, r.steps)) && D.sel.matchSteps(el, r.steps, null, live));
+		// Only the rules of the element's own tree (the document's, or its
+		// shadow tree's).
+		const tree = ix.shadow ? D.treeOf(el) : null;
+		const matched = tried.filter((r) => r.tree === tree && !(r.pluginOnly && el._hostKey !== undefined) && (!live || D.sel.ancestorsMayMatch(el, r.steps)) && D.sel.matchSteps(el, r.steps, null, live));
 		const inline = el._style?._m;
+		if (ix.shadow) {
+			const reach = reachingRules(ix, el, tree);
+			if (reach) return shadowCascade(matched, reach, inline);
+		}
 		if (!matched.length && !inline?.size) return null;
 		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
 		const normal = new Map();
@@ -1502,13 +1551,49 @@
 		for (const [k, v] of imp) put(normal, k, v);
 		return normal;
 	};
+	// The rules of other trees that reach `el`: `:host` rules of its own
+	// shadow tree and `::slotted` rules of the tree its slot is in (both
+	// inner: they lose to its own tree's rules, unless `!important`), and
+	// `::part` rules of the tree round its tree's host (outer: they win).
+	const reachingRules = (ix, el, tree) => {
+		const inner = [];
+		const outer = [];
+		if (el._shadow && ix.hostRules.length) for (const r of ix.hostRules) if (r.tree === el._shadow && D.sel.matchHost(el, r.steps)) inner.push(r);
+		const slot = ix.slotted.length ? D.slotOf(el) : null;
+		if (slot) {
+			const t = D.treeOf(slot);
+			for (const r of ix.slotted) if (r.tree === t && r.slotted.some((x) => D.sel.matchSteps(el, x.steps, null)) && D.sel.matchSteps(slot, r.steps, null)) inner.push(r);
+		}
+		if (tree && ix.parts.length && el._attrs.has("part")) {
+			const names = String(el._attrs.get("part")).split(/\s+/);
+			const host = tree.host;
+			const t = D.treeOf(host);
+			for (const r of ix.parts) if (r.tree === t && r.parts.every((n) => names.includes(n)) && D.sel.matchSteps(host, r.steps, null)) outer.push(r);
+		}
+		return inner.length || outer.length ? { inner, outer } : null;
+	};
+	// The cascade with rules of other trees: between trees, the outer
+	// tree's normal declarations win and the inner tree's `!important`
+	// ones; the element's inline style is its own tree's, after its rules.
+	const shadowCascade = (matched, { inner, outer }, inline) => {
+		const all = [...inner.map((r) => [r, 0]), ...matched.map((r) => [r, 1]), ...outer.map((r) => [r, 2])];
+		if (inline?.size) all.push([{ spec: [1e9, 0, 0], order: 0, decls: [...inline].map(([name, d]) => ({ name, value: d.value, important: d.important })) }, 1]);
+		const bySpec = (a, b) => D.sel.cmpSpec(a[0].spec, b[0].spec) || a[0].order - b[0].order;
+		const normal = new Map();
+		const imp = new Map();
+		for (const [r] of [...all].sort((a, b) => a[1] - b[1] || bySpec(a, b))) for (const d of r.decls) if (!d.important) put(normal, d.name, d.value);
+		for (const [r] of [...all].sort((a, b) => b[1] - a[1] || bySpec(a, b))) for (const d of r.decls) if (d.important) put(imp, d.name, d.value);
+		for (const [k, v] of imp) put(normal, k, v);
+		return normal;
+	};
 	// For the tests that check a kept cascade against a fresh one: the
 	// element's cascade as kept (`fresh` false) or matched anew, unkept.
 	D.cascadeOf = (el, fresh) => (fresh ? cascadeNow : cascade)(buildIndex(), el);
 	// The winning declarations of an element's `::before`/`::after` (no
 	// inline style: that is the element's own).
 	const pseudoCascade = (px, el) => {
-		const matched = candidates(px, el).filter((r) => D.sel.matchSteps(el, r.steps, null, true));
+		const tree = buildIndex().shadow ? D.treeOf(el) : null;
+		const matched = candidates(px, el).filter((r) => r.tree === tree && D.sel.matchSteps(el, r.steps, null, true));
 		if (!matched.length) return null;
 		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
 		const normal = new Map();
@@ -1704,6 +1789,9 @@
 		}
 		return out;
 	};
+	// Chromium's initial values (its default font is Times New Roman, 16px),
+	// for `all: initial`; `color` is CanvasText of the element's scheme.
+	const ALL_INITIAL = { display: "inline", "font-family": "Times New Roman", "font-size": "16px", "font-weight": "400", "font-style": "normal", "line-height": "normal", "letter-spacing": "normal", "text-align": "start", "text-transform": "none", "white-space": "normal", cursor: "auto", visibility: "visible" };
 	const INHERITED = new Set(["color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "fill", "white-space", "direction", "list-style-type"]);
 	const isImage = (v) => /url\(|gradient\(|image-set\(/i.test(v);
 	// The colour in a `background` shorthand without an image (`0 0`,
@@ -1744,6 +1832,18 @@
 		for (const [name, raw] of decls) {
 			if (name.startsWith("--")) continue;
 			const v = resolveVars(raw, vars);
+			if (name === "all") {
+				// `all: initial` (a shadow tree's `:host` reset): the inherited
+				// properties start again from their initial values, as do the
+				// box's; `inherit` takes the parent's; `unset` and `revert`
+				// keep what is inherited. Later declarations go on top.
+				const w = v.trim().toLowerCase();
+				if (w === "initial") {
+					const dark = /dark/i.test(String(decls.get("color-scheme") ?? "")) && !/light/i.test(String(decls.get("color-scheme") ?? ""));
+					for (const [k, x] of Object.entries({ ...ALL_INITIAL, color: dark ? "#ffffff" : "#000000" })) if (!decls.has(k)) st[k] = x;
+				} else if (w === "inherit") for (const k of STYLE_FIELDS) if (!decls.has(k) && parentStyle?.[k] !== undefined) st[k] = parentStyle[k];
+				continue;
+			}
 			// A variable nothing defines, without a fallback, makes the whole
 			// declaration invalid at computed-value time: the property is
 			// `unset` (inherited from the parent or its initial value), as in
@@ -2284,11 +2384,11 @@
 			if (st) styles.set(el, st);
 			else styles.delete(el);
 			changed.set(el, st);
-			for (const c of el.childNodes) if (c instanceof g.Element && c.localName !== "head" && c.localName !== "style" && c.localName !== "script" && !visit(c, next.myVars, next.inh)) return false;
+			for (const c of D.flatKids(el)) if (c instanceof g.Element && c.localName !== "head" && c.localName !== "style" && c.localName !== "script" && !visit(c, next.myVars, next.inh)) return false;
 			return true;
 		};
 		for (const el of els) {
-			const up = el.parentElement?._cc;
+			const up = D.flatParent(el)?._cc;
 			if (!up || !el.isConnected || !visit(el, up.myVars, up.inh)) return null;
 		}
 		return changed;
@@ -2333,7 +2433,7 @@
 				if (st) Object.assign(page, st);
 				if (el === D.wimp) wimpFill = st?.["background-color"];
 			}
-			for (const c of el.childNodes) if (c instanceof g.Element && c.localName !== "head" && c.localName !== "style" && c.localName !== "script") walk(c, myVars, inh);
+			for (const c of D.flatKids(el)) if (c instanceof g.Element && c.localName !== "head" && c.localName !== "style" && c.localName !== "script") walk(c, myVars, inh);
 		};
 		const html = g.document.documentElement;
 		const t1 = L.stat ? Date.now() : 0;
@@ -2750,7 +2850,7 @@
 	const cascadedOf = (ix, tok, el) => {
 		const m = el._cs;
 		if (m !== undefined && m.tok === tok) return m.res;
-		const p = el.parentNode;
+		const p = D.flatParent(el);
 		const up = p instanceof g.Element ? cascadedOf(ix, tok, p) : ROOT_CS;
 		const d = cascade(ix, el);
 		const look = lookOf(el);
@@ -2794,7 +2894,7 @@
 		const own = cascade(ix, el);
 		if (!own || ![...own.keys()].some((k) => k.startsWith("transition"))) return null;
 		const chain = [];
-		for (let n = el; n instanceof g.Element; n = n.parentNode) chain.unshift(n);
+		for (let n = el; n instanceof g.Element; n = D.flatParent(n)) chain.unshift(n);
 		let vars = NO_VARS;
 		let parent = null;
 		let st = null;
@@ -3061,5 +3161,5 @@
 	const varsRead = () => index?.varNames ?? null;
 	// Whether a rule looks at siblings, children or position: then a changed
 	// class can change what matches outside the element's own subtree.
-	L.css = { setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, attrMatters, varsRead, rangeParts };
+	L.css = { setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, treeSheets, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, attrMatters, varsRead, rangeParts };
 })();

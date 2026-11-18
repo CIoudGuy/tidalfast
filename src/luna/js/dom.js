@@ -200,7 +200,12 @@
 	const MATCH_ATTRS = new Set(["class", "id", "checked", "disabled", "selected", "open", "type", "hidden", "lang", "dir"]);
 	const attrChanged = (k, el) => {
 		const name = String(k).toLowerCase();
-		if (!MATCH_ATTRS.has(name) && !L.css?.attrMatters(name)) markContentDirty();
+		// Which slot a host's child goes to, and what `::part` reaches:
+		// the whole page is matched again (shadow trees are few).
+		if (el && (name === "slot" || name === "part" || (name === "name" && el.localName === "slot")) && D.shadowRoots().length) {
+			markDirty();
+			D.slotsMayChange();
+		} else if (!MATCH_ATTRS.has(name) && !L.css?.attrMatters(name)) markContentDirty();
 		else if (el && !SHEET_TAGS.has(el.localName) && L.css) {
 			noteLayout(el);
 			markMatchDirty(el);
@@ -238,6 +243,7 @@
 		if (L.stat) L.stat(`restructure by ${L.pluginFromStack?.() ?? "host"}`, Date.now());
 		if (node) inserted.add(node);
 		structGen++;
+		D.slotsMayChange?.();
 		contentDirty();
 	};
 	D.structGen = () => structGen;
@@ -341,8 +347,16 @@
 		this._stopProp = true;
 		this._stop = true;
 	};
+	// Only while it is dispatched, and without the nodes of a closed shadow
+	// tree the current listener is not inside.
 	EP.composedPath = function () {
-		return this._path ? this._path.map((n) => (n === winTarget ? g : n)) : [];
+		if (!this._path || !this.currentTarget) return [];
+		const cur = this.currentTarget === g ? winTarget : this.currentTarget;
+		const hidden = (n) => {
+			for (let r = n instanceof ShadowRoot ? n : treeOf(n); r; r = treeOf(r.host)) if (r.mode === "closed" && retarget(n, cur) !== n) return true;
+			return false;
+		};
+		return this._path.filter((n) => n === winTarget || !hidden(n)).map((n) => (n === winTarget ? g : n));
 	};
 	Object.defineProperty(EP, "cancelBubble", { get() { return !!this._stopProp; }, set(v) { if (v) this._stopProp = true; }, configurable: true });
 	Object.defineProperty(EP, "returnValue", { get() { return !this.defaultPrevented; }, set(v) { if (v === false) this.preventDefault(); }, configurable: true });
@@ -476,7 +490,8 @@
 	}
 	const listensChanged = () => contentDirty();
 	const winTarget = new Target();
-	const parentForEvents = (n) => n.parentNode ?? (n === g.document ? winTarget : n instanceof ShadowRoot ? n.host : null);
+	// A node a slot shows goes on to the slot (then its tree, then the host).
+	const parentForEvents = (n) => (n.parentNode?._shadow ? (assignedSlotOf(n) ?? n.parentNode) : n.parentNode) ?? (n === g.document ? winTarget : n instanceof ShadowRoot ? n.host : null);
 	// `phase` is the event's phase; at the target (2) `only` runs the
 	// capturing listeners first, then the others, as Chromium does.
 	const invoke = (node, ev, phase, only) => {
@@ -507,15 +522,32 @@
 	};
 	const dispatch = (target, ev) => {
 		const path = [];
-		for (let n = target; n; n = parentForEvents(n)) path.push(n);
-		ev.target = target === winTarget ? g : target;
+		// An event that is not `composed` stays in the shadow tree it
+		// started in (its root is the last node it reaches).
+		for (let n = target; n; n = n instanceof ShadowRoot && !ev.composed ? null : parentForEvents(n)) path.push(n);
+		const own = target === winTarget ? g : target;
+		ev.target = own;
 		ev._path = path;
+		// Inside a shadow tree, each listener sees the target as its own
+		// tree does: the host of each shadow tree it is not inside.
+		const shadowed = own instanceof Node && treeOf(own) !== null;
+		const at = (i, phase, only) => {
+			if (shadowed) ev.target = path[i] === winTarget ? retarget(own, g.document) : retarget(own, path[i]);
+			invoke(path[i], ev, phase, only);
+		};
 		// A stop set before dispatching (cancelBubble) holds; the flags
 		// clear when the dispatch ends.
-		for (let i = path.length - 1; i > 0 && !ev._stopProp; i--) invoke(path[i], ev, 1);
-		if (!ev._stopProp) invoke(target, ev, 2, "capture");
-		if (!ev._stopProp) invoke(target, ev, 2, "bubble");
-		if (ev.bubbles) for (let i = 1; i < path.length && !ev._stopProp; i++) invoke(path[i], ev, 3);
+		for (let i = path.length - 1; i > 0 && !ev._stopProp; i--) at(i, 1);
+		if (!ev._stopProp) at(0, 2, "capture");
+		if (!ev._stopProp) at(0, 2, "bubble");
+		if (ev.bubbles) for (let i = 1; i < path.length && !ev._stopProp; i++) at(i, 3);
+		// Afterwards the target is what the document sees, and none when
+		// that is still inside a shadow tree (Chromium).
+		if (shadowed) {
+			const last = path.at(-1);
+			const t = retarget(own, last === winTarget ? g.document : last);
+			ev.target = treeOf(t) ? null : t;
+		}
 		ev.currentTarget = null;
 		ev.eventPhase = 0;
 		// What the app's input reads after the dispatch (a key stopped
@@ -714,6 +746,14 @@
 
 	// ---------------------------------------------------------------- nodes
 	const isStyleish = (n) => n?.localName === "style";
+	// A node that brings sheets with it: a `<style>` inside it, or in a
+	// shadow tree inside it.
+	const holdsSheets = (c) => {
+		if (!(c instanceof Element)) return false;
+		if (c.querySelector("style")) return true;
+		if (!shadowRoots.size) return false;
+		return [c, ...descendants(c)].some((e) => e._shadow && (e._shadow._adopted.length > 0 || e._shadow.childNodes.some((k) => isStyleish(k) || holdsSheets(k))));
+	};
 	const textChangedIn = (parent) => {
 		for (let p = parent; p; p = p.parentNode) if (isStyleish(p)) return cssChanged();
 	};
@@ -742,10 +782,14 @@
 			const i = s.indexOf(this);
 			return i > 0 ? s[i - 1] : null;
 		}
+		// A node in a shadow tree is connected when its host is.
 		get isConnected() {
 			let n = this;
-			while (n.parentNode) n = n.parentNode;
-			return n === g.document;
+			for (;;) {
+				while (n.parentNode) n = n.parentNode;
+				if (!(n instanceof ShadowRoot)) return n === g.document;
+				n = n.host;
+			}
 		}
 		get ownerDocument() {
 			return this === g.document ? null : g.document;
@@ -759,10 +803,14 @@
 		hasChildNodes() {
 			return this.childNodes.length > 0;
 		}
-		getRootNode() {
+		// `{ composed: true }` goes on from a shadow root to its host.
+		getRootNode(opts) {
 			let n = this;
-			while (n.parentNode) n = n.parentNode;
-			return n;
+			for (;;) {
+				while (n.parentNode) n = n.parentNode;
+				if (!(opts?.composed && n instanceof ShadowRoot)) return n;
+				n = n.host;
+			}
 		}
 		contains(n) {
 			for (; n; n = n.parentNode) if (n === this) return true;
@@ -792,7 +840,7 @@
 				if (this !== c._hostParent) c._pluginMoved = true;
 			}
 			record("childList", this, { addedNodes: [c], previousSibling: this.childNodes[at - 1] ?? null, nextSibling: this.childNodes[at + 1] ?? null });
-			if (isStyleish(c) || (c instanceof Element && c.querySelector("style"))) cssChanged();
+			if (isStyleish(c) || holdsSheets(c)) cssChanged();
 			else if (c instanceof CharacterData) textChangedIn(this);
 			D.connected?.(c);
 			if (c instanceof Element && c._hostKey === undefined && !reconciling && this.isConnected) noteFresh(c);
@@ -811,7 +859,7 @@
 			if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
 			if (c === this._hostText && !reconciling) this._textTouched = true;
 			record("childList", this, { removedNodes: [c], previousSibling: prev, nextSibling: next });
-			if (isStyleish(c) || (c instanceof Element && c.querySelector("style"))) cssChanged();
+			if (isStyleish(c) || holdsSheets(c)) cssChanged();
 			else if (c instanceof CharacterData) textChangedIn(this);
 			if (this instanceof Element) detachedFrom.add(this);
 			reshaped.add(this);
@@ -1849,12 +1897,32 @@
 		getAnimations() {
 			return [];
 		}
-		attachShadow() {
-			this._shadow ??= new ShadowRoot(this);
+		// Chromium's rules: one root per element, only on the elements
+		// that may host one, and `mode` is required. The root's tree is
+		// drawn as the element's content (`D.flatKids`); a closed one is not
+		// handed out by `shadowRoot`.
+		attachShadow(init) {
+			const fail = (msg, name) => {
+				throw name ? new g.DOMException(`Failed to execute 'attachShadow' on 'Element': ${msg}`, name) : new TypeError(`Failed to execute 'attachShadow' on 'Element': ${msg}`);
+			};
+			const mode = init?.mode;
+			if (mode === undefined) fail("Failed to read the 'mode' property from 'ShadowRootInit': Required member is undefined.");
+			if (mode !== "open" && mode !== "closed") fail(`Failed to read the 'mode' property from 'ShadowRootInit': The provided value '${mode}' is not a valid enum value of type ShadowRootMode.`);
+			if (this.namespaceURI !== HTML_NS || !(SHADOW_HOSTS.has(this.localName) || /^[a-z][^A-Z]*-/.test(this.localName))) fail("This element does not support attachShadow", "NotSupportedError");
+			if (this._shadow) fail("Shadow root cannot be created on a host which already hosts a shadow tree.", "NotSupportedError");
+			touch();
+			this._shadow = new ShadowRoot(this, init);
+			shadowRoots.add(this._shadow);
+			// Its light children are drawn only through slots from now on.
+			markMatchDirty(this);
 			return this._shadow;
 		}
 		get shadowRoot() {
-			return this._shadow ?? null;
+			return this._shadow?.mode === "open" ? this._shadow : null;
+		}
+		get assignedSlot() {
+			const s = assignedSlotOf(this);
+			return s && s.getRootNode().mode === "open" ? s : null;
 		}
 		requestFullscreen() {
 			return D.requestFullscreen(this);
@@ -1924,9 +1992,6 @@
 		get isContentEditable() {
 			return false;
 		}
-		get assignedSlot() {
-			return null;
-		}
 	}
 	// Reflected string attributes.
 	for (const [prop, attr] of Object.entries({ title: "title", lang: "lang", dir: "dir", name: "name", type: "type", placeholder: "placeholder", alt: "alt", rel: "rel", target: "target", htmlFor: "for", role: "role", min: "min", max: "max", step: "step", draggable: "draggable", ariaLabel: "aria-label", ariaHidden: "aria-hidden", ariaPressed: "aria-pressed", slot: "slot", width: "width", height: "height" }))
@@ -1989,11 +2054,32 @@
 		}
 	}
 	class ShadowRoot extends DocumentFragment {
-		constructor(host) {
+		constructor(host, init) {
 			super();
 			this.host = host;
-			this.mode = "open";
-			this.adoptedStyleSheets = [];
+			this.mode = init?.mode === "closed" ? "closed" : "open";
+			this.delegatesFocus = !!init?.delegatesFocus;
+			this.slotAssignment = init?.slotAssignment === "manual" ? "manual" : "named";
+			this.clonable = !!init?.clonable;
+			this.serializable = !!init?.serializable;
+			this._adopted = [];
+		}
+		get adoptedStyleSheets() {
+			return this._adopted;
+		}
+		set adoptedStyleSheets(v) {
+			touch();
+			this._adopted = [...(v ?? [])];
+			cssChanged();
+		}
+		get styleSheets() {
+			return L.css?.treeSheets?.(this) ?? [];
+		}
+		// The focused element as this tree sees it: inside it, or the host
+		// of a shadow tree inside it that holds it.
+		get activeElement() {
+			const t = focused ? retarget(focused, this) : null;
+			return t && t.getRootNode() === this ? t : null;
 		}
 		set innerHTML(v) {
 			this.replaceChildren(...parseHTML(String(v ?? ""), false, "div"));
@@ -2002,6 +2088,115 @@
 			return this.childNodes.map(serialize).join("");
 		}
 	}
+
+	// ---------------------------------------------------------------- shadow trees
+	// The elements that may host a shadow root (custom elements too).
+	const SHADOW_HOSTS = new Set(["article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"]);
+	// Every shadow root made (css.js takes the connected ones' sheets).
+	const shadowRoots = new Set();
+	D.shadowRoots = () => [...shadowRoots].filter((r) => r.host.isConnected);
+	// The shadow root `n` is in, or null in the document (or a detached tree).
+	const treeOf = (n) => {
+		while (n.parentNode) n = n.parentNode;
+		return n instanceof ShadowRoot ? n : null;
+	};
+	D.treeOf = treeOf;
+	// `a` as a listener at `b` sees it: the host of each shadow tree round
+	// `a` that `b` is not inside.
+	const retarget = (a, b) => {
+		for (;;) {
+			const r = a instanceof Node ? treeOf(a) : null;
+			if (!r) return a;
+			let inside = false;
+			for (let n = b; n; ) {
+				if (n === r) {
+					inside = true;
+					break;
+				}
+				n = n.parentNode ?? (n instanceof ShadowRoot ? n.host : null);
+			}
+			if (inside) return a;
+			a = r.host;
+		}
+	};
+	D.retarget = retarget;
+	const slotsOf = (root) => descendants(root).filter((e) => e.localName === "slot");
+	// The slot a host's child goes to: its own `slot` name's first slot in
+	// tree order (the unnamed one for text and unnamed elements), or with
+	// manual assignment the first slot that was handed it.
+	const assignedSlotOf = (n) => {
+		const host = n.parentNode;
+		if (!(host instanceof Element) || !host._shadow || !(n instanceof Element || n instanceof Text)) return null;
+		const slots = slotsOf(host._shadow);
+		if (host._shadow.slotAssignment === "manual") return slots.find((s) => s._manual?.includes(n)) ?? null;
+		const name = n instanceof Element ? (n.getAttribute("slot") ?? "") : "";
+		return slots.find((s) => (s.getAttribute("name") ?? "") === name) ?? null;
+	};
+	const assignedOf = (slot) => {
+		const r = treeOf(slot);
+		if (!r) return [];
+		return r.host.childNodes.filter((n) => assignedSlotOf(n) === slot);
+	};
+	const flatAssigned = (slot) => {
+		const out = [];
+		const own = assignedOf(slot);
+		for (const n of own.length ? own : slot.childNodes) {
+			if (n instanceof Element && n.localName === "slot" && treeOf(n)) out.push(...flatAssigned(n));
+			else if (own.length || n instanceof Element || n instanceof Text) out.push(n);
+		}
+		return out;
+	};
+	D.slotOf = assignedSlotOf;
+	// The node `n` is drawn in and inherits from: its slot, the host of
+	// the shadow tree it tops, else its parent.
+	D.flatParent = (n) => {
+		const p = n.parentNode;
+		if (p instanceof ShadowRoot) return p.host;
+		if (p instanceof Element && p._shadow) return assignedSlotOf(n);
+		return p;
+	};
+	// What is drawn inside `n` (the flat tree): a host's shadow tree, a
+	// slot's assigned nodes (its own children while none), else the children.
+	D.flatKids = (n) => {
+		if (n._shadow) return n._shadow.childNodes;
+		if (n.localName === "slot" && treeOf(n)) {
+			const a = assignedOf(n);
+			return a.length ? a : n.childNodes;
+		}
+		return n.childNodes;
+	};
+	// `slotchange`, as Chromium fires it: at a slot whose assigned nodes
+	// changed, once per task, bubbling inside its tree only.
+	let slotsDue = false;
+	const slotsMayChange = () => {
+		if (slotsDue || !shadowRoots.size) return;
+		slotsDue = true;
+		queueMicrotask(() => {
+			slotsDue = false;
+			for (const r of shadowRoots)
+				for (const s of slotsOf(r)) {
+					const now = assignedOf(s);
+					const was = s._assigned ?? [];
+					s._assigned = now;
+					if (now.length !== was.length || now.some((n, i) => n !== was[i])) if (s._assignedSeen || now.length) dispatch(s, new g.Event("slotchange", { bubbles: true }));
+					s._assignedSeen = true;
+				}
+		});
+	};
+	D.slotsMayChange = slotsMayChange;
+	const slotProto = {
+		assignedNodes(opts) {
+			return opts?.flatten ? flatAssigned(this).filter((n) => n instanceof Element || n instanceof Text) : assignedOf(this);
+		},
+		assignedElements(opts) {
+			return this.assignedNodes(opts).filter((n) => n instanceof Element);
+		},
+		assign(...nodes) {
+			this._manual = nodes;
+			markStructDirty(this);
+			slotsMayChange();
+		},
+	};
 
 	// ---------------------------------------------------------------- element classes
 	const tagClass = {};
@@ -2020,6 +2215,8 @@
 	g.SVGSVGElement = class SVGSVGElement extends SVGElement {};
 	g.SVGPathElement = class SVGPathElement extends SVGElement {};
 	g.SVGGraphicsElement = SVGElement;
+	for (const [k, f] of Object.entries(slotProto)) Object.defineProperty(g.HTMLSlotElement.prototype, k, { value: f, writable: true, configurable: true });
+	Object.defineProperty(Text.prototype, "assignedSlot", Object.getOwnPropertyDescriptor(Element.prototype, "assignedSlot"));
 	const createEl = (tag, ns) => {
 		tag = String(tag);
 		if (ns === SVG_NS || (ns === undefined && tag === "svg")) {
@@ -2375,12 +2572,26 @@
 							// Firefox name them (HorizontalVolumeSlider's bar).
 							else if (name === "-webkit-slider-runnable-track" || name === "-moz-range-track") c.peName = "track";
 							else if (name === "-webkit-slider-thumb" || name === "-moz-range-thumb") c.peName = "thumb";
+							// A shadow tree's sheet styling the nodes its slots
+							// show, and an outer sheet styling the elements a
+							// shadow tree names as its parts.
+							else if (name === "slotted") {
+								c.peName = "slotted";
+								c.slotted = parseSelectors(arg ?? "");
+								if (c.slotted.some((x) => x.steps.length !== 1)) throw new SelErr(`::slotted takes a compound in ${s}`);
+							} else if (name === "part") {
+								c.peName = "part";
+								c.parts = String(arg ?? "").trim().split(/\s+/).filter(Boolean);
+								if (!c.parts.length) throw new SelErr(`::part needs a name in ${s}`);
+							}
 						}
 					} else if (name === "not" || name === "is" || name === "where" || name === "matches" || name === "any") c.pseudos.push({ name: name === "not" ? "not" : name === "where" ? "where" : "is", list: parseSelectors(arg ?? "") });
 					// `key`: the argument as written; the same one gives the same answer.
 					else if (name === "has") c.pseudos.push({ name, list: parseSelectors(arg ?? "", true), key: `:has(${arg ?? ""})` });
 					else if (name.startsWith("nth-")) c.pseudos.push({ name, nth: parseNth(arg ?? "") });
 					else if (name === "scope") c.scope = true;
+					// `:host(...)` and `:host-context(...)` take a compound.
+					else if ((name === "host" || name === "host-context") && arg !== null) c.pseudos.push({ name, arg, list: parseSelectors(arg) });
 					else c.pseudos.push({ name, arg });
 					any = true;
 				} else if (ch === "&") {
@@ -2451,9 +2662,17 @@
 			b += k.classes.length + k.attrs.length;
 			if (k.tag && k.tag !== "*") c++;
 			if (k.pe) c++;
+			if (k.slotted) {
+				const m = k.slotted.reduce((best, x) => (cmpSpec(x.spec, best) > 0 ? x.spec : best), [0, 0, 0]);
+				a += m[0];
+				b += m[1];
+				c += m[2];
+			}
 			for (const p of k.pseudos) {
 				if (p.name === "where") continue;
 				if (p.list) {
+					// `:host(...)` is a pseudo-class and its argument.
+					if (p.name === "host" || p.name === "host-context") b++;
 					const m = p.list.reduce((best, x) => (cmpSpec(x.spec, best) > 0 ? x.spec : best), [0, 0, 0]);
 					a += m[0];
 					b += m[1];
@@ -2822,17 +3041,47 @@
 				return (e.closest("[lang]")?.getAttribute("lang") ?? "en").toLowerCase().startsWith(String(p.arg ?? "").trim().toLowerCase());
 			case "dir":
 				return directionality(e) === String(p.arg ?? "").trim().toLowerCase();
+			// A host holds the focus and the pointer that are in its shadow tree.
 			case "focus":
 			case "focus-within":
 			case "focus-visible":
-				return focused !== null && (p.name === "focus-within" ? e.contains(focused) : focused === e);
+				return focused !== null && (p.name === "focus-within" ? flatContains(e, focused) : retarget(focused, e) === e);
 			case "hover":
-				return hovered !== null && hovered.isConnected && (hovered === e || e.contains(hovered));
+				return hovered !== null && hovered.isConnected && flatContains(e, hovered);
 			default:
 				// :active, :visited, :target, ...: states that never hold here.
 				return false;
 		}
 	};
+	// Whether `n` is `e` or inside it, shadow trees included.
+	const flatContains = (e, n) => {
+		for (; n; n = n.parentNode ?? (n instanceof ShadowRoot ? n.host : null)) if (n === e) return true;
+		return false;
+	};
+	// A shadow tree's host as its tree's selectors see it: featureless,
+	// only `:host`, `:host(...)` and `:host-context(...)` match it.
+	const hostOnly = (el, c) => {
+		if (c.pe || (c.tag && c.tag !== "*") || c.ids.length || c.classes.length || c.attrs.length || !c.pseudos.length) return false;
+		const was = hostSubject;
+		hostSubject = null;
+		try {
+			for (const p of c.pseudos) {
+				if (p.name !== "host" && p.name !== "host-context") return false;
+				if (!p.list) continue;
+				if (p.name === "host" && !p.list.some((x) => matchSteps(el, x.steps, null))) return false;
+				if (p.name === "host-context") {
+					let hit = false;
+					for (let n = el; n && !hit; n = n.parentNode ?? (n instanceof ShadowRoot ? n.host : null)) if (n instanceof Element && p.list.some((x) => matchSteps(n, x.steps, null))) hit = true;
+					if (!hit) return false;
+				}
+			}
+			return true;
+		} finally {
+			hostSubject = was;
+		}
+	};
+	// The host a `:host` rule is matched on (css.js), else none.
+	let hostSubject = null;
 	const compoundTest = (e, c, scope) => {
 		if (!(e instanceof Element)) return false;
 		if (c.pe) return false;
@@ -2857,17 +3106,28 @@
 	// every change moves one of the generations below; a detached tree's
 	// attributes change silently.
 	const matchSteps = (e, steps, scope, memo = false) => {
+		// A selector of a shadow tree's sheet reaches its host above the
+		// tree's top (`:host > .x`), featureless, and nothing above that.
+		let crossed = e === hostSubject ? e : null;
+		const up = (el) => {
+			if (el === crossed) return null;
+			const p = el.parentElement;
+			if (p) return p;
+			const r = el.parentNode;
+			return r instanceof ShadowRoot ? (crossed = r.host) : null;
+		};
 		// The element itself first: most rules tried on it fail there, before
 		// anything below is set up.
-		if (!compoundTest(e, steps[steps.length - 1].c, scope)) return false;
+		if (!(crossed ? hostOnly(e, steps[steps.length - 1].c) : compoundTest(e, steps[steps.length - 1].c, scope))) return false;
 		if (memo && (ancGens[0] !== domGen || ancGens[1] !== structGen || ancGens[2] !== styleGen || ancGens[3] !== hovered || ancGens[4] !== focused)) {
 			ancMemo = new WeakMap();
 			ancGens = [domGen, structGen, styleGen, hovered, focused];
 		}
 		// Some ancestor of `el` matches steps[0..=i].
 		const anc = (el, i) => {
-			const p = el.parentElement;
+			const p = up(el);
 			if (!p) return false;
+			if (p === crossed) return at(p, i);
 			let m = ancMemo.get(p);
 			if (!m) ancMemo.set(p, (m = new Map()));
 			let s = m.get(steps);
@@ -2876,11 +3136,15 @@
 			if (r === undefined) s[i] = r = at(p, i) || anc(p, i);
 			return r;
 		};
-		const at = (el, i) => compoundTest(el, steps[i].c, scope) && (i === 0 || after(el, i));
+		const at = (el, i) => (el === crossed ? hostOnly(el, steps[i].c) : compoundTest(el, steps[i].c, scope)) && (i === 0 || after(el, i));
 		// `el` matches steps[i]: whether what is round it matches the steps before.
 		const after = (el, i) => {
 			const comb = steps[i].comb;
-			if (comb === ">") return !!el.parentElement && at(el.parentElement, i - 1);
+			if (comb === ">") {
+				const p = up(el);
+				return !!p && at(p, i - 1);
+			}
+			if (el === crossed) return false;
 			if (comb === "+") {
 				const p = el.previousElementSibling;
 				return !!p && at(p, i - 1);
@@ -2890,7 +3154,7 @@
 				return false;
 			}
 			if (memo) return anc(el, i - 1);
-			for (let p = el.parentElement; p; p = p.parentElement) if (at(p, i - 1)) return true;
+			for (let p = up(el); p; p = up(p)) if (at(p, i - 1)) return true;
 			return false;
 		};
 		const last = steps.length - 1;
@@ -2925,7 +3189,17 @@
 		return l;
 	};
 	const matchesList = (e, list, scope) => list.some((x) => matchSteps(e, x.steps, scope));
-	D.sel = { parse: parseSelectors, compile: compileList, matches: matchesList, matchSteps, cmpSpec, SelErr, classToken, ancestorsMayMatch, ownTest, attrValueTest };
+	// A `:host` rule of `host`'s shadow tree, matched on the host.
+	const matchHost = (host, steps) => {
+		const was = hostSubject;
+		hostSubject = host;
+		try {
+			return matchSteps(host, steps, null);
+		} finally {
+			hostSubject = was;
+		}
+	};
+	D.sel = { parse: parseSelectors, compile: compileList, matches: matchesList, matchSteps, matchHost, cmpSpec, SelErr, classToken, ancestorsMayMatch, ownTest, attrValueTest };
 	// The element descendants of `root` in document order, until `fn`
 	// answers true (then true). A loop with its own stack: a recursive
 	// generator costs a step per level for every element it yields, and
@@ -2958,7 +3232,9 @@
 		touch();
 		const list = compileList(sel);
 		const scope = root instanceof Element ? root : null;
-		if (downward(list)) return qsaDown(root, list, scope, first);
+		// `:host` in a shadow tree's own query is its host, above the root:
+		// matched upwards.
+		if (downward(list) && !(String(sel).includes(":host") && treeOf(root))) return qsaDown(root, list, scope, first);
 		const out = [];
 		someDescendant(root, (e) => {
 			if (!matchesList(e, list, scope)) return false;
@@ -3219,7 +3495,7 @@
 			return this.documentElement;
 		}
 		get activeElement() {
-			return focused ?? this.body;
+			return focused ? retarget(focused, this) : this.body;
 		}
 		get defaultView() {
 			return g;
@@ -4500,10 +4776,20 @@
 			}
 		}
 		const kids = [];
-		for (const c of n.childNodes) {
-			const k = buildVNode(c, comp, anchor);
-			if (k) kids.push(k);
-		}
+		// The flat tree: a host draws its shadow tree; a slot there draws
+		// what it is assigned, in its place (`display: contents`, as
+		// Chromium's slots are unless a rule gives them a box).
+		const addKids = (of) => {
+			for (const c of D.flatKids(of)) {
+				if (c instanceof Element && c.localName === "slot" && treeOf(c) && (comp.get(c)?.display ?? "contents") === "contents") {
+					addKids(c);
+					continue;
+				}
+				const k = buildVNode(c, comp, anchor);
+				if (k) kids.push(k);
+			}
+		};
+		addKids(n);
 		// Its own `::before` and `::after` boxes, as its first and last child
 		// (ids of their own, kept with the element; events go to it).
 		const boxes = curBoxes?.get(n);
