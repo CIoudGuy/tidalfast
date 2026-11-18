@@ -4497,6 +4497,19 @@ Tested on Windows only (unit tests).
   names none, as Chromium does. Test:
   `a_background_shorthand_reads_back_its_colour`.
 
+Measured (the probe sheets walked in the demo window before stage 4 and
+after stage 5, against TIDAL 2.47.0's cascade): colour and the four
+other paint properties 99.1 % -> 99.3 % agree; the twelve size and
+effect properties 98.8 % -> 98.5 %, all within 0.6 points except
+`padding`, 95.4 % -> 89.1 %, where the reference is short: the captures
+miss TIDAL's padding shorthands written with a variable (its buttons'
+`padding: var(--x) var(--y)` by three classes), which Tidalfast now
+weighs. In a state (the facts against TIDAL's rules matched on its
+captured pages, elements whose winner the state changes): hover 69 % ->
+90 %, inside a hovered element 65 % -> 91 %, focus 71 % -> 83 %,
+disabled 58 % -> 99 %, checked 80 % -> 100 %, inside a selected or
+playing row 53 % -> 97 %.
+
 ### Round 72 (TIDAL's own rules, stage 4, 2026-11-11)
 
 Tested on Windows only (unit tests).
