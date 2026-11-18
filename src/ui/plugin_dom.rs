@@ -85,6 +85,10 @@ type FontsDone = (LoadedFonts, Option<String>, HashMap<String, String>);
 #[derive(Default)]
 struct State {
     frame: Frame,
+    /// The table the row being drawn went into: its list id, its index,
+    /// the table's own name (`tracks#2` for a page's second table of songs
+    /// given one by one).
+    row_table: Option<(String, usize, String)>,
     /// The navigation rows drawn this frame (`data-test`, box), `None` for
     /// one a plugin keeps out of the page.
     nav_rows: Vec<(String, Option<Rect>)>,
@@ -922,6 +926,7 @@ pub fn end_frame(ctx: &egui::Context) {
         let mut next = frame;
         next.lists.iter_mut().for_each(|l| l.rows.clear());
         next.lists.clear();
+        s.row_table = None;
         next.sidebar.items.clear();
         next.sidebar.thumbs.clear();
         next.sidebar.rows.clear();
@@ -5900,6 +5905,7 @@ pub fn row(ui: &egui::Ui, list: &str, index: usize, r: Rect, fill: impl FnOnce(&
         let pos = table_slot(&mut s.frame.lists, list, |l| {
             l.rows.last().is_some_and(|last| last.index >= index)
         });
+        s.row_table = Some((list.to_string(), index, s.frame.lists[pos].id.clone()));
         let l = &mut s.frame.lists[pos];
         let mut row = TrackRow {
             index,
@@ -6001,6 +6007,41 @@ pub fn artist_links(artists: &[crate::api::models::ArtistRef]) -> Vec<dom_anchor
             name: a.name.clone(),
         })
         .collect()
+}
+
+/// The name of the table row `index` of `context` is drawn in: the list
+/// id, or for a page's later table of songs given one by one its own name
+/// (`tracks#2`), as [`row`] places it. Each table's rows read their own
+/// table's elements.
+pub fn row_list(context: &crate::model::RowContext, index: usize) -> String {
+    let list = list_id(context);
+    // Only a list of songs given one by one shares its name with other
+    // tables; an album's, a playlist's or the queue's rows are its own.
+    if !on() || !matches!(context, crate::model::RowContext::Uris(_)) {
+        return list.to_string();
+    }
+    with(|s| {
+        if let Some((l, i, table)) = &s.row_table
+            && l == list
+            && *i == index
+        {
+            return table.clone();
+        }
+        // Before the row is placed: where `row` will put it.
+        let tables = s
+            .frame
+            .lists
+            .iter()
+            .filter(|t| table_of(&t.id, list))
+            .count();
+        match s.frame.lists.iter().rev().find(|t| table_of(&t.id, list)) {
+            Some(last) if last.rows.last().is_some_and(|r| r.index >= index) => {
+                format!("{list}#{}", tables + 1)
+            }
+            Some(last) => last.id.clone(),
+            None => list.to_string(),
+        }
+    })
 }
 
 /// A stable list id for a row context (`album:<id>`, `queue`, ...),
@@ -14077,6 +14118,33 @@ mod tests {
             .find(|n| n.key == key)
             .expect("the title cell");
         assert_eq!(node.rect, Some([40.0, 100.0, 400.0, 48.0]));
+    }
+
+    /// A row of a page's second table of songs given one by one reads its
+    /// own table's elements (`tracks#2`) once it is placed,
+    /// so a theme's rule for that table's rows reaches them; the first
+    /// table's rows read `tracks`.
+    #[test]
+    fn a_rows_lookups_name_its_own_table() {
+        test_overlay(Some(DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        }));
+        let ctx = egui::Context::default();
+        let uris = crate::model::RowContext::Uris(std::sync::Arc::from(vec!["t".to_string()]));
+        let at = |y: f32| Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(1000.0, 48.0));
+        let mut seen = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for top in [100.0, 500.0] {
+                for i in 0..2 {
+                    row(ui, "tracks", i, at(top + 48.0 * i as f32), |_| {});
+                    seen.push(row_list(&uris, i));
+                }
+            }
+        });
+        out.textures_delta.clear();
+        test_overlay(None);
+        assert_eq!(seen, ["tracks", "tracks", "tracks#2", "tracks#2"]);
     }
 
     /// The app names every list of songs given one by one `tracks` (live

@@ -1831,8 +1831,8 @@ fn track_row_contents(
     let row_key = super::plugin_dom::on().then(|| {
         crate::luna::dom_anchors::keys::row(super::plugin_dom::list_id(row.context), row.index)
     });
-    if let Some(key) = &row_key {
-        let list = super::plugin_dom::list_id(row.context);
+    if row_key.is_some() {
+        let list = &super::plugin_dom::row_list(row.context, row.index);
         // The heart's state and the index column's number (TIDAL's
         // `add-to-favorites-button`, `mt-index-col`).
         let saved = app.is_saved(row.item.uri());
@@ -1851,16 +1851,26 @@ fn track_row_contents(
         let inner = inset(rect, true);
         let inside = inset(inner, false);
         let row_rect = if walls.is_empty() { rect } else { inside };
-        super::plugin_dom::row(ui, list, row.index, row_rect, |r| {
-            super::plugin_dom::fill_row(r, row.item, row.picked, is_current);
-            r.title_rect = super::plugin_dom::rect(row_rect);
-            if !walls.is_empty() {
-                r.wrapper_rects =
-                    Some([rect, inner].map(|b| [b.left(), b.top(), b.width(), b.height()]));
-            }
-            r.saved = saved;
-            r.number = number;
-        });
+        super::plugin_dom::row(
+            ui,
+            super::plugin_dom::list_id(row.context),
+            row.index,
+            row_rect,
+            |r| {
+                super::plugin_dom::fill_row(r, row.item, row.picked, is_current);
+                r.title_rect = super::plugin_dom::rect(row_rect);
+                if !walls.is_empty() {
+                    r.wrapper_rects =
+                        Some([rect, inner].map(|b| [b.left(), b.top(), b.width(), b.height()]));
+                }
+                r.saved = saved;
+                r.number = number;
+            },
+        );
+        // Placed: the row reads its own table from here on (`tracks#2`
+        // for a page's second table of songs given one by one).
+        let list = &super::plugin_dom::row_list(row.context, row.index);
+        let key = &crate::luna::dom_anchors::keys::row(list, row.index);
         if let Some(fill) = super::plugin_dom::fill(key) {
             ui.painter().rect_filled(rect, 4.0, fill);
         }
@@ -1913,6 +1923,12 @@ fn track_row_contents(
     }
     // A plugin hid the row (`display: none`): its place stays, empty. Its
     // anchor was noted above, so the rule keeps matching it.
+    let row_key = row_key.map(|_| {
+        crate::luna::dom_anchors::keys::row(
+            &super::plugin_dom::row_list(row.context, row.index),
+            row.index,
+        )
+    });
     if row_key.as_deref().is_some_and(super::plugin_dom::hidden) {
         return (response, None);
     }
@@ -2113,7 +2129,7 @@ fn classic_row_cells(
         // A theme's rules for the thumbnail (TIDAL's `._imageContainer_`):
         // corners, filters, opacity.
         let (themed, plugin_image) = if super::plugin_dom::on() {
-            let list = super::plugin_dom::list_id(row.context);
+            let list = &super::plugin_dom::row_list(row.context, row.index);
             (
                 super::plugin_dom::row_image(list, row.index, cover_rect),
                 super::plugin_dom::picture(|| {
@@ -3541,7 +3557,10 @@ fn tidal_row_cells(
         let alpha = if row.picked && lit { 38 } else { 26 };
         painter.rect_filled(
             rect,
-            row_fill_corners(super::plugin_dom::list_id(row.context), row.index),
+            row_fill_corners(
+                &super::plugin_dom::row_list(row.context, row.index),
+                row.index,
+            ),
             Color32::from_white_alpha(alpha),
         );
     }
@@ -3552,7 +3571,7 @@ fn tidal_row_cells(
     let themed_text = (!unavailable && super::plugin_dom::on())
         .then(|| {
             super::plugin_dom::row_text(
-                super::plugin_dom::list_id(row.context),
+                &super::plugin_dom::row_list(row.context, row.index),
                 row.index,
                 palette.window,
             )
@@ -3576,7 +3595,8 @@ fn tidal_row_cells(
     let pending = app.play_pending(row.item.uri());
     // The row's own anchors a plugin hid (`mt-index-col`, its number and
     // Play button, the "…", add and heart buttons) are not painted.
-    let list = super::plugin_dom::on().then(|| super::plugin_dom::list_id(row.context));
+    let list = super::plugin_dom::on().then(|| super::plugin_dom::row_list(row.context, row.index));
+    let list = list.as_deref();
     let drawn = |cell: &str| {
         list.is_none_or(|l| {
             super::plugin_dom::shown(&crate::luna::dom_anchors::keys::row_cell(
@@ -3648,7 +3668,7 @@ fn tidal_row_cells(
         // The cover is the row's `img` for plugins: one they hid is not
         // painted, and a picture they put in it is the one shown.
         let (hidden, plugin_image) = if super::plugin_dom::on() {
-            let list = super::plugin_dom::list_id(row.context);
+            let list = &super::plugin_dom::row_list(row.context, row.index);
             let themed = super::plugin_dom::row_image(list, row.index, cover);
             (
                 themed.is_some_and(|s| s.opacity <= 0.0),
@@ -3708,7 +3728,7 @@ fn tidal_row_cells(
         let title_rect = cell(x, cols.title);
         if super::plugin_dom::on() {
             super::plugin_dom::row_title_rect(
-                super::plugin_dom::list_id(row.context),
+                &super::plugin_dom::row_list(row.context, row.index),
                 row.index,
                 title_rect,
             );
@@ -3723,7 +3743,7 @@ fn tidal_row_cells(
         // The playing title is the accent, or a theme's colour for it.
         let color = if is_current && !unavailable {
             super::plugin_dom::playing_title(
-                super::plugin_dom::list_id(row.context),
+                &super::plugin_dom::row_list(row.context, row.index),
                 row.index,
                 palette.window,
             )
@@ -3735,7 +3755,7 @@ fn tidal_row_cells(
         let cell_key = |cell: &str| {
             super::plugin_dom::on().then(|| {
                 crate::luna::dom_anchors::keys::row_cell(
-                    super::plugin_dom::list_id(row.context),
+                    &super::plugin_dom::row_list(row.context, row.index),
                     row.index,
                     cell,
                 )
@@ -3780,14 +3800,18 @@ fn tidal_row_cells(
         // `span._titleText_` and `div._flexWrapper_`.
         if super::plugin_dom::on() {
             let wrap = child.min_rect();
-            super::plugin_dom::row_note(super::plugin_dom::list_id(row.context), row.index, |r| {
-                r.explicit_rect = explicit.and_then(super::plugin_dom::rect);
-                r.title_words = title_words.and_then(super::plugin_dom::rect);
-                r.title_wrap = wrap
-                    .is_positive()
-                    .then(|| super::plugin_dom::rect(wrap))
-                    .flatten();
-            });
+            super::plugin_dom::row_note(
+                &super::plugin_dom::row_list(row.context, row.index),
+                row.index,
+                |r| {
+                    r.explicit_rect = explicit.and_then(super::plugin_dom::rect);
+                    r.title_words = title_words.and_then(super::plugin_dom::rect);
+                    r.title_wrap = wrap
+                        .is_positive()
+                        .then(|| super::plugin_dom::rect(wrap))
+                        .flatten();
+                },
+            );
         }
         if let (Some(link), Some(title_cell)) = (link_key, cell_key("title")) {
             use crate::luna::dom::Position;
@@ -3822,7 +3846,8 @@ fn tidal_row_cells(
         );
         child.set_clip_rect(artist_rect.intersect(ui.clip_rect()));
         let PlayableItem::Track(track) = row.item;
-        let list = super::plugin_dom::on().then(|| super::plugin_dom::list_id(row.context));
+        let list =
+            super::plugin_dom::on().then(|| super::plugin_dom::row_list(row.context, row.index));
         let artists = match &list {
             Some(list) => super::plugin_dom::artist_names(&track.artists, |i| {
                 crate::luna::dom_anchors::keys::row_cell(list, row.index, &format!("artist:{i}"))
@@ -3863,7 +3888,7 @@ fn tidal_row_cells(
             child.set_clip_rect(album_rect.intersect(ui.clip_rect()));
             let name = if super::plugin_dom::on() {
                 let key = crate::luna::dom_anchors::keys::row_cell(
-                    super::plugin_dom::list_id(row.context),
+                    &super::plugin_dom::row_list(row.context, row.index),
                     row.index,
                     "album-link",
                 );
@@ -3873,7 +3898,7 @@ fn tidal_row_cells(
             };
             let hidden = super::plugin_dom::on()
                 && super::plugin_dom::hidden(&crate::luna::dom_anchors::keys::row_cell(
-                    super::plugin_dom::list_id(row.context),
+                    &super::plugin_dom::row_list(row.context, row.index),
                     row.index,
                     "album-link",
                 ));
@@ -3886,7 +3911,7 @@ fn tidal_row_cells(
                 // The cell and its link's words, TIDAL's `div._albumColumn_
                 // > a._albumText_`.
                 if super::plugin_dom::on() {
-                    let list = super::plugin_dom::list_id(row.context);
+                    let list = &super::plugin_dom::row_list(row.context, row.index);
                     super::plugin_dom::row_note(list, row.index, |r| {
                         r.album_rect = super::plugin_dom::rect(album_rect);
                         r.album_words = super::plugin_dom::rect(link.rect);
@@ -3907,7 +3932,7 @@ fn tidal_row_cells(
         .map(|added| util::format_date(app.locale, added));
     if super::plugin_dom::on() {
         super::plugin_dom::row_added(
-            super::plugin_dom::list_id(row.context),
+            &super::plugin_dom::row_list(row.context, row.index),
             row.index,
             shown_added_by,
             shown_added.as_deref(),
@@ -3968,7 +3993,7 @@ fn tidal_row_cells(
         super::plugin_dom::extra_cells(
             ui,
             &crate::luna::dom_anchors::keys::row_cell(
-                super::plugin_dom::list_id(row.context),
+                &super::plugin_dom::row_list(row.context, row.index),
                 row.index,
                 "duration",
             ),
@@ -3986,7 +4011,7 @@ fn tidal_row_cells(
     if cols.time > 0.0 {
         let hidden = super::plugin_dom::on()
             && super::plugin_dom::hidden(&crate::luna::dom_anchors::keys::row_cell(
-                super::plugin_dom::list_id(row.context),
+                &super::plugin_dom::row_list(row.context, row.index),
                 row.index,
                 "duration",
             ));
@@ -4069,7 +4094,7 @@ fn tidal_row_cells(
     // A plugin's `.click()` on the row's `[data-type=contextmenu-open]`.
     if super::plugin_dom::on()
         && super::plugin_dom::take_click(&crate::luna::dom_anchors::keys::row_cell(
-            super::plugin_dom::list_id(row.context),
+            &super::plugin_dom::row_list(row.context, row.index),
             row.index,
             "menu",
         ))
@@ -4092,7 +4117,7 @@ fn tidal_row_cells(
     // The index column and the buttons, for the row's anchors.
     if super::plugin_dom::on() {
         super::plugin_dom::row_controls(
-            super::plugin_dom::list_id(row.context),
+            &super::plugin_dom::row_list(row.context, row.index),
             row.index,
             (cols.number > 0.0).then_some(number),
             [
@@ -4105,7 +4130,7 @@ fn tidal_row_cells(
     let quiet = palette.text.gamma_multiply(0.6);
     let glyph = |name: &str, color: Color32, hover: Color32| {
         row_glyph_colors(
-            super::plugin_dom::list_id(row.context),
+            &super::plugin_dom::row_list(row.context, row.index),
             row.index,
             name,
             color,
