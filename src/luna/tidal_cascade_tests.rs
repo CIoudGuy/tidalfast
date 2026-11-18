@@ -434,6 +434,23 @@ fn a_lighter_padding_loses_only_on_the_side_tidal_pads() {
     assert_eq!(sides(&o)[0], six, "a value with a variable is not split");
 }
 
+/// TIDAL spaces a song row's heart from the left by a rule that names the
+/// row's actions column (`._contextColumn_e03c0a9 ._favoriteButton_499c518
+/// { margin-left }`): the player's heart, which keeps that class for older
+/// themes but is in no such column, has only the button rule's margin, so
+/// a theme's `button { margin-left }` moves it, as in TIDAL 2.47.0.
+/// Tidalfast held the row's margin for every element with the class.
+#[test]
+fn a_rule_of_tidals_under_a_column_holds_only_there() {
+    use dom_anchors::keys::FAVORITE;
+    let o = overlay_of("heart-margin.css", "button { margin-left: 5px; }");
+    let left = o
+        .hosts
+        .get(FAVORITE)
+        .and_then(|h| h.style.margin_left.clone());
+    assert_eq!(left.as_deref(), Some("5px"));
+}
+
 /// TIDAL pads the header's search box by a rule that names its header
 /// (`:is(._container_cb5cbe4 ._searchFieldWithPopover_267e090)
 /// .searchFieldWithinSearchFieldWithPopover`, three classes), which the
