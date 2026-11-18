@@ -1866,6 +1866,41 @@ review pass of the compatibility audit.
     plugin elements whole (13 to 14 every 10 s, about 300 ms each with the
     measuring on) and sends it whole (about 1.2 MB). Open.
   - Tested on Windows only.
+- **Plugin round 66 (2026-11-18).** Speed with many plugins at once, in
+  the demo with every request to a third party blocked. Tests are in
+  `plugin_round66_tests.rs` and `dom_tests.rs`; Chromium's answers were
+  measured on pages of the tests' own:
+  - The overlay of plugin elements goes to the runtime as the parts that
+    changed since the last one (the app elements whose entry changed, the
+    runs of plugin elements that changed in a place, the page's other
+    parts), and the runtime applies them to the overlay it holds; a change
+    worked out against another overlay is refused and the whole overlay
+    goes instead. A test makes random changes in two runtimes, one sending
+    changes and one sending whole, and compares their overlays after each
+    step. It went whole (0.9 to 1.6 MB) on every change; most changes now
+    send 1 to 150 kB.
+  - A tree walker steps through the live tree and asks its filter only
+    about the nodes it passes, as Chromium's does. It listed every node
+    on its first step and looked the current node up in that list at
+    every step, so a walk over the page's text took time growing with the
+    square of the page (uwu-ifier walks the text of every element added)
+    and missed nodes added while it walked.
+  - A `<style>` in a tree that is not in the document styles nothing
+    until the tree goes in, as in Chromium. Writing one (a plugin's panel
+    built before it is added) threw away the cascade of every element of
+    the page, about half of the whole-page restyles with 60 plugins.
+  - A computed style reads a property nothing sets as Chromium does: its
+    initial value (`backgroundImage` reads `none`, also under a
+    `background` colour) and, for an inherited property, the parent's.
+    It read an empty string. A shorthand that holds the property without
+    writing it out still reads empty.
+  - All 60 store plugins together, with uwu-ifier: the runtime is busy 6
+    to 35 % of a core, the demo 11 to 14 s of CPU in 20 s (before: 80 to
+    97 %, 26 s). Without uwu-ifier there is no measurable change: the
+    bulk is still a whole-page restyle each time a plugin puts a
+    `<style>` into or takes one out of the document (3 to 5 every 10 s,
+    about a second each). Open.
+  - Tested on Windows only.
 - **Plugin round 64 (2026-11-18).** Round 63's open items, and store
   plugins loaded together in sets with a theme, in the demo with every
   request to a third party blocked. Tests are in `plugin_round64_tests.rs`,
