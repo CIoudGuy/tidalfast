@@ -4491,6 +4491,11 @@ Tested on Windows only (unit tests).
   `line-height`, `text-transform` and `cursor` come from TIDAL's
   stylesheets alone and only carry an inherited value. Test:
   `a_themes_font_reaches_words_tidal_leaves_to_inherit`.
+- **`background: 0 0` reads back as no fill.** `getComputedStyle` gave
+  a `background` shorthand without an image back as written (`0 0`,
+  `none`); it now reads the colour it names, `rgba(0, 0, 0, 0)` when it
+  names none, as Chromium does. Test:
+  `a_background_shorthand_reads_back_its_colour`.
 
 ### Round 72 (TIDAL's own rules, stage 4, 2026-11-11)
 

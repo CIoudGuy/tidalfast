@@ -614,3 +614,32 @@ fn a_themes_font_reaches_words_tidal_leaves_to_inherit() {
     assert_eq!(font(&page_link_text(0)).as_deref(), Some("\"Probe Sans\""));
     assert_eq!(font(&sidebar_item_label("sidebar-music")), None);
 }
+
+/// A `background` shorthand without an image reads back the colour it
+/// names in `getComputedStyle`, as in Chromium: none for `0 0` (TIDAL's
+/// own sheets and plugins write it to clear a fill) or `none`, the colour
+/// for `center / cover #111`. It came back as written: `0 0`.
+#[test]
+fn a_background_shorthand_reads_back_its_colour() {
+    use super::dom_tests::{finish, results_until, start};
+    let (luna, _host, dir) = start(
+        r#"
+const st = document.createElement("style");
+st.textContent = `.z { background: 0 0; } .n { background: none; } .c { background: center / cover #111; } .r { background: red; }`;
+document.head.append(st);
+const els = ["z", "n", "c", "r"].map((c) => {
+	const e = document.createElement("div");
+	e.className = c;
+	document.body.append(e);
+	return e;
+});
+R.log = els.map((e) => getComputedStyle(e).backgroundColor).join("|");
+"#,
+    );
+    let r = results_until(&luna, &dir, 10, |r| !r["log"].is_null());
+    finish(luna, dir);
+    assert_eq!(
+        r["log"], "rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)|rgb(17, 17, 17)|rgb(255, 0, 0)",
+        "{r}"
+    );
+}

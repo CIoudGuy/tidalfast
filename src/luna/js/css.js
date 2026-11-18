@@ -1878,7 +1878,7 @@
 	const isImage = (v) => /url\(|gradient\(|image-set\(/i.test(v);
 	// The colour in a `background` shorthand without an image (`0 0`,
 	// `red`, `center / cover #111`): transparent when it names none.
-	const BG_WORDS = /^(top|bottom|left|right|center|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|cover|contain|auto|border-box|padding-box|content-box|text|\/)$/i;
+	const BG_WORDS = /^(top|bottom|left|right|center|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|cover|contain|auto|none|border-box|padding-box|content-box|text|\/)$/i;
 	const bgColor = (v) => {
 		const words = [];
 		let depth = 0;
@@ -3206,7 +3206,13 @@
 				important: false,
 			});
 		}
-		if (props.has("background")) m.set(isImage(props.get("background")) ? "background-image" : "background-color", v(props.get("background")));
+		// The shorthand without an image sets the colour it names, else
+		// none (`background: 0 0` reads `rgba(0, 0, 0, 0)`, not `0 0`).
+		if (props.has("background")) {
+			const bg = props.get("background");
+			if (isImage(bg)) m.set("background-image", v(bg));
+			else m.set("background-color", v(/^(inherit|initial|unset|revert|revert-layer)$/i.test(String(bg).trim()) ? bg : bgColor(String(bg))));
+		}
 		// Colours as Chromium computes them, `rgb()` or `rgba()`. One whose
 		// variable nobody defines is invalid at computed-value time: `color`
 		// inherits, a background is transparent. The layer's `initial` for
