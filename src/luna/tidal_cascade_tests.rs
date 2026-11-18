@@ -456,6 +456,38 @@ fn a_lighter_padding_loses_to_tidals_rule_under_the_header() {
     assert_eq!(pad(&o).as_deref(), Some("4px"));
 }
 
+/// TIDAL's player cover button is animated by framer-motion (its own
+/// script: `animate: {filter, opacity, scale, y}`), which writes those
+/// properties inline: a theme's ordinary rule for its opacity, filter or
+/// transform loses there, as the captured probe's opacity did in TIDAL
+/// 2.47.0, and an `!important` one wins. Tidalfast gave the ordinary rule.
+#[test]
+fn a_themes_rule_loses_to_the_cover_buttons_animated_style() {
+    use dom_anchors::keys::NOW_PLAYING_TOGGLE;
+    let look = |o: &DomOverlay| {
+        let s = &o.hosts[NOW_PLAYING_TOGGLE].style;
+        [s.opacity.clone(), s.filter.clone(), s.transform.clone()]
+    };
+    let sel = "[data-test=\"player-details-toggle-now-playing\"]";
+    let o = overlay_of(
+        "toggle.css",
+        &format!("{sel} {{ opacity: 0.5; filter: blur(2px); transform: scale(2); }}"),
+    );
+    assert_eq!(
+        look(&o),
+        [
+            Some("1".to_string()),
+            Some("blur(0px)".to_string()),
+            Some("none".to_string())
+        ]
+    );
+    let o = overlay_of(
+        "toggle-imp.css",
+        &format!("{sel} {{ opacity: 0.5 !important; }}"),
+    );
+    assert_eq!(look(&o)[0].as_deref(), Some("0.5"));
+}
+
 /// TIDAL rounds the player bar only while the now playing panel is open
 /// (`._player_8c80ae6.nowPlayingVisible`); at rest a theme's
 /// `* { border-radius }` reaches it in TIDAL 2.47.0 (measured). A part

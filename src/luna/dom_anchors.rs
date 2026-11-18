@@ -8624,12 +8624,15 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     // TIDAL 2.47.0 (captured): the toggle is `button._artworkContainer_
     // 3cdbf46` round `figure._artwork_633cf14` (themes dim the cover under
     // the pointer with `._artworkContainer_3cdbf46:hover ._artwork_633cf14`);
-    // the figure keeps 2.46.0's `_artwork_941d1cf` too.
+    // the figure keeps 2.46.0's `_artwork_941d1cf` too. TIDAL's script
+    // animates it with framer-motion (`animate: {filter, opacity, scale,
+    // y}`), which writes those inline: a theme's rule needs `!important`.
     out.push(
         el(NOW_PLAYING_TOGGLE, Some(TRACK_INFO), "button")
             .modules(&["artworkContainer"])
             .test("player-details-toggle-now-playing")
             .attr("aria-label", "Now Playing")
+            .attr("style", "filter: blur(0px); opacity: 1; transform: none;")
             .at(p.rect(P::Cover)),
     );
     out.push(
