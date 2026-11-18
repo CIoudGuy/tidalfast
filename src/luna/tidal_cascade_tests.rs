@@ -409,3 +409,81 @@ fn a_themes_corners_reach_the_player_bar_tidal_leaves_square() {
     assert_eq!(radius(FOOTER).as_deref(), Some("7px"));
     assert_eq!(radius(QUALITY_BADGE), None);
 }
+
+/// TIDAL's rules for a state are heavier than its resting ones: the shuffle
+/// switch takes TIDAL's colour by `[aria-checked=true]` (two classes'
+/// weight), a sidebar row its fill and colour by `:hover`. A theme's
+/// one-class rule wins at rest and loses in the state, as in TIDAL 2.47.0
+/// (its own stylesheets).
+#[test]
+fn a_lighter_rule_loses_to_tidals_rules_for_a_state() {
+    use dom_anchors::keys::SHUFFLE;
+    let rules = "[data-test=\"shuffle\"] { color: rgb(1, 2, 3); }";
+    let mut frame = dom_anchors::sample_frame();
+    frame.player.as_mut().unwrap().shuffle = false;
+    let off = overlay_in("state-off.css", rules, &frame);
+    assert_eq!(color_at(&off, SHUFFLE).as_deref(), Some("rgb(1, 2, 3)"));
+    frame.player.as_mut().unwrap().shuffle = true;
+    let on = overlay_in("state-on.css", rules, &frame);
+    assert_eq!(
+        color_at(&on, SHUFFLE),
+        None,
+        "TIDAL's colour for a switch that is on"
+    );
+
+    // Under the pointer: a sidebar row that is not the open page's.
+    let mut frame = dom_anchors::sample_frame();
+    frame.sidebar.items.push(dom_anchors::SidebarItem {
+        test: "sidebar-explore".into(),
+        label: "Explore".into(),
+        href: Some("/explore".into()),
+        selected: false,
+        rect: Some([0.0, 120.0, 200.0, 40.0]),
+    });
+    let tree = dom_anchors::build(&frame);
+    let row = dom_anchors::keys::sidebar_item("sidebar-explore");
+    let css = theme(
+        "state-hover.css",
+        &format!("{READY}\n[class*=\"_navigationItem_\"] {{ background-color: rgb(4, 5, 6); }}"),
+    );
+    let files: Files = Arc::default();
+    files
+        .lock()
+        .unwrap()
+        .insert("/state-hover.css".into(), css.as_bytes().to_vec());
+    let base = serve(files);
+    let data = temp_dir("state-hover.css");
+    let luna = Luna::start(config(&data), Arc::new(MockHost::default())).unwrap();
+    luna.install_theme(&format!("{base}/state-hover.css"));
+    let fill = |o: &DomOverlay| {
+        o.hosts
+            .get(&row)
+            .and_then(|h| h.style.background_color.clone())
+    };
+    let wait = |want: Option<&str>| {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            luna.sync_dom(tree.clone());
+            luna.sync(Duration::from_secs(5));
+            let o = luna.dom_overlay();
+            if o.vars.contains_key("--casc-ready") && fill(&o).as_deref() == want {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "the row's fill never became {want:?}: {:?}",
+                fill(&o)
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    wait(Some("rgb(4, 5, 6)"));
+    luna.dom_event(super::dom::DomEvent {
+        target: super::dom::DomTarget::Host(row.clone()),
+        kind: "hover".into(),
+        data: serde_json::Value::Null,
+    });
+    wait(None);
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&data);
+}

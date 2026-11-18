@@ -1028,6 +1028,24 @@
 			}
 			walk(sh.cssRules);
 		}
+		// TIDAL's own rules under the pointer (its `states.hover` names): a
+		// theme's declaration may lose to them only while hovered, so a
+		// hover change restyles those anchors as a theme's `X:hover` would.
+		if (author && !L.page)
+			for (const name of Object.keys(CASCADE?.states?.hover ?? {})) {
+				const m = /^([a-z][a-z0-9-]*)(?:\.(.+)|(_[A-Za-z0-9]+_)\*|@(.+)|#(.+))?$/.exec(name);
+				if (!m) continue;
+				const q = (v) => JSON.stringify(v);
+				const sel = m[2] !== undefined ? `${m[1]}[class~=${q(m[2])}]` : m[3] ? `${m[1]}[class*=${q(m[3])}]` : m[4] !== undefined ? `${m[1]}[data-test=${q(m[4])}]` : m[5] !== undefined ? `${m[1]}[id=${q(m[5])}]` : m[1];
+				let list;
+				try {
+					list = D.sel.parse(`${sel}:hover`);
+				} catch (_) {
+					continue;
+				}
+				hover = true;
+				for (const s of list) hoverAt(s.steps[0].c, "self", hoverSubject(s.steps[0].c), false, { n: 0 });
+			}
 		for (const st of hasSteps) ownReads(st.at(-1).c);
 		for (const h of hoverReach.values()) {
 			ownReads(h.c);
@@ -1307,12 +1325,10 @@
 	// Tidalfast's stand-ins for TIDAL's rules (above) are not filtered.
 	const CASCADE = L.tidalCascade ?? null;
 	let tidalNames = null;
-	const tidalNamesOf = () => {
-		if (tidalNames) return tidalNames;
-		tidalNames = new Map();
-		if (!CASCADE) return tidalNames;
+	const factsOf = (table) => {
+		const out = new Map();
 		const props = CASCADE.props;
-		for (const [name, row] of Object.entries(CASCADE.names)) {
+		for (const [name, row] of Object.entries(table)) {
 			const facts = [];
 			row.split(",").forEach((cell, i) => {
 				// `n`: no element of that name has a colour of its own.
@@ -1320,9 +1336,41 @@
 				const m = /^(\d+)\.(\d+)\.(\d+)(!?)(i?)$/.exec(cell);
 				if (m) facts.push({ prop: props[i], spec: [+m[1], +m[2], +m[3]], imp: m[4] === "!", inherit: m[5] === "i" });
 			});
-			if (facts.length) tidalNames.set(name, facts);
+			if (facts.length) out.set(name, facts);
 		}
+		return out;
+	};
+	const tidalNamesOf = () => {
+		if (tidalNames) return tidalNames;
+		tidalNames = CASCADE ? factsOf(CASCADE.names) : new Map();
 		return tidalNames;
+	};
+	// TIDAL's rules in a state (`states`: `hover`, `disabled`, `aria-checked`,
+	// ...): for each name, its facts while an element of that name is in that
+	// state, where TIDAL's winning declaration is then heavier than at rest
+	// (`._navigationItem_:hover`). Measured against TIDAL 2.47.0's own
+	// stylesheets on its captured pages.
+	let tidalStates = null;
+	const tidalStatesOf = () => {
+		if (tidalStates) return tidalStates;
+		tidalStates = new Map();
+		for (const [state, table] of Object.entries(CASCADE?.states ?? {})) tidalStates.set(state, factsOf(table));
+		return tidalStates;
+	};
+	// The states of TIDAL's that `el` is in now: under the pointer, an
+	// attribute TIDAL's rules read (`[aria-checked=true]`, `:disabled`).
+	let hoverSel = null;
+	const statesOf = (el) => {
+		const out = [];
+		for (const state of tidalStatesOf().keys()) {
+			if (state === "hover") {
+				hoverSel ??= D.sel.compile(":hover");
+				if (D.sel.matches(el, hoverSel)) out.push(state);
+			} else if (state === "disabled") {
+				if (el._attrs?.has("disabled")) out.push(state);
+			} else if (el._attrs?.get(state) === "true") out.push(state);
+		}
+		return out;
 	};
 	// The strongest of each property's facts an element's names give: each
 	// holds for every element with that name, so the strongest holds too.
@@ -1339,11 +1387,12 @@
 		const cls = el._attrs?.get("class") ?? "";
 		const test = el._attrs?.get("data-test") ?? "";
 		const id = el._attrs?.get("id") ?? "";
-		const key = `${tag}|${cls}|${test}|${id}`;
+		const states = statesOf(el);
+		const key = `${tag}|${cls}|${test}|${id}|${states.join(" ")}`;
 		let out = tidalMemo.get(key);
 		if (out !== undefined) return out;
-		const names = tidalNamesOf();
 		out = null;
+		let names = tidalNamesOf();
 		const take = (name) => {
 			const facts = names.get(name);
 			if (!facts) return;
@@ -1353,15 +1402,23 @@
 				if (!had || (had.none && !f.none) || (!f.none && rank(f) > rank(had))) out.set(f.prop, f);
 			}
 		};
-		take(tag);
-		for (const c of cls.split(/\s+/)) {
-			if (!c) continue;
-			take(`${tag}.${c}`);
-			const k = D.canonClass(c);
-			if (k !== c) take(tag + k);
+		const all = () => {
+			take(tag);
+			for (const c of cls.split(/\s+/)) {
+				if (!c) continue;
+				take(`${tag}.${c}`);
+				const k = D.canonClass(c);
+				if (k !== c) take(tag + k);
+			}
+			if (test) take(`${tag}@${test}`);
+			if (id) take(`${tag}#${id}`);
+		};
+		all();
+		// In a state, TIDAL's rules for it on top: the heavier of the two.
+		for (const s of states) {
+			names = tidalStatesOf().get(s);
+			all();
 		}
-		if (test) take(`${tag}@${test}`);
-		if (id) take(`${tag}#${id}`);
 		out ??= NO_RULES;
 		if (tidalMemo.size > 8192) tidalMemo.clear();
 		tidalMemo.set(key, out);

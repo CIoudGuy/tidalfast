@@ -4460,6 +4460,18 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 73 (TIDAL's own rules, stage 5, 2026-11-18)
+
+Tested on Windows only (unit tests).
+
+- **TIDAL's rules for a state.** Where TIDAL's winning rule is heavier
+  in a state than at rest (`:hover`, `:disabled`, `[aria-checked=true]`),
+  the facts now carry it for that state, measured against TIDAL 2.47.0's
+  own stylesheets on its captured pages: a theme's one-class colour for
+  the shuffle switch loses while the switch is on, a theme's fill for a
+  sidebar row loses while the pointer is on the row. Test:
+  `a_lighter_rule_loses_to_tidals_rules_for_a_state`.
+
 ### Round 72 (TIDAL's own rules, stage 4, 2026-11-11)
 
 Tested on Windows only (unit tests).
