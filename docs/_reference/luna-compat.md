@@ -4541,6 +4541,56 @@ above the app); row places a few tenths of a pixel off TIDAL's (the
 cotton candy family's rows, their words); the Lunallena themes' header
 bar on the collection page.
 
+### Round 75 (TIDAL's own rules, stage 7, 2026-11-18)
+
+Tested on Windows only (unit tests, and the probe sheets walked in the
+demo window).
+
+- **Each side on its own.** The facts hold for each side of `padding`
+  and `margin` and each corner of `border-radius` where TIDAL's rules
+  differ by side: TIDAL pads the main area at the top only, so a
+  theme's `main { padding }` keeps TIDAL's top and sets the other three
+  sides, as in Chromium. A shorthand written with a variable is not
+  split (its sides are not known before the variable is substituted):
+  the weakest side's rule decides for all four, as before. Where the
+  theme's margin wins on some sides only, the margin Tidalfast lays out
+  has none on TIDAL's side. Test:
+  `a_lighter_padding_loses_only_on_the_side_tidal_pads`.
+- **Rules that name an ancestor.** A rule of TIDAL's that names classes
+  above its subject (`:is(._container_cb5cbe4
+  ._searchFieldWithPopover_267e090) .searchFieldWithinSearchFieldWithPopover`,
+  the header's search box) weighs only inside elements with all of
+  those classes; the search page's own box is not under them. A side
+  that TIDAL sets only under such an ancestor holds only there (a song
+  row's heart is spaced by its actions column; the player's heart,
+  which keeps the row heart's class for older themes, is not). Tests:
+  `a_lighter_padding_loses_to_tidals_rule_under_the_header`,
+  `a_rule_of_tidals_under_a_column_holds_only_there`.
+- **TIDAL's animated style on the cover button.** TIDAL's own script
+  animates the player's cover button with framer-motion, which writes
+  its filter, opacity and transform inline: a theme's ordinary rule for
+  them loses there, as the captured probe's opacity did. Test:
+  `a_themes_rule_loses_to_the_cover_buttons_animated_style`.
+
+TIDAL's inline styles and animations are not in the captures (no
+captured winner was ever inline); they now come from TIDAL's own
+scripts, read as text. The sidebar wrapper's width is always inline
+there (240, 72 or 0 points), as Tidalfast's stand-in has it. What the
+scripts set conditionally (a play button's inline size, 40 points by
+default, when it is not a circle icon) needs live TIDAL to confirm.
+Restyling the demo's artist page with a theme took no longer than
+before (the ancestor classes are read once per element and kept).
+
+Measured against the reference with TIDAL's inline styles: the twelve
+size and effect properties agree 99.0 % -> 99.3 %, `padding` 95.9 % ->
+98.4 %, `height` 94.7 % -> 96.6 %, `width` 96.2 % -> 97.2 %,
+`transform` and `filter` 98.7 % and 98.8 % -> 99.9 % and 100 %; the
+other three sides of `padding` and `margin` 98.5 % -> 99.1 %; colour
+and paint 99.4 % -> 99.5 % (`opacity` 97.8 % -> 98.9 %). `margin` (its
+top) fell from 97.2 % to 96.7 %: TIDAL's icons under a play button's
+geometry have a margin rule of their own, and the demo's pages hold more
+of them than TIDAL's, so a page's majority turns; each icon agrees.
+
 ### Round 74 (TIDAL's own rules, stage 6, 2026-11-18)
 
 Tested on Windows only (unit tests, and the probe sheets walked in the
