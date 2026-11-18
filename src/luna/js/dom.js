@@ -5126,6 +5126,12 @@
 		if (moved === true) boxesPending = true;
 		// The next build's JSON differs from the last one's, whatever it says.
 		lastJson = "";
+		// The runtime's overlay moved on with it, and its plugin elements no
+		// longer read as the ones that went out: all of them go again.
+		if (went) {
+			went.seq++;
+			went.groups = [];
+		}
 		D.stylePatches = (D.stylePatches ?? 0) + 1;
 		return true;
 	};
@@ -5454,6 +5460,97 @@
 		return ov;
 	};
 	D.build = build;
+	// The overlay that went out last, part by part: what the runtime holds,
+	// so that the next one goes as the parts that changed
+	// (`dom.overlay_patch`), not whole. The runtime counts what it took
+	// (`seq`); one that counted otherwise asks for the whole overlay.
+	// A plugin window's page goes whole.
+	let went = null;
+	const wentOf = (ov) => {
+		const top = new Map();
+		const hostsWent = new Map();
+		for (const [k, v] of Object.entries(ov)) {
+			if (k === "hosts") for (const [key, o] of Object.entries(v)) hostsWent.set(key, { o, json: null });
+			else if (k !== "injected") top.set(k, L.stringify(v));
+		}
+		return { seq: (went?.seq ?? 0) + 1, top, hosts: hostsWent, groups: ov.injected.map(groupOf) };
+	};
+	// A group of plugin elements at one place, each top element as JSON.
+	const groupOf = (g) => ({ anchor: g.anchor, position: g.position, nodes: g.nodes.map((n) => L.stringify(n)) });
+	const groupJson = (g) => `{"anchor":${L.stringify(g.anchor)},"position":${L.stringify(g.position)},"nodes":[${g.nodes.join(",")}]}`;
+	const sendChanges = (ov) => {
+		if (!went || L.page || D.wholeOverlays) return false;
+		const t0 = L.stat ? Date.now() : 0;
+		const set = [];
+		const unset = [];
+		for (const [k, v] of Object.entries(ov)) {
+			if (k === "hosts" || k === "injected" || v === undefined) continue;
+			const json = L.stringify(v);
+			if (went.top.get(k) !== json) set.push([k, json]);
+		}
+		for (const k of went.top.keys()) if (ov[k] === undefined) unset.push(k);
+		// An app element's entry is the object made last time while nothing
+		// it is made of moved (`_ovMemo`): only the others are compared.
+		const hostSet = [];
+		for (const [key, o] of Object.entries(ov.hosts)) {
+			const was = went.hosts.get(key);
+			if (was?.o === o) continue;
+			const json = L.stringify(o);
+			if (was && (was.json ?? L.stringify(was.o)) === json) {
+				went.hosts.set(key, { o, json });
+				continue;
+			}
+			hostSet.push([key, o, json]);
+		}
+		const hostGone = [];
+		for (const key of went.hosts.keys()) if (!Object.hasOwn(ov.hosts, key)) hostGone.push(key);
+		// A group at the same place sends the run of its elements that
+		// changed, between those that are as they were at its start and at
+		// its end (one added or taken out, one restyled); any other, the
+		// whole group.
+		const groups = ov.injected.map(groupOf);
+		const groupSet = [];
+		const nodeSet = [];
+		groups.forEach((gr, i) => {
+			const was = went.groups[i];
+			if (!was || was.anchor !== gr.anchor || was.position !== gr.position) return groupSet.push([i, groupJson(gr)]);
+			const a = was.nodes;
+			const b = gr.nodes;
+			let head = 0;
+			while (head < a.length && head < b.length && a[head] === b[head]) head++;
+			let tail = 0;
+			while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+			if (head === a.length && head === b.length) return;
+			nodeSet.push([i, head, a.length - head - tail, b.slice(head, b.length - tail)]);
+		});
+		const sameLen = groups.length === went.groups.length;
+		if (L.stat) L.stat("overlay diff", t0);
+		if (!set.length && !unset.length && !hostSet.length && !hostGone.length && !groupSet.length && !nodeSet.length && sameLen) return true;
+		const parts = [`"base":${went.seq}`];
+		if (set.length) parts.push(`"set":{${set.map(([k, json]) => `${L.stringify(k)}:${json}`).join(",")}}`);
+		if (unset.length) parts.push(`"unset":${L.stringify(unset)}`);
+		if (hostSet.length) parts.push(`"hosts":{${hostSet.map(([k, , json]) => `${L.stringify(k)}:${json}`).join(",")}}`);
+		if (hostGone.length) parts.push(`"hosts_removed":${L.stringify(hostGone)}`);
+		if (!sameLen) parts.push(`"injected_len":${groups.length}`);
+		if (groupSet.length) parts.push(`"injected_set":[${groupSet.map(([i, json]) => `[${i},${json}]`).join(",")}]`);
+		if (nodeSet.length) parts.push(`"injected_splices":[${nodeSet.map(([i, at, gone, nodes]) => `[${i},${at},${gone},[${nodes.join(",")}]]`).join(",")}]`);
+		const json = `{${parts.join(",")}}`;
+		const t1 = L.stat ? Date.now() : 0;
+		const out = L.callOpJson("dom.overlay_patch", json);
+		if (L.stat) L.stat(`overlay patch sent (~${Math.round(json.length / 1000)} kB)`, t1);
+		if (out === "missing") return false;
+		if (out === true) boxesPending = true;
+		went.seq++;
+		for (const [k, json] of set) went.top.set(k, json);
+		for (const k of unset) went.top.delete(k);
+		for (const [key, o, json] of hostSet) went.hosts.set(key, { o, json });
+		for (const key of hostGone) went.hosts.delete(key);
+		went.groups = groups;
+		// A whole overlay compares with what went out whole.
+		lastJson = "";
+		D.overlayPatches = (D.overlayPatches ?? 0) + 1;
+		return true;
+	};
 	D.flush = () => {
 		flushQueued = false;
 		if (!dirty) return;
@@ -5503,15 +5600,23 @@
 			return;
 		}
 		L.clearInternal(retry);
+		try {
+			if (sendChanges(ov)) return;
+		} catch (err) {
+			went = null;
+			L.reportError(err);
+		}
 		const t0 = L.stat ? Date.now() : 0;
 		const json = L.stringify(ov);
 		if (L.stat) L.stat("overlay json", t0);
 		if (json === lastJson) return;
 		lastJson = json;
 		const t1 = L.stat ? Date.now() : 0;
+		went = null;
 		try {
 			// The JSON just made is what goes, not a second one of the same.
 			if (L.callOpJson("dom.overlay", json) === true) boxesPending = true;
+			went = wentOf(ov);
 		} catch (err) {
 			wholeDue = true;
 			L.reportError(err);

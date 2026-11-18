@@ -277,6 +277,10 @@ struct Inner {
     /// reconciled boxes were laid out with ([`super::dom::HostTree::laid_out`]).
     boxes_version: u64,
     laid_out: u64,
+    /// How many overlays dom.js sent that were taken since its last whole
+    /// one (that one counts 1): a change list (`dom.overlay_patch`) applies
+    /// only to the overlay it was worked out against.
+    overlay_taken: u64,
     /// The last host tree the page script got ([`super::dom::HostTree::wire`]).
     sent_tree: Option<Arc<super::dom::HostTree>>,
     /// The store's large parts as reads of the state last had them
@@ -1344,22 +1348,151 @@ fn patch_overlay(inner: &S, styles: Vec<(u64, Style)>) -> Result<Value, String> 
         restyle(&mut at.nodes, &mut styles);
     }
     if styles.is_empty() {
+        inner.borrow_mut().overlay_taken += 1;
         publish_overlay(inner, ov)
     } else {
         Ok(json!("missing"))
     }
 }
 
+/// `dom.overlay_patch`: what changed since the overlay dom.js sent last,
+/// part by part (see `sendChanges` in dom.js).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct OverlayPatch {
+    /// The count of overlays taken ([`Inner::overlay_taken`]) the changes
+    /// were worked out against.
+    base: u64,
+    /// Top-level fields with their new value, by their JSON name.
+    set: serde_json::Map<String, Value>,
+    /// Top-level fields the new overlay leaves out (their default).
+    unset: Vec<String>,
+    /// App elements' entries that are new or changed.
+    hosts: std::collections::BTreeMap<String, super::dom::HostOverride>,
+    hosts_removed: Vec<String>,
+    /// The new number of injected groups, when it changed.
+    injected_len: Option<usize>,
+    /// Injected groups that are new or changed, by index.
+    injected_set: Vec<(usize, super::dom::Injected)>,
+    /// Runs of a group's top elements that changed: the group, where the
+    /// run starts, how many elements it replaces, and the new ones.
+    injected_splices: Vec<(usize, usize, usize, Vec<super::dom::VNode>)>,
+}
+
+impl OverlayPatch {
+    /// `ov` with the changes made: the overlay dom.js built whole.
+    pub(crate) fn apply(self, ov: &mut DomOverlay) -> Result<(), String> {
+        macro_rules! field {
+            ($name:expr, $value:expr, $($f:ident),* $(,)?) => {
+                match $name {
+                    $(stringify!($f) => {
+                        ov.$f = match $value {
+                            Some(v) => serde_json::from_value(v).map_err(|e| format!("overlay {}: {e}", stringify!($f)))?,
+                            None => Default::default(),
+                        }
+                    })*
+                    other => return Err(format!("overlay: no field {other}")),
+                }
+            };
+        }
+        let changes = self
+            .set
+            .into_iter()
+            .map(|(k, v)| (k, Some(v)))
+            .chain(self.unset.into_iter().map(|k| (k, None)));
+        for (name, value) in changes {
+            field!(
+                name.as_str(),
+                value,
+                vars,
+                page,
+                wimp_fill,
+                fonts,
+                scroll_to,
+                scroll_top,
+                node_scrolls,
+                clicks,
+                css_bytes,
+                keyframes,
+                hover,
+                active,
+                keys_first,
+                measure,
+            );
+        }
+        for key in &self.hosts_removed {
+            ov.hosts.remove(key);
+        }
+        ov.hosts.extend(self.hosts);
+        if let Some(n) = self.injected_len {
+            ov.injected.truncate(n);
+            ov.injected.resize_with(n, || super::dom::Injected {
+                anchor: String::new(),
+                position: super::dom::Position::Append,
+                nodes: Vec::new(),
+            });
+        }
+        for (i, group) in self.injected_set {
+            *ov.injected
+                .get_mut(i)
+                .ok_or_else(|| format!("overlay: no injected group {i}"))? = group;
+        }
+        for (i, at, gone, nodes) in self.injected_splices {
+            let group = ov
+                .injected
+                .get_mut(i)
+                .filter(|g| at.checked_add(gone).is_some_and(|end| end <= g.nodes.len()))
+                .ok_or_else(|| format!("overlay: no injected elements {i}/{at}+{gone}"))?;
+            group.nodes.splice(at..at + gone, nodes);
+        }
+        Ok(())
+    }
+}
+
+/// Applies a [`OverlayPatch`] to the published overlay. `"missing"` when it
+/// was worked out against another one: dom.js then sends it whole.
+fn patch_overlay_parts(inner: &S, patch: OverlayPatch) -> Result<Value, String> {
+    if patch.base != inner.borrow().overlay_taken {
+        return Ok(json!("missing"));
+    }
+    let cur = {
+        let cell = inner.borrow().overlay.clone();
+        let Ok(cur) = cell.lock() else {
+            return Ok(Value::Null);
+        };
+        cur.clone()
+    };
+    let mut ov = (*cur).clone();
+    drop(cur);
+    patch.apply(&mut ov)?;
+    inner.borrow_mut().overlay_taken += 1;
+    publish_overlay(inner, ov)
+}
+
 fn op_sync(inner: &S, who: Who, name: &str, arg: &str) -> String {
-    if name == "dom.overlay" && arg.len() > MAX_OVERLAY_BYTES {
+    if (name == "dom.overlay" || name == "dom.overlay_patch") && arg.len() > MAX_OVERLAY_BYTES {
         return json!({ "err": "the plugins' page is too large to show" }).to_string();
     }
     // The overlay (hundreds of kB with many plugins, at every change they
     // make) is read straight into its type, not through a JSON value first.
     if name == "dom.overlay" {
         let out = match serde_json::from_str::<DomOverlay>(arg) {
-            Ok(ov) => publish_overlay(inner, ov),
+            Ok(ov) => {
+                inner.borrow_mut().overlay_taken = 1;
+                publish_overlay(inner, ov)
+            }
             Err(e) => Err(format!("overlay: {e}")),
+        };
+        return match out {
+            Ok(v) => json!({ "ok": v }),
+            Err(e) => json!({ "err": e }),
+        }
+        .to_string();
+    }
+    if name == "dom.overlay_patch" {
+        let out = match serde_json::from_str::<OverlayPatch>(arg) {
+            Ok(patch) => patch_overlay_parts(inner, patch),
+            Err(e) => Err(format!("overlay patch: {e}")),
         };
         return match out {
             Ok(v) => json!({ "ok": v }),
@@ -6114,6 +6247,7 @@ fn setup_with(
         events_done: trees.0.lock().map_or(0, |slot| slot.events),
         trees,
         boxes_version: 0,
+        overlay_taken: 0,
         state_parts: super::redux::StateParts::default(),
         laid_out: 0,
         sent_tree: None,
