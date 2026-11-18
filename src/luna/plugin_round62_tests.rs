@@ -283,3 +283,28 @@ R.done = true;
     assert_eq!(fixed.style.position.as_deref(), Some("fixed"));
     assert_eq!(fixed.style.color.as_deref(), Some("rgb(1, 2, 3)"));
 }
+
+/// A template's `innerHTML` is its content's, as in Chromium: markup set on
+/// it parses into `template.content` (an SVG stays SVG), the template keeps
+/// no children, and reading it back gives the content's markup. Before,
+/// the nodes went into the template itself and `content` stayed empty:
+/// imp.local-files' `template.content.firstElementChild.setAttribute(...)`
+/// threw and the plugin was disabled.
+#[test]
+fn a_templates_markup_is_its_content() {
+    let (luna, _host, dir) = start(
+        r#"
+const t = document.createElement("template");
+t.innerHTML = `<svg viewBox="0 0 24 24"><path d="M3 7"/></svg><b>x</b>`;
+const first = t.content.firstElementChild;
+R.log = [t.childNodes.length, t.content.childNodes.length, first?.namespaceURI, first?.localName, t.innerHTML].join("|");
+"#,
+    );
+    let r = results_until(&luna, &dir, 10, |r| !r["log"].is_null());
+    finish(luna, dir);
+    assert_eq!(
+        r["log"],
+        r#"0|2|http://www.w3.org/2000/svg|svg|<svg viewBox="0 0 24 24"><path d="M3 7"></path></svg><b>x</b>"#,
+        "{r}"
+    );
+}

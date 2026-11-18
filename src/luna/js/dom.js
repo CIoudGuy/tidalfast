@@ -1720,10 +1720,17 @@
 			return null;
 		}
 		get innerHTML() {
+			if (this.localName === "template" && this.content) return this.content.innerHTML;
 			return this.childNodes.map(serialize).join("");
 		}
 		set innerHTML(v) {
 			touch();
+			// A template's markup is its content's, as in Chromium; the
+			// template itself keeps no children.
+			if (this.localName === "template" && this.content) {
+				this.content.replaceChildren(...parseHTML(String(v ?? ""), false, "template"));
+				return;
+			}
 			const nodes = parseHTML(String(v ?? ""), this.namespaceURI === SVG_NS || this.localName === "svg", this.localName);
 			const removed = [...this.childNodes];
 			for (const c of removed) {
