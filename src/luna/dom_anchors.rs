@@ -3589,43 +3589,46 @@ pub fn keep_under_now_playing(frame: &mut Frame, last: Option<&Frame>) {
 /// it. The children move up to where the first of them was, before all
 /// that they hold.
 fn order_by_place(out: &mut Vec<HostNode>, from: usize, parent: &str) {
-    let mut top: HashMap<&str, f32> = HashMap::new();
-    for n in out[from..].iter().rev() {
-        let mut y = top.get(n.key.as_str()).copied();
-        if let Some(r) = n.rect {
-            y = Some(y.map_or(r[1], |t| t.min(r[1])));
-        }
-        if let (Some(y), Some(p)) = (y, n.parent.as_deref()) {
-            top.entry(p).and_modify(|t| *t = t.min(y)).or_insert(y);
-        }
-        if let Some(y) = y {
-            top.insert(n.key.as_str(), y);
+    // Each node's child of `parent` it is in, and each child's top.
+    let mut owner: HashMap<&str, usize> = HashMap::with_capacity(out.len() - from);
+    let mut children: Vec<(usize, Option<f32>)> = Vec::new();
+    for (i, n) in out.iter().enumerate().skip(from) {
+        let slot = match n.parent.as_deref() {
+            Some(p) if p == parent => {
+                children.push((i, None));
+                Some(children.len() - 1)
+            }
+            Some(p) => owner.get(p).copied(),
+            None => None,
+        };
+        if let Some(slot) = slot {
+            owner.insert(n.key.as_str(), slot);
+            if let Some(r) = n.rect {
+                let top = &mut children[slot].1;
+                *top = Some(top.map_or(r[1], |t| t.min(r[1])));
+            }
         }
     }
-    let at: Vec<usize> = (from..out.len())
-        .filter(|&i| out[i].parent.as_deref() == Some(parent))
-        .collect();
-    let Some(&first) = at.first() else {
+    let Some(&(first, _)) = children.first() else {
         return;
     };
     let mut place = f32::MIN;
-    let mut order: Vec<(f32, usize)> = at
+    let mut order: Vec<(f32, usize)> = children
         .iter()
-        .map(|&i| {
-            place = top.get(out[i].key.as_str()).copied().unwrap_or(place);
+        .map(|&(i, top)| {
+            place = top.unwrap_or(place);
             (place, i)
         })
         .collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if order.iter().map(|o| o.1).eq(at.iter().copied()) {
+    if order.iter().zip(&children).all(|(o, c)| o.1 == c.0) {
         return;
     }
-    let mut moved: HashMap<usize, HostNode> = HashMap::new();
-    for &i in at.iter().rev() {
-        moved.insert(i, out.remove(i));
-    }
-    let children: Vec<HostNode> = order.iter().filter_map(|(_, i)| moved.remove(i)).collect();
-    out.splice(first..first, children);
+    // The children in their order where the first was, then the rest as
+    // they were.
+    let mut rest: Vec<Option<HostNode>> = out.drain(first..).map(Some).collect();
+    out.extend(order.iter().filter_map(|&(_, i)| rest[i - first].take()));
+    out.extend(rest.into_iter().flatten());
 }
 
 /// Takes the boxes off `nodes` (anchors kept under the now-playing view).
