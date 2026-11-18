@@ -157,3 +157,44 @@ fn a_lighter_shadow_loses_to_tidals_on_the_playlist_cover() {
     );
     assert!(shadow(&o).is_some_and(|s| s.contains("rgb(20, 200, 40)")));
 }
+
+/// The key of the first anchor in `tree` with `data-test` `test`.
+fn key_of_test(tree: &HostTree, test: &str) -> String {
+    tree.nodes
+        .iter()
+        .find(|n| n.attrs.iter().any(|(k, v)| k == "data-test" && v == test))
+        .unwrap_or_else(|| panic!("no anchor with data-test {test}"))
+        .key
+        .clone()
+}
+
+/// Where a theme's `padding` or `margin` wins on some sides only, the
+/// sides TIDAL keeps have TIDAL's own value, as in Chromium: a settings
+/// tab keeps TIDAL's 14-point bottom padding (`._tab_8819e3e`, one class)
+/// under a theme's `a { padding }`, and a song row's heart its 4-point
+/// left margin (`._contextColumn_e03c0a9 ._favoriteButton_499c518`) in the
+/// margin a theme's `button { margin }` composes. Tidalfast left those
+/// sides empty, so the box had none there.
+#[test]
+fn a_side_tidal_keeps_has_tidals_own_value() {
+    let tree = page_tree("settings");
+    let tab = key_of_test(&tree, "settings-tab--general");
+    let o = themed("tab-pad.css", "a { padding: 5px; }", &tree);
+    let s = &o.hosts[&tab].style;
+    assert_eq!(
+        [
+            s.padding_top.as_deref(),
+            s.padding_right.as_deref(),
+            s.padding_bottom.as_deref(),
+            s.padding_left.as_deref()
+        ],
+        [Some("5px"), Some("5px"), Some("14px"), Some("5px")]
+    );
+    let tree = page_tree("album:alb0");
+    let heart = key_of_test(&tree, "add-to-favorites-button");
+    let o = themed("heart-margin.css", "button { margin: 6px; }", &tree);
+    assert_eq!(
+        o.hosts[&heart].style.margin.as_deref(),
+        Some("6px 6px 6px 4px")
+    );
+}

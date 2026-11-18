@@ -1355,8 +1355,9 @@
 		const out = new Map();
 		const props = CASCADE.props;
 		const fact = (prop, cell) => {
-			const m = /^(\d+)\.(\d+)\.(\d+)(!?)(i?)$/.exec(cell);
-			return m ? { prop, spec: [+m[1], +m[2], +m[3]], imp: m[4] === "!", inherit: m[5] === "i" } : null;
+			// `=v`: TIDAL's own value on that side of `padding` or `margin`.
+			const m = /^(\d+)\.(\d+)\.(\d+)(!?)(i?)(?:=(.+))?$/.exec(cell);
+			return m ? { prop, spec: [+m[1], +m[2], +m[3]], imp: m[4] === "!", inherit: m[5] === "i", value: m[6] } : null;
 		};
 		for (const [name, row] of Object.entries(table)) {
 			const facts = [];
@@ -1572,7 +1573,13 @@
 				}
 				return verdict(weak, d, spec);
 			}
-			return { put: true, imp: d.important, sides: sides.map((side, i) => (lost[i] ? null : [side, values[i]])).filter(Boolean) };
+			// A side TIDAL keeps has TIDAL's own value where the facts know
+			// it, so the box's composed sides are TIDAL's there, not none.
+			return {
+				put: true,
+				imp: d.important,
+				sides: sides.map((side, i) => (lost[i] ? (rules.get(side)?.value !== undefined ? [side, rules.get(side).value] : null) : [side, values[i]])).filter(Boolean),
+			};
 		}
 		return losesTo(rules, d.name === "background" ? "background-color" : BORDER_COLORS.has(d.name) ? "border-color" : d.name, d, spec);
 	};
