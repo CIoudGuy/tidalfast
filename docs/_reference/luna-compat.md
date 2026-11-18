@@ -1827,6 +1827,55 @@ review pass of the compatibility audit.
     visualisers. Probe unchanged: 10,771 compared, 3,032 missing, 15 wrong
     type, 35 arity, 17 null-vs, 20 behaviour. What is still open is in
     `.internal/PLUG60-PROGRESS.md`. Tested on Windows only.
+- **Plugin round 64 (2026-11-18).** Round 63's open items, and store
+  plugins loaded together in sets with a theme, in the demo with every
+  request to a third party blocked. Tests are in `plugin_round64_tests.rs`,
+  `harden_tests.rs` and `dom_tests.rs`; Chromium's answers were measured on
+  pages of the tests' own:
+  - A read of a plugin element's box asks the UI for the boxes of every
+    plugin element it has not measured yet, and waits once, as Chromium
+    lays the page out once for a read: DownloadManager, which reads the
+    box of every element in the page, loads (500 new elements read in
+    135 ms, where each waited for a frame of its own and the 5-second
+    watchdog stopped the plugin).
+  - `getComputedStyle` reports the insets as Chromium does: a box
+    positioned `fixed` or `absolute` its distance from its containing
+    block's sides (`inset: 0` reads `0px` on each side and for `inset`,
+    which read nothing), a `relative` one its offsets, any other its
+    computed values in pixels (`top: 0` reads `0px`, not `0`) with `auto`
+    kept.
+  - With many plugins together (60 store plugins and a theme), the
+    plugins' heap ran out ("out of memory" in any of them, and the rest
+    stalled) though most of it was garbage: QuickJS collects cycles only
+    once its heap passes half again what was live after the last
+    collection, which then lay past the 256 MB limit. The collection point
+    is kept inside the limit now, as V8 collects before it gives up; the
+    same set ran with 125 to 136 MB in use.
+  - TidalEQ is labelled Not supported: its equalizer hands mpv the
+    stream's address from `MediaItem.playbackInfo`'s manifest, which
+    Tidalfast never gives plugins (its label said it worked behind a
+    permission). Streamer Tools keeps no label: its port 2403 lies in a
+    range Windows reserves on the test PC (as it would for TIDAL there),
+    and it works on another port.
+  - Sets (album page, play queue open): eleven lyrics and player bar
+    plugins with Lunallena, eleven look and animation plugins with
+    Catppuccin Mocha, fourteen library and queue plugins with Mocha Tidal,
+    and all 60 with Catppuccin Mocha. Every plugin runs except uwu-ifier
+    (below), no plugin element is drawn twice or keeps multiplying, and the
+    track menu opens (with Lunallena the track list runs under the open
+    play queue, with or without plugins, so its menu button is covered).
+    Open: uwu-ifier walks the whole page for each element added; with
+    StarryNight's 1,000 stars that is more than 5 seconds here and the
+    watchdog stops it (Chromium needs about 1 second for the same work on
+    a page of the test's own). Look and animation plugins together cost
+    the runtime 10 to 15 % of a core: each change one of them makes to the
+    page's structure sends the whole page of plugin elements to the UI
+    again (about 48 ms for 1,100 elements). All 60 together cost the
+    runtime about 65 % of a core and the app a little over one core: a
+    class change (visiuun's dj, about once a second) starts every
+    element's cascade over, and the next overlay (1.6 MB, 1,800 plugin
+    elements) takes about 480 ms to build.
+  - Tested on Windows only.
 - **Plugin round 63 (2026-11-18).** Round 62's open items, shadow tree
   details and a load sweep of every store plugin, in the demo with every
   request to a third party blocked. Tests are in `plugin_round63_tests.rs`,
