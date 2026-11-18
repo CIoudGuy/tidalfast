@@ -183,3 +183,68 @@ fn an_overlay_sent_as_changes_is_the_overlay_built_whole() {
     finish(a, da);
     finish(b, db);
 }
+
+/// A tree walker steps through the live tree from its current node and
+/// asks its filter only about the nodes it passes, as Chromium's does (each
+/// value measured in Chromium on the same page). It listed every node under
+/// its root on the first step, asking the filter about each, and looked the
+/// current node up in that list at every step: a walk over the page's text
+/// took time growing with the square of the page (uwu-ifier walks the text
+/// of every element added), and a node added or removed during the walk
+/// was missed or still visited.
+#[test]
+fn a_tree_walker_walks_the_live_tree_and_filters_lazily() {
+    let (luna, _host, dir) = start(
+        r##"
+const o = {};
+const r = document.createElement("div");
+document.body.append(r);
+for (let i = 0; i < 100; i++) {
+	const d = document.createElement("div");
+	d.className = i % 3 ? "k" : "x";
+	d.append("t" + i);
+	r.append(d);
+}
+let calls = 0;
+const w = document.createTreeWalker(r, NodeFilter.SHOW_ALL, { acceptNode(n) { calls++; return n.nodeType === 3 ? 1 : n.className === "x" ? 2 : 3; } });
+w.nextNode();
+o.callsFirst = calls;
+o.first = w.currentNode.data;
+let n = 1;
+r.append(Object.assign(document.createElement("div"), { className: "k", textContent: "late" }));
+while (w.nextNode()) n++;
+o.n = n;
+o.last = w.currentNode.data;
+o.calls = calls;
+o.prev = w.previousNode().data;
+w.currentNode = r;
+o.fc = w.firstChild()?.data;
+o.lc = w.lastChild()?.data;
+o.ns = w.nextSibling()?.data;
+o.pn = w.parentNode();
+w.currentNode = r.children[1];
+o.sib = w.nextSibling()?.data;
+const w2 = document.createTreeWalker(r, NodeFilter.SHOW_TEXT);
+let m = 0;
+while (w2.nextNode()) {
+	m++;
+	if (m === 2) w2.currentNode.parentNode.nextSibling.remove();
+}
+o.removedDuring = m;
+Object.assign(R, o);
+R.done = true;
+"##,
+    );
+    let r = results_until(&luna, &dir, 30, |r| r["done"] == json!(true));
+    // Chrome 157, measured on the same page.
+    let chrome = json!({
+        "callsFirst": 3, "first": "t1", "n": 67, "last": "late", "calls": 168,
+        "prev": "t98", "fc": "t1", "ns": "t2", "pn": null, "sib": "t2",
+        "removedDuring": 100
+    });
+    for (k, v) in chrome.as_object().unwrap() {
+        assert_eq!(&r[k], v, "{k}: {r}");
+    }
+    assert!(r.get("lc").is_none() || r["lc"].is_null(), "{r}");
+    finish(luna, dir);
+}

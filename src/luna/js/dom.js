@@ -5747,6 +5747,13 @@
 		SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 0x1, SHOW_ATTRIBUTE: 0x2, SHOW_TEXT: 0x4, SHOW_CDATA_SECTION: 0x8, SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80, SHOW_DOCUMENT: 0x100, SHOW_DOCUMENT_TYPE: 0x200, SHOW_DOCUMENT_FRAGMENT: 0x400,
 	};
 	const shows = (what, n) => (what & (n.nodeType === 3 ? 0x4 : n.nodeType === 1 ? 0x1 : n.nodeType === 9 ? 0x100 : n.nodeType === 11 ? 0x400 : 0x80)) !== 0;
+	// A tree walker as the DOM standard has it: each step goes from the
+	// current node through the live tree, asking the filter only about the
+	// nodes it passes (Chromium's). It made a list of every node under the
+	// root on its first step, asking the filter about each, and found the
+	// current node in it again at every step: a walk over the page's text
+	// (uwu-ifier's, for every element added) took time growing with the
+	// square of the page, and missed what a script added while it walked.
 	class TreeWalker {
 		constructor(root, what = 0xffffffff, filter = null) {
 			touch();
@@ -5754,68 +5761,136 @@
 			this.whatToShow = what;
 			this.filter = filter;
 			this.currentNode = root;
-			this._list = null;
 		}
+		// 1 accept, 2 reject, 3 skip.
+		_accepts(n) {
+			if (!shows(this.whatToShow, n)) return 3;
+			const f = this.filter;
+			if (!f) return 1;
+			return Number(typeof f === "function" ? f(n) : f.acceptNode(n));
+		}
+		// Every node under the root, in tree order (createNodeIterator).
 		_nodes() {
-			if (!this._list) {
-				const out = [];
-				const walk = (n) => {
-					for (const c of n.childNodes ?? []) {
-						let r = shows(this.whatToShow, c) ? 1 : 3;
-						if (r === 1 && this.filter) r = typeof this.filter === "function" ? this.filter(c) : this.filter.acceptNode(c);
-						if (r === 1) out.push(c);
-						if (r !== 2) walk(c);
-					}
-				};
-				walk(this.root);
-				this._list = out;
-			}
-			return this._list;
+			const out = [];
+			const walk = (n) => {
+				for (const c of n.childNodes ?? []) {
+					const r = this._accepts(c);
+					if (r === 1) out.push(c);
+					if (r !== 2) walk(c);
+				}
+			};
+			walk(this.root);
+			return out;
 		}
 		nextNode() {
-			const l = this._nodes();
-			const n = l[l.indexOf(this.currentNode) + 1] ?? null;
-			if (n) this.currentNode = n;
-			return n;
+			let node = this.currentNode;
+			let r = 1;
+			for (;;) {
+				while (r !== 2 && node.firstChild) {
+					node = node.firstChild;
+					r = this._accepts(node);
+					if (r === 1) return (this.currentNode = node);
+				}
+				let next = null;
+				for (let t = node; t; t = t.parentNode) {
+					if (t === this.root) return null;
+					if ((next = t.nextSibling)) break;
+				}
+				if (!next) return null;
+				node = next;
+				r = this._accepts(node);
+				if (r === 1) return (this.currentNode = node);
+			}
 		}
 		previousNode() {
-			const l = this._nodes();
-			const i = l.indexOf(this.currentNode);
-			const n = i > 0 ? l[i - 1] : null;
-			if (n) this.currentNode = n;
-			return n;
+			let node = this.currentNode;
+			while (node !== this.root) {
+				let sib = node.previousSibling;
+				while (sib) {
+					node = sib;
+					let r = this._accepts(node);
+					while (r !== 2 && node.lastChild) {
+						node = node.lastChild;
+						r = this._accepts(node);
+					}
+					if (r === 1) return (this.currentNode = node);
+					sib = node.previousSibling;
+				}
+				if (node === this.root || !node.parentNode) return null;
+				node = node.parentNode;
+				if (this._accepts(node) === 1) return (this.currentNode = node);
+			}
+			return null;
+		}
+		_children(first) {
+			let node = first ? this.currentNode.firstChild : this.currentNode.lastChild;
+			while (node) {
+				const r = this._accepts(node);
+				if (r === 1) return (this.currentNode = node);
+				if (r === 3) {
+					const c = first ? node.firstChild : node.lastChild;
+					if (c) {
+						node = c;
+						continue;
+					}
+				}
+				for (;;) {
+					const sib = first ? node.nextSibling : node.previousSibling;
+					if (sib) {
+						node = sib;
+						break;
+					}
+					const p = node.parentNode;
+					if (!p || p === this.root || p === this.currentNode) return null;
+					node = p;
+				}
+			}
+			return null;
 		}
 		firstChild() {
-			const n = this._nodes().find((x) => x.parentNode === this.currentNode) ?? null;
-			if (n) this.currentNode = n;
-			return n;
+			return this._children(true);
 		}
 		lastChild() {
-			const n = this._nodes().findLast((x) => x.parentNode === this.currentNode) ?? null;
-			if (n) this.currentNode = n;
-			return n;
+			return this._children(false);
 		}
 		parentNode() {
-			const p = this.currentNode === this.root ? null : this.currentNode.parentNode;
-			if (p) this.currentNode = p;
-			return p;
+			let node = this.currentNode;
+			while (node && node !== this.root) {
+				node = node.parentNode;
+				if (node && this._accepts(node) === 1) return (this.currentNode = node);
+			}
+			return null;
+		}
+		_siblings(next) {
+			let node = this.currentNode;
+			if (node === this.root) return null;
+			for (;;) {
+				let sib = next ? node.nextSibling : node.previousSibling;
+				while (sib) {
+					node = sib;
+					const r = this._accepts(node);
+					if (r === 1) return (this.currentNode = node);
+					sib = next ? node.firstChild : node.lastChild;
+					if (r === 2 || !sib) sib = next ? node.nextSibling : node.previousSibling;
+				}
+				node = node.parentNode;
+				if (!node || node === this.root) return null;
+				if (this._accepts(node) === 1) return null;
+			}
 		}
 		nextSibling() {
-			const n = this.currentNode.nextSibling;
-			if (n) this.currentNode = n;
-			return n;
+			return this._siblings(true);
 		}
 		previousSibling() {
-			const n = this.currentNode.previousSibling;
-			if (n) this.currentNode = n;
-			return n;
+			return this._siblings(false);
 		}
 	}
 	g.TreeWalker = TreeWalker;
 	Document.prototype.createTreeWalker = (root, what, filter) => new TreeWalker(root, what, filter);
 	Document.prototype.createNodeIterator = (root, what, filter) => {
 		const w = new TreeWalker(root, what, filter);
-		const l = () => w._nodes();
+		let list = null;
+		const l = () => (list ??= w._nodes());
 		let i = -1;
 		return { nextNode: () => l()[++i] ?? null, previousNode: () => (i > 0 ? l()[--i] : null), detach() {}, root };
 	};
