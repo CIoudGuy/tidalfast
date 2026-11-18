@@ -91,7 +91,10 @@ album page-meta = -div.metaLine div.metaLine
 # A playlist's header (TIDAL: a playlist).
 playlist page-header-box = div.dataContainer div.actionContainer
 playlist page-data = button.artwork div.detailContainer
-playlist page-detail = h2.title -div.creatorWithCollaborators div.meta
+playlist page-detail = h2.title div.creatorWithCollaborators div.meta
+playlist page-byline = span.byline -div.collaboratorsSlot
+playlist page-byline:text = span[playlist-creator-text]
+playlist page-byline:creator = a.link
 
 # A song table's heading and a row's cells (TIDAL: an album, a playlist,
 # the songs; Tidal Tags' columns left out).

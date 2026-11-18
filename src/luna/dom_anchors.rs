@@ -6105,6 +6105,49 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             }
         }
     }
+    // A playlist's creator (TIDAL 2.47.0, captured): `div._creatorWith
+    // Collaborators_b27ade1 > span.wave-text-description-demi._byline_
+    // 7fe4e61._details_a0cea14 > span[data-test=playlist-creator-text].
+    // _creatorText_4b3d852 > a._link_6a45a19` with the name, in the
+    // details box after the title.
+    if header_id == Some("playlist")
+        && !page.byline_names.is_empty()
+        && out.iter().any(|n| n.key == keys::PAGE_DETAIL)
+    {
+        let span = page
+            .byline_names
+            .iter()
+            .filter_map(|(_, r, _)| *r)
+            .reduce(union);
+        out.push(
+            el(keys::PAGE_BYLINE, Some(keys::PAGE_DETAIL), "div")
+                .class("_creatorWithCollaborators_b27ade1")
+                .at(span),
+        );
+        out.push(
+            el(keys::PAGE_BYLINE_TEXT, Some(keys::PAGE_BYLINE), "span")
+                .class("wave-text-description-demi _byline_7fe4e61 _details_a0cea14")
+                .at(span),
+        );
+        let creator = format!("{}:creator", keys::PAGE_BYLINE);
+        let mut node = el(creator.clone(), Some(keys::PAGE_BYLINE_TEXT), "span")
+            .class("_creatorText_4b3d852")
+            .test("playlist-creator-text")
+            .at(span);
+        // A name with no link (TIDAL's own playlists) is the span's words.
+        if let Some((words, _, _)) = page.byline_names.iter().find(|(_, _, link)| !link) {
+            node = node.text(words.clone());
+        }
+        out.push(node);
+        for (i, (words, r, _)) in page.byline_names.iter().filter(|n| n.2).enumerate() {
+            out.push(
+                el(format!("{creator}:{i}"), Some(&creator), "a")
+                    .class("_link_6a45a19")
+                    .text(words.clone())
+                    .at(*r),
+            );
+        }
+    }
     // TIDAL 2.47.0's order (captured on an album and a playlist): the
     // header box before the controls in their box, the art before the
     // details box in it, the byline before the meta in that.
@@ -12338,5 +12381,67 @@ mod tests {
         assert_eq!(item.parent.as_deref(), Some(keys::PAGE_META));
         let (_, mix) = words("mix");
         assert_eq!(attr(&mix, "data-test"), None);
+    }
+
+    /// A playlist's creator is TIDAL 2.47.0's (captured): `div._creator
+    /// WithCollaborators_b27ade1 > span._byline_7fe4e61 > span[data-test=
+    /// playlist-creator-text]._creatorText_4b3d852 > a._link_6a45a19`, in
+    /// the details box between the title and the meta box. It had no
+    /// element (TIDAL's own playlists' "TIDAL", with no link, is the
+    /// span's words).
+    #[test]
+    fn a_playlists_creator_is_tidals_byline() {
+        let tree = |names: Vec<(String, Option<Rect>, bool)>| {
+            let mut frame = sample_frame();
+            frame.lists.clear();
+            let mut page = fixture_page("playlist");
+            page.byline_names = names;
+            page.meta = Some(MetaLine {
+                rect: Some([560.0, 270.0, 400.0, 16.0]),
+                words: Some([560.0, 270.0, 136.0, 16.0]),
+                release_date: "30 TRACKS".into(),
+                badge: None,
+            });
+            frame.page = Some(page);
+            build(&frame)
+        };
+        let own = tree(vec![(
+            "Cloud Guy".into(),
+            Some([560.0, 222.0, 65.0, 20.0]),
+            true,
+        )]);
+        let byline = find(&own, keys::PAGE_BYLINE);
+        assert_eq!(byline.parent.as_deref(), Some(keys::PAGE_DETAIL));
+        assert_eq!(
+            attr(byline, "class"),
+            Some("_creatorWithCollaborators_b27ade1")
+        );
+        let creator = find(&own, "page-byline:creator");
+        assert_eq!(attr(creator, "data-test"), Some("playlist-creator-text"));
+        let link = find(&own, "page-byline:creator:0");
+        assert_eq!(
+            (link.tag.as_ref(), link.text.as_deref()),
+            ("a", Some("Cloud Guy"))
+        );
+        assert_eq!(link.rect, Some([560.0, 222.0, 65.0, 20.0]));
+        let detail: Vec<&str> = own
+            .nodes
+            .iter()
+            .filter(|n| n.parent.as_deref() == Some(keys::PAGE_DETAIL))
+            .map(|n| n.key.as_str())
+            .collect();
+        assert_eq!(
+            detail,
+            [keys::PAGE_TITLE, keys::PAGE_BYLINE, keys::PAGE_META_BOX]
+        );
+        let tidal = tree(vec![(
+            "TIDAL".into(),
+            Some([560.0, 222.0, 40.0, 20.0]),
+            false,
+        )]);
+        assert_eq!(
+            find(&tidal, "page-byline:creator").text.as_deref(),
+            Some("TIDAL")
+        );
     }
 }

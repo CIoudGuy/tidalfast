@@ -1353,6 +1353,10 @@ once the taskbar is clicked).
   `:fill` > `hero-cover-img` (`img._cellImage_[data-test=cover-art]`), and its
   `page-small-header` is in `page-content-header` after the header box,
   there (without `_showHeader_` and a box) while it is not pinned.
+  A playlist's creator is `page-byline` (`div._creatorWithCollaborators_
+  b27ade1`) > `page-byline:text` (`span._byline_7fe4e61`) >
+  `page-byline:creator` (`span[data-test=playlist-creator-text]`) >
+  `page-byline:creator:<i>` (`a._link_6a45a19`, the name), after the title.
   An album's credits page has the album's header, its
   `page-content-header` (`div.content-header._creditsPage_69809ea`) the
   page's child with no `ALBUM_HEADER` module round it.
