@@ -1337,7 +1337,7 @@
 		for (const [name, row] of Object.entries(table)) {
 			const facts = [];
 			row.split(",").forEach((cell, i) => {
-				// `n`: no element of that name has a colour of its own.
+				// `n`: no element of that name has a value of its own.
 				if (cell === "n") return facts.push({ prop: props[i], none: true });
 				const m = /^(\d+)\.(\d+)\.(\d+)(!?)(i?)$/.exec(cell);
 				if (m) facts.push({ prop: props[i], spec: [+m[1], +m[2], +m[3]], imp: m[4] === "!", inherit: m[5] === "i" });
@@ -1463,11 +1463,14 @@
 		["border-radius", ["border-radius", "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]],
 	])
 		for (const x of parts) FACT_OF.set(x, fact);
+	// Facts TIDAL's stylesheets alone gave (no capture read them): they carry
+	// an inherited value (`inkOf`), not weighed against a theme's rule.
+	const INHERIT_ONLY = new Set(["font-family", "line-height", "text-transform", "cursor"]);
 	const loses = (rules, d, spec) => {
 		if (rules === NO_RULES) return null;
 		const prop = d.name === "background" ? "background-color" : BORDER_COLORS.has(d.name) ? "border-color" : (FACT_OF.get(d.name) ?? d.name);
 		const f = rules.get(prop);
-		if (!f || f.none) return null;
+		if (!f || f.none || INHERIT_ONLY.has(prop)) return null;
 		const ahead = D.sel.cmpSpec(spec, f.spec) >= 0;
 		const wins = f.imp ? d.important && ahead : d.important || ahead;
 		if (wins) return null;
@@ -2405,14 +2408,18 @@
 		for (let x = el; x; x = x.parentElement) if (x.localName === "svg") return true;
 		return false;
 	};
-	const inkOf = (el, decls, st, parentStyle) => {
-		if (st?.color !== undefined) return 0;
-		if (decls && /^\s*revert(-layer)?\s*$/i.test(String(decls.get("color") ?? ""))) return -1;
-		const f = tidalRulesOf(el).get("color");
+	const inkOf = (el, decls, st, parentStyle, prop) => {
+		if (st?.[prop] !== undefined) return 0;
+		if (decls && /^\s*revert(-layer)?\s*$/i.test(String(decls.get(prop) ?? ""))) return -1;
+		const f = tidalRulesOf(el).get(prop);
 		if (!f) return 0;
-		if (f.none || f.inherit) return parentStyle?.color !== undefined && !inSvg(el) ? 1 : 0;
+		if (f.none || f.inherit) return parentStyle?.[prop] !== undefined && !inSvg(el) ? 1 : 0;
 		return -1;
 	};
+	// The inherited properties that reach an element this way: its colour
+	// and its type (a theme's font on a row shows on the row's words, as in
+	// TIDAL, where TIDAL gives them none of their own).
+	const INKS = ["color", "font-family", "font-size", "font-weight", "letter-spacing", "line-height", "text-transform", "visibility", "cursor"];
 	const resolved = (el, decls, vars, parentStyle) => {
 		const cc = el._cc;
 		if (cc && cc.decls === decls && cc.vars === vars && cc.parent === parentStyle && cc.cls === el._attrs?.get("class")) return cc;
@@ -2428,11 +2435,13 @@
 		}
 		let st = decls ? toStyle(decls, myVars, parentStyle) : null;
 		let inh = st ? { ...(parentStyle ?? {}), ...pickInherited(st) } : parentStyle;
-		const ink = inkOf(el, decls, st, parentStyle);
-		if (ink > 0) st = { ...(st ?? {}), color: parentStyle.color };
-		else if (ink < 0 && inh?.color !== undefined) {
-			inh = { ...inh };
-			delete inh.color;
+		for (const prop of INKS) {
+			const ink = inkOf(el, decls, st, parentStyle, prop);
+			if (ink > 0) st = { ...(st ?? {}), [prop]: parentStyle[prop] };
+			else if (ink < 0 && inh?.[prop] !== undefined) {
+				inh = { ...inh };
+				delete inh[prop];
+			}
 		}
 		return (el._cc = { decls, vars, parent: parentStyle, cls: el._attrs?.get("class"), myVars, st, inh });
 	};

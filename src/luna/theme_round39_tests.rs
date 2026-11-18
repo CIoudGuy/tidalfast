@@ -70,6 +70,8 @@ fn queue_frame() -> dom_anchors::Frame {
 /// artist link inside is of its line's (the cotton candy family's 94 %
 /// weight-600 words, 95 % links: 12.5 px). Tidalfast's rows sat beside the
 /// container, and kept TIDAL's 14 px and their weights.
+/// The link takes its line's weight, which TIDAL leaves it to inherit
+/// (`a._item_39605ae` has none of its own in TIDAL 2.47.0).
 #[test]
 fn the_queue_rows_sit_in_tidals_items_container() {
     use crate::ui::plugin_dom as pd;
@@ -93,7 +95,7 @@ fn the_queue_rows_sit_in_tidals_items_container() {
         [
             Some((Some(7.0), Some(800))),
             Some((Some(7.0), Some(800))),
-            Some((Some(3.5), None)),
+            Some((Some(3.5), Some(800))),
         ]
     );
 }

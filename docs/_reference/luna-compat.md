@@ -4480,6 +4480,17 @@ Tested on Windows only (unit tests).
   `:focus-visible` are left out: a press is a click here, and focus
   comes from the pointer. Test:
   `a_lighter_rule_loses_to_tidals_rules_inside_a_state`.
+- **A theme's type, visibility and cursor reach what TIDAL leaves to
+  inherit.** As for colour, an element whose names TIDAL gives no
+  `font-family`, `font-size`, `font-weight`, `letter-spacing`,
+  `line-height`, `text-transform`, `visibility` or `cursor` of its own
+  shows the one it inherits from a theme's rule further out (Explore's
+  page link words take a theme's font on the link); one TIDAL sets
+  stops it (a sidebar row's words keep TIDAL's font). A name with no
+  fact, and an icon's parts, are left as they were. `font-family`,
+  `line-height`, `text-transform` and `cursor` come from TIDAL's
+  stylesheets alone and only carry an inherited value. Test:
+  `a_themes_font_reaches_words_tidal_leaves_to_inherit`.
 
 ### Round 72 (TIDAL's own rules, stage 4, 2026-11-11)
 

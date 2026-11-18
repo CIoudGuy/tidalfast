@@ -586,3 +586,31 @@ fn a_lighter_rule_loses_to_tidals_rules_inside_a_state() {
         colour,
     );
 }
+
+/// A theme's type on an element reaches the words inside it where TIDAL
+/// gives them none of their own, as in TIDAL: Explore's page link carries
+/// a theme's font to its words (`span._text_`, which TIDAL leaves to
+/// inherit), the painter reading the words' own style; a sidebar row's
+/// words keep TIDAL's own font (`._marketText_` sets one), so the row's
+/// font from a theme does not reach them.
+#[test]
+fn a_themes_font_reaches_words_tidal_leaves_to_inherit() {
+    use dom_anchors::keys::{page_link_text, sidebar_item_label};
+    let mut frame = dom_anchors::sample_frame();
+    frame
+        .page
+        .get_or_insert_with(Default::default)
+        .page_links
+        .push((
+            Some([300.0, 100.0, 200.0, 40.0]),
+            Some([340.0, 110.0, 100.0, 20.0]),
+        ));
+    let o = overlay_in(
+        "inherit-font.css",
+        "[data-test=\"page-link-0\"], [class*=\"_navigationItem_\"] { font-family: \"Probe Sans\"; }",
+        &frame,
+    );
+    let font = |k: &str| o.hosts.get(k).and_then(|h| h.style.font_family.clone());
+    assert_eq!(font(&page_link_text(0)).as_deref(), Some("\"Probe Sans\""));
+    assert_eq!(font(&sidebar_item_label("sidebar-music")), None);
+}
