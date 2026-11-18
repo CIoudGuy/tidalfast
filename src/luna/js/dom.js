@@ -36,6 +36,10 @@
 	// Bumped by every change: cached cascades hold until it moves.
 	let domGen = 0;
 	D.domGen = () => domGen;
+	// Bumped by every change to the document a script can see (each
+	// mutation record, made or not) and every restyle: what `qsa` keeps
+	// holds until it moves.
+	let treeVer = 0;
 	// Bumped by anything a frame changes (see animation frames).
 	let frameWork = 0;
 	// What has to go out next is more than `stylePatch` below: the whole
@@ -45,6 +49,7 @@
 		// TIDALFAST_LUNA_STATS: who makes every cascade start over.
 		if (L.stat) L.stat(`restyle by ${L.pluginFromStack?.() ?? "host"}`, Date.now());
 		domGen++;
+		treeVer++;
 		frameWork++;
 		dirty = true;
 		wholeDue = true;
@@ -69,6 +74,7 @@
 		contentDirty();
 	};
 	const contentDirty = () => {
+		treeVer++;
 		wholeDue = true;
 		flushDue();
 	};
@@ -711,6 +717,7 @@
 		}
 	};
 	const record = (type, target, extra) => {
+		treeVer++;
 		if (!observers.size) return;
 		for (const o of observers)
 			for (const r of o._regs) {
@@ -3146,15 +3153,26 @@
 		if (!(e instanceof Element)) return false;
 		if (c.pe) return false;
 		if (c.scope && e !== (scope ?? g.document.documentElement)) return false;
-		if (c.tag && c.tag !== "*" && c.tag.toLowerCase() !== e.localName.toLowerCase()) return false;
-		for (const id of c.ids) if (e.getAttribute("id") !== id) return false;
+		if (c.tag && c.tag !== "*") {
+			// Lower-cased only when the lengths agree (no string is made for
+			// the tags a type selector rules out).
+			const ln = e.localName;
+			if (ln.length !== c.tag.length || (ln !== c.tag && (c.ltag ??= c.tag.toLowerCase()) !== ln.toLowerCase())) return false;
+		}
+		// Indexed loops: a page walk tests a compound on every element, and
+		// an iterator per empty list was most of what `*` cost.
+		const ids = c.ids;
+		for (let i = 0; i < ids.length; i++) if (e.getAttribute("id") !== ids[i]) return false;
 		if (c.classes.length) {
 			const cls = elClasses(e).set;
-			for (const k of (c.cclasses ??= c.classes.map(canonClass))) if (!cls.has(k)) return false;
+			const want = (c.cclasses ??= c.classes.map(canonClass));
+			for (let i = 0; i < want.length; i++) if (!cls.has(want[i])) return false;
 			if (!exactHolds(e, (c.exact ??= exactOf(c.classes)))) return false;
 		}
-		for (const a of c.attrs) if (!attrTest(e, a)) return false;
-		for (const p of c.pseudos) if (!pseudoTest(e, p, scope)) return false;
+		const attrs = c.attrs;
+		for (let i = 0; i < attrs.length; i++) if (!attrTest(e, attrs[i])) return false;
+		const pseudos = c.pseudos;
+		for (let i = 0; i < pseudos.length; i++) if (!pseudoTest(e, pseudos[i], scope)) return false;
 		return true;
 	};
 	// Whether an element or one of its ancestors matches the first steps of a
@@ -3288,9 +3306,38 @@
 	D.descendants = descendants;
 	let hasMemo = new WeakMap();
 	let hasGens = [];
+	// What a query found, kept until anything in the document changes
+	// (`treeVer`): a script that walks the page with the same query again
+	// and again (uwu-ifier asks for `img` and `*` once for every element
+	// added) gets a copy of the last answer. Only for queries whose answer
+	// rests on the tree, tags, ids, classes and attributes alone (no
+	// pseudo-class: `:hover`, `:checked` and the like read other state),
+	// from a root in the document (a detached tree changes silently).
+	let qsaMemo = new Map();
+	let qsaMemoVer = -1;
+	const plainList = (list) => (list._plain ??= list.every((x) => x.steps.every((st) => !st.c.pseudos.length && !st.c.scope && !st.c.pe)));
 	const qsa = (root, sel, first) => {
 		touch();
 		const list = compileList(sel);
+		if (!plainList(list) || !(root === g.document || (root instanceof Element && root.isConnected))) return qsaRun(root, sel, list, first);
+		if (qsaMemoVer !== treeVer) {
+			qsaMemo = new Map();
+			qsaMemoVer = treeVer;
+		}
+		let byRoot = qsaMemo.get(root);
+		if (!byRoot) qsaMemo.set(root, (byRoot = new Map()));
+		const key = first ? list : sel;
+		let hit = byRoot.get(key);
+		if (hit === undefined) {
+			hit = qsaRun(root, sel, list, first);
+			if (byRoot.size > 64) byRoot.clear();
+			if (qsaMemoVer === treeVer) byRoot.set(key, hit);
+			// D.qsaRuns counts the walks, for the tests.
+			D.qsaRuns = (D.qsaRuns ?? 0) + 1;
+		}
+		return hit.slice();
+	};
+	const qsaRun = (root, sel, list, first) => {
 		const scope = root instanceof Element ? root : null;
 		// `:host` in a shadow tree's own query is its host, above the root:
 		// matched upwards.
@@ -3317,6 +3364,7 @@
 	// match's.
 	const downward = (list) => (list._down ??= list.every((x) => x.steps.length <= 30 && x.steps.every((st, i) => i === 0 || st.comb === " " || st.comb === ">")));
 	const qsaDown = (root, list, scope, first) => {
+		if (list.every((x) => x.steps.length === 1)) return qsaOne(root, list, scope, first);
 		const K = list.length;
 		const ZERO = new Array(K).fill(0);
 		// Bit j of `own[k]`: the element matches the compounds 0 to j of
@@ -3392,6 +3440,39 @@
 			}
 			descend(a);
 			push(e, kidAnc, kidPar);
+		}
+		return out;
+	};
+	// A list of single compounds (`*`, `img`, `.row`, `a[href]`): nothing
+	// above an element counts, so the walk only tests each element, with
+	// no record of what its ancestors matched (uwu-ifier walks `*` and
+	// `img` over the whole page for every element added).
+	const qsaOne = (root, list, scope, first) => {
+		const cs = list.map((x) => x.steps[0].c);
+		const K = cs.length;
+		// `*` alone: every element.
+		const all = cs.some((c) => !c.pe && !c.scope && (!c.tag || c.tag === "*") && !c.ids.length && !c.classes.length && !c.attrs.length && !c.pseudos.length);
+		const out = [];
+		const stack = [];
+		const push = (n) => {
+			const kids = n.localName === "template" && n.content ? n.content.childNodes : n.childNodes;
+			if (!kids) return;
+			for (let i = kids.length - 1; i >= 0; i--) if (kids[i] instanceof Element) stack.push(kids[i]);
+		};
+		push(root);
+		while (stack.length) {
+			const e = stack.pop();
+			if (all) {
+				out.push(e);
+				if (first) return out;
+			} else
+				for (let k = 0; k < K; k++)
+					if (compoundTest(e, cs[k], scope)) {
+					out.push(e);
+					if (first) return out;
+					break;
+				}
+			push(e);
 		}
 		return out;
 	};
