@@ -11805,6 +11805,12 @@ mod tests {
             // An album's byline picture (a playlist shows none).
             byline_picture: (page_id == "album").then_some(([560.0, 206.0, 22.0, 22.0], None)),
             byline_names: vec![("Artist".into(), r(590.0, 208.0, 18.0, 18.0), true)],
+            // An album's count and length, the meta box's first line.
+            meta_counts: vec![MetaCount {
+                rect: r(560.0, 252.0, 161.0, 16.0),
+                count: ("20 TRACKS".into(), r(560.0, 252.0, 63.0, 16.0)),
+                time: Some(("(1:16:10)".into(), r(631.0, 252.0, 46.0, 16.0))),
+            }],
             play: Some(HeaderButton {
                 rect: r(288.0, 398.0, 160.0, 48.0),
                 label: "Play".into(),

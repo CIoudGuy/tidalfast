@@ -86,7 +86,8 @@ album page-byline = span.details
 album page-byline:text = span.creatorImageContainer
 album byline-pic = div.creatorImages span.artist-link
 album byline-pic:names = a[grid-item-detail-text-title-artist]
-album page-meta = -div.metaLine div.metaLine
+album page-meta = div.metaLine div.metaLine
+album page-meta-count:0 = span[grid-item-meta-item-count] span.metaItem
 
 # A playlist's header (TIDAL: a playlist).
 playlist page-header-box = div.dataContainer div.actionContainer
