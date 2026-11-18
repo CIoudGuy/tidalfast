@@ -321,6 +321,10 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
         if release {
             meta_text = Some(Rect::from_min_size(pos, galley.size()));
         }
+        // A line before the release date's (an album's count and length).
+        if !release && index < hero.meta.len() {
+            super::plugin_dom::page_meta_count(pos, &galley);
+        }
         if !hidden {
             content_right = content_right.max(pos.x + galley.size().x);
             ui.painter().galley(pos, galley, meta_color);
@@ -7414,6 +7418,89 @@ mod tests {
         let album = row_buttons(album_header, 314.0);
         let play = &album.iter().find(|(n, _)| n == "Play").unwrap().1;
         assert_eq!(play.y1 - play.y0, 48.0);
+    }
+
+    /// An album header's count and length are TIDAL 2.47.0's first meta
+    /// line (captured: `div._metaLine_ > span[data-test=grid-item-meta-
+    /// item-count]` "20 TRACKS", then `span` "(1:16:10)"), each at its
+    /// words drawn; the line had no element, its words none.
+    #[test]
+    fn an_album_headers_count_line_is_tidals() {
+        use crate::luna::dom_anchors::keys;
+        super::super::plugin_dom::test_overlay(Some(crate::luna::dom::DomOverlay {
+            version: 1,
+            ..Default::default()
+        }));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = test_app();
+        let mut tree = None;
+        // Two frames: the first one loads the fonts.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::super::plugin_dom::test_page_frame_for(&Page::Album("1".into()));
+                hero(
+                    &mut app,
+                    ui,
+                    Hero {
+                        images: HeroImages::default(),
+                        liked: false,
+                        kind: "Album".into(),
+                        title: "The Search",
+                        description: None,
+                        byline: vec![("NF".into(), None)],
+                        avatar: None,
+                        round: false,
+                        meta: vec!["20 tracks (1:16:10)".into(), "2019".into()],
+                        badge: None,
+                        title_color: None,
+                        radio: false,
+                        add_collaborator: None,
+                        stack_narrow: false,
+                    },
+                );
+                super::super::plugin_dom::end_frame(ui.ctx());
+            });
+            output.textures_delta.clear();
+            tree = super::super::plugin_dom::test_sent_tree();
+        }
+        super::super::plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+        let tree = tree.expect("a tree");
+        let node = |key: &str| {
+            tree.nodes
+                .iter()
+                .find(|n| n.key == key)
+                .unwrap_or_else(|| panic!("{key}"))
+        };
+        let line = keys::page_meta_count(0);
+        let count = node(&format!("{line}:count"));
+        let time = node(&format!("{line}:time"));
+        assert!(
+            count
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "data-test" && v == "grid-item-meta-item-count")
+        );
+        assert_eq!(
+            count.text.as_deref().map(str::to_lowercase).as_deref(),
+            Some("20 tracks")
+        );
+        assert_eq!(time.text.as_deref(), Some("(1:16:10)"));
+        let [lx, ly, lw, lh] = node(&line).rect.expect("the line's box");
+        let [cx, _, cw, _] = count.rect.expect("the count's box");
+        let [tx, ty, tw, th] = time.rect.expect("the length's box");
+        assert!((cx - lx).abs() < 0.5 && cx + cw < tx, "{cx} {cw} {tx}");
+        assert!((tx + tw - (lx + lw)).abs() < 0.5);
+        assert!(ty >= ly - 0.5 && ty + th <= ly + lh + 0.5);
+        // Before the release date's line, in the meta box.
+        let order: Vec<&str> = tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent.as_deref() == Some(keys::PAGE_META_BOX))
+            .map(|n| n.key.as_str())
+            .collect();
+        assert_eq!(order, [line.as_str(), keys::PAGE_META]);
     }
 
     /// The cover a header draws in a page `width` wide.

@@ -608,7 +608,10 @@ exact `Range` (`selectBetween`). The selected words keep their colour.
   [data-test=meta-release-date][data-wave-color=textSecondary]` on an
   album (a playlist's line holds `div[data-test=meta-row-item]._item_136d9af
   > span._metaItem_1dfecf9`, a mix's a plain `span._metaItem_`, neither a
-  release date), whose look (colour, weight) the header's meta words take,
+  release date), whose look (colour, weight) the header's meta words take;
+  before it an album's count and length are `page-meta-count:<i>`
+  (`div._metaLine_`) > `:count` (`span._metaItem_[data-test=
+  grid-item-meta-item-count]`, "20 TRACKS") and `:time` ("(1:16:10)");
   then on an album
   `page-quality-badge` (`span.wave-badge.wave-badge-text.wave-text-badge-bold
   .wave-badge-color-<max|high|default>[data-test=quality-badge-<max|high|low>]`

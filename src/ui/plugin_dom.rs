@@ -1928,6 +1928,40 @@ pub fn page_header(
     });
 }
 
+/// A header's meta line before the release date's was drawn at `pos`
+/// (an album's "20 TRACKS (1:16:10)"): its count's words and, after them,
+/// the length's in brackets, each with its box.
+pub fn page_meta_count(pos: egui::Pos2, galley: &egui::Galley) {
+    if !on() {
+        return;
+    }
+    let words = galley.text();
+    let part = |from: usize, to: usize| {
+        let at = |i: usize| galley.pos_from_cursor(egui::text::CCursor::new(i));
+        rect(at(from).union(at(to)).translate(pos.to_vec2()))
+    };
+    let chars = words.chars().count();
+    let (count, time) = match words.rfind(" (") {
+        Some(at) => {
+            let split = words[..at].chars().count();
+            (
+                (words[..at].to_string(), part(0, split)),
+                Some((words[at + 1..].to_string(), part(split + 1, chars))),
+            )
+        }
+        None => ((words.to_string(), part(0, chars)), None),
+    };
+    note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.meta_counts.push(dom_anchors::MetaCount {
+                rect: rect(Rect::from_min_size(pos, galley.size())),
+                count,
+                time,
+            });
+        }
+    });
+}
+
 /// An album's or playlist's details box was drawn in `r` (a theme's box
 /// round the title, byline and meta lines).
 pub fn page_detail(r: Rect) {

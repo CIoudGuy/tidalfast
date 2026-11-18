@@ -885,6 +885,12 @@ pub mod keys {
     /// over its pills, a song table's title): `module-header:<index>`,
     /// its parts `module-header:<index>:<part>` (`title` the `h2`,
     /// `view-all` the link, `view-all-label` its words).
+    /// A header's meta line before the release date's
+    /// (`page-meta-count:<index>`), its count (`:count`) and length
+    /// (`:time`).
+    pub fn page_meta_count(index: usize) -> String {
+        format!("page-meta-count:{index}")
+    }
     pub fn module_header(index: usize) -> String {
         format!("module-header:{index}")
     }
@@ -2649,6 +2655,8 @@ pub struct Page {
     /// Explore's icon links (`PAGE_LINKS`): each link's box, its words'
     /// and its title (TIDAL's `data-test=page-link-<title>`).
     pub page_links: Vec<(Option<Rect>, Option<Rect>, String)>,
+    /// The header's meta lines before the release date's ([`MetaCount`]).
+    pub meta_counts: Vec<MetaCount>,
     /// The headers of the page's modules that are not shelves (Explore's
     /// Genres over its pills, a song table's title), in drawing order.
     pub section_headers: Vec<ShelfHeader>,
@@ -3158,6 +3166,16 @@ pub struct ShelfHeader {
     /// div.tidal-ui__v-stack > h2.wave-text-subheadline-bold` with these
     /// words, and View all in `div._arrowsContainer_ > div.tidal-ui__spacer`.
     pub page_module: Option<String>,
+}
+
+/// A header's meta line before the release date's, as drawn (an album's
+/// count of songs and their length): its box, the count's words and box
+/// and, where shown, the length's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MetaCount {
+    pub rect: Option<Rect>,
+    pub count: (String, Option<Rect>),
+    pub time: Option<(String, Option<Rect>)>,
 }
 
 /// `div._metaLine_ > span[data-test=meta-release-date]`.
@@ -5847,6 +5865,39 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         }
         _ => PAGE_DATA,
     };
+    // An album's count and length, the meta box's first line (TIDAL
+    // 2.47.0, captured): `div._metaLine_ > span.wave-text-capital-demi.
+    // _metaItem_[data-test=grid-item-meta-item-count]` "20 TRACKS", then
+    // `span._metaItem_` "(1:16:10)".
+    if meta_parent == keys::PAGE_META_BOX && header_id == Some("album") {
+        for (i, line) in page.meta_counts.iter().enumerate() {
+            let key = keys::page_meta_count(i);
+            out.push(
+                el(key.clone(), Some(meta_parent), "div")
+                    .modules(&["metaLine"])
+                    .at(line.rect),
+            );
+            out.push(
+                el(format!("{key}:count"), Some(&key), "span")
+                    .class("wave-text-capital-demi")
+                    .modules(&["metaItem"])
+                    .test("grid-item-meta-item-count")
+                    .attr("data-wave-color", "textSecondary")
+                    .text(line.count.0.clone())
+                    .at(line.count.1),
+            );
+            if let Some((words, rect)) = &line.time {
+                out.push(
+                    el(format!("{key}:time"), Some(&key), "span")
+                        .class("wave-text-capital-demi")
+                        .modules(&["metaItem"])
+                        .attr("data-wave-color", "textSecondary")
+                        .text(words.clone())
+                        .at(*rect),
+                );
+            }
+        }
+    }
     if let Some(meta) = &page.meta {
         // The line is as wide as what it holds (TIDAL 2.47.0, measured: the
         // words and the badge), on its own height.
