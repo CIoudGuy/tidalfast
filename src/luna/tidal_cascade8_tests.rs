@@ -128,3 +128,32 @@ fn a_themes_rule_for_the_playlist_covers_classes_reaches_it() {
         "the playlist's header art has {shadow:?}"
     );
 }
+
+/// TIDAL 2.47.0 shades a playlist's header art by
+/// `._shadow_32a27bc ._coverImage_2169055 { box-shadow }` (two classes): a
+/// theme's lighter `._shadow_32a27bc img` loses there, as in TIDAL, and a
+/// rule as heavy wins. The facts had no row for the art's classes (the
+/// anchors gained them after the facts' names were taken), so the lighter
+/// rule won.
+#[test]
+fn a_lighter_shadow_loses_to_tidals_on_the_playlist_cover() {
+    use super::dom_anchors::keys::HERO_COVER_IMG;
+    let tree = page_tree("playlist:pl0");
+    let shadow = |o: &DomOverlay| {
+        o.hosts
+            .get(HERO_COVER_IMG)
+            .and_then(|h| h.style.box_shadow.clone())
+    };
+    let o = themed(
+        "cover-light.css",
+        "._shadow_32a27bc img { box-shadow: 0 4px 9px 0 rgb(20, 200, 40); }",
+        &tree,
+    );
+    assert_eq!(shadow(&o), None);
+    let o = themed(
+        "cover-heavy.css",
+        "._shadow_32a27bc img._coverImage_2169055 { box-shadow: 0 4px 9px 0 rgb(20, 200, 40); }",
+        &tree,
+    );
+    assert!(shadow(&o).is_some_and(|s| s.contains("rgb(20, 200, 40)")));
+}

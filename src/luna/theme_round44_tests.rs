@@ -97,12 +97,14 @@ fn a_pages_content_starts_24_under_the_header() {
 /// (`._coverArtContainer_2eafdf9 > ._coverArt_79d862c > ... > img`): a
 /// theme's rule for the album's art leaves a playlist's with TIDAL's own
 /// shadow (Cotton Candy Single's pink `0 16px 32px` shadow lies under the
-/// album's cover only), and one for the playlist's classes reaches it (the
-/// cotton candy family's `._shadow_32a27bc img`). Tidalfast gave a
+/// album's cover only), and one for the playlist's classes reaches it
+/// (`._artwork_1d717fe ._shadow_32a27bc img`; the cotton candy family's
+/// lighter `._shadow_32a27bc img` loses to TIDAL 2.47.0's own
+/// `._shadow_32a27bc ._coverImage_2169055` shadow). Tidalfast gave a
 /// playlist's art the album's classes.
 #[test]
 fn a_playlists_header_art_is_marked_up_as_tidals() {
-    let css = "/* {\"name\": \"Art\"} */\n:is(._coverArtContainer_2eafdf9 ._coverArt_79d862c) img { box-shadow: 0 16px 32px 0 rgb(200, 80, 180); }\n._shadow_32a27bc img { box-shadow: 0 16px 32px 0 rgb(20, 200, 40); }\n";
+    let css = "/* {\"name\": \"Art\"} */\n:is(._coverArtContainer_2eafdf9 ._coverArt_79d862c) img { box-shadow: 0 16px 32px 0 rgb(200, 80, 180); }\n._artwork_1d717fe ._shadow_32a27bc img { box-shadow: 0 16px 32px 0 rgb(20, 200, 40); }\n";
     for (page, want) in [
         ("album:alb0", "rgb(200, 80, 180)"),
         ("playlist:pl0", "rgb(20, 200, 40)"),
