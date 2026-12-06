@@ -200,6 +200,18 @@ pub mod keys {
     pub fn page_action_label(test: &str) -> String {
         format!("page-action:{test}:label")
     }
+    /// Tidalfast's Download header button (`data-test=download-button`),
+    /// placed beside the page's overflow buttons (`collection.rs`).
+    pub const DOWNLOAD_ACTION_TEST: &str = "download-button";
+    /// Tidalfast's Save as playlist header button (`data-test=save-as-playlist-button`),
+    /// placed beside the page's overflow buttons (`collection.rs`).
+    pub const SAVE_AS_PLAYLIST_ACTION_TEST: &str = "save-as-playlist-button";
+    pub fn page_action_download() -> String {
+        page_action(DOWNLOAD_ACTION_TEST)
+    }
+    pub fn page_action_save_as_playlist() -> String {
+        page_action(SAVE_AS_PLAYLIST_ACTION_TEST)
+    }
     /// The account button's box (`div._buttonContainer_d207640`).
     pub const PROFILE_CONTAINER: &str = "profile-container";
     /// The account button (`button[data-test=header-profile-menu-button]`).
@@ -1407,6 +1419,13 @@ fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
                 .text(card.number.0.clone())
                 .at(card.number.1),
         );
+        // Live TIDAL 2.47.0 credits header play button (captured 24 by 24).
+        out.push(
+            el(part("play"), Some(&part("header")), "button")
+                .class("_playPauseButton_c23e0f2 _noPadding_9cb3eea _iconButton_4b3ed40 _notCircleIcon_dad7d82")
+                .attr("type", "button")
+                .attr("style", CREDITS_ICON_BUTTON_SIZE),
+        );
         let lines = match (card.title_line, card.artists.1) {
             (Some(t), Some(a)) => Some(union(t, a)),
             (t, a) => t.or(a),
@@ -2236,6 +2255,17 @@ fn card_word_nodes(out: &mut Vec<HostNode>, i: usize, card: &GridCard, words: &C
         link = link.attr("href", format!("/{word}/{}", item.id));
     }
     out.push(link);
+    if let Some(badge) = card.explicit {
+        let key = format!("{}:explicit", keys::card_title_text(i));
+        out.push(
+            el(key.clone(), Some(&keys::card_title(i)), "i")
+                .class("_badge_57d1ccb _badge_4b2a5b6 _explicitBadge_b93510b")
+                .test("explicit-badge")
+                .attr("title", "Explicit")
+                .at(Some(badge)),
+        );
+        out.push(el(format!("{key}-icon"), Some(&key), "svg").at(Some(badge)));
+    }
     if words.subtitle.is_empty() {
         return;
     }
@@ -4446,6 +4476,8 @@ const TIDAL_SIDEBAR_WIDTH: f32 = 240.0;
 /// height loses there, an `!important` one wins. Captured 40 by 40 on song
 /// rows and shortcut tiles.
 const ICON_BUTTON_SIZE: &str = "height: 40px; width: 40px;";
+/// The same in a credits card's header (captured 24 by 24).
+const CREDITS_ICON_BUTTON_SIZE: &str = "height: 24px; width: 24px;";
 /// The same in a search result's or the queue's hover controls (captured
 /// 16 by 16 there).
 const SMALL_ICON_BUTTON_SIZE: &str = "height: 16px; width: 16px;";
@@ -5976,15 +6008,35 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         && !page.hero_radio
         && page.page_id.as_deref() == Some("playlist")
     {
-        out.push(
-            el(keys::HERO_COVER, Some(PAGE_DATA), "button")
-                .class("_button_94c5125")
-                .class("_clean_af1ce7e")
-                .class("_medium_c24bed2")
-                .class("_artwork_1d717fe")
-                .attr("type", "button")
-                .at(Some(art)),
-        );
+        let owned = page
+            .actions
+            .iter()
+            .any(|a| matches!(a.test.as_str(), "edit-button" | "public-toggle-button"));
+        let mut cover = el(keys::HERO_COVER, Some(PAGE_DATA), "button")
+            .class("_button_94c5125")
+            .class("_clean_af1ce7e")
+            .class("_medium_c24bed2")
+            .class("_artwork_1d717fe");
+        if owned {
+            cover = cover.class("_editable_28a13bc");
+        }
+        out.push(cover.attr("type", "button").at(Some(art)));
+        if owned {
+            let overlay = format!("{}:overlay", keys::HERO_COVER);
+            out.push(
+                el(overlay.clone(), Some(keys::HERO_COVER), "div")
+                    .class("_overlay_e10407a")
+                    .at(Some(art)),
+            );
+            let icon = format!("{overlay}:icon");
+            out.push(el(icon.clone(), Some(&overlay), "svg"));
+            out.push(el(format!("{icon}:use"), Some(&icon), "use"));
+            out.push(
+                el(format!("{overlay}:text"), Some(&overlay), "span")
+                    .class("wave-text-body-medium")
+                    .text("Change image"),
+            );
+        }
         out.push(
             el(keys::HERO_COVER_ART, Some(keys::HERO_COVER), "div")
                 .class("tidal-ui__geometry")
@@ -6694,9 +6746,11 @@ fn header_actions(out: &mut Vec<HostNode>, actions: &[HeaderAction], markup: &He
         return;
     }
     // TIDAL's order, whatever order the header drew them in.
-    const ORDER: [&str; 9] = [
+    const ORDER: [&str; 11] = [
         "edit-button",
         "public-toggle-button",
+        "download-button",
+        "save-as-playlist-button",
         "favorite-button",
         "mix-button",
         "credits-button",

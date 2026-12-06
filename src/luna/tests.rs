@@ -172,8 +172,12 @@ mod theme_tests;
 mod tidal247_tests;
 #[path = "tidal_cascade8_tests.rs"]
 mod tidal_cascade8_tests;
+#[path = "tidal_cascade9_tests.rs"]
+mod tidal_cascade9_tests;
 #[path = "tidal_cascade_tests.rs"]
 mod tidal_cascade_tests;
+#[path = "tree9_tests.rs"]
+mod tree9_tests;
 #[path = "use_tests.rs"]
 mod use_tests;
 

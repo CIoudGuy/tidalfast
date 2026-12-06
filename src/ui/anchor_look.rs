@@ -698,6 +698,92 @@ pub fn paint_look(ui: &egui::Ui, key: &str, look: &AnchorLook, r: Rect, native: 
     paint_with(ui, key, look, r, native, Color32::TRANSPARENT);
 }
 
+/// [`paint_look`] split into its under-content shapes (backdrop, shadow,
+/// fill, non-border layers) and its perimeter shapes (borders, inset glow),
+/// optionally omitting `look.fill` when a native part already painted it.
+pub(super) fn paint_look_split(
+    ui: &egui::Ui,
+    key: &str,
+    look: &AnchorLook,
+    r: Rect,
+    native: CornerRadius,
+    skip_fill: bool,
+) -> (Vec<egui::Shape>, Vec<egui::Shape>) {
+    let ctx = ui.ctx();
+    let layer = ui.layer_id();
+    let corner = look.corners_or(native);
+    let paint_group = |tag: &str, f: &dyn Fn(&egui::Ui)| -> Vec<egui::Shape> {
+        let scratch = egui::LayerId::new(layer.order, egui::Id::new(tag).with(layer.id).with(key));
+        let scratch_ui = egui::Ui::new(
+            ctx.clone(),
+            scratch.id,
+            egui::UiBuilder::new().layer_id(scratch).max_rect(r),
+        );
+        f(&scratch_ui);
+        ctx.graphics_mut(|g| {
+            let list = g.entry(scratch);
+            let shapes: Vec<egui::Shape> = list.all_entries().map(|c| c.shape.clone()).collect();
+            for i in 0..shapes.len() {
+                list.reset_shape(egui::layers::ShapeIdx(i));
+            }
+            shapes
+        })
+    };
+    let under = paint_group("anchor-look-under", &|scratch_ui| {
+        let painter = scratch_ui.painter();
+        if let Some(backdrop) = &look.backdrop {
+            super::super::backdrop::paint(painter, r, corner, backdrop);
+        }
+        if let Some(shadow) = look.shadow {
+            super::paint_outer_shadow(painter, r, corner, shadow);
+        }
+        if !skip_fill {
+            let spec = host(key, |h, _| Some(moving(&h.style, "background-color"))).flatten();
+            if let Some(fill) = host_moved(key, "look-fill", look.fill, spec, |m| &mut m.colors)
+                && fill.a() > 0
+            {
+                painter.rect_filled(r, corner, fill);
+            }
+        }
+        if look.layers {
+            super::paint_host_layers_split(
+                scratch_ui,
+                key,
+                r,
+                Some(corner),
+                look.backdrop.is_some(),
+                true,
+                false,
+            );
+        }
+    });
+    let border = paint_group("anchor-look-border", &|scratch_ui| {
+        if look.layers {
+            super::paint_host_layers_split(
+                scratch_ui,
+                key,
+                r,
+                Some(corner),
+                look.backdrop.is_some(),
+                false,
+                true,
+            );
+        }
+        if let Some((color, blur, spread)) = look.glow {
+            super::paint_inset_glow(scratch_ui.painter(), r, corner, color, blur, spread);
+        }
+    });
+    if look.translate != egui::Vec2::ZERO {
+        let mut under = under;
+        let mut border = border;
+        under.iter_mut().for_each(unsnap);
+        border.iter_mut().for_each(unsnap);
+        (under, border)
+    } else {
+        (under, border)
+    }
+}
+
 /// A native part with its own fill: paints the part in `r` as the theme
 /// has its anchor `key` (see [`paint_anchor_box`]), the theme's fill over
 /// `native_fill` (which shows where the theme gives none), or, with no

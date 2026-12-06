@@ -1174,13 +1174,32 @@ fn host_labels(
             .into_iter()
             .filter_map(|(a, p)| Some((a, p?)))
         {
-            // Words only: a picture (`url()`), a counter or an attribute
-            // is not a label to write out.
+            // Words only: a picture (`url()`, or its unwrapped `data:`/`http:` URL),
+            // a gradient, a counter or an attribute is not a label to write out.
             let Some(text) = p.content.as_deref().map(str::trim).filter(|t| {
+                let low = t.to_ascii_lowercase();
                 !t.is_empty()
-                    && !["url(", "counter(", "counters(", "attr(", "image-set("]
-                        .iter()
-                        .any(|f| t.to_ascii_lowercase().contains(f))
+                    && ![
+                        "data:image/",
+                        "data:application/",
+                        "blob:",
+                        "http://",
+                        "https://",
+                    ]
+                    .iter()
+                    .any(|prefix| low.starts_with(prefix))
+                    && ![
+                        "url(",
+                        "counter(",
+                        "counters(",
+                        "attr(",
+                        "image-set(",
+                        "linear-gradient(",
+                        "radial-gradient(",
+                        "conic-gradient(",
+                    ]
+                    .iter()
+                    .any(|f| low.contains(f))
             }) else {
                 continue;
             };
@@ -2360,6 +2379,7 @@ pub fn queue_panel(ui: &egui::Ui, r: Rect, over_now_playing: bool) -> bool {
         return false;
     }
     note(|f| f.queue_panel = Some((rect(r), over_now_playing)));
+    underlay::part_painted(ui, dom_anchors::keys::QUEUE_WRAPPER);
     paint_themed_box(
         ui,
         dom_anchors::keys::QUEUE_PANEL,
@@ -2690,6 +2710,28 @@ pub fn token_contrast_text(under: Color32) -> Option<Color32> {
     })
     .filter(|c| c.a() > 0)
     .and_then(|c| readable_text(c, Color32::TRANSPARENT, under))
+    .or_else(|| {
+        // A theme that darkens `--wave-color-text-main` without setting
+        // `--wave-color-solid-contrast-fill` still keeps TIDAL's white
+        // contrast fill (`#ffffff`) over an unstyled dark surface (`#2d2d2d`).
+        with(|s| {
+            if s.overlay
+                .vars
+                .contains_key("--wave-color-solid-contrast-fill")
+            {
+                return None;
+            }
+            let text_main = s
+                .overlay
+                .vars
+                .get("--wave-color-text-main")
+                .and_then(|v| css::color(&css::resolve_vars(v, &s.overlay.vars)))?;
+            readable_text(text_main, Color32::TRANSPARENT, under)
+                .is_none()
+                .then(|| readable_text(Color32::WHITE, Color32::TRANSPARENT, under))
+                .flatten()
+        })
+    })
 }
 
 /// The colour of a context menu's words that TIDAL draws in its contrast
@@ -4039,6 +4081,42 @@ pub fn page_action(
             });
         }
     });
+}
+
+/// Tidalfast's Download header button (`data-test=download-button`),
+/// forwarding to [`page_action`] for collection album/playlist headers.
+pub fn page_action_download(
+    label: &str,
+    r: Option<Rect>,
+    icon: Option<Rect>,
+    caption: Option<Rect>,
+) {
+    page_action(
+        dom_anchors::keys::DOWNLOAD_ACTION_TEST,
+        label,
+        r,
+        icon,
+        caption,
+        None,
+    );
+}
+
+/// Tidalfast's Save as playlist header button (`data-test=save-as-playlist-button`),
+/// forwarding to [`page_action`] for collection mix/radio headers.
+pub fn page_action_save_as_playlist(
+    label: &str,
+    r: Option<Rect>,
+    icon: Option<Rect>,
+    caption: Option<Rect>,
+) {
+    page_action(
+        dom_anchors::keys::SAVE_AS_PLAYLIST_ACTION_TEST,
+        label,
+        r,
+        icon,
+        caption,
+        None,
+    );
 }
 
 /// An artist's fan count was drawn in `r`, as `label` says it.
@@ -5873,6 +5951,7 @@ pub fn list_header(list: &str, header: Rect, headings: ListHeadings) {
         return;
     }
     with(|s| {
+        s.row_table = None;
         // A heading after a table's heading or rows starts another table.
         let pos = table_slot(&mut s.frame.lists, list, |l| {
             l.header_rect.is_some() || !l.rows.is_empty()
@@ -5894,25 +5973,33 @@ pub fn row(ui: &egui::Ui, list: &str, index: usize, r: Rect, fill: impl FnOnce(&
     if !on() || !ui.clip_rect().intersects(r) {
         return;
     }
-    let key = dom_anchors::keys::row(list, index);
-    let scroll = with(|s| {
-        let hit = s.scroll_pending.as_deref() == Some(key.as_str());
-        if hit {
-            s.scroll_pending = None;
-        }
+    let (pos, scroll) = with(|s| {
         // A table draws its rows in order: a row at or above the last
         // one's index is another table's under the same name.
         let pos = table_slot(&mut s.frame.lists, list, |l| {
             l.rows.last().is_some_and(|last| last.index >= index)
         });
-        s.row_table = Some((list.to_string(), index, s.frame.lists[pos].id.clone()));
+        let table = s.frame.lists[pos].id.clone();
+        let key = dom_anchors::keys::row(&table, index);
+        let fallback_key = (table != list).then(|| dom_anchors::keys::row(list, index));
+        let hit = s.scroll_pending.as_deref() == Some(key.as_str())
+            || fallback_key
+                .as_deref()
+                .is_some_and(|fb| s.scroll_pending.as_deref() == Some(fb));
+        if hit {
+            s.scroll_pending = None;
+        }
+        s.row_table = Some((list.to_string(), index, table));
+        (pos, hit)
+    });
+    let mut row = TrackRow {
+        index,
+        rect: rect(r),
+        ..TrackRow::default()
+    };
+    fill(&mut row);
+    with(|s| {
         let l = &mut s.frame.lists[pos];
-        let mut row = TrackRow {
-            index,
-            rect: rect(r),
-            ..TrackRow::default()
-        };
-        fill(&mut row);
         l.rect = Some(match l.rect {
             Some([x, y, w, h]) => {
                 let top = y.min(r.top());
@@ -5922,7 +6009,6 @@ pub fn row(ui: &egui::Ui, list: &str, index: usize, r: Rect, fill: impl FnOnce(&
             None => [r.left(), r.top(), r.width(), r.height()],
         });
         l.rows.push(row);
-        hit
     });
     if scroll {
         ui.scroll_to_rect(r, Some(egui::Align::Center));
@@ -6009,15 +6095,12 @@ pub fn artist_links(artists: &[crate::api::models::ArtistRef]) -> Vec<dom_anchor
         .collect()
 }
 
-/// The name of the table row `index` of `context` is drawn in: the list
-/// id, or for a page's later table of songs given one by one its own name
-/// (`tracks#2`), as [`row`] places it. Each table's rows read their own
-/// table's elements.
-pub fn row_list(context: &crate::model::RowContext, index: usize) -> String {
-    let list = list_id(context);
-    // Only a list of songs given one by one shares its name with other
-    // tables; an album's, a playlist's or the queue's rows are its own.
-    if !on() || !matches!(context, crate::model::RowContext::Uris(_)) {
+/// Which table under `list` holds row `index` right now: after [`row`]
+/// has placed it in this pass, that table's id; before it, the table
+/// `table_slot` will choose for it (`tracks`, or `tracks#2` for a
+/// second table on the same page).
+pub fn row_table(list: &str, index: usize) -> String {
+    if !on() {
         return list.to_string();
     }
     with(|s| {
@@ -6042,6 +6125,20 @@ pub fn row_list(context: &crate::model::RowContext, index: usize) -> String {
             None => list.to_string(),
         }
     })
+}
+
+/// The name of the table row `index` of `context` is drawn in: the list
+/// id, or for a page's later table of songs given one by one its own name
+/// (`tracks#2`), as [`row`] places it. Each table's rows read their own
+/// table's elements.
+pub fn row_list(context: &crate::model::RowContext, index: usize) -> String {
+    let list = list_id(context);
+    // Only a list of songs given one by one shares its name with other
+    // tables; an album's, a playlist's or the queue's rows are its own.
+    if !on() || !matches!(context, crate::model::RowContext::Uris(_)) {
+        return list.to_string();
+    }
+    row_table(list, index)
 }
 
 /// A stable list id for a row context (`album:<id>`, `queue`, ...),
@@ -6206,12 +6303,18 @@ pub fn menu_header(ui: &egui::Ui, header: dom_anchors::MenuHeader) {
         return;
     }
     let layer = ui.layer_id();
-    with(|s| {
+    let mine = with(|s| {
         let menu = s.frame.context_menu.get_or_insert_with(Default::default);
         if *s.menu_layer.get_or_insert(layer) == layer {
             menu.header = Some(header);
+            true
+        } else {
+            false
         }
     });
+    if mine {
+        underlay::part_painted(ui, dom_anchors::keys::CONTEXT_MENU_BOX);
+    }
 }
 
 pub fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool, response: &egui::Response) {
@@ -6228,10 +6331,11 @@ pub fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool, response: &egui:
         .min_rect()
         .union(r)
         .expand(f32::from(super::widgets::MENU_INSET));
-    let index = with(|s| {
+    let (index, mine) = with(|s| {
         let playlist = s.next_playlist.take();
         let menu = s.frame.context_menu.get_or_insert_with(Default::default);
-        if *s.menu_layer.get_or_insert(layer) == layer {
+        let mine = *s.menu_layer.get_or_insert(layer) == layer;
+        if mine {
             let grown = match menu.rect {
                 Some([x, y, w, h]) => {
                     content.union(Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)))
@@ -6248,8 +6352,11 @@ pub fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool, response: &egui:
             rect: rect(r),
             playlist,
         });
-        menu.items.len() - 1
+        (menu.items.len() - 1, mine)
     });
+    if mine {
+        underlay::part_painted(ui, dom_anchors::keys::CONTEXT_MENU_BOX);
+    }
     let key = dom_anchors::keys::menu_item(index);
     host_clicks(ui, &key, response);
     host_clicks(ui, &format!("{key}:a"), response);
@@ -6698,7 +6805,7 @@ fn style_color(
         };
     }
     if FILL_ONLY.with(|only| value(only).is_some()) {
-        underlay::claim();
+        underlay::claim_fill();
     }
     // And one that asks for its `color` colours its words.
     thread_local! {
@@ -6810,7 +6917,7 @@ pub(crate) fn backdrop_of(
     h: &HostOverride,
     vars: &BTreeMap<String, String>,
 ) -> Option<super::backdrop::Backdrop> {
-    underlay::claim();
+    underlay::claim_fill();
     if !super::backdrop::available() || h.hidden() {
         return None;
     }
@@ -6935,6 +7042,7 @@ pub fn outline(key: &str, fallback: Color32) -> Option<(f32, Color32)> {
 /// family's line over each track row) is drawn on those sides.
 pub fn outline_sides(key: &str, fallback: Color32) -> Option<([f32; 4], Color32)> {
     let (width, color) = outline(key, fallback)?;
+    underlay::claim_border_of(key);
     let sides = host(key, |h, vars| {
         let v = css::resolve_vars(h.style.border_width.as_deref()?, vars);
         let lengths: Vec<f32> = css::words(&v)
@@ -6972,6 +7080,7 @@ pub fn border_image(key: &str) -> Option<super::theme_gradient::Angled> {
 pub fn box_border(key: &str) -> Option<([f32; 4], Color32, f32)> {
     host(key, |h, _| h.style.border.as_ref().map(|_| ()))?;
     let (sides, color) = outline_sides(key, Color32::TRANSPARENT)?;
+    underlay::claim_border_of(key);
     Some((sides, color, radius(key).unwrap_or(0.0)))
 }
 
@@ -9375,6 +9484,27 @@ pub fn part_layer(ui: &egui::Ui, key: &str) {
     underlay::part_painted(ui, key);
 }
 
+pub(super) fn paint_host_layers_split(
+    ui: &egui::Ui,
+    key: &str,
+    rect: Rect,
+    fallback: Option<egui::CornerRadius>,
+    over_backdrop: bool,
+    include_under: bool,
+    include_borders: bool,
+) {
+    paint_own_layers_filtered(
+        ui,
+        key,
+        rect,
+        fallback,
+        over_backdrop,
+        None,
+        include_under,
+        include_borders,
+    );
+}
+
 fn paint_layers(
     ui: &egui::Ui,
     key: &str,
@@ -9384,17 +9514,20 @@ fn paint_layers(
     glass: Option<Color32>,
 ) {
     underlay::claim_key(key);
-    paint_own_layers(ui, key, rect, fallback, over_backdrop, glass);
+    paint_own_layers_filtered(ui, key, rect, fallback, over_backdrop, glass, true, true);
     underlay::part_painted(ui, key);
 }
 
-fn paint_own_layers(
+#[allow(clippy::too_many_arguments)]
+fn paint_own_layers_filtered(
     ui: &egui::Ui,
     key: &str,
     rect: Rect,
     fallback: Option<egui::CornerRadius>,
     over_backdrop: bool,
     glass: Option<Color32>,
+    include_under: bool,
+    include_borders: bool,
 ) {
     if !on() {
         return;
@@ -9513,8 +9646,12 @@ fn paint_own_layers(
         }
     };
     for layer in layers.iter() {
-        if matches!(layer, BoxLayer::Border(..) | BoxLayer::Sides(..)) {
+        let is_border = matches!(layer, BoxLayer::Border(..) | BoxLayer::Sides(..));
+        if is_border && include_under {
             lay_glass(ui);
+        }
+        if (is_border && !include_borders) || (!is_border && !include_under) {
+            continue;
         }
         let windowed;
         let layer = match layer {
@@ -11312,6 +11449,44 @@ pub(crate) fn test_sent_tree() -> Option<HostTree> {
 #[cfg(test)]
 pub(crate) fn test_take_queue_rows() -> Vec<dom_anchors::QueueRow> {
     with(|s| std::mem::take(&mut s.frame.queue_rows))
+}
+
+#[cfg(test)]
+pub(crate) fn test_clear_underlay() {
+    underlay::test_clear_claims();
+    with(|s| {
+        s.underlay = Default::default();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn test_underlay_flush(ctx: &egui::Context, tree: Arc<HostTree>) {
+    with(|s| s.underlay.now = Some(tree));
+    underlay::flush(ctx);
+}
+
+#[cfg(test)]
+pub(crate) fn test_frame_reset(scroll_pending: Option<&str>) -> dom_anchors::Frame {
+    with(|s| {
+        s.row_table = None;
+        s.scroll_pending = scroll_pending.map(str::to_string);
+        std::mem::take(&mut s.frame)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn test_part_painted(ui: &egui::Ui, key: &str) {
+    underlay::part_painted(ui, key);
+}
+
+#[cfg(test)]
+pub(crate) fn test_host_labels_for(o: &DomOverlay, key: &str, tag: &str) -> Vec<String> {
+    let mut tags = BTreeMap::new();
+    tags.insert(key, (tag, false));
+    host_labels(o, &tags, &o.vars, [1600.0, 900.0])
+        .into_iter()
+        .map(|l| l.text)
+        .collect()
 }
 
 /// The open context menu's rows noted this frame: label and `data-test`.
