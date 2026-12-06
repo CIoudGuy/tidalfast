@@ -544,6 +544,7 @@
 		// The document heard it bubble, where TIDAL's own key shortcuts run
 		// before the listeners plugins add there later.
 		else if (node === g.document && phase === 3) ev._docBubble = true;
+		if (node === g.document && phase !== 1 && only !== "capture" && ev.type === "securitypolicyviolation") L.onCspViolation?.(ev);
 		const arr = node._ls?.get(ev.type);
 		const self = node === winTarget ? g : node;
 		ev.currentTarget = self;
@@ -2647,6 +2648,18 @@
 				const c = new Comment(body);
 				top().el.childNodes.push(c);
 				c.parentNode = top().el;
+				i = end < 0 ? n : end + 3;
+				continue;
+			}
+			if (html.startsWith("<![CDATA[", i)) {
+				const end = html.indexOf("]]>", i + 9);
+				const body = html.slice(i + 9, end < 0 ? n : end);
+				if (body) {
+					const parent = top().el;
+					const tn = new Text(body);
+					parent.childNodes.push(tn);
+					tn.parentNode = parent;
+				}
 				i = end < 0 ? n : end + 3;
 				continue;
 			}
@@ -5597,6 +5610,7 @@
 		if (ns.length) ov.node_scrolls = ns;
 		if (hostClicks.length) ov.clicks = hostClicks.slice();
 		if (css.keyframes && Object.keys(css.keyframes).length) ov.keyframes = css.keyframes;
+		if (imageOverrides && Object.keys(imageOverrides).length) ov.image_overrides = imageOverrides;
 		// The pointer's element is wanted for `:hover` rules, and for the
 		// listeners of the events it fires crossing into another one.
 		crossListened = crossings;
@@ -6507,11 +6521,163 @@
 
 	// <canvas>, Path2D, ImageData, Image loading and createImageBitmap are
 	// in media.js.
+	let imageOverrides = null;
+	L.setImageOverrides = (map) => {
+		const next = map && Object.keys(map).length ? { ...map } : null;
+		const prevJson = imageOverrides ? L.stringify(imageOverrides) : "";
+		const nextJson = next ? L.stringify(next) : "";
+		if (prevJson === nextJson) return;
+		imageOverrides = next;
+		markDirty();
+	};
+	// Parse XML strictly enough for DOMParser("application/xml"): preserves
+	// tag/attribute case, handles CDATA and namespace prefixes (`p:tag` ->
+	// localName `tag`), and flags malformed markup with `<parsererror>`.
+	const parseXML = (text) => {
+		const d = new Document();
+		const s = String(text ?? "");
+		const fail = (msg) => {
+			const root = createEl("parsererror", "http://www.mozilla.org/newlayout/xml/parsererror.xml");
+			const tn = new Text(msg);
+			root.childNodes.push(tn);
+			tn.parentNode = root;
+			d.childNodes = [root];
+			root.parentNode = d;
+			return d;
+		};
+		const stack = [];
+		let rootEl = null;
+		let i = 0;
+		const n = s.length;
+		const addText = (t) => {
+			if (!t || stack.length === 0) return;
+			const parent = stack[stack.length - 1].el;
+			const last = parent.childNodes.at(-1);
+			if (last instanceof Text) last._data += t;
+			else {
+				const tn = new Text(t);
+				parent.childNodes.push(tn);
+				tn.parentNode = parent;
+			}
+		};
+		while (i < n) {
+			const lt = s.indexOf("<", i);
+			if (lt < 0) {
+				const tail = s.slice(i);
+				if (stack.length > 0) addText(decode(tail));
+				else if (tail.trim()) return fail("Unexpected text outside XML root");
+				break;
+			}
+			if (lt > i) {
+				const chunk = s.slice(i, lt);
+				if (stack.length > 0) addText(decode(chunk));
+				else if (chunk.trim()) return fail("Unexpected text before XML root");
+			}
+			i = lt;
+			if (s.startsWith("<!--", i)) {
+				const end = s.indexOf("-->", i + 4);
+				if (end < 0) return fail("Unterminated XML comment");
+				if (stack.length > 0) {
+					const c = new Comment(s.slice(i + 4, end));
+					stack[stack.length - 1].el.childNodes.push(c);
+					c.parentNode = stack[stack.length - 1].el;
+				}
+				i = end + 3;
+				continue;
+			}
+			if (s.startsWith("<![CDATA[", i)) {
+				const end = s.indexOf("]]>", i + 9);
+				if (end < 0 || stack.length === 0) return fail("Invalid CDATA section");
+				addText(s.slice(i + 9, end));
+				i = end + 3;
+				continue;
+			}
+			if (s.startsWith("<?", i)) {
+				const end = s.indexOf("?>", i + 2);
+				if (end < 0) return fail("Unterminated processing instruction");
+				i = end + 2;
+				continue;
+			}
+			if (s.startsWith("<!", i)) {
+				const end = s.indexOf(">", i + 2);
+				if (end < 0) return fail("Unterminated declaration");
+				i = end + 1;
+				continue;
+			}
+			if (s[i + 1] === "/") {
+				const end = s.indexOf(">", i + 2);
+				if (end < 0) return fail("Unterminated closing tag");
+				const qname = s.slice(i + 2, end).trim();
+				if (stack.length === 0 || stack[stack.length - 1].qname !== qname) return fail(`Mismatched closing tag </${qname}>`);
+				stack.pop();
+				i = end + 1;
+				continue;
+			}
+			const m = /^<([A-Za-z_][\w:.-]*)/.exec(s.slice(i, i + 128));
+			if (!m) return fail("Malformed XML tag");
+			const qname = m[1];
+			const colon = qname.indexOf(":");
+			const local = colon >= 0 ? qname.slice(colon + 1) : qname;
+			i += m[0].length;
+			const el = createEl(local, SVG_NS);
+			if (colon >= 0) el.prefix = qname.slice(0, colon);
+			let selfClose = false;
+			let closed = false;
+			for (;;) {
+				while (i < n && /\s/.test(s[i])) i++;
+				if (i >= n) break;
+				if (s[i] === ">") {
+					i++;
+					closed = true;
+					break;
+				}
+				if (s[i] === "/" && s[i + 1] === ">") {
+					selfClose = true;
+					closed = true;
+					i += 2;
+					break;
+				}
+				const am = /^[A-Za-z_][\w:.-]*/.exec(s.slice(i, i + 256));
+				if (!am) return fail("Malformed XML attribute");
+				const an = am[0];
+				i += an.length;
+				while (i < n && /\s/.test(s[i])) i++;
+				if (s[i] !== "=") return fail(`Expected '=' after attribute ${an}`);
+				i++;
+				while (i < n && /\s/.test(s[i])) i++;
+				const q = s[i];
+				if (q !== '"' && q !== "'") return fail(`Expected quote for attribute ${an}`);
+				const end = s.indexOf(q, i + 1);
+				if (end < 0) return fail(`Unterminated attribute ${an}`);
+				const val = decode(s.slice(i + 1, end));
+				i = end + 1;
+				el._attrs.set(an, val);
+			}
+			if (!closed) return fail(`Unterminated tag <${qname}>`);
+			if (stack.length === 0) {
+				if (rootEl !== null) return fail("Multiple XML root elements");
+				rootEl = el;
+				d.childNodes = [el];
+				el.parentNode = d;
+			} else {
+				const parent = stack[stack.length - 1].el;
+				parent.childNodes.push(el);
+				el.parentNode = parent;
+			}
+			if (!selfClose) stack.push({ el, qname });
+		}
+		if (rootEl === null || stack.length !== 0) return fail("Incomplete XML document");
+		return d;
+	};
 	g.DOMParser = class DOMParser {
 		parseFromString(text, type) {
 			touch();
+			const mime = String(type ?? "");
+			if (/^(?:application|text)\/xml$|^\S+\+xml$/.test(mime.split(";")[0].trim().toLowerCase()) && !/svg/i.test(mime)) {
+				return parseXML(text);
+			}
 			const d = new Document();
-			const svg = /svg|xml/.test(String(type ?? ""));
+			const svg = /svg|xml/.test(mime);
 			const h = createEl("html");
 			const b = createEl("body");
 			d.childNodes.push(h);

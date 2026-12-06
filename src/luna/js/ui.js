@@ -258,9 +258,39 @@ export default theme;`;
 		};
 		return theme;
 	};
+	const isPlainObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+	const deepMerge = (target, source) => {
+		if (!isPlainObj(source)) return source === undefined ? target : source;
+		const out = isPlainObj(target) ? { ...target } : {};
+		for (const [k, v] of Object.entries(source)) {
+			if (v === undefined) continue;
+			out[k] = isPlainObj(v) && isPlainObj(out[k]) ? deepMerge(out[k], v) : v;
+		}
+		return out;
+	};
+	const createLunaStack = (name, defaultVariant, _contentStyles) => {
+		const C = mark(name, "group");
+		C.defaultProps = defaultVariant ? { variant: defaultVariant } : undefined;
+		const M = React.memo(C);
+		M.displayName = name;
+		return M;
+	};
+	const isCommitHash = (commit) => typeof commit === "string" && /^[0-9a-f]{7,40}$/i.test(commit);
+	const updateLinks = (from = {}, to = {}, git, releaseTag) => {
+		const isVersionTag = releaseTag !== undefined && to.version !== undefined && (releaseTag === to.version || releaseTag === `v${to.version}`);
+		const releasePage = releaseTag && !isVersionTag ? git?.releaseUrl?.(releaseTag) : undefined;
+		return {
+			from: isCommitHash(from.commit) ? git?.commitUrl?.(from.commit) : undefined,
+			to: (isCommitHash(to.commit) ? git?.commitUrl?.(to.commit) : undefined) ?? (isVersionTag ? git?.releaseUrl?.(releaseTag) : undefined),
+			compare: isCommitHash(from.commit) && isCommitHash(to.commit) && from.commit !== to.commit ? git?.compareUrl?.(from.commit, to.commit) : undefined,
+			release: releasePage !== undefined && releaseTag !== undefined ? { tag: releaseTag, page: releasePage } : undefined,
+		};
+	};
+	const baseLunaTheme = buildLunaTheme();
 	const ui = {
 		LunaSettings: memoMark("LunaSettings", "group"),
 		LunaStack: memoMark("LunaStack", "group"),
+		createLunaStack,
 		LunaSetting: memoMark("LunaSetting", "setting"),
 		LunaSwitchSetting: memoMark("LunaSwitchSetting", "switch"),
 		LunaSwitch: memoMark("LunaSwitch", "switch"),
@@ -279,7 +309,38 @@ export default theme;`;
 		LunaTitle: memoMark("LunaTitle", "title"),
 		LunaAuthor: mark("LunaAuthor", "author"),
 		LunaAuthorDisplay: memoMark("LunaAuthorDisplay", "author"),
-		lunaMuiTheme: buildLunaTheme(),
+		updateLinks,
+		UpdateDetails: ({ from = {}, to = {}, git, releaseTag, trustUrl, trustHref, children }) => {
+			const links = updateLinks(from, to, git, releaseTag);
+			const short = (h) => (h === undefined ? "?" : String(h).slice(0, 12));
+			const h = React.createElement;
+			return h(
+				React.Fragment,
+				null,
+				h(
+					L.mui.Typography,
+					{ variant: "body2", gutterBottom: true },
+					h(ui.LunaLink, { href: links.from }, h("b", null, from.version ?? "?")),
+					" → ",
+					h(ui.LunaLink, { href: links.to }, h("b", null, to.version ?? "?")),
+					links.release !== undefined ? [" (", h(ui.LunaLink, { href: links.release.page }, `release ${links.release.tag}`), ")"] : null,
+				),
+				from.sha256 !== undefined || to.sha256 !== undefined
+					? h(
+							L.mui.Typography,
+							{ variant: "body2", gutterBottom: true, title: `sha256 ${from.sha256 ?? "?"} → ${to.sha256 ?? "?"}` },
+							"Code sha256: ",
+							h("code", null, short(from.sha256)),
+							" → ",
+							h("code", null, short(to.sha256)),
+							links.compare !== undefined ? [" (", h(ui.LunaLink, { href: links.compare }, "changes"), ")"] : null,
+						)
+					: null,
+				h(L.mui.Typography, { variant: "body2" }, "Update only if you trust the author and ", h(ui.LunaLink, { href: trustHref ?? trustUrl }, trustUrl)),
+				children,
+			);
+		},
+		lunaMuiTheme: baseLunaTheme,
 		// The sx LunaSettings applies to its stack (plugins reuse it on
 		// their own MUI boxes; the settings renderer ignores styling).
 		settingsSx: { borderRadius: 2, backgroundColor: "rgba(0, 0, 0, 0.20)", boxShadow: 5, padding: 2, paddingBottom: 1 },
@@ -372,6 +433,110 @@ export default theme;`;
 				L.reduxStore.dispatch({ type: "router/PUSH", payload: { pathname: "/not-found", search: this.name, replace: true } });
 			}
 		},
+	};
+	// Initialized once core.js defines Signal & L.interceptors.
+	L.initUi = () => {
+		const Signal = L.Signal;
+		const themeOverrides = [];
+		const resolveTheme = () =>
+			themeOverrides.reduce((theme, { override }) => {
+				try {
+					const patch = typeof override === "function" ? override(theme) : override;
+					return deepMerge(theme, patch);
+				} catch (err) {
+					console.error("[@luna/ui] Failed to apply theme override", err);
+					return theme;
+				}
+			}, baseLunaTheme);
+		const currentTheme = new Signal(baseLunaTheme);
+		const MuiTheme = {
+			override(unloads, override) {
+				const entry = { override };
+				themeOverrides.push(entry);
+				currentTheme._ = resolveTheme();
+				unloads?.add(() => {
+					const index = themeOverrides.indexOf(entry);
+					if (index === -1) return;
+					themeOverrides.splice(index, 1);
+					currentTheme._ = resolveTheme();
+				});
+			},
+			get current() {
+				return currentTheme._;
+			},
+			onChange(listener) {
+				return currentTheme.onValue(listener);
+			},
+		};
+		const LunaMuiThemeProvider = ({ children }) => {
+			const theme = React.useSyncExternalStore(MuiTheme.onChange, () => currentTheme._);
+			return React.createElement(L.mui.ThemeProvider, { theme }, children);
+		};
+		const tabMap = new Map([
+			["Plugins", { id: "Plugins", label: "Plugins", order: 100, content: null, keepAlive: true }],
+			["Plugin Store", { id: "Plugin Store", label: "Plugin Store", order: 200, content: null }],
+			["Themes", { id: "Themes", label: "Themes", order: 300, content: null }],
+			["Settings", { id: "Settings", label: "Settings", order: 400, content: null }],
+			["Supporters", { id: "Supporters", label: "Supporters", order: 500, content: null }],
+		]);
+		const tabOverrides = [];
+		const settingsTabsVersion = new Signal(0);
+		const tabsChanged = () => (settingsTabsVersion._ = settingsTabsVersion._ + 1);
+		const currentSettingsTab = new Signal("Plugins");
+		const SettingsTabs = {
+			register(unloads, tab) {
+				if (tabMap.has(tab.id)) throw new Error(`Settings tab "${tab.id}" is already registered`);
+				tabMap.set(tab.id, tab);
+				tabsChanged();
+				unloads?.add(() => {
+					if (tabMap.get(tab.id) !== tab) return;
+					tabMap.delete(tab.id);
+					tabsChanged();
+				});
+			},
+			override(unloads, id, override) {
+				const entry = { id, override };
+				tabOverrides.push(entry);
+				tabsChanged();
+				unloads?.add(() => {
+					const index = tabOverrides.indexOf(entry);
+					if (index === -1) return;
+					tabOverrides.splice(index, 1);
+					tabsChanged();
+				});
+			},
+			list() {
+				const resolved = [...tabMap.values()].map((tab) => {
+					let next = tab;
+					for (const { id, override } of tabOverrides) if (id === tab.id) next = { ...next, ...override, id: tab.id };
+					return next;
+				});
+				return resolved.sort((a, b) => a.order - b.order);
+			},
+			get current() {
+				return currentSettingsTab._;
+			},
+			open(id) {
+				currentSettingsTab._ = id;
+			},
+			onChange(unloads, cb) {
+				const unload = currentSettingsTab.onValue(cb);
+				unloads?.add(unload);
+				return unload;
+			},
+			onUpdate(unloads, cb) {
+				const unload = settingsTabsVersion.onValue(() => cb());
+				unloads?.add(unload);
+				return unload;
+			},
+		};
+		const settingsPage = ui.Page.register("LunaSettings", ui.unloads, React.createElement(LunaMuiThemeProvider, null));
+		settingsPage.pageStyles.background = `\nradial-gradient(ellipse at top left, rgba(88, 10, 82, 0.5), transparent 70%),\nradial-gradient(ellipse at center left, rgba(18, 234, 246, 0.5), transparent 70%),\nradial-gradient(ellipse at bottom left, rgba(205, 172, 191, 0.5), transparent 70%),\nradial-gradient(ellipse at top right, rgba(139, 203, 235, 0.5), transparent 70%),\nradial-gradient(ellipse at center right, rgba(98, 103, 145, 0.5), transparent 70%),\nradial-gradient(ellipse at bottom right, rgba(47, 48, 78, 0.5), transparent 70%)`;
+		ui.MuiTheme = MuiTheme;
+		ui.LunaMuiThemeProvider = LunaMuiThemeProvider;
+		ui.currentSettingsTab = currentSettingsTab;
+		ui.SettingsTabs = SettingsTabs;
+		ui.settingsPage = settingsPage;
 	};
 	L.ui = ui;
 

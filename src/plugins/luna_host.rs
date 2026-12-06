@@ -632,6 +632,21 @@ impl LunaHost for AppHost {
         Some(info)
     }
 
+    fn video_playback_info(&self, id: &str, quality: Option<&str>) -> Option<Value> {
+        let quality = quality
+            .filter(|q| q.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+            .unwrap_or("HIGH");
+        let answer = self.get(
+            format!("videos/{}/playbackinfo", numeric(id)?),
+            vec![
+                ("videoquality", quality.to_string()),
+                ("playbackmode", "STREAM".into()),
+                ("assetpresentation", "FULL".into()),
+            ],
+        )?;
+        Some(stream_info(&answer))
+    }
+
     fn notify(&self, plugin: Option<&str>, level: NotifyLevel, message: &str) {
         self.push(HostRequest::Notify {
             plugin: plugin.map(str::to_string),

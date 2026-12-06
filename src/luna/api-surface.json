@@ -5,6 +5,7 @@
       "_liveReload",
       "_reloadTimeout",
       "_unloads",
+      "acceptUpdate",
       "addDependant",
       "code",
       "control",
@@ -28,7 +29,9 @@
       "onSetEnabled",
       "onSetLiveReload",
       "package",
+      "pendingUpdate",
       "reload",
+      "setLoadError",
       "startReloadLoop",
       "stopReloadLoop",
       "store",
@@ -74,6 +77,27 @@
       "trace",
       "upc"
     ],
+    "@luna/lib GitUrl": [
+      "_file",
+      "_page",
+      "_routes",
+      "blobUrl",
+      "browseUrl",
+      "commitUrl",
+      "commitsUrl",
+      "compareUrl",
+      "fileName",
+      "forge",
+      "host",
+      "kind",
+      "origin",
+      "owner",
+      "rawFileUrl",
+      "rawUrl",
+      "releaseUrl",
+      "repo",
+      "repoUrl"
+    ],
     "@luna/lib MediaItem": [
       "album",
       "artist",
@@ -115,14 +139,35 @@
       "withFormat"
     ],
     "@luna/lib Playlist": [
+      "_change",
+      "_itemOrder",
+      "_refresh",
+      "canEdit",
       "count",
       "coverUrl",
+      "imageIds",
+      "isOwn",
       "mediaItems",
+      "removeItems",
+      "restoreItems",
       "tMediaItems",
       "tidalPlaylist",
       "title",
       "trace",
       "uuid"
+    ],
+    "@luna/lib Shortcut": [
+      "_warnConflicts",
+      "conflicts",
+      "defaultKeys",
+      "enabled",
+      "id",
+      "isRebound",
+      "keys",
+      "label",
+      "options",
+      "setEnabled",
+      "setKeys"
     ],
     "@luna/lib StyleTag": [
       "_css",
@@ -581,6 +626,7 @@
     "LunaPlugin": {
       "kind": "class",
       "members": [
+        "acceptUpdate",
         "addDependant",
         "code",
         "control",
@@ -597,19 +643,24 @@
         "loadExports",
         "package",
         "reload",
+        "setLoadError",
         "startReloadLoop",
         "static corePlugins",
         "static dumpStorage",
         "static fetchCode",
         "static fetchPackage",
         "static fromName",
+        "static fromStack",
         "static fromStorage",
         "static getAllByName",
         "static getByName",
         "static loadStoredPlugins",
         "static migrateBaseUrl",
+        "static normalizeStoreUrl",
         "static pluginStorage",
         "static plugins",
+        "static reloadAll",
+        "static storePluginUrl",
         "static trace",
         "stopReloadLoop",
         "uninstall",
@@ -667,6 +718,16 @@
       "kind": "object",
       "members": []
     },
+    "cspReports": {
+      "kind": "value",
+      "members": []
+    },
+    "cspReportsDropped": {
+      "kind": "object",
+      "members": [
+        "count"
+      ]
+    },
     "findModuleByProperty": {
       "kind": "function",
       "members": []
@@ -687,7 +748,8 @@
       "members": [
         "mix/LOAD_TRACK_LIST_FOR_MIX_ID",
         "mix/LOAD_TRACK_MIX_ID",
-        "playbackControls/SET_PLAYBACK_STATE"
+        "playbackControls/SET_PLAYBACK_STATE",
+        "router/NAVIGATED"
       ]
     },
     "modules": {
@@ -719,6 +781,16 @@
         "getState",
         "replaceReducer",
         "subscribe"
+      ]
+    },
+    "requestCache": {
+      "kind": "object",
+      "members": [
+        "clear",
+        "get",
+        "onChange",
+        "register",
+        "stats"
       ]
     },
     "tidalModules": {
@@ -753,6 +825,7 @@
         "static fromStore",
         "static getAlbumCoverUrl",
         "static getItemFromStore",
+        "static normalizeQuotes",
         "static trace"
       ]
     },
@@ -769,7 +842,20 @@
         "static fromStore",
         "static getAlbumCoverUrl",
         "static getItemFromStore",
+        "static normalizeQuotes",
         "static trace"
+      ]
+    },
+    "AudioCache": {
+      "kind": "class",
+      "members": [
+        "static _storage",
+        "static openFolder",
+        "static prefetch",
+        "static setLimit",
+        "static stats",
+        "static status",
+        "static url"
       ]
     },
     "ContentBase": {
@@ -781,7 +867,8 @@
         "static formatTitle",
         "static fromStore",
         "static getAlbumCoverUrl",
-        "static getItemFromStore"
+        "static getItemFromStore",
+        "static normalizeQuotes"
       ]
     },
     "ContextMenu": {
@@ -792,6 +879,45 @@
         "static getCurrent",
         "static onMediaItem",
         "static onOpen",
+        "static trace"
+      ]
+    },
+    "GitUrl": {
+      "kind": "class",
+      "members": [
+        "_file",
+        "_page",
+        "_routes",
+        "blobUrl",
+        "browseUrl",
+        "commitUrl",
+        "commitsUrl",
+        "compareUrl",
+        "fileName",
+        "host",
+        "rawFileUrl",
+        "rawUrl",
+        "releaseUrl",
+        "repoUrl",
+        "static from",
+        "static fromRepository"
+      ]
+    },
+    "ImageOverrides": {
+      "kind": "class",
+      "members": [
+        "static _originals",
+        "static _overrides",
+        "static _patch",
+        "static _patchedProps",
+        "static _replacements",
+        "static _rewrite",
+        "static _unpatch",
+        "static _update",
+        "static _updateMediaSession",
+        "static _updateRendered",
+        "static add",
+        "static replaceUrls",
         "static trace"
       ]
     },
@@ -825,6 +951,7 @@
         "static fromTMediaItems",
         "static getAlbumCoverUrl",
         "static getItemFromStore",
+        "static normalizeQuotes",
         "static onMediaTransition",
         "static onPreMediaTransition",
         "static onPreload",
@@ -842,8 +969,18 @@
         "count",
         "mediaItems",
         "static fromIds",
+        "static fromSelection",
         "static fromTMediaItems",
         "title"
+      ]
+    },
+    "OfflineCache": {
+      "kind": "class",
+      "members": [
+        "static _storage",
+        "static openFolder",
+        "static setLimit",
+        "static stats"
       ]
     },
     "PlayState": {
@@ -885,17 +1022,29 @@
     "Playlist": {
       "kind": "class",
       "members": [
+        "_change",
+        "_itemOrder",
+        "_refresh",
+        "canEdit",
         "count",
         "coverUrl",
+        "imageIds",
+        "isOwn",
         "mediaItems",
+        "removeItems",
+        "restoreItems",
         "static _instances",
         "static artistNames",
+        "static create",
+        "static currentUUID",
         "static formatCoverUrl",
         "static formatTitle",
         "static fromId",
         "static fromStore",
         "static getAlbumCoverUrl",
         "static getItemFromStore",
+        "static normalizeQuotes",
+        "static selection",
         "static trace",
         "title"
       ]
@@ -923,6 +1072,30 @@
         "valueOf"
       ]
     },
+    "Shortcut": {
+      "kind": "class",
+      "members": [
+        "_warnConflicts",
+        "conflicts",
+        "enabled",
+        "id",
+        "isRebound",
+        "keys",
+        "label",
+        "setEnabled",
+        "setKeys",
+        "static _changed",
+        "static fromEvent",
+        "static isInPopup",
+        "static isTyping",
+        "static matches",
+        "static normalize",
+        "static register",
+        "static shortcuts",
+        "static trace",
+        "static version"
+      ]
+    },
     "StyleTag": {
       "kind": "class",
       "members": [
@@ -942,23 +1115,34 @@
     "TidalApi": {
       "kind": "class",
       "members": [
+        "static addPlaylistItems",
         "static album",
         "static albumItems",
         "static artist",
+        "static createPlaylist",
         "static fetch",
         "static getAuthHeaders",
         "static getCredentials",
         "static isrc",
         "static lyrics",
+        "static maxPlaylistItemsPerRequest",
+        "static openApi",
         "static playbackInfo",
         "static playbackInfoSemaphore",
         "static playlist",
+        "static playlistItemIds",
         "static playlistItems",
         "static queryArgs",
+        "static removePlaylistItems",
         "static trace",
         "static track",
-        "static unavailableTracks"
+        "static unavailableTracks",
+        "static videoPlaybackInfo"
       ]
+    },
+    "brainzJson": {
+      "kind": "function",
+      "members": []
     },
     "downloadObject": {
       "kind": "function",
@@ -976,6 +1160,14 @@
       "members": []
     },
     "getPlaybackInfo": {
+      "kind": "function",
+      "members": []
+    },
+    "getRouter": {
+      "kind": "function",
+      "members": []
+    },
+    "getVideoPlaybackInfo": {
       "kind": "function",
       "members": []
     },
@@ -1000,11 +1192,23 @@
         "withSource"
       ]
     },
+    "listenerError": {
+      "kind": "function",
+      "members": []
+    },
+    "matchRoutes": {
+      "kind": "function",
+      "members": []
+    },
     "observe": {
       "kind": "function",
       "members": []
     },
     "observePromise": {
+      "kind": "function",
+      "members": []
+    },
+    "parseDashManifest": {
       "kind": "function",
       "members": []
     },
@@ -1019,6 +1223,7 @@
     "redux": {
       "kind": "object",
       "members": [
+        "ReduxActionError",
         "RepeatMode",
         "actionTypes",
         "actions",
@@ -1036,6 +1241,22 @@
       "kind": "function",
       "members": []
     },
+    "setWindowTitle": {
+      "kind": "function",
+      "members": []
+    },
+    "shortHash": {
+      "kind": "function",
+      "members": []
+    },
+    "trackTableProps": {
+      "kind": "function",
+      "members": []
+    },
+    "trackTableRows": {
+      "kind": "function",
+      "members": []
+    },
     "unloads": {
       "kind": "value",
       "members": []
@@ -1043,6 +1264,42 @@
   },
   "@luna/lib.native": {
     "FetchProgress": {
+      "kind": "function",
+      "members": []
+    },
+    "audioCacheHover": {
+      "kind": "function",
+      "members": []
+    },
+    "audioCacheOpenFolder": {
+      "kind": "function",
+      "members": []
+    },
+    "audioCachePersist": {
+      "kind": "function",
+      "members": []
+    },
+    "audioCacheSetLimit": {
+      "kind": "function",
+      "members": []
+    },
+    "audioCacheStats": {
+      "kind": "function",
+      "members": []
+    },
+    "audioCacheStatus": {
+      "kind": "function",
+      "members": []
+    },
+    "audioCacheUrl": {
+      "kind": "function",
+      "members": []
+    },
+    "audioCacheWaitFilled": {
+      "kind": "function",
+      "members": []
+    },
+    "audioCacheWindow": {
       "kind": "function",
       "members": []
     },
@@ -1055,6 +1312,18 @@
       "members": []
     },
     "needsElevation": {
+      "kind": "function",
+      "members": []
+    },
+    "offlineCacheOpenFolder": {
+      "kind": "function",
+      "members": []
+    },
+    "offlineCacheSetLimit": {
+      "kind": "function",
+      "members": []
+    },
+    "offlineCacheStats": {
       "kind": "function",
       "members": []
     },
@@ -1135,6 +1404,10 @@
         "compare",
         "type"
       ]
+    },
+    "LunaMuiThemeProvider": {
+      "kind": "function",
+      "members": []
     },
     "LunaNumber": {
       "kind": "object",
@@ -1247,6 +1520,14 @@
         "type"
       ]
     },
+    "MuiTheme": {
+      "kind": "object",
+      "members": [
+        "current",
+        "onChange",
+        "override"
+      ]
+    },
     "Page": {
       "kind": "class",
       "members": [
@@ -1261,13 +1542,40 @@
         "static register"
       ]
     },
+    "SettingsTabs": {
+      "kind": "object",
+      "members": [
+        "current",
+        "list",
+        "onChange",
+        "onUpdate",
+        "open",
+        "override",
+        "register"
+      ]
+    },
     "SpinningButton": {
+      "kind": "function",
+      "members": []
+    },
+    "UpdateDetails": {
       "kind": "function",
       "members": []
     },
     "confirm": {
       "kind": "function",
       "members": []
+    },
+    "createLunaStack": {
+      "kind": "function",
+      "members": []
+    },
+    "currentSettingsTab": {
+      "kind": "object",
+      "members": [
+        "_observers",
+        "value"
+      ]
     },
     "lunaMuiTheme": {
       "kind": "object",
@@ -1296,6 +1604,18 @@
         "zIndex"
       ]
     },
+    "settingsPage": {
+      "kind": "object",
+      "members": [
+        "component",
+        "name",
+        "pageStyles",
+        "reactRoot",
+        "root",
+        "rootId",
+        "unloads"
+      ]
+    },
     "settingsSx": {
       "kind": "object",
       "members": [
@@ -1308,6 +1628,10 @@
     },
     "unloads": {
       "kind": "value",
+      "members": []
+    },
+    "updateLinks": {
+      "kind": "function",
       "members": []
     }
   }

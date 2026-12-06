@@ -261,14 +261,24 @@
 		await before;
 		return release;
 	};
+	class ReduxActionError extends Error {
+		constructor(actionType, payload) {
+			super(`[interceptActionResp.FAIL] ${actionType}`);
+			this.name = "ReduxActionError";
+			this.actionType = actionType;
+			this.payload = payload;
+		}
+	}
 	const interceptActionResp = async (trigger, unloadsSet, resTypes, rejTypes, { timeoutMs = 5000, cancel } = {}) => {
 		rejTypes ??= [];
 		const local = new Set();
 		local.add(await obtainResponseLock(resTypes[0]));
 		const res = resTypes.map((t) => interceptPromise(t, local, cancel));
-		// Luna resolves on these too (its doc says "rejects", its code races
-		// them with the response types): the plugin reads the failure's payload.
-		const rej = rejTypes.map((t) => interceptPromise(t, local, cancel));
+		const rej = rejTypes.map((t) =>
+			interceptPromise(t, local, cancel).then((payload) => {
+				throw new ReduxActionError(t, payload);
+			}),
+		);
 		const to = new Promise((_, r) => safeTimeout(local, () => r(`[interceptActionResp.TIMEOUT] ${JSON.stringify([resTypes, rejTypes])}`), timeoutMs));
 		if (unloadsSet) for (const u of local) unloadsSet.add(u);
 		const p = Promise.race([...res, ...rej, to]).finally(() => L.unloadSet(local));
@@ -296,6 +306,7 @@
 		intercept,
 		interceptPromise,
 		interceptActionResp,
+		ReduxActionError,
 		store: reduxStore,
 		RepeatMode,
 	};
@@ -408,8 +419,11 @@
 		static getItemFromStore(kind, id) {
 			return reduxStore.getState().content?.[kind]?.[id];
 		}
+		static normalizeQuotes(text) {
+			return String(text).replace(/[‘’‛]/g, "'").replace(/[“”„]/g, '"');
+		}
 		static formatTitle(tidalTitle, tidalVersion, brainzTitle, brainzCredit) {
-			brainzTitle = brainzTitle?.replaceAll("’", "'");
+			brainzTitle = brainzTitle && ContentBase.normalizeQuotes(brainzTitle);
 			let title = brainzTitle ?? tidalTitle;
 			if (title === undefined) throw new Error("Title is undefined");
 			// A title with "feat." that MusicBrainz also credits with a
@@ -417,7 +431,7 @@
 			if (tidalTitle?.includes("feat. ") && !brainzTitle?.includes("feat. ")) {
 				if (brainzCredit && brainzCredit.findIndex((credit) => credit.joinphrase === " feat. ") !== -1) title = tidalTitle;
 			}
-			if (tidalVersion && !title.toLowerCase().includes(tidalVersion.toLowerCase())) title += ` (${tidalVersion})`;
+			if (tidalVersion && !ContentBase.normalizeQuotes(title).toLowerCase().includes(ContentBase.normalizeQuotes(tidalVersion).toLowerCase())) title += ` (${tidalVersion})`;
 			return title;
 		}
 		static getAlbumCoverUrl(album, opts) {
@@ -425,7 +439,7 @@
 			let type = opts?.type ?? "image";
 			if (type === "video" && !album.videoCover && opts?.fallback !== false) type = "image";
 			const uuid = type === "image" ? album.cover : album.videoCover;
-			if (uuid) return formatCoverUrl(uuid, opts);
+			if (uuid) return formatCoverUrl(uuid, { ...opts, type });
 			// Art from outside TIDAL's image server (local files, demo data).
 			if (type === "image" && typeof album._coverUrl === "string") return album._coverUrl;
 		}
@@ -582,6 +596,67 @@
 			return this.releaseDate?.slice(0, 4);
 		}
 	}
+	// ---------------------------------------------------------------- trackTable helpers
+	const isCurrentFiber = (fiber) => {
+		while (fiber?.return) fiber = fiber.return;
+		return fiber?.tag === 3 && fiber.stateNode?.current === fiber;
+	};
+	const trackTableProps = (row, getter) => {
+		if (!row || typeof row !== "object") return undefined;
+		const fiberKey = Object.keys(row).find((key) => key.startsWith("__reactFiber$"));
+		let fiber = fiberKey ? row[fiberKey] : undefined;
+		for (let depth = 0; fiber && depth < 10; depth++, fiber = fiber.return ?? undefined) {
+			if (typeof fiber.memoizedProps?.[getter] !== "function") continue;
+			const current = isCurrentFiber(fiber) ? fiber : fiber.alternate;
+			if (typeof current?.memoizedProps?.[getter] === "function") return current.memoizedProps;
+			return undefined;
+		}
+		return undefined;
+	};
+	const trackTableRows = (scope = "") =>
+		[...document.querySelectorAll(`${scope} [data-test="tracklist-row"]`)].filter((row) => row.closest('[data-test="media-table-suggested-items"]') === null);
+
+	// ---------------------------------------------------------------- Playlist & MediaItems
+	const playlistChangeQueues = new Map();
+	const playlistLastChange = new Map();
+	const playlistRestoredIds = new Map();
+	const currentPlaylistItemId = (itemId) => {
+		while (itemId !== undefined && playlistRestoredIds.has(itemId)) itemId = playlistRestoredIds.get(itemId);
+		return itemId;
+	};
+	const groupRemovedPlaylistItems = (order, items) => {
+		const byItemId = new Map(items.map((item) => [item.meta.itemId, item]));
+		const groups = [];
+		let group = [];
+		for (const itemId of order) {
+			const item = byItemId.get(itemId);
+			if (item !== undefined) group.push(item);
+			else if (group.length > 0) {
+				groups.push({ items: group, before: itemId });
+				group = [];
+			}
+		}
+		const inOrder = new Set(order);
+		group.push(...items.filter(({ meta }) => !inOrder.has(meta.itemId)));
+		if (group.length > 0) groups.push({ items: group });
+		const max = TidalApi.maxPlaylistItemsPerRequest;
+		return groups.flatMap(({ items: gItems, before }) =>
+			Array.from({ length: Math.ceil(gItems.length / max) }, (_, i) => ({ items: gItems.slice(i * max, (i + 1) * max), before })),
+		);
+	};
+	const cachedPlaylistItemRefs = (uuid) => {
+		const queries = reduxStore.getState().tidalOpenPlatformApi?.queries;
+		const query = Object.values(queries ?? {}).find(
+			(q) => q?.endpointName === "getPlaylistsByIdRelationshipsItemsInfinite" && q.originalArgs?.id === uuid && (q.originalArgs.sort?.length ?? 0) === 0,
+		);
+		if (query?.status !== "fulfilled") return undefined;
+		if ((query.startedTimeStamp ?? 0) < (playlistLastChange.get(uuid) ?? 0)) return undefined;
+		const pages = query.data?.pages;
+		if (pages === undefined) return undefined;
+		const items = pages.flatMap((page) => page.data);
+		const lastLinks = pages.at(-1)?.links;
+		return { items, complete: lastLinks !== undefined && lastLinks.next === undefined };
+	};
 	class Playlist extends ContentBase {
 		static trace = libTrace.withSource(".Playlist").trace;
 		constructor(uuid, tidalPlaylist) {
@@ -598,6 +673,106 @@
 				if (p) return new Playlist(uuid, p);
 			});
 		}
+		static async create(title, { description, accessType, mediaItems = [] } = {}) {
+			const uuid = await TidalApi.createPlaylist(title, { description, accessType });
+			try {
+				const items = mediaItems.map(({ id, contentType }) => ({ id: String(id), type: contentType === "video" ? "videos" : "tracks" }));
+				const max = TidalApi.maxPlaylistItemsPerRequest;
+				for (let i = 0; i < items.length; i += max) await TidalApi.addPlaylistItems(uuid, items.slice(i, i + max));
+			} finally {
+				actions["folders/LOAD_FOLDER_ITEMS"]({ context: "page", reset: true });
+			}
+			return Playlist.fromId(uuid);
+		}
+		static get currentUUID() {
+			return /^\/playlist\/([^/?#]+)/.exec(reduxStore.getState().router?.currentPath ?? "")?.[1];
+		}
+		static selection() {
+			const row = trackTableRows('[data-test="playlist-page"]')[0];
+			if (row === undefined) return undefined;
+			const sel = trackTableProps(row, "getSelectedPlaylistItems");
+			if (sel === undefined) {
+				libTrace.warn("Couldn't find TIDAL's playlist selection, the playlist page may have changed");
+				return undefined;
+			}
+			return { items: sel.getSelectedPlaylistItems(), clear: () => sel.clearSelection?.() };
+		}
+		get isOwn() {
+			return String(this.tidalPlaylist?.creator?.id) === String(reduxStore.getState().session?.userId);
+		}
+		get canEdit() {
+			if (this.isOwn) return true;
+			const userId = String(reduxStore.getState().session?.userId);
+			const rel = reduxStore.getState().entities?.playlists?.entities?.[this.uuid]?.relationships;
+			return [rel?.owners, rel?.collaborators].some((r) => r?.data?.some(({ id }) => String(id) === userId) ?? false);
+		}
+		get imageIds() {
+			return [this.tidalPlaylist?.squareImage, this.tidalPlaylist?.image].filter((id) => typeof id === "string" && id.length > 0);
+		}
+		_change(fn) {
+			const run = (playlistChangeQueues.get(this.uuid) ?? Promise.resolve()).catch(() => {}).then(fn);
+			playlistChangeQueues.set(this.uuid, run);
+			const forget = () => playlistChangeQueues.get(this.uuid) === run && playlistChangeQueues.delete(this.uuid);
+			run.then(forget, forget);
+			return run;
+		}
+		_refresh() {
+			playlistLastChange.set(this.uuid, Date.now());
+			this.tMediaItems.clear?.();
+			reduxStore.dispatch({ type: "etag/REMOVE_PLAYLIST_ETAG", payload: { playlistId: this.uuid } });
+			reduxStore.dispatch({ type: "content/INVALIDATE_TRACK_LIST", payload: { key: `playlists/${this.uuid}` } });
+			reduxStore.dispatch({ type: "tidalOpenPlatformApi/invalidateTags", payload: ["playlists"] });
+		}
+		async _itemOrder(items) {
+			const itemIds = new Set(items.map(({ meta }) => meta.itemId));
+			const cached = cachedPlaylistItemRefs(this.uuid);
+			const cachedIds = cached?.items.map(({ meta }) => meta.itemId) ?? [];
+			const covers = cachedIds.filter((itemId) => itemIds.has(itemId)).length === itemIds.size && (cached.complete || !itemIds.has(cachedIds.at(-1)));
+			return covers ? cachedIds : TidalApi.playlistItemIds(this.uuid);
+		}
+		removeItems(items) {
+			return this._change(async () => {
+				if (items.length === 0) return [];
+				const order = await this._itemOrder(items);
+				const done = [];
+				try {
+					for (let i = 0; i < items.length; i += TidalApi.maxPlaylistItemsPerRequest) {
+						const batch = items.slice(i, i + TidalApi.maxPlaylistItemsPerRequest);
+						await TidalApi.removePlaylistItems(this.uuid, batch);
+						done.push(...batch);
+					}
+				} catch (err) {
+					if (done.length === 0) throw err;
+					throw Object.assign(new Error(`Removed only ${done.length} of ${items.length} items: ${err instanceof Error ? err.message : err}`, { cause: err }), {
+						removed: groupRemovedPlaylistItems(order, done),
+					});
+				} finally {
+					if (done.length > 0) this._refresh();
+				}
+				return groupRemovedPlaylistItems(order, done);
+			});
+		}
+		restoreItems(removed) {
+			return this._change(async () => {
+				try {
+					while (removed.length > 0) {
+						const { items } = removed[0];
+						const before = currentPlaylistItemId(removed[0].before);
+						const added = await TidalApi.addPlaylistItems(this.uuid, items, before).catch((err) => {
+							if (before === undefined || err?.status === undefined || err.status < 400 || err.status >= 500) throw err;
+							return TidalApi.addPlaylistItems(this.uuid, items);
+						});
+						let next = 0;
+						for (const { id, type, meta } of items) {
+							if (added[next]?.id === id && added[next].type === type) playlistRestoredIds.set(meta.itemId, added[next++].meta.itemId);
+						}
+						removed.shift();
+					}
+				} finally {
+					this._refresh();
+				}
+			});
+		}
 		async count() {
 			return this.tidalPlaylist.numberOfTracks ?? (await this.tMediaItems()).length;
 		}
@@ -608,7 +783,7 @@
 			return this.tidalPlaylist.title;
 		}
 		coverUrl(opts) {
-			return formatCoverUrl(this.tidalPlaylist.squareImage ?? this.tidalPlaylist.image, opts);
+			return formatCoverUrl(this.imageIds[0], opts);
 		}
 	}
 	class MediaItems {
@@ -620,6 +795,19 @@
 		}
 		static fromTMediaItems(t) {
 			return new MediaItems(t);
+		}
+		static fromSelection() {
+			const getters = new Set();
+			for (const row of trackTableRows()) {
+				const getSelected = trackTableProps(row, "getSelectedMediaItemIds")?.getSelectedMediaItemIds;
+				if (getSelected === undefined || getters.has(getSelected)) continue;
+				getters.add(getSelected);
+				const ids = getSelected();
+				if (!Array.isArray(ids) || ids.length === 0) continue;
+				const mediaItems = reduxStore.getState().content?.mediaItems;
+				return new this(ids.map((id) => ({ item: { id }, type: mediaItems?.[id]?.type ?? "track" })));
+			}
+			return undefined;
 		}
 		async title() {
 			for await (const m of await this.mediaItems()) return m.tidalItem.title;
@@ -1603,10 +1791,109 @@
 	}
 
 	// ---------------------------------------------------------------- TidalApi / misc
+	const OPENAPI_BASE = "https://openapi.tidal.com/v2";
+	const openApiMiddlewares = [];
+	const buildOpenApiUrl = (pathTpl, params) => {
+		let p = String(pathTpl ?? "");
+		if (params?.path) {
+			for (const [k, v] of Object.entries(params.path)) {
+				p = p.replaceAll(`{${k}}`, encodeURIComponent(String(v)));
+			}
+		}
+		const base = p.startsWith("http://") || p.startsWith("https://") ? p : `${OPENAPI_BASE}${p.startsWith("/") ? "" : "/"}${p}`;
+		const url = new URL(base);
+		if (params?.query) {
+			for (const [k, v] of Object.entries(params.query)) {
+				if (v === undefined || v === null) continue;
+				if (Array.isArray(v)) {
+					for (const item of v) if (item !== undefined && item !== null) url.searchParams.append(k, String(item));
+				} else {
+					url.searchParams.set(k, String(v));
+				}
+			}
+		}
+		return url.href;
+	};
+	const openApiRequest = async (method, pathTpl, options = {}) => {
+		const owner = L.pluginFromStack() ?? L.running ?? null;
+		const url = buildOpenApiUrl(pathTpl, options?.params);
+		const headers = new Headers(options?.headers ?? options?.params?.header ?? {});
+		if (!headers.has("authorization")) headers.set("Authorization", `Bearer ${ACCOUNT_TOKEN}`);
+		if (!headers.has("accept")) headers.set("Accept", "application/vnd.api+json");
+		let body = options?.body;
+		if (body !== undefined && body !== null && typeof body !== "string" && !(body instanceof Uint8Array) && !(body instanceof ArrayBuffer)) {
+			body = JSON.stringify(body);
+			if (!headers.has("content-type")) headers.set("Content-Type", "application/vnd.api+json");
+		}
+		const init = { method, headers, body, signal: options?.signal };
+		let req = new Request(url, init);
+		for (const mw of openApiMiddlewares) {
+			if (typeof mw?.onRequest === "function") {
+				const r = await mw.onRequest({ request: req, options });
+				if (r instanceof Request) req = r;
+			}
+		}
+		const doFetch = async () => {
+			let res = await L.fetchAs(owner, req.url, { method: req.method, headers: req.headers, body, signal: options?.signal });
+			if (method === "GET" && (res.status === 429 || res.status >= 500)) {
+				await new Promise((r) => setTimeout(r, 500));
+				res = await L.fetchAs(owner, req.url, { method: req.method, headers: req.headers, body, signal: options?.signal });
+			}
+			return res;
+		};
+		let response;
+		try {
+			response = await doFetch();
+		} catch (err) {
+			if (method !== "GET" || options?.signal?.aborted) throw err;
+			await new Promise((r) => setTimeout(r, 500));
+			response = await L.fetchAs(owner, req.url, { method: req.method, headers: req.headers, body, signal: options?.signal });
+		}
+		for (const mw of openApiMiddlewares) {
+			if (typeof mw?.onResponse === "function") {
+				const r = await mw.onResponse({ request: req, response, options });
+				if (r instanceof Response) response = r;
+			}
+		}
+		let parsed;
+		if (response.status !== 204 && method !== "HEAD") {
+			const text = await response.clone().text().catch(() => "");
+			if (text) {
+				try {
+					parsed = JSON.parse(text);
+				} catch {
+					parsed = text;
+				}
+			}
+		}
+		return response.ok ? { data: parsed, response } : { error: parsed, response };
+	};
+	const openApiClient = {
+		GET: (path, opts) => openApiRequest("GET", path, opts),
+		POST: (path, opts) => openApiRequest("POST", path, opts),
+		PUT: (path, opts) => openApiRequest("PUT", path, opts),
+		PATCH: (path, opts) => openApiRequest("PATCH", path, opts),
+		DELETE: (path, opts) => openApiRequest("DELETE", path, opts),
+		HEAD: (path, opts) => openApiRequest("HEAD", path, opts),
+		OPTIONS: (path, opts) => openApiRequest("OPTIONS", path, opts),
+		TRACE: (path, opts) => openApiRequest("TRACE", path, opts),
+		request: (method, path, opts) => openApiRequest(String(method).toUpperCase(), path, opts),
+		use(...mws) {
+			for (const mw of mws) if (mw) openApiMiddlewares.push(mw);
+		},
+		eject(...mws) {
+			for (const mw of mws) {
+				const i = openApiMiddlewares.indexOf(mw);
+				if (i !== -1) openApiMiddlewares.splice(i, 1);
+			}
+		},
+	};
 	const tidalApi = {
 		trace: libTrace.withSource("TidalApi").trace,
 		unavailableTracks: new Set(),
-		playbackInfoSemaphore: new L.Semaphore(1),
+		playbackInfoSemaphore: new L.Semaphore(2),
+		maxPlaylistItemsPerRequest: 50,
+		openApi: openApiClient,
 		track: (id) => hostGet("host.track", { id: String(id) }),
 		album: (id) => hostGet("host.album", { id: String(id) }),
 		artist: (id) => hostGet("host.artist", { id: String(id) }),
@@ -1617,8 +1904,56 @@
 			const items = (await hostGet("host.playlist_items", { id: String(id) })) ?? [];
 			return { items, totalNumberOfItems: items.length, offset: 0, limit: -1 };
 		},
+		createPlaylist: async (name, { description, accessType = "UNLISTED" } = {}) => {
+			const { data, response } = await TidalApi.openApi.POST("/playlists", {
+				body: { data: { type: "playlists", attributes: { name, description, accessType } } },
+			});
+			if (!response.ok) TidalApi.trace.err.withContext(response.url).throw(`${response.status} ${response.statusText}`);
+			const uuid = data?.data?.id;
+			if (uuid === undefined) TidalApi.trace.err.withContext(response.url).throw("No playlist id in the response");
+			return uuid;
+		},
+		playlistItemIds: async (playlistUUID) => {
+			const owner = L.pluginFromStack() ?? L.running ?? null;
+			const url = `https://desktop.tidal.com/v1/playlists/${playlistUUID}/items?${TidalApi.queryArgs()}&limit=-1&_=${Date.now()}`;
+			const res = await L.fetchAs(owner, url, { headers: await TidalApi.getAuthHeaders() });
+			if (res.status < 200 || res.status >= 300) TidalApi.trace.err.withContext(url).throw(`${res.status} ${res.statusText}`);
+			const body = await res.json();
+			return (body?.items ?? []).map(({ item }) => item?.itemUuid).filter((id) => id !== undefined);
+		},
+		removePlaylistItems: async (playlistUUID, items) => {
+			const { response } = await TidalApi.openApi.DELETE("/playlists/{id}/relationships/items", {
+				params: { path: { id: String(playlistUUID) } },
+				body: { data: items.map(({ id, type, meta }) => ({ id, type, meta: { itemId: meta.itemId } })) },
+			});
+			if (!response.ok) TidalApi.trace.err.withContext(response.url).throw(`${response.status} ${response.statusText}`);
+		},
+		addPlaylistItems: async (playlistUUID, items, positionBefore) => {
+			const { data, response } = await TidalApi.openApi.POST("/playlists/{id}/relationships/items", {
+				params: { path: { id: String(playlistUUID) } },
+				body: {
+					data: items.map(({ id, type }) => ({ id, type })),
+					meta: positionBefore === undefined ? undefined : { onDuplicates: "ADD", positionBefore },
+				},
+			});
+			if (!response.ok) {
+				TidalApi.trace.err
+					.withContext(response.url)
+					.throw(Object.assign(new Error(`${response.status} ${response.statusText}`), { status: response.status }));
+			}
+			return (data?.data ?? []).flatMap(({ id, type, meta }) => (meta === undefined ? [] : [{ id, type, meta: { itemId: meta.itemId } }]));
+		},
 		lyrics: (id) => hostGet("host.lyrics", { id: String(id) }),
-		playbackInfo: (id, q) => hostGet("host.playback_info", { id: String(id), quality: q ?? null }),
+		playbackInfo: (id, q) => {
+			const playingId = reduxStore.getState().playbackControls?.playbackContext?.actualProductId;
+			const run = () => hostGet("host.playback_info", { id: String(id), quality: q ?? null });
+			return playingId !== undefined && String(playingId) === String(id) ? TidalApi.playbackInfoSemaphore.withFirst(run) : TidalApi.playbackInfoSemaphore.with(run);
+		},
+		videoPlaybackInfo: (videoId, videoQuality = "HIGH") => {
+			const playingId = reduxStore.getState().playbackControls?.playbackContext?.actualProductId;
+			const run = () => hostGet("host.video_playback_info", { id: String(videoId), quality: videoQuality ?? "HIGH" });
+			return playingId !== undefined && String(playingId) === String(videoId) ? TidalApi.playbackInfoSemaphore.withFirst(run) : TidalApi.playbackInfoSemaphore.with(run);
+		},
 		// Every track with the ISRC, in Luna's JSON:API shape. The tracks
 		// are also put in the store, so MediaItem.fromId does not ask again.
 		async *isrc(isrc) {
@@ -1822,25 +2157,704 @@
 		return JSON.parse(JSON.stringify({ duration, tracks: { all, videos: all.filter((t) => t.type === "video"), audios: all.filter((t) => t.type === "audio"), subtitles: all.filter((t) => t.type === "text") } }));
 	};
 
+	// ---------------------------------------------------------------- TidaLuna 1.25.0-beta helpers & classes
+	const shortHash = (hash) => (hash === undefined ? "?" : String(hash).slice(0, 12));
+
+	const brainzSema = new L.Semaphore(1);
+	const brainzJson = (url) =>
+		brainzSema.with(async () => {
+			for (let retry = 1; ; retry++) {
+				const res = await fetch(url, { headers: { "User-Agent": "Tidalfast-Luna/1.0 (https://github.com/CIoudGuy/tidalfast)" } });
+				if (res.status !== 503 || retry > 3) {
+					if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+					return res.json();
+				}
+				await new Promise((r) => setTimeout(r, 500));
+			}
+		});
+
+	const listenerError = (context, fallback) => (err) => {
+		const erroredPlugin = core.LunaPlugin.fromStack(err?.stack);
+		if (erroredPlugin === undefined) {
+			fallback?.(err);
+			return;
+		}
+		console.error(`[${erroredPlugin.name}] Listener error in ${context}:`, err);
+		erroredPlugin.setLoadError(`${context}: ${err?.message ?? String(err)}`);
+	};
+
+	const dashAudioCodecs = new Map(Object.entries({ mp4a: "AAC", "ac-3": "DD", "ec-3": "DD+", opus: "OPUS", dtsc: "DTS", alac: "ALAC", flac: "FLAC" }));
+	const DASH_MAX_SEGMENTS = 100_000;
+	const parseDashDuration = (duration = "") => {
+		const [, d = 0, h = 0, m = 0, s = 0] = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?$/.exec(duration) ?? [];
+		return +d * 86400 + +h * 3600 + +m * 60 + +s;
+	};
+	const fillDashTemplate = (template, values) =>
+		template.replace(/\$(\w*)(?:%0(\d+)d)?\$/g, (match, name, width = "0") => {
+			if (name === "") return "$";
+			if (!Object.hasOwn(values, name)) return match;
+			return name === "RepresentationID" ? String(values[name]) : String(values[name]).padStart(+width, "0");
+		});
+	const parseDashManifest = (text, manifestUrl) => {
+		const childrenOf = (el, name) => Array.from(el.children).filter((child) => child.localName === name);
+		const childOf = (el, name) => childrenOf(el, name)[0];
+		const attrOf = (name, ...els) => els.find((el) => el?.hasAttribute(name))?.getAttribute(name) ?? undefined;
+		const baseUrlOf = (els, base) => els.reduce((acc, el) => new URL(childOf(el, "BaseURL")?.textContent?.trim() ?? "", acc).href, base);
+		const doc = new DOMParser().parseFromString(String(text ?? ""), "application/xml");
+		const mpd = doc.documentElement;
+		if (!mpd || mpd.localName !== "MPD" || doc.getElementsByTagName("parsererror").length !== 0) throw new Error("Invalid DASH manifest");
+		const period = childOf(mpd, "Period");
+		if (period === undefined) throw new Error("DASH manifest has no Period");
+		const duration = parseDashDuration(attrOf("duration", period) ?? attrOf("mediaPresentationDuration", mpd));
+		const audios = [];
+		let segmentCount = 0;
+		for (const adaptationSet of childrenOf(period, "AdaptationSet")) {
+			for (const rep of childrenOf(adaptationSet, "Representation")) {
+				const attr = (name) => attrOf(name, rep, adaptationSet);
+				const codecs = attr("codecs") ?? "";
+				const codec = codecs
+					.split(",")
+					.map((c) => dashAudioCodecs.get(c.trim().toLowerCase().split(".")[0]))
+					.find((c) => c !== undefined);
+				const contentType = attr("contentType") ?? attr("mimeType")?.split("/")[0] ?? (codec && "audio");
+				if (contentType !== "audio") continue;
+				if (codec === undefined) throw new Error(`Unsupported DASH audio codecs "${codecs}"`);
+				const template = childOf(rep, "SegmentTemplate") ?? childOf(adaptationSet, "SegmentTemplate");
+				const media = template?.getAttribute("media");
+				if (template === undefined || !media) throw new Error("DASH manifest has no SegmentTemplate");
+				const base = baseUrlOf([mpd, period, adaptationSet, rep], manifestUrl);
+				const bandwidth = Number(attr("bandwidth"));
+				const values = { Bandwidth: bandwidth, RepresentationID: attr("id") ?? "" };
+				const segments = [];
+				const push = (pattern, extra, init) => {
+					if (++segmentCount > DASH_MAX_SEGMENTS) throw new Error("DASH manifest has too many segments");
+					segments.push({ url: new URL(fillDashTemplate(pattern, { ...values, ...extra }), base).href, ...(init && { init }) });
+				};
+				const initialization = template.getAttribute("initialization");
+				if (initialization !== null) push(initialization, {}, true);
+				let number = Number(template.getAttribute("startNumber") ?? 1);
+				const timeline = childOf(template, "SegmentTimeline");
+				if (timeline !== undefined) {
+					let time = 0;
+					for (const s of childrenOf(timeline, "S")) {
+						time = Number(s.getAttribute("t") ?? time);
+						const d = Number(s.getAttribute("d"));
+						const repeat = Number(s.getAttribute("r") ?? 0);
+						if (!(d > 0) || !(repeat >= 0)) throw new Error("Unsupported DASH SegmentTimeline");
+						if (segmentCount + repeat >= DASH_MAX_SEGMENTS) throw new Error("DASH manifest has too many segments");
+						for (let i = 0; i <= repeat; i++, time += d) push(media, { Number: number++, Time: time });
+					}
+				} else {
+					const count = Math.ceil(duration / (Number(template.getAttribute("duration")) / Number(template.getAttribute("timescale") ?? 1)));
+					if (!(count > 0)) throw new Error("DASH manifest has no valid segment count");
+					if (segmentCount + count > DASH_MAX_SEGMENTS) throw new Error("DASH manifest has too many segments");
+					for (const end = number + count; number < end; number++) push(media, { Number: number, Time: number });
+				}
+				audios.push({ codec, bitrate: { bps: bandwidth }, size: { b: bandwidth * duration }, segments });
+			}
+		}
+		if (audios.length === 0) throw new Error("DASH manifest has no audio track");
+		return { duration, tracks: { audios } };
+	};
+
+	const getVideoPlaybackInfo = async (videoId, videoQuality) => {
+		const playbackInfo = await TidalApi.videoPlaybackInfo(videoId, videoQuality);
+		if (playbackInfo === undefined) return undefined;
+		if (typeof playbackInfo.manifest === "string" && playbackInfo.manifestMimeType === "application/vnd.tidal.emu") {
+			const manifest = JSON.parse(atob(playbackInfo.manifest));
+			return { ...playbackInfo, manifest, mimeType: "video/mp4" };
+		}
+		return { ...playbackInfo, mimeType: playbackInfo.mimeType ?? "video/mp4" };
+	};
+
+	// GitUrl (github, gitlab, gitea, gitcafe)
+	const RAW_GITHUB = "raw.githubusercontent.com";
+	const GIT_REPO = { kind: "repo" };
+	const gitDecode = (segments) => {
+		try {
+			return decodeURIComponent(segments.join("/"));
+		} catch {
+			return undefined;
+		}
+	};
+	const gitEncodePath = (path) => path.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+	const gitHttpUrl = (text) => {
+		try {
+			const u = new URL(String(text).trim());
+			return u.protocol === "https:" || u.protocol === "http:" ? u : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	const gitForgeOf = (host, segments) => {
+		if (host === "github.com" || host === RAW_GITHUB) return "github";
+		if (host === "git.cafe") return "gitcafe";
+		if (host === "codeberg.org" || (/^(src|raw)$/.test(segments[2] ?? "") && /^(branch|tag|commit)$/.test(segments[3] ?? ""))) return "gitea";
+		if (host === "gitlab.com" || segments.includes("-")) return "gitlab";
+		return "gitea";
+	};
+	const gitLocateRepo = (forge, host, segments) => {
+		if (forge === "gitlab") {
+			const end = segments.includes("-") ? segments.indexOf("-") : segments.length;
+			return { owner: segments.slice(0, end - 1).join("/"), repo: segments[end - 1], route: segments.slice(end + 1) };
+		}
+		if (forge === "gitcafe" && segments[0] === "api" && segments[1] === "repos") return { owner: segments[2], repo: segments[3], route: ["api", ...segments.slice(4)] };
+		if (host === RAW_GITHUB) return { owner: segments[0], repo: segments[1], route: ["raw", ...segments.slice(2)] };
+		return { owner: segments[0], repo: segments[1], route: segments.slice(2) };
+	};
+	const gitFileTarget = (kind, segments) => {
+		const refEnd = segments[0] === "refs" && (segments[1] === "heads" || segments[1] === "tags") ? 3 : 1;
+		if (segments.length < refEnd) return undefined;
+		const ref = gitDecode(segments.slice(refEnd - 1, refEnd));
+		const path = gitDecode(segments.slice(refEnd)) || undefined;
+		if (ref === undefined || (path === undefined && kind !== "tree")) return undefined;
+		return { kind, ref, path };
+	};
+	const gitReleaseTarget = (tag, asset) => (tag.length === 0 ? GIT_REPO : { kind: "release", tag: gitDecode(tag), asset: asset === undefined ? undefined : gitDecode([asset]) });
+	const gitRouteTarget = (forge, [type, ...rest], query) => {
+		switch (type) {
+			case "src":
+			case "raw":
+				if (forge === "gitea" && /^(branch|tag|commit)$/.test(rest[0] ?? "")) return gitFileTarget(type === "src" ? "blob" : "raw", rest.slice(1)) ?? GIT_REPO;
+				return type === "raw" ? (gitFileTarget("raw", rest) ?? GIT_REPO) : GIT_REPO;
+			case "blob":
+			case "tree":
+				return gitFileTarget(type, rest) ?? GIT_REPO;
+			case "commit":
+				return rest[0] === undefined ? GIT_REPO : { kind: "commit", sha: rest[0] };
+			case "releases":
+				if (forge === "gitlab") {
+					const downloads = rest.lastIndexOf("downloads");
+					return downloads > 0 ? gitReleaseTarget(rest.slice(0, downloads), rest.at(-1)) : gitReleaseTarget(rest);
+				}
+				if (rest[0] === "tag") return gitReleaseTarget(rest.slice(1));
+				if (rest[0] === "download" && rest.length >= 3) return gitReleaseTarget(rest.slice(1, -1), rest.at(-1));
+				return GIT_REPO;
+			case "api":
+				if (forge !== "gitcafe") return GIT_REPO;
+				if (rest[0] === "raw") return { kind: "raw", ref: query.get("ref") ?? undefined, path: query.get("path")?.replace(/^\/+/, "") || undefined };
+				return rest[0] === "releases" ? { kind: "release" } : GIT_REPO;
+			default:
+				return GIT_REPO;
+		}
+	};
+	const gitGiteaRef = (ref) => (/^[0-9a-f]{40}$/i.test(ref) ? "commit" : "branch");
+	const GIT_ROUTES = {
+		github: { pages: "", commits: "commits", compare: "compare", release: "releases/tag", blob: () => "blob", raw: (git, ref, path) => `https://${RAW_GITHUB}/${git.owner}/${git.repo}/${gitEncodePath(ref)}/${gitEncodePath(path)}` },
+		gitlab: { pages: "/-", commits: "commits", compare: "compare", release: "releases", blob: () => "blob", raw: (git, ref, path) => `${git.repoUrl}/-/raw/${gitEncodePath(ref)}/${gitEncodePath(path)}` },
+		gitea: { pages: "", commits: "commits/branch", compare: "compare", release: "releases/tag", blob: (ref) => `src/${gitGiteaRef(ref)}`, raw: (git, ref, path) => `${git.repoUrl}/raw/${gitGiteaRef(ref)}/${gitEncodePath(ref)}/${gitEncodePath(path)}` },
+		gitcafe: { pages: "", commits: "commits", release: "releases/tag", blob: () => "blob", raw: (git, ref, path) => `${git.origin}/api/repos/${git.owner}/${git.repo}/raw?${new URLSearchParams({ ref, path })}` },
+	};
+	class GitUrl {
+		static from = memoize((text) => {
+			const url = gitHttpUrl(text);
+			if (url === undefined) return undefined;
+			const host = url.hostname.toLowerCase();
+			const segments = url.pathname.split("/").filter(Boolean);
+			const forge = gitForgeOf(host, segments);
+			const { owner, repo, route } = gitLocateRepo(forge, host, segments);
+			const repoName = repo?.replace(/\.git$/, "");
+			if (!owner || !repoName) return undefined;
+			const origin = host === RAW_GITHUB ? "https://github.com" : url.origin;
+			return new GitUrl({ forge, origin, owner, repo: repoName, ...gitRouteTarget(forge, route, url.searchParams) });
+		});
+		static fromRepository(repository) {
+			const text = typeof repository === "object" && repository !== null ? repository.url : repository;
+			if (typeof text !== "string") return undefined;
+			const shorthand = text.trim().match(/^(?:github:)?([\w.-]+)\/([\w.-]+)$/);
+			if (shorthand !== null) return GitUrl.from(`https://github.com/${shorthand[1]}/${shorthand[2]}`);
+			return GitUrl.from(text.trim().replace(/^git\+/, ""));
+		}
+		constructor(parts) {
+			Object.assign(this, parts);
+		}
+		get host() {
+			return new URL(this.origin).host;
+		}
+		get fileName() {
+			return this.path?.split("/").at(-1) ?? this.asset;
+		}
+		get repoUrl() {
+			return `${this.origin}/${this.owner}/${this.repo}`;
+		}
+		get browseUrl() {
+			const file = this._file;
+			return file && this.blobUrl(file.ref, file.path);
+		}
+		get rawUrl() {
+			const file = this._file;
+			return file && this.rawFileUrl(file.ref, file.path);
+		}
+		commitUrl(sha) {
+			return this._page("commit", encodeURIComponent(sha));
+		}
+		commitsUrl(ref) {
+			return this._page(this._routes.commits, gitEncodePath(ref));
+		}
+		compareUrl(from, to) {
+			const { compare } = this._routes;
+			return compare && this._page(compare, `${gitEncodePath(from)}...${gitEncodePath(to)}`);
+		}
+		releaseUrl(tag) {
+			return this._page(this._routes.release, encodeURIComponent(tag));
+		}
+		blobUrl(ref, path) {
+			return this._page(this._routes.blob(ref), gitEncodePath(ref), gitEncodePath(path));
+		}
+		rawFileUrl(ref, path) {
+			return this._routes.raw(this, ref, path);
+		}
+		get _routes() {
+			return GIT_ROUTES[this.forge];
+		}
+		_page(...route) {
+			return [`${this.repoUrl}${this._routes.pages}`, ...route].join("/");
+		}
+		get _file() {
+			if ((this.kind !== "blob" && this.kind !== "raw") || this.ref === undefined || this.path === undefined) return undefined;
+			return { ref: this.ref, path: this.path };
+		}
+	}
+
+	// ImageOverrides: rewrites TIDAL image URLs in DOM elements, inline CSS,
+	// MediaSession artwork, AND Tidalfast's native cover painter via DomOverlay.
+	const tidalImageUrlRe = /https?:\/\/resources\.tidal\.com\/images\/([0-9a-f]{8}\/[0-9a-f]{4}\/[0-9a-f]{4}\/[0-9a-f]{4}\/[0-9a-f]{12})\/[^\s,"')]+/gi;
+	const imgCoverAttrs = ["src", "srcset"];
+	const isCoverElement = (elem) => elem instanceof HTMLImageElement || elem instanceof HTMLSourceElement;
+	const nativeElSetAttr = Element.prototype.setAttribute;
+	const nativeCssSetProp = CSSStyleDeclaration.prototype.setProperty;
+	const nativeMediaSessionMeta = g.MediaSession ? Object.getOwnPropertyDescriptor(g.MediaSession.prototype, "metadata") : undefined;
+	class ImageOverrides {
+		static trace = libTrace.withSource(".ImageOverrides").trace;
+		static _overrides = new Set();
+		static _replacements = new Map();
+		static _originals = new WeakMap();
+		static _patchedProps = [];
+		static add(unloadsSet, imageIds, url) {
+			const ids = (Array.isArray(imageIds) ? imageIds : [imageIds]).filter((id) => typeof id === "string" && id.length > 0);
+			const override = { imageIds: ids.map((id) => id.toLowerCase()), url: String(url) };
+			this._overrides.add(override);
+			this._update();
+			const remove = () => {
+				unloadsSet?.delete?.(remove);
+				if (!this._overrides.delete(override)) return;
+				this._update();
+			};
+			remove.source = "ImageOverrides";
+			unloadsSet?.add?.(remove);
+			return remove;
+		}
+		static replaceUrls(value) {
+			const s = String(value);
+			if (this._replacements.size === 0 || !s.includes("resources.tidal.com")) return s;
+			return s.replace(tidalImageUrlRe, (url, idPath) => this._replacements.get(idPath.replaceAll("/", "-").toLowerCase()) ?? url);
+		}
+		static _update() {
+			const replacements = new Map();
+			for (const { imageIds, url } of this._overrides) for (const id of imageIds) replacements.set(id, url);
+			this._replacements = replacements;
+			L.setImageOverrides?.(Object.fromEntries(replacements));
+			if (replacements.size !== 0) this._patch();
+			this._updateRendered();
+			this._updateMediaSession();
+			if (replacements.size === 0) this._unpatch();
+		}
+		static _rewrite(owner, name, value) {
+			const replaced = this.replaceUrls(value);
+			const ownerOriginals = this._originals.get(owner);
+			if (replaced !== value) this._originals.set(owner, { ...ownerOriginals, [name]: value });
+			else if (ownerOriginals?.[name] !== undefined) delete ownerOriginals[name];
+			return replaced;
+		}
+		static _updateRendered() {
+			for (const elem of document.querySelectorAll("img, source")) {
+				for (const name of imgCoverAttrs) {
+					const current = elem.getAttribute(name);
+					if (current === null) continue;
+					const replaced = this._rewrite(elem, name, this._originals.get(elem)?.[name] ?? current);
+					if (replaced !== current) nativeElSetAttr.call(elem, name, replaced);
+				}
+			}
+			for (const elem of document.querySelectorAll("[style]")) {
+				const style = elem.style;
+				const names = new Set(Object.keys(this._originals.get(style) ?? {}));
+				for (let i = 0; i < style.length; i++) if (style.getPropertyValue(style[i]).includes("url(")) names.add(style[i]);
+				for (const name of names) {
+					const current = style.getPropertyValue(name);
+					const replaced = this._rewrite(style, name, this._originals.get(style)?.[name] ?? current);
+					if (replaced !== current) nativeCssSetProp.call(style, name, replaced, style.getPropertyPriority(name));
+				}
+			}
+		}
+		static _updateMediaSession() {
+			const metadata = g.navigator?.mediaSession?.metadata;
+			if (metadata !== null && metadata !== undefined) g.navigator.mediaSession.metadata = metadata;
+		}
+		static _patch() {
+			if (this._patchedProps.length !== 0) return;
+			const self = this;
+			Element.prototype.setAttribute = function (name, value) {
+				if (isCoverElement(this) && imgCoverAttrs.includes(String(name).toLowerCase())) value = self._rewrite(this, String(name).toLowerCase(), String(value));
+				return nativeElSetAttr.call(this, name, value);
+			};
+			CSSStyleDeclaration.prototype.setProperty = function (name, value, priority) {
+				if (typeof value === "string" && value.includes("url(")) value = self._rewrite(this, name, value);
+				return nativeCssSetProp.call(this, name, value, priority);
+			};
+			if (nativeMediaSessionMeta?.set && g.MediaSession) {
+				Object.defineProperty(g.MediaSession.prototype, "metadata", {
+					...nativeMediaSessionMeta,
+					set(metadata) {
+						if (metadata !== null && metadata !== undefined && Array.isArray(metadata.artwork)) {
+							const previous = self._originals.get(metadata);
+							const unchanged = previous !== undefined && metadata.artwork.every((img, i) => img.src === previous.replaced[i]?.src);
+							const artwork = unchanged ? previous.artwork : metadata.artwork;
+							const replaced = artwork.map((img) => ({ ...img, src: self.replaceUrls(img.src) }));
+							self._originals.set(metadata, { artwork, replaced });
+							metadata.artwork = replaced;
+						}
+						nativeMediaSessionMeta.set.call(this, metadata);
+					},
+				});
+			}
+			for (const proto of [HTMLImageElement.prototype, HTMLSourceElement.prototype]) {
+				for (const name of imgCoverAttrs) {
+					const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+					if (!descriptor?.set) continue;
+					this._patchedProps.push([proto, name, descriptor]);
+					Object.defineProperty(proto, name, {
+						...descriptor,
+						set(value) {
+							descriptor.set.call(this, self._rewrite(this, name, String(value)));
+						},
+					});
+				}
+			}
+		}
+		static _unpatch() {
+			if (this._patchedProps.length === 0) return;
+			Element.prototype.setAttribute = nativeElSetAttr;
+			CSSStyleDeclaration.prototype.setProperty = nativeCssSetProp;
+			if (nativeMediaSessionMeta && g.MediaSession) Object.defineProperty(g.MediaSession.prototype, "metadata", nativeMediaSessionMeta);
+			for (const [proto, name, descriptor] of this._patchedProps.splice(0)) Object.defineProperty(proto, name, descriptor);
+			this._originals = new WeakMap();
+		}
+	}
+
+	// Shortcut: global/in-app keyboard shortcuts persisted in `@luna/shortcuts`.
+	// Attaches its capturing keydown listener on document ONLY while at least
+	// one shortcut is registered, keeping Tidalfast's `keys_first` off when unused.
+	const scModifiers = ["Ctrl", "Alt", "Shift", "Meta"];
+	const scModifierKeys = new Set(["Control", "Alt", "Shift", "Meta", "OS", "AltGraph"]);
+	const scTextRoles = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
+	const scPopupRoles = new Set(["menu", "menubar", "listbox", "dialog", "alertdialog"]);
+	const scOpenDialogSelector = 'dialog[open], [aria-modal="true"]';
+	const scHasOpenDialog = (root) =>
+		[...root.querySelectorAll(scOpenDialogSelector)].some((dialog) => dialog.checkVisibility?.() !== false) ||
+		[...root.querySelectorAll("*")].some((el) => el.shadowRoot !== null && el.shadowRoot !== undefined && scHasOpenDialog(el.shadowRoot));
+	const scStore = core.ReactiveStore.getStore("@luna/shortcuts");
+	let scUserKeys = {};
+	let scUserEnabled = {};
+	scStore.getReactive("keys", {}).then((v) => (scUserKeys = v)).catch(() => {});
+	scStore.getReactive("enabled", {}).then((v) => (scUserEnabled = v)).catch(() => {});
+	let scListening = false;
+	const scOnKeyDown = (event) => {
+		if (event.defaultPrevented || event.repeat) return;
+		const keys = Shortcut.fromEvent(event);
+		if (keys === undefined) return;
+		const matching = [...Shortcut.shortcuts.values()].filter((s) => s.enabled && s.keys.includes(keys));
+		if (matching.length === 0 || Shortcut.isTyping(event) || Shortcut.isInPopup(event)) return;
+		for (const shortcut of matching) {
+			const onError = Shortcut.trace.msg.err.withContext(shortcut.id);
+			try {
+				const result = shortcut.options.action(event);
+				if (result === false) continue;
+				if (result instanceof Promise) result.catch(onError);
+			} catch (err) {
+				onError(err);
+			}
+			event.preventDefault();
+			event.stopPropagation();
+			return;
+		}
+	};
+	const scSyncListener = () => {
+		const want = Shortcut.shortcuts.size > 0;
+		if (want && !scListening) {
+			scListening = true;
+			document.addEventListener("keydown", scOnKeyDown, { capture: true });
+		} else if (!want && scListening) {
+			scListening = false;
+			document.removeEventListener("keydown", scOnKeyDown, { capture: true });
+		}
+	};
+	class Shortcut {
+		static trace = libTrace.withSource(".Shortcut").trace;
+		static shortcuts = new Map();
+		static version = new Signal(0);
+		static _changed() {
+			this.version._ = this.version._ + 1;
+		}
+		constructor(options) {
+			this.options = options;
+			this.defaultKeys = (Array.isArray(options.keys) ? options.keys : [options.keys]).map(Shortcut.normalize);
+		}
+		get id() {
+			return this.options.id;
+		}
+		get label() {
+			return this.options.label ?? this.options.id;
+		}
+		get keys() {
+			return scUserKeys[this.id] ?? this.defaultKeys;
+		}
+		get isRebound() {
+			return scUserKeys[this.id] !== undefined;
+		}
+		get enabled() {
+			return scUserEnabled[this.id] ?? this.options.enabled ?? true;
+		}
+		setEnabled(enabled) {
+			scUserEnabled[this.id] = enabled;
+			Shortcut._changed();
+			this._warnConflicts();
+		}
+		setKeys(keys) {
+			if (keys === undefined) delete scUserKeys[this.id];
+			else scUserKeys[this.id] = keys.map(Shortcut.normalize);
+			Shortcut._changed();
+			this._warnConflicts();
+		}
+		get conflicts() {
+			if (!this.enabled) return [];
+			return [...Shortcut.shortcuts.values()].filter((other) => other !== this && other.enabled && other.keys.some((k) => this.keys.includes(k)));
+		}
+		_warnConflicts() {
+			for (const other of this.conflicts) {
+				const keys = other.keys.filter((k) => this.keys.includes(k)).join(", ");
+				Shortcut.trace.msg.warn(`Shortcut "${this.label}" uses ${keys}, which is already used by "${other.label}". Change one of them in Luna Settings.`);
+			}
+		}
+		static register(unloadsSet, options) {
+			const shortcut = new Shortcut(options);
+			this.shortcuts.set(options.id, shortcut);
+			scSyncListener();
+			this._changed();
+			shortcut._warnConflicts();
+			unloadsSet?.add?.(() => {
+				if (this.shortcuts.get(options.id) !== shortcut) return;
+				this.shortcuts.delete(options.id);
+				scSyncListener();
+				this._changed();
+			});
+			return shortcut;
+		}
+		static normalize(keys) {
+			const parts = String(keys).split("+");
+			let key = parts.pop();
+			if (key === "" && parts.at(-1) === "") {
+				parts.pop();
+				key = "+";
+			}
+			const mods = scModifiers.filter((mod) => parts.some((part) => part.toLowerCase() === mod.toLowerCase()));
+			if (key.length === 1) key = key.toUpperCase();
+			return [...mods, key].join("+");
+		}
+		static fromEvent(event) {
+			if (scModifierKeys.has(event.key)) return undefined;
+			const mods = scModifiers.filter((mod) => event[`${mod.toLowerCase()}Key`]);
+			let key = event.key === " " ? "Space" : event.key;
+			const latin = /^Key([A-Z])$/.exec(event.code ?? "")?.[1];
+			if (latin !== undefined && key.length === 1 && !/[a-z]/i.test(key) && key.toLowerCase() !== key.toUpperCase()) key = latin;
+			return this.normalize([...mods, key].join("+"));
+		}
+		static matches(event, keys) {
+			return this.fromEvent(event) === this.normalize(keys);
+		}
+		static isTyping(event) {
+			for (const target of event.composedPath?.() ?? [event.target]) {
+				if (!(target instanceof HTMLElement)) continue;
+				if (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return true;
+				if (scTextRoles.has(target.getAttribute("role") ?? "")) return true;
+			}
+			return false;
+		}
+		static isInPopup(event) {
+			if (scHasOpenDialog(document)) return true;
+			return (event.composedPath?.() ?? [event.target]).some((target) => target instanceof HTMLElement && scPopupRoles.has(target.getAttribute("role") ?? ""));
+		}
+	}
+
+	// setWindowTitle: updates the title bar element and restores on unload.
+	const titleBarSelector = "div[class^='_mainContainer'] > div[class^='_bar'] > div[class^='_title']";
+	const setWindowTitle = (unloadsSet, html) => {
+		const el = document.querySelector(titleBarSelector);
+		const prev = el?.isConnected ? el.innerHTML : undefined;
+		if (el?.isConnected) el.innerHTML = String(html);
+		const unload = () => {
+			unloadsSet?.delete?.(unload);
+			if (el?.isConnected && prev !== undefined) el.innerHTML = prev;
+		};
+		unloadsSet?.add?.(unload);
+		return unload;
+	};
+
+	// getRouter / matchRoutes: reads React Router fiber when present, otherwise
+	// exposes a live DataRouter adapter backed by Tidalfast's redux router slice.
+	const defaultRoutes = [
+		{ id: "home", path: "/" },
+		{ id: "explore", path: "/explore" },
+		{ id: "search", path: "/search" },
+		{ id: "album", path: "/album/:id" },
+		{ id: "artist", path: "/artist/:id" },
+		{ id: "playlist", path: "/playlist/:id" },
+		{ id: "mix", path: "/mix/:id" },
+		{ id: "track", path: "/track/:id" },
+		{ id: "video", path: "/video/:id" },
+		{ id: "my-collection", path: "/my-collection/*" },
+		{ id: "not-found", path: "/not-found" },
+	];
+	const routerAdapter = {
+		routes: defaultRoutes,
+		branches: defaultRoutes.map((route) => ({ path: route.path, routesMeta: [{ route }] })),
+		get state() {
+			const r = reduxStore.getState().router ?? {};
+			return {
+				location: { pathname: r.currentPath ?? "/", search: r.currentSearch ?? r.search ?? "" },
+				navigation: { state: "idle" },
+			};
+		},
+		async navigate(to) {
+			const url = new URL(String(to), "https://desktop.tidal.com");
+			actions["router/PUSH"]({ pathname: url.pathname, search: url.search });
+		},
+		async revalidate() {},
+		subscribe(listener) {
+			let last = `${this.state.location.pathname}${this.state.location.search}`;
+			const unsub = reduxStore.subscribe(() => {
+				const cur = `${this.state.location.pathname}${this.state.location.search}`;
+				if (cur !== last) {
+					last = cur;
+					listener(this.state);
+				}
+			});
+			return unsub;
+		},
+	};
+	const getRouter = () => {
+		for (const element of document.querySelectorAll("body > *, body > * > *")) {
+			const containerKey = Object.keys(element).find((key) => key.startsWith("__reactContainer$"));
+			if (containerKey === undefined) continue;
+			const stack = [element[containerKey]];
+			for (let visited = 0; stack.length !== 0 && visited < 10000; visited++) {
+				const fiber = stack.pop();
+				const candidate = fiber?.memoizedProps?.router;
+				if (typeof candidate?.navigate === "function" && typeof candidate.revalidate === "function" && Array.isArray(candidate.branches)) return candidate;
+				if (fiber?.sibling) stack.push(fiber.sibling);
+				if (fiber?.child) stack.push(fiber.child);
+			}
+		}
+		return routerAdapter;
+	};
+	const matchRoutePattern = (patternPath, pathname) => {
+		const pSegs = String(patternPath).replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+		const uSegs = String(pathname).replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+		const params = {};
+		for (let i = 0; i < pSegs.length; i++) {
+			const seg = pSegs[i];
+			if (seg === "*") {
+				params["*"] = uSegs.slice(i).join("/");
+				return { params };
+			}
+			if (i >= uSegs.length) return null;
+			if (seg.startsWith(":")) params[seg.slice(1)] = decodeURIComponent(uSegs[i]);
+			else if (seg.toLowerCase() !== uSegs[i].toLowerCase()) return null;
+		}
+		return pSegs.length === uSegs.length ? { params } : null;
+	};
+	const matchRoutes = (router, pathname) => {
+		if (!router || !Array.isArray(router.branches)) return undefined;
+		const isMatchPath = (_, value) => typeof value === "function" && /\{path:\w+,caseSensitive:/.test(String(value));
+		const matchPath = core.findModuleProperty?.(isMatchPath)?.value;
+		for (const branch of router.branches) {
+			const match = matchPath ? matchPath({ path: branch.path, caseSensitive: false, end: true }, pathname) : matchRoutePattern(branch.path, pathname);
+			if (match !== null) return { path: branch.path, routes: branch.routesMeta.map((meta) => meta.route), params: match.params };
+		}
+		return undefined;
+	};
+
+	// AudioCache & OfflineCache (delegate to @luna/lib.native)
+	const nativeLib = () => core.modules["@luna/lib.native"];
+	class AudioCache {
+		static _storage = core.ReactiveStore.getPluginStorage("@luna/lib.AudioCache", { limitBytes: 0 });
+		static async url(trackId) {
+			const info = await lib.getPlaybackInfo(trackId, reduxStore.getState().settings?.quality?.streaming).catch(() => undefined);
+			if (info?.manifestMimeType === "application/vnd.tidal.bts") return info.manifest?.urls?.[0];
+			return undefined;
+		}
+		static async status(trackId) {
+			const url = await this.url(trackId);
+			return url !== undefined ? nativeLib().audioCacheStatus(url) : undefined;
+		}
+		static async prefetch(trackId) {
+			const url = await this.url(trackId);
+			if (url !== undefined) await nativeLib().audioCacheHover(url);
+		}
+		static stats() {
+			return nativeLib().audioCacheStats();
+		}
+		static async setLimit(bytes) {
+			(await this._storage).limitBytes = bytes;
+			return nativeLib().audioCacheSetLimit(bytes || undefined);
+		}
+		static openFolder() {
+			return nativeLib().audioCacheOpenFolder();
+		}
+	}
+	class OfflineCache {
+		static _storage = core.ReactiveStore.getPluginStorage("@luna/lib.OfflineCache", { limitBytes: 0 });
+		static stats() {
+			return nativeLib().offlineCacheStats();
+		}
+		static async setLimit(bytes) {
+			(await this._storage).limitBytes = bytes;
+			return nativeLib().offlineCacheSetLimit(bytes || undefined);
+		}
+		static openFolder() {
+			return nativeLib().offlineCacheOpenFolder();
+		}
+	}
+
 	const lib = {
 		unloads,
 		parseDasha,
+		parseDashManifest,
 		libTrace,
 		errSignal,
 		redux,
 		ipcRenderer,
 		Album,
 		Artist,
+		AudioCache,
 		ContentBase,
 		ContextMenu,
+		GitUrl,
+		ImageOverrides,
 		MediaItem,
 		MediaItems,
+		OfflineCache,
 		Playlist,
 		PlayState,
 		Quality,
+		Shortcut,
 		StyleTag,
 		Tidal,
 		TidalApi,
+		brainzJson,
+		getRouter,
+		getVideoPlaybackInfo,
+		listenerError,
+		matchRoutes,
 		observe,
 		observePromise,
 		safeTimeout,
@@ -1848,6 +2862,10 @@
 		parseDate,
 		getCredentials,
 		getPlaybackInfo: async (id, q) => hostGet("host.playback_info", { id: String(id), quality: q ?? null }),
+		setWindowTitle,
+		shortHash,
+		trackTableProps,
+		trackTableRows,
 		// Luna saves a text through the browser's download; here the user
 		// picks the file in a save dialog (cancelling saves nothing).
 		downloadObject: (content, filename, type) => {

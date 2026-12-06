@@ -488,6 +488,10 @@ pub trait LunaHost: Send + Sync + 'static {
     fn playback_info(&self, _id: &str, _quality: Option<&str>) -> Option<Value> {
         None
     }
+    /// Playback info for a video (no stream URLs need be included). May block.
+    fn video_playback_info(&self, _id: &str, _quality: Option<&str>) -> Option<Value> {
+        None
+    }
 
     /// A toast from a plugin (`trace.msg.*`, `alert`, notifications).
     fn notify(&self, _plugin: Option<&str>, _level: NotifyLevel, _message: &str) {}

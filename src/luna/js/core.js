@@ -1824,6 +1824,65 @@
 			};
 			return L.node.audioStream(plugin, source, opts);
 		},
+		// TidaLuna 1.25.0-beta native audio & offline cache APIs. Tidalfast's
+		// native Rust engine streams and caches audio/API data directly; these
+		// expose the full @luna/lib.native surface and settings cleanly.
+		...(() => {
+			let audioUserLimit;
+			let offlineUserLimit;
+			const audioDefaultLimit = 128 * 1024 ** 3;
+			const offlineDefaultLimit = 1024 ** 3;
+			const cacheBase = () => {
+				try {
+					return L.node?.userDataDir?.() ?? "";
+				} catch {
+					return "";
+				}
+			};
+			return {
+				audioCacheUrl: async () => undefined,
+				audioCacheWindow: async () => {},
+				audioCacheHover: async () => {},
+				audioCacheWaitFilled: async () => undefined,
+				audioCachePersist: async () => {},
+				audioCacheStatus: async () => ({ size: undefined, held: 0, complete: false }),
+				audioCacheStats: async () => ({
+					path: cacheBase(),
+					usage: 0,
+					limit: audioUserLimit ?? audioDefaultLimit,
+					userLimit: audioUserLimit,
+					files: 0,
+					servedBytes: 0,
+					fetchedBytes: 0,
+					fetching: [],
+				}),
+				audioCacheSetLimit: async (...args) => {
+					const [bytes] = args;
+					audioUserLimit = typeof bytes === "number" && bytes > 0 ? bytes : undefined;
+				},
+				audioCacheOpenFolder: async () => {
+					const dir = cacheBase();
+					if (dir) callOp("open_url", { url: dir });
+					return "";
+				},
+				offlineCacheStats: async () => ({
+					path: cacheBase(),
+					usage: 0,
+					limit: offlineUserLimit ?? offlineDefaultLimit,
+					userLimit: offlineUserLimit,
+					files: 0,
+				}),
+				offlineCacheSetLimit: async (...args) => {
+					const [bytes] = args;
+					offlineUserLimit = typeof bytes === "number" && bytes > 0 ? bytes : undefined;
+				},
+				offlineCacheOpenFolder: async () => {
+					const dir = cacheBase();
+					if (dir) callOp("open_url", { url: dir });
+					return "";
+				},
+			};
+		})(),
 	};
 	nativeExports["@luna/lib.native"] = libNative;
 	// The native file name is the plugin's source path, which is not always
@@ -1936,6 +1995,51 @@
 				return r.text();
 			});
 		}
+		static normalizeStoreUrl(url) {
+			const s = String(url ?? "");
+			return s.endsWith("/store.json") ? s.slice(0, -11) : s;
+		}
+		static storePluginUrl(storeUrl, entry) {
+			const base = String(storeUrl ?? "");
+			const item = String(entry ?? "");
+			return `${base}/${base === "http://127.0.0.1:3000" ? item : item.replaceAll(" ", ".")}`;
+		}
+		static fromStack(stack) {
+			if (typeof stack !== "string") return undefined;
+			const plugins = Object.values(LunaPlugin.plugins).filter((p) => !LunaPlugin.corePlugins.has(p.name) && (p.url?.length > 0 || p.name?.length > 0));
+			for (const frame of stack.split("\n")) {
+				const byUrl = plugins.find((p) => p.url && frame.includes(`${p.url}.mjs`));
+				if (byUrl !== undefined) return byUrl;
+				const m = /plugin:([^@\s:()]+)@\d+/.exec(frame);
+				if (m) {
+					const byName = plugins.find((p) => p.name === m[1]);
+					if (byName !== undefined) return byName;
+				}
+			}
+			return undefined;
+		}
+		static async reloadAll() {
+			const plugins = Object.values(LunaPlugin.plugins).filter((p) => p.installed && p.enabled && !LunaPlugin.corePlugins.has(p.name));
+			const failed = [];
+			const dependants = [];
+			for (const plugin of plugins) {
+				if (plugins.some((other) => other !== plugin && other.dependants.has(plugin))) {
+					dependants.push(plugin);
+					continue;
+				}
+				try {
+					await plugin.reload();
+				} catch {
+					failed.push(plugin);
+				}
+			}
+			for (const plugin of failed) {
+				for (const dep of dependants) {
+					if (plugin.dependants.has(dep) && !failed.includes(dep)) failed.push(dep);
+				}
+			}
+			return failed;
+		}
 		static async fromName(name) {
 			return this.getByName(name);
 		}
@@ -1977,6 +2081,7 @@
 			this.loading = new Signal(false);
 			this.fetching = new Signal(false);
 			this.loadError = new Signal(undefined);
+			this.pendingUpdate = new Signal(undefined);
 			this._liveReload = new Signal(store.liveReload, (on) => {
 				(this.store.liveReload = on) ? this.startReloadLoop() : this.stopReloadLoop();
 			});
@@ -2039,6 +2144,23 @@
 		}
 		async reload() {
 			this.control("reload");
+		}
+		setLoadError(message) {
+			this.loadError._ = message;
+			if (this.installed && modules[this.name] !== undefined) status(this.name, "message", { error: message === undefined ? null : String(message) });
+		}
+		async acceptUpdate(update = this.pendingUpdate._, beforeLoad) {
+			if (update?.code === undefined) return;
+			this.trace.msg.log(`Updating ${this.name} ${this.package?.version ?? ""} -> ${update.version ?? ""}`);
+			const release = await this.loadSemaphore.obtain();
+			try {
+				if (typeof beforeLoad === "function") await beforeLoad();
+				this.package = update;
+				if (this.pendingUpdate._?.hash === update.hash) this.pendingUpdate._ = undefined;
+				if (this.enabled && this.installed) this.control("reload");
+			} finally {
+				release();
+			}
 		}
 		// Asks the user (a dialog over the app that names the plugin that
 		// asks, the plugin and its address); the app installs it itself when
@@ -2161,8 +2283,35 @@
 				}),
 			);
 		}
+		async obtainFirst() {
+			let released = false;
+			const release = () => {
+				if (released) return;
+				released = true;
+				this.avalibleSlots++;
+				this._queue.shift()?.();
+			};
+			if (this.avalibleSlots > 0) {
+				this.avalibleSlots--;
+				return release;
+			}
+			return new Promise((resolve) =>
+				this._queue.unshift(() => {
+					this.avalibleSlots--;
+					resolve(release);
+				}),
+			);
+		}
 		async with(f) {
 			const release = await this.obtain();
+			try {
+				return await f();
+			} finally {
+				release();
+			}
+		}
+		async withFirst(f) {
+			const release = await this.obtainFirst();
 			try {
 				return await f();
 			} finally {
@@ -2456,6 +2605,261 @@
 		}
 	};
 
+	// ---------------------------------------------------------------- cspReports & requestCache (TidaLuna 1.25.0-beta)
+	const cspTrace = coreTrace.withSource(".CSP").trace;
+	const cspReports = new Map();
+	const cspReportsDropped = { count: 0 };
+	const MAX_CSP_REPORTS = 500;
+	const cspOriginOf = (uri) => {
+		try {
+			const u = new URL(uri);
+			return u.origin !== "null" ? u.origin : u.protocol.slice(0, -1);
+		} catch {
+			return uri || "unknown";
+		}
+	};
+	L.onCspViolation = (event) => {
+		if (event?.disposition !== "report") return;
+		const blocked = cspOriginOf(event.blockedURI);
+		const sourceFile = cspOriginOf(event.sourceFile);
+		const key = `${event.effectiveDirective} ${blocked} ${sourceFile}`;
+		const existing = cspReports.get(key);
+		if (existing !== undefined) {
+			existing.count++;
+			return;
+		}
+		if (cspReports.size >= MAX_CSP_REPORTS) {
+			if (cspReportsDropped.count++ === 0) cspTrace.warn(`CSP report-only: over ${MAX_CSP_REPORTS} distinct reports, not logging more`);
+			return;
+		}
+		cspReports.set(key, { directive: event.effectiveDirective, blocked, sourceFile, count: 1 });
+		cspTrace.log(`CSP report-only: ${event.effectiveDirective} ${blocked} (from ${sourceFile})`);
+	};
+
+	const rcApiHosts = new Set(["api.tidal.com", "desktop.tidal.com"]);
+	const rcPathOf = (url) => `${rcApiHosts.has(url.hostname) && /^\/v[12]\//.test(url.pathname) ? "tidal-v1" : url.host}${url.pathname}`;
+	const rcKeyOf = (url) => {
+		const search = new URLSearchParams(url.search);
+		search.sort();
+		return `${rcPathOf(url)}?${search}`;
+	};
+	// Permission-gated endpoints (OpenAPI, stream/playbackinfo, or explicit
+	// Authorization headers) isolate cache entries per plugin so one plugin can
+	// never read an answer gated on another plugin's permission.
+	const rcScopedKey = (url, owner, headers) => {
+		const base = rcKeyOf(url);
+		const gated =
+			url.hostname === "openapi.tidal.com" ||
+			/(?:playbackinfo|urlpostpaywall|streamurl|offlineurl)/i.test(url.pathname) ||
+			(headers && (typeof headers.has === "function" ? headers.has("authorization") : Object.keys(headers).some((k) => k.toLowerCase() === "authorization")));
+		return gated && owner ? `${owner}\0${base}` : base;
+	};
+	const rcRules = new Set();
+	const rcEntries = new Map();
+	const rcPending = new Map();
+	const rcChangeListeners = new Set();
+	const rcFetching = new Set();
+	const RC_REVALIDATE_MS = 60_000;
+	const RC_MAX_ENTRIES = 10_000;
+	const rcStats = { served: 0, fetched: 0 };
+	const rcMaxAgeOf = (href) => {
+		let maxAge = Infinity;
+		for (const rule of rcRules) if (rule.maxAgeMs !== undefined && rule.pattern.test(href)) maxAge = Math.min(maxAge, rule.maxAgeMs);
+		return maxAge;
+	};
+	const rcParse = (raw) => {
+		if (raw.status >= 200 && raw.status < 300) return JSON.parse(raw.body);
+		if (!raw.headers.has("x-luna-offline-miss") && (raw.status === 403 || raw.status === 404)) return undefined;
+		throw new Error(`${raw.status} ${raw.statusText}`);
+	};
+	const rcDrop = (key, entry) => rcEntries.get(key) === entry && rcEntries.delete(key);
+	const rcValueOf = (key, entry) => {
+		if (entry.value === undefined) {
+			entry.value = entry.raw.then(rcParse);
+			entry.value.catch(() => rcDrop(key, entry));
+		}
+		return entry.value;
+	};
+	const rcStore = (url, key, value, raw, owner) => {
+		const entry = { value, raw, time: Date.now() };
+		(raw ?? value).catch(() => rcDrop(key, entry));
+		rcEntries.delete(key);
+		rcEntries.set(key, entry);
+		if (rcEntries.size > RC_MAX_ENTRIES) rcEntries.delete(rcEntries.keys().next().value);
+		const aliasRules = [];
+		for (const rule of rcRules) if (rule.extraUrls !== undefined && rule.pattern.test(url.href)) aliasRules.push(rule);
+		if (aliasRules.length === 0) return entry;
+		const resolving = rcValueOf(key, entry);
+		rcPending.set(resolving, rcPathOf(url));
+		resolving
+			.then(
+				(resolved) => {
+					for (const rule of aliasRules) {
+						for (const extra of rule.extraUrls(url, resolved)) {
+							const extraUrl = new URL(extra);
+							const extraKey = rcScopedKey(extraUrl, owner);
+							if (!rcEntries.has(extraKey)) rcEntries.set(extraKey, entry);
+						}
+					}
+				},
+				() => {},
+			)
+			.finally(() => rcPending.delete(resolving));
+		return entry;
+	};
+	const rcReadRaw = async (res) => {
+		const clone = res.clone();
+		return { status: res.status, statusText: res.statusText, headers: res.headers, etag: res.headers.get("etag"), body: await clone.text() };
+	};
+	const rcSortedKeys = (_, v) => {
+		if (v === null || typeof v !== "object" || Array.isArray(v)) return v;
+		const out = {};
+		for (const k of Object.keys(v).sort()) out[k] = v[k];
+		return out;
+	};
+	const rcSameJson = (a, b) => {
+		try {
+			return JSON.stringify(JSON.parse(a), rcSortedKeys) === JSON.stringify(JSON.parse(b), rcSortedKeys);
+		} catch {
+			return false;
+		}
+	};
+	const rcSameResponse = (a, b) => a.status === b.status && ((a.etag !== null && a.etag === b.etag) || a.body === b.body || rcSameJson(a.body, b.body));
+	const rcIdLike = /^(?=.*\d)[\w-]{3,}$/;
+	const rcInvalidate = (url) => {
+		const ids = [];
+		for (const part of url.pathname.split("/")) if (rcIdLike.test(part)) ids.push(part);
+		for (const value of url.searchParams.values()) for (const part of value.split(",")) if (rcIdLike.test(part)) ids.push(part);
+		if (ids.length === 0) return;
+		for (const key of [...rcEntries.keys()]) {
+			for (const id of ids) {
+				if (!key.includes(id)) continue;
+				rcEntries.delete(key);
+				break;
+			}
+		}
+	};
+	const requestCache = {
+		register(unloads, rule) {
+			rcRules.add(rule);
+			unloads?.add(() => rcRules.delete(rule));
+		},
+		onChange(unloads, listener) {
+			rcChangeListeners.add(listener);
+			unloads?.add(() => rcChangeListeners.delete(listener));
+		},
+		clear() {
+			rcEntries.clear();
+		},
+		stats() {
+			return { entries: rcEntries.size, ...rcStats };
+		},
+		get(url, fetcher) {
+			const owner = L.pluginFromStack() ?? L.running ?? null;
+			const parsed = new URL(url);
+			const key = rcScopedKey(parsed, owner);
+			const entry = rcEntries.get(key);
+			if (entry !== undefined && Date.now() - entry.time <= rcMaxAgeOf(parsed.href)) {
+				return rcValueOf(key, entry).catch(() => requestCache.get(url, fetcher));
+			}
+			const path = rcPathOf(parsed);
+			const samePath = [];
+			rcPending.forEach((pendingPath, val) => pendingPath === path && samePath.push(val));
+			if (samePath.length !== 0) return Promise.allSettled(samePath).then(() => requestCache.get(url, fetcher));
+			const value = Promise.resolve()
+				.then(() => (rcFetching.add(key), fetcher()))
+				.finally(() => rcFetching.delete(key));
+			return rcStore(parsed, key, value, undefined, owner).value;
+		},
+	};
+	L.setFetchHook?.((explicitOwner, input, init, rawFetch) => {
+		if (rcRules.size === 0) return rawFetch(input, init);
+		try {
+			const url = new URL(input instanceof Request ? input.url : String(input), g.location?.href ?? "https://desktop.tidal.com/");
+			const method = String(init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+			if (method !== "GET") {
+				if (url.hostname !== "tidal.com" && !url.hostname.endsWith(".tidal.com")) return rawFetch(input, init);
+				rcInvalidate(url);
+				const res = rawFetch(input, init);
+				res.finally(() => rcInvalidate(url)).catch(() => {});
+				return res;
+			}
+			const href = url.href;
+			let matched = false;
+			let swr = false;
+			let responder;
+			for (const rule of rcRules) {
+				if (!rule.pattern.test(href)) continue;
+				matched = true;
+				if (rule.swr) swr = true;
+				if (rule.respond !== undefined) responder = rule;
+			}
+			if (!matched) return rawFetch(input, init);
+			const owner = explicitOwner ?? L.pluginFromStack() ?? L.running ?? null;
+			const reqHeaders = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+			const key = rcScopedKey(url, owner, reqHeaders);
+			const fill = () => {
+				rcStats.fetched++;
+				const res = rawFetch(input, init);
+				try {
+					rcStore(url, key, undefined, res.then(rcReadRaw), owner);
+				} catch {}
+				return res;
+			};
+			if (responder !== undefined && !rcFetching.has(key)) {
+				const entry = rcEntries.get(key);
+				if (entry === undefined || Date.now() - entry.time > rcMaxAgeOf(href)) return fill();
+				return rcValueOf(key, entry).then(
+					(value) => {
+						if (value === undefined) return fill();
+						rcStats.served++;
+						const res = new Response(JSON.stringify(responder.respond(value, reqHeaders)), { headers: { "content-type": "application/json" } });
+						Object.defineProperty(res, "url", { value: href });
+						return res;
+					},
+					() => fill(),
+				);
+			}
+			if (swr) {
+				const cacheMode = init?.cache ?? (input instanceof Request ? input.cache : "default");
+				if (cacheMode !== "no-store" && cacheMode !== "no-cache" && cacheMode !== "reload") {
+					const entry = rcEntries.get(key);
+					if (entry?.raw !== undefined && Date.now() - entry.time <= rcMaxAgeOf(href)) {
+						if (Date.now() - entry.time > RC_REVALIDATE_MS && !entry.revalidating) {
+							entry.revalidating = true;
+							const req = new Request(input, { ...init, signal: null });
+							rawFetch(req)
+								.then(rcReadRaw)
+								.then(async (raw) => {
+									if (rcEntries.get(key) !== entry || raw.headers.has("x-luna-offline-miss")) return;
+									const old = await entry.raw;
+									if (raw.status === 304 || rcSameResponse(old, raw)) return void (entry.time = Date.now());
+									if (raw.status !== 200) return void rcEntries.delete(key);
+									rcStore(url, key, undefined, Promise.resolve(raw), owner);
+									for (const listener of rcChangeListeners) listener(href);
+								})
+								.catch(() => rcDrop(key, entry))
+								.finally(() => delete entry.revalidating);
+						}
+						rcEntries.delete(key);
+						rcEntries.set(key, entry);
+						return entry.raw.then((raw) => {
+							if (raw.status !== 200) return fill();
+							rcStats.served++;
+							const res = new Response(raw.body, { status: raw.status, statusText: raw.statusText, headers: raw.headers });
+							Object.defineProperty(res, "url", { value: href });
+							return res;
+						}, fill);
+					}
+				}
+				return fill();
+			}
+			return rcEntries.has(key) ? rawFetch(input, init) : fill();
+		} catch {
+			return rawFetch(input, init);
+		}
+	});
+
 	const core = {
 		modules,
 		LunaPlugin,
@@ -2463,6 +2867,9 @@
 		Tracer,
 		Messager,
 		Signal,
+		cspReports,
+		cspReportsDropped,
+		requestCache,
 		ftch: {
 			json: (...a) =>
 				fetch(...a).then((r) => {
@@ -2544,6 +2951,12 @@
 	};
 	modules["@luna/dev"] = L.guardModule("@luna/dev", devModule);
 
+	L.core = core;
+	L.Signal = Signal;
+	L.Tracer = Tracer;
+	L.unloadSet = unloadSet;
+	L.Semaphore = Semaphore;
+	L.initUi?.();
 	modules["oby"] = oby;
 	modules["react"] = L.react.React;
 	modules["react/jsx-runtime"] = L.react.jsxRuntime;
@@ -2560,9 +2973,4 @@
 		const name = k === "native" ? "@luna/lib.native" : `@luna/${k}`;
 		Object.defineProperty(g.luna, k, { get: () => modules[name], enumerable: true });
 	}
-	L.core = core;
-	L.Signal = Signal;
-	L.Tracer = Tracer;
-	L.unloadSet = unloadSet;
-	L.Semaphore = Semaphore;
 })();

@@ -555,6 +555,8 @@ fn paint_cover_url(
         filter,
         held,
     } = cover;
+    let overridden = crate::ui::plugin_dom::image_override(url);
+    let url = overridden.as_deref().unwrap_or(url);
     if let Some(art) = art {
         art.touch(url);
     }

@@ -1418,6 +1418,7 @@ impl OverlayPatch {
                 active,
                 keys_first,
                 measure,
+                image_overrides,
             );
         }
         for key in &self.hosts_removed {
@@ -3456,6 +3457,9 @@ fn op_async_run(
         }
         "host.playback_info" => Ok(host
             .playback_info(id, a.get("quality").and_then(Value::as_str))
+            .unwrap_or(Value::Null)),
+        "host.video_playback_info" => Ok(host
+            .video_playback_info(id, a.get("quality").and_then(Value::as_str))
             .unwrap_or(Value::Null)),
         other => Err(format!("Unknown operation {other}")),
     }

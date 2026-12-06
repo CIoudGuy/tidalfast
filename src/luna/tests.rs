@@ -39,6 +39,8 @@ mod devmode_tests;
 mod dom_tests;
 #[path = "import_tests.rs"]
 mod import_tests;
+#[path = "luna_125_tests.rs"]
+mod luna_125_tests;
 #[path = "parity_tests.rs"]
 mod parity_tests;
 #[path = "picked_path_tests.rs"]

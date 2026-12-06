@@ -326,7 +326,7 @@ R.done = true;
     assert_eq!(r["arity"], "4,0,1", "{r}");
     assert_eq!(
         r["native"],
-        "FetchProgress:0,clipboardWriteText:0,fetchMediaItemStream:0,needsElevation:0,openExternal:0,pkg:0,relaunch:0,runElevatedInstall:0,sendToRender:0,showErrorBox:0,showMessageBox:0,showOpenDialog:0,showSaveDialog:0,update:0",
+        "FetchProgress:0,audioCacheHover:0,audioCacheOpenFolder:0,audioCachePersist:0,audioCacheSetLimit:0,audioCacheStats:0,audioCacheStatus:0,audioCacheUrl:0,audioCacheWaitFilled:0,audioCacheWindow:0,clipboardWriteText:0,fetchMediaItemStream:0,needsElevation:0,offlineCacheOpenFolder:0,offlineCacheSetLimit:0,offlineCacheStats:0,openExternal:0,pkg:0,relaunch:0,runElevatedInstall:0,sendToRender:0,showErrorBox:0,showMessageBox:0,showOpenDialog:0,showSaveDialog:0,update:0",
         "{r}"
     );
     assert_eq!(r["pkg"], "luna", "{r}");

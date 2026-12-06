@@ -450,16 +450,20 @@ try { trace.err.withContext("ctx").throw(new Error("boom")); } catch (e) { R.cau
 try { trace.err.throw("bad", { a: 1 }); } catch (e) { R.thrown = e.message; }
 trace.msg.warn("note", { b: [2] });
 // interceptActionResp: calls for one response type take turns; a failure
-// type resolves with the failure's payload (as Luna's code does). TIDAL
-// answers (the test plays TIDAL).
-const { interceptActionResp } = lib.redux;
+// type rejects with ReduxActionError carrying actionType and payload (TidaLuna 1.25).
+const { interceptActionResp, ReduxActionError } = lib.redux;
 const SUCCESS = "content/LOAD_SINGLE_MEDIA_ITEM_SUCCESS", FAIL = "content/LOAD_SINGLE_MEDIA_ITEM_FAIL";
 const both = Promise.all([interceptActionResp(() => {}, null, [SUCCESS], []), interceptActionResp(() => {}, null, [SUCCESS], [])]);
 R.ready = true;
 R.concurrent = JSON.stringify((await both).map((p) => p.n));
 const failing = interceptActionResp(() => {}, null, [SUCCESS], [FAIL]);
 R.ready2 = true;
-R.failure = JSON.stringify(await failing);
+try {
+	await failing;
+	R.failure = "resolved";
+} catch (err) {
+	R.failure = JSON.stringify({ isErr: err instanceof ReduxActionError, name: err?.name, actionType: err?.actionType, payload: err?.payload });
+}
 // ftch rejects as Luna's helper does; the global require has Luna's cache.
 await check("ftch", () => core.ftch.json("https://x.test/nothing"));
 R.requireCache = globalThis.require.cache === core.modules;
@@ -528,7 +532,11 @@ R.done = true;
         "{r}"
     );
     assert_eq!(r["concurrent"], "[1,2]", "{r}");
-    assert_eq!(r["failure"], "{\"n\":3}", "{r}");
+    assert_eq!(
+        r["failure"],
+        "{\"isErr\":true,\"name\":\"ReduxActionError\",\"actionType\":\"content/LOAD_SINGLE_MEDIA_ITEM_FAIL\",\"payload\":{\"n\":3}}",
+        "{r}"
+    );
     assert_eq!(r["proto"], "inst.foo", "{r}");
     assert_eq!(r["byName"], true, "{r}");
     assert_eq!(r["dep"], "Cannot add dependancy to non plugin!", "{r}");

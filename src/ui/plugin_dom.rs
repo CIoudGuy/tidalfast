@@ -6550,6 +6550,45 @@ pub fn overlay() -> Option<Arc<DomOverlay>> {
     (o.version != 0).then_some(o)
 }
 
+/// A plugin's `ImageOverrides` replacement for a TIDAL artwork URL
+/// (`https://resources.tidal.com/images/<8/4/4/4/12>/...`), if active.
+pub fn image_override(url: &str) -> Option<String> {
+    let overlay = overlay()?;
+    if overlay.image_overrides.is_empty() {
+        return None;
+    }
+    let rest = url
+        .strip_prefix("https://resources.tidal.com/images/")
+        .or_else(|| url.strip_prefix("http://resources.tidal.com/images/"))?;
+    let mut parts = rest.split('/');
+    let (a, b, c, d, e) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    );
+    if !(a.len() == 8
+        && b.len() == 4
+        && c.len() == 4
+        && d.len() == 4
+        && e.len() == 12
+        && [a, b, c, d, e]
+            .iter()
+            .all(|s| s.bytes().all(|ch| ch.is_ascii_hexdigit())))
+    {
+        return None;
+    }
+    let uuid = format!("{a}-{b}-{c}-{d}-{e}").to_ascii_lowercase();
+    overlay
+        .image_overrides
+        .get(&uuid)
+        .filter(|u| {
+            u.starts_with("https://") || u.starts_with("http://") || u.starts_with("data:image/")
+        })
+        .cloned()
+}
+
 pub(crate) fn viewport() -> [f32; 2] {
     if let Some(v) = in_page(|p| p.viewport) {
         return v;

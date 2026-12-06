@@ -42,7 +42,7 @@ mod security_tests;
 /// Records every outbound request; `fake.test` is answered by the host,
 /// `deny.test` and private TCP addresses are refused.
 #[derive(Default)]
-struct CompatHost {
+pub(super) struct CompatHost {
     requests: Mutex<Vec<(Option<String>, NetRequest)>>,
     commands: Mutex<Vec<HostCommand>>,
 }
@@ -89,7 +89,7 @@ const check = (key, p) => Promise.resolve().then(p).then((v) => (R[key] = v), (e
 
 /// Installs `body` as plugin `name`, waits until it sets `R.done`, returns
 /// the results object, the running Luna and the host.
-fn run(name: &str, body: &str) -> (Value, Luna, Arc<CompatHost>, std::path::PathBuf) {
+pub(super) fn run(name: &str, body: &str) -> (Value, Luna, Arc<CompatHost>, std::path::PathBuf) {
     run_with(name, body, None)
 }
 
@@ -748,8 +748,10 @@ surface["#instances"] = {
 	"@luna/core LunaPlugin": own(luna.core.LunaPlugin.getByName("Compat")),
 	"@luna/core ReactiveStore": own(luna.core.ReactiveStore.getStore("Compat.surface")),
 	"@luna/lib Album": own(new lib.Album(1, { title: "a" })),
+	"@luna/lib GitUrl": own(lib.GitUrl.from("https://github.com/Inrixia/TidaLuna")),
 	"@luna/lib MediaItem": own(new lib.MediaItem(1, { id: 1, title: "t" }, "track")),
 	"@luna/lib Playlist": own(new lib.Playlist("p", { title: "p" })),
+	"@luna/lib Shortcut": own(lib.Shortcut.register(unloads, { id: "Compat.surface", keys: "Ctrl+K", action: () => false })),
 	"@luna/lib StyleTag": own(new lib.StyleTag("Compat.surface", unloads, "")),
 	"@luna/ui Page": own(ui.Page.register("Compat.surface", unloads)),
 };

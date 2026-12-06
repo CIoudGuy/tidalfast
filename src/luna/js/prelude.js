@@ -1292,12 +1292,17 @@
 		}
 		return new Response(lunaInternal.b64dec(res.body), { status: res.status, statusText: res.statusText, headers: res.headers, url: res.url, [internalResponse]: "basic" });
 	};
-	const shimFetch = (input, ...rest) => fetchFor(undefined, input, rest[0]);
+	let fetchHook = null;
+	const baseFetch = (owner, input, init) => (fetchHook ? fetchHook(owner, input, init, (i, o) => fetchFor(owner, i, o)) : fetchFor(owner, input, init));
+	const shimFetch = (input, ...rest) => baseFetch(undefined, input, rest[0]);
 	g.fetch = shimFetch;
+	lunaInternal.setFetchHook = (fn) => {
+		fetchHook = fn;
+	};
 	// The library's fetch for `owner`, through a `fetch` a plugin put in
 	// place of the global one if there is one (as TidaLuna's library calls
 	// the global), which then names its own plugin.
-	lunaInternal.fetchAs = (owner, input, init) => (g.fetch === shimFetch ? fetchFor(owner, input, init) : g.fetch(input, init));
+	lunaInternal.fetchAs = (owner, input, init) => (g.fetch === shimFetch ? baseFetch(owner, input, init) : g.fetch(input, init));
 
 	// ---------------------------------------------------------------- web streams (minimal)
 	// Enough for libraries that build on them at load time (undici); not a

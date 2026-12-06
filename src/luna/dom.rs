@@ -598,6 +598,9 @@ pub struct DomOverlay {
     /// it drew them ([`HostTree::node_rects`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub measure: Vec<u64>,
+    /// Active `ImageOverrides` replacements: lowercase TIDAL image UUID -> URL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_overrides: BTreeMap<String, String>,
 }
 
 impl Style {
