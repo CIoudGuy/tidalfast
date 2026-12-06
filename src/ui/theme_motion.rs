@@ -133,6 +133,16 @@ pub fn background_position(
     style: &Style,
     keyframes: &BTreeMap<String, Vec<(f32, Style)>>,
 ) -> Option<Position> {
+    background_position_at(ctx, key, style, keyframes, 0)
+}
+
+pub fn background_position_at(
+    ctx: &egui::Context,
+    key: &str,
+    style: &Style,
+    keyframes: &BTreeMap<String, Vec<(f32, Style)>>,
+    anim_gen: u64,
+) -> Option<Position> {
     let own = style
         .background_position
         .as_deref()
@@ -144,6 +154,7 @@ pub fn background_position(
         key,
         style,
         keyframes,
+        anim_gen,
         |dur| ((dur * 10.0) as u64).clamp(33, 250),
         |frames, a, p| {
             let axis = |pick: fn(Position) -> f32| {
@@ -179,12 +190,25 @@ pub fn angle(
     name: &str,
     initial: f32,
 ) -> Option<f32> {
+    angle_at(ctx, key, style, keyframes, name, initial, 0)
+}
+
+pub fn angle_at(
+    ctx: &egui::Context,
+    key: &str,
+    style: &Style,
+    keyframes: &BTreeMap<String, Vec<(f32, Style)>>,
+    name: &str,
+    initial: f32,
+    anim_gen: u64,
+) -> Option<f32> {
     let mut found = None;
     running(
         ctx,
         key,
         style,
         keyframes,
+        anim_gen,
         |dur| ((dur * 1000.0 / 60.0) as u64).clamp(33, 250),
         |frames, a, p| {
             let frames: Vec<_> = frames
@@ -223,12 +247,24 @@ pub fn scale(
     keyframes: &BTreeMap<String, Vec<(f32, Style)>>,
     own: f32,
 ) -> Option<f32> {
+    scale_at(ctx, key, style, keyframes, own, 0)
+}
+
+pub fn scale_at(
+    ctx: &egui::Context,
+    key: &str,
+    style: &Style,
+    keyframes: &BTreeMap<String, Vec<(f32, Style)>>,
+    own: f32,
+    anim_gen: u64,
+) -> Option<f32> {
     let mut found = None;
     running(
         ctx,
         key,
         style,
         keyframes,
+        anim_gen,
         |dur| ((dur * 1000.0 / 60.0) as u64).clamp(16, 250),
         |frames, a, p| {
             let property = frames
@@ -327,12 +363,24 @@ pub fn custom_values(
     keyframes: &BTreeMap<String, Vec<(f32, Style)>>,
     vars: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
+    custom_values_at(ctx, key, style, keyframes, vars, 0)
+}
+
+pub fn custom_values_at(
+    ctx: &egui::Context,
+    key: &str,
+    style: &Style,
+    keyframes: &BTreeMap<String, Vec<(f32, Style)>>,
+    vars: &BTreeMap<String, String>,
+    anim_gen: u64,
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     running(
         ctx,
         key,
         style,
         keyframes,
+        anim_gen,
         |dur| ((dur * 20.0) as u64).clamp(33, 250),
         |frames, a, p| {
             let mut names: Vec<&str> = frames
@@ -420,6 +468,7 @@ fn running(
     key: &str,
     style: &Style,
     keyframes: &BTreeMap<String, Vec<(f32, Style)>>,
+    anim_gen: u64,
     interval_ms: impl Fn(f64) -> u64,
     mut use_frames: impl FnMut(&[(f32, Style)], &css_motion::Animation, f32) -> bool,
 ) {
@@ -440,7 +489,13 @@ fn running(
             continue;
         }
         let id = egui::Id::new(("theme-anim", key, a.name.as_str()));
-        let start = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
+        let start = ctx.data_mut(|d| match d.get_temp::<(u64, f64)>(id) {
+            Some((g, t)) if g == anim_gen => t,
+            _ => {
+                d.insert_temp(id, (anim_gen, now));
+                now
+            }
+        });
         let moment = if reduced {
             a.at_rest()
         } else if a.paused {
@@ -855,5 +910,34 @@ mod tests {
             );
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn advancing_anim_gen_resets_host_animation_clock() {
+        let ctx = egui::Context::default();
+        let run_at = |time: f64, anim_gen: u64| {
+            let mut got = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    got = background_position_at(
+                        ui.ctx(),
+                        "tile-item:0",
+                        &style(),
+                        &frames(),
+                        anim_gen,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            got.expect("position")
+        };
+        assert_eq!(run_at(10.0, 0), (0.0, 0.5));
+        assert!((run_at(25.0, 0).0 - 1.0).abs() < 1e-3);
+        // Advancing anim_gen resets the clock to t=0 at time=25.0.
+        assert!((run_at(25.0, 1).0 - 0.0).abs() < 1e-3);
     }
 }

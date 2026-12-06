@@ -662,3 +662,211 @@ R.done = true;
     assert_eq!(r["hasHide"], json!(true), "{r}");
     finish(luna, dir);
 }
+
+#[test]
+fn document_adopted_stylesheets_and_sheet_attrs_invalidate_immediately() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const go = () => {
+	if (!document.querySelector('[data-test="footer-player"]')) return setTimeout(go, 20);
+	const base = document.createElement("style");
+	base.textContent = ".r67base { color: red; }";
+	document.head.append(base);
+	const el = document.createElement("div");
+	el.id = "adp";
+	const un = document.createElement("span");
+	un.className = "unrel67";
+	document.body.append(el, un);
+
+	// Warm indexAt and memo cache
+	R.initColor = getComputedStyle(el).color;
+	getComputedStyle(un).color;
+	let resets0 = D.cascadeResets ?? 0;
+
+	// Bug #1: Document.prototype.adoptedStyleSheets setter
+	const sh = new CSSStyleSheet();
+	sh.replaceSync("#adp { color: rgb(12, 34, 56); }");
+	document.adoptedStyleSheets = [sh];
+	R.adoptedOn = getComputedStyle(el).color;
+	document.adoptedStyleSheets = [];
+	R.adoptedOff = getComputedStyle(el).color;
+	R.adoptedResets = (D.cascadeResets ?? 0) - resets0;
+
+	// Bug #2: <style> media and <link> media/rel/href attrChanged
+	resets0 = D.cascadeResets ?? 0;
+	const st = document.createElement("style");
+	st.setAttribute("media", "not all");
+	st.textContent = "#adp { color: rgb(90, 80, 70); }";
+	document.head.append(st);
+	R.mediaOff = getComputedStyle(el).color;
+	st.setAttribute("media", "screen");
+	R.mediaOn = getComputedStyle(el).color;
+	st.setAttribute("media", "print");
+	R.mediaPrint = getComputedStyle(el).color;
+
+	const lnk = document.createElement("link");
+	lnk.setAttribute("rel", "stylesheet");
+	lnk.setAttribute("href", "https://example.test/a.css");
+	lnk.setAttribute("media", "screen");
+	document.head.append(lnk);
+	const v0 = D.cssVersion();
+	lnk.setAttribute("media", "print");
+	const v1 = D.cssVersion();
+	lnk.setAttribute("href", "https://example.test/b.css");
+	const v2 = D.cssVersion();
+	lnk.setAttribute("rel", "preload");
+	const v3 = D.cssVersion();
+	R.linkCssVers = [v1 > v0, v2 > v1, v3 > v2];
+	R.attrResets = (D.cascadeResets ?? 0) - resets0;
+	R.done = true;
+};
+go();
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 15, |r| r["done"] == json!(true));
+    assert_eq!(r["adoptedOn"], json!("rgb(12, 34, 56)"), "{r}");
+    assert_eq!(r["adoptedOff"], r["initColor"], "{r}");
+    assert_eq!(r["adoptedResets"], json!(0), "{r}");
+    assert_eq!(r["mediaOff"], r["initColor"], "{r}");
+    assert_eq!(r["mediaOn"], json!("rgb(90, 80, 70)"), "{r}");
+    assert_eq!(r["mediaPrint"], r["initColor"], "{r}");
+    assert_eq!(r["linkCssVers"], json!([true, true, true]), "{r}");
+    assert_eq!(r["attrResets"], json!(0), "{r}");
+    finish(luna, dir);
+}
+
+#[test]
+fn character_data_empty_transitions_and_style_text_reset_after_insert_rule() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const go = () => {
+	if (!document.querySelector('[data-test="footer-player"]')) return setTimeout(go, 20);
+	const st = document.createElement("style");
+	st.textContent = ".box67:empty { color: rgb(1, 2, 3); } .a67 { color: rgb(10, 20, 30); }";
+	document.head.append(st);
+
+	const box = document.createElement("div");
+	box.className = "box67";
+	const txt = document.createTextNode("");
+	box.append(txt);
+	const aEl = document.createElement("span");
+	aEl.className = "a67";
+	const bEl = document.createElement("span");
+	bEl.className = "b67";
+	document.body.append(box, aEl, bEl);
+
+	// Warm cascades
+	const emptyInit = getComputedStyle(box).color;
+	getComputedStyle(aEl).color;
+	const bInit = getComputedStyle(bEl).color;
+	const resets0 = D.cascadeResets ?? 0;
+
+	// Bug #4: CharacterData.data transitions "" <-> non-empty
+	txt.data = "hello";
+	const emptyNonEmpty = getComputedStyle(box).color;
+	txt.data = "";
+	const emptyBack = getComputedStyle(box).color;
+	const emptyResets = (D.cascadeResets ?? 0) - resets0;
+
+	// Bug #5: insertRule followed by resetting textContent (via "" or directly)
+	st.sheet.insertRule(".b67 { color: rgb(40, 50, 60); }", st.sheet.cssRules.length);
+	const bInserted = getComputedStyle(bEl).color;
+	// Direct reset to exact original text
+	st.textContent = ".box67:empty { color: rgb(1, 2, 3); } .a67 { color: rgb(10, 20, 30); }";
+	const bAfterDirect = getComputedStyle(bEl).color;
+	// Clear then restore to original text
+	st.sheet.insertRule(".b67 { color: rgb(70, 80, 90); }", st.sheet.cssRules.length);
+	const bInserted2 = getComputedStyle(bEl).color;
+	st.textContent = "";
+	st.textContent = ".box67:empty { color: rgb(1, 2, 3); } .a67 { color: rgb(10, 20, 30); }";
+	const bAfterClearRestore = getComputedStyle(bEl).color;
+
+	R.emptyInit = emptyInit;
+	R.emptyNonEmpty = emptyNonEmpty;
+	R.emptyBack = emptyBack;
+	R.emptyResets = emptyResets;
+	R.bInit = bInit;
+	R.bInserted = bInserted;
+	R.bAfterDirect = bAfterDirect;
+	R.bInserted2 = bInserted2;
+	R.bAfterClearRestore = bAfterClearRestore;
+	R.done = true;
+};
+go();
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 15, |r| r["done"] == json!(true));
+    assert_eq!(r["emptyInit"], json!("rgb(1, 2, 3)"), "{r}");
+    assert_ne!(r["emptyNonEmpty"], json!("rgb(1, 2, 3)"), "{r}");
+    assert_eq!(r["emptyBack"], json!("rgb(1, 2, 3)"), "{r}");
+    assert_eq!(r["emptyResets"], json!(0), "{r}");
+    assert_eq!(r["bInserted"], json!("rgb(40, 50, 60)"), "{r}");
+    assert_eq!(r["bAfterDirect"], r["bInit"], "{r}");
+    assert_eq!(r["bInserted2"], json!("rgb(70, 80, 90)"), "{r}");
+    assert_eq!(r["bAfterClearRestore"], r["bInit"], "{r}");
+    finish(luna, dir);
+}
+
+#[test]
+fn computed_defaults_not_clobbered_and_url_content_trailing_space() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const st = document.createElement("style");
+st.textContent = `
+@keyframes spin67 { from { opacity: 0; } to { opacity: 1; } }
+#x67::before { content: url("a)b.png" ) "label"; }
+`;
+document.head.append(st);
+
+const el = document.createElement("div");
+el.id = "x67";
+el.style.cssText = "font-size: 14px; margin: 10px; animation: spin67 1s linear;";
+document.body.append(el);
+D.flush();
+
+const cs = getComputedStyle(el);
+R.fontSizeAdjust = cs.fontSizeAdjust;
+R.marginTrim = cs.marginTrim;
+R.animationTrigger = cs.animationTrigger;
+R.done = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 15, |r| r["done"] == json!(true));
+    assert_eq!(r["fontSizeAdjust"], json!("none"), "{r}");
+    assert_eq!(r["marginTrim"], json!("none"), "{r}");
+    assert_eq!(r["animationTrigger"], json!("none"), "{r}");
+    let ov = overlay_until(&luna, 15, |o| {
+        o.injected.iter().any(|g| {
+            find_vnode(&g.nodes, &|n| {
+                n.attrs.iter().any(|(k, v)| k == "id" && v == "x67")
+            })
+            .is_some()
+        })
+    });
+    let x = ov
+        .injected
+        .iter()
+        .find_map(|g| {
+            find_vnode(&g.nodes, &|n| {
+                n.attrs.iter().any(|(k, v)| k == "id" && v == "x67")
+            })
+        })
+        .unwrap();
+    let before = x
+        .children
+        .iter()
+        .find(|c| c.tag == "::before")
+        .expect("::before child");
+    assert_eq!(
+        before.children.first().and_then(|c| c.text.as_deref()),
+        Some("label"),
+        "{before:?}"
+    );
+    finish(luna, dir);
+}

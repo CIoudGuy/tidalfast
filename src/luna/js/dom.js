@@ -158,11 +158,19 @@
 		layoutDirty = true;
 		contentDirty();
 	};
+	const SKIP = new Set(["style", "script", "link", "meta", "template", "head", "title", "noscript"]);
 	// A plugin element whose box only the UI knows, not measured yet: one
 	// inside another element, or one floating over the page whose size is
-	// its content's.
+	// its content's. Elements the overlay never turns into VNodes (`_sprite`,
+	// `<svg>` internals, `SKIP`, unassigned children of a shadow host) are
+	// never measured by the UI and must not trigger layout waits.
 	const unmeasured = (el) => {
 		if (el.nodeType !== 1 || el._hostKey !== undefined || el._rect || !el.isConnected || el._pluginRemoved) return false;
+		if (el._sprite || SKIP.has(el.localName)) return false;
+		for (let p = el.parentNode; p instanceof Element; p = p.parentNode) {
+			if (p._sprite || p.localName === "svg" || SKIP.has(p.localName)) return false;
+		}
+		if (el.parentNode?._shadow && !assignedSlotOf(el)) return false;
 		const up = el.parentNode;
 		return (up instanceof Element && up !== html && up !== body && up !== wimp) || floatsUnsized(el);
 	};
@@ -227,12 +235,12 @@
 		if (el && (name === "slot" || name === "part" || name === "exportparts" || (name === "name" && el.localName === "slot")) && D.shadowRoots().length) {
 			markDirty();
 			D.slotsMayChange();
-		} else if (!MATCH_ATTRS.has(name) && !L.css?.attrMatters(name)) markContentDirty();
-		else if (el && (el.localName === "style" || el.localName === "link") && (name === "disabled" || name === "media" || name === "rel" || name === "href")) {
+		} else if (el && (el.localName === "style" || el.localName === "link") && (name === "disabled" || name === "media" || name === "rel" || name === "href")) {
 			if (L.stat) L.stat(`restyle for [${name}] on ${el?.localName}`, Date.now());
 			L.css?.sheetAttrChanged?.(el, name);
 			cssChanged();
-		} else if (el && !SHEET_TAGS.has(el.localName) && L.css) {
+		} else if (!MATCH_ATTRS.has(name) && !L.css?.attrMatters(name)) markContentDirty();
+		else if (el && !SHEET_TAGS.has(el.localName) && L.css) {
 			noteLayout(el);
 			markMatchDirty(el);
 		} else {
@@ -813,7 +821,12 @@
 		return [c, ...descendants(c)].some((e) => e._shadow && (e._shadow._adopted.length > 0 || e._shadow.childNodes.some((k) => isStyleish(k) || holdsSheets(k))));
 	};
 	const textChangedIn = (parent) => {
-		for (let p = parent; p; p = p.parentNode) if (isStyleish(p)) return p.isConnected ? (L.css?.styleElementDirty?.(p), cssChanged()) : undefined;
+		for (let p = parent; p; p = p.parentNode)
+			if (isStyleish(p)) {
+				L.css?.styleElementDirty?.(p);
+				if (p.isConnected) cssChanged();
+				return;
+			}
 	};
 	class Node extends Target {
 		constructor() {
@@ -978,7 +991,7 @@
 			// no restyle, so observers reacting to each other settle.
 			const same = v === null || v === undefined ? "" : String(v);
 			const only = this.childNodes;
-			if ((only.length === 0 && same === "") || (only.length === 1 && only[0] instanceof Text && only[0]._data === same)) return;
+			if (!(isStyleish(this) && this._sheet?._cssom) && ((only.length === 0 && same === "") || (only.length === 1 && only[0] instanceof Text && only[0]._data === same))) return;
 			const removed = [...this.childNodes];
 			for (const c of removed) {
 				unhover(c);
@@ -1058,7 +1071,17 @@
 			if (!reconciling && this.parentNode?._hostText === this) this.parentNode._textTouched = true;
 			record("characterData", this, { oldValue: old });
 			textChangedIn(this.parentNode);
-			markContentDirty();
+			if (this instanceof Text && (old === "" || v === "") && this.parentNode instanceof Element && this.isConnected) {
+				reshaped.add(this.parentNode);
+				if (reconciling) {
+					inserted.add(this.parentNode);
+					structGen++;
+				} else {
+					markStructDirty(this.parentNode);
+				}
+			} else {
+				markContentDirty();
+			}
 		}
 		get length() {
 			return this._data.length;
@@ -1395,7 +1418,7 @@
 	}
 	// Chromium's CSS properties as a style names them (`'backdropFilter' in
 	// el.style` is how scripts feature-detect one), from TIDAL 2.47's.
-	const STYLE_NAMES = new Set("accentColor additiveSymbols alignContent alignItems alignSelf alignmentBaseline all anchorName anchorScope animation animationComposition animationDelay animationDirection animationDuration animationFillMode animationIterationCount animationName animationPlayState animationRange animationRangeEnd animationRangeStart animationTimeline animationTimingFunction animationTrigger appRegion appearance ascentOverride aspectRatio backdropFilter backfaceVisibility background backgroundAttachment backgroundBlendMode backgroundClip backgroundColor backgroundImage backgroundOrigin backgroundPosition backgroundPositionX backgroundPositionY backgroundRepeat backgroundSize basePalette baselineShift baselineSource blockSize border borderBlock borderBlockColor borderBlockEnd borderBlockEndColor borderBlockEndStyle borderBlockEndWidth borderBlockStart borderBlockStartColor borderBlockStartStyle borderBlockStartWidth borderBlockStyle borderBlockWidth borderBottom borderBottomColor borderBottomLeftRadius borderBottomRightRadius borderBottomStyle borderBottomWidth borderCollapse borderColor borderEndEndRadius borderEndStartRadius borderImage borderImageOutset borderImageRepeat borderImageSlice borderImageSource borderImageWidth borderInline borderInlineColor borderInlineEnd borderInlineEndColor borderInlineEndStyle borderInlineEndWidth borderInlineStart borderInlineStartColor borderInlineStartStyle borderInlineStartWidth borderInlineStyle borderInlineWidth borderLeft borderLeftColor borderLeftStyle borderLeftWidth borderRadius borderRight borderRightColor borderRightStyle borderRightWidth borderShape borderSpacing borderStartEndRadius borderStartStartRadius borderStyle borderTop borderTopColor borderTopLeftRadius borderTopRightRadius borderTopStyle borderTopWidth borderWidth bottom boxDecorationBreak boxShadow boxSizing breakAfter breakBefore breakInside bufferedRendering captionSide caretAnimation caretColor caretShape clear clip clipPath clipRule color colorInterpolation colorInterpolationFilters colorRendering colorScheme columnCount columnFill columnGap columnHeight columnRule columnRuleBreak columnRuleColor columnRuleInset columnRuleInsetCap columnRuleInsetCapEnd columnRuleInsetCapStart columnRuleInsetEnd columnRuleInsetJunction columnRuleInsetJunctionEnd columnRuleInsetJunctionStart columnRuleInsetStart columnRuleStyle columnRuleVisibilityItems columnRuleWidth columnSpan columnWidth columnWrap columns contain containIntrinsicBlockSize containIntrinsicHeight containIntrinsicInlineSize containIntrinsicSize containIntrinsicWidth container containerName containerType content contentVisibility cornerBlockEndShape cornerBlockStartShape cornerBottomLeftShape cornerBottomRightShape cornerBottomShape cornerEndEndShape cornerEndStartShape cornerInlineEndShape cornerInlineStartShape cornerLeftShape cornerRightShape cornerShape cornerStartEndShape cornerStartStartShape cornerTopLeftShape cornerTopRightShape cornerTopShape counterIncrement counterReset counterSet cursor cx cy d descentOverride direction display dominantBaseline dynamicRangeLimit electronCornerSmoothing emptyCells epubCaptionSide epubTextCombine epubTextEmphasis epubTextEmphasisColor epubTextEmphasisStyle epubTextOrientation epubTextTransform epubWordBreak epubWritingMode fallback fieldSizing fill fillOpacity fillRule filter flex flexBasis flexDirection flexFlow flexGrow flexLineCount flexShrink flexWrap float floodColor floodOpacity font fontDisplay fontFamily fontFeatureSettings fontKerning fontLanguageOverride fontOpticalSizing fontPalette fontSize fontSizeAdjust fontStretch fontStyle fontSynthesis fontSynthesisSmallCaps fontSynthesisStyle fontSynthesisWeight fontVariant fontVariantAlternates fontVariantCaps fontVariantEastAsian fontVariantEmoji fontVariantLigatures fontVariantNumeric fontVariantPosition fontVariationSettings fontWeight forcedColorAdjust gap grid gridArea gridAutoColumns gridAutoFlow gridAutoRows gridColumn gridColumnEnd gridColumnGap gridColumnStart gridGap gridRow gridRowEnd gridRowGap gridRowStart gridTemplate gridTemplateAreas gridTemplateColumns gridTemplateRows height hyphenateCharacter hyphenateLimitChars hyphens imageOrientation imageRendering inherits initialLetter initialValue inlineSize inset insetBlock insetBlockEnd insetBlockStart insetInline insetInlineEnd insetInlineStart interactivity interestDelay interestDelayEnd interestDelayStart interpolateSize isolation justifyContent justifyItems justifySelf left letterSpacing lightingColor lineBreak lineGapOverride lineHeight listStyle listStyleImage listStylePosition listStyleType margin marginBlock marginBlockEnd marginBlockStart marginBottom marginInline marginInlineEnd marginInlineStart marginLeft marginRight marginTop marker markerEnd markerMid markerStart mask maskClip maskComposite maskImage maskMode maskOrigin maskPosition maskRepeat maskSize maskType mathDepth mathShift mathStyle maxBlockSize maxHeight maxInlineSize maxWidth minBlockSize minHeight minInlineSize minWidth mixBlendMode navigation negative objectFit objectPosition objectViewBox offset offsetAnchor offsetDistance offsetPath offsetPosition offsetRotate opacity order orphans outline outlineColor outlineOffset outlineStyle outlineWidth overflow overflowAnchor overflowBlock overflowClipMargin overflowInline overflowWrap overflowX overflowY overlay overrideColors overscrollBehavior overscrollBehaviorBlock overscrollBehaviorInline overscrollBehaviorX overscrollBehaviorY pad padding paddingBlock paddingBlockEnd paddingBlockStart paddingBottom paddingInline paddingInlineEnd paddingInlineStart paddingLeft paddingRight paddingTop page pageBreakAfter pageBreakBefore pageBreakInside pageMarginSafety pageOrientation paintOrder perspective perspectiveOrigin placeContent placeItems placeSelf pointerEvents position positionAnchor positionArea positionTry positionTryFallbacks positionTryOrder positionVisibility prefix printColorAdjust quotes r range readingFlow readingOrder resize result right rotate rowGap rowRule rowRuleBreak rowRuleColor rowRuleInset rowRuleInsetCap rowRuleInsetCapEnd rowRuleInsetCapStart rowRuleInsetEnd rowRuleInsetJunction rowRuleInsetJunctionEnd rowRuleInsetJunctionStart rowRuleInsetStart rowRuleStyle rowRuleVisibilityItems rowRuleWidth rubyAlign rubyPosition rule ruleBreak ruleColor ruleInset ruleInsetCap ruleInsetEnd ruleInsetJunction ruleInsetStart ruleOverlap ruleStyle ruleVisibilityItems ruleWidth rx ry scale scrollBehavior scrollInitialTarget scrollMargin scrollMarginBlock scrollMarginBlockEnd scrollMarginBlockStart scrollMarginBottom scrollMarginInline scrollMarginInlineEnd scrollMarginInlineStart scrollMarginLeft scrollMarginRight scrollMarginTop scrollMarkerGroup scrollPadding scrollPaddingBlock scrollPaddingBlockEnd scrollPaddingBlockStart scrollPaddingBottom scrollPaddingInline scrollPaddingInlineEnd scrollPaddingInlineStart scrollPaddingLeft scrollPaddingRight scrollPaddingTop scrollSnapAlign scrollSnapStop scrollSnapType scrollTargetGroup scrollTimeline scrollTimelineAxis scrollTimelineName scrollbarColor scrollbarGutter scrollbarWidth shapeImageThreshold shapeMargin shapeOutside shapeRendering size sizeAdjust speak speakAs src stopColor stopOpacity stroke strokeDasharray strokeDashoffset strokeLinecap strokeLinejoin strokeMiterlimit strokeOpacity strokeWidth suffix symbols syntax system tabSize tableLayout textAlign textAlignLast textAnchor textAutospace textBox textBoxEdge textBoxTrim textCombineUpright textDecoration textDecorationColor textDecorationLine textDecorationSkipInk textDecorationStyle textDecorationThickness textEmphasis textEmphasisColor textEmphasisPosition textEmphasisStyle textFit textIndent textJustify textOrientation textOverflow textRendering textShadow textSizeAdjust textSpacingTrim textTransform textUnderlineOffset textUnderlinePosition textWrap textWrapMode textWrapStyle timelineScope timelineTrigger timelineTriggerActivationRange timelineTriggerActivationRangeEnd timelineTriggerActivationRangeStart timelineTriggerActiveRange timelineTriggerActiveRangeEnd timelineTriggerActiveRangeStart timelineTriggerName timelineTriggerSource top touchAction transform transformBox transformOrigin transformStyle transition transitionBehavior transitionDelay transitionDuration transitionProperty transitionTimingFunction translate triggerScope types unicodeBidi unicodeRange userSelect vectorEffect verticalAlign viewTimeline viewTimelineAxis viewTimelineInset viewTimelineName viewTransitionClass viewTransitionGroup viewTransitionName viewTransitionScope visibility webkitAlignContent webkitAlignItems webkitAlignSelf webkitAnimation webkitAnimationDelay webkitAnimationDirection webkitAnimationDuration webkitAnimationFillMode webkitAnimationIterationCount webkitAnimationName webkitAnimationPlayState webkitAnimationTimingFunction webkitAppRegion webkitAppearance webkitBackfaceVisibility webkitBackgroundClip webkitBackgroundOrigin webkitBackgroundSize webkitBorderAfter webkitBorderAfterColor webkitBorderAfterStyle webkitBorderAfterWidth webkitBorderBefore webkitBorderBeforeColor webkitBorderBeforeStyle webkitBorderBeforeWidth webkitBorderBottomLeftRadius webkitBorderBottomRightRadius webkitBorderEnd webkitBorderEndColor webkitBorderEndStyle webkitBorderEndWidth webkitBorderHorizontalSpacing webkitBorderImage webkitBorderRadius webkitBorderStart webkitBorderStartColor webkitBorderStartStyle webkitBorderStartWidth webkitBorderTopLeftRadius webkitBorderTopRightRadius webkitBorderVerticalSpacing webkitBoxAlign webkitBoxDecorationBreak webkitBoxDirection webkitBoxFlex webkitBoxOrdinalGroup webkitBoxOrient webkitBoxPack webkitBoxReflect webkitBoxShadow webkitBoxSizing webkitClipPath webkitColumnBreakAfter webkitColumnBreakBefore webkitColumnBreakInside webkitColumnCount webkitColumnGap webkitColumnRule webkitColumnRuleColor webkitColumnRuleStyle webkitColumnRuleWidth webkitColumnSpan webkitColumnWidth webkitColumns webkitFilter webkitFlex webkitFlexBasis webkitFlexDirection webkitFlexFlow webkitFlexGrow webkitFlexShrink webkitFlexWrap webkitFontFeatureSettings webkitFontSmoothing webkitHyphenateCharacter webkitJustifyContent webkitLineBreak webkitLineClamp webkitLocale webkitLogicalHeight webkitLogicalWidth webkitMarginAfter webkitMarginBefore webkitMarginEnd webkitMarginStart webkitMask webkitMaskBoxImage webkitMaskBoxImageOutset webkitMaskBoxImageRepeat webkitMaskBoxImageSlice webkitMaskBoxImageSource webkitMaskBoxImageWidth webkitMaskClip webkitMaskComposite webkitMaskImage webkitMaskOrigin webkitMaskPosition webkitMaskPositionX webkitMaskPositionY webkitMaskRepeat webkitMaskSize webkitMaxLogicalHeight webkitMaxLogicalWidth webkitMinLogicalHeight webkitMinLogicalWidth webkitOpacity webkitOrder webkitPaddingAfter webkitPaddingBefore webkitPaddingEnd webkitPaddingStart webkitPerspective webkitPerspectiveOrigin webkitPerspectiveOriginX webkitPerspectiveOriginY webkitPrintColorAdjust webkitRtlOrdering webkitRubyPosition webkitShapeImageThreshold webkitShapeMargin webkitShapeOutside webkitTapHighlightColor webkitTextCombine webkitTextDecorationsInEffect webkitTextEmphasis webkitTextEmphasisColor webkitTextEmphasisPosition webkitTextEmphasisStyle webkitTextFillColor webkitTextOrientation webkitTextSecurity webkitTextSizeAdjust webkitTextStroke webkitTextStrokeColor webkitTextStrokeWidth webkitTransform webkitTransformOrigin webkitTransformOriginX webkitTransformOriginY webkitTransformOriginZ webkitTransformStyle webkitTransition webkitTransitionDelay webkitTransitionDuration webkitTransitionProperty webkitTransitionTimingFunction webkitUserDrag webkitUserModify webkitUserSelect webkitWritingMode whiteSpace whiteSpaceCollapse widows width willChange wordBreak wordSpacing wordWrap writingMode x y zIndex zoom cssFloat".split(" "));
+	const STYLE_NAMES = new Set("accentColor additiveSymbols alignContent alignItems alignSelf alignmentBaseline all anchorName anchorScope animation animationComposition animationDelay animationDirection animationDuration animationFillMode animationIterationCount animationName animationPlayState animationRange animationRangeEnd animationRangeStart animationTimeline animationTimingFunction animationTrigger appRegion appearance ascentOverride aspectRatio backdropFilter backfaceVisibility background backgroundAttachment backgroundBlendMode backgroundClip backgroundColor backgroundImage backgroundOrigin backgroundPosition backgroundPositionX backgroundPositionY backgroundRepeat backgroundSize basePalette baselineShift baselineSource blockSize border borderBlock borderBlockColor borderBlockEnd borderBlockEndColor borderBlockEndStyle borderBlockEndWidth borderBlockStart borderBlockStartColor borderBlockStartStyle borderBlockStartWidth borderBlockStyle borderBlockWidth borderBottom borderBottomColor borderBottomLeftRadius borderBottomRightRadius borderBottomStyle borderBottomWidth borderCollapse borderColor borderEndEndRadius borderEndStartRadius borderImage borderImageOutset borderImageRepeat borderImageSlice borderImageSource borderImageWidth borderInline borderInlineColor borderInlineEnd borderInlineEndColor borderInlineEndStyle borderInlineEndWidth borderInlineStart borderInlineStartColor borderInlineStartStyle borderInlineStartWidth borderInlineStyle borderInlineWidth borderLeft borderLeftColor borderLeftStyle borderLeftWidth borderRadius borderRight borderRightColor borderRightStyle borderRightWidth borderShape borderSpacing borderStartEndRadius borderStartStartRadius borderStyle borderTop borderTopColor borderTopLeftRadius borderTopRightRadius borderTopStyle borderTopWidth borderWidth bottom boxDecorationBreak boxShadow boxSizing breakAfter breakBefore breakInside bufferedRendering captionSide caretAnimation caretColor caretShape clear clip clipPath clipRule color colorInterpolation colorInterpolationFilters colorRendering colorScheme columnCount columnFill columnGap columnHeight columnRule columnRuleBreak columnRuleColor columnRuleInset columnRuleInsetCap columnRuleInsetCapEnd columnRuleInsetCapStart columnRuleInsetEnd columnRuleInsetJunction columnRuleInsetJunctionEnd columnRuleInsetJunctionStart columnRuleInsetStart columnRuleStyle columnRuleVisibilityItems columnRuleWidth columnSpan columnWidth columnWrap columns contain containIntrinsicBlockSize containIntrinsicHeight containIntrinsicInlineSize containIntrinsicSize containIntrinsicWidth container containerName containerType content contentVisibility cornerBlockEndShape cornerBlockStartShape cornerBottomLeftShape cornerBottomRightShape cornerBottomShape cornerEndEndShape cornerEndStartShape cornerInlineEndShape cornerInlineStartShape cornerLeftShape cornerRightShape cornerShape cornerStartEndShape cornerStartStartShape cornerTopLeftShape cornerTopRightShape cornerTopShape counterIncrement counterReset counterSet cursor cx cy d descentOverride direction display dominantBaseline dynamicRangeLimit electronCornerSmoothing emptyCells epubCaptionSide epubTextCombine epubTextEmphasis epubTextEmphasisColor epubTextEmphasisStyle epubTextOrientation epubTextTransform epubWordBreak epubWritingMode fallback fieldSizing fill fillOpacity fillRule filter flex flexBasis flexDirection flexFlow flexGrow flexLineCount flexShrink flexWrap float floodColor floodOpacity font fontDisplay fontFamily fontFeatureSettings fontKerning fontLanguageOverride fontOpticalSizing fontPalette fontSize fontSizeAdjust fontStretch fontStyle fontSynthesis fontSynthesisSmallCaps fontSynthesisStyle fontSynthesisWeight fontVariant fontVariantAlternates fontVariantCaps fontVariantEastAsian fontVariantEmoji fontVariantLigatures fontVariantNumeric fontVariantPosition fontVariationSettings fontWeight forcedColorAdjust frameSizing gap grid gridArea gridAutoColumns gridAutoFlow gridAutoRows gridColumn gridColumnEnd gridColumnGap gridColumnStart gridGap gridRow gridRowEnd gridRowGap gridRowStart gridTemplate gridTemplateAreas gridTemplateColumns gridTemplateRows height hyphenateCharacter hyphenateLimitChars hyphens imageOrientation imageRendering inherits initialLetter initialValue inlineSize inset insetBlock insetBlockEnd insetBlockStart insetInline insetInlineEnd insetInlineStart interactivity interestDelay interestDelayEnd interestDelayStart interpolateSize isolation justifyContent justifyItems justifySelf left letterSpacing lightingColor lineBreak lineGapOverride lineHeight listStyle listStyleImage listStylePosition listStyleType margin marginBlock marginBlockEnd marginBlockStart marginBottom marginInline marginInlineEnd marginInlineStart marginLeft marginRight marginTop marginTrim marker markerEnd markerMid markerStart mask maskClip maskComposite maskImage maskMode maskOrigin maskPosition maskRepeat maskSize maskType mathDepth mathShift mathStyle maxBlockSize maxHeight maxInlineSize maxWidth minBlockSize minHeight minInlineSize minWidth mixBlendMode navigation negative objectFit objectPosition objectViewBox offset offsetAnchor offsetDistance offsetPath offsetPosition offsetRotate opacity order orphans outline outlineColor outlineOffset outlineStyle outlineWidth overflow overflowAnchor overflowBlock overflowClipMargin overflowInline overflowWrap overflowX overflowY overlay overrideColors overscrollBehavior overscrollBehaviorBlock overscrollBehaviorInline overscrollBehaviorX overscrollBehaviorY pad padding paddingBlock paddingBlockEnd paddingBlockStart paddingBottom paddingInline paddingInlineEnd paddingInlineStart paddingLeft paddingRight paddingTop page pageBreakAfter pageBreakBefore pageBreakInside pageMarginSafety pageOrientation paintOrder perspective perspectiveOrigin placeContent placeItems placeSelf pointerEvents position positionAnchor positionArea positionTry positionTryFallbacks positionTryOrder positionVisibility prefix printColorAdjust quotes r range readingFlow readingOrder resize result right rotate rowGap rowRule rowRuleBreak rowRuleColor rowRuleInset rowRuleInsetCap rowRuleInsetCapEnd rowRuleInsetCapStart rowRuleInsetEnd rowRuleInsetJunction rowRuleInsetJunctionEnd rowRuleInsetJunctionStart rowRuleInsetStart rowRuleStyle rowRuleVisibilityItems rowRuleWidth rubyAlign rubyOverhang rubyPosition rule ruleBreak ruleColor ruleInset ruleInsetCap ruleInsetEnd ruleInsetJunction ruleInsetStart ruleOverlap ruleStyle ruleVisibilityItems ruleWidth rx ry scale scrollAxisLock scrollBehavior scrollInitialTarget scrollMargin scrollMarginBlock scrollMarginBlockEnd scrollMarginBlockStart scrollMarginBottom scrollMarginInline scrollMarginInlineEnd scrollMarginInlineStart scrollMarginLeft scrollMarginRight scrollMarginTop scrollMarkerGroup scrollPadding scrollPaddingBlock scrollPaddingBlockEnd scrollPaddingBlockStart scrollPaddingBottom scrollPaddingInline scrollPaddingInlineEnd scrollPaddingInlineStart scrollPaddingLeft scrollPaddingRight scrollPaddingTop scrollSnapAlign scrollSnapStop scrollSnapType scrollTargetGroup scrollTimeline scrollTimelineAxis scrollTimelineName scrollbarColor scrollbarGutter scrollbarWidth shapeImageThreshold shapeMargin shapeOutside shapeRendering size sizeAdjust speak speakAs src stopColor stopOpacity stroke strokeDasharray strokeDashoffset strokeLinecap strokeLinejoin strokeMiterlimit strokeOpacity strokeWidth suffix symbols syntax system tabSize tableLayout textAlign textAlignLast textAnchor textAutospace textBox textBoxEdge textBoxTrim textCombineUpright textDecoration textDecorationColor textDecorationInset textDecorationLine textDecorationSkipInk textDecorationStyle textDecorationThickness textEmphasis textEmphasisColor textEmphasisPosition textEmphasisStyle textFit textIndent textJustify textOrientation textOverflow textRendering textShadow textSizeAdjust textSpacingTrim textTransform textUnderlineOffset textUnderlinePosition textWrap textWrapMode textWrapStyle timelineScope timelineTrigger timelineTriggerActivationRange timelineTriggerActivationRangeEnd timelineTriggerActivationRangeStart timelineTriggerActiveRange timelineTriggerActiveRangeEnd timelineTriggerActiveRangeStart timelineTriggerName timelineTriggerSource top touchAction transform transformBox transformOrigin transformStyle transition transitionBehavior transitionDelay transitionDuration transitionProperty transitionTimingFunction translate triggerScope types unicodeBidi unicodeRange userSelect vectorEffect verticalAlign viewTimeline viewTimelineAxis viewTimelineInset viewTimelineName viewTransitionClass viewTransitionGroup viewTransitionName viewTransitionScope visibility webkitAlignContent webkitAlignItems webkitAlignSelf webkitAnimation webkitAnimationDelay webkitAnimationDirection webkitAnimationDuration webkitAnimationFillMode webkitAnimationIterationCount webkitAnimationName webkitAnimationPlayState webkitAnimationTimingFunction webkitAppRegion webkitAppearance webkitBackfaceVisibility webkitBackgroundClip webkitBackgroundOrigin webkitBackgroundSize webkitBorderAfter webkitBorderAfterColor webkitBorderAfterStyle webkitBorderAfterWidth webkitBorderBefore webkitBorderBeforeColor webkitBorderBeforeStyle webkitBorderBeforeWidth webkitBorderBottomLeftRadius webkitBorderBottomRightRadius webkitBorderEnd webkitBorderEndColor webkitBorderEndStyle webkitBorderEndWidth webkitBorderHorizontalSpacing webkitBorderImage webkitBorderRadius webkitBorderStart webkitBorderStartColor webkitBorderStartStyle webkitBorderStartWidth webkitBorderTopLeftRadius webkitBorderTopRightRadius webkitBorderVerticalSpacing webkitBoxAlign webkitBoxDecorationBreak webkitBoxDirection webkitBoxFlex webkitBoxOrdinalGroup webkitBoxOrient webkitBoxPack webkitBoxReflect webkitBoxShadow webkitBoxSizing webkitClipPath webkitColumnBreakAfter webkitColumnBreakBefore webkitColumnBreakInside webkitColumnCount webkitColumnGap webkitColumnRule webkitColumnRuleColor webkitColumnRuleStyle webkitColumnRuleWidth webkitColumnSpan webkitColumnWidth webkitColumns webkitFilter webkitFlex webkitFlexBasis webkitFlexDirection webkitFlexFlow webkitFlexGrow webkitFlexShrink webkitFlexWrap webkitFontFeatureSettings webkitFontSmoothing webkitHyphenateCharacter webkitJustifyContent webkitLineBreak webkitLineClamp webkitLocale webkitLogicalHeight webkitLogicalWidth webkitMarginAfter webkitMarginBefore webkitMarginEnd webkitMarginStart webkitMask webkitMaskBoxImage webkitMaskBoxImageOutset webkitMaskBoxImageRepeat webkitMaskBoxImageSlice webkitMaskBoxImageSource webkitMaskBoxImageWidth webkitMaskClip webkitMaskComposite webkitMaskImage webkitMaskOrigin webkitMaskPosition webkitMaskPositionX webkitMaskPositionY webkitMaskRepeat webkitMaskSize webkitMaxLogicalHeight webkitMaxLogicalWidth webkitMinLogicalHeight webkitMinLogicalWidth webkitOpacity webkitOrder webkitPaddingAfter webkitPaddingBefore webkitPaddingEnd webkitPaddingStart webkitPerspective webkitPerspectiveOrigin webkitPerspectiveOriginX webkitPerspectiveOriginY webkitPrintColorAdjust webkitRtlOrdering webkitRubyPosition webkitShapeImageThreshold webkitShapeMargin webkitShapeOutside webkitTapHighlightColor webkitTextCombine webkitTextDecorationsInEffect webkitTextEmphasis webkitTextEmphasisColor webkitTextEmphasisPosition webkitTextEmphasisStyle webkitTextFillColor webkitTextOrientation webkitTextSecurity webkitTextSizeAdjust webkitTextStroke webkitTextStrokeColor webkitTextStrokeWidth webkitTransform webkitTransformOrigin webkitTransformOriginX webkitTransformOriginY webkitTransformOriginZ webkitTransformStyle webkitTransition webkitTransitionDelay webkitTransitionDuration webkitTransitionProperty webkitTransitionTimingFunction webkitUserDrag webkitUserModify webkitUserSelect webkitWritingMode whiteSpace whiteSpaceCollapse widows width willChange windowDrag wordBreak wordSpacing wordWrap writingMode x y zIndex zoom cssFloat".split(" "));
 	// One handler for every declaration (a computed style is one per call).
 	const DECL_HANDLER = {
 		get(t, k, r) {
@@ -1553,10 +1576,12 @@
 		["corner-end-start-shape", ["corner-shape", "corner-block-end-shape", "corner-inline-start-shape"]],
 		["font-variant", ["font-variant-ligatures", "font-variant-caps", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-variant-position", "font-variant-emoji"]],
 	]);
-	const NOT_SHORTHANDS = new Set(["transform", "stroke", "contain", "fill", "color", "position", "text-align", "clip", "overflow", "perspective", "content"]);
+	const NOT_SHORTHANDS = new Set(["transform", "stroke", "contain", "fill", "color", "position", "text-align", "clip", "overflow", "perspective", "content", "font-size"]);
 	const NOT_COVERED = new Map([
+		["animation-trigger", new Set(["animation"])],
 		["border-shape", new Set(["border"])],
 		["flex-line-count", new Set(["flex"])],
+		["margin-trim", new Set(["margin"])],
 		["text-decoration-inset", new Set(["text-decoration"])],
 		...["column-rule-break", "column-rule-visibility-items", "column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end"].map((k) => [k, new Set(["column-rule"])]),
 		...["row-rule-break", "row-rule-visibility-items", "row-rule-inset-cap-start", "row-rule-inset-cap-end", "row-rule-inset-junction-start", "row-rule-inset-junction-end"].map((k) => [k, new Set(["row-rule"])]),
@@ -2038,8 +2063,8 @@
 			}
 			if (this._hostKey !== undefined && !reconciling) this._textTouched = true;
 			record("childList", this, { removedNodes: removed, addedNodes: [...nodes] });
+			if (isStyleish(this)) L.css?.styleElementDirty?.(this);
 			if (this.isConnected && (isStyleish(this) || removed.some((n) => isStyleish(n) || holdsSheets(n)) || nodes.some((n) => isStyleish(n) || holdsSheets(n)))) {
-				if (isStyleish(this)) L.css?.styleElementDirty?.(this);
 				cssChanged();
 			}
 			for (const n of nodes) D.connected?.(n);
@@ -2097,6 +2122,11 @@
 		// ------------------------------------------------ geometry
 		getBoundingClientRect() {
 			touch();
+			if (L.css?._animOn && L.css._animAt !== D.genSum()) L.css.checkAnimReflow();
+			if (!this.isConnected || this._pluginRemoved) {
+				forceLayout();
+				return rectObj(null);
+			}
 			// A plugin element inside another one or inside an app element
 			// (a button in the player bar's row), or one floating over the
 			// page whose size is its content's, has no box of its own yet:
@@ -2104,10 +2134,8 @@
 			// It is not the box of the element round it.
 			if (unmeasured(this)) D.wantRect(this);
 			forceLayout();
-			L.css?.checkAnimReflow?.();
 			const r = rectOf(this);
-			if (!r || this._pluginRemoved || !this.isConnected) return rectObj(null);
-			if (this._rect) return rectObj(r);
+			if (!r) return rectObj(null);
 			return rectObj(r);
 		}
 		getClientRects() {
@@ -2372,7 +2400,7 @@
 		set adoptedStyleSheets(v) {
 			touch();
 			this._adopted = [...(v ?? [])];
-			if (this.host?.isConnected) cssChanged();
+			if (this.isConnected) cssChanged();
 		}
 		get styleSheets() {
 			return L.css?.treeSheets?.(this) ?? [];
@@ -3907,7 +3935,7 @@
 		set adoptedStyleSheets(v) {
 			touch();
 			this._adopted = [...(v ?? [])];
-			if (this.host?.isConnected) cssChanged();
+			if (this.isConnected) cssChanged();
 		}
 		get fullscreenElement() {
 			return fsElement;
@@ -3996,7 +4024,7 @@
 					asked = true;
 				}
 			if (asked) forceLayout();
-			L.css?.checkAnimReflow?.();
+			if (L.css?._animOn && L.css._animAt !== D.genSum()) L.css.checkAnimReflow();
 			const out = [];
 			for (const e of descendants(this)) {
 				const r = e._rect;
@@ -5069,7 +5097,6 @@
 	// (`L.page.vidBase`): the UI keys its per-element state by these ids.
 	let vidSeq = L.page?.vidBase ?? 1;
 	let lastJson = "";
-	const SKIP = new Set(["style", "script", "link", "meta", "template", "head", "title", "noscript"]);
 	const listenTypes = (n) => {
 		const out = [];
 		if (n._ls) for (const k of n._ls.keys()) out.push(k);
@@ -5584,11 +5611,11 @@
 		const measure = [];
 		if (askedRects) {
 			askedRects = false;
-			for (const el of new Set(vnodes.values())) if (!wantRects.has(el) && unmeasured(el)) wantRects.add(el);
+			for (const el of vnodes.values()) if (!wantRects.has(el) && unmeasured(el)) wantRects.add(el);
 		}
 		for (const el of wantRects) {
-			if (!el.isConnected || el._pluginRemoved) wantRects.delete(el);
-			else if (el._vid !== undefined && vnodes.get(el._vid) === el) measure.push(el._vid);
+			if (!el.isConnected || el._pluginRemoved || el._vid === undefined || vnodes.get(el._vid) !== el) wantRects.delete(el);
+			else measure.push(el._vid);
 		}
 		if (measure.length) ov.measure = measure.sort((a, b) => a - b);
 		if (overBudget && !warnedBudget) L.callOp("log", { plugin: null, level: "warn", msg: `Plugins added more than ${MAX_OVERLAY_NODES} elements to the page; the rest are not shown` });
@@ -6515,7 +6542,7 @@
 	g.getComputedStyle = (el, pseudo) => {
 		// Asking for a style runs the style pass a frame would.
 		if (fresh.size) D.styleTick();
-		L.css?.checkAnimReflow?.();
+		if (L.css?._animOn && L.css._animAt !== D.genSum()) L.css.checkAnimReflow();
 		if (pseudo == null && el instanceof Element && L.css) return new ComputedStyle(el);
 		return L.css ? L.css.computedStyle(el, pseudo) : declProxy(new CSSStyleDeclaration());
 	};

@@ -93,18 +93,37 @@ impl Pending {
             return;
         }
         for (key, host) in &new.hosts {
-            if !listens_any(&host.listens, &TRANSITION_KINDS) {
-                continue;
+            let old_host = old.hosts.get(key);
+            if listens_any(&host.listens, &TRANSITION_KINDS) {
+                let before = old_host.map(|h| &h.style);
+                let empty = Style::default();
+                self.transitions(
+                    DomTarget::Host(key.clone()),
+                    before.unwrap_or(&empty),
+                    &host.style,
+                    &host.listens,
+                    now,
+                );
             }
-            let before = old.hosts.get(key).map(|h| &h.style);
-            let empty = Style::default();
-            self.transitions(
-                DomTarget::Host(key.clone()),
-                before.unwrap_or(&empty),
-                &host.style,
-                &host.listens,
-                now,
-            );
+            if listens_any(&host.listens, &ANIMATION_KINDS) {
+                let restarted = old_host.is_some_and(|h| h.anim_gen != host.anim_gen);
+                let had: Vec<String> = if restarted {
+                    Vec::new()
+                } else {
+                    old_host
+                        .map(|h| css_motion::animations(&h.style))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|a| a.name)
+                        .collect()
+                };
+                for a in css_motion::animations(&host.style) {
+                    if had.contains(&a.name) || a.paused || a.name == "none" {
+                        continue;
+                    }
+                    self.animation(DomTarget::Host(key.clone()), &a, &host.listens, now);
+                }
+            }
         }
         let mut wanted: Vec<&VNode> = Vec::new();
         for injected in &new.injected {
@@ -489,6 +508,53 @@ mod tests {
         p.schedule(&make(3, 0), &make(4, 1), t1);
         let start = p.take_due(t1);
         assert_eq!(start.len(), 1);
+        assert_eq!(start[0].kind, "animationstart");
+        let end = p.take_due(t1 + Duration::from_millis(2001));
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0].kind, "animationend");
+    }
+
+    #[test]
+    fn advancing_host_anim_gen_restarts_host_animation_events() {
+        use crate::luna::dom::HostOverride;
+        let make = |version, anim_gen| {
+            let mut o = DomOverlay {
+                version,
+                ..DomOverlay::default()
+            };
+            o.hosts.insert(
+                "host-star".into(),
+                HostOverride {
+                    anim_gen,
+                    style: Style {
+                        animation: Some("pulse 2 0 1 normal linear running none".into()),
+                        ..Style::default()
+                    },
+                    listens: vec!["animationstart".into(), "animationend".into()],
+                    ..HostOverride::default()
+                },
+            );
+            o
+        };
+        let t0 = Instant::now();
+        let mut p = Pending::default();
+        p.schedule(
+            &DomOverlay {
+                version: 1,
+                ..DomOverlay::default()
+            },
+            &make(2, 0),
+            t0,
+        );
+        let first = p.take_due(t0 + Duration::from_millis(2001));
+        assert_eq!(first.len(), 2);
+        let t1 = t0 + Duration::from_millis(2500);
+        p.schedule(&make(2, 0), &make(3, 0), t1);
+        assert_eq!(p.next_due(), None);
+        p.schedule(&make(3, 0), &make(4, 1), t1);
+        let start = p.take_due(t1);
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0].target, DomTarget::Host("host-star".into()));
         assert_eq!(start[0].kind, "animationstart");
         let end = p.take_due(t1 + Duration::from_millis(2001));
         assert_eq!(end.len(), 1);

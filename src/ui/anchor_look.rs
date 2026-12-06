@@ -505,7 +505,14 @@ pub fn box_transform(ctx: &egui::Context, key: &str, r: Rect) -> Option<egui::em
             .map(|t| css::resolve_vars(t, &s.vars))
             .unwrap_or_default();
         let own = super::super::theme_motion::transform_scale(&written).unwrap_or(1.0);
-        let animated = super::super::theme_motion::scale(ctx, key, st, &s.overlay.keyframes, own);
+        let animated = super::super::theme_motion::scale_at(
+            ctx,
+            key,
+            st,
+            &s.overlay.keyframes,
+            own,
+            h.anim_gen,
+        );
         Some((
             written,
             own,

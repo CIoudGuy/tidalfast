@@ -470,14 +470,30 @@
 		return sh;
 	};
 	const styleElementDirty = (el) => {
-		if (el._sheet) el._sheet._ver = (el._sheet._ver ?? 1) + 1;
+		if (el._sheet) {
+			el._sheet._src = null;
+			el._sheet._ver = (el._sheet._ver ?? 1) + 1;
+		}
 	};
 	const sheetAttrChanged = (el, name) => {
 		const sh = el._sheet;
-		if (!sh) return;
-		if (name === "media") sh._media = el.getAttribute("media") ?? "";
-		if (el.localName === "link" && name === "disabled") sh._disabled = sh._linkDisabled = el.hasAttribute("disabled");
-		sh._ver = (sh._ver ?? 1) + 1;
+		if (sh && name === "media") sh._media = el.getAttribute("media") ?? "";
+		if (el.localName === "link") {
+			if (sh && name === "disabled") sh._disabled = sh._linkDisabled = el.hasAttribute("disabled");
+			else if (name === "href") {
+				el._linkState = undefined;
+				el._linkText = undefined;
+			} else if (name === "rel") {
+				if (/\bstylesheet\b/i.test(el.getAttribute("rel") ?? "")) {
+					if (sh) sh._disabled = !!sh._linkDisabled;
+				} else {
+					el._linkState = undefined;
+					el._linkText = undefined;
+					if (sh) sh._disabled = true;
+				}
+			}
+		}
+		if (sh) sh._ver = (sh._ver ?? 1) + 1;
 	};
 	const styleElements = () => {
 		const out = [];
@@ -486,7 +502,7 @@
 			else if (L.page && e.localName === "link") {
 				// One a script put in the page loads now.
 				if (e._linkState === undefined) L.pageLink?.(e);
-				if (typeof e._linkText === "string") out.push(e);
+				if (typeof e._linkText === "string" && /\bstylesheet\b/i.test(e.getAttribute("rel") ?? "")) out.push(e);
 			}
 		}
 		return out;
@@ -2009,7 +2025,11 @@
 		const inline = el._style?._m;
 		if (ix.shadow) {
 			const reach = reachingRules(ix, el, tree);
-			if (reach) return shadowCascade(matched, reach, inline);
+			if (reach) {
+				const out = shadowCascade(matched, reach, inline);
+				if (el._hostKey !== undefined && !out.has("margin") && !(out.has("margin-top") && out.has("margin-right") && out.has("margin-bottom") && out.has("margin-left"))) out._partialMargin = true;
+				return out;
+			}
 		}
 		if (!matched.length && !inline?.size) return null;
 		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
@@ -2036,8 +2056,9 @@
 			if (k === "margin") (d.important ? imp : normal)._partialMargin = false;
 			put(d.important ? imp : normal, k, d.value);
 		}
-		if (imp._partialMargin) normal._partialMargin = true;
+		if (imp._partialMargin !== undefined) normal._partialMargin = imp._partialMargin;
 		for (const [k, v] of imp) put(normal, k, v);
+		if (el._hostKey !== undefined && !normal.has("margin") && !(normal.has("margin-top") && normal.has("margin-right") && normal.has("margin-bottom") && normal.has("margin-left"))) normal._partialMargin = true;
 		return normal;
 	};
 	// The rules of other trees that reach `el`: `:host` rules of its own
@@ -2746,7 +2767,7 @@
 	const contentText = (v) => {
 		let out = "";
 		String(v ?? "").replace(
-			/url\(\s*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^)]*)\)|"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'/gi,
+			/url\(\s*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^)]*)\s*\)|"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'/gi,
 			(_, a, b) => {
 				if (a !== undefined || b !== undefined) out += unescapeCss(a ?? b ?? "");
 				return "";
@@ -3104,6 +3125,8 @@
 		for (const [el, st] of styles) if (st.animation && !hasGoneAncestor(el)) nextAnimated.add(el);
 		animatedEls = nextAnimated;
 		animCheckedAt = D.genSum();
+		L.css._animOn = animatedEls.size > 0;
+		L.css._animAt = animCheckedAt;
 		return { styles, vars, page, wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo, boxes, selectable };
 	};
 	// For the tests that count what a build works out again.
@@ -3840,6 +3863,7 @@
 		const sum = D.genSum();
 		if (sum === animCheckedAt) return;
 		animCheckedAt = sum;
+		L.css._animAt = sum;
 		checkingAnim = true;
 		try {
 			const ix = buildIndex();
@@ -3851,6 +3875,7 @@
 			}
 		} finally {
 			checkingAnim = false;
+			L.css._animOn = animatedEls.size > 0;
 		}
 	};
 	D.computedOf = (el) => {
@@ -3877,5 +3902,5 @@
 	const varsRead = () => index?.varNames ?? null;
 	// Whether a rule looks at siblings, children or position: then a changed
 	// class can change what matches outside the element's own subtree.
-	L.css = { setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, treeSheets, styleElementDirty, sheetAttrChanged, checkAnimReflow, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, attrMatters, varsRead, rangeParts };
+	L.css = { setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, treeSheets, styleElementDirty, sheetAttrChanged, checkAnimReflow, _animOn: false, _animAt: -1, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, attrMatters, varsRead, rangeParts };
 })();

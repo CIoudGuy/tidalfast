@@ -2794,7 +2794,7 @@ fn menu_surface(under: Color32) -> Color32 {
             })
     })
     .or_else(|| host(dom_anchors::keys::THEME_MENU_BOX, pill_fill).filter(|c| c.a() > 0))
-    .unwrap_or(under)
+    .map_or(under, |c| opaque_over(c, opaque(under)))
 }
 
 pub fn menu_words(under: Color32) -> Option<Color32> {
@@ -9633,12 +9633,13 @@ fn paint_own_layers_filtered(
                 || host.before.as_ref().is_some_and(reads)
                 || host.after.as_ref().is_some_and(reads)))
         .then(|| {
-            super::theme_motion::custom_values(
+            super::theme_motion::custom_values_at(
                 ui.ctx(),
                 key,
                 &host.style,
                 &s.overlay.keyframes,
                 &vars,
+                host.anim_gen,
             )
         })
         .filter(|v| !v.is_empty());
@@ -9695,11 +9696,12 @@ fn paint_own_layers_filtered(
         .then(|| {
             with(|s| {
                 let host = s.overlay.hosts.get(key)?;
-                super::theme_motion::background_position(
+                super::theme_motion::background_position_at(
                     ui.ctx(),
                     key,
                     &host.style,
                     &s.overlay.keyframes,
+                    host.anim_gen,
                 )
             })
         })
@@ -9757,13 +9759,14 @@ fn paint_own_layers_filtered(
                 let angle = with(|s| {
                     let name = g.spin.as_deref()?;
                     let host = s.overlay.hosts.get(key)?;
-                    super::theme_motion::angle(
+                    super::theme_motion::angle_at(
                         ui.ctx(),
                         key,
                         &host.style,
                         &s.overlay.keyframes,
                         name,
                         g.angle,
+                        host.anim_gen,
                     )
                 })
                 .unwrap_or(g.angle);
@@ -15386,5 +15389,44 @@ mod tests {
         assert_eq!(border_corners(None), egui::CornerRadius::same(12));
         assert_eq!(border_corners(Some("4px")), egui::CornerRadius::same(4));
         assert_eq!(border_corners(Some("0")), egui::CornerRadius::ZERO);
+    }
+
+    #[test]
+    fn translucent_menu_surface_composites_over_under_for_contrast() {
+        let mut o = DomOverlay {
+            version: 10,
+            ..DomOverlay::default()
+        };
+        o.vars.insert(
+            "--wave-color-solid-contrast-fill".into(),
+            "rgb(255, 255, 255)".into(),
+        );
+        o.hosts.insert(
+            dom_anchors::keys::THEME_MENU.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgba(255, 255, 255, 0.15)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            dom_anchors::keys::THEME_MENU_TEXT.into(),
+            HostOverride {
+                style: Style {
+                    color: Some("rgb(240, 240, 240)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let under = Color32::from_rgb(24, 24, 24);
+        let words = menu_words(under);
+        let row = menu_row_words(under);
+        test_overlay(None);
+        assert_eq!(words, Some(Color32::WHITE));
+        assert_eq!(row, Some(Color32::from_rgb(240, 240, 240)));
     }
 }

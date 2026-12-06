@@ -329,3 +329,57 @@ fn partial_side_margin_composes_known_tidal_sides_and_never_zeroes_unknown_ones(
     assert_eq!(link_s.margin_bottom.as_deref(), Some("6px"));
     assert_eq!(link_s.margin_left.as_deref(), Some("6px"));
 }
+
+/// Single-side `margin-left`/`margin-right` on a host anchor must not
+/// synthesize `st.margin = "0 0 0 8px"` (which would clobber native
+/// `margin-top` with `0`), and an `!important` `margin` shorthand must clear
+/// `_partialMargin` set by an earlier partial normal `margin` rule.
+#[test]
+fn single_side_host_margin_and_important_shorthand_preserve_partial_margin() {
+    let mut tree = dom_anchors::build(&Frame {
+        viewport: [1600.0, 900.0],
+        page: Some(Page {
+            rect: Some([240.0, 40.0, 1360.0, 800.0]),
+            page_id: Some("home".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    tree.nodes.push(super::dom::HostNode {
+        key: "test-btn".into(),
+        parent: Some(dom_anchors::keys::PAGE.into()),
+        tag: "button".into(),
+        attrs: vec![("class".into(), "_plain_btn".into())],
+        rect: Some([300.0, 150.0, 40.0, 32.0]),
+        ..Default::default()
+    });
+    tree.nodes.push(super::dom::HostNode {
+        key: "test-link-button".into(),
+        parent: Some(dom_anchors::keys::PAGE.into()),
+        tag: "a".into(),
+        attrs: vec![("class".into(), "_button_11682af hit".into())],
+        rect: Some([300.0, 200.0, 80.0, 32.0]),
+        ..Default::default()
+    });
+
+    let o = themed(
+        "single-side-and-imp-margin.css",
+        "button { margin-left: 8px; }\na { margin: 6px; }\na.hit { margin: 12px !important; }",
+        &tree,
+    );
+    let fav = &o.hosts["test-btn"].style;
+    assert_eq!(fav.margin_left.as_deref(), Some("8px"));
+    assert_eq!(
+        fav.margin.as_deref(),
+        None,
+        "single-side host margin-left must not fabricate shorthand 0s"
+    );
+    assert_eq!(fav.margin_top.as_deref(), None);
+
+    let hit = &o.hosts["test-link-button"].style;
+    assert_eq!(
+        hit.margin.as_deref(),
+        Some("12px"),
+        "!important margin shorthand must clear _partialMargin"
+    );
+}
