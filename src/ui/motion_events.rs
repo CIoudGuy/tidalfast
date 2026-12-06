@@ -137,12 +137,16 @@ impl Pending {
                 }
             }
             if listens_any(&node.listens, &ANIMATION_KINDS) {
-                let had: Vec<String> = was
-                    .map(|n| css_motion::animations(&n.style))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|a| a.name)
-                    .collect();
+                let restarted = was.is_some_and(|n| n.anim_gen != node.anim_gen);
+                let had: Vec<String> = if restarted {
+                    Vec::new()
+                } else {
+                    was.map(|n| css_motion::animations(&n.style))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|a| a.name)
+                        .collect()
+                };
                 for a in css_motion::animations(&node.style) {
                     if had.contains(&a.name) || a.paused || a.name == "none" {
                         continue;
@@ -440,5 +444,54 @@ mod tests {
         // The same animation in the next overlay is not started again.
         p.schedule(&star(2), &star(3), now);
         assert_eq!(p.next_due(), None);
+    }
+
+    /// An element whose `anim_gen` advances restarts its animation from t=0
+    /// and schedules new `animationstart` and `animationend` events.
+    #[test]
+    fn advancing_anim_gen_restarts_animation_events() {
+        let make = |version, anim_gen| DomOverlay {
+            version,
+            injected: vec![Injected {
+                anchor: String::new(),
+                position: Position::Append,
+                nodes: vec![VNode {
+                    id: 9,
+                    tag: "span".into(),
+                    anim_gen,
+                    style: Style {
+                        animation: Some("pulse 2 0 1 normal linear running none".into()),
+                        ..Style::default()
+                    },
+                    listens: vec!["animationstart".into(), "animationend".into()],
+                    ..VNode::default()
+                }],
+            }],
+            ..DomOverlay::default()
+        };
+        let t0 = Instant::now();
+        let mut p = Pending::default();
+        p.schedule(
+            &DomOverlay {
+                version: 1,
+                ..DomOverlay::default()
+            },
+            &make(2, 0),
+            t0,
+        );
+        let first = p.take_due(t0 + Duration::from_millis(2001));
+        assert_eq!(first.len(), 2);
+        // Same anim_gen does not restart.
+        let t1 = t0 + Duration::from_millis(2500);
+        p.schedule(&make(2, 0), &make(3, 0), t1);
+        assert_eq!(p.next_due(), None);
+        // Advancing anim_gen restarts cleanly even with the same animation string.
+        p.schedule(&make(3, 0), &make(4, 1), t1);
+        let start = p.take_due(t1);
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0].kind, "animationstart");
+        let end = p.take_due(t1 + Duration::from_millis(2001));
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0].kind, "animationend");
     }
 }

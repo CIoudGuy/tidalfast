@@ -2716,6 +2716,7 @@ struct NodeMotion {
     width: Option<css_motion::Eased<f32>>,
     height: Option<css_motion::Eased<f32>>,
     clock: css_motion::Clock,
+    anim_gen: u64,
 }
 
 thread_local! {
@@ -2817,6 +2818,10 @@ fn moved(
     };
     let mut wake = None;
     let out = with_motion(ctx, node.id, |m| {
+        if m.anim_gen != node.anim_gen {
+            m.anim_gen = node.anim_gen;
+            m.clock.reset();
+        }
         let mut out: Option<Style> = None;
         let target = opacity_of(style);
         let o = step(

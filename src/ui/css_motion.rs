@@ -651,6 +651,11 @@ pub struct Clock {
 }
 
 impl Clock {
+    /// Clears started timestamps so subsequent animations start from t=0.
+    pub fn reset(&mut self) {
+        self.started.clear();
+    }
+
     /// The seconds each of `list` has run at `now`, in order; `away` starts
     /// them all again (an element not drawn for a while, as a hidden
     /// element's animations restart when it shows).

@@ -228,7 +228,11 @@
 			markDirty();
 			D.slotsMayChange();
 		} else if (!MATCH_ATTRS.has(name) && !L.css?.attrMatters(name)) markContentDirty();
-		else if (el && !SHEET_TAGS.has(el.localName) && L.css) {
+		else if (el && (el.localName === "style" || el.localName === "link") && (name === "disabled" || name === "media" || name === "rel" || name === "href")) {
+			if (L.stat) L.stat(`restyle for [${name}] on ${el?.localName}`, Date.now());
+			L.css?.sheetAttrChanged?.(el, name);
+			cssChanged();
+		} else if (el && !SHEET_TAGS.has(el.localName) && L.css) {
 			noteLayout(el);
 			markMatchDirty(el);
 		} else {
@@ -349,8 +353,8 @@
 		hoverGen++;
 	};
 	D.hoverGen = () => hoverGen;
-	// Moves when any of the four generations does (each only grows).
-	D.genSum = () => domGen + structGen + styleGen + hoverGen;
+	// Moves when any of the five generations does (each only grows).
+	D.genSum = () => domGen + structGen + styleGen + hoverGen + cssVersion;
 	D.takeHoverTops = () => {
 		const out = [...hoverTops];
 		hoverTops.clear();
@@ -365,7 +369,7 @@
 	const cssChanged = () => {
 		if (L.stat) L.stat("restyle for a style sheet", Date.now());
 		cssVersion++;
-		markDirty();
+		contentDirty();
 	};
 	D.cssChanged = cssChanged;
 	D.cssVersion = () => cssVersion;
@@ -809,7 +813,7 @@
 		return [c, ...descendants(c)].some((e) => e._shadow && (e._shadow._adopted.length > 0 || e._shadow.childNodes.some((k) => isStyleish(k) || holdsSheets(k))));
 	};
 	const textChangedIn = (parent) => {
-		for (let p = parent; p; p = p.parentNode) if (isStyleish(p)) return p.isConnected ? cssChanged() : undefined;
+		for (let p = parent; p; p = p.parentNode) if (isStyleish(p)) return p.isConnected ? (L.css?.styleElementDirty?.(p), cssChanged()) : undefined;
 	};
 	class Node extends Target {
 		constructor() {
@@ -990,7 +994,8 @@
 			}
 			if (this._hostKey !== undefined && !reconciling) this._textTouched = true;
 			if (removed.length || s) record("childList", this, { removedNodes: removed, addedNodes: [...this.childNodes] });
-			textChangedIn(this);
+			if (this.isConnected && removed.some((c) => isStyleish(c) || holdsSheets(c))) cssChanged();
+			else textChangedIn(this);
 			// Text replacing text (a label a plugin rewrites every second)
 			// cannot change what selectors match unless `:empty` flips: the
 			// overlay is rebuilt, but every element keeps its cascade.
@@ -1333,7 +1338,20 @@
 			if (invalidBoxValue(k, value)) return;
 			value = serializeColours(k, value);
 			const cur = this._m.get(k);
-			if (cur && cur.value === value && cur.important === important) return;
+			let changed = !(cur && cur.value === value && cur.important === important);
+			if (k === "animation") {
+				for (const ak of ANIM_LONG_INLINE) {
+					const prev = this._m.get(ak);
+					if (prev && (important || !prev.important)) {
+						if (!changed) {
+							this._own();
+							changed = true;
+						}
+						this._m.delete(ak);
+					}
+				}
+			}
+			if (!changed) return;
 			this._own();
 			this._m.set(k, { value, important });
 			this._changed();
@@ -1461,7 +1479,7 @@
 	const quickBase = (el) => {
 		const m = el._cs;
 		const q = quick;
-		if (m === undefined || m.tok !== q.tok || fresh.size !== 0 || q.sum !== domGen + structGen + styleGen + hoverGen || q.w !== g.innerWidth || q.h !== g.innerHeight || q.scheme !== D.colorScheme || q.rm !== !!D.reducedMotion) return null;
+		if (m === undefined || m.tok !== q.tok || fresh.size !== 0 || q.sum !== D.genSum() || q.w !== g.innerWidth || q.h !== g.innerHeight || q.scheme !== D.colorScheme || q.rm !== !!D.reducedMotion) return null;
 		return m.res.base;
 	};
 	// What Chromium's computed style reads for a property no rule, inline
@@ -1480,8 +1498,9 @@
 				return [x.slice(0, i), x.slice(i + 1)];
 			}),
 		);
-	const INITIAL = tableOf("-webkit-border-image:none|-webkit-box-align:stretch|-webkit-box-decoration-break:slice|-webkit-box-direction:normal|-webkit-box-flex:0|-webkit-box-ordinal-group:1|-webkit-box-orient:horizontal|-webkit-box-pack:start|-webkit-box-reflect:none|-webkit-line-clamp:none|-webkit-mask-box-image:none|-webkit-mask-box-image-outset:0|-webkit-mask-box-image-repeat:stretch|-webkit-mask-box-image-slice:0 fill|-webkit-mask-box-image-source:none|-webkit-mask-box-image-width:auto|-webkit-mask-position-x:0%|-webkit-mask-position-y:0%|-webkit-user-drag:auto|align-content:normal|align-items:normal|align-self:auto|alignment-baseline:auto|anchor-name:none|anchor-scope:none|animation-composition:replace|animation-delay:0s|animation-direction:normal|animation-duration:0s|animation-fill-mode:none|animation-iteration-count:1|animation-name:none|animation-play-state:running|animation-range-end:normal|animation-range-start:normal|animation-timeline:auto|animation-timing-function:ease|app-region:none|aspect-ratio:auto|backdrop-filter:none|backface-visibility:visible|background-attachment:scroll|background-blend-mode:normal|background-clip:border-box|background-image:none|background-origin:padding-box|background-position:0% 0%|background-repeat:repeat|background-size:auto|baseline-shift:0px|baseline-source:auto|border-bottom-left-radius:0px|border-bottom-right-radius:0px|border-end-end-radius:0px|border-end-start-radius:0px|border-image-outset:0|border-image-repeat:stretch|border-image-slice:100%|border-image-source:none|border-image-width:1|border-start-end-radius:0px|border-start-start-radius:0px|border-top-left-radius:0px|border-top-right-radius:0px|box-decoration-break:slice|box-shadow:none|break-after:auto|break-before:auto|break-inside:auto|buffered-rendering:auto|clear:none|clip:auto|clip-path:none|column-count:auto|column-fill:balance|column-gap:normal|column-rule-style:none|column-rule-width:3px|column-span:none|column-width:auto|contain:none|contain-intrinsic-block-size:none|contain-intrinsic-height:none|contain-intrinsic-inline-size:none|contain-intrinsic-size:none|contain-intrinsic-width:none|container-name:none|container-type:normal|content:normal|content-visibility:visible|counter-increment:none|counter-reset:none|counter-set:none|cx:0px|cy:0px|d:none|field-sizing:fixed|filter:none|flex-basis:auto|flex-direction:row|flex-grow:0|flex-shrink:1|flex-wrap:nowrap|float:none|flood-color:rgb(0, 0, 0)|flood-opacity:1|grid-auto-columns:auto|grid-auto-flow:row|grid-auto-rows:auto|grid-column-end:auto|grid-column-start:auto|grid-row-end:auto|grid-row-start:auto|grid-template-areas:none|grid-template-columns:none|grid-template-rows:none|initial-letter:normal|interpolate-size:numeric-only|isolation:auto|justify-content:normal|justify-items:normal|justify-self:auto|lighting-color:rgb(255, 255, 255)|margin-inline-end:0px|margin-inline-start:0px|margin-left:0px|margin-right:0px|mask-clip:border-box|mask-composite:add|mask-image:none|mask-mode:match-source|mask-origin:border-box|mask-position:0% 0%|mask-repeat:repeat|mask-size:auto|mask-type:luminance|max-block-size:none|max-height:none|max-inline-size:none|max-width:none|mix-blend-mode:normal|object-fit:fill|object-position:50% 50%|object-view-box:none|offset-anchor:auto|offset-distance:0px|offset-path:none|offset-position:normal|offset-rotate:auto 0deg|order:0|outline-offset:0px|outline-style:none|outline-width:3px|overflow-anchor:auto|overlay:none|overscroll-behavior-block:auto|overscroll-behavior-inline:auto|overscroll-behavior-x:auto|overscroll-behavior-y:auto|perspective:none|position-anchor:normal|position-area:none|position-try-fallbacks:none|position-try-order:normal|position-visibility:anchor-visible|r:0px|reading-flow:normal|reading-order:0|resize:none|rotate:none|row-gap:normal|rx:auto|ry:auto|scale:none|scroll-behavior:auto|scroll-margin-block-end:0px|scroll-margin-block-start:0px|scroll-margin-bottom:0px|scroll-margin-inline-end:0px|scroll-margin-inline-start:0px|scroll-margin-left:0px|scroll-margin-right:0px|scroll-margin-top:0px|scroll-padding-block-end:auto|scroll-padding-block-start:auto|scroll-padding-bottom:auto|scroll-padding-inline-end:auto|scroll-padding-inline-start:auto|scroll-padding-left:auto|scroll-padding-right:auto|scroll-padding-top:auto|scroll-snap-align:none|scroll-snap-stop:normal|scroll-snap-type:none|scroll-timeline-axis:block|scroll-timeline-name:none|scrollbar-color:auto|scrollbar-gutter:auto|scrollbar-width:auto|shape-image-threshold:0|shape-margin:0px|shape-outside:none|stop-color:rgb(0, 0, 0)|stop-opacity:1|table-layout:auto|text-decoration-style:solid|text-decoration-thickness:auto|text-overflow:clip|timeline-scope:none|touch-action:auto|transform-box:view-box|transform-style:flat|transition-behavior:normal|transition-delay:0s|transition-duration:0s|transition-property:all|transition-timing-function:ease|translate:none|user-select:auto|vector-effect:none|vertical-align:baseline|view-timeline-axis:block|view-timeline-inset:auto|view-timeline-name:none|view-transition-class:none|view-transition-group:normal|view-transition-name:none|will-change:auto|x:0px|y:0px|zoom:1");
-	const INHERITED_INITIAL = tableOf("-webkit-border-horizontal-spacing:0px|-webkit-border-vertical-spacing:0px|-webkit-font-smoothing:auto|-webkit-line-break:auto|-webkit-locale:auto|-webkit-rtl-ordering:logical|-webkit-ruby-position:before|-webkit-tap-highlight-color:rgba(0, 0, 0, 0.18)|-webkit-text-combine:none|-webkit-text-orientation:vertical-right|-webkit-text-security:none|-webkit-text-stroke-width:0px|-webkit-user-modify:read-only|-webkit-writing-mode:horizontal-tb|accent-color:auto|border-collapse:separate|caption-side:top|clip-rule:nonzero|color-interpolation:srgb|color-interpolation-filters:linearrgb|color-rendering:auto|color-scheme:normal|direction:ltr|dominant-baseline:auto|empty-cells:show|fill:rgb(0, 0, 0)|fill-opacity:1|fill-rule:nonzero|font-feature-settings:normal|font-kerning:auto|font-language-override:normal|font-optical-sizing:auto|font-palette:normal|font-size-adjust:none|font-stretch:100%|font-style:normal|font-synthesis-small-caps:auto|font-synthesis-style:auto|font-synthesis-weight:auto|font-variant-alternates:normal|font-variant-caps:normal|font-variant-east-asian:normal|font-variant-emoji:normal|font-variant-ligatures:normal|font-variant-numeric:normal|font-variant-position:normal|font-variation-settings:normal|forced-color-adjust:auto|hyphenate-character:auto|hyphenate-limit-chars:auto|hyphens:manual|image-orientation:from-image|image-rendering:auto|letter-spacing:normal|line-break:auto|list-style-image:none|list-style-position:outside|list-style-type:disc|marker-end:none|marker-mid:none|marker-start:none|math-depth:0|math-shift:normal|math-style:normal|orphans:2|overflow-wrap:normal|paint-order:normal|pointer-events:auto|print-color-adjust:economy|quotes:auto|ruby-align:space-around|ruby-position:over|shape-rendering:auto|speak:normal|stroke:none|stroke-dasharray:none|stroke-dashoffset:0px|stroke-linecap:butt|stroke-linejoin:miter|stroke-miterlimit:4|stroke-opacity:1|stroke-width:1px|tab-size:8|text-align-last:auto|text-anchor:start|text-autospace:no-autospace|text-combine-upright:none|text-decoration-skip-ink:auto|text-emphasis-position:over|text-emphasis-style:none|text-indent:0px|text-justify:auto|text-orientation:mixed|text-rendering:auto|text-shadow:none|text-size-adjust:auto|text-spacing-trim:normal|text-transform:none|text-underline-offset:auto|text-underline-position:auto|text-wrap-mode:wrap|text-wrap-style:auto|white-space-collapse:collapse|widows:2|word-break:normal|word-spacing:0px|writing-mode:horizontal-tb");
+	const ANIM_LONG_INLINE = ["animation-name", "animation-duration", "animation-delay", "animation-iteration-count", "animation-direction", "animation-timing-function", "animation-play-state", "animation-fill-mode"];
+	const INITIAL = tableOf("-webkit-border-image:none|-webkit-box-align:stretch|-webkit-box-decoration-break:slice|-webkit-box-direction:normal|-webkit-box-flex:0|-webkit-box-ordinal-group:1|-webkit-box-orient:horizontal|-webkit-box-pack:start|-webkit-box-reflect:none|-webkit-line-clamp:none|-webkit-mask-box-image:none|-webkit-mask-box-image-outset:0|-webkit-mask-box-image-repeat:stretch|-webkit-mask-box-image-slice:0 fill|-webkit-mask-box-image-source:none|-webkit-mask-box-image-width:auto|-webkit-mask-position-x:0%|-webkit-mask-position-y:0%|-webkit-user-drag:auto|align-content:normal|align-items:normal|align-self:auto|alignment-baseline:auto|anchor-name:none|anchor-scope:none|animation-composition:replace|animation-delay:0s|animation-direction:normal|animation-duration:0s|animation-fill-mode:none|animation-iteration-count:1|animation-name:none|animation-play-state:running|animation-range-end:normal|animation-range-start:normal|animation-timeline:auto|animation-timing-function:ease|animation-trigger:none|app-region:none|aspect-ratio:auto|backdrop-filter:none|backface-visibility:visible|background-attachment:scroll|background-blend-mode:normal|background-clip:border-box|background-image:none|background-origin:padding-box|background-position:0% 0%|background-repeat:repeat|background-size:auto|baseline-shift:0px|baseline-source:auto|border-bottom-left-radius:0px|border-bottom-right-radius:0px|border-end-end-radius:0px|border-end-start-radius:0px|border-image-outset:0|border-image-repeat:stretch|border-image-slice:100%|border-image-source:none|border-image-width:1|border-shape:none|border-start-end-radius:0px|border-start-start-radius:0px|border-top-left-radius:0px|border-top-right-radius:0px|box-decoration-break:slice|box-shadow:none|break-after:auto|break-before:auto|break-inside:auto|buffered-rendering:auto|clear:none|clip:auto|clip-path:none|column-count:auto|column-fill:balance|column-gap:normal|column-height:auto|column-rule-break:normal|column-rule-inset-cap-end:0px|column-rule-inset-cap-start:0px|column-rule-inset-junction-end:0px|column-rule-inset-junction-start:0px|column-rule-style:none|column-rule-visibility-items:normal|column-rule-width:3px|column-span:none|column-width:auto|column-wrap:auto|contain:none|contain-intrinsic-block-size:none|contain-intrinsic-height:none|contain-intrinsic-inline-size:none|contain-intrinsic-size:none|contain-intrinsic-width:none|container-name:none|container-type:normal|content:normal|content-visibility:visible|corner-bottom-left-shape:superellipse(1)|corner-bottom-right-shape:superellipse(1)|corner-end-end-shape:superellipse(1)|corner-end-start-shape:superellipse(1)|corner-start-end-shape:superellipse(1)|corner-start-start-shape:superellipse(1)|corner-top-left-shape:superellipse(1)|corner-top-right-shape:superellipse(1)|counter-increment:none|counter-reset:none|counter-set:none|cx:0px|cy:0px|d:none|field-sizing:fixed|filter:none|flex-basis:auto|flex-direction:row|flex-grow:0|flex-line-count:1|flex-shrink:1|flex-wrap:nowrap|float:none|flood-color:rgb(0, 0, 0)|flood-opacity:1|frame-sizing:auto|grid-auto-columns:auto|grid-auto-flow:row|grid-auto-rows:auto|grid-column-end:auto|grid-column-start:auto|grid-row-end:auto|grid-row-start:auto|grid-template-areas:none|grid-template-columns:none|grid-template-rows:none|initial-letter:normal|inset-block-end:auto|inset-block-start:auto|inset-inline-end:auto|inset-inline-start:auto|interest-delay-end:normal|interest-delay-start:normal|interpolate-size:numeric-only|isolation:auto|justify-content:normal|justify-items:normal|justify-self:auto|lighting-color:rgb(255, 255, 255)|margin-inline-end:0px|margin-inline-start:0px|margin-left:0px|margin-right:0px|margin-trim:none|mask-clip:border-box|mask-composite:add|mask-image:none|mask-mode:match-source|mask-origin:border-box|mask-position:0% 0%|mask-repeat:repeat|mask-size:auto|mask-type:luminance|max-block-size:none|max-height:none|max-inline-size:none|max-width:none|min-block-size:0px|min-height:0px|min-inline-size:0px|min-width:0px|mix-blend-mode:normal|object-fit:fill|object-position:50% 50%|object-view-box:none|offset-anchor:auto|offset-distance:0px|offset-path:none|offset-position:normal|offset-rotate:auto 0deg|order:0|outline-offset:0px|outline-style:none|outline-width:3px|overflow-anchor:auto|overlay:none|overscroll-behavior-block:auto|overscroll-behavior-inline:auto|overscroll-behavior-x:auto|overscroll-behavior-y:auto|perspective:none|position-anchor:normal|position-area:none|position-try-fallbacks:none|position-try-order:normal|position-visibility:anchor-visible|r:0px|reading-flow:normal|reading-order:0|resize:none|rotate:none|row-gap:normal|row-rule-break:normal|row-rule-inset-cap-end:0px|row-rule-inset-cap-start:0px|row-rule-inset-junction-end:0px|row-rule-inset-junction-start:0px|row-rule-style:none|row-rule-visibility-items:normal|row-rule-width:3px|rule-overlap:row-over-column|rx:auto|ry:auto|scale:none|scroll-axis-lock:auto|scroll-behavior:auto|scroll-initial-target:none|scroll-margin-block-end:0px|scroll-margin-block-start:0px|scroll-margin-bottom:0px|scroll-margin-inline-end:0px|scroll-margin-inline-start:0px|scroll-margin-left:0px|scroll-margin-right:0px|scroll-margin-top:0px|scroll-marker-group:none|scroll-padding-block-end:auto|scroll-padding-block-start:auto|scroll-padding-bottom:auto|scroll-padding-inline-end:auto|scroll-padding-inline-start:auto|scroll-padding-left:auto|scroll-padding-right:auto|scroll-padding-top:auto|scroll-snap-align:none|scroll-snap-stop:normal|scroll-snap-type:none|scroll-target-group:none|scroll-timeline-axis:block|scroll-timeline-name:none|scrollbar-color:auto|scrollbar-gutter:auto|scrollbar-width:auto|shape-image-threshold:0|shape-margin:0px|shape-outside:none|stop-color:rgb(0, 0, 0)|stop-opacity:1|table-layout:auto|text-box-trim:none|text-decoration-inset:0px|text-decoration-style:solid|text-decoration-thickness:auto|text-overflow:clip|timeline-scope:none|timeline-trigger-activation-range-end:normal|timeline-trigger-activation-range-start:normal|timeline-trigger-active-range-end:auto|timeline-trigger-active-range-start:auto|timeline-trigger-name:none|timeline-trigger-source:auto|touch-action:auto|transform-box:view-box|transform-style:flat|transition-behavior:normal|transition-delay:0s|transition-duration:0s|transition-property:all|transition-timing-function:ease|translate:none|trigger-scope:none|user-select:auto|vector-effect:none|vertical-align:baseline|view-timeline-axis:block|view-timeline-inset:auto|view-timeline-name:none|view-transition-class:none|view-transition-group:normal|view-transition-name:none|view-transition-scope:none|will-change:auto|window-drag:none|x:0px|y:0px|zoom:1");
+	const INHERITED_INITIAL = tableOf("-webkit-border-horizontal-spacing:0px|-webkit-border-vertical-spacing:0px|-webkit-font-smoothing:auto|-webkit-line-break:auto|-webkit-locale:auto|-webkit-rtl-ordering:logical|-webkit-ruby-position:before|-webkit-tap-highlight-color:rgba(0, 0, 0, 0.18)|-webkit-text-combine:none|-webkit-text-orientation:vertical-right|-webkit-text-security:none|-webkit-text-stroke-width:0px|-webkit-user-modify:read-only|-webkit-writing-mode:horizontal-tb|accent-color:auto|border-collapse:separate|caption-side:top|caret-animation:auto|caret-shape:auto|clip-rule:nonzero|color-interpolation:srgb|color-interpolation-filters:linearrgb|color-rendering:auto|color-scheme:normal|direction:ltr|dominant-baseline:auto|dynamic-range-limit:no-limit|empty-cells:show|fill:rgb(0, 0, 0)|fill-opacity:1|fill-rule:nonzero|font-feature-settings:normal|font-kerning:auto|font-language-override:normal|font-optical-sizing:auto|font-palette:normal|font-size-adjust:none|font-stretch:100%|font-style:normal|font-synthesis-small-caps:auto|font-synthesis-style:auto|font-synthesis-weight:auto|font-variant:normal|font-variant-alternates:normal|font-variant-caps:normal|font-variant-east-asian:normal|font-variant-emoji:normal|font-variant-ligatures:normal|font-variant-numeric:normal|font-variant-position:normal|font-variation-settings:normal|forced-color-adjust:auto|hyphenate-character:auto|hyphenate-limit-chars:auto|hyphens:manual|image-orientation:from-image|image-rendering:auto|interactivity:auto|letter-spacing:normal|line-break:auto|list-style-image:none|list-style-position:outside|list-style-type:disc|marker-end:none|marker-mid:none|marker-start:none|math-depth:0|math-shift:normal|math-style:normal|orphans:2|overflow-wrap:normal|paint-order:normal|pointer-events:auto|print-color-adjust:economy|quotes:auto|ruby-align:space-around|ruby-overhang:auto|ruby-position:over|shape-rendering:auto|speak:normal|stroke:none|stroke-dasharray:none|stroke-dashoffset:0px|stroke-linecap:butt|stroke-linejoin:miter|stroke-miterlimit:4|stroke-opacity:1|stroke-width:1px|tab-size:8|text-align-last:auto|text-anchor:start|text-autospace:no-autospace|text-box-edge:auto|text-combine-upright:none|text-decoration-skip-ink:auto|text-emphasis-position:over|text-emphasis-style:none|text-fit:none|text-indent:0px|text-justify:auto|text-orientation:mixed|text-rendering:auto|text-shadow:none|text-size-adjust:auto|text-spacing-trim:normal|text-transform:none|text-underline-offset:auto|text-underline-position:auto|text-wrap-mode:wrap|text-wrap-style:auto|white-space-collapse:collapse|widows:2|word-break:normal|word-spacing:0px|writing-mode:horizontal-tb");
 	// Shorthands not named by a leading part of the property's name, and
 	// leading parts that are properties of their own, not shorthands.
 	const SHORTHAND_OF = new Map([
@@ -1506,17 +1525,56 @@
 		["-webkit-mask-position-y", ["mask", "mask-position"]],
 		["-webkit-border-horizontal-spacing", ["border-spacing"]],
 		["-webkit-border-vertical-spacing", ["border-spacing"]],
+		["inset-block-start", ["inset"]],
+		["inset-block-end", ["inset"]],
+		["inset-inline-start", ["inset"]],
+		["inset-inline-end", ["inset"]],
+		["row-rule-style", ["rule"]],
+		["row-rule-width", ["rule"]],
+		["column-rule-break", ["rule-break"]],
+		["row-rule-break", ["rule-break"]],
+		["column-rule-visibility-items", ["rule-visibility-items"]],
+		["row-rule-visibility-items", ["rule-visibility-items"]],
+		["column-rule-inset-cap-start", ["rule-inset", "rule-inset-cap"]],
+		["column-rule-inset-cap-end", ["rule-inset", "rule-inset-cap"]],
+		["row-rule-inset-cap-start", ["rule-inset", "rule-inset-cap"]],
+		["row-rule-inset-cap-end", ["rule-inset", "rule-inset-cap"]],
+		["column-rule-inset-junction-start", ["rule-inset", "rule-inset-junction"]],
+		["column-rule-inset-junction-end", ["rule-inset", "rule-inset-junction"]],
+		["row-rule-inset-junction-start", ["rule-inset", "rule-inset-junction"]],
+		["row-rule-inset-junction-end", ["rule-inset", "rule-inset-junction"]],
+		["corner-top-left-shape", ["corner-shape", "corner-top-shape", "corner-left-shape"]],
+		["corner-top-right-shape", ["corner-shape", "corner-top-shape", "corner-right-shape"]],
+		["corner-bottom-right-shape", ["corner-shape", "corner-bottom-shape", "corner-right-shape"]],
+		["corner-bottom-left-shape", ["corner-shape", "corner-bottom-shape", "corner-left-shape"]],
+		["corner-start-start-shape", ["corner-shape", "corner-block-start-shape", "corner-inline-start-shape"]],
+		["corner-start-end-shape", ["corner-shape", "corner-block-start-shape", "corner-inline-end-shape"]],
+		["corner-end-end-shape", ["corner-shape", "corner-block-end-shape", "corner-inline-end-shape"]],
+		["corner-end-start-shape", ["corner-shape", "corner-block-end-shape", "corner-inline-start-shape"]],
+		["font-variant", ["font-variant-ligatures", "font-variant-caps", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-variant-position", "font-variant-emoji"]],
 	]);
 	const NOT_SHORTHANDS = new Set(["transform", "stroke", "contain", "fill", "color", "position", "text-align", "clip", "overflow", "perspective", "content"]);
+	const NOT_COVERED = new Map([
+		["border-shape", new Set(["border"])],
+		["flex-line-count", new Set(["flex"])],
+		["text-decoration-inset", new Set(["text-decoration"])],
+		...["column-rule-break", "column-rule-visibility-items", "column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end"].map((k) => [k, new Set(["column-rule"])]),
+		...["row-rule-break", "row-rule-visibility-items", "row-rule-inset-cap-start", "row-rule-inset-cap-end", "row-rule-inset-junction-start", "row-rule-inset-junction-end"].map((k) => [k, new Set(["row-rule"])]),
+	]);
 	// Worked out from the `background` shorthand already (css.js).
 	const FROM_SHORTHAND = new Set(["background-image", "background-color"]);
 	const coveredBy = (m, key) => {
 		if (FROM_SHORTHAND.has(key)) return false;
+		const hasDecl = (s) => {
+			const d = m.get(s);
+			return d !== undefined && !d.synth;
+		};
+		const skip = NOT_COVERED.get(key);
 		for (let i = key.indexOf("-", 1); i > 0; i = key.indexOf("-", i + 1)) {
 			const head = key.slice(0, i);
-			if (m.has(head) && !NOT_SHORTHANDS.has(head)) return true;
+			if (hasDecl(head) && !NOT_SHORTHANDS.has(head) && !skip?.has(head)) return true;
 		}
-		return SHORTHAND_OF.get(key)?.some((s) => m.has(s)) ?? false;
+		return SHORTHAND_OF.get(key)?.some((s) => hasDecl(s)) ?? false;
 	};
 	const computedRead = (el, m, key) => {
 		const d = m.get(key);
@@ -1980,7 +2038,10 @@
 			}
 			if (this._hostKey !== undefined && !reconciling) this._textTouched = true;
 			record("childList", this, { removedNodes: removed, addedNodes: [...nodes] });
-			if (this.isConnected && (isStyleish(this) || nodes.some((n) => isStyleish(n) || (n instanceof Element && n.querySelector("style"))))) cssChanged();
+			if (this.isConnected && (isStyleish(this) || removed.some((n) => isStyleish(n) || holdsSheets(n)) || nodes.some((n) => isStyleish(n) || holdsSheets(n)))) {
+				if (isStyleish(this)) L.css?.styleElementDirty?.(this);
+				cssChanged();
+			}
 			for (const n of nodes) D.connected?.(n);
 			for (const n of nodes) inserted.add(n);
 			if (removed.length) detachedFrom.add(this);
@@ -2043,6 +2104,7 @@
 			// It is not the box of the element round it.
 			if (unmeasured(this)) D.wantRect(this);
 			forceLayout();
+			L.css?.checkAnimReflow?.();
 			const r = rectOf(this);
 			if (!r || this._pluginRemoved || !this.isConnected) return rectObj(null);
 			if (this._rect) return rectObj(r);
@@ -2310,7 +2372,7 @@
 		set adoptedStyleSheets(v) {
 			touch();
 			this._adopted = [...(v ?? [])];
-			cssChanged();
+			if (this.host?.isConnected) cssChanged();
 		}
 		get styleSheets() {
 			return L.css?.treeSheets?.(this) ?? [];
@@ -3029,6 +3091,7 @@
 		return cc;
 	};
 	D.canonClass = canonClass;
+	D.elClassSet = (el) => elClasses(el).set;
 	// A class every element an attribute selector on `class` matches
 	// carries: `[class="_wrapper_512d5f4 x"]` only matches elements of class
 	// `_wrapper_512d5f4`. `=`, `~=` and a `^=` whose value holds a whole
@@ -3844,7 +3907,7 @@
 		set adoptedStyleSheets(v) {
 			touch();
 			this._adopted = [...(v ?? [])];
-			cssChanged();
+			if (this.host?.isConnected) cssChanged();
 		}
 		get fullscreenElement() {
 			return fsElement;
@@ -3933,6 +3996,7 @@
 					asked = true;
 				}
 			if (asked) forceLayout();
+			L.css?.checkAnimReflow?.();
 			const out = [];
 			for (const e of descendants(this)) {
 				const r = e._rect;
@@ -5061,6 +5125,7 @@
 		if (!(n instanceof Element) || SKIP.has(n.localName)) return null;
 		const v = { id: vidOf(n), tag: n.localName };
 		if (n === focused) v.focused = true;
+		if (n._animGen) v.anim_gen = n._animGen;
 		shownNodes.set(n, v);
 		const attrs = [];
 		for (const k of n._attrs.keys()) if (k !== "style") attrs.push([k, n.getAttribute(k)]);
@@ -5182,7 +5247,7 @@
 		const out = [];
 		for (const [el, st] of changed) {
 			const v = shownNodes.get(el);
-			if (!v || slotStyled.has(el) || /^(svg|input|textarea|select)$/.test(v.tag)) return false;
+			if (!v || slotStyled.has(el) || (v.anim_gen ?? 0) !== (el._animGen ?? 0) || /^(svg|input|textarea|select)$/.test(v.tag)) return false;
 			if (L.stringify(v.style ?? null) === L.stringify(st ?? null)) continue;
 			if (st) v.style = st;
 			else delete v.style;
@@ -5420,6 +5485,7 @@
 			const ls = listensOn(el);
 			if (!crossings && ls.some((t) => CROSSING.test(t))) crossings = true;
 			const early = earlyOn(el)[0];
+			const animGen = el._animGen ?? 0;
 			const memo = el._ovMemo;
 			if (
 				memo &&
@@ -5435,6 +5501,7 @@
 				memo.hostClass === hostClass &&
 				memo.curClass === curClass &&
 				memo.early === early &&
+				memo.animGen === animGen &&
 				sameTypes(memo.ls, ls)
 			) {
 				if (memo.keep) hostsOut[key] = memo.o;
@@ -5487,8 +5554,9 @@
 			}
 			if (ls.length) o.listens = ls;
 			if (early) o.cancels_click = true;
+			if (animGen) o.anim_gen = animGen;
 			const keep = Object.keys(o).length > 0;
-			el._ovMemo = { st, ps, sel, gone, up, hidden, invisible, hostClass, curClass, ls, early, keep, o };
+			el._ovMemo = { st, ps, sel, gone, up, hidden, invisible, hostClass, curClass, ls, early, animGen, keep, o };
 			if (keep) hostsOut[key] = o;
 		}
 		if (L.stat) L.stat("overlay hosts", th);
@@ -6447,6 +6515,7 @@
 	g.getComputedStyle = (el, pseudo) => {
 		// Asking for a style runs the style pass a frame would.
 		if (fresh.size) D.styleTick();
+		L.css?.checkAnimReflow?.();
 		if (pseudo == null && el instanceof Element && L.css) return new ComputedStyle(el);
 		return L.css ? L.css.computedStyle(el, pseudo) : declProxy(new CSSStyleDeclaration());
 	};

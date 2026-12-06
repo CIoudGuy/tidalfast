@@ -395,6 +395,10 @@ pub struct VNode {
     /// script focused takes the keyboard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub focused: bool,
+    /// Bumped when an active animation stopped across a forced reflow before
+    /// being restored in the same JS task, so the UI restarts it from t=0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub anim_gen: u64,
 }
 
 /// Where an injected element sits relative to its host anchor.
@@ -472,6 +476,10 @@ pub struct HostOverride {
     /// TIDAL does with it: a left click there waits for the plugins.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cancels_click: bool,
+    /// Bumped when an active animation stopped across a forced reflow before
+    /// being restored in the same JS task.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub anim_gen: u64,
 }
 
 impl HostOverride {

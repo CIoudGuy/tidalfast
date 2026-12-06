@@ -1476,6 +1476,12 @@
 			}, 0);
 			return this._element;
 		}
+		hide() {
+			if (this._element) this._element.style.display = "none";
+			const before = shown.length;
+			shown = shown.filter((x) => x.id !== this.id);
+			if (shown.length !== before) callOp("context_menu.items", { items: shown });
+		}
 		onClick(cb) {
 			this._onClick = cb;
 		}

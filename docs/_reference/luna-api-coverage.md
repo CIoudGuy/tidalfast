@@ -208,3 +208,16 @@ What is left, and why (all refused on purpose):
   `tidalModules`, `Page`, `dns`, `showErrorBox` or `lunaMuiTheme`.
 - **The app's own look**: styling of a menu entry beyond its text colour and
   hiding it.
+
+## Round 67 additions (Milestone 5a)
+
+- Added `MediaSession` (with configurable `MediaSession.prototype.metadata` and
+  `playbackState` descriptors backing `navigator.mediaSession`) and
+  `MediaMetadata` in `src/luna/js/webdom.js`, plus `ContextMenuButton.prototype.hide()`
+  in `src/luna/js/lib.js`.
+- Added the remaining 63 Chromium CSS computed property initial values (`55`
+  non-inherited, `8` inherited) and shorthand exclusion/composition rules in
+  `src/luna/js/dom.js`.
+- Added per-element animation restart generation tracking across forced layout
+  reflows (`checkAnimReflow`, `VNode::anim_gen`, `HostOverride::anim_gen`,
+  `Clock::reset`, `motion_events::Pending`).

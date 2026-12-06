@@ -261,6 +261,9 @@ fn a_style_sheet_outside_the_document_restyles_nothing() {
     let (luna, _host, dir) = start(
         r##"
 const D = globalThis.__lunaTestDom;
+const base = document.createElement("style");
+base.textContent = ".r66base { opacity: 1 }";
+document.head.append(base);
 const probe = document.createElement("b");
 document.body.append(probe);
 const go = () => {
@@ -268,6 +271,8 @@ const go = () => {
 	D.flush();
 	getComputedStyle(probe).color;
 	const r0 = D.cascadeResets ?? 0;
+	const b0 = D.cssIndexBuilds ?? 0;
+	const c0 = D.cascadeRuns ?? 0;
 	const box = document.createElement("div");
 	box.innerHTML = "<style>.r66s { color: rgb(1, 2, 3) }</style><i class=r66s></i>";
 	const st = box.querySelector("style");
@@ -281,10 +286,15 @@ const go = () => {
 	box.append(shadowHost);
 	D.flush();
 	getComputedStyle(probe).color;
-	R.detached = (D.cascadeResets ?? 0) - r0;
+	R.detachedResets = (D.cascadeResets ?? 0) - r0;
+	R.detachedBuilds = (D.cssIndexBuilds ?? 0) - b0;
+	R.detachedRuns = (D.cascadeRuns ?? 0) - c0;
+	const r1 = D.cascadeResets ?? 0;
+	const b1 = D.cssIndexBuilds ?? 0;
 	document.body.append(box);
 	R.color = getComputedStyle(box.querySelector("i")).color;
-	R.attached = (D.cascadeResets ?? 0) - r0;
+	R.attachedBuilds = (D.cssIndexBuilds ?? 0) - b1;
+	R.attachedResets = (D.cascadeResets ?? 0) - r1;
 	R.done = true;
 };
 go();
@@ -292,8 +302,11 @@ go();
     );
     luna.sync_dom(tree());
     let r = results_until(&luna, &dir, 30, |r| r["done"] == json!(true));
-    assert_eq!(r["detached"], json!(0), "{r}");
-    assert_eq!(r["attached"], json!(1), "{r}");
+    assert_eq!(r["detachedResets"], json!(0), "{r}");
+    assert_eq!(r["detachedBuilds"], json!(0), "{r}");
+    assert_eq!(r["detachedRuns"], json!(0), "{r}");
+    assert!(r["attachedBuilds"].as_u64().unwrap() >= 1, "{r}");
+    assert_eq!(r["attachedResets"], json!(0), "{r}");
     assert_eq!(r["color"], json!("rgb(4, 5, 6)"), "{r}");
     finish(luna, dir);
 }

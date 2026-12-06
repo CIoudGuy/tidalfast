@@ -1903,4 +1903,46 @@
 			this.reason = i.reason;
 		}
 	};
+	if (!g.MediaSession) {
+		class MediaSession {
+			constructor() {
+				throw new TypeError("Illegal constructor");
+			}
+			get metadata() {
+				return this._metadata ?? null;
+			}
+			set metadata(v) {
+				this._metadata = v ?? null;
+			}
+			get playbackState() {
+				return this._playbackState ?? "none";
+			}
+			set playbackState(v) {
+				this._playbackState = String(v);
+			}
+			setActionHandler() {}
+			setPositionState() {}
+		}
+		const ms = g.navigator?.mediaSession;
+		if (ms && typeof ms === "object") {
+			const meta = ms.metadata ?? null;
+			const state = ms.playbackState ?? "none";
+			delete ms.metadata;
+			delete ms.playbackState;
+			delete ms.setActionHandler;
+			delete ms.setPositionState;
+			Object.setPrototypeOf(ms, MediaSession.prototype);
+			ms._metadata = meta;
+			ms._playbackState = state;
+		}
+		g.MediaSession = MediaSession;
+	}
+	g.MediaMetadata ??= class MediaMetadata {
+		constructor(init = {}) {
+			this.title = String(init?.title ?? "");
+			this.artist = String(init?.artist ?? "");
+			this.album = String(init?.album ?? "");
+			this.artwork = Array.isArray(init?.artwork) ? init.artwork.map((a) => ({ ...a })) : [];
+		}
+	};
 })();

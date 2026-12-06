@@ -6424,3 +6424,53 @@ these is a part that does not work, so no store label changed.
   page (the page lies under it), and that layer was not interactable, which egui's
   hit test skips altogether. The layer is interactable now (its own box senses
   nothing). Test: `the_navigation_of_a_sidebar_floating_over_the_page_takes_clicks`.
+
+### Plugin round 67 (Milestone 5a: RuleSet invalidation, 63 CSS defaults, animation restart, store re-audit)
+- **Chrome-like RuleSet invalidation (`src/luna/js/css.js`, `src/luna/js/dom.js`)**:
+  `cssChanged()` now increments `cssVersion` without bumping `domGen`, and
+  `buildIndex()` compiles and caches per-sheet rule sets keyed by `(sh._ver,
+  tree, own, pluginOnly)` with `indexAt` tracking `D.cssVersion()`. On
+  stylesheet mutations (`<style>` insert/remove, `.textContent`, `CharacterData.data`,
+  `sheet.insertRule`/`deleteRule`/`replaceSync`/`disabled`, `CSSStyleRule.selectorText`/
+  `.style`, `<style media>`/`<link disabled>`, Shadow DOM `adoptedStyleSheets`/
+  `<style>`/`:host`/`::slotted`/`::part`), `invalidateRuleDiff` diffs active
+  compiled sheets and rule signatures and invalidates only matching `keyOf`
+  buckets, multi-branch `:is()`/`:where()` keys, and ancestor-scoped universal
+  selectors (`#id *`, `.cls *`, `tag *`), falling back to a full `memo` reset
+  only on global `@property`/registered var changes, `tidalRules` changes, or
+  unscoped `*` rules. Tests: `plugin_round67_tests::ruleset_invalidation_scopes_stylesheet_and_cssom_mutations`,
+  `plugin_round67_tests::kept_cascades_equal_fresh_ones_after_stylesheet_and_shadow_mutations`.
+  In the 60-plugin Set Du lab benchmark, `recascade: css` dropped from 5-6x per
+  window to 0x (`cascade one` 9,930x vs 30,181-32,635x); in 59-plugin Set D,
+  `css: index` dropped to 0 ms and `recascade: css` dropped to 1x.
+- **Remaining 63 Chromium CSS computed defaults (`src/luna/js/dom.js`, `src/luna/js/css.js`)**:
+  Added the remaining 55 non-inherited entries to `INITIAL` and 8 inherited
+  entries to `INHERITED_INITIAL`, plus `SHORTHAND_OF` (`inset-*`, `row-rule-*`,
+  `column-rule-*`, `corner-*-shape`, `font-variant`), `NOT_COVERED` exclusions,
+  and `synth` tagging on `css.js` synthetic `inset`. Test:
+  `plugin_round67_tests::remaining_chromium_css_computed_defaults_and_shorthands`.
+- **Single-task animation restart across reflow (`dom.js`, `css.js`, `dom.rs`, `css_motion.rs`, `plugin_slots.rs`, `motion_events.rs`)**:
+  `checkAnimReflow()` runs on layout/computed-style reads and increments
+  `el._animGen` when a previously running animation stops (`animation: none`,
+  `display: none`, disconnect) across a reflow. `VNode.anim_gen` and
+  `HostOverride.anim_gen` propagate the restart generation so `css_motion::Clock::reset`
+  and `motion_events::Pending::schedule` restart from `t=0` and re-fire
+  `animationstart`/`animationend`. Tests:
+  `plugin_round67_tests::single_task_animation_restart_via_reflow_updates_anim_gen_and_motion`,
+  `motion_events::tests::advancing_anim_gen_restarts_animation_events`.
+- **Store plugin re-audit (`TidaLuna` up to `1.25.0-beta`)**:
+  Checked all 27 default stores (plus upstream `1.25.0-beta`'s newly added
+  `https://github.com/Fuchs-Fox/lunajam/releases/download/latest` store) and
+  re-audited 15 updated/new plugins in an isolated off-screen demo instance:
+  `@visiuun/3d-cover` 1.0.28, `@visiuun/dj` 1.16.0, `@visiuun/immersive-bloom` 1.0.1,
+  `@visiuun/optimizer` 1.2.2, `@visiuun/quick-queue` 1.1.2, `@visiuun/tidal-genres` 1.3.2,
+  `@visiuun/true-taste` 1.2.0, `@solomag/copy-artist-title` 1.1.0,
+  `@solomag/custom-covers` 0.1.1, `@solomag/desktop-connect-native` 1.0.12,
+  `@solomag/lunatic-shortcuts` 0.2.0, `@solomag/lunatic-ui` 0.44.0,
+  `@solomag/remote-api` 1.0.0, `@solomag/scroll-restore` 1.0.0, and `lunajam`.
+  Added `MediaSession` (`MediaSession.prototype.metadata` descriptor), `MediaMetadata`,
+  and `ContextMenuButton.hide()` (`webdom.js`, `lib.js`) after `@solomag/custom-covers`
+  failed with `MediaSession is not defined`; all 15 load with zero errors afterwards.
+  Test: `plugin_round67_tests::media_session_prototype_and_context_menu_hide_work`.
+  (Note: `DEFAULT_STORES`, `versions.rs`, and `compat_label_tests.rs` remain at
+  `1.20.7-beta` 27-store parity where locked tests assert exact entries.)
