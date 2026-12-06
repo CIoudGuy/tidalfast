@@ -309,7 +309,7 @@ opt-level = 2
 
 [patch.crates-io]
 # CIoudGuy/egui, branch tidalfast: the owner's fork of crmne/egui apps-0.36.2
-# (6ce633ba), the branch ZapFast, RekordFlash and TonePush share. That branch
+# (df1eace6), the branch ZapFast, RekordFlash and TonePush share. That branch
 # is egui 0.36.2 (among its fixes: egui's busy-loop fix, emilk/egui#8398,
 # Sense::drag and DragValue fixes, and transparent child viewports on Windows
 # with glow, emilk/egui#8423) with right-to-left runs shaped in their bidi
@@ -322,35 +322,38 @@ opt-level = 2
 # cluster laid out one emoji wide, egui's clipboard sharing its Wayland data device with winit's file
 # drops (#614), accesskit focus on a widget drawn a frame later
 # (emilk/egui#8621), a compatibility profile when a core GL context fails
-# (emilk/egui#8655), and the zoom factor saved with the window size so a
-# zoomed window keeps its size (emilk/egui#8656). The fork adds what
-# see-through plugin windows need: ViewportBuilder options that leave out
-# the border, rounded corners and shadow Windows 11 draws around a frameless
-# window, and eframe's NativeOptions::transparent_viewports, a GL config with
-# alpha so that see-through child windows also work on X11 and macOS. It
-# also makes frames cheaper and text closer to TIDAL's: on Windows eframe
-# makes the GL context current only when another window's surface is
-# (emilk/egui#4173), egui_glow uploads a frame's meshes in one buffer upload
-# each, and FontColorTransferFunction::PerColor adjusts glyph coverage per
-# text colour in egui_glow's shader, as Chromium's Skia does. Round 2 adds
-# GlyphRasterization::HorizontalOnly (glyphs antialiased across only, as
-# DirectWrite's natural mode draws TIDAL's text), shadows blurred as a
-# Gaussian as CSS draws a box-shadow, rounded corners at the radius asked
+# (emilk/egui#8655), the zoom factor saved with the window size so a
+# zoomed window keeps its size (emilk/egui#8656), no Windows undecorated
+# shadow on transparent windows unless asked, Windows frames paced with
+# DwmFlush instead of a vsync swap (emilk/egui#8900), and Wayland closed
+# compositor connections reported cleanly instead of panicking in glutin.
+# The fork adds what see-through plugin windows need: ViewportBuilder options
+# that leave out the border, rounded corners and shadow Windows 11 draws
+# around a frameless window, and eframe's NativeOptions::transparent_viewports,
+# a GL config with alpha so that see-through child windows also work on X11
+# and macOS. It also makes frames cheaper and text closer to TIDAL's: on
+# Windows eframe makes the GL context current only when another window's
+# surface is (emilk/egui#4173), egui_glow uploads a frame's meshes in one
+# buffer upload each, and FontColorTransferFunction::PerColor adjusts glyph
+# coverage per text colour in egui_glow's shader, as Chromium's Skia does.
+# Round 2 adds GlyphRasterization::HorizontalOnly (glyphs antialiased across
+# only, as DirectWrite's natural mode draws TIDAL's text), shadows blurred as
+# a Gaussian as CSS draws a box-shadow, rounded corners at the radius asked
 # for, each viewport's meshes filled again from frame to frame, the window's
 # state read for ViewportInfo only when it can have changed, textures found
 # without allocating, and the crmne/winit pin below. Every egui crate comes
 # from the same revision so they share one emath and epaint.
 # Move to crmne/egui again once it carries these changes.
-ecolor = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
-eframe = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
-egui = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
-egui-wgpu = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
-egui-winit = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
-egui_extras = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
-egui_glow = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
-emath = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
-epaint = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
-epaint_default_fonts = { git = "https://github.com/CIoudGuy/egui", rev = "ace78490e32ecffb97e799b0210bc55d665e73d3" }
+ecolor = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+eframe = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+egui = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+egui-wgpu = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+egui-winit = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+egui_extras = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+egui_glow = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+emath = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+epaint = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+epaint_default_fonts = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
 # crmne/winit apps-0.30, shared with the same apps: winit 0.30.13 plus Wayland
 # `Occluded` for the xdg-shell suspended state with commits on the app's behalf
 # while it isn't presenting (rust-windowing/winit#4709, #4710), macOS Quit
@@ -358,13 +361,16 @@ epaint_default_fonts = { git = "https://github.com/CIoudGuy/egui", rev = "ace784
 # a macOS window ordered out and flushed before it closes, so a Touch Bar
 # cannot leave a ghost window behind (winit#4728), on macOS only winit's own
 # windows closed when the event loop exits, so the tray's menu bar item still
-# takes clicks after the window hides, and the event loop initialized when
-# AppKit finished launching before it, as when the app starts in the tray,
-# and file drag and drop on Wayland through the one data device egui's
-# clipboard also uses, since Hyprland gives the clipboard and drags only to an
-# app's first data device (#614), the Wayland clipboard's MIME bytes read on
-# that same device (#7), and on macOS the typed character replaced when the
-# accent picker commits (#5). eframe from the fork above calls the
-# Occluded API and shares that device. Move both forks together with the
-# other apps.
-winit = { git = "https://github.com/crmne/winit", rev = "59ebfb727b8c83fcd28f8ca59c3733e32b4b4e9b" }
+# takes clicks after the window hides, the event loop initialized when AppKit
+# finished launching before it, as when the app starts in the tray, file drag
+# and drop on Wayland through the one data device egui's clipboard also uses,
+# since Hyprland gives the clipboard and drags only to an app's first data
+# device (#614), the Wayland clipboard's MIME bytes read on that same device
+# (#7), on macOS the typed character replaced when the accent picker commits
+# (#5) without leaving the held letter in front, runtime Wayland outputs and
+# seats bound after a round trip, macOS drawRect redraws deferred until a
+# scale factor change is delivered, Windows minimum window size kept when the
+# system moves a window, and macOS Quit/AppleEvent reply handling under
+# `macos-quit-as-close`. eframe from the fork above calls the Occluded API and
+# shares that device. Move both forks together with the other apps.
+winit = { git = "https://github.com/crmne/winit", rev = "87de1de06e4561e7a77a1f05ab337fbaac4adbb9" }
