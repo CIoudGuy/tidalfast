@@ -1340,6 +1340,35 @@ pub(crate) fn menu_surface_is_dark(bg: Color32) -> bool {
         >= super::plugin_dom::contrast(bg, Color32::BLACK)
 }
 
+pub(crate) fn ensure_menu_contrast(fg: Color32, bg: Color32, min_ratio: f32) -> Color32 {
+    let fg_opaque = super::plugin_dom::opaque_over(fg, bg);
+    if super::plugin_dom::contrast(fg_opaque, bg) >= min_ratio {
+        return fg;
+    }
+    let pole = if menu_surface_is_dark(bg) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    let [fr, fg_g, fb, _] = fg_opaque.to_srgba_unmultiplied();
+    let [pr, pg, pb, _] = pole.to_srgba_unmultiplied();
+    let mix = |t: f32| {
+        let ch = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+        Color32::from_rgb(ch(fr, pr), ch(fg_g, pg), ch(fb, pb))
+    };
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        if super::plugin_dom::contrast(mix(mid), bg) >= min_ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    mix(hi)
+}
+
 pub(crate) fn menu_text_color(palette: &Palette) -> Color32 {
     let under = palette.menu_bg();
     let bg = effective_menu_bg(palette);
@@ -1358,12 +1387,18 @@ pub(crate) fn menu_text_color(palette: &Palette) -> Color32 {
 
 pub(crate) fn menu_disabled_color(palette: &Palette) -> Color32 {
     let bg = effective_menu_bg(palette);
-    let fallback = if menu_surface_is_dark(bg) {
+    let candidate = if super::plugin_dom::contrast(
+        super::plugin_dom::opaque_over(palette.dim, bg),
+        bg,
+    ) >= 3.0
+    {
+        palette.dim
+    } else if menu_surface_is_dark(bg) {
         Palette::dark().dim
     } else {
         Palette::light().dim
     };
-    super::plugin_dom::readable_text(palette.dim, Color32::TRANSPARENT, bg).unwrap_or(fallback)
+    ensure_menu_contrast(candidate, bg, 3.0)
 }
 
 pub(crate) fn menu_secondary_color(palette: &Palette) -> Color32 {
@@ -1373,13 +1408,15 @@ pub(crate) fn menu_secondary_color(palette: &Palette) -> Color32 {
     } else {
         palette.menu_secondary()
     };
-    super::plugin_dom::readable_text(secondary, Color32::TRANSPARENT, bg).unwrap_or_else(|| {
-        if menu_surface_is_dark(bg) {
+    let candidate =
+        if super::plugin_dom::contrast(super::plugin_dom::opaque_over(secondary, bg), bg) >= 4.5 {
+            secondary
+        } else if menu_surface_is_dark(bg) {
             Palette::dark().menu_secondary()
         } else {
             Palette::light().secondary
-        }
-    })
+        };
+    ensure_menu_contrast(candidate, bg, 4.5)
 }
 
 pub(crate) fn menu_leading_icon_color(palette: &Palette, fallback_words: Color32) -> Color32 {

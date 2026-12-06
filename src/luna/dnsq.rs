@@ -639,9 +639,14 @@ mod tests {
     #[test]
     fn a_server_is_asked_over_udp_and_tcp_when_the_answer_is_cut_short() {
         use std::net::TcpListener;
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).unwrap();
+        let (udp, tcp, addr) = (0..64)
+            .find_map(|_| {
+                let tcp = TcpListener::bind("127.0.0.1:0").ok()?;
+                let addr = tcp.local_addr().ok()?;
+                let udp = UdpSocket::bind(addr).ok()?;
+                Some((udp, tcp, addr))
+            })
+            .expect("bind loopback UDP and TCP sockets on the same port");
         let mut mx = vec![0, 5];
         mx.extend_from_slice(b"\x02mx\xc0\x0c");
         let mx_rr = rr(15, 60, &mx);

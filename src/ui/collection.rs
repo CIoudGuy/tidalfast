@@ -780,6 +780,35 @@ fn stacked_hero_with_spatial(
         .iter()
         .map(|text| caps_galley(ui, text, meta_color, meta_weight, width))
         .collect();
+    let meta_hidden = hero.badge.is_some()
+        && ((hero.meta.len() == metas.len()
+            && super::plugin_dom::hidden(crate::luna::dom_anchors::keys::PAGE_META))
+            || (!metas.is_empty()
+                && super::plugin_dom::hidden(crate::luna::dom_anchors::keys::PAGE_RELEASE)));
+    let quality_info = hero.badge.filter(|_| !meta_hidden).map(|badge| {
+        let (words, gone) = super::plugin_dom::page_quality_words(badge.tier());
+        let badge_w = if gone {
+            0.0
+        } else {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &words,
+                0.0,
+                egui::TextFormat {
+                    font_id: theme::bold(8.0),
+                    color: egui::Color32::PLACEHOLDER,
+                    extra_letter_spacing: 0.96,
+                    ..Default::default()
+                },
+            );
+            ui.painter().layout_job(job).size().x + 16.0
+        };
+        (badge, words, gone, badge_w)
+    });
+    let inline_quality = match (&quality_info, metas.last()) {
+        (Some((_, _, _, badge_w)), Some(last_meta)) => last_meta.size().x + 8.0 + *badge_w <= width,
+        _ => false,
+    };
     let spatial_galley = spatial.map(|s| spatial_badge_layout(ui, s, palette.dark, width));
     // The heights, top down: the cover, 20, the title's 40-point line (and
     // its further rows), 10, the byline's 44, the description and 12, the
@@ -792,8 +821,12 @@ fn stacked_hero_with_spatial(
     if let Some(description) = &description {
         height += description.size().y + 12.0;
     }
+    let has_below_badges = (quality_info.is_some() && !inline_quality) || spatial_galley.is_some();
     if !metas.is_empty() {
-        height += 31.0 * (metas.len() - 1) as f32 + 16.0 - 5.0;
+        height += 31.0 * (metas.len() - 1) as f32 + if has_below_badges { 26.0 } else { 11.0 };
+    }
+    if quality_info.is_some() && !inline_quality {
+        height += 22.0 + 10.0;
     }
     if let Some(sg) = &spatial_galley {
         height += (sg.size().y + 12.0).max(22.0) + 10.0;
@@ -836,21 +869,54 @@ fn stacked_hero_with_spatial(
     let data_top = cover.bottom() + 20.0;
     let mut meta_top = y;
     let mut meta_text = None;
+    let mut badge_drawn = None;
     let count = metas.len();
     for (index, galley) in metas.into_iter().enumerate() {
         meta_top = y;
         let size = galley.size();
-        let pos = pos2(center - size.x / 2.0, y + (16.0 - size.y) / 2.0);
+        let release = index + 1 == count && count == hero.meta.len();
+        let line_w = if index + 1 == count && inline_quality {
+            size.x + 8.0 + quality_info.as_ref().map_or(0.0, |q| q.3)
+        } else {
+            size.x
+        };
+        let pos = pos2(center - line_w / 2.0, y + (16.0 - size.y) / 2.0);
         // The release date's line is TIDAL's meta line: hidden by a plugin,
         // it paints nothing.
-        let release = index + 1 == count && count == hero.meta.len();
         if release {
             meta_text = Some(Rect::from_min_size(pos, size));
         }
         if !(release && super::plugin_dom::hidden(crate::luna::dom_anchors::keys::PAGE_RELEASE)) {
             ui.painter().galley(pos, galley, meta_color);
         }
-        y += 31.0;
+        if index + 1 == count
+            && inline_quality
+            && let Some((badge, words, gone, _)) = &quality_info
+        {
+            let at = pos2(pos.x + size.x + 8.0, y + 8.0);
+            let rect = if *gone {
+                Rect::from_min_size(pos2(at.x, at.y - 11.0), vec2(0.0, 22.0))
+            } else {
+                quality_badge(ui, at, *badge, words)
+            };
+            badge_drawn = Some((rect, badge.tier()));
+        }
+        y += if index + 1 == count {
+            if has_below_badges { 26.0 } else { 11.0 }
+        } else {
+            31.0
+        };
+    }
+    if !inline_quality && let Some((badge, words, gone, badge_w)) = &quality_info {
+        let at_x = (center - badge_w / 2.0).max(block.left());
+        let at = pos2(at_x, y + 11.0);
+        let rect = if *gone {
+            Rect::from_min_size(pos2(at.x, at.y - 11.0), vec2(0.0, 22.0))
+        } else {
+            quality_badge(ui, at, *badge, words)
+        };
+        badge_drawn = Some((rect, badge.tier()));
+        y += 22.0 + 10.0;
     }
     if let Some(spatial_kind) = spatial
         && let Some(sg) = &spatial_galley
@@ -860,7 +926,7 @@ fn stacked_hero_with_spatial(
         let badge_x = (center - badge_w / 2.0).max(block.left());
         spatial_badge_with_width(
             ui,
-            pos2(badge_x, y + badge_h / 2.0 - 4.0),
+            pos2(badge_x, y + badge_h / 2.0),
             spatial_kind,
             palette.dark,
             width,
@@ -873,7 +939,7 @@ fn stacked_hero_with_spatial(
             let line = Rect::from_min_size(pos2(block.left(), meta_top), vec2(width, 16.0));
             (line, meta_text.unwrap_or(line), date.as_str())
         });
-        super::plugin_dom::page_header(data, meta, None);
+        super::plugin_dom::page_header(data, meta, badge_drawn);
         super::plugin_slots::at(
             ui,
             crate::luna::dom_anchors::keys::PAGE_DATA,

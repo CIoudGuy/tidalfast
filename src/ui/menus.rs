@@ -304,15 +304,16 @@ fn badged_row(ui: &mut Ui, palette: &Palette, label: &str, badge: &str) -> bool 
 
 /// TIDAL's "RECENT" heading in Add to playlist: 12-point semibold capitals,
 /// white 60 %, 12 in, in a 42-point row.
-fn overline(ui: &mut Ui, palette: &Palette, text: &str) {
+pub(crate) fn overline(ui: &mut Ui, palette: &Palette, text: &str) {
     let (rect, _) = ui.allocate_exact_size(
         vec2(widgets::menu_row_width(ui, 0.0), MENU_ITEM_HEIGHT),
         Sense::hover(),
     );
-    let color = if palette.tidal_dark() {
-        Color32::from_white_alpha(153)
+    let bg = widgets::effective_menu_bg(palette);
+    let color = if widgets::menu_surface_is_dark(bg) {
+        widgets::ensure_menu_contrast(Color32::from_white_alpha(153), bg, 4.5)
     } else {
-        subtitle_color(palette)
+        widgets::menu_secondary_color(palette)
     };
     let galley = ui
         .painter()
@@ -1270,13 +1271,14 @@ pub fn picked_menu(
         count as u32,
     )
     .replace("{count}", &count.to_string());
+    let words = widgets::menu_text_color(&palette);
     let galley = ui
         .painter()
-        .layout_no_wrap(title, theme::semibold(14.0), palette.text);
+        .layout_no_wrap(title, theme::semibold(14.0), words);
     ui.painter().galley(
         pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        palette.text,
+        words,
     );
     if menu_item(ui, &palette, None, &gettext(locale, "Play next")) {
         app.actions.push(Action::InsertInQueue {

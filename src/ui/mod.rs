@@ -104,6 +104,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     app.backend.art().wait_idle();
     let ctx = ui.ctx().clone();
     let ctx = &ctx;
+    dialogs::note_popup_open_before_ui(ctx);
     keys::handle(app, ctx);
     // Backgrounds Luna theme plugins set on the page, under everything.
     plugin_dom::paint_page(ui);

@@ -43,6 +43,24 @@ struct DialogOpenGuard {
     opened_pos: Option<egui::Pos2>,
 }
 
+const POPUP_OPEN_BEFORE_UI_KEY: &str = "dialog-popup-open-before-ui";
+
+pub(crate) fn note_popup_open_before_ui(ctx: &egui::Context) {
+    let frame_nr = ctx.cumulative_frame_nr();
+    let open = egui::Popup::is_any_open(ctx);
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(POPUP_OPEN_BEFORE_UI_KEY), (frame_nr, open));
+    });
+}
+
+fn popup_open_before_ui(ctx: &egui::Context) -> bool {
+    let frame_nr = ctx.cumulative_frame_nr();
+    ctx.data(|d| {
+        d.get_temp::<(u64, bool)>(egui::Id::new(POPUP_OPEN_BEFORE_UI_KEY))
+            .is_some_and(|(recorded_frame, open)| recorded_frame == frame_nr && open)
+    })
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let palette = app.palette;
     // TIDAL desktop darkens the window to black 80 % (`.35s
@@ -74,7 +92,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         ctx.data_mut(|d| d.remove::<DialogOpenGuard>(guard_id));
         return;
     };
-    let popup_open = egui::Popup::is_any_open(ctx);
+    let popup_open = popup_open_before_ui(ctx) || egui::Popup::is_any_open(ctx);
     let frame_nr = ctx.cumulative_frame_nr();
     let (now, latest_pos) = ctx.input(|i| (i.time, i.pointer.latest_pos()));
     let tag = std::mem::discriminant(&dialog);

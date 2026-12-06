@@ -974,7 +974,7 @@ fn menu_contrast_on_unstyled_dark_menu_over_light_page_and_light_menu_over_dark_
     let hover = action_hover(&unstyled_light_page);
     assert!(crate::ui::plugin_dom::contrast(text, dark_bg) >= 4.5);
     assert!(crate::ui::plugin_dom::contrast(icon, dark_bg) >= 4.5);
-    assert!(crate::ui::plugin_dom::contrast(disabled, dark_bg) >= 2.5);
+    assert!(crate::ui::plugin_dom::contrast(disabled, dark_bg) >= 3.0);
     assert!(crate::ui::plugin_dom::contrast(secondary, dark_bg) >= 4.5);
     let [hr, hg, hb, ha] = hover.to_srgba_unmultiplied();
     assert!(hr > 128 && hg > 128 && hb > 128 && ha > 0);
@@ -1008,7 +1008,7 @@ fn menu_contrast_on_unstyled_dark_menu_over_light_page_and_light_menu_over_dark_
 
     assert!(crate::ui::plugin_dom::contrast(text, light_bg) >= 4.5);
     assert!(crate::ui::plugin_dom::contrast(icon, light_bg) >= 4.5);
-    assert!(crate::ui::plugin_dom::contrast(disabled, light_bg) >= 2.5);
+    assert!(crate::ui::plugin_dom::contrast(disabled, light_bg) >= 3.0);
     assert!(crate::ui::plugin_dom::contrast(secondary, light_bg) >= 4.5);
     assert!(
         hover.r() < 128 && hover.g() < 128 && hover.b() < 128 && hover.a() > 0,
@@ -1141,20 +1141,30 @@ fn spatial_badge_wraps_within_narrow_hero_width_without_overflow() {
         h.screen = Rect::from_min_size(Pos2::ZERO, size);
         let out = h.full_frame(vec![]);
 
+        let mut quality_rect = None;
         let mut badge_rect = None;
         let mut release_rect = None;
         for clipped in &out.shapes {
             if let egui::Shape::Text(text) = &clipped.shape {
                 let s = text.galley.text();
-                if s.contains("PLAYS AS STEREO") && badge_rect.is_none() {
+                if s == "MAX" && quality_rect.is_none() {
+                    quality_rect = Some(clipped.shape.visual_bounding_rect());
+                } else if s.contains("PLAYS AS STEREO") && badge_rect.is_none() {
                     badge_rect = Some(clipped.shape.visual_bounding_rect());
                 } else if s.contains("2024") && release_rect.is_none() {
                     release_rect = Some(clipped.shape.visual_bounding_rect());
                 }
             }
         }
+        let quality_rect =
+            quality_rect.unwrap_or_else(|| panic!("rendered QualityBadge MAX on {size:?}"));
         let badge_rect = badge_rect.expect("rendered SpatialBadge text");
         let release_rect = release_rect.expect("rendered release date text");
+        assert!(
+            quality_rect.right() <= h.screen.right(),
+            "QualityBadge overflowed narrow viewport {size:?}: {quality_rect:?} vs {:?}",
+            h.screen
+        );
         assert!(
             badge_rect.right() <= h.screen.right(),
             "SpatialBadge overflowed narrow viewport {size:?}: {badge_rect:?} vs {:?}",
@@ -1164,7 +1174,35 @@ fn spatial_badge_wraps_within_narrow_hero_width_without_overflow() {
             badge_rect.top() > release_rect.bottom(),
             "SpatialBadge should wrap onto next line on narrow viewport {size:?}: badge={badge_rect:?}, release={release_rect:?}"
         );
+        assert!(
+            badge_rect.top() > quality_rect.bottom(),
+            "SpatialBadge should render cleanly below QualityBadge on narrow viewport {size:?}: spatial={badge_rect:?}, quality={quality_rect:?}"
+        );
     }
+
+    // With plugin_dom active, PAGE_QUALITY anchor overrides apply on narrow hero.
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0));
+    let mut quality_overlay = crate::luna::dom::DomOverlay::default();
+    quality_overlay.hosts.insert(
+        crate::luna::dom_anchors::keys::PAGE_QUALITY.to_string(),
+        crate::luna::dom::HostOverride {
+            text: Some("Ultra".into()),
+            ..Default::default()
+        },
+    );
+    crate::ui::plugin_dom::test_overlay(Some(quality_overlay));
+    let out = h.run_ui(vec![], |app, ui| {
+        crate::ui::plugin_dom::test_page_frame();
+        crate::ui::collection::album(app, ui, "900");
+    });
+    crate::ui::plugin_dom::test_overlay(None);
+    let has_ultra = out.shapes.iter().any(|clipped| {
+        matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "ULTRA")
+    });
+    assert!(
+        has_ultra,
+        "narrow stacked_hero_with_spatial must honor PAGE_QUALITY anchor"
+    );
 }
 
 #[test]
@@ -1247,4 +1285,226 @@ fn keyboard_focusing_card_heart_or_more_keeps_overlay_visible() {
             "keyboard-focusing {target} must keep More options visible"
         );
     }
+}
+
+#[test]
+fn menu_contrast_translucent_picked_menu_and_overline() {
+    use crate::theme::Palette;
+    use crate::ui::plugin_dom::{contrast, test_overlay, test_page_frame};
+    use crate::ui::widgets::{
+        effective_menu_bg, menu_disabled_color, menu_secondary_color, menu_text_color,
+    };
+
+    fn text_color_for(shapes: &[egui::epaint::ClippedShape], needle: &str) -> egui::Color32 {
+        shapes
+            .iter()
+            .find_map(|clipped| {
+                let egui::Shape::Text(t) = &clipped.shape else {
+                    return None;
+                };
+                if t.galley.text() != needle {
+                    return None;
+                }
+                if let Some(c) = t.override_text_color {
+                    return Some(c);
+                }
+                let vertex = t.galley.rows.first().and_then(|r| {
+                    r.row
+                        .glyphs
+                        .first()
+                        .and_then(|g| r.row.visuals.mesh.vertices.get(g.first_vertex as usize))
+                });
+                Some(match vertex.map(|v| v.color) {
+                    Some(c) if c != egui::Color32::PLACEHOLDER => c,
+                    _ => t.fallback_color,
+                })
+            })
+            .unwrap_or_else(|| panic!("expected rendered text {needle:?}"))
+    }
+
+    let mut h = Harness::new("parity-menu-contrast-edges");
+    let song = crate::api::models::PlayableItem::Track(sample_track("10", "Menu Track"));
+
+    // 1. Unstyled #2d2d2d over light page: picked_menu heading, overline, secondary, disabled.
+    let mut unstyled_light = Palette::light();
+    unstyled_light.themed = true;
+    unstyled_light.own_menu = false;
+    unstyled_light.overlay = Palette::TIDAL_MENU;
+    test_overlay(None);
+    let bg_unstyled = effective_menu_bg(&unstyled_light);
+    assert_eq!(bg_unstyled, Palette::TIDAL_MENU);
+    assert!(contrast(menu_text_color(&unstyled_light), bg_unstyled) >= 4.5);
+    assert!(contrast(menu_secondary_color(&unstyled_light), bg_unstyled) >= 4.5);
+    assert!(contrast(menu_disabled_color(&unstyled_light), bg_unstyled) >= 3.0);
+
+    h.app.palette = unstyled_light;
+    let out = h.run_ui(vec![], |app, ui| {
+        crate::ui::menus::picked_menu(ui, app, std::slice::from_ref(&song), None);
+        crate::ui::menus::overline(ui, &app.palette, "Recent");
+    });
+    assert!(contrast(text_color_for(&out.shapes, "1 track"), bg_unstyled) >= 4.5);
+    assert!(contrast(text_color_for(&out.shapes, "RECENT"), bg_unstyled) >= 4.5);
+
+    // 2. Explicit own_menu #FFFFFF over dark page: picked_menu heading, overline, secondary, disabled.
+    let mut light_over_dark = Palette::dark();
+    light_over_dark.themed = true;
+    light_over_dark.own_menu = true;
+
+    let mut white_overlay = crate::luna::dom::DomOverlay::default();
+    white_overlay.hosts.insert(
+        crate::luna::dom_anchors::keys::THEME_MENU.to_string(),
+        crate::luna::dom::HostOverride {
+            style: crate::luna::dom::Style {
+                background_color: Some("#ffffff".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    test_overlay(Some(white_overlay));
+    test_page_frame();
+
+    let bg_white = effective_menu_bg(&light_over_dark);
+    assert_eq!(bg_white, egui::Color32::WHITE);
+    assert!(contrast(menu_secondary_color(&light_over_dark), bg_white) >= 4.5);
+    assert!(contrast(menu_disabled_color(&light_over_dark), bg_white) >= 3.0);
+
+    h.app.palette = light_over_dark;
+    let out = h.run_ui(vec![], |app, ui| {
+        crate::ui::menus::picked_menu(ui, app, std::slice::from_ref(&song), None);
+        crate::ui::menus::overline(ui, &app.palette, "Recent");
+    });
+    assert!(
+        contrast(text_color_for(&out.shapes, "1 track"), bg_white) >= 4.5,
+        "picked_menu heading on #FFFFFF menu over dark page must stay legible"
+    );
+    assert!(
+        contrast(text_color_for(&out.shapes, "RECENT"), bg_white) >= 4.5,
+        "overline on #FFFFFF menu over dark page must stay legible"
+    );
+
+    // 3. Translucent THEME_MENU rgba(255,255,255,0.15) over #2d2d2d -> #4C4C4C.
+    test_overlay(None);
+    let mut translucent_dark = Palette::dark();
+    translucent_dark.themed = true;
+    translucent_dark.own_menu = false;
+    translucent_dark.overlay = Palette::TIDAL_MENU;
+
+    let mut glass_overlay = crate::luna::dom::DomOverlay::default();
+    glass_overlay.hosts.insert(
+        crate::luna::dom_anchors::keys::THEME_MENU.to_string(),
+        crate::luna::dom::HostOverride {
+            style: crate::luna::dom::Style {
+                background_color: Some("rgba(255, 255, 255, 0.15)".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    test_overlay(Some(glass_overlay));
+    test_page_frame();
+
+    let bg_glass = effective_menu_bg(&translucent_dark);
+    assert_eq!(bg_glass, egui::Color32::from_rgb(76, 76, 76));
+    assert!(
+        contrast(menu_secondary_color(&translucent_dark), bg_glass) >= 4.5,
+        "secondary color over #4C4C4C must reach >= 4.5"
+    );
+    assert!(
+        contrast(menu_disabled_color(&translucent_dark), bg_glass) >= 3.0,
+        "disabled color over #4C4C4C must reach >= 3.0"
+    );
+
+    h.app.palette = translucent_dark;
+    let out = h.run_ui(vec![], |app, ui| {
+        crate::ui::menus::overline(ui, &app.palette, "Recent");
+    });
+    test_overlay(None);
+    assert!(
+        contrast(text_color_for(&out.shapes, "RECENT"), bg_glass) >= 4.5,
+        "overline over translucent #4C4C4C menu must reach >= 4.5"
+    );
+}
+
+#[test]
+fn escape_does_not_close_confirm_sign_out_when_pre_dialog_popup_closes_in_frame() {
+    let mut h = Harness::new("parity-escape-pre-dialog-popup");
+    h.app.dialog = Some(Dialog::ConfirmSignOut);
+    let popup_id = egui::Id::new("test-pre-dialog-popup");
+    egui::Popup::open_id(&h.ctx, popup_id);
+
+    let draw_pre_dialog_order = |app: &mut App, events: Vec<egui::Event>| {
+        let mut output = h.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(h.screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx().clone();
+                let ctx = &ctx;
+                crate::ui::dialogs::note_popup_open_before_ui(ctx);
+                let (_, anchor) = ui.allocate_exact_size(vec2(40.0, 24.0), egui::Sense::click());
+                egui::Popup::menu(&anchor).id(popup_id).show(|ui| {
+                    let _ = ui.button("Pre-dialog popup item");
+                });
+                crate::ui::dialogs::show(app, ctx);
+            },
+        );
+        output.textures_delta.clear();
+    };
+
+    // Settle modal and pre-dialog popup across 2 frames.
+    for _ in 0..2 {
+        draw_pre_dialog_order(&mut h.app, vec![]);
+    }
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(matches!(h.app.dialog, Some(Dialog::ConfirmSignOut)));
+
+    // Escape closes the pre-dialog popup during the page phase before dialogs::show runs;
+    // dialogs::show must see that a popup was open at frame start and keep ConfirmSignOut open.
+    draw_pre_dialog_order(
+        &mut h.app,
+        vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        !egui::Popup::is_any_open(&h.ctx),
+        "Escape should close the pre-dialog popup during UI draw"
+    );
+    assert!(
+        matches!(h.app.dialog, Some(Dialog::ConfirmSignOut)),
+        "ConfirmSignOut must stay open when a pre-dialog popup consumed Escape this frame"
+    );
+    assert!(
+        !h.app
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::CloseDialog)),
+        "CloseDialog must not be emitted on the frame a pre-dialog popup closes"
+    );
+
+    // A subsequent Escape when no popup is open at frame start dismisses ConfirmSignOut.
+    draw_pre_dialog_order(
+        &mut h.app,
+        vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        h.app
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::CloseDialog)),
+        "Subsequent Escape with no popup open must emit Action::CloseDialog"
+    );
 }

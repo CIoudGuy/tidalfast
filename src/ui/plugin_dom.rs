@@ -8991,7 +8991,7 @@ fn opaque(c: Color32) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-fn opaque_over(c: Color32, under: Color32) -> Color32 {
+pub(crate) fn opaque_over(c: Color32, under: Color32) -> Color32 {
     let a = c.a() as f32 / 255.0;
     blend(under, opaque(c), a)
 }
