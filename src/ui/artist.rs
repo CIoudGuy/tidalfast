@@ -1202,6 +1202,7 @@ fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
         artists: Vec::new(),
         saved: app.is_saved(&album.uri),
     });
+    let more_id = widgets::menu_id(ui, "discography-more", &album.uri);
     let card = widgets::card(
         ui,
         app,
@@ -1212,9 +1213,14 @@ fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
             // TIDAL's E for the explicit version, the upload badge for an
             // upload, after the title.
             mark: crate::api::models::CardMark::of_album(album),
+            heart: Some(app.is_saved(&album.uri)),
+            more_menu: Some(more_id),
             ..widgets::CardCover::square(playing_here)
         },
     );
+    if card.heart {
+        app.actions.push(Action::ToggleSaved(album.uri.clone()));
+    }
     if card.play {
         if context_here {
             app.actions.push(Action::TogglePlay);
@@ -1237,6 +1243,12 @@ fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
         &album.name,
         pick_image(&album.images, 64),
     );
+    if let Some(more) = &card.more {
+        widgets::menu_popup(more)
+            .id(more_id)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| widgets::album_menu(ui, app, album));
+    }
     egui::Popup::context_menu(&card.response)
         .id(widgets::menu_id(ui, "discography-menu", &album.uri))
         .frame(widgets::menu_frame(&palette))
@@ -1532,6 +1544,8 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                 let playing_here = context_here && app.believed_playing();
                 let card_art = app.art_px(widgets::COLLECTION_CARD_MIN);
                 let curator = app.creator_subtitle(playlist);
+                let owned = app.user_id().is_some_and(|id| playlist.owned_by(id));
+                let more_id = widgets::menu_id(ui, "section-playlist-more", &playlist.uri);
                 let card = widgets::collection_card(
                     ui,
                     app,
@@ -1540,8 +1554,15 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                     &curator,
                     1,
                     "",
-                    widgets::CardCover::square(playing_here),
+                    widgets::CardCover {
+                        heart: (!owned).then(|| app.is_saved(&playlist.uri)),
+                        more_menu: Some(more_id),
+                        ..widgets::CardCover::square(playing_here)
+                    },
                 );
+                if card.heart {
+                    app.actions.push(Action::ToggleSaved(playlist.uri.clone()));
+                }
                 super::library::play_or_open(
                     app,
                     &card,
@@ -1549,6 +1570,12 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                     playlist.uri.clone(),
                     Page::Playlist(playlist.id.clone()),
                 );
+                if let Some(more) = &card.more {
+                    widgets::menu_popup(more)
+                        .id(more_id)
+                        .frame(widgets::menu_frame(&palette))
+                        .show(|ui| widgets::playlist_menu(ui, app, playlist));
+                }
                 egui::Popup::context_menu(&card.response)
                     .id(widgets::menu_id(ui, "section-playlist-menu", &playlist.uri))
                     .frame(widgets::menu_frame(&palette))
@@ -1599,6 +1626,7 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                 let context_here = app.playing_context_is(album.uri.as_str());
                 let playing_here = context_here && app.believed_playing();
                 let card_art = app.art_px(widgets::COLLECTION_CARD_MIN);
+                let more_id = widgets::menu_id(ui, "section-album-more", &album.uri);
                 let card = widgets::collection_card(
                     ui,
                     app,
@@ -1609,9 +1637,14 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                     album.year().unwrap_or_default(),
                     widgets::CardCover {
                         mark: crate::api::models::CardMark::of_album(album),
+                        heart: Some(app.is_saved(&album.uri)),
+                        more_menu: Some(more_id),
                         ..widgets::CardCover::square(playing_here)
                     },
                 );
+                if card.heart {
+                    app.actions.push(Action::ToggleSaved(album.uri.clone()));
+                }
                 super::library::play_or_open(
                     app,
                     &card,
@@ -1626,6 +1659,12 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                     &album.name,
                     pick_image(&album.images, 64),
                 );
+                if let Some(more) = &card.more {
+                    widgets::menu_popup(more)
+                        .id(more_id)
+                        .frame(widgets::menu_frame(&palette))
+                        .show(|ui| widgets::album_menu(ui, app, album));
+                }
                 egui::Popup::context_menu(&card.response)
                     .id(widgets::menu_id(ui, "section-album-menu", &album.uri))
                     .frame(widgets::menu_frame(&palette))
@@ -1971,14 +2010,23 @@ fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models
         artists: Vec::new(),
         saved: app.is_saved(&playlist.uri),
     });
+    let owned = app.user_id().is_some_and(|id| playlist.owned_by(id));
+    let more_id = widgets::menu_id(ui, "artist-playlist-more", &playlist.uri);
     let card = widgets::card(
         ui,
         app,
         pick_image(&playlist.images, card_art),
         &playlist.name,
         &curator,
-        widgets::CardCover::square(playing_here),
+        widgets::CardCover {
+            heart: (!owned).then(|| app.is_saved(&playlist.uri)),
+            more_menu: Some(more_id),
+            ..widgets::CardCover::square(playing_here)
+        },
     );
+    if card.heart {
+        app.actions.push(Action::ToggleSaved(playlist.uri.clone()));
+    }
     if card.play {
         if context_here {
             app.actions.push(Action::TogglePlay);
@@ -1993,6 +2041,12 @@ fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models
     if card.clicked {
         app.actions
             .push(Action::Open(Page::Playlist(playlist.id.clone())));
+    }
+    if let Some(more) = &card.more {
+        widgets::menu_popup(more)
+            .id(more_id)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| widgets::playlist_menu(ui, app, playlist));
     }
     egui::Popup::context_menu(&card.response)
         .id(widgets::menu_id(ui, "artist-playlist-menu", &playlist.uri))

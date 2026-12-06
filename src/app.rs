@@ -3743,7 +3743,10 @@ impl App {
 
     pub fn open_track_credits(&mut self, track: Track) {
         let same_loaded = self.track_credits_uri.as_deref() == Some(track.uri.as_str())
-            && matches!(self.track_credits, Loadable::Loaded(_) | Loadable::Loading);
+            && (matches!(self.track_credits, Loadable::Loaded(_))
+                || (matches!(self.track_credits, Loadable::Loading)
+                    && !self.offline
+                    && !self.settings.offline_mode));
         self.dialog = Some(Dialog::TrackCredits {
             track: Box::new(track.clone()),
         });
@@ -3761,8 +3764,18 @@ impl App {
             self.track_credits = Loadable::Loaded(Default::default());
             return;
         };
-        if self.offline || self.settings.offline_mode {
+        if self.settings.offline_mode {
             self.track_credits = Loadable::Failed(crate::http::OFFLINE_MODE_ERROR.to_string());
+            return;
+        }
+        if self.offline {
+            self.track_credits = Loadable::Failed(
+                gettext(
+                    self.locale,
+                    "Network connection error. Check your connection.",
+                )
+                .into_owned(),
+            );
             return;
         }
         self.track_credits = Loadable::Loading;
@@ -12074,6 +12087,7 @@ impl App {
             }
             Action::SetOfflineMode(on) => {
                 self.settings.offline_mode = on;
+                self.apply_offline_mode();
                 self.actions.push(Action::SettingsChanged);
             }
             Action::RestartEngine => {

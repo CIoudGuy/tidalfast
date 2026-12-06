@@ -162,16 +162,7 @@ fn head(
     let text_width = (rect.right() - 12.0 - left).max(0.0);
     // TIDAL's title is in its contrast token as the menu has it, staying
     // readable if a theme darkened body text over an unstyled dark menu.
-    let bg = palette.menu_bg();
-    let words = super::plugin_dom::menu_words(bg).unwrap_or_else(|| {
-        super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
-            if palette.unstyled_dark_menu() {
-                Palette::dark().text
-            } else {
-                palette.text
-            },
-        )
-    });
+    let words = widgets::menu_text_color(&palette);
     let title = widgets::ellipsized(ui, title, theme::semibold(14.0), words, text_width, 1);
     let title_height = title.size().y;
     ui.painter().galley(
@@ -218,15 +209,7 @@ fn head(
 }
 
 fn subtitle_color(palette: &Palette) -> Color32 {
-    let bg = palette.menu_bg();
-    let secondary = palette.menu_secondary();
-    super::plugin_dom::readable_text(secondary, Color32::TRANSPARENT, bg).unwrap_or_else(|| {
-        if palette.unstyled_dark_menu() {
-            Palette::dark().menu_secondary()
-        } else {
-            secondary
-        }
-    })
+    widgets::menu_secondary_color(palette)
 }
 
 /// A row with a leading icon: Add to playlist's "Create new playlist" (48
@@ -247,21 +230,10 @@ pub(crate) fn icon_row(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str, 
             pos2(rect.left() + 12.0, rect.center().y - glyph / 2.0),
             egui::Vec2::splat(glyph),
         );
-        // A theme's fill for TIDAL's menu icons, else the words' white.
-        let glyph_color = super::plugin_dom::menu_icon(false).unwrap_or(palette.text);
+        let words = widgets::menu_text_color(palette);
+        let glyph_color = widgets::menu_leading_icon_color(palette, words);
         theme::paint_icon(ui, icon, icon_rect, glyph * 0.75, glyph_color);
         let x = icon_rect.right() + 8.0;
-        // The words of TIDAL's menu rows, as a theme colours them.
-        let bg = palette.menu_bg();
-        let words = super::plugin_dom::menu_row_words(bg).unwrap_or_else(|| {
-            super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
-                if palette.unstyled_dark_menu() {
-                    Palette::dark().text
-                } else {
-                    palette.text
-                },
-            )
-        });
         let galley = crate::bidi::layout(
             ui.painter(),
             label,
@@ -340,7 +312,7 @@ fn overline(ui: &mut Ui, palette: &Palette, text: &str) {
     let color = if palette.tidal_dark() {
         Color32::from_white_alpha(153)
     } else {
-        palette.secondary
+        subtitle_color(palette)
     };
     let galley = ui
         .painter()
@@ -358,16 +330,7 @@ fn share_heading(ui: &mut Ui, app: &App) {
     let x = rect.left() + 12.0;
     let width = (rect.width() - 24.0).max(0.0);
     // In TIDAL's contrast token as the menu has it, as the menu's title.
-    let bg = palette.menu_bg();
-    let words = super::plugin_dom::menu_words(bg).unwrap_or_else(|| {
-        super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
-            if palette.unstyled_dark_menu() {
-                Palette::dark().text
-            } else {
-                palette.text
-            },
-        )
-    });
+    let words = widgets::menu_text_color(&palette);
     let title = widgets::ellipsized(
         ui,
         &gettext(app.locale, "Share with anyone"),
@@ -458,20 +421,11 @@ fn invite_row(ui: &mut Ui, app: &App) -> bool {
             pos2(rect.left() + 12.0, rect.center().y - 8.0),
             egui::Vec2::splat(16.0),
         );
-        let glyph_color = super::plugin_dom::menu_icon(false).unwrap_or(palette.text);
+        let words = widgets::menu_text_color(&palette);
+        let glyph_color = widgets::menu_leading_icon_color(&palette, words);
         theme::paint_icon(ui, Icon::Users, icon_rect, 12.0, glyph_color);
         let x = icon_rect.right() + 8.0;
         let width = (rect.right() - 12.0 - x).max(0.0);
-        let bg = palette.menu_bg();
-        let words = super::plugin_dom::menu_row_words(bg).unwrap_or_else(|| {
-            super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
-                if palette.unstyled_dark_menu() {
-                    Palette::dark().text
-                } else {
-                    palette.text
-                },
-            )
-        });
         let title = widgets::ellipsized(
             ui,
             &gettext(app.locale, "Invite as collaborator"),

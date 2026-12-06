@@ -907,13 +907,12 @@ pub(crate) fn menu_row_tinted(
                 .rect_filled(rect, corner, action_hover(palette));
         }
         let color = if !enabled {
-            palette.dim
+            menu_disabled_color(palette)
         } else {
-            // TIDAL's menu words are in the theme's contrast token, not the
-            // menu's colour (Mocha Blue's blue words in its lavender menu).
+            let bg = effective_menu_bg(palette);
             tint.or(themed.and_then(|s| s.color))
-                .or_else(|| super::plugin_dom::token_contrast_text(palette.menu_bg()))
-                .unwrap_or(palette.text)
+                .and_then(|c| super::plugin_dom::readable_text(c, Color32::TRANSPARENT, bg))
+                .unwrap_or_else(|| menu_text_color(palette))
         };
         // TIDAL's menus are text only.
         let _ = icon;
@@ -996,17 +995,8 @@ pub(crate) fn menu_icon_row(ui: &mut Ui, palette: &Palette, icon: Icon, label: &
         if response.hovered() {
             super::plugin_dom::paint_menu_hover(ui, rect, action_hover(palette));
         }
-        let glyph = super::plugin_dom::menu_icon(false).unwrap_or(palette.text);
-        let bg = palette.menu_bg();
-        let words = super::plugin_dom::menu_row_words(bg).unwrap_or_else(|| {
-            super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
-                if palette.unstyled_dark_menu() {
-                    Palette::dark().text
-                } else {
-                    palette.text
-                },
-            )
-        });
+        let words = menu_text_color(palette);
+        let glyph = menu_leading_icon_color(palette, words);
         theme::paint_icon(
             ui,
             icon,
@@ -1320,20 +1310,111 @@ pub(crate) fn menu_hover(palette: &Palette) -> Color32 {
     palette.menu_hover()
 }
 
+/// The actual rendered menu background colour, factoring in Luna `THEME_MENU`
+/// or `THEME_MENU_BOX` overrides when present.
+pub(crate) fn effective_menu_bg(palette: &Palette) -> Color32 {
+    let under = palette.menu_bg();
+    let explicit = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::THEME_MENU)
+        .and_then(|look| look.fill)
+        .filter(|color| color.a() > 0)
+        .or_else(|| {
+            super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::THEME_MENU_BOX)
+                .and_then(|look| look.fill)
+                .filter(|color| color.a() > 0)
+        });
+    match explicit {
+        Some(fill) if fill.a() == u8::MAX => fill,
+        Some(fill) => {
+            let [br, bg_g, bb, _] = under.to_srgba_unmultiplied();
+            let [fr, fg, fb, fa] = fill.to_srgba_unmultiplied();
+            let a = f32::from(fa) / 255.0;
+            let mix = |b: u8, f: u8| (f32::from(b) * (1.0 - a) + f32::from(f) * a).round() as u8;
+            Color32::from_rgb(mix(br, fr), mix(bg_g, fg), mix(bb, fb))
+        }
+        None => under,
+    }
+}
+
+pub(crate) fn menu_surface_is_dark(bg: Color32) -> bool {
+    super::plugin_dom::contrast(bg, Color32::WHITE)
+        >= super::plugin_dom::contrast(bg, Color32::BLACK)
+}
+
+pub(crate) fn menu_text_color(palette: &Palette) -> Color32 {
+    let under = palette.menu_bg();
+    let bg = effective_menu_bg(palette);
+    let fallback = if menu_surface_is_dark(bg) {
+        Palette::dark().text
+    } else {
+        Palette::light().text
+    };
+    super::plugin_dom::menu_row_words(under)
+        .or_else(|| super::plugin_dom::menu_words(under))
+        .or_else(|| super::plugin_dom::token_contrast_text(bg))
+        .and_then(|c| super::plugin_dom::readable_text(c, Color32::TRANSPARENT, bg))
+        .or_else(|| super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg))
+        .unwrap_or(fallback)
+}
+
+pub(crate) fn menu_disabled_color(palette: &Palette) -> Color32 {
+    let bg = effective_menu_bg(palette);
+    let fallback = if menu_surface_is_dark(bg) {
+        Palette::dark().dim
+    } else {
+        Palette::light().dim
+    };
+    super::plugin_dom::readable_text(palette.dim, Color32::TRANSPARENT, bg).unwrap_or(fallback)
+}
+
+pub(crate) fn menu_secondary_color(palette: &Palette) -> Color32 {
+    let bg = effective_menu_bg(palette);
+    let secondary = if palette.unstyled_dark_menu() {
+        Palette::dark().menu_secondary()
+    } else {
+        palette.menu_secondary()
+    };
+    super::plugin_dom::readable_text(secondary, Color32::TRANSPARENT, bg).unwrap_or_else(|| {
+        if menu_surface_is_dark(bg) {
+            Palette::dark().menu_secondary()
+        } else {
+            Palette::light().secondary
+        }
+    })
+}
+
+pub(crate) fn menu_leading_icon_color(palette: &Palette, fallback_words: Color32) -> Color32 {
+    let bg = effective_menu_bg(palette);
+    super::plugin_dom::menu_icon(false)
+        .and_then(|c| super::plugin_dom::readable_text(c, Color32::TRANSPARENT, bg))
+        .unwrap_or(fallback_words)
+}
+
 /// The chevron closing a menu row that opens a submenu: a theme's fill for
 /// TIDAL's menu icons, else TIDAL's grey.
 pub(crate) fn menu_chevron_color(palette: &Palette) -> Color32 {
-    super::plugin_dom::menu_icon(true).unwrap_or_else(|| palette.menu_chevron())
+    let bg = effective_menu_bg(palette);
+    super::plugin_dom::menu_icon(true)
+        .and_then(|c| super::plugin_dom::readable_text(c, Color32::TRANSPARENT, bg))
+        .unwrap_or_else(|| {
+            if menu_surface_is_dark(bg) {
+                Palette::dark().menu_chevron()
+            } else {
+                Palette::light().secondary
+            }
+        })
 }
 
 /// A context menu row under the pointer (TIDAL's `div._actionItem_`): white
-/// at 15 % in Dark and under any theme, whatever its colours. TIDAL's own
-/// `._actionItem_:hover` rule is that white, not a token (TIDAL 2.46.0
-/// draws it over Cotton Candy Nights' pink gradient and over Cotton Candy
-/// (adaptive)'s light menu alike, captured), so only a theme's own `:hover`
-/// rule changes it. Without a theme, the palette's own.
+/// at 15 % on dark menus, and a dark wash when the menu surface is light.
 pub(crate) fn action_hover(palette: &Palette) -> Color32 {
-    if palette.themed {
+    let bg = effective_menu_bg(palette);
+    if !menu_surface_is_dark(bg) && (!palette.themed || palette.own_menu) {
+        if palette.themed {
+            Color32::from_black_alpha(20)
+        } else {
+            palette.menu_hover()
+        }
+    } else if palette.themed || palette.tidal_dark() {
         Color32::from_white_alpha(38)
     } else {
         palette.menu_hover()
@@ -4606,7 +4687,16 @@ pub fn card(
     let mut more_clicked = false;
     if ui.is_rect_visible(rect) {
         let menu_open = more_menu.is_some_and(|id| egui::Popup::is_id_open(ui.ctx(), id));
-        let hovered = ui.rect_contains_pointer(rect) || menu_open;
+        let play_id_key = response.id.with("overlay-play-id");
+        let play_id = ui.data(|d| d.get_temp::<egui::Id>(play_id_key));
+        let heart_id = response.id.with("overlay-heart");
+        let more_id = response.id.with("overlay-more");
+        let child_focused = ui.ctx().memory(|m| {
+            play_id.is_some_and(|id| m.has_focus(id))
+                || m.has_focus(heart_id)
+                || m.has_focus(more_id)
+        });
+        let hovered = ui.rect_contains_pointer(rect) || menu_open || child_focused;
         let (rect, width, card_key) = themed_card(ui, rect, width, circular);
         // A plugin hid the card (`display: none`): its cell stays, empty.
         if card_key.as_deref().is_some_and(super::plugin_dom::hidden) {
@@ -4756,9 +4846,12 @@ pub fn card(
         if play_shown && overlay > 0.0 {
             let mut child = ui.new_child(
                 UiBuilder::new()
+                    .id_salt("overlay-play")
                     .max_rect(button_rect)
                     .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
             );
+            let actual_play_id = child.next_auto_id();
+            ui.data_mut(|d| d.insert_temp(play_id_key, actual_play_id));
             child.multiply_opacity(overlay);
             play = theme::circle_button(
                 &mut child,
@@ -4804,6 +4897,8 @@ pub fn card(
                 overlay,
                 heart_state,
                 more_menu,
+                heart_id,
+                more_id,
             );
         }
     } else {
@@ -5045,10 +5140,12 @@ pub fn paint_thumbnail(
 /// How visible a card's hover overlay (gradient and buttons) is: TIDAL fades
 /// it with `opacity .3s ease-in-out`.
 pub(crate) fn card_overlay(ui: &Ui, response: &egui::Response, hovered: bool) -> f32 {
+    let tabbing_into_children = response.lost_focus()
+        && ui.input(|input| input.key_pressed(egui::Key::Tab) && !input.modifiers.shift);
     crate::motion::progress(
         ui.ctx(),
         response.id.with("overlay"),
-        hovered || response.has_focus(),
+        hovered || response.has_focus() || tabbing_into_children,
         crate::motion::tidal::CARD_OVERLAY,
     )
 }
@@ -5236,7 +5333,16 @@ pub fn collection_card(
     let mut more_clicked = false;
     if ui.is_rect_visible(rect) {
         let menu_open = more_menu.is_some_and(|id| egui::Popup::is_id_open(ui.ctx(), id));
-        let hovered = ui.rect_contains_pointer(rect) || menu_open;
+        let play_id_key = response.id.with("overlay-play-id");
+        let play_id = ui.data(|d| d.get_temp::<egui::Id>(play_id_key));
+        let heart_id = response.id.with("overlay-heart");
+        let more_id = response.id.with("overlay-more");
+        let child_focused = ui.ctx().memory(|m| {
+            play_id.is_some_and(|id| m.has_focus(id))
+                || m.has_focus(heart_id)
+                || m.has_focus(more_id)
+        });
+        let hovered = ui.rect_contains_pointer(rect) || menu_open || child_focused;
         let card_key = super::plugin_dom::grid_card(rect, circular);
         // A plugin hid the card (`display: none`): its cell stays, empty.
         if card_key.as_deref().is_some_and(super::plugin_dom::hidden) {
@@ -5414,9 +5520,12 @@ pub fn collection_card(
         if play_shown && overlay > 0.0 {
             let mut child = ui.new_child(
                 UiBuilder::new()
+                    .id_salt("overlay-play")
                     .max_rect(button_rect)
                     .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
             );
+            let actual_play_id = child.next_auto_id();
+            ui.data_mut(|d| d.insert_temp(play_id_key, actual_play_id));
             child.multiply_opacity(overlay);
             play = theme::circle_button(
                 &mut child,
@@ -5456,6 +5565,8 @@ pub fn collection_card(
                 overlay,
                 heart_state,
                 more_menu,
+                heart_id,
+                more_id,
             );
         }
     }
@@ -5484,6 +5595,8 @@ fn card_overlay_actions(
     overlay: f32,
     heart_state: Option<Option<bool>>,
     more_menu: Option<egui::Id>,
+    heart_id: egui::Id,
+    more_id: egui::Id,
 ) -> (bool, Option<egui::Response>, bool) {
     let card_index = card_key.and_then(|k| k.strip_prefix("card:")?.parse::<usize>().ok());
     let fav_hidden = card_index.is_some_and(|i| {
@@ -5528,6 +5641,7 @@ fn card_overlay_actions(
         (heart_clicked, _) = card_overlay_button(
             &mut child,
             parent,
+            heart_id,
             icon,
             side,
             color,
@@ -5559,6 +5673,7 @@ fn card_overlay_actions(
         let (clicked, resp) = card_overlay_button(
             &mut child,
             parent,
+            more_id,
             Icon::Ellipsis,
             side,
             Color32::WHITE,
@@ -5575,17 +5690,19 @@ fn card_overlay_actions(
     (heart_clicked, more_response, more_clicked)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn card_overlay_button(
     ui: &mut Ui,
     parent: &egui::Response,
+    button_id: egui::Id,
     icon: Icon,
     side: f32,
     icon_color: Color32,
     tooltip: &str,
     active: bool,
 ) -> (bool, egui::Response) {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::splat(side), egui::Sense::focusable_noninteractive());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
+    let response = ui.interact(rect, button_id, egui::Sense::focusable_noninteractive());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
     });

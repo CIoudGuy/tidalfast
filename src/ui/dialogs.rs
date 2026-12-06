@@ -34,6 +34,15 @@ pub(crate) fn overlay_palette(palette: &theme::Palette, fill: egui::Color32) -> 
     }
 }
 
+#[derive(Clone, Copy)]
+struct DialogOpenGuard {
+    tag: std::mem::Discriminant<Dialog>,
+    opened_frame: u64,
+    last_frame: u64,
+    opened_at: f64,
+    opened_pos: Option<egui::Pos2>,
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let palette = app.palette;
     // TIDAL desktop darkens the window to black 80 % (`.35s
@@ -60,9 +69,32 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             );
         });
     }
+    let guard_id = egui::Id::new("dialog-open-guard");
     let Some(dialog) = app.dialog.clone() else {
+        ctx.data_mut(|d| d.remove::<DialogOpenGuard>(guard_id));
         return;
     };
+    let popup_open = egui::Popup::is_any_open(ctx);
+    let frame_nr = ctx.cumulative_frame_nr();
+    let (now, latest_pos) = ctx.input(|i| (i.time, i.pointer.latest_pos()));
+    let tag = std::mem::discriminant(&dialog);
+    let guard = ctx.data_mut(|d| {
+        let next = match d.get_temp::<DialogOpenGuard>(guard_id) {
+            Some(mut prev) if prev.tag == tag && frame_nr <= prev.last_frame.saturating_add(1) => {
+                prev.last_frame = frame_nr;
+                prev
+            }
+            _ => DialogOpenGuard {
+                tag,
+                opened_frame: frame_nr,
+                last_frame: frame_nr,
+                opened_at: now,
+                opened_pos: latest_pos,
+            },
+        };
+        d.insert_temp(guard_id, next);
+        next
+    });
     // The dialog fades in and grows from .95 (`.2s cubic-bezier(.65, 0,
     // .35, 1)`).
     let shown = crate::motion::appear(
@@ -371,8 +403,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
     app.palette = saved_palette;
     app.dialog_rect = Some(response.response.rect);
-    if response.should_close() {
-        app.actions.push(Action::CloseDialog);
+    if response.should_close() && !popup_open {
+        let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let first_frame = frame_nr == guard.opened_frame;
+        let rapid_reclick = !escape_pressed
+            && (now - guard.opened_at) < 0.6
+            && ctx.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+                    || guard.opened_pos.is_some_and(|op| {
+                        i.pointer
+                            .latest_pos()
+                            .is_some_and(|p| p.distance(op) <= 12.0)
+                    })
+            });
+        if escape_pressed || (!first_frame && !rapid_reclick) {
+            app.actions.push(Action::CloseDialog);
+        }
     }
 }
 
@@ -1966,9 +2013,12 @@ fn track_credits_dialog(app: &mut App, ui: &mut egui::Ui, track: &crate::api::mo
             super::skeleton::lines(ui, &palette, 8, 28.0, 14.0, true);
         }
         crate::model::Loadable::Failed(error) => {
-            let offline = error.contains(crate::http::OFFLINE_MODE_ERROR);
-            let message = if !offline && error.contains("404") {
+            let offline_err = error.contains(crate::http::OFFLINE_MODE_ERROR);
+            let can_go_online = offline_err && app.settings.offline_mode;
+            let message = if !offline_err && error.contains("404") {
                 gettext(locale, "No credits for this track.")
+            } else if offline_err && !app.settings.offline_mode {
+                gettext(locale, "Network connection error. Check your connection.")
             } else {
                 super::widgets::sanitize_error_message(&error, locale)
             };
@@ -1983,7 +2033,7 @@ fn track_credits_dialog(app: &mut App, ui: &mut egui::Ui, track: &crate::api::mo
             ui.add_space(16.0);
             buttons(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                if offline {
+                if can_go_online {
                     if theme::pill_button(ui, &palette, &gettext(locale, "Go online"), true)
                         .clicked()
                     {

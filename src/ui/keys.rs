@@ -152,6 +152,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         app.actions.push(Action::Forward);
     }
     if ctx.input(|input| input.key_pressed(Key::Escape)) {
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
         if app.dialog.is_some() {
             app.actions.push(Action::CloseDialog);
         } else if app.lyrics_fullscreen.is_some() {

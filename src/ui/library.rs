@@ -103,6 +103,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                 let context_here = app.playing_context_is(uri.as_str());
                 let playing_here = context_here && app.believed_playing();
                 let card_art = app.art_px(widgets::COLLECTION_CARD_MIN);
+                let more_id = widgets::menu_id(ui, "library-album-more", &album.uri);
                 super::plugin_dom::next_card(cell_item(CardKind::Album, &id, &album.artists));
                 let card = widgets::collection_card(
                     ui,
@@ -114,10 +115,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     album.year().unwrap_or_default(),
                     widgets::CardCover {
                         mark: crate::api::models::CardMark::of_album(&album),
+                        heart: Some(app.is_saved(&uri)),
+                        more_menu: Some(more_id),
                         ..widgets::CardCover::square(playing_here)
                     },
                 );
                 super::plugin_dom::drop_next_card();
+                if card.heart {
+                    app.actions.push(Action::ToggleSaved(uri.clone()));
+                }
                 play_or_open(app, &card, context_here, uri, Page::Album(id));
                 widgets::context_drag_source(
                     ui,
@@ -126,6 +132,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     &album.name,
                     pick_image(&album.images, 64),
                 );
+                if let Some(more) = &card.more {
+                    widgets::menu_popup(more)
+                        .id(more_id)
+                        .frame(widgets::menu_frame(&palette))
+                        .show(|ui| widgets::album_menu(ui, app, &album));
+                }
                 egui::Popup::context_menu(&card.response)
                     .id(widgets::menu_id(ui, "library-album-menu", &album.uri))
                     .frame(widgets::menu_frame(&palette))
@@ -259,6 +271,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     .or(playlist.tracks.as_ref())
                     .map(|count| super::collection::tracks_and_time(app.locale, count.total, None))
                     .unwrap_or_default();
+                let owned = !user_id.is_empty() && playlist.owned_by(&user_id);
+                let more_id = widgets::menu_id(ui, "library-playlist-more", &playlist.uri);
                 super::plugin_dom::next_card(cell_item(CardKind::Playlist, &playlist.id, &[]));
                 let card = widgets::collection_card(
                     ui,
@@ -268,9 +282,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     &creator,
                     1,
                     &count,
-                    widgets::CardCover::square(playing_here),
+                    widgets::CardCover {
+                        heart: (!owned).then(|| app.is_saved(&uri)),
+                        more_menu: Some(more_id),
+                        ..widgets::CardCover::square(playing_here)
+                    },
                 );
                 super::plugin_dom::drop_next_card();
+                if card.heart {
+                    app.actions.push(Action::ToggleSaved(uri.clone()));
+                }
                 play_or_open(
                     app,
                     &card,
@@ -285,6 +306,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     &playlist.name,
                     pick_image(&playlist.images, 64),
                 );
+                if let Some(more) = &card.more {
+                    widgets::menu_popup(more)
+                        .id(more_id)
+                        .frame(widgets::menu_frame(&palette))
+                        .show(|ui| widgets::playlist_menu(ui, app, playlist));
+                }
                 egui::Popup::context_menu(&card.response)
                     .id(widgets::menu_id(ui, "library-playlist-menu", &playlist.uri))
                     .frame(widgets::menu_frame(&palette))
@@ -345,6 +372,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                 let card_art = app.art_px(widgets::COLLECTION_CARD_MIN);
                 let context_here = app.playing_context_is(mix.uri.as_str());
                 let playing_here = context_here && app.believed_playing();
+                let more_id = widgets::menu_id(ui, "library-mix-more", &mix.uri);
                 super::plugin_dom::next_card(cell_item(CardKind::Mix, &mix.id, &[]));
                 let card = widgets::collection_card(
                     ui,
@@ -354,9 +382,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     mix.subtitle.as_deref().unwrap_or_default(),
                     2,
                     "",
-                    widgets::CardCover::square(playing_here),
+                    widgets::CardCover {
+                        heart: Some(app.is_saved(&mix.uri)),
+                        more_menu: Some(more_id),
+                        ..widgets::CardCover::square(playing_here)
+                    },
                 );
                 super::plugin_dom::drop_next_card();
+                if card.heart {
+                    app.actions.push(Action::ToggleSaved(mix.uri.clone()));
+                }
                 play_or_open(
                     app,
                     &card,
@@ -371,6 +406,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     &mix.name,
                     pick_image(&mix.images, 64),
                 );
+                if let Some(more) = &card.more {
+                    widgets::menu_popup(more)
+                        .id(more_id)
+                        .frame(widgets::menu_frame(&palette))
+                        .show(|ui| widgets::mix_menu(ui, app, &mix));
+                }
                 egui::Popup::context_menu(&card.response)
                     .id(widgets::menu_id(ui, "library-mix-menu", &mix.uri))
                     .frame(widgets::menu_frame(&palette))

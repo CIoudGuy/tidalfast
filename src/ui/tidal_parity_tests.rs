@@ -3,10 +3,16 @@ use std::path::PathBuf;
 
 use egui::{Key, Modifiers, Pos2, Rect, pos2, vec2};
 
-use crate::api::models::{Album, ArtistRef, PlayableItem, Profile, ShelfItem, Track};
+use crate::api::models::{
+    Album, Artist, ArtistRef, Mix, Owner, PlayableItem, Playlist, Profile, SavedAlbum, ShelfItem,
+    Track,
+};
 use crate::app::{App, AppOptions};
 use crate::backend::{AuthStatus, Event};
-use crate::model::{Action, Credit, Dialog, Loadable, Page, TrackCredits};
+use crate::model::{
+    Action, AlbumPage, ArtistPage, ArtistSection, Credit, Dialog, Loadable, Page, PagedList,
+    TrackCredits,
+};
 use crate::paths::AppDirs;
 use crate::settings::{Settings, ThemeChoice};
 
@@ -771,4 +777,474 @@ fn spatial_badges_disclose_stereo_without_breaking_quality_badge() {
     let badge360 = SpatialBadge::of(&sony).expect("SONY_360RA spatial badge");
     assert_eq!(badge360, SpatialBadge::Sony360);
     assert!(badge360.label().contains("PLAYS AS STEREO"));
+}
+
+#[test]
+fn collection_and_artist_cards_offer_hover_heart_and_more_without_click_bleed() {
+    let mut h = Harness::new("parity-collection-artist-hover");
+    let album = Album {
+        uri: "tidal:album:701".into(),
+        id: "701".into(),
+        name: "Col Album".into(),
+        artists: vec![ArtistRef {
+            id: Some("10".into()),
+            name: "Artist".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let playlist = Playlist {
+        uri: "tidal:playlist:702".into(),
+        id: "702".into(),
+        name: "Col Playlist".into(),
+        owner: Owner {
+            id: Some("other-user".into()),
+            display_name: Some("Curator".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mix = Mix {
+        uri: "tidal:mix:703".into(),
+        id: "703".into(),
+        name: "Col Mix".into(),
+        subtitle: Some("Mix sub".into()),
+        ..Default::default()
+    };
+
+    h.app.library.albums = PagedList {
+        items: vec![SavedAlbum {
+            added_at: None,
+            album: album.clone(),
+        }],
+        loaded_once: true,
+        ..Default::default()
+    };
+    h.app.library.playlists = Loadable::Loaded(vec![playlist.clone()]);
+    h.app.library.mixes = PagedList {
+        items: vec![mix],
+        loaded_once: true,
+        ..Default::default()
+    };
+
+    for (page, card_label, uri) in [
+        (Page::Albums, "Col Album, Artist", "tidal:album:701"),
+        (
+            Page::Playlists,
+            "Col Playlist, Curator",
+            "tidal:playlist:702",
+        ),
+        (Page::Mixes, "Col Mix, Mix sub", "tidal:mix:703"),
+    ] {
+        h.app.saved.insert(uri.into(), false);
+        h.app.open(page.clone());
+        h.full_frame(vec![]);
+        let card_rect = h.button_rect(card_label).expect(card_label);
+        h.full_frame(vec![egui::Event::PointerMoved(card_rect.center())]);
+        let heart_pos = h
+            .button_center("Add to My Collection")
+            .expect("collection card hover Heart");
+        assert!(
+            h.button_center("More options").is_some(),
+            "collection card hover ... missing on {card_label}"
+        );
+        h.click_full(heart_pos);
+        assert_eq!(h.app.is_saved(uri), Some(true));
+        assert_eq!(
+            h.app.page(),
+            &page,
+            "Heart click on {card_label} must not bleed to navigation"
+        );
+    }
+
+    // Artist section cards (Albums & Playlists) also expose Heart and ... on hover.
+    let key = ArtistSection::Albums.filter().unwrap().groups().to_string();
+    let mut albums_map = std::collections::HashMap::new();
+    albums_map.insert(
+        key,
+        PagedList {
+            items: vec![album],
+            loaded_once: true,
+            ..Default::default()
+        },
+    );
+    h.app.artist_pages.insert(
+        "10".into(),
+        ArtistPage {
+            artist: Loadable::Loaded(Artist {
+                id: "10".into(),
+                uri: "tidal:artist:10".into(),
+                name: "Artist".into(),
+                ..Default::default()
+            }),
+            albums: albums_map,
+            playlists_all: Loadable::Loaded(vec![playlist]),
+            ..Default::default()
+        },
+    );
+
+    for (section, card_label, uri) in [
+        (
+            ArtistSection::Albums,
+            "Col Album, Artist",
+            "tidal:album:701",
+        ),
+        (
+            ArtistSection::Playlists,
+            "Col Playlist, Curator",
+            "tidal:playlist:702",
+        ),
+    ] {
+        h.app.saved.insert(uri.into(), false);
+        let section_page = Page::ArtistSection("10".into(), section);
+        h.app.open(section_page.clone());
+        h.full_frame(vec![]);
+        let card_rect = h.button_rect(card_label).expect(card_label);
+        h.full_frame(vec![egui::Event::PointerMoved(card_rect.center())]);
+        let heart_pos = h
+            .button_center("Add to My Collection")
+            .expect("artist section card hover Heart");
+        assert!(
+            h.button_center("More options").is_some(),
+            "artist section card hover ... missing on {card_label}"
+        );
+        h.click_full(heart_pos);
+        assert_eq!(h.app.is_saved(uri), Some(true));
+        assert_eq!(h.app.page(), &section_page);
+    }
+}
+
+#[test]
+fn track_credits_go_online_clears_http_offline_before_retry_and_avoids_stuck_go_online() {
+    let mut h = Harness::new("parity-credits-go-online-order");
+    let track = sample_track("444", "Race Track");
+
+    // 1. Offline mode enabled: SetOfflineMode(false) must clear crate::http::offline_mode()
+    // synchronously BEFORE RetryTrackCredits dispatches Command::TrackCredits.
+    h.app.offline = false;
+    h.app
+        .handle_backend_events(vec![Event::NetworkStatus(true)]);
+    h.app.settings.offline_mode = true;
+    crate::http::set_offline_mode(true);
+    h.app.open_track_credits(track.clone());
+    assert!(matches!(h.app.track_credits, Loadable::Failed(_)));
+
+    h.app.apply(Action::SetOfflineMode(false), &h.ctx);
+    assert!(
+        !crate::http::offline_mode(),
+        "SetOfflineMode(false) must clear http offline flag immediately before RetryTrackCredits"
+    );
+    h.app.apply(Action::RetryTrackCredits, &h.ctx);
+    assert!(matches!(h.app.track_credits, Loadable::Loading));
+
+    // 2. When settings.offline_mode is false (e.g. demo/OS offline), never show a stuck Go online button.
+    h.app.offline = true;
+    h.app.settings.offline_mode = false;
+    h.app.open_track_credits(track);
+    h.full_frame(vec![]);
+    h.full_frame(vec![]);
+    assert!(
+        h.button_center("Go online").is_none(),
+        "must not show stuck Go online button when settings.offline_mode is already false"
+    );
+    assert!(h.button_center("Try again").is_some());
+    crate::http::set_offline_mode(false);
+}
+
+#[test]
+fn menu_contrast_on_unstyled_dark_menu_over_light_page_and_light_menu_over_dark_page() {
+    use crate::theme::Palette;
+    use crate::ui::widgets::{
+        action_hover, menu_disabled_color, menu_leading_icon_color, menu_secondary_color,
+        menu_text_color,
+    };
+
+    // Case 1: Light-page theme with unstyled #2d2d2d dark menus.
+    let mut unstyled_light_page = Palette::light();
+    unstyled_light_page.themed = true;
+    unstyled_light_page.own_menu = false;
+    unstyled_light_page.overlay = Palette::TIDAL_MENU;
+    assert!(unstyled_light_page.unstyled_dark_menu());
+
+    let dark_bg = Palette::TIDAL_MENU;
+    let text = menu_text_color(&unstyled_light_page);
+    let icon = menu_leading_icon_color(&unstyled_light_page, text);
+    let disabled = menu_disabled_color(&unstyled_light_page);
+    let secondary = menu_secondary_color(&unstyled_light_page);
+    let hover = action_hover(&unstyled_light_page);
+    assert!(crate::ui::plugin_dom::contrast(text, dark_bg) >= 4.5);
+    assert!(crate::ui::plugin_dom::contrast(icon, dark_bg) >= 4.5);
+    assert!(crate::ui::plugin_dom::contrast(disabled, dark_bg) >= 2.5);
+    assert!(crate::ui::plugin_dom::contrast(secondary, dark_bg) >= 4.5);
+    let [hr, hg, hb, ha] = hover.to_srgba_unmultiplied();
+    assert!(hr > 128 && hg > 128 && hb > 128 && ha > 0);
+
+    // Case 2: Dark-page theme with an explicit light THEME_MENU (#ffffff).
+    let mut dark_page = Palette::dark();
+    dark_page.themed = true;
+    dark_page.own_menu = true;
+
+    let mut overlay = crate::luna::dom::DomOverlay::default();
+    overlay.hosts.insert(
+        crate::luna::dom_anchors::keys::THEME_MENU.to_string(),
+        crate::luna::dom::HostOverride {
+            style: crate::luna::dom::Style {
+                background_color: Some("#ffffff".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    crate::ui::plugin_dom::test_overlay(Some(overlay));
+    crate::ui::plugin_dom::test_page_frame();
+
+    let light_bg = egui::Color32::WHITE;
+    let text = menu_text_color(&dark_page);
+    let icon = menu_leading_icon_color(&dark_page, text);
+    let disabled = menu_disabled_color(&dark_page);
+    let secondary = menu_secondary_color(&dark_page);
+    let hover = action_hover(&dark_page);
+    crate::ui::plugin_dom::test_overlay(None);
+
+    assert!(crate::ui::plugin_dom::contrast(text, light_bg) >= 4.5);
+    assert!(crate::ui::plugin_dom::contrast(icon, light_bg) >= 4.5);
+    assert!(crate::ui::plugin_dom::contrast(disabled, light_bg) >= 2.5);
+    assert!(crate::ui::plugin_dom::contrast(secondary, light_bg) >= 4.5);
+    assert!(
+        hover.r() < 128 && hover.g() < 128 && hover.b() < 128 && hover.a() > 0,
+        "explicit light menu hover must be a dark wash, got {hover:?}"
+    );
+}
+
+#[test]
+fn escape_does_not_close_confirm_sign_out_while_popup_is_open() {
+    let mut h = Harness::new("parity-escape-popup-over-modal");
+    h.app.dialog = Some(Dialog::ConfirmSignOut);
+    let popup_id = egui::Id::new("test-popup-over-modal");
+    egui::Popup::open_id(&h.ctx, popup_id);
+
+    // Draw full UI + an open popup over the modal.
+    for _ in 0..2 {
+        let mut output = h.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(h.screen),
+                ..Default::default()
+            },
+            |ui| {
+                h.app.frame_ui(ui);
+                let (_, anchor) = ui.allocate_exact_size(vec2(40.0, 24.0), egui::Sense::click());
+                egui::Popup::menu(&anchor).id(popup_id).show(|ui| {
+                    let _ = ui.button("Popup item");
+                });
+            },
+        );
+        output.textures_delta.clear();
+    }
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(matches!(h.app.dialog, Some(Dialog::ConfirmSignOut)));
+
+    // Escape while popup is open must close only the popup, keeping ConfirmSignOut open.
+    let mut output = h.ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(h.screen),
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            h.app.frame_ui(ui);
+            let (_, anchor) = ui.allocate_exact_size(vec2(40.0, 24.0), egui::Sense::click());
+            egui::Popup::menu(&anchor).id(popup_id).show(|ui| {
+                let _ = ui.button("Popup item");
+            });
+        },
+    );
+    output.textures_delta.clear();
+    assert!(
+        matches!(h.app.dialog, Some(Dialog::ConfirmSignOut)),
+        "Escape must not dismiss ConfirmSignOut while an overlay popup is open"
+    );
+
+    // Subsequent Escape with no popup open closes ConfirmSignOut cleanly.
+    h.full_frame(vec![]);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    h.full_frame(vec![egui::Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(h.app.dialog.is_none());
+}
+
+#[test]
+fn rapid_double_click_on_sign_out_does_not_dismiss_confirm_sign_out() {
+    let mut h = Harness::new("parity-double-click-signout");
+    h.app.open(Page::Settings);
+    h.full_frame(vec![]);
+    let account_tab = h.button_center("Account").expect("Account tab");
+    h.click_full(account_tab);
+    let sign_out_pos = h.button_center("Sign out").expect("Sign out button");
+
+    // Rapid double-click at sign_out_pos: click 1 opens ConfirmSignOut, click 2 lands
+    // immediately at the exact same coordinates (over backdrop).
+    h.click_full(sign_out_pos);
+    assert!(matches!(h.app.dialog, Some(Dialog::ConfirmSignOut)));
+    h.click_full(sign_out_pos);
+    assert!(
+        matches!(h.app.dialog, Some(Dialog::ConfirmSignOut)),
+        "rapid second click at trigger coordinates must not immediately dismiss ConfirmSignOut"
+    );
+
+    // Clicking elsewhere on the backdrop dismisses cleanly.
+    h.click_full(pos2(8.0, 8.0));
+    assert!(h.app.dialog.is_none());
+}
+
+#[test]
+fn spatial_badge_wraps_within_narrow_hero_width_without_overflow() {
+    let mut h = Harness::new("parity-spatial-wrap");
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(500.0, 800.0));
+    let album = Album {
+        id: "900".into(),
+        uri: "tidal:album:900".into(),
+        name: "Narrow Spatial Album".into(),
+        artists: vec![ArtistRef {
+            id: Some("1".into()),
+            name: "Artist".into(),
+            ..Default::default()
+        }],
+        release_date: Some("2024-05-01".into()),
+        quality_tags: vec!["HIRES_LOSSLESS".into(), "DOLBY_ATMOS".into()],
+        ..Default::default()
+    };
+    h.app.album_pages.insert(
+        "900".into(),
+        AlbumPage {
+            album: Loadable::Loaded(album),
+            tracks: PagedList {
+                items: vec![sample_track("901", "Track 1")],
+                loaded_once: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    h.app.open(Page::Album("900".into()));
+    for size in [vec2(500.0, 800.0), vec2(640.0, 800.0), vec2(720.0, 800.0)] {
+        h.screen = Rect::from_min_size(Pos2::ZERO, size);
+        let out = h.full_frame(vec![]);
+
+        let mut badge_rect = None;
+        let mut release_rect = None;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                let s = text.galley.text();
+                if s.contains("PLAYS AS STEREO") && badge_rect.is_none() {
+                    badge_rect = Some(clipped.shape.visual_bounding_rect());
+                } else if s.contains("2024") && release_rect.is_none() {
+                    release_rect = Some(clipped.shape.visual_bounding_rect());
+                }
+            }
+        }
+        let badge_rect = badge_rect.expect("rendered SpatialBadge text");
+        let release_rect = release_rect.expect("rendered release date text");
+        assert!(
+            badge_rect.right() <= h.screen.right(),
+            "SpatialBadge overflowed narrow viewport {size:?}: {badge_rect:?} vs {:?}",
+            h.screen
+        );
+        assert!(
+            badge_rect.top() > release_rect.bottom(),
+            "SpatialBadge should wrap onto next line on narrow viewport {size:?}: badge={badge_rect:?}, release={release_rect:?}"
+        );
+    }
+}
+
+#[test]
+fn keyboard_focusing_card_heart_or_more_keeps_overlay_visible() {
+    let mut h = Harness::new("parity-card-keyboard-focus");
+    fn draw_focus_card(app: &mut App, ui: &mut egui::Ui) {
+        let more_id = crate::ui::widgets::menu_id(ui, "kb-more", "tidal:album:888");
+        let mut cover = crate::ui::widgets::CardCover::square(false);
+        cover.heart = Some(Some(false));
+        cover.more_menu = Some(more_id);
+        crate::ui::widgets::card(ui, app, None, "Focus Album", "Artist", cover);
+    }
+
+    let focused_label = |h: &Harness| -> Option<String> {
+        h.active_nodes()
+            .into_iter()
+            .find(|(id, _)| *id == h.focus)
+            .and_then(|(_, n)| n.label().map(str::to_string))
+    };
+
+    let tab_frame = |h: &mut Harness| {
+        h.run_ui(
+            vec![
+                egui::Event::PointerMoved(pos2(900.0, 700.0)),
+                egui::Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            draw_focus_card,
+        );
+    };
+
+    // Move pointer far outside card and focus the card via Tab/keyboard.
+    h.run_ui(
+        vec![egui::Event::PointerMoved(pos2(900.0, 700.0))],
+        draw_focus_card,
+    );
+    for _ in 0..4 {
+        tab_frame(&mut h);
+        if focused_label(&h).as_deref() == Some("Focus Album, Artist") {
+            break;
+        }
+    }
+    assert_eq!(
+        focused_label(&h).as_deref(),
+        Some("Focus Album, Artist"),
+        "card should receive focus"
+    );
+    assert!(
+        h.button_center("Add to My Collection").is_some(),
+        "focusing card should reveal Heart button"
+    );
+
+    // Tab onto Play, then Heart, then More options; overlay must stay visible across frames on each.
+    for target in ["Play", "Add to My Collection", "More options"] {
+        tab_frame(&mut h);
+        h.run_ui(
+            vec![egui::Event::PointerMoved(pos2(900.0, 700.0))],
+            draw_focus_card,
+        );
+        h.run_ui(
+            vec![egui::Event::PointerMoved(pos2(900.0, 700.0))],
+            draw_focus_card,
+        );
+        assert_eq!(
+            focused_label(&h).as_deref(),
+            Some(target),
+            "focus should land on {target}"
+        );
+        assert!(
+            h.button_center("Add to My Collection").is_some(),
+            "keyboard-focusing {target} must keep Heart visible"
+        );
+        assert!(
+            h.button_center("More options").is_some(),
+            "keyboard-focusing {target} must keep More options visible"
+        );
+    }
 }

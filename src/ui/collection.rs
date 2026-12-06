@@ -154,8 +154,10 @@ pub(super) fn hero_with_spatial(
     // 0 16 32 black 40 % shadow, and the data column 32 to its right,
     // centred on the cover.
     ui.add_space(HERO_TOP);
-    if hero.stack_narrow && ui.available_width() < HEADER_NARROW {
-        stacked_hero(app, ui, &hero, softened.as_ref());
+    if (hero.stack_narrow && ui.available_width() < HEADER_NARROW)
+        || ui.available_width() < HERO_ART + 32.0 + 36.0
+    {
+        stacked_hero_with_spatial(app, ui, &hero, softened.as_ref(), spatial);
         ui.add_space(HERO_GAP);
         return;
     }
@@ -242,7 +244,11 @@ pub(super) fn hero_with_spatial(
             )
         });
     let (meta_color, meta_weight) = meta_style(&palette);
-    let lines = hero.meta.len().max(usize::from(hero.badge.is_some()));
+    let lines = hero
+        .meta
+        .len()
+        .max(usize::from(hero.badge.is_some()))
+        .max(usize::from(spatial.is_some()));
     // A narrow page wraps the meta lines (TIDAL: "20 / TRACKS (1:16:10)").
     let metas: Vec<_> = (0..lines)
         .map(|index| {
@@ -263,11 +269,44 @@ pub(super) fn hero_with_spatial(
         .collect();
     let meta_extra =
         |galley: &egui::Galley| galley.size().y - galley.size().y / galley.rows.len().max(1) as f32;
+    let last_release_hidden = lines > 0
+        && lines == hero.meta.len()
+        && super::plugin_dom::hidden(crate::luna::dom_anchors::keys::PAGE_RELEASE);
+    let last_meta_hidden = hero.meta.len() == lines
+        && super::plugin_dom::hidden(crate::luna::dom_anchors::keys::PAGE_META);
+    let spatial_galley = spatial.map(|s| spatial_badge_layout(ui, s, palette.dark, width));
+    let spatial_wraps = if let Some(ref sg) = spatial_galley
+        && !(last_release_hidden || last_meta_hidden)
+    {
+        let last_text_w = if last_release_hidden {
+            0.0
+        } else {
+            metas.last().map_or(0.0, |g| g.size().x)
+        };
+        let after_text_x = if last_text_w == 0.0 {
+            left
+        } else {
+            left + last_text_w + 8.0
+        };
+        let inline_x = if let Some(badge) = hero.badge {
+            let (q_words, q_gone) = super::plugin_dom::page_quality_words(badge.tier());
+            if q_gone {
+                after_text_x
+            } else {
+                after_text_x + quality_badge_width(ui, &q_words) + 8.0
+            }
+        } else {
+            after_text_x
+        };
+        inline_x > left && inline_x + (sg.size().x + 16.0) > left + width
+    } else {
+        false
+    };
     // The block's height, to centre it on the cover: the 40-point title
     // line, 10 to the byline, 26 past it, the description and 12 after it,
     // and the meta lines 31 apart.
     let byline_height = if hero.byline.is_empty() { 0.0 } else { 44.0 };
-    let has_meta = !(hero.meta.is_empty() && hero.badge.is_none());
+    let has_meta = !(hero.meta.is_empty() && hero.badge.is_none() && spatial.is_none());
     // The description's 12-point gap only separates it from meta lines.
     let description_height = description.as_ref().map_or(0.0, |galley| {
         galley.size().y + if has_meta { 12.0 } else { 0.0 }
@@ -278,6 +317,13 @@ pub(super) fn hero_with_spatial(
         16.0 + 31.0 * (hero.meta.len().max(1) - 1) as f32
             + 3.0
             + metas.iter().map(|galley| meta_extra(galley)).sum::<f32>()
+            + if spatial_wraps {
+                spatial_galley
+                    .as_ref()
+                    .map_or(31.0, |g| (g.size().y + 15.0).max(31.0))
+            } else {
+                0.0
+            }
     };
     let block = 40.0 + title_extra + 10.0 + byline_height + description_height + meta_height;
     let mut y =
@@ -367,16 +413,36 @@ pub(super) fn hero_with_spatial(
             && !(hidden
                 || hero.meta.len() == lines
                     && super::plugin_dom::hidden(crate::luna::dom_anchors::keys::PAGE_META))
-            && let Some(spatial) = spatial
+            && let Some(spatial_kind) = spatial
         {
-            let x = if let Some((rect, _)) = badge_drawn {
+            let inline_x = if let Some((rect, _)) = badge_drawn {
                 rect.right() + 8.0
             } else if text.is_empty() {
                 left
             } else {
                 left + text_width + 8.0
             };
-            let rect = spatial_badge(ui, pos2(x, y + extra + 8.0), spatial, palette.dark);
+            let rect = if spatial_wraps {
+                let badge_h = spatial_galley
+                    .as_ref()
+                    .map_or(22.0, |g| (g.size().y + 12.0).max(22.0));
+                let next_top = meta_text.map_or(y + extra + 20.0, |r| r.bottom() + 6.0);
+                spatial_badge_with_width(
+                    ui,
+                    pos2(left, next_top + badge_h / 2.0),
+                    spatial_kind,
+                    palette.dark,
+                    width,
+                )
+            } else {
+                spatial_badge_with_width(
+                    ui,
+                    pos2(inline_x, y + extra + 8.0),
+                    spatial_kind,
+                    palette.dark,
+                    (left + width - inline_x).max(40.0),
+                )
+            };
             content_right = content_right.max(rect.right());
         }
         y += 31.0 + extra;
@@ -681,11 +747,12 @@ fn hero_byline(app: &mut App, ui: &mut egui::Ui, hero: &Hero<'_>, byline: Rect) 
 /// and centred as in TIDAL (at 314): the 192 cover, the title 20 under it
 /// wrapped word by word, the byline, the description and the meta line; the
 /// round Play and Shuffle follow ([`stacked_header`]).
-fn stacked_hero(
+fn stacked_hero_with_spatial(
     app: &mut App,
     ui: &mut egui::Ui,
     hero: &Hero<'_>,
     softened: Option<&egui::TextureHandle>,
+    spatial: Option<SpatialBadge>,
 ) {
     let palette = app.palette;
     let width = ui.available_width();
@@ -713,6 +780,7 @@ fn stacked_hero(
         .iter()
         .map(|text| caps_galley(ui, text, meta_color, meta_weight, width))
         .collect();
+    let spatial_galley = spatial.map(|s| spatial_badge_layout(ui, s, palette.dark, width));
     // The heights, top down: the cover, 20, the title's 40-point line (and
     // its further rows), 10, the byline's 44, the description and 12, the
     // meta lines 31 apart; the controls come 43 under the last meta line.
@@ -726,6 +794,9 @@ fn stacked_hero(
     }
     if !metas.is_empty() {
         height += 31.0 * (metas.len() - 1) as f32 + 16.0 - 5.0;
+    }
+    if let Some(sg) = &spatial_galley {
+        height += (sg.size().y + 12.0).max(22.0) + 10.0;
     }
     let (block, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let center = block.center().x;
@@ -780,6 +851,21 @@ fn stacked_hero(
             ui.painter().galley(pos, galley, meta_color);
         }
         y += 31.0;
+    }
+    if let Some(spatial_kind) = spatial
+        && let Some(sg) = &spatial_galley
+    {
+        let badge_w = (sg.size().x + 16.0).min(width.max(32.0));
+        let badge_h = (sg.size().y + 12.0).max(22.0);
+        let badge_x = (center - badge_w / 2.0).max(block.left());
+        spatial_badge_with_width(
+            ui,
+            pos2(badge_x, y + badge_h / 2.0 - 4.0),
+            spatial_kind,
+            palette.dark,
+            width,
+        );
+        y += badge_h + 10.0;
     }
     if super::plugin_dom::on() {
         let data = Rect::from_min_max(pos2(block.left(), data_top), pos2(block.right(), y));
@@ -986,12 +1072,27 @@ impl SpatialBadge {
     }
 }
 
-pub(super) fn spatial_badge(
+fn quality_badge_width(ui: &egui::Ui, label: &str) -> f32 {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        label,
+        0.0,
+        egui::TextFormat {
+            font_id: theme::bold(8.0),
+            color: egui::Color32::PLACEHOLDER,
+            extra_letter_spacing: 0.96,
+            ..Default::default()
+        },
+    );
+    ui.painter().layout_job(job).size().x + 16.0
+}
+
+fn spatial_badge_layout(
     ui: &egui::Ui,
-    left_mid: egui::Pos2,
     badge: SpatialBadge,
     dark: bool,
-) -> Rect {
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
     let color = if dark {
         egui::Color32::from_rgb(0x8a, 0xb0, 0xf5)
     } else {
@@ -1008,10 +1109,32 @@ pub(super) fn spatial_badge(
             ..Default::default()
         },
     );
-    let galley = ui.painter().layout_job(job);
+    if max_width.is_finite() {
+        job.wrap = egui::text::TextWrapping {
+            max_width: (max_width - 16.0).max(16.0),
+            ..Default::default()
+        };
+    }
+    ui.painter().layout_job(job)
+}
+
+pub(super) fn spatial_badge_with_width(
+    ui: &egui::Ui,
+    left_mid: egui::Pos2,
+    badge: SpatialBadge,
+    dark: bool,
+    max_width: f32,
+) -> Rect {
+    let color = if dark {
+        egui::Color32::from_rgb(0x8a, 0xb0, 0xf5)
+    } else {
+        egui::Color32::from_rgb(0x2a, 0x55, 0xb5)
+    };
+    let galley = spatial_badge_layout(ui, badge, dark, max_width);
+    let height = (galley.size().y + 12.0).max(22.0);
     let rect = Rect::from_min_size(
-        pos2(left_mid.x, left_mid.y - 11.0),
-        vec2(galley.size().x + 16.0, 22.0),
+        pos2(left_mid.x, left_mid.y - height / 2.0),
+        vec2((galley.size().x + 16.0).min(max_width.max(32.0)), height),
     );
     ui.painter().rect_filled(
         rect,
