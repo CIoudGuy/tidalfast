@@ -1223,13 +1223,16 @@ fn track_menu(
         app.actions
             .push(Action::Open(Page::Album(album.id.clone())));
     }
-    // The credits Tidalfast shows are the playing song's, in the
-    // now-playing view.
-    if app.now_playing().is_some_and(|playing| playing.uri == uri)
-        && menu_item(ui, &palette, None, &gettext(locale, "Credits"))
-    {
-        app.actions
-            .push(Action::SetNowPlayingTab(Some(NowPlayingTab::Credits)));
+    let is_playing = app.now_playing().is_some_and(|playing| playing.uri == uri);
+    let numeric_id = App::tidal_numeric_track_id(track).is_some();
+    if (is_playing || numeric_id) && menu_item(ui, &palette, None, &gettext(locale, "Credits")) {
+        if is_playing {
+            app.actions
+                .push(Action::SetNowPlayingTab(Some(NowPlayingTab::Credits)));
+        } else {
+            app.actions
+                .push(Action::ShowTrackCredits(Box::new(track.clone())));
+        }
     }
     go_to_artist(ui, app, &track.artists);
     let artist_names = track

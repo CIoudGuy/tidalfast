@@ -1384,6 +1384,10 @@ pub enum Dialog {
         name: String,
         owned: bool,
     },
+    ConfirmSignOut,
+    TrackCredits {
+        track: Box<Track>,
+    },
     ConfirmPlaylistDuplicates {
         playlist_id: String,
         playlist_name: String,
@@ -1797,6 +1801,8 @@ pub enum Action {
     /// Open the now-playing view on a tab; `None` shows the cover alone.
     SetNowPlayingTab(Option<NowPlayingTab>),
     RetryCredits,
+    ShowTrackCredits(Box<Track>),
+    RetryTrackCredits,
     FollowLyrics,
     PauseLyricsFollow,
     RetryLyrics,

@@ -4302,6 +4302,8 @@ pub struct CardResponse {
     pub response: egui::Response,
     pub clicked: bool,
     pub play: bool,
+    pub heart: bool,
+    pub more: Option<egui::Response>,
 }
 
 /// The cover a [`card`] shows: its shape and what its play control does.
@@ -4315,6 +4317,11 @@ pub struct CardCover {
     pub playing: bool,
     /// Badges after the title (an upload's arrow, a price tag).
     pub mark: crate::api::models::CardMark,
+    /// `Some(saved)` shows a bottom-right Heart button on square cards
+    /// (`Some(true)` = saved, `Some(false)` or `None` = unsaved/unknown).
+    pub heart: Option<Option<bool>>,
+    /// Popup ID for a bottom-right `...` context-menu trigger on square cards.
+    pub more_menu: Option<egui::Id>,
 }
 
 impl CardCover {
@@ -4537,6 +4544,8 @@ pub fn card(
         playable,
         playing,
         mark,
+        heart: heart_state,
+        more_menu,
     } = cover;
     let palette = app.palette;
     let cell = card_width(ui);
@@ -4574,8 +4583,12 @@ pub fn card(
         response.scroll_to_me(None);
     }
     let mut play = false;
+    let mut heart = false;
+    let mut more = None;
+    let mut more_clicked = false;
     if ui.is_rect_visible(rect) {
-        let hovered = ui.rect_contains_pointer(rect);
+        let menu_open = more_menu.is_some_and(|id| egui::Popup::is_id_open(ui.ctx(), id));
+        let hovered = ui.rect_contains_pointer(rect) || menu_open;
         let (rect, width, card_key) = themed_card(ui, rect, width, circular);
         // A plugin hid the card (`display: none`): its cell stays, empty.
         if card_key.as_deref().is_some_and(super::plugin_dom::hidden) {
@@ -4583,6 +4596,8 @@ pub fn card(
                 clicked: false,
                 response,
                 play: false,
+                heart: false,
+                more: None,
             };
         }
         let image_rect = Rect::from_min_size(rect.min, vec2(width, cover_height.unwrap_or(width)));
@@ -4741,6 +4756,37 @@ pub fn card(
                 &gettext(app.locale, if playing { "Pause" } else { "Play" }),
             );
         }
+        if !round && overlay > 0.0 {
+            let side = if image_rect.width() >= 160.0 {
+                36.0
+            } else {
+                30.0
+            };
+            let gap = if image_rect.width() >= 160.0 {
+                4.0
+            } else {
+                2.0
+            };
+            let play_right = if play_shown {
+                button_rect.right()
+            } else {
+                image_rect.left()
+            };
+            (heart, more, more_clicked) = card_overlay_actions(
+                ui,
+                app.locale,
+                &response,
+                image_rect,
+                card_key.as_deref(),
+                8.0,
+                side,
+                gap,
+                play_right,
+                overlay,
+                heart_state,
+                more_menu,
+            );
+        }
     } else {
         // Not on screen: a shelf's card is still in TIDAL's page.
         let image_rect = Rect::from_min_size(rect.min, vec2(width, cover_height.unwrap_or(width)));
@@ -4749,9 +4795,11 @@ pub fn card(
     crate::autoscroll::row(ui, &response);
     theme::focus_ring(ui, &response);
     CardResponse {
-        clicked: response.clicked() && !play,
+        clicked: response.clicked() && !play && !heart && !more_clicked,
         response,
         play,
+        heart,
+        more,
     }
 }
 
@@ -5135,6 +5183,8 @@ pub fn collection_card(
         playable,
         playing,
         mark,
+        heart: heart_state,
+        more_menu,
     } = cover;
     // Only the E is drawn on these cards; the other badges are left as
     // they were.
@@ -5162,8 +5212,12 @@ pub fn collection_card(
         response.scroll_to_me(None);
     }
     let mut play = false;
+    let mut heart = false;
+    let mut more = None;
+    let mut more_clicked = false;
     if ui.is_rect_visible(rect) {
-        let hovered = ui.rect_contains_pointer(rect);
+        let menu_open = more_menu.is_some_and(|id| egui::Popup::is_id_open(ui.ctx(), id));
+        let hovered = ui.rect_contains_pointer(rect) || menu_open;
         let card_key = super::plugin_dom::grid_card(rect, circular);
         // A plugin hid the card (`display: none`): its cell stays, empty.
         if card_key.as_deref().is_some_and(super::plugin_dom::hidden) {
@@ -5171,6 +5225,8 @@ pub fn collection_card(
                 clicked: false,
                 response,
                 play: false,
+                heart: false,
+                more: None,
             };
         }
         let style = card_key
@@ -5358,14 +5414,201 @@ pub fn collection_card(
                 &gettext(app.locale, if playing { "Pause" } else { "Play" }),
             );
         }
+        if !circular && overlay > 0.0 {
+            let wide = image_rect.width() >= 176.0;
+            let inset = if wide { 16.0 } else { 8.0 };
+            let side = if wide { 40.0 } else { 34.0 };
+            let gap = if wide { 8.0 } else { 4.0 };
+            let play_right = if play_shown {
+                button_rect.right()
+            } else {
+                image_rect.left()
+            };
+            (heart, more, more_clicked) = card_overlay_actions(
+                ui,
+                app.locale,
+                &response,
+                image_rect,
+                card_key.as_deref(),
+                inset,
+                side,
+                gap,
+                play_right,
+                overlay,
+                heart_state,
+                more_menu,
+            );
+        }
     }
     crate::autoscroll::row(ui, &response);
     theme::focus_ring(ui, &response);
     CardResponse {
-        clicked: response.clicked() && !play,
+        clicked: response.clicked() && !play && !heart && !more_clicked,
         response,
         play,
+        heart,
+        more,
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn card_overlay_actions(
+    ui: &mut Ui,
+    locale: Locale,
+    parent: &egui::Response,
+    image_rect: Rect,
+    card_key: Option<&str>,
+    inset: f32,
+    side: f32,
+    gap: f32,
+    play_right: f32,
+    overlay: f32,
+    heart_state: Option<Option<bool>>,
+    more_menu: Option<egui::Id>,
+) -> (bool, Option<egui::Response>, bool) {
+    let card_index = card_key.and_then(|k| k.strip_prefix("card:")?.parse::<usize>().ok());
+    let fav_hidden = card_index.is_some_and(|i| {
+        super::plugin_dom::hidden(&crate::luna::dom_anchors::keys::card_favorite(i))
+    });
+    let menu_hidden = card_index
+        .is_some_and(|i| super::plugin_dom::hidden(&crate::luna::dom_anchors::keys::card_menu(i)));
+
+    let mut heart_clicked = false;
+    let mut more_response = None;
+    let mut more_clicked = false;
+
+    let heart_rect = Rect::from_min_size(
+        pos2(
+            image_rect.right() - inset - side,
+            image_rect.bottom() - inset - side,
+        ),
+        Vec2::splat(side),
+    );
+    let heart_shown = heart_state.is_some() && !fav_hidden && heart_rect.left() >= play_right + 4.0;
+    if let (true, Some(saved)) = (heart_shown, heart_state) {
+        let is_saved = saved == Some(true);
+        let (icon, color, tooltip) = if is_saved {
+            (
+                Icon::HeartFilled,
+                Color32::from_rgb(0x33, 0xff, 0xee),
+                gettext(locale, "Remove from My Collection"),
+            )
+        } else {
+            (
+                Icon::Heart,
+                Color32::WHITE,
+                gettext(locale, "Add to My Collection"),
+            )
+        };
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(heart_rect)
+                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        child.multiply_opacity(overlay);
+        (heart_clicked, _) = card_overlay_button(
+            &mut child,
+            parent,
+            icon,
+            side,
+            color,
+            tooltip.as_ref(),
+            false,
+        );
+    }
+
+    let more_right = if heart_shown {
+        heart_rect.left() - gap
+    } else {
+        image_rect.right() - inset
+    };
+    let more_rect = Rect::from_min_size(
+        pos2(more_right - side, image_rect.bottom() - inset - side),
+        Vec2::splat(side),
+    );
+    if let Some(menu_id) = more_menu
+        && !menu_hidden
+        && more_rect.left() >= play_right + 4.0
+    {
+        let open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(more_rect)
+                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        child.multiply_opacity(overlay);
+        let (clicked, resp) = card_overlay_button(
+            &mut child,
+            parent,
+            Icon::Ellipsis,
+            side,
+            Color32::WHITE,
+            gettext(locale, "More options").as_ref(),
+            open,
+        );
+        if clicked {
+            egui::Popup::toggle_id(ui.ctx(), menu_id);
+        }
+        more_clicked = clicked;
+        more_response = Some(resp);
+    }
+
+    (heart_clicked, more_response, more_clicked)
+}
+
+fn card_overlay_button(
+    ui: &mut Ui,
+    parent: &egui::Response,
+    icon: Icon,
+    side: f32,
+    icon_color: Color32,
+    tooltip: &str,
+    active: bool,
+) -> (bool, egui::Response) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::splat(side), egui::Sense::focusable_noninteractive());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+    });
+    let over = ui.rect_contains_pointer(rect);
+    let pressed = over && parent.is_pointer_button_down_on();
+    let clicked = parent.clicked()
+        && parent
+            .interact_pointer_pos()
+            .is_some_and(|pos| rect.contains(pos));
+    let keyed = response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    if ui.is_rect_visible(rect) {
+        let fill = if over || active {
+            Color32::from_white_alpha(36)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let scale = crate::motion::value(
+            ui.ctx(),
+            response.id.with("press-scale"),
+            if pressed {
+                crate::motion::tidal::PRESS_SCALE
+            } else {
+                1.0
+            },
+            crate::motion::tidal::PRESS,
+        );
+        if fill != Color32::TRANSPARENT {
+            ui.painter()
+                .circle_filled(rect.center(), side / 2.0 * scale, fill);
+        }
+        let icon_size = (side * 0.46 * scale).round();
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+        icon.image(icon_color, icon_size).paint_at(ui, icon_rect);
+    }
+    theme::focus_ring(ui, &response);
+    if over && !tooltip.is_empty() {
+        response.clone().on_hover_text(tooltip);
+    }
+    (clicked || keyed, response)
 }
 
 /// A TIDAL section header: the 19-point bold title and, at the right, the

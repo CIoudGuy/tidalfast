@@ -64,6 +64,8 @@ pub mod theme_gradient;
 pub mod theme_layout;
 pub mod theme_motion;
 pub mod theme_preview;
+#[cfg(test)]
+mod tidal_parity_tests;
 pub mod titlebar;
 pub mod topbar;
 mod update;

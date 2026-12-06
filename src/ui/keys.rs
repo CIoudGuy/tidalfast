@@ -83,6 +83,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             key(Modifiers::NONE, Key::Space, Action::TogglePlay);
             key(Modifiers::ALT, Key::ArrowLeft, Action::Back);
             key(Modifiers::ALT, Key::ArrowRight, Action::Forward);
+            key(Modifiers::COMMAND, Key::OpenBracket, Action::Back);
+            key(Modifiers::COMMAND, Key::CloseBracket, Action::Forward);
             key(Modifiers::COMMAND, Key::ArrowLeft, Action::Previous);
             key(Modifiers::COMMAND, Key::ArrowRight, Action::Next);
             key(Modifiers::COMMAND, Key::ArrowUp, Action::VolumeBy(5));
@@ -234,6 +236,10 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
             gettext(locale, "Show or hide the sidebar"),
         ),
         (keys("Alt+←  /  Alt+→"), gettext(locale, "Back or forward")),
+        (
+            keys(platform_shortcut("Ctrl+[  /  Ctrl+]", "Cmd+[  /  Cmd+]")),
+            gettext(locale, "Previous or next page"),
+        ),
         (
             keys(platform_shortcut("Ctrl+H", "Cmd+Shift+H")),
             gettext(locale, "Home"),

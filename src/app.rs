@@ -618,6 +618,10 @@ pub struct App {
     /// The track the credits below are for.
     pub credits_uri: Option<String>,
     pub credits: Loadable<crate::model::TrackCredits>,
+    /// The track whose Credits dialog is loaded or loading.
+    pub track_credits_uri: Option<String>,
+    pub track_credits_serial: u64,
+    pub track_credits: Loadable<crate::model::TrackCredits>,
     /// The music video playing, and videos like it, for the now-playing
     /// view's Credits and Similar videos.
     pub video_info_uri: Option<String>,
@@ -1215,6 +1219,9 @@ impl App {
             now_playing_tab: None,
             credits_uri: None,
             credits: Loadable::NotLoaded,
+            track_credits_uri: None,
+            track_credits_serial: 0,
+            track_credits: Loadable::NotLoaded,
             video_info_uri: None,
             video_info: Loadable::NotLoaded,
             video_source: None,
@@ -2332,7 +2339,7 @@ impl App {
         self.handle_backend_events(events);
     }
 
-    fn handle_backend_events(&mut self, events: Vec<Event>) {
+    pub(crate) fn handle_backend_events(&mut self, events: Vec<Event>) {
         for event in events {
             // Offline, as in demo mode, only colours read from cover art and
             // local update checks come through.
@@ -2445,6 +2452,20 @@ impl App {
                 Event::Credits { uri, result } => {
                     if self.credits_uri.as_deref() == Some(uri.as_str()) {
                         self.credits = match result {
+                            Ok(credits) => Loadable::Loaded(credits),
+                            Err(error) => Loadable::Failed(error),
+                        };
+                    }
+                }
+                Event::TrackCredits {
+                    uri,
+                    serial,
+                    result,
+                } => {
+                    if self.track_credits_serial == serial
+                        && self.track_credits_uri.as_deref() == Some(uri.as_str())
+                    {
+                        self.track_credits = match result {
                             Ok(credits) => Loadable::Loaded(credits),
                             Err(error) => Loadable::Failed(error),
                         };
@@ -3002,6 +3023,9 @@ impl App {
         self.track_used.clear();
         self.copied_songs.clear();
         self.pending_pastes.clear();
+        self.track_credits_uri = None;
+        self.track_credits_serial += 1;
+        self.track_credits = Loadable::NotLoaded;
     }
 
     /// Drop table-row caches whose pages are gone, and cap what remains.
@@ -3702,6 +3726,51 @@ impl App {
                 duration_ms: now.duration_ms,
             },
         })));
+    }
+
+    pub fn tidal_numeric_track_id(track: &Track) -> Option<String> {
+        if crate::tidal_engine::video::is_video_uri(&track.uri)
+            || crate::util::uri_kind(&track.uri) != Some("track")
+        {
+            return None;
+        }
+        let id = track
+            .id
+            .as_deref()
+            .or_else(|| crate::util::uri_id(&track.uri))?;
+        (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then(|| id.to_string())
+    }
+
+    pub fn open_track_credits(&mut self, track: Track) {
+        let same_loaded = self.track_credits_uri.as_deref() == Some(track.uri.as_str())
+            && matches!(self.track_credits, Loadable::Loaded(_) | Loadable::Loading);
+        self.dialog = Some(Dialog::TrackCredits {
+            track: Box::new(track.clone()),
+        });
+        if same_loaded {
+            return;
+        }
+        self.fetch_track_credits_for(&track);
+    }
+
+    fn fetch_track_credits_for(&mut self, track: &Track) {
+        self.track_credits_uri = Some(track.uri.clone());
+        self.track_credits_serial += 1;
+        let serial = self.track_credits_serial;
+        let Some(id) = Self::tidal_numeric_track_id(track) else {
+            self.track_credits = Loadable::Loaded(Default::default());
+            return;
+        };
+        if self.offline || self.settings.offline_mode {
+            self.track_credits = Loadable::Failed(crate::http::OFFLINE_MODE_ERROR.to_string());
+            return;
+        }
+        self.track_credits = Loadable::Loading;
+        self.backend.send(Command::TrackCredits {
+            uri: track.uri.clone(),
+            serial,
+            id,
+        });
     }
 
     /// Asks for the playing track's credits unless they are here or on the
@@ -11594,7 +11663,14 @@ impl App {
             Action::SaveRadio(seed) => self.save_radio(&seed),
             Action::RefreshQueue => self.refresh_queue(true),
             Action::CopyLink(uri) => {
-                if let Some(url) = util::share_url(&uri) {
+                let url = util::share_url(&uri).or_else(|| {
+                    (util::uri_kind(&uri) == Some("user"))
+                        .then(|| {
+                            util::uri_id(&uri).map(|id| format!("https://tidal.com/user/{id}"))
+                        })
+                        .flatten()
+                });
+                if let Some(url) = url {
                     ctx.copy_text(url);
                     self.toast(gettext(self.locale, "Link copied"));
                 }
@@ -11736,6 +11812,7 @@ impl App {
                 self.auth = AuthStatus::SignedOut;
             }
             Action::SignOut => {
+                self.dialog = None;
                 self.backend.send(Command::SignOut);
                 self.history = vec![Page::Home];
                 self.history_index = 0;
@@ -11851,6 +11928,12 @@ impl App {
             Action::RetryCredits => {
                 self.credits = Loadable::NotLoaded;
                 self.request_credits();
+            }
+            Action::ShowTrackCredits(track) => self.open_track_credits(*track),
+            Action::RetryTrackCredits => {
+                if let Some(Dialog::TrackCredits { track }) = self.dialog.clone() {
+                    self.fetch_track_credits_for(&track);
+                }
             }
             Action::FollowLyrics => {
                 self.lyrics_following = true;

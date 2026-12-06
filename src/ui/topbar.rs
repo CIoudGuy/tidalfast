@@ -809,6 +809,9 @@ fn account_button(app: &mut App, ui: &mut egui::Ui) {
         .as_ref()
         .and_then(|user| pick_image(&user.images, app.art_px(AVATAR_SIZE)).map(str::to_string));
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(AVATAR_SIZE), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &name)
+    });
     // Luna: TIDAL's `button[data-test=header-profile-menu-button] > img`.
     super::plugin_dom::profile(rect, avatar.as_deref());
     super::plugin_dom::host_clicks(ui, keys::PROFILE, &response);
@@ -949,7 +952,8 @@ fn account_menu(app: &mut App, ui: &mut egui::Ui) {
     )
     .1
     {
-        app.actions.push(Action::SignOut);
+        app.actions
+            .push(Action::ShowDialog(crate::model::Dialog::ConfirmSignOut));
     }
     if app.settings.plugins.luna_enabled
         && super::widgets::menu_row_tinted(

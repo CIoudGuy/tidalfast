@@ -803,6 +803,14 @@ mod tests {
         unsafe { UnregisterClassW(class.as_ptr(), instance) };
     }
 
+    /// Whether an `HrInit` failure means the session simply has no Explorer
+    /// taskbar rather than a vtable-offset mismatch: `CoCreateInstance` can
+    /// hand back `ITaskbarList3` even on an isolated desktop with no
+    /// `Shell_TrayWnd`, where `HrInit` answers `E_NOTIMPL`.
+    fn hr_init_without_taskbar(started: HRESULT, has_shell_tray: bool) -> bool {
+        started == windows_sys::Win32::Foundation::E_NOTIMPL && !has_shell_tray
+    }
+
     /// The vtable above is written out by hand, and a wrong order means
     /// calling a different method than the one named, with nothing to say
     /// so. This asks Explorer for the real object and calls `HrInit`
@@ -836,11 +844,33 @@ mod tests {
         let raised = unsafe { (vtable.add_ref)(taskbar) };
         let lowered = unsafe { (vtable.release)(taskbar) };
         unsafe { (vtable.release)(taskbar) };
+        assert_eq!(raised, lowered + 1, "AddRef and Release are not a pair");
+        let has_shell_tray = !unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(
+                windows_sys::w!("Shell_TrayWnd"),
+                std::ptr::null(),
+            )
+        }
+        .is_null();
+        if hr_init_without_taskbar(started, has_shell_tray) {
+            println!(
+                "no taskbar in this session (HrInit {started:#x} without Shell_TrayWnd); nothing to check"
+            );
+            return;
+        }
         assert!(
             started >= 0,
             "HrInit through the vtable failed: {started:#x}"
         );
-        assert_eq!(raised, lowered + 1, "AddRef and Release are not a pair");
+    }
+
+    #[test]
+    fn hr_init_only_skips_notimpl_when_shell_tray_is_absent() {
+        use windows_sys::Win32::Foundation::E_NOTIMPL;
+        assert!(hr_init_without_taskbar(E_NOTIMPL, false));
+        assert!(!hr_init_without_taskbar(E_NOTIMPL, true));
+        assert!(!hr_init_without_taskbar(-1, false));
+        assert!(!hr_init_without_taskbar(0, false));
     }
 
     /// Every icon made is destroyed. A leak here ends with the desktop

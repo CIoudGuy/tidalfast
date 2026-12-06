@@ -114,17 +114,37 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
 
     // My Activity: TIDAL's monthly top artists. Only for the signed-in
     // account's own profile; TIDAL keeps it private.
-    ui.add_space(48.0);
-    if app.user_id() == Some(id) {
-        ui.horizontal(|ui| {
+    // Profile actions: My Activity (own profile), Follow (when linked to an
+    // artistId; TIDAL desktop has no user-to-user follow endpoint), and Share.
+    ui.add_space(32.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        if app.user_id() == Some(id) {
             let label = gettext(app.locale, "My Activity");
             if widgets::tidal_pill(ui, &label, false).clicked() {
                 app.actions
                     .push(crate::model::Action::Open(Page::MyActivity));
             }
-        });
-    }
-    ui.add_space(48.0);
+        } else if let Some(artist_id) = profile.artist_id.as_deref() {
+            let artist_uri = format!("tidal:artist:{artist_id}");
+            let followed = app.is_saved(&artist_uri).unwrap_or(false);
+            let label = if followed {
+                gettext(app.locale, "Following")
+            } else {
+                gettext(app.locale, "Follow")
+            };
+            if widgets::tidal_pill(ui, &label, followed).clicked() {
+                app.actions
+                    .push(crate::model::Action::ToggleSaved(artist_uri));
+            }
+        }
+        let share_label = gettext(app.locale, "Share");
+        if widgets::tidal_pill(ui, &share_label, false).clicked() {
+            app.actions
+                .push(crate::model::Action::CopyLink(format!("tidal:user:{id}")));
+        }
+    });
+    ui.add_space(40.0);
 
     widgets::section_header_link(ui, &palette, &gettext(app.locale, "Playlists"), None);
     ui.add_space(16.0);

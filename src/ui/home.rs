@@ -701,6 +701,10 @@ pub(super) fn tidal_card_marked<'a>(
         ShelfItem::Album(album) => mark.with_album(album),
         _ => mark,
     };
+    let more_id = widgets::menu_id(ui, "home-tidal-more", uri);
+    let actions_on_cover = !circular && !matches!(item, ShelfItem::Video(_));
+    cover.heart = actions_on_cover.then(|| app.is_saved(uri));
+    cover.more_menu = actions_on_cover.then_some(more_id);
     // What the card shows, for its anchor: TIDAL's card id, the links in
     // its subtitle and whether it is in the collection.
     let mut shown = card_item(item);
@@ -736,25 +740,35 @@ pub(super) fn tidal_card_marked<'a>(
             });
         }
     }
+    if card.heart {
+        app.actions.push(Action::ToggleSaved(uri.to_string()));
+    }
     if card.clicked
         && let Some(page) = card_page(item)
     {
         app.actions.push(Action::Open(page));
     }
     widgets::context_drag_source(ui, &card.response, uri, title, image);
+    let show_menu = |ui: &mut egui::Ui, app: &mut App| match item {
+        ShelfItem::Album(album) => widgets::album_menu(ui, app, album),
+        ShelfItem::Playlist(playlist) => widgets::playlist_menu(ui, app, playlist),
+        ShelfItem::Track(track) => {
+            widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
+        }
+        ShelfItem::Mix(mix) => widgets::mix_menu(ui, app, mix),
+        ShelfItem::Artist(artist) => widgets::artist_menu(ui, app, artist),
+        ShelfItem::Video(_) => {}
+    };
+    if let Some(more) = &card.more {
+        widgets::menu_popup(more)
+            .id(more_id)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| show_menu(ui, app));
+    }
     egui::Popup::context_menu(&card.response)
         .id(widgets::menu_id(ui, "home-tidal-menu", uri))
         .frame(widgets::menu_frame(&palette))
-        .show(|ui| match item {
-            ShelfItem::Album(album) => widgets::album_menu(ui, app, album),
-            ShelfItem::Playlist(playlist) => widgets::playlist_menu(ui, app, playlist),
-            ShelfItem::Track(track) => {
-                widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
-            }
-            ShelfItem::Mix(mix) => widgets::mix_menu(ui, app, mix),
-            ShelfItem::Artist(artist) => widgets::artist_menu(ui, app, artist),
-            ShelfItem::Video(_) => {}
-        });
+        .show(|ui| show_menu(ui, app));
 }
 
 fn recently_played(app: &mut App, ui: &mut egui::Ui) {
@@ -802,13 +816,17 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
             for entry in &tracks {
                 let track = &entry.track;
                 let card_art = app.art_px(widgets::CARD_ART);
+                let more_id = widgets::menu_id(ui, "home-recently_played-more", &track.uri);
+                let mut cover = widgets::CardCover::square(false);
+                cover.heart = Some(app.is_saved(&track.uri));
+                cover.more_menu = Some(more_id);
                 let card = widgets::card(
                     ui,
                     app,
                     track.image(card_art),
                     &track.name,
                     &track.artist_names(),
-                    widgets::CardCover::square(false),
+                    cover,
                 );
                 if card.play {
                     app.actions.push(Action::PlayUris {
@@ -816,12 +834,29 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
                         index: 0,
                     });
                 }
+                if card.heart {
+                    app.actions.push(Action::ToggleSaved(track.uri.clone()));
+                }
                 if card.clicked
                     && let Some(album) = &track.album
                     && !album.id.is_empty()
                 {
                     app.actions
                         .push(Action::Open(Page::Album(album.id.clone())));
+                }
+                if let Some(more) = &card.more {
+                    widgets::menu_popup(more)
+                        .id(more_id)
+                        .frame(widgets::menu_frame(&palette))
+                        .show(|ui| {
+                            widgets::item_menu(
+                                ui,
+                                app,
+                                &PlayableItem::Track(track.clone()),
+                                None,
+                                None,
+                            );
+                        });
                 }
                 egui::Popup::context_menu(&card.response)
                     .id(widgets::menu_id(

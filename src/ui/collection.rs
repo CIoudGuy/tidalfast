@@ -116,6 +116,15 @@ pub(super) fn hero_images<'a>(
 }
 
 pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
+    hero_with_spatial(app, ui, hero, None);
+}
+
+pub(super) fn hero_with_spatial(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    hero: Hero<'_>,
+    spatial: Option<SpatialBadge>,
+) {
     super::sticky::note_hero(
         ui,
         super::sticky::HeroNote {
@@ -353,6 +362,22 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
             };
             content_right = content_right.max(rect.right());
             badge_drawn = Some((rect, badge.tier()));
+        }
+        if index + 1 == lines
+            && !(hidden
+                || hero.meta.len() == lines
+                    && super::plugin_dom::hidden(crate::luna::dom_anchors::keys::PAGE_META))
+            && let Some(spatial) = spatial
+        {
+            let x = if let Some((rect, _)) = badge_drawn {
+                rect.right() + 8.0
+            } else if text.is_empty() {
+                left
+            } else {
+                left + text_width + 8.0
+            };
+            let rect = spatial_badge(ui, pos2(x, y + extra + 8.0), spatial, palette.dark);
+            content_right = content_right.max(rect.right());
         }
         y += 31.0 + extra;
     }
@@ -854,7 +879,7 @@ fn caps_galley_wrapped(
 }
 
 /// A header's quality badge.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QualityBadge {
     /// Hi-res lossless: gold MAX.
     Max,
@@ -925,6 +950,74 @@ pub(super) fn quality_badge(
     );
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::same(8), color.gamma_multiply(0.1));
+    ui.painter().galley(
+        pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    rect
+}
+
+/// Informational spatial format indicator for albums tagged `DOLBY_ATMOS` or
+/// `SONY_360RA`. Explicitly states playback is stereo so Atmos/360 hardware
+/// decoding is never implied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpatialBadge {
+    DolbyAtmos,
+    Sony360,
+}
+
+impl SpatialBadge {
+    pub fn of(tags: &[String]) -> Option<Self> {
+        if tags.iter().any(|tag| tag == "DOLBY_ATMOS") {
+            Some(Self::DolbyAtmos)
+        } else if tags.iter().any(|tag| tag == "SONY_360RA") {
+            Some(Self::Sony360)
+        } else {
+            None
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DolbyAtmos => "DOLBY ATMOS \u{00b7} PLAYS AS STEREO",
+            Self::Sony360 => "360 \u{00b7} PLAYS AS STEREO",
+        }
+    }
+}
+
+pub(super) fn spatial_badge(
+    ui: &egui::Ui,
+    left_mid: egui::Pos2,
+    badge: SpatialBadge,
+    dark: bool,
+) -> Rect {
+    let color = if dark {
+        egui::Color32::from_rgb(0x8a, 0xb0, 0xf5)
+    } else {
+        egui::Color32::from_rgb(0x2a, 0x55, 0xb5)
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        badge.label(),
+        0.0,
+        egui::TextFormat {
+            font_id: theme::bold(8.0),
+            color,
+            extra_letter_spacing: 0.72,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let rect = Rect::from_min_size(
+        pos2(left_mid.x, left_mid.y - 11.0),
+        vec2(galley.size().x + 16.0, 22.0),
+    );
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius::same(8),
+        color.gamma_multiply(0.12),
+    );
     ui.painter().galley(
         pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
         galley,
@@ -4229,7 +4322,7 @@ pub(super) fn album_hero(
         HeroArt::of(app),
     );
     images.video = album.video_cover.as_deref();
-    hero(
+    hero_with_spatial(
         app,
         ui,
         Hero {
@@ -4248,6 +4341,7 @@ pub(super) fn album_hero(
             add_collaborator: None,
             stack_narrow: false,
         },
+        SpatialBadge::of(&album.quality_tags),
     );
 }
 

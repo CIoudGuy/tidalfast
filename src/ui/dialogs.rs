@@ -59,6 +59,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             | Dialog::EditPlaylist { .. }
             | Dialog::FolderName { .. }
             | Dialog::ConfirmDeletePlaylist { .. }
+            | Dialog::ConfirmSignOut
+            | Dialog::TrackCredits { .. }
             | Dialog::Collaborators { .. }
             | Dialog::Upload(_)
     );
@@ -179,6 +181,39 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                     });
                 }
+                Dialog::ConfirmSignOut => {
+                    if card_header(ui, &palette, locale, &gettext(locale, "Log out?"), true, true) {
+                        app.actions.push(Action::CloseDialog);
+                    }
+                    let body = gettext(
+                        locale,
+                        "Are you sure you want to log out of your TIDAL account?",
+                    );
+                    let line = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(body)
+                                .font(theme::regular(14.0))
+                                .color(palette.text.gamma_multiply(0.55)),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space((22.0 - line.rect.height()).max(0.0) + 24.0);
+                    buttons(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        if confirm_pill(ui, &palette, &gettext(locale, "Log out"), true).clicked() {
+                            app.actions.push(Action::SignOut);
+                        }
+                        let cancel =
+                            confirm_pill(ui, &palette, &gettext(locale, "Cancel"), false);
+                        if ui.ctx().memory(|m| m.focused().is_none()) {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
+                            app.actions.push(Action::CloseDialog);
+                        }
+                    });
+                }
+                Dialog::TrackCredits { track } => track_credits_dialog(app, ui, &track),
                 Dialog::ConfirmPlaylistDuplicates {
                     playlist_id,
                     playlist_name,
@@ -1843,6 +1878,173 @@ fn shortcuts_card(app: &mut App, ui: &mut egui::Ui) {
             body,
         );
     }
+}
+
+fn track_credits_dialog(app: &mut App, ui: &mut egui::Ui, track: &crate::api::models::Track) {
+    let palette = app.palette;
+    let locale = app.locale;
+    if card_header(
+        ui,
+        &palette,
+        locale,
+        &gettext(locale, "Credits"),
+        true,
+        true,
+    ) {
+        app.actions.push(Action::CloseDialog);
+    }
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        let (cover_rect, _) = ui.allocate_exact_size(egui::vec2(80.0, 80.0), egui::Sense::hover());
+        let cover_url = track.image(160);
+        super::widgets::paint_cover(
+            ui,
+            &palette,
+            cover_url,
+            cover_rect,
+            8.0,
+            theme::Icon::Music,
+            Some(app.backend.art()),
+        );
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&track.name)
+                        .font(theme::bold(16.0))
+                        .color(palette.text),
+                )
+                .wrap(),
+            );
+            if !track.artists.is_empty() {
+                ui.add_space(4.0);
+                credit_contributors(app, ui, &palette, &track.artists, theme::medium(14.0));
+            }
+        });
+    });
+    ui.add_space(20.0);
+    match app.track_credits.clone() {
+        crate::model::Loadable::Loading | crate::model::Loadable::NotLoaded => {
+            super::skeleton::lines(ui, &palette, 8, 28.0, 14.0, true);
+        }
+        crate::model::Loadable::Failed(error) => {
+            let offline = error.contains(crate::http::OFFLINE_MODE_ERROR);
+            let message = if !offline && error.contains("404") {
+                gettext(locale, "No credits for this track.")
+            } else {
+                super::widgets::sanitize_error_message(&error, locale)
+            };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(message.as_ref())
+                        .font(theme::regular(14.0))
+                        .color(palette.secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(16.0);
+            buttons(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if offline {
+                    if theme::pill_button(ui, &palette, &gettext(locale, "Go online"), true)
+                        .clicked()
+                    {
+                        app.actions.push(Action::SetOfflineMode(false));
+                        app.actions.push(Action::RetryTrackCredits);
+                    }
+                } else if theme::pill_button(ui, &palette, &gettext(locale, "Try again"), false)
+                    .clicked()
+                {
+                    app.actions.push(Action::RetryTrackCredits);
+                }
+            });
+        }
+        crate::model::Loadable::Loaded(credits) => {
+            let mut groups: Vec<(String, Vec<crate::api::models::ArtistRef>)> = credits
+                .roles
+                .iter()
+                .map(|credit| (credit.role.clone(), credit.contributors.clone()))
+                .collect();
+            let plain = |name: &str| {
+                vec![crate::api::models::ArtistRef {
+                    name: name.to_string(),
+                    ..Default::default()
+                }]
+            };
+            if let Some(year) = &credits.released {
+                groups.push((gettext(locale, "Released").into_owned(), plain(year)));
+            }
+            if let Some(label) = &credits.label {
+                groups.push((gettext(locale, "Label").into_owned(), plain(label)));
+            }
+            if groups.is_empty() {
+                theme::text(
+                    ui,
+                    gettext(locale, "No credits for this track."),
+                    theme::regular(14.0),
+                    palette.secondary,
+                );
+                return;
+            }
+            let room = (ui.ctx().content_rect().height() - 280.0).max(160.0);
+            crate::autoscroll::show(
+                ui,
+                egui::ScrollArea::vertical()
+                    .id_salt(("track-credits-dialog", &track.uri))
+                    .max_height(room)
+                    .auto_shrink([false, true]),
+                egui::Vec2b::new(false, true),
+                |ui| {
+                    for (index, (role, people)) in groups.iter().enumerate() {
+                        if index > 0 {
+                            ui.add_space(16.0);
+                        }
+                        theme::text(ui, role, theme::bold(14.0), palette.text);
+                        ui.add_space(4.0);
+                        credit_contributors(app, ui, &palette, people, theme::medium(14.0));
+                    }
+                },
+            );
+        }
+    }
+}
+
+fn credit_contributors(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    people: &[crate::api::models::ArtistRef],
+    font: egui::FontId,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let prev_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+        for (index, person) in people.iter().enumerate() {
+            if index > 0 {
+                theme::text(ui, ", ", font.clone(), palette.secondary);
+            }
+            match &person.id {
+                Some(id) => {
+                    let followed = app.is_saved(&format!("tidal:artist:{id}")).unwrap_or(false);
+                    let color = if followed {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    };
+                    if theme::link(ui, &person.name, font.clone(), color).clicked() {
+                        app.actions.push(Action::CloseDialog);
+                        app.actions
+                            .push(Action::Open(crate::model::Page::Artist(id.clone())));
+                    }
+                }
+                None => {
+                    theme::text(ui, &person.name, font.clone(), palette.secondary);
+                }
+            }
+        }
+        ui.spacing_mut().item_spacing = prev_spacing;
+    });
 }
 
 #[cfg(test)]

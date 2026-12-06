@@ -518,7 +518,8 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::pill_button(ui, &palette, &sign_out, false).clicked() {
-                            app.actions.push(Action::SignOut);
+                            app.actions
+                                .push(Action::ShowDialog(crate::model::Dialog::ConfirmSignOut));
                         }
                     });
                 });

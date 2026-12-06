@@ -892,6 +892,13 @@ pub enum Command {
         uri: String,
         id: String,
     },
+    /// A track's credits for the per-track Credits dialog; answered by
+    /// [`Event::TrackCredits`].
+    TrackCredits {
+        uri: String,
+        serial: u64,
+        id: String,
+    },
     /// A music video's details and videos like it; answered by
     /// [`Event::VideoInfo`].
     VideoInfo {
@@ -1019,6 +1026,11 @@ pub enum Event {
     },
     Credits {
         uri: String,
+        result: Result<crate::model::TrackCredits, String>,
+    },
+    TrackCredits {
+        uri: String,
+        serial: u64,
         result: Result<crate::model::TrackCredits, String>,
     },
     VideoInfo {
@@ -2121,6 +2133,9 @@ impl Worker {
                 Command::AutoEqIndex => self.fetch_autoeq_index(),
                 Command::AutoEqProfile(headphone) => self.fetch_autoeq_profile(headphone),
                 Command::Credits { uri, id } => self.fetch_credits(uri, id),
+                Command::TrackCredits { uri, serial, id } => {
+                    self.fetch_track_credits(uri, serial, id);
+                }
                 Command::VideoInfo { uri, id } => self.fetch_video_info(uri, id),
                 Command::OfflineDownload {
                     uris,
@@ -3065,6 +3080,27 @@ impl Worker {
             }
             .await;
             Event::Credits { uri, result }
+        });
+    }
+
+    /// A track's credits, for the per-track Credits dialog.
+    fn fetch_track_credits(&self, uri: String, serial: u64, id: String) {
+        let client = self.api.tidal();
+        let api = Arc::clone(&self.api);
+        self.spawn_event(async move {
+            let result = async {
+                api.tidal_ready().await.map_err(|error| error.to_string())?;
+                client
+                    .track_credits(&id)
+                    .await
+                    .map_err(|error| format!("{error:#}"))
+            }
+            .await;
+            Event::TrackCredits {
+                uri,
+                serial,
+                result,
+            }
         });
     }
 
