@@ -93,6 +93,7 @@ pub mod keys {
     pub const SETTINGS_HEADER: &str = "settings:header";
     pub const SETTINGS_TITLE: &str = "settings:title";
     pub const SETTINGS_TABS: &str = "settings:tabs";
+    pub const SETTINGS_SEARCH: &str = "settings:search";
     pub const SETTINGS_PANEL: &str = "settings:panel";
     /// Home's own header and title (TIDAL 2.46.0: `div._pageHeader_1d2b3ad >
     /// h1._title_2d8da11`, "Home", before its feed in the main content; its
@@ -2457,6 +2458,8 @@ pub struct QueueHeading {
     pub rect: Option<Rect>,
     /// Its words (with the context's link after them).
     pub words: Option<Rect>,
+    /// The `"Playing from: "` prefix before [`Self::link`].
+    pub prefix: Option<Rect>,
     pub label: String,
     /// The context's name and its link's box.
     pub link: Option<(String, Option<Rect>)>,
@@ -2770,6 +2773,8 @@ pub struct SettingsPage {
     pub title: Option<(String, Option<Rect>)>,
     /// The row of tabs (the filter field sits at its right).
     pub tab_row: Option<Rect>,
+    /// The settings search input's placeholder and box.
+    pub search: Option<(String, Option<Rect>)>,
     pub tabs: Vec<SettingsTab>,
     /// The open tab's name (`general`, `account`, ...).
     pub panel: &'static str,
@@ -3082,7 +3087,9 @@ pub struct Tile {
     /// Its words as the app has them: the name, and the line under it
     /// ("Created by me"; empty for none).
     pub title: String,
+    pub title_rect: Option<Rect>,
     pub subtitle: String,
+    pub subtitle_rect: Option<Rect>,
     /// Where its play button shows under the pointer.
     pub play: Option<Rect>,
 }
@@ -5464,27 +5471,35 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             // The tile's words, as TIDAL 2.46.0 has them (the plugin
             // checker's TIDAL records): an artist's name alone, another
             // tile's name and second line in `div._textWrapper_da25926`.
-            let name = |key: String, parent: &str| {
+            let text_box = match (tile.title_rect, tile.subtitle_rect) {
+                (Some(a), Some(b)) => Some(union(a, b)),
+                (a, b) => a.or(b),
+            };
+            let name = |key: String, parent: &str, r: Option<Rect>| {
                 el(key, Some(parent), "div")
                     .class("_marketText_1lyag_1 _medium10_1lyag_210")
                     .text(tile.title.clone())
-                    .at(tile.rect)
+                    .at(r.or(tile.rect))
             };
             if tile.kind == TileKind::Artist {
-                out.push(name(keys::tile_text(i), &keys::tile_item(i)));
+                out.push(name(keys::tile_text(i), &keys::tile_item(i), text_box));
             } else {
                 out.push(
                     el(keys::tile_text(i), Some(&keys::tile_item(i)), "div")
                         .class("_textWrapper_da25926")
-                        .at(tile.rect),
+                        .at(text_box.or(tile.rect)),
                 );
-                out.push(name(keys::tile_title(i), &keys::tile_text(i)));
+                out.push(name(
+                    keys::tile_title(i),
+                    &keys::tile_text(i),
+                    tile.title_rect,
+                ));
                 if !tile.subtitle.is_empty() {
                     out.push(
                         el(keys::tile_subtitle(i), Some(&keys::tile_text(i)), "div")
                             .class("_marketText_1lyag_1 _paragraph10_1lyag_156 _text20_1lyag_291")
                             .text(tile.subtitle.clone())
-                            .at(tile.rect),
+                            .at(tile.subtitle_rect.or(tile.rect)),
                     );
                 }
             }
@@ -6277,6 +6292,15 @@ fn settings_nodes(out: &mut Vec<HostNode>, s: &SettingsPage) {
         }
         out.push(a.class("_link_6a45a19").at(tab.rect));
         out.push(span.text(tab.words.clone()).at(tab.words_rect));
+    }
+    if let Some((placeholder, rect)) = &s.search {
+        out.push(
+            el(SETTINGS_SEARCH, Some(SETTINGS_TABS), "input")
+                .attr("type", "search")
+                .attr("placeholder", placeholder.clone())
+                .class("_searchField_4b7fbda")
+                .at(*rect),
+        );
     }
     let panel_rect = s
         .sections
@@ -9886,6 +9910,13 @@ fn queue_heading(out: &mut Vec<HostNode>, h: &QueueHeading, slot: &str) {
     }
     out.push(words);
     if let Some((name, rect)) = &h.link {
+        if let Some(prefix) = h.prefix {
+            out.push(
+                el(part("from-prefix"), Some(&part("from-text")), "span")
+                    .text(format!("{}: ", h.label))
+                    .at(Some(prefix)),
+            );
+        }
         out.push(
             el(part("from-link"), Some(&part("from-text")), "a")
                 .test("playing-from-links")
@@ -11809,6 +11840,7 @@ mod tests {
                 column: r(485.0, 86.0, 870.0, 2390.0),
                 title: words("Settings", r(513.0, 114.0, 104.0, 34.0)),
                 tab_row: r(513.0, 172.0, 814.0, 36.0),
+                search: None,
                 tabs: vec![
                     tab("general", 513.0, true),
                     tab("account", 586.0, false),
@@ -12045,6 +12077,7 @@ mod tests {
                         heading: Some(QueueHeading {
                             rect: r(1275.0, 491.0, 300.0, 22.0),
                             words: r(1275.0, 491.0, 100.0, 22.0),
+                            prefix: r(1275.0, 491.0, 82.0, 22.0),
                             label: "Playing from".into(),
                             link: Some(("Album".into(), r(1360.0, 493.0, 16.0, 18.0))),
                             clear: r(1542.0, 491.0, 33.0, 22.0),

@@ -162,7 +162,7 @@ queue queue-item:history:0:inner = div.fxContainer
 queue queue-item:current:slot = div.groupTitle div
 queue queue-item:current:slot:group = div[playing-from-container] button[playqueue-clear-playing-from]
 queue queue-item:current:slot:from = p
-queue queue-item:current:slot:from-text = a[playing-from-links]
+queue queue-item:current:slot:from-text = +span a[playing-from-links]
 queue queue-item:current:slot:clear = p
 
 # A home shelf's cards, an artist's and a playlist's (TIDAL: home).

@@ -276,3 +276,56 @@ fn shelf_card_explicit_badge_emits_leaf_svg_node() {
         Some("rgb(255, 0, 200)")
     );
 }
+
+/// Partial-side `margin` composition in `loses()`: when TIDAL's lost side
+/// carries a known value (`div._actionContainer_334aa3b`, `margin-top: 48px`),
+/// `margin` composes with that value (`48px 6px 6px 6px`); when a lost side's
+/// TIDAL value is unknown (`a._button_11682af`, `0.1.0` on `margin-right`),
+/// `margin` must NOT be synthesized with `0` on the lost side.
+#[test]
+fn partial_side_margin_composes_known_tidal_sides_and_never_zeroes_unknown_ones() {
+    let mut tree = dom_anchors::build(&Frame {
+        viewport: [1600.0, 900.0],
+        page: Some(Page {
+            rect: Some([240.0, 40.0, 1360.0, 800.0]),
+            page_id: Some("home".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    tree.nodes.push(super::dom::HostNode {
+        key: "test-action-container".into(),
+        parent: Some(dom_anchors::keys::PAGE.into()),
+        tag: "div".into(),
+        attrs: vec![("class".into(), "_actionContainer_334aa3b".into())],
+        rect: Some([280.0, 200.0, 400.0, 40.0]),
+        ..Default::default()
+    });
+    tree.nodes.push(super::dom::HostNode {
+        key: "test-link-button".into(),
+        parent: Some(dom_anchors::keys::PAGE.into()),
+        tag: "a".into(),
+        attrs: vec![("class".into(), "_button_11682af".into())],
+        rect: Some([300.0, 200.0, 80.0, 32.0]),
+        ..Default::default()
+    });
+
+    let o = themed(
+        "partial-margin.css",
+        "div { margin: 6px; }\na { margin: 6px; }",
+        &tree,
+    );
+    let action_s = &o.hosts["test-action-container"].style;
+    assert_eq!(action_s.margin.as_deref(), Some("48px 6px 6px 6px"));
+
+    let link_s = &o.hosts["test-link-button"].style;
+    assert_eq!(
+        link_s.margin.as_deref(),
+        None,
+        "lost unknown margin-right must not be fabricated as 0 in shorthand"
+    );
+    assert_eq!(link_s.margin_top.as_deref(), Some("6px"));
+    assert_eq!(link_s.margin_right.as_deref(), None);
+    assert_eq!(link_s.margin_bottom.as_deref(), Some("6px"));
+    assert_eq!(link_s.margin_left.as_deref(), Some("6px"));
+}

@@ -343,6 +343,8 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
     // TIDAL's hairline under the tabs, painted under the open tab's line.
     let hairline = ui.painter().add(egui::Shape::Noop);
     let mut tabs_bottom = None;
+    let mut search_rect = None;
+    let search_hint = gettext(locale, "Search settings").into_owned();
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 24.0;
         for (choice, label) in [
@@ -414,21 +416,26 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            widgets::search_field(
-                ui,
-                &palette,
-                locale,
-                egui::Id::new("settings-search-field"),
-                &mut filter,
-                &gettext(locale, "Search settings"),
-                ui.available_width().min(240.0),
+            search_rect = Some(
+                widgets::search_field(
+                    ui,
+                    &palette,
+                    locale,
+                    egui::Id::new("settings-search-field"),
+                    &mut filter,
+                    &search_hint,
+                    ui.available_width().min(240.0),
+                )
+                .rect,
             );
         });
     });
     let noted = super::plugin_dom::rect(row.response.rect);
+    let search = search_rect.map(|r| (search_hint, super::plugin_dom::rect(r)));
     let panel = tab.name();
     note(|s| {
         s.tab_row = noted;
+        s.search = search;
         s.panel = panel;
     });
     if let Some(bottom) = tabs_bottom {

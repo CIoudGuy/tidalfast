@@ -997,7 +997,16 @@ pub(crate) fn menu_icon_row(ui: &mut Ui, palette: &Palette, icon: Icon, label: &
             super::plugin_dom::paint_menu_hover(ui, rect, action_hover(palette));
         }
         let glyph = super::plugin_dom::menu_icon(false).unwrap_or(palette.text);
-        let words = super::plugin_dom::menu_row_words(palette.menu_bg()).unwrap_or(palette.text);
+        let bg = palette.menu_bg();
+        let words = super::plugin_dom::menu_row_words(bg).unwrap_or_else(|| {
+            super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
+                if palette.unstyled_dark_menu() {
+                    Palette::dark().text
+                } else {
+                    palette.text
+                },
+            )
+        });
         theme::paint_icon(
             ui,
             icon,
@@ -1100,7 +1109,16 @@ fn submenu<R>(
         }
         // As the menu's other words: a theme's rule for TIDAL's row words,
         // else its contrast token as it stands in the menu.
-        let color = super::plugin_dom::menu_row_words(palette.menu_bg()).unwrap_or(palette.text);
+        let bg = palette.menu_bg();
+        let color = super::plugin_dom::menu_row_words(bg).unwrap_or_else(|| {
+            super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
+                if palette.unstyled_dark_menu() {
+                    Palette::dark().text
+                } else {
+                    palette.text
+                },
+            )
+        });
         // TIDAL's menus are text only, a grey 16-point chevron 8 from the
         // row's end closing a submenu (a theme's fill for it, else TIDAL's
         // grey).
@@ -1828,10 +1846,8 @@ fn track_row_contents(
     let playing = is_current && app.believed_playing();
     // Luna's `div[data-test=tracklist-row]` for the rows on screen. The
     // row's anchor key is made once for its lookups.
-    let row_key = super::plugin_dom::on().then(|| {
-        crate::luna::dom_anchors::keys::row(super::plugin_dom::list_id(row.context), row.index)
-    });
-    if row_key.is_some() {
+    let row_on = super::plugin_dom::on();
+    if row_on {
         let list = &super::plugin_dom::row_list(row.context, row.index);
         // The heart's state and the index column's number (TIDAL's
         // `add-to-favorites-button`, `mt-index-col`).
@@ -1923,7 +1939,7 @@ fn track_row_contents(
     }
     // A plugin hid the row (`display: none`): its place stays, empty. Its
     // anchor was noted above, so the rule keeps matching it.
-    let row_key = row_key.map(|_| {
+    let row_key = row_on.then(|| {
         crate::luna::dom_anchors::keys::row(
             &super::plugin_dom::row_list(row.context, row.index),
             row.index,
@@ -3217,7 +3233,9 @@ pub fn table_header(
             })
             .collect();
         super::plugin_dom::note(|f| {
-            if let Some(l) = f.lists.iter_mut().find(|l| l.id == list) {
+            if let Some(l) = f.lists.iter_mut().rev().find(|l| {
+                l.id == list || l.id.strip_prefix(list).is_some_and(|r| r.starts_with('#'))
+            }) {
                 l.header_cells = cells;
             }
         });
@@ -4674,7 +4692,8 @@ pub fn card(
         if words.title.is_some() {
             ui.painter().galley(title_pos, title_galley, palette.text);
         }
-        paint_card_marks(ui, &palette, mark, title_rect);
+        let explicit = paint_card_marks(ui, &palette, mark, title_rect);
+        super::plugin_dom::card_explicit(card_key.as_deref(), explicit);
         // TIDAL underlines the title link under the pointer, fading the
         // line in (`text-decoration-color .2s ease-in-out`).
         let underline = crate::motion::progress(
@@ -6894,6 +6913,8 @@ fn search_field_in(
             .max_rect(field_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
+    child.visuals_mut().override_text_color = Some(palette.text);
+    child.visuals_mut().weak_text_color = Some(palette.secondary);
     // The text box is TIDAL's `input`: one a plugin hid shows no words and
     // takes no typing, the pill round it stays.
     let input = match look {
@@ -7220,19 +7241,33 @@ pub fn start_setting_card(ui: &mut Ui) {
 /// 8-point corners and no border. Applies to the combo boxes drawn after it
 /// in `ui`; pair it with [`combo_chevron`].
 pub fn tidal_combo_style(ui: &mut Ui, palette: &Palette) {
-    let fill = if palette.tidal_dark() {
+    let themed_bg = super::plugin_dom::next_settings_select_painted();
+    let native_fill = if palette.tidal_dark() {
         Color32::from_rgb(24, 24, 26)
     } else {
         palette.surface
     };
-    let hover = if palette.tidal_dark() {
+    let fill = if themed_bg.is_some() {
+        Color32::TRANSPARENT
+    } else {
+        native_fill
+    };
+    let hover = if themed_bg.is_some() {
+        Color32::from_white_alpha(20)
+    } else if palette.tidal_dark() {
         Color32::from_rgb(36, 36, 39)
     } else {
         palette.surface_active
     };
+    let fg = super::plugin_dom::readable_over(
+        palette.text,
+        themed_bg.unwrap_or(native_fill),
+        palette.panel,
+    );
     let style = ui.style_mut();
     style.spacing.interact_size.y = 32.0;
     style.spacing.button_padding = vec2(12.0, 7.0);
+    style.visuals.override_text_color = Some(fg);
     let widgets = &mut style.visuals.widgets;
     for (look, fill) in [
         (&mut widgets.inactive, fill),
@@ -7242,6 +7277,7 @@ pub fn tidal_combo_style(ui: &mut Ui, palette: &Palette) {
     ] {
         look.weak_bg_fill = fill;
         look.bg_stroke = Stroke::NONE;
+        look.fg_stroke = Stroke::new(1.0, fg);
         look.corner_radius = CornerRadius::same(8);
         look.expansion = 0.0;
     }

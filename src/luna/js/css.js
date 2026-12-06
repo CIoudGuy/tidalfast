@@ -1684,9 +1684,11 @@
 			}
 			// A side TIDAL keeps has TIDAL's own value where the facts know
 			// it, so the box's composed sides are TIDAL's there, not none.
+			const partial = d.name === "margin" && lost.some((x, i) => x && rules.get(sides[i])?.value === undefined);
 			return {
 				put: true,
 				imp: d.important,
+				partial,
 				sides: sides.map((side, i) => (lost[i] ? (rules.get(side)?.value !== undefined ? [side, rules.get(side).value] : null) : [side, values[i]])).filter(Boolean),
 			};
 		}
@@ -2019,14 +2021,22 @@
 				if (tidalOwn !== null && !r.own) {
 					const lost = loses(tidalOwn, d, r.spec);
 					if (lost) {
-						if (lost.sides) for (const [k, v] of lost.sides) put(lost.imp ? imp : normal, k, v);
-						else if (lost.put) put(lost.imp ? imp : normal, lost.name, lost.value);
+						const dst = lost.imp ? imp : normal;
+						if (lost.sides) {
+							for (const [k, v] of lost.sides) put(dst, k, v);
+							if (lost.partial) dst._partialMargin = true;
+						} else if (lost.put) put(dst, lost.name, lost.value);
 						continue;
 					}
 				}
+				if (d.name === "margin") (d.important ? imp : normal)._partialMargin = false;
 				put(d.important ? imp : normal, d.name, d.value);
 			}
-		if (inline) for (const [k, d] of inline) put(d.important ? imp : normal, k, d.value);
+		if (inline) for (const [k, d] of inline) {
+			if (k === "margin") (d.important ? imp : normal)._partialMargin = false;
+			put(d.important ? imp : normal, k, d.value);
+		}
+		if (imp._partialMargin) normal._partialMargin = true;
 		for (const [k, v] of imp) put(normal, k, v);
 		return normal;
 	};
@@ -2430,7 +2440,7 @@
 		// `margin-left` / `-right` (LuckyLP's 16px gap after the title) and
 		// the other sides written apart from `margin`: the later of the
 		// shorthand and each side wins, in one `margin` value.
-		if (decls.has("margin-left") || decls.has("margin-right")) {
+		if ((decls.has("margin-left") || decls.has("margin-right")) && !decls._partialMargin) {
 			const keys = [...decls.keys()];
 			const short = keys.indexOf("margin");
 			const [t, r = t, b = t, l = r] = (st.margin ?? "0").trim().split(/\s+/);
@@ -2735,10 +2745,13 @@
 		});
 	const contentText = (v) => {
 		let out = "";
-		String(v ?? "").replace(/"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'/g, (_, a, b) => {
-			out += unescapeCss(a ?? b ?? "");
-			return "";
-		});
+		String(v ?? "").replace(
+			/url\(\s*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^)]*)\)|"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'/gi,
+			(_, a, b) => {
+				if (a !== undefined || b !== undefined) out += unescapeCss(a ?? b ?? "");
+				return "";
+			},
+		);
 		return out;
 	};
 	// A plugin element's own `::before` / `::after` boxes (lyrics-everywhere's

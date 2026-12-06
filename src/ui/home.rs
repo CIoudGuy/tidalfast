@@ -390,6 +390,21 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                     } else {
                         (rect.center().y - 9.0, rect.center().y + 9.0)
                     };
+                    let (title_rect, subtitle_rect) = if subtitle.is_empty() {
+                        (text_rect, None)
+                    } else {
+                        (
+                            Rect::from_min_max(
+                                text_rect.min,
+                                pos2(text_rect.right(), rect.center().y),
+                            ),
+                            Some(Rect::from_min_max(
+                                pos2(text_rect.left(), rect.center().y),
+                                text_rect.max,
+                            )),
+                        )
+                    };
+                    super::plugin_dom::tile_rects(themed.as_deref(), title_rect, subtitle_rect);
                     // The words a plugin left in the tile's elements.
                     let (shown_name, shown_subtitle) =
                         super::plugin_dom::tile_words(themed.as_deref(), *kind, name, subtitle);

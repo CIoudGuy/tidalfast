@@ -402,6 +402,80 @@ fn context_menu_subtitle_is_inked_on_its_popup_layer() {
     plugin_dom::test_clear_underlay();
 }
 
+/// `plugin_dom::menu_header` claims `CONTEXT_MENU_TITLE` so `underlay` does
+/// not overwrite `menu_header`'s contrast-guarded title color (`WHITE` over
+/// `#2d2d2d`) with an unreadable inherited dark body color (`#000`).
+#[test]
+fn menu_header_claims_context_menu_title_against_unreadable_underlay_ink() {
+    plugin_dom::test_clear_underlay();
+    let mut o = DomOverlay {
+        version: 111,
+        ..DomOverlay::default()
+    };
+    o.hosts.insert(
+        keys::CONTEXT_MENU_TITLE.into(),
+        HostOverride {
+            style: Style {
+                color: Some("#000000".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        },
+    );
+    plugin_dom::test_overlay(Some(o));
+
+    let popup = LayerId::new(Order::Foreground, egui::Id::new("ctx-title-claim-test"));
+    let tree = Arc::new(HostTree {
+        nodes: vec![
+            node(
+                keys::CONTEXT_MENU_BOX,
+                None,
+                "div",
+                [100.0, 100.0, 220.0, 120.0],
+            ),
+            node(
+                keys::CONTEXT_MENU_TITLE,
+                Some(keys::CONTEXT_MENU_BOX),
+                "div",
+                [140.0, 105.0, 160.0, 20.0],
+            ),
+        ],
+        ..HostTree::default()
+    });
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = plugin_dom::test_frame_reset(None);
+        let popup_ui = egui::Ui::new(
+            ui.ctx().clone(),
+            popup.id,
+            egui::UiBuilder::new()
+                .layer_id(popup)
+                .max_rect(ui.max_rect()),
+        );
+        popup_ui.painter().text(
+            Pos2::new(145.0, 108.0),
+            egui::Align2::LEFT_TOP,
+            "The Search",
+            egui::FontId::proportional(14.0),
+            Color32::WHITE,
+        );
+        plugin_dom::menu_header(&popup_ui, crate::luna::dom_anchors::MenuHeader::default());
+        plugin_dom::test_underlay_flush(ui.ctx(), Arc::clone(&tree));
+    });
+    output.textures_delta.clear();
+    let got = output.shapes.iter().find_map(|c| match &c.shape {
+        egui::Shape::Text(t) if t.pos == Pos2::new(145.0, 108.0) => t.override_text_color,
+        _ => None,
+    });
+    assert_eq!(
+        got, None,
+        "claimed CONTEXT_MENU_TITLE must not be re-inked to black over #2d2d2d"
+    );
+    plugin_dom::test_overlay(None);
+    plugin_dom::test_clear_underlay();
+}
+
 /// Pseudo-element `content` holding an unwrapped CSS image URL (`data:image/...`,
 /// `http(s)://...`, `blob:...`, gradient functions) must never be painted as
 /// literal text labels.
@@ -475,4 +549,271 @@ fn menu_words_stays_readable_when_body_ink_is_darkened_over_dark_menu() {
     assert_eq!(plugin_dom::token_contrast_text(dark_menu), None);
     assert_eq!(plugin_dom::menu_words(dark_menu), None);
     plugin_dom::test_overlay(None);
+}
+
+/// `contentText` in `css.js` strips `url(...)` before scanning quoted inner
+/// strings so raw CSS image/data URLs never reach `Style.content`, while
+/// genuine quoted strings beside `url(...)` still render.
+#[test]
+fn css_content_text_strips_url_functions_before_scanning_quoted_strings() {
+    use std::time::{Duration, Instant};
+    let css = r#"/* {"name": "content-url"} */
+html { --c-ready: 1; }
+header::before { content: url("data:image/svg+xml,%3Csvg%3E%3C/svg%3E"); }
+header::after { content: url('https://example.com/icon.png') "Tabs"; }
+"#;
+    let files: super::Files = Arc::default();
+    files
+        .lock()
+        .unwrap()
+        .insert("/content-url.css".into(), css.as_bytes().to_vec());
+    let base = super::serve(files);
+    let data = super::temp_dir("content-url");
+    let luna =
+        super::Luna::start(super::config(&data), Arc::new(super::MockHost::default())).unwrap();
+    luna.install_theme(&format!("{base}/content-url.css"));
+    let tree = HostTree {
+        nodes: vec![node(
+            "main-header",
+            None,
+            "header",
+            [20.0, 20.0, 400.0, 40.0],
+        )],
+        ..HostTree::default()
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    let o = loop {
+        luna.sync_dom(tree.clone());
+        luna.sync(Duration::from_secs(5));
+        let o = luna.dom_overlay();
+        if o.css_bytes > 0 && o.vars.contains_key("--c-ready") {
+            break o;
+        }
+        assert!(Instant::now() < end, "content-url theme never took");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&data);
+
+    let hdr = &o.hosts["main-header"];
+    assert_eq!(
+        hdr.before.as_ref().and_then(|s| s.content.as_deref()),
+        None,
+        "url(\"...\") must not leak into Style.content"
+    );
+    assert_eq!(
+        hdr.after.as_ref().and_then(|s| s.content.as_deref()),
+        Some("Tabs")
+    );
+}
+
+/// When a dark theme darkens body ink (`--wave-color-text-main: black` and
+/// `--wave-color-solid-contrast-fill: #000` or `palette.secondary` dark)
+/// without styling context menus (`own_menu: false`), `menu_header` title
+/// and subtitle stay readable over `palette.menu_bg()` (`#2d2d2d`).
+#[test]
+fn menu_header_title_and_subtitle_stay_readable_on_dark_unstyled_menu() {
+    let mut palette = crate::theme::Palette::dark();
+    palette.themed = true;
+    palette.own_menu = false;
+    palette.text = Color32::BLACK;
+    palette.secondary = Color32::from_rgba_unmultiplied(0, 0, 0, 187);
+
+    let mut o = DomOverlay {
+        version: 107,
+        ..DomOverlay::default()
+    };
+    o.vars
+        .insert("--wave-color-text-main".into(), "#000".into());
+    o.vars
+        .insert("--wave-color-solid-contrast-fill".into(), "#000".into());
+    plugin_dom::test_overlay(Some(o));
+
+    assert_eq!(
+        plugin_dom::token_contrast_text(palette.menu_bg()),
+        Some(Color32::WHITE)
+    );
+    assert!(
+        plugin_dom::readable_text(
+            palette.menu_secondary(),
+            Color32::TRANSPARENT,
+            palette.menu_bg()
+        )
+        .is_some(),
+        "menu_secondary must remain readable over dark unstyled menu_bg"
+    );
+    plugin_dom::test_overlay(None);
+}
+
+/// On a light-page theme whose context menu remains TIDAL's unstyled `#2d2d2d`
+/// (`own_menu == false`), inherited dark `THEME_MENU_TITLE` / `THEME_MENU_TEXT`
+/// must not make `menu_words` / `menu_row_words` unreadable, and `menu_secondary`
+/// / `menu_chevron` must stay readable over `menu_bg()`.
+#[test]
+fn light_page_with_unstyled_dark_menu_keeps_header_submenu_and_chevron_readable() {
+    let mut palette = crate::theme::Palette::light();
+    palette.themed = true;
+    palette.own_menu = false;
+    palette.overlay = crate::theme::Palette::TIDAL_MENU;
+    palette.text = Color32::BLACK;
+    palette.secondary = Color32::from_rgba_unmultiplied(0, 0, 0, 187);
+
+    let mut o = DomOverlay {
+        version: 108,
+        ..DomOverlay::default()
+    };
+    o.vars
+        .insert("--wave-color-text-main".into(), "#000".into());
+    for key in [
+        crate::luna::dom_anchors::keys::THEME_MENU_TITLE,
+        crate::luna::dom_anchors::keys::THEME_MENU_TEXT,
+    ] {
+        o.hosts.insert(
+            key.into(),
+            HostOverride {
+                style: Style {
+                    color: Some("#000".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+    }
+    plugin_dom::test_overlay(Some(o));
+
+    let bg = palette.menu_bg();
+    assert_eq!(bg, crate::theme::Palette::TIDAL_MENU);
+    assert_eq!(plugin_dom::menu_words(bg), Some(Color32::WHITE));
+    assert_eq!(plugin_dom::menu_row_words(bg), Some(Color32::WHITE));
+    assert!(
+        plugin_dom::readable_text(palette.menu_secondary(), Color32::TRANSPARENT, bg).is_some(),
+        "menu_secondary must stay readable on unstyled dark menu"
+    );
+    assert!(
+        plugin_dom::readable_text(palette.menu_chevron(), Color32::TRANSPARENT, bg).is_some(),
+        "menu_chevron must stay readable on unstyled dark menu"
+    );
+    plugin_dom::test_overlay(None);
+}
+
+/// `search_field` placeholder text must use the pill's themed `secondary`
+/// color rather than leaking the page's global `override_text_color` (`BLACK`
+/// on light-page themes with dark search pills).
+#[test]
+fn search_field_hint_text_uses_pill_ink_instead_of_global_override() {
+    let mut palette = crate::theme::Palette::light();
+    palette.themed = true;
+    palette.text = Color32::BLACK;
+    palette.secondary = Color32::from_rgb(40, 40, 40);
+
+    let mut o = DomOverlay {
+        version: 109,
+        ..DomOverlay::default()
+    };
+    o.hosts.insert(
+        crate::luna::dom_anchors::keys::SEARCH_FIELD.into(),
+        HostOverride {
+            style: Style {
+                background_color: Some("#4b4546".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        },
+    );
+    o.hosts.insert(
+        crate::luna::dom_anchors::keys::SEARCH_INPUT.into(),
+        HostOverride {
+            style: Style {
+                color: Some("#ffffff".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        },
+    );
+    plugin_dom::test_overlay(Some(o));
+
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    crate::theme::apply(&ctx, &palette);
+    let mut query = String::new();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::ui::widgets::search_field(
+            ui,
+            &palette,
+            crate::i18n::Locale::English,
+            egui::Id::new("test-search-hint-contrast"),
+            &mut query,
+            "Search settings",
+            240.0,
+        );
+    });
+    out.textures_delta.clear();
+    plugin_dom::test_overlay(None);
+
+    let hint_color = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Search settings" => {
+                Some(t.galley.job.sections[0].format.color)
+            }
+            _ => None,
+        })
+        .expect("Search settings placeholder text must be drawn");
+    assert_eq!(hint_color, Color32::WHITE);
+}
+
+/// When a theme paints the settings dropdown (`select._select_ef84104`) in
+/// `underlay`, `tidal_combo_style` leaves `weak_bg_fill` transparent so the
+/// themed background shows behind the dropdown text and chevron.
+#[test]
+fn tidal_combo_style_leaves_fill_transparent_when_settings_select_painted_by_underlay() {
+    let mut palette = crate::theme::Palette::dark();
+    palette.themed = true;
+    palette.text = Color32::WHITE;
+
+    let mut o = DomOverlay {
+        version: 110,
+        ..DomOverlay::default()
+    };
+    o.hosts.insert(
+        "settings:row:0:0:control:0:select".into(),
+        HostOverride {
+            style: Style {
+                background_color: Some("rgb(200, 200, 200)".into()),
+                color: Some("rgb(0, 0, 0)".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        },
+    );
+    plugin_dom::test_overlay(Some(o));
+
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut fill = Color32::BLACK;
+    let mut fg = Color32::WHITE;
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = plugin_dom::test_frame_reset(None);
+        plugin_dom::note(|f| {
+            let mut page = crate::luna::dom_anchors::Page::default();
+            let mut s = crate::luna::dom_anchors::SettingsPage::default();
+            s.section("Appearance".into(), None);
+            s.row(None);
+            page.settings = Some(s);
+            f.page = Some(page);
+        });
+        crate::ui::widgets::tidal_combo_style(ui, &palette);
+        fill = ui.style().visuals.widgets.inactive.weak_bg_fill;
+        fg = ui.style().visuals.widgets.inactive.fg_stroke.color;
+    });
+    out.textures_delta.clear();
+    plugin_dom::test_overlay(None);
+
+    assert_eq!(fill, Color32::TRANSPARENT);
+    assert!(
+        plugin_dom::readable_text(fg, Color32::TRANSPARENT, Color32::from_rgb(200, 200, 200))
+            .is_some(),
+        "combo foreground {fg:?} must be readable over themed select fill"
+    );
 }

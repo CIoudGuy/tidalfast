@@ -1021,7 +1021,7 @@ fn floating_history(app: &mut App, ui: &mut egui::Ui) {
         let label = gettext(locale, "History");
         let words = theme::text(ui, label.as_ref(), theme::bold(14.0), palette.text).rect;
         let line = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), words.y_range());
-        pend_heading(ui, true, &label, line, words, None, None);
+        pend_heading(ui, true, &label, line, words, None, None, None);
         ui.add_space(10.0);
         let gap = ui.spacing().item_spacing.y;
         let count = app.queue_history.len();
@@ -1053,8 +1053,9 @@ fn from_heading(
     if from.is_none() && !clear && label == gettext(app.locale, "Playing from") {
         return false;
     }
-    // Luna: the words' box, the link's and Clear's.
+    // Luna: the words' box, the prefix's, the link's and Clear's.
     let mut words = egui::Rect::NOTHING;
+    let mut prefix_box = None;
     let mut link_box = None;
     let mut clear_box = None;
     egui::Sides::new().shrink_left().show(
@@ -1063,8 +1064,9 @@ fn from_heading(
             ui.spacing_mut().item_spacing.x = 0.0;
             match from {
                 Some(from) => {
-                    words =
+                    let prefix =
                         theme::text(ui, format!("{label}: "), theme::bold(14.0), palette.text).rect;
+                    prefix_box = Some(prefix);
                     let link = egui::RichText::new(&from.name)
                         .font(theme::bold(14.0))
                         .color(source_link_ink(&palette))
@@ -1074,7 +1076,7 @@ fn from_heading(
                             .truncate()
                             .sense(egui::Sense::click()),
                     );
-                    words = words.union(response.rect);
+                    words = prefix.union(response.rect);
                     link_box = Some((from.name.clone(), response.rect));
                     if let Some(page) = from.page
                         && response.clicked()
@@ -1113,7 +1115,9 @@ fn from_heading(
         ui.max_rect().x_range(),
         clear_box.map_or(words, |c| words.union(c)).y_range(),
     );
-    pend_heading(ui, false, label, line, words, link_box, clear_box);
+    pend_heading(
+        ui, false, label, line, words, prefix_box, link_box, clear_box,
+    );
     ui.add_space(10.0);
     cleared
 }
@@ -1492,12 +1496,14 @@ const PENDING_HEADING: &str = "floating-queue-heading";
 /// Notes for Luna's document that the heading `label` was drawn on the
 /// line `line`: its words in `words`, the context's link and Clear in
 /// their boxes. The next row drawn carries it.
+#[allow(clippy::too_many_arguments)]
 fn pend_heading(
     ui: &egui::Ui,
     sticky: bool,
     label: &str,
     line: egui::Rect,
     words: egui::Rect,
+    prefix: Option<egui::Rect>,
     link: Option<(String, egui::Rect)>,
     clear: Option<egui::Rect>,
 ) {
@@ -1509,6 +1515,7 @@ fn pend_heading(
         sticky,
         rect: rect(line),
         words: rect(words),
+        prefix: prefix.and_then(rect),
         label: label.to_string(),
         link: link.map(|(name, r)| (name, rect(r))),
         clear: clear.and_then(rect),

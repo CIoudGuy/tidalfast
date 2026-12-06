@@ -146,6 +146,7 @@ pub const DEFAULT_STORES: &[&str] = &[
     "https://github.com/Drousis3/Tidaluna-nice-to-have-plugins/releases/download/latest",
     "https://github.com/pimull/tidaluna-album-editions/releases/latest/download",
     "https://github.com/Solomag/lunatic-ui/releases/download/latest",
+    "https://github.com/Fuchs-Fox/lunajam/releases/download/latest",
 ];
 
 /// How many of [`DEFAULT_STORES`] a store list saved before Tidalfast kept a

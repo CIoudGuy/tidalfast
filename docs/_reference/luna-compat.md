@@ -6472,5 +6472,25 @@ these is a part that does not work, so no store label changed.
   and `ContextMenuButton.hide()` (`webdom.js`, `lib.js`) after `@solomag/custom-covers`
   failed with `MediaSession is not defined`; all 15 load with zero errors afterwards.
   Test: `plugin_round67_tests::media_session_prototype_and_context_menu_hide_work`.
-  (Note: `DEFAULT_STORES`, `versions.rs`, and `compat_label_tests.rs` remain at
-  `1.20.7-beta` 27-store parity where locked tests assert exact entries.)
+  (Wave B later promoted the 28th default store `https://github.com/Fuchs-Fox/lunajam/releases/download/latest` into `DEFAULT_STORES` and `store_default_tests` while keeping `versions::LUNA_API` at `1.20.7-beta`.)
+
+### Wave B: Integration wiring, cascade fixes, and live `lunatest` audit
+- **DOM anchor wiring (`src/ui/widgets.rs`, `collection.rs`, `home.rs`, `settings.rs`, `queue.rs`, `plugin_dom.rs`, `dom_anchors.rs`)**:
+  - Wired `plugin_dom::row_table` in `track_row_contents` (`widgets.rs`) and matched `table_header` to the latest table for secondary `Uris` tables (`tracks#2`).
+  - Wired `plugin_dom::card_explicit` in `widgets::card` and `plugin_dom::tile_rects` in `home.rs` to split `tile_title` / `tile_subtitle` leaf rects and tighten `TileKind::Artist` `tile_text` boxes.
+  - Wired `plugin_dom::page_action_download` and `plugin_dom::page_action_save_as_playlist` in `collection.rs` for album/playlist header Download and Save as playlist buttons.
+  - Wired `SettingsPage.search` (`SETTINGS_SEARCH` input rect) in `settings.rs` and `QueueHeading.prefix` (`"Playing from: "` leaf span vs `[data-test=playing-from-links]`) in `queue.rs`.
+- **Cascade and CSS fixes (`src/luna/js/css.js`)**:
+  - Partial-side `margin` composition in `loses()`: when a theme wins some sides of `margin`, known TIDAL sides compose while unknown TIDAL sides never synthesize `0` in `toStyle()` (`tidal_cascade9_tests::partial_side_margin_composes_known_tidal_sides_and_never_zeroes_unknown_ones`).
+  - Single-pass `url(...)` stripping in `contentText` before scanning quoted inner strings so raw CSS image/data URLs never reach `Style.content` (`tree9_tests::css_content_text_strips_url_functions_before_scanning_quoted_strings`).
+- **Visual parity and contrast fixes (`src/ui/artist.rs`, `src/theme.rs`, `src/ui/plugin_dom.rs`, `src/ui/menus.rs`, `src/ui/widgets.rs`, `src/ui/dialogs.rs`)**:
+  - `artist::backdrop()` draws blurred `softened_covers.wash` wings on the horizontal extensions instead of tiling the sharp portrait (`artist::tests::artist_backdrop_blurs_side_wings_instead_of_tiling_sharp_portrait`).
+  - Light-page themes with unstyled dark `#2d2d2d` context menus (`!own_menu`, `menu_bg() == Palette::TIDAL_MENU`, e.g. `sugarcoat`): `Palette::unstyled_dark_menu()`, `menu_surface` readability checks in `menu_words` / `menu_row_words` / `token_contrast_text`, and `CONTEXT_MENU_TITLE` claiming in `plugin_dom::menu_header` keep header titles, subtitles, submenu labels, and chevrons readable (`tree9_tests::light_page_with_unstyled_dark_menu_keeps_header_submenu_and_chevron_readable`, `tree9_tests::menu_header_claims_context_menu_title_against_unreadable_underlay_ink`).
+  - `widgets::search_field_in` sets `override_text_color` and `weak_text_color` on its inner `TextEdit` child so placeholder hints (`Search settings`) match the pill ink rather than inheriting a dark page `override_text_color` (`tree9_tests::search_field_hint_text_uses_pill_ink_instead_of_global_override`).
+  - `widgets::tidal_combo_style` leaves `weak_bg_fill` transparent when `underlay` paints the `settings:row:*:select` background (`next_settings_select_painted`) and matches foreground contrast (`tree9_tests::tidal_combo_style_leaves_fill_transparent_when_settings_select_painted_by_underlay`).
+  - `dialogs::overlay_palette` ensures modal dialogs and permission prompts (`show`, `program_prompt`, `permission_prompt`, `plugin_message_box`) stay readable whenever a light page leaves `palette.overlay` dark (`dialogs::tests::overlay_palette_keeps_light_text_when_dark_overlay_is_unstyled`).
+- **Live `lunatest` verification**:
+  - `bischeck`: `with bg 11 of 11`.
+  - `score.sh`: `bg 672/979`, `color 122/174`, `border 633/1118`.
+  - `inkown.py ink`: `517` runs, `482` pink (`holds elements` reduced from 10 to 3; `Artist`, `E` on Home, `Search settings`, and `Playing from:` resolved).
+  - Live `walk2.sh` visual inspection passed across `blur`, `tidal-tui`, `cc-cotton-candy-adaptive`, `ccn-milky-way`, `lunallena`, `meteor-night`, and `sugarcoat`; 20 installed plugins (excluding `DiscordRPC`) ran cleanly in `lunatest` with 0 failures and 0 runtime errors.

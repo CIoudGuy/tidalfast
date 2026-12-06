@@ -7,6 +7,33 @@ use crate::i18n::{Locale, gettext, ngettext};
 use crate::model::{Action, Dialog};
 use crate::theme;
 
+pub(crate) fn overlay_palette(palette: &theme::Palette, fill: egui::Color32) -> theme::Palette {
+    if super::plugin_dom::readable_text(palette.text, egui::Color32::TRANSPARENT, fill).is_some() {
+        return *palette;
+    }
+    let dark =
+        super::plugin_dom::readable_text(egui::Color32::WHITE, egui::Color32::TRANSPARENT, fill)
+            .is_some();
+    let fallback = if dark {
+        theme::Palette::dark()
+    } else {
+        theme::Palette::light()
+    };
+    theme::Palette {
+        dark,
+        window: fill,
+        overlay: fill,
+        text: fallback.text,
+        secondary: fallback.secondary,
+        dim: fallback.dim,
+        surface: fallback.surface,
+        surface_hover: fallback.surface_hover,
+        surface_active: fallback.surface_active,
+        outline: fallback.outline,
+        ..*palette
+    }
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let palette = app.palette;
     // TIDAL desktop darkens the window to black 80 % (`.35s
@@ -66,16 +93,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     );
     // TIDAL desktop's keyboard shortcuts card: #18181b, 16 round, no outline.
     let shortcuts = matches!(dialog, Dialog::Shortcuts);
+    let fill = if shortcuts && palette.tidal_dark() {
+        palette.surface
+    } else {
+        palette.overlay
+    };
+    let dlg_palette = overlay_palette(&palette, fill);
     let frame = Frame::new()
-        .fill(if shortcuts && palette.tidal_dark() {
-            palette.surface
-        } else {
-            palette.overlay
-        })
-        .stroke(if (tidal_card || shortcuts) && palette.dark {
+        .fill(fill)
+        .stroke(if (tidal_card || shortcuts) && dlg_palette.dark {
             Stroke::NONE
         } else {
-            Stroke::new(1.0, palette.outline)
+            Stroke::new(1.0, dlg_palette.outline)
         })
         .corner_radius(CornerRadius::same(if shortcuts {
             16
@@ -89,13 +118,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             offset: [0, 10],
             blur: 40,
             spread: 0,
-            color: palette.shadow,
+            color: dlg_palette.shadow,
         });
+    let saved_palette = app.palette;
+    app.palette = dlg_palette;
+    let palette = dlg_palette;
     let response = egui::Modal::new(egui::Id::new("dialog"))
         .area(area)
         .frame(frame)
         .backdrop_color(egui::Color32::TRANSPARENT)
         .show(ctx, |ui| {
+            theme::apply_local(ui, &palette);
             super::cursor::keep_arrow_around(ui);
             if shown < 1.0 {
                 ui.multiply_opacity(shown);
@@ -336,6 +369,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::Shortcuts => shortcuts_card(app, ui),
             }
         });
+    app.palette = saved_palette;
     app.dialog_rect = Some(response.response.rect);
     if response.should_close() {
         app.actions.push(Action::CloseDialog);
@@ -359,7 +393,7 @@ pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
     let Some(request) = app.plugins.pending_program() else {
         return;
     };
-    let palette = app.palette;
+    let palette = overlay_palette(&app.palette, app.palette.overlay);
     let locale = app.locale;
     let t = |s: &'static str| gettext(locale, s).into_owned();
     let frame = Frame::new()
@@ -379,6 +413,7 @@ pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(alpha))
         .show(ctx, |ui| {
+            theme::apply_local(ui, &palette);
             super::cursor::keep_arrow_around(ui);
             ui.set_width(440.0_f32.min((ctx.content_rect().width() - 80.0).max(280.0)));
             let title = t("{plugin} wants to run {program} on your computer")
@@ -518,7 +553,7 @@ pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
     let Some(request) = app.plugins.pending_permission() else {
         return;
     };
-    let palette = app.palette;
+    let palette = overlay_palette(&app.palette, app.palette.overlay);
     let locale = app.locale;
     let t = |s: &'static str| gettext(locale, s).into_owned();
     let frame = Frame::new()
@@ -539,6 +574,7 @@ pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(alpha))
         .show(ctx, |ui| {
+            theme::apply_local(ui, &palette);
             super::cursor::keep_arrow_around(ui);
             ui.set_width(440.0_f32.min((ctx.content_rect().width() - 80.0).max(280.0)));
             ui.add(
@@ -625,7 +661,7 @@ pub fn plugin_message_box(app: &mut App, ctx: &egui::Context) {
     let Some(request) = app.plugins.pending_message_box() else {
         return;
     };
-    let palette = app.palette;
+    let palette = overlay_palette(&app.palette, app.palette.overlay);
     let frame = Frame::new()
         .fill(palette.overlay)
         .stroke(Stroke::new(1.0, palette.outline))
@@ -643,6 +679,7 @@ pub fn plugin_message_box(app: &mut App, ctx: &egui::Context) {
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(alpha))
         .show(ctx, |ui| {
+            theme::apply_local(ui, &palette);
             super::cursor::keep_arrow_around(ui);
             ui.set_width(440.0_f32.min((ctx.content_rect().width() - 80.0).max(280.0)));
             let title = if request.title.is_empty() {
@@ -2118,6 +2155,36 @@ mod tests {
         assert_eq!(
             message,
             "“Honey” is already in “The best music ever”. Add them anyway?"
+        );
+    }
+
+    #[test]
+    fn overlay_palette_keeps_light_text_when_dark_overlay_is_unstyled() {
+        let mut palette = crate::theme::Palette::light();
+        palette.themed = true;
+        palette.overlay = crate::theme::Palette::TIDAL_MENU;
+        palette.text = egui::Color32::BLACK;
+        palette.secondary = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180);
+
+        let fixed = super::overlay_palette(&palette, palette.overlay);
+        assert!(fixed.dark);
+        assert!(
+            crate::ui::plugin_dom::readable_text(
+                fixed.text,
+                egui::Color32::TRANSPARENT,
+                fixed.overlay
+            )
+            .is_some(),
+            "dialog text must be readable on dark overlay"
+        );
+        assert!(
+            crate::ui::plugin_dom::readable_text(
+                fixed.secondary,
+                egui::Color32::TRANSPARENT,
+                fixed.overlay
+            )
+            .is_some(),
+            "dialog secondary text must be readable on dark overlay"
         );
     }
 }

@@ -1427,13 +1427,8 @@ fn actions_row_contents(
         }
         if let Some(seed) = &actions.save_radio
             && keeps(FirstButton::SaveRadio)
-            && captioned_button(
-                ui,
-                &palette,
-                Icon::CirclePlus,
-                &gettext(locale, "Save as playlist"),
-            )
-            .clicked()
+            && save_as_playlist_button(ui, &palette, &gettext(locale, "Save as playlist"))
+                .is_some_and(|r| r.clicked())
         {
             app.actions.push(Action::SaveRadio(seed.clone()));
         }
@@ -1668,8 +1663,24 @@ fn download_toggle(
     } else {
         (gettext(locale, "Download"), palette.text)
     };
+    let Some(response) = header_action_drawn(
+        ui,
+        crate::luna::dom_anchors::keys::DOWNLOAD_ACTION_TEST,
+        Icon::Download,
+        &caption,
+        tint,
+    ) else {
+        super::plugin_dom::page_action_download(&caption, None, None, None);
+        return;
+    };
+    super::plugin_dom::page_action_download(
+        &caption,
+        Some(response.response.rect),
+        response.icon,
+        response.caption,
+    );
+    let response = response.response;
     let compact = icon_only(ui);
-    let response = captioned_button_tinted(ui, Icon::Download, &caption, tint);
     if busy {
         let center = pos2(
             response.rect.center().x,
@@ -1938,14 +1949,13 @@ pub(crate) fn native_pill(
 /// text plugins read and rewrite (uwu-ifier, translators), and a plugin
 /// that hides it leaves it out (`display: none`) or keeps its room empty
 /// (`visibility: hidden`), as in TIDAL. `None` while it is left out.
-pub(super) fn header_action(
+fn header_action_drawn(
     ui: &mut egui::Ui,
     test: &str,
     icon: Icon,
     caption: &str,
     tint: egui::Color32,
-    checked: Option<bool>,
-) -> Option<egui::Response> {
+) -> Option<Captioned> {
     use crate::luna::dom_anchors::keys;
     let label = keys::page_action_label(test);
     // Its caption and icon sit in `div.tidal-ui__v-stack`: a stack a plugin
@@ -1957,13 +1967,13 @@ pub(super) fn header_action(
     ];
     let shown = super::plugin_dom::text(&label, caption);
     let key = keys::page_action(test);
-    let drawn = super::plugin_dom::anchored(ui, &key, |ui| {
+    super::plugin_dom::anchored(ui, &key, |ui| {
         // A theme's box on the button (TidalCustomTheme's rounded tiles
         // behind Added, Credits, Share and More), under its icon and
         // caption.
         let card = super::plugin_dom::part_card(&key);
         let slot = card.as_ref().map(|_| ui.painter().add(egui::Shape::Noop));
-        let mut drawn = if stack == Shown::Drawn {
+        let drawn = if stack == Shown::Drawn {
             captioned_parts(ui, icon, &shown, tint, parts)
         } else {
             ui.scope(|ui| {
@@ -1975,11 +1985,49 @@ pub(super) fn header_action(
         if let (Some(look), Some(slot)) = (&card, slot) {
             super::plugin_dom::paint_box_in(ui, slot, &key, look, drawn.response.rect);
         }
-        if icon_only(ui) {
-            drawn.response = drawn.response.on_hover_text(shown.as_ref());
-        }
         drawn
-    });
+    })
+}
+
+fn save_as_playlist_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    caption: &str,
+) -> Option<egui::Response> {
+    let test = crate::luna::dom_anchors::keys::SAVE_AS_PLAYLIST_ACTION_TEST;
+    let mut drawn = header_action_drawn(ui, test, Icon::CirclePlus, caption, palette.text);
+    if let Some(d) = &mut drawn
+        && icon_only(ui)
+    {
+        let label = crate::luna::dom_anchors::keys::page_action_label(test);
+        let shown = super::plugin_dom::text(&label, caption);
+        d.response = d.response.clone().on_hover_text(shown.as_ref());
+    }
+    super::plugin_dom::page_action_save_as_playlist(
+        caption,
+        drawn.as_ref().map(|d| d.response.rect),
+        drawn.as_ref().and_then(|d| d.icon),
+        drawn.as_ref().and_then(|d| d.caption),
+    );
+    drawn.map(|d| d.response)
+}
+
+pub(super) fn header_action(
+    ui: &mut egui::Ui,
+    test: &str,
+    icon: Icon,
+    caption: &str,
+    tint: egui::Color32,
+    checked: Option<bool>,
+) -> Option<egui::Response> {
+    let mut drawn = header_action_drawn(ui, test, icon, caption, tint);
+    if let Some(d) = &mut drawn
+        && icon_only(ui)
+    {
+        let label = crate::luna::dom_anchors::keys::page_action_label(test);
+        let shown = super::plugin_dom::text(&label, caption);
+        d.response = d.response.clone().on_hover_text(shown.as_ref());
+    }
     super::plugin_dom::page_action(
         test,
         caption,

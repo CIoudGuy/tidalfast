@@ -160,8 +160,18 @@ fn head(
     );
     let left = cover.right() + 12.0;
     let text_width = (rect.right() - 12.0 - left).max(0.0);
-    // TIDAL's title is in its contrast token as the menu has it.
-    let words = super::plugin_dom::menu_words(palette.menu_bg()).unwrap_or(palette.text);
+    // TIDAL's title is in its contrast token as the menu has it, staying
+    // readable if a theme darkened body text over an unstyled dark menu.
+    let bg = palette.menu_bg();
+    let words = super::plugin_dom::menu_words(bg).unwrap_or_else(|| {
+        super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
+            if palette.unstyled_dark_menu() {
+                Palette::dark().text
+            } else {
+                palette.text
+            },
+        )
+    });
     let title = widgets::ellipsized(ui, title, theme::semibold(14.0), words, text_width, 1);
     let title_height = title.size().y;
     ui.painter().galley(
@@ -208,7 +218,15 @@ fn head(
 }
 
 fn subtitle_color(palette: &Palette) -> Color32 {
-    palette.menu_secondary()
+    let bg = palette.menu_bg();
+    let secondary = palette.menu_secondary();
+    super::plugin_dom::readable_text(secondary, Color32::TRANSPARENT, bg).unwrap_or_else(|| {
+        if palette.unstyled_dark_menu() {
+            Palette::dark().menu_secondary()
+        } else {
+            secondary
+        }
+    })
 }
 
 /// A row with a leading icon: Add to playlist's "Create new playlist" (48
@@ -234,7 +252,16 @@ pub(crate) fn icon_row(ui: &mut Ui, palette: &Palette, icon: Icon, label: &str, 
         theme::paint_icon(ui, icon, icon_rect, glyph * 0.75, glyph_color);
         let x = icon_rect.right() + 8.0;
         // The words of TIDAL's menu rows, as a theme colours them.
-        let words = super::plugin_dom::menu_row_words(palette.menu_bg()).unwrap_or(palette.text);
+        let bg = palette.menu_bg();
+        let words = super::plugin_dom::menu_row_words(bg).unwrap_or_else(|| {
+            super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
+                if palette.unstyled_dark_menu() {
+                    Palette::dark().text
+                } else {
+                    palette.text
+                },
+            )
+        });
         let galley = crate::bidi::layout(
             ui.painter(),
             label,
@@ -331,7 +358,16 @@ fn share_heading(ui: &mut Ui, app: &App) {
     let x = rect.left() + 12.0;
     let width = (rect.width() - 24.0).max(0.0);
     // In TIDAL's contrast token as the menu has it, as the menu's title.
-    let words = super::plugin_dom::menu_words(palette.menu_bg()).unwrap_or(palette.text);
+    let bg = palette.menu_bg();
+    let words = super::plugin_dom::menu_words(bg).unwrap_or_else(|| {
+        super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
+            if palette.unstyled_dark_menu() {
+                Palette::dark().text
+            } else {
+                palette.text
+            },
+        )
+    });
     let title = widgets::ellipsized(
         ui,
         &gettext(app.locale, "Share with anyone"),
@@ -426,7 +462,16 @@ fn invite_row(ui: &mut Ui, app: &App) -> bool {
         theme::paint_icon(ui, Icon::Users, icon_rect, 12.0, glyph_color);
         let x = icon_rect.right() + 8.0;
         let width = (rect.right() - 12.0 - x).max(0.0);
-        let words = super::plugin_dom::menu_row_words(palette.menu_bg()).unwrap_or(palette.text);
+        let bg = palette.menu_bg();
+        let words = super::plugin_dom::menu_row_words(bg).unwrap_or_else(|| {
+            super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
+                if palette.unstyled_dark_menu() {
+                    Palette::dark().text
+                } else {
+                    palette.text
+                },
+            )
+        });
         let title = widgets::ellipsized(
             ui,
             &gettext(app.locale, "Invite as collaborator"),

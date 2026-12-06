@@ -207,12 +207,19 @@ impl Palette {
         }
     }
 
+    /// Whether this palette keeps TIDAL's unstyled `#2d2d2d` dark menu
+    /// surface (either TIDAL dark mode or a theme that leaves menus unstyled
+    /// over `#2d2d2d`, even if the page itself is light).
+    pub fn unstyled_dark_menu(&self) -> bool {
+        self.tidal_dark() || (!self.own_menu && self.overlay == Self::TIDAL_MENU)
+    }
+
     /// The chevron closing a menu row that opens a submenu: TIDAL's
     /// `--wave-color-solid-contrast-darkest`, rgb(120, 120, 135) in Dark
     /// (TIDAL 2.46.0's `span._subMenuIcon_` with no theme, captured), darker
     /// than the menu's secondary words.
     pub fn menu_chevron(&self) -> Color32 {
-        if self.tidal_dark() {
+        if self.unstyled_dark_menu() {
             Color32::from_rgb(120, 120, 135)
         } else {
             self.secondary
@@ -221,7 +228,7 @@ impl Palette {
 
     /// Secondary text inside a menu.
     pub fn menu_secondary(&self) -> Color32 {
-        if self.tidal_dark() {
+        if self.unstyled_dark_menu() {
             Color32::from_rgb(0xaf, 0xaf, 0xb6)
         } else {
             self.secondary

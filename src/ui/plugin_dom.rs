@@ -51,6 +51,40 @@ pub use look_dump::{dump_looks, looks_report, paint_runs, write_looks};
 
 /// A menu frame was marked for the theme's box this frame
 /// ([`MENU_BOX_MARK`]): the menu's own colour, laid under that box.
+/// Whether the next settings dropdown (`select._select_ef84104` /
+/// `div._container_9a0abb9`) to be drawn in the open settings row has a
+/// theme background painted by `underlay`: if so, `tidal_combo_style`
+/// leaves the native button fill transparent so `underlay`'s box shows
+/// behind the dropdown's words and chevron.
+pub fn next_settings_select_painted() -> Option<Color32> {
+    if !on() {
+        return None;
+    }
+    let (ctrl, sel) = with(|s| {
+        let settings = s.frame.settings()?;
+        if !settings.open_row {
+            return None;
+        }
+        let sec_idx = settings.sections.len().checked_sub(1)?;
+        let sec = &settings.sections[sec_idx];
+        let row_idx = sec.rows.len().checked_sub(1)?;
+        let row = &sec.rows[row_idx];
+        let ctrl_idx = row.controls.len();
+        let row_key = dom_anchors::keys::settings_row_key(sec_idx, row_idx);
+        let ctrl = format!("{row_key}:control:{ctrl_idx}");
+        let sel = format!("{ctrl}:select");
+        Some((ctrl, sel))
+    })?;
+    anchor_look(&sel)
+        .and_then(|l| l.fill)
+        .filter(|c| c.a() > 0)
+        .or_else(|| {
+            anchor_look(&ctrl)
+                .and_then(|l| l.fill)
+                .filter(|c| c.a() > 0)
+        })
+}
+
 pub fn note_menu_fill(fill: Color32) {
     if on() {
         with(|s| s.menu_fill = Some(fill));
@@ -2711,24 +2745,32 @@ pub fn token_contrast_text(under: Color32) -> Option<Color32> {
     .filter(|c| c.a() > 0)
     .and_then(|c| readable_text(c, Color32::TRANSPARENT, under))
     .or_else(|| {
-        // A theme that darkens `--wave-color-text-main` without setting
-        // `--wave-color-solid-contrast-fill` still keeps TIDAL's white
-        // contrast fill (`#ffffff`) over an unstyled dark surface (`#2d2d2d`).
+        // A theme that darkens `--wave-color-text-main` or sets an unreadable
+        // `--wave-color-solid-contrast-fill` without styling an unstyled dark
+        // surface (`#2d2d2d`) keeps readable contrast over `under`.
         with(|s| {
-            if s.overlay
+            let contrast = s
+                .overlay
                 .vars
-                .contains_key("--wave-color-solid-contrast-fill")
-            {
-                return None;
-            }
+                .get("--wave-color-solid-contrast-fill")
+                .and_then(|v| css::color(&css::resolve_vars(v, &s.overlay.vars)))
+                .filter(|c| c.a() > 0);
             let text_main = s
                 .overlay
                 .vars
                 .get("--wave-color-text-main")
-                .and_then(|v| css::color(&css::resolve_vars(v, &s.overlay.vars)))?;
-            readable_text(text_main, Color32::TRANSPARENT, under)
-                .is_none()
-                .then(|| readable_text(Color32::WHITE, Color32::TRANSPARENT, under))
+                .and_then(|v| css::color(&css::resolve_vars(v, &s.overlay.vars)))
+                .filter(|c| c.a() > 0);
+            let unreadable = contrast
+                .is_some_and(|c| readable_text(c, Color32::TRANSPARENT, under).is_none())
+                || (contrast.is_none()
+                    && text_main
+                        .is_some_and(|c| readable_text(c, Color32::TRANSPARENT, under).is_none()));
+            unreadable
+                .then(|| {
+                    readable_text(Color32::WHITE, Color32::TRANSPARENT, under)
+                        .or_else(|| readable_text(Color32::BLACK, Color32::TRANSPARENT, under))
+                })
                 .flatten()
         })
     })
@@ -2740,21 +2782,38 @@ pub fn token_contrast_text(under: Color32) -> Option<Color32> {
 /// Nights' black over its pink gradient, where its root keeps white), or
 /// name the title in a rule. Read off the menu title's stand-in; where
 /// that is just the root's token, [`token_contrast_text`] over `under`.
+fn menu_surface(under: Color32) -> Color32 {
+    host(dom_anchors::keys::THEME_MENU, |h, vars| {
+        style_color(&h.style, |s| s.background_color.as_ref(), vars)
+            .filter(|c| c.a() > 0)
+            .or_else(|| {
+                h.before
+                    .as_ref()
+                    .and_then(|b| style_color(b, |s| s.background_color.as_ref(), vars))
+                    .filter(|c| c.a() > 0)
+            })
+    })
+    .or_else(|| host(dom_anchors::keys::THEME_MENU_BOX, pill_fill).filter(|c| c.a() > 0))
+    .unwrap_or(under)
+}
+
 pub fn menu_words(under: Color32) -> Option<Color32> {
     if !on() {
         return None;
     }
+    let surface = menu_surface(under);
     let scoped = host(dom_anchors::keys::THEME_MENU_TITLE, |h, vars| {
         style_color(&h.style, |s| s.color.as_ref(), vars)
     })
-    .filter(|c| c.a() > 0);
+    .filter(|c| c.a() > 0)
+    .and_then(|c| readable_text(c, Color32::TRANSPARENT, surface));
     let root = with(|s| {
         let v = s.overlay.vars.get("--wave-color-solid-contrast-fill")?;
         css::color(&css::resolve_vars(v, &s.overlay.vars))
     });
     match scoped {
         Some(c) if Some(c) != root => Some(c),
-        _ => token_contrast_text(under),
+        _ => token_contrast_text(surface),
     }
 }
 
@@ -2767,10 +2826,12 @@ pub fn menu_row_words(under: Color32) -> Option<Color32> {
     if !on() {
         return None;
     }
+    let surface = menu_surface(under);
     host(dom_anchors::keys::THEME_MENU_TEXT, |h, vars| {
         style_color(&h.style, |s| s.color.as_ref(), vars)
     })
     .filter(|c| c.a() > 0)
+    .and_then(|c| readable_text(c, Color32::TRANSPARENT, surface))
     .or_else(|| menu_words(under))
 }
 
@@ -4822,12 +4883,26 @@ pub fn home_tile(
                 owned,
                 kind,
                 title: title.to_string(),
+                title_rect: None,
                 subtitle: subtitle.to_string(),
+                subtitle_rect: None,
                 play: None,
             });
         }
     });
     key
+}
+
+pub fn tile_rects(key: Option<&str>, title: Rect, subtitle: Option<Rect>) {
+    let Some(i) = key.and_then(|k| k.strip_prefix("tile-item:")?.parse::<usize>().ok()) else {
+        return;
+    };
+    note(|f| {
+        if let Some(tile) = f.page.as_mut().and_then(|p| p.tiles.get_mut(i)) {
+            tile.title_rect = rect(title);
+            tile.subtitle_rect = subtitle.and_then(rect);
+        }
+    });
 }
 
 /// The words to draw for the tile `key` (from [`home_tile`]): its name and
@@ -6314,6 +6389,7 @@ pub fn menu_header(ui: &egui::Ui, header: dom_anchors::MenuHeader) {
     });
     if mine {
         underlay::part_painted(ui, dom_anchors::keys::CONTEXT_MENU_BOX);
+        underlay::claim_words_of(dom_anchors::keys::CONTEXT_MENU_TITLE);
     }
 }
 

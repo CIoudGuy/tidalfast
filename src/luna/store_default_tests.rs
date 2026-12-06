@@ -37,6 +37,7 @@ const TIDALUNA_STORES: &[&str] = &[
     "https://github.com/Drousis3/Tidaluna-nice-to-have-plugins/releases/download/latest/store.json",
     "https://github.com/pimull/tidaluna-album-editions/releases/latest/download/store.json",
     "https://github.com/Solomag/lunatic-ui/releases/download/latest/store.json",
+    "https://github.com/Fuchs-Fox/lunajam/releases/download/latest/store.json",
 ];
 
 const OLD_INRIXIA: &str = "https://github.com/Inrixia/luna-plugins/releases/download/latest";
@@ -302,7 +303,7 @@ fn tidalunas_1_20_7_stores_reach_a_list_given_the_1_20_2_defaults() {
         "https://github.com/pimull/tidaluna-album-editions/releases/latest/download",
         "https://github.com/Solomag/lunatic-ui/releases/download/latest",
     ];
-    assert_eq!(&DEFAULT_STORES[25..], added.as_slice());
+    assert_eq!(&DEFAULT_STORES[25..27], added.as_slice());
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("default-stores.json"),
@@ -313,7 +314,7 @@ fn tidalunas_1_20_7_stores_reach_a_list_given_the_1_20_2_defaults() {
     saved.push(mine);
     let (luna, s) = start_with_list(&dir, &saved, true);
     let mut want = saved.clone();
-    want.extend_from_slice(&added);
+    want.extend_from_slice(&DEFAULT_STORES[25..]);
     want.push(owner);
     assert_eq!(store_urls(&s), want, "the new stores after the user's");
     luna.shutdown();

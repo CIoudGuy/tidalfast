@@ -1280,15 +1280,22 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
         }
         let mut copy_layer = layer.new_child(egui::UiBuilder::new().max_rect(copy));
         copy_layer.set_clip_rect(veil.intersect(copy).intersect(ui.clip_rect()));
-        widgets::paint_cover(
-            &copy_layer,
-            &palette,
-            Some(&url),
-            copy,
-            0.0,
-            Icon::User,
-            Some(app.backend.art()),
-        );
+        if index == 1.0 {
+            widgets::paint_cover(
+                &copy_layer,
+                &palette,
+                Some(&url),
+                copy,
+                0.0,
+                Icon::User,
+                Some(app.backend.art()),
+            );
+        } else {
+            let art = app.backend.art().clone();
+            if let Some(texture) = app.softened_covers.wash(ui.ctx(), &art, &url) {
+                widgets::paint_cover_wash(&copy_layer, &texture, copy, 0.0);
+            }
+        }
         let shade = veil.intersect(copy);
         widgets::paint_vertical_gradient(
             &copy_layer,
@@ -2732,6 +2739,74 @@ mod tests {
                 "{context:?}"
             );
         }
+    }
+
+    #[test]
+    fn artist_backdrop_blurs_side_wings_instead_of_tiling_sharp_portrait() {
+        let mut fixture = Fixture::new();
+        let id = "art0";
+        let url = match &fixture.app.artist_pages[id].artist {
+            Loadable::Loaded(artist) => pick_image(&artist.images, fixture.app.art_px(PORTRAIT))
+                .expect("demo artist has portrait")
+                .to_string(),
+            _ => panic!("demo artist loaded"),
+        };
+        fixture
+            .app
+            .softened_covers
+            .hold_wash_for_test(&fixture.ctx, &url);
+        let art = fixture.app.backend.art().clone();
+        let wash = fixture
+            .app
+            .softened_covers
+            .wash(&fixture.ctx, &art, &url)
+            .expect("held wash texture")
+            .id();
+        let page = Rect::from_min_size(pos2(240.0, 56.0), vec2(1360.0, 844.0));
+        let mut output = fixture.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| backdrop(&mut fixture.app, ui, page, id),
+        );
+        output.textures_delta.clear();
+        let center_left = page.center().x - PORTRAIT * 0.5;
+        let center_right = page.center().x + PORTRAIT * 0.5;
+        let placeholder_fill = fixture.app.palette.surface_hover;
+        let mut wing_wash_meshes = 0;
+        let mut wing_sharp_covers = 0;
+        let mut center_sharp_covers = 0;
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Mesh(m) if m.texture_id == wash => {
+                    let b = m.calc_bounds();
+                    if b.right() <= center_left + 1.0 || b.left() >= center_right - 1.0 {
+                        wing_wash_meshes += 1;
+                    }
+                }
+                egui::Shape::Rect(r)
+                    if r.fill == placeholder_fill && (r.rect.width() - PORTRAIT).abs() < 1.0 =>
+                {
+                    if r.rect.right() <= center_left + 1.0 || r.rect.left() >= center_right - 1.0 {
+                        wing_sharp_covers += 1;
+                    } else {
+                        center_sharp_covers += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(wing_wash_meshes >= 2, "side wings must paint blurred wash");
+        assert_eq!(
+            wing_sharp_covers, 0,
+            "side wings must not tile sharp portrait"
+        );
+        assert_eq!(
+            center_sharp_covers, 1,
+            "center portrait must still paint sharp"
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
     }
 
     #[test]
