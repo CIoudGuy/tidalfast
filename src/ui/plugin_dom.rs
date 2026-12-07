@@ -10953,6 +10953,53 @@ pub(crate) fn parse_radial_mask(
     })
 }
 
+/// Build an expanded rect and smooth Gaussian radial alpha mask approximating
+/// `filter: blur(sigma)` on a decorative box fill or gradient so blurred
+/// ambient glows feather smoothly to zero instead of painting a hard edge.
+pub(crate) fn blur_radial_mask(r: Rect, sigma: f32) -> (Rect, RadialMask) {
+    let sigma = sigma.max(1.0);
+    let pad = sigma * 1.5;
+    let expanded = r.expand(pad);
+    let rx = (r.width() * 0.5).max(0.5);
+    let ry = (r.height() * 0.5).max(0.5);
+    let base_r = rx.min(ry);
+    let reach = base_r + pad;
+    // Closed-form 2D Gaussian integral at the disk's centre: prevents small
+    // heavily-blurred shapes from appearing over-saturated at their centre.
+    let peak = (1.0 - (-(base_r * base_r) / (2.0 * sigma * sigma)).exp()).clamp(0.08, 1.0);
+    const STEPS: usize = 12;
+    let mut stops = Vec::with_capacity(STEPS + 1);
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let d = t * reach;
+        let tail = if t > 0.82 {
+            1.0 - ((t - 0.82) / 0.18).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let a = (normal_cdf((base_r - d) / sigma) * peak * tail).clamp(0.0, 1.0);
+        stops.push((t, a));
+    }
+    if let Some(last) = stops.last_mut() {
+        last.1 = 0.0;
+    }
+    (
+        expanded,
+        RadialMask {
+            center: r.center(),
+            radii: egui::vec2(rx + pad, ry + pad),
+            stops,
+        },
+    )
+}
+
+/// Clip a vertex-coloured mesh against a rounded rectangle (`overflow: hidden`
+/// with `border-radius`).
+pub(crate) fn clip_mesh_rounded(mesh: &egui::Mesh, r: Rect, c: egui::CornerRadius) -> egui::Mesh {
+    let outline = rounded_outline(r, c);
+    clip_mesh(mesh, &outline)
+}
+
 /// A `radial-gradient()` layer of a box's background with full CSS length
 /// stops (`px`, `em`, `rem`, `calc(...)`) and optional radial mask modulation.
 pub(crate) fn radial_box_mesh_masked(
