@@ -1124,7 +1124,6 @@ fn edge_line(
     // under the divider, which TIDAL lays over the wrapper's inside edge.
     if let Some(look) = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR_NAV)
         && let Some((widths, color)) = look.sides
-        && !look.layers
         && look.glow.is_none()
         && widths[0] == 0.0
         && widths[2] == 0.0

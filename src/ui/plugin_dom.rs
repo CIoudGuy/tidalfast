@@ -16683,9 +16683,12 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let mut mesh = egui::Mesh::with_texture(egui::TextureId::Managed(1));
-            mesh.add_colored_rect(img_r, Color32::from_rgb(10, 10, 10));
-            ui.painter().add(egui::Shape::mesh(mesh));
+            ui.painter().image(
+                egui::TextureId::Managed(1),
+                img_r,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::from_rgb(10, 10, 10),
+            );
             test_part_painted(ui, "card:0");
             test_underlay_flush(ui.ctx(), tree.clone());
         });

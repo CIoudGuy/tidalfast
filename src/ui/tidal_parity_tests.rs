@@ -2425,6 +2425,66 @@ fn m4_gate_repair_no_full_rect_occlusion_and_native_claim_fixes() {
         );
     }
 
+    // 5. Narrow album tile subtitle (4 < w < 12) must not panic in clamp, and right-only
+    //    SIDEBAR_NAV border must be claimed natively without claiming SIDEBAR border.
+    let mut narrow_frame = dom_anchors::sample_frame();
+    if let Some(page) = narrow_frame.page.as_mut() {
+        page.tiles = vec![Tile {
+            kind: TileKind::Album,
+            title: "Narrow".into(),
+            subtitle: "Sub".into(),
+            rect: Some([288.0, 160.0, 300.0, 64.0]),
+            subtitle_rect: Some([356.0, 192.0, 8.0, 18.0]),
+            ..Default::default()
+        }];
+    }
+    let narrow_tree = dom_anchors::build(&narrow_frame);
+    let narrow_artist = narrow_tree
+        .nodes
+        .iter()
+        .find(|n| n.key == format!("{}:artist", keys::tile_subtitle(0)))
+        .and_then(|n| n.rect)
+        .unwrap();
+    assert!(narrow_artist[2] < 8.0);
+
+    h.app.now_playing_view = false;
+    plugin_dom::test_clear_underlay();
+    plugin_dom::test_overlay(Some(overlay_with(&[
+        (
+            keys::SIDEBAR,
+            Style {
+                border: Some("2px solid rgb(50, 220, 120)".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::SIDEBAR_NAV,
+            Style {
+                border: Some("2px solid rgb(200, 60, 120)".into()),
+                border_width: Some("0px 2px 0px 0px".into()),
+                ..Default::default()
+            },
+        ),
+    ])));
+    let _ = plugin_dom::test_frame_reset(None);
+    let s_out = h.run_ui(vec![], |app, ui| {
+        crate::ui::sidebar::show(app, ui);
+        let built = dom_anchors::build(&plugin_dom::test_frame_reset(None));
+        plugin_dom::test_underlay_flush(ui.ctx(), std::sync::Arc::new(built));
+    });
+    assert!(
+        s_out
+            .shapes
+            .iter()
+            .any(|cs| has_rect_fill(&cs.shape, egui::Color32::from_rgb(200, 60, 120))),
+        "right-only SIDEBAR_NAV border must paint natively"
+    );
+    assert_eq!(
+        plugin_dom::test_colour_at(&s_out.shapes, pos2(1.0, 400.0), egui::Color32::BLACK),
+        egui::Color32::from_rgb(50, 220, 120),
+        "SIDEBAR border must remain unclaimed so underlay paints it"
+    );
+
     plugin_dom::test_overlay(None);
     plugin_dom::test_clear_underlay();
 }

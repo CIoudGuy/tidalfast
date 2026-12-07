@@ -3830,7 +3830,7 @@ document.head.append(st);
             pd::begin_frame(ui.ctx(), Some(&luna), rect, &crate::model::Page::Home);
             look = pd::anchor_look(keys::FOOTER);
             let bar = egui::Rect::from_min_size(egui::pos2(0.0, h - 90.0), egui::vec2(w, 90.0));
-            pd::paint_host_layers(ui, keys::FOOTER, bar);
+            pd::paint_host_layers_rounded(ui, keys::FOOTER, bar, Some(egui::CornerRadius::ZERO));
         });
         output.textures_delta.clear();
         let border = output.shapes.iter().find_map(|c| match &c.shape {

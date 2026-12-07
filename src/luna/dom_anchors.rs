@@ -5514,8 +5514,9 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                     if tile.kind == TileKind::Album {
                         let artist_rect = sub_rect.map(|[x, y, w, h]| {
                             if w > 4.0 {
+                                let max_w = (w - 4.0).max(1.0);
                                 let fit = (tile.subtitle.chars().count() as f32 * 6.5)
-                                    .clamp(8.0, w - 4.0);
+                                    .clamp(8.0_f32.min(max_w), max_w);
                                 [x, y, fit, h]
                             } else {
                                 [x, y, w, h]
