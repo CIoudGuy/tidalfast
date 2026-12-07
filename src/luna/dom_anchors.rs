@@ -3313,6 +3313,9 @@ pub struct TrackRow {
     pub duration_rect: Option<Rect>,
     /// The duration's words in its cell.
     pub duration_words: Option<Rect>,
+    /// The BPM and KEY cells, when audio metadata columns are shown.
+    pub bpm_rect: Option<Rect>,
+    pub key_rect: Option<Rect>,
     /// The Date added cell and its words.
     pub added_rect: Option<Rect>,
     pub added_words: Option<Rect>,
@@ -3475,6 +3478,7 @@ pub struct LyricLine {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NowPlaying {
     pub rect: Option<Rect>,
+    pub header_rect: Option<Rect>,
     pub artwork_rect: Option<Rect>,
     pub cover_url: Option<String>,
     /// The cover's lean under the pointer, degrees about x and y (TIDAL's
@@ -4857,7 +4861,11 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
         // (2.47.0, in its records): `div._overlay_aab3645 >
         // button._playButton_eb70a43`, titled Play. Tidalfast draws none.
         let overlay = format!("{}:overlay", keys::thumb(j));
-        out.push(el(overlay.clone(), Some(&keys::thumb(j)), "div").class("_overlay_aab3645"));
+        out.push(
+            el(overlay.clone(), Some(&keys::thumb(j)), "div")
+                .class("_overlay_aab3645")
+                .at(side.thumbs[j]),
+        );
         out.push(
             el(format!("{overlay}:play"), Some(&overlay), "button")
                 .class("_playButton_eb70a43")
@@ -5435,7 +5443,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         );
         out.push(
             el(FEED_TILES, Some(FEED_LIST), "div")
-                .class("_container_2ff27fa")
+                .class("_container_2ff27fa _grid_3e11370")
                 .at(span),
         );
         for (i, tile) in page.tiles.iter().enumerate() {
@@ -5495,12 +5503,22 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                     tile.title_rect,
                 ));
                 if !tile.subtitle.is_empty() {
+                    let sub_key = keys::tile_subtitle(i);
+                    let sub_rect = tile.subtitle_rect.or(tile.rect);
                     out.push(
-                        el(keys::tile_subtitle(i), Some(&keys::tile_text(i)), "div")
+                        el(sub_key.clone(), Some(&keys::tile_text(i)), "div")
                             .class("_marketText_1lyag_1 _paragraph10_1lyag_156 _text20_1lyag_291")
                             .text(tile.subtitle.clone())
-                            .at(tile.subtitle_rect.or(tile.rect)),
+                            .at(sub_rect),
                     );
+                    if tile.kind == TileKind::Album {
+                        out.push(
+                            el(format!("{sub_key}:artist"), Some(&sub_key), "span")
+                                .class("_artistText_a1c7611")
+                                .text(tile.subtitle.clone())
+                                .at(sub_rect),
+                        );
+                    }
                 }
             }
             // Its play button (shown under the pointer), titled Play.
@@ -6109,15 +6127,20 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     if let Some((r, url)) = &page.byline_picture {
         let byline_parent =
             if header_id == Some("album") && out.iter().any(|n| n.key == keys::PAGE_DETAIL) {
+                let byline_rect = std::iter::once(*r)
+                    .chain(page.byline_names.iter().filter_map(|(_, rect, _)| *rect))
+                    .reduce(union);
                 out.push(
                     el(keys::PAGE_BYLINE, Some(keys::PAGE_DETAIL), "div")
-                        .class("_detailsContainerWithContribution_3630334"),
+                        .class("_detailsContainerWithContribution_3630334")
+                        .at(byline_rect),
                 );
                 out.push(
                     el(keys::PAGE_BYLINE_TEXT, Some(keys::PAGE_BYLINE), "span")
                         .class("wave-text-description-demi")
                         .class("_details_e94875f")
-                        .class("_descriptionText_f6de630"),
+                        .class("_descriptionText_f6de630")
+                        .at(byline_rect),
                 );
                 keys::PAGE_BYLINE_TEXT
             } else {
@@ -7065,17 +7088,48 @@ fn artist_header_nodes(out: &mut Vec<HostNode>, page: &Page, rect: Rect) {
             .test("artist-profile-header")
             .at(Some(rect)),
     );
+    let detail_rect = [
+        page.artist_name,
+        page.artist_meta
+            .as_ref()
+            .and_then(|m| m.fans.as_ref().and_then(|(_, r)| *r)),
+        page.artist_meta
+            .as_ref()
+            .and_then(|m| m.biography.as_ref().and_then(|(r, _)| *r)),
+        page.artist_meta
+            .as_ref()
+            .and_then(|m| m.read_more.as_ref().and_then(|(_, r)| *r)),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(union);
+    let data_rect =
+        detail_rect.map(|[dx, dy, dw, dh]| [rect[0], dy, rect[2].max(dx + dw - rect[0]), dh]);
     out.push(
-        el(ARTIST_HEADER_BOX, Some(PAGE_ARTIST_HEADER), "div").class("_headerContainer_d8ee9b4"),
+        el(ARTIST_HEADER_BOX, Some(PAGE_ARTIST_HEADER), "div")
+            .class("_headerContainer_d8ee9b4")
+            .at(Some(rect)),
     );
     out.push(
         el(ARTIST_BACKGROUND, Some(ARTIST_HEADER_BOX), "div")
             .class("_profileBackground_87495fe")
             .at(Some(rect)),
     );
-    out.push(el(ARTIST_DATA, Some(ARTIST_HEADER_BOX), "div").class("_dataContainer_108ce86"));
-    out.push(el(ARTIST_DETAIL, Some(ARTIST_DATA), "div").class("_detailContainer_32ed9f5"));
-    out.push(el(ARTIST_TEXT, Some(ARTIST_DETAIL), "div").class("_textGroup_3f26c24"));
+    out.push(
+        el(ARTIST_DATA, Some(ARTIST_HEADER_BOX), "div")
+            .class("_dataContainer_108ce86")
+            .at(data_rect),
+    );
+    out.push(
+        el(ARTIST_DETAIL, Some(ARTIST_DATA), "div")
+            .class("_detailContainer_32ed9f5")
+            .at(detail_rect),
+    );
+    out.push(
+        el(ARTIST_TEXT, Some(ARTIST_DETAIL), "div")
+            .class("_textGroup_3f26c24")
+            .at(detail_rect),
+    );
     if let Some(name) = page.artist_name {
         out.push(
             el(ARTIST_TITLE_BOX, Some(ARTIST_TEXT), "div")
@@ -7745,6 +7799,10 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
             "Time",
             list.time_header_rect,
         )),
+        list.bpm_header_rect
+            .map(|r| ("bpm-col", "bpmColumn", &[][..], None, "BPM", Some(r))),
+        list.key_header_rect
+            .map(|r| ("key-col", "keyColumn", &[][..], None, "KEY", Some(r))),
     ];
     // TIDAL 2.47.0's heading row starts with the number's heading, `span.
     // _indexColumn_3ac64ab[role=columnheader]` with its `#`, and ends with
@@ -7824,7 +7882,16 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
                 .at(words),
         );
     }
-    out.push(el(format!("{table}:context-col"), Some(&header), "div").modules(&["contextColumn"]));
+    let context_col_rect = drawn("context-col").map(|b| b.0).or_else(|| {
+        let [_, hy, _, hh] = list.header_rect?;
+        let [ax, _, aw, _] = list.rows.first().and_then(|r| r.actions_rect)?;
+        Some([ax, hy, aw, hh])
+    });
+    out.push(
+        el(format!("{table}:context-col"), Some(&header), "div")
+            .modules(&["contextColumn"])
+            .at(context_col_rect),
+    );
     // TIDAL's list holds each row two boxes down, in a box of its own
     // after the header. An album's rows are all there (TIDAL 2.47.0,
     // captured): `div._nativeRowWrapper_20e35be > div[data-type=mediaItem]
@@ -8457,6 +8524,24 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
             .text(row.duration.map(format_time).unwrap_or_default())
             .at(row.duration_words),
     );
+    if row.bpm_rect.is_some() {
+        out.push(
+            el(cell("bpm"), Some(&key), "div")
+                .modules(&["bpmColumn"])
+                .test("track-row-bpm")
+                .attr("role", "cell")
+                .at(row.bpm_rect),
+        );
+    }
+    if row.key_rect.is_some() {
+        out.push(
+            el(cell("key"), Some(&key), "div")
+                .modules(&["keyColumn"])
+                .test("track-row-key")
+                .attr("role", "cell")
+                .at(row.key_rect),
+        );
+    }
     let context = cell("context");
     out.push(
         el(context.clone(), Some(&key), "div")
@@ -8762,8 +8847,33 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
         img = img.attr("src", url.clone());
     }
     out.push(img);
-    out.push(el(TRACK_CONTENT, Some(TRACK_INFO), "div").modules(&["trackContent"]));
-    out.push(el(TITLE_STACK, Some(TRACK_CONTENT), "div").modules(&["titleArtistStack"]));
+    let title_stack_rect = [
+        p.rect(P::Title),
+        p.rect(P::Artist),
+        p.rect(P::PlayingFrom),
+        p.rect(P::SourceText),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(union);
+    let actions_rect = [p.rect(P::Favorite), p.rect(P::TrackMore)]
+        .into_iter()
+        .flatten()
+        .reduce(union);
+    let track_content_rect = [title_stack_rect, actions_rect]
+        .into_iter()
+        .flatten()
+        .reduce(union);
+    out.push(
+        el(TRACK_CONTENT, Some(TRACK_INFO), "div")
+            .modules(&["trackContent"])
+            .at(track_content_rect),
+    );
+    out.push(
+        el(TITLE_STACK, Some(TRACK_CONTENT), "div")
+            .modules(&["titleArtistStack"])
+            .at(title_stack_rect),
+    );
     out.push(
         el(TITLE, Some(TITLE_STACK), "div")
             .modules(&["titleContainer"])
@@ -8779,6 +8889,8 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     out.push(link);
     out.push(
         el(TITLE_SPAN, Some(TITLE_LINK), "span")
+            .class("_marketText_1lyag_1")
+            .class("_semibold20_1lyag_246")
             .text(p.title.clone())
             .at(p.rect(P::Title)),
     );
@@ -8844,7 +8956,11 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     // Cotton Candy Twilight colours them by `[class="_trackContent_7b758a9"]
     // { ._contextMenuButton_9741d3a, ._button_c372e89 svg }`, which TIDAL
     // draws dark on its light bar.
-    out.push(el(ACTIONS, Some(TRACK_CONTENT), "div").modules(&["actions"]));
+    out.push(
+        el(ACTIONS, Some(TRACK_CONTENT), "div")
+            .modules(&["actions"])
+            .at(actions_rect),
+    );
     // TIDAL 2.46.0's heart (captured): `button._button_c372e89.
     // _favoriteButton_27f1fac[data-test=footer-favorite-button][role=switch]
     // [aria-checked]`, "Add to My Collection" or "Remove from My Collection".
@@ -8878,8 +8994,12 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .class("_button_c372e89")
             .at(p.rect(P::Favorite)),
     );
-    out.push(el(FAVORITE_ICON, Some(FAVORITE), "svg").modules(&["icon"]));
-    out.push(el(FAVORITE_ICON_USE, Some(FAVORITE_ICON), "use"));
+    out.push(
+        el(FAVORITE_ICON, Some(FAVORITE), "svg")
+            .modules(&["icon"])
+            .at(p.rect(P::Favorite)),
+    );
+    out.push(el(FAVORITE_ICON_USE, Some(FAVORITE_ICON), "use").at(p.rect(P::Favorite)));
     // TIDAL 2.46.0: `button._button_a3412d0._contextMenuButton_9741d3a
     // [data-test=footer-context-menu]`, "Show options".
     out.push(
@@ -9055,13 +9175,14 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     // The clock: `p._marketText_._paragraph10_._scrubberTime_` round
     // `time._text_518b2d4._scrubberTimeText_` (Cotton Candy Twilight
     // colours them).
-    let clock = |key: &'static str| {
+    let clock = |key: &'static str, rect: Option<Rect>| {
         el(key, Some(PROGRESS), "p")
             .class("_marketText_1lyag_1")
             .class("_paragraph10_1lyag_156")
             .modules(&["scrubberTime"])
+            .at(rect)
     };
-    out.push(clock(CURRENT_TIME_WRAP));
+    out.push(clock(CURRENT_TIME_WRAP, p.rect(P::CurrentTime)));
     out.push(
         el(CURRENT_TIME, Some(CURRENT_TIME_WRAP), "time")
             .class("_text_518b2d4")
@@ -9127,7 +9248,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .test("interaction-layer")
             .at(p.rect(P::Progress)),
     );
-    out.push(clock(DURATION_WRAP));
+    out.push(clock(DURATION_WRAP, p.rect(P::Duration)));
     out.push(
         el(DURATION, Some(DURATION_WRAP), "time")
             .class("_text_518b2d4")
@@ -9220,8 +9341,24 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .at(p.rect(P::MiniPlayer)),
     );
     for (button, icon, icon_use) in BAR_ICONS {
-        out.push(el(icon, Some(button), "svg").modules(&["icon"]));
-        out.push(el(icon_use, Some(icon), "use"));
+        let icon_rect = match button {
+            SHUFFLE => p.rect(P::Shuffle),
+            PREVIOUS => p.rect(P::Previous),
+            PLAY => p.rect(P::Play),
+            NEXT => p.rect(P::Next),
+            REPEAT => p.rect(P::Repeat),
+            QUEUE => p.rect(P::Queue),
+            SOUND_OUTPUT => p.rect(P::SoundOutput),
+            MUTE => p.rect(P::Mute),
+            MINI_PLAYER => p.rect(P::MiniPlayer),
+            _ => None,
+        };
+        out.push(
+            el(icon, Some(button), "svg")
+                .modules(&["icon"])
+                .at(icon_rect),
+        );
+        out.push(el(icon_use, Some(icon), "use").at(icon_rect));
     }
     // TIDAL 2.46.0's quality badge, the utility container's second child
     // (`div._qualityBadgeContainer_b9ec6fa > a[data-test=quality-badge-*]`,
@@ -9409,7 +9546,23 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
     // what a plugin adds among the header's buttons is nearest to the
     // section's `[data-test=new-now-playing]` (TidalLyricsTranslate's
     // button).
-    out.push(el(NP_HEADER, Some(host), "header").modules(&["header"]));
+    let tabs_rect = np.tabs.iter().filter_map(|t| t.rect).reduce(union);
+    let action_buttons_rect = [np.expand_rect, np.close_rect]
+        .into_iter()
+        .flatten()
+        .reduce(union);
+    let buttons_rect = [tabs_rect, action_buttons_rect]
+        .into_iter()
+        .flatten()
+        .reduce(union);
+    let header_rect = np
+        .header_rect
+        .or_else(|| buttons_rect.or(tabs_rect).or(action_buttons_rect));
+    out.push(
+        el(NP_HEADER, Some(host), "header")
+            .modules(&["header"])
+            .at(header_rect),
+    );
     // TIDAL 2.46.0's header (its bundle): `div._buttons_ > div.
     // _contentButtons_ > button[data-test=toggle-similar-tracks|toggle-
     // credits|toggle-lyrics] > span._label_`, then `div._actionButtons_ >
@@ -9432,8 +9585,16 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
             node
         }
     };
-    out.push(el(NP_BUTTONS, Some(NP_HEADER), "div").modules(&["buttons"]));
-    out.push(el(NP_CONTENT_BUTTONS, Some(NP_BUTTONS), "div").modules(&["contentButtons"]));
+    out.push(
+        el(NP_BUTTONS, Some(NP_HEADER), "div")
+            .modules(&["buttons"])
+            .at(buttons_rect),
+    );
+    out.push(
+        el(NP_CONTENT_BUTTONS, Some(NP_BUTTONS), "div")
+            .modules(&["contentButtons"])
+            .at(tabs_rect),
+    );
     for tab in &np.tabs {
         let key = keys::now_playing_tab(tab.name);
         let mut button = market(el(key.clone(), Some(NP_CONTENT_BUTTONS), "button"), false)
@@ -9452,7 +9613,11 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
                 .at(tab.rect),
         );
     }
-    out.push(el(NP_ACTION_BUTTONS, Some(NP_BUTTONS), "div").modules(&["actionButtons"]));
+    out.push(
+        el(NP_ACTION_BUTTONS, Some(NP_BUTTONS), "div")
+            .modules(&["actionButtons"])
+            .at(action_buttons_rect),
+    );
     // The full screen button, before the close chevron; radiant-lyrics
     // hides it by its `data-test`.
     if np.expand_rect.is_some() {
@@ -9464,12 +9629,22 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
                 .attr("aria-label", "Full screen")
                 .at(np.expand_rect),
         );
+        out.push(
+            el(format!("{NP_EXPAND}:icon"), Some(NP_EXPAND), "span")
+                .class("_icon_1d16h_1")
+                .at(np.expand_rect),
+        );
     }
     out.push(
         market(el(NP_CLOSE, Some(NP_ACTION_BUTTONS), "button"), true)
             .class("_iconButton_fe68160")
             .test("new-now-playing-close")
             .attr("aria-label", "Close")
+            .at(np.close_rect),
+    );
+    out.push(
+        el(format!("{NP_CLOSE}:icon"), Some(NP_CLOSE), "span")
+            .class("_icon_1d16h_1")
             .at(np.close_rect),
     );
     // TIDAL 2.47.0 (captured): `div._content_760a535 > div._contentInner_

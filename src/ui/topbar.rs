@@ -635,11 +635,9 @@ pub fn show_tab(
             ui.set_min_size(rect.size());
             let painter = ui.painter();
             let key = keys::HEADER;
-            painter.rect_filled(
-                rect,
-                tab.radius,
-                super::plugin_dom::surface(key, egui::Color32::TRANSPARENT),
-            );
+            let fill = super::plugin_dom::surface(key, egui::Color32::TRANSPARENT);
+            super::plugin_dom::claim_fill_of(key);
+            painter.rect_filled(rect, tab.radius, fill);
             super::plugin_dom::paint_host_layers(ui, key, rect);
             super::plugin_dom::float_host(key, visible);
             let inner = tab.content(rect);

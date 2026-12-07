@@ -2239,10 +2239,19 @@ fn classic_row_cells(
         } else if playing {
             theme::paint_icon(ui, Icon::AudioLines, cell, 16.0, palette.accent);
         } else {
-            let color = if is_current {
+            let default_color = if is_current {
                 palette.accent
             } else {
                 palette.secondary
+            };
+            let color = if super::plugin_dom::on() {
+                let list = super::plugin_dom::row_list(row.context, row.index);
+                let num_key =
+                    crate::luna::dom_anchors::keys::row_cell(&list, row.index, "index-number");
+                let num_look = super::plugin_dom::anchor_look(&num_key);
+                super::plugin_dom::look_text(&num_key, num_look.as_deref(), default_color)
+            } else {
+                default_color
             };
             let label = row.number.unwrap_or(row.index + 1).to_string();
             painter.text(
@@ -2733,20 +2742,43 @@ pub fn drag_ghost(ctx: &egui::Context, palette: &Palette, locale: Locale) {
 /// as a light square behind a dark bold "E" (the stylesheet's #141414 fill
 /// with a white 35 % glyph only shows logged out).
 pub fn explicit_badge(ui: &mut Ui, palette: &Palette) -> Rect {
+    explicit_badge_key(ui, palette, None)
+}
+
+pub(crate) fn explicit_badge_key(ui: &mut Ui, palette: &Palette, key: Option<&str>) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-    paint_explicit(ui, palette, rect);
+    paint_explicit_key(ui, palette, rect, key);
     rect
 }
 
 /// [`explicit_badge`] painted in a 16 x 16 `rect` the caller placed.
 pub fn paint_explicit(ui: &Ui, palette: &Palette, rect: Rect) {
-    let (fill, ink) = if palette.dark {
+    paint_explicit_key(ui, palette, rect, None);
+}
+
+pub(crate) fn paint_explicit_key(ui: &Ui, palette: &Palette, rect: Rect, key: Option<&str>) {
+    let (default_fill, default_ink) = if palette.dark {
         (
             Color32::from_gray(0xe6),
             Color32::from_rgb(0x10, 0x10, 0x10),
         )
     } else {
         (palette.secondary, palette.window)
+    };
+    let (fill, ink) = if let Some(key) = key
+        && super::plugin_dom::on()
+    {
+        let look = super::plugin_dom::anchor_look(key);
+        let fill = look
+            .as_ref()
+            .and_then(|l| l.fill)
+            .filter(|c| c.a() > 0)
+            .unwrap_or(default_fill);
+        let ink = super::plugin_dom::look_text(key, look.as_deref(), default_ink);
+        super::plugin_dom::claim_fill_of(key);
+        (fill, ink)
+    } else {
+        (default_fill, default_ink)
     };
     ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
     ui.painter().text(
@@ -3147,6 +3179,22 @@ pub fn table_header(
                 palette.accent
             } else if response.hovered() {
                 palette.text
+            } else if super::plugin_dom::on() {
+                let sort_key = anchor.as_ref().map(|a| format!("{a}:sort"));
+                let after_sort = sort_key
+                    .as_deref()
+                    .and_then(|k| {
+                        super::plugin_dom::anchor_look(k)
+                            .map(|l| super::plugin_dom::look_text(k, Some(&l), color))
+                    })
+                    .unwrap_or(color);
+                label_key
+                    .as_deref()
+                    .and_then(|k| {
+                        super::plugin_dom::anchor_look(k)
+                            .map(|l| super::plugin_dom::look_text(k, Some(&l), after_sort))
+                    })
+                    .unwrap_or(after_sort)
             } else {
                 color
             };
@@ -3306,28 +3354,48 @@ pub fn table_header(
         {
             // Luna: words a plugin rewrites or hides, as the other headings'.
             let anchor = list_key.as_ref().map(|l| format!("{l}:{cell}"));
+            let sort_key = anchor.as_ref().map(|a| format!("{a}:sort"));
             let label_key = anchor.as_ref().map(|a| format!("{a}:label"));
-            if anchor
-                .iter()
-                .chain(label_key.iter())
-                .any(|k| super::plugin_dom::hidden(k))
-            {
-                continue;
-            }
             let own = label_key
                 .as_deref()
                 .and_then(|k| match super::plugin_dom::text(k, "") {
                     std::borrow::Cow::Owned(t) => Some(t.to_uppercase()),
                     std::borrow::Cow::Borrowed(_) => None,
                 });
-            let drawn = ui.painter().text(
-                pos2(left, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                own.unwrap_or_else(|| text.into_owned()),
-                font.clone(),
-                color,
-            );
-            music_rects[i] = Some(drawn.expand2(vec2(4.0, 8.0)));
+            let words_text = own.unwrap_or_else(|| text.into_owned());
+            let ink = if super::plugin_dom::on() {
+                let after_sort = sort_key
+                    .as_deref()
+                    .and_then(|k| {
+                        super::plugin_dom::anchor_look(k)
+                            .map(|l| super::plugin_dom::look_text(k, Some(&l), color))
+                    })
+                    .unwrap_or(color);
+                label_key
+                    .as_deref()
+                    .and_then(|k| {
+                        super::plugin_dom::anchor_look(k)
+                            .map(|l| super::plugin_dom::look_text(k, Some(&l), after_sort))
+                    })
+                    .unwrap_or(after_sort)
+            } else {
+                color
+            };
+            let galley = ui.painter().layout_no_wrap(words_text, font.clone(), ink);
+            let top_left = pos2(left, rect.center().y - galley.size().y / 2.0);
+            let drawn = Rect::from_min_size(top_left, galley.size());
+            let head = drawn.expand2(vec2(4.0, 8.0));
+            music_rects[i] = Some(head);
+            header_cells.push((cell.to_string(), head, drawn));
+            if anchor
+                .iter()
+                .chain(sort_key.iter())
+                .chain(label_key.iter())
+                .any(|k| super::plugin_dom::hidden(k))
+            {
+                continue;
+            }
+            ui.painter().galley(top_left, galley, ink);
         }
     }
     if let Some(list) = list {
@@ -3771,16 +3839,29 @@ fn tidal_row_cells(
     } else if playing {
         theme::paint_icon(ui, Icon::AudioLines, number, 16.0, palette.accent);
     } else if drawn("index-number") {
+        let base_num = if is_current {
+            palette.accent
+        } else {
+            palette.dim
+        };
+        let num_color = list
+            .map(|l| {
+                let num_key =
+                    crate::luna::dom_anchors::keys::row_cell(l, row.index, "index-number");
+                let col_key = crate::luna::dom_anchors::keys::row_cell(l, row.index, "index-col");
+                let col_look = super::plugin_dom::anchor_look(&col_key);
+                let after_col =
+                    super::plugin_dom::look_text(&col_key, col_look.as_deref(), base_num);
+                let num_look = super::plugin_dom::anchor_look(&num_key);
+                super::plugin_dom::look_text(&num_key, num_look.as_deref(), after_col)
+            })
+            .unwrap_or(base_num);
         painter.text(
             number.center(),
             egui::Align2::CENTER_CENTER,
             row.number.unwrap_or(row.index + 1).to_string(),
             theme::medium(14.0),
-            if is_current {
-                palette.accent
-            } else {
-                palette.dim
-            },
+            num_color,
         );
     }
     // The number's words, TIDAL's `span[data-test=mt-index-col]`, on its
@@ -3926,7 +4007,9 @@ fn tidal_row_cells(
             }
         }
         let PlayableItem::Track(track) = row.item;
-        let explicit = track.explicit.then(|| explicit_badge(&mut child, &palette));
+        let explicit = track
+            .explicit
+            .then(|| explicit_badge_key(&mut child, &palette, cell_key("explicit").as_deref()));
         if track.ai {
             ai_badge(&mut child, &palette);
         }
@@ -4189,21 +4272,35 @@ fn tidal_row_cells(
         let analysis = track.audio_analysis.as_ref();
         // TIDAL shows "-" for a song without a BPM or a key.
         let bpm = analysis.and_then(|analysis| analysis.bpm);
+        let bpm_ink = list
+            .map(|l| {
+                let k = crate::luna::dom_anchors::keys::row_cell(l, row.index, "bpm");
+                let look = super::plugin_dom::anchor_look(&k);
+                super::plugin_dom::look_text(&k, look.as_deref(), text_color)
+            })
+            .unwrap_or(text_color);
         painter.text(
             pos2(x, rect.center().y),
             egui::Align2::LEFT_CENTER,
             bpm_label(bpm),
             theme::semibold(14.0),
-            text_color,
+            bpm_ink,
         );
         let keyed = analysis.filter(|analysis| analysis.camelot() != "-");
         if keyed.is_none() {
+            let key_ink = list
+                .map(|l| {
+                    let k = crate::luna::dom_anchors::keys::row_cell(l, row.index, "key");
+                    let look = super::plugin_dom::anchor_look(&k);
+                    super::plugin_dom::look_text(&k, look.as_deref(), text_color)
+                })
+                .unwrap_or(text_color);
             painter.text(
                 pos2(x + cols.bpm + 15.0, rect.center().y),
                 egui::Align2::CENTER_CENTER,
                 "-",
                 theme::semibold(14.0),
-                text_color,
+                key_ink,
             );
         }
         if let Some(analysis) = keyed {
@@ -4219,6 +4316,20 @@ fn tidal_row_cells(
                 theme::semibold(12.0),
                 ink,
             );
+        }
+        if let Some(l) = list {
+            let bpm_box = super::plugin_dom::rect(Rect::from_min_size(
+                pos2(x, rect.top()),
+                vec2(cols.bpm, rect.height()),
+            ));
+            let key_box = super::plugin_dom::rect(Rect::from_min_size(
+                pos2(x + cols.bpm, rect.top()),
+                vec2(cols.key, rect.height()),
+            ));
+            super::plugin_dom::row_note(l, row.index, |r| {
+                r.bpm_rect = bpm_box;
+                r.key_rect = key_box;
+            });
         }
         x += cols.bpm + cols.key;
     }
@@ -4519,6 +4630,16 @@ pub fn paint_card_marks(
     mark: crate::api::models::CardMark,
     after: Rect,
 ) -> Option<Rect> {
+    paint_card_marks_key(ui, palette, mark, after, None)
+}
+
+pub(crate) fn paint_card_marks_key(
+    ui: &Ui,
+    palette: &Palette,
+    mark: crate::api::models::CardMark,
+    after: Rect,
+    explicit_key: Option<&str>,
+) -> Option<Rect> {
     let mut after = after;
     let mut explicit = None;
     if mark.explicit {
@@ -4526,7 +4647,7 @@ pub fn paint_card_marks(
             pos2(after.right() + 8.0, after.center().y - 8.0),
             Vec2::splat(16.0),
         );
-        paint_explicit(ui, palette, badge);
+        paint_explicit_key(ui, palette, badge, explicit_key);
         after = badge;
         explicit = Some(badge);
     }
@@ -4817,11 +4938,33 @@ pub fn card(
                 _ => pos2(rect.left(), title_top),
             }
         };
+        let card_idx = card_key
+            .as_deref()
+            .and_then(|k| k.strip_prefix("card:")?.parse::<usize>().ok());
+        let title_ink = card_idx
+            .filter(|_| super::plugin_dom::on())
+            .map(|i| {
+                let outer = crate::luna::dom_anchors::keys::card_title(i);
+                let inner = crate::luna::dom_anchors::keys::card_title_text(i);
+                let outer_look = super::plugin_dom::anchor_look(&outer);
+                let after_outer =
+                    super::plugin_dom::look_text(&outer, outer_look.as_deref(), palette.text);
+                let inner_look = super::plugin_dom::anchor_look(&inner);
+                super::plugin_dom::look_text(&inner, inner_look.as_deref(), after_outer)
+            })
+            .unwrap_or(palette.text);
         let title_rect = Rect::from_min_size(title_pos, title_galley.size());
         if words.title.is_some() {
-            ui.painter().galley(title_pos, title_galley, palette.text);
+            ui.painter().galley(title_pos, title_galley, title_ink);
         }
-        let explicit = paint_card_marks(ui, &palette, mark, title_rect);
+        let explicit_key = card_idx.map(|i| {
+            format!(
+                "{}:explicit",
+                crate::luna::dom_anchors::keys::card_title_text(i)
+            )
+        });
+        let explicit =
+            paint_card_marks_key(ui, &palette, mark, title_rect, explicit_key.as_deref());
         super::plugin_dom::card_explicit(card_key.as_deref(), explicit);
         // TIDAL underlines the title link under the pointer, fading the
         // line in (`text-decoration-color .2s ease-in-out`).
@@ -4835,17 +4978,25 @@ pub fn card(
             ui.painter().hline(
                 title_rect.x_range(),
                 title_rect.bottom() - 1.0,
-                Stroke::new(1.0, palette.text.gamma_multiply(underline)),
+                Stroke::new(1.0, title_ink.gamma_multiply(underline)),
             );
         }
         let mut subtitle_rect = Rect::NOTHING;
         if !subtitle.is_empty() {
             let shown = words.subtitle.as_deref();
+            let subtitle_ink = card_idx
+                .filter(|_| super::plugin_dom::on())
+                .map(|i| {
+                    let sub_key = crate::luna::dom_anchors::keys::card_subtitle(i);
+                    let sub_look = super::plugin_dom::anchor_look(&sub_key);
+                    super::plugin_dom::look_text(&sub_key, sub_look.as_deref(), palette.secondary)
+                })
+                .unwrap_or(palette.secondary);
             let subtitle_galley = ellipsized(
                 ui,
                 shown.unwrap_or(subtitle),
                 subtitle_font,
-                palette.secondary,
+                subtitle_ink,
                 width,
                 1,
             );
@@ -4859,7 +5010,7 @@ pub fn card(
             };
             subtitle_rect = Rect::from_min_size(pos, subtitle_galley.size());
             if shown.is_some_and(|s| !s.is_empty()) {
-                ui.painter().galley(pos, subtitle_galley, palette.secondary);
+                ui.painter().galley(pos, subtitle_galley, subtitle_ink);
             }
         }
         // The card's words as the app has them, where they were laid out.
@@ -6932,9 +7083,6 @@ pub fn search_field_style(
         SearchLook::Own(field, input) => {
             let boxed = super::plugin_dom::anchor_look(field);
             let typed = super::plugin_dom::anchor_look(input);
-            if let Some(look) = &boxed {
-                look.claim();
-            }
             let style = super::plugin_dom::NavStyle {
                 fill: boxed.as_ref().and_then(|l| l.fill),
                 radius: boxed
@@ -6988,7 +7136,7 @@ pub fn header_search_field(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn search_field_in(
+pub(crate) fn search_field_in(
     ui: &mut Ui,
     palette: &Palette,
     locale: Locale,

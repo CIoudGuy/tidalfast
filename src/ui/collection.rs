@@ -447,16 +447,19 @@ pub(super) fn hero_with_spatial(
         }
         y += 31.0 + extra;
     }
+    let detail_content = Rect::from_min_max(
+        pos2(left, block_top),
+        pos2(content_right.min(left + width), block_top + block),
+    );
+    let detail_rect = Rect::from_min_max(
+        detail_content.min - vec2(inset_left, inset_top),
+        detail_content.max + vec2(inset_right, inset_bottom),
+    );
     if let (Some(look), Some(slot)) = (&detail, detail_slot) {
-        let content = Rect::from_min_max(
-            pos2(left, block_top),
-            pos2(content_right.min(left + width), block_top + block),
-        );
-        super::plugin_dom::paint_card(ui, slot, detail_key, look, content);
-        super::plugin_dom::page_detail(Rect::from_min_max(
-            content.min - vec2(inset_left, inset_top),
-            content.max + vec2(inset_right, inset_bottom),
-        ));
+        super::plugin_dom::paint_card(ui, slot, detail_key, look, detail_content);
+    }
+    if super::plugin_dom::on() {
+        super::plugin_dom::page_detail(detail_rect);
     }
     if super::plugin_dom::on() {
         let data = Rect::from_min_max(pos2(left, block_top), pos2(left + width, y.max(block_top)));
@@ -2007,11 +2010,13 @@ pub(super) fn header_pill_width(
     if let Some(look) = &look {
         super::plugin_dom::paint_look_with_fill(ui, key, look, rect, corner, fill);
     } else {
+        super::plugin_dom::claim_fill_of(key);
         ui.painter().rect_filled(rect, corner, fill);
     }
     if look.is_none()
         && let Some((width, color)) = themed.and_then(|t| t.border)
     {
+        super::plugin_dom::claim_border_of(key);
         ui.painter().rect_stroke(
             rect.shrink(width / 2.0),
             corner,
@@ -2078,6 +2083,12 @@ pub(super) fn header_round_pill(
     } else {
         fill.gamma_multiply(0.4)
     };
+    let pill_key = if primary {
+        crate::luna::dom_anchors::keys::PAGE_PLAY
+    } else {
+        crate::luna::dom_anchors::keys::PAGE_SHUFFLE
+    };
+    super::plugin_dom::claim_fill_of(pill_key);
     ui.painter()
         .circle_filled(rect.center(), ROUND_PILL / 2.0 * scale, fill);
     theme::paint_icon(
@@ -2162,6 +2173,14 @@ fn header_action_drawn(
         // caption.
         let card = super::plugin_dom::part_card(&key);
         let slot = card.as_ref().map(|_| ui.painter().add(egui::Shape::Noop));
+        let tint = if super::plugin_dom::on() {
+            let btn_look = super::plugin_dom::anchor_look(&key);
+            let from_btn = super::plugin_dom::look_text(&key, btn_look.as_deref(), tint);
+            let lbl_look = super::plugin_dom::anchor_look(&label);
+            super::plugin_dom::look_text(&label, lbl_look.as_deref(), from_btn)
+        } else {
+            tint
+        };
         let drawn = if stack == Shown::Drawn {
             captioned_parts(ui, icon, &shown, tint, parts)
         } else {

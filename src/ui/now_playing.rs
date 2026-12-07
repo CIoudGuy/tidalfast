@@ -261,6 +261,97 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.set_clip_rect(ui.clip_rect().intersect(outer));
             theme::apply_local(ui, &theme::Palette::dark());
             if super::now_playing_video::playing(app) {
+                if super::plugin_dom::on()
+                    && let Some(now) = app.now_playing()
+                {
+                    let rect = ui.max_rect();
+                    let chrome = chrome_height(ui.ctx());
+                    let header_rect = Rect::from_min_max(
+                        pos2(rect.left(), rect.top() + chrome),
+                        pos2(rect.right(), rect.top() + chrome + 64.0),
+                    );
+                    let footer =
+                        Rect::from_min_max(pos2(rect.left(), rect.bottom() - 72.0), rect.max);
+                    let right = if app.show_queue_panel {
+                        super::queue::floating_rect(ui.ctx(), ui.ctx().content_rect()).left()
+                    } else {
+                        rect.right()
+                    };
+                    let area = Rect::from_min_max(rect.min, pos2(right, rect.bottom()));
+                    let video_tab = app.now_playing_tab.filter(|t| {
+                        matches!(t, NowPlayingTab::SimilarTracks | NowPlayingTab::Credits)
+                    });
+                    let layout = super::now_playing_video::place(
+                        area,
+                        rect.top() + chrome,
+                        video_tab.is_some(),
+                    );
+                    let row = Rect::from_min_max(
+                        pos2(rect.left() + 24.0, rect.top() + chrome + 15.0),
+                        pos2(rect.right() - 22.0, rect.top() + chrome + 15.0 + 30.0),
+                    );
+                    let cy = row.center().y;
+                    let close_rect =
+                        Rect::from_center_size(pos2(row.right() - 14.0, cy), vec2(28.0, 28.0));
+                    let expand_rect = Rect::from_center_size(
+                        pos2(close_rect.left() - 12.0 - 13.0, cy),
+                        vec2(26.0, 26.0),
+                    );
+                    let pip_left = expand_rect.left() - 12.0 - 27.0;
+                    let mut pill_right = pip_left - 18.0;
+                    let mut tabs = Vec::new();
+                    for (shown, label) in [
+                        (NowPlayingTab::Credits, gettext(app.locale, "Credits")),
+                        (
+                            NowPlayingTab::SimilarTracks,
+                            gettext(app.locale, "Similar videos"),
+                        ),
+                    ] {
+                        let w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                label.to_string(),
+                                theme::semibold(14.0),
+                                Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x
+                            + 22.0;
+                        let r = Rect::from_min_max(
+                            pos2(pill_right - w, cy - 15.0),
+                            pos2(pill_right, cy + 15.0),
+                        );
+                        tabs.insert(
+                            0,
+                            crate::luna::dom_anchors::NowPlayingTab {
+                                name: tab_name(shown),
+                                label: label.into_owned(),
+                                pressed: video_tab == Some(shown),
+                                rect: super::plugin_dom::rect(r),
+                            },
+                        );
+                        pill_right = r.left() - 6.0;
+                    }
+                    let cover_url = now.art_url.clone().or(now.art_small.clone());
+                    super::plugin_dom::note(|f| {
+                        f.now_playing = Some(crate::luna::dom_anchors::NowPlaying {
+                            rect: super::plugin_dom::rect(rect),
+                            header_rect: super::plugin_dom::rect(header_rect),
+                            artwork_rect: super::plugin_dom::rect(layout.picture),
+                            cover_url,
+                            video: true,
+                            credits_rect: (video_tab == Some(NowPlayingTab::Credits))
+                                .then_some(layout.column)
+                                .flatten()
+                                .and_then(super::plugin_dom::rect),
+                            close_rect: super::plugin_dom::rect(close_rect),
+                            expand_rect: super::plugin_dom::rect(expand_rect),
+                            footer_rect: super::plugin_dom::rect(footer),
+                            tabs,
+                            ..Default::default()
+                        });
+                    });
+                }
                 super::now_playing_video::show(app, ui);
                 return;
             }
@@ -302,9 +393,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     && app
                         .now_playing()
                         .is_some_and(|now| crate::video_cover::of_now_playing(app, &now).is_some());
+                let header_rect = Rect::from_min_max(
+                    pos2(rect.left(), rect.top() + chrome),
+                    pos2(rect.right(), rect.top() + chrome + 64.0),
+                );
                 super::plugin_dom::note(|f| {
                     f.now_playing = Some(crate::luna::dom_anchors::NowPlaying {
                         rect: super::plugin_dom::rect(rect),
+                        header_rect: super::plugin_dom::rect(header_rect),
                         artwork_rect: super::plugin_dom::rect(placement.cover),
                         cover_url,
                         tilt,
@@ -413,11 +509,16 @@ fn header(
             crate::luna::dom::Position::Append,
         );
     }
+    let close_key = crate::luna::dom_anchors::keys::NP_CLOSE;
+    let close_ink = super::plugin_dom::anchor_look(close_key)
+        .as_ref()
+        .map(|l| super::plugin_dom::look_text(close_key, Some(l), GREY))
+        .unwrap_or(GREY);
     let close = theme::icon_button(
         &mut ui,
         Icon::ChevronDown,
         16.0,
-        GREY,
+        close_ink,
         Color32::WHITE,
         &gettext(app.locale, "Close"),
     );
@@ -480,7 +581,11 @@ fn header(
         } else {
             (Icon::Expand, gettext(app.locale, "Full screen"))
         };
-        let expand = theme::icon_button(&mut ui, icon, 14.0, GREY, Color32::WHITE, &label);
+        let expand_ink = super::plugin_dom::anchor_look(expand_key)
+            .as_ref()
+            .map(|l| super::plugin_dom::look_text(expand_key, Some(l), GREY))
+            .unwrap_or(GREY);
+        let expand = theme::icon_button(&mut ui, icon, 14.0, expand_ink, Color32::WHITE, &label);
         if expand.clicked() {
             app.actions.push(Action::SetLyricsFullscreen(!fullscreen));
         }
@@ -542,10 +647,10 @@ fn header(
         };
         let response = match &key {
             Some(key) => super::plugin_dom::anchored(&mut ui, key, |ui| {
-                pill_holding(ui, &words, looks_open, extra, min, corners)
+                pill_holding(ui, Some(key), &words, looks_open, extra, min, corners)
             }),
             None => Some(pill_holding(
-                &mut ui, &words, looks_open, extra, min, corners,
+                &mut ui, None, &words, looks_open, extra, min, corners,
             )),
         };
         if let (Some(key), Some(response)) = (&key, &response) {
@@ -606,7 +711,18 @@ fn tab_name(tab: NowPlayingTab) -> &'static str {
 /// TIDAL's tab pill: 30 high, 14/20 w600; the open one white with black
 /// words, the others grey words on nothing.
 pub(super) fn pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    pill_holding(ui, label, selected, 0.0, None, None)
+    let key = if super::plugin_dom::on() {
+        match label {
+            "Credits" => Some(crate::luna::dom_anchors::keys::now_playing_tab("credits")),
+            "Similar videos" => Some(crate::luna::dom_anchors::keys::now_playing_tab(
+                "similar-tracks",
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    pill_holding(ui, key.as_deref(), label, selected, 0.0, None, None)
 }
 
 /// [`pill`] with `extra` points of padding after its words, at least `min`
@@ -617,6 +733,7 @@ pub(super) fn pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Resp
 /// they need they stand in the middle of that.
 fn pill_holding(
     ui: &mut egui::Ui,
+    key: Option<&str>,
     label: &str,
     selected: bool,
     extra: f32,
@@ -648,17 +765,31 @@ fn pill_holding(
         crate::motion::tidal::TAB,
     );
     if chosen > 0.0 {
+        if let Some(key) = key {
+            super::plugin_dom::claim_fill_of(key);
+        }
         ui.painter().rect_filled(
             rect,
             corners.unwrap_or(CornerRadius::same(15)),
             Color32::WHITE.gamma_multiply(chosen),
         );
     }
-    let text = crate::motion::blend(
+    let default_text = crate::motion::blend(
         crate::motion::blend(GREY, Color32::WHITE, hover),
         Color32::from_rgb(0x10, 0x10, 0x10),
         chosen,
     );
+    let text = if let Some(key) = key
+        && super::plugin_dom::on()
+    {
+        let span_key = format!("{key}:span");
+        let span_look = super::plugin_dom::anchor_look(&span_key);
+        let btn_look = super::plugin_dom::anchor_look(key);
+        let from_btn = super::plugin_dom::look_text(key, btn_look.as_deref(), default_text);
+        super::plugin_dom::look_text(&span_key, span_look.as_deref(), from_btn)
+    } else {
+        default_text
+    };
     let content = (rect.left() + 11.0)..(rect.right() - 11.0 - extra.max(0.0));
     let left = (content.start + content.end - galley.size().x) / 2.0;
     ui.painter().galley(

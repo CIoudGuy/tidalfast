@@ -586,9 +586,14 @@ struct RightFit {
 
 impl Default for RightFit {
     fn default() -> Self {
+        let mut widths = [-1.0; RIGHT_ITEMS];
+        // The native quality pill has a known minimum width (MIN_WIDTH + 6 + spacing),
+        // so when the bar is clearly wide enough we can place it on frame 0 instead
+        // of hiding it for one frame and triggering a rect-only tree update.
+        widths[PILL] = super::quality_pill::MIN_WIDTH + 16.0;
         Self {
-            natives: 0.0,
-            widths: [-1.0; RIGHT_ITEMS],
+            natives: 160.0,
+            widths,
         }
     }
 }
@@ -973,8 +978,17 @@ fn now_playing_block(
         text @ std::borrow::Cow::Owned(_) => text,
         _ => plugin_dom::text(keys::TITLE_LINK, &shown),
     };
+    let title_look_color = plugin_dom::color(keys::TITLE_SPAN)
+        .or_else(|| plugin_dom::color(keys::TITLE_LINK))
+        .or_else(|| {
+            plugin_dom::on().then(|| {
+                plugin_dom::anchor_look(keys::TITLE_SPAN)
+                    .and_then(|l| l.words())
+                    .or_else(|| plugin_dom::anchor_look(keys::TITLE_LINK).and_then(|l| l.words()))
+            })?
+        });
     let title_color = title_color(
-        plugin_dom::color(keys::TITLE_SPAN).or_else(|| plugin_dom::color(keys::TITLE_LINK)),
+        title_look_color,
         card.is_some(),
         || plugin_dom::surface(keys::FOOTER, palette.panel),
         palette.window,
@@ -1293,7 +1307,10 @@ fn now_playing_block(
         // A theme's colour for it (Cotton Candy Twilight's
         // `._contextMenuButton_9741d3a { color }`).
         let themed_more = plugin_dom::on()
-            .then(|| plugin_dom::color(keys::TRACK_MORE))
+            .then(|| {
+                plugin_dom::color(keys::TRACK_MORE)
+                    .or_else(|| plugin_dom::anchor_look(keys::TRACK_MORE).and_then(|l| l.words()))
+            })
             .flatten();
         let more = theme::player_icon_button(
             &mut more_ui,
@@ -1510,7 +1527,11 @@ fn transport(
     // color }`) while the control works.
     let themed_glyph = |key: &str| {
         (enabled && plugin_dom::on())
-            .then(|| plugin_dom::bar_icon(key).or_else(|| plugin_dom::color(key)))
+            .then(|| {
+                plugin_dom::bar_icon(key)
+                    .or_else(|| plugin_dom::color(key))
+                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.words()))
+            })
             .flatten()
     };
     let shuffle_color =
@@ -1552,7 +1573,11 @@ fn transport(
     // { color: transparent }` leaves only Play and the clock in TIDAL).
     let skip_glyph = |key: &str| {
         plugin_dom::on()
-            .then(|| plugin_dom::bar_icon(key).or_else(|| plugin_dom::color(key)))
+            .then(|| {
+                plugin_dom::bar_icon(key)
+                    .or_else(|| plugin_dom::color(key))
+                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.words()))
+            })
             .flatten()
     };
     let previous_slot = slot(1);
@@ -1712,10 +1737,19 @@ fn transport(
     };
     // A theme's colour for the times (Cotton Candy Twilight's
     // `._scrubberTime_ { color }`).
-    let time_color = plugin_dom::on()
-        .then(|| plugin_dom::color(keys::CURRENT_TIME))
-        .flatten()
-        .unwrap_or(time_color);
+    let clock_color = |key: &str, wrap: &str| -> Color32 {
+        if !plugin_dom::on() {
+            return time_color;
+        }
+        let wrap_look = plugin_dom::anchor_look(wrap);
+        let after_wrap = plugin_dom::color(wrap)
+            .unwrap_or_else(|| plugin_dom::look_text(wrap, wrap_look.as_deref(), time_color));
+        let leaf_look = plugin_dom::anchor_look(key);
+        plugin_dom::color(key)
+            .unwrap_or_else(|| plugin_dom::look_text(key, leaf_look.as_deref(), after_wrap))
+    };
+    let current_time_color = clock_color(keys::CURRENT_TIME, keys::CURRENT_TIME_WRAP);
+    let duration_color = clock_color(keys::DURATION, keys::DURATION_WRAP);
     let slider_left = region.center().x - slider_width / 2.0;
     // A time a plugin hid is not drawn (radiant-lyrics' integrated seek
     // bar hides TIDAL's).
@@ -1729,7 +1763,7 @@ fn transport(
                 keys::CURRENT_TIME,
                 &util::format_duration_ms(shown_position),
             ),
-            time_color,
+            current_time_color,
         );
     }
     let slider_rect =
@@ -1817,7 +1851,7 @@ fn transport(
             [keys::DURATION_WRAP, keys::DURATION],
             pos2(slider_left + slider_width + 16.0, row_cy),
             plugin_dom::text(keys::DURATION, &util::format_duration_ms(duration)),
-            time_color,
+            duration_color,
         );
     }
 }
@@ -1882,8 +1916,13 @@ fn extras(
     run.slot(ui, 0, keys::UTILITY, Position::Append);
     // The quality pill sits at the bar's far right, as in TIDAL. Only this
     // computer's playback knows what it actually plays.
-    if now.is_some_and(|now| now.local)
-        && let Some(mut badge) = app.local.format.as_ref().and_then(quality_badge)
+    if let Some(now) = now.filter(|now| now.local)
+        && let Some(mut badge) = app
+            .local
+            .format
+            .as_ref()
+            .and_then(quality_badge)
+            .or_else(|| Some(expected_quality_badge(app.badge_quality(now))))
     {
         // Exclusive output that reaches the device untouched.
         if app.local.output.bit_perfect {
@@ -1901,7 +1940,10 @@ fn extras(
         // Tags' quality colour) does not reach it.
         let color = [keys::QUALITY_LABEL, keys::QUALITY_TEXT]
             .into_iter()
-            .find_map(plugin_dom::color);
+            .find_map(|key| {
+                plugin_dom::color(key)
+                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.words()))
+            });
         // A pill that does not fit is sized aside and left out.
         let show_pill = run.shown[PILL];
         let pill_from = ui.cursor().right();
@@ -2369,6 +2411,22 @@ pub(crate) fn quality_badge(format: &crate::tidal_engine::StreamFormat) -> Optio
         detail,
         quality,
     })
+}
+
+fn expected_quality_badge(quality: crate::tidal_engine::Quality) -> QualityBadge {
+    use crate::tidal_engine::Quality;
+    let (tier, tone, label) = match quality {
+        Quality::HiResLossless => ("MAX", PillTone::Max, "MAX"),
+        Quality::Lossless => ("LOSSLESS", PillTone::Lossless, "LOSSLESS"),
+        Quality::High => ("HIGH", PillTone::Lossy, "320 kbps"),
+        Quality::Low => ("LOW", PillTone::Lossy, "96 kbps"),
+    };
+    QualityBadge {
+        label: label.to_string(),
+        tone,
+        detail: tier.to_string(),
+        quality,
+    }
 }
 
 #[cfg(test)]

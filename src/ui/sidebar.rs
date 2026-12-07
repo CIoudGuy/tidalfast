@@ -1127,6 +1127,7 @@ fn edge_line(
             .and_then(|l| l.sides)
             .filter(|(widths, _)| widths[1] > 0.0)
     {
+        super::plugin_dom::claim_border_of(crate::luna::dom_anchors::keys::SIDEBAR_NAV);
         let right = edge.right() - border;
         ui.painter().rect_filled(
             Rect::from_x_y_ranges((right - width)..=right, edge.y_range()),

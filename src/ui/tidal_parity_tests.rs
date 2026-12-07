@@ -1508,3 +1508,528 @@ fn escape_does_not_close_confirm_sign_out_when_pre_dialog_popup_closes_in_frame(
         "Subsequent Escape with no popup open must emit Action::CloseDialog"
     );
 }
+
+fn overlay_with(pairs: &[(&str, crate::luna::dom::Style)]) -> crate::luna::dom::DomOverlay {
+    let mut hosts = std::collections::BTreeMap::new();
+    for (k, s) in pairs {
+        hosts.insert(
+            (*k).to_string(),
+            crate::luna::dom::HostOverride {
+                style: s.clone(),
+                ..Default::default()
+            },
+        );
+    }
+    crate::luna::dom::DomOverlay {
+        hosts,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn m4_player_bar_and_now_playing_anchor_rects_and_title_span_classes() {
+    use crate::luna::dom::HostNode;
+    use crate::luna::dom_anchors::{self, NowPlaying, NowPlayingTab, PlayerPart, keys};
+
+    let mut frame = dom_anchors::sample_frame();
+    let p = frame.player.as_mut().unwrap();
+    p.rects[PlayerPart::Title as usize] = Some([86.0, 824.0, 120.0, 22.0]);
+    p.rects[PlayerPart::Artist as usize] = Some([86.0, 846.0, 90.0, 18.0]);
+    p.rects[PlayerPart::Favorite as usize] = Some([220.0, 840.0, 24.0, 24.0]);
+    p.rects[PlayerPart::TrackMore as usize] = Some([250.0, 840.0, 24.0, 24.0]);
+    p.rects[PlayerPart::CurrentTime as usize] = Some([486.0, 871.0, 32.0, 16.0]);
+    p.rects[PlayerPart::Duration as usize] = Some([1081.0, 871.0, 32.0, 16.0]);
+    p.rects[PlayerPart::Quality as usize] = Some([1461.0, 836.0, 80.0, 24.0]);
+    p.rects[PlayerPart::QualityLabel as usize] = Some([1470.0, 840.0, 62.0, 16.0]);
+
+    frame.now_playing = Some(NowPlaying {
+        rect: Some([0.0, 28.0, 1280.0, 772.0]),
+        header_rect: Some([0.0, 28.0, 1280.0, 64.0]),
+        artwork_rect: Some([340.0, 150.0, 400.0, 400.0]),
+        expand_rect: Some([1190.0, 44.0, 28.0, 28.0]),
+        close_rect: Some([1226.0, 44.0, 28.0, 28.0]),
+        tabs: vec![NowPlayingTab {
+            name: "credits",
+            label: "Credits".into(),
+            pressed: false,
+            rect: Some([1100.0, 43.0, 72.0, 30.0]),
+        }],
+        ..Default::default()
+    });
+
+    let tree = dom_anchors::build(&frame);
+    let node = |k: &str| -> &HostNode {
+        tree.nodes
+            .iter()
+            .find(|n| n.key == k)
+            .unwrap_or_else(|| panic!("missing node {k}"))
+    };
+    let cls = |k: &str| {
+        node(k)
+            .attrs
+            .iter()
+            .find(|(a, _)| a == "class")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
+
+    for key in [
+        keys::TRACK_CONTENT,
+        keys::TITLE_STACK,
+        keys::ACTIONS,
+        keys::CURRENT_TIME_WRAP,
+        keys::DURATION_WRAP,
+        keys::QUALITY,
+        keys::QUALITY_GRADIENT_HIGH,
+        keys::QUALITY_TEXT,
+        keys::QUALITY_LABEL,
+        keys::FAVORITE_ICON,
+        keys::NP_HEADER,
+        keys::NP_BUTTONS,
+        keys::NP_CONTENT_BUTTONS,
+        keys::NP_ACTION_BUTTONS,
+    ] {
+        assert!(node(key).rect.is_some(), "{key} must have a rect");
+    }
+    assert!(
+        node(&format!("{}:icon", keys::NP_EXPAND)).rect.is_some(),
+        "NP_EXPAND:icon must have a rect"
+    );
+    assert!(
+        node(&format!("{}:icon", keys::NP_CLOSE)).rect.is_some(),
+        "NP_CLOSE:icon must have a rect"
+    );
+    assert_eq!(
+        node(keys::NP_FULLSCREEN).rect,
+        None,
+        "NP_FULLSCREEN must remain None when not fullscreen"
+    );
+    let title_cls = cls(keys::TITLE_SPAN);
+    assert!(title_cls.contains("_marketText_1lyag_1"));
+    assert!(title_cls.contains("_semibold20_1lyag_246"));
+}
+
+#[test]
+fn m4_artist_home_byline_thumb_and_bpm_key_anchor_rects() {
+    use crate::luna::dom::HostNode;
+    use crate::luna::dom_anchors::{
+        self, ArtistMeta, ShelfHeader, Tile, TileKind, TrackList, TrackRow, keys,
+    };
+
+    let mut frame = dom_anchors::sample_frame();
+    frame.sidebar.thumbs.push(Some([18.0, 350.0, 36.0, 36.0]));
+    if let Some(page) = frame.page.as_mut() {
+        page.page_id = Some("album".into());
+        page.data = Some([288.0, 110.0, 1264.0, 240.0]);
+        page.hero = Some([288.0, 110.0, 240.0, 240.0]);
+        page.detail = Some([560.0, 158.0, 200.0, 120.0]);
+        page.byline_picture = Some(([560.0, 210.0, 20.0, 20.0], None));
+        page.byline_names = vec![("Artist".into(), Some([590.0, 210.0, 48.0, 20.0]), true)];
+        page.artist_header = Some([288.0, 86.0, 1000.0, 360.0]);
+        page.artist_name = Some([304.0, 340.0, 240.0, 38.0]);
+        page.artist_meta = Some(ArtistMeta {
+            fans: Some(("100 fans".into(), Some([304.0, 384.0, 80.0, 22.0]))),
+            ..Default::default()
+        });
+        page.tiles = vec![Tile {
+            kind: TileKind::Album,
+            title: "Album Tile".into(),
+            subtitle: "Artist One".into(),
+            rect: Some([288.0, 160.0, 300.0, 64.0]),
+            image: Some([296.0, 168.0, 48.0, 48.0]),
+            title_rect: Some([356.0, 170.0, 120.0, 18.0]),
+            subtitle_rect: Some([356.0, 192.0, 120.0, 18.0]),
+            ..Default::default()
+        }];
+        page.shelves.push(Some([288.0, 290.0, 900.0, 200.0]));
+        page.shelf_headers.push(Some(ShelfHeader {
+            title: "Picked".into(),
+            rect: Some([288.0, 260.0, 900.0, 28.0]),
+            title_rect: Some([288.0, 260.0, 120.0, 26.0]),
+            ..Default::default()
+        }));
+    }
+    if let Some(menu) = frame.context_menu.as_mut() {
+        menu.rect = Some([500.0, 68.0, 240.0, 200.0]);
+        if let Some(first) = menu.items.first_mut() {
+            first.rect = Some([504.0, 146.0, 232.0, 42.0]);
+        }
+    }
+    frame.lists.push(TrackList {
+        id: "playlist:test-dj".into(),
+        rect: Some([288.0, 500.0, 900.0, 200.0]),
+        header_rect: Some([288.0, 464.0, 900.0, 36.0]),
+        time_header_rect: Some([1040.0, 464.0, 40.0, 36.0]),
+        bpm_header_rect: Some([1090.0, 464.0, 40.0, 36.0]),
+        key_header_rect: Some([1140.0, 464.0, 40.0, 36.0]),
+        rows: vec![TrackRow {
+            index: 0,
+            track_id: "55".into(),
+            title: "Track".into(),
+            rect: Some([288.0, 500.0, 900.0, 48.0]),
+            actions_rect: Some([1180.0, 500.0, 90.0, 48.0]),
+            bpm_rect: Some([1090.0, 500.0, 50.0, 48.0]),
+            key_rect: Some([1140.0, 500.0, 40.0, 48.0]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+
+    let tree = dom_anchors::build(&frame);
+    let node = |k: &str| -> &HostNode {
+        tree.nodes
+            .iter()
+            .find(|n| n.key == k)
+            .unwrap_or_else(|| panic!("missing node {k}"))
+    };
+    let cls = |k: &str| {
+        node(k)
+            .attrs
+            .iter()
+            .find(|(a, _)| a == "class")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
+
+    for key in [
+        keys::ARTIST_DATA,
+        keys::ARTIST_DETAIL,
+        keys::ARTIST_TEXT,
+        keys::PAGE_BYLINE,
+        keys::PAGE_BYLINE_TEXT,
+        keys::FEED_TILES,
+        "thumb:0:overlay",
+        &format!("{}:artist", keys::tile_subtitle(0)),
+        "list:playlist:test-dj:bpm-col",
+        "list:playlist:test-dj:key-col",
+        "list:playlist:test-dj:context-col",
+        "row:playlist:test-dj:0:bpm",
+        "row:playlist:test-dj:0:key",
+        &keys::menu_item(0),
+    ] {
+        assert!(node(key).rect.is_some(), "{key} must have a rect");
+    }
+    assert!(cls(keys::FEED_TILES).contains("_grid_3e11370"));
+    assert!(cls(keys::FEED_TILES).contains("_container_2ff27fa"));
+    assert!(cls(&format!("{}:artist", keys::tile_subtitle(0))).contains("_artistText_a1c7611"));
+    assert!(cls(keys::PAGE_BYLINE_TEXT).contains("_descriptionText_f6de630"));
+}
+
+#[test]
+fn m4_granular_claims_and_leaf_text_colors() {
+    use std::sync::Arc;
+
+    use crate::luna::dom::{HostNode, HostTree, Style};
+    use crate::luna::dom_anchors::{self, keys};
+    use crate::ui::{plugin_dom, theme_layout};
+
+    let mut h = Harness::new("m4-granular-claims");
+    let pink = "rgb(255, 105, 180)";
+    let green = "rgb(50, 220, 120)";
+    let border = "2px solid rgb(50, 220, 120)";
+    let overlay = overlay_with(&[
+        (
+            keys::BAR,
+            Style {
+                background_color: Some(green.into()),
+                border: Some(border.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::BAR_MENU,
+            Style {
+                color: Some(pink.into()),
+                border: Some(border.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::BAR_TITLE,
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::PAGE_SMALL_HEADER,
+            Style {
+                background_color: Some(green.into()),
+                border: Some(border.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::HEADER,
+            Style {
+                background_color: Some(green.into()),
+                border: Some(border.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::SIDEBAR_NAV,
+            Style {
+                border: Some(border.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::SIDEBAR,
+            Style {
+                border: Some(border.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::QUEUE_PANEL,
+            Style {
+                border: Some(border.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "chooser-search",
+            Style {
+                border: Some(border.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "list:collection:title-col:sort",
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "row:collection:0:explicit",
+            Style {
+                color: Some(pink.into()),
+                border: Some(border.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::TITLE_SPAN,
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::CURRENT_TIME_WRAP,
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::DURATION_WRAP,
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::now_playing_tab("credits").as_str(),
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        ),
+    ]);
+
+    plugin_dom::test_overlay(Some(overlay));
+    plugin_dom::test_clear_underlay();
+    let _ = plugin_dom::test_frame_reset(None);
+
+    h.app.now_playing_view = false;
+    h.app.show_queue_panel = true;
+    let tab = theme_layout::HeaderTab {
+        width: 300.0,
+        left_fraction: 0.0,
+        left: 240.0,
+        shift_fraction: 0.0,
+        shift: 0.0,
+        margin_top: 0.0,
+        padding: [14.0, 12.0, 10.0, 16.0],
+        radius: egui::CornerRadius::ZERO,
+        fixed: false,
+    };
+
+    let mut sticky_bar = Rect::NOTHING;
+    let mut out = h.ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(h.screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::titlebar::show(&mut h.app, ui);
+                crate::ui::sidebar::show(&mut h.app, ui);
+                crate::ui::topbar::show_tab(&mut h.app, ui, tab, h.screen);
+                crate::ui::sticky::note_hero(
+                    ui,
+                    crate::ui::sticky::HeroNote {
+                        title: "Album".into(),
+                        color: None,
+                        cover: None,
+                        round: false,
+                        liked: false,
+                        byline: Vec::new(),
+                        avatar: None,
+                    },
+                );
+                crate::ui::sticky::note_actions(
+                    ui,
+                    crate::ui::sticky::ActionsNote {
+                        bottom: -100.0,
+                        uri: "tidal:album:1".into(),
+                        view: None,
+                        filtered: false,
+                        saved: None,
+                        saved_icons: (crate::theme::Icon::Heart, crate::theme::Icon::Heart),
+                        saved_tooltips: ("Add".into(), "Remove".into()),
+                        owned_playlist: None,
+                        reload: None,
+                        name: "Album".into(),
+                        save_radio: None,
+                        credits: None,
+                    },
+                );
+                crate::ui::sticky::show(&mut h.app, ui, h.screen);
+                sticky_bar = Rect::from_min_size(
+                    h.screen.min,
+                    vec2(h.screen.width(), crate::ui::sticky::BAR_HEIGHT),
+                );
+                plugin_dom::test_part_painted(ui, keys::PAGE_SMALL_HEADER);
+                let mut q = String::new();
+                crate::ui::widgets::search_field_in(
+                    ui,
+                    &h.app.palette,
+                    h.app.locale,
+                    egui::Id::new("m4-chooser"),
+                    &mut q,
+                    "Filter",
+                    200.0,
+                    crate::ui::widgets::CHOOSER_SEARCH,
+                );
+                let _ = crate::ui::widgets::table_header(
+                    ui,
+                    &h.app.palette,
+                    h.app.locale,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    None,
+                    Some("collection"),
+                );
+                crate::ui::widgets::explicit_badge_key(
+                    ui,
+                    &h.app.palette,
+                    Some("row:collection:0:explicit"),
+                );
+                let _ = crate::ui::now_playing::pill(ui, "Credits", false);
+
+                let tree = Arc::new(HostTree {
+                    viewport: [h.screen.width(), h.screen.height()],
+                    nodes: vec![HostNode {
+                        key: keys::PAGE_SMALL_HEADER.into(),
+                        tag: "div".into(),
+                        rect: Some([
+                            sticky_bar.min.x,
+                            sticky_bar.min.y,
+                            sticky_bar.width(),
+                            sticky_bar.height(),
+                        ]),
+                        ..HostNode::default()
+                    }],
+                    ..HostTree::default()
+                });
+                plugin_dom::test_underlay_flush(ui.ctx(), tree);
+            });
+        },
+    );
+    out.textures_delta.clear();
+
+    // Sticky bar claimed fill (painted green natively via surface) while leaving border unclaimed
+    // so underlay paints the green border along its edge without double-painting fill.
+    let green_c32 = egui::Color32::from_rgb(50, 220, 120);
+    assert_eq!(
+        plugin_dom::test_colour_at(
+            &out.shapes,
+            pos2(sticky_bar.left() + 1.0, sticky_bar.top() + 1.0),
+            egui::Color32::BLACK
+        ),
+        green_c32,
+        "sticky small header must have underlay border painted on edge"
+    );
+
+    // Verify leaf colors actually painted in shapes (pink rgb(255, 105, 180)).
+    let pink_c32 = egui::Color32::from_rgb(255, 105, 180);
+    let mut painted_pink = 0usize;
+    fn count_pink(shape: &egui::Shape, target: egui::Color32, count: &mut usize) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| count_pink(s, target, count)),
+            egui::Shape::Text(t) => {
+                if t.override_text_color == Some(target)
+                    || t.fallback_color == target
+                    || t.galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|s| s.format.color == target)
+                {
+                    *count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    for cs in &out.shapes {
+        count_pink(&cs.shape, pink_c32, &mut painted_pink);
+    }
+    assert!(
+        painted_pink >= 3,
+        "expected table header, explicit badge, and Credits pill to paint pink leaf text; got {painted_pink}"
+    );
+
+    // Verify now_playing video mode emits f.now_playing and player_bar emits Quality rects when local format is None.
+    let mut track = sample_track("111", "Video Song");
+    track.uri = "tidal:video:111".into();
+    h.app.track_cache.insert("video:111".into(), track);
+    h.app.resume_track = Some("tidal:video:111".into());
+    h.app.now_playing_view = true;
+    for _ in 0..2 {
+        let _ = plugin_dom::test_frame_reset(None);
+        h.run_ui(vec![], |app, ui| {
+            crate::ui::player_bar::show(app, ui);
+            crate::ui::now_playing::show(app, ui);
+        });
+    }
+    let tree = dom_anchors::build(&plugin_dom::test_frame_reset(None));
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|n| n.key == keys::NOW_PLAYING && n.rect.is_some()),
+        "music video now playing view must record nowPlaying rect"
+    );
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|n| n.key == keys::QUALITY && n.rect.is_some()),
+        "local preview without decoded StreamFormat must still emit quality pill rect"
+    );
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|n| n.key == keys::QUALITY_LABEL && n.rect.is_some()),
+        "local preview without decoded StreamFormat must still emit quality label rect"
+    );
+
+    plugin_dom::test_overlay(None);
+    plugin_dom::test_clear_underlay();
+}

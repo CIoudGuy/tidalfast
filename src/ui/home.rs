@@ -344,12 +344,18 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                         };
                         let radius = CornerRadius::same(radius.clamp(0.0, 255.0).round() as u8);
                         if let Some(fill) = style.fill {
+                            if let Some(key) = &themed {
+                                super::plugin_dom::claim_fill_of(key);
+                            }
                             ui.painter().rect_filled(rect, radius, fill);
                         }
                     } else if !themed
                         .as_deref()
                         .is_some_and(super::plugin_dom::clears_fill)
                     {
+                        if let Some(key) = &themed {
+                            super::plugin_dom::claim_fill_of(key);
+                        }
                         ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
                     }
                     if let Some(key) = &themed {
@@ -381,10 +387,43 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                     // Words a theme colours (white on the cotton candy tiles).
                     let themed_ink = themed
                         .as_deref()
-                        .filter(|key| themed_style.is_some() || super::plugin_dom::paints_box(key))
                         .and_then(super::plugin_dom::home_tile_text_color);
-                    let title_ink = themed_ink.unwrap_or(palette.text);
-                    let subtitle_ink = themed_ink.unwrap_or(palette.secondary);
+                    let tile_index = themed
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("tile-item:")?.parse::<usize>().ok());
+                    let title_ink = tile_index
+                        .and_then(|i| {
+                            let title_key = if *kind == crate::luna::dom_anchors::TileKind::Artist {
+                                crate::luna::dom_anchors::keys::tile_text(i)
+                            } else {
+                                crate::luna::dom_anchors::keys::tile_title(i)
+                            };
+                            super::plugin_dom::anchor_look(&title_key).map(|l| {
+                                super::plugin_dom::look_text(
+                                    &title_key,
+                                    Some(&l),
+                                    themed_ink.unwrap_or(palette.text),
+                                )
+                            })
+                        })
+                        .or(themed_ink)
+                        .unwrap_or(palette.text);
+                    let subtitle_ink = tile_index
+                        .and_then(|i| {
+                            let sub_key = crate::luna::dom_anchors::keys::tile_subtitle(i);
+                            let artist_key = format!("{sub_key}:artist");
+                            let base = themed_ink.unwrap_or(palette.secondary);
+                            let from_sub = super::plugin_dom::anchor_look(&sub_key)
+                                .map(|l| super::plugin_dom::look_text(&sub_key, Some(&l), base))
+                                .unwrap_or(base);
+                            super::plugin_dom::anchor_look(&artist_key)
+                                .map(|l| {
+                                    super::plugin_dom::look_text(&artist_key, Some(&l), from_sub)
+                                })
+                                .or(Some(from_sub))
+                        })
+                        .or(themed_ink)
+                        .unwrap_or(palette.secondary);
                     let (title_y, subtitle_y) = if subtitle.is_empty() {
                         (rect.center().y, rect.center().y)
                     } else {

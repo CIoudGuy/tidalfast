@@ -290,7 +290,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, area: Rect) {
     // (NoPlaylistBackgroundImage).
     let key = crate::luna::dom_anchors::keys::PAGE_SMALL_HEADER;
     super::plugin_dom::page_small_header(bar);
-    ui.painter().rect_filled(bar, 0.0, palette.window);
+    let fill = super::plugin_dom::surface(key, palette.window);
+    super::plugin_dom::claim_fill_of(key);
+    ui.painter().rect_filled(bar, 0.0, fill);
     if palette.dark
         && !super::plugin_dom::before_image_removed(key)
         && let Some(url) = &hero.cover

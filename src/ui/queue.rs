@@ -752,6 +752,7 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                 && super::plugin_dom::fill(key).is_none()
                 && !super::plugin_dom::backdrop_cleared(key)
             {
+                super::plugin_dom::claim_fill_of(key);
                 ui.painter()
                     .rect_filled(panel, 12.0, floating_fill(&palette, over_now_playing));
             }
@@ -765,6 +766,10 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
                 && (boxed
                     || super::plugin_dom::fill(crate::luna::dom_anchors::keys::QUEUE_PANEL)
                         .is_some());
+            if !themed {
+                super::plugin_dom::claim_fill_of(key);
+                super::plugin_dom::claim_border_of(key);
+            }
             // TIDAL's grey glass stays over a theme's fill unless the theme
             // replaced the panel's background (TIDAL 2.46.0, captured: Blur's
             // 25 % grey and Abyss Neptune's 80 % black give TIDAL's grey 27

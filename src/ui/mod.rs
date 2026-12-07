@@ -182,19 +182,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         player_bar::show(app, ui);
     }
     now_playing_video::picture_in_picture(app, ctx);
+    let above_bar = ui.available_rect_before_wrap();
+    // A theme that moves TIDAL's content row from under its title bar
+    // (the cotton candy family pulls it 30 points up under the bar)
+    // moves the sidebar, the header and the page with it; what goes
+    // above the room left here is cut off, under the title bar or past
+    // the window's edge, as TIDAL's title bar covers it.
+    let row = row_shift(ctx);
+    let row_room = Rect::from_min_max(pos2(above_bar.left(), above_bar.top() + row), above_bar.max);
+    plugin_dom::note(|f| f.shell.main = plugin_dom::rect(row_room));
     if covered {
         now_playing::show(app, ui);
     } else {
-        let above_bar = ui.available_rect_before_wrap();
-        // A theme that moves TIDAL's content row from under its title bar
-        // (the cotton candy family pulls it 30 points up under the bar)
-        // moves the sidebar, the header and the page with it; what goes
-        // above the room left here is cut off, under the title bar or past
-        // the window's edge, as TIDAL's title bar covers it.
-        let row = row_shift(ctx);
-        let row_room =
-            Rect::from_min_max(pos2(above_bar.left(), above_bar.top() + row), above_bar.max);
-        plugin_dom::note(|f| f.shell.main = plugin_dom::rect(row_room));
         // How far the page reaches past the bar's top: to the window's
         // bottom when it runs under the bar.
         let under = if page_under_bar {
@@ -1380,6 +1379,19 @@ pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette, locale: crat
                             (2, "bytes://linux-window-close.svg"),
                         ),
                     };
+                    let slot = match command {
+                        egui::ViewportCommand::Minimized(_) => 0,
+                        egui::ViewportCommand::Maximized(_) => 1,
+                        _ => 2,
+                    };
+                    let btn_key = crate::luna::dom_anchors::keys::BAR_BUTTONS[slot].0;
+                    let btn_look = plugin_dom::anchor_look(btn_key);
+                    let default_ink = if cfg!(target_os = "linux") {
+                        palette.text
+                    } else {
+                        palette.secondary
+                    };
+                    let icon_ink = plugin_dom::look_text(btn_key, btn_look.as_deref(), default_ink);
                     #[cfg(target_os = "linux")]
                     let image = if let Some(bytes) = crate::window::LINUX_ICONS
                         .get()
@@ -1387,15 +1399,13 @@ pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette, locale: crat
                     {
                         egui::Image::from_bytes(_linux_icon.1, bytes)
                             .fit_to_exact_size(vec2(16.0, 16.0))
-                            .tint(palette.text)
+                            .tint(icon_ink)
                     } else {
-                        icon.image(palette.text, 16.0)
+                        icon.image(icon_ink, 16.0)
                     }
                     .alt_text(tooltip.as_ref());
                     #[cfg(not(target_os = "linux"))]
-                    let image = icon
-                        .image(palette.secondary, 12.0)
-                        .alt_text(tooltip.as_ref());
+                    let image = icon.image(icon_ink, 12.0).alt_text(tooltip.as_ref());
                     #[cfg(not(target_os = "linux"))]
                     let close = matches!(button, WindowButton::Close);
                     let button = egui::Button::image(image).frame_when_inactive(false);
@@ -1418,11 +1428,6 @@ pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette, locale: crat
                         })
                         .inner;
                     // TIDAL's window button, the glyph its `svg`.
-                    let slot = match command {
-                        egui::ViewportCommand::Minimized(_) => 0,
-                        egui::ViewportCommand::Maximized(_) => 1,
-                        _ => 2,
-                    };
                     let glyph = egui::Rect::from_center_size(
                         response.rect.center(),
                         egui::Vec2::splat(if cfg!(target_os = "linux") {

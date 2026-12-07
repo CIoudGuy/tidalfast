@@ -66,7 +66,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     // rewrites it ("TIDALuna") and appends its Comic Sans tag.
                     let key = crate::luna::dom_anchors::keys::BAR_TITLE;
                     let shown = super::plugin_dom::text(key, "Tidalfast");
-                    let color = super::plugin_dom::color(key).unwrap_or(palette.secondary);
+                    let title_look = super::plugin_dom::anchor_look(key);
+                    let color =
+                        super::plugin_dom::look_text(key, title_look.as_deref(), palette.secondary);
                     let name = theme::text(ui, shown.as_ref(), theme::semibold(12.0), color);
                     super::plugin_dom::note(|f| {
                         f.shell.bar_title = super::plugin_dom::rect(name.rect)
@@ -109,11 +111,14 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             ui.painter()
                 .rect_filled(rect.shrink(2.0), 4.0, palette.surface_hover);
         }
-        let color = if response.hovered() || open {
+        let menu_key = crate::luna::dom_anchors::keys::BAR_MENU;
+        let menu_look = super::plugin_dom::anchor_look(menu_key);
+        let base_color = if response.hovered() || open {
             palette.text
         } else {
             palette.secondary
         };
+        let color = super::plugin_dom::look_text(menu_key, menu_look.as_deref(), base_color);
         let center = rect.center();
         for dy in [-4.0, 0.0, 4.0] {
             ui.painter().line_segment(
