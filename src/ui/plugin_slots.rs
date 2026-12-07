@@ -1445,6 +1445,12 @@ pub(crate) mod css {
         }
 
         #[test]
+        fn gradient_colours_are_found() {
+            let c = colors_in("linear-gradient(180deg, #000000, #142b44) fixed");
+            assert_eq!(c, vec![Color32::BLACK, Color32::from_rgb(0x14, 0x2b, 0x44)]);
+        }
+
+        #[test]
         fn resolve_vars_cow_borrows_without_var_and_fast_paths_allocate_zero() {
             let vars = BTreeMap::from([("--a".into(), "#112233".into())]);
             let borrowed = resolve_vars_cow("10px solid #fff", &vars);
@@ -8645,11 +8651,8 @@ mod tests {
 
     #[test]
     fn blur_filters_give_their_radius() {
-        assert_eq!(blur_radius("blur(10px)").as_deref(), Some("10px"));
-        assert_eq!(
-            blur_radius("brightness(0.5) blur( 2em )").as_deref(),
-            Some("2em")
-        );
+        assert_eq!(blur_radius("blur(10px)"), Some("10px"));
+        assert_eq!(blur_radius("brightness(0.5) blur( 2em )"), Some("2em"));
         assert_eq!(blur_radius("saturate(2)"), None);
         assert_eq!(brightness("contrast(125%) brightness(0.652)"), Some(0.652));
         assert_eq!(brightness("brightness(50%)"), Some(0.5));

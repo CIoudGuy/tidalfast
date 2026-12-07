@@ -1719,20 +1719,24 @@ fn m4_artist_home_byline_thumb_and_bpm_key_anchor_rects() {
 fn m4_granular_claims_and_leaf_text_colors() {
     use std::sync::Arc;
 
-    use crate::luna::dom::{HostNode, HostTree, Style};
+    use crate::luna::dom::{HostNode, Style};
     use crate::luna::dom_anchors::{self, keys};
     use crate::ui::{plugin_dom, theme_layout};
 
     let mut h = Harness::new("m4-granular-claims");
+    let track = sample_track("t1", "Leaf Track");
+    h.app.track_cache.insert("t1".into(), track);
+    h.app.resume_track = Some("tidal:track:t1".into());
     let pink = "rgb(255, 105, 180)";
     let green = "rgb(50, 220, 120)";
-    let border = "2px solid rgb(50, 220, 120)";
+    let border_green = "2px solid rgb(50, 220, 120)";
+    let border_blue = "2px solid rgb(40, 120, 240)";
     let overlay = overlay_with(&[
         (
             keys::BAR,
             Style {
                 background_color: Some(green.into()),
-                border: Some(border.into()),
+                border: Some(border_blue.into()),
                 ..Default::default()
             },
         ),
@@ -1740,7 +1744,7 @@ fn m4_granular_claims_and_leaf_text_colors() {
             keys::BAR_MENU,
             Style {
                 color: Some(pink.into()),
-                border: Some(border.into()),
+                border: Some(border_green.into()),
                 ..Default::default()
             },
         ),
@@ -1755,7 +1759,7 @@ fn m4_granular_claims_and_leaf_text_colors() {
             keys::PAGE_SMALL_HEADER,
             Style {
                 background_color: Some(green.into()),
-                border: Some(border.into()),
+                border: Some(border_blue.into()),
                 ..Default::default()
             },
         ),
@@ -1763,35 +1767,35 @@ fn m4_granular_claims_and_leaf_text_colors() {
             keys::HEADER,
             Style {
                 background_color: Some(green.into()),
-                border: Some(border.into()),
+                border: Some(border_blue.into()),
                 ..Default::default()
             },
         ),
         (
             keys::SIDEBAR_NAV,
             Style {
-                border: Some(border.into()),
+                border: Some(border_blue.into()),
                 ..Default::default()
             },
         ),
         (
             keys::SIDEBAR,
             Style {
-                border: Some(border.into()),
+                border: Some(border_green.into()),
                 ..Default::default()
             },
         ),
         (
             keys::QUEUE_PANEL,
             Style {
-                border: Some(border.into()),
+                border: Some(border_blue.into()),
                 ..Default::default()
             },
         ),
         (
             "chooser-search",
             Style {
-                border: Some(border.into()),
+                border: Some(border_blue.into()),
                 ..Default::default()
             },
         ),
@@ -1806,7 +1810,7 @@ fn m4_granular_claims_and_leaf_text_colors() {
             "row:collection:0:explicit",
             Style {
                 color: Some(pink.into()),
-                border: Some(border.into()),
+                border: Some(border_blue.into()),
                 ..Default::default()
             },
         ),
@@ -1859,15 +1863,19 @@ fn m4_granular_claims_and_leaf_text_colors() {
     };
 
     let mut sticky_bar = Rect::NOTHING;
+    let mut search_rect = Rect::NOTHING;
+    let mut explicit_rect = Rect::NOTHING;
     let mut out = h.ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(h.screen),
             ..Default::default()
         },
-        |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                crate::ui::titlebar::show(&mut h.app, ui);
-                crate::ui::sidebar::show(&mut h.app, ui);
+        |ui| {
+            crate::ui::titlebar::show(&mut h.app, ui);
+            crate::ui::sidebar::show(&mut h.app, ui);
+            crate::ui::player_bar::show(&mut h.app, ui);
+            crate::ui::queue::floating_panel(&mut h.app, ui);
+            egui::CentralPanel::default().show(ui, |ui| {
                 crate::ui::topbar::show_tab(&mut h.app, ui, tab, h.screen);
                 crate::ui::sticky::note_hero(
                     ui,
@@ -1898,14 +1906,16 @@ fn m4_granular_claims_and_leaf_text_colors() {
                         credits: None,
                     },
                 );
-                crate::ui::sticky::show(&mut h.app, ui, h.screen);
+                let sticky_area = ui.max_rect();
+                crate::ui::sticky::show(&mut h.app, ui, sticky_area);
                 sticky_bar = Rect::from_min_size(
-                    h.screen.min,
-                    vec2(h.screen.width(), crate::ui::sticky::BAR_HEIGHT),
+                    sticky_area.min,
+                    vec2(sticky_area.width(), crate::ui::sticky::BAR_HEIGHT),
                 );
                 plugin_dom::test_part_painted(ui, keys::PAGE_SMALL_HEADER);
+                ui.add_space(crate::ui::sticky::BAR_HEIGHT + 8.0);
                 let mut q = String::new();
-                crate::ui::widgets::search_field_in(
+                let search_resp = crate::ui::widgets::search_field_in(
                     ui,
                     &h.app.palette,
                     h.app.locale,
@@ -1915,6 +1925,7 @@ fn m4_granular_claims_and_leaf_text_colors() {
                     200.0,
                     crate::ui::widgets::CHOOSER_SEARCH,
                 );
+                search_rect = search_resp.rect;
                 let _ = crate::ui::widgets::table_header(
                     ui,
                     &h.app.palette,
@@ -1927,75 +1938,163 @@ fn m4_granular_claims_and_leaf_text_colors() {
                     None,
                     Some("collection"),
                 );
+                let before_explicit = ui.cursor();
                 crate::ui::widgets::explicit_badge_key(
                     ui,
                     &h.app.palette,
                     Some("row:collection:0:explicit"),
                 );
-                let _ = crate::ui::now_playing::pill(ui, "Credits", false);
+                explicit_rect = Rect::from_min_size(before_explicit.min, vec2(16.0, 16.0));
+                let _ = crate::ui::now_playing::pill_tab(
+                    ui,
+                    crate::model::NowPlayingTab::Credits,
+                    "Credits",
+                    false,
+                );
 
-                let tree = Arc::new(HostTree {
-                    viewport: [h.screen.width(), h.screen.height()],
-                    nodes: vec![HostNode {
-                        key: keys::PAGE_SMALL_HEADER.into(),
-                        tag: "div".into(),
-                        rect: Some([
-                            sticky_bar.min.x,
-                            sticky_bar.min.y,
-                            sticky_bar.width(),
-                            sticky_bar.height(),
-                        ]),
-                        ..HostNode::default()
-                    }],
-                    ..HostTree::default()
-                });
-                plugin_dom::test_underlay_flush(ui.ctx(), tree);
+                let frame = plugin_dom::test_frame_reset(None);
+                let mut tree = dom_anchors::build(&frame);
+                let to_arr = |r: Rect| [r.min.x, r.min.y, r.width(), r.height()];
+                let ensure_node = |nodes: &mut Vec<HostNode>, key: &str, r: Rect| {
+                    if let Some(existing) = nodes.iter_mut().find(|n| n.key == key) {
+                        if existing.rect.is_none() {
+                            existing.rect = Some(to_arr(r));
+                        }
+                    } else {
+                        nodes.push(HostNode {
+                            key: key.into(),
+                            tag: "div".into(),
+                            rect: Some(to_arr(r)),
+                            ..HostNode::default()
+                        });
+                    }
+                };
+                let sidebar_top = if crate::ui::titlebar::visible(ui.ctx()) {
+                    crate::ui::titlebar::HEIGHT
+                } else {
+                    0.0
+                };
+                let sidebar_rect = Rect::from_min_max(
+                    pos2(0.0, sidebar_top),
+                    pos2(
+                        240.0,
+                        h.screen.bottom() - crate::ui::player_bar::reserved_height(ui.ctx()),
+                    ),
+                );
+                ensure_node(&mut tree.nodes, keys::SIDEBAR, sidebar_rect);
+                ensure_node(&mut tree.nodes, keys::SIDEBAR_NAV, sidebar_rect);
+                ensure_node(&mut tree.nodes, keys::PAGE_SMALL_HEADER, sticky_bar);
+                ensure_node(&mut tree.nodes, "chooser-search", search_rect);
+                ensure_node(&mut tree.nodes, "row:collection:0:explicit", explicit_rect);
+                plugin_dom::test_underlay_flush(ui.ctx(), Arc::new(tree));
             });
         },
     );
     out.textures_delta.clear();
 
     // Sticky bar claimed fill (painted green natively via surface) while leaving border unclaimed
-    // so underlay paints the green border along its edge without double-painting fill.
+    // so underlay paints the blue border along its edge without double-painting fill.
     let green_c32 = egui::Color32::from_rgb(50, 220, 120);
+    let blue_c32 = egui::Color32::from_rgb(40, 120, 240);
     assert_eq!(
         plugin_dom::test_colour_at(
             &out.shapes,
             pos2(sticky_bar.left() + 1.0, sticky_bar.top() + 1.0),
             egui::Color32::BLACK
         ),
+        blue_c32,
+        "sticky small header must have blue underlay border painted on edge"
+    );
+    assert_eq!(
+        plugin_dom::test_colour_at(&out.shapes, sticky_bar.center(), egui::Color32::BLACK),
         green_c32,
-        "sticky small header must have underlay border painted on edge"
+        "sticky small header interior must be green native fill (not double-painted or overwritten)"
+    );
+    // SIDEBAR outer edge is green; SIDEBAR_NAV nests inside SIDEBAR's border-box with blue border.
+    let sidebar_top = if crate::ui::titlebar::visible(&h.ctx) {
+        crate::ui::titlebar::HEIGHT
+    } else {
+        0.0
+    };
+    assert_eq!(
+        plugin_dom::test_colour_at(
+            &out.shapes,
+            pos2(120.0, sidebar_top + 1.0),
+            egui::Color32::BLACK
+        ),
+        green_c32,
+        "SIDEBAR outer top border must be painted green"
+    );
+    assert_eq!(
+        plugin_dom::test_colour_at(&out.shapes, pos2(1.0, 400.0), egui::Color32::BLACK),
+        green_c32,
+        "SIDEBAR outer left border must be painted green"
+    );
+    assert_eq!(
+        plugin_dom::test_colour_at(
+            &out.shapes,
+            pos2(120.0, sidebar_top + 3.0),
+            egui::Color32::BLACK
+        ),
+        blue_c32,
+        "SIDEBAR_NAV nested inner top border must be painted blue"
+    );
+    assert_eq!(
+        plugin_dom::test_colour_at(&out.shapes, pos2(3.0, 400.0), egui::Color32::BLACK),
+        blue_c32,
+        "SIDEBAR_NAV nested inner left border must be painted blue"
     );
 
-    // Verify leaf colors actually painted in shapes (pink rgb(255, 105, 180)).
+    // Verify per-target pink text presence across all tested leaf anchors.
     let pink_c32 = egui::Color32::from_rgb(255, 105, 180);
-    let mut painted_pink = 0usize;
-    fn count_pink(shape: &egui::Shape, target: egui::Color32, count: &mut usize) {
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(String, egui::Color32)>) {
         match shape {
-            egui::Shape::Vec(v) => v.iter().for_each(|s| count_pink(s, target, count)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect_text(s, out)),
             egui::Shape::Text(t) => {
-                if t.override_text_color == Some(target)
-                    || t.fallback_color == target
-                    || t.galley
-                        .job
-                        .sections
-                        .iter()
-                        .any(|s| s.format.color == target)
-                {
-                    *count += 1;
-                }
+                let color = t
+                    .override_text_color
+                    .or_else(|| {
+                        t.galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != egui::Color32::PLACEHOLDER)
+                    })
+                    .unwrap_or(t.fallback_color);
+                out.push((t.galley.text().to_string(), color));
             }
             _ => {}
         }
     }
+    let mut texts = Vec::new();
     for cs in &out.shapes {
-        count_pink(&cs.shape, pink_c32, &mut painted_pink);
+        collect_text(&cs.shape, &mut texts);
     }
+    let has_pink = |needle: &str| {
+        texts
+            .iter()
+            .any(|(txt, col)| txt.contains(needle) && *col == pink_c32)
+    };
+    assert!(has_pink("TITLE"), "table_header TITLE must paint pink");
+    assert!(has_pink("E"), "explicit_badge_key must paint pink");
     assert!(
-        painted_pink >= 3,
-        "expected table header, explicit badge, and Credits pill to paint pink leaf text; got {painted_pink}"
+        has_pink("Credits"),
+        "now_playing Credits pill must paint pink"
     );
+    assert!(
+        has_pink("Leaf Track"),
+        "player_bar TITLE_SPAN must paint pink"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|(txt, col)| txt == "0:00" && *col == pink_c32),
+        "CURRENT_TIME_WRAP / DURATION_WRAP must paint pink"
+    );
+    if crate::ui::titlebar::visible(&h.ctx) {
+        assert!(has_pink("Tidalfast"), "titlebar BAR_TITLE must paint pink");
+    }
 
     // Verify now_playing video mode emits f.now_playing and player_bar emits Quality rects when local format is None.
     let mut track = sample_track("111", "Video Song");
@@ -2029,6 +2128,302 @@ fn m4_granular_claims_and_leaf_text_colors() {
             .any(|n| n.key == keys::QUALITY_LABEL && n.rect.is_some()),
         "local preview without decoded StreamFormat must still emit quality label rect"
     );
+
+    plugin_dom::test_overlay(None);
+    plugin_dom::test_clear_underlay();
+}
+
+#[test]
+fn m4_gate_repair_no_full_rect_occlusion_and_native_claim_fixes() {
+    use crate::luna::dom::{HostNode, Style};
+    use crate::luna::dom_anchors::{self, NowPlaying, PlayerPart, Tile, TileKind, keys};
+    use crate::ui::plugin_dom;
+
+    // 1. DOM anchor non-occlusion: BAR_ICONS, FAVORITE_ICON, NP_EXPAND:icon, NP_CLOSE:icon,
+    //    tile-subtitle:0:artist, PAGE_BYLINE_TEXT, QUALITY_BADGE/QUALITY_GRADIENT_*.
+    let mut frame = dom_anchors::sample_frame();
+    let p = frame.player.as_mut().unwrap();
+    p.rects[PlayerPart::Shuffle as usize] = Some([500.0, 840.0, 32.0, 32.0]);
+    p.rects[PlayerPart::Play as usize] = Some([560.0, 836.0, 40.0, 40.0]);
+    p.rects[PlayerPart::Favorite as usize] = Some([220.0, 840.0, 24.0, 24.0]);
+    p.rects[PlayerPart::Quality as usize] = Some([1460.0, 830.0, 121.0, 40.0]);
+    frame.now_playing = Some(NowPlaying {
+        expand_rect: Some([1190.0, 44.0, 28.0, 28.0]),
+        close_rect: Some([1226.0, 44.0, 28.0, 28.0]),
+        ..Default::default()
+    });
+    if let Some(page) = frame.page.as_mut() {
+        page.page_id = Some("album".into());
+        page.data = Some([288.0, 110.0, 1264.0, 240.0]);
+        page.detail = Some([560.0, 158.0, 200.0, 120.0]);
+        page.byline_picture = Some(([560.0, 210.0, 20.0, 20.0], None));
+        page.byline_names = vec![("Artist".into(), Some([590.0, 210.0, 48.0, 20.0]), true)];
+        page.tiles = vec![Tile {
+            kind: TileKind::Album,
+            title: "Album Tile".into(),
+            subtitle: "Artist One".into(),
+            rect: Some([288.0, 160.0, 300.0, 64.0]),
+            subtitle_rect: Some([356.0, 192.0, 180.0, 18.0]),
+            ..Default::default()
+        }];
+    }
+    let tree = dom_anchors::build(&frame);
+    let node = |k: &str| -> &HostNode {
+        tree.nodes
+            .iter()
+            .find(|n| n.key == k)
+            .unwrap_or_else(|| panic!("missing node {k}"))
+    };
+    let shuffle_btn = node(keys::SHUFFLE).rect.unwrap();
+    let shuffle_ico = node("shuffle:icon").rect.unwrap();
+    assert!(shuffle_ico[2] < shuffle_btn[2] && shuffle_ico[3] < shuffle_btn[3]);
+    assert_eq!(node("shuffle:icon:use").rect, None);
+    let play_btn = node(keys::PLAY).rect.unwrap();
+    let play_ico = node("play-pause:icon").rect.unwrap();
+    assert_eq!([play_ico[2], play_ico[3]], [20.0, 20.0]);
+    assert!(play_ico[2] < play_btn[2]);
+    let fav_ico = node(keys::FAVORITE_ICON).rect.unwrap();
+    assert_eq!([fav_ico[2], fav_ico[3]], [16.0, 16.0]);
+    assert_eq!(node(keys::FAVORITE_ICON_USE).rect, None);
+    let np_close_ico = node(&format!("{}:icon", keys::NP_CLOSE)).rect.unwrap();
+    assert_eq!([np_close_ico[2], np_close_ico[3]], [16.0, 16.0]);
+    let np_expand_ico = node(&format!("{}:icon", keys::NP_EXPAND)).rect.unwrap();
+    assert_eq!([np_expand_ico[2], np_expand_ico[3]], [16.0, 16.0]);
+    let sub_rect = node(&keys::tile_subtitle(0)).rect.unwrap();
+    let artist_rect = node(&format!("{}:artist", keys::tile_subtitle(0)))
+        .rect
+        .unwrap();
+    assert!(artist_rect[2] < sub_rect[2]);
+    let byline = node(keys::PAGE_BYLINE).rect.unwrap();
+    let byline_text = node(keys::PAGE_BYLINE_TEXT).rect.unwrap();
+    assert!(byline_text[0] > byline[0] && byline_text[2] < byline[2]);
+    let q_container = node(keys::QUALITY).rect.unwrap();
+    let q_badge = node(keys::QUALITY_BADGE).rect.unwrap();
+    let q_grad = node(keys::QUALITY_GRADIENT_HIGH).rect.unwrap();
+    assert!(q_badge[3] < q_container[3]);
+    assert!(q_grad[2] < q_badge[2] && q_grad[3] < q_badge[3]);
+
+    // 2. widgets::card bakes title_ink into title_galley, and hidden BPM/KEY cells paint nothing.
+    let mut h = Harness::new("m4-gate-repairs");
+    let pink = "rgb(255, 105, 180)";
+    let pink_c32 = egui::Color32::from_rgb(255, 105, 180);
+    let mut track = sample_track("222", "Hidden DJ Track");
+    track.audio_analysis = Some(crate::api::models::AudioAnalysis {
+        bpm: Some(128),
+        key: Some("C".into()),
+        key_scale: Some("MAJOR".into()),
+    });
+    let card_title_key = keys::card_title(0);
+    let overlay = overlay_with(&[
+        (
+            card_title_key.as_str(),
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "row:album:test:0:bpm",
+            Style {
+                display: Some("none".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "row:album:test:0:key",
+            Style {
+                display: Some("none".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::CONTEXT_MENU,
+            Style {
+                background_color: Some("rgb(20, 40, 80)".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::NP_CLOSE,
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::NP_EXPAND,
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            keys::PAGE_PLAY,
+            Style {
+                background_color: Some("rgb(80, 20, 140)".into()),
+                ..Default::default()
+            },
+        ),
+    ]);
+    plugin_dom::test_overlay(Some(overlay));
+    let _ = plugin_dom::test_frame_reset(None);
+    plugin_dom::note(|f| f.page = Some(dom_anchors::Page::default()));
+    let item = crate::api::models::PlayableItem::Track(track);
+    let row_ctx = crate::model::RowContext::Context {
+        uri: "tidal:album:test".into(),
+        editable_playlist: None,
+    };
+    let out = h.run_ui(vec![], |app, ui| {
+        let _ = crate::ui::widgets::card(
+            ui,
+            app,
+            None,
+            "Card Title",
+            "Card Sub",
+            crate::ui::widgets::CardCover::square(false),
+        );
+        crate::ui::widgets::with_dj_columns(|| {
+            let _ = crate::ui::widgets::track_row(
+                ui,
+                app,
+                crate::ui::widgets::TrackRow {
+                    index: 0,
+                    number: Some(1),
+                    item: &item,
+                    context: &row_ctx,
+                    show_cover: false,
+                    numbered: true,
+                    show_album: false,
+                    added_at: None,
+                    show_added: false,
+                    added_by: None,
+                    show_added_by: false,
+                    compact: false,
+                    shift: 0.0,
+                    picked: false,
+                    picked_songs: &[],
+                },
+            );
+        });
+        let _ = crate::ui::collection::header_round_pill(
+            ui,
+            &app.palette,
+            crate::theme::Icon::PlayFilled,
+            "Play",
+            true,
+        );
+        let frame = crate::ui::widgets::menu_frame(&app.palette);
+        assert_eq!(frame.fill, egui::Color32::from_rgb(20, 40, 80));
+        assert_eq!(
+            crate::ui::now_playing::header_icon_ink(keys::NP_CLOSE),
+            pink_c32
+        );
+        assert_eq!(
+            crate::ui::now_playing::header_icon_ink(keys::NP_EXPAND),
+            pink_c32
+        );
+    });
+    let mut painted_texts = Vec::new();
+    fn gather_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Color32)>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| gather_texts(s, out)),
+            egui::Shape::Text(t) => {
+                let col = t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|s| s.format.color)
+                    .unwrap_or(t.fallback_color);
+                out.push((t.galley.text().to_string(), col));
+            }
+            _ => {}
+        }
+    }
+    for cs in &out.shapes {
+        gather_texts(&cs.shape, &mut painted_texts);
+    }
+    assert!(
+        painted_texts
+            .iter()
+            .any(|(txt, col)| txt == "Card Title" && *col == pink_c32),
+        "widgets::card must bake title_ink into title_galley"
+    );
+    assert!(
+        !painted_texts
+            .iter()
+            .any(|(txt, _)| txt == "128" || txt == "8B"),
+        "hidden BPM and KEY cells must paint nothing"
+    );
+    assert!(
+        out.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            egui::Shape::Circle(c) if c.fill == egui::Color32::from_rgb(80, 20, 140)
+        )),
+        "header_round_pill must apply themed fill"
+    );
+
+    // 3. Closed queue-button must not paint queue disc or falsely claim QUEUE fill.
+    plugin_dom::test_clear_underlay();
+    let mut q_track = sample_track("333", "Queue Track");
+    q_track.uri = "tidal:track:333".into();
+    h.app.track_cache.insert("333".into(), q_track);
+    h.app.resume_track = Some("tidal:track:333".into());
+    h.app.show_queue_panel = false;
+    plugin_dom::test_overlay(Some(overlay_with(&[(
+        keys::QUEUE,
+        Style {
+            background_color: Some("rgb(30, 180, 90)".into()),
+            ..Default::default()
+        },
+    )])));
+    let _ = plugin_dom::test_frame_reset(None);
+    let mut q_out = h.run_ui(vec![], |app, ui| {
+        crate::ui::player_bar::show(app, ui);
+        let built = dom_anchors::build(&plugin_dom::test_frame_reset(None));
+        plugin_dom::test_underlay_flush(ui.ctx(), std::sync::Arc::new(built));
+    });
+    q_out.textures_delta.clear();
+    let _ = plugin_dom::test_frame_reset(None);
+    fn has_rect_fill(shape: &egui::Shape, target: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().any(|s| has_rect_fill(s, target)),
+            egui::Shape::Rect(r) => r.fill == target,
+            _ => false,
+        }
+    }
+    let queue_filled_by_underlay = q_out
+        .shapes
+        .iter()
+        .any(|cs| has_rect_fill(&cs.shape, egui::Color32::from_rgb(30, 180, 90)));
+    assert!(
+        queue_filled_by_underlay,
+        "closed queue-button must not claim QUEUE fill so underlay paints its themed background"
+    );
+
+    // 4. Covered now-playing full frame keeps titlebar BAR_TITLE above backdrop.
+    if crate::ui::titlebar::visible(&h.ctx) {
+        h.app.now_playing_view = true;
+        plugin_dom::test_overlay(Some(overlay_with(&[(
+            keys::BAR_TITLE,
+            Style {
+                color: Some(pink.into()),
+                ..Default::default()
+            },
+        )])));
+        let _ = plugin_dom::test_frame_reset(None);
+        let full_out = h.full_frame(vec![]);
+        let mut full_texts = Vec::new();
+        for cs in &full_out.shapes {
+            gather_texts(&cs.shape, &mut full_texts);
+        }
+        assert!(
+            full_texts
+                .iter()
+                .any(|(txt, col)| txt.contains("Tidalfast") && *col == pink_c32),
+            "BAR_TITLE must remain visible above now_playing backdrop"
+        );
+    }
 
     plugin_dom::test_overlay(None);
     plugin_dom::test_clear_underlay();

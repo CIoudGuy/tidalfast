@@ -36,20 +36,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let palette = app.palette;
+    let bar_open = !super::now_playing::open(app);
+    let bar_fill = if bar_open {
+        super::plugin_dom::surface(crate::luna::dom_anchors::keys::BAR, palette.window)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
     egui::Panel::top("title-bar")
         .exact_size(HEIGHT)
         .resizable(false)
         .show_separator_line(false)
         // Over the now-playing view's backdrop, as in TIDAL.
-        .frame(egui::Frame::new().fill(if super::now_playing::open(app) {
-            egui::Color32::TRANSPARENT
-        } else {
-            super::plugin_dom::surface(crate::luna::dom_anchors::keys::BAR, palette.window)
-        }))
+        .frame(egui::Frame::new().fill(bar_fill))
         .show(ui, |ui| {
             let rect = ui.max_rect();
             super::plugin_dom::note(|f| f.shell.bar = super::plugin_dom::rect(rect));
-            if !super::now_playing::open(app) {
+            if bar_open {
+                if bar_fill.a() > 0 {
+                    super::plugin_dom::claim_fill_of(crate::luna::dom_anchors::keys::BAR);
+                }
                 super::plugin_dom::paint_host_layers(ui, crate::luna::dom_anchors::keys::BAR, rect);
             }
             // Registered first so the menu button keeps its clicks.

@@ -752,8 +752,8 @@ fn take_scratch_shapes(
 
 /// [`paint_look`] split into its under-content shapes (backdrop, shadow,
 /// fill, non-border layers) and its perimeter shapes (borders, inset glow),
-/// optionally omitting `look.fill`, `look.border`, `look.layers`, or
-/// `look.shadow` when a native part already painted them.
+/// optionally omitting `look.fill`, `look.border`, `look.layers`,
+/// `look.shadow`, or `look.backdrop` when a native part already painted them.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_look_split_granular(
     ui: &egui::Ui,
@@ -765,14 +765,15 @@ pub(super) fn paint_look_split_granular(
     skip_border: bool,
     skip_layers: bool,
     skip_shadow: bool,
+    skip_backdrop: bool,
 ) -> (Vec<egui::Shape>, Vec<egui::Shape>) {
     let ctx = ui.ctx();
     let layer = ui.layer_id();
     let corner = look.corners_or(native);
-    let scratch = egui::LayerId::new(layer.order, egui::Id::new("anchor-look-scratch"));
+    let scratch = egui::LayerId::new(layer.order, egui::Id::new(("anchor-look-scratch", layer)));
     let need_under_layers = look.layers && !skip_layers;
     let has_under = need_under_layers
-        || look.backdrop.is_some()
+        || (!skip_backdrop && look.backdrop.is_some())
         || (!skip_shadow && look.shadow.is_some())
         || (!skip_fill && look.fill.is_some());
     let mut under = if has_under {
@@ -784,7 +785,7 @@ pub(super) fn paint_look_split_granular(
                 egui::UiBuilder::new().layer_id(scratch).max_rect(r),
             );
             let painter = scratch_ui.painter();
-            if let Some(backdrop) = &look.backdrop {
+            if !skip_backdrop && let Some(backdrop) = &look.backdrop {
                 super::super::backdrop::paint(painter, r, corner, backdrop);
             }
             if !skip_shadow && let Some(shadow) = look.shadow {
@@ -810,7 +811,8 @@ pub(super) fn paint_look_split_granular(
             take_scratch_shapes(ctx, scratch, from)
         } else {
             let mut shapes = Vec::new();
-            if let Some(backdrop) = &look.backdrop
+            if !skip_backdrop
+                && let Some(backdrop) = &look.backdrop
                 && let Some(shape) = super::super::backdrop::shape(r, corner, backdrop, 1.0)
             {
                 shapes.push(shape);
@@ -834,7 +836,7 @@ pub(super) fn paint_look_split_granular(
     } else {
         Vec::new()
     };
-    let has_border = !skip_border && (look.layers || look.glow.is_some());
+    let has_border = !skip_border && (look.layers || look.sides.is_some() || look.glow.is_some());
     let mut border = if has_border {
         let from = ctx.graphics_mut(|g| g.entry(scratch).next_idx().0);
         let scratch_ui = egui::Ui::new(
@@ -852,6 +854,8 @@ pub(super) fn paint_look_split_granular(
                 false,
                 true,
             );
+        } else if let Some((sides, color)) = look.sides {
+            paint_sides(scratch_ui.painter(), r, sides, color);
         }
         if let Some((color, blur, spread)) = look.glow {
             super::paint_inset_glow(scratch_ui.painter(), r, corner, color, blur, spread);
@@ -970,7 +974,7 @@ pub fn paint_box_in(
 ) {
     let ctx = ui.ctx();
     let layer = ui.layer_id();
-    let scratch = egui::LayerId::new(layer.order, egui::Id::new("anchor-look-scratch"));
+    let scratch = egui::LayerId::new(layer.order, egui::Id::new(("anchor-look-scratch", layer)));
     let from = ctx.graphics_mut(|g| g.entry(scratch).next_idx().0);
     let scratch_ui = egui::Ui::new(
         ctx.clone(),
@@ -1050,6 +1054,7 @@ fn paint_box(
     // What lies behind the box, filtered, before anything of the box.
     if let Some(backdrop) = &look.backdrop {
         super::super::backdrop::paint(painter, r, corner, backdrop);
+        super::underlay::claim_backdrop_of(key);
     }
     if let Some(shadow) = look.shadow {
         super::paint_outer_shadow(painter, r, corner, shadow);
@@ -1061,7 +1066,7 @@ fn paint_box(
     if fill.a() > 0 {
         painter.rect_filled(r, corner, fill);
     }
-    if look.fill.is_some() || look.backdrop.is_some() || fill.a() > 0 {
+    if look.fill.is_some() || fill.a() > 0 {
         super::underlay::claim_fill_of(key);
     }
     // Gradients, pictures, `::before` / `::after` boxes and borders (on
@@ -1074,7 +1079,8 @@ fn paint_box(
         if look.sides.is_some() || super::has_border_layer(key) {
             super::underlay::claim_border_of(key);
         }
-    } else if look.sides.is_some() {
+    } else if let Some((sides, color)) = look.sides {
+        paint_sides(painter, r, sides, color);
         super::underlay::claim_border_of(key);
     }
     if let Some((color, blur, spread)) = look.glow {
@@ -1174,7 +1180,8 @@ pub fn menu_box_looks() -> Option<[Option<Arc<AnchorLook>>; 2]> {
         l.as_ref()
             .is_some_and(|l| l.layers || l.sides.is_some() || l.glow.is_some())
     };
-    (more(&outer) || more(&menu)).then_some([outer, menu])
+    let outer_more = outer.as_ref().is_some_and(|l| l.paints_box());
+    (outer_more || more(&menu)).then_some([outer, menu])
 }
 
 /// Whether the theme gives TIDAL's context menu (`div._contextMenu_
@@ -1190,7 +1197,7 @@ pub fn menu_see_through() -> bool {
 /// painted with [`MENU_BOX_MARK`] this frame: the menu's colour
 /// (`native_fill`, the palette's), then the popover's and the menu's boxes.
 pub fn paint_menu_boxes(ctx: &egui::Context, native_fill: Color32) {
-    use crate::luna::dom_anchors::keys::{THEME_MENU, THEME_MENU_BOX, THEME_SUBMENU};
+    use crate::luna::dom_anchors::keys::{CONTEXT_MENU, THEME_MENU, THEME_MENU_BOX, THEME_SUBMENU};
     let menus = menu_box_looks();
     let submenu = submenu_box_look();
     if menus.is_none() && submenu.is_none() {
@@ -1238,6 +1245,7 @@ pub fn paint_menu_boxes(ctx: &egui::Context, native_fill: Color32) {
             // black over the blurred page), not over the menu's colour.
             if !menu_see_through() {
                 ui.painter().rect_filled(rect, corner, native_fill);
+                super::underlay::claim_fill_of(CONTEXT_MENU);
             }
             let [outer, menu] = menus.clone().unwrap_or_default();
             for (key, look) in [(THEME_MENU_BOX, &outer), (THEME_MENU, &menu)] {
@@ -1252,6 +1260,27 @@ pub fn paint_menu_boxes(ctx: &egui::Context, native_fill: Color32) {
                         ..AnchorLook::clone(look)
                     };
                     paint_with(&ui, key, &boxed, rect, corner, Color32::TRANSPARENT);
+                    if key == THEME_MENU_BOX {
+                        if look.fill.is_some() {
+                            super::underlay::claim_fill_of(THEME_MENU_BOX);
+                        }
+                    } else if key == THEME_MENU {
+                        if look.backdrop.is_some() {
+                            super::underlay::claim_backdrop_of(CONTEXT_MENU);
+                        }
+                        if look.shadow.is_some() {
+                            super::underlay::claim_shadow_of(CONTEXT_MENU);
+                        }
+                        if look.layers && super::has_paint_layers(THEME_MENU) {
+                            super::underlay::claim_layers_of(CONTEXT_MENU);
+                        }
+                        if look.sides.is_some()
+                            || look.glow.is_some()
+                            || super::has_border_layer(THEME_MENU)
+                        {
+                            super::underlay::claim_border_of(CONTEXT_MENU);
+                        }
+                    }
                 }
             }
         }

@@ -46,6 +46,7 @@
 	// overlay is built.
 	let wholeDue = true;
 	let hostMutGen = 1;
+	let hasMovedHost = false;
 	D.hostMutGen = () => hostMutGen;
 	const bumpHost = () => {
 		hostMutGen++;
@@ -121,9 +122,10 @@
 		restyled.add(el);
 		styleGen++;
 		noteLayout(el);
+		const movedHost = el._hostKey === undefined && hasMovedHost && someDescendant(el, (n) => n._hostKey !== undefined);
 		if (el._hostKey === undefined) bumpInjVer(el);
-		else bumpHost();
-		if (L.page || el._hostKey !== undefined || el === html || el === body || el === wimp) {
+		if (el._hostKey !== undefined || movedHost) bumpHost();
+		if (L.page || el._hostKey !== undefined || movedHost || el === html || el === body || el === wimp) {
 			if (el === html || el === body || el === wimp) bumpHost();
 			return contentDirty();
 		}
@@ -949,14 +951,21 @@
 			this.childNodes.splice(at, 0, c);
 			c.parentNode = this;
 			if (!(this instanceof Element && (SKIP.has(this.localName) || this._sprite))) {
-				const w = (c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text && !(this._hostKey !== undefined && c === this._hostText && !this._textTouched) ? 1 : 0) + (c._injCount ?? 0);
+				const selfW = c instanceof Element
+					? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1)
+					: c instanceof Text && !(this._hostKey !== undefined && c === this._hostText && !this._textTouched) ? 1 : 0;
+				c._inInjSelf = selfW;
+				const w = selfW + (c._injCount ?? 0);
 				if (w) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + w;
-			}
+			} else c._inInjSelf = 0;
 			if (!reconciling && (c._hostKey !== undefined || (c instanceof Text && this._hostKey !== undefined && this._textTouched))) bumpHost();
 			else if (c._hostKey === undefined) bumpInjVer(this);
 			if (c._hostKey !== undefined && !reconciling) {
 				c._pluginRemoved = false;
-				if (this !== c._hostParent) c._pluginMoved = true;
+				if (this !== c._hostParent) {
+					c._pluginMoved = true;
+					hasMovedHost = true;
+				}
 			}
 			record("childList", this, { addedNodes: [c], previousSibling: this.childNodes[at - 1] ?? null, nextSibling: this.childNodes[at + 1] ?? null });
 			if (this.isConnected && (isStyleish(c) || holdsSheets(c))) cssChanged();
@@ -974,9 +983,10 @@
 			const next = this.childNodes[i + 1] ?? null;
 			unhover(c);
 			if (!(this instanceof Element && (SKIP.has(this.localName) || this._sprite))) {
-				const w = (c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text && !(this._hostKey !== undefined && c === this._hostText && !this._textTouched) ? 1 : 0) + (c._injCount ?? 0);
+				const w = (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				if (w) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) - w;
 			}
+			c._inInjSelf = 0;
 			this.childNodes.splice(i, 1);
 			c.parentNode = null;
 			if (!reconciling && (c._hostKey !== undefined || (c instanceof Text && this._hostKey !== undefined && this._textTouched))) bumpHost();
@@ -1050,7 +1060,8 @@
 			let deltaW = 0;
 			const skipC = this instanceof Element && (SKIP.has(this.localName) || this._sprite);
 			for (const c of removed) {
-				if (!skipC) deltaW -= (c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text && !(this._hostKey !== undefined && c === this._hostText && !this._textTouched) ? 1 : 0) + (c._injCount ?? 0);
+				if (!skipC) deltaW -= (c._inInjSelf ?? 0) + (c._injCount ?? 0);
+				c._inInjSelf = 0;
 				unhover(c);
 				c.parentNode = null;
 				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
@@ -1061,7 +1072,9 @@
 				const t = new Text(s);
 				this.childNodes.push(t);
 				t.parentNode = this;
-				if (!skipC && !(this._hostKey !== undefined && !reconciling)) deltaW += 1;
+				const selfW = !skipC && !(this._hostKey !== undefined && !reconciling) ? 1 : 0;
+				t._inInjSelf = selfW;
+				deltaW += selfW;
 			}
 			if (deltaW) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + deltaW;
 			if (this._hostKey !== undefined && !reconciling) {
@@ -2124,11 +2137,32 @@
 			return this.childNodes.map(serialize).join("");
 		}
 		set innerHTML(v) {
-			touch();
+			const by = touch();
+			const prepParsed = (node) => {
+				if (by !== undefined && node._hostKey === undefined && node._by === undefined) node._by = by;
+				if (!(node instanceof Element)) return 0;
+				const skip = SKIP.has(node.localName) || node._sprite;
+				let total = 0;
+				const kids = node.localName === "template" && node.content ? node.content.childNodes : node.childNodes;
+				for (const c of kids) {
+					const sub = prepParsed(c);
+					if (skip) {
+						c._inInjSelf = 0;
+						continue;
+					}
+					const selfW = c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text ? 1 : 0;
+					c._inInjSelf = selfW;
+					total += selfW + sub;
+				}
+				if (!skip && total) node._injCount = (node._injCount ?? 0) + total;
+				return skip ? 0 : total;
+			};
 			// A template's markup is its content's, as in Chromium; the
 			// template itself keeps no children.
 			if (this.localName === "template" && this.content) {
-				this.content.replaceChildren(...parseHTML(String(v ?? ""), false, "template"));
+				const nodes = parseHTML(String(v ?? ""), false, "template");
+				for (const n of nodes) prepParsed(n);
+				this.content.replaceChildren(...nodes);
 				return;
 			}
 			const nodes = parseHTML(String(v ?? ""), this.namespaceURI === SVG_NS || this.localName === "svg", this.localName);
@@ -2136,16 +2170,20 @@
 			let deltaW = 0;
 			const skipC = SKIP.has(this.localName) || this._sprite;
 			for (const c of removed) {
-				if (!skipC) deltaW -= (c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text && !(this._hostKey !== undefined && c === this._hostText && !this._textTouched) ? 1 : 0) + (c._injCount ?? 0);
+				if (!skipC) deltaW -= (c._inInjSelf ?? 0) + (c._injCount ?? 0);
+				c._inInjSelf = 0;
 				unhover(c);
 				c.parentNode = null;
 				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
 			}
 			this.childNodes = [];
 			for (const n of nodes) {
+				const sub = prepParsed(n);
 				this.childNodes.push(n);
 				n.parentNode = this;
-				if (!skipC) deltaW += (n instanceof Element ? (SKIP.has(n.localName) || n._sprite || n === html || n === body || n === wimp || n._hostKey !== undefined ? 0 : 1) : n instanceof Text && !(this._hostKey !== undefined && !reconciling) ? 1 : 0) + (n._injCount ?? 0);
+				const selfW = !skipC ? (n instanceof Element ? (SKIP.has(n.localName) || n._sprite || n === html || n === body || n === wimp || n._hostKey !== undefined ? 0 : 1) : n instanceof Text && !(this._hostKey !== undefined && !reconciling) ? 1 : 0) : 0;
+				n._inInjSelf = selfW;
+				deltaW += selfW + (skipC ? 0 : sub);
 			}
 			if (deltaW) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + deltaW;
 			if (this._hostKey !== undefined && !reconciling) {
@@ -2167,9 +2205,30 @@
 			return serialize(this);
 		}
 		set outerHTML(v) {
+			const by = touch();
 			const p = this.parentNode;
 			if (!p) return;
 			const nodes = parseHTML(String(v ?? ""), false, p.localName);
+			const markTree = (node) => {
+				if (by !== undefined && node._hostKey === undefined && node._by === undefined) node._by = by;
+				if (!(node instanceof Element)) return 0;
+				const skip = SKIP.has(node.localName) || node._sprite;
+				let total = 0;
+				const kids = node.localName === "template" && node.content ? node.content.childNodes : node.childNodes;
+				for (const c of kids) {
+					const sub = markTree(c);
+					if (skip) {
+						c._inInjSelf = 0;
+						continue;
+					}
+					const selfW = c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text ? 1 : 0;
+					c._inInjSelf = selfW;
+					total += selfW + sub;
+				}
+				if (!skip && total) node._injCount = (node._injCount ?? 0) + total;
+				return skip ? 0 : total;
+			};
+			for (const n of nodes) markTree(n);
 			const ref = this.nextSibling;
 			this.remove();
 			for (const n of nodes) p.insertBefore(n, ref);
@@ -2509,7 +2568,29 @@
 			return t && t.getRootNode() === this ? t : null;
 		}
 		set innerHTML(v) {
-			this.replaceChildren(...parseHTML(String(v ?? ""), false, "div"));
+			const by = touch();
+			const nodes = parseHTML(String(v ?? ""), false, "div");
+			const markTree = (node) => {
+				if (by !== undefined && node._hostKey === undefined && node._by === undefined) node._by = by;
+				if (!(node instanceof Element)) return 0;
+				const skip = SKIP.has(node.localName) || node._sprite;
+				let total = 0;
+				const kids = node.localName === "template" && node.content ? node.content.childNodes : node.childNodes;
+				for (const c of kids) {
+					const sub = markTree(c);
+					if (skip) {
+						c._inInjSelf = 0;
+						continue;
+					}
+					const selfW = c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text ? 1 : 0;
+					c._inInjSelf = selfW;
+					total += selfW + sub;
+				}
+				if (!skip && total) node._injCount = (node._injCount ?? 0) + total;
+				return skip ? 0 : total;
+			};
+			for (const n of nodes) markTree(n);
+			this.replaceChildren(...nodes);
 		}
 		get innerHTML() {
 			return this.childNodes.map(serialize).join("");
@@ -4773,11 +4854,18 @@
 		};
 		strip(winTarget);
 		strip(doc);
-		for (const e of descendants(doc)) strip(e);
-		// Elements (and <style> sheets) it added and did not take away.
-		const left = [];
-		for (const e of descendants(doc)) if (e._by === plugin) left.push(e);
-		for (const e of left) e.parentNode?._detach(e);
+		const dropInTree = (root) => {
+			for (const e of descendants(root)) strip(e);
+			// Elements (and <style> sheets) it added and did not take away.
+			const left = [];
+			for (const e of descendants(root)) if (e._by === plugin) left.push(e);
+			for (const e of left) e.parentNode?._detach(e);
+		};
+		dropInTree(doc);
+		for (const sr of shadowRoots) {
+			strip(sr);
+			dropInTree(sr);
+		}
 		// Fonts and adoptedStyleSheets added by this plugin.
 		let fontsGone = false;
 		for (const f of [...fontSet])
@@ -4977,7 +5065,14 @@
 				hosts.delete(k);
 				if (el.parentNode && !el._pluginMoved && !gone.has(el.parentNode)) el.remove();
 			}
-			for (const el of gone.keys()) el._hostKey = undefined;
+			for (const el of gone.keys()) {
+				el._hostKey = undefined;
+				if (el.parentNode && !(el._inInjSelf > 0) && !(el.parentNode instanceof Element && (SKIP.has(el.parentNode.localName) || el.parentNode._sprite)) && !SKIP.has(el.localName) && !el._sprite && el !== html && el !== body && el !== wimp) {
+					el._inInjSelf = 1;
+					for (let p = el.parentNode; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + 1;
+					bumpInjVer(el);
+				}
+			}
 			// placement: host children in tree order; plugin nodes keep their spot.
 			// The deepest parents first, as React commits a new subtree: it is
 			// put together while detached and goes in as one node, so a new
@@ -5325,11 +5420,15 @@
 		}
 		const memo = n._vMemo;
 		const ver = n._injTreeVer ?? 0;
+		const stNow = comp.get(n);
+		const boxesNow = curBoxes?.get(n);
 		if (
 			memo &&
 			memo.ver === ver &&
 			memo.lsVer === lsVer &&
 			memo.anchor === anchor &&
+			memo.st === stNow &&
+			memo.boxes === boxesNow &&
 			(!memo.hasMedia || memo.mediaVer === mediaVer) &&
 			!n._before &&
 			!slotStyled.has(n) &&
@@ -5412,7 +5511,7 @@
 						addKids(c, next);
 						continue;
 					}
-					const k = buildVNode(c, comp, anchor);
+					let k = buildVNode(c, comp, anchor);
 					if (!k) continue;
 					if (inh && k.tag === "#text" && k.text.trim() !== "") {
 						c._slotVid ??= vidSeq++;
@@ -5423,7 +5522,7 @@
 					if (inh && !k.tag.startsWith("#")) {
 						const add = {};
 						for (const [p, x] of Object.entries(inh)) if (k.style?.[p] === undefined) add[p] = x;
-						k.style = { ...add, ...k.style };
+						k = { ...k, style: { ...add, ...k.style } };
 						slotStyled.add(c);
 						frame.ok = false;
 					}
@@ -5458,7 +5557,7 @@
 				if (!frame.ok || overBudget) parentFrame.ok = false;
 			}
 			if (frame.ok && !overBudget && !slotStyled.has(n) && v) {
-				n._vMemo = { ver, lsVer, anchor, hasMedia: frame.hasMedia, mediaVer, count: startBudget - nodeBudget, vnodes: frame.vnodes, shown: frame.shown, v };
+				n._vMemo = { ver, lsVer, anchor, st: stNow, boxes: boxesNow, hasMedia: frame.hasMedia, mediaVer, count: startBudget - nodeBudget, vnodes: frame.vnodes, shown: frame.shown, v };
 			} else {
 				n._vMemo = null;
 			}

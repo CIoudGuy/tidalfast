@@ -13,7 +13,7 @@ use crate::i18n::gettext;
 use crate::model::{Action, Loadable, NowPlayingTab};
 use crate::theme::{self, Icon};
 
-use super::now_playing::{GREY, HEADER_HEIGHT, chrome_height, pill};
+use super::now_playing::{GREY, HEADER_HEIGHT, chrome_height};
 use super::widgets;
 
 /// Whether the song playing is a music video.
@@ -143,11 +143,12 @@ fn header(app: &mut App, ui: &mut egui::Ui, rect: Rect, chrome: f32, tab: Option
     );
     ui.spacing_mut().item_spacing.x = 6.0;
     let locale = app.locale;
+    let close_ink = super::now_playing::header_icon_ink(crate::luna::dom_anchors::keys::NP_CLOSE);
     if theme::icon_button(
         &mut ui,
         Icon::ChevronDown,
         16.0,
-        GREY,
+        close_ink,
         Color32::WHITE,
         &gettext(locale, "Close"),
     )
@@ -162,7 +163,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, rect: Rect, chrome: f32, tab: Option
     } else {
         (Icon::Expand, gettext(locale, "Full screen"))
     };
-    if theme::icon_button(&mut ui, icon, 14.0, GREY, Color32::WHITE, &label).clicked() {
+    let expand_ink = super::now_playing::header_icon_ink(crate::luna::dom_anchors::keys::NP_EXPAND);
+    if theme::icon_button(&mut ui, icon, 14.0, expand_ink, Color32::WHITE, &label).clicked() {
         app.actions.push(Action::SetLyricsFullscreen(!fullscreen));
     }
     ui.add_space(6.0);
@@ -191,7 +193,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, rect: Rect, chrome: f32, tab: Option
         ),
     ] {
         let selected = tab == Some(shown);
-        if pill(&mut ui, &label, selected).clicked() {
+        if super::now_playing::pill_tab(&mut ui, shown, &label, selected).clicked() {
             app.actions
                 .push(Action::SetNowPlayingTab((!selected).then_some(shown)));
         }

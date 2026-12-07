@@ -885,8 +885,9 @@
 						for (const sel of list)
 							for (const [j, st] of sel.steps.entries())
 								if (hasIn(st.c)) {
-									const step = [...sel.steps.slice(0, j), { ...st, c: { ...st.c, pseudos: [] } }];
-									const whole = sel.steps.slice(0, j + 1);
+									const cNoPe = { ...st.c, pe: false, peName: undefined };
+									const step = [...sel.steps.slice(0, j), { ...st, c: { ...cNoPe, pseudos: [] } }];
+									const whole = [...sel.steps.slice(0, j), { ...st, c: cNoPe }];
 									const key = JSON.stringify(whole);
 									const cur = hasItems.get(key);
 									if (!cur) hasItems.set(key, { step, whole, isStyle: readsStyle });
@@ -1369,8 +1370,13 @@
 		for (const i of asked) if (D.sel.matchSteps(x, ix.hasSteps[i], null)) answers += D.sel.matchSteps(x, ix.hasWhole[i], null) ? `${i}+` : `${i}-`;
 		return answers;
 	};
+	let hostForgetSeq = 0;
+	const noteHostForget = (x) => {
+		if (x && (x._hostKey !== undefined || x === g.document.documentElement || x === g.document.body || x === D.wimp)) hostForgetSeq++;
+	};
 	// (`into`: a set that collects what was forgotten.)
 	const forgetSubtree = (n, into) => {
+		noteHostForget(n);
 		memo.delete(n);
 		hasAnswers.delete(n);
 		pmemo.delete(n);
@@ -1986,10 +1992,6 @@
 					}
 		return true;
 	};
-	let hostForgetSeq = 0;
-	const noteHostForget = (x) => {
-		if (x && (x._hostKey !== undefined || x === g.document.documentElement || x === g.document.body || x === D.wimp)) hostForgetSeq++;
-	};
 	const cascade = (ix, el) => {
 		// The hovered element left the document: what lost `:hover` with it
 		// is handed over with the hover changes (below).
@@ -2070,18 +2072,14 @@
 			if (ix.styleAttr) {
 				const done = new Set();
 				for (const e of els) {
-					noteHostForget(e);
 					forgetSubtree(e);
-					if (ix.styleSiblings)
-						for (let n = e.nextSibling; n; n = n.nextSibling) {
-							noteHostForget(n);
-							forgetSubtree(n);
-						}
-					for (let x = ix.hasStyleSteps.length ? e.parentElement : null; x instanceof g.Element && !done.has(x); x = x.parentElement) {
-						done.add(x);
-						if (ix.hasStyleSteps.some((st) => D.sel.matchSteps(x, st, null))) {
-							noteHostForget(x);
-							forgetSubtree(x);
+					if (ix.styleSiblings) for (let n = e.nextSibling; n; n = n.nextSibling) forgetSubtree(n);
+					if (ix.hasStyleSteps.length) {
+						if (ix.hasSiblings && e.parentElement) forgetSubtree(e.parentElement);
+						const removedStyle = !e._attrs.has("style") && !e._style?.length;
+						for (let x = e.parentElement; x instanceof g.Element && !done.has(x); x = x.parentElement) {
+							done.add(x);
+							if (removedStyle || hasAnswers.has(x) || ix.hasStyleSteps.some((st) => D.sel.matchSteps(x, st, null))) forgetSubtree(x);
 						}
 					}
 				}
@@ -3046,6 +3044,16 @@
 	};
 	// The last `compute`'s index and what `restyle` keeps up to date in it.
 	let computed = null;
+	const ownPseudoEls = new Set();
+	const noteOwnPseudo = (el, o) => {
+		const sig = o ? JSON.stringify(o) : "";
+		if ((el._ownPseudoSig ?? "") !== sig) {
+			el._ownPseudoSig = sig;
+			D.bumpInjVer?.(el);
+		}
+		if (sig) ownPseudoEls.add(el);
+		else ownPseudoEls.delete(el);
+	};
 	// What the last `compute` would say now that the inline styles of `els`,
 	// plugin elements, are all that changed: the new styles by element, each
 	// of `els` and whatever inside it inherits differently. Null when that
@@ -3110,6 +3118,13 @@
 			return false;
 		};
 		const ownPseudo = ix.pseudo.before.size > 0 || ix.pseudo.after.size > 0;
+		if (!ownPseudo && ownPseudoEls.size) {
+			for (const el of ownPseudoEls) {
+				el._ownPseudoSig = "";
+				D.bumpInjVer?.(el);
+			}
+			ownPseudoEls.clear();
+		}
 		if (
 			computed &&
 			computed.ix === ix &&
@@ -3123,7 +3138,12 @@
 			const injStyles = new Map();
 			const injBoxes = new Map();
 			const injAnim = [];
+			let sawHostInInj = false;
 			const walkInjSubtree = (el, vars, parentStyle) => {
+				if (el._hostKey !== undefined || isRootEl(el)) {
+					sawHostInInj = true;
+					return;
+				}
 				if (L.stat) L.stat("css: visit", Date.now());
 				const decls = cascade(ix, el);
 				const { myVars, st, inh } = resolved(el, decls, vars, parentStyle);
@@ -3131,15 +3151,15 @@
 					injStyles.set(el, st);
 					if (ix.keyframes.size && st.animation) injAnim.push([el, st, (n) => injStyles.set(el, n)]);
 				}
-				if (ownPseudo && el._hostKey === undefined && !isRootEl(el)) {
+				if (ownPseudo) {
 					const hit = pmemo.get(el);
 					let o;
 					if (hit && hit.cc === el._cc) o = hit.o;
 					else {
 						o = ownPseudoOf(ix, el);
-						if (hit && hit.o !== o) D.bumpInjVer?.(el);
 						pmemo.set(el, { cc: el._cc, o });
 					}
+					noteOwnPseudo(el, o);
 					if (o) {
 						injBoxes.set(el, o);
 						if (ix.keyframes.size)
@@ -3164,71 +3184,78 @@
 				}
 			};
 			if (html && html._injCount > 0) walkInj(html, NO_VARS, null);
-			let keyframes = computed.hostKeyframes;
-			if (injAnim.length) {
-				const kfCache = rootMemo.keyframes;
-				const rv = computed.rootVars;
-				for (const [el, st, setStyle] of injAnim) {
-					const list = splitTop(st.animation);
-					let renamed = false;
-					for (let i = 0; i < list.length; i++) {
-						const words = list[i].trim().split(" ");
-						const name = words[0];
-						const frames = ix.keyframes.get(name);
-						if (!frames) continue;
-						const own = el._cc?.myVars;
-						let key = "";
-						if (own && own !== rv)
-							for (const v of keyframeVars(frames)) {
-								const x = own.get(v);
-								if (x !== rv.get(v)) key += `${v}=${x ?? ""};`;
+			if (sawHostInInj) {
+				hostForgetSeq++;
+			} else {
+				let keyframes = computed.hostKeyframes;
+				if (injAnim.length) {
+					const kfCache = rootMemo.keyframes;
+					const rv = computed.rootVars;
+					for (const [el, st, setStyle] of injAnim) {
+						const list = splitTop(st.animation);
+						let renamed = false;
+						for (let i = 0; i < list.length; i++) {
+							const words = list[i].trim().split(" ");
+							const name = words[0];
+							const frames = ix.keyframes.get(name);
+							if (!frames) continue;
+							const own = el._cc?.myVars;
+							let key = "";
+							if (own && own !== rv)
+								for (const v of keyframeVars(frames)) {
+									const x = own.get(v);
+									if (x !== rv.get(v)) key += `${v}=${x ?? ""};`;
+								}
+							if (key) {
+								const special = `${name}~${hashString(key)}`;
+								if (!keyframes[special]) {
+									if (keyframes === computed.hostKeyframes) keyframes = { ...keyframes };
+									keyframes[special] = framesWith(frames, own);
+								}
+								words[0] = special;
+								list[i] = words.join(" ");
+								renamed = true;
+								continue;
 							}
-						if (key) {
-							const special = `${name}~${hashString(key)}`;
-							if (!keyframes[special]) {
-								if (keyframes === computed.hostKeyframes) keyframes = { ...keyframes };
-								keyframes[special] = framesWith(frames, own);
+							if (keyframes[name]) continue;
+							if (keyframes === computed.hostKeyframes) keyframes = { ...keyframes };
+							const cached = kfCache.get(name);
+							if (cached && cached.frames === frames) {
+								keyframes[name] = cached.out;
+								continue;
 							}
-							words[0] = special;
-							list[i] = words.join(" ");
-							renamed = true;
-							continue;
+							keyframes[name] = framesWith(frames, rv);
+							kfCache.set(name, { frames, out: keyframes[name] });
 						}
-						if (keyframes[name]) continue;
-						if (keyframes === computed.hostKeyframes) keyframes = { ...keyframes };
-						const cached = kfCache.get(name);
-						if (cached && cached.frames === frames) {
-							keyframes[name] = cached.out;
-							continue;
+						if (renamed) {
+							setStyle({ ...st, animation: list.join(",") });
+							if (el._hostKey === undefined) D.bumpInjVer?.(el);
 						}
-						keyframes[name] = framesWith(frames, rv);
-						kfCache.set(name, { frames, out: keyframes[name] });
 					}
-					if (renamed) setStyle({ ...st, animation: list.join(",") });
 				}
+				const hostStyles = computed.hostStyles;
+				const styles = {
+					get: (el) => injStyles.get(el) ?? hostStyles.get(el),
+					set: (el, v) => (el._hostKey === undefined && !isRootEl(el) ? injStyles.set(el, v) : hostStyles.set(el, v)),
+					delete: (el) => injStyles.delete(el) || hostStyles.delete(el),
+					has: (el) => injStyles.has(el) || hostStyles.has(el),
+				};
+				const nextAnimated = new Set(computed.hostAnimatedEls);
+				for (const [el, st] of injStyles) if (st.animation && !hasGoneAncestor(el, styles)) nextAnimated.add(el);
+				animatedEls = nextAnimated;
+				animCheckedAt = D.genSum();
+				L.css._animOn = animatedEls.size > 0;
+				L.css._animAt = animCheckedAt;
+				computed.styles = styles;
+				computed.injStyles = injStyles;
+				computed.boxes = injBoxes;
+				return { ix, styles, vars: computed.hostVars, page: computed.hostPage, wimpFill: computed.wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo: computed.hostPseudo, boxes: injBoxes, selectable: computed.hostSelectable, fastInj: true };
 			}
-			const hostStyles = computed.hostStyles;
-			const styles = {
-				get: (el) => (el._hostKey === undefined ? injStyles.get(el) ?? hostStyles.get(el) : hostStyles.get(el) ?? injStyles.get(el)),
-				set: (el, v) => (el._hostKey === undefined && !isRootEl(el) ? injStyles.set(el, v) : hostStyles.set(el, v)),
-				delete: (el) => injStyles.delete(el) || hostStyles.delete(el),
-				has: (el) => injStyles.has(el) || hostStyles.has(el),
-			};
-			const nextAnimated = new Set(computed.hostAnimatedEls);
-			for (const [el, st] of injStyles) if (st.animation && !hasGoneAncestor(el, styles)) nextAnimated.add(el);
-			animatedEls = nextAnimated;
-			animCheckedAt = D.genSum();
-			L.css._animOn = animatedEls.size > 0;
-			L.css._animAt = animCheckedAt;
-			computed.styles = styles;
-			computed.injStyles = injStyles;
-			computed.boxes = injBoxes;
-			return { ix, styles, vars: computed.hostVars, page: computed.hostPage, wimpFill: computed.wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo: computed.hostPseudo, boxes: injBoxes, selectable: computed.hostSelectable, fastInj: true };
 		}
 		const hostStyles = new Map();
 		const injStyles = new Map();
 		const styles = {
-			get: (el) => (el._hostKey === undefined ? injStyles.get(el) ?? hostStyles.get(el) : hostStyles.get(el) ?? injStyles.get(el)),
+			get: (el) => injStyles.get(el) ?? hostStyles.get(el),
 			set: (el, v) => (el._hostKey === undefined && !isRootEl(el) ? injStyles.set(el, v) : hostStyles.set(el, v)),
 			delete: (el) => injStyles.delete(el) || hostStyles.delete(el),
 			has: (el) => injStyles.has(el) || hostStyles.has(el),
@@ -3254,9 +3281,9 @@
 				if (hit && hit.cc === el._cc) o = hit.o;
 				else {
 					o = ownPseudoOf(ix, el);
-					if (hit && hit.o !== o) D.bumpInjVer?.(el);
 					pmemo.set(el, { cc: el._cc, o });
 				}
+				noteOwnPseudo(el, o);
 				if (o) boxes.set(el, o);
 			}
 			if (isRoot) {
@@ -3355,7 +3382,10 @@
 					keyframes[name] = framesWith(frames, rootVars);
 					kfCache.set(name, { frames, out: keyframes[name] });
 				}
-				if (renamed) setStyle({ ...st, animation: list.join(",") });
+				if (renamed) {
+					setStyle({ ...st, animation: list.join(",") });
+					if (el._hostKey === undefined) D.bumpInjVer?.(el);
+				}
 			}
 		if (L.stat) L.stat("css: keyframes", t4);
 		const selectable = new Set();

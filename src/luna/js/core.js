@@ -2395,18 +2395,33 @@
 	// A newer load (reload, update) replaces it; disabling or uninstalling
 	// deletes it. A load that finds it changed once its import settles is
 	// stale, and that instance must not run.
+	let loadSeq = 0;
 	const loadTokens = {};
-	// A stale instance: its own unloads run; when nothing replaced it (it was
-	// disabled or uninstalled while loading), what it left behind goes too.
-	const discardStale = async (name, ns, cancelled) => {
-		const unloads = ns?.unloads instanceof Set ? ns.unloads : new Set();
-		if (typeof ns?.onUnload === "function") unloads.add(ns.onUnload);
-		await unloadSet(unloads).catch(L.reportError);
-		if (cancelled && loadTokens[name] === undefined) sweepPlugin(name);
+	const pendingDiscards = {};
+	const importing = {};
+	// A stale instance: its own unloads run; when nothing else owns or is
+	// currently importing the plugin (`modules[name] === undefined && !importing[name]`),
+	// what it left behind goes too.
+	const discardStale = async (name, ns) => {
+		const p = (async () => {
+			const unloads = ns?.unloads instanceof Set ? ns.unloads : new Set();
+			if (typeof ns?.onUnload === "function") unloads.add(ns.onUnload);
+			await unloadSet(unloads).catch(L.reportError);
+			if (modules[name] === undefined && !importing[name]) sweepPlugin(name);
+		})();
+		const prev = pendingDiscards[name];
+		const chained = prev ? prev.then(() => p, () => p) : p;
+		pendingDiscards[name] = chained;
+		try {
+			await chained;
+		} finally {
+			if (pendingDiscards[name] === chained) delete pendingDiscards[name];
+		}
 	};
 	const loadPlugin = async ({ name, spec, url, pkg }) => {
-		loadTokens[name] = spec;
-		const current = () => loadTokens[name] === spec;
+		const token = ++loadSeq;
+		loadTokens[name] = token;
+		const current = () => loadTokens[name] === token;
 		const plugin = (LunaPlugin.plugins[url] ??= new LunaPlugin(name, { enabled: true, url, package: pkg, liveReload: false, installed: true, hideSettings: false }));
 		plugin.store.package = pkg;
 		plugin.store.installed = true;
@@ -2416,9 +2431,16 @@
 		plugin.loadError._ = undefined;
 		try {
 			await unloadPlugin({ name, quiet: true });
+			while (pendingDiscards[name]) await pendingDiscards[name];
 			if (!current()) return;
-			const ns = await import(spec);
-			if (!current()) return void (await discardStale(name, ns, loadTokens[name] === undefined));
+			importing[name] = token;
+			let ns;
+			try {
+				ns = await import(spec);
+			} finally {
+				if (importing[name] === token) delete importing[name];
+			}
+			if (!current()) return void (await discardStale(name, ns));
 			modules[name] = ns;
 			// Luna's `unloads`: the plugin's exported set, else the plugin's own.
 			const unloads = ns.unloads instanceof Set ? ns.unloads : plugin._unloads;

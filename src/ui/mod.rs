@@ -120,6 +120,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .show_separator_line(false)
         .frame(egui::Frame::NONE)
         .show(ui, |_| ());
+    let view = signed_in && now_playing::open(app);
+    // The view slides up over the page and back down; the page stays drawn
+    // under it until it covers the window.
+    let slide = if signed_in {
+        now_playing::slide(ctx, view)
+    } else {
+        0.0
+    };
+    let covered = slide >= 1.0;
+    let window = ui.max_rect();
+    let offset = ((1.0 - slide) * window.height()).round();
+    if covered {
+        now_playing::backdrop(app, ui);
+    }
     titlebar::show(app, ui);
     if !signed_in {
         login::show(app, ui, connecting);
@@ -148,16 +162,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !crate::window::fixed_size() {
         plugin_window_minimum(ctx);
     }
-    let view = now_playing::open(app);
-    // The view slides up over the page and back down; the page stays drawn
-    // under it until it covers the window.
-    let slide = now_playing::slide(ctx, view);
-    let covered = slide >= 1.0;
-    let window = ui.max_rect();
-    let offset = ((1.0 - slide) * window.height()).round();
-    if covered {
-        now_playing::backdrop(app, ui);
-    } else if slide > 0.0 {
+    if !covered && slide > 0.0 {
         // The backdrop's part behind the player bar, which stays on top.
         let bar = Rect::from_min_max(
             pos2(

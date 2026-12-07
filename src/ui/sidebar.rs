@@ -1122,15 +1122,19 @@ fn edge_line(
     // The navigation's own right border (the Catppuccin flavours'
     // `[aria-label="Navigation sidebar"] { border-right: 1px solid }`) lies
     // under the divider, which TIDAL lays over the wrapper's inside edge.
-    if let Some(([_, width, _, _], color)) =
-        super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR_NAV)
-            .and_then(|l| l.sides)
-            .filter(|(widths, _)| widths[1] > 0.0)
+    if let Some(look) = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR_NAV)
+        && let Some((widths, color)) = look.sides
+        && !look.layers
+        && look.glow.is_none()
+        && widths[0] == 0.0
+        && widths[2] == 0.0
+        && widths[3] == 0.0
+        && widths[1] > 0.0
     {
         super::plugin_dom::claim_border_of(crate::luna::dom_anchors::keys::SIDEBAR_NAV);
         let right = edge.right() - border;
         ui.painter().rect_filled(
-            Rect::from_x_y_ranges((right - width)..=right, edge.y_range()),
+            Rect::from_x_y_ranges((right - widths[1])..=right, edge.y_range()),
             0.0,
             color,
         );

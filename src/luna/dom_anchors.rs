@@ -5512,11 +5512,20 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                             .at(sub_rect),
                     );
                     if tile.kind == TileKind::Album {
+                        let artist_rect = sub_rect.map(|[x, y, w, h]| {
+                            if w > 4.0 {
+                                let fit = (tile.subtitle.chars().count() as f32 * 6.5)
+                                    .clamp(8.0, w - 4.0);
+                                [x, y, fit, h]
+                            } else {
+                                [x, y, w, h]
+                            }
+                        });
                         out.push(
                             el(format!("{sub_key}:artist"), Some(&sub_key), "span")
                                 .class("_artistText_a1c7611")
                                 .text(tile.subtitle.clone())
-                                .at(sub_rect),
+                                .at(artist_rect),
                         );
                     }
                 }
@@ -6130,6 +6139,11 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 let byline_rect = std::iter::once(*r)
                     .chain(page.byline_names.iter().filter_map(|(_, rect, _)| *rect))
                     .reduce(union);
+                let names_rect = page
+                    .byline_names
+                    .iter()
+                    .filter_map(|(_, rect, _)| *rect)
+                    .reduce(union);
                 out.push(
                     el(keys::PAGE_BYLINE, Some(keys::PAGE_DETAIL), "div")
                         .class("_detailsContainerWithContribution_3630334")
@@ -6140,7 +6154,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                         .class("wave-text-description-demi")
                         .class("_details_e94875f")
                         .class("_descriptionText_f6de630")
-                        .at(byline_rect),
+                        .at(names_rect),
                 );
                 keys::PAGE_BYLINE_TEXT
             } else {
@@ -8997,9 +9011,9 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     out.push(
         el(FAVORITE_ICON, Some(FAVORITE), "svg")
             .modules(&["icon"])
-            .at(p.rect(P::Favorite)),
+            .at(centered_icon_rect(p.rect(P::Favorite), 16.0)),
     );
-    out.push(el(FAVORITE_ICON_USE, Some(FAVORITE_ICON), "use").at(p.rect(P::Favorite)));
+    out.push(el(FAVORITE_ICON_USE, Some(FAVORITE_ICON), "use").at(None));
     // TIDAL 2.46.0: `button._button_a3412d0._contextMenuButton_9741d3a
     // [data-test=footer-context-menu]`, "Show options".
     out.push(
@@ -9341,7 +9355,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .at(p.rect(P::MiniPlayer)),
     );
     for (button, icon, icon_use) in BAR_ICONS {
-        let icon_rect = match button {
+        let btn_rect = match button {
             SHUFFLE => p.rect(P::Shuffle),
             PREVIOUS => p.rect(P::Previous),
             PLAY => p.rect(P::Play),
@@ -9353,12 +9367,17 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             MINI_PLAYER => p.rect(P::MiniPlayer),
             _ => None,
         };
+        let glyph_size = match button {
+            PREVIOUS | PLAY | NEXT => 20.0,
+            _ => 16.0,
+        };
+        let icon_rect = centered_icon_rect(btn_rect, glyph_size);
         out.push(
             el(icon, Some(button), "svg")
                 .modules(&["icon"])
                 .at(icon_rect),
         );
-        out.push(el(icon_use, Some(icon), "use").at(icon_rect));
+        out.push(el(icon_use, Some(icon), "use").at(None));
     }
     // TIDAL 2.46.0's quality badge, the utility container's second child
     // (`div._qualityBadgeContainer_b9ec6fa > a[data-test=quality-badge-*]`,
@@ -9397,13 +9416,27 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
         // list whole, `[class="_badge_7b2911e _max_894bc7c"] span`). In it,
         // as TIDAL 2.46.0's `m1e` renders it for every quality: the three
         // gradient layers, the words, then the glow.
+        let pill_rect = p.rect(P::Quality).map(|[x, y, w, h]| {
+            if h > 24.0 {
+                [x, y + (h - 24.0) * 0.5, w, 24.0]
+            } else {
+                [x, y, w, h]
+            }
+        });
+        let gradient_rect = pill_rect.map(|[x, y, w, h]| {
+            if w > 2.0 && h > 2.0 {
+                [x + 1.0, y + 1.0, w - 2.0, h - 2.0]
+            } else {
+                [x, y, w, h]
+            }
+        });
         out.push(
             el(QUALITY_BADGE, Some(QUALITY), "a")
                 .modules(classes)
                 .test(&test)
                 .attr("data-test-media-state-indicator-streaming-quality", q)
                 .attr("data-test-quality-badge-streaming-quality", q)
-                .at(p.rect(P::Quality)),
+                .at(pill_rect),
         );
         for (key, module) in [
             (QUALITY_GRADIENT_LOW, "gradientLow"),
@@ -9413,7 +9446,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             out.push(
                 el(key, Some(QUALITY_BADGE), "div")
                     .modules(&[module])
-                    .at(p.rect(P::Quality)),
+                    .at(gradient_rect),
             );
         }
         out.push(
@@ -9431,7 +9464,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
         out.push(
             el(QUALITY_GLOW, Some(QUALITY_BADGE), "div")
                 .modules(&["glowEffect"])
-                .at(p.rect(P::Quality)),
+                .at(gradient_rect),
         );
     }
     out.push(
@@ -9632,7 +9665,7 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
         out.push(
             el(format!("{NP_EXPAND}:icon"), Some(NP_EXPAND), "span")
                 .class("_icon_1d16h_1")
-                .at(np.expand_rect),
+                .at(centered_icon_rect(np.expand_rect, 16.0)),
         );
     }
     out.push(
@@ -9645,7 +9678,7 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
     out.push(
         el(format!("{NP_CLOSE}:icon"), Some(NP_CLOSE), "span")
             .class("_icon_1d16h_1")
-            .at(np.close_rect),
+            .at(centered_icon_rect(np.close_rect, 16.0)),
     );
     // TIDAL 2.47.0 (captured): `div._content_760a535 > div._contentInner_
     // 66693f5 > div._artworkWrapper_ > div._artworkContainer_ > div._tilt_
@@ -10169,6 +10202,15 @@ fn context_menu_header(out: &mut Vec<HostNode>, header: &MenuHeader) {
                 .at(header.subtitle_rect),
         );
     }
+}
+
+/// An SVG or span glyph centered inside a button rect, strictly smaller than
+/// the button so child styling never occludes 100% of the parent button.
+fn centered_icon_rect(btn: Option<[f32; 4]>, size: f32) -> Option<[f32; 4]> {
+    let [x, y, w, h] = btn?;
+    let gw = if w > size { size } else { (w - 2.0).max(0.0) };
+    let gh = if h > size { size } else { (h - 2.0).max(0.0) };
+    Some([x + (w - gw) * 0.5, y + (h - gh) * 0.5, gw, gh])
 }
 
 /// `[data-test=contextmenu]` with `[data-type=contextmenu-item]` rows.

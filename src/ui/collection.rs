@@ -2077,26 +2077,64 @@ pub(super) fn header_round_pill(
         crate::motion::tidal::PILL_PRESS_SCALE,
     );
     super::plugin_dom::page_button(primary, Some(rect), label);
-    let (fill, ink) = native_pill(palette, primary, hovered);
-    let fill = if ui.is_enabled() {
-        fill
-    } else {
-        fill.gamma_multiply(0.4)
-    };
     let pill_key = if primary {
         crate::luna::dom_anchors::keys::PAGE_PLAY
     } else {
         crate::luna::dom_anchors::keys::PAGE_SHUFFLE
     };
-    super::plugin_dom::claim_fill_of(pill_key);
-    ui.painter()
-        .circle_filled(rect.center(), ROUND_PILL / 2.0 * scale, fill);
+    let (fill, ink) = native_pill(palette, primary, hovered);
+    let themed = super::plugin_dom::header_pill(primary);
+    let (fill, ink) = match themed {
+        Some(t) => (
+            t.fill
+                .unwrap_or_else(|| super::plugin_dom::surface(pill_key, fill)),
+            t.ink.unwrap_or(ink),
+        ),
+        None => (super::plugin_dom::surface(pill_key, fill), ink),
+    };
+    let fill = if ui.is_enabled() {
+        fill
+    } else {
+        fill.gamma_multiply(0.4)
+    };
+    let round_rect = Rect::from_center_size(rect.center(), Vec2::splat(ROUND_PILL * scale));
+    let corner = themed
+        .and_then(|t| t.radius)
+        .map_or(egui::CornerRadius::same(24), |r| {
+            egui::CornerRadius::same(r.clamp(0.0, 24.0).round() as u8)
+        });
+    let look = themed
+        .and_then(|_| super::plugin_dom::anchor_look(pill_key))
+        .filter(|l| super::plugin_dom::paints_beyond_fill(l));
+    if let Some(look) = &look {
+        super::plugin_dom::paint_look_with_fill(ui, pill_key, look, round_rect, corner, fill);
+    } else if fill.a() > 0 {
+        super::plugin_dom::claim_fill_of(pill_key);
+        if corner == egui::CornerRadius::same(24) {
+            ui.painter()
+                .circle_filled(rect.center(), ROUND_PILL / 2.0 * scale, fill);
+        } else {
+            ui.painter().rect_filled(round_rect, corner, fill);
+        }
+    }
+    if look.is_none()
+        && let Some((width, color)) = themed.and_then(|t| t.border)
+    {
+        super::plugin_dom::claim_border_of(pill_key);
+        ui.painter().rect_stroke(
+            round_rect.shrink(width / 2.0),
+            corner,
+            egui::Stroke::new(width, color),
+            egui::StrokeKind::Middle,
+        );
+    }
+    let icon_ink = super::plugin_dom::pill_icon(primary).unwrap_or(ink);
     theme::paint_icon(
         ui,
         icon,
         Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
         24.0,
-        ink,
+        icon_ink,
     );
     theme::focus_ring(ui, &response);
     response.on_hover_text(label)

@@ -465,8 +465,8 @@ const go = () => {
 	const sh = new CSSStyleSheet();
 	sh.replaceSync("#clean-me-el { opacity: 0.8; }");
 	document.adoptedStyleSheets = [...document.adoptedStyleSheets, sh];
-	if (core?.redux?.store?.subscribe) {
-		core.redux.store.subscribe(() => {
+	if (core?.reduxStore?.subscribe) {
+		core.reduxStore.subscribe(() => {
 			globalThis.__cleanMeReduxHits = (globalThis.__cleanMeReduxHits ?? 0) + 1;
 		});
 	}
@@ -488,12 +488,32 @@ go();
 var core = luna?.core?.modules?.["@luna/core"];
 export const unloads = new Set();
 const R = await core.ReactiveStore.getPluginStorage("Clean.results", {});
-const snap = () => ({
-	el: !!document.querySelector("#clean-me-el"),
-	style: !!document.querySelector("#clean-me-style"),
-	fonts: document.fonts.size,
-	adopted: document.adoptedStyleSheets.length,
-});
+let didBefore = false;
+let didAfter = false;
+let beforeHits = 0;
+let afterDelta = -1;
+const snap = () => {
+	const hasEl = !!document.querySelector("#clean-me-el");
+	if (hasEl && !didBefore) {
+		didBefore = true;
+		core.reduxStore.dispatch({ type: "test/CLEAN_BEFORE" });
+		beforeHits = globalThis.__cleanMeReduxHits ?? 0;
+	}
+	if (!hasEl && didBefore && !didAfter) {
+		didAfter = true;
+		const h0 = globalThis.__cleanMeReduxHits ?? 0;
+		core.reduxStore.dispatch({ type: "test/CLEAN_AFTER" });
+		afterDelta = (globalThis.__cleanMeReduxHits ?? 0) - h0;
+	}
+	return {
+		el: hasEl,
+		style: !!document.querySelector("#clean-me-style"),
+		fonts: document.fonts.size,
+		adopted: document.adoptedStyleSheets.length,
+		beforeHits,
+		afterDelta,
+	};
+};
 setInterval(() => {
 	R.state = snap();
 }, 30);
@@ -521,7 +541,12 @@ setInterval(() => {
             )))
             .and_then(|j| j.get("Clean.results").cloned())
             .unwrap_or(serde_json::Value::Null);
-            if v.get("state").and_then(|s| s.get("el")) == Some(&json!(true)) {
+            if v.get("state").and_then(|s| s.get("el")) == Some(&json!(true))
+                && v.get("state")
+                    .and_then(|s| s.get("beforeHits"))
+                    .and_then(|n| n.as_u64())
+                    .is_some_and(|n| n >= 1)
+            {
                 break v;
             }
             assert!(
@@ -534,6 +559,7 @@ setInterval(() => {
     assert_eq!(before["state"]["style"], true);
     assert_eq!(before["state"]["fonts"], 1);
     assert_eq!(before["state"]["adopted"], 1);
+    assert!(before["state"]["beforeHits"].as_u64().unwrap() >= 1);
 
     luna.set_enabled("CleanMe", false);
     wait_until(&luna, 15, |s| {
@@ -552,6 +578,7 @@ setInterval(() => {
             if v.get("state").and_then(|s| s.get("el")) == Some(&json!(false))
                 && v.get("state").and_then(|s| s.get("fonts")) == Some(&json!(0))
                 && v.get("state").and_then(|s| s.get("adopted")) == Some(&json!(0))
+                && v.get("state").and_then(|s| s.get("afterDelta")) == Some(&json!(0))
             {
                 break v;
             }
@@ -563,6 +590,7 @@ setInterval(() => {
         }
     };
     assert_eq!(after["state"]["style"], false);
+    assert_eq!(after["state"]["afterDelta"], 0);
     finish(luna, dir);
 }
 
@@ -649,4 +677,803 @@ setTimeout(() => {
         std::thread::sleep(Duration::from_millis(20));
     }
     finish(luna2, dir2);
+}
+
+fn overlay_vnode<'a>(o: &'a super::dom::DomOverlay, id: &str) -> Option<&'a VNode> {
+    o.injected.iter().find_map(|inj| {
+        find_vnode(&inj.nodes, &|v| {
+            v.attrs.iter().any(|(k, val)| k == "id" && val == id)
+        })
+    })
+}
+
+fn tree_with_step(step: &str) -> HostTree {
+    let mut t = tree();
+    if let Some(n) = t.nodes.iter_mut().find(|n| n.key == "footer-player") {
+        n.attrs.push((Cow::Borrowed("data-step"), step.to_owned()));
+    }
+    t
+}
+
+#[test]
+fn has_pseudo_element_triggers_host_restyle_on_injection() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const st = document.createElement("style");
+st.textContent = `[data-test="footer-player"]:has(.inj-flag)::before { content: "x"; color: rgb(9, 8, 7); }`;
+document.head.append(st);
+
+let flag = null;
+const apply = (step) => {
+	const footer = document.querySelector('[data-test="footer-player"]');
+	if (!footer) return;
+	if (step === "add" && !flag) {
+		flag = document.createElement("span");
+		flag.className = "inj-flag";
+		footer.append(flag);
+		D.flush();
+	} else if (step === "remove" && flag) {
+		flag.remove();
+		flag = null;
+		D.flush();
+	}
+};
+const waitHost = () => {
+	const footer = document.querySelector('[data-test="footer-player"]');
+	if (!footer) return setTimeout(waitHost, 10);
+	new MutationObserver(() => apply(footer.getAttribute("data-step")))
+		.observe(footer, { attributes: true, attributeFilter: ["data-step"] });
+	apply(footer.getAttribute("data-step"));
+};
+waitHost();
+"##,
+    );
+    luna.sync_dom(Arc::new(tree_with_step("add")));
+    let o1 = overlay_until(&luna, 15, |o| {
+        o.hosts
+            .get("footer-player")
+            .and_then(|h| h.before.as_ref())
+            .and_then(|b| b.color.as_deref())
+            == Some("rgb(9, 8, 7)")
+    });
+    assert_eq!(
+        o1.hosts["footer-player"]
+            .before
+            .as_ref()
+            .and_then(|b| b.color.as_deref()),
+        Some("rgb(9, 8, 7)")
+    );
+
+    luna.sync_dom(Arc::new(tree_with_step("remove")));
+    let o2 = overlay_until(&luna, 15, |o| {
+        o.hosts
+            .get("footer-player")
+            .and_then(|h| h.before.as_ref())
+            .is_none()
+    });
+    assert!(
+        o2.hosts
+            .get("footer-player")
+            .and_then(|h| h.before.as_ref())
+            .is_none()
+    );
+    finish(luna, dir);
+}
+
+#[test]
+fn dynamic_style_pseudo_and_keyframe_updates_invalidate_vnode_memo() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const st = document.createElement("style");
+st.id = "dyn-s";
+document.head.append(st);
+
+const card = document.createElement("div");
+card.id = "inj-card";
+card.className = "inj-card";
+const inner = document.createElement("span");
+inner.id = "inj-inner";
+inner.textContent = "x";
+card.append(inner);
+document.body.append(card);
+
+const apply = (step) => {
+	if (step === "1") {
+		st.textContent = `.inj-card::before { content: "A"; color: rgb(1, 2, 3); }`;
+	} else if (step === "2") {
+		st.textContent = `.inj-card::before { content: "B"; color: rgb(4, 5, 6); }`;
+	} else if (step === "3") {
+		st.textContent = "";
+	} else if (step === "4") {
+		st.textContent = `@keyframes pulse { from { opacity: var(--from-op); } to { opacity: 1; } } .inj-card { --from-op: 0.2; animation: pulse 1s linear; }`;
+	} else if (step === "5") {
+		st.textContent = `@keyframes pulse { from { opacity: var(--from-op); } to { opacity: 1; } } .inj-card { --from-op: 0.6; animation: pulse 1s linear; }`;
+	}
+	D.flush();
+};
+const waitHost = () => {
+	const footer = document.querySelector('[data-test="footer-player"]');
+	if (!footer) return setTimeout(waitHost, 10);
+	new MutationObserver(() => apply(footer.getAttribute("data-step")))
+		.observe(footer, { attributes: true, attributeFilter: ["data-step"] });
+};
+waitHost();
+"##,
+    );
+    luna.sync_dom(Arc::new(tree_with_step("0")));
+    let o0 = overlay_until(&luna, 15, |o| overlay_vnode(o, "inj-card").is_some());
+    assert_eq!(overlay_vnode(&o0, "inj-card").unwrap().children.len(), 1);
+
+    luna.sync_dom(Arc::new(tree_with_step("1")));
+    let o1 = overlay_until(&luna, 15, |o| {
+        overlay_vnode(o, "inj-card").is_some_and(|v| {
+            v.children.first().is_some_and(|c| {
+                c.tag == "::before"
+                    && c.style.color.as_deref() == Some("rgb(1, 2, 3)")
+                    && c.children.first().and_then(|t| t.text.as_deref()) == Some("A")
+            })
+        })
+    });
+    assert_eq!(overlay_vnode(&o1, "inj-card").unwrap().children.len(), 2);
+
+    luna.sync_dom(Arc::new(tree_with_step("2")));
+    let _o2 = overlay_until(&luna, 15, |o| {
+        overlay_vnode(o, "inj-card").is_some_and(|v| {
+            v.children.first().is_some_and(|c| {
+                c.tag == "::before"
+                    && c.style.color.as_deref() == Some("rgb(4, 5, 6)")
+                    && c.children.first().and_then(|t| t.text.as_deref()) == Some("B")
+            })
+        })
+    });
+
+    luna.sync_dom(Arc::new(tree_with_step("3")));
+    let o3 = overlay_until(&luna, 15, |o| {
+        overlay_vnode(o, "inj-card")
+            .is_some_and(|v| v.children.len() == 1 && v.children[0].tag == "span")
+    });
+    assert_eq!(overlay_vnode(&o3, "inj-card").unwrap().children.len(), 1);
+
+    luna.sync_dom(Arc::new(tree_with_step("4")));
+    let o4 = overlay_until(&luna, 15, |o| {
+        overlay_vnode(o, "inj-card").is_some_and(|v| {
+            v.style
+                .animation
+                .as_deref()
+                .is_some_and(|a| a.starts_with("pulse~"))
+        })
+    });
+    let anim4 = overlay_vnode(&o4, "inj-card")
+        .unwrap()
+        .style
+        .animation
+        .clone()
+        .unwrap();
+
+    luna.sync_dom(Arc::new(tree_with_step("5")));
+    let _o5 = overlay_until(&luna, 15, |o| {
+        overlay_vnode(o, "inj-card").is_some_and(|v| {
+            v.style
+                .animation
+                .as_deref()
+                .is_some_and(|a| a.starts_with("pulse~") && a != anim4)
+        })
+    });
+    finish(luna, dir);
+}
+
+#[test]
+fn slotted_vnode_shallow_copy_preserves_memoized_vnode_style() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const sh = document.createElement("div");
+sh.id = "slot-host";
+const sr = sh.attachShadow({ mode: "open" });
+sr.innerHTML = `<style>slot { color: rgb(11, 22, 33); }</style><slot></slot>`;
+const item = document.createElement("span");
+item.id = "slotted-item";
+item.textContent = "hi";
+sh.append(item);
+document.body.append(sh);
+
+const waitHost = () => {
+	const footer = document.querySelector('[data-test="footer-player"]');
+	if (!footer) return setTimeout(waitHost, 10);
+	new MutationObserver(() => {
+		if (footer.getAttribute("data-step") === "unslot") {
+			document.body.append(item);
+			D.flush();
+		}
+	}).observe(footer, { attributes: true, attributeFilter: ["data-step"] });
+};
+waitHost();
+"##,
+    );
+    luna.sync_dom(Arc::new(tree_with_step("slotted")));
+    let _o1 = overlay_until(&luna, 15, |o| {
+        overlay_vnode(o, "slotted-item")
+            .is_some_and(|v| v.style.color.as_deref() == Some("rgb(11, 22, 33)"))
+    });
+
+    luna.sync_dom(Arc::new(tree_with_step("unslot")));
+    let o2 = overlay_until(&luna, 15, |o| {
+        overlay_vnode(o, "slot-host").is_some_and(|h| h.children.is_empty())
+            && overlay_vnode(o, "slotted-item").is_some()
+    });
+    let item = overlay_vnode(&o2, "slotted-item").unwrap();
+    assert_eq!(
+        item.style.color, None,
+        "slotted style leaked into unslotted VNode: {item:?}"
+    );
+    finish(luna, dir);
+}
+
+#[test]
+fn inj_count_text_content_and_inner_html_shadow_drop_cleanup() {
+    let files: Files = Arc::default();
+    files.lock().unwrap().insert(
+        "/ShadowPlug.json".into(),
+        json!({ "name": "ShadowPlug", "version": "1.0.0", "hash": "sp1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/ShadowPlug.mjs".into(),
+        r##"
+const D = globalThis.__lunaTestDom;
+const st = document.createElement("style");
+st.textContent = `#after-text { color: rgb(7, 8, 9); }`;
+document.head.append(st);
+
+const box = document.createElement("div");
+box.id = "html-wrap";
+document.body.append(box);
+box.innerHTML = `<div id="in-html"><span>hi</span></div>`;
+
+const attach = () => {
+	const footer = document.querySelector('[data-test="footer-player"]');
+	if (!footer) return setTimeout(attach, 10);
+	footer.textContent = "alpha";
+	footer.textContent = "";
+	const badge = document.createElement("span");
+	badge.id = "after-text";
+	badge.textContent = "ok";
+	footer.append(badge);
+
+	const sr = footer.attachShadow({ mode: "open" });
+	sr.innerHTML = `<style id="sr-style">.sr-p { color: rgb(31, 41, 51); }</style><div id="sr-inj" class="sr-p">inside</div><slot></slot>`;
+	sr.addEventListener("click", () => {
+		globalThis.__srClicks = (globalThis.__srClicks ?? 0) + 1;
+	});
+	globalThis.__srDocLeak = document.querySelectorAll("#sr-inj").length;
+	D.flush();
+};
+attach();
+"##
+        .as_bytes()
+        .to_vec(),
+    );
+    files.lock().unwrap().insert(
+        "/Watcher.json".into(),
+        json!({ "name": "Watcher", "version": "1.0.0", "hash": "wt1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/Watcher.mjs".into(),
+        r##"
+var core = luna?.core?.modules?.["@luna/core"];
+export const unloads = new Set();
+const R = await core.ReactiveStore.getPluginStorage("ShadowDrop.results", {});
+let didClickBefore = false;
+let didClickAfter = false;
+let beforeClicks = 0;
+let afterDelta = -1;
+setInterval(() => {
+	const footer = document.querySelector('[data-test="footer-player"]');
+	const sr = footer?.shadowRoot;
+	const inHtml = !!document.querySelector("#in-html");
+	const srEl = !!sr?.querySelector("#sr-inj");
+	const srStyle = !!sr?.querySelector("#sr-style");
+	if (sr && srEl && !didClickBefore) {
+		didClickBefore = true;
+		sr.dispatchEvent(new Event("click"));
+		beforeClicks = globalThis.__srClicks ?? 0;
+	}
+	if (sr && !srEl && didClickBefore && !didClickAfter) {
+		didClickAfter = true;
+		const c0 = globalThis.__srClicks ?? 0;
+		sr.dispatchEvent(new Event("click"));
+		afterDelta = (globalThis.__srClicks ?? 0) - c0;
+	}
+	R.state = {
+		inHtml,
+		srEl,
+		srStyle,
+		docLeak: globalThis.__srDocLeak ?? -1,
+		beforeClicks,
+		afterDelta,
+	};
+}, 30);
+"##
+        .as_bytes()
+        .to_vec(),
+    );
+    let base = serve(files);
+    let dir = temp_dir("shadow_drop");
+    let host = Arc::new(MockHost::default());
+    let luna = Luna::start(config(&dir), host).unwrap();
+    luna.sync_dom(Arc::new(tree()));
+    luna.install(&format!("{base}/ShadowPlug.mjs"));
+    luna.install(&format!("{base}/Watcher.mjs"));
+    wait_until(&luna, 30, |s| {
+        plugin(s, "ShadowPlug").is_some_and(|p| p.status == PluginStatus::Running)
+            && plugin(s, "Watcher").is_some_and(|p| p.status == PluginStatus::Running)
+    });
+
+    // Verify _injCount did not underflow after textContent mutations on un-reconciled host.
+    let o1 = overlay_until(&luna, 15, |o| {
+        overlay_vnode(o, "after-text")
+            .is_some_and(|v| v.style.color.as_deref() == Some("rgb(7, 8, 9)"))
+    });
+    assert!(overlay_vnode(&o1, "after-text").is_some());
+
+    let before = {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            luna.sync(Duration::from_secs(10));
+            let v = super::storage::read_json(&dir.join("settings").join(format!(
+                "{}.json",
+                super::storage::safe_name("ShadowDrop.results")
+            )))
+            .and_then(|j| j.get("ShadowDrop.results").cloned())
+            .unwrap_or(serde_json::Value::Null);
+            if v.get("state").and_then(|s| s.get("srEl")) == Some(&json!(true))
+                && v.get("state").and_then(|s| s.get("beforeClicks")) == Some(&json!(1))
+            {
+                break v;
+            }
+            assert!(Instant::now() < end, "timed out before disable: {v}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(before["state"]["inHtml"], true);
+    assert_eq!(before["state"]["srStyle"], true);
+    assert_eq!(before["state"]["docLeak"], 0);
+
+    luna.set_enabled("ShadowPlug", false);
+    wait_until(&luna, 15, |s| {
+        plugin(s, "ShadowPlug").is_some_and(|p| p.status == PluginStatus::Disabled)
+    });
+    let after = {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            luna.sync(Duration::from_secs(10));
+            let v = super::storage::read_json(&dir.join("settings").join(format!(
+                "{}.json",
+                super::storage::safe_name("ShadowDrop.results")
+            )))
+            .and_then(|j| j.get("ShadowDrop.results").cloned())
+            .unwrap_or(serde_json::Value::Null);
+            if v.get("state").and_then(|s| s.get("inHtml")) == Some(&json!(false))
+                && v.get("state").and_then(|s| s.get("srEl")) == Some(&json!(false))
+                && v.get("state").and_then(|s| s.get("srStyle")) == Some(&json!(false))
+                && v.get("state").and_then(|s| s.get("afterDelta")) == Some(&json!(0))
+            {
+                break v;
+            }
+            assert!(Instant::now() < end, "timed out after disable: {v}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(after["state"]["afterDelta"], 0);
+    finish(luna, dir);
+}
+
+#[test]
+fn moved_host_style_siblings_and_has_style_removal_restyle_accurately() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const st = document.createElement("style");
+st.textContent = `
+	#inj-wrap [data-test="footer-track-title"] { color: var(--wrap-c); }
+	.sib-a[style] + .sib-b .sib-host { background-color: rgb(77, 88, 99); }
+	[data-test="footer-player"]:has(.has-style-child[style]) { border-color: rgb(9, 19, 29); }
+`;
+document.head.append(st);
+
+let injWrap = null;
+let sibA = null;
+let hasStyleChild = null;
+const setup = () => {
+	const footer = document.querySelector('[data-test="footer-player"]');
+	const title = document.querySelector('[data-test="footer-track-title"]');
+	const sibHost = document.querySelector('.sib-host');
+	if (!footer || !title || !sibHost) return setTimeout(setup, 10);
+
+	injWrap = document.createElement("div");
+	injWrap.id = "inj-wrap";
+	injWrap.append(title);
+	document.body.append(injWrap);
+
+	sibA = document.createElement("div");
+	sibA.className = "sib-a";
+	const sibB = document.createElement("div");
+	sibB.className = "sib-b";
+	sibB.append(sibHost);
+	document.body.append(sibA, sibB);
+
+	hasStyleChild = document.createElement("span");
+	hasStyleChild.className = "has-style-child";
+	hasStyleChild.setAttribute("style", "color: red;");
+	footer.append(hasStyleChild);
+
+	D.flush();
+	new MutationObserver(() => {
+		const step = footer.getAttribute("data-step");
+		if (step === "1") {
+			injWrap.style.setProperty("--wrap-c", "rgb(55, 66, 77)");
+			sibA.setAttribute("style", "color: blue;");
+			D.flush();
+		} else if (step === "2") {
+			hasStyleChild.removeAttribute("style");
+			D.flush();
+		}
+	}).observe(footer, { attributes: true, attributeFilter: ["data-step"] });
+};
+setup();
+"##,
+    );
+    let mut t0 = tree_with_step("0");
+    t0.nodes.push(HostNode {
+        key: "sib-host".to_owned(),
+        parent: None,
+        tag: Cow::Borrowed("span"),
+        attrs: vec![(Cow::Borrowed("class"), "sib-host".to_owned())],
+        text: None,
+        rect: Some([0.0, 0.0, 40.0, 20.0]),
+        value: None,
+        scroll: None,
+    });
+    luna.sync_dom(Arc::new(t0));
+    let _o0 = overlay_until(&luna, 15, |o| {
+        o.hosts
+            .get("footer-player")
+            .and_then(|h| h.style.border_color.as_deref())
+            == Some("rgb(9, 19, 29)")
+            && overlay_vnode(o, "inj-wrap").is_some()
+    });
+
+    let mut t1 = tree_with_step("1");
+    t1.nodes.push(HostNode {
+        key: "sib-host".to_owned(),
+        parent: None,
+        tag: Cow::Borrowed("span"),
+        attrs: vec![(Cow::Borrowed("class"), "sib-host".to_owned())],
+        text: None,
+        rect: Some([0.0, 0.0, 40.0, 20.0]),
+        value: None,
+        scroll: None,
+    });
+    luna.sync_dom(Arc::new(t1));
+    let _o1 = overlay_until(&luna, 15, |o| {
+        o.hosts
+            .get("footer-track-title")
+            .and_then(|h| h.style.color.as_deref())
+            == Some("rgb(55, 66, 77)")
+            && o.hosts
+                .get("sib-host")
+                .and_then(|h| h.style.background_color.as_deref())
+                == Some("rgb(77, 88, 99)")
+    });
+
+    let mut t2 = tree_with_step("2");
+    t2.nodes.push(HostNode {
+        key: "sib-host".to_owned(),
+        parent: None,
+        tag: Cow::Borrowed("span"),
+        attrs: vec![(Cow::Borrowed("class"), "sib-host".to_owned())],
+        text: None,
+        rect: Some([0.0, 0.0, 40.0, 20.0]),
+        value: None,
+        scroll: None,
+    });
+    luna.sync_dom(Arc::new(t2));
+    let o2 = overlay_until(&luna, 15, |o| {
+        o.hosts
+            .get("footer-player")
+            .is_none_or(|h| h.style.border_color.is_none())
+    });
+    assert!(
+        o2.hosts
+            .get("footer-player")
+            .is_none_or(|h| h.style.border_color.is_none())
+    );
+    finish(luna, dir);
+}
+
+#[test]
+fn load_plugin_race_cancel_and_same_spec_reload_discard_stale() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let files: Files = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    {
+        let files = files.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { continue };
+                let files = files.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    if path == "/slow" {
+                        std::thread::sleep(Duration::from_millis(250));
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                        return;
+                    }
+                    let body = files.lock().unwrap().get(&path).cloned();
+                    let resp = match body {
+                        Some(b) => [
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                b.len()
+                            )
+                            .into_bytes(),
+                            b,
+                        ]
+                        .concat(),
+                        None => {
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_vec()
+                        }
+                    };
+                    let _ = s.write_all(&resp);
+                });
+            }
+        });
+    }
+
+    files.lock().unwrap().insert(
+        "/RacePlug.json".into(),
+        json!({ "name": "RacePlug", "version": "1.0.0", "hash": "rp1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/RacePlug.mjs".into(),
+        format!(
+            r##"
+var core = luna?.core?.modules?.["@luna/core"];
+export const unloads = new Set();
+const R = await core.ReactiveStore.getPluginStorage("Race.results", {{}});
+const seq = (globalThis.__raceSeq = (globalThis.__raceSeq ?? 0) + 1);
+R.seqStarted = seq;
+let el = null;
+unloads.add(() => {{
+	if (seq > 1) el?.remove();
+	R.unloadedSeqs = [...(R.unloadedSeqs ?? []), seq];
+}});
+await fetch("{base}/slow");
+el = document.createElement("div");
+el.id = `race-el-${{seq}}`;
+document.body.append(el);
+R.finishedSeqs = [...(R.finishedSeqs ?? []), seq];
+"##
+        )
+        .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/RaceWatch.json".into(),
+        json!({ "name": "RaceWatch", "version": "1.0.0", "hash": "rw1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/RaceWatch.mjs".into(),
+        r##"
+var core = luna?.core?.modules?.["@luna/core"];
+export const unloads = new Set();
+const R = await core.ReactiveStore.getPluginStorage("Race.results", {});
+setInterval(() => {
+	R.dom = {
+		el1: !!document.querySelector("#race-el-1"),
+		el2: !!document.querySelector("#race-el-2"),
+		el3: !!document.querySelector("#race-el-3"),
+	};
+}, 25);
+"##
+        .as_bytes()
+        .to_vec(),
+    );
+    let dir = temp_dir("race_load");
+    let host = Arc::new(super::compat_tests::CompatHost::default());
+    let luna = Luna::start(config(&dir), host).unwrap();
+    luna.install(&format!("{base}/RaceWatch.mjs"));
+    wait_until(&luna, 15, |s| {
+        plugin(s, "RaceWatch").is_some_and(|p| p.status == PluginStatus::Running)
+    });
+
+    let read_race = || {
+        super::storage::read_json(&dir.join("settings").join(format!(
+            "{}.json",
+            super::storage::safe_name("Race.results")
+        )))
+        .and_then(|j| j.get("Race.results").cloned())
+        .unwrap_or(serde_json::Value::Null)
+    };
+
+    // 1) Disable while import() is suspended on fetch(/slow); seq 1 does not
+    // remove `el` in its own `unloads`, verifying sweepPlugin cleans `#race-el-1`.
+    luna.install(&format!("{base}/RacePlug.mjs"));
+    let end1 = Instant::now() + Duration::from_secs(15);
+    loop {
+        luna.sync(Duration::from_secs(10));
+        if read_race().get("seqStarted") == Some(&json!(1)) {
+            break;
+        }
+        assert!(Instant::now() < end1, "RacePlug seq 1 never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    luna.set_enabled("RacePlug", false);
+    wait_until(&luna, 15, |s| {
+        plugin(s, "RacePlug").is_some_and(|p| p.status == PluginStatus::Disabled)
+    });
+    let end_wait1 = Instant::now() + Duration::from_secs(10);
+    loop {
+        luna.sync(Duration::from_secs(10));
+        let v = read_race();
+        if v.get("unloadedSeqs")
+            .and_then(|a| a.as_array())
+            .is_some_and(|a| a.contains(&json!(1)))
+        {
+            assert_eq!(v["dom"]["el1"], false, "stale disabled load left DOM: {v}");
+            break;
+        }
+        assert!(
+            Instant::now() < end_wait1,
+            "stale seq 1 did not unload: {v}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 2) Rapid disable+re-enable while seq 2 is suspended on fetch(/slow).
+    luna.set_enabled("RacePlug", true);
+    let end2 = Instant::now() + Duration::from_secs(15);
+    loop {
+        luna.sync(Duration::from_secs(10));
+        if read_race().get("seqStarted") == Some(&json!(2)) {
+            break;
+        }
+        assert!(Instant::now() < end2, "RacePlug seq 2 never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    luna.set_enabled("RacePlug", false);
+    luna.set_enabled("RacePlug", true);
+    wait_until(&luna, 15, |s| {
+        plugin(s, "RacePlug").is_some_and(|p| p.status == PluginStatus::Running)
+    });
+    let end3 = Instant::now() + Duration::from_secs(15);
+    loop {
+        luna.sync(Duration::from_secs(10));
+        let v = read_race();
+        if v.get("dom").and_then(|d| d.get("el3")) == Some(&json!(true)) {
+            assert_eq!(v["dom"]["el1"], false, "seq 1 leaked: {v}");
+            assert_eq!(v["dom"]["el2"], false, "stale seq 2 leaked: {v}");
+            break;
+        }
+        assert!(Instant::now() < end3, "seq 3 did not finish: {v}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    finish(luna, dir);
+}
+
+#[test]
+fn unfocused_interval_clamps_to_16ms_without_mutating_every_and_nest_resets() {
+    let (luna, _host, dir) = start(
+        r##"
+const startTest = () => {
+	const footer = document.querySelector('[data-test="footer-player"]');
+	if (!footer) return setTimeout(startTest, 10);
+
+	let deep = 0;
+	const deepChain = () => {
+		deep++;
+		if (deep < 7) return setTimeout(deepChain, 0);
+		R.deepDone = true;
+	};
+	setTimeout(deepChain, 0);
+
+	let phase = "init";
+	const ticks = [];
+	const iv = setInterval(() => {
+		ticks.push({ t: performance.now(), step: phase });
+		if (ticks.length > 400) clearInterval(iv);
+	}, 8);
+	new MutationObserver(() => {
+		const ph = footer.getAttribute("data-step");
+		if (!ph || ph === phase) return;
+		phase = ph;
+		if (ph === "fresh") {
+			const freshTimes = [];
+			let f = 0;
+			const fresh = () => {
+				freshTimes.push(performance.now());
+				f++;
+				if (f < 4) return setTimeout(fresh, 0);
+				R.freshTotal = freshTimes[3] - freshTimes[0];
+			};
+			setTimeout(fresh, 0);
+		} else if (ph === "done") {
+			clearInterval(iv);
+			const gapsOf = (label) => {
+				const pts = ticks.filter((x) => x.step === label).map((x) => x.t);
+				const out = [];
+				for (let i = 1; i < pts.length; i++) out.push(pts[i] - pts[i - 1]);
+				return out;
+			};
+			R.unfocusedGaps = gapsOf("unfocused");
+			R.refocusedGaps = gapsOf("refocused");
+		}
+	}).observe(footer, { attributes: true, attributeFilter: ["data-step"] });
+};
+startTest();
+"##,
+    );
+    luna.set_focused(true);
+    luna.sync_dom(Arc::new(tree_with_step("0")));
+    let _r_deep = results_until(&luna, &dir, 15, |v| v.get("deepDone") == Some(&json!(true)));
+
+    luna.sync_dom(Arc::new(tree_with_step("fresh")));
+    let r_fresh = results_until(&luna, &dir, 15, |v| v.get("freshTotal").is_some());
+    assert!(
+        r_fresh["freshTotal"].as_f64().unwrap() < 12.0,
+        "nestNow leaked into fresh chain: {r_fresh}"
+    );
+
+    luna.set_focused(false);
+    luna.sync_dom(Arc::new(tree_with_step("unfocused")));
+    std::thread::sleep(Duration::from_millis(260));
+
+    luna.set_focused(true);
+    luna.sync_dom(Arc::new(tree_with_step("refocused")));
+    std::thread::sleep(Duration::from_millis(200));
+    luna.sync_dom(Arc::new(tree_with_step("done")));
+
+    let r = results_until(&luna, &dir, 15, |v| v.get("refocusedGaps").is_some());
+    let unf: Vec<f64> = r["unfocusedGaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_f64())
+        .collect();
+    let refoc: Vec<f64> = r["refocusedGaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_f64())
+        .collect();
+    assert!(unf.len() >= 3 && refoc.len() >= 3, "missing gaps: {r}");
+    let unf_avg = unf.iter().sum::<f64>() / unf.len() as f64;
+    let refoc_avg = refoc.iter().sum::<f64>() / refoc.len() as f64;
+    assert!(
+        unf_avg >= 15.0,
+        "expected >=16ms unfocused clamp, got avg={unf_avg} in {unf:?}"
+    );
+    assert!(
+        refoc_avg < unf_avg * 0.75,
+        "t.every stayed mutated after refocus: unf_avg={unf_avg} ({unf:?}), refoc_avg={refoc_avg} ({refoc:?})"
+    );
+    finish(luna, dir);
 }

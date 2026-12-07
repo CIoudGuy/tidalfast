@@ -358,6 +358,7 @@
 	// window is not focused the floor is one frame (16 ms).
 	const NEST_LEVELS = 5;
 	let nestNow = 0;
+	let nestGen = 0;
 	lunaInternal.focused = true;
 	lunaInternal.setTimersFocused = (focused) => {
 		lunaInternal.focused = !!focused;
@@ -366,10 +367,11 @@
 	const addTimer = (cb, ms, args, repeat, internal, shared) => {
 		const id = timerSeq++;
 		let delay = Math.max(0, Number(ms) || 0);
+		const rawEvery = repeat ? Math.max(1, delay) : 0;
 		const nesting = internal ? 0 : nestNow + 1;
 		if (!internal && (repeat || nesting > NEST_LEVELS)) delay = Math.max(delay, clampFloor());
 		const plugin = internal || shared ? undefined : (lunaInternal.running ?? lunaInternal.pluginFromStack());
-		timers.set(id, { cb, args, due: Date.now() + delay, every: repeat ? Math.max(1, delay) : 0, plugin, internal: !!internal, nesting });
+		timers.set(id, { cb, args, due: Date.now() + delay, every: rawEvery, plugin, internal: !!internal, nesting });
 		return id;
 	};
 	// While the window is hidden (minimized, closed to the tray) plugin timers
@@ -426,35 +428,51 @@
 	};
 	// `peek`: only the time to the next timer, nothing run.
 	g.__luna_tick = (mode) => {
-		if (mode === "peek") return nextDue();
+		if (mode === "peek") {
+			nestNow = 0;
+			return nextDue();
+		}
 		const now = Date.now();
 		const due = [];
 		for (const [id, t] of timers) if (dueOf(t) <= now) due.push([id, t]);
 		due.sort((a, b) => a[1].due - b[1].due || a[0] - b[0]);
 		if (lunaInternal.hidden && due.some(([, t]) => !t.internal)) hiddenRun = now;
 		// The deepest nesting that runs now carries over to the promise jobs
-		// that follow this tick (they belong to the same timer task).
+		// that follow this tick (they belong to the same timer task), then resets
+		// at the end of that microtask turn.
 		let deepest = 0;
-		for (const [id, t] of due) {
-			if (!timers.has(id)) continue;
-			if (t.every) {
-				if (!t.internal) t.every = Math.max(t.every, clampFloor());
-				t.due = now + t.every;
-			} else timers.delete(id);
-			const t0 = stat ? Date.now() : 0;
-			lunaInternal.running = t.plugin;
-			nestNow = t.nesting ?? 0;
-			if (nestNow > deepest) deepest = nestNow;
-			try {
-				if (typeof t.cb === "function") t.cb(...t.args);
-			} catch (err) {
-				lunaInternal.reportError(err);
-			} finally {
-				lunaInternal.running = undefined;
+		try {
+			for (const [id, t] of due) {
+				if (!timers.has(id)) continue;
+				if (t.every) {
+					const step = t.internal ? t.every : Math.max(t.every, clampFloor());
+					t.due = now + step;
+				} else timers.delete(id);
+				const t0 = stat ? Date.now() : 0;
+				lunaInternal.running = t.plugin;
+				nestNow = t.nesting ?? 0;
+				if (nestNow > deepest) deepest = nestNow;
+				try {
+					if (typeof t.cb === "function") t.cb(...t.args);
+				} catch (err) {
+					lunaInternal.reportError(err);
+				} finally {
+					lunaInternal.running = undefined;
+					nestNow = 0;
+				}
+				if (stat) stat(`timer ${t.plugin ?? "luna"}${t.every ? ` every ${t.every}ms` : ""}`, t0);
 			}
-			if (stat) stat(`timer ${t.plugin ?? "luna"}${t.every ? ` every ${t.every}ms` : ""}`, t0);
+		} finally {
+			if (deepest > 0) {
+				const gen = ++nestGen;
+				nestNow = deepest;
+				Promise.resolve().then(() => {
+					if (nestGen === gen) nestNow = 0;
+				});
+			} else {
+				nestNow = 0;
+			}
 		}
-		nestNow = deepest;
 		if (stat && now - statsSince >= 10000) {
 			const parts = [...stats].sort((a, b) => b[1].ms - a[1].ms || b[1].n - a[1].n).map(([k, s]) => `${k}: ${s.n}x ${s.ms}ms`);
 			callOp("log", { plugin: null, level: "info", msg: `js stats ${Math.round((now - statsSince) / 1000)}s: ${parts.join("; ")}` });

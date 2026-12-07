@@ -100,6 +100,8 @@ thread_local! {
     static CLAIMED_LAYERS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The anchors whose outer `box-shadow` native parts already paint.
     static CLAIMED_SHADOW: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// The anchors whose GPU `backdrop-filter` native parts already paint.
+    static CLAIMED_BACKDROP: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The anchors whose words native parts colour from the theme.
     static WORDS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The anchors whose `filter` native parts apply.
@@ -132,11 +134,9 @@ const SHELL_FILL: &[&str] = &[
     keys::FOOTER,
     keys::SIDEBAR,
     keys::MAIN,
-    keys::BAR,
     keys::MAIN_CONTAINER,
     keys::QUEUE_PANEL,
     keys::THEME_MENU,
-    keys::THEME_MENU_BOX,
     keys::THEME_SUBMENU,
 ];
 
@@ -213,6 +213,11 @@ pub(super) fn claim_shadow_of(key: &str) {
     insert_claim(&CLAIMED_SHADOW, key);
 }
 
+/// A native part already paints `key`'s GPU `backdrop-filter`.
+pub fn claim_backdrop_of(key: &str) {
+    insert_claim(&CLAIMED_BACKDROP, key);
+}
+
 pub(super) fn fill_claimed(key: &str) -> bool {
     SHELL_FILL.contains(&key)
         || CLAIMED.with(|c| c.borrow().contains(key))
@@ -229,8 +234,13 @@ pub(super) fn layers_claimed(key: &str) -> bool {
     CLAIMED.with(|c| c.borrow().contains(key)) || CLAIMED_LAYERS.with(|c| c.borrow().contains(key))
 }
 
-fn shadow_claimed(key: &str) -> bool {
+pub(super) fn shadow_claimed(key: &str) -> bool {
     CLAIMED.with(|c| c.borrow().contains(key)) || CLAIMED_SHADOW.with(|c| c.borrow().contains(key))
+}
+
+pub(super) fn backdrop_claimed(key: &str) -> bool {
+    CLAIMED.with(|c| c.borrow().contains(key))
+        || CLAIMED_BACKDROP.with(|c| c.borrow().contains(key))
 }
 
 /// While `f` runs, a fill resolved is `key`'s ([`claim_fill`]).
@@ -912,7 +922,11 @@ impl Underlay {
     #[cfg(any(test, feature = "demo"))]
     pub(super) fn status(&self, key: &str) -> [bool; 3] {
         [
-            fill_claimed(key) || border_claimed(key) || layers_claimed(key),
+            fill_claimed(key)
+                || border_claimed(key)
+                || layers_claimed(key)
+                || shadow_claimed(key)
+                || backdrop_claimed(key),
             self.seen.contains(key),
             self.painted.contains(key),
         ]
@@ -1007,9 +1021,9 @@ pub(super) fn flush(ctx: &egui::Context) {
         }
         // Hidden elements, and everything in them.
         let mut hidden = vec![false; tree.nodes.len()];
-        // The elements that hold other elements (for `over_img`) and elements
+        // Elements that contain an `img` descendant (for `over_img`) and elements
         // that hold non-`svg` descendants with positive rects (for `inked`).
-        let mut holds = vec![false; tree.nodes.len()];
+        let mut has_img_desc = vec![false; tree.nodes.len()];
         let mut ink_holds = vec![false; tree.nodes.len()];
         for (i, node) in tree.nodes.iter().enumerate().rev() {
             if let Some(p) = node
@@ -1019,7 +1033,9 @@ pub(super) fn flush(ctx: &egui::Context) {
                 .copied()
                 .filter(|p| *p < i)
             {
-                holds[p] = true;
+                if has_img_desc[i] || node.tag == "img" {
+                    has_img_desc[p] = true;
+                }
                 let has_ink_box = ink_holds[i]
                     || (node.tag != "svg" && node.rect.is_some_and(|b| b[2] > 0.0 && b[3] > 0.0));
                 if has_ink_box {
@@ -1228,7 +1244,8 @@ pub(super) fn flush(ctx: &egui::Context) {
             let skip_border = border_claimed(&node.key);
             let skip_layers = layers_claimed(&node.key);
             let skip_shadow = shadow_claimed(&node.key);
-            if skip_fill && skip_border && skip_layers && skip_shadow {
+            let skip_backdrop = backdrop_claimed(&node.key);
+            if skip_fill && skip_border && skip_layers && skip_shadow && skip_backdrop {
                 continue;
             }
             let slot = slot_of(&mut boxes);
@@ -1308,7 +1325,7 @@ pub(super) fn flush(ctx: &egui::Context) {
         if !any_ink {
             inked.clear();
         }
-        // O(N) parent-keyed check for leaf non-img siblings sharing a preceding img rect.
+        // O(N) parent-keyed check for non-img siblings without img descendants sharing a preceding img rect.
         let mut prev_imgs: HashMap<&str, Vec<[f32; 4]>> = HashMap::new();
         let mut over_img = vec![false; tree.nodes.len()];
         for (i, n) in tree.nodes.iter().enumerate() {
@@ -1317,7 +1334,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             };
             if n.tag == "img" {
                 prev_imgs.entry(p).or_default().push(nr);
-            } else if !holds[i]
+            } else if !has_img_desc[i]
                 && let Some(imgs) = prev_imgs.get(p)
                 && imgs.iter().any(|pr| {
                     (pr[0] - nr[0]).abs() < 2.0
@@ -1578,6 +1595,12 @@ pub(super) fn flush(ctx: &egui::Context) {
             if layer_movers.is_empty() {
                 continue;
             }
+            let layer_placed: Vec<usize> = placed
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.layer == layer)
+                .map(|(pi, _)| pi)
+                .collect();
             ctx.graphics_mut(|g| {
                 let list = g.entry(layer);
                 let mut shape_bounds: Vec<Rect> = list
@@ -1600,56 +1623,48 @@ pub(super) fn flush(ctx: &egui::Context) {
                     let mut parts: Parts = Vec::new();
                     let min_b = sbands.idx(around.min.y - 2.0);
                     let max_b = sbands.idx(around.max.y + 2.0);
-                    let check_idx = |i: usize,
-                                     shape: &egui::Shape,
-                                     clip: Rect,
-                                     b: Rect,
-                                     whole: &mut Vec<usize>,
-                                     parts: &mut Parts| {
-                        let mine = |b: Rect| {
-                            b.is_positive()
-                                && around.expand(2.0).contains_rect(b)
-                                && drawn.mine(layer, i, b, node)
-                        };
-                        if let Some(&pi) = placed_map.get(&(layer, i))
-                            && let egui::Shape::Vec(all) = shape
-                        {
-                            let p = &placed[pi];
-                            let mut moves = Vec::new();
-                            let own = all.get(p.own).is_some_and(|s| {
-                                let sb = s.visual_bounding_rect().intersect(clip);
-                                mine(sb)
-                            });
-                            if own {
-                                moves.push((p.own, t));
-                            }
-                            for (of, range) in &p.boxes {
-                                let by = if *of == node {
-                                    boxed
-                                } else if drawn.within(*of, node) {
-                                    t
-                                } else {
-                                    continue;
-                                };
-                                moves.extend(range.clone().map(|k| (k, by)));
-                            }
-                            if !moves.is_empty() {
-                                parts.push((i, moves, own));
-                            }
-                        } else if mine(b) {
-                            whole.push(i);
-                        }
+                    let mine = |i: usize, b: Rect| {
+                        b.is_positive()
+                            && around.expand(2.0).contains_rect(b)
+                            && drawn.mine(layer, i, b, node)
                     };
+                    for &pi in &layer_placed {
+                        let p = &placed[pi];
+                        let i = p.idx;
+                        let Some(c) = list.all_entries().nth(i) else {
+                            continue;
+                        };
+                        let egui::Shape::Vec(all) = &c.shape else {
+                            continue;
+                        };
+                        let clip = c.clip_rect;
+                        let mut moves = Vec::new();
+                        let own = all.get(p.own).is_some_and(|s| {
+                            let sb = s.visual_bounding_rect().intersect(clip);
+                            mine(i, sb)
+                        });
+                        if own {
+                            moves.push((p.own, t));
+                        }
+                        for (of, range) in &p.boxes {
+                            let by = if *of == node {
+                                boxed
+                            } else if drawn.within(*of, node) {
+                                t
+                            } else {
+                                continue;
+                            };
+                            moves.extend(range.clone().map(|k| (k, by)));
+                        }
+                        if !moves.is_empty() {
+                            parts.push((i, moves, own));
+                        }
+                    }
                     if max_b.saturating_sub(min_b) > 16 || sbands.bands.is_empty() {
-                        for (i, c) in list.all_entries().enumerate() {
-                            check_idx(
-                                i,
-                                &c.shape,
-                                c.clip_rect,
-                                shape_bounds[i],
-                                &mut whole,
-                                &mut parts,
-                            );
+                        for (i, &b) in shape_bounds.iter().enumerate() {
+                            if !placed_map.contains_key(&(layer, i)) && mine(i, b) {
+                                whole.push(i);
+                            }
                         }
                     } else {
                         for b_idx in min_b..=max_b {
@@ -1658,19 +1673,24 @@ pub(super) fn flush(ctx: &egui::Context) {
                                     continue;
                                 }
                                 seen_stamp[i] = stamp;
-                                if let Some(c) = list.all_entries().nth(i) {
-                                    check_idx(
-                                        i,
-                                        &c.shape,
-                                        c.clip_rect,
-                                        shape_bounds[i],
-                                        &mut whole,
-                                        &mut parts,
-                                    );
+                                if !placed_map.contains_key(&(layer, i)) && mine(i, shape_bounds[i])
+                                {
+                                    whole.push(i);
                                 }
                             }
                         }
                     }
+                    let reindex_bands = |sbands: &mut YBands, i: usize, nb: Rect| {
+                        if nb.is_positive() && !sbands.bands.is_empty() {
+                            let lo = sbands.idx(nb.min.y);
+                            let hi = sbands.idx(nb.max.y);
+                            for band in &mut sbands.bands[lo..=hi] {
+                                if !band.contains(&i) {
+                                    band.push(i);
+                                }
+                            }
+                        }
+                    };
                     for &i in &whole {
                         list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
                             c.shape.transform(t);
@@ -1679,15 +1699,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                             }
                             let nb = c.shape.visual_bounding_rect().intersect(c.clip_rect);
                             shape_bounds[i] = nb;
-                            if nb.is_positive() && !sbands.bands.is_empty() {
-                                let lo = sbands.idx(nb.min.y);
-                                let hi = sbands.idx(nb.max.y);
-                                for band in &mut sbands.bands[lo..=hi] {
-                                    if !band.contains(&i) {
-                                        band.push(i);
-                                    }
-                                }
-                            }
+                            reindex_bands(&mut sbands, i, nb);
                         });
                     }
                     for (i, moves, own) in parts {
@@ -1704,6 +1716,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                             }
                             let nb = c.shape.visual_bounding_rect().intersect(c.clip_rect);
                             shape_bounds[i] = nb;
+                            reindex_bands(&mut sbands, i, nb);
                         });
                     }
                 }
@@ -1784,13 +1797,14 @@ fn paint_boxes(
             let skip_border = border_claimed(&key);
             let skip_layers = layers_claimed(&key);
             let skip_shadow = shadow_claimed(&key);
+            let skip_backdrop = backdrop_claimed(&key);
             let look = quiet(|| super::anchor_look(&key).filter(|l| l.paints_box()));
             let Some(look) = look else {
                 continue;
             };
             let has_under = !skip_fill && look.fill.is_some()
                 || (look.layers && !skip_layers)
-                || look.backdrop.is_some()
+                || (!skip_backdrop && look.backdrop.is_some())
                 || (!skip_shadow && look.shadow.is_some());
             let has_border =
                 !skip_border && (look.layers || look.sides.is_some() || look.glow.is_some());
@@ -1819,6 +1833,7 @@ fn paint_boxes(
                     skip_border,
                     skip_layers,
                     skip_shadow,
+                    skip_backdrop,
                 )
             });
             PAINTING.with(|p| p.set(false));
@@ -2108,6 +2123,7 @@ pub(super) fn test_clear_claims() {
     CLAIMED_BORDERS.with(|c| c.borrow_mut().clear());
     CLAIMED_LAYERS.with(|c| c.borrow_mut().clear());
     CLAIMED_SHADOW.with(|c| c.borrow_mut().clear());
+    CLAIMED_BACKDROP.with(|c| c.borrow_mut().clear());
     WORDS.with(|c| c.borrow_mut().clear());
     FILTERED.with(|c| c.borrow_mut().clear());
     MOVED.with(|c| c.borrow_mut().clear());

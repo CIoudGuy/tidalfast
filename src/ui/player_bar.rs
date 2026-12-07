@@ -2169,34 +2169,36 @@ fn extras(
     if let Some(queue_button) = queue_button {
         // A theme's background for the button (Tidal TUI's `[data-test=
         // play-queue-button] { background: transparent }`) replaces the disc.
-        let disc_fill = plugin_dom::on()
-            .then(|| plugin_dom::fill(keys::QUEUE))
-            .flatten();
-        if queue_open && plugin_dom::on() && plugin_dom::paints_box(keys::QUEUE) {
-            // A theme's box for TIDAL's pressed button (`._activeButton_122ab25`:
-            // the cotton candy family's rounded gradient) in the button's
-            // box, the glyph drawn again over it.
-            let r = egui::Rect::from_center_size(queue_button.rect.center(), boxes.queue);
-            plugin_dom::paint_themed_box(ui, keys::QUEUE, r, egui::CornerRadius::same(16));
-            Icon::PlayerQueue
-                .image(queue_color.unwrap_or(palette.text), 16.0)
-                .paint_at(
-                    ui,
-                    egui::Rect::from_center_size(r.center(), egui::Vec2::splat(16.0)),
+        if queue_open {
+            let disc_fill = plugin_dom::on()
+                .then(|| plugin_dom::fill(keys::QUEUE))
+                .flatten();
+            if plugin_dom::on() && plugin_dom::paints_box(keys::QUEUE) {
+                // A theme's box for TIDAL's pressed button (`._activeButton_122ab25`:
+                // the cotton candy family's rounded gradient) in the button's
+                // box, the glyph drawn again over it.
+                let r = egui::Rect::from_center_size(queue_button.rect.center(), boxes.queue);
+                plugin_dom::paint_themed_box(ui, keys::QUEUE, r, egui::CornerRadius::same(16));
+                Icon::PlayerQueue
+                    .image(queue_color.unwrap_or(palette.text), 16.0)
+                    .paint_at(
+                        ui,
+                        egui::Rect::from_center_size(r.center(), egui::Vec2::splat(16.0)),
+                    );
+            } else if disc_fill.is_none_or(|c| c.a() > 0) {
+                ui.painter().set(
+                    disc,
+                    egui::Shape::circle_filled(
+                        queue_button.rect.center(),
+                        16.0,
+                        disc_fill.unwrap_or(if palette.dark {
+                            egui::Color32::from_white_alpha(20)
+                        } else {
+                            egui::Color32::from_black_alpha(16)
+                        }),
+                    ),
                 );
-        } else if queue_open && disc_fill.is_none_or(|c| c.a() > 0) {
-            ui.painter().set(
-                disc,
-                egui::Shape::circle_filled(
-                    queue_button.rect.center(),
-                    16.0,
-                    disc_fill.unwrap_or(if palette.dark {
-                        egui::Color32::from_white_alpha(20)
-                    } else {
-                        egui::Color32::from_black_alpha(16)
-                    }),
-                ),
-            );
+            }
         }
         if queue_button.clicked() {
             app.actions.push(Action::ToggleQueuePanel);

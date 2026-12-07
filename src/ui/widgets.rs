@@ -1224,8 +1224,23 @@ pub const MENU_INSET: i8 = 4;
 /// TIDAL's context menu: #2d2d2d, radius 12, 4 inside, a 0 4 20 black
 /// 30 % shadow, no border (the light theme keeps its own surface).
 pub fn menu_frame(palette: &Palette) -> egui::Frame {
+    let context_key = crate::luna::dom_anchors::keys::CONTEXT_MENU;
+    let context_look = super::plugin_dom::anchor_look(context_key);
+    let context_clear = context_look
+        .as_ref()
+        .is_some_and(|l| l.fill.is_some_and(|c| c.a() == 0))
+        || super::plugin_dom::clears_fill(context_key);
+    let context_fill = if context_clear {
+        Color32::TRANSPARENT
+    } else {
+        context_look
+            .as_ref()
+            .and_then(|l| l.fill)
+            .filter(|c| c.a() > 0)
+            .unwrap_or_else(|| super::plugin_dom::surface(context_key, palette.menu_bg()))
+    };
     let frame = egui::Frame::new()
-        .fill(palette.menu_bg())
+        .fill(context_fill)
         .stroke(palette.menu_border())
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::same(MENU_INSET))
@@ -1257,6 +1272,9 @@ pub fn menu_frame(palette: &Palette) -> egui::Frame {
         } else {
             frame
         };
+    }
+    if frame.fill.a() > 0 {
+        super::plugin_dom::claim_fill_of(context_key);
     }
     frame
 }
@@ -4272,50 +4290,67 @@ fn tidal_row_cells(
         let analysis = track.audio_analysis.as_ref();
         // TIDAL shows "-" for a song without a BPM or a key.
         let bpm = analysis.and_then(|analysis| analysis.bpm);
-        let bpm_ink = list
-            .map(|l| {
-                let k = crate::luna::dom_anchors::keys::row_cell(l, row.index, "bpm");
-                let look = super::plugin_dom::anchor_look(&k);
-                super::plugin_dom::look_text(&k, look.as_deref(), text_color)
-            })
-            .unwrap_or(text_color);
-        painter.text(
-            pos2(x, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            bpm_label(bpm),
-            theme::semibold(14.0),
-            bpm_ink,
-        );
-        let keyed = analysis.filter(|analysis| analysis.camelot() != "-");
-        if keyed.is_none() {
-            let key_ink = list
-                .map(|l| {
-                    let k = crate::luna::dom_anchors::keys::row_cell(l, row.index, "key");
-                    let look = super::plugin_dom::anchor_look(&k);
-                    super::plugin_dom::look_text(&k, look.as_deref(), text_color)
+        let list_key = list.map(crate::luna::dom_anchors::keys::list);
+        let bpm_key = list.map(|l| crate::luna::dom_anchors::keys::row_cell(l, row.index, "bpm"));
+        let key_key = list.map(|l| crate::luna::dom_anchors::keys::row_cell(l, row.index, "key"));
+        let bpm_hidden = bpm_key.as_deref().is_some_and(super::plugin_dom::hidden)
+            || list_key
+                .as_deref()
+                .is_some_and(|lk| super::plugin_dom::hidden(&format!("{lk}:bpm-col")));
+        let key_hidden = key_key.as_deref().is_some_and(super::plugin_dom::hidden)
+            || list_key
+                .as_deref()
+                .is_some_and(|lk| super::plugin_dom::hidden(&format!("{lk}:key-col")));
+        if !bpm_hidden {
+            let bpm_ink = bpm_key
+                .as_deref()
+                .map(|k| {
+                    let look = super::plugin_dom::anchor_look(k);
+                    super::plugin_dom::look_text(k, look.as_deref(), text_color)
                 })
                 .unwrap_or(text_color);
             painter.text(
-                pos2(x + cols.bpm + 15.0, rect.center().y),
-                egui::Align2::CENTER_CENTER,
-                "-",
+                pos2(x, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                bpm_label(bpm),
                 theme::semibold(14.0),
-                key_ink,
+                bpm_ink,
             );
         }
-        if let Some(analysis) = keyed {
-            let code = analysis.camelot();
-            let (fill, ink) = camelot_colors(code);
-            let badge =
-                Rect::from_min_size(pos2(x + cols.bpm, rect.center().y - 10.0), vec2(30.0, 20.0));
-            painter.rect_filled(badge, CornerRadius::same(10), fill);
-            painter.text(
-                badge.center(),
-                egui::Align2::CENTER_CENTER,
-                code,
-                theme::semibold(12.0),
-                ink,
-            );
+        let keyed = analysis.filter(|analysis| analysis.camelot() != "-");
+        if !key_hidden {
+            if keyed.is_none() {
+                let key_ink = key_key
+                    .as_deref()
+                    .map(|k| {
+                        let look = super::plugin_dom::anchor_look(k);
+                        super::plugin_dom::look_text(k, look.as_deref(), text_color)
+                    })
+                    .unwrap_or(text_color);
+                painter.text(
+                    pos2(x + cols.bpm + 15.0, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    "-",
+                    theme::semibold(14.0),
+                    key_ink,
+                );
+            }
+            if let Some(analysis) = keyed {
+                let code = analysis.camelot();
+                let (fill, ink) = camelot_colors(code);
+                let badge = Rect::from_min_size(
+                    pos2(x + cols.bpm, rect.center().y - 10.0),
+                    vec2(30.0, 20.0),
+                );
+                painter.rect_filled(badge, CornerRadius::same(10), fill);
+                painter.text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    code,
+                    theme::semibold(12.0),
+                    ink,
+                );
+            }
         }
         if let Some(l) = list {
             let bpm_box = super::plugin_dom::rect(Rect::from_min_size(
@@ -4917,27 +4952,6 @@ pub fn card(
             egui::Align2::LEFT_TOP
         };
         let badge_room = card_marks_width(mark);
-        // The words as a plugin left them in the card's anchors (TIDAL's
-        // title link and subtitle), which hold the app's own.
-        let words = super::plugin_dom::card_text(card_key.as_deref(), title, subtitle);
-        let title_top = image_rect.bottom() + 11.0;
-        // A hidden title is laid out all the same: its box stays described.
-        let title_galley = ellipsized(
-            ui,
-            words.title.as_deref().unwrap_or(title),
-            title_font,
-            palette.text,
-            (width - badge_room).max(1.0),
-            1,
-        );
-        let title_pos = if circular {
-            pos2(rect.center().x - title_galley.size().x / 2.0, title_top)
-        } else {
-            match title_galley.job.halign {
-                Align::RIGHT => pos2(rect.right(), title_top),
-                _ => pos2(rect.left(), title_top),
-            }
-        };
         let card_idx = card_key
             .as_deref()
             .and_then(|k| k.strip_prefix("card:")?.parse::<usize>().ok());
@@ -4953,6 +4967,27 @@ pub fn card(
                 super::plugin_dom::look_text(&inner, inner_look.as_deref(), after_outer)
             })
             .unwrap_or(palette.text);
+        // The words as a plugin left them in the card's anchors (TIDAL's
+        // title link and subtitle), which hold the app's own.
+        let words = super::plugin_dom::card_text(card_key.as_deref(), title, subtitle);
+        let title_top = image_rect.bottom() + 11.0;
+        // A hidden title is laid out all the same: its box stays described.
+        let title_galley = ellipsized(
+            ui,
+            words.title.as_deref().unwrap_or(title),
+            title_font,
+            title_ink,
+            (width - badge_room).max(1.0),
+            1,
+        );
+        let title_pos = if circular {
+            pos2(rect.center().x - title_galley.size().x / 2.0, title_top)
+        } else {
+            match title_galley.job.halign {
+                Align::RIGHT => pos2(rect.right(), title_top),
+                _ => pos2(rect.left(), title_top),
+            }
+        };
         let title_rect = Rect::from_min_size(title_pos, title_galley.size());
         if words.title.is_some() {
             ui.painter().galley(title_pos, title_galley, title_ink);

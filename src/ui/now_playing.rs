@@ -510,10 +510,7 @@ fn header(
         );
     }
     let close_key = crate::luna::dom_anchors::keys::NP_CLOSE;
-    let close_ink = super::plugin_dom::anchor_look(close_key)
-        .as_ref()
-        .map(|l| super::plugin_dom::look_text(close_key, Some(l), GREY))
-        .unwrap_or(GREY);
+    let close_ink = header_icon_ink(close_key);
     let close = theme::icon_button(
         &mut ui,
         Icon::ChevronDown,
@@ -581,10 +578,7 @@ fn header(
         } else {
             (Icon::Expand, gettext(app.locale, "Full screen"))
         };
-        let expand_ink = super::plugin_dom::anchor_look(expand_key)
-            .as_ref()
-            .map(|l| super::plugin_dom::look_text(expand_key, Some(l), GREY))
-            .unwrap_or(GREY);
+        let expand_ink = header_icon_ink(expand_key);
         let expand = theme::icon_button(&mut ui, icon, 14.0, expand_ink, Color32::WHITE, &label);
         if expand.clicked() {
             app.actions.push(Action::SetLyricsFullscreen(!fullscreen));
@@ -699,6 +693,22 @@ fn header(
     }
 }
 
+/// Text/icon colour for a now-playing header icon button (`key` or `key:icon`).
+pub(super) fn header_icon_ink(key: &str) -> Color32 {
+    if !super::plugin_dom::on() {
+        return GREY;
+    }
+    let from_btn = super::plugin_dom::anchor_look(key)
+        .as_ref()
+        .map(|l| super::plugin_dom::look_text(key, Some(l), GREY))
+        .unwrap_or(GREY);
+    let icon_key = format!("{key}:icon");
+    super::plugin_dom::anchor_look(&icon_key)
+        .as_ref()
+        .map(|l| super::plugin_dom::look_text(&icon_key, Some(l), from_btn))
+        .unwrap_or(from_btn)
+}
+
 /// The name in a tab's `data-test=toggle-<name>`.
 fn tab_name(tab: NowPlayingTab) -> &'static str {
     match tab {
@@ -710,15 +720,16 @@ fn tab_name(tab: NowPlayingTab) -> &'static str {
 
 /// TIDAL's tab pill: 30 high, 14/20 w600; the open one white with black
 /// words, the others grey words on nothing.
-pub(super) fn pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+pub(super) fn pill_tab(
+    ui: &mut egui::Ui,
+    tab: NowPlayingTab,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
     let key = if super::plugin_dom::on() {
-        match label {
-            "Credits" => Some(crate::luna::dom_anchors::keys::now_playing_tab("credits")),
-            "Similar videos" => Some(crate::luna::dom_anchors::keys::now_playing_tab(
-                "similar-tracks",
-            )),
-            _ => None,
-        }
+        Some(crate::luna::dom_anchors::keys::now_playing_tab(tab_name(
+            tab,
+        )))
     } else {
         None
     };
@@ -764,15 +775,32 @@ fn pill_holding(
         response.hovered(),
         crate::motion::tidal::TAB,
     );
-    if chosen > 0.0 {
+    let fill = match key {
+        Some(key) if super::plugin_dom::on() => {
+            let look = super::plugin_dom::anchor_look(key);
+            let clears = look
+                .as_ref()
+                .is_some_and(|l| l.fill.is_some_and(|c| c.a() == 0))
+                || super::plugin_dom::clears_fill(key);
+            if clears {
+                Color32::TRANSPARENT
+            } else if let Some(c) = look.as_ref().and_then(|l| l.fill).filter(|c| c.a() > 0) {
+                c
+            } else if chosen > 0.0 {
+                super::plugin_dom::surface(key, Color32::WHITE.gamma_multiply(chosen))
+            } else {
+                super::plugin_dom::surface(key, Color32::TRANSPARENT)
+            }
+        }
+        _ if chosen > 0.0 => Color32::WHITE.gamma_multiply(chosen),
+        _ => Color32::TRANSPARENT,
+    };
+    if fill.a() > 0 {
         if let Some(key) = key {
             super::plugin_dom::claim_fill_of(key);
         }
-        ui.painter().rect_filled(
-            rect,
-            corners.unwrap_or(CornerRadius::same(15)),
-            Color32::WHITE.gamma_multiply(chosen),
-        );
+        ui.painter()
+            .rect_filled(rect, corners.unwrap_or(CornerRadius::same(15)), fill);
     }
     let default_text = crate::motion::blend(
         crate::motion::blend(GREY, Color32::WHITE, hover),
