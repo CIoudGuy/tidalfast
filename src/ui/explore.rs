@@ -697,10 +697,18 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            (out.shapes.len(), fills)
+            fn mesh_verts(shape: &egui::Shape) -> usize {
+                match shape {
+                    egui::Shape::Mesh(m) => m.vertices.len(),
+                    egui::Shape::Vec(v) => v.iter().map(mesh_verts).sum(),
+                    _ => 0,
+                }
+            }
+            let verts: usize = out.shapes.iter().map(|c| mesh_verts(&c.shape)).sum();
+            (out.shapes.len(), verts, fills)
         };
-        let (flat, fills) = draw(None);
-        let (shadowed, shadowed_fills) = draw(Some("0 2px 10px rgba(0, 0, 0, .6)"));
+        let (flat, flat_verts, fills) = draw(None);
+        let (shadowed, shadowed_verts, shadowed_fills) = draw(Some("0 2px 10px rgba(0, 0, 0, .6)"));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(
             fills,
@@ -708,7 +716,10 @@ mod tests {
             "the pill's and the link's fill, in the theme's corners"
         );
         assert_eq!(shadowed_fills.len(), 2, "each fill once");
-        assert!(shadowed > flat + 8, "two shadows: {flat} -> {shadowed}");
+        assert!(
+            shadowed >= flat + 2 && shadowed_verts > flat_verts + 200,
+            "two shadows: {flat} ({flat_verts}v) -> {shadowed} ({shadowed_verts}v)"
+        );
     }
 
     /// Explore's title is TIDAL 2.47.0's (captured): `div[data-test=

@@ -1542,8 +1542,29 @@ fn transport(
     // `._shuffleButton_ { transform: scale(.9) }`).
     let shuffle_button = plugin_dom::scaled(ui, keys::SHUFFLE, shuffle_slot, |ui| {
         if shuffle && drawn(0) {
-            ui.painter()
-                .circle_filled(shuffle_slot.center(), 16.0, Color32::from_white_alpha(26));
+            let active_fill = if plugin_dom::on() {
+                plugin_dom::fill(keys::SHUFFLE)
+            } else {
+                None
+            };
+            match active_fill {
+                Some(c) if c.a() == 0 => {}
+                Some(c) => {
+                    let r = plugin_dom::radius(keys::SHUFFLE).unwrap_or(16.0);
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(shuffle_slot.center(), Vec2::splat(32.0)),
+                        egui::CornerRadius::same(r.clamp(0.0, 16.0) as u8),
+                        c,
+                    );
+                }
+                None => {
+                    ui.painter().circle_filled(
+                        shuffle_slot.center(),
+                        16.0,
+                        Color32::from_white_alpha(26),
+                    );
+                }
+            }
         }
         let mut cell = centered(ui, shuffle_slot, 0);
         let button = theme::player_icon_button(
@@ -1695,8 +1716,29 @@ fn transport(
     plugin_dom::player_part(PlayerPart::Repeat, repeat_slot);
     let repeat_button = plugin_dom::scaled(ui, keys::REPEAT, repeat_slot, |ui| {
         if repeat != RepeatMode::Off && drawn(4) {
-            ui.painter()
-                .circle_filled(repeat_slot.center(), 16.0, Color32::from_white_alpha(26));
+            let active_fill = if plugin_dom::on() {
+                plugin_dom::fill(keys::REPEAT)
+            } else {
+                None
+            };
+            match active_fill {
+                Some(c) if c.a() == 0 => {}
+                Some(c) => {
+                    let r = plugin_dom::radius(keys::REPEAT).unwrap_or(16.0);
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(repeat_slot.center(), Vec2::splat(32.0)),
+                        egui::CornerRadius::same(r.clamp(0.0, 16.0) as u8),
+                        c,
+                    );
+                }
+                None => {
+                    ui.painter().circle_filled(
+                        repeat_slot.center(),
+                        16.0,
+                        Color32::from_white_alpha(26),
+                    );
+                }
+            }
         }
         let mut cell = centered(ui, repeat_slot, 4);
         theme::player_icon_button(
@@ -1823,6 +1865,13 @@ fn transport(
             }
             None => &palette,
         };
+        // A theme that clears `_range_` (`background-color: transparent`) and
+        // paints the visible rail on `_progressBarWrapper_` (Sugarcoat, Cotton
+        // Candy Nights) gets that wrapper fill as the slider rail.
+        let rail = plugin_dom::fill(keys::PROGRESS_RANGE)
+            .filter(|c| c.a() > 0)
+            .or_else(|| plugin_dom::fill(keys::PROGRESS_WRAPPER).filter(|c| c.a() > 0))
+            .or_else(|| plugin_dom::fill(keys::PROGRESS_RANGE));
         railed_slider(
             &mut slider_ui,
             palette,
@@ -1831,7 +1880,7 @@ fn transport(
             fraction,
             slider_width,
             None,
-            plugin_dom::fill(keys::PROGRESS_RANGE),
+            rail,
         )
     };
     match slider_event {
@@ -3814,7 +3863,15 @@ mod narrow_tests {
                 );
             }
             crate::ui::plugin_dom::test_overlay(Some(o));
+            fn mesh_verts(shape: &egui::Shape) -> usize {
+                match shape {
+                    egui::Shape::Mesh(m) => m.vertices.len(),
+                    egui::Shape::Vec(v) => v.iter().map(mesh_verts).sum(),
+                    _ => 0,
+                }
+            }
             let mut n = 0;
+            let mut verts = 0;
             for _ in 0..4 {
                 let mut output = ctx.run_ui(
                     egui::RawInput {
@@ -3825,24 +3882,28 @@ mod narrow_tests {
                 );
                 output.textures_delta.clear();
                 n = output.shapes.iter().map(|c| count(&c.shape)).sum();
+                verts = output.shapes.iter().map(|c| mesh_verts(&c.shape)).sum();
             }
             crate::ui::plugin_dom::test_overlay(None);
-            n
+            (n, verts)
         };
         let fill = || Style {
             background_color: Some("rgb(250, 200, 240)".into()),
             border_radius: Some("12px".into()),
             ..Style::default()
         };
-        let none = shapes(Style::default());
-        let flat = shapes(fill());
+        let (none, _) = shapes(Style::default());
+        let (flat, flat_verts) = shapes(fill());
         assert!(flat > none, "the cards' fills: {none} -> {flat}");
-        let shadowed = shapes(Style {
+        let (shadowed, shadowed_verts) = shapes(Style {
             box_shadow: Some("0 0 1em rgba(0, 0, 0, .4)".into()),
             ..fill()
         });
-        assert!(shadowed > flat + 4, "outer shadows: {flat} -> {shadowed}");
-        let gradient = shapes(Style {
+        assert!(
+            shadowed > flat && shadowed_verts > flat_verts + 100,
+            "outer shadows: {flat} ({flat_verts}v) -> {shadowed} ({shadowed_verts}v)"
+        );
+        let (gradient, _) = shapes(Style {
             background_image: Some(
                 "linear-gradient(90deg, rgb(250, 200, 240), rgb(150, 200, 255))".into(),
             ),

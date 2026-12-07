@@ -570,12 +570,11 @@ pub fn install_plugin_fonts(
         .get(&egui::FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    // A plugin family falls back to the system's symbol face before the
-    // app's, as Chromium does: DownloadManager's `⬇` in Segoe UI is Segoe UI
-    // Symbol's thin arrow, not the emoji face's boxed one.
-    let symbols: Option<[String; 4]> = (!extra.is_empty())
-        .then(crate::fonts::symbol_faces)
-        .flatten()
+    // Fall back to the system's symbol face before the monochrome emoji face,
+    // as Chromium does: `▶` and `⬇` in theme pseudo-elements or plugin labels
+    // render as crisp text symbols (Segoe UI Symbol), not NotoEmoji's boxed
+    // emoji squares.
+    let symbols: Option<[String; 4]> = crate::fonts::symbol_faces()
         .filter(|faces| {
             faces
                 .iter()
@@ -635,6 +634,32 @@ pub fn install_plugin_fonts(
     }
     use_hanken(&mut fonts);
     crate::fonts::apply(&mut fonts);
+    if let Some(ref sym) = symbols {
+        for (at, weight) in fastframe_fonts::Weight::ALL.iter().enumerate() {
+            if let Some(family) = fonts.families.get_mut(&weight.family()) {
+                let key = &sym[at];
+                if !family.contains(key) {
+                    if let Some(emoji_at) = family.iter().position(|k| k == "noto_emoji") {
+                        family.insert(emoji_at, key.clone());
+                    } else {
+                        family.push(key.clone());
+                    }
+                }
+            }
+        }
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            if let Some(family) = fonts.families.get_mut(&fam) {
+                let key = &sym[0];
+                if !family.contains(key) {
+                    if let Some(emoji_at) = family.iter().position(|k| k == "noto_emoji") {
+                        family.insert(emoji_at, key.clone());
+                    } else {
+                        family.push(key.clone());
+                    }
+                }
+            }
+        }
+    }
     text_rendering().apply_to(&mut fonts);
     let named: Vec<String> = extra
         .iter()
@@ -1771,8 +1796,10 @@ mod tests {
         output.textures_delta.clear();
     }
 
-    /// The monochrome emoji face comes right after Hanken at every weight
-    /// and in the monospace family, ahead of egui's own emoji pair.
+    /// The monochrome emoji face follows Hanken (and the system's symbol face
+    /// when present, so text symbols like `▶` and `⬇` stay crisp symbols
+    /// instead of boxed emoji) at every weight and in monospace, ahead of
+    /// egui's own emoji pair.
     #[test]
     fn the_emoji_face_follows_hanken_everywhere() {
         let ctx = egui::Context::default();
@@ -1781,14 +1808,27 @@ mod tests {
             .textures_delta
             .clear();
         let fonts = ctx.fonts(|fonts| fonts.definitions().clone());
+        let after_symbols = |family: &[String]| -> usize {
+            if family
+                .get(1)
+                .is_some_and(|k| k.starts_with("luna-symbols:"))
+            {
+                2
+            } else {
+                1
+            }
+        };
         for weight in fastframe_fonts::Weight::ALL {
             let family = &fonts.families[&weight.family()];
-            assert_eq!(family[..2], [weight.name(), "noto_emoji"], "{weight:?}");
+            assert_eq!(family[0], weight.name(), "{weight:?}");
+            assert_eq!(
+                family[after_symbols(family)],
+                "noto_emoji",
+                "{weight:?}: {family:?}"
+            );
         }
-        assert_eq!(
-            fonts.families[&egui::FontFamily::Monospace][1],
-            "noto_emoji"
-        );
+        let mono = &fonts.families[&egui::FontFamily::Monospace];
+        assert_eq!(mono[after_symbols(mono)], "noto_emoji", "{mono:?}");
     }
 
     /// A plugin's family falls back to the system's symbol face before the

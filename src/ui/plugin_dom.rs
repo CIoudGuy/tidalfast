@@ -2220,7 +2220,16 @@ pub(crate) fn outer_shadow_shape_f32(
     if depth <= 0.0 {
         return egui::Shape::Vec(rings);
     }
-    let outline = outline_with_ways_out_f32(r, corner);
+    let outline = if blur <= 0.0 && corner.iter().all(|&c| c <= 0.0) {
+        vec![
+            (r.left_top(), egui::vec2(-1.0, -1.0)),
+            (r.right_top(), egui::vec2(1.0, -1.0)),
+            (r.right_bottom(), egui::vec2(1.0, 1.0)),
+            (r.left_bottom(), egui::vec2(-1.0, 1.0)),
+        ]
+    } else {
+        outline_with_ways_out_f32(r, corner)
+    };
     if outline.len() < 3 {
         return egui::Shape::Vec(rings);
     }
@@ -10773,6 +10782,7 @@ fn radial_extent(
 
 /// A `radial-gradient()` layer of a box's background, painted in `r`
 /// (inside `corners`) as CSS paints it; `None` for any other layer.
+#[cfg(test)]
 pub(crate) fn radial_box_mesh(
     layer: &str,
     r: Rect,
@@ -10839,9 +10849,7 @@ fn resolve_radial_for_rect(
             continue;
         };
         let words = super::plugin_slots::css::words(stop);
-        let pos_of = |tok: &str| {
-            css::length(tok, font, ref_len, viewport).map(|px| px / ref_len)
-        };
+        let pos_of = |tok: &str| css::length(tok, font, ref_len, viewport).map(|px| px / ref_len);
         let mut positions: Vec<f32> = Vec::new();
         for tok in words.iter().skip(1) {
             if let Some(p) = pos_of(tok) {
@@ -11031,10 +11039,9 @@ pub(crate) fn parse_conic(layer: &str) -> Option<ConicGradient> {
     let trimmed = layer.trim();
     let (repeating, inner) = if let Some(inner) = css::func_ci(trimmed, "conic-gradient") {
         (false, inner)
-    } else if let Some(inner) = css::func_ci(trimmed, "repeating-conic-gradient") {
-        (true, inner)
     } else {
-        return None;
+        let inner = css::func_ci(trimmed, "repeating-conic-gradient")?;
+        (true, inner)
     };
     let parts = css::split_top(inner, ',');
     let (head, raw_stops) = match parts.first() {
@@ -17411,6 +17418,213 @@ mod tests {
             "expected round outer glow radius ~10.75, got {max_dist}"
         );
         // No vertex should protrude to square corner distance 10.75 * sqrt(2) ~= 15.2!
-        assert!(max_dist < 11.2, "shadow corners must be circular, not square: {max_dist}");
+        assert!(
+            max_dist < 11.2,
+            "shadow corners must be circular, not square: {max_dist}"
+        );
+    }
+
+    #[test]
+    fn sibling_movers_never_double_transform_shapes_shifted_into_sibling_rect() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        test_clear_underlay();
+        let data_rect = Rect::from_min_size(egui::pos2(40.0, 200.0), egui::vec2(400.0, 140.0));
+        let bio_rect = Rect::from_min_size(egui::pos2(40.0, 290.0), egui::vec2(300.0, 40.0));
+        let ctrl_rect = Rect::from_min_size(egui::pos2(40.0, 360.0), egui::vec2(120.0, 48.0));
+
+        let mut overlay = DomOverlay {
+            version: 116,
+            ..DomOverlay::default()
+        };
+        for (key, dy) in [("sib-data", "-80px"), ("sib-ctrl", "-80px")] {
+            overlay.hosts.insert(
+                key.into(),
+                HostOverride {
+                    style: Style {
+                        transform: Some(format!("translateY({dy})")),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+        }
+        test_overlay(Some(overlay));
+        let to_arr = |r: Rect| [r.min.x, r.min.y, r.width(), r.height()];
+        let tree = std::sync::Arc::new(HostTree {
+            nodes: vec![
+                HostNode {
+                    key: "sib-hdr".into(),
+                    tag: "div".into(),
+                    rect: Some([0.0, 0.0, 600.0, 500.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "sib-data".into(),
+                    parent: Some("sib-hdr".into()),
+                    tag: "div".into(),
+                    rect: Some(to_arr(data_rect)),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "sib-bio".into(),
+                    parent: Some("sib-data".into()),
+                    tag: "div".into(),
+                    rect: Some(to_arr(bio_rect)),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "sib-ctrl".into(),
+                    parent: Some("sib-hdr".into()),
+                    tag: "div".into(),
+                    rect: Some(to_arr(ctrl_rect)),
+                    ..HostNode::default()
+                },
+            ],
+            ..HostTree::default()
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.painter()
+                .rect_filled(bio_rect, 0.0, Color32::from_rgb(20, 200, 80));
+            ui.painter()
+                .rect_filled(ctrl_rect, 0.0, Color32::from_rgb(220, 40, 40));
+            test_part_painted(ui, "sib-hdr");
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out.textures_delta.clear();
+
+        // Both moved up by exactly 80px: bio at y=210..250, ctrl at y=280..328 (no overlap!).
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(60.0, 225.0), Color32::BLACK),
+            Color32::from_rgb(20, 200, 80),
+            "bio should move once by -80px"
+        );
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(60.0, 300.0), Color32::BLACK),
+            Color32::from_rgb(220, 40, 40),
+            "ctrl should move once by -80px (not twice onto bio!)"
+        );
+        assert_ne!(
+            test_colour_at(&out.shapes, egui::pos2(60.0, 225.0), Color32::BLACK),
+            Color32::from_rgb(220, 40, 40),
+            "ctrl must not double-shift onto bio"
+        );
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn left_50_percent_cancels_translate_minus_50_percent_x_in_box_transform() {
+        use crate::luna::dom::{HostOverride, Style};
+        let mut overlay = DomOverlay {
+            version: 117,
+            ..DomOverlay::default()
+        };
+        overlay.hosts.insert(
+            "centered-bg".into(),
+            HostOverride {
+                style: Style {
+                    left: Some("50%".into()),
+                    transform: Some("translateY(14px) translate(-50%)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(overlay));
+        let ctx = egui::Context::default();
+        let r = Rect::from_min_size(egui::pos2(240.0, 0.0), egui::vec2(1200.0, 480.0));
+        let t = box_transform(&ctx, "centered-bg", r).expect("vertical shift remains");
+        assert!(
+            t.translation.x.abs() < 0.5,
+            "x centering cancelled: {:?}",
+            t.translation
+        );
+        assert!(
+            (t.translation.y - 14.0).abs() < 0.5,
+            "y shift preserved: {:?}",
+            t.translation
+        );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn offscreen_main_and_shelf_boxes_are_skipped_by_underlay() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        test_clear_underlay();
+        let main_rect = [240.0, 56.0, 1000.0, 600.0];
+        let shelf_rect = [288.0, 200.0, 900.0, 240.0];
+        let off_bottom = [300.0, 720.0, 120.0, 120.0];
+        let off_right = [1250.0, 210.0, 180.0, 200.0];
+
+        let mut overlay = DomOverlay {
+            version: 118,
+            ..DomOverlay::default()
+        };
+        for key in ["off-bottom-card", "off-right-card"] {
+            overlay.hosts.insert(
+                key.into(),
+                HostOverride {
+                    style: Style {
+                        background_color: Some("rgb(0, 120, 255)".into()),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+        }
+        test_overlay(Some(overlay));
+        let tree = std::sync::Arc::new(HostTree {
+            nodes: vec![
+                HostNode {
+                    key: dom_anchors::keys::MAIN.into(),
+                    tag: "main".into(),
+                    rect: Some(main_rect),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "shelf:0".into(),
+                    parent: Some(dom_anchors::keys::MAIN.into()),
+                    tag: "div".into(),
+                    rect: Some(shelf_rect),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "off-bottom-card".into(),
+                    parent: Some(dom_anchors::keys::MAIN.into()),
+                    tag: "div".into(),
+                    rect: Some(off_bottom),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "off-right-card".into(),
+                    parent: Some("shelf:0".into()),
+                    tag: "div".into(),
+                    rect: Some(off_right),
+                    ..HostNode::default()
+                },
+            ],
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out.textures_delta.clear();
+        assert_ne!(
+            test_colour_at(&out.shapes, egui::pos2(350.0, 760.0), Color32::BLACK),
+            Color32::from_rgb(0, 120, 255),
+            "scrolled-out card below main must not paint over footer"
+        );
+        assert_ne!(
+            test_colour_at(&out.shapes, egui::pos2(1300.0, 280.0), Color32::BLACK),
+            Color32::from_rgb(0, 120, 255),
+            "off-right shelf card must not paint past shelf viewport"
+        );
+        test_clear_underlay();
+        test_overlay(None);
     }
 }

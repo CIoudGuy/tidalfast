@@ -4563,17 +4563,28 @@ fn grid_tracks(template: &str, room: f32, font: f32, viewport: [f32; 2]) -> Opti
 /// as tall as its tallest item; `align` places the others in it by their
 /// heights last frame (`align-items`: the start unless it says `center`
 /// or `end`).
-fn draw_grid(
-    ui: &mut egui::Ui,
-    items: &[&VNode],
-    tracks: &[Track],
+struct GridSpec<'a> {
+    tracks: &'a [Track],
     gaps: [f32; 2],
     align: Align,
     justify: Align,
     definite_height: Option<f32>,
+}
+
+fn draw_grid(
+    ui: &mut egui::Ui,
+    items: &[&VNode],
+    spec: GridSpec<'_>,
     inherit: Inherit,
     cx: &Cx,
 ) -> bool {
+    let GridSpec {
+        tracks,
+        gaps,
+        align,
+        justify,
+        definite_height,
+    } = spec;
     let width_id = |c: &VNode| egui::Id::new(("luna-grid-w", c.id));
     let height_id = |c: &VNode| egui::Id::new(("luna-grid-h", c.id));
     let n = tracks.len().max(1);
@@ -4628,38 +4639,59 @@ fn draw_grid(
                             let prev_shrink = SHRINK.with(|s| s.get());
                             let prev_fit = FIT_ITEM.with(|s| s.get());
                             let prev_col = IN_COLUMN.with(|s| s.get());
-                            let content_rect = Rect::from_min_size(
-                                ui.cursor().min + vec2(skip_x, skip_y),
-                                vec2((*w - skip_x).max(1.0), (cell_h - skip_y).max(1.0)),
-                            );
-                            let mut cell = ui.new_child(
-                                UiBuilder::new()
-                                    .max_rect(content_rect)
-                                    .layout(Layout::top_down(Align::Min)),
-                            );
-                            cell.spacing_mut().item_spacing.y = 0.0;
-                            if auto {
-                                cell.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                                IN_COLUMN.with(|s| s.set(false));
-                            } else if justify != Align::Min {
-                                SHRINK.with(|s| s.set(true));
-                                FIT_ITEM.with(|s| s.set(true));
-                                IN_COLUMN.with(|s| s.set(false));
+                            let used = if justify == Align::Min {
+                                if skip_y > 0.0 {
+                                    ui.add_space(skip_y);
+                                }
+                                if auto {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                    IN_COLUMN.with(|s| s.set(false));
+                                } else {
+                                    ui.set_width(*w);
+                                    IN_COLUMN.with(|s| s.set(true));
+                                }
+                                let r = ui.scope(|ui| draw(ui, child, inherit, cx));
+                                drawn |= r.inner;
+                                r.response.rect.size()
                             } else {
-                                cell.set_width(*w);
-                                IN_COLUMN.with(|s| s.set(true));
-                            }
-                            let r = cell.scope(|ui| draw(ui, child, inherit, cx));
+                                let origin = ui.cursor().min;
+                                let content_rect = Rect::from_min_size(
+                                    origin + vec2(skip_x, skip_y),
+                                    vec2((*w - skip_x).max(1.0), (cell_h - skip_y).max(1.0)),
+                                );
+                                let mut cell = ui.new_child(
+                                    UiBuilder::new()
+                                        .max_rect(content_rect)
+                                        .layout(Layout::top_down(Align::Min)),
+                                );
+                                cell.spacing_mut().item_spacing.y = 0.0;
+                                if auto {
+                                    cell.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                    IN_COLUMN.with(|s| s.set(false));
+                                } else {
+                                    SHRINK.with(|s| s.set(true));
+                                    FIT_ITEM.with(|s| s.set(true));
+                                    IN_COLUMN.with(|s| s.set(false));
+                                }
+                                let r = cell.scope(|ui| draw(ui, child, inherit, cx));
+                                drawn |= r.inner;
+                                let used = r.response.rect.size();
+                                let claim_w = if auto { used.x + skip_x } else { *w };
+                                let claim_h = (skip_y + used.y).max(row_h);
+                                ui.expand_to_include_rect(Rect::from_min_size(
+                                    origin,
+                                    vec2(claim_w, claim_h),
+                                ));
+                                used
+                            };
                             SHRINK.with(|s| s.set(prev_shrink));
                             FIT_ITEM.with(|s| s.set(prev_fit));
                             IN_COLUMN.with(|s| s.set(prev_col));
-                            drawn |= r.inner;
-                            let used = r.response.rect.size();
-                            if auto || justify != Align::Min {
-                                if own_w.is_none_or(|l| (l - used.x).abs() > 0.5) {
-                                    ui.data_mut(|d| d.insert_temp(width_id(child), used.x));
-                                    plugin_dom::request_frame(ui.ctx());
-                                }
+                            if (auto || justify != Align::Min)
+                                && own_w.is_none_or(|l| (l - used.x).abs() > 0.5)
+                            {
+                                ui.data_mut(|d| d.insert_temp(width_id(child), used.x));
+                                plugin_dom::request_frame(ui.ctx());
                             }
                             if own.is_none_or(|l| (l - used.y).abs() > 0.5) {
                                 ui.data_mut(|d| d.insert_temp(height_id(child), used.y));
@@ -6569,11 +6601,13 @@ fn draw_box(
                             drawn |= draw_grid(
                                 ui,
                                 &flow,
-                                tracks,
-                                grid_gaps,
-                                align,
-                                grid_justify,
-                                definite,
+                                GridSpec {
+                                    tracks,
+                                    gaps: grid_gaps,
+                                    align,
+                                    justify: grid_justify,
+                                    definite_height: definite,
+                                },
                                 inherit,
                                 cx,
                             );
@@ -9431,6 +9465,11 @@ mod tests {
                             *found |= r.stroke.width > 0.0
                                 && r.stroke.color.a() > 0
                                 && r.rect.contains_rect(card.expand(1.0));
+                        }
+                        egui::Shape::Mesh(m) => {
+                            let bounds = m.calc_bounds();
+                            *found |= m.vertices.iter().any(|v| v.color.a() > 0)
+                                && bounds.contains_rect(card.expand(1.0));
                         }
                         _ => {}
                     }
@@ -14141,11 +14180,17 @@ mod tests {
     fn sanitize_svg_transforms_normalizes_css_units_and_1d_shorthands() {
         let raw = r#"<svg viewBox="0 0 24 24"><path transform="rotate(180deg) translateX(4px) scaleY(-1)" d="M0 0"/></svg>"#;
         let fixed = sanitize_svg_transforms(raw);
-        assert!(fixed.contains(r#"transform="rotate(180) translate(4 0) scale(1 -1)""#), "{fixed}");
+        assert!(
+            fixed.contains(r#"transform="rotate(180) translate(4 0) scale(1 -1)""#),
+            "{fixed}"
+        );
         let turns = r#"<svg><g transform="rotate(0.5turn, 12px, 12px)"/></svg>"#;
         assert!(sanitize_svg_transforms(turns).contains(r#"transform="rotate(180 12 12)""#));
         let plain = r#"<svg><path d="M0 0"/></svg>"#;
-        assert!(matches!(sanitize_svg_transforms(plain), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(
+            sanitize_svg_transforms(plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -14269,16 +14314,31 @@ mod tests {
         let mut ys: Vec<f32> = m.vertices.iter().map(|v| v.pos.y).collect();
         xs.sort_by(f32::total_cmp);
         ys.sort_by(f32::total_cmp);
-        let center = egui::pos2((xs[0] + xs[xs.len() - 1]) * 0.5, (ys[0] + ys[ys.len() - 1]) * 0.5);
+        let center = egui::pos2(
+            (xs[0] + xs[xs.len() - 1]) * 0.5,
+            (ys[0] + ys[ys.len() - 1]) * 0.5,
+        );
         // Center of the hollow ring must have ZERO opaque vertices (radius < 8px).
         let center_opaque = m
             .vertices
             .iter()
             .any(|v| (v.pos - center).length() < 8.0 && v.color.a() > 0);
-        assert!(!center_opaque, "center of radial-masked conic ring must stay hollow");
+        assert!(
+            !center_opaque,
+            "center of radial-masked conic ring must stay hollow"
+        );
         // Outer ring must contain multiple distinct rainbow hues (both cyan and magenta).
-        let has_cyan = m.vertices.iter().any(|v| v.color.a() > 200 && v.color.g() > 200 && v.color.r() < 120);
-        let has_magenta = m.vertices.iter().any(|v| v.color.a() > 200 && v.color.r() > 200 && v.color.g() < 120);
-        assert!(has_cyan && has_magenta, "expected multi-hue conic gradient stops");
+        let has_cyan = m
+            .vertices
+            .iter()
+            .any(|v| v.color.a() > 200 && v.color.g() > 200 && v.color.r() < 120);
+        let has_magenta = m
+            .vertices
+            .iter()
+            .any(|v| v.color.a() > 200 && v.color.r() > 200 && v.color.g() < 120);
+        assert!(
+            has_cyan && has_magenta,
+            "expected multi-hue conic gradient stops"
+        );
     }
 }

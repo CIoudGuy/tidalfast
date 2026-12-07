@@ -1089,6 +1089,14 @@ pub(super) fn flush(ctx: &egui::Context) {
         // cleanly inside parent borders).
         let mut eff_outer: Vec<Option<Rect>> = vec![None; tree.nodes.len()];
         let mut eff_content: Vec<Option<Rect>> = vec![None; tree.nodes.len()];
+        // Nearest enclosing horizontal shelf viewport rect per node (so cards
+        // scrolled past a shelf's right edge are never painted unclipped).
+        let mut shelf_clip: Vec<Option<Rect>> = vec![None; tree.nodes.len()];
+        let main_node = pos.get(keys::MAIN).copied();
+        let main_clip: Option<Rect> = main_node
+            .and_then(|m| tree.nodes[m].rect)
+            .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])))
+            .filter(|r| r.is_positive());
         // By layer, in the order the layers come up.
         let mut boxes: Layered = Vec::new();
         // The elements a theme transforms, innermost first.
@@ -1117,6 +1125,12 @@ pub(super) fn flush(ctx: &egui::Context) {
             let own = node
                 .rect
                 .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
+            shelf_clip[i] = if node.key.starts_with("shelf:") {
+                own.filter(|r| r.is_positive())
+                    .or_else(|| parent_idx.and_then(|p| shelf_clip[p]))
+            } else {
+                parent_idx.and_then(|p| shelf_clip[p])
+            };
             let (layer, at) = scope[i].unwrap_or((LayerId::background(), 0));
             let slot_of = |boxes: &mut Layered| match boxes.iter().position(|(l, _, _)| *l == layer)
             {
@@ -1346,7 +1360,6 @@ pub(super) fn flush(ctx: &egui::Context) {
                 over_img[i] = true;
             }
         }
-        let main_node = pos.get(keys::MAIN).copied();
         let shell_floor: Vec<(LayerId, usize)> = parts
             .iter()
             .filter_map(|(key, layer, at)| {
@@ -1369,10 +1382,23 @@ pub(super) fn flush(ctx: &egui::Context) {
             over_img,
             shell_floor,
             main_node,
+            main_clip,
+            shelf_clip,
         ))
     });
-    let Some((mut boxes, movers, filters, inked, icons, drawn, over_img, shell_floor, main_node)) =
-        boxes
+    let Some((
+        mut boxes,
+        movers,
+        filters,
+        inked,
+        icons,
+        drawn,
+        over_img,
+        shell_floor,
+        main_node,
+        main_clip,
+        shelf_clip,
+    )) = boxes
     else {
         return;
     };
@@ -1403,7 +1429,16 @@ pub(super) fn flush(ctx: &egui::Context) {
             (layer, key, r, node, around, shift, margin)
         })
         .collect();
-    let placed = paint_boxes(ctx, boxes, &drawn, &over_img, &shell_floor, main_node);
+    let placed = paint_boxes(
+        ctx,
+        boxes,
+        &drawn,
+        &over_img,
+        &shell_floor,
+        main_node,
+        main_clip,
+        &shelf_clip,
+    );
     // The icons a theme colours and no part reads.
     for (layer, r, icon, filled) in icons {
         let Some(colour) = quiet(|| super::icon_fill(&icon, &filled)).filter(|c| c.a() > 0) else {
@@ -1603,20 +1638,40 @@ pub(super) fn flush(ctx: &egui::Context) {
                 .collect();
             ctx.graphics_mut(|g| {
                 let list = g.entry(layer);
-                let mut shape_bounds: Vec<Rect> = list
+                // Snapshot pre-transform bounds and clip rects once before any
+                // mover mutates shapes. Ownership (`around.contains_rect` and
+                // `drawn.mine`) is always evaluated against pre-transform
+                // coordinates so sibling movers never steal or double-transform
+                // shapes that an earlier sibling shifted into their rect, while
+                // ancestor movers still compose cleanly onto descendant shapes.
+                let orig_bounds: Vec<Rect> = list
                     .all_entries()
                     .map(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect))
                     .collect();
-                let mut sbands = YBands::from_y_ranges(
-                    shape_bounds.iter().map(|b| (b.min.y, b.max.y)),
-                    shape_bounds.len(),
+                let orig_clips: Vec<Rect> = list.all_entries().map(|c| c.clip_rect).collect();
+                let orig_placed_own: Vec<Option<Rect>> = layer_placed
+                    .iter()
+                    .map(|&pi| {
+                        let p = &placed[pi];
+                        let c = list.all_entries().nth(p.idx)?;
+                        let egui::Shape::Vec(all) = &c.shape else {
+                            return None;
+                        };
+                        all.get(p.own)
+                            .map(|s| s.visual_bounding_rect().intersect(c.clip_rect))
+                    })
+                    .collect();
+                let sbands = YBands::from_y_ranges(
+                    orig_bounds.iter().map(|b| (b.min.y, b.max.y)),
+                    orig_bounds.len(),
                 );
-                let mut seen_stamp = vec![0usize; shape_bounds.len()];
+                let mut seen_stamp = vec![0usize; orig_bounds.len()];
                 let mut stamp = 0usize;
                 for (node, around, t, boxed) in layer_movers {
                     if node >= drawn.real {
                         continue;
                     }
+                    let in_main = main_node.is_some_and(|m| node != m && drawn.within(node, m));
                     stamp += 1;
                     let mut whole: Vec<usize> = Vec::new();
                     type Parts = Vec<(usize, Vec<(usize, TSTransform)>, bool)>;
@@ -1628,21 +1683,11 @@ pub(super) fn flush(ctx: &egui::Context) {
                             && around.expand(2.0).contains_rect(b)
                             && drawn.mine(layer, i, b, node)
                     };
-                    for &pi in &layer_placed {
+                    for (&pi, own_b) in layer_placed.iter().zip(&orig_placed_own) {
                         let p = &placed[pi];
                         let i = p.idx;
-                        let Some(c) = list.all_entries().nth(i) else {
-                            continue;
-                        };
-                        let egui::Shape::Vec(all) = &c.shape else {
-                            continue;
-                        };
-                        let clip = c.clip_rect;
                         let mut moves = Vec::new();
-                        let own = all.get(p.own).is_some_and(|s| {
-                            let sb = s.visual_bounding_rect().intersect(clip);
-                            mine(i, sb)
-                        });
+                        let own = own_b.is_some_and(|sb| mine(i, sb));
                         if own {
                             moves.push((p.own, t));
                         }
@@ -1661,7 +1706,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                         }
                     }
                     if max_b.saturating_sub(min_b) > 16 || sbands.bands.is_empty() {
-                        for (i, &b) in shape_bounds.iter().enumerate() {
+                        for (i, &b) in orig_bounds.iter().enumerate() {
                             if !placed_map.contains_key(&(layer, i)) && mine(i, b) {
                                 whole.push(i);
                             }
@@ -1673,33 +1718,25 @@ pub(super) fn flush(ctx: &egui::Context) {
                                     continue;
                                 }
                                 seen_stamp[i] = stamp;
-                                if !placed_map.contains_key(&(layer, i)) && mine(i, shape_bounds[i])
+                                if !placed_map.contains_key(&(layer, i)) && mine(i, orig_bounds[i])
                                 {
                                     whole.push(i);
                                 }
                             }
                         }
                     }
-                    let reindex_bands = |sbands: &mut YBands, i: usize, nb: Rect| {
-                        if nb.is_positive() && !sbands.bands.is_empty() {
-                            let lo = sbands.idx(nb.min.y);
-                            let hi = sbands.idx(nb.max.y);
-                            for band in &mut sbands.bands[lo..=hi] {
-                                if !band.contains(&i) {
-                                    band.push(i);
-                                }
-                            }
-                        }
+                    let clamp_clip = |clip: Rect| match (in_main, main_clip) {
+                        (true, Some(mc)) => clip.intersect(mc),
+                        _ => clip,
                     };
                     for &i in &whole {
                         list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
                             c.shape.transform(t);
-                            if around.expand(2.0).contains_rect(c.clip_rect) {
-                                c.clip_rect = t.mul_rect(c.clip_rect);
+                            if around.expand(2.0).contains_rect(orig_clips[i]) {
+                                c.clip_rect = clamp_clip(t.mul_rect(c.clip_rect));
+                            } else if in_main && let Some(mc) = main_clip {
+                                c.clip_rect = c.clip_rect.intersect(mc);
                             }
-                            let nb = c.shape.visual_bounding_rect().intersect(c.clip_rect);
-                            shape_bounds[i] = nb;
-                            reindex_bands(&mut sbands, i, nb);
                         });
                     }
                     for (i, moves, own) in parts {
@@ -1711,12 +1748,11 @@ pub(super) fn flush(ctx: &egui::Context) {
                                     }
                                 }
                             }
-                            if own && around.expand(2.0).contains_rect(c.clip_rect) {
-                                c.clip_rect = t.mul_rect(c.clip_rect);
+                            if own && around.expand(2.0).contains_rect(orig_clips[i]) {
+                                c.clip_rect = clamp_clip(t.mul_rect(c.clip_rect));
+                            } else if in_main && let Some(mc) = main_clip {
+                                c.clip_rect = c.clip_rect.intersect(mc);
                             }
-                            let nb = c.shape.visual_bounding_rect().intersect(c.clip_rect);
-                            shape_bounds[i] = nb;
-                            reindex_bands(&mut sbands, i, nb);
                         });
                     }
                 }
@@ -1726,6 +1762,7 @@ pub(super) fn flush(ctx: &egui::Context) {
 }
 
 /// The hidden elements' content out, the unclaimed boxes in.
+#[allow(clippy::too_many_arguments)]
 fn paint_boxes(
     ctx: &egui::Context,
     boxes: Layered,
@@ -1733,6 +1770,8 @@ fn paint_boxes(
     over_img: &[bool],
     shell_floor: &[(LayerId, usize)],
     main_node: Option<usize>,
+    main_clip: Option<Rect>,
+    shelf_clip: &[Option<Rect>],
 ) -> Vec<Placed> {
     let mut placed = Vec::new();
     let content_rect = ctx.content_rect();
@@ -1819,6 +1858,32 @@ fn paint_boxes(
             })
             .clamp(0.0, 1.0);
             if opacity < 0.004 {
+                continue;
+            }
+            let real_node = if node < drawn.real {
+                node
+            } else {
+                drawn.up.get(node).copied().flatten().unwrap_or(node)
+            };
+            let in_main = main_node.is_some_and(|m| {
+                real_node < drawn.real && real_node != m && drawn.within(real_node, m)
+            });
+            let clip_limit = if in_main {
+                match (main_clip, shelf_clip.get(real_node).copied().flatten()) {
+                    (Some(mc), Some(sc)) => Some(Rect::from_x_y_ranges(
+                        mc.x_range().intersection(sc.x_range()),
+                        mc.y_range(),
+                    )),
+                    (Some(mc), None) => Some(mc),
+                    (None, Some(sc)) => Some(sc),
+                    (None, None) => None,
+                }
+            } else {
+                None
+            };
+            if let Some(lim) = clip_limit
+                && !r.intersects(lim)
+            {
                 continue;
             }
             PAINTING.with(|p| p.set(true));
@@ -1989,8 +2054,27 @@ fn paint_boxes(
                 let unclipped = |i: usize| {
                     !visible_r.is_positive() || clips[i].expand(2.0).contains_rect(visible_r)
                 };
-                let in_main = main_node
-                    .is_some_and(|m| node < drawn.real && node != m && drawn.within(node, m));
+                let real_node = if node < drawn.real {
+                    node
+                } else {
+                    drawn.up.get(node).copied().flatten().unwrap_or(node)
+                };
+                let in_main = main_node.is_some_and(|m| {
+                    real_node < drawn.real && real_node != m && drawn.within(real_node, m)
+                });
+                let fallback_clip = if in_main {
+                    match (main_clip, shelf_clip.get(real_node).copied().flatten()) {
+                        (Some(mc), Some(sc)) => Rect::from_x_y_ranges(
+                            mc.x_range().intersection(sc.x_range()),
+                            mc.y_range(),
+                        ),
+                        (Some(mc), None) => mc,
+                        (None, Some(sc)) => sc,
+                        (None, None) => Rect::EVERYTHING,
+                    }
+                } else {
+                    Rect::EVERYTHING
+                };
                 let shell_bg = |i: usize| {
                     in_main && i < floor_at && !is_words[i] && !pics[i] && round(bounds[i], mr)
                 };
@@ -2034,8 +2118,8 @@ fn paint_boxes(
                         .find(|&i| round(bounds[i], mr))
                     {
                         after_under.entry(i).or_default().push((node, under));
-                    } else {
-                        list.extend(Rect::EVERYTHING, under);
+                    } else if fallback_clip.is_positive() {
+                        list.extend(fallback_clip, under);
                     }
                 }
                 if !border.is_empty() {
@@ -2069,8 +2153,8 @@ fn paint_boxes(
                         .find(|&i| unclipped(i) && round(bounds[i], mr))
                     {
                         after_border.entry(i).or_default().push((node, border));
-                    } else {
-                        list.extend(Rect::EVERYTHING, border);
+                    } else if fallback_clip.is_positive() {
+                        list.extend(fallback_clip, border);
                     }
                 }
             }

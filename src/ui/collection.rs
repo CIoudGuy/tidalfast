@@ -8011,14 +8011,25 @@ mod tests {
                 .iter()
                 .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if blue(r.fill)))
                 .count();
-            (out.shapes.len(), fills)
+            fn mesh_verts(shape: &egui::Shape) -> usize {
+                match shape {
+                    egui::Shape::Mesh(m) => m.vertices.len(),
+                    egui::Shape::Vec(v) => v.iter().map(mesh_verts).sum(),
+                    _ => 0,
+                }
+            }
+            let verts: usize = out.shapes.iter().map(|c| mesh_verts(&c.shape)).sum();
+            (out.shapes.len(), verts, fills)
         };
-        let (flat, fills) = shapes(None);
+        let (flat, flat_verts, fills) = shapes(None);
         assert_eq!(fills, 1, "the theme's fill");
-        let (shadowed, fills) = shapes(Some("0 4px 1em rgba(0, 0, 0, .5)"));
+        let (shadowed, shadowed_verts, fills) = shapes(Some("0 4px 1em rgba(0, 0, 0, .5)"));
         assert_eq!(fills, 1, "the theme's fill, once");
-        assert!(shadowed > flat + 4, "outer shadow: {flat} -> {shadowed}");
-        let (glowing, _) = shapes(Some("inset 0 0 8px rgb(255, 255, 255)"));
+        assert!(
+            shadowed > flat && shadowed_verts > flat_verts + 100,
+            "outer shadow: {flat} ({flat_verts}v) -> {shadowed} ({shadowed_verts}v)"
+        );
+        let (glowing, _, _) = shapes(Some("inset 0 0 8px rgb(255, 255, 255)"));
         assert!(glowing > flat + 3, "inset glow: {flat} -> {glowing}");
     }
 }

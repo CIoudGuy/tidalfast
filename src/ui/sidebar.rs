@@ -4623,14 +4623,25 @@ mod nav_label_tests {
                 .iter()
                 .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if pink(r.fill)))
                 .count();
-            (out.shapes.len(), fills)
+            fn mesh_verts(shape: &egui::Shape) -> usize {
+                match shape {
+                    egui::Shape::Mesh(m) => m.vertices.len(),
+                    egui::Shape::Vec(v) => v.iter().map(mesh_verts).sum(),
+                    _ => 0,
+                }
+            }
+            let verts: usize = out.shapes.iter().map(|c| mesh_verts(&c.shape)).sum();
+            (out.shapes.len(), verts, fills)
         };
-        let (flat, fills) = shapes(None);
+        let (flat, flat_verts, fills) = shapes(None);
         assert_eq!(fills, 1, "the theme's fill");
-        let (glowing, _) = shapes(Some("inset 0px 0px .9em rgb(255, 120, 220)"));
+        let (glowing, _, _) = shapes(Some("inset 0px 0px .9em rgb(255, 120, 220)"));
         assert!(glowing > flat + 4, "inset glow: {flat} -> {glowing}");
-        let (shadowed, _) = shapes(Some("0 0 1em rgba(0, 0, 0, .4)"));
-        assert!(shadowed > flat + 4, "outer shadow: {flat} -> {shadowed}");
+        let (shadowed, shadowed_verts, _) = shapes(Some("0 0 1em rgba(0, 0, 0, .4)"));
+        assert!(
+            shadowed > flat && shadowed_verts > flat_verts + 100,
+            "outer shadow: {flat} ({flat_verts}v) -> {shadowed} ({shadowed_verts}v)"
+        );
     }
 
     /// A theme's `transform` on `._navigationItem_` (the cotton candy

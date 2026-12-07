@@ -250,29 +250,43 @@ fn a_themed_panels_shadows_are_drawn() {
             .shapes
             .iter()
             .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill.a() > 0));
-        (out.shapes.len(), filled)
+        fn mesh_verts(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Mesh(m) => m.vertices.len(),
+                egui::Shape::Vec(v) => v.iter().map(mesh_verts).sum(),
+                _ => 0,
+            }
+        }
+        let verts: usize = out.shapes.iter().map(|c| mesh_verts(&c.shape)).sum();
+        (out.shapes.len(), verts, filled)
     };
-    let (plain, _) = shapes(
+    let (plain, plain_verts, _) = shapes(
         r#"/* {"name": "Plain"} */ ._container_b3e8f28 { background-color: rgba(255, 103, 235, .6); }"#,
         "plain-panel.css",
     );
-    let (bordered, _) = shapes(
+    let (bordered, bordered_verts, _) = shapes(
         r#"/* {"name": "Border"} */ ._container_b3e8f28 { border: 2px solid white; }"#,
         "border-panel.css",
     );
-    let (shadowed, filled) = shapes(
+    let (shadowed, shadowed_verts, filled) = shapes(
         r#"/* {"name": "Shadow"} */ ._container_b3e8f28 { border: 2px solid white; box-shadow: 0 0 2em rgba(0, 0, 0, .2); }"#,
         "shadow-panel.css",
     );
-    assert!(shadowed > bordered + 10, "{bordered} -> {shadowed}");
+    assert!(
+        shadowed > bordered && shadowed_verts > bordered_verts + 100,
+        "{bordered} ({bordered_verts}v) -> {shadowed} ({shadowed_verts}v)"
+    );
     assert!(!filled, "nothing filled inside the see-through box");
-    let (glowing, _) = shapes(
+    let (glowing, glowing_verts, _) = shapes(
         &format!(
             r#"/* {{"name": "Glow"}} */ ._container_b3e8f28 {{ background-color: rgba(255, 103, 235, .6); box-shadow: {both}; }}"#
         ),
         "glow-panel.css",
     );
-    assert!(glowing > plain + 10, "{plain} -> {glowing}");
+    assert!(
+        glowing > plain && glowing_verts > plain_verts + 100,
+        "{plain} ({plain_verts}v) -> {glowing} ({glowing_verts}v)"
+    );
 }
 
 /// `backdrop-filter: saturate(1.2) brightness(1.2)` multiplies what is

@@ -698,6 +698,16 @@
 					"._contentItem_684cbbe._selected_ae83ba5 { color: revert; }\n" +
 					"._submenuItem_3d0e609 { color: revert; }\n" +
 					"._submenuItem_3d0e609._active_c099c70 { color: revert; }\n" +
+					// TIDAL's hover-only card/tile/cover/row play overlays stay
+					// invisible until their card or row is hovered, so theme
+					// rules that paint their fill or shadow (MochaTidal's blue
+					// circles, Tidal Light's white circles) only show on hover.
+					"._overlay_91ba65b, ._fxHoverControls_cb86dc6, ._overlay_aab3645, ._overlay_e10407a, ._playButton_4942431, ._playButton_19e2b1e, ._invisiblePlayButton_53eb685 { opacity: 0; }\n" +
+					':where([class*="_imageContainer_"]:hover, [data-test="tile"]:hover, ._card_38c6c04:hover, ._cellContainer_19b23ad:hover) :is(._overlay_91ba65b, ._fxHoverControls_cb86dc6, ._overlay_aab3645, ._overlay_e10407a, ._playButton_19e2b1e), :where(._tableRow_299a426:hover, tr._rowContainer_ebb4cfc:hover, [data-test="tracklist-row"]:hover) :is(._playButton_4942431, ._playButton_19e2b1e), ._overlay_91ba65b:hover, ._fxHoverControls_cb86dc6:hover, ._overlay_aab3645:hover, ._overlay_e10407a:hover, ._playButton_4942431:hover, ._playButton_19e2b1e:hover { opacity: 1; }\n' +
+					// TIDAL centres the artist backdrop with `left: 50%; transform:
+					// translateX(-50%)`; recording `left: 50%` lets box_transform
+					// cancel a theme's matching `-50%` centering translate.
+					"._profileBackground_87495fe { left: 50%; }\n" +
 					`._container_b3e8f28 { background: ${PANEL_GLASS}; border: ${PANEL_BORDER}; }`,
 			);
 		}

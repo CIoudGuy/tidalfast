@@ -543,9 +543,13 @@ pub fn box_transform(ctx: &egui::Context, key: &str, r: Rect) -> Option<egui::em
             animated.unwrap_or(own),
             super::moving(st, "transform"),
             st.transform_origin.clone(),
+            st.left
+                .as_deref()
+                .map(|l| css::resolve_vars(l, &s.vars))
+                .is_some_and(|l| l.trim().trim_end_matches("!important").trim() == "50%"),
         ))
     })?;
-    let (written, own, k, spec, origin) = found;
+    let (written, own, k, spec, origin, left_half) = found;
     let k = super::host_moved(key, "scale", Some(k), spec, |m| &mut m.numbers)?;
     // The written transform, function by function, about the origin; a
     // scale its animation or transition has elsewhere now scales on top.
@@ -593,6 +597,13 @@ pub fn box_transform(ctx: &egui::Context, key: &str, r: Rect) -> Option<egui::em
     }
     if own > 0.0 && (k - own).abs() > 1e-4 {
         m = TSTransform::from_scaling((k / own).clamp(0.0, 8.0)) * m;
+    }
+    // CSS centering idiom `left: 50%; transform: translateX(-50%)` (TIDAL's
+    // artist profile backdrop, Tidal TUI's `#progressBar`): Tidalfast draws
+    // the box centred without applying `left: 50%`, so cancel the matching
+    // `-50%` X shift rather than sliding the box half a width off-screen left.
+    if left_half && r.width() > 0.0 && m.translation.x <= -0.45 * r.width() {
+        m.translation.x += 0.5 * r.width();
     }
     if !m.scaling.is_finite() || !m.translation.is_finite() {
         return None;

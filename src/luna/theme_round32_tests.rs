@@ -236,13 +236,24 @@ fn the_header_search_pill_takes_its_anchors_whole_look() {
             .shapes
             .iter()
             .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == pink));
+        fn mesh_verts(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Mesh(m) => m.vertices.len(),
+                egui::Shape::Vec(v) => v.iter().map(mesh_verts).sum(),
+                _ => 0,
+            }
+        }
         let n: usize = out.shapes.iter().map(|c| leaves(&c.shape)).sum();
-        (n, filled)
+        let verts: usize = out.shapes.iter().map(|c| mesh_verts(&c.shape)).sum();
+        (n, verts, filled)
     };
-    let (flat, filled) = shapes(None);
+    let (flat, flat_verts, filled) = shapes(None);
     assert!(filled, "the theme's fill");
-    let (shadowed, _) = shapes(Some("0 0 1em rgba(0, 0, 0, .4)"));
-    assert!(shadowed > flat + 4, "outer shadow: {flat} -> {shadowed}");
+    let (shadowed, shadowed_verts, _) = shapes(Some("0 0 1em rgba(0, 0, 0, .4)"));
+    assert!(
+        shadowed > flat && shadowed_verts > flat_verts + 100,
+        "outer shadow: {flat} ({flat_verts}v) -> {shadowed} ({shadowed_verts}v)"
+    );
 }
 
 /// TIDAL 2.46.0's search pill is `div._container_f1be359

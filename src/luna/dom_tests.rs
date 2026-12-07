@@ -8088,3 +8088,69 @@ for (const c of ["c1-orb", "c1-ring", "c1-box"]) {
     assert_eq!(boxed.style.border.as_deref(), Some("2px solid #504945"));
     finish(luna, dir);
 }
+
+#[test]
+fn hover_only_play_overlays_default_to_opacity_zero_until_hovered() {
+    let (luna, _host, dir) = start(
+        r##"
+new lib.StyleTag("dom-test", unloads, `
+._overlay_91ba65b button { background-color: rgb(137, 180, 250); }
+._playButton_4942431 { background-color: rgb(137, 180, 250); }
+`);
+"##,
+    );
+    let mut frame = dom_anchors::sample_frame();
+    if let Some(page) = frame.page.as_mut() {
+        page.shelves.push(Some([288.0, 200.0, 900.0, 240.0]));
+        page.cards.push(dom_anchors::GridCard {
+            rect: Some([288.0, 200.0, 180.0, 220.0]),
+            cover: Some([288.0, 200.0, 180.0, 180.0]),
+            shelf: Some(0),
+            item: Some(dom_anchors::CardItem {
+                kind: dom_anchors::CardKind::Album,
+                id: "42".into(),
+                artists: Vec::new(),
+                saved: None,
+            }),
+            ..Default::default()
+        });
+    }
+    let t = dom_anchors::build(&frame);
+    let overlay_key = t
+        .nodes
+        .iter()
+        .find(|n| {
+            n.attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v.contains("_overlay_91ba65b"))
+        })
+        .expect("card overlay node")
+        .key
+        .clone();
+    let row_play_key = t
+        .nodes
+        .iter()
+        .find(|n| {
+            n.attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v.contains("_playButton_4942431"))
+        })
+        .expect("row hover play node")
+        .key
+        .clone();
+    luna.sync_dom(t.clone());
+    let o = overlay_until(&luna, 10, |o| {
+        o.hosts.contains_key(&overlay_key) && o.hosts.contains_key(&row_play_key)
+    });
+    assert_eq!(
+        o.hosts[&overlay_key].style.opacity.as_deref(),
+        Some("0"),
+        "unhovered card overlay must be opacity 0"
+    );
+    assert_eq!(
+        o.hosts[&row_play_key].style.opacity.as_deref(),
+        Some("0"),
+        "unhovered track-row play button must be opacity 0"
+    );
+    finish(luna, dir);
+}

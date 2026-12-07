@@ -296,6 +296,7 @@ fn a_shadows_spread_is_blurred_too() {
         .iter()
         .find_map(|s| match s {
             egui::Shape::Rect(ring) => Some(ring.stroke.color.a()),
+            egui::Shape::Mesh(mesh) => mesh.vertices.first().map(|v| v.color.a()),
             _ => None,
         })
         .expect("a ring");
