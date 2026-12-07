@@ -258,9 +258,12 @@ struct State {
     click_hover: Option<String>,
     /// The page background, parsed for this overlay version.
     page_layers: Option<(u64, Arc<PageLayers>)>,
-    /// Anchors' box layers, parsed for this overlay version and window size
-    /// (a layer's `vw` and `vh` are the window's).
-    box_layers: Option<(u64, [f32; 2], BoxLayerCache)>,
+    /// Anchors' box layers, parsed for this overlay version, window size,
+    /// and GPU backdrop availability (a layer's `vw` and `vh` are the
+    /// window's; index 0 is normal painting, index 1 is underlay painting).
+    box_layers: Option<(u64, [f32; 2], bool, BoxLayerCache)>,
+    /// Memoized parsed `NAV_BLUR` backdrop for `(overlay.version, backdrop::available())`.
+    nav_blur: Option<(u64, bool, Option<Arc<super::backdrop::Backdrop>>)>,
     /// Box layers whose `var()`s an animation moves (a registered
     /// `--star1` fading): the values they were made with, per anchor. Only
     /// the last values are kept; cleared with [`State::box_layers`].
@@ -292,6 +295,38 @@ struct State {
     menu_fill: Option<Color32>,
     #[cfg(test)]
     test_overlay: bool,
+}
+
+impl State {
+    fn host(&self, key: &str) -> Option<&HostOverride> {
+        self.overlay
+            .hosts
+            .get(key)
+            .or_else(|| self.underlay.pseudo_host(key, self.overlay.version))
+    }
+}
+
+pub(super) fn resolve_vars_cow<'a>(
+    value: &'a str,
+    vars: &BTreeMap<String, String>,
+) -> Cow<'a, str> {
+    if value.contains("var(") {
+        Cow::Owned(css::resolve_vars(value, vars))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+pub(super) fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 /// The transitions of anchors' colours and opacities, by anchor key and
@@ -616,6 +651,7 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
     ON.with(|o| o.set(true));
     with(|s| {
         s.host_motion.begin(ctx);
+        s.underlay.begin_frame();
         if s.luna.is_none() {
             s.luna = Some(luna.clone());
         }
@@ -719,7 +755,12 @@ fn carry_looks(s: &mut State, new: &DomOverlay) {
     {
         *v = to;
     }
-    if let Some((v, _, _)) = s.box_layers.as_mut()
+    if let Some((v, _, _, _)) = s.box_layers.as_mut()
+        && *v == from
+    {
+        *v = to;
+    }
+    if let Some((v, _, _)) = s.nav_blur.as_mut()
         && *v == from
     {
         *v = to;
@@ -2295,8 +2336,8 @@ fn shadow_band(
 /// (Sugarcoat's opaque pink `aside#sidebar` over its wrapper's white
 /// `inset 0 0 6em`), a see-through one lets that much of it through.
 pub fn paint_glow(ui: &egui::Ui, key: &str, r: Rect, corner: egui::CornerRadius) {
-    claim_box(key);
     if let Some((color, blur, spread)) = anchor_look(key).and_then(|l| l.glow) {
+        underlay::claim_border_of(key);
         let through = nested(key)
             .iter()
             .filter_map(|k| fill(k))
@@ -4996,12 +5037,13 @@ pub fn clears_fill(key: &str) -> bool {
 }
 
 /// Whether a theme paints the box `key` (gradients, borders, glass).
+/// Pure query: does not claim `key`.
 pub fn paints_box(key: &str) -> bool {
+    if !on() {
+        return false;
+    }
     let viewport = viewport();
-    host(key, |h, vars| {
-        Some(!box_layers(h, vars, viewport).is_empty())
-    })
-    .unwrap_or(false)
+    with(|s| cached_box_layers(s, key, viewport, false).is_some_and(|l| !l.is_empty()))
 }
 
 /// What a theme made of the home page's feed (`div._feed_412931c`, the
@@ -6662,15 +6704,29 @@ fn host<R>(
     if !on() {
         return None;
     }
-    underlay::reading(key, || {
-        with(|s| s.overlay.hosts.get(key).and_then(|h| f(h, &s.vars)))
-    })
+    underlay::reading(key, || with(|s| s.host(key).and_then(|h| f(h, &s.vars))))
 }
 
 /// A native part paints `key`'s box from the theme itself (it took the
 /// look's fill, shadow or glow by hand): the box is not painted for it.
 pub fn claim_box(key: &str) {
     underlay::claim_key(key);
+}
+
+/// A native part paints `key`'s background fill from the theme itself.
+pub fn claim_fill_of(key: &str) {
+    underlay::claim_fill_of(key);
+}
+
+/// A native part paints `key`'s borders or glow from the theme itself.
+pub fn claim_border_of(key: &str) {
+    underlay::claim_border_of(key);
+}
+
+/// A native part paints `key`'s `background-image` / `::before` / `::after`
+/// layers from the theme itself (without claiming fill or borders).
+pub fn claim_layers_of(key: &str) {
+    underlay::claim_layers_of(key);
 }
 
 /// The margins a theme gives the anchor, top right bottom left, in points
@@ -6933,7 +6989,7 @@ fn style_color(
         underlay::claim_words();
     }
     let v = value(style)?;
-    css::color(&css::resolve_vars(v, vars))
+    css::color(&resolve_vars_cow(v, vars))
 }
 
 /// A plugin's background colour for an anchor (first gradient colour of a
@@ -6992,14 +7048,34 @@ fn unveiled_fill(h: &HostOverride, vars: &BTreeMap<String, String>) -> Option<Co
 /// it (the theme's colour, no veil folded in): the player bar lays its
 /// fill so. `None` while Luna is off or the box has no such filter.
 pub fn backdrop_fill(key: &str) -> Option<(Arc<super::backdrop::Backdrop>, Option<Color32>)> {
-    claim_box(key);
     let look = anchor_look(key)?;
     let backdrop = look.backdrop.clone()?;
+    underlay::claim_fill_of(key);
     Some((backdrop, look.fill))
 }
 
 /// The filter of TIDAL's bar glass and search pill.
 const NAV_BLUR: &str = "var(--frosted-glass-nav-blur, blur(20px) saturate(180%))";
+
+fn nav_blur_cached() -> Option<Arc<super::backdrop::Backdrop>> {
+    let avail = super::backdrop::available();
+    if !avail {
+        return None;
+    }
+    with(|s| {
+        let version = s.overlay.version;
+        if let Some((v, a, cached)) = &s.nav_blur
+            && *v == version
+            && *a == avail
+        {
+            return cached.clone();
+        }
+        let parsed =
+            super::backdrop::Backdrop::parse(&resolve_vars_cow(NAV_BLUR, &s.vars)).map(Arc::new);
+        s.nav_blur = Some((version, avail, parsed.clone()));
+        parsed
+    })
+}
 
 /// TIDAL's bar glass with only its colour cleared: the glass is the bar's
 /// `::after`, `backdrop-filter: var(--frosted-glass-nav-blur)` in TIDAL's
@@ -7011,7 +7087,7 @@ pub fn bar_glass_backdrop() -> Option<(Arc<super::backdrop::Backdrop>, Option<Co
     if !on() || !super::backdrop::available() {
         return None;
     }
-    host(dom_anchors::keys::FOOTER, |h, vars| {
+    let own = host(dom_anchors::keys::FOOTER, |h, vars| {
         let after = h.after.as_ref()?;
         let clear = style_color(after, |s| s.background_color.as_ref(), vars)
             .is_some_and(|c| c.a() == 0)
@@ -7019,10 +7095,10 @@ pub fn bar_glass_backdrop() -> Option<(Arc<super::backdrop::Backdrop>, Option<Co
         if !clear || after.backdrop_filter.is_some() || after.hidden() || h.hidden() {
             return None;
         }
-        let backdrop = super::backdrop::Backdrop::parse(&css::resolve_vars(NAV_BLUR, vars))?;
-        let own = unveiled_fill(h, vars).unwrap_or(Color32::TRANSPARENT);
-        Some((Arc::new(backdrop), Some(own)))
-    })
+        Some(unveiled_fill(h, vars).unwrap_or(Color32::TRANSPARENT))
+    })?;
+    let backdrop = nav_blur_cached()?;
+    Some((backdrop, Some(own)))
 }
 
 /// The `backdrop-filter` of a box (or of its `::before` / `::after`, a
@@ -7032,7 +7108,6 @@ pub(crate) fn backdrop_of(
     h: &HostOverride,
     vars: &BTreeMap<String, String>,
 ) -> Option<super::backdrop::Backdrop> {
-    underlay::claim_fill();
     if !super::backdrop::available() || h.hidden() {
         return None;
     }
@@ -7044,7 +7119,7 @@ pub(crate) fn backdrop_of(
                 .filter(|p| !p.hidden()),
         )
         .find_map(|s| {
-            let f = css::resolve_vars(s.backdrop_filter.as_deref()?, vars);
+            let f = resolve_vars_cow(s.backdrop_filter.as_deref()?, vars);
             super::backdrop::Backdrop::parse(&f)
         })
 }
@@ -9293,7 +9368,76 @@ type LayoutCache = (
 );
 
 /// Parsed box layers by anchor key.
-type BoxLayerCache = BTreeMap<String, Arc<Vec<BoxLayer>>>;
+type BoxLayerCache = (
+    HashMap<String, Arc<Vec<BoxLayer>>>,
+    HashMap<String, Arc<Vec<BoxLayer>>>,
+);
+
+fn cached_box_layers(
+    s: &mut State,
+    key: &str,
+    viewport: [f32; 2],
+    painting: bool,
+) -> Option<Arc<Vec<BoxLayer>>> {
+    let version = s.overlay.version;
+    let avail = super::backdrop::available();
+    if s.box_layers
+        .as_ref()
+        .is_none_or(|(v, at, a, _)| *v != version || *at != viewport || *a != avail)
+    {
+        s.box_layers = Some((version, viewport, avail, (HashMap::new(), HashMap::new())));
+        s.moving_layers.clear();
+    }
+    let host = s.host(key)?;
+    let slot = if painting {
+        &s.box_layers.as_ref()?.3.1
+    } else {
+        &s.box_layers.as_ref()?.3.0
+    };
+    if let Some(hit) = slot.get(key) {
+        return Some(hit.clone());
+    }
+    let vars = s.vars.clone();
+    let built = Arc::new(box_layers(host, &vars, viewport));
+    let slot = if painting {
+        &mut s.box_layers.as_mut()?.3.1
+    } else {
+        &mut s.box_layers.as_mut()?.3.0
+    };
+    slot.insert(key.to_string(), built.clone());
+    Some(built)
+}
+
+pub(super) fn has_border_layer(key: &str) -> bool {
+    if !on() {
+        return false;
+    }
+    let viewport = viewport();
+    with(|s| {
+        cached_box_layers(s, key, viewport, false).is_some_and(|layers| {
+            layers
+                .iter()
+                .any(|l| matches!(l, BoxLayer::Border(..) | BoxLayer::Sides(..)))
+        })
+    })
+}
+
+pub(super) fn has_paint_layers(key: &str) -> bool {
+    if !on() {
+        return false;
+    }
+    let viewport = viewport();
+    with(|s| {
+        cached_box_layers(s, key, viewport, false).is_some_and(|layers| {
+            layers.iter().any(|l| {
+                !matches!(
+                    l,
+                    BoxLayer::Border(..) | BoxLayer::Sides(..) | BoxLayer::Corners(..)
+                )
+            })
+        })
+    })
+}
 
 /// An anchor's box layers made with the values an animation gave its
 /// registered custom properties (name, CSS value), and those values.
@@ -9620,6 +9764,17 @@ pub(super) fn paint_host_layers_split(
     );
 }
 
+pub(super) fn paint_look_layers(
+    ui: &egui::Ui,
+    key: &str,
+    rect: Rect,
+    fallback: Option<egui::CornerRadius>,
+    over_backdrop: bool,
+) {
+    paint_own_layers_filtered(ui, key, rect, fallback, over_backdrop, None, true, true);
+    underlay::part_painted(ui, key);
+}
+
 fn paint_layers(
     ui: &egui::Ui,
     key: &str,
@@ -9628,7 +9783,7 @@ fn paint_layers(
     over_backdrop: bool,
     glass: Option<Color32>,
 ) {
-    underlay::claim_key(key);
+    underlay::claim_layers_of(key);
     paint_own_layers_filtered(ui, key, rect, fallback, over_backdrop, glass, true, true);
     underlay::part_painted(ui, key);
 }
@@ -9647,17 +9802,19 @@ fn paint_own_layers_filtered(
     if !on() {
         return;
     }
+    let painting = underlay::painting();
     let layers = with(|s| {
         let version = s.overlay.version;
         let viewport = s.frame.viewport;
+        let avail = super::backdrop::available();
         if s.box_layers
             .as_ref()
-            .is_none_or(|(v, at, _)| *v != version || *at != viewport)
+            .is_none_or(|(v, at, a, _)| *v != version || *at != viewport || *a != avail)
         {
-            s.box_layers = Some((version, viewport, BTreeMap::new()));
+            s.box_layers = Some((version, viewport, avail, (HashMap::new(), HashMap::new())));
             s.moving_layers.clear();
         }
-        let host = s.overlay.hosts.get(key)?;
+        let host = s.host(key)?;
         let vars = s.vars.clone();
         // Registered custom properties an animation of the box moves, when
         // its pictures read variables: those layers are made again for each
@@ -9695,13 +9852,22 @@ fn paint_own_layers_filtered(
                 .insert(key.to_string(), (values, layers.clone()));
             return Some(layers);
         }
-        let cache = &mut s.box_layers.as_mut()?.2;
-        Some(
-            cache
-                .entry(key.to_string())
-                .or_insert_with(|| Arc::new(box_layers(host, &vars, viewport)))
-                .clone(),
-        )
+        let hit = {
+            let bl = s.box_layers.as_ref()?;
+            let cache = if painting { &bl.3.1 } else { &bl.3.0 };
+            cache.get(key).cloned()
+        };
+        if let Some(hit) = hit {
+            return Some(hit);
+        }
+        let built = Arc::new(box_layers(host, &vars, viewport));
+        let cache = if painting {
+            &mut s.box_layers.as_mut()?.3.1
+        } else {
+            &mut s.box_layers.as_mut()?.3.0
+        };
+        cache.insert(key.to_string(), built.clone());
+        Some(built)
     });
     let Some(layers) = layers.filter(|l| !l.is_empty() || glass.is_some()) else {
         return;
@@ -9714,12 +9880,7 @@ fn paint_own_layers_filtered(
     // A box the theme gives no corners keeps the element's own (TIDAL's
     // rounded menu under Catppuccin Mocha Blue's 1 px border): its fills
     // and border follow the part's corners, not square ones.
-    let own_corners = with(|s| {
-        s.overlay
-            .hosts
-            .get(key)
-            .is_some_and(|h| h.style.border_radius.is_some())
-    });
+    let own_corners = with(|s| s.host(key).is_some_and(|h| h.style.border_radius.is_some()));
     let round = |r: egui::CornerRadius| match fallback {
         Some(native) if !own_corners && r == egui::CornerRadius::ZERO => native,
         _ => r,
@@ -9734,7 +9895,7 @@ fn paint_own_layers_filtered(
         })
         .then(|| {
             with(|s| {
-                let host = s.overlay.hosts.get(key)?;
+                let host = s.host(key)?;
                 super::theme_motion::background_position_at(
                     ui.ctx(),
                     key,
@@ -9752,11 +9913,9 @@ fn paint_own_layers_filtered(
             // The glass filters what lies under it, the box's colour and
             // pictures: 180 % more saturated in TIDAL, its radial glows
             // blurred.
-            let filter =
-                with(|s| super::backdrop::Backdrop::parse(&css::resolve_vars(NAV_BLUR, &s.vars)));
-            if let Some(filter) = filter {
+            if let Some(filter) = nav_blur_cached() {
                 let corners = corners.unwrap_or_default();
-                super::backdrop::paint(ui.painter(), rect, corners, &Arc::new(filter));
+                super::backdrop::paint(ui.painter(), rect, corners, &filter);
             }
             ui.painter()
                 .rect_filled(rect, corners.unwrap_or_default(), c);
@@ -9878,7 +10037,6 @@ pub fn box_layers(
     vars: &BTreeMap<String, String>,
     viewport: [f32; 2],
 ) -> Vec<BoxLayer> {
-    underlay::claim();
     let mut out = Vec::new();
     if h.hidden() {
         return out;
@@ -9892,15 +10050,16 @@ pub fn box_layers(
     // A see-through box (no fill of its own, or a clear one) whose backdrop
     // filter is drawn ([`super::backdrop`]) shows the filtered window
     // through it: the first of its layers, in place of the stand-ins below.
-    let see_through =
-        style_color(&h.style, |s| s.background_color.as_ref(), vars).is_none_or(|c| c.a() == 0);
+    let see_through = underlay::quiet(|| {
+        style_color(&h.style, |s| s.background_color.as_ref(), vars).is_none_or(|c| c.a() == 0)
+    });
     let drawn = see_through.then(|| backdrop_of(h, vars)).flatten();
     if let Some(backdrop) = drawn.as_ref() {
         out.push(BoxLayer::Backdrop(Arc::new(backdrop.clone())));
     } else if let Some(r) = std::iter::once(&h.style)
         .chain(pseudo.iter().copied())
         .find_map(|s| {
-            let f = css::resolve_vars(s.backdrop_filter.as_deref()?, vars);
+            let f = resolve_vars_cow(s.backdrop_filter.as_deref()?, vars);
             super::plugin_slots::blur_points(&f, viewport)
         })
     {
@@ -9923,7 +10082,7 @@ pub fn box_layers(
         if let Some(c) = p
             .background_color
             .as_deref()
-            .and_then(|v| css::color(&css::resolve_vars(v, vars)))
+            .and_then(|v| css::color(&resolve_vars_cow(v, vars)))
             .filter(|c| c.a() > 0)
         {
             out.push(BoxLayer::Fill(c.gamma_multiply(opacity), radius));
@@ -9943,7 +10102,7 @@ pub fn box_layers(
         if let Some((width, color)) = s
             .border
             .as_deref()
-            .and_then(|b| css::border(&css::resolve_vars(b, vars)))
+            .and_then(|b| css::border(&resolve_vars_cow(b, vars)))
             .filter(|(w, c)| *w > 0.0 && c.a() > 0)
         {
             let r = s.border_radius.as_deref().map_or(radius, |v| {
@@ -9982,7 +10141,7 @@ fn image_layers(style: &Style, vars: &BTreeMap<String, String>, out: &mut Vec<Bo
         if layer.is_empty() || layer.eq_ignore_ascii_case("none") {
             continue;
         }
-        if layer.to_ascii_lowercase().contains("url(") {
+        if contains_ascii_icase(layer, "url(") {
             let mut one = style.clone();
             one.background_image = Some(layer.to_string());
             out.push(BoxLayer::Image(Box::new(one)));
@@ -11781,6 +11940,10 @@ pub(crate) fn test_overlay(overlay: Option<DomOverlay>) {
                 s.extra_cols = extra_column_mins(&o);
                 s.pictures = sets_pictures(&o);
                 s.overlay = Arc::new(o);
+                s.box_layers = None;
+                s.nav_blur = None;
+                s.theme_boxes = None;
+                s.moving_layers.clear();
                 s.test_overlay = true;
             });
         }
@@ -15467,5 +15630,726 @@ mod tests {
         test_overlay(None);
         assert_eq!(words, Some(Color32::WHITE));
         assert_eq!(row, Some(Color32::from_rgb(240, 240, 240)));
+    }
+
+    #[test]
+    fn granular_claims_paints_box_is_pure_and_fill_border_layers_are_independent() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let key = "test-granular-card";
+        let mut o = DomOverlay {
+            version: 101,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            key.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(20, 30, 40)".into()),
+                    border: Some("2px solid rgb(220, 40, 40)".into()),
+                    background_image: Some(
+                        "linear-gradient(rgb(10, 20, 30), rgb(40, 50, 60))".into(),
+                    ),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        test_clear_underlay();
+
+        // Pure predicates must not claim fill, border, or layers.
+        assert!(paints_box(key));
+        let look = anchor_look::anchor_look(key).expect("anchor_look");
+        assert!(look.paints_box());
+        assert!(!underlay::fill_claimed(key));
+        assert!(!underlay::border_claimed(key));
+        assert!(!underlay::layers_claimed(key));
+
+        // fill_or claims fill only, leaving border unpainted by the native part for underlay.
+        let fill = underlay::reading(key, || look.fill_or(Color32::BLACK));
+        assert_eq!(fill, Color32::from_rgb(20, 30, 40));
+        assert!(underlay::fill_claimed(key));
+        assert!(!underlay::border_claimed(key));
+        assert!(!underlay::layers_claimed(key));
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let r = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 80.0));
+        let tree = Arc::new(HostTree {
+            viewport: [800.0, 600.0],
+            nodes: vec![HostNode {
+                key: key.into(),
+                tag: "div".into(),
+                rect: Some([r.min.x, r.min.y, r.width(), r.height()]),
+                ..HostNode::default()
+            }],
+            ..HostTree::default()
+        });
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.painter()
+                .rect_filled(r, 0.0, Color32::from_rgb(20, 30, 40));
+            test_part_painted(ui, key);
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out.textures_delta.clear();
+        // Because fill was claimed but border was not, underlay painted the border without overwriting fill.
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(21.0, 21.0), Color32::BLACK),
+            Color32::from_rgb(220, 40, 40)
+        );
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(60.0, 60.0), Color32::BLACK),
+            Color32::from_rgb(20, 30, 40)
+        );
+
+        // Now test paint_host_layers: claims layers ONLY, leaving fill and border for underlay.
+        test_clear_underlay();
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_host_layers(ui, key, r);
+            assert!(!underlay::fill_claimed(key));
+            assert!(!underlay::border_claimed(key));
+            assert!(underlay::layers_claimed(key));
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out2.textures_delta.clear();
+        assert_eq!(
+            test_colour_at(&out2.shapes, egui::pos2(21.0, 21.0), Color32::BLACK),
+            Color32::from_rgb(220, 40, 40)
+        );
+
+        // AnchorLook::paint_box claims only the properties actually present/painted.
+        let border_only_key = "test-border-only";
+        let mut o2 = DomOverlay {
+            version: 109,
+            ..DomOverlay::default()
+        };
+        o2.hosts.insert(
+            border_only_key.into(),
+            HostOverride {
+                style: Style {
+                    border: Some("1px solid rgb(100, 200, 100)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o2));
+        test_clear_underlay();
+        let look2 = anchor_look::anchor_look(border_only_key).expect("border look");
+        let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            anchor_look::paint_look(ui, border_only_key, &look2, r, egui::CornerRadius::ZERO);
+        });
+        out3.textures_delta.clear();
+        assert!(!underlay::fill_claimed(border_only_key));
+        assert!(underlay::border_claimed(border_only_key));
+        assert!(!underlay::layers_claimed(border_only_key));
+
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn shell_fill_and_shell_borders_distinction() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let border_col = Color32::from_rgb(250, 20, 30);
+        let border_css = "2px solid rgb(250, 20, 30)";
+        let un_suppressed = [
+            dom_anchors::keys::MAIN,
+            dom_anchors::keys::HEADER,
+            dom_anchors::keys::BAR,
+            dom_anchors::keys::MAIN_CONTAINER,
+            dom_anchors::keys::SIDEBAR_NAV,
+        ];
+        let suppressed = dom_anchors::keys::QUEUE_PANEL;
+
+        let mut o = DomOverlay {
+            version: 102,
+            ..DomOverlay::default()
+        };
+        for key in un_suppressed.into_iter().chain([suppressed]) {
+            o.hosts.insert(
+                key.into(),
+                HostOverride {
+                    style: Style {
+                        background_color: Some("rgb(30, 30, 35)".into()),
+                        border: Some(border_css.into()),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+        }
+        test_overlay(Some(o));
+        test_clear_underlay();
+
+        let all_keys: Vec<&str> = un_suppressed.into_iter().chain([suppressed]).collect();
+        let nodes: Vec<HostNode> = all_keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| HostNode {
+                key: (*key).into(),
+                tag: "div".into(),
+                rect: Some([20.0 + i as f32 * 120.0, 20.0, 100.0, 100.0]),
+                ..HostNode::default()
+            })
+            .collect();
+        let tree = Arc::new(HostTree {
+            viewport: [1000.0, 400.0],
+            nodes,
+            ..HostTree::default()
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (i, key) in all_keys.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    egui::pos2(20.0 + i as f32 * 120.0, 20.0),
+                    egui::vec2(100.0, 100.0),
+                );
+                ui.painter()
+                    .rect_filled(r, 0.0, Color32::from_rgb(10, 10, 10));
+                test_part_painted(ui, key);
+            }
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out.textures_delta.clear();
+
+        for (i, key) in all_keys.iter().enumerate() {
+            let x = 20.0 + i as f32 * 120.0;
+            let edge = test_colour_at(&out.shapes, egui::pos2(x + 1.0, 21.0), Color32::BLACK);
+            if *key == suppressed {
+                assert_ne!(
+                    edge, border_col,
+                    "{key} border should stay suppressed by SHELL_BORDERS"
+                );
+            } else {
+                assert_eq!(
+                    edge, border_col,
+                    "{key} border must not be suppressed by SHELL_BORDERS"
+                );
+            }
+        }
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn same_rect_parent_and_child_preserve_both_borders() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let mut o = DomOverlay {
+            version: 103,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "hero-cover".into(),
+            HostOverride {
+                style: Style {
+                    border: Some("3px solid rgb(240, 40, 40)".into()),
+                    box_sizing: Some("border-box".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "hero-cover-art".into(),
+            HostOverride {
+                style: Style {
+                    border: Some("2px solid rgb(40, 240, 40)".into()),
+                    background_color: Some("rgb(15, 15, 15)".into()),
+                    box_sizing: Some("border-box".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "progress-bar".into(),
+            HostOverride {
+                style: Style {
+                    border: Some("2px solid rgb(40, 120, 240)".into()),
+                    box_sizing: Some("content-box".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        test_clear_underlay();
+
+        let cover_rect = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 120.0));
+        let bar_rect = Rect::from_min_size(egui::pos2(200.0, 30.0), egui::vec2(100.0, 8.0));
+        let tree = Arc::new(HostTree {
+            viewport: [600.0, 400.0],
+            nodes: vec![
+                HostNode {
+                    key: "hero-cover".into(),
+                    tag: "div".into(),
+                    rect: Some([20.0, 20.0, 120.0, 120.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "hero-cover-art".into(),
+                    parent: Some("hero-cover".into()),
+                    tag: "div".into(),
+                    rect: Some([20.0, 20.0, 120.0, 120.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "progress-bar".into(),
+                    tag: "div".into(),
+                    rect: Some([200.0, 30.0, 100.0, 8.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "progress-indicator".into(),
+                    parent: Some("progress-bar".into()),
+                    tag: "div".into(),
+                    rect: Some([200.0, 30.0, 60.0, 8.0]),
+                    ..HostNode::default()
+                },
+            ],
+            ..HostTree::default()
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let font = crate::theme::regular(12.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Paint a label inside hero-cover-art (no full opaque cover rect hiding `before` fill)
+            // plus an opaque fill inside progress-bar.
+            ui.painter().text(
+                egui::pos2(80.0, 80.0),
+                egui::Align2::CENTER_CENTER,
+                "ART",
+                font.clone(),
+                Color32::WHITE,
+            );
+            ui.painter()
+                .rect_filled(bar_rect, 0.0, Color32::from_rgb(5, 5, 5));
+            test_part_painted(ui, "hero-cover");
+            test_part_painted(ui, "progress-bar");
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out.textures_delta.clear();
+
+        // Parent border-box outer border (3 px at [20..23]) and child inset border (2 px at [23..25]) both remain visible.
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(21.5, 21.5), Color32::BLACK),
+            Color32::from_rgb(240, 40, 40)
+        );
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(24.0, 24.0), Color32::BLACK),
+            Color32::from_rgb(40, 240, 40)
+        );
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(60.0, 60.0), Color32::BLACK),
+            Color32::from_rgb(15, 15, 15)
+        );
+        // content-box parent border expands 2 px outside [200..300, 30..38].
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(199.0, 34.0), Color32::BLACK),
+            Color32::from_rgb(40, 120, 240)
+        );
+
+        // Even with an opaque native cover rect drawn on top of `before`, both borders stay visible.
+        test_clear_underlay();
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.painter()
+                .rect_filled(cover_rect, 0.0, Color32::from_rgb(5, 5, 5));
+            test_part_painted(ui, "hero-cover");
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out2.textures_delta.clear();
+        assert_eq!(
+            test_colour_at(&out2.shapes, egui::pos2(21.5, 21.5), Color32::BLACK),
+            Color32::from_rgb(240, 40, 40)
+        );
+        assert_eq!(
+            test_colour_at(&out2.shapes, egui::pos2(24.0, 24.0), Color32::BLACK),
+            Color32::from_rgb(40, 240, 40)
+        );
+
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn inked_wrapper_colours_text_when_child_has_no_rect_or_svg_only() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let mut o = DomOverlay {
+            version: 104,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "label-wrap".into(),
+            HostOverride {
+                style: Style {
+                    color: Some("rgb(250, 50, 50)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "icon-wrap".into(),
+            HostOverride {
+                style: Style {
+                    color: Some("rgb(50, 250, 50)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "split-wrap".into(),
+            HostOverride {
+                style: Style {
+                    color: Some("rgb(50, 50, 250)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        test_clear_underlay();
+
+        let tree = Arc::new(HostTree {
+            viewport: [400.0, 300.0],
+            nodes: vec![
+                HostNode {
+                    key: "label-wrap".into(),
+                    tag: "button".into(),
+                    rect: Some([20.0, 20.0, 140.0, 28.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "label-span".into(),
+                    parent: Some("label-wrap".into()),
+                    tag: "span".into(),
+                    text: Some("A".into()),
+                    rect: None,
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "icon-wrap".into(),
+                    tag: "button".into(),
+                    rect: Some([20.0, 70.0, 140.0, 28.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "icon-svg".into(),
+                    parent: Some("icon-wrap".into()),
+                    tag: "svg".into(),
+                    rect: Some([22.0, 74.0, 16.0, 16.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "split-wrap".into(),
+                    tag: "div".into(),
+                    rect: Some([20.0, 120.0, 140.0, 28.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "split-child".into(),
+                    parent: Some("split-wrap".into()),
+                    tag: "span".into(),
+                    rect: Some([24.0, 122.0, 80.0, 24.0]),
+                    ..HostNode::default()
+                },
+            ],
+            ..HostTree::default()
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let orig = Color32::from_rgb(200, 200, 200);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = crate::theme::regular(14.0);
+            ui.painter().text(
+                egui::pos2(40.0, 26.0),
+                egui::Align2::LEFT_TOP,
+                "A",
+                font.clone(),
+                orig,
+            );
+            ui.painter().text(
+                egui::pos2(50.0, 76.0),
+                egui::Align2::LEFT_TOP,
+                "B",
+                font.clone(),
+                orig,
+            );
+            ui.painter().text(
+                egui::pos2(40.0, 126.0),
+                egui::Align2::LEFT_TOP,
+                "C",
+                font,
+                orig,
+            );
+            test_part_painted(ui, "label-wrap");
+            test_part_painted(ui, "icon-wrap");
+            test_part_painted(ui, "split-wrap");
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out.textures_delta.clear();
+
+        let text_color = |ch: &str| -> Color32 {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == ch => Some(
+                        t.override_text_color
+                            .unwrap_or_else(|| t.galley.job.sections[0].format.color),
+                    ),
+                    _ => None,
+                })
+                .expect("text shape")
+        };
+        assert_eq!(text_color("A"), Color32::from_rgb(250, 50, 50));
+        assert_eq!(text_color("B"), Color32::from_rgb(50, 250, 50));
+        assert_eq!(text_color("C"), orig);
+
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn look_dump_status_tracks_seen_across_frame_and_resets_on_begin_frame() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let mut o = DomOverlay {
+            version: 105,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "seen-box".into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(90, 110, 130)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        test_clear_underlay();
+        with(|s| s.underlay.begin_frame());
+
+        let tree = Arc::new(HostTree {
+            viewport: [400.0, 300.0],
+            nodes: vec![HostNode {
+                key: "seen-box".into(),
+                tag: "div".into(),
+                rect: Some([20.0, 20.0, 100.0, 60.0]),
+                ..HostNode::default()
+            }],
+            ..HostTree::default()
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.painter().rect_filled(
+                Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 60.0)),
+                0.0,
+                Color32::BLACK,
+            );
+            test_part_painted(ui, "seen-box");
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out.textures_delta.clear();
+
+        let status = with(|s| s.underlay.status("seen-box"));
+        assert_eq!(status, [false, true, true]);
+
+        with(|s| s.underlay.begin_frame());
+        let after_begin = with(|s| s.underlay.status("seen-box"));
+        assert_eq!(after_begin, [false, false, false]);
+
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn box_layers_memoize_per_overlay_version_and_viewport() {
+        use crate::luna::dom::{HostOverride, Style};
+        let key = "memo-box";
+        let mut o = DomOverlay {
+            version: 106,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            key.into(),
+            HostOverride {
+                style: Style {
+                    background_image: Some("linear-gradient(rgb(1, 2, 3), rgb(4, 5, 6))".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o.clone()));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        with(|s| s.frame.viewport = [1200.0, 800.0]);
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_host_layers(
+                ui,
+                key,
+                Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 50.0)),
+            );
+        });
+        out.textures_delta.clear();
+        let first_ptr = with(|s| {
+            let bl = s.box_layers.as_ref().expect("box_layers cached");
+            assert_eq!(bl.0, 106);
+            assert_eq!(bl.1, [1200.0, 800.0]);
+            Arc::as_ptr(bl.3.0.get(key).expect("entry"))
+        });
+
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_host_layers(
+                ui,
+                key,
+                Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 50.0)),
+            );
+        });
+        out2.textures_delta.clear();
+        let second_ptr =
+            with(|s| Arc::as_ptr(s.box_layers.as_ref().unwrap().3.0.get(key).unwrap()));
+        assert_eq!(first_ptr, second_ptr, "cache hit must reuse the exact Arc");
+
+        // Changing viewport invalidates box_layers.
+        with(|s| s.frame.viewport = [1440.0, 900.0]);
+        let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_host_layers(
+                ui,
+                key,
+                Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 50.0)),
+            );
+        });
+        out3.textures_delta.clear();
+        with(|s| {
+            let bl = s.box_layers.as_ref().unwrap();
+            assert_eq!(bl.1, [1440.0, 900.0]);
+        });
+
+        // Bumping overlay version invalidates box_layers.
+        o.version = 107;
+        test_overlay(Some(o));
+        with(|s| assert!(s.box_layers.is_none()));
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn underlay_flush_4800_nodes_scales_linearly() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let mut o = DomOverlay {
+            version: 108,
+            ..DomOverlay::default()
+        };
+        let mut nodes = Vec::with_capacity(4800);
+        for g in 0..600 {
+            let y = (g as f32) * 32.0;
+            let parent_key = format!("card:{g}");
+            let img_key = format!("card:{g}:img");
+            let label_key = format!("card:{g}:label");
+            o.hosts.insert(
+                parent_key.clone(),
+                HostOverride {
+                    style: Style {
+                        background_color: Some("rgb(24, 24, 28)".into()),
+                        border: Some("1px solid rgb(60, 60, 70)".into()),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+            o.hosts.insert(
+                label_key.clone(),
+                HostOverride {
+                    style: Style {
+                        color: Some("rgb(220, 220, 230)".into()),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+            nodes.push(HostNode {
+                key: parent_key.clone(),
+                tag: "div".into(),
+                rect: Some([20.0, y, 400.0, 28.0]),
+                ..HostNode::default()
+            });
+            nodes.push(HostNode {
+                key: img_key,
+                parent: Some(parent_key.clone()),
+                tag: "img".into(),
+                rect: Some([24.0, y + 2.0, 24.0, 24.0]),
+                ..HostNode::default()
+            });
+            nodes.push(HostNode {
+                key: label_key,
+                parent: Some(parent_key.clone()),
+                tag: "span".into(),
+                text: Some("Title".into()),
+                rect: Some([56.0, y + 4.0, 120.0, 20.0]),
+                ..HostNode::default()
+            });
+            for k in 0..5 {
+                nodes.push(HostNode {
+                    key: format!("card:{g}:meta:{k}"),
+                    parent: Some(parent_key.clone()),
+                    tag: "span".into(),
+                    rect: Some([180.0 + k as f32 * 40.0, y + 6.0, 32.0, 16.0]),
+                    ..HostNode::default()
+                });
+            }
+        }
+        assert_eq!(nodes.len(), 4800);
+        test_overlay(Some(o));
+        test_clear_underlay();
+
+        let tree = Arc::new(HostTree {
+            viewport: [1280.0, 20_000.0],
+            nodes,
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let font = crate::theme::regular(12.0);
+        let start = Instant::now();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for g in 0..600 {
+                let y = (g as f32) * 32.0;
+                let k = format!("card:{g}");
+                ui.painter().rect_filled(
+                    Rect::from_min_size(egui::pos2(20.0, y), egui::vec2(400.0, 28.0)),
+                    0.0,
+                    Color32::from_rgb(10, 10, 10),
+                );
+                test_part_painted(ui, &k);
+                ui.painter().text(
+                    egui::pos2(60.0, y + 6.0),
+                    egui::Align2::LEFT_TOP,
+                    "Title",
+                    font.clone(),
+                    Color32::WHITE,
+                );
+            }
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out.textures_delta.clear();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "4800-node underlay flush took too long: {elapsed:?}"
+        );
+
+        test_clear_underlay();
+        test_overlay(None);
     }
 }

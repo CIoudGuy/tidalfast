@@ -85,6 +85,28 @@ pub struct AnchorLook {
 }
 
 impl AnchorLook {
+    /// The part that asks paints the anchor's box fill from this look itself,
+    /// so it is not painted for it.
+    pub fn claim_fill(&self) {
+        if let Some(key) = &self.key.0 {
+            super::underlay::claim_fill_of(key);
+        }
+    }
+
+    /// The part that asks paints the anchor's borders/glow from this look itself.
+    pub fn claim_border(&self) {
+        if let Some(key) = &self.key.0 {
+            super::underlay::claim_border_of(key);
+        }
+    }
+
+    /// The part that asks paints the anchor's box layers from this look itself.
+    pub fn claim_layers(&self) {
+        if let Some(key) = &self.key.0 {
+            super::underlay::claim_layers_of(key);
+        }
+    }
+
     /// The part that asks paints the anchor's box from this look itself,
     /// so it is not painted for it (the pass-end painter of unclaimed boxes).
     pub fn claim(&self) {
@@ -93,10 +115,9 @@ impl AnchorLook {
         }
     }
 
-    /// The look paints a box: a fill, layers, a border or a shadow. A part
-    /// that asks paints it.
+    /// The look paints a box: a fill, layers, a border or a shadow. Pure
+    /// predicate: querying does not claim the anchor's box.
     pub fn paints_box(&self) -> bool {
-        self.claim();
         self.fill.is_some()
             || self.backdrop.is_some()
             || self.layers
@@ -128,9 +149,9 @@ impl AnchorLook {
     }
 
     /// The fill to draw instead of the part's own `native` one: the theme's
-    /// (see-through when it clears it), else the native fill.
+    /// (see-through when it clears it), else the native fill. Claims fill only.
     pub fn fill_or(&self, native: Color32) -> Color32 {
-        self.claim();
+        self.claim_fill();
         self.fill.unwrap_or(native)
     }
 
@@ -217,7 +238,7 @@ pub(super) fn look_of(
     let fill = fill.filter(|_| !on_words);
     let layers = !on_words && !super::box_layers(h, vars, viewport).is_empty();
     let font_size = s.font_size.as_deref().and_then(|v| {
-        let v = css::resolve_vars(v, vars);
+        let v = super::resolve_vars_cow(v, vars);
         css::length(&v, 14.0, 14.0, viewport).filter(|n| *n > 0.0)
     });
     // `em` in the box's own lengths is its own text size (TIDAL's medium
@@ -241,7 +262,7 @@ pub(super) fn look_of(
         .filter(|c| c.a() > 0)
         .or(text);
     let font_weight = s.font_weight.as_deref().and_then(|v| {
-        let v = css::resolve_vars(v, vars);
+        let v = super::resolve_vars_cow(v, vars);
         (!matches!(v.trim(), "inherit" | "")).then(|| css::weight(v.trim()))
     });
     let uppercase = s.text_transform.as_deref().map(|v| {
@@ -251,7 +272,10 @@ pub(super) fn look_of(
             .eq_ignore_ascii_case("uppercase")
     });
     let padding = padding(s, vars, viewport, em);
-    let transform = s.transform.as_deref().map(|t| css::resolve_vars(t, vars));
+    let transform = s
+        .transform
+        .as_deref()
+        .map(|t| super::resolve_vars_cow(t, vars));
     let scale = transform
         .as_deref()
         .and_then(super::super::theme_motion::transform_scale);
@@ -705,56 +729,77 @@ pub fn paint_look(ui: &egui::Ui, key: &str, look: &AnchorLook, r: Rect, native: 
     paint_with(ui, key, look, r, native, Color32::TRANSPARENT);
 }
 
+fn take_scratch_shapes(
+    ctx: &egui::Context,
+    scratch: egui::LayerId,
+    from: usize,
+) -> Vec<egui::Shape> {
+    ctx.graphics_mut(|g| {
+        let list = g.entry(scratch);
+        let to = list.next_idx().0;
+        let mut shapes = Vec::with_capacity(to.saturating_sub(from));
+        for i in from..to {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                let s = std::mem::replace(&mut c.shape, egui::Shape::Noop);
+                if !matches!(s, egui::Shape::Noop) {
+                    shapes.push(s);
+                }
+            });
+        }
+        shapes
+    })
+}
+
 /// [`paint_look`] split into its under-content shapes (backdrop, shadow,
 /// fill, non-border layers) and its perimeter shapes (borders, inset glow),
-/// optionally omitting `look.fill` when a native part already painted it.
-pub(super) fn paint_look_split(
+/// optionally omitting `look.fill`, `look.border`, `look.layers`, or
+/// `look.shadow` when a native part already painted them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_look_split_granular(
     ui: &egui::Ui,
     key: &str,
     look: &AnchorLook,
     r: Rect,
     native: CornerRadius,
     skip_fill: bool,
+    skip_border: bool,
+    skip_layers: bool,
+    skip_shadow: bool,
 ) -> (Vec<egui::Shape>, Vec<egui::Shape>) {
     let ctx = ui.ctx();
     let layer = ui.layer_id();
     let corner = look.corners_or(native);
-    let paint_group = |tag: &str, f: &dyn Fn(&egui::Ui)| -> Vec<egui::Shape> {
-        let scratch = egui::LayerId::new(layer.order, egui::Id::new(tag).with(layer.id).with(key));
-        let scratch_ui = egui::Ui::new(
-            ctx.clone(),
-            scratch.id,
-            egui::UiBuilder::new().layer_id(scratch).max_rect(r),
-        );
-        f(&scratch_ui);
-        ctx.graphics_mut(|g| {
-            let list = g.entry(scratch);
-            let shapes: Vec<egui::Shape> = list.all_entries().map(|c| c.shape.clone()).collect();
-            for i in 0..shapes.len() {
-                list.reset_shape(egui::layers::ShapeIdx(i));
+    let scratch = egui::LayerId::new(layer.order, egui::Id::new("anchor-look-scratch"));
+    let need_under_layers = look.layers && !skip_layers;
+    let has_under = need_under_layers
+        || look.backdrop.is_some()
+        || (!skip_shadow && look.shadow.is_some())
+        || (!skip_fill && look.fill.is_some());
+    let mut under = if has_under {
+        if need_under_layers {
+            let from = ctx.graphics_mut(|g| g.entry(scratch).next_idx().0);
+            let scratch_ui = egui::Ui::new(
+                ctx.clone(),
+                scratch.id,
+                egui::UiBuilder::new().layer_id(scratch).max_rect(r),
+            );
+            let painter = scratch_ui.painter();
+            if let Some(backdrop) = &look.backdrop {
+                super::super::backdrop::paint(painter, r, corner, backdrop);
             }
-            shapes
-        })
-    };
-    let under = paint_group("anchor-look-under", &|scratch_ui| {
-        let painter = scratch_ui.painter();
-        if let Some(backdrop) = &look.backdrop {
-            super::super::backdrop::paint(painter, r, corner, backdrop);
-        }
-        if let Some(shadow) = look.shadow {
-            super::paint_outer_shadow(painter, r, corner, shadow);
-        }
-        if !skip_fill {
-            let spec = host(key, |h, _| Some(moving(&h.style, "background-color"))).flatten();
-            if let Some(fill) = host_moved(key, "look-fill", look.fill, spec, |m| &mut m.colors)
-                && fill.a() > 0
-            {
-                painter.rect_filled(r, corner, fill);
+            if !skip_shadow && let Some(shadow) = look.shadow {
+                super::paint_outer_shadow(painter, r, corner, shadow);
             }
-        }
-        if look.layers {
+            if !skip_fill {
+                let spec = host(key, |h, _| Some(moving(&h.style, "background-color"))).flatten();
+                if let Some(fill) = host_moved(key, "look-fill", look.fill, spec, |m| &mut m.colors)
+                    && fill.a() > 0
+                {
+                    painter.rect_filled(r, corner, fill);
+                }
+            }
             super::paint_host_layers_split(
-                scratch_ui,
+                &scratch_ui,
                 key,
                 r,
                 Some(corner),
@@ -762,12 +807,44 @@ pub(super) fn paint_look_split(
                 true,
                 false,
             );
+            take_scratch_shapes(ctx, scratch, from)
+        } else {
+            let mut shapes = Vec::new();
+            if let Some(backdrop) = &look.backdrop
+                && let Some(shape) = super::super::backdrop::shape(r, corner, backdrop, 1.0)
+            {
+                shapes.push(shape);
+            }
+            if !skip_shadow && let Some(shadow) = look.shadow {
+                let shape = super::outer_shadow_shape(r, corner, shadow);
+                if !matches!(shape, egui::Shape::Noop) {
+                    shapes.push(shape);
+                }
+            }
+            if !skip_fill {
+                let spec = host(key, |h, _| Some(moving(&h.style, "background-color"))).flatten();
+                if let Some(fill) = host_moved(key, "look-fill", look.fill, spec, |m| &mut m.colors)
+                    && fill.a() > 0
+                {
+                    shapes.push(egui::Shape::rect_filled(r, corner, fill));
+                }
+            }
+            shapes
         }
-    });
-    let border = paint_group("anchor-look-border", &|scratch_ui| {
+    } else {
+        Vec::new()
+    };
+    let has_border = !skip_border && (look.layers || look.glow.is_some());
+    let mut border = if has_border {
+        let from = ctx.graphics_mut(|g| g.entry(scratch).next_idx().0);
+        let scratch_ui = egui::Ui::new(
+            ctx.clone(),
+            scratch.id,
+            egui::UiBuilder::new().layer_id(scratch).max_rect(r),
+        );
         if look.layers {
             super::paint_host_layers_split(
-                scratch_ui,
+                &scratch_ui,
                 key,
                 r,
                 Some(corner),
@@ -779,16 +856,15 @@ pub(super) fn paint_look_split(
         if let Some((color, blur, spread)) = look.glow {
             super::paint_inset_glow(scratch_ui.painter(), r, corner, color, blur, spread);
         }
-    });
+        take_scratch_shapes(ctx, scratch, from)
+    } else {
+        Vec::new()
+    };
     if look.translate != egui::Vec2::ZERO {
-        let mut under = under;
-        let mut border = border;
         under.iter_mut().for_each(unsnap);
         border.iter_mut().for_each(unsnap);
-        (under, border)
-    } else {
-        (under, border)
     }
+    (under, border)
 }
 
 /// A native part with its own fill: paints the part in `r` as the theme
@@ -894,10 +970,8 @@ pub fn paint_box_in(
 ) {
     let ctx = ui.ctx();
     let layer = ui.layer_id();
-    let scratch = egui::LayerId::new(
-        layer.order,
-        egui::Id::new("anchor-look-card").with(layer.id).with(key),
-    );
+    let scratch = egui::LayerId::new(layer.order, egui::Id::new("anchor-look-scratch"));
+    let from = ctx.graphics_mut(|g| g.entry(scratch).next_idx().0);
     let scratch_ui = egui::Ui::new(
         ctx.clone(),
         scratch.id,
@@ -911,14 +985,7 @@ pub fn paint_box_in(
         CornerRadius::ZERO,
         Color32::TRANSPARENT,
     );
-    let shapes = ctx.graphics_mut(|g| {
-        let list = g.entry(scratch);
-        let shapes: Vec<egui::Shape> = list.all_entries().map(|c| c.shape.clone()).collect();
-        for i in 0..shapes.len() {
-            list.reset_shape(egui::layers::ShapeIdx(i));
-        }
-        shapes
-    });
+    let shapes = take_scratch_shapes(ctx, scratch, from);
     ui.painter().set(slot, egui::Shape::Vec(shapes));
 }
 
@@ -978,7 +1045,6 @@ fn paint_box(
     native: CornerRadius,
     native_fill: Color32,
 ) {
-    super::underlay::claim_key(key);
     let corner = look.corners_or(native);
     let painter = ui.painter();
     // What lies behind the box, filtered, before anything of the box.
@@ -987,6 +1053,7 @@ fn paint_box(
     }
     if let Some(shadow) = look.shadow {
         super::paint_outer_shadow(painter, r, corner, shadow);
+        super::underlay::claim_shadow_of(key);
     }
     let spec = host(key, |h, _| Some(moving(&h.style, "background-color"))).flatten();
     let fill =
@@ -994,17 +1061,25 @@ fn paint_box(
     if fill.a() > 0 {
         painter.rect_filled(r, corner, fill);
     }
+    if look.fill.is_some() || look.backdrop.is_some() || fill.a() > 0 {
+        super::underlay::claim_fill_of(key);
+    }
     // Gradients, pictures, `::before` / `::after` boxes and borders (on
     // every side or some).
     if look.layers {
-        if look.backdrop.is_some() {
-            super::paint_layers_over_backdrop(ui, key, r, Some(corner));
-        } else {
-            super::paint_host_layers_rounded(ui, key, r, Some(corner));
+        super::paint_look_layers(ui, key, r, Some(corner), look.backdrop.is_some());
+        if super::has_paint_layers(key) {
+            super::underlay::claim_layers_of(key);
         }
+        if look.sides.is_some() || super::has_border_layer(key) {
+            super::underlay::claim_border_of(key);
+        }
+    } else if look.sides.is_some() {
+        super::underlay::claim_border_of(key);
     }
     if let Some((color, blur, spread)) = look.glow {
         super::paint_inset_glow(painter, r, corner, color, blur, spread);
+        super::underlay::claim_border_of(key);
     }
     super::underlay::part_painted(ui, key);
 }
