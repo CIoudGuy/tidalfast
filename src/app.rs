@@ -341,6 +341,23 @@ impl Drop for App {
     }
 }
 
+struct MediaSyncSnapshot {
+    has_track: bool,
+    playing: bool,
+    uri: String,
+    title: String,
+    artists: Vec<String>,
+    album: String,
+    duration_ms: u32,
+    art_url: Option<String>,
+    has_art_file: bool,
+    position_ms: u32,
+    volume_percent: u8,
+    shuffle: bool,
+    repeat: RepeatMode,
+    last_position_sent: Instant,
+}
+
 struct Listening {
     uri: String,
     listened: std::time::Duration,
@@ -434,6 +451,9 @@ pub struct App {
     /// Demo screenshots: the window shows compact mode's contents.
     pub demo_compact: bool,
     applied_dark: Option<bool>,
+    applied_theme_key: Option<(bool, Option<u64>, Palette)>,
+    media_controls_dirty: bool,
+    media_controls_last: Option<MediaSyncSnapshot>,
     /// Reveals new colours from the middle of the window outwards.
     theme_transition: fastframe_theme::Transition,
     /// Whether colour changes are revealed. Tests that check which palette
@@ -1106,6 +1126,9 @@ impl App {
             demo_scroll: None,
             demo_compact: false,
             applied_dark: None,
+            applied_theme_key: None,
+            media_controls_dirty: true,
+            media_controls_last: None,
             theme_transition: fastframe_theme::Transition::default(),
             reveal_theme_changes: true,
             auth: AuthStatus::Starting,
@@ -1390,6 +1413,7 @@ impl App {
         self.softened_covers = Default::default();
         ctx.set_theme(self.theme_preference());
         self.applied_dark = None;
+        self.applied_theme_key = None;
         self.window_hidden = false;
         self.hide_intent = false;
         self.wants_show = false;
@@ -1649,6 +1673,13 @@ impl App {
         }
     }
 
+    fn playing_context_borrowed(&self) -> Option<Cow<'_, str>> {
+        if let Some(context) = &self.frame_context {
+            return context.as_deref().map(Cow::Borrowed);
+        }
+        self.playing_context_live().map(Cow::Owned)
+    }
+
     fn playing_context_live(&self) -> Option<String> {
         let remote = self
             .remote
@@ -1814,7 +1845,7 @@ impl App {
 
     /// [`Self::now_playing`], borrowed from this frame's snapshot when
     /// there is one: most callers only read a field or two.
-    fn now_playing_shared(&self) -> Option<std::borrow::Cow<'_, NowPlaying>> {
+    pub fn now_playing_shared(&self) -> Option<std::borrow::Cow<'_, NowPlaying>> {
         if let Some(now) = &self.frame_now {
             return now.as_ref().map(std::borrow::Cow::Borrowed);
         }
@@ -3298,19 +3329,20 @@ impl App {
     /// or Explore starts it without opening its page. Read once; the
     /// playing context's page is kept from eviction.
     fn name_playing_playlist(&mut self) {
-        let Some(id) = self
-            .playing_context_uri()
-            .and_then(|uri| uri.strip_prefix("tidal:playlist:").map(str::to_owned))
-        else {
+        let Some(id_cow) = self.playing_context_borrowed() else {
             return;
         };
-        if self.library_entry(&id).is_some()
-            || self.playlist_pages.contains_key(&id)
+        let Some(id) = id_cow.strip_prefix("tidal:playlist:") else {
+            return;
+        };
+        if self.library_entry(id).is_some()
+            || self.playlist_pages.contains_key(id)
             || !self.network_reachable
             || !self.is_connected()
         {
             return;
         }
+        let id = id.to_owned();
         self.load_generation += 1;
         let generation = self.load_generation;
         let page = self.playlist_pages.entry(id.clone()).or_default();
@@ -3325,7 +3357,7 @@ impl App {
     /// whose name has not loaded is still named by kind so it can open.
     pub fn playing_from(&self) -> Option<PlayingFrom> {
         if let Some((uris, from)) = &self.video_source
-            && let Some(now) = self.now_playing()
+            && let Some(now) = self.now_playing_shared()
             && crate::tidal_engine::video::is_video_uri(&now.uri)
             && uris.contains(&now.uri)
         {
@@ -3970,7 +4002,7 @@ impl App {
         // The resume point moves while music plays, and nothing else marks the
         // session for saving then. Refresh it now and again so a session that
         // ends without a goodbye (a shutdown, a crash) resumes close by.
-        if self.now_playing().is_some_and(|now| now.playing)
+        if self.now_playing_shared().is_some_and(|now| now.playing)
             && self.last_session_save.elapsed() > SESSION_REFRESH
         {
             self.session_dirty = true;
@@ -4248,6 +4280,12 @@ impl App {
             }
         }
         let dark = ctx.theme() == egui::Theme::Dark;
+        let overlay_ver = crate::ui::plugin_dom::overlay().map(|o| o.version);
+        if self.applied_dark == Some(dark)
+            && self.applied_theme_key == Some((dark, overlay_ver, self.palette))
+        {
+            return;
+        }
         let palette = if dark {
             Palette::dark()
         } else {
@@ -4270,6 +4308,7 @@ impl App {
             self.accents.clear();
             self.accent_pending.clear();
         }
+        self.applied_theme_key = Some((dark, overlay_ver, self.palette));
     }
 
     fn handle_tray(&mut self) {
@@ -4326,7 +4365,7 @@ impl App {
         let commands: Vec<ControlCommand> =
             std::mem::take(&mut *queue.lock().unwrap_or_else(|p| p.into_inner()));
         for command in commands {
-            let playing = self.now_playing().is_some_and(|now| now.playing);
+            let playing = self.now_playing_shared().is_some_and(|now| now.playing);
             let action = match command {
                 ControlCommand::Show => Some(Action::ShowWindow),
                 ControlCommand::PlayPause => Some(Action::TogglePlay),
@@ -4387,7 +4426,7 @@ impl App {
             if kind.is_some_and(|kind| !crate::luna::hotkeys::native_media_command(kind)) {
                 continue;
             }
-            let playing = self.now_playing().is_some_and(|now| now.playing);
+            let playing = self.now_playing_shared().is_some_and(|now| now.playing);
             let action = match command {
                 MediaCommand::Play => (!playing).then_some(Action::TogglePlay),
                 MediaCommand::Pause | MediaCommand::Stop => playing.then_some(Action::TogglePlay),
@@ -4396,12 +4435,15 @@ impl App {
                 MediaCommand::Previous => Some(Action::Previous),
                 MediaCommand::SeekBy(offset) => Some(Action::SeekBy(offset)),
                 MediaCommand::SetPosition { track_id, position } => self
-                    .now_playing()
+                    .now_playing_shared()
                     .filter(|now| now.uri == track_id)
                     .map(|_| Action::Seek(u32::try_from(position.as_millis()).unwrap_or(u32::MAX))),
-                MediaCommand::SetVolume(volume) => Some(Action::SetVolume(
-                    (volume.clamp(0.0, 1.0) * 100.0).round() as u8,
-                )),
+                MediaCommand::SetVolume(volume) => {
+                    self.media_controls_dirty = true;
+                    Some(Action::SetVolume(
+                        (volume.clamp(0.0, 1.0) * 100.0).round() as u8
+                    ))
+                }
                 MediaCommand::SetShuffle(shuffle) => Some(Action::SetShuffle(shuffle)),
                 MediaCommand::SetRepeat(mode) => Some(Action::SetRepeat(match mode {
                     MediaRepeat::Off => RepeatMode::Off,
@@ -4485,54 +4527,138 @@ impl App {
     }
 
     fn sync_media_controls(&mut self, ctx: &egui::Context) {
-        let art_file = self
-            .now_playing()
-            .and_then(|now| now.art_url)
-            .and_then(|url| self.media_art_file(ctx, &url));
-        let state = match self.now_playing() {
-            Some(now) => MediaState {
-                // Still loading reads as paused: Play resumes it.
-                playback: if now.playing {
-                    MediaPlayback::Playing
-                } else {
-                    MediaPlayback::Paused
-                },
-                track: Some(MediaTrack {
-                    id: now.uri.clone(),
-                    title: now.title.clone(),
-                    artists: now
-                        .artists
-                        .iter()
-                        .map(|artist| artist.name.clone())
-                        .collect(),
-                    album: now.album_name.clone(),
-                    duration: Some(Duration::from_millis(u64::from(now.duration_ms))),
-                    art_file,
-                    art_url: now.art_url.clone(),
-                    url: Some(now.uri.clone()),
-                    ..MediaTrack::default()
-                }),
-                position: Duration::from_millis(u64::from(now.position_ms)),
-                volume: Some(f64::from(now.volume_percent) / 100.0),
-                shuffle: Some(now.shuffle),
-                repeat: Some(match now.repeat {
-                    RepeatMode::Off => MediaRepeat::Off,
-                    RepeatMode::Track => MediaRepeat::Track,
-                    RepeatMode::Context => MediaRepeat::Playlist,
-                }),
-                ..MediaState::default()
-            },
-            None => MediaState {
-                volume: Some(1.0),
-                shuffle: Some(false),
-                repeat: Some(MediaRepeat::Off),
-                ..MediaState::default()
-            },
-        };
-        if let Some(controls) = &mut self.media_controls {
-            controls.update(state);
+        if self.media_controls.is_some() {
+            let uncached_url = self.now_playing_shared().and_then(|now| {
+                now.art_url
+                    .as_deref()
+                    .filter(|u| self.media_art.as_ref().is_none_or(|(k, _)| k != *u))
+                    .map(str::to_owned)
+            });
+            if let Some(url) = uncached_url {
+                let _ = self.media_art_file(ctx, &url);
+            }
+            let art_file = self.now_playing_shared().and_then(|now| {
+                let url = now.art_url.as_deref()?;
+                self.media_art
+                    .as_ref()
+                    .and_then(|(known, file)| (known == url).then_some(file))
+            });
+            let has_art_file = art_file.is_some();
+            let needs_update = self.media_controls_dirty
+                || match (&self.media_controls_last, self.now_playing_shared()) {
+                    (None, _) => true,
+                    (Some(last), None) => last.has_track,
+                    (Some(last), Some(now)) => {
+                        let same_core = last.has_track
+                            && last.playing == now.playing
+                            && last.uri == now.uri
+                            && last.title == now.title
+                            && last.album == now.album_name
+                            && last.duration_ms == now.duration_ms
+                            && last.art_url.as_deref() == now.art_url.as_deref()
+                            && last.has_art_file == has_art_file
+                            && last.volume_percent == now.volume_percent
+                            && last.shuffle == now.shuffle
+                            && last.repeat == now.repeat
+                            && last.artists.len() == now.artists.len()
+                            && last
+                                .artists
+                                .iter()
+                                .zip(&now.artists)
+                                .all(|(a, b)| a == &b.name);
+                        let pos_due = last.position_ms != now.position_ms
+                            && (!now.playing
+                                || last.last_position_sent.elapsed() >= Duration::from_secs(1));
+                        !same_core || pos_due
+                    }
+                };
+            if needs_update {
+                let art_file_owned = art_file.cloned();
+                let (state, snapshot) = match self.now_playing_shared() {
+                    Some(now) => {
+                        let artists: Vec<String> = now
+                            .artists
+                            .iter()
+                            .map(|artist| artist.name.clone())
+                            .collect();
+                        let snapshot = MediaSyncSnapshot {
+                            has_track: true,
+                            playing: now.playing,
+                            uri: now.uri.clone(),
+                            title: now.title.clone(),
+                            artists: artists.clone(),
+                            album: now.album_name.clone(),
+                            duration_ms: now.duration_ms,
+                            art_url: now.art_url.clone(),
+                            has_art_file,
+                            position_ms: now.position_ms,
+                            volume_percent: now.volume_percent,
+                            shuffle: now.shuffle,
+                            repeat: now.repeat,
+                            last_position_sent: Instant::now(),
+                        };
+                        let state = MediaState {
+                            playback: if now.playing {
+                                MediaPlayback::Playing
+                            } else {
+                                MediaPlayback::Paused
+                            },
+                            track: Some(MediaTrack {
+                                id: now.uri.clone(),
+                                title: now.title.clone(),
+                                artists,
+                                album: now.album_name.clone(),
+                                duration: Some(Duration::from_millis(u64::from(now.duration_ms))),
+                                art_file: art_file_owned,
+                                art_url: now.art_url.clone(),
+                                url: Some(now.uri.clone()),
+                                ..MediaTrack::default()
+                            }),
+                            position: Duration::from_millis(u64::from(now.position_ms)),
+                            volume: Some(f64::from(now.volume_percent) / 100.0),
+                            shuffle: Some(now.shuffle),
+                            repeat: Some(match now.repeat {
+                                RepeatMode::Off => MediaRepeat::Off,
+                                RepeatMode::Track => MediaRepeat::Track,
+                                RepeatMode::Context => MediaRepeat::Playlist,
+                            }),
+                            ..MediaState::default()
+                        };
+                        (state, snapshot)
+                    }
+                    None => (
+                        MediaState {
+                            volume: Some(1.0),
+                            shuffle: Some(false),
+                            repeat: Some(MediaRepeat::Off),
+                            ..MediaState::default()
+                        },
+                        MediaSyncSnapshot {
+                            has_track: false,
+                            playing: false,
+                            uri: String::new(),
+                            title: String::new(),
+                            artists: Vec::new(),
+                            album: String::new(),
+                            duration_ms: 0,
+                            art_url: None,
+                            has_art_file: false,
+                            position_ms: 0,
+                            volume_percent: 100,
+                            shuffle: false,
+                            repeat: RepeatMode::Off,
+                            last_position_sent: Instant::now(),
+                        },
+                    ),
+                };
+                if let Some(controls) = &mut self.media_controls {
+                    controls.update(state);
+                }
+                self.media_controls_last = Some(snapshot);
+                self.media_controls_dirty = false;
+            }
         }
-        let playing = self.now_playing().is_some_and(|now| now.playing);
+        let playing = self.now_playing_shared().is_some_and(|now| now.playing);
         if let Some(tray) = &mut self.tray
             && self.tray_playing != playing
         {
@@ -4557,7 +4683,7 @@ impl App {
     /// sound is coming out. They are appended rather than woven in, so a
     /// script written against the older nine fields still reads correctly.
     fn control_snapshot(&self) -> String {
-        let Some(now) = self.now_playing() else {
+        let Some(now) = self.now_playing_shared() else {
             return crate::single_instance::NOTHING_PLAYING.to_owned();
         };
         let state = if now.playing { "playing" } else { "paused" };
@@ -6687,7 +6813,12 @@ impl App {
     /// Asks for the names the views drew without one.
     fn request_wanted_user_names(&mut self) {
         let wanted = match self.wanted_user_names.lock() {
-            Ok(mut wanted) => std::mem::take(&mut *wanted),
+            Ok(mut wanted) => {
+                if wanted.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut *wanted)
+            }
             Err(_) => return,
         };
         self.request_user_names(wanted);
@@ -10820,9 +10951,12 @@ impl App {
     // ---- actions -----------------------------------------------------------------
 
     fn apply_actions(&mut self, ctx: &egui::Context) {
-        self.clear_frame_now();
         self.request_wanted_user_names();
         self.poll_uploads(ctx);
+        if self.actions.is_empty() {
+            return;
+        }
+        self.clear_frame_now();
         let mut actions = std::mem::take(&mut self.actions);
         while !actions.is_empty() {
             for action in actions.drain(..) {
@@ -13019,10 +13153,11 @@ impl App {
         #[cfg(target_os = "macos")]
         self.handle_notch_commands();
         self.tick(ctx);
-        self.note_listening();
         let live = self.now_playing_live();
         self.note_history_track(live.as_ref());
+        self.note_listening_with(live.as_ref());
         self.apply_actions(ctx);
+        self.refresh_frame_now();
         self.sync_media_controls(ctx);
         self.sync_window_title(ctx);
         self.remember_geometry(ctx);
@@ -13031,6 +13166,7 @@ impl App {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         self.note_close_request(close_requested, self.hides_to_tray());
         self.schedule_next_pass(ctx);
+        self.clear_frame_now();
     }
 
     /// Closing the window keeps the process running in the tray when the
@@ -13180,7 +13316,7 @@ impl App {
     /// [`Self::next_pass`], with which of them asked for it.
     fn next_pass_why(&self) -> Option<(Duration, &'static str)> {
         let playing = self
-            .now_playing()
+            .now_playing_shared()
             .filter(|now| now.playing)
             .map(|now| (next_clock_tick(now.position_ms), "playing"));
         let pending = self
@@ -13273,15 +13409,23 @@ impl App {
             return;
         }
         self.history_ignore = None;
-        let track = Track {
-            id: now.id.clone(),
-            uri: now.uri.clone(),
-            name: now.title.clone(),
-            artists: now.artists.clone(),
-            duration_ms: now.duration_ms,
-            ..Track::default()
-        };
-        let track = self.cached_item(&now.uri).cloned().unwrap_or(track);
+        if let Some(prev) = &self.history_prev
+            && prev.uri == now.uri
+            && (prev.album.is_some() || self.cached_item(&now.uri).is_none())
+        {
+            return;
+        }
+        let track = self
+            .cached_item(&now.uri)
+            .cloned()
+            .unwrap_or_else(|| Track {
+                id: now.id.clone(),
+                uri: now.uri.clone(),
+                name: now.title.clone(),
+                artists: now.artists.clone(),
+                duration_ms: now.duration_ms,
+                ..Track::default()
+            });
         if let Some(prev) = self.history_prev.take()
             && prev.uri != now.uri
         {
@@ -13305,8 +13449,8 @@ impl App {
     /// Records a track after enough active listening time.
     ///
     /// Paused time and seeking do not count. Each track is recorded once.
-    fn note_listening(&mut self) {
-        let Some(now) = self.now_playing_live() else {
+    fn note_listening_with(&mut self, now: Option<&NowPlaying>) {
+        let Some(now) = now else {
             self.listening = None;
             return;
         };
@@ -13344,7 +13488,7 @@ impl App {
         }
         listening.recorded = true;
         self.plays
-            .record(crate::history::played_track(&now), jiff::Timestamp::now());
+            .record(crate::history::played_track(now), jiff::Timestamp::now());
         self.plays.save(&self.dirs.history_file(), &self.writer);
         self.rebuild_recents();
     }
@@ -13400,15 +13544,34 @@ impl App {
 
     /// Keeps the current track in the window and taskbar title (#94).
     fn sync_window_title(&mut self, ctx: &egui::Context) {
-        let title = match self.now_playing().filter(|now| now.playing) {
-            Some(now) if now.subtitle.is_empty() => format!("{} - Tidalfast", now.title),
-            Some(now) => format!("{} - {}", now.subtitle, now.title),
-            None => "Tidalfast".to_string(),
+        let new_title = match self.now_playing_shared().filter(|now| now.playing) {
+            Some(now) if now.subtitle.is_empty() => {
+                if self.window_title.strip_suffix(" - Tidalfast") == Some(now.title.as_str()) {
+                    return;
+                }
+                Some(format!("{} - Tidalfast", now.title))
+            }
+            Some(now) => {
+                if self
+                    .window_title
+                    .strip_prefix(now.subtitle.as_str())
+                    .and_then(|rest| rest.strip_prefix(" - "))
+                    == Some(now.title.as_str())
+                {
+                    return;
+                }
+                Some(format!("{} - {}", now.subtitle, now.title))
+            }
+            None => {
+                if self.window_title == "Tidalfast" {
+                    return;
+                }
+                None
+            }
         };
-        if title != self.window_title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.window_title = title;
-        }
+        let title = new_title.unwrap_or_else(|| "Tidalfast".to_string());
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+        self.window_title = title;
     }
 
     pub fn frame_ui(&mut self, ui: &mut egui::Ui) {
@@ -13480,7 +13643,9 @@ impl App {
         if autoscroll.stop_following_lyrics {
             self.lyrics_following = false;
         }
-        self.refresh_frame_now();
+        if self.frame_now.is_none() {
+            self.refresh_frame_now();
+        }
         self.name_playing_playlist();
         self.sync_media_controls(ctx);
 
@@ -13516,7 +13681,7 @@ impl App {
     /// window they go out no more often than `REMOTE_POLL_MIN`.
     fn connected_repaint_interval(&self) -> Duration {
         let unseen = self.budget == crate::power::Budget::Background
-            && !self.now_playing().is_some_and(|now| now.playing);
+            && !self.now_playing_shared().is_some_and(|now| now.playing);
         match self.target() {
             Target::Local if self.local.is_active() => REMOTE_POLL_IDLE,
             _ if unseen => REMOTE_POLL_UNSEEN,
@@ -29504,5 +29669,36 @@ mod equalizer_tests {
         let shown = app.toasts.last().expect("a toast").message.clone();
         assert!(!shown.contains("network error"), "{shown}");
         assert!(shown.contains("offline mode"));
+    }
+
+    #[test]
+    fn frame_hot_paths_early_out_and_avoid_redundant_allocations() {
+        let mut app = app("m2-frame-hot-paths");
+        let ctx = egui::Context::default();
+        app.reveal_theme_changes = false;
+        app.apply_theme(&ctx);
+        app.refresh_frame_now();
+        app.sync_window_title(&ctx);
+        app.sync_media_controls(&ctx);
+        app.name_playing_playlist();
+        let live = app.now_playing_live();
+        app.note_history_track(live.as_ref());
+
+        #[cfg(feature = "demo")]
+        {
+            let before = crate::bench::thread_allocations();
+            app.apply_theme(&ctx);
+            app.sync_window_title(&ctx);
+            app.sync_media_controls(&ctx);
+            app.name_playing_playlist();
+            app.note_history_track(live.as_ref());
+            let after = crate::bench::thread_allocations();
+            assert_eq!(
+                after - before,
+                0,
+                "expected zero heap allocations on steady frame helpers"
+            );
+        }
+        app.backend.shutdown();
     }
 }

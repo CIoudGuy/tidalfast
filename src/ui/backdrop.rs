@@ -22,7 +22,7 @@
 //! largest box seen; no frame is drawn while the window is idle, so an idle
 //! window costs nothing.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -81,15 +81,49 @@ pub struct Backdrop {
     pub rows: Vec<[f32; 12]>,
 }
 
+const BACKDROP_CACHE_CAP: usize = 64;
+
+thread_local! {
+    static BACKDROP_CACHE: RefCell<Vec<(String, Option<Arc<Backdrop>>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
 impl Backdrop {
+    /// Cached [`Self::parse`], returning a shared `Arc<Backdrop>` on hit
+    /// without re-parsing or allocating.
+    pub fn parse_cached(value: &str) -> Option<Arc<Self>> {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("unset")
+            || trimmed.eq_ignore_ascii_case("initial")
+        {
+            return None;
+        }
+        BACKDROP_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some((_, entry)) = cache.iter().find(|(k, _)| k.as_str() == trimmed) {
+                return entry.clone();
+            }
+            let filter = crate::css_filter::ColorFilter::parse(trimmed);
+            let parsed = filter.and_then(|filter| {
+                let blur = filter.blur_sigma().unwrap_or(0.0);
+                let mut rows = filter.color_rows();
+                rows.truncate(MAX_STEPS);
+                (blur >= 0.05 || !rows.is_empty()).then(|| Arc::new(Self { blur, rows }))
+            });
+            if cache.len() >= BACKDROP_CACHE_CAP {
+                cache.drain(..BACKDROP_CACHE_CAP / 2);
+            }
+            cache.push((trimmed.to_string(), parsed.clone()));
+            parsed
+        })
+    }
+
     /// The backdrop filter in `value` (its variables resolved), or `None`
     /// when it changes nothing (`none`, `blur(0)`, `brightness(1)`).
     pub fn parse(value: &str) -> Option<Self> {
-        let filter = crate::css_filter::ColorFilter::parse(value)?;
-        let blur = filter.blur_sigma().unwrap_or(0.0);
-        let mut rows = filter.color_rows();
-        rows.truncate(MAX_STEPS);
-        (blur >= 0.05 || !rows.is_empty()).then_some(Self { blur, rows })
+        Self::parse_cached(value).map(|b| (*b).clone())
     }
 }
 
@@ -435,18 +469,27 @@ impl Gpu {
     }
 }
 
-/// A Gaussian's weights for offsets 0 to its reach, which add to one over
-/// both sides.
-fn gaussian(sigma: f32) -> Vec<f32> {
+/// A Gaussian's weights for offsets 0 to its reach on the stack, which add
+/// to one over both sides.
+fn gaussian_weights(sigma: f32) -> ([f32; MAX_TAPS + 1], usize) {
     let reach = ((sigma * 3.0).ceil() as usize).clamp(1, MAX_TAPS);
-    let mut w: Vec<f32> = (0..=reach)
-        .map(|i| (-(i as f32).powi(2) / (2.0 * sigma * sigma)).exp())
-        .collect();
-    let total = w[0] + 2.0 * w[1..].iter().sum::<f32>();
-    for v in &mut w {
+    let len = reach + 1;
+    let mut w = [0.0f32; MAX_TAPS + 1];
+    let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
+    for (i, slot) in w[..len].iter_mut().enumerate() {
+        *slot = (-(i as f32).powi(2) * inv_two_sigma2).exp();
+    }
+    let total = w[0] + 2.0 * w[1..len].iter().sum::<f32>();
+    for v in &mut w[..len] {
         *v /= total;
     }
-    w
+    (w, len)
+}
+
+#[cfg(test)]
+fn gaussian(sigma: f32) -> Vec<f32> {
+    let (w, len) = gaussian_weights(sigma);
+    w[..len].to_vec()
 }
 
 /// How many halvings a blur of `sigma` pixels is worked at, and the
@@ -549,12 +592,12 @@ unsafe fn draw(
             (tex, at) = (dst, next);
         }
         if sigma >= 0.3 {
-            let weights = gaussian(sigma);
+            let (weights, len) = gaussian_weights(sigma);
             let Some(mid) = Gpu::grow(gl, &mut gpu.scratch, at) else {
                 return restore(gl);
             };
-            gpu.run(gl, (tex, at), (mid, at), [1.0, 0.0], &weights);
-            gpu.run(gl, (mid, at), (tex, at), [0.0, 1.0], &weights);
+            gpu.run(gl, (tex, at), (mid, at), [1.0, 0.0], &weights[..len]);
+            gpu.run(gl, (mid, at), (tex, at), [0.0, 1.0], &weights[..len]);
         }
         // Into the window, inside the box's corners.
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -662,5 +705,28 @@ mod tests {
         let w = gaussian(2.0);
         let total = w[0] + 2.0 * w[1..].iter().sum::<f32>();
         assert!((total - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn backdrop_parse_cached_hits_and_gaussian_weights_allocate_zero() {
+        let spec = "blur(.8em) brightness(.75) saturate(1.1)";
+        let a = Backdrop::parse_cached(spec).expect("parsed backdrop");
+        let b = Backdrop::parse_cached(spec).expect("cached backdrop hit");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Backdrop::parse_cached("none").is_none());
+
+        #[cfg(feature = "demo")]
+        {
+            let before = crate::bench::thread_allocations();
+            let _ = std::hint::black_box(Backdrop::parse_cached("none"));
+            let _ = std::hint::black_box(Backdrop::parse_cached(spec));
+            let _ = std::hint::black_box(gaussian_weights(2.5));
+            let after = crate::bench::thread_allocations();
+            assert_eq!(
+                after - before,
+                0,
+                "expected zero heap allocs on backdrop fast paths"
+            );
+        }
     }
 }

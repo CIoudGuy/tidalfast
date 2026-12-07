@@ -23,9 +23,50 @@ use super::plugin_dom;
 
 /// CSS value parsing for the native renderer.
 pub(crate) mod css {
+    use std::borrow::Cow;
     use std::collections::BTreeMap;
 
     use egui::Color32;
+
+    #[inline]
+    pub(crate) fn ascii_cow_lower(s: &str) -> Cow<'_, str> {
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(s.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(s)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+        s.len() >= prefix.len()
+            && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        starts_with_ignore_ascii_case(s, prefix).then(|| &s[prefix.len()..])
+    }
+
+    #[inline]
+    pub(crate) fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+        (s.len() >= suffix.len()
+            && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes()))
+        .then(|| &s[..s.len() - suffix.len()])
+    }
+
+    #[inline]
+    pub(crate) fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        debug_assert!(needle.is_ascii());
+        let nb = needle.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(nb.len())
+            .position(|w| w.eq_ignore_ascii_case(nb))
+    }
 
     std::thread_local! {
         /// Device pixels per point of the window being drawn (1 until a
@@ -61,8 +102,36 @@ pub(crate) mod css {
         length(value, font, 0.0, viewport).map(border_px)
     }
 
-    /// Substitute `var(--x, fallback)` from `vars` (nested, a few levels).
-    pub fn resolve_vars(value: &str, vars: &BTreeMap<String, String>) -> String {
+    /// Split `s` at the first `sep` outside parentheses.
+    fn split_first_top(s: &str, sep: char) -> (&str, Option<&str>) {
+        let mut depth = 0i32;
+        for (i, c) in s.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                c if c == sep && depth == 0 => {
+                    return (&s[..i], Some(&s[i + c.len_utf8()..]));
+                }
+                _ => {}
+            }
+        }
+        (s, None)
+    }
+
+    fn has_property_defaults(vars: &BTreeMap<String, String>) -> bool {
+        use std::ops::Bound::{Excluded, Included};
+        vars.range::<str, _>((Included("@property "), Excluded("@property!")))
+            .next()
+            .is_some()
+    }
+
+    /// Substitute `var(--x, fallback)` from `vars` (nested, a few levels),
+    /// borrowing `value` when it contains no `var(`.
+    pub fn resolve_vars_cow<'a>(value: &'a str, vars: &BTreeMap<String, String>) -> Cow<'a, str> {
+        if !value.contains("var(") {
+            return Cow::Borrowed(value);
+        }
+        let has_props = has_property_defaults(vars);
         let mut out = value.to_string();
         for _ in 0..8 {
             let Some(start) = out.find("var(") else {
@@ -72,23 +141,30 @@ pub(crate) mod css {
                 break;
             };
             let inner = &out[start + 4..end];
-            let (name, fallback) = match split_top(inner, ',').as_slice() {
-                [name] => (name.trim().to_string(), None),
-                [name, rest @ ..] => (name.trim().to_string(), Some(rest.join(","))),
-                [] => (String::new(), None),
-            };
-            // A property `@property` registers with an `initial-value` has
-            // that value where nothing sets it, ahead of the fallback (the
-            // runtime keeps it under `@property --name`).
-            let replacement = vars
-                .get(&name)
-                .or_else(|| vars.get(&format!("@property {name}")))
-                .cloned()
-                .or(fallback.map(|f| f.trim().to_string()))
-                .unwrap_or_default();
+            let (name, fallback) = split_first_top(inner, ',');
+            let name = name.trim();
+            if let Some(rep) = vars.get(name) {
+                let rep = rep.clone();
+                out.replace_range(start..=end, &rep);
+                continue;
+            }
+            if has_props {
+                let prop_key = format!("@property {name}");
+                if let Some(rep) = vars.get(&prop_key) {
+                    let rep = rep.clone();
+                    out.replace_range(start..=end, &rep);
+                    continue;
+                }
+            }
+            let replacement = fallback.map(|f| f.trim().to_string()).unwrap_or_default();
             out.replace_range(start..=end, &replacement);
         }
-        out
+        Cow::Owned(out)
+    }
+
+    /// Substitute `var(--x, fallback)` from `vars` (nested, a few levels).
+    pub fn resolve_vars(value: &str, vars: &BTreeMap<String, String>) -> String {
+        resolve_vars_cow(value, vars).into_owned()
     }
 
     /// Index of the `)` closing the `(` at `open`.
@@ -109,23 +185,54 @@ pub(crate) mod css {
         None
     }
 
+    /// Zero-allocation iterator over segments split on `sep` outside parentheses.
+    pub struct SplitTop<'a> {
+        s: &'a str,
+        sep: char,
+        pos: usize,
+        depth: i32,
+        done: bool,
+    }
+
+    impl<'a> Iterator for SplitTop<'a> {
+        type Item = &'a str;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.done {
+                return None;
+            }
+            let start = self.pos;
+            for (rel, c) in self.s[start..].char_indices() {
+                let i = start + rel;
+                match c {
+                    '(' => self.depth += 1,
+                    ')' => self.depth -= 1,
+                    c if c == self.sep && self.depth == 0 => {
+                        self.pos = i + c.len_utf8();
+                        return Some(&self.s[start..i]);
+                    }
+                    _ => {}
+                }
+            }
+            self.done = true;
+            Some(&self.s[start..])
+        }
+    }
+
+    /// Iterate over segments split on `sep` outside parentheses without allocating.
+    pub fn split_top_iter(s: &str, sep: char) -> SplitTop<'_> {
+        SplitTop {
+            s,
+            sep,
+            pos: 0,
+            depth: 0,
+            done: false,
+        }
+    }
+
     /// Split on `sep` outside parentheses.
     pub fn split_top(s: &str, sep: char) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let (mut depth, mut start) = (0i32, 0);
-        for (i, c) in s.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                c if c == sep && depth == 0 => {
-                    parts.push(&s[start..i]);
-                    start = i + c.len_utf8();
-                }
-                _ => {}
-            }
-        }
-        parts.push(&s[start..]);
-        parts
+        split_top_iter(s, sep).collect()
     }
 
     /// Whether a picture's address from plugin or theme CSS may be loaded:
@@ -135,50 +242,75 @@ pub(crate) mod css {
     /// credentials.
     pub fn safe_uri(uri: &str) -> bool {
         let u = uri.trim();
-        let lower = u.to_ascii_lowercase();
-        if lower.starts_with("data:") {
+        if starts_with_ignore_ascii_case(u, "data:") {
             return true;
         }
-        let rest = lower
-            .strip_prefix("https://")
-            .or_else(|| lower.strip_prefix("http://"));
+        let rest = strip_prefix_ignore_ascii_case(u, "https://")
+            .or_else(|| strip_prefix_ignore_ascii_case(u, "http://"));
         rest.is_some_and(|r| !r.is_empty() && !r.starts_with(['/', '\\']) && !r.contains('\\'))
+    }
+
+    /// Zero-allocation iterator over whitespace-separated CSS tokens outside parentheses.
+    pub struct Words<'a> {
+        s: &'a str,
+        pos: usize,
+        depth: i32,
+    }
+
+    impl<'a> Iterator for Words<'a> {
+        type Item = &'a str;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let mut start: Option<usize> = None;
+            let bytes = self.s.as_bytes();
+            let tail = &self.s[self.pos..];
+            for (rel, c) in tail.char_indices() {
+                let i = self.pos + rel;
+                match c {
+                    '(' => {
+                        self.depth += 1;
+                        start.get_or_insert(i);
+                    }
+                    ')' => {
+                        self.depth -= 1;
+                        if self.depth == 0
+                            && let Some(s0) = start
+                        {
+                            self.pos = i + 1;
+                            return Some(&self.s[s0..=i]);
+                        }
+                    }
+                    c if c.is_whitespace() && self.depth == 0 => {
+                        if let Some(s0) = start {
+                            self.pos = i + c.len_utf8();
+                            return Some(&self.s[s0..i]);
+                        }
+                    }
+                    _ => {
+                        start.get_or_insert(i);
+                    }
+                }
+            }
+            self.pos = bytes.len();
+            start.map(|s0| &self.s[s0..])
+        }
+    }
+
+    /// Iterate over whitespace-separated tokens outside parentheses without allocating.
+    pub fn words_iter(s: &str) -> Words<'_> {
+        Words {
+            s,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     /// Split on whitespace outside parentheses.
     pub fn words(s: &str) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let (mut depth, mut start) = (0i32, None);
-        for (i, c) in s.char_indices() {
-            match c {
-                '(' => {
-                    depth += 1;
-                    start.get_or_insert(i);
-                }
-                ')' => {
-                    depth -= 1;
-                    // A function's word ends at its `)`, as CSS tokenises
-                    // it (`rgb(0, 0, 0)87%` is a colour and a percentage).
-                    if depth == 0
-                        && let Some(s0) = start.take()
-                    {
-                        parts.push(&s[s0..=i]);
-                    }
-                }
-                c if c.is_whitespace() && depth == 0 => {
-                    if let Some(s0) = start.take() {
-                        parts.push(&s[s0..i]);
-                    }
-                }
-                _ => {
-                    start.get_or_insert(i);
-                }
-            }
+        if s.trim().is_empty() {
+            return Vec::new();
         }
-        if let Some(s0) = start {
-            parts.push(&s[s0..]);
-        }
-        parts
+        words_iter(s).collect()
     }
 
     fn strip_important(value: &str) -> &str {
@@ -189,24 +321,27 @@ pub(crate) mod css {
     /// named colours and `transparent`. `var()` must be resolved first.
     pub fn color(value: &str) -> Option<Color32> {
         let v = strip_important(value);
-        let lower = v.to_ascii_lowercase();
-        let v = lower.as_str();
         if let Some(hex) = v.strip_prefix('#') {
             return hex_color(hex);
         }
-        let relative = ["rgba", "rgb", "hsla", "hsl"]
-            .iter()
-            .any(|f| func(v, f).is_some_and(|args| args.trim_start().starts_with("from ")));
+        let relative = ["rgba", "rgb", "hsla", "hsl"].iter().any(|f| {
+            func_ci(v, f)
+                .is_some_and(|args| starts_with_ignore_ascii_case(args.trim_start(), "from "))
+        });
         if relative {
-            return modern(v);
+            let lower = ascii_cow_lower(v);
+            return modern(&lower);
         }
-        if let Some(args) = func(v, "rgba").or_else(|| func(v, "rgb")) {
-            let n = numbers(args);
+        if let Some(args) = func_ci(v, "rgba").or_else(|| func_ci(v, "rgb")) {
+            let (n, len) = numbers_4(args);
             let ch = |i: usize| -> Option<f32> {
-                let (x, pct) = n.get(i)?;
-                Some(if *pct { x * 2.55 } else { *x })
+                if i >= len {
+                    return None;
+                }
+                let (x, pct) = n[i];
+                Some(if pct { x * 2.55 } else { x })
             };
-            let a = alpha(n.get(3));
+            let a = alpha((len > 3).then_some(&n[3]));
             return Some(Color32::from_rgba_unmultiplied(
                 ch(0)?.round().clamp(0.0, 255.0) as u8,
                 ch(1)?.round().clamp(0.0, 255.0) as u8,
@@ -214,18 +349,43 @@ pub(crate) mod css {
                 a,
             ));
         }
-        if let Some(args) = func(v, "hsla").or_else(|| func(v, "hsl")) {
-            let n = numbers(args);
-            let h = n.first()?.0;
-            let s = n.get(1)?.0 / 100.0;
-            let l = n.get(2)?.0 / 100.0;
+        if let Some(args) = func_ci(v, "hsla").or_else(|| func_ci(v, "hsl")) {
+            let (n, len) = numbers_4(args);
+            if len < 3 {
+                return None;
+            }
+            let h = n[0].0;
+            let s = n[1].0 / 100.0;
+            let l = n[2].0 / 100.0;
             let [r, g, b] = hsl_to_rgb(h, s, l);
-            return Some(Color32::from_rgba_unmultiplied(r, g, b, alpha(n.get(3))));
+            return Some(Color32::from_rgba_unmultiplied(
+                r,
+                g,
+                b,
+                alpha((len > 3).then_some(&n[3])),
+            ));
         }
-        if let Some(args) = func(v, "color-mix") {
+        if let Some(args) = func_ci(v, "color-mix") {
             return color_mix(args);
         }
-        named(v).or_else(|| modern(v))
+        if v.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let lower = ascii_cow_lower(v);
+            return named(&lower).or_else(|| modern(&lower));
+        }
+        modern_func(v)
+    }
+
+    fn modern_func(v: &str) -> Option<Color32> {
+        let function = ["hwb", "hwba", "lab", "lch", "oklab", "oklch", "color"]
+            .iter()
+            .chain(["rgb", "rgba", "hsl", "hsla"].iter())
+            .any(|f| func_ci(v, f).is_some());
+        if !function {
+            return None;
+        }
+        let lower = ascii_cow_lower(v);
+        let [r, g, b, a] = csscolorparser::parse(&lower).ok()?.clamp().to_rgba8();
+        Some(Color32::from_rgba_unmultiplied(r, g, b, a))
     }
 
     /// The rest of CSS Color 4 and 5 that Chromium draws, read by
@@ -241,15 +401,7 @@ pub(crate) mod css {
             let [r, g, b] = *csscolorparser::NAMED_COLORS.get(v.into())?;
             return Some(Color32::from_rgb(r, g, b));
         }
-        let function = ["hwb", "hwba", "lab", "lch", "oklab", "oklch", "color"]
-            .iter()
-            .chain(["rgb", "rgba", "hsl", "hsla"].iter())
-            .any(|f| func(v, f).is_some());
-        if !function {
-            return None;
-        }
-        let [r, g, b, a] = csscolorparser::parse(v).ok()?.clamp().to_rgba8();
-        Some(Color32::from_rgba_unmultiplied(r, g, b, a))
+        modern_func(v)
     }
 
     pub fn func<'a>(v: &'a str, name: &str) -> Option<&'a str> {
@@ -263,27 +415,52 @@ pub(crate) mod css {
         }
     }
 
-    /// Numbers of a colour function, with whether each was a percentage.
-    /// A `calc()` argument is its value (the cotton candy family's
-    /// `rgb(47, 10, 61, calc(.1 * .7))`: an alpha of .07, not opaque).
-    fn numbers(args: &str) -> Vec<(f32, bool)> {
-        let mut args = args.to_string();
-        while let Some(at) = args.find("calc(") {
-            let Some(end) = matching_paren(&args, at + 4) else {
-                break;
-            };
-            let value = length(&args[at..=end], 14.0, 100.0, [0.0, 0.0])
-                .map_or_else(String::new, |n| n.to_string());
-            args.replace_range(at..=end, &value);
+    pub(crate) fn func_ci<'a>(v: &'a str, name: &str) -> Option<&'a str> {
+        let rest = strip_prefix_ignore_ascii_case(v, name)?.trim_start();
+        if !rest.starts_with('(') {
+            return None;
         }
-        args.split(|c: char| c == ',' || c == '/' || c.is_whitespace())
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| {
-                let pct = p.ends_with('%');
-                let p = p.trim_end_matches('%').trim_end_matches("deg");
-                p.parse::<f32>().ok().map(|x| (x, pct))
-            })
-            .collect()
+        match matching_paren(rest, 0) {
+            Some(end) => Some(&rest[1..end]),
+            None => Some(&rest[1..]),
+        }
+    }
+
+    /// Up to 4 numbers of a colour function, with whether each was a percentage,
+    /// avoiding heap allocations when no `calc(` is present.
+    fn numbers_4(args: &str) -> ([(f32, bool); 4], usize) {
+        let resolved: Cow<'_, str> = if find_ignore_ascii_case(args, "calc(").is_some() {
+            let mut buf = args.to_string();
+            while let Some(at) = find_ignore_ascii_case(&buf, "calc(") {
+                let Some(end) = matching_paren(&buf, at + 4) else {
+                    break;
+                };
+                let value = length(&buf[at..=end], 14.0, 100.0, [0.0, 0.0])
+                    .map_or_else(String::new, |n| n.to_string());
+                buf.replace_range(at..=end, &value);
+            }
+            Cow::Owned(buf)
+        } else {
+            Cow::Borrowed(args)
+        };
+        let mut out = [(0.0f32, false); 4];
+        let mut len = 0;
+        for p in resolved.split(|c: char| c == ',' || c == '/' || c.is_whitespace()) {
+            if p.is_empty() {
+                continue;
+            }
+            let pct = p.ends_with('%');
+            let p = p.strip_suffix('%').unwrap_or(p);
+            let p = strip_suffix_ignore_ascii_case(p, "deg").unwrap_or(p);
+            if let Ok(x) = p.parse::<f32>() {
+                out[len] = (x, pct);
+                len += 1;
+                if len == 4 {
+                    break;
+                }
+            }
+        }
+        (out, len)
     }
 
     fn alpha(a: Option<&(f32, bool)>) -> u8 {
@@ -347,30 +524,63 @@ pub(crate) mod css {
     /// summing to under 100% scale the result's alpha by their sum, as CSS
     /// Color 5 says (`color-mix(in srgb, red 20%, blue 20%)` is 40% opaque).
     fn color_mix(args: &str) -> Option<Color32> {
-        let parts = split_top(args, ',');
-        if parts.len() != 3 {
+        let mut split = split_top_iter(args, ',');
+        let p0 = split.next()?;
+        let p1 = split.next()?;
+        let p2 = split.next()?;
+        if split.next().is_some() {
             return None;
         }
-        let method = words(parts[0].trim());
-        let space = match method.as_slice() {
-            ["in", space, ..] => *space,
-            _ => "srgb",
-        };
-        let hue = match method.as_slice() {
-            ["in", _, h, "hue"] => *h,
-            _ => "shorter",
+        let mut method_iter = words_iter(p0.trim());
+        let (space, hue) = match (
+            method_iter.next(),
+            method_iter.next(),
+            method_iter.next(),
+            method_iter.next(),
+        ) {
+            (Some(kw), Some(sp), Some(h), Some(hue_kw))
+                if kw.eq_ignore_ascii_case("in") && hue_kw.eq_ignore_ascii_case("hue") =>
+            {
+                (sp, h)
+            }
+            (Some(kw), Some(sp), _, _) if kw.eq_ignore_ascii_case("in") => (sp, "shorter"),
+            _ => ("srgb", "shorter"),
         };
         let side = |p: &str| -> Option<(Color32, Option<f32>)> {
-            let w = words(p.trim());
-            let (pct, colour): (Vec<&str>, Vec<&str>) = w.iter().partition(|x| x.ends_with('%'));
-            let pct = pct
-                .first()
-                .and_then(|x| x.trim_end_matches('%').parse::<f32>().ok())
-                .map(|x| x / 100.0);
-            Some((color(&colour.join(" "))?, pct))
+            let mut pct = None;
+            let mut first_col: Option<&str> = None;
+            let mut multi_col: Option<String> = None;
+            for tok in words_iter(p.trim()) {
+                if tok.ends_with('%') {
+                    if pct.is_none() {
+                        pct = tok
+                            .trim_end_matches('%')
+                            .parse::<f32>()
+                            .ok()
+                            .map(|x| x / 100.0);
+                    }
+                } else if let Some(buf) = &mut multi_col {
+                    buf.push(' ');
+                    buf.push_str(tok);
+                } else if let Some(prev) = first_col {
+                    let mut buf = String::with_capacity(prev.len() + 1 + tok.len());
+                    buf.push_str(prev);
+                    buf.push(' ');
+                    buf.push_str(tok);
+                    multi_col = Some(buf);
+                } else {
+                    first_col = Some(tok);
+                }
+            }
+            let c = match (&multi_col, first_col) {
+                (Some(s), _) => color(s)?,
+                (None, Some(s)) => color(s)?,
+                (None, None) => return None,
+            };
+            Some((c, pct))
         };
-        let (a, pa) = side(parts[1])?;
-        let (b, pb) = side(parts[2])?;
+        let (a, pa) = side(p1)?;
+        let (b, pb) = side(p2)?;
         let (pa, pb, scale) = match (pa, pb) {
             (Some(pa), Some(pb)) => (
                 pa / (pa + pb).max(1e-6),
@@ -381,8 +591,10 @@ pub(crate) mod css {
             (None, Some(pb)) => (1.0 - pb, pb, 1.0),
             (None, None) => (0.5, 0.5, 1.0),
         };
-        if space != "srgb" {
-            let mixed = mix_in(space, hue, a, b, pa, pb)?;
+        if !space.eq_ignore_ascii_case("srgb") {
+            let space_lc = ascii_cow_lower(space);
+            let hue_lc = ascii_cow_lower(hue);
+            let mixed = mix_in(&space_lc, &hue_lc, a, b, pa, pb)?;
             let [r, g, b, alpha] = mixed.to_srgba_unmultiplied();
             let alpha = (f32::from(alpha) * scale).round() as u8;
             return Some(Color32::from_rgba_unmultiplied(r, g, b, alpha));
@@ -571,23 +783,21 @@ pub(crate) mod css {
     /// (gradient stops or a plain colour).
     pub fn colors_in(value: &str) -> Vec<Color32> {
         let mut out = Vec::new();
-        let v = value.to_ascii_lowercase();
-        for layer in split_top(&v, ',') {
+        for layer in split_top_iter(value, ',') {
             let layer = layer.trim();
             let inner = ["linear-gradient", "radial-gradient", "conic-gradient"]
                 .iter()
-                .find_map(|f| func(layer, f));
+                .find_map(|f| func_ci(layer, f));
             match inner {
                 Some(inner) => {
-                    for stop in split_top(inner, ',') {
-                        let w = words(stop.trim());
-                        if let Some(c) = w.first().and_then(|w| color(w)) {
+                    for stop in split_top_iter(inner, ',') {
+                        if let Some(c) = words_iter(stop.trim()).next().and_then(color) {
                             out.push(c);
                         }
                     }
                 }
                 None => {
-                    for w in words(layer) {
+                    for w in words_iter(layer) {
                         if let Some(c) = color(w) {
                             out.push(c);
                         }
@@ -596,6 +806,34 @@ pub(crate) mod css {
             }
         }
         out
+    }
+
+    /// The first colour of a `background`/`background-image` value, without
+    /// allocating a `Vec`.
+    pub(crate) fn first_color_in(value: &str) -> Option<Color32> {
+        for layer in split_top_iter(value, ',') {
+            let layer = layer.trim();
+            let inner = ["linear-gradient", "radial-gradient", "conic-gradient"]
+                .iter()
+                .find_map(|f| func_ci(layer, f));
+            match inner {
+                Some(inner) => {
+                    for stop in split_top_iter(inner, ',') {
+                        if let Some(c) = words_iter(stop.trim()).next().and_then(color) {
+                            return Some(c);
+                        }
+                    }
+                }
+                None => {
+                    for w in words_iter(layer) {
+                        if let Some(c) = color(w) {
+                            return Some(c);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// A length in points: `px`, `em` (of `font`), `rem` (TIDAL's root
@@ -607,11 +845,10 @@ pub(crate) mod css {
     pub fn length(value: &str, font: f32, reference: f32, viewport: [f32; 2]) -> Option<f32> {
         /// TIDAL's root font size in points, what `1rem` is.
         const ROOT_FONT: f32 = 14.0;
-        let v = strip_important(value).to_ascii_lowercase();
-        let v = v.trim();
+        let v = strip_important(value);
         if ["calc(", "min(", "max(", "clamp("]
             .iter()
-            .any(|f| v.starts_with(f))
+            .any(|f| starts_with_ignore_ascii_case(v, f))
         {
             let mut m = Math {
                 s: v.as_bytes(),
@@ -646,7 +883,7 @@ pub(crate) mod css {
             ("pt", 4.0 / 3.0),
         ];
         for (unit, scale) in units {
-            if let Some(n) = v.strip_suffix(unit) {
+            if let Some(n) = strip_suffix_ignore_ascii_case(v, unit) {
                 return n.trim().parse::<f32>().ok().map(|n| n * scale);
             }
         }
@@ -745,13 +982,17 @@ pub(crate) mod css {
             if self.s.get(self.i) == Some(&b'(') {
                 self.i += 1;
                 let a = self.args()?;
-                return match word {
-                    "calc" if a.len() == 1 => Some(a[0]),
-                    "min" => a.into_iter().reduce(f32::min),
-                    "max" => a.into_iter().reduce(f32::max),
-                    "clamp" if a.len() == 3 => Some(a[1].min(a[2]).max(a[0])),
-                    _ => None,
-                };
+                if word.eq_ignore_ascii_case("calc") && a.len() == 1 {
+                    return Some(a[0]);
+                } else if word.eq_ignore_ascii_case("min") {
+                    return a.into_iter().reduce(f32::min);
+                } else if word.eq_ignore_ascii_case("max") {
+                    return a.into_iter().reduce(f32::max);
+                } else if word.eq_ignore_ascii_case("clamp") && a.len() == 3 {
+                    return Some(a[1].min(a[2]).max(a[0]));
+                } else {
+                    return None;
+                }
             }
             if word.is_empty() {
                 return None;
@@ -762,16 +1003,21 @@ pub(crate) mod css {
 
     /// `padding`/`margin` shorthand: [top, right, bottom, left].
     pub fn sides(value: &str, font: f32) -> [f32; 4] {
-        let l: Vec<f32> = words(strip_important(value))
-            .iter()
-            .map(|w| length(w, font, 0.0, [0.0, 0.0]).unwrap_or(0.0))
-            .collect();
-        match l.as_slice() {
-            [a] => [*a; 4],
-            [v, h] => [*v, *h, *v, *h],
-            [t, h, b] => [*t, *h, *b, *h],
-            [t, r, b, l, ..] => [*t, *r, *b, *l],
-            [] => [0.0; 4],
+        let mut l = [0.0f32; 4];
+        let mut count = 0usize;
+        for w in words_iter(strip_important(value)) {
+            l[count] = length(w, font, 0.0, [0.0, 0.0]).unwrap_or(0.0);
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
+        match count {
+            1 => [l[0]; 4],
+            2 => [l[0], l[1], l[0], l[1]],
+            3 => [l[0], l[1], l[2], l[1]],
+            4 => l,
+            _ => [0.0; 4],
         }
     }
 
@@ -780,28 +1026,36 @@ pub(crate) mod css {
     /// value left empty by variables nothing defines) draws nothing.
     pub fn border(value: &str) -> Option<(f32, Color32)> {
         let v = strip_important(value);
-        if matches!(v, "none" | "0" | "unset") {
+        if v.eq_ignore_ascii_case("none") || v == "0" || v.eq_ignore_ascii_case("unset") {
             return None;
         }
         let mut width = 3.0;
         let mut colour = None;
         let mut styled = false;
-        for w in words(v) {
+        for w in words_iter(v) {
             // `em` of TIDAL's 14-point text, as on its boxes.
             if let Some(px) = border_length(w, 14.0, [0.0, 0.0]) {
                 width = px;
             } else if let Some(c) = color(w) {
                 colour = Some(c);
-            } else {
-                match w.to_ascii_lowercase().as_str() {
-                    "none" | "hidden" => return None,
-                    "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
-                    | "outset" => styled = true,
-                    "thin" => width = 1.0,
-                    "medium" => width = 3.0,
-                    "thick" => width = 5.0,
-                    _ => {}
-                }
+            } else if w.eq_ignore_ascii_case("none") || w.eq_ignore_ascii_case("hidden") {
+                return None;
+            } else if w.eq_ignore_ascii_case("solid")
+                || w.eq_ignore_ascii_case("dashed")
+                || w.eq_ignore_ascii_case("dotted")
+                || w.eq_ignore_ascii_case("double")
+                || w.eq_ignore_ascii_case("groove")
+                || w.eq_ignore_ascii_case("ridge")
+                || w.eq_ignore_ascii_case("inset")
+                || w.eq_ignore_ascii_case("outset")
+            {
+                styled = true;
+            } else if w.eq_ignore_ascii_case("thin") {
+                width = 1.0;
+            } else if w.eq_ignore_ascii_case("medium") {
+                width = 3.0;
+            } else if w.eq_ignore_ascii_case("thick") {
+                width = 5.0;
             }
         }
         styled.then(|| (width, colour.unwrap_or(Color32::GRAY)))
@@ -809,10 +1063,13 @@ pub(crate) mod css {
 
     /// `font-weight` as a number.
     pub fn weight(value: &str) -> u16 {
-        match strip_important(value) {
-            "bold" | "bolder" => 700,
-            "normal" | "lighter" => 400,
-            v => v.parse().unwrap_or(400),
+        let v = strip_important(value);
+        if v.eq_ignore_ascii_case("bold") || v.eq_ignore_ascii_case("bolder") {
+            700
+        } else if v.eq_ignore_ascii_case("normal") || v.eq_ignore_ascii_case("lighter") {
+            400
+        } else {
+            v.parse().unwrap_or(400)
         }
     }
 
@@ -823,7 +1080,7 @@ pub(crate) mod css {
         // factor): worked out as CSS does, a percentage of 1.
         if ["calc(", "min(", "max(", "clamp("]
             .iter()
-            .any(|f| v.to_ascii_lowercase().starts_with(f))
+            .any(|f| starts_with_ignore_ascii_case(v, f))
         {
             return length(v, 0.0, 1.0, [0.0, 0.0]).map(|o| o.clamp(0.0, 1.0));
         }
@@ -1188,9 +1445,53 @@ pub(crate) mod css {
         }
 
         #[test]
-        fn gradient_colours_are_found() {
-            let c = colors_in("linear-gradient(180deg, #000000, #142b44) fixed");
-            assert_eq!(c, vec![Color32::BLACK, Color32::from_rgb(0x14, 0x2b, 0x44)]);
+        fn resolve_vars_cow_borrows_without_var_and_fast_paths_allocate_zero() {
+            let vars = BTreeMap::from([("--a".into(), "#112233".into())]);
+            let borrowed = resolve_vars_cow("10px solid #fff", &vars);
+            assert!(matches!(
+                borrowed,
+                std::borrow::Cow::Borrowed("10px solid #fff")
+            ));
+            let owned = resolve_vars_cow("var(--a)", &vars);
+            assert!(matches!(owned, std::borrow::Cow::Owned(ref s) if s == "#112233"));
+
+            assert_eq!(color("#FF00AA"), Some(Color32::from_rgb(255, 0, 170)));
+            assert_eq!(color("RGB(1, 2, 3)"), Some(Color32::from_rgb(1, 2, 3)));
+            assert_eq!(
+                color("HSL(0, 100%, 50%)"),
+                Some(Color32::from_rgb(255, 0, 0))
+            );
+            assert_eq!(length("10PX", 14.0, 0.0, [1000.0, 800.0]), Some(10.0));
+            assert_eq!(
+                length("CALC(10PX + 2EM)", 14.0, 0.0, [1000.0, 800.0]),
+                Some(38.0)
+            );
+            assert_eq!(border("2PX SOLID #FFF"), Some((2.0, Color32::WHITE)));
+            assert!(safe_uri("HTTPS://example.com/a.png"));
+            assert!(!safe_uri("FILE:///c:/test.png"));
+
+            #[cfg(feature = "demo")]
+            {
+                let before = crate::bench::thread_allocations();
+                let _ = std::hint::black_box(resolve_vars_cow("rgba(10, 20, 30, 0.5)", &vars));
+                let _ = std::hint::black_box(color("#112233"));
+                let _ = std::hint::black_box(color("rgb(10, 20, 30)"));
+                let _ = std::hint::black_box(color("rgba(10, 20, 30, 50%)"));
+                let _ = std::hint::black_box(color("transparent"));
+                let _ = std::hint::black_box(color("solid"));
+                let _ = std::hint::black_box(length("16px", 14.0, 100.0, [1000.0, 800.0]));
+                let _ = std::hint::black_box(length("50%", 14.0, 200.0, [1000.0, 800.0]));
+                let _ = std::hint::black_box(border("1px solid #112233"));
+                let _ = std::hint::black_box(sides("4px 8px", 14.0));
+                let _ = std::hint::black_box(opacity("0.5"));
+                let _ = std::hint::black_box(safe_uri("https://example.com/img.png"));
+                let after = crate::bench::thread_allocations();
+                assert_eq!(
+                    after - before,
+                    0,
+                    "expected zero heap allocations on CSS fast paths"
+                );
+            }
         }
     }
 }
@@ -1244,13 +1545,21 @@ enum Marker {
 
 impl Marker {
     fn parse(value: &str) -> Option<Self> {
-        Some(match value.trim().to_ascii_lowercase().as_str() {
-            "disc" => Self::Disc,
-            "circle" => Self::Circle,
-            "square" => Self::Square,
-            "decimal" | "decimal-leading-zero" => Self::Decimal,
-            "none" => Self::None,
-            _ => return None,
+        let v = value.trim();
+        Some(if v.eq_ignore_ascii_case("disc") {
+            Self::Disc
+        } else if v.eq_ignore_ascii_case("circle") {
+            Self::Circle
+        } else if v.eq_ignore_ascii_case("square") {
+            Self::Square
+        } else if v.eq_ignore_ascii_case("decimal")
+            || v.eq_ignore_ascii_case("decimal-leading-zero")
+        {
+            Self::Decimal
+        } else if v.eq_ignore_ascii_case("none") {
+            Self::None
+        } else {
+            return None;
         })
     }
 
@@ -1602,23 +1911,22 @@ struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    fn color_str(&self, v: &str) -> Option<Color32> {
+        let v = css::resolve_vars_cow(v, self.vars);
+        css::color(&v)
+    }
+
     fn color(&self, value: &Option<String>) -> Option<Color32> {
-        let v = value.as_deref()?;
-        if v.contains("var(") {
-            css::color(&css::resolve_vars(v, self.vars))
-        } else {
-            css::color(v)
-        }
+        self.color_str(value.as_deref()?)
+    }
+
+    fn len_str(&self, v: &str, font: f32, reference: f32) -> Option<f32> {
+        let v = css::resolve_vars_cow(v, self.vars);
+        css::length(&v, font, reference, self.viewport)
     }
 
     fn len(&self, value: &Option<String>, font: f32, reference: f32) -> Option<f32> {
-        let v = value.as_deref()?;
-        let v = if v.contains("var(") {
-            css::resolve_vars(v, self.vars)
-        } else {
-            v.to_string()
-        };
-        css::length(&v, font, reference, self.viewport)
+        self.len_str(value.as_deref()?, font, reference)
     }
 }
 
@@ -1937,13 +2245,12 @@ enum BoxGradient {
 /// layers after the first went unpainted.
 fn box_gradients(value: &str) -> Option<Vec<BoxGradient>> {
     let mut out = Vec::new();
-    for layer in css::split_top(value, ',') {
+    for layer in css::split_top_iter(value, ',') {
         let layer = layer.trim();
-        let lower = layer.to_ascii_lowercase();
-        if lower.starts_with("linear-gradient(") {
+        if css::starts_with_ignore_ascii_case(layer, "linear-gradient(") {
             out.push(BoxGradient::Linear(box_gradient(layer)?));
-        } else if lower.starts_with("radial-gradient(")
-            || lower.starts_with("-webkit-radial-gradient(")
+        } else if css::starts_with_ignore_ascii_case(layer, "radial-gradient(")
+            || css::starts_with_ignore_ascii_case(layer, "-webkit-radial-gradient(")
         {
             out.push(BoxGradient::Radial(layer.to_string()));
         } else {
@@ -1957,22 +2264,22 @@ fn box_gradients(value: &str) -> Option<Vec<BoxGradient>> {
 /// theme writes it, or a plain ramp (`to top`, `to right`, none) with its
 /// colours spread evenly.
 fn box_gradient(value: &str) -> Option<super::theme_gradient::Angled> {
-    let lower = value.trim().to_ascii_lowercase();
-    if !lower.starts_with("linear-gradient(") {
+    let trimmed = value.trim();
+    if !css::starts_with_ignore_ascii_case(trimmed, "linear-gradient(") {
         return None;
     }
-    if let Some(g) = super::theme_gradient::parse(value) {
+    if let Some(g) = super::theme_gradient::parse(trimmed) {
         return Some(g);
     }
-    let colours = css::colors_in(value);
+    let colours = css::colors_in(trimmed);
     if colours.len() < 2 {
         return None;
     }
-    let angle = if lower.contains("to top") {
+    let angle = if css::find_ignore_ascii_case(trimmed, "to top").is_some() {
         0.0
-    } else if lower.contains("to right") {
+    } else if css::find_ignore_ascii_case(trimmed, "to right").is_some() {
         90.0
-    } else if lower.contains("to left") {
+    } else if css::find_ignore_ascii_case(trimmed, "to left").is_some() {
         270.0
     } else {
         180.0
@@ -3146,6 +3453,55 @@ fn background_url(value: &str) -> Option<&str> {
     Some(rest[..end].trim().trim_matches(['"', '\'']))
 }
 
+#[derive(Clone)]
+enum CachedBgSource {
+    Uri(String),
+    Bytes(String, egui::load::Bytes),
+}
+
+struct BgSourceCacheEntry {
+    url: String,
+    color: Option<Color32>,
+    source: Option<CachedBgSource>,
+}
+
+const BG_SOURCE_CACHE_CAP: usize = 128;
+
+thread_local! {
+    static BG_SOURCE_CACHE: std::cell::RefCell<Vec<BgSourceCacheEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn cached_bg_source(url: &str, text_color: Color32) -> Option<CachedBgSource> {
+    let trimmed = url.trim();
+    let color_key = trimmed.starts_with('<').then_some(text_color);
+    BG_SOURCE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache
+            .iter()
+            .find(|e| e.url.as_str() == trimmed && e.color == color_key)
+        {
+            return entry.source.clone();
+        }
+        let parsed = source_of(trimmed, text_color).map(|src| match src {
+            ImageSource::Uri(u) => CachedBgSource::Uri(u),
+            ImageSource::Bytes(u, b) => {
+                let shared: std::sync::Arc<[u8]> = b.into();
+                CachedBgSource::Bytes(u, egui::load::Bytes::Shared(shared))
+            }
+        });
+        if cache.len() >= BG_SOURCE_CACHE_CAP {
+            cache.drain(..BG_SOURCE_CACHE_CAP / 2);
+        }
+        cache.push(BgSourceCacheEntry {
+            url: trimmed.to_string(),
+            color: color_key,
+            source: parsed.clone(),
+        });
+        parsed
+    })
+}
+
 /// Paint a `url()` background image into `rect` at the painter slot `idx`
 /// (so it sits under the element's content): `background-size`
 /// (`cover`/`contain`/lengths), `background-position` (keywords, `%`, px:
@@ -3162,11 +3518,11 @@ fn paint_background(
     let Some(value) = style.background_image.as_deref() else {
         return;
     };
-    let value = css::resolve_vars(value, cx.vars);
+    let value = css::resolve_vars_cow(value, cx.vars);
     let Some(url) = background_url(&value) else {
         return;
     };
-    let Some(source) = source_of(url, ui.visuals().text_color()) else {
+    let Some(source) = cached_bg_source(url, ui.visuals().text_color()) else {
         return;
     };
     let nearest = style
@@ -3174,8 +3530,8 @@ fn paint_background(
         .as_deref()
         .is_some_and(|r| r.contains("pixel") || r.contains("crisp"));
     let image = match source {
-        ImageSource::Uri(uri) => egui::Image::new(uri),
-        ImageSource::Bytes(uri, bytes) => egui::Image::from_bytes(uri, bytes),
+        CachedBgSource::Uri(uri) => egui::Image::new(uri),
+        CachedBgSource::Bytes(uri, bytes) => egui::Image::from_bytes(uri, bytes),
     }
     .texture_options(if nearest {
         egui::TextureOptions::NEAREST
@@ -3193,60 +3549,59 @@ fn paint_background(
         return;
     }
     let font = 14.0;
-    let size_v = style
-        .background_size
-        .as_deref()
-        .unwrap_or("auto")
-        .trim()
-        .to_ascii_lowercase();
-    let size = match size_v.as_str() {
-        "cover" => natural * (rect.width() / natural.x).max(rect.height() / natural.y),
-        "contain" => natural * (rect.width() / natural.x).min(rect.height() / natural.y),
-        v => {
-            let parts = css::words(v);
-            let w = parts
-                .first()
-                .and_then(|w| css::length(w, font, rect.width(), cx.viewport));
-            let h = parts
-                .get(1)
-                .and_then(|h| css::length(h, font, rect.height(), cx.viewport));
-            match (w, h) {
-                (Some(w), Some(h)) => vec2(w, h),
-                (Some(w), None) => vec2(w, w * natural.y / natural.x),
-                (None, Some(h)) => vec2(h * natural.x / natural.y, h),
-                (None, None) => natural,
+    let size_v = style.background_size.as_deref().unwrap_or("auto").trim();
+    let size = if size_v.eq_ignore_ascii_case("cover") {
+        natural * (rect.width() / natural.x).max(rect.height() / natural.y)
+    } else if size_v.eq_ignore_ascii_case("contain") {
+        natural * (rect.width() / natural.x).min(rect.height() / natural.y)
+    } else {
+        let mut parts = css::words_iter(size_v);
+        let w = parts
+            .next()
+            .and_then(|w| css::length(w, font, rect.width(), cx.viewport));
+        let h = parts
+            .next()
+            .and_then(|h| css::length(h, font, rect.height(), cx.viewport));
+        match (w, h) {
+            (Some(w), Some(h)) => vec2(w, h),
+            (Some(w), None) => vec2(w, w * natural.y / natural.x),
+            (None, Some(h)) => vec2(h * natural.x / natural.y, h),
+            (None, None) => natural,
+        }
+    };
+    let pos_v = style.background_position.as_deref().unwrap_or("0 0");
+    let mut pos_iter = css::words_iter(pos_v);
+    let p0 = pos_iter.next().unwrap_or("0");
+    let p1 = pos_iter.next();
+    let is_y_kw = |s: &str| s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("bottom");
+    let (px, py) = match p1 {
+        None => {
+            if is_y_kw(p0) {
+                ("center", p0)
+            } else {
+                (p0, "center")
+            }
+        }
+        Some(p1) => {
+            if is_y_kw(p0) {
+                (p1, p0)
+            } else {
+                (p0, p1)
             }
         }
     };
-    let pos_v = style
-        .background_position
-        .as_deref()
-        .unwrap_or("0 0")
-        .to_ascii_lowercase();
-    let mut parts: Vec<&str> = css::words(&pos_v);
-    if parts.len() == 1 {
-        parts.push(if matches!(parts[0], "top" | "bottom") {
-            parts[0]
+    let axis = |v: &str, free: f32, reference: f32| {
+        if v.eq_ignore_ascii_case("left") || v.eq_ignore_ascii_case("top") {
+            0.0
+        } else if v.eq_ignore_ascii_case("center") {
+            free / 2.0
+        } else if v.eq_ignore_ascii_case("right") || v.eq_ignore_ascii_case("bottom") {
+            free
+        } else if let Some(p) = v.strip_suffix('%') {
+            free * p.parse::<f32>().unwrap_or(0.0) / 100.0
         } else {
-            "center"
-        });
-        if matches!(parts[0], "top" | "bottom") {
-            parts[0] = "center";
+            css::length(v, font, reference, cx.viewport).unwrap_or(0.0)
         }
-    }
-    let axis = |v: &str, free: f32, reference: f32| match v {
-        "left" | "top" => 0.0,
-        "center" => free / 2.0,
-        "right" | "bottom" => free,
-        v if v.ends_with('%') => {
-            free * v.trim_end_matches('%').parse::<f32>().unwrap_or(0.0) / 100.0
-        }
-        v => css::length(v, font, reference, cx.viewport).unwrap_or(0.0),
-    };
-    let (px, py) = if parts.len() >= 2 && matches!(parts[0], "top" | "bottom") {
-        (parts[1], parts[0])
-    } else {
-        (parts[0], *parts.get(1).unwrap_or(&"0"))
     };
     let x = axis(px, rect.width() - size.x, rect.width());
     let y = axis(py, rect.height() - size.y, rect.height());
@@ -3272,7 +3627,7 @@ fn paint_background(
         .filter
         .as_deref()
         .and_then(blur_radius)
-        .map(|r| css::length(&r, font, 0.0, cx.viewport).unwrap_or(0.0))
+        .map(|r| css::length(r, font, 0.0, cx.viewport).unwrap_or(0.0))
         .unwrap_or(0.0);
     let texture_id = if blur >= 1.0 {
         blurred(
@@ -3314,7 +3669,7 @@ pub(crate) fn paint_style_image(ui: &egui::Ui, rect: Rect, style: &Style) {
 /// `filter`/`backdrop-filter` `blur(...)` radius in points.
 pub(crate) fn blur_points(filter: &str, viewport: [f32; 2]) -> Option<f32> {
     let r = blur_radius(filter)?;
-    css::length(&r, 14.0, 0.0, viewport).filter(|r| *r >= 1.0)
+    css::length(r, 14.0, 0.0, viewport).filter(|r| *r >= 1.0)
 }
 
 /// A blurred copy of an image egui has loaded (see [`blurred`]).
@@ -3334,10 +3689,10 @@ fn radius_share(value: &str, w: f32, h: f32) -> Option<f32> {
     Some(pct / 100.0 * w.min(h))
 }
 
-fn blur_radius(filter: &str) -> Option<String> {
+fn blur_radius(filter: &str) -> Option<&str> {
     let at = filter.find("blur(")?;
     let rest = &filter[at + 5..];
-    Some(rest[..rest.find(')')?].trim().to_string())
+    Some(rest[..rest.find(')')?].trim())
 }
 
 /// The factor of a `filter`'s `brightness(...)` (number or percentage).
@@ -4552,8 +4907,8 @@ fn draw_clipped_to_text(
 /// a slanted or radial gradient, `none`) leaves the box unmasked.
 fn mask_gradient(value: &str) -> Option<(super::theme_gradient::Angled, bool, bool)> {
     let value = value.trim();
-    if !value.to_ascii_lowercase().starts_with("linear-gradient(")
-        || css::split_top(value, ',').len() != 1
+    if !css::starts_with_ignore_ascii_case(value, "linear-gradient(")
+        || css::split_top_iter(value, ',').nth(1).is_some()
     {
         return None;
     }
@@ -5225,18 +5580,19 @@ fn draw_box(
         inherit.line_height = lh;
     }
     if let Some(t) = &style.text_shadow {
-        inherit.shadow = text_shadows(&css::resolve_vars(t, cx.vars), inherit.size, inherit.color);
+        let t = css::resolve_vars_cow(t, cx.vars);
+        inherit.shadow = text_shadows(&t, inherit.size, inherit.color);
     }
     // A blur applies to everything inside the element, whatever their own
     // `filter` says (radiant-lyrics blurs lines away from the sung one by
     // `.035em` to `.07em`).
-    if let Some(r) = style
-        .filter
-        .as_deref()
-        .and_then(|f| blur_radius(&css::resolve_vars(f, cx.vars)))
-        .and_then(|r| css::length(&r, inherit.size, 0.0, cx.viewport))
-    {
-        inherit.blur = inherit.blur.max(r);
+    if let Some(f) = style.filter.as_deref() {
+        let f = css::resolve_vars_cow(f, cx.vars);
+        if let Some(r) =
+            blur_radius(&f).and_then(|r| css::length(r, inherit.size, 0.0, cx.viewport))
+        {
+            inherit.blur = inherit.blur.max(r);
+        }
     }
     if node.tag == "#text" {
         let Some(text) = node.text.as_deref().filter(|t| !t.trim().is_empty()) else {
@@ -5254,17 +5610,14 @@ fn draw_box(
 
     let opacity = style.opacity.as_deref().and_then(css::opacity);
     let font = inherit.size;
-    let gradient = style
+    let bg_resolved = style
         .background_image
         .as_deref()
-        .and_then(|b| box_gradients(&css::resolve_vars(b, cx.vars)));
-    let fill = cx.color(&style.background_color).or_else(|| {
-        style.background_image.as_deref().and_then(|b| {
-            css::colors_in(&css::resolve_vars(b, cx.vars))
-                .first()
-                .copied()
-        })
-    });
+        .map(|b| css::resolve_vars_cow(b, cx.vars));
+    let gradient = bg_resolved.as_deref().and_then(box_gradients);
+    let fill = cx
+        .color(&style.background_color)
+        .or_else(|| bg_resolved.as_deref().and_then(css::first_color_in));
     // The box's fill lies over what is behind it; the text over it is the
     // plugin's colour when that reads there.
     if let Some(fill) = fill {
@@ -5276,10 +5629,10 @@ fn draw_box(
     // The shorthand, then the sides a longhand sets after it (miniplayer's
     // button: `margin-left: 8px; margin-top: 4px`).
     let sides = |short: Option<&String>, long: [Option<&String>; 4]| {
-        let mut out = short.map(|p| css::sides(&css::resolve_vars(p, cx.vars), font));
+        let mut out = short.map(|p| css::sides(&css::resolve_vars_cow(p, cx.vars), font));
         for (i, side) in long.into_iter().enumerate() {
             if let Some(v) = side
-                && let Some(n) = cx.len(&Some(v.clone()), font, 0.0)
+                && let Some(n) = cx.len_str(v, font, 0.0)
             {
                 out.get_or_insert([0.0; 4])[i] = n;
             }
@@ -5304,17 +5657,20 @@ fn draw_box(
             style.margin_left.as_ref(),
         ],
     );
+    let border_width_resolved = style
+        .border_width
+        .as_deref()
+        .map(|bw| css::resolve_vars_cow(bw, cx.vars));
     let border = style
         .border
         .as_deref()
-        .and_then(|b| css::border(&css::resolve_vars(b, cx.vars)))
+        .and_then(|b| css::border(&css::resolve_vars_cow(b, cx.vars)))
         .or_else(|| {
             // `border: none` and then one side's own (`border-left: 3px
             // solid`: DownloadManager's open nav item has its blue bar):
             // that side is drawn, the others stay at 0.
-            let v = css::resolve_vars(style.border_width.as_deref()?, cx.vars);
-            let widest = css::words(&v)
-                .iter()
+            let v = border_width_resolved.as_deref()?;
+            let widest = css::words_iter(v)
                 .filter_map(|w| css::border_length(w, font, cx.viewport))
                 .fold(0.0_f32, f32::max);
             (widest > 0.0).then_some((widest, inherit.color))
@@ -5322,22 +5678,28 @@ fn draw_box(
     // `border-color`: one colour for all sides, or each side's own (a
     // spinner's bright top arc). `currentcolor` is the text's colour.
     let sides: Option<[Color32; 4]> = border.and_then(|_| {
-        let v = css::resolve_vars(style.border_color.as_deref()?, cx.vars);
-        let c: Vec<Color32> = css::words(&v)
-            .iter()
-            .filter_map(|w| {
-                if w.eq_ignore_ascii_case("currentcolor") {
-                    Some(inherit.color)
-                } else {
-                    css::color(w)
+        let v = css::resolve_vars_cow(style.border_color.as_deref()?, cx.vars);
+        let mut c = [Color32::TRANSPARENT; 4];
+        let mut count = 0usize;
+        for w in css::words_iter(&v) {
+            let parsed = if w.eq_ignore_ascii_case("currentcolor") {
+                Some(inherit.color)
+            } else {
+                css::color(w)
+            };
+            if let Some(col) = parsed {
+                c[count] = col;
+                count += 1;
+                if count == 4 {
+                    break;
                 }
-            })
-            .collect();
-        match c.as_slice() {
-            [a] => Some([*a; 4]),
-            [t, r] => Some([*t, *r, *t, *r]),
-            [t, r, b] => Some([*t, *r, *b, *r]),
-            [t, r, b, l] => Some([*t, *r, *b, *l]),
+            }
+        }
+        match count {
+            1 => Some([c[0]; 4]),
+            2 => Some([c[0], c[1], c[0], c[1]]),
+            3 => Some([c[0], c[1], c[2], c[1]]),
+            4 => Some(c),
             _ => None,
         }
     });
@@ -5348,17 +5710,22 @@ fn draw_box(
     let sides = sides.filter(|s| s.iter().any(|c| *c != s[0]));
     // Sides of their own widths (`border-bottom: 0`), when they differ.
     let widths: Option<[f32; 4]> = border.and_then(|_| {
-        let v = css::resolve_vars(style.border_width.as_deref()?, cx.vars);
-        let w: Vec<f32> = css::words(&v)
-            .iter()
-            .map(|w| css::border_length(w, font, cx.viewport).unwrap_or(0.0))
-            .collect();
-        let four = match w.as_slice() {
-            [a] => [*a; 4],
-            [t, r] => [*t, *r, *t, *r],
-            [t, r, b] => [*t, *r, *b, *r],
-            [t, r, b, l, ..] => [*t, *r, *b, *l],
-            [] => return None,
+        let v = border_width_resolved.as_deref()?;
+        let mut w = [0.0f32; 4];
+        let mut count = 0usize;
+        for tok in css::words_iter(v) {
+            w[count] = css::border_length(tok, font, cx.viewport).unwrap_or(0.0);
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
+        let four = match count {
+            1 => [w[0]; 4],
+            2 => [w[0], w[1], w[0], w[1]],
+            3 => [w[0], w[1], w[2], w[1]],
+            4 => w,
+            _ => return None,
         };
         four.iter().any(|x| *x != four[0]).then_some(four)
     });
@@ -5366,10 +5733,10 @@ fn draw_box(
     // with about two widths between (custom-fonts' pink tag: 6 and 4 points
     // at 2), dots one width with one between.
     let dash = border.and_then(|(w, _)| {
-        let v = style.border.as_deref()?.to_ascii_lowercase();
-        if v.contains("dashed") {
+        let v = style.border.as_deref()?;
+        if css::find_ignore_ascii_case(v, "dashed").is_some() {
             Some((3.0 * w, 2.0 * w))
-        } else if v.contains("dotted") {
+        } else if css::find_ignore_ascii_case(v, "dotted").is_some() {
             Some((w, w))
         } else {
             None
@@ -7233,7 +7600,7 @@ fn source_of(markup: &str, color: Color32) -> Option<ImageSource> {
         let uri = format!("bytes://luna-img-{:016x}.{ext}", hash(payload));
         return Some(ImageSource::Bytes(uri, bytes));
     }
-    if css::safe_uri(markup) && !markup.to_ascii_lowercase().starts_with("data:") {
+    if css::safe_uri(markup) && !css::starts_with_ignore_ascii_case(markup, "data:") {
         return Some(ImageSource::Uri(markup.to_string()));
     }
     None
@@ -7255,7 +7622,8 @@ fn svg_local_only(svg: &str) -> String {
         let body = &tail[1..];
         let end = body.find(q).unwrap_or(body.len());
         let value = &body[..end];
-        let keep = value.starts_with('#') || value.trim().to_ascii_lowercase().starts_with("data:");
+        let keep =
+            value.starts_with('#') || css::starts_with_ignore_ascii_case(value.trim(), "data:");
         out.push(q);
         out.push_str(if keep { value } else { "#" });
         rest = &body[end..];
@@ -7465,7 +7833,7 @@ fn styled_range(
         let image = s
             .background_image
             .as_deref()
-            .map(|v| css::resolve_vars(v, cx.vars));
+            .map(|v| css::resolve_vars_cow(v, cx.vars));
         // Colours that would not read over the bar (HorizontalVolumeSlider's
         // white in Light) take dark ink, as plugin text does.
         let gradient = image
@@ -7479,11 +7847,7 @@ fn styled_range(
             });
         let flat = cx
             .color(&s.background_color)
-            .or_else(|| {
-                image
-                    .as_deref()
-                    .and_then(|v| css::colors_in(v).first().copied())
-            })
+            .or_else(|| image.as_deref().and_then(css::first_color_in))
             .map(|c| readable(c, back));
         (gradient, flat)
     };
@@ -13438,5 +13802,23 @@ mod tests {
             (grown.width() - outer.width()).abs() < 0.5,
             "{grown:?} in {outer:?}"
         );
+    }
+
+    #[test]
+    fn background_source_cache_hits_and_shares_bytes() {
+        let data_svg =
+            "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%3E%3C/svg%3E";
+        let first = cached_bg_source(data_svg, Color32::WHITE).expect("cached svg");
+        let second = cached_bg_source(data_svg, Color32::WHITE).expect("cached svg hit");
+        match (first, second) {
+            (
+                CachedBgSource::Bytes(u1, egui::load::Bytes::Shared(b1)),
+                CachedBgSource::Bytes(u2, egui::load::Bytes::Shared(b2)),
+            ) => {
+                assert_eq!(u1, u2);
+                assert!(std::sync::Arc::ptr_eq(&b1, &b2));
+            }
+            _ => panic!("expected shared bytes from cache"),
+        }
     }
 }

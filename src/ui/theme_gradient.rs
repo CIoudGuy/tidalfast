@@ -10,6 +10,10 @@
 //! box cut perpendicular to the gradient line, each coloured at its
 //! vertices, so a rounded box keeps its corners.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, vec2};
 
 use super::plugin_slots::css;
@@ -55,7 +59,7 @@ pub struct Angled {
 fn modern_color(word: &str) -> bool {
     ["color-mix(", "color(", "lab(", "lch(", "oklab(", "oklch("]
         .iter()
-        .any(|f| word.starts_with(f))
+        .any(|f| css::starts_with_ignore_ascii_case(word, f))
 }
 
 /// How many pieces a stop pair is cut into to lay an Oklab ramp as sRGB
@@ -82,55 +86,125 @@ fn in_oklab(stops: &[(f32, Color32)]) -> Vec<(f32, Color32)> {
 
 /// Keeps the name of a `var(--x)` angle that nothing declares: the first
 /// argument of a gradient, so it is not lost when unknown variables resolve
-/// to nothing.
-pub fn keep_spin(value: &str, vars: &std::collections::BTreeMap<String, String>) -> String {
-    let mut out = value.to_string();
+/// to nothing, borrowing `value` when no replacement is needed.
+pub fn keep_spin_cow<'a>(
+    value: &'a str,
+    vars: &std::collections::BTreeMap<String, String>,
+) -> Cow<'a, str> {
+    if !value.contains("gradient(var(--") {
+        return Cow::Borrowed(value);
+    }
+    let mut out: Option<String> = None;
     let mut from = 0;
-    while let Some(at) = out[from..].find("gradient(var(--") {
-        let start = from + at + "gradient(".len();
-        let name_start = start + "var(".len();
-        let Some(end) = out[name_start..].find([')', ',']) else {
+    loop {
+        let hay = out.as_deref().unwrap_or(value);
+        let Some(at) = hay[from..].find("gradient(var(--") else {
             break;
         };
-        let name = out[name_start..name_start + end].trim().to_string();
+        let start = from + at + "gradient(".len();
+        let name_start = start + "var(".len();
+        let Some(end) = hay[name_start..].find([')', ',']) else {
+            break;
+        };
         let close = name_start + end;
+        let name = hay[name_start..close].trim();
         // `var(--x, fallback)` has a fallback of its own: left alone.
-        if out.as_bytes()[close] == b')' && !vars.contains_key(&name) {
-            out.replace_range(start..=close, &format!("{SPIN}{name})"));
+        if hay.as_bytes()[close] == b')' && !vars.contains_key(name) {
+            let name_owned = name.to_string();
+            let buf = out.get_or_insert_with(|| value.to_string());
+            let mut rep = String::with_capacity(SPIN.len() + name_owned.len() + 1);
+            rep.push_str(SPIN);
+            rep.push_str(&name_owned);
+            rep.push(')');
+            buf.replace_range(start..=close, &rep);
             from = start + SPIN.len();
         } else {
             from = close;
         }
     }
-    out
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(value),
+    }
+}
+
+/// Keeps the name of a `var(--x)` angle that nothing declares: the first
+/// argument of a gradient, so it is not lost when unknown variables resolve
+/// to nothing.
+pub fn keep_spin(value: &str, vars: &std::collections::BTreeMap<String, String>) -> String {
+    keep_spin_cow(value, vars).into_owned()
+}
+
+const GRADIENT_CACHE_CAP: usize = 64;
+
+thread_local! {
+    static PARSE_CACHE: RefCell<Vec<(String, Option<Arc<Angled>>)>> =
+        const { RefCell::new(Vec::new()) };
+    static PARSE_ANY_CACHE: RefCell<Vec<(String, Option<Arc<Angled>>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Cached [`parse`], returning a shared `Arc<Angled>` on hit without
+/// re-parsing or cloning stops.
+pub fn parse_cached(layer: &str) -> Option<Arc<Angled>> {
+    let trimmed = layer.trim();
+    css::func_ci(trimmed, "linear-gradient")?;
+    PARSE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, entry)) = cache.iter().find(|(k, _)| k.as_str() == trimmed) {
+            return entry.clone();
+        }
+        let parsed = parse_uncached(trimmed).map(Arc::new);
+        if cache.len() >= GRADIENT_CACHE_CAP {
+            cache.drain(..GRADIENT_CACHE_CAP / 2);
+        }
+        cache.push((trimmed.to_string(), parsed.clone()));
+        parsed
+    })
 }
 
 /// The gradient in `layer` if it needs this module's painter; `None` for
 /// the plain vertical and horizontal ramps (and anything else).
 pub fn parse(layer: &str) -> Option<Angled> {
-    let lower = layer.trim().to_ascii_lowercase();
-    let inner = css::func(&lower, "linear-gradient")?;
-    let parts = css::split_top(inner, ',');
-    let (first, rest) = parts.split_first()?;
-    let (angle, spin, stops) = match direction(first) {
-        Some((angle, spin)) => (angle, spin, rest),
-        None => (180.0, None, parts.as_slice()),
-    };
+    parse_cached(layer).map(|g| (*g).clone())
+}
+
+fn parse_uncached(layer: &str) -> Option<Angled> {
+    let inner = css::func_ci(layer.trim(), "linear-gradient")?;
+    let mut parts = css::split_top_iter(inner, ',');
+    let first = parts.next()?;
+    let mut angle_val = 180.0;
+    let mut spin = None;
     let mut picked: Vec<(Option<f32>, Color32)> = Vec::new();
     let mut written: Vec<(Option<[f32; 2]>, Color32)> = Vec::new();
     let mut oklab = false;
-    for stop in stops {
-        let words = css::words(stop.trim());
-        let Some(color) = words.first().and_then(|w| css::color(w)) else {
-            continue;
-        };
-        oklab |= words.first().is_some_and(|w| modern_color(w));
-        let at = words
-            .last()
-            .filter(|_| words.len() > 1)
-            .and_then(|w| stop_position(w));
+
+    let mut parse_stop = |stop: &str| {
+        let mut words = css::words_iter(stop.trim());
+        let first_word = words.next()?;
+        let color = css::color(first_word)?;
+        oklab |= modern_color(first_word);
+        let mut last_word = None;
+        for w in words {
+            last_word = Some(w);
+        }
+        let at = last_word.and_then(stop_position);
         picked.push((at.map(|[fraction, _]| fraction), color));
         written.push((at, color));
+        Some(())
+    };
+
+    match direction(first) {
+        Some((a, s)) => {
+            angle_val = a;
+            spin = s;
+        }
+        None => {
+            let _ = parse_stop(first);
+        }
+    }
+    for stop in parts {
+        let _ = parse_stop(stop);
     }
     if picked.len() < 2 {
         return None;
@@ -147,13 +221,13 @@ pub fn parse(layer: &str) -> Option<Angled> {
         .iter()
         .enumerate()
         .all(|(i, (at, _))| (at - i as f32 / last).abs() < 1e-3);
-    let plain_angle = [90.0, 180.0].iter().any(|a| (angle - a).abs() < 0.01);
+    let plain_angle = [90.0, 180.0].iter().any(|a| (angle_val - a).abs() < 0.01);
     if spin.is_none() && plain_angle && even && lengths.is_none() && !oklab {
         return None;
     }
     Some(Angled {
         stops: if oklab { in_oklab(&stops) } else { stops },
-        angle,
+        angle: angle_val,
         spin,
         size: [1.0, 1.0],
         position: [0.0, 0.0],
@@ -203,13 +277,35 @@ pub fn line_length(g: &Angled, size: egui::Vec2) -> f32 {
     (size.x * g.size[0] * radians.sin()).abs() + (size.y * g.size[1] * radians.cos()).abs()
 }
 
+/// Cached [`parse_any`], returning a shared `Arc<Angled>` on hit.
+pub fn parse_any_cached(value: &str) -> Option<Arc<Angled>> {
+    let trimmed = value.trim();
+    css::find_ignore_ascii_case(trimmed, "linear-gradient(")?;
+    PARSE_ANY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, entry)) = cache.iter().find(|(k, _)| k.as_str() == trimmed) {
+            return entry.clone();
+        }
+        let parsed = parse_any_uncached(trimmed).map(Arc::new);
+        if cache.len() >= GRADIENT_CACHE_CAP {
+            cache.drain(..GRADIENT_CACHE_CAP / 2);
+        }
+        cache.push((trimmed.to_string(), parsed.clone()));
+        parsed
+    })
+}
+
 /// Any `linear-gradient(...)` in `value` as an angled gradient, the plain
 /// ramps too (a border image's: the cotton candy family's row lines, `to
 /// right` fading in and out).
 pub fn parse_any(value: &str) -> Option<Angled> {
-    let lower = value.trim().to_ascii_lowercase();
-    let at = lower.find("linear-gradient(")?;
-    let rest = &value.trim()[at..];
+    parse_any_cached(value).map(|g| (*g).clone())
+}
+
+fn parse_any_uncached(value: &str) -> Option<Angled> {
+    let trimmed = value.trim();
+    let at = css::find_ignore_ascii_case(trimmed, "linear-gradient(")?;
+    let rest = &trimmed[at..];
     let mut depth = 0;
     let end = rest.char_indices().find_map(|(i, c)| {
         match c {
@@ -225,20 +321,27 @@ pub fn parse_any(value: &str) -> Option<Angled> {
         None
     })?;
     let layer = &rest[..=end];
-    if let Some(g) = parse(layer) {
+    if let Some(g) = parse_uncached(layer) {
         return Some(g);
     }
-    let inner = css::func(&layer.to_ascii_lowercase(), "linear-gradient")?.to_string();
-    let parts = css::split_top(&inner, ',');
-    let (first, rest) = parts.split_first()?;
-    let (angle, stops) = match direction(first) {
-        Some((angle, _)) => (angle, rest),
-        None => (180.0, parts.as_slice()),
-    };
-    let colors: Vec<Color32> = stops
-        .iter()
-        .filter_map(|s| css::words(s.trim()).first().and_then(|w| css::color(w)))
-        .collect();
+    let inner = css::func_ci(layer, "linear-gradient")?;
+    let mut parts = css::split_top_iter(inner, ',');
+    let first = parts.next()?;
+    let mut angle_val = 180.0;
+    let mut colors = Vec::new();
+    match direction(first) {
+        Some((a, _)) => angle_val = a,
+        None => {
+            if let Some(c) = css::words_iter(first.trim()).next().and_then(css::color) {
+                colors.push(c);
+            }
+        }
+    }
+    for s in parts {
+        if let Some(c) = css::words_iter(s.trim()).next().and_then(css::color) {
+            colors.push(c);
+        }
+    }
     if colors.len() < 2 {
         return None;
     }
@@ -250,7 +353,7 @@ pub fn parse_any(value: &str) -> Option<Angled> {
             .enumerate()
             .map(|(i, c)| (i as f32 / last, *c))
             .collect(),
-        angle,
+        angle: angle_val,
         spin: None,
         size: [1.0, 1.0],
         position: [0.0, 0.0],
@@ -317,18 +420,24 @@ fn place(picked: &[(Option<f32>, Color32)]) -> Vec<(f32, Color32)> {
 /// degrees and, for a turning one, the custom property's name.
 fn direction(head: &str) -> Option<(f32, Option<String>)> {
     let head = head.trim();
-    if let Some(name) = head.strip_prefix(SPIN).and_then(|r| r.strip_suffix(')')) {
+    if let Some(name) =
+        css::strip_prefix_ignore_ascii_case(head, SPIN).and_then(|r| r.strip_suffix(')'))
+    {
         return Some((0.0, Some(name.trim().to_string())));
     }
-    if let Some(to) = head.strip_prefix("to ") {
+    if let Some(to) = css::strip_prefix_ignore_ascii_case(head, "to ") {
         let (mut x, mut y) = (0, 0);
         for word in to.split_whitespace() {
-            match word {
-                "top" => y = -1,
-                "bottom" => y = 1,
-                "left" => x = -1,
-                "right" => x = 1,
-                _ => return None,
+            if word.eq_ignore_ascii_case("top") {
+                y = -1;
+            } else if word.eq_ignore_ascii_case("bottom") {
+                y = 1;
+            } else if word.eq_ignore_ascii_case("left") {
+                x = -1;
+            } else if word.eq_ignore_ascii_case("right") {
+                x = 1;
+            } else {
+                return None;
             }
         }
         // A corner's angle depends on the box's shape; the square's
@@ -351,14 +460,14 @@ fn direction(head: &str) -> Option<(f32, Option<String>)> {
 
 /// A CSS angle (`120deg`, `.5turn`, `1.5rad`, `100grad`) in degrees.
 pub fn angle(value: &str) -> Option<f32> {
-    let v = value.trim().to_ascii_lowercase();
+    let v = value.trim();
     for (unit, scale) in [
         ("deg", 1.0),
         ("grad", 0.9),
         ("rad", 180.0 / std::f32::consts::PI),
         ("turn", 360.0),
     ] {
-        if let Some(n) = v.strip_suffix(unit) {
+        if let Some(n) = css::strip_suffix_ignore_ascii_case(v, unit) {
             return n.trim().parse::<f32>().ok().map(|n| n * scale);
         }
     }
@@ -422,14 +531,22 @@ pub fn mesh(
     }
     let g = &*for_line(g, line);
     let along = |p: Pos2| (p - image.center()).dot(dir) / line + 0.5;
-    let outline = match corners {
-        Some(c) => super::plugin_dom::rounded_outline(rect, c),
-        None => vec![
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom(),
-            rect.left_bottom(),
-        ],
+    let quad;
+    let poly_outline;
+    let outline: &[Pos2] = match corners {
+        Some(c) => {
+            poly_outline = super::plugin_dom::rounded_outline(rect, c);
+            &poly_outline
+        }
+        None => {
+            quad = [
+                rect.left_top(),
+                rect.right_top(),
+                rect.right_bottom(),
+                rect.left_bottom(),
+            ];
+            &quad
+        }
     };
     let ts = outline.iter().map(|p| along(*p));
     let (lo, hi) = ts.fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
@@ -452,24 +569,16 @@ pub fn mesh(
         let span = (b.0 - a.0).max(1e-5);
         a.1.lerp_to_gamma(b.1, ((t - a.0) / span).clamp(0.0, 1.0))
     };
-    // Band edges: the box's own extent and every stop inside it.
-    let mut edges = vec![lo];
-    edges.extend(
-        g.stops
-            .iter()
-            .map(|(at, _)| *at)
-            .filter(|t| *t > lo && *t < hi),
-    );
-    edges.push(hi);
+    // Band edges: the box's own extent and every stop inside it, iterated
+    // without allocating a temporary `Vec<f32>`.
     let mut mesh = egui::Mesh::default();
-    for pair in edges.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
+    let mut emit_band = |a: f32, b: f32| {
         if b - a < 1e-6 {
-            continue;
+            return;
         }
-        let poly = super::plugin_dom::clip_band(&outline, along, a, b);
+        let poly = super::plugin_dom::clip_band(outline, along, a, b);
         if poly.len() < 3 {
-            continue;
+            return;
         }
         let first = mesh.vertices.len() as u32;
         for p in &poly {
@@ -478,7 +587,15 @@ pub fn mesh(
         for i in 1..poly.len() as u32 - 1 {
             mesh.add_triangle(first, first + i, first + i + 1);
         }
+    };
+    let mut prev = lo;
+    for &(at, _) in &g.stops {
+        if at > lo && at < hi {
+            emit_band(prev, at);
+            prev = at;
+        }
     }
+    emit_band(prev, hi);
     Some(mesh)
 }
 
@@ -690,5 +807,33 @@ mod tests {
             moved > 200,
             "at the far position the last quarter shows: {moved}"
         );
+    }
+
+    #[test]
+    fn gradient_parse_cache_and_keep_spin_cow_fast_paths() {
+        let empty = std::collections::BTreeMap::new();
+        let kept = keep_spin_cow("linear-gradient(120deg, red, blue)", &empty);
+        assert!(matches!(kept, Cow::Borrowed(_)));
+        let css = "linear-gradient(120deg, #ff0000 0%, #00ff00 40%, #0000ff)";
+        let plain = "linear-gradient(to right, red, blue)";
+        let a = parse_cached(css).expect("cached gradient");
+        let b = parse_cached(css).expect("cached gradient hit");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(parse_cached(plain).is_none());
+
+        #[cfg(feature = "demo")]
+        {
+            let before = crate::bench::thread_allocations();
+            let _ = std::hint::black_box(keep_spin_cow(css, &empty));
+            let _ = std::hint::black_box(parse_cached(css));
+            let _ = std::hint::black_box(parse_cached(plain));
+            let _ = std::hint::black_box(angle("120DEG"));
+            let after = crate::bench::thread_allocations();
+            assert_eq!(
+                after - before,
+                0,
+                "expected zero heap allocs on cached/plain gradient fast paths"
+            );
+        }
     }
 }

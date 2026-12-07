@@ -571,6 +571,11 @@ pub struct Bench {
 
 impl Bench {
     pub fn new(scenario: Scenario, out: Option<std::path::PathBuf>) -> Self {
+        let scroll_cap = if scenario == Scenario::Scroll {
+            2048
+        } else {
+            0
+        };
         Self {
             scenario,
             passes: 0,
@@ -579,9 +584,9 @@ impl Bench {
             first_presented_at: None,
             phase_started: None,
             step: 0,
-            cpu: Vec::new(),
-            intervals: Vec::new(),
-            allocs: Vec::new(),
+            cpu: Vec::with_capacity(scroll_cap),
+            intervals: Vec::with_capacity(scroll_cap),
+            allocs: Vec::with_capacity(scroll_cap),
             last_allocs: 0,
             last_pass: None,
             after_first: Memory::default(),
