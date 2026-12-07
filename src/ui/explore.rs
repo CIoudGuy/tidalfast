@@ -263,12 +263,15 @@ fn data_page(app: &mut App, ui: &mut egui::Ui, path: &str, shelves: &[Shelf], ti
         }
         // The page's own name is already the heading.
         if !shelf.title.is_empty() && shelf.title != title {
-            theme::text(
+            let color =
+                super::plugin_dom::subheadline_color(super::plugin_dom::market_text(&palette));
+            let galley = super::plugin_dom::subheadline_galley(
                 ui,
-                super::plugin_dom::subheadline_case(&shelf.title),
+                shelf.title.clone(),
                 super::plugin_dom::subheadline_font(19.0),
-                super::plugin_dom::subheadline_color(palette.text),
+                color,
             );
+            ui.add(egui::Label::new(galley).selectable(false));
             ui.add_space(16.0);
         }
         let songs = shelf

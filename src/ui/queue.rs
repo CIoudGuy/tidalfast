@@ -19,12 +19,14 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     // The queue refreshes on track changes, additions, and while visible.
     let offer_save = !app.queue_playlist_uris().is_empty();
     ui.horizontal(|ui| {
-        theme::text(
+        let color = super::plugin_dom::headline_color(palette.text);
+        let galley = super::plugin_dom::headline_galley(
             ui,
-            super::plugin_dom::headline_case(&gettext(app.locale, "Queue")),
+            gettext(app.locale, "Queue").into_owned(),
             super::plugin_dom::headline_font(28.0),
-            super::plugin_dom::headline_color(palette.text),
+            color,
         );
+        ui.add(egui::Label::new(galley).selectable(false));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if save_button(ui, &palette, offer_save, app.locale) {
                 app.actions.push(Action::SaveQueueAsPlaylist);
@@ -722,6 +724,7 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::Area::new(floating_layer().id)
         .order(floating_layer().order)
         .fixed_pos(rect.min + egui::vec2(shift, 0.0))
+        .constrain(false)
         .fade_in(false)
         .interactable(app.show_queue_panel)
         .show(&ctx, |ui| {
@@ -893,19 +896,19 @@ fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
         |ui| {
             // A plugin may rewrite the heading (a translation).
             let native = gettext(locale, "Play queue");
-            let title = theme::text(
+            let color = super::plugin_dom::queue_title_color().unwrap_or(palette.text);
+            let galley = super::plugin_dom::queue_title_galley(
                 ui,
-                super::plugin_dom::queue_title_case(&super::plugin_dom::text(
-                    crate::luna::dom_anchors::keys::QUEUE_TITLE,
-                    &native,
-                )),
+                super::plugin_dom::text(crate::luna::dom_anchors::keys::QUEUE_TITLE, &native)
+                    .into_owned(),
                 super::plugin_dom::themed_font(
                     crate::luna::dom_anchors::keys::QUEUE_TITLE,
                     theme::bold(19.0),
                     700,
                 ),
-                super::plugin_dom::queue_title_color().unwrap_or(palette.text),
+                color,
             );
+            let title = ui.add(egui::Label::new(galley).selectable(false));
             if luna {
                 let text = gettext(locale, "Play queue").to_string();
                 let rect = super::plugin_dom::rect(title.rect);

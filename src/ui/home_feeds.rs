@@ -134,15 +134,15 @@ fn heading(
         ),
     };
     if shelf.info {
-        let width = ui
-            .painter()
-            .layout_no_wrap(
-                super::plugin_dom::subheadline_case(&shelf.title).into_owned(),
-                super::plugin_dom::subheadline_font(19.0),
-                super::plugin_dom::subheadline_color(palette.text),
-            )
-            .size()
-            .x;
+        let color = super::plugin_dom::subheadline_color(super::plugin_dom::market_text(&palette));
+        let width = super::plugin_dom::subheadline_galley(
+            ui,
+            shelf.title.clone(),
+            super::plugin_dom::subheadline_font(19.0),
+            color,
+        )
+        .size()
+        .x;
         let rect = Rect::from_center_size(pos2(left + width + 14.0, top + 13.0), Vec2::splat(16.0));
         let response = ui
             .interact(

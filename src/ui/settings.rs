@@ -462,13 +462,16 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
     // under it and the first heading 84 under those.
     ui.add_space(19.0);
     let words = gettext(locale, "Settings").into_owned();
-    let title = theme::text(
+    let title_color = super::plugin_dom::headline_color(palette.text);
+    let title_galley = super::plugin_dom::headline_galley(
         ui,
-        super::plugin_dom::headline_case(&words),
+        words.clone(),
         super::plugin_dom::headline_font(28.0),
-        super::plugin_dom::headline_color(palette.text),
-    )
-    .rect;
+        title_color,
+    );
+    let title = ui
+        .add(egui::Label::new(title_galley).selectable(false))
+        .rect;
     let noted = super::plugin_dom::rect(title);
     note(|s| s.title = Some((words, noted)));
     ui.add_space(11.0);

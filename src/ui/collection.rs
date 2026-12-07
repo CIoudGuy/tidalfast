@@ -4721,13 +4721,17 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
     // TIDAL's Tracks page: no cover, the 27-point title 24 under the header.
     ui.add_space(HERO_TOP);
     let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-    let title_rect = ui.painter().text(
-        heading.left_center(),
-        egui::Align2::LEFT_CENTER,
-        super::plugin_dom::headline_case(&super::plugin_dom::page_title_text(&liked_title)),
+    let title_color = super::plugin_dom::headline_color(palette.text);
+    let title_galley = super::plugin_dom::headline_galley(
+        ui,
+        super::plugin_dom::page_title_text(&liked_title).into_owned(),
         super::plugin_dom::headline_font(27.0),
-        super::plugin_dom::headline_color(palette.text),
+        title_color,
     );
+    let title_rect =
+        egui::Align2::LEFT_CENTER.anchor_size(heading.left_center(), title_galley.size());
+    ui.painter()
+        .galley(title_rect.min, title_galley, title_color);
     super::plugin_dom::page_title(ui, &liked_title, title_rect, false);
     let collection_uri = app
         .user

@@ -947,7 +947,7 @@ pub fn part_card(key: &str) -> Option<Arc<AnchorLook>> {
 /// CSS boxes have them (Sugarcoat's 3-point border round its bar cards).
 pub fn card_inset(key: &str, look: &AnchorLook) -> [f32; 4] {
     let pad = look.pad().unwrap_or([0.0; 4]).map(|p| p.clamp(0.0, 64.0));
-    let border = super::outline_sides(key, Color32::TRANSPARENT)
+    let border = super::underlay::quiet(|| super::outline_sides(key, Color32::TRANSPARENT))
         .map_or([0.0; 4], |(sides, _)| sides.map(|w| w.clamp(0.0, 16.0)));
     std::array::from_fn(|i| pad[i] + border[i])
 }

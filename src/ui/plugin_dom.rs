@@ -642,6 +642,7 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
                 *s = State::default();
                 had
             });
+            underlay::clear_claims();
             if had_fonts {
                 crate::theme::install_plugin_fonts(ctx, &[], None);
             }
@@ -662,6 +663,11 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
         }
         let overlay = luna.dom_overlay();
         if overlay.version != s.overlay.version {
+            if overlay.theme_version != s.overlay.theme_version
+                || overlay.version < s.overlay.version
+            {
+                underlay::clear_claims();
+            }
             carry_looks(s, &overlay);
             let old = std::mem::replace(&mut s.overlay, overlay);
             s.pictures = sets_pictures(&s.overlay);
@@ -2542,6 +2548,20 @@ pub fn sidebar_divider() -> Option<Color32> {
     Some(own.unwrap_or(Color32::from_white_alpha(0x14)))
 }
 
+/// TIDAL's `--market-core-text-10-color` for Market headings and icons:
+/// white on TIDAL's own dark surfaces unless a theme overrides the token
+/// with a readable colour, else the palette's primary text colour.
+pub fn market_text(palette: &crate::theme::Palette) -> Color32 {
+    if palette.tidal_dark() {
+        root_token("--market-core-text-10-color")
+            .filter(|c| c.a() > 0)
+            .and_then(|c| readable_text(c, Color32::TRANSPARENT, palette.window))
+            .unwrap_or(Color32::WHITE)
+    } else {
+        palette.text
+    }
+}
+
 /// The colour a theme the user applied gives TIDAL's root token `name`
 /// (`--market-core-text-20-color`), `None` where it leaves it to TIDAL.
 pub fn root_token(name: &str) -> Option<Color32> {
@@ -3152,7 +3172,7 @@ pub fn list_panel(ui: &egui::Ui, r: Rect) {
         .and_then(|l| l.pad())
         .unwrap_or([0.0; 4])
         .map(|p| p.clamp(0.0, 32.0));
-    let border = outline_sides(key, Color32::TRANSPARENT)
+    let border = underlay::quiet(|| outline_sides(key, Color32::TRANSPARENT))
         .map_or([0.0; 4], |(sides, _)| sides.map(|w| w.clamp(0.0, 8.0)));
     // What is inside lies on whole pixels from a moved box's top (see
     // `list_panel_inset`): the box keeps its own place round it.
@@ -3220,8 +3240,8 @@ pub fn list_panel_push(ui: &egui::Ui, above_filter: bool) -> f32 {
         return gap;
     };
     let pad = look.pad().map_or(0.0, |p| p[0].clamp(0.0, 32.0));
-    let border =
-        outline_sides(key, Color32::TRANSPARENT).map_or(0.0, |(s, _)| s[0].clamp(0.0, 8.0));
+    let border = underlay::quiet(|| outline_sides(key, Color32::TRANSPARENT))
+        .map_or(0.0, |(s, _)| s[0].clamp(0.0, 8.0));
     gap + (list_panel_inset(ui, pad + border, look.moved()) + look.translate.y).clamp(-64.0, 64.0)
 }
 
@@ -3401,7 +3421,7 @@ pub fn collection_grid_box(room: f32) -> GridBox {
         .and_then(|look| look.pad())
         .unwrap_or([0.0; 4])
         .map(|p| p.clamp(0.0, 64.0));
-    let border = outline_sides(key, Color32::TRANSPARENT)
+    let border = underlay::quiet(|| outline_sides(key, Color32::TRANSPARENT))
         .map_or([0.0; 4], |(sides, _)| sides.map(|w| w.clamp(0.0, 16.0)));
     let viewport = viewport();
     host(key, |h, vars| {
@@ -4153,21 +4173,63 @@ pub fn paint_search_pill(ui: &egui::Ui, r: Rect, corner: f32, fill: Color32) {
     let corner = egui::CornerRadius::same(corner.clamp(0.0, 255.0).round() as u8);
     let more = |key: &str| anchor_look(key).filter(|l| paints_beyond_fill(l));
     let (wrap, field) = (more(SEARCH), more(SEARCH_FIELD));
+    let inset_rect = |rect: Rect, b: [f32; 4]| {
+        let min_x = (rect.min.x + b[3]).min(rect.center().x);
+        let max_x = (rect.max.x - b[1]).max(min_x);
+        let min_y = (rect.min.y + b[0]).min(rect.center().y);
+        let max_y = (rect.max.y - b[2]).max(min_y);
+        Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y))
+    };
+    let shrink_corner = |c: egui::CornerRadius, b: [f32; 4]| {
+        let sub = |rad: u8, d: f32| (f32::from(rad) - d).max(0.0).round() as u8;
+        egui::CornerRadius {
+            nw: sub(c.nw, b[0].max(b[3])),
+            ne: sub(c.ne, b[0].max(b[1])),
+            sw: sub(c.sw, b[2].max(b[3])),
+            se: sub(c.se, b[2].max(b[1])),
+        }
+    };
+    let look_border = |key: &str, look: Option<&Arc<AnchorLook>>| {
+        let look = look?;
+        if let Some((sides, color)) = look.sides {
+            return (color.a() > 0).then_some(sides);
+        }
+        underlay::quiet(|| outline_sides(key, Color32::TRANSPARENT))
+            .and_then(|(s, c)| (c.a() > 0).then_some(s))
+    };
+    let wrap_border = look_border(SEARCH, wrap.as_ref()).unwrap_or([0.0; 4]);
     if let Some(look) = &wrap {
         paint_look_with_fill(ui, SEARCH, look, r, corner, Color32::TRANSPARENT);
     }
+    let has_wrap_border = wrap_border.iter().any(|&w| w > 0.0);
+    let field_rect = if has_wrap_border {
+        inset_rect(r, wrap_border)
+    } else {
+        r
+    };
+    let field_corner = if has_wrap_border {
+        shrink_corner(corner, wrap_border)
+    } else {
+        corner
+    };
     match &field {
-        Some(look) => paint_look_with_fill(ui, SEARCH_FIELD, look, r, corner, fill),
+        Some(look) => paint_look_with_fill(ui, SEARCH_FIELD, look, field_rect, field_corner, fill),
         None => {
-            ui.painter().rect_filled(r, corner, fill);
+            ui.painter().rect_filled(field_rect, field_corner, fill);
         }
     }
     if anchor_look(SEARCH_INPUT).is_some_and(|l| l.paints_box()) {
-        let inset = (r.height() / 2.0).min(2.0);
+        let field_border = look_border(SEARCH_FIELD, field.as_ref()).unwrap_or([0.0; 4]);
+        let inner = if field_border.iter().any(|&w| w > 0.0) {
+            inset_rect(field_rect, field_border)
+        } else {
+            field_rect
+        };
+        let inset = (inner.height() / 2.0).min(2.0);
         paint_anchor_box(
             ui,
             SEARCH_INPUT,
-            r.shrink2(egui::vec2(0.0, inset)),
+            inner.shrink2(egui::vec2(0.0, inset)),
             egui::CornerRadius::ZERO,
         );
     }
@@ -4925,6 +4987,12 @@ pub fn shelf_header(mut header: dom_anchors::ShelfHeader) {
             p.next_shelf_header = Some(header);
         }
     });
+}
+
+/// Index of the next [`section_header`] anchor that will be recorded this frame.
+pub fn next_section_header_index() -> Option<usize> {
+    on().then(|| with(|s| s.frame.page.as_ref().map(|p| p.section_headers.len())))
+        .flatten()
 }
 
 /// The header of a module that is not a shelf, as drawn (Explore's Genres
@@ -7785,19 +7853,52 @@ pub fn title_case(title: Title, text: &str) -> Cow<'_, str> {
     cased(text, upper)
 }
 
+/// The CSS `filter` on `key` (colour matrix and `opacity()`), claiming it so
+/// underlay does not double-filter the anchor.
+pub fn host_filter(key: &str) -> Option<(Option<crate::css_filter::ColorFilter>, f32)> {
+    if !on() {
+        return None;
+    }
+    host(key, |h, vars| {
+        let raw = h.style.filter.as_deref()?;
+        underlay::claim_filter();
+        let resolved = css::resolve_vars(raw, vars);
+        let filter = crate::css_filter::ColorFilter::parse(&resolved);
+        let opacity = underlay::filter_opacity(&resolved);
+        (filter.is_some() || (opacity - 1.0).abs() > 1e-4).then_some((filter, opacity))
+    })
+}
+
 /// [`headline_galley`] for `title`.
-pub fn title_galley(
+fn title_spacing(title: Title) -> Option<f32> {
+    if !on() {
+        return None;
+    }
+    let (words, heading) = title.keys();
+    let own = match title {
+        Title::Header if header_title_look(title).is_some() => {
+            spacing(dom_anchors::keys::PAGE_TITLE)
+        }
+        Title::ArtistName => spacing(dom_anchors::keys::ARTIST_NAME),
+        _ => None,
+    };
+    own.or_else(|| spacing(words))
+        .or_else(|| (heading != words).then(|| spacing(heading)).flatten())
+        .or_else(|| {
+            (title == Title::ArtistName)
+                .then(|| spacing(dom_anchors::keys::THEME_H2))
+                .flatten()
+        })
+}
+
+fn spaced_galley(
     ui: &egui::Ui,
-    title: Title,
     text: String,
     font: egui::FontId,
     color: Color32,
+    letter_spacing: Option<f32>,
 ) -> Arc<egui::Galley> {
-    let text = match title_case(title, &text) {
-        Cow::Owned(upper) => upper,
-        Cow::Borrowed(_) => text,
-    };
-    match spacing(title.keys().0) {
+    match letter_spacing {
         Some(spacing) => {
             let mut job = egui::text::LayoutJob::single_section(
                 text,
@@ -7813,6 +7914,20 @@ pub fn title_galley(
         }
         None => ui.painter().layout_no_wrap(text, font, color),
     }
+}
+
+pub fn title_galley(
+    ui: &egui::Ui,
+    title: Title,
+    text: String,
+    font: egui::FontId,
+    color: Color32,
+) -> Arc<egui::Galley> {
+    let text = match title_case(title, &text) {
+        Cow::Owned(upper) => upper,
+        Cow::Borrowed(_) => text,
+    };
+    spaced_galley(ui, text, font, color, title_spacing(title))
 }
 
 /// A section title's font ("Your favorite artists", the play queue's
@@ -7869,9 +7984,28 @@ fn heading_color(text: &str, heading: &str) -> Option<Color32> {
 }
 
 /// The `letter-spacing` a theme gives page titles, in points (Tidal TUI's
-/// 6px).
+/// 6px, or an `h1` rule).
 pub fn headline_spacing() -> Option<f32> {
-    spacing(dom_anchors::keys::THEME_HEADLINE)
+    if !on() {
+        return None;
+    }
+    spacing(dom_anchors::keys::THEME_HEADLINE).or_else(|| spacing(dom_anchors::keys::THEME_H1))
+}
+
+/// The `letter-spacing` a theme gives section headings and their `h2`.
+pub fn subheadline_spacing() -> Option<f32> {
+    if !on() {
+        return None;
+    }
+    spacing(dom_anchors::keys::THEME_SUBHEADLINE).or_else(|| spacing(dom_anchors::keys::THEME_H2))
+}
+
+/// The `letter-spacing` a theme gives the play queue's `h2` title.
+pub fn queue_title_spacing() -> Option<f32> {
+    if !on() {
+        return None;
+    }
+    spacing(dom_anchors::keys::QUEUE_TITLE).or_else(|| spacing(dom_anchors::keys::THEME_H2))
 }
 
 /// The `letter-spacing` a theme gives `key`'s words, in points.
@@ -7964,22 +8098,37 @@ pub fn headline_galley(
         Cow::Owned(upper) => upper,
         Cow::Borrowed(_) => text,
     };
-    match headline_spacing() {
-        Some(spacing) => {
-            let mut job = egui::text::LayoutJob::single_section(
-                text,
-                egui::TextFormat {
-                    font_id: font,
-                    color,
-                    extra_letter_spacing: spacing,
-                    ..Default::default()
-                },
-            );
-            job.wrap.max_width = f32::INFINITY;
-            ui.painter().layout_job(job)
-        }
-        None => ui.painter().layout_no_wrap(text, font, color),
-    }
+    spaced_galley(ui, text, font, color, headline_spacing())
+}
+
+/// A section heading laid out in `font` with the theme's letter spacing and
+/// `text-transform`.
+pub fn subheadline_galley(
+    ui: &egui::Ui,
+    text: String,
+    font: egui::FontId,
+    color: Color32,
+) -> Arc<egui::Galley> {
+    let text = match subheadline_case(&text) {
+        Cow::Owned(upper) => upper,
+        Cow::Borrowed(_) => text,
+    };
+    spaced_galley(ui, text, font, color, subheadline_spacing())
+}
+
+/// The play queue heading laid out in `font` with the theme's letter spacing
+/// and `text-transform`.
+pub fn queue_title_galley(
+    ui: &egui::Ui,
+    text: String,
+    font: egui::FontId,
+    color: Color32,
+) -> Arc<egui::Galley> {
+    let text = match queue_title_case(&text) {
+        Cow::Owned(upper) => upper,
+        Cow::Borrowed(_) => text,
+    };
+    spaced_galley(ui, text, font, color, queue_title_spacing())
 }
 
 /// Plugins listen for `kind` on the anchor (or the document for `""`).
@@ -9265,13 +9414,32 @@ pub fn footer_box(viewport: egui::Vec2) -> Option<FooterBox> {
         css::length(&v, 14.0, viewport.x, [viewport.x, viewport.y])
     })
     .filter(|w| *w > 0.0);
-    let border = outline_sides(FOOTER, Color32::TRANSPARENT).map_or([0.0; 4], |(sides, _)| sides);
+    let border = underlay::quiet(|| outline_sides(FOOTER, Color32::TRANSPARENT))
+        .map_or([0.0; 4], |(sides, _)| sides);
     (translate != egui::Vec2::ZERO || width.is_some() || border[1] > 0.0 || border[3] > 0.0)
         .then_some(FooterBox {
             translate,
             width,
             border,
         })
+}
+
+/// Whether `key` has a visible themed top border, without claiming its border
+/// for underlay suppression.
+pub fn has_top_border(key: &str) -> bool {
+    if !on() {
+        return false;
+    }
+    let viewport = viewport();
+    underlay::quiet(|| {
+        if let Some((sides, color)) = host(key, |h, vars| {
+            anchor_look::some_sides(&h.style, vars, viewport)
+        }) {
+            return sides[0] > 0.0 && color.a() > 0;
+        }
+        outline_sides(key, Color32::TRANSPARENT)
+            .is_some_and(|(sides, color)| sides[0] > 0.0 && color.a() > 0)
+    })
 }
 
 /// What TIDAL's bar glass paints over the bar's own look.
@@ -9342,6 +9510,11 @@ pub fn text_point(key: &str, offset: usize) {
     if on() {
         with(|s| s.text_point = Some((key.to_string(), offset)));
     }
+}
+
+/// Whether the page has a background picture or plugin layer behind it.
+pub fn page_see_through() -> bool {
+    see_through()
 }
 
 /// Whether the main area and sidebar show what is painted under them: a
@@ -9483,7 +9656,7 @@ pub(super) fn has_border_layer(key: &str) -> bool {
     })
 }
 
-pub(super) fn has_paint_layers(key: &str) -> bool {
+pub fn has_paint_layers(key: &str) -> bool {
     if !on() {
         return false;
     }
@@ -10154,17 +10327,35 @@ pub fn box_layers(
     image_layers(&h.style, vars, &mut out);
     for p in pseudo.iter().copied() {
         let opacity = p.opacity.as_deref().and_then(css::opacity).unwrap_or(1.0);
+        let (filter, filter_alpha) = p
+            .filter
+            .as_deref()
+            .map(|raw| {
+                let resolved = resolve_vars_cow(raw, vars);
+                (
+                    crate::css_filter::ColorFilter::parse(&resolved),
+                    underlay::filter_opacity(&resolved),
+                )
+            })
+            .unwrap_or((None, 1.0));
+        let alpha = opacity * filter_alpha;
+        let start = out.len();
         if let Some(c) = p
             .background_color
             .as_deref()
             .and_then(|v| css::color(&resolve_vars_cow(v, vars)))
             .filter(|c| c.a() > 0)
         {
-            out.push(BoxLayer::Fill(c.gamma_multiply(opacity), radius));
+            out.push(BoxLayer::Fill(c, radius));
         }
         // A see-through box shows none of its pictures either.
-        if opacity > 0.0 {
+        if alpha > 0.0 {
             image_layers(p, vars, &mut out);
+        }
+        if filter.is_some() || (alpha - 1.0).abs() > 1e-4 {
+            for layer in &mut out[start..] {
+                filter_box_layer(layer, filter.as_ref(), alpha);
+            }
         }
     }
     // Borders go over the fills (rows draw their own).
@@ -10203,6 +10394,63 @@ pub fn box_layers(
         out.push(BoxLayer::Corners(radius));
     }
     out
+}
+
+fn apply_color_filter(
+    c: Color32,
+    filter: Option<&crate::css_filter::ColorFilter>,
+    opacity: f32,
+) -> Color32 {
+    if c.a() == 0 {
+        return c;
+    }
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    let [r, g, b] = match filter {
+        Some(f) => f.apply_color([r, g, b]),
+        None => [r, g, b],
+    };
+    let a = (f32::from(a) * opacity).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+fn filter_page_layer(
+    layer: &mut PageLayer,
+    filter: Option<&crate::css_filter::ColorFilter>,
+    opacity: f32,
+) {
+    match layer {
+        PageLayer::Color(c) => *c = apply_color_filter(*c, filter, opacity),
+        PageLayer::Linear { stops, .. } | PageLayer::Radial { stops, .. } => {
+            for c in stops {
+                *c = apply_color_filter(*c, filter, opacity);
+            }
+        }
+        PageLayer::Angled(g) => {
+            for (_, c) in &mut g.stops {
+                *c = apply_color_filter(*c, filter, opacity);
+            }
+            if let Some(lengths) = &mut g.lengths {
+                for (_, c) in lengths {
+                    *c = apply_color_filter(*c, filter, opacity);
+                }
+            }
+        }
+        PageLayer::Dot { color, .. } => *color = apply_color_filter(*color, filter, opacity),
+        PageLayer::Url(_) => {}
+    }
+}
+
+fn filter_box_layer(
+    layer: &mut BoxLayer,
+    filter: Option<&crate::css_filter::ColorFilter>,
+    opacity: f32,
+) {
+    match layer {
+        BoxLayer::Fill(c, _) => *c = apply_color_filter(*c, filter, opacity),
+        BoxLayer::Paint(p) => filter_page_layer(p, filter, opacity),
+        BoxLayer::Tiled(t) => filter_page_layer(&mut t.layer, filter, opacity),
+        _ => {}
+    }
 }
 
 /// A style's `background-image` layers, bottom first.
@@ -17673,5 +17921,207 @@ mod tests {
         );
         test_clear_underlay();
         test_overlay(None);
+    }
+
+    #[test]
+    fn footer_box_and_has_top_border_leave_footer_border_unclaimed() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        let border_col = Color32::from_rgb(240, 30, 80);
+        let mut o = DomOverlay {
+            version: 168,
+            theme_version: 1,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            dom_anchors::keys::FOOTER.into(),
+            HostOverride {
+                style: Style {
+                    border: Some("2px solid rgb(240, 30, 80)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        test_clear_underlay();
+
+        assert!(footer_box(egui::vec2(1280.0, 900.0)).is_some());
+        assert!(has_top_border(dom_anchors::keys::FOOTER));
+        assert!(
+            !underlay::border_claimed(dom_anchors::keys::FOOTER),
+            "layout reads on #footerPlayer must not claim its border"
+        );
+
+        let bar = Rect::from_min_size(egui::pos2(0.0, 812.0), egui::vec2(1280.0, 88.0));
+        let tree = Arc::new(HostTree {
+            viewport: [1280.0, 900.0],
+            nodes: vec![HostNode {
+                key: dom_anchors::keys::FOOTER.into(),
+                tag: "div".into(),
+                rect: Some([0.0, 812.0, 1280.0, 88.0]),
+                ..HostNode::default()
+            }],
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.painter().rect_filled(bar, 0.0, Color32::from_gray(24));
+                paint_host_layers(ui, dom_anchors::keys::FOOTER, bar);
+                test_underlay_flush(ui.ctx(), tree.clone());
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(200.0, 813.0), Color32::BLACK),
+            border_col,
+            "#footerPlayer border must paint via underlay after layout reads"
+        );
+
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn theme_version_change_clears_stale_underlay_claims() {
+        test_clear_underlay();
+        underlay::claim_border_of(dom_anchors::keys::SIDEBAR_NAV);
+        assert!(underlay::border_claimed(dom_anchors::keys::SIDEBAR_NAV));
+        underlay::clear_claims();
+        assert!(!underlay::border_claimed(dom_anchors::keys::SIDEBAR_NAV));
+    }
+
+    #[test]
+    fn paint_search_pill_preserves_outer_and_inner_borders() {
+        use crate::luna::dom::{HostOverride, Style};
+        let outer = Color32::from_rgb(240, 30, 30);
+        let inner = Color32::from_rgb(30, 220, 60);
+        let mut o = DomOverlay {
+            version: 169,
+            theme_version: 2,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            dom_anchors::keys::SEARCH.into(),
+            HostOverride {
+                style: Style {
+                    border: Some("3px solid rgb(240, 30, 30)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            dom_anchors::keys::SEARCH_FIELD.into(),
+            HostOverride {
+                style: Style {
+                    border: Some("2px solid rgb(30, 220, 60)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        test_clear_underlay();
+
+        let pill = Rect::from_min_size(egui::pos2(40.0, 20.0), egui::vec2(260.0, 36.0));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_search_pill(ui, pill, 0.0, Color32::from_gray(20));
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(100.0, 21.0), Color32::BLACK),
+            outer,
+            "outer SEARCH border must not be covered by SEARCH_FIELD fill"
+        );
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(100.0, 24.0), Color32::BLACK),
+            inner,
+            "inner SEARCH_FIELD border must show cleanly inside SEARCH border"
+        );
+
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn pseudo_after_filter_applies_to_gradient_layers() {
+        use crate::luna::dom::{HostOverride, Style};
+        let h = HostOverride {
+            after: Some(Style {
+                filter: Some("brightness(0.5)".into()),
+                background_image: Some(
+                    "linear-gradient(180deg, transparent 20%, rgb(200, 100, 160) 100%)".into(),
+                ),
+                ..Style::default()
+            }),
+            ..HostOverride::default()
+        };
+        let layers = box_layers(&h, &BTreeMap::new(), [1280.0, 900.0]);
+        let angled = layers.iter().find_map(|l| match l {
+            BoxLayer::Paint(PageLayer::Angled(g)) => Some(g),
+            _ => None,
+        });
+        let g = angled.expect("linear-gradient layer on ::after");
+        assert_eq!(g.stops[0].1.a(), 0, "transparent stop stays transparent");
+        let end = g.stops.last().unwrap().1;
+        assert!(
+            (i16::from(end.r()) - 100).abs() <= 2
+                && (i16::from(end.g()) - 50).abs() <= 2
+                && (i16::from(end.b()) - 80).abs() <= 2,
+            "brightness(0.5) must darken ::after gradient stop: got {end:?}"
+        );
+    }
+
+    #[test]
+    fn titlebar_over_page_composites_translucent_bar_over_central_panel() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                crate::ui::titlebar::keep_room(ui);
+                let above = ui.available_rect_before_wrap();
+                let row_room =
+                    Rect::from_min_max(egui::pos2(above.left(), above.top() - 28.0), above.max);
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row_room));
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(Color32::from_rgb(0, 0, 200)))
+                    .show(&mut child, |_| {});
+                // Paint the bar over the page (same layering as titlebar::show_over_page).
+                let strip = Rect::from_min_size(screen.min, egui::vec2(screen.width(), 28.0));
+                let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(strip));
+                egui::Panel::top("title-bar-test")
+                    .exact_size(28.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(255, 144, 186, 230)),
+                    )
+                    .show(&mut bar, |_| {});
+            },
+        );
+        out.textures_delta.clear();
+        let at_top = test_colour_at(&out.shapes, egui::pos2(300.0, 14.0), Color32::BLACK);
+        assert!(
+            at_top.r() > 210 && at_top.g() > 115 && at_top.b() > 170,
+            "translucent pink bar must composite over blue CentralPanel: got {at_top:?}"
+        );
     }
 }

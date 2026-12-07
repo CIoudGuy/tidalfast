@@ -206,7 +206,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ui.multiply_opacity(opacity);
                 }
             }
-            if over_view < 1.0 && floating.is_none() {
+            let themed_top_border = plugin_dom::on() && plugin_dom::has_top_border(keys::FOOTER);
+            if over_view < 1.0 && floating.is_none() && !themed_top_border {
                 ui.painter().hline(
                     behind.x_range(),
                     rect.top() + 0.5,
@@ -1467,7 +1468,8 @@ fn transport(
     } else {
         palette.dim
     };
-    let bright = if enabled { palette.text } else { palette.dim };
+    let market = plugin_dom::market_text(&palette);
+    let bright = if enabled { market } else { palette.dim };
 
     // TIDAL: shuffle and repeat 32, `._playbackControls_`'s gap from
     // previous and next, which with play are 40 and 8 apart.
@@ -1534,8 +1536,7 @@ fn transport(
             })
             .flatten()
     };
-    let shuffle_color =
-        themed_glyph(keys::SHUFFLE).unwrap_or(if shuffle { palette.text } else { dim });
+    let shuffle_color = themed_glyph(keys::SHUFFLE).unwrap_or(if shuffle { market } else { dim });
     let shuffle_slot = slot(0);
     plugin_dom::player_part(PlayerPart::Shuffle, shuffle_slot);
     // The button as the theme scales it (the cotton candy family's
@@ -1573,7 +1574,7 @@ fn transport(
             // `._shuffleButton_[aria-checked=true] svg { width: 14px }`.
             if shuffle { 14.0 } else { 16.0 },
             shuffle_color,
-            plugin_dom::bar_icon(keys::SHUFFLE).unwrap_or(palette.text),
+            plugin_dom::bar_icon(keys::SHUFFLE).unwrap_or(market),
             &gettext(app.locale, "Shuffle"),
         );
         button.widget_info(|| {
@@ -1610,7 +1611,7 @@ fn transport(
         Icon::PlayerPrevious,
         16.0,
         previous_color.unwrap_or(bright),
-        previous_color.unwrap_or(palette.text),
+        previous_color.unwrap_or(market),
         &gettext(app.locale, "Previous"),
     )
     .clicked()
@@ -1624,7 +1625,7 @@ fn transport(
     plugin_dom::player_part(PlayerPart::Play, disc);
     if loading || app.any_play_pending() {
         let mut cell = centered(ui, disc, 2);
-        theme::spinner(&mut cell, 22.0, palette.text);
+        theme::spinner(&mut cell, 22.0, market);
     } else {
         let icon = if playing {
             Icon::PlayerPause
@@ -1649,7 +1650,7 @@ fn transport(
                 let ink = ink.or(plugin_dom::color(keys::PLAY)).unwrap_or(bright);
                 (ink, ink)
             }
-            _ => (ink.unwrap_or(bright), ink.unwrap_or(palette.text)),
+            _ => (ink.unwrap_or(bright), ink.unwrap_or(market)),
         };
         if theme::player_icon_button(
             &mut cell,
@@ -1689,7 +1690,7 @@ fn transport(
         Icon::PlayerNext,
         16.0,
         next_color.unwrap_or(bright),
-        next_color.unwrap_or(palette.text),
+        next_color.unwrap_or(market),
         &gettext(app.locale, "Next"),
     )
     .clicked()
@@ -1702,12 +1703,12 @@ fn transport(
         RepeatMode::Off => (Icon::PlayerRepeat, dim, gettext(app.locale, "Repeat")),
         RepeatMode::Context => (
             Icon::PlayerRepeat,
-            palette.text,
+            market,
             gettext(app.locale, "Repeat one"),
         ),
         RepeatMode::Track => (
             Icon::PlayerRepeatOnce,
-            palette.text,
+            market,
             gettext(app.locale, "Repeat off"),
         ),
     };
@@ -1746,7 +1747,7 @@ fn transport(
             repeat_icon,
             16.0,
             repeat_color,
-            plugin_dom::bar_icon(keys::REPEAT).unwrap_or(palette.text),
+            plugin_dom::bar_icon(keys::REPEAT).unwrap_or(market),
             &tooltip,
         )
     });

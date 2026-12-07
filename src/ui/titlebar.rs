@@ -30,6 +30,26 @@ pub(crate) fn height(ctx: &egui::Context) -> f32 {
     if visible(ctx) { HEIGHT } else { 0.0 }
 }
 
+/// Keeps the title bar's room at the top of `ui` when the content row is
+/// pulled up under it (`row_shift < 0`), so the page paints beneath the bar
+/// and [`show_over_page`] composites the bar on top of it afterward.
+pub fn keep_room(ui: &mut egui::Ui) {
+    egui::Panel::top("title-bar-room")
+        .exact_size(HEIGHT)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE)
+        .show(ui, |_| {});
+}
+
+/// Paints the title bar over the content that reached beneath it at the top of
+/// `window`.
+pub fn show_over_page(app: &mut App, ui: &mut egui::Ui, window: egui::Rect) {
+    let strip = egui::Rect::from_min_size(window.min, vec2(window.width(), HEIGHT));
+    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(strip));
+    show(app, &mut bar);
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // NativeFullscreen hides TIDAL's top bar (`[class^=_bar]`).
     if !visible(ui.ctx()) || super::plugin_dom::hidden(crate::luna::dom_anchors::keys::BAR) {
@@ -37,10 +57,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let palette = app.palette;
     let bar_open = !super::now_playing::open(app);
-    let bar_fill = if bar_open {
-        super::plugin_dom::surface(crate::luna::dom_anchors::keys::BAR, palette.window)
-    } else {
+    let backdrop = bar_open
+        .then(|| super::plugin_dom::backdrop_fill(crate::luna::dom_anchors::keys::BAR))
+        .flatten()
+        .and_then(|(backdrop, own)| {
+            let own = own.unwrap_or(egui::Color32::TRANSPARENT);
+            (own.a() < 255).then_some((backdrop, own))
+        });
+    let bar_fill = if backdrop.is_some() || !bar_open {
         egui::Color32::TRANSPARENT
+    } else {
+        super::plugin_dom::surface(crate::luna::dom_anchors::keys::BAR, palette.window)
     };
     egui::Panel::top("title-bar")
         .exact_size(HEIGHT)
@@ -52,10 +79,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let rect = ui.max_rect();
             super::plugin_dom::note(|f| f.shell.bar = super::plugin_dom::rect(rect));
             if bar_open {
-                if bar_fill.a() > 0 {
-                    super::plugin_dom::claim_fill_of(crate::luna::dom_anchors::keys::BAR);
+                if let Some((backdrop, own)) = &backdrop {
+                    super::backdrop::paint(ui.painter(), rect, egui::CornerRadius::ZERO, backdrop);
+                    if own.a() > 0 {
+                        ui.painter()
+                            .rect_filled(rect, egui::CornerRadius::ZERO, *own);
+                    }
+                    super::plugin_dom::paint_layers_over_backdrop(
+                        ui,
+                        crate::luna::dom_anchors::keys::BAR,
+                        rect,
+                        None,
+                    );
+                } else {
+                    if bar_fill.a() > 0 {
+                        super::plugin_dom::claim_fill_of(crate::luna::dom_anchors::keys::BAR);
+                    }
+                    super::plugin_dom::paint_host_layers(
+                        ui,
+                        crate::luna::dom_anchors::keys::BAR,
+                        rect,
+                    );
                 }
-                super::plugin_dom::paint_host_layers(ui, crate::luna::dom_anchors::keys::BAR, rect);
             }
             // Registered first so the menu button keeps its clicks.
             super::titlebar_drag(ui, rect);

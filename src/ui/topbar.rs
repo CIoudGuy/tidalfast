@@ -233,7 +233,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<super::theme_layout::Hea
         bar_contents(app, &mut child, width, &window_controls, None);
     } else {
         let moved = bar.translate(vec2(0.0, shift));
-        let clip = ui.clip_rect();
+        let mut clip = ui.clip_rect();
+        if shift < 0.0 {
+            clip.min.y = clip
+                .min
+                .y
+                .min(header_box(moved).top())
+                .max(ui.ctx().content_rect().top());
+        }
         egui::Area::new(egui::Id::new("theme-header-moved"))
             .order(egui::Order::Middle)
             .fixed_pos(moved.min)

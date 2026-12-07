@@ -919,6 +919,7 @@ pub mod keys {
     /// controls.
     pub const ARTIST_HEADER_BOX: &str = "page-artist-header-box";
     pub const ARTIST_BACKGROUND: &str = "page-artist-background";
+    pub const ARTIST_BACKDROP: &str = "page-artist-backdrop";
     pub const ARTIST_DATA: &str = "page-artist-data";
     pub const ARTIST_DETAIL: &str = "page-artist-detail";
     pub const ARTIST_TEXT: &str = "page-artist-text";
@@ -7128,6 +7129,11 @@ fn artist_header_nodes(out: &mut Vec<HostNode>, page: &Page, rect: Rect) {
     out.push(
         el(ARTIST_BACKGROUND, Some(ARTIST_HEADER_BOX), "div")
             .class("_profileBackground_87495fe")
+            .at(Some(rect)),
+    );
+    out.push(
+        el(ARTIST_BACKDROP, Some(ARTIST_BACKGROUND), "div")
+            .class("_profileBackdrop_1f536e8")
             .at(Some(rect)),
     );
     out.push(

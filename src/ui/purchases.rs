@@ -19,13 +19,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(super::collection::HERO_TOP);
     let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let title = gettext(locale, "Purchases");
-    let title_rect = ui.painter().text(
-        heading.left_center(),
-        Align2::LEFT_CENTER,
-        super::plugin_dom::headline_case(title.as_ref()),
+    let title_color = super::plugin_dom::headline_color(palette.text);
+    let title_galley = super::plugin_dom::headline_galley(
+        ui,
+        title.as_ref().to_string(),
         super::plugin_dom::headline_font(27.0),
-        super::plugin_dom::headline_color(palette.text),
+        title_color,
     );
+    let title_rect = Align2::LEFT_CENTER.anchor_size(heading.left_center(), title_galley.size());
+    ui.painter()
+        .galley(title_rect.min, title_galley, title_color);
     super::plugin_dom::page_title(ui, title.as_ref(), title_rect, true);
     ui.add_space(24.0);
     let tab_id = egui::Id::new("purchases-tracks-tab");

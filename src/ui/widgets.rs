@@ -6028,34 +6028,71 @@ fn section_header_parts(
     let mut more_clicked = false;
     let mut view_all = None;
     // A View all a plugin hid keeps its anchor and its place, unpainted.
-    let more_hidden = hidden(shelf.map(keys::shelf_view_all));
+    let section = shelf
+        .is_none()
+        .then(super::plugin_dom::next_section_header_index)
+        .flatten();
+    let more_key = shelf
+        .map(keys::shelf_view_all)
+        .or_else(|| section.map(|i| keys::module_header_part(i, "view-all")));
+    let more_label_key = shelf
+        .map(keys::shelf_view_all_label)
+        .or_else(|| section.map(|i| keys::module_header_part(i, "view-all-label")));
+    let more_hidden = hidden(more_key.clone());
     let rect = if let Some(label) = more {
-        let words = worded(shelf.map(keys::shelf_view_all_label), label);
+        let words = worded(more_label_key.clone(), label);
+        let look = more_key.as_deref().and_then(super::plugin_dom::anchor_look);
+        let boxed = look.as_deref().is_some_and(|l| l.paints_box());
+        let pad = look
+            .as_deref()
+            .and_then(|l| l.pad())
+            .unwrap_or([0.0; 4])
+            .map(|p| p.clamp(0.0, 24.0));
         // Laid out without a colour, so the tint below applies.
         let galley =
             ui.painter()
                 .layout_no_wrap(words.clone(), theme::semibold(14.0), Color32::PLACEHOLDER);
+        let width = galley.size().x + pad[1] + pad[3];
+        let height = (galley.size().y + pad[0] + pad[2]).max(22.0);
         let link = Rect::from_min_size(
-            pos2(rect.right() - galley.size().x, rect.center().y - 11.0),
-            vec2(galley.size().x, 22.0),
+            pos2(rect.right() - width, rect.center().y - height / 2.0),
+            vec2(width, height),
         );
         view_all = Some((label.to_string(), link));
         if !more_hidden {
             let response = ui.interact(link, ui.id().with(("section-more", title)), Sense::click());
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &words));
+            if boxed && let (Some(key), Some(look)) = (more_key.as_deref(), look.as_deref()) {
+                super::plugin_dom::paint_look(ui, key, look, link, egui::CornerRadius::ZERO);
+            }
+            let themed_rest = more_label_key
+                .as_deref()
+                .and_then(super::plugin_dom::color)
+                .or_else(|| {
+                    more_key.as_deref().and_then(|key| {
+                        look.as_deref()
+                            .filter(|l| l.words().is_some())
+                            .map(|l| super::plugin_dom::look_text(key, Some(l), palette.secondary))
+                    })
+                });
+            let rest = themed_rest.unwrap_or(palette.secondary);
+            let hover = themed_rest.unwrap_or(palette.text);
             // TIDAL's View all: grey (white at 55 %), white under the pointer,
             // `color .3s`.
             let color = crate::motion::color(
                 ui.ctx(),
                 response.id.with("tint"),
                 response.hovered(),
-                palette.secondary,
-                palette.text,
+                rest,
+                hover,
                 crate::motion::Transition::new(0.3, crate::motion::ease::EASE),
             );
             ui.painter().galley(
-                pos2(link.left(), rect.center().y - galley.size().y / 2.0),
+                pos2(
+                    link.left() + pad[3],
+                    link.center().y - galley.size().y / 2.0,
+                ),
                 galley,
                 color,
             );
@@ -6069,13 +6106,16 @@ fn section_header_parts(
     if !hidden(shelf.map(keys::shelf_title)) {
         let words = worded(shelf.map(keys::shelf_title), title);
         // The title's box is its words', on the 26-point line (TIDAL's h2).
-        let drawn = ui.painter().text(
-            pos2(rect.left(), rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            super::plugin_dom::subheadline_case(&words),
+        let color = super::plugin_dom::subheadline_color(super::plugin_dom::market_text(palette));
+        let galley = super::plugin_dom::subheadline_galley(
+            ui,
+            words,
             super::plugin_dom::subheadline_font(19.0),
-            super::plugin_dom::subheadline_color(palette.text),
+            color,
         );
+        let drawn = egui::Align2::LEFT_CENTER
+            .anchor_size(pos2(rect.left(), rect.center().y), galley.size());
+        ui.painter().galley(drawn.min, galley, color);
         title_rect = Rect::from_x_y_ranges(drawn.x_range(), title_rect.y_range());
     }
     let mut pressed = 0;

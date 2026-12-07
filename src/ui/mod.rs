@@ -134,7 +134,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if covered {
         now_playing::backdrop(app, ui);
     }
-    titlebar::show(app, ui);
+    let row = if signed_in { row_shift(ctx) } else { 0.0 };
+    // When a theme pulls the content row up under the title bar (e.g.
+    // `position: absolute` or negative margin on `_bar_`), keep its room so
+    // the page and sidebar paint beneath it, then composite the bar on top.
+    let titlebar_over = row < 0.0
+        && signed_in
+        && !covered
+        && titlebar::visible(ctx)
+        && !plugin_dom::hidden(crate::luna::dom_anchors::keys::BAR);
+    if titlebar_over {
+        titlebar::keep_room(ui);
+    } else {
+        titlebar::show(app, ui);
+    }
     if !signed_in {
         login::show(app, ui, connecting);
         update::show(app, ctx);
@@ -191,9 +204,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // A theme that moves TIDAL's content row from under its title bar
     // (the cotton candy family pulls it 30 points up under the bar)
     // moves the sidebar, the header and the page with it; what goes
-    // above the room left here is cut off, under the title bar or past
-    // the window's edge, as TIDAL's title bar covers it.
-    let row = row_shift(ctx);
+    // above the room left here is cut off at the window's top while the
+    // title bar composites over it, or at the bar's foot otherwise.
     let row_room = Rect::from_min_max(pos2(above_bar.left(), above_bar.top() + row), above_bar.max);
     plugin_dom::note(|f| f.shell.main = plugin_dom::rect(row_room));
     if covered {
@@ -208,6 +220,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         };
         let (reach, inset) =
             plugin_dom::theme_layout(ctx).map_or((0.0, 0.0), |l| (l.main_reach, l.main_inset));
+        let clip_top = if titlebar_over {
+            window.top()
+        } else {
+            above_bar.top()
+        };
         let mut moved_row = (row != 0.0).then(|| {
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
@@ -215,7 +232,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .layout(*ui.layout()),
             );
             child.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
-                pos2(ui.clip_rect().left(), above_bar.top()),
+                pos2(ui.clip_rect().left(), clip_top),
                 ui.clip_rect().max,
             )));
             child
@@ -264,6 +281,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         if slide > 0.0 {
             now_playing_sliding(app, ui, window, above_bar, offset);
+        }
+        if titlebar_over {
+            titlebar::show_over_page(app, ui, window);
         }
     }
     // TIDAL's play queue floats over the page and the now-playing view.

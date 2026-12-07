@@ -427,6 +427,10 @@ fn a_play_queue_a_theme_unboxes_runs_full_bleed_over_the_page() {
         "across the wrapper: {panel:?}"
     );
     assert!(
+        panel[1] >= 50.0,
+        "stays below the top header rather than shoved up to y=0: {panel:?}"
+    );
+    assert!(
         panel[1] + panel[3] > 1183.0 - 88.0,
         "down past the player bar's top: {panel:?}"
     );

@@ -18,7 +18,7 @@
 # playlists heading), `songs` (a song row with its cover and date),
 # `settings` (the settings page), `tracks` (the Tracks page).
 
-extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer
+extra div.now-playing-black-bg div.now-playing-background-image div.now-playing-gradient-overlay div.footer div.lyricsContainer div.profileBackdrop
 
 # The player bar (TIDAL: any view).
 player player-content = div.trackInfo div.centerSection div.utilityContainer

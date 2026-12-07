@@ -414,7 +414,7 @@ fn filter_claimed(key: &str) -> bool {
 }
 
 /// The `opacity()` functions of a `filter`, multiplied.
-fn filter_opacity(value: &str) -> f32 {
+pub(super) fn filter_opacity(value: &str) -> f32 {
     let lower = value.to_ascii_lowercase();
     let mut all = 1.0;
     let mut rest = lower.as_str();
@@ -882,6 +882,11 @@ pub(super) struct Underlay {
     /// The parts that painted their own theme layers this pass: the layer
     /// they drew in and how much of it was drawn by then.
     parts: Vec<(String, LayerId, usize)>,
+    /// Per-pass dedup for `parts`, cleared when `flush` drains `parts`.
+    parts_seen: HashSet<String>,
+    /// Keys painted by native parts during this frame (kept across `flush`
+    /// so `looks_report` reads accurate status until the next `begin_frame`).
+    #[cfg(any(test, feature = "demo"))]
     seen: HashSet<String>,
     /// The elements as this pass drew them.
     pub(super) now: Option<Arc<HostTree>>,
@@ -901,10 +906,13 @@ impl Underlay {
     /// Clears per-frame pass tracking at frame start (`begin_frame`), keeping
     /// `seen` intact after `end_frame` so `looks_report` reads accurate status.
     pub(super) fn begin_frame(&mut self) {
-        self.seen.clear();
         self.parts.clear();
+        self.parts_seen.clear();
         #[cfg(any(test, feature = "demo"))]
-        self.painted.clear();
+        {
+            self.seen.clear();
+            self.painted.clear();
+        }
     }
 
     pub(super) fn pseudo_host(
@@ -942,9 +950,11 @@ pub(super) fn part_painted(ui: &egui::Ui, key: &str) {
     let layer = ui.layer_id();
     let at = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
     with(|s| {
-        if s.underlay.seen.insert(key.to_string()) {
+        if s.underlay.parts_seen.insert(key.to_string()) {
             s.underlay.parts.push((key.to_string(), layer, at));
         }
+        #[cfg(any(test, feature = "demo"))]
+        s.underlay.seen.insert(key.to_string());
     });
 }
 
@@ -979,6 +989,7 @@ pub(super) fn flush(ctx: &egui::Context) {
     }
     let boxes = with(|s| {
         let parts = std::mem::take(&mut s.underlay.parts);
+        s.underlay.parts_seen.clear();
         #[cfg(any(test, feature = "demo"))]
         s.underlay.painted.clear();
         let tree = s.underlay.now.clone();
@@ -2200,8 +2211,9 @@ fn paint_boxes(
     placed
 }
 
-#[cfg(test)]
-pub(super) fn test_clear_claims() {
+/// Clears per-anchor native claims when the active theme or Luna runtime
+/// resets so claims from one theme cannot suppress another's boxes.
+pub(super) fn clear_claims() {
     CLAIMED.with(|c| c.borrow_mut().clear());
     CLAIMED_FILL.with(|c| c.borrow_mut().clear());
     CLAIMED_BORDERS.with(|c| c.borrow_mut().clear());
@@ -2212,4 +2224,9 @@ pub(super) fn test_clear_claims() {
     FILTERED.with(|c| c.borrow_mut().clear());
     MOVED.with(|c| c.borrow_mut().clear());
     LAID.with(|c| c.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(super) fn test_clear_claims() {
+    clear_claims();
 }

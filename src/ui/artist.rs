@@ -61,45 +61,82 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
             // TIDAL's heading and View all are elements: a plugin's words on
             // them are drawn.
             let title = gettext(locale, "Top Tracks");
-            let title_box = ui.painter().text(
-                pos2(heading.left(), heading.center().y),
-                egui::Align2::LEFT_CENTER,
-                super::plugin_dom::subheadline_case(&super::plugin_dom::text(
-                    keys::PAGE_SECTION_TITLE,
-                    &title,
-                )),
+            let title_color =
+                super::plugin_dom::subheadline_color(super::plugin_dom::market_text(&palette));
+            let title_galley = super::plugin_dom::subheadline_galley(
+                ui,
+                super::plugin_dom::text(keys::PAGE_SECTION_TITLE, &title).into_owned(),
                 super::plugin_dom::subheadline_font(19.0),
-                super::plugin_dom::subheadline_color(palette.text),
+                title_color,
             );
+            let title_box = egui::Align2::LEFT_CENTER.anchor_size(
+                pos2(heading.left(), heading.center().y),
+                title_galley.size(),
+            );
+            ui.painter()
+                .galley(title_box.min, title_galley, title_color);
             let mut view_all_rect = None;
             let all_label = gettext(locale, "View all");
             if more {
                 let label = super::plugin_dom::text(keys::PAGE_SECTION_ALL_TEXT, &all_label);
+                let look = super::plugin_dom::anchor_look(keys::PAGE_SECTION_ALL);
+                let boxed = look.as_deref().is_some_and(|l| l.paints_box());
+                let pad = look
+                    .as_deref()
+                    .and_then(|l| l.pad())
+                    .unwrap_or([0.0; 4])
+                    .map(|p| p.clamp(0.0, 24.0));
                 let galley = ui.painter().layout_no_wrap(
                     label.to_string(),
                     theme::semibold(14.0),
-                    palette.secondary,
+                    egui::Color32::PLACEHOLDER,
                 );
+                let width = galley.size().x + pad[1] + pad[3];
+                let height = (galley.size().y + pad[0] + pad[2]).max(22.0);
                 let rect = Rect::from_min_size(
-                    pos2(heading.right() - galley.size().x, heading.center().y - 11.0),
-                    vec2(galley.size().x, 22.0),
+                    pos2(heading.right() - width, heading.center().y - height / 2.0),
+                    vec2(width, height),
                 );
                 view_all_rect = Some(rect);
                 let response = ui.interact(rect, ui.id().with("top-tracks-all"), Sense::click());
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref())
                 });
+                if boxed && let Some(look) = look.as_deref() {
+                    super::plugin_dom::paint_look(
+                        ui,
+                        keys::PAGE_SECTION_ALL,
+                        look,
+                        rect,
+                        egui::CornerRadius::ZERO,
+                    );
+                }
+                let themed_rest =
+                    super::plugin_dom::color(keys::PAGE_SECTION_ALL_TEXT).or_else(|| {
+                        look.as_deref().filter(|l| l.words().is_some()).map(|l| {
+                            super::plugin_dom::look_text(
+                                keys::PAGE_SECTION_ALL,
+                                Some(l),
+                                palette.secondary,
+                            )
+                        })
+                    });
+                let rest = themed_rest.unwrap_or(palette.secondary);
+                let hover = themed_rest.unwrap_or(palette.text);
                 // TIDAL's View all: `color .3s`.
                 let color = crate::motion::color(
                     ui.ctx(),
                     response.id.with("tint"),
                     response.hovered(),
-                    palette.secondary,
-                    palette.text,
+                    rest,
+                    hover,
                     crate::motion::Transition::new(0.3, crate::motion::ease::EASE),
                 );
                 ui.painter().galley(
-                    pos2(rect.left(), heading.center().y - galley.size().y / 2.0),
+                    pos2(
+                        rect.left() + pad[3],
+                        rect.center().y - galley.size().y / 2.0,
+                    ),
                     galley,
                     color,
                 );
@@ -351,13 +388,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                 ui.add_space(20.0);
                 let (heading, _) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
-                ui.painter().text(
-                    pos2(heading.left(), heading.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    super::plugin_dom::subheadline_case(&gettext(locale, "Credits")),
+                let color =
+                    super::plugin_dom::subheadline_color(super::plugin_dom::market_text(&palette));
+                let title_galley = super::plugin_dom::subheadline_galley(
+                    ui,
+                    gettext(locale, "Credits").into_owned(),
                     super::plugin_dom::subheadline_font(19.0),
-                    super::plugin_dom::subheadline_color(palette.text),
+                    color,
                 );
+                let title_box = egui::Align2::LEFT_CENTER.anchor_size(
+                    pos2(heading.left(), heading.center().y),
+                    title_galley.size(),
+                );
+                ui.painter().galley(title_box.min, title_galley, color);
                 if credits.len() > 5 {
                     let label = gettext(locale, "View all");
                     let galley = ui.painter().layout_no_wrap(
@@ -517,13 +560,22 @@ fn artist_hero_own(
     // under the top bar (TIDAL: 315 in a page starting at 56).
     ui.add_space(ARTIST_NAME_TOP);
     let (name_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    let name_box = ui.painter().text(
-        pos2(name_rect.left(), name_rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        super::plugin_dom::title_case(super::plugin_dom::Title::ArtistName, &artist.name),
-        super::plugin_dom::title_font(super::plugin_dom::Title::ArtistName, 32.0),
-        super::plugin_dom::title_color(super::plugin_dom::Title::ArtistName, palette.text),
+    let name_color = super::plugin_dom::title_color(
+        super::plugin_dom::Title::ArtistName,
+        super::plugin_dom::market_text(&palette),
     );
+    let name_galley = super::plugin_dom::title_galley(
+        ui,
+        super::plugin_dom::Title::ArtistName,
+        artist.name.clone(),
+        super::plugin_dom::title_font(super::plugin_dom::Title::ArtistName, 32.0),
+        name_color,
+    );
+    let name_box = egui::Align2::LEFT_CENTER.anchor_size(
+        pos2(name_rect.left(), name_rect.center().y),
+        name_galley.size(),
+    );
+    ui.painter().galley(name_box.min, name_galley, name_color);
     super::plugin_dom::artist_name(name_box);
     let name_response = ui.interact(name_rect, ui.id().with("artist-name"), Sense::hover());
     let label = format!("{}: {}", gettext(locale, "Artist"), artist.name);
@@ -1275,13 +1327,22 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
     let veil = Rect::from_min_size(page.min, vec2(page.width(), 480.0));
     let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(veil));
     layer.set_clip_rect(veil.intersect(ui.clip_rect()));
-    // Where no copy reaches: #0c0c0c at 40 % into the page colour.
-    widgets::paint_vertical_gradient(
-        &layer,
-        veil,
-        egui::Color32::from_rgba_unmultiplied(12, 12, 12, 102),
-        palette.window,
-    );
+    let bg_key = crate::luna::dom_anchors::keys::ARTIST_BACKGROUND;
+    let custom_bg = super::plugin_dom::has_paint_layers(bg_key)
+        || (super::plugin_dom::page_see_through()
+            && super::plugin_dom::clears_fill(crate::luna::dom_anchors::keys::MAIN));
+    let side_filter = custom_bg
+        .then(|| super::plugin_dom::host_filter(crate::luna::dom_anchors::keys::ARTIST_BACKDROP))
+        .flatten();
+    if !custom_bg {
+        // Where no copy reaches: #0c0c0c at 40 % into the page colour.
+        widgets::paint_vertical_gradient(
+            &layer,
+            veil,
+            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 102),
+            palette.window,
+        );
+    }
     let first = page.center().x - PORTRAIT * 1.5;
     for (index, dim) in [(0.0_f32, 0.6), (1.0, 0.2), (2.0, 0.6)] {
         let left = (first + PORTRAIT * index).round();
@@ -1305,16 +1366,45 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
         } else {
             let art = app.backend.art().clone();
             if let Some(texture) = app.softened_covers.wash(ui.ctx(), &art, &url) {
-                widgets::paint_cover_wash(&copy_layer, &texture, copy, 0.0);
+                if custom_bg {
+                    let tint = match &side_filter {
+                        Some((filter, opacity)) => {
+                            let [r, g, b] = match filter {
+                                Some(f) => f.apply_color([255, 255, 255]),
+                                None => [255, 255, 255],
+                            };
+                            let a = (255.0 * *opacity).round().clamp(0.0, 255.0) as u8;
+                            egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+                        }
+                        None => egui::Color32::from_white_alpha(102),
+                    };
+                    widgets::paint_cover_wash_blurred(
+                        &copy_layer,
+                        &texture,
+                        copy,
+                        (tint, tint),
+                        0.0,
+                        widgets::CENTRED,
+                    );
+                } else {
+                    widgets::paint_cover_wash(&copy_layer, &texture, copy, 0.0);
+                }
             }
         }
-        let shade = veil.intersect(copy);
-        widgets::paint_vertical_gradient(
-            &copy_layer,
-            shade,
-            egui::Color32::from_rgba_unmultiplied(12, 12, 12, (255.0 * dim) as u8),
-            palette.window,
-        );
+        if !custom_bg {
+            let shade = veil.intersect(copy);
+            widgets::paint_vertical_gradient(
+                &copy_layer,
+                shade,
+                egui::Color32::from_rgba_unmultiplied(12, 12, 12, (255.0 * dim) as u8),
+                palette.window,
+            );
+        }
+    }
+    if custom_bg {
+        // `._profileBackground_::after` fades the portrait into the theme's
+        // own background colour instead of solid black.
+        super::plugin_dom::paint_layers_over_backdrop(&layer, bg_key, veil, None);
     }
     // `div._artistHeader_`: themes lay their own wash over the portrait
     // (Meteor Night's `::after` gradient into its night sky).
@@ -1366,13 +1456,17 @@ pub fn top_tracks(app: &mut App, ui: &mut egui::Ui, id: &str) {
     };
     ui.add_space(HERO_TOP);
     let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-    let title_rect = ui.painter().text(
-        heading.left_center(),
-        egui::Align2::LEFT_CENTER,
-        super::plugin_dom::headline_case(&super::plugin_dom::page_title_text(title.as_ref())),
+    let title_color = super::plugin_dom::headline_color(palette.text);
+    let title_galley = super::plugin_dom::headline_galley(
+        ui,
+        super::plugin_dom::page_title_text(title.as_ref()).into_owned(),
         super::plugin_dom::headline_font(27.0),
-        super::plugin_dom::headline_color(palette.text),
+        title_color,
     );
+    let title_rect =
+        egui::Align2::LEFT_CENTER.anchor_size(heading.left_center(), title_galley.size());
+    ui.painter()
+        .galley(title_rect.min, title_galley, title_color);
     super::plugin_dom::page_title(ui, &title, title_rect, false);
     if let Some(artist) = &artist {
         ui.add_space(4.0);
@@ -1460,13 +1554,17 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
     };
     ui.add_space(HERO_TOP);
     let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-    let title_rect = ui.painter().text(
-        heading.left_center(),
-        egui::Align2::LEFT_CENTER,
-        super::plugin_dom::headline_case(&super::plugin_dom::page_title_text(title.as_ref())),
+    let title_color = super::plugin_dom::headline_color(palette.text);
+    let title_galley = super::plugin_dom::headline_galley(
+        ui,
+        super::plugin_dom::page_title_text(title.as_ref()).into_owned(),
         super::plugin_dom::headline_font(27.0),
-        super::plugin_dom::headline_color(palette.text),
+        title_color,
     );
+    let title_rect =
+        egui::Align2::LEFT_CENTER.anchor_size(heading.left_center(), title_galley.size());
+    ui.painter()
+        .galley(title_rect.min, title_galley, title_color);
     super::plugin_dom::page_title(ui, &title, title_rect, false);
     if let Some(artist) = app.artist_name(id) {
         ui.add_space(4.0);
@@ -2377,13 +2475,18 @@ fn heading_view_all(app: &App, ui: &mut egui::Ui, title: &str, salt: &str) -> bo
     let palette = app.palette;
     let (heading, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
-    ui.painter().text(
-        pos2(heading.left(), heading.center().y),
-        egui::Align2::LEFT_CENTER,
-        super::plugin_dom::subheadline_case(title),
+    let color = super::plugin_dom::subheadline_color(super::plugin_dom::market_text(&palette));
+    let title_galley = super::plugin_dom::subheadline_galley(
+        ui,
+        title.to_string(),
         super::plugin_dom::subheadline_font(19.0),
-        super::plugin_dom::subheadline_color(palette.text),
+        color,
     );
+    let title_box = egui::Align2::LEFT_CENTER.anchor_size(
+        pos2(heading.left(), heading.center().y),
+        title_galley.size(),
+    );
+    ui.painter().galley(title_box.min, title_galley, color);
     let label = gettext(app.locale, "View all");
     let galley =
         ui.painter()
