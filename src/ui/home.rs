@@ -90,20 +90,36 @@ fn feed(app: &mut App, ui: &mut egui::Ui) {
     }
     tabs(app, ui);
     ui.add_space(32.0);
+    if super::plugin_dom::on()
+        && super::plugin_slots::inline(
+            ui,
+            crate::luna::dom_anchors::keys::PAGE,
+            crate::luna::dom::Position::Prepend,
+        )
+    {
+        ui.add_space(24.0);
+    }
     if let Some(feed) = app.home_tab {
         super::home_feeds::show(app, ui, feed);
-        return;
+    } else {
+        quick_access(app, ui);
+        ui.add_space(40.0);
+        if app.settings.home.made_for_you.visible {
+            tidal_shelves(app, ui);
+        }
+        recently_played(app, ui);
+        top_artists(app, ui);
+        top_tracks(app, ui);
+        if app.settings.home.recommendations.visible {
+            recommendations(app, ui);
+        }
     }
-    quick_access(app, ui);
-    ui.add_space(40.0);
-    if app.settings.home.made_for_you.visible {
-        tidal_shelves(app, ui);
-    }
-    recently_played(app, ui);
-    top_artists(app, ui);
-    top_tracks(app, ui);
-    if app.settings.home.recommendations.visible {
-        recommendations(app, ui);
+    if super::plugin_dom::on() {
+        super::plugin_slots::inline(
+            ui,
+            crate::luna::dom_anchors::keys::PAGE,
+            crate::luna::dom::Position::Append,
+        );
     }
 }
 

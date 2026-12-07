@@ -2177,6 +2177,27 @@ pub(crate) fn outer_shadow_shape(
     corner: egui::CornerRadius,
     shadow: egui::epaint::Shadow,
 ) -> egui::Shape {
+    outer_shadow_shape_f32(
+        r,
+        [
+            f32::from(corner.nw),
+            f32::from(corner.ne),
+            f32::from(corner.se),
+            f32::from(corner.sw),
+        ],
+        shadow,
+    )
+}
+
+/// [`outer_shadow_shape`] with sub-pixel corner radii (`[nw, ne, se, sw]`) and
+/// a continuous shared-vertex concentric ring mesh so small circular boxes
+/// (`width: 2px; border-radius: 50%`) cast smooth round glows without integer
+/// radius quantization or seams between rings.
+pub(crate) fn outer_shadow_shape_f32(
+    r: Rect,
+    corner: [f32; 4],
+    shadow: egui::epaint::Shadow,
+) -> egui::Shape {
     let offset = egui::vec2(f32::from(shadow.offset[0]), f32::from(shadow.offset[1]));
     let (blur, spread) = (f32::from(shadow.blur), f32::from(shadow.spread));
     let depth = spread + blur;
@@ -2191,7 +2212,7 @@ pub(crate) fn outer_shadow_shape(
     } else {
         0.5
     };
-    let band = shadow_band(r, corner, offset, shadow.color, edge, blur);
+    let band = shadow_band_f32(r, corner, offset, shadow.color, edge, blur);
     if !band.is_empty() {
         rings.push(egui::Shape::mesh(band));
     }
@@ -2199,42 +2220,60 @@ pub(crate) fn outer_shadow_shape(
     if depth <= 0.0 {
         return egui::Shape::Vec(rings);
     }
-    let steps = (depth / 2.0).ceil().clamp(1.0, 48.0);
-    let width = depth / steps;
-    for i in 0..steps as usize {
-        let d = i as f32 * width;
-        let coverage = if d < spread {
-            // Inside the spread box the blur still softens it, as CSS
-            // blurs the spread box by a Gaussian of half the blur radius:
-            // two thirds at the casting edge for `0 0 22px 5px` (the
-            // astronaut ice cream themes' bar glow), half at the spread
-            // box's edge, where the rings below take over.
-            if blur > 0.0 {
-                normal_cdf((spread - d) / (blur / 2.0))
-            } else {
-                1.0
-            }
+    let outline = outline_with_ways_out_f32(r, corner);
+    if outline.len() < 3 {
+        return egui::Shape::Vec(rings);
+    }
+    let mut ds: Vec<f32> = if blur <= 0.0 {
+        vec![0.0, spread]
+    } else {
+        let steps = (depth / 1.5).ceil().clamp(6.0, 32.0) as usize;
+        let mut out = Vec::with_capacity(steps + 2);
+        for k in 0..=steps {
+            out.push(depth * k as f32 / steps as f32);
+        }
+        if spread > 0.0 && spread < depth {
+            out.push(spread);
+            out.sort_by(|a, b| a.total_cmp(b));
+            out.dedup_by(|a, b| (*a - *b).abs() < 0.05);
+        }
+        out
+    };
+    if ds.len() < 2 {
+        ds = vec![0.0, depth];
+    }
+    let coverage = |d: f32| -> f32 {
+        if blur <= 0.0 {
+            1.0
+        } else if d <= spread {
+            // Inside the spread box the blur still softens it, as CSS blurs
+            // the spread box by a Gaussian of half the blur radius.
+            normal_cdf((spread - d) / (blur / 2.0))
         } else {
             let t = ((d - spread) / blur.max(1.0)).clamp(0.0, 1.0);
             0.5 * (1.0 - t) * (1.0 - t)
-        };
-        if coverage <= 0.0 {
-            continue;
         }
-        let grow = |c: u8| (f32::from(c) + d).min(255.0).round() as u8;
-        let radius = egui::CornerRadius {
-            nw: grow(corner.nw),
-            ne: grow(corner.ne),
-            sw: grow(corner.sw),
-            se: grow(corner.se),
-        };
-        rings.push(egui::Shape::rect_stroke(
-            r.expand(d + width / 2.0),
-            radius,
-            egui::Stroke::new(width, shadow.color.gamma_multiply(coverage)),
-            egui::StrokeKind::Middle,
-        ));
+    };
+    let n = outline.len() as u32;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(ds.len() * outline.len());
+    mesh.indices.reserve((ds.len() - 1) * outline.len() * 6);
+    for &d in &ds {
+        let col = shadow.color.gamma_multiply(coverage(d));
+        for &(p, out) in &outline {
+            mesh.colored_vertex(p + out * d, col);
+        }
     }
+    for k in 0..(ds.len() - 1) as u32 {
+        let inner = k * n;
+        let outer = (k + 1) * n;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            mesh.add_triangle(inner + i, outer + i, outer + j);
+            mesh.add_triangle(inner + i, outer + j, inner + j);
+        }
+    }
+    rings.push(egui::Shape::mesh(mesh));
     egui::Shape::Vec(rings)
 }
 
@@ -2253,12 +2292,13 @@ fn normal_cdf(x: f32) -> f32 {
 }
 
 /// The rounded outline of `r`, clockwise from its left edge's top, with the
-/// way out at each point.
-fn outline_with_ways_out(r: Rect, corner: egui::CornerRadius) -> Vec<(egui::Pos2, egui::Vec2)> {
+/// way out at each point (`corner` is `[nw, ne, se, sw]` in points).
+fn outline_with_ways_out_f32(r: Rect, corner: [f32; 4]) -> Vec<(egui::Pos2, egui::Vec2)> {
     /// Steps along a corner's quarter circle.
     const ARC: u16 = 8;
-    let at = |radius: u8, left: bool, top: bool, start: f32| {
-        let radius = f32::from(radius);
+    let max_r = (r.width().min(r.height()) / 2.0).max(0.0);
+    let at = |radius: f32, left: bool, top: bool, start: f32| {
+        let radius = radius.clamp(0.0, max_r);
         let x = if left {
             r.left() + radius
         } else {
@@ -2275,10 +2315,10 @@ fn outline_with_ways_out(r: Rect, corner: egui::CornerRadius) -> Vec<(egui::Pos2
             (egui::pos2(x, y) + out * radius, out)
         })
     };
-    at(corner.nw, true, true, 2.0)
-        .chain(at(corner.ne, false, true, 3.0))
-        .chain(at(corner.se, false, false, 0.0))
-        .chain(at(corner.sw, true, false, 1.0))
+    at(corner[0], true, true, 2.0)
+        .chain(at(corner[1], false, true, 3.0))
+        .chain(at(corner[2], false, false, 0.0))
+        .chain(at(corner[3], true, false, 1.0))
         .collect()
 }
 
@@ -2286,9 +2326,9 @@ fn outline_with_ways_out(r: Rect, corner: egui::CornerRadius) -> Vec<(egui::Pos2
 /// swept along `offset`. `edge` is the shadow's strength on its box's edge;
 /// it grows inward across `blur`, as [`outer_shadow_shape`]'s rings fall off
 /// outward, and only the sides the shadow moves towards have any.
-fn shadow_band(
+fn shadow_band_f32(
     r: Rect,
-    corner: egui::CornerRadius,
+    corner: [f32; 4],
     offset: egui::Vec2,
     color: Color32,
     edge: f32,
@@ -2306,7 +2346,7 @@ fn shadow_band(
         };
         color.gamma_multiply(1.0 - (1.0 - edge) * (1.0 - t) * (1.0 - t))
     };
-    let outline = outline_with_ways_out(r, corner);
+    let outline = outline_with_ways_out_f32(r, corner);
     let far = color.gamma_multiply(edge);
     for (i, &(a, a_out)) in outline.iter().enumerate() {
         let (b, b_out) = outline[(i + 1) % outline.len()];
@@ -10738,23 +10778,575 @@ pub(crate) fn radial_box_mesh(
     r: Rect,
     corners: Option<egui::CornerRadius>,
 ) -> Option<egui::Mesh> {
-    let PageLayer::Radial {
+    radial_box_mesh_masked(layer, r, corners, 14.0, [0.0, 0.0], None)
+}
+
+/// Parsed radial-gradient geometry and stops evaluated against `r` (supporting
+/// `%`, `px`, `em`, `rem`, and `calc(...)` stop positions).
+struct ResolvedRadial {
+    center: egui::Pos2,
+    radii: egui::Vec2,
+    stops: Vec<Color32>,
+    at: Vec<f32>,
+}
+
+fn resolve_radial_for_rect(
+    layer: &str,
+    r: Rect,
+    font: f32,
+    viewport: [f32; 2],
+) -> Option<ResolvedRadial> {
+    let lower = layer.trim().to_ascii_lowercase();
+    let inner = lower
+        .strip_prefix("radial-gradient(")
+        .or_else(|| lower.strip_prefix("-webkit-radial-gradient("))?
+        .strip_suffix(')')?;
+    let parts = css::split_top(inner, ',');
+    let (head, raw_stops) = match parts.first() {
+        Some(first) if css::colors_in(first).is_empty() => (first.trim(), &parts[1..]),
+        _ => ("", &parts[..]),
+    };
+    let (shape, at_str) = match head.split_once("at ") {
+        Some((shape, at)) => (shape, at),
+        None => (head, ""),
+    };
+    let ellipse = !shape.split_whitespace().any(|w| w == "circle");
+    let lengths: Vec<Extent> = shape.split_whitespace().filter_map(Extent::of).collect();
+    let extent = match lengths.as_slice() {
+        [x, y] if ellipse => Some([*x, *y]),
+        [rad] if !ellipse => Some([*rad, *rad]),
+        _ => None,
+    };
+    let size = shape
+        .split_whitespace()
+        .find_map(|w| match w {
+            "closest-side" => Some(RadialSize::ClosestSide),
+            "farthest-side" => Some(RadialSize::FarthestSide),
+            "closest-corner" => Some(RadialSize::ClosestCorner),
+            "farthest-corner" => Some(RadialSize::FarthestCorner),
+            _ => None,
+        })
+        .unwrap_or(RadialSize::FarthestCorner);
+    let (cx, cy) = super::theme_motion::parse_position(at_str).unwrap_or((0.5, 0.5));
+    let center = egui::pos2(r.left() + r.width() * cx, r.top() + r.height() * cy);
+    let radii = radial_extent(r, center, ellipse, size, extent);
+    let ref_len = radii.x.max(0.5);
+    let mut colors = Vec::new();
+    let mut given: Vec<Option<f32>> = Vec::new();
+    for stop in raw_stops {
+        let stop = stop.trim();
+        let Some(color) = css::colors_in(stop).first().copied() else {
+            continue;
+        };
+        let words = super::plugin_slots::css::words(stop);
+        let pos_of = |tok: &str| {
+            css::length(tok, font, ref_len, viewport).map(|px| px / ref_len)
+        };
+        let mut positions: Vec<f32> = Vec::new();
+        for tok in words.iter().skip(1) {
+            if let Some(p) = pos_of(tok) {
+                positions.push(p);
+            }
+        }
+        if positions.is_empty() {
+            colors.push(color);
+            given.push(None);
+        } else {
+            for p in positions {
+                colors.push(color);
+                given.push(Some(p));
+            }
+        }
+    }
+    if colors.len() < 2 {
+        return None;
+    }
+    Some(ResolvedRadial {
         center,
+        radii,
+        stops: colors,
+        at: stop_positions(&given),
+    })
+}
+
+/// A parsed `radial-gradient(...)` `mask-image` evaluated on a box: maps any
+/// point's normalized elliptical distance from `center` to mask alpha `0..=1`.
+pub(crate) struct RadialMask {
+    pub center: egui::Pos2,
+    pub radii: egui::Vec2,
+    pub stops: Vec<(f32, f32)>,
+}
+
+impl RadialMask {
+    pub(crate) fn alpha_at_t(&self, t: f32) -> f32 {
+        let Some(&(first_t, first_a)) = self.stops.first() else {
+            return 1.0;
+        };
+        if t <= first_t {
+            return first_a;
+        }
+        for pair in self.stops.windows(2) {
+            let ((t0, a0), (t1, a1)) = (pair[0], pair[1]);
+            if t <= t1 {
+                if (t1 - t0).abs() <= 1e-6 {
+                    return a1;
+                }
+                let f = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                return a0 + (a1 - a0) * f;
+            }
+        }
+        self.stops.last().map_or(1.0, |s| s.1)
+    }
+
+    fn rings_up_to(&self, reach: f32) -> Vec<f32> {
+        let mut out = vec![0.0];
+        for &(t, _) in &self.stops {
+            if t > 0.0 && t < reach {
+                out.push(t);
+            }
+        }
+        out.push(reach + 0.01);
+        out.sort_by(|a, b| a.total_cmp(b));
+        out.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        out
+    }
+}
+
+/// Whether `value` is a single-layer `radial-gradient(...)` suitable for
+/// [`parse_radial_mask`].
+pub(crate) fn is_radial_mask(value: &str) -> bool {
+    let v = value.trim();
+    (css::starts_with_ignore_ascii_case(v, "radial-gradient(")
+        || css::starts_with_ignore_ascii_case(v, "-webkit-radial-gradient("))
+        && css::split_top_iter(v, ',').nth(1).is_none()
+}
+
+/// Parse a `radial-gradient(...)` `mask-image` for `r`.
+pub(crate) fn parse_radial_mask(
+    value: &str,
+    r: Rect,
+    font: f32,
+    viewport: [f32; 2],
+) -> Option<RadialMask> {
+    if !is_radial_mask(value) {
+        return None;
+    }
+    let resolved = resolve_radial_for_rect(value, r, font, viewport)?;
+    let stops = resolved
+        .at
+        .into_iter()
+        .zip(resolved.stops)
+        .map(|(t, c)| (t.max(0.0), f32::from(c.a()) / 255.0))
+        .collect();
+    Some(RadialMask {
+        center: resolved.center,
+        radii: resolved.radii,
         stops,
-        at,
-        ellipse,
-        size,
-        extent,
-    } = radial(layer)?
-    else {
+    })
+}
+
+/// A `radial-gradient()` layer of a box's background with full CSS length
+/// stops (`px`, `em`, `rem`, `calc(...)`) and optional radial mask modulation.
+pub(crate) fn radial_box_mesh_masked(
+    layer: &str,
+    r: Rect,
+    corners: Option<egui::CornerRadius>,
+    font: f32,
+    viewport: [f32; 2],
+    mask: Option<&RadialMask>,
+) -> Option<egui::Mesh> {
+    let resolved = resolve_radial_for_rect(layer, r, font, viewport)?;
+    let Some(mask) = mask else {
+        return radial_mesh(
+            r,
+            resolved.center,
+            resolved.radii,
+            &resolved.stops,
+            &resolved.at,
+            corners,
+        );
+    };
+    let sample_radial = |p: egui::Pos2| -> Color32 {
+        let d = p - resolved.center;
+        let t = ((d.x / resolved.radii.x).powi(2) + (d.y / resolved.radii.y).powi(2)).sqrt();
+        if t <= resolved.at[0] {
+            return resolved.stops[0];
+        }
+        for i in 0..resolved.at.len() - 1 {
+            let (t0, t1) = (resolved.at[i], resolved.at[i + 1]);
+            if t <= t1 {
+                let f = if (t1 - t0).abs() <= 1e-6 {
+                    1.0
+                } else {
+                    ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+                };
+                return resolved.stops[i].lerp_to_gamma(resolved.stops[i + 1], f);
+            }
+        }
+        *resolved.stops.last().unwrap_or(&Color32::TRANSPARENT)
+    };
+    radial_masked_mesh(r, corners, mask, &resolved.at, sample_radial)
+}
+
+/// A parsed CSS `conic-gradient(...)` / `repeating-conic-gradient(...)`.
+#[derive(Clone, Debug)]
+pub(crate) struct ConicGradient {
+    /// Starting angle in CSS degrees (`0deg` = top / 12 o'clock, clockwise).
+    pub from_deg: f32,
+    /// Optional custom property animated via `@keyframes` (`__spin(--spin)`).
+    pub spin: Option<String>,
+    /// Center as fractions of the box `[0..1, 0..1]`.
+    pub center: [f32; 2],
+    /// Colour stops at normalized fractions `0.0..=1.0` around the full circle.
+    pub stops: Vec<(f32, Color32)>,
+    pub repeating: bool,
+}
+
+fn parse_conic_stop_pos(tok: &str) -> Option<f32> {
+    let t = tok.trim();
+    if let Some(p) = t.strip_suffix('%') {
+        return p.trim().parse::<f32>().ok().map(|v| v / 100.0);
+    }
+    if let Some(d) = css::strip_suffix_ignore_ascii_case(t, "deg") {
+        return d.trim().parse::<f32>().ok().map(|v| v / 360.0);
+    }
+    if let Some(turn) = css::strip_suffix_ignore_ascii_case(t, "turn") {
+        return turn.trim().parse::<f32>().ok();
+    }
+    if let Some(rad) = css::strip_suffix_ignore_ascii_case(t, "rad") {
+        return rad
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| v / std::f32::consts::TAU);
+    }
+    if let Some(g) = css::strip_suffix_ignore_ascii_case(t, "grad") {
+        return g.trim().parse::<f32>().ok().map(|v| v / 400.0);
+    }
+    (t == "0").then_some(0.0)
+}
+
+/// Parse a CSS `conic-gradient(...)` or `repeating-conic-gradient(...)`.
+pub(crate) fn parse_conic(layer: &str) -> Option<ConicGradient> {
+    let trimmed = layer.trim();
+    let (repeating, inner) = if let Some(inner) = css::func_ci(trimmed, "conic-gradient") {
+        (false, inner)
+    } else if let Some(inner) = css::func_ci(trimmed, "repeating-conic-gradient") {
+        (true, inner)
+    } else {
         return None;
     };
+    let parts = css::split_top(inner, ',');
+    let (head, raw_stops) = match parts.first() {
+        Some(first) if css::colors_in(first).is_empty() => (first.trim(), &parts[1..]),
+        _ => ("", &parts[..]),
+    };
+    let (from_part, at_part) = if let Some(at_idx) = css::find_ignore_ascii_case(head, "at ") {
+        (head[..at_idx].trim(), head[at_idx + 3..].trim())
+    } else {
+        (head, "")
+    };
+    let mut from_deg = 0.0f32;
+    let mut spin = None;
+    if let Some(rest) = css::find_ignore_ascii_case(from_part, "from")
+        .map(|i| from_part[i + 4..].trim())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(name) = rest
+            .strip_prefix("__spin(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            spin = Some(name.trim().to_string());
+        } else if let Some(deg) = super::theme_gradient::angle(rest) {
+            from_deg = deg;
+        }
+    }
+    let (cx, cy) = super::theme_motion::parse_position(at_part).unwrap_or((0.5, 0.5));
+    let mut colors = Vec::new();
+    let mut given: Vec<Option<f32>> = Vec::new();
+    for stop in raw_stops {
+        let stop = stop.trim();
+        let Some(color) = css::colors_in(stop).first().copied() else {
+            continue;
+        };
+        let words = super::plugin_slots::css::words(stop);
+        let mut positions: Vec<f32> = Vec::new();
+        for tok in words.iter().skip(1) {
+            if let Some(p) = parse_conic_stop_pos(tok) {
+                positions.push(p);
+            }
+        }
+        if positions.is_empty() {
+            colors.push(color);
+            given.push(None);
+        } else {
+            for p in positions {
+                colors.push(color);
+                given.push(Some(p));
+            }
+        }
+    }
+    if colors.len() < 2 {
+        return None;
+    }
+    let at = stop_positions(&given);
+    let stops: Vec<(f32, Color32)> = at.into_iter().zip(colors).collect();
+    Some(ConicGradient {
+        from_deg,
+        spin,
+        center: [cx, cy],
+        stops,
+        repeating,
+    })
+}
+
+impl ConicGradient {
+    fn color_at(&self, mut frac: f32) -> Color32 {
+        let Some(&(first_t, first_c)) = self.stops.first() else {
+            return Color32::TRANSPARENT;
+        };
+        let &(last_t, last_c) = self.stops.last().unwrap();
+        if self.repeating {
+            let span = last_t - first_t;
+            if span > 1e-4 {
+                frac = (frac - first_t).rem_euclid(span) + first_t;
+            }
+        }
+        if frac <= first_t {
+            return first_c;
+        }
+        if frac >= last_t {
+            return last_c;
+        }
+        for pair in self.stops.windows(2) {
+            let ((t0, c0), (t1, c1)) = (pair[0], pair[1]);
+            if frac <= t1 {
+                if (t1 - t0).abs() <= 1e-6 {
+                    return c1;
+                }
+                let f = ((frac - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                return c0.lerp_to_gamma(c1, f);
+            }
+        }
+        last_c
+    }
+}
+
+/// Build a mesh for a `conic-gradient(...)` clipped to `corners` and optionally
+/// modulated by a `radial-gradient(...)` `mask-image`.
+pub(crate) fn conic_box_mesh(
+    conic: &ConicGradient,
+    from_deg: f32,
+    r: Rect,
+    corners: Option<egui::CornerRadius>,
+    mask: Option<&RadialMask>,
+) -> Option<egui::Mesh> {
+    if conic.stops.is_empty() || r.width() <= 0.0 || r.height() <= 0.0 {
+        return None;
+    }
+    const SEGMENTS: usize = 72;
     let c = egui::pos2(
-        r.left() + r.width() * center[0],
-        r.top() + r.height() * center[1],
+        r.left() + r.width() * conic.center[0],
+        r.top() + r.height() * conic.center[1],
     );
-    let radii = radial_extent(r, c, ellipse, size, extent);
-    radial_mesh(r, c, radii, &stops, &at, corners)
+    // Angular sample points in [0.0, 1.0] combining a uniform sweep with every
+    // stop (and both sides of any hard-edge duplicate stop).
+    let mut angles: Vec<(f32, Color32)> = Vec::with_capacity(SEGMENTS + conic.stops.len() * 2 + 2);
+    for i in 0..=SEGMENTS {
+        let f = i as f32 / SEGMENTS as f32;
+        angles.push((f, conic.color_at(f)));
+    }
+    for (idx, &(f, col)) in conic.stops.iter().enumerate() {
+        if (0.0..=1.0).contains(&f) {
+            // Hard stop: two consecutive stops at the exact same angle keep
+            // left and right colours distinct on either side of the ray.
+            let prev_same = idx > 0 && (conic.stops[idx - 1].0 - f).abs() <= 1e-5;
+            if prev_same {
+                angles.push((f + 1e-5, col));
+            } else {
+                angles.push((f, col));
+            }
+        }
+    }
+    angles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    angles.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6 && a.1 == b.1);
+
+    let ray_dir = |frac: f32| -> egui::Vec2 {
+        // CSS conic: 0deg points up (12 o'clock), increasing clockwise.
+        let deg = from_deg + frac * 360.0 - 90.0;
+        let rad = deg.to_radians();
+        egui::vec2(rad.cos(), rad.sin())
+    };
+    let corners_pts = [
+        r.left_top(),
+        r.right_top(),
+        r.left_bottom(),
+        r.right_bottom(),
+    ];
+    let mut mesh = egui::Mesh::default();
+    if let Some(m) = mask {
+        let same_center = (m.center - c).length() < 0.5;
+        let reach = corners_pts
+            .iter()
+            .map(|p| {
+                let d = *p - m.center;
+                ((d.x / m.radii.x).powi(2) + (d.y / m.radii.y).powi(2)).sqrt()
+            })
+            .fold(0.0f32, f32::max);
+        let rings = m.rings_up_to(reach);
+        for pair in rings.windows(2) {
+            let (r0, r1) = (pair[0], pair[1]);
+            let (a0, a1) = (m.alpha_at_t(r0), m.alpha_at_t(r1));
+            if a0 <= 0.0 && a1 <= 0.0 {
+                continue;
+            }
+            for seg in angles.windows(2) {
+                let ((f0, col0), (f1, col1)) = (seg[0], seg[1]);
+                let (d0, d1) = (ray_dir(f0), ray_dir(f1));
+                let pt = |rad_t: f32, d: egui::Vec2| {
+                    m.center + egui::vec2(d.x * m.radii.x, d.y * m.radii.y) * rad_t
+                };
+                let (p00, p10) = (pt(r0, d0), pt(r1, d0));
+                let (p01, p11) = (pt(r0, d1), pt(r1, d1));
+                let sample = |p: egui::Pos2, fallback: Color32| {
+                    if same_center {
+                        fallback
+                    } else {
+                        let v = p - c;
+                        let deg = v.y.atan2(v.x).to_degrees() + 90.0 - from_deg;
+                        conic.color_at(deg.rem_euclid(360.0) / 360.0)
+                    }
+                };
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(p00, sample(p00, col0).gamma_multiply(a0));
+                mesh.colored_vertex(p10, sample(p10, col0).gamma_multiply(a1));
+                mesh.colored_vertex(p11, sample(p11, col1).gamma_multiply(a1));
+                mesh.colored_vertex(p01, sample(p01, col1).gamma_multiply(a0));
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+            }
+        }
+    } else {
+        let reach = corners_pts
+            .iter()
+            .map(|p| (*p - c).length())
+            .fold(0.0f32, f32::max)
+            + 1.0;
+        for seg in angles.windows(2) {
+            let ((f0, col0), (f1, col1)) = (seg[0], seg[1]);
+            let p0 = c + ray_dir(f0) * reach;
+            let p1 = c + ray_dir(f1) * reach;
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(c, col0.lerp_to_gamma(col1, 0.5));
+            mesh.colored_vertex(p0, col0);
+            mesh.colored_vertex(p1, col1);
+            mesh.add_triangle(base, base + 1, base + 2);
+        }
+    }
+    if mesh.vertices.is_empty() {
+        return None;
+    }
+    let outline = rounded_outline(r, corners.unwrap_or(egui::CornerRadius::ZERO));
+    Some(clip_mesh(&mesh, &outline))
+}
+
+/// Build a mesh over `r` clipped to `corners`, modulated by `mask`, sampling
+/// base colour via `color_at(p)`.
+fn radial_masked_mesh(
+    r: Rect,
+    corners: Option<egui::CornerRadius>,
+    mask: &RadialMask,
+    extra_rings: &[f32],
+    color_at: impl Fn(egui::Pos2) -> Color32,
+) -> Option<egui::Mesh> {
+    const SEGMENTS: usize = 64;
+    let reach = [
+        r.left_top(),
+        r.right_top(),
+        r.left_bottom(),
+        r.right_bottom(),
+    ]
+    .iter()
+    .map(|p| {
+        let d = *p - mask.center;
+        ((d.x / mask.radii.x).powi(2) + (d.y / mask.radii.y).powi(2)).sqrt()
+    })
+    .fold(0.0f32, f32::max);
+    let mut rings = mask.rings_up_to(reach);
+    for &t in extra_rings {
+        if t > 0.0 && t < reach {
+            rings.push(t);
+        }
+    }
+    rings.sort_by(|a, b| a.total_cmp(b));
+    rings.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    let mut mesh = egui::Mesh::default();
+    for pair in rings.windows(2) {
+        let (r0, r1) = (pair[0], pair[1]);
+        let (a0, a1) = (mask.alpha_at_t(r0), mask.alpha_at_t(r1));
+        if a0 <= 0.0 && a1 <= 0.0 {
+            continue;
+        }
+        let base = mesh.vertices.len() as u32;
+        for s in 0..SEGMENTS {
+            let a = s as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            let dir = egui::vec2(a.cos() * mask.radii.x, a.sin() * mask.radii.y);
+            let p0 = mask.center + dir * r0;
+            let p1 = mask.center + dir * r1;
+            mesh.colored_vertex(p0, color_at(p0).gamma_multiply(a0));
+            mesh.colored_vertex(p1, color_at(p1).gamma_multiply(a1));
+        }
+        for s in 0..SEGMENTS as u32 {
+            let next = (s + 1) % SEGMENTS as u32;
+            let i0 = base + s * 2;
+            let i1 = base + next * 2;
+            mesh.add_triangle(i0, i0 + 1, i1 + 1);
+            mesh.add_triangle(i0, i1 + 1, i1);
+        }
+    }
+    if mesh.vertices.is_empty() {
+        return None;
+    }
+    let outline = rounded_outline(r, corners.unwrap_or(egui::CornerRadius::ZERO));
+    Some(clip_mesh(&mesh, &outline))
+}
+
+/// Solid fill modulated by a `radial-gradient(...)` `mask-image`.
+pub(crate) fn radial_masked_fill_mesh(
+    r: Rect,
+    corners: Option<egui::CornerRadius>,
+    color: Color32,
+    mask: &RadialMask,
+) -> Option<egui::Mesh> {
+    if color.a() == 0 {
+        return None;
+    }
+    radial_masked_mesh(r, corners, mask, &[], |_| color)
+}
+
+/// Linear gradient modulated by a `radial-gradient(...)` `mask-image`.
+pub(crate) fn radial_masked_linear_mesh(
+    r: Rect,
+    corners: Option<egui::CornerRadius>,
+    g: &super::theme_gradient::Angled,
+    angle: f32,
+    mask: &RadialMask,
+) -> Option<egui::Mesh> {
+    if g.stops.is_empty() || r.width() <= 0.0 || r.height() <= 0.0 {
+        return None;
+    }
+    let rad = (angle - 90.0).to_radians();
+    let dir = egui::vec2(rad.cos(), rad.sin());
+    let len = r.width() * dir.x.abs() + r.height() * dir.y.abs();
+    if len <= 1e-4 {
+        return None;
+    }
+    let sized = super::theme_gradient::for_line(g, len);
+    let c = r.center();
+    radial_masked_mesh(r, corners, mask, &[], |p| {
+        let proj = (p - c).dot(dir) / len + 0.5;
+        super::theme_gradient::color_at(&sized, proj.clamp(0.0, 1.0))
+    })
 }
 
 /// The ending shape's radii for a gradient centred at `c` in `r`.
@@ -16786,5 +17378,39 @@ mod tests {
         test_clear_underlay();
         assert!(!underlay::fill_claimed(dom_anchors::keys::BAR));
         assert!(!underlay::fill_claimed(dom_anchors::keys::THEME_MENU_BOX));
+    }
+
+    #[test]
+    fn subpixel_circle_outer_shadow_emits_continuous_round_mesh() {
+        let r = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(1.5, 1.5));
+        let shape = outer_shadow_shape_f32(
+            r,
+            [0.75; 4],
+            egui::epaint::Shadow {
+                offset: [0, 0],
+                blur: 8,
+                spread: 2,
+                color: Color32::WHITE,
+            },
+        );
+        let egui::Shape::Vec(parts) = shape else {
+            panic!("expected shadow vec");
+        };
+        let egui::Shape::Mesh(mesh) = parts.first().expect("outer glow mesh") else {
+            panic!("expected continuous mesh, not stepped rect strokes");
+        };
+        let c = r.center();
+        // Every vertex on the outermost ring should lie at radius ~0.75 + 10.0 = 10.75 (round, not square!).
+        let max_dist = mesh
+            .vertices
+            .iter()
+            .map(|v| (v.pos - c).length())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (max_dist - 10.75).abs() < 0.2,
+            "expected round outer glow radius ~10.75, got {max_dist}"
+        );
+        // No vertex should protrude to square corner distance 10.75 * sqrt(2) ~= 15.2!
+        assert!(max_dist < 11.2, "shadow corners must be circular, not square: {max_dist}");
     }
 }

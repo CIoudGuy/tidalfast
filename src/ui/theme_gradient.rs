@@ -85,23 +85,50 @@ fn in_oklab(stops: &[(f32, Color32)]) -> Vec<(f32, Color32)> {
 }
 
 /// Keeps the name of a `var(--x)` angle that nothing declares: the first
-/// argument of a gradient, so it is not lost when unknown variables resolve
-/// to nothing, borrowing `value` when no replacement is needed.
+/// argument of a gradient (including `conic-gradient(from var(--x), ...)`),
+/// so it is not lost when unknown variables resolve to nothing, borrowing
+/// `value` when no replacement is needed.
 pub fn keep_spin_cow<'a>(
     value: &'a str,
     vars: &std::collections::BTreeMap<String, String>,
 ) -> Cow<'a, str> {
-    if !value.contains("gradient(var(--") {
+    if !value.contains("gradient(") || !value.contains("var(--") {
         return Cow::Borrowed(value);
     }
     let mut out: Option<String> = None;
     let mut from = 0;
     loop {
         let hay = out.as_deref().unwrap_or(value);
-        let Some(at) = hay[from..].find("gradient(var(--") else {
+        let Some(at) = hay[from..].find("gradient(") else {
             break;
         };
-        let start = from + at + "gradient(".len();
+        let mut cursor = from + at + "gradient(".len();
+        while hay
+            .as_bytes()
+            .get(cursor)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            cursor += 1;
+        }
+        // `conic-gradient(from var(--spin), ...)`
+        if hay[cursor..].len() >= 5
+            && hay[cursor..cursor + 4].eq_ignore_ascii_case("from")
+            && hay.as_bytes()[cursor + 4].is_ascii_whitespace()
+        {
+            cursor += 5;
+            while hay
+                .as_bytes()
+                .get(cursor)
+                .is_some_and(u8::is_ascii_whitespace)
+            {
+                cursor += 1;
+            }
+        }
+        if !hay[cursor..].starts_with("var(--") {
+            from = cursor;
+            continue;
+        }
+        let start = cursor;
         let name_start = start + "var(".len();
         let Some(end) = hay[name_start..].find([')', ',']) else {
             break;
@@ -835,5 +862,23 @@ mod tests {
                 "expected zero heap allocs on cached/plain gradient fast paths"
             );
         }
+    }
+
+    #[test]
+    fn keep_spin_cow_preserves_conic_from_var_angle() {
+        let empty = std::collections::BTreeMap::new();
+        let css = "conic-gradient(from var(--spin), #33ffee 0%, #ff4499 50%, #33ffee 100%)";
+        assert_eq!(
+            keep_spin_cow(css, &empty),
+            "conic-gradient(from __spin(--spin), #33ffee 0%, #ff4499 50%, #33ffee 100%)"
+        );
+        // Registered @property defaults live under "@property --spin", so --spin is
+        // preserved as __spin(--spin) for live animation rather than frozen at 0deg.
+        let mut with_prop = std::collections::BTreeMap::new();
+        with_prop.insert("@property --spin".into(), "0deg".into());
+        assert_eq!(
+            keep_spin_cow(css, &with_prop),
+            "conic-gradient(from __spin(--spin), #33ffee 0%, #ff4499 50%, #33ffee 100%)"
+        );
     }
 }

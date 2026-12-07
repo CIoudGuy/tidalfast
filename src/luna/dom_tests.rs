@@ -8029,3 +8029,62 @@ R.ready = (R.ready ?? 0) + 1;
     assert_eq!(dom_results(&dir)["rows"], json!(12), "doubled by enabling");
     finish(luna, dir);
 }
+
+#[test]
+fn place_items_mask_conic_and_border_color_reach_the_ui() {
+    let (luna, _host, dir) = start(
+        r##"
+new lib.StyleTag("dom-test", unloads, `
+@property --spin { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
+.c1-orb { display: grid; place-items: center; }
+.c1-ring {
+	background: conic-gradient(from var(--spin), #33ffee 0%, #ff4499 100%);
+	mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px)) no-repeat;
+}
+.c1-box {
+	--bw: 2px;
+	--bs: solid;
+	--bc: #504945;
+	border: var(--bw) var(--bs);
+	border-color: var(--bc);
+}
+`);
+for (const c of ["c1-orb", "c1-ring", "c1-box"]) {
+	const el = document.createElement("div");
+	el.className = c;
+	document.body.append(el);
+}
+"##,
+    );
+    luna.sync_dom(tree());
+    let o = overlay_until(&luna, 10, |o| o.at("", Position::Append).count() >= 3);
+    let nodes: Vec<_> = o.at("", Position::Append).collect();
+    let by = |cls: &str| {
+        nodes
+            .iter()
+            .find(|n| n.attrs.iter().any(|(k, v)| k == "class" && v == cls))
+            .copied()
+            .unwrap()
+    };
+    let orb = by("c1-orb");
+    assert_eq!(orb.style.align_items.as_deref(), Some("center"));
+    assert_eq!(orb.style.justify_items.as_deref(), Some("center"));
+    let ring = by("c1-ring");
+    assert!(
+        ring.style
+            .background_image
+            .as_deref()
+            .is_some_and(|b| b.contains("conic-gradient(from var(--spin)")),
+        "conic-gradient(from var(--spin)) must survive CSS cascade: {:?}",
+        ring.style.background_image
+    );
+    assert_eq!(
+        ring.style.mask_image.as_deref(),
+        Some(
+            "radial-gradient(farthest-side, transparent calc(100% - 3px), rgb(0, 0, 0) calc(100% - 2px))"
+        )
+    );
+    let boxed = by("c1-box");
+    assert_eq!(boxed.style.border.as_deref(), Some("2px solid #504945"));
+    finish(luna, dir);
+}

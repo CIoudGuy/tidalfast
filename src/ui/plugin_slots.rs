@@ -2242,13 +2242,13 @@ enum BoxGradient {
     Linear(super::theme_gradient::Angled),
     /// A `radial-gradient()`, as written.
     Radial(String),
+    /// A `conic-gradient()` or `repeating-conic-gradient()`.
+    Conic(plugin_dom::ConicGradient),
 }
 
 /// A plugin box's `background-image` when every layer is a gradient: its
-/// linear (see [`box_gradient`]) and radial layers, the first on top as CSS
-/// paints them. A radial glow (betterFullscreen's round light behind the
-/// cover, fading out at 70%) was a box filled with its first colour, and
-/// layers after the first went unpainted.
+/// linear (see [`box_gradient`]), radial, and conic layers, the first on top
+/// as CSS paints them.
 fn box_gradients(value: &str) -> Option<Vec<BoxGradient>> {
     let mut out = Vec::new();
     for layer in css::split_top_iter(value, ',') {
@@ -2259,6 +2259,10 @@ fn box_gradients(value: &str) -> Option<Vec<BoxGradient>> {
             || css::starts_with_ignore_ascii_case(layer, "-webkit-radial-gradient(")
         {
             out.push(BoxGradient::Radial(layer.to_string()));
+        } else if css::starts_with_ignore_ascii_case(layer, "conic-gradient(")
+            || css::starts_with_ignore_ascii_case(layer, "repeating-conic-gradient(")
+        {
+            out.push(BoxGradient::Conic(plugin_dom::parse_conic(layer)?));
         } else {
             return None;
         }
@@ -3933,6 +3937,10 @@ fn positioned(ui: &mut egui::Ui, node: &VNode, container: Rect, inherit: Inherit
             .max_rect(Rect::from_min_size(min, max))
             .layout(Layout::top_down(Align::Min)),
     );
+    // `draw_styled` does not re-run `moved`, so keeping the original
+    // `animation` here lets `@property` gradient angle animations (`--spin`)
+    // evaluate inside `draw_box` on positioned pseudo-elements.
+    styled.style.animation = style.animation.clone();
     OWN_CONTEXT.with(|c| c.set(context));
     draw_styled(&mut child, &styled, &styled.style, inherit, cx);
     OWN_CONTEXT.with(|c| c.set(false));
@@ -4561,6 +4569,8 @@ fn draw_grid(
     tracks: &[Track],
     gaps: [f32; 2],
     align: Align,
+    justify: Align,
+    definite_height: Option<f32>,
     inherit: Inherit,
     cx: &Cx,
 ) -> bool {
@@ -4574,6 +4584,7 @@ fn draw_grid(
         }
     }
     let cols = track_widths(tracks, ui.available_width(), gaps[1], &content);
+    let num_rows = items.len().div_ceil(n);
     let mut drawn = false;
     let room = vec2(ui.available_width(), ui.available_height());
     ui.allocate_ui_with_layout(room, Layout::top_down(Align::Min), |ui| {
@@ -4583,36 +4594,69 @@ fn draw_grid(
                 .iter()
                 .map(|c| ui.data(|d| d.get_temp::<f32>(height_id(c))))
                 .collect();
-            let row_h = heights.iter().flatten().fold(0.0f32, |a, h| a.max(*h));
+            let mut row_h = heights.iter().flatten().fold(0.0f32, |a, h| a.max(*h));
+            // A single-row grid inside a definite height stretches its track
+            // to the container height (CSS Grid `align-content: normal`), so
+            // `align-items: center` / `place-items: center` centres the item
+            // vertically inside the box.
+            if num_rows == 1
+                && let Some(dh) = definite_height
+            {
+                row_h = row_h.max(dh);
+            }
             ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = gaps[1];
                 for (((child, w), track), own) in row.iter().zip(&cols).zip(tracks).zip(&heights) {
-                    let skip = own.map_or(0.0, |own| match align {
+                    let own_w: Option<f32> = ui.data(|d| d.get_temp(width_id(child)));
+                    let skip_y = own.map_or(0.0, |own| match align {
                         Align::Center => ((row_h - own) / 2.0).max(0.0),
                         Align::Max => (row_h - own).max(0.0),
                         Align::Min => 0.0,
                     });
+                    let skip_x = own_w.map_or(0.0, |ow| match justify {
+                        Align::Center => ((*w - ow) / 2.0).max(0.0),
+                        Align::Max => (*w - ow).max(0.0),
+                        Align::Min => 0.0,
+                    });
+                    let cell_h = row_h.max(ui.available_height());
                     ui.allocate_ui_with_layout(
-                        vec2(*w, ui.available_height()),
+                        vec2(*w, cell_h),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            if skip > 0.0 {
-                                ui.add_space(skip);
-                            }
+                            ui.spacing_mut().item_spacing.y = 0.0;
                             let auto = *track == Track::Auto;
+                            let prev_shrink = SHRINK.with(|s| s.get());
+                            let prev_fit = FIT_ITEM.with(|s| s.get());
+                            let prev_col = IN_COLUMN.with(|s| s.get());
+                            let content_rect = Rect::from_min_size(
+                                ui.cursor().min + vec2(skip_x, skip_y),
+                                vec2((*w - skip_x).max(1.0), (cell_h - skip_y).max(1.0)),
+                            );
+                            let mut cell = ui.new_child(
+                                UiBuilder::new()
+                                    .max_rect(content_rect)
+                                    .layout(Layout::top_down(Align::Min)),
+                            );
+                            cell.spacing_mut().item_spacing.y = 0.0;
                             if auto {
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                cell.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                IN_COLUMN.with(|s| s.set(false));
+                            } else if justify != Align::Min {
+                                SHRINK.with(|s| s.set(true));
+                                FIT_ITEM.with(|s| s.set(true));
+                                IN_COLUMN.with(|s| s.set(false));
                             } else {
-                                ui.set_width(*w);
+                                cell.set_width(*w);
                                 IN_COLUMN.with(|s| s.set(true));
                             }
-                            let r = ui.scope(|ui| draw(ui, child, inherit, cx));
-                            IN_COLUMN.with(|s| s.set(false));
+                            let r = cell.scope(|ui| draw(ui, child, inherit, cx));
+                            SHRINK.with(|s| s.set(prev_shrink));
+                            FIT_ITEM.with(|s| s.set(prev_fit));
+                            IN_COLUMN.with(|s| s.set(prev_col));
                             drawn |= r.inner;
                             let used = r.response.rect.size();
-                            if auto {
-                                let last: Option<f32> = ui.data(|d| d.get_temp(width_id(child)));
-                                if last.is_none_or(|l| (l - used.x).abs() > 0.5) {
+                            if auto || justify != Align::Min {
+                                if own_w.is_none_or(|l| (l - used.x).abs() > 0.5) {
                                     ui.data_mut(|d| d.insert_temp(width_id(child), used.x));
                                     plugin_dom::request_frame(ui.ctx());
                                 }
@@ -5616,10 +5660,20 @@ fn draw_box(
 
     let opacity = style.opacity.as_deref().and_then(css::opacity);
     let font = inherit.size;
-    let bg_resolved = style
-        .background_image
+    let bg_resolved = style.background_image.as_deref().map(|b| {
+        let kept = super::theme_gradient::keep_spin_cow(b, cx.vars);
+        match kept {
+            std::borrow::Cow::Borrowed(s) => css::resolve_vars_cow(s, cx.vars),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(css::resolve_vars(&s, cx.vars)),
+        }
+    });
+    let mask_resolved = style
+        .mask_image
         .as_deref()
-        .map(|b| css::resolve_vars_cow(b, cx.vars));
+        .map(|m| css::resolve_vars_cow(m, cx.vars));
+    let has_radial_mask = mask_resolved
+        .as_deref()
+        .is_some_and(plugin_dom::is_radial_mask);
     let gradient = bg_resolved.as_deref().and_then(box_gradients);
     let fill = cx
         .color(&style.background_color)
@@ -5906,7 +5960,7 @@ fn draw_box(
     } else {
         fill
     };
-    if by_hand {
+    if by_hand || has_radial_mask {
         // Painted below; the frame keeps the border's room.
     } else if let Some(fill) = fill {
         frame = frame.fill(fill);
@@ -5952,6 +6006,8 @@ fn draw_box(
             .flex_direction
             .as_deref()
             .is_some_and(|d| d.starts_with("column"))
+    } else if display.contains("grid") {
+        false
     } else {
         !block(&node.tag)
     };
@@ -6188,7 +6244,8 @@ fn draw_box(
         }
         let shadow_slot = shadow.map(|_| ui.painter().add(egui::Shape::Noop));
         let hand = by_hand.then(|| ui.painter().add(egui::Shape::Noop));
-        let bg = (has_url || gradient.is_some()).then(|| ui.painter().add(egui::Shape::Noop));
+        let bg = (has_url || gradient.is_some() || (has_radial_mask && fill.is_some()))
+            .then(|| ui.painter().add(egui::Shape::Noop));
         // A border goes over the background picture (custom-fonts' dashed
         // pink border round its gradient).
         let hand_edge = (by_hand && bg.is_some()).then(|| ui.painter().add(egui::Shape::Noop));
@@ -6354,7 +6411,8 @@ fn draw_box(
                         // does (miniplayer's header and time row); `last` is
                         // then what the items took without it.
                         let items = flow.iter().filter(|c| !c.style.hidden()).count();
-                        let spaced = items > 0
+                        let spaced = !display.contains("grid")
+                            && items > 0
                             && matches!(justify, "space-between" | "space-around" | "space-evenly");
                         let mut between = 0.0;
                         if spaced && let Some(used) = last {
@@ -6381,7 +6439,8 @@ fn draw_box(
                                 ui.spacing_mut().item_spacing.y += between;
                             }
                         }
-                        if let Some(used) = last
+                        if !display.contains("grid")
+                            && let Some(used) = last
                             && !spaced
                             && matches!(
                                 justify,
@@ -6477,25 +6536,47 @@ fn draw_box(
                                 .unwrap_or_else(|| len(words.get(1).or(words.first())));
                             [row_gap, column_gap.max(0.0)]
                         };
-                        let grid = display
-                            .contains("grid")
-                            .then_some(style.grid_template_columns.as_deref())
-                            .flatten()
-                            .and_then(|t| {
-                                grid_tracks(
-                                    &css::resolve_vars(t, cx.vars),
-                                    ui.available_width(),
-                                    font,
-                                    cx.viewport,
-                                )
-                            });
+                        let grid = display.contains("grid").then(|| {
+                            style
+                                .grid_template_columns
+                                .as_deref()
+                                .and_then(|t| {
+                                    grid_tracks(
+                                        &css::resolve_vars(t, cx.vars),
+                                        ui.available_width(),
+                                        font,
+                                        cx.viewport,
+                                    )
+                                })
+                                .unwrap_or_else(|| vec![Track::Share(1.0)])
+                        });
                         if let Some(tracks) = &grid {
                             let align = match style.align_items.as_deref().map(str::trim) {
                                 Some("center") => Align::Center,
                                 Some("end" | "flex-end" | "self-end") => Align::Max,
                                 _ => Align::Min,
                             };
-                            drawn |= draw_grid(ui, &flow, tracks, grid_gaps, align, inherit, cx);
+                            let grid_justify = match style
+                                .justify_items
+                                .as_deref()
+                                .or(style.justify_content.as_deref())
+                                .map(str::trim)
+                            {
+                                Some("center") => Align::Center,
+                                Some("end" | "flex-end" | "self-end") => Align::Max,
+                                _ => Align::Min,
+                            };
+                            drawn |= draw_grid(
+                                ui,
+                                &flow,
+                                tracks,
+                                grid_gaps,
+                                align,
+                                grid_justify,
+                                definite,
+                                inherit,
+                                cx,
+                            );
                         } else if flows {
                             let align = style.text_align.as_deref().map_or("", str::trim);
                             drawn |= draw_inline_flow(ui, node.id, &flow, align, inherit, cx);
@@ -6873,19 +6954,24 @@ fn draw_box(
                 });
             })
             .response;
+        let r_box = shown.rect - margin.map_or(Margin::ZERO, margin_of);
+        // Resolve percentage `border-radius` against the actual laid-out
+        // border box so `inset: 0` / content-sized elements get accurate
+        // corners for shadows, fills, gradients, and filters.
+        let eff_radius = style
+            .border_radius
+            .as_deref()
+            .and_then(|v| radius_share(v, r_box.width(), r_box.height()))
+            .unwrap_or(radius);
+        let eff_corners = CornerRadius::same(eff_radius.round().clamp(0.0, 255.0) as u8);
         if let (Some(idx), Some(shadow)) = (shadow_slot, shadow) {
-            let r = shown.rect - margin.map_or(Margin::ZERO, margin_of);
             ui.painter().set(
                 idx,
-                plugin_dom::outer_shadow_shape(
-                    r,
-                    CornerRadius::same(radius.clamp(0.0, 255.0) as u8),
-                    shadow,
-                ),
+                plugin_dom::outer_shadow_shape_f32(r_box, [eff_radius; 4], shadow),
             );
         }
         if let Some(idx) = hand {
-            let r = shown.rect - margin.map_or(Margin::ZERO, margin_of);
+            let r = r_box;
             let edges = border.map(|(_, c)| Edges {
                 widths: bw,
                 colours: sides.unwrap_or([c; 4]),
@@ -6897,41 +6983,108 @@ fn draw_box(
                 .as_deref()
                 .and_then(|v| v.trim().strip_suffix('%')?.trim().parse::<f32>().ok())
                 .is_some_and(|p| p >= 50.0);
-            let radius = if half {
+            let hand_radius = if half {
                 r.width().max(r.height())
             } else {
-                radius
+                eff_radius
             };
+            let hand_fill = if has_radial_mask { None } else { fill };
             if let Some(edge) = hand_edge {
-                ui.painter().set(idx, box_shape(r, radius, fill, None, rot));
                 ui.painter()
-                    .set(edge, box_shape(r, radius, None, edges, rot));
+                    .set(idx, box_shape(r, hand_radius, hand_fill, None, rot));
+                ui.painter()
+                    .set(edge, box_shape(r, hand_radius, None, edges, rot));
             } else {
                 ui.painter()
-                    .set(idx, box_shape(r, radius, fill, edges, rot));
+                    .set(idx, box_shape(r, hand_radius, hand_fill, edges, rot));
             }
         }
         if let Some(idx) = bg {
-            let r = shown.rect - margin.map_or(Margin::ZERO, margin_of);
+            let r = r_box;
             if has_url {
                 paint_background(ui, idx, r, style, rot, cx);
-            } else if let Some(layers) = &gradient {
-                // The whole gradients, inside the box's corners
-                // (custom-fonts' pink-to-blue tag), the first on top.
-                let corners = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
-                let meshes: Vec<egui::Shape> = layers
-                    .iter()
-                    .rev()
-                    .filter_map(|layer| match layer {
-                        BoxGradient::Linear(g) => {
-                            super::theme_gradient::mesh(r, Some(corners), g, g.angle, g.position)
+            } else {
+                let radial_mask = mask_resolved
+                    .as_deref()
+                    .and_then(|m| plugin_dom::parse_radial_mask(m, r, font, cx.viewport));
+                let anim_key = |name: &str, base: f32| -> f32 {
+                    let initial = cx
+                        .vars
+                        .get(&format!("@property {name}"))
+                        .and_then(|v| super::theme_gradient::angle(v))
+                        .unwrap_or(base);
+                    super::theme_motion::angle_at(
+                        ui.ctx(),
+                        &format!("luna-node-{}", node.id),
+                        style,
+                        cx.keyframes,
+                        name,
+                        initial,
+                        node.anim_gen,
+                    )
+                    .unwrap_or(initial)
+                };
+                let mut meshes: Vec<egui::Shape> = Vec::new();
+                if let (Some(c), Some(m)) = (fill, radial_mask.as_ref())
+                    && let Some(mesh) =
+                        plugin_dom::radial_masked_fill_mesh(r, Some(eff_corners), c, m)
+                {
+                    meshes.push(egui::Shape::mesh(mesh));
+                }
+                if let Some(layers) = &gradient {
+                    // The whole gradients, inside the box's corners, first on top.
+                    for layer in layers.iter().rev() {
+                        let mesh = match layer {
+                            BoxGradient::Linear(g) => {
+                                let angle = g
+                                    .spin
+                                    .as_deref()
+                                    .map_or(g.angle, |name| anim_key(name, g.angle));
+                                if let Some(m) = radial_mask.as_ref() {
+                                    plugin_dom::radial_masked_linear_mesh(
+                                        r,
+                                        Some(eff_corners),
+                                        g,
+                                        angle,
+                                        m,
+                                    )
+                                } else {
+                                    super::theme_gradient::mesh(
+                                        r,
+                                        Some(eff_corners),
+                                        g,
+                                        angle,
+                                        g.position,
+                                    )
+                                }
+                            }
+                            BoxGradient::Radial(layer) => plugin_dom::radial_box_mesh_masked(
+                                layer,
+                                r,
+                                Some(eff_corners),
+                                font,
+                                cx.viewport,
+                                radial_mask.as_ref(),
+                            ),
+                            BoxGradient::Conic(conic) => {
+                                let from_deg = conic
+                                    .spin
+                                    .as_deref()
+                                    .map_or(conic.from_deg, |name| anim_key(name, conic.from_deg));
+                                plugin_dom::conic_box_mesh(
+                                    conic,
+                                    from_deg,
+                                    r,
+                                    Some(eff_corners),
+                                    radial_mask.as_ref(),
+                                )
+                            }
+                        };
+                        if let Some(mesh) = mesh {
+                            meshes.push(egui::Shape::mesh(mesh));
                         }
-                        BoxGradient::Radial(layer) => {
-                            plugin_dom::radial_box_mesh(layer, r, Some(corners))
-                        }
-                    })
-                    .map(egui::Shape::mesh)
-                    .collect();
+                    }
+                }
                 ui.painter().set(idx, egui::Shape::Vec(meshes));
             }
         }
@@ -6940,10 +7093,9 @@ fn draw_box(
         if let Some(b) = style.filter.as_deref().and_then(brightness)
             && b < 1.0
         {
-            let r = shown.rect - margin.map_or(Margin::ZERO, margin_of);
             ui.painter().rect_filled(
-                r,
-                CornerRadius::same(radius.clamp(0.0, 255.0) as u8),
+                r_box,
+                eff_corners,
                 Color32::from_black_alpha(((1.0 - b) * 255.0).round() as u8),
             );
         }
@@ -7036,19 +7188,19 @@ fn draw_box(
             }
         }
     }
+    let border_box = rect - margin.map_or(Margin::ZERO, margin_of);
     if !under.is_empty() || !between.is_empty() {
         let last: Option<Rect> = ui.data(|d| d.get_temp(box_id));
         if last.is_none_or(|l| {
-            (l.min - rect.min).length() > 0.5 || (l.size() - rect.size()).length() > 0.5
+            (l.min - border_box.min).length() > 0.5 || (l.size() - border_box.size()).length() > 0.5
         }) {
-            ui.data_mut(|d| d.insert_temp(box_id, rect));
+            ui.data_mut(|d| d.insert_temp(box_id, border_box));
             plugin_dom::request_frame(ui.ctx());
         }
     }
     if node.id & MEASURE_ID == 0 {
         // Scripts read the border box (`getBoundingClientRect`), and a drag
         // region is the border box too: the margins are outside both.
-        let border_box = rect - margin.map_or(Margin::ZERO, margin_of);
         plugin_dom::node_drawn(node.id, border_box);
         if let Some(block) = asked.as_ref().and_then(|a| a.block.as_deref()) {
             let align = match block {
@@ -7068,10 +7220,11 @@ fn draw_box(
             plugin_dom::app_region(border_box, region.trim() == "drag");
         }
     }
-    // Absolutely positioned children sit in this element's box.
+    // Absolutely positioned children sit in this element's padding box (inside
+    // border_box, never shifted by outer margins).
     for child in placed {
         if !child.style.hidden() {
-            place(ui, child, rect, inherit);
+            place(ui, child, border_box, inherit);
             drawn = true;
         }
     }
@@ -7574,8 +7727,9 @@ fn source_of(markup: &str, color: Color32) -> Option<ImageSource> {
             svg
         };
         let svg = svg_local_only(&svg);
+        let svg = sanitize_svg_transforms(&svg);
         let svg = if svg.contains("xmlns=") {
-            svg
+            svg.into_owned()
         } else {
             svg.replacen("<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"", 1)
         };
@@ -7635,6 +7789,164 @@ fn svg_local_only(svg: &str) -> String {
         rest = &body[end..];
     }
     out.push_str(rest);
+    out
+}
+
+/// Normalize CSS units and 1D shorthands inside SVG `transform="..."` attributes
+/// (`rotate(180deg)`, `rotate(0.5turn)`, `translate(4px, 2px)`, `translateX(8px)`,
+/// `scaleX(-1)`) into SVG 1.1 syntax that `usvg` parses cleanly without warnings.
+fn sanitize_svg_transforms(svg: &str) -> std::borrow::Cow<'_, str> {
+    if !svg.contains("transform=") {
+        return std::borrow::Cow::Borrowed(svg);
+    }
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    let mut changed = false;
+    while let Some(at) = rest.find("transform=") {
+        let (head, tail) = rest.split_at(at + "transform=".len());
+        out.push_str(head);
+        let Some(q) = tail.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            rest = tail;
+            continue;
+        };
+        let body = &tail[1..];
+        let end = body.find(q).unwrap_or(body.len());
+        let value = &body[..end];
+        let fixed = normalize_svg_transform_value(value);
+        if fixed != value {
+            changed = true;
+        }
+        out.push(q);
+        out.push_str(&fixed);
+        rest = &body[end..];
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(svg);
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+fn normalize_svg_transform_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    let bytes = value.as_bytes();
+    while i < bytes.len() {
+        let Some(open_rel) = value[i..].find('(') else {
+            out.push_str(&value[i..]);
+            break;
+        };
+        let open = i + open_rel;
+        let Some(close_rel) = value[open + 1..].find(')') else {
+            out.push_str(&value[i..]);
+            break;
+        };
+        let close = open + 1 + close_rel;
+        let prefix = &value[i..open];
+        let name_start = prefix
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .map_or(0, |p| p + 1);
+        let (lead, name) = prefix.split_at(name_start);
+        let args = &value[open + 1..close];
+        out.push_str(lead);
+        let lower = name.to_ascii_lowercase();
+        let clean_num = |tok: &str, is_angle: bool| -> String {
+            let t = tok.trim();
+            if is_angle {
+                if let Some(d) = css::strip_suffix_ignore_ascii_case(t, "deg") {
+                    return d.trim().to_string();
+                }
+                if let Some(turn) = css::strip_suffix_ignore_ascii_case(t, "turn")
+                    && let Ok(v) = turn.trim().parse::<f32>()
+                {
+                    return format!("{}", v * 360.0);
+                }
+                if let Some(rad) = css::strip_suffix_ignore_ascii_case(t, "rad")
+                    && let Ok(v) = rad.trim().parse::<f32>()
+                {
+                    return format!("{}", v.to_degrees());
+                }
+                if let Some(grad) = css::strip_suffix_ignore_ascii_case(t, "grad")
+                    && let Ok(v) = grad.trim().parse::<f32>()
+                {
+                    return format!("{}", v * 0.9);
+                }
+            } else if let Some(px) = css::strip_suffix_ignore_ascii_case(t, "px") {
+                return px.trim().to_string();
+            }
+            t.to_string()
+        };
+        fn split_args(a: &str) -> Vec<&str> {
+            a.split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+        match lower.as_str() {
+            "rotate" | "skewx" | "skewy" => {
+                let parts = split_args(args);
+                out.push_str(name);
+                out.push('(');
+                for (k, p) in parts.iter().enumerate() {
+                    if k > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(&clean_num(p, k == 0));
+                }
+                out.push(')');
+            }
+            "translate" => {
+                let parts = split_args(args);
+                out.push_str(name);
+                out.push('(');
+                for (k, p) in parts.iter().enumerate() {
+                    if k > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(&clean_num(p, false));
+                }
+                out.push(')');
+            }
+            "translatex" => {
+                let x = split_args(args)
+                    .first()
+                    .map_or_else(|| "0".to_string(), |p| clean_num(p, false));
+                out.push_str("translate(");
+                out.push_str(&x);
+                out.push_str(" 0)");
+            }
+            "translatey" => {
+                let y = split_args(args)
+                    .first()
+                    .map_or_else(|| "0".to_string(), |p| clean_num(p, false));
+                out.push_str("translate(0 ");
+                out.push_str(&y);
+                out.push(')');
+            }
+            "scalex" => {
+                let x = split_args(args)
+                    .first()
+                    .map_or_else(|| "1".to_string(), |p| clean_num(p, false));
+                out.push_str("scale(");
+                out.push_str(&x);
+                out.push_str(" 1)");
+            }
+            "scaley" => {
+                let y = split_args(args)
+                    .first()
+                    .map_or_else(|| "1".to_string(), |p| clean_num(p, false));
+                out.push_str("scale(1 ");
+                out.push_str(&y);
+                out.push(')');
+            }
+            _ => {
+                out.push_str(name);
+                out.push('(');
+                out.push_str(args);
+                out.push(')');
+            }
+        }
+        i = close + 1;
+    }
     out
 }
 
@@ -13823,5 +14135,150 @@ mod tests {
             }
             _ => panic!("expected shared bytes from cache"),
         }
+    }
+
+    #[test]
+    fn sanitize_svg_transforms_normalizes_css_units_and_1d_shorthands() {
+        let raw = r#"<svg viewBox="0 0 24 24"><path transform="rotate(180deg) translateX(4px) scaleY(-1)" d="M0 0"/></svg>"#;
+        let fixed = sanitize_svg_transforms(raw);
+        assert!(fixed.contains(r#"transform="rotate(180) translate(4 0) scale(1 -1)""#), "{fixed}");
+        let turns = r#"<svg><g transform="rotate(0.5turn, 12px, 12px)"/></svg>"#;
+        assert!(sanitize_svg_transforms(turns).contains(r#"transform="rotate(180 12 12)""#));
+        let plain = r#"<svg><path d="M0 0"/></svg>"#;
+        assert!(matches!(sanitize_svg_transforms(plain), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn grid_place_items_center_without_columns_centers_text_both_axes() {
+        let label = VNode {
+            id: 41,
+            tag: "#text".into(),
+            text: Some("DJ".into()),
+            ..VNode::default()
+        };
+        let orb = VNode {
+            id: 40,
+            tag: "button".into(),
+            style: Style {
+                display: Some("grid".into()),
+                align_items: Some("center".into()),
+                justify_items: Some("center".into()),
+                width: Some("40px".into()),
+                height: Some("40px".into()),
+                padding: Some("0".into()),
+                border: Some("none".into()),
+                background_color: Some("#111111".into()),
+                ..Style::default()
+            },
+            children: vec![label],
+            ..VNode::default()
+        };
+        let ctx = egui::Context::default();
+        let mut last = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let vars = BTreeMap::new();
+                let kf = BTreeMap::new();
+                let cx = Cx {
+                    vars: &vars,
+                    viewport: [400.0, 400.0],
+                    keyframes: &kf,
+                };
+                draw(ui, &orb, Inherit::root(ui), &cx);
+            });
+            out.textures_delta.clear();
+            last = out.shapes;
+        }
+        let mut box_rect = None;
+        let mut text_rect = None;
+        for s in &last {
+            match &s.shape {
+                egui::Shape::Rect(r) if r.fill == Color32::from_rgb(17, 17, 17) => {
+                    box_rect = Some(r.rect);
+                }
+                egui::Shape::Text(t) if t.galley.text().contains("DJ") => {
+                    text_rect = Some(Rect::from_min_size(t.pos, t.galley.size()));
+                }
+                _ => {}
+            }
+        }
+        let box_rect = box_rect.expect("grid button rect");
+        let text_rect = text_rect.expect("centered text rect");
+        assert!(
+            (text_rect.center().x - box_rect.center().x).abs() <= 2.0,
+            "expected centered X: text={text_rect:?} in box={box_rect:?}"
+        );
+        assert!(
+            (text_rect.center().y - box_rect.center().y).abs() <= 2.5,
+            "expected centered Y: text={text_rect:?} in box={box_rect:?}"
+        );
+    }
+
+    #[test]
+    fn conic_gradient_with_radial_mask_paints_hollow_ring_mesh() {
+        let ring = VNode {
+            id: 50,
+            tag: "div".into(),
+            style: Style {
+                width: Some("26px".into()),
+                height: Some("26px".into()),
+                border_radius: Some("50%".into()),
+                background_image: Some(
+                    "conic-gradient(from var(--spin), #33ffee 0%, #ff4499 50%, #33ffee 100%)"
+                        .into(),
+                ),
+                mask_image: Some(
+                    "radial-gradient(farthest-side, transparent calc(100% - 3.2px), #000 calc(100% - 2.6px))"
+                        .into(),
+                ),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut vars = BTreeMap::new();
+            vars.insert("@property --spin".into(), "0deg".into());
+            let kf = BTreeMap::new();
+            let cx = Cx {
+                vars: &vars,
+                viewport: [400.0, 400.0],
+                keyframes: &kf,
+            };
+            draw(ui, &ring, Inherit::root(ui), &cx);
+        });
+        out.textures_delta.clear();
+        let mut meshes = Vec::new();
+        fn collect_meshes(shape: &egui::Shape, out: &mut Vec<egui::Mesh>) {
+            match shape {
+                egui::Shape::Mesh(m) => out.push((**m).clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_meshes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for s in &out.shapes {
+            collect_meshes(&s.shape, &mut meshes);
+        }
+        assert!(!meshes.is_empty(), "expected conic ring mesh");
+        let m = &meshes[0];
+        let mut xs: Vec<f32> = m.vertices.iter().map(|v| v.pos.x).collect();
+        let mut ys: Vec<f32> = m.vertices.iter().map(|v| v.pos.y).collect();
+        xs.sort_by(f32::total_cmp);
+        ys.sort_by(f32::total_cmp);
+        let center = egui::pos2((xs[0] + xs[xs.len() - 1]) * 0.5, (ys[0] + ys[ys.len() - 1]) * 0.5);
+        // Center of the hollow ring must have ZERO opaque vertices (radius < 8px).
+        let center_opaque = m
+            .vertices
+            .iter()
+            .any(|v| (v.pos - center).length() < 8.0 && v.color.a() > 0);
+        assert!(!center_opaque, "center of radial-masked conic ring must stay hollow");
+        // Outer ring must contain multiple distinct rainbow hues (both cyan and magenta).
+        let has_cyan = m.vertices.iter().any(|v| v.color.a() > 200 && v.color.g() > 200 && v.color.r() < 120);
+        let has_magenta = m.vertices.iter().any(|v| v.color.a() > 200 && v.color.r() > 200 && v.color.g() < 120);
+        assert!(has_cyan && has_magenta, "expected multi-hue conic gradient stops");
     }
 }

@@ -2275,7 +2275,7 @@
 		if (!v.includes("var(--")) return false;
 		for (const m of v.matchAll(/var\((--[\w-]+)\)/g)) {
 			if (m[1].startsWith("--wave-") || registered.has(m[1])) continue;
-			if (/gradient\(\s*$/i.test(v.slice(0, m.index))) continue;
+			if (/gradient\(\s*(?:from\s+)?$/i.test(v.slice(0, m.index))) continue;
 			return m[1];
 		}
 		return false;
@@ -2297,7 +2297,7 @@
 	// the playing playlist's name the other names' colour, not the accent).
 	const UNSET_INHERITED = { "font-size": "14px", "font-weight": "500", "line-height": "20px", color: "inherit" };
 	const UNSET_INITIAL = { "background-color": "transparent", "background-image": "none", "border-radius": "0px", "box-shadow": "none" };
-	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "overflow-y", "list-style-type", "scrollbar-width", "border-image", "mask-image", "box-sizing"]);
+	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "overflow-y", "list-style-type", "scrollbar-width", "border-image", "mask-image", "box-sizing"]);
 	const ANIM_LONG = ["animation-name", "animation-duration", "animation-delay", "animation-iteration-count", "animation-direction", "animation-timing-function", "animation-play-state", "animation-fill-mode"];
 	const seconds = (t) => (/ms$/i.test(t) ? parseFloat(t) / 1000 : parseFloat(t));
 	// A timing function as one word for the lists below: lower case, no spaces
@@ -2574,11 +2574,43 @@
 				set("right", r);
 				set("bottom", b);
 				set("left", l);
+			} else if (name === "place-items") {
+				const [ai, ji = ai] = v.trim().split(/\s+/);
+				if (ai) set("align-items", ai);
+				if (ji) set("justify-items", ji);
+			} else if (name === "place-content") {
+				const [ac, jc = ac] = v.trim().split(/\s+/);
+				if (jc) set("justify-content", jc);
+			} else if (name === "place-self") {
+				const [as] = v.trim().split(/\s+/);
+				if (as) set("align-self", as);
 			} else if (name === "text-decoration-line") set("text-decoration", v);
 			else if (name === "background-clip" || name === "-webkit-background-clip") set("background-clip", v.trim().toLowerCase());
 			else if (name === "-webkit-filter") set("filter", v);
-			// Chromium reads `-webkit-mask-image` as `mask-image`.
+			// Chromium reads `-webkit-mask-image`, `mask`, and `-webkit-mask`
+			// shorthands into `mask-image`.
 			else if (name === "-webkit-mask-image") set("mask-image", v);
+			else if (name === "mask" || name === "-webkit-mask") {
+				const imgs = splitTop(v)
+					.map((layer) => {
+						const t = layer.trim();
+						if (/^none$/i.test(t)) return "none";
+						const m = /(?:-webkit-)?(?:repeating-)?(?:linear|radial|conic)-gradient\(|url\(|var\(/i.exec(t);
+						if (!m) return "";
+						let depth = 0,
+							end = t.length;
+						for (let j = t.indexOf("(", m.index); j < t.length; j++) {
+							if (t[j] === "(") depth++;
+							else if (t[j] === ")" && --depth === 0) {
+								end = j + 1;
+								break;
+							}
+						}
+						return t.slice(m.index, end);
+					})
+					.filter(Boolean);
+				if (imgs.length) set("mask-image", imgs.join(", "));
+			}
 			// Electron's drag regions in a frameless window.
 			else if (name === "-webkit-app-region" || name === "app-region") set("app-region", v.toLowerCase());
 			// `none` too: a theme that takes TIDAL's own backdrop blur away
@@ -2672,6 +2704,38 @@
 					// `border-style: solid none none none`, a line on top).
 					if (!sides.every(Boolean)) st["border-width"] = sides.map((v) => (v ? width : "0px")).join(" ");
 				}
+			}
+		}
+		// `border: 1px solid;` (no colour, defaulting to `currentcolor`) or
+		// `border` followed by a later `border-color` / `border-width` longhand
+		// (Tidal TUI's `border: var(--border-width) var(--border-style);
+		// border-color: var(--tui-border-inactive)`): fold into `border` so
+		// single-shorthand consumers see the real width and colour.
+		if (st.border && cssLined(st.border)) {
+			let idx = 0,
+				iBorder = -1,
+				iStyle = -1,
+				iColor = -1,
+				iWidth = -1;
+			for (const k of decls.keys()) {
+				if (k === "border") iBorder = idx;
+				else if (k === "border-style") iStyle = idx;
+				else if (k === "border-color") iColor = idx;
+				else if (k === "border-width") iWidth = idx;
+				idx++;
+			}
+			const words = cssWords(st.border);
+			const hasColor = words.some(isCssColour);
+			const anchor = Math.max(iBorder, iStyle);
+			const rawColor = iColor > anchor ? fastResolve(decls.get("border-color"), vars).trim() : "";
+			const overColor = rawColor && !undefinedVar(rawColor) ? (cssWords(rawColor)[0] ?? "") : "";
+			const rawWidth = iWidth > anchor ? fastResolve(decls.get("border-width"), vars).trim() : "";
+			const overWidth = rawWidth && !undefinedVar(rawWidth) ? (cssWidthOf(cssWords(rawWidth)[0] ?? "") ?? "") : "";
+			if (overColor || overWidth || !hasColor) {
+				const styleWord = words.find((w) => /^(solid|dashed|dotted|double|groove|ridge|inset|outset)$/i.test(w)) ?? "solid";
+				const width = overWidth || cssWidthOf(st.border) || "3px";
+				const colour = overColor || words.find(isCssColour) || st.color || parentStyle?.color || "currentcolor";
+				set("border", `${width} ${styleWord} ${colour}`);
 			}
 		}
 		// A side's own colour (`border-top-color`, a spinner's bright arc, or

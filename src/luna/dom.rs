@@ -233,6 +233,9 @@ pub struct Style {
     /// `align-self`: where one flex item stands across its line, over its
     /// container's `align-items` (tidal-genres' badges, `flex-start`).
     pub align_self: Option<String>,
+    /// `justify-items`: how grid items align horizontally within their cell
+    /// (also set by the `place-items` shorthand).
+    pub justify_items: Option<String>,
     pub justify_content: Option<String>,
     pub cursor: Option<String>,
     pub transform: Option<String>,
