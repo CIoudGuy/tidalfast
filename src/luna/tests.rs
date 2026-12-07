@@ -43,6 +43,8 @@ mod import_tests;
 mod luna_125_tests;
 #[path = "parity_tests.rs"]
 mod parity_tests;
+#[path = "perf_tests.rs"]
+mod perf_tests;
 #[path = "picked_path_tests.rs"]
 mod picked_path_tests;
 #[path = "plugin_batch4_tests.rs"]

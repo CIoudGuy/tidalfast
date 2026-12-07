@@ -1284,15 +1284,15 @@ fn get_data<'js>(
 
 /// `put_data(id, rgba, [dx, dy, w, h, dirtyX, dirtyY, dirtyW, dirtyH])`.
 fn put_data(id: f64, buf: ArrayBuffer<'_>, a: Vec<f64>) {
-    if a.len() < 8 {
+    if a.len() < 8 || a[..8].iter().any(|v| !v.is_finite()) {
         return;
     }
     let data = bytes(&buf);
     let (dx, dy, w, h) = (
-        a[0].floor() as i64,
-        a[1].floor() as i64,
-        a[2] as i64,
-        a[3] as i64,
+        a[0].floor().clamp(-1e9, 1e9) as i64,
+        a[1].floor().clamp(-1e9, 1e9) as i64,
+        a[2].clamp(0.0, 1e9) as i64,
+        a[3].clamp(0.0, 1e9) as i64,
     );
     if w <= 0 || h <= 0 {
         return;
@@ -1300,8 +1300,14 @@ fn put_data(id: f64, buf: ArrayBuffer<'_>, a: Vec<f64>) {
     // The source rows the data holds: an ImageData claiming more than its
     // bytes ({width: 1e9, height: 1e9}) is cut to them.
     let h = h.min((data.len() as i64 / 4) / w);
-    let (x0, y0) = (a[4].max(0.0) as i64, a[5].max(0.0) as i64);
-    let (x1, y1) = (((a[4] + a[6]) as i64).min(w), ((a[5] + a[7]) as i64).min(h));
+    let (x0, y0) = (
+        a[4].max(0.0).min(w as f64) as i64,
+        a[5].max(0.0).min(h as f64) as i64,
+    );
+    let (x1, y1) = (
+        (a[4] + a[6]).clamp(0.0, w as f64) as i64,
+        (a[5] + a[7]).clamp(0.0, h as f64) as i64,
+    );
     with(|s| {
         let Some(sur) = s.surfaces.get_mut(&(id as u64)) else {
             return;
@@ -1309,8 +1315,14 @@ fn put_data(id: f64, buf: ArrayBuffer<'_>, a: Vec<f64>) {
         let Some(pix) = &mut sur.pix else { return };
         let (pw, ph) = (i64::from(pix.width()), i64::from(pix.height()));
         // Only what lands on the canvas is visited.
-        let (x0, x1) = (x0.max(-dx), x1.min(pw - dx));
-        let (y0, y1) = (y0.max(-dy), y1.min(ph - dy));
+        let (x0, x1) = (
+            x0.max(0_i64.saturating_sub(dx)),
+            x1.min(pw.saturating_sub(dx)),
+        );
+        let (y0, y1) = (
+            y0.max(0_i64.saturating_sub(dy)),
+            y1.min(ph.saturating_sub(dy)),
+        );
         let out = pix.data_mut();
         for row in y0..y1 {
             let ty = dy + row;

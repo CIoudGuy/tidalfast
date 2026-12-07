@@ -917,8 +917,9 @@
 							if (!last.peName || !PSEUDO_KINDS.has(last.peName)) continue;
 							steps = [...steps.slice(0, -1), { ...steps.at(-1), c: { ...last, pe: false, peName: undefined } }];
 							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree };
-							const targetKey = [last.peName, keyOf(last)];
-							rules.push({ sig, kind: "pseudo", targetKey, entry });
+							const pkey = keyOf(last);
+							const targetKey = [last.peName, pkey];
+							rules.push({ sig, kind: "pseudo", targetKey, scope: pkey ? null : scopeOf(steps, last), entry });
 							pseudoSigs.push(`${last.peName}:${sig}`);
 							continue;
 						}
@@ -1258,8 +1259,7 @@
 		if (el === g.document.documentElement) out.push(...ix.root);
 		const id = el._attrs.get("id");
 		if (id) out.push(...(ix.byId.get(id) ?? []));
-		const cls = el._attrs.get("class");
-		if (cls) for (const c of new Set(cls.split(/\s+/).map(D.canonClass))) if (c) out.push(...(ix.byClass.get(c) ?? []));
+		if (el._attrs.has("class")) for (const c of D.elClassSet(el)) out.push(...(ix.byClass.get(c) ?? []));
 		out.push(...(ix.byTag.get(el.localName.toLowerCase()) ?? []));
 		for (const a of el._attrs.keys()) out.push(...(ix.byAttr.get(a.toLowerCase()) ?? []));
 		if (el._style?.length && !el._attrs.has("style")) out.push(...(ix.byAttr.get("style") ?? []));
@@ -1558,8 +1558,9 @@
 		let cc = x._ctxCls;
 		if (!cc || cc.src !== src) {
 			const list = [];
-			for (const c of src.split(/\s+/)) {
-				if (!c) continue;
+			const cls = D.elClassList(x);
+			for (let i = 0; i < cls.length; i++) {
+				const c = cls[i];
 				if (need.has(c)) list.push(c);
 				const k = D.canonClass(c);
 				if (k !== c && need.has(k)) list.push(k);
@@ -1568,13 +1569,36 @@
 		}
 		return cc.list;
 	};
-	const statesOf = (el) => {
+	let ancCtxGen = -1;
+	let ancCtxMemo = new WeakMap();
+	const ancCtxOf = (x, need) => {
+		if (!x) return null;
+		const gen = D.domGen() + D.structGen();
+		if (gen !== ancCtxGen) {
+			ancCtxGen = gen;
+			ancCtxMemo = new WeakMap();
+		}
+		let hit = ancCtxMemo.get(x);
+		if (hit !== undefined) return hit;
+		const up = ancCtxOf(x.parentElement, need);
+		const own = ctxClassesOf(x, need);
+		if (!own.length) hit = up;
+		else {
+			hit = new Set(up ?? undefined);
+			for (let i = 0; i < own.length; i++) hit.add(own[i]);
+		}
+		ancCtxMemo.set(x, hit);
+		return hit;
+	};
+	const statesOf = (el, wantOwn, wantAnc) => {
 		// How often an element's states are worked out (the cascade's
 		// work per element, for the tests).
 		D.cssStatesRead = (D.cssStatesRead ?? 0) + 1;
 		const out = [];
 		const { own, anc, need } = stateKindsOf();
-		for (const state of own) {
+		const checkOwn = wantOwn ?? own;
+		const checkAnc = wantAnc ?? anc;
+		for (const state of checkOwn) {
 			if (state === "hover" || state === "^hover") {
 				hoverSel ??= D.sel.compile(":hover");
 				const at = state === "hover" ? el : el.parentElement;
@@ -1592,59 +1616,83 @@
 				if (el._attrs?.has("disabled")) out.push(state);
 			} else if (el._attrs?.get(state) === "true") out.push(state);
 		}
-		if (anc.length) {
-			let up = null;
-			for (let x = el.parentElement; x; x = x.parentElement) for (const c of ctxClassesOf(x, need)) (up ??= new Set()).add(c);
-			if (up) for (const [state, cls] of anc) if (cls.every((c) => up.has(c))) out.push(state);
+		if (checkAnc.length) {
+			const up = ancCtxOf(el.parentElement, need);
+			if (up) for (const [state, cls] of checkAnc) if (cls.every((c) => up.has(c))) out.push(state);
 		}
 		return out;
 	};
-	// The strongest of each property's facts an element's names give: each
-	// holds for every element with that name, so the strongest holds too.
-	// A name with no colour of its own says nothing against another name's
-	// rule: it stands only where no name gives one.
+	const tidalBaseMemo = new Map();
 	const tidalMemo = new Map();
 	const NO_RULES = new Map();
 	const rank = (f) => (f.imp ? 1e9 : 0) + f.spec[0] * 1e6 + f.spec[1] * 1e3 + f.spec[2];
 	const tidalRulesOf = (el) => {
-		// Tidalfast's text-role stand-ins ask what a theme gives a role of
-		// TIDAL's (its secondary words, its headlines), not one element.
 		if (typeof el._hostKey === "string" && el._hostKey.startsWith("theme-roles")) return NO_RULES;
 		const tag = el.localName;
 		const cls = el._attrs?.get("class") ?? "";
 		const test = el._attrs?.get("data-test") ?? "";
 		const id = el._attrs?.get("id") ?? "";
-		const states = statesOf(el);
-		const key = `${tag}|${cls}|${test}|${id}|${states.join(" ")}`;
+		const baseKey = `${tag}|${cls}|${test}|${id}`;
+		let base = tidalBaseMemo.get(baseKey);
+		if (base === undefined) {
+			const namesList = [tag];
+			const clsTokens = D.elClassList(el);
+			for (let i = 0; i < clsTokens.length; i++) {
+				const c = clsTokens[i];
+				namesList.push(`${tag}.${c}`);
+				const k = D.canonClass(c);
+				if (k !== c) namesList.push(tag + k);
+			}
+			if (test) namesList.push(`${tag}@${test}`);
+			if (id) namesList.push(`${tag}#${id}`);
+			const baseNames = tidalNamesOf();
+			let baseOut = null;
+			for (let i = 0; i < namesList.length; i++) {
+				const facts = baseNames.get(namesList[i]);
+				if (!facts) continue;
+				baseOut ??= new Map();
+				for (const f of facts) {
+					const had = baseOut.get(f.prop);
+					if (!had || (had.none && !f.none) || (!f.none && rank(f) > rank(had))) baseOut.set(f.prop, f);
+				}
+			}
+			baseOut ??= NO_RULES;
+			const { own, anc } = stateKindsOf();
+			const stMap = tidalStatesOf();
+			const relOwn = [];
+			for (const s of own) {
+				const m = stMap.get(s);
+				if (m && namesList.some((n) => m.has(n))) relOwn.push(s);
+			}
+			const relAnc = [];
+			for (const item of anc) {
+				const m = stMap.get(item[0]);
+				if (m && namesList.some((n) => m.has(n))) relAnc.push(item);
+			}
+			base = { baseOut, relOwn, relAnc, namesList };
+			if (tidalBaseMemo.size > 8192) tidalBaseMemo.clear();
+			tidalBaseMemo.set(baseKey, base);
+		}
+		if (!base.relOwn.length && !base.relAnc.length) return base.baseOut;
+		const states = statesOf(el, base.relOwn, base.relAnc);
+		if (!states.length) return base.baseOut;
+		const key = `${baseKey}|${states.join(" ")}`;
 		let out = tidalMemo.get(key);
 		if (out !== undefined) return out;
-		out = null;
-		let names = tidalNamesOf();
-		const take = (name) => {
-			const facts = names.get(name);
-			if (!facts) return;
-			out ??= new Map();
-			for (const f of facts) {
-				const had = out.get(f.prop);
-				if (!had || (had.none && !f.none) || (!f.none && rank(f) > rank(had))) out.set(f.prop, f);
-			}
-		};
-		const all = () => {
-			take(tag);
-			for (const c of cls.split(/\s+/)) {
-				if (!c) continue;
-				take(`${tag}.${c}`);
-				const k = D.canonClass(c);
-				if (k !== c) take(tag + k);
-			}
-			if (test) take(`${tag}@${test}`);
-			if (id) take(`${tag}#${id}`);
-		};
-		all();
-		// In a state, TIDAL's rules for it on top: the heavier of the two.
+		out = base.baseOut === NO_RULES ? null : new Map(base.baseOut);
+		const stMap = tidalStatesOf();
+		const namesList = base.namesList;
 		for (const s of states) {
-			names = tidalStatesOf().get(s);
-			all();
+			const names = stMap.get(s);
+			for (let i = 0; i < namesList.length; i++) {
+				const facts = names.get(namesList[i]);
+				if (!facts) continue;
+				out ??= new Map();
+				for (const f of facts) {
+					const had = out.get(f.prop);
+					if (!had || (had.none && !f.none) || (!f.none && rank(f) > rank(had))) out.set(f.prop, f);
+				}
+			}
 		}
 		out ??= NO_RULES;
 		if (tidalMemo.size > 8192) tidalMemo.clear();
@@ -1727,7 +1775,7 @@
 		if (k) return [k];
 		if (depth > 4) return null;
 		for (const p of c.pseudos) {
-			if ((p.name === "is" || p.name === "where") && p.list?.length > 1) {
+			if ((p.name === "is" || p.name === "where") && p.list?.length >= 1) {
 				const out = [];
 				let ok = true;
 				for (const sel of p.list) {
@@ -1747,18 +1795,29 @@
 		const bk = branchKeys(last);
 		if (bk) return { kind: "keys", list: bk };
 		const rank = { byId: 4, byClass: 3, byTag: 2, byAttr: 1 };
-		let best = null;
+		let bestList = null;
+		let bestRank = 0;
 		for (let j = steps.length - 1; j >= 1; j--) {
 			if (steps[j].comb !== " " && steps[j].comb !== ">") break;
-			const k = keyOf(steps[j - 1].c);
-			if (k && k[0] !== "root" && (!best || rank[k[0]] > rank[best[0]])) best = k;
+			const ks = branchKeys(steps[j - 1].c);
+			if (!ks || ks.some((k) => k[0] === "root")) continue;
+			let r = 4;
+			for (const k of ks) r = Math.min(r, rank[k[0]] ?? 0);
+			if (r > bestRank) {
+				bestRank = r;
+				bestList = ks;
+			}
 		}
-		return best ? { kind: "scope", list: [best] } : null;
+		return bestList ? { kind: "scope", list: bestList } : null;
 	};
 	const forgetMemoSubtree = (n) => {
 		memo.delete(n);
 		pmemo.delete(n);
 		for (const c of n.childNodes ?? []) if (c instanceof g.Element) forgetMemoSubtree(c);
+	};
+	const forgetPmemoSubtree = (n) => {
+		pmemo.delete(n);
+		for (const c of n.childNodes ?? []) if (c instanceof g.Element) forgetPmemoSubtree(c);
 	};
 	const addKeyToSet = (key, ks) => {
 		if (key[0] === "byId") ks.ids.add(key[1]);
@@ -1805,7 +1864,12 @@
 		let docRoot = false;
 		const docKeys = { ids: new Set(), classes: new Set(), tags: new Set(), attrs: new Set() };
 		const docScopes = { ids: new Set(), classes: new Set(), tags: new Set(), attrs: new Set() };
+		let pseudoFullDoc = false;
+		let pseudoDocRoot = false;
+		const pseudoKeys = { ids: new Set(), classes: new Set(), tags: new Set(), attrs: new Set() };
+		const pseudoScopes = { ids: new Set(), classes: new Set(), tags: new Set(), attrs: new Set() };
 		const shadowWork = new Map();
+		const shadowPseudoWork = new Map();
 		const hostEls = new Set();
 		const slottedHosts = new Set();
 		let partsChanged = false;
@@ -1822,7 +1886,29 @@
 				partsChanged = true;
 				continue;
 			}
-			if (item.kind === "pseudo") continue;
+			if (item.kind === "pseudo") {
+				const tree = item.entry.tree;
+				const pkey = item.targetKey?.[1];
+				if (!tree) {
+					if (!pkey) {
+						if (!item.scope) pseudoFullDoc = true;
+						else {
+							const target = item.scope.kind === "scope" ? pseudoScopes : pseudoKeys;
+							for (const k of item.scope.list) {
+								if (k[0] === "root") pseudoDocRoot = true;
+								else addKeyToSet(k, target);
+							}
+						}
+					} else if (pkey[0] === "root") pseudoDocRoot = true;
+					else addKeyToSet(pkey, pseudoKeys);
+				} else {
+					let sw = shadowPseudoWork.get(tree);
+					if (!sw) shadowPseudoWork.set(tree, (sw = { all: false, ids: new Set(), classes: new Set(), tags: new Set(), attrs: new Set() }));
+					if (!pkey) sw.all = true;
+					else addKeyToSet(pkey, sw);
+				}
+				continue;
+			}
 			const tree = item.entry.tree;
 			const key = item.targetKey;
 			if (!tree) {
@@ -1848,22 +1934,27 @@
 			}
 		}
 		if (fullDoc) return false;
-		if (docRoot) {
+		if (pseudoFullDoc) pmemo = new WeakMap();
+		if (docRoot || pseudoDocRoot) {
 			const de = g.document.documentElement;
 			if (de) {
-				memo.delete(de);
-				pmemo.delete(de);
+				if (docRoot) memo.delete(de);
+				if (docRoot || pseudoDocRoot) pmemo.delete(de);
 			}
 		}
 		const hasDocKeys = docKeys.ids.size || docKeys.classes.size || docKeys.tags.size || docKeys.attrs.size;
 		const hasDocScopes = docScopes.ids.size || docScopes.classes.size || docScopes.tags.size || docScopes.attrs.size;
-		if (hasDocKeys || hasDocScopes) {
+		const hasPsKeys = !pseudoFullDoc && (pseudoKeys.ids.size || pseudoKeys.classes.size || pseudoKeys.tags.size || pseudoKeys.attrs.size);
+		const hasPsScopes = !pseudoFullDoc && (pseudoScopes.ids.size || pseudoScopes.classes.size || pseudoScopes.tags.size || pseudoScopes.attrs.size);
+		if (hasDocKeys || hasDocScopes || hasPsKeys || hasPsScopes) {
 			for (const el of D.descendants(g.document)) {
 				if (hasDocScopes && matchesKeySet(el, docScopes)) forgetMemoSubtree(el);
 				else if (hasDocKeys && matchesKeySet(el, docKeys)) {
 					memo.delete(el);
 					pmemo.delete(el);
 				}
+				if (hasPsScopes && matchesKeySet(el, pseudoScopes)) forgetPmemoSubtree(el);
+				else if (hasPsKeys && matchesKeySet(el, pseudoKeys)) pmemo.delete(el);
 			}
 		}
 		for (const [tree, sw] of shadowWork)
@@ -1872,6 +1963,10 @@
 					memo.delete(el);
 					pmemo.delete(el);
 				}
+		if (!pseudoFullDoc)
+			for (const [tree, sw] of shadowPseudoWork)
+				for (const el of D.descendants(tree))
+					if (sw.all || matchesKeySet(el, sw)) pmemo.delete(el);
 		for (const h of hostEls) {
 			memo.delete(h);
 			pmemo.delete(h);
@@ -1891,12 +1986,17 @@
 					}
 		return true;
 	};
+	let hostForgetSeq = 0;
+	const noteHostForget = (x) => {
+		if (x && (x._hostKey !== undefined || x === g.document.documentElement || x === g.document.body || x === D.wimp)) hostForgetSeq++;
+	};
 	const cascade = (ix, el) => {
 		// The hovered element left the document: what lost `:hover` with it
 		// is handed over with the hover changes (below).
 		D.loseHover(ix.hover && !ix.hoverHas ? ix.hoverSubjects : null);
 		const mustReset = !memoIx || memoGen !== D.domGen() || (memoStructGen !== D.structGen() && (ix.hasSiblings || memoIx.hasSiblings)) || (memoIx !== ix && (memoIx.regSig !== ix.regSig || memoIx.tidalRules !== ix.tidalRules || !invalidateRuleDiff(memoIx, ix)));
 		if (mustReset) {
+			hostForgetSeq++;
 			if (L.stat) L.stat(memoIx !== ix ? "recascade: css" : memoGen !== D.domGen() ? "recascade: dom" : "recascade: structure", Date.now());
 			D.cascadeResets = (D.cascadeResets ?? 0) + 1;
 			memo = new WeakMap();
@@ -1916,22 +2016,20 @@
 			memoIx = ix;
 		}
 		if (memoStructGen !== D.structGen()) {
-			// Nodes came and went (or an element's class changed): what was
-			// inserted (it may have moved under other ancestors) is matched
-			// again, and the subtree of each ancestor a `:has(...)` rule may
-			// match. Where a rule reads siblings or position, so is every
-			// child of a reshaped node that a compound next to `+`/`~` or with
-			// a position pseudo-class matches (with `:empty`, the node and its
-			// siblings too), with what is inside it: the result is a whole
-			// restyle's (a plugin's `:nth-child` rule restyled the whole page
-			// on every row a scroll brought in).
 			memoStructGen = D.structGen();
 			const inserted = D.takeInserted();
 			const detached = D.takeDetached();
 			const reshaped = D.takeReshaped();
 			// What this pass forgot whole (with all inside it).
 			const gone = ix.hasSteps.length ? new Set() : undefined;
-			for (const n of inserted) forgetSubtree(n, gone);
+			const forgetWatch = (n, seen) => {
+				noteHostForget(n);
+				memo.delete(n);
+				pmemo.delete(n);
+				seen?.add(n);
+				for (const c of n.childNodes ?? []) if (c instanceof g.Element) forgetWatch(c, seen);
+			};
+			for (const n of inserted) forgetWatch(n, gone);
 			if (ix.structural) {
 				const parents = new Set(reshaped);
 				if (ix.empty) for (const p of reshaped) if (p.parentNode) parents.add(p.parentNode);
@@ -1940,8 +2038,9 @@
 						if (!(c instanceof g.Element)) continue;
 						// Deep subjects come first: the first that matches decides.
 						const s = kindSibling(ix, c);
-						if (s?.deep) forgetSubtree(c, gone);
+						if (s?.deep) forgetWatch(c, gone);
 						else if (s) {
+							noteHostForget(c);
 							memo.delete(c);
 							pmemo.delete(c);
 						}
@@ -1949,20 +2048,13 @@
 			}
 			if (ix.hasSteps.length) {
 				const done = new Set();
-				// An ancestor a `:has` compound may match is matched again only
-				// when what the compound answers for it turned: a song's tags,
-				// a rating, any row a scroll brings in was a whole row matched
-				// again under scroll-to-playing's `[aria-rowindex]:has(a[href*=...])`.
-				// One this pass forgot whole has nothing kept to forget: its
-				// cascade asks again (the ancestors inside a new row were each
-				// asked every `:has` compound).
 				const up = (a) => {
 					for (let x = a; x instanceof g.Element && !done.has(x); x = x.parentElement) {
 						done.add(x);
 						if (gone.has(x)) continue;
 						const answers = answersOf(ix, x);
 						if (!answers || hasAnswers.get(x) === answers) continue;
-						forgetSubtree(x);
+						forgetWatch(x);
 						hasAnswers.set(x, answers);
 					}
 				};
@@ -1975,24 +2067,30 @@
 			// Only inline styles changed: redo those elements.
 			memoStyleGen = D.styleGen();
 			const els = D.takeRestyled();
-			// A selector that reads the style attribute (Lunallena's
-			// `[style="width: 240px;"]`) can match differently on the element
-			// and what is inside it (`[style] > i`), on the siblings after it
-			// (`[style] + i`) and on the ancestors that have it (`:has`): those
-			// are matched again and every other element keeps its cascade
-			// (TIDAL's progress bar rewrites its style every second, a full
-			// recascade of the page each time).
 			if (ix.styleAttr) {
 				const done = new Set();
 				for (const e of els) {
+					noteHostForget(e);
 					forgetSubtree(e);
-					if (ix.styleSiblings) for (let n = e.nextSibling; n; n = n.nextSibling) forgetSubtree(n);
+					if (ix.styleSiblings)
+						for (let n = e.nextSibling; n; n = n.nextSibling) {
+							noteHostForget(n);
+							forgetSubtree(n);
+						}
 					for (let x = ix.hasStyleSteps.length ? e.parentElement : null; x instanceof g.Element && !done.has(x); x = x.parentElement) {
 						done.add(x);
-						if (ix.hasStyleSteps.some((st) => D.sel.matchSteps(x, st, null))) forgetSubtree(x);
+						if (ix.hasStyleSteps.some((st) => D.sel.matchSteps(x, st, null))) {
+							noteHostForget(x);
+							forgetSubtree(x);
+						}
 					}
 				}
-			} else for (const e of els) { memo.delete(e); pmemo.delete(e); }
+			} else
+				for (const e of els) {
+					noteHostForget(e);
+					memo.delete(e);
+					pmemo.delete(e);
+				}
 		}
 		if (memoHoverGen !== D.hoverGen()) {
 			// The pointer moved: what the elements whose `:hover` changed hold,
@@ -2341,6 +2439,46 @@
 		return c ?? "transparent";
 	};
 	const FONT_KEYS = new Set(["font-family", "font-size", "font-weight", "font-style"]);
+	const BOX_SIDES = ["top", "right", "bottom", "left"];
+	const BORDER_SIDE_COLOR_RE = /^border-(top|right|bottom|left)(-color)?$/;
+	const BORDER_SIDE_WIDTH_RE = /^border-(top|right|bottom|left)(-width)?$/;
+	const fastResolve = (raw, vars) => (typeof raw === "string" && !raw.includes("var(") ? raw : resolveVars(raw, vars));
+	const hasKeyPrefix = (map, prefix) => {
+		for (const k of map.keys()) if (k.startsWith(prefix)) return true;
+		return false;
+	};
+	const cssWords = (v) => {
+		const out = [];
+		let depth = 0;
+		let cur = "";
+		for (const ch of String(v).trim()) {
+			if (ch === "(") depth++;
+			if (ch === ")") depth--;
+			if (/\s/.test(ch) && depth === 0) {
+				if (cur) out.push(cur);
+				cur = "";
+			} else cur += ch;
+		}
+		if (cur) out.push(cur);
+		return out;
+	};
+	const isCssColour = (w) => /^(#|rgb|hsl|hwb|lab|lch|oklab|oklch|color|var\()/i.test(w) || (/^[a-z]+$/i.test(w) && !/^(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset|thin|medium|thick)$/i.test(w));
+	const cssWidthOf = (v) => {
+		let w = null;
+		let none = false;
+		let bare = String(v);
+		for (let was = ""; was !== bare; ) {
+			was = bare;
+			bare = bare.replace(/(?<![\w-])(?!calc|min|max|clamp)[a-z-]+\([^()]*\)/gi, " ");
+		}
+		for (const word of bare.trim().split(/\s+/)) {
+			if (/^(none|hidden)$/i.test(word)) none = true;
+			else if (/^(thin|medium|thick)$/i.test(word)) w = { thin: "1px", medium: "3px", thick: "5px" }[word.toLowerCase()];
+			else if (/^-?[\d.]+[a-z%]*$/i.test(word) || /^(calc|min|max|clamp)\(/i.test(word)) w = /^0+(\.0*)?[a-z%]*$/i.test(word) ? "0px" : word;
+		}
+		return none ? "0px" : w;
+	};
+	const cssLined = (v) => /(^|\s)(solid|dashed|dotted|double|groove|ridge|inset|outset)(\s|$)/i.test(v);
 	// Winning declarations -> the overlay's Style (only what the renderer knows).
 	const toStyle = (decls, vars, parentStyle) => {
 		const st = {};
@@ -2358,7 +2496,7 @@
 		};
 		for (const [name, raw] of decls) {
 			if (name.startsWith("--")) continue;
-			const v = resolveVars(raw, vars);
+			const v = fastResolve(raw, vars);
 			if (name === "all") {
 				// `all: initial` (a shadow tree's `:host` reset): the inherited
 				// properties start again from their initial values, as do the
@@ -2367,7 +2505,8 @@
 				const w = v.trim().toLowerCase();
 				if (w === "initial") {
 					const dark = /dark/i.test(String(decls.get("color-scheme") ?? "")) && !/light/i.test(String(decls.get("color-scheme") ?? ""));
-					for (const [k, x] of Object.entries({ ...ALL_INITIAL, color: dark ? "#ffffff" : "#000000" })) if (!decls.has(k)) st[k] = x;
+					for (const k in ALL_INITIAL) if (!decls.has(k)) st[k] = ALL_INITIAL[k];
+					if (!decls.has("color")) st.color = dark ? "#ffffff" : "#000000";
 				} else if (w === "inherit") for (const k of STYLE_FIELDS) if (!decls.has(k) && parentStyle?.[k] !== undefined) st[k] = parentStyle[k];
 				continue;
 			}
@@ -2462,22 +2601,33 @@
 		// the other sides written apart from `margin`: the later of the
 		// shorthand and each side wins, in one `margin` value.
 		if ((decls.has("margin-left") || decls.has("margin-right")) && !decls._partialMargin) {
-			const keys = [...decls.keys()];
-			const short = keys.indexOf("margin");
-			const [t, r = t, b = t, l = r] = (st.margin ?? "0").trim().split(/\s+/);
-			const side = { "margin-top": t, "margin-right": r, "margin-bottom": b, "margin-left": l };
-			for (const k of Object.keys(side)) {
-				if (!decls.has(k) || keys.indexOf(k) < short) continue;
-				const v = resolveVars(decls.get(k), vars).trim();
-				if (v && !/^(initial|unset|revert|revert-layer|inherit)$/i.test(v)) side[k] = v;
+			let idx = 0,
+				short = -1,
+				iTop = -1,
+				iRight = -1,
+				iBottom = -1,
+				iLeft = -1;
+			for (const k of decls.keys()) {
+				if (k === "margin") short = idx;
+				else if (k === "margin-top") iTop = idx;
+				else if (k === "margin-right") iRight = idx;
+				else if (k === "margin-bottom") iBottom = idx;
+				else if (k === "margin-left") iLeft = idx;
+				idx++;
 			}
-			st.margin = Object.values(side).join(" ");
+			const [t, r = t, b = t, l = r] = (st.margin ?? "0").trim().split(/\s+/);
+			const takeSide = (k, pos, cur) => {
+				if (pos < 0 || pos < short) return cur;
+				const v = fastResolve(decls.get(k), vars).trim();
+				return v && !/^(initial|unset|revert|revert-layer|inherit)$/i.test(v) ? v : cur;
+			};
+			st.margin = `${takeSide("margin-top", iTop, t)} ${takeSide("margin-right", iRight, r)} ${takeSide("margin-bottom", iBottom, b)} ${takeSide("margin-left", iLeft, l)}`;
 		}
 		// `outline-style` / `-width` / `-color` written apart (the cotton candy
 		// family's thumbnails) make one `outline` value; the width defaults
 		// to `medium` (3px) and the colour to `currentcolor`.
 		if (decls.has("outline-style") && !decls.has("outline")) {
-			const get = (k) => (decls.has(k) ? resolveVars(decls.get(k), vars).trim() : "");
+			const get = (k) => (decls.has(k) ? fastResolve(decls.get(k), vars).trim() : "");
 			const style = get("outline-style");
 			if (style && !/^(none|hidden)$/i.test(style)) set("outline", `${get("outline-width") || "3px"} ${style} ${get("outline-color") || "currentcolor"}`);
 		}
@@ -2487,10 +2637,17 @@
 		// later than a `border` shorthand written before them; the width
 		// defaults to `medium` (3px) and the colour to the element's `color`.
 		if (decls.has("border-style")) {
-			const keys = [...decls.keys()];
-			const get = (k) => (decls.has(k) ? resolveVars(decls.get(k), vars).trim() : "");
+			let idx = 0,
+				iBorder = -1,
+				iStyle = -1;
+			for (const k of decls.keys()) {
+				if (k === "border") iBorder = idx;
+				else if (k === "border-style") iStyle = idx;
+				idx++;
+			}
+			const get = (k) => (decls.has(k) ? fastResolve(decls.get(k), vars).trim() : "");
 			const style = get("border-style");
-			if (style && keys.indexOf("border-style") > keys.indexOf("border") && !undefinedVar(style)) {
+			if (style && iStyle > iBorder && !undefinedVar(style)) {
 				// One to four sides' styles, top right bottom left.
 				const [t, r = t, b = t, l = r] = style.split(/\s+/);
 				const sides = [t, r, b, l].map((s) => !/^(none|hidden)$/i.test(s));
@@ -2524,38 +2681,30 @@
 		// `border-left: 3px solid transparent`) makes `border-color` the four
 		// sides' colours, top right bottom left, from `border-color` or the
 		// `border` shorthand's colour.
-		const SIDES = ["top", "right", "bottom", "left"];
-		if (SIDES.some((s) => decls.has(`border-${s}-color`) || decls.has(`border-${s}`))) {
-			const words = (v) => {
-				const out = [];
-				let depth = 0;
-				let cur = "";
-				for (const ch of String(v).trim()) {
-					if (ch === "(") depth++;
-					if (ch === ")") depth--;
-					if (/\s/.test(ch) && depth === 0) {
-						if (cur) out.push(cur);
-						cur = "";
-					} else cur += ch;
-				}
-				if (cur) out.push(cur);
-				return out;
-			};
-			const isColour = (w) => /^(#|rgb|hsl|hwb|lab|lch|oklab|oklch|color|var\()/i.test(w) || /^[a-z]+$/i.test(w) && !/^(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset|thin|medium|thick)$/i.test(w);
+		if (
+			decls.has("border-top-color") ||
+			decls.has("border-top") ||
+			decls.has("border-right-color") ||
+			decls.has("border-right") ||
+			decls.has("border-bottom-color") ||
+			decls.has("border-bottom") ||
+			decls.has("border-left-color") ||
+			decls.has("border-left")
+		) {
 			let base = ["currentcolor"];
-			if (st["border-color"]) base = words(st["border-color"]);
-			else if (st.border) base = [words(st.border).find(isColour) ?? "currentcolor"];
+			if (st["border-color"]) base = cssWords(st["border-color"]);
+			else if (st.border) base = [cssWords(st.border).find(isCssColour) ?? "currentcolor"];
 			const [t, r = t, b = t, l = r] = base;
 			const four = [t, r, b, l];
 			// In the order they were written, the later winning.
 			for (const [k, raw] of decls) {
-				const m = /^border-(top|right|bottom|left)(-color)?$/.exec(k);
+				const m = BORDER_SIDE_COLOR_RE.exec(k);
 				if (!m) continue;
-				const v = resolveVars(raw, vars).trim();
-				const i = SIDES.indexOf(m[1]);
+				const v = fastResolve(raw, vars).trim();
+				const i = BOX_SIDES.indexOf(m[1]);
 				if (m[2]) four[i] = v;
 				else {
-					const c = words(v).find(isColour);
+					const c = cssWords(v).find(isCssColour);
 					if (c) four[i] = c;
 				}
 			}
@@ -2565,51 +2714,46 @@
 		// `border-width` the four sides' widths, top right bottom left, in
 		// the order the declarations were written: a CSS triangle (a box with
 		// no size and `border: 10px solid transparent; border-bottom: 0`).
-		const widthOf = (v) => {
-			let w = null;
-			let none = false;
-			// A colour's numbers (`rgb(255 255 255 / 10%)`) are not a width.
-			let bare = String(v);
-			for (let was = ""; was !== bare; ) {
-				was = bare;
-				bare = bare.replace(/(?<![\w-])(?!calc|min|max|clamp)[a-z-]+\([^()]*\)/gi, " ");
-			}
-			for (const word of bare.trim().split(/\s+/)) {
-				if (/^(none|hidden)$/i.test(word)) none = true;
-				else if (/^(thin|medium|thick)$/i.test(word)) w = { thin: "1px", medium: "3px", thick: "5px" }[word.toLowerCase()];
-				else if (/^-?[\d.]+[a-z%]*$/i.test(word) || /^(calc|min|max|clamp)\(/i.test(word)) w = /^0+(\.0*)?[a-z%]*$/i.test(word) ? "0px" : word;
-			}
-			return none ? "0px" : w;
-		};
 		// A side's shorthand with no border of the box's own (`border-right:
 		// 1px solid ...` alone, or after `border: none`) is the box's border,
 		// on that side: its width, style and colour, the other sides none.
-		const lined = (v) => /(^|\s)(solid|dashed|dotted|double|groove|ridge|inset|outset)(\s|$)/i.test(v);
-		const noBox = !st.border || widthOf(st.border) === "0px";
-		const lineSide = noBox && SIDES.find((s) => {
-			const v = decls.has(`border-${s}`) ? resolveVars(decls.get(`border-${s}`), vars) : "";
-			return lined(v) && widthOf(v) !== "0px";
-		});
+		const noBox = !st.border || cssWidthOf(st.border) === "0px";
+		const lineSide =
+			noBox &&
+			BOX_SIDES.find((s) => {
+				const v = decls.has(`border-${s}`) ? fastResolve(decls.get(`border-${s}`), vars) : "";
+				return cssLined(v) && cssWidthOf(v) !== "0px";
+			});
 		if (lineSide) {
-			const v = resolveVars(decls.get(`border-${lineSide}`), vars).trim();
-			const colour = String(st["border-color"]).split(/\s+(?![^(]*\))/)[SIDES.indexOf(lineSide)];
-			st.border = `${widthOf(v) ?? "3px"} solid ${colour}`;
+			const v = fastResolve(decls.get(`border-${lineSide}`), vars).trim();
+			const colour = String(st["border-color"]).split(/\s+(?![^(]*\))/)[BOX_SIDES.indexOf(lineSide)];
+			st.border = `${cssWidthOf(v) ?? "3px"} solid ${colour}`;
 		}
-		if (st.border && [...decls.keys()].some((k) => k === "border-width" || /^border-(top|right|bottom|left)(-width)?$/.test(k))) {
-			const four = Array(4).fill(lineSide ? "0px" : (widthOf(st.border) ?? "3px"));
+		let hasBw = false;
+		if (st.border) {
+			if (decls.has("border-width")) hasBw = true;
+			else
+				for (const k of decls.keys())
+					if (BORDER_SIDE_WIDTH_RE.test(k)) {
+						hasBw = true;
+						break;
+					}
+		}
+		if (hasBw) {
+			const four = Array(4).fill(lineSide ? "0px" : (cssWidthOf(st.border) ?? "3px"));
 			for (const [k, raw] of decls) {
-				const v = resolveVars(raw, vars);
-				if (k === "border") four.fill(lineSide ? "0px" : (widthOf(v) ?? "3px"));
+				const v = fastResolve(raw, vars);
+				if (k === "border") four.fill(lineSide ? "0px" : (cssWidthOf(v) ?? "3px"));
 				else if (k === "border-width") {
 					const p = v.trim().split(/\s+/);
 					const [t, r = t, b = t, l = r] = p;
 					four.splice(0, 4, t, r, b, l);
 				} else {
-					const m = /^border-(top|right|bottom|left)(-width)?$/.exec(k);
+					const m = BORDER_SIDE_WIDTH_RE.exec(k);
 					if (!m) continue;
-					const w = widthOf(v);
-					if (w !== null) four[SIDES.indexOf(m[1])] = w;
-					else if (!m[2]) four[SIDES.indexOf(m[1])] = "3px";
+					const w = cssWidthOf(v);
+					if (w !== null) four[BOX_SIDES.indexOf(m[1])] = w;
+					else if (!m[2]) four[BOX_SIDES.indexOf(m[1])] = "3px";
 				}
 			}
 			if (four.some((w) => w !== four[0])) st["border-width"] = four.join(" ");
@@ -2623,15 +2767,15 @@
 		delete st["-rotate"];
 		delete st["-scale"];
 		if (parts.length) st.transform = [...parts, st.transform && !/^none$/i.test(st.transform) ? st.transform : ""].join(" ").trim();
-		if ([...decls.keys()].some((k) => k.startsWith("transition"))) {
+		if (hasKeyPrefix(decls, "transition")) {
 			const m = new Map();
-			for (const [k, raw] of decls) if (k.startsWith("transition")) m.set(k, resolveVars(raw, vars));
+			for (const [k, raw] of decls) if (k.startsWith("transition")) m.set(k, fastResolve(raw, vars));
 			const t = transition(m);
 			if (t) st.transition = t;
 		}
-		if ([...decls.keys()].some((k) => k.startsWith("animation"))) {
+		if (hasKeyPrefix(decls, "animation")) {
 			const m = new Map();
-			for (const [k, raw] of decls) if (k.startsWith("animation")) m.set(k, resolveVars(raw, vars));
+			for (const [k, raw] of decls) if (k.startsWith("animation")) m.set(k, fastResolve(raw, vars));
 			const a = animation(m);
 			if (a) st.animation = a;
 		}
@@ -2673,11 +2817,11 @@
 		if (!PSEUDO || el._hostKey === undefined) return false;
 		const tag = el.localName;
 		const at = (n) => el._attrs?.get(n) ?? "";
-		const cls = at("class").split(/\s+/).filter(Boolean);
+		const cls = D.elClassList(el);
 		const names = [];
 		if (at("id")) names.push(`${tag}#${at("id")}`);
 		if (at("data-test")) names.push(`${tag}@${at("data-test")}`);
-		for (const c of cls) names.push(`${tag}.${c}`);
+		for (let i = 0; i < cls.length; i++) names.push(`${tag}.${cls[i]}`);
 		names.push(tag);
 		let none = false;
 		for (const n of names) {
@@ -2717,7 +2861,7 @@
 					vars.set(k, v);
 				}
 			// The words it draws (Tidal TUI's `content: "Tabs"` box labels).
-			const words = hasContent(decls) ? contentText(resolveVars(decls.get("content"), vars)) : "";
+			const words = hasContent(decls) ? contentText(fastResolve(decls.get("content"), vars)) : "";
 			const st = toStyle(decls, vars, el._cc?.inh ?? null) ?? (words.trim() ? {} : null);
 			if (!st) continue;
 			if (words.trim()) st.content = words;
@@ -2793,7 +2937,7 @@
 				}
 			const st = toStyle(decls, vars, el._cc?.inh ?? null) ?? {};
 			if (/^none$/i.test(String(st.display ?? "").trim())) continue;
-			(o ??= {})[kind] = { style: st, text: contentText(resolveVars(decls.get("content"), vars)) };
+			(o ??= {})[kind] = { style: st, text: contentText(fastResolve(decls.get("content"), vars)) };
 		}
 		return o;
 	};
@@ -2897,6 +3041,7 @@
 				delete inh[prop];
 			}
 		}
+		if (cc !== undefined && el._hostKey === undefined) D.bumpInjVer?.(el);
 		return (el._cc = { decls, vars, parent: parentStyle, cls: el._attrs?.get("class"), myVars, st, inh });
 	};
 	// The last `compute`'s index and what `restyle` keeps up to date in it.
@@ -2939,52 +3084,191 @@
 		const t0 = L.stat ? Date.now() : 0;
 		const ix = buildIndex();
 		if (L.stat) L.stat("css: index", t0);
-		const styles = new Map();
 		const roots = ROOTS();
+		const isRootEl = (el) => el === roots[0] || el === roots[1] || el === roots[2];
+		const html = g.document.documentElement;
+		const beforeForget = hostForgetSeq;
+		if (html) cascade(ix, html);
+		const framesWith = (frames, vars) =>
+			frames.map(([off, decls]) => {
+				const frame = toStyle(decls, vars, null) ?? {};
+				// `--rotate: 360deg`: a custom property an animation moves.
+				for (const [k, v] of decls) if (k.startsWith("--")) (frame.custom ??= {})[k] = String(v).trim();
+				// A frame of the `scale` property (folded into `transform`
+				// above) scales on top of the box's own `transform`, where
+				// a `transform` frame takes its place: kept apart.
+				if (decls.has("scale")) (frame.custom ??= {}).scale = fastResolve(String(decls.get("scale")), vars).trim();
+				// A keyframe's own easing, for the interval after it.
+				if (decls.has("animation-timing-function")) (frame.custom ??= {})["animation-timing-function"] = timingWord(fastResolve(decls.get("animation-timing-function"), vars));
+				return [off, frame];
+			});
+		const hasGoneAncestor = (el, styles) => {
+			for (let p = el; p instanceof g.Element; p = D.flatParent(p)) {
+				const d = styles.get(p)?.display;
+				if (d && /^none$/i.test(String(d).trim())) return true;
+			}
+			return false;
+		};
+		const ownPseudo = ix.pseudo.before.size > 0 || ix.pseudo.after.size > 0;
+		if (
+			computed &&
+			computed.ix === ix &&
+			computed.hostMutGen === D.hostMutGen() &&
+			beforeForget === hostForgetSeq &&
+			hostForgetSeq === computed.hostForgetSeq &&
+			memoGen === D.domGen() &&
+			memoHoverGen === D.hoverGen() &&
+			!L.page
+		) {
+			const injStyles = new Map();
+			const injBoxes = new Map();
+			const injAnim = [];
+			const walkInjSubtree = (el, vars, parentStyle) => {
+				if (L.stat) L.stat("css: visit", Date.now());
+				const decls = cascade(ix, el);
+				const { myVars, st, inh } = resolved(el, decls, vars, parentStyle);
+				if (st) {
+					injStyles.set(el, st);
+					if (ix.keyframes.size && st.animation) injAnim.push([el, st, (n) => injStyles.set(el, n)]);
+				}
+				if (ownPseudo && el._hostKey === undefined && !isRootEl(el)) {
+					const hit = pmemo.get(el);
+					let o;
+					if (hit && hit.cc === el._cc) o = hit.o;
+					else {
+						o = ownPseudoOf(ix, el);
+						if (hit && hit.o !== o) D.bumpInjVer?.(el);
+						pmemo.set(el, { cc: el._cc, o });
+					}
+					if (o) {
+						injBoxes.set(el, o);
+						if (ix.keyframes.size)
+							for (const kind of ["before", "after"])
+								if (o[kind]?.style?.animation) injAnim.push([el, o[kind].style, (n) => injBoxes.set(el, { ...injBoxes.get(el), [kind]: { ...injBoxes.get(el)[kind], style: n } })]);
+					}
+				}
+				for (const c of D.flatKids(el)) if (c instanceof g.Element && c.localName !== "head" && c.localName !== "style" && c.localName !== "script") walkInjSubtree(c, myVars, inh);
+			};
+			const walkInj = (el, vars, parentStyle) => {
+				if (el._hostKey === undefined && !isRootEl(el)) {
+					walkInjSubtree(el, vars, parentStyle);
+					return;
+				}
+				const cc = el._cc;
+				const myVars = cc ? cc.myVars : vars;
+				const inh = cc ? cc.inh : parentStyle;
+				for (const c of D.flatKids(el)) {
+					if (!(c instanceof g.Element) || c.localName === "head" || c.localName === "style" || c.localName === "script") continue;
+					if (c._hostKey === undefined && !isRootEl(c)) walkInjSubtree(c, myVars, inh);
+					else if (c._injCount > 0) walkInj(c, myVars, inh);
+				}
+			};
+			if (html && html._injCount > 0) walkInj(html, NO_VARS, null);
+			let keyframes = computed.hostKeyframes;
+			if (injAnim.length) {
+				const kfCache = rootMemo.keyframes;
+				const rv = computed.rootVars;
+				for (const [el, st, setStyle] of injAnim) {
+					const list = splitTop(st.animation);
+					let renamed = false;
+					for (let i = 0; i < list.length; i++) {
+						const words = list[i].trim().split(" ");
+						const name = words[0];
+						const frames = ix.keyframes.get(name);
+						if (!frames) continue;
+						const own = el._cc?.myVars;
+						let key = "";
+						if (own && own !== rv)
+							for (const v of keyframeVars(frames)) {
+								const x = own.get(v);
+								if (x !== rv.get(v)) key += `${v}=${x ?? ""};`;
+							}
+						if (key) {
+							const special = `${name}~${hashString(key)}`;
+							if (!keyframes[special]) {
+								if (keyframes === computed.hostKeyframes) keyframes = { ...keyframes };
+								keyframes[special] = framesWith(frames, own);
+							}
+							words[0] = special;
+							list[i] = words.join(" ");
+							renamed = true;
+							continue;
+						}
+						if (keyframes[name]) continue;
+						if (keyframes === computed.hostKeyframes) keyframes = { ...keyframes };
+						const cached = kfCache.get(name);
+						if (cached && cached.frames === frames) {
+							keyframes[name] = cached.out;
+							continue;
+						}
+						keyframes[name] = framesWith(frames, rv);
+						kfCache.set(name, { frames, out: keyframes[name] });
+					}
+					if (renamed) setStyle({ ...st, animation: list.join(",") });
+				}
+			}
+			const hostStyles = computed.hostStyles;
+			const styles = {
+				get: (el) => (el._hostKey === undefined ? injStyles.get(el) ?? hostStyles.get(el) : hostStyles.get(el) ?? injStyles.get(el)),
+				set: (el, v) => (el._hostKey === undefined && !isRootEl(el) ? injStyles.set(el, v) : hostStyles.set(el, v)),
+				delete: (el) => injStyles.delete(el) || hostStyles.delete(el),
+				has: (el) => injStyles.has(el) || hostStyles.has(el),
+			};
+			const nextAnimated = new Set(computed.hostAnimatedEls);
+			for (const [el, st] of injStyles) if (st.animation && !hasGoneAncestor(el, styles)) nextAnimated.add(el);
+			animatedEls = nextAnimated;
+			animCheckedAt = D.genSum();
+			L.css._animOn = animatedEls.size > 0;
+			L.css._animAt = animCheckedAt;
+			computed.styles = styles;
+			computed.injStyles = injStyles;
+			computed.boxes = injBoxes;
+			return { ix, styles, vars: computed.hostVars, page: computed.hostPage, wimpFill: computed.wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo: computed.hostPseudo, boxes: injBoxes, selectable: computed.hostSelectable, fastInj: true };
+		}
+		const hostStyles = new Map();
+		const injStyles = new Map();
+		const styles = {
+			get: (el) => (el._hostKey === undefined ? injStyles.get(el) ?? hostStyles.get(el) : hostStyles.get(el) ?? injStyles.get(el)),
+			set: (el, v) => (el._hostKey === undefined && !isRootEl(el) ? injStyles.set(el, v) : hostStyles.set(el, v)),
+			delete: (el) => injStyles.delete(el) || hostStyles.delete(el),
+			has: (el) => injStyles.has(el) || hostStyles.has(el),
+		};
 		const rootVars = new Map();
 		const page = {};
-		// `#wimp`'s own background: unlike `html`'s and `body`'s (the
-		// canvas), it paints over elements behind the page (negative
-		// `z-index`), so it is kept apart from `page` as well.
 		let wimpFill;
-		// Plugin elements' own `::before` / `::after` boxes.
 		const boxes = new Map();
-		// Anchors whose own rules set `--img: none` (Tidal TUI's
-		// `[class*="dataContainer"] { --img: none }`): TIDAL's `::before`
-		// paints the header art from that variable, so the art goes.
 		const imgNone = [];
-		const ownPseudo = ix.pseudo.before.size > 0 || ix.pseudo.after.size > 0;
 		const walk = (el, vars, parentStyle) => {
 			if (L.stat) L.stat("css: visit", Date.now());
 			const decls = cascade(ix, el);
 			const { myVars, st, inh } = resolved(el, decls, vars, parentStyle);
-			if (st) styles.set(el, st);
+			const isRoot = isRootEl(el);
+			if (st) {
+				if (el._hostKey === undefined && !isRoot) injStyles.set(el, st);
+				else hostStyles.set(el, st);
+			}
 			if (decls && el._hostKey !== undefined && /^none$/i.test(String(decls.get("--img") ?? "").trim())) imgNone.push(el);
-			if (ownPseudo && el._hostKey === undefined && !roots.includes(el)) {
+			if (ownPseudo && el._hostKey === undefined && !isRoot) {
 				const hit = pmemo.get(el);
 				let o;
-				if (hit && hit.cc === el._cc && hit.psSig === ix.pseudoSig) o = hit.o;
+				if (hit && hit.cc === el._cc) o = hit.o;
 				else {
 					o = ownPseudoOf(ix, el);
-					pmemo.set(el, { cc: el._cc, psSig: ix.pseudoSig, o });
+					if (hit && hit.o !== o) D.bumpInjVer?.(el);
+					pmemo.set(el, { cc: el._cc, o });
 				}
 				if (o) boxes.set(el, o);
 			}
-			if (roots.includes(el)) {
+			if (isRoot) {
 				if (decls) for (const [k, v] of decls) if (k.startsWith("--")) rootVars.set(k, v);
 				if (st) Object.assign(page, st);
 				if (el === D.wimp) wimpFill = st?.["background-color"];
 			}
 			for (const c of D.flatKids(el)) if (c instanceof g.Element && c.localName !== "head" && c.localName !== "style" && c.localName !== "script") walk(c, myVars, inh);
 		};
-		const html = g.document.documentElement;
 		const t1 = L.stat ? Date.now() : 0;
 		if (html) walk(html, NO_VARS, null);
 		if (L.stat) L.stat("css: walk", t1);
-		// The anchors' `::before` / `::after` boxes, with their element's
-		// variables (only anchors: plugin elements draw their own layers).
-		// An anchor whose cascade and variables are as they were keeps the
-		// boxes it had (the page's clock rewrites the tree every second).
 		const pseudo = new Map();
 		if (D.hosts && (ix.pseudo.before.size || ix.pseudo.after.size || ix.pseudo.selection.size)) {
 			const t2 = L.stat ? Date.now() : 0;
@@ -2992,10 +3276,10 @@
 				if (!el.isConnected) continue;
 				const hit = pmemo.get(el);
 				let o;
-				if (hit && hit.cc === el._cc && hit.psSig === ix.pseudoSig) o = hit.o;
+				if (hit && hit.cc === el._cc) o = hit.o;
 				else {
 					o = pseudoOf(ix, el);
-					pmemo.set(el, { cc: el._cc, psSig: ix.pseudoSig, o });
+					pmemo.set(el, { cc: el._cc, o });
 				}
 				if (o) pseudo.set(el, o);
 			}
@@ -3006,8 +3290,6 @@
 			if (o.before?.["background-image"] !== undefined) continue;
 			pseudo.set(el, { ...o, before: { ...(o.before ?? {}), "background-image": "none" } });
 		}
-		// The root variables, resolved: the same ones as last time give the
-		// same answer (a theme like Cotton Candy declares hundreds).
 		const t3 = L.stat ? Date.now() : 0;
 		let vars;
 		const last = rootMemo;
@@ -3017,7 +3299,7 @@
 		else {
 			D.rootResolves = (D.rootResolves ?? 0) + 1;
 			vars = {};
-			for (const [k, v] of rootVars) vars[k] = resolveVars(v, rootVars).trim();
+			for (const [k, v] of rootVars) vars[k] = fastResolve(v, rootVars).trim();
 			// `@property` initial values, under a key no custom property can
 			// have: the painter's `var()` falls back to them (see
 			// `plugin_slots::css::resolve_vars`).
@@ -3030,24 +3312,12 @@
 		const t4 = L.stat ? Date.now() : 0;
 		const keyframes = {};
 		const kfCache = rootMemo.keyframes;
-		const framesWith = (frames, vars) =>
-			frames.map(([off, decls]) => {
-				const frame = toStyle(decls, vars, null) ?? {};
-				// `--rotate: 360deg`: a custom property an animation moves.
-				for (const [k, v] of decls) if (k.startsWith("--")) (frame.custom ??= {})[k] = String(v).trim();
-				// A frame of the `scale` property (folded into `transform`
-				// above) scales on top of the box's own `transform`, where
-				// a `transform` frame takes its place: kept apart.
-				if (decls.has("scale")) (frame.custom ??= {}).scale = resolveVars(String(decls.get("scale")), vars).trim();
-				// A keyframe's own easing, for the interval after it.
-				if (decls.has("animation-timing-function")) (frame.custom ??= {})["animation-timing-function"] = timingWord(resolveVars(decls.get("animation-timing-function"), vars));
-				return [off, frame];
-			});
 		// What animates: the elements, and their own `::before` /
 		// `::after` boxes (each set back where it came from when renamed).
 		const animated = [];
 		if (ix.keyframes.size) {
-			for (const [el, st] of styles) if (st.animation) animated.push([el, st, (n) => styles.set(el, n)]);
+			for (const [el, st] of hostStyles) if (st.animation) animated.push([el, st, (n) => hostStyles.set(el, n)]);
+			for (const [el, st] of injStyles) if (st.animation) animated.push([el, st, (n) => injStyles.set(el, n)]);
 			for (const [el, o] of boxes)
 				for (const kind of ["before", "after"])
 					if (o[kind]?.style?.animation) animated.push([el, o[kind].style, (n) => boxes.set(el, { ...boxes.get(el), [kind]: { ...boxes.get(el)[kind], style: n } })]);
@@ -3061,10 +3331,6 @@
 					const name = words[0];
 					const frames = ix.keyframes.get(name);
 					if (!frames) continue;
-					// Keyframes read variables against the element they
-					// animate (`translate: 0 var(--delta)` with the delta set
-					// on each element): an element whose own values differ
-					// from the root's gets keyframes of its own.
 					const own = el._cc?.myVars;
 					let key = "";
 					if (own && own !== rootVars)
@@ -3092,13 +3358,8 @@
 				if (renamed) setStyle({ ...st, animation: list.join(",") });
 			}
 		if (L.stat) L.stat("css: keyframes", t4);
-		// The hosts whose text can be selected: the nearest `user-select`
-		// up the tree says so (`auto` looks further up), as a browser has it.
 		const selectable = new Set();
 		if (D.hosts && ix.userSelect) {
-			// What each element up the tree says, worked out once: every host
-			// walked its own chain to the top (the whole page's chains with
-			// a plugin's `user-select` rule, a tenth of an overlay build).
 			const said = new Map();
 			const saysSelectable = (n) => {
 				if (!(n instanceof g.Element)) return false;
@@ -3113,21 +3374,20 @@
 			};
 			for (const el of D.hosts.values()) if (el.isConnected && saysSelectable(el)) selectable.add(el);
 		}
-		computed = { ix, styles, boxes };
+		const hostAnimatedEls = new Set();
 		const nextAnimated = new Set();
-		const hasGoneAncestor = (el) => {
-			for (let p = el; p instanceof g.Element; p = D.flatParent(p)) {
-				const d = styles.get(p)?.display;
-				if (d && /^none$/i.test(String(d).trim())) return true;
+		for (const [el, st] of hostStyles)
+			if (st.animation && !hasGoneAncestor(el, styles)) {
+				hostAnimatedEls.add(el);
+				nextAnimated.add(el);
 			}
-			return false;
-		};
-		for (const [el, st] of styles) if (st.animation && !hasGoneAncestor(el)) nextAnimated.add(el);
+		for (const [el, st] of injStyles) if (st.animation && !hasGoneAncestor(el, styles)) nextAnimated.add(el);
+		computed = { ix, styles, hostStyles, injStyles, boxes, hostMutGen: D.hostMutGen(), hostForgetSeq, rootVars, hostVars: vars, hostPage: page, wimpFill, hostKeyframes: { ...keyframes }, hostPseudo: pseudo, hostSelectable: selectable, hostAnimatedEls };
 		animatedEls = nextAnimated;
 		animCheckedAt = D.genSum();
 		L.css._animOn = animatedEls.size > 0;
 		L.css._animAt = animCheckedAt;
-		return { styles, vars, page, wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo, boxes, selectable };
+		return { ix, styles, vars, page, wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo, boxes, selectable, fastInj: false };
 	};
 	// For the tests that count what a build works out again.
 	D.computeOverlayStyles = compute;
@@ -3399,9 +3659,9 @@
 		};
 		if (tag in TAG_LOOK) put(TAG_LOOK[tag]);
 		if (utility) put(UTILITY_BUTTON);
-		const list = cls.split(/\s+/);
-		for (const c of list) {
-			if (!c) continue;
+		const list = D.elClassList(el);
+		for (let i = 0; i < list.length; i++) {
+			const c = list[i];
 			const look = TIDAL_LOOK.get(c) ?? TIDAL_LOOK.get(/^(_[A-Za-z0-9]+_)[0-9a-z]{5,8}(?:_\d+)?$/.exec(c)?.[1] ?? "");
 			if (look) put(look);
 		}
@@ -3435,7 +3695,7 @@
 				}
 			for (const [k, v] of d) {
 				if (k.startsWith("--")) continue;
-				const r = resolveVars(v, vars);
+				const r = fastResolve(v, vars);
 				// `revert` (TIDAL's own value, which Tidalfast draws) keeps
 				// what the element inherits or TIDAL's look gives it.
 				if (r !== "inherit" && !/^\s*revert(-layer)?\s*$/i.test(r)) props.set(k, r);
@@ -3455,7 +3715,7 @@
 	const styleNow = (el) => {
 		const ix = buildIndex();
 		const own = cascade(ix, el);
-		if (!own || ![...own.keys()].some((k) => k.startsWith("transition"))) return null;
+		if (!own || !hasKeyPrefix(own, "transition")) return null;
 		const chain = [];
 		for (let n = el; n instanceof g.Element; n = D.flatParent(n)) chain.unshift(n);
 		let vars = NO_VARS;
@@ -3844,7 +4104,7 @@
 			if (dp && /^none$/i.test(String(dp).trim())) return false;
 		}
 		const decls = cascade(ix, el);
-		if (!decls || ![...decls.keys()].some((k) => k.startsWith("animation"))) return false;
+		if (!decls || !hasKeyPrefix(decls, "animation")) return false;
 		const m = new Map();
 		let needVars = false;
 		for (const [k, raw] of decls)

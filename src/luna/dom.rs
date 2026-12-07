@@ -103,35 +103,47 @@ impl HostTree {
     /// page came whole in every tree, a tree a frame while a list scrolls,
     /// and reading it was most of a reconcile.
     pub fn wire<'a>(&'a self, last: Option<&HostTree>) -> WireTree<'a> {
-        let before: std::collections::HashMap<&str, &HostNode> =
-            last.map_or_else(Default::default, |t| {
-                let mut m = std::collections::HashMap::with_capacity(t.nodes.len());
-                for n in &t.nodes {
-                    m.entry(n.key.as_str()).or_insert(n);
-                }
-                m
-            });
-        let nodes = self
-            .nodes
-            .iter()
-            .map(|n| match before.get(n.key.as_str()) {
-                Some(o)
-                    if o.parent == n.parent
-                        && o.tag == n.tag
-                        && o.attrs == n.attrs
-                        && o.text == n.text
-                        && o.value == n.value =>
-                {
-                    WireNode::Same {
-                        key: &n.key,
-                        same: 1,
-                        rect: n.rect,
-                        scroll: n.scroll,
+        let same_fields = |o: &HostNode, n: &HostNode| {
+            o.parent == n.parent
+                && o.tag == n.tag
+                && o.attrs == n.attrs
+                && o.text == n.text
+                && o.value == n.value
+        };
+        let nodes = if let Some(prev) = last {
+            let mut before: Option<std::collections::HashMap<&str, &HostNode>> = None;
+            self.nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    let prev_node = match prev.nodes.get(i) {
+                        Some(o) if o.key == n.key => Some(o),
+                        _ => {
+                            let map = before.get_or_insert_with(|| {
+                                let mut m =
+                                    std::collections::HashMap::with_capacity(prev.nodes.len());
+                                for p in &prev.nodes {
+                                    m.entry(p.key.as_str()).or_insert(p);
+                                }
+                                m
+                            });
+                            map.get(n.key.as_str()).copied()
+                        }
+                    };
+                    match prev_node {
+                        Some(o) if same_fields(o, n) => WireNode::Same {
+                            key: &n.key,
+                            same: 1,
+                            rect: n.rect,
+                            scroll: n.scroll,
+                        },
+                        _ => WireNode::Full(n),
                     }
-                }
-                _ => WireNode::Full(n),
-            })
-            .collect();
+                })
+                .collect()
+        } else {
+            self.nodes.iter().map(WireNode::Full).collect()
+        };
         WireTree {
             nodes,
             viewport: self.viewport,

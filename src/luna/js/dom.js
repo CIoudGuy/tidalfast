@@ -45,9 +45,26 @@
 	// What has to go out next is more than `stylePatch` below: the whole
 	// overlay is built.
 	let wholeDue = true;
+	let hostMutGen = 1;
+	D.hostMutGen = () => hostMutGen;
+	const bumpHost = () => {
+		hostMutGen++;
+	};
+	let lsVer = 1;
+	let mediaVer = 1;
+	const vnodeJson = new WeakMap();
+	const parentUp = (p) => p?.parentNode ?? (p instanceof ShadowRoot ? p.host : null);
+	const bumpInjVer = (el) => {
+		for (let p = el; p; p = parentUp(p)) {
+			p._injTreeVer = (p._injTreeVer ?? 0) + 1;
+			if (!L.page && (p._hostKey !== undefined || p === wimp || p === body || p === html)) break;
+		}
+	};
+	D.bumpInjVer = bumpInjVer;
 	const markDirty = () => {
 		// TIDALFAST_LUNA_STATS: who makes every cascade start over.
 		if (L.stat) L.stat(`restyle by ${L.pluginFromStack?.() ?? "host"}`, Date.now());
+		hostMutGen++;
 		domGen++;
 		treeVer++;
 		frameWork++;
@@ -90,7 +107,10 @@
 	// reads whether an image has loaded, so every cascade stays. Each cover
 	// of a page was a whole-page restyle as it came in, the page's first
 	// one under a large theme again and again.
-	D.loadedDirty = () => contentDirty();
+	D.loadedDirty = () => {
+		mediaVer++;
+		contentDirty();
+	};
 	// A plugin's own element whose inline style changed (a sprite's frame, an
 	// animation loop moving it) changes that element and what inherits from
 	// it, nothing else of the 350 kB overlay: the styles go out alone
@@ -101,7 +121,12 @@
 		restyled.add(el);
 		styleGen++;
 		noteLayout(el);
-		if (L.page || el._hostKey !== undefined || el === html || el === body || el === wimp) return contentDirty();
+		if (el._hostKey === undefined) bumpInjVer(el);
+		else bumpHost();
+		if (L.page || el._hostKey !== undefined || el === html || el === body || el === wimp) {
+			if (el === html || el === body || el === wimp) bumpHost();
+			return contentDirty();
+		}
 		stylePatch.add(el);
 		flushDue();
 	};
@@ -156,6 +181,7 @@
 		wantRects.add(el);
 		askedRects = true;
 		layoutDirty = true;
+		bumpHost();
 		contentDirty();
 	};
 	const SKIP = new Set(["style", "script", "link", "meta", "template", "head", "title", "noscript"]);
@@ -203,7 +229,10 @@
 			if (budget-- <= 0) return;
 			if (el._vid === undefined || !shownBefore.has(el._vid)) {
 				const st = L.css.styleNow(el);
-				if (st) el._before = st;
+				if (st) {
+					el._before = st;
+					if (el._hostKey === undefined) bumpInjVer(el);
+				}
 			}
 			for (const c of el.childNodes) if (c instanceof Element) walk(c);
 		};
@@ -239,9 +268,14 @@
 			if (L.stat) L.stat(`restyle for [${name}] on ${el?.localName}`, Date.now());
 			L.css?.sheetAttrChanged?.(el, name);
 			cssChanged();
-		} else if (!MATCH_ATTRS.has(name) && !L.css?.attrMatters(name)) markContentDirty();
-		else if (el && !SHEET_TAGS.has(el.localName) && L.css) {
+		} else if (!MATCH_ATTRS.has(name) && !L.css?.attrMatters(name)) {
+			if (el._hostKey === undefined) bumpInjVer(el);
+			else if (!reconciling) bumpHost();
+			markContentDirty();
+		} else if (el && !SHEET_TAGS.has(el.localName) && L.css) {
 			noteLayout(el);
+			if (el._hostKey === undefined) bumpInjVer(el);
+			else if (!reconciling) bumpHost();
 			markMatchDirty(el);
 		} else {
 			noteLayout(el);
@@ -336,6 +370,7 @@
 		add(was, overNow);
 		add(now, overWas);
 		hoverGen++;
+		bumpHost();
 		contentDirty();
 	};
 	// The hovered element taken out of the document (the row under the
@@ -359,6 +394,7 @@
 		if (!subjects) return;
 		for (const x of lost) if (subjects.some((c) => compoundTest(x, c, null))) hoverTops.add(x);
 		hoverGen++;
+		bumpHost();
 	};
 	D.hoverGen = () => hoverGen;
 	// Moves when any of the five generations does (each only grows).
@@ -377,6 +413,7 @@
 	const cssChanged = () => {
 		if (L.stat) L.stat("restyle for a style sheet", Date.now());
 		cssVersion++;
+		bumpHost();
 		contentDirty();
 	};
 	D.cssChanged = cssChanged;
@@ -532,7 +569,11 @@
 			return dispatch(this, ev);
 		}
 	}
-	const listensChanged = () => contentDirty();
+	const listensChanged = () => {
+		lsVer++;
+		bumpHost();
+		contentDirty();
+	};
 	const winTarget = new Target();
 	// A node a slot shows goes on to the slot (then its tree, then the host).
 	const parentForEvents = (n) => (n.parentNode?._shadow ? (assignedSlotOf(n) ?? n.parentNode) : n.parentNode) ?? (n === g.document ? winTarget : n instanceof ShadowRoot ? n.host : null);
@@ -907,6 +948,12 @@
 			const at = i < 0 ? this.childNodes.length : i;
 			this.childNodes.splice(at, 0, c);
 			c.parentNode = this;
+			if (!(this instanceof Element && (SKIP.has(this.localName) || this._sprite))) {
+				const w = (c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text && !(this._hostKey !== undefined && c === this._hostText && !this._textTouched) ? 1 : 0) + (c._injCount ?? 0);
+				if (w) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + w;
+			}
+			if (!reconciling && (c._hostKey !== undefined || (c instanceof Text && this._hostKey !== undefined && this._textTouched))) bumpHost();
+			else if (c._hostKey === undefined) bumpInjVer(this);
 			if (c._hostKey !== undefined && !reconciling) {
 				c._pluginRemoved = false;
 				if (this !== c._hostParent) c._pluginMoved = true;
@@ -926,8 +973,14 @@
 			const prev = this.childNodes[i - 1] ?? null;
 			const next = this.childNodes[i + 1] ?? null;
 			unhover(c);
+			if (!(this instanceof Element && (SKIP.has(this.localName) || this._sprite))) {
+				const w = (c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text && !(this._hostKey !== undefined && c === this._hostText && !this._textTouched) ? 1 : 0) + (c._injCount ?? 0);
+				if (w) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) - w;
+			}
 			this.childNodes.splice(i, 1);
 			c.parentNode = null;
+			if (!reconciling && (c._hostKey !== undefined || (c instanceof Text && this._hostKey !== undefined && this._textTouched))) bumpHost();
+			else if (c._hostKey === undefined) bumpInjVer(this);
 			if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
 			if (c === this._hostText && !reconciling) this._textTouched = true;
 			record("childList", this, { removedNodes: [c], previousSibling: prev, nextSibling: next });
@@ -994,7 +1047,10 @@
 			const only = this.childNodes;
 			if (!(isStyleish(this) && this._sheet?._cssom) && ((only.length === 0 && same === "") || (only.length === 1 && only[0] instanceof Text && only[0]._data === same))) return;
 			const removed = [...this.childNodes];
+			let deltaW = 0;
+			const skipC = this instanceof Element && (SKIP.has(this.localName) || this._sprite);
 			for (const c of removed) {
+				if (!skipC) deltaW -= (c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text && !(this._hostKey !== undefined && c === this._hostText && !this._textTouched) ? 1 : 0) + (c._injCount ?? 0);
 				unhover(c);
 				c.parentNode = null;
 				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
@@ -1005,8 +1061,13 @@
 				const t = new Text(s);
 				this.childNodes.push(t);
 				t.parentNode = this;
+				if (!skipC && !(this._hostKey !== undefined && !reconciling)) deltaW += 1;
 			}
-			if (this._hostKey !== undefined && !reconciling) this._textTouched = true;
+			if (deltaW) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + deltaW;
+			if (this._hostKey !== undefined && !reconciling) {
+				this._textTouched = true;
+				bumpHost();
+			} else if (!reconciling) bumpInjVer(this);
 			if (removed.length || s) record("childList", this, { removedNodes: removed, addedNodes: [...this.childNodes] });
 			if (this.isConnected && removed.some((c) => isStyleish(c) || holdsSheets(c))) cssChanged();
 			else textChangedIn(this);
@@ -1070,6 +1131,10 @@
 			if (v === old) return;
 			this._data = v;
 			if (!reconciling && this.parentNode?._hostText === this) this.parentNode._textTouched = true;
+			if (!reconciling) {
+				if (this.parentNode?._hostKey !== undefined && this.parentNode._textTouched) bumpHost();
+				else bumpInjVer(this.parentNode ?? this);
+			}
 			record("characterData", this, { oldValue: old });
 			textChangedIn(this.parentNode);
 			if (this instanceof Text && (old === "" || v === "") && this.parentNode instanceof Element && this.isConnected) {
@@ -1679,7 +1744,7 @@
 			this._attr = attr;
 		}
 		_get() {
-			return (this._el.getAttribute(this._attr) ?? "").split(/\s+/).filter(Boolean);
+			return this._attr === "class" ? elClassList(this._el).slice() : (this._el.getAttribute(this._attr) ?? "").split(/\s+/).filter(Boolean);
 		}
 		_set(list) {
 			this._el.setAttribute(this._attr, list.join(" "));
@@ -1920,12 +1985,20 @@
 			const old = this._attrs.get(k) ?? null;
 			if (old === v && k !== "style") return;
 			this._attrs.set(k, v);
+			if (k === "class") {
+				this._clsList = null;
+				this._canon = null;
+			}
 			let before = NO_DECLS;
 			if (k === "style") {
 				before = this._style?._m ?? declsOf(old);
 				this._styleSync = true;
 				(this._style ??= new CSSStyleDeclaration(this))._setSilently(v);
 				this._styleSync = false;
+			}
+			if (!reconciling) {
+				if (this._hostKey !== undefined) bumpHost();
+				else bumpInjVer(this);
 			}
 			record("attributes", this, { attributeName: k, oldValue: old });
 			// An element outside the document changes nothing drawn; it is
@@ -1944,8 +2017,16 @@
 			if (!this._attrs.has(k)) return;
 			const old = this._attrs.get(k);
 			this._attrs.delete(k);
+			if (k === "class") {
+				this._clsList = null;
+				this._canon = null;
+			}
 			const before = k === "style" ? (this._style?._m ?? declsOf(old)) : NO_DECLS;
 			if (k === "style" && this._style) this._style._setSilently("");
+			if (!reconciling) {
+				if (this._hostKey !== undefined) bumpHost();
+				else bumpInjVer(this);
+			}
 			record("attributes", this, { attributeName: k, oldValue: old });
 			// An element outside the document changes nothing drawn; it is
 			// matched afresh when it is inserted.
@@ -2052,7 +2133,10 @@
 			}
 			const nodes = parseHTML(String(v ?? ""), this.namespaceURI === SVG_NS || this.localName === "svg", this.localName);
 			const removed = [...this.childNodes];
+			let deltaW = 0;
+			const skipC = SKIP.has(this.localName) || this._sprite;
 			for (const c of removed) {
+				if (!skipC) deltaW -= (c instanceof Element ? (SKIP.has(c.localName) || c._sprite || c === html || c === body || c === wimp || c._hostKey !== undefined ? 0 : 1) : c instanceof Text && !(this._hostKey !== undefined && c === this._hostText && !this._textTouched) ? 1 : 0) + (c._injCount ?? 0);
 				unhover(c);
 				c.parentNode = null;
 				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
@@ -2061,8 +2145,13 @@
 			for (const n of nodes) {
 				this.childNodes.push(n);
 				n.parentNode = this;
+				if (!skipC) deltaW += (n instanceof Element ? (SKIP.has(n.localName) || n._sprite || n === html || n === body || n === wimp || n._hostKey !== undefined ? 0 : 1) : n instanceof Text && !(this._hostKey !== undefined && !reconciling) ? 1 : 0) + (n._injCount ?? 0);
 			}
-			if (this._hostKey !== undefined && !reconciling) this._textTouched = true;
+			if (deltaW) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) + deltaW;
+			if (this._hostKey !== undefined && !reconciling) {
+				this._textTouched = true;
+				bumpHost();
+			} else if (!reconciling) bumpInjVer(this);
 			record("childList", this, { removedNodes: removed, addedNodes: [...nodes] });
 			if (isStyleish(this)) L.css?.styleElementDirty?.(this);
 			if (this.isConnected && (isStyleish(this) || removed.some((n) => isStyleish(n) || holdsSheets(n)) || nodes.some((n) => isStyleish(n) || holdsSheets(n)))) {
@@ -2244,6 +2333,8 @@
 			touch();
 			this._shadow = new ShadowRoot(this, init);
 			shadowRoots.add(this._shadow);
+			if (this._hostKey === undefined) bumpInjVer(this);
+			else bumpHost();
 			// Its light children are drawn only through slots from now on.
 			markMatchDirty(this);
 			return this._shadow;
@@ -2287,6 +2378,8 @@
 			// A script's value is no edit of the user's: no `change` for it.
 			this._userEdit = false;
 			this._changeBase = this._value;
+			if (this._hostKey === undefined) bumpInjVer(this);
+			else bumpHost();
 			markFormState(this);
 		}
 		get valueAsNumber() {
@@ -2300,6 +2393,8 @@
 		}
 		set checked(v) {
 			this._checked = !!v;
+			if (this._hostKey === undefined) bumpInjVer(this);
+			else bumpHost();
 			markFormState(this);
 		}
 		get disabled() {
@@ -2399,8 +2494,9 @@
 			return this._adopted;
 		}
 		set adoptedStyleSheets(v) {
-			touch();
+			const by = touch();
 			this._adopted = [...(v ?? [])];
+			if (by !== undefined) for (const s of this._adopted) if (s && s._by === undefined) s._by = by;
 			if (this.isConnected) cssChanged();
 		}
 		get styleSheets() {
@@ -3124,14 +3220,26 @@
 			.filter(Boolean)
 			.map(canonClass)
 			.join(" ");
+	const elClassList = (e) => {
+		let l = e._clsList;
+		if (l) return l;
+		const src = e._attrs?.get("class") ?? "";
+		return (e._clsList = src ? src.split(/\s+/).filter(Boolean) : NO_EXACT);
+	};
 	// An element's canonical classes, kept until its class attribute changes.
 	const elClasses = (e) => {
 		const src = e.getAttribute("class") ?? "";
 		let cc = e._canon;
-		if (!cc || cc.src !== src) cc = e._canon = { src, set: new Set(src.split(/\s+/).filter(Boolean).map(canonClass)), str: canonClasses(src) };
+		if (!cc || cc.src !== src) {
+			const list = elClassList(e);
+			const set = new Set();
+			for (let i = 0; i < list.length; i++) set.add(canonClass(list[i]));
+			cc = e._canon = { src, set, str: list.map(canonClass).join(" ") };
+		}
 		return cc;
 	};
 	D.canonClass = canonClass;
+	D.elClassList = elClassList;
 	D.elClassSet = (el) => elClasses(el).set;
 	// A class every element an attribute selector on `class` matches
 	// carries: `[class="_wrapper_512d5f4 x"]` only matches elements of class
@@ -3807,6 +3915,8 @@
 		if (from === to) return;
 		// The overlay marks the focused element: the UI gives a field the
 		// script focused the keyboard.
+		if (from && from._hostKey === undefined) bumpInjVer(from);
+		if (to && to._hostKey === undefined) bumpInjVer(to);
 		markDirty();
 		const fev = (type, related) => {
 			const ev = new FocusEvent(type, { relatedTarget: related ?? null, bubbles: type === "focusin" || type === "focusout", composed: true, view: g });
@@ -3946,8 +4056,9 @@
 			return this._adopted;
 		}
 		set adoptedStyleSheets(v) {
-			touch();
+			const by = touch();
 			this._adopted = [...(v ?? [])];
+			if (by !== undefined) for (const s of this._adopted) if (s && s._by === undefined) s._by = by;
 			if (this.isConnected) cssChanged();
 		}
 		get fullscreenElement() {
@@ -4667,6 +4778,31 @@
 		const left = [];
 		for (const e of descendants(doc)) if (e._by === plugin) left.push(e);
 		for (const e of left) e.parentNode?._detach(e);
+		// Fonts and adoptedStyleSheets added by this plugin.
+		let fontsGone = false;
+		for (const f of [...fontSet])
+			if (f?._by === plugin) {
+				fontSet.delete(f);
+				fontsGone = true;
+			}
+		if (fontsGone) markDirty();
+		let sheetsGone = false;
+		if (doc._adopted?.length) {
+			const keep = doc._adopted.filter((s) => s?._by !== plugin);
+			if (keep.length !== doc._adopted.length) {
+				doc._adopted = keep;
+				sheetsGone = true;
+			}
+		}
+		for (const sr of shadowRoots) {
+			if (!sr._adopted?.length) continue;
+			const keep = sr._adopted.filter((s) => s?._by !== plugin);
+			if (keep.length !== sr._adopted.length) {
+				sr._adopted = keep;
+				if (sr.isConnected) sheetsGone = true;
+			}
+		}
+		if (sheetsGone) cssChanged();
 	};
 	L.domFlagReset = (plugin) => {
 		flagged.delete(plugin);
@@ -4724,6 +4860,7 @@
 		syncs++;
 		reconciling = true;
 		let resized = false;
+		let hostDomChanged = false;
 		try {
 			const [w, h] = tree.viewport ?? [];
 			if (w > 0 && h > 0 && (w !== g.innerWidth || h !== g.innerHeight)) {
@@ -4747,6 +4884,7 @@
 				setPath(tree.path);
 				pageChanged = true;
 			}
+			if (resized || pageChanged || !synced) hostDomChanged = true;
 			synced = true;
 			const seen = new Set();
 			const order = new Map();
@@ -4758,6 +4896,7 @@
 				const tag = String(n.tag || "div");
 				let el = hosts.get(n.key);
 				if (el && el.localName.toLowerCase() !== tag.toLowerCase()) {
+					hostDomChanged = true;
 					el.remove();
 					hosts.delete(n.key);
 					el = undefined;
@@ -4772,12 +4911,14 @@
 				const pid = same ? el._hostPid : raw.find(([k]) => String(k).toLowerCase() === "data-track--page-id")?.[1];
 				const was = el?._hostAttrs?.get("data-track--page-id");
 				if (el && pid !== undefined && was !== undefined && String(pid) !== was) {
+					hostDomChanged = true;
 					el.remove();
 					hosts.delete(n.key);
 					el = undefined;
 				}
 				const fresh = !el;
 				if (fresh) {
+					hostDomChanged = true;
 					el = createEl(tag, tag === "svg" ? SVG_NS : undefined);
 					el._hostKey = n.key;
 					el._hostAttrs = new Map();
@@ -4786,6 +4927,7 @@
 				el._hostParent = parent;
 				// attributes: apply what the host changed since last time
 				if (fresh || !same) {
+					hostDomChanged = true;
 					const next = new Map(raw.map(([k, v]) => [String(k).toLowerCase(), String(v)]));
 					const prev = el._hostAttrs;
 					for (const [k, v] of next) {
@@ -4801,6 +4943,7 @@
 				// own text
 				const text = n.text ?? null;
 				if (text !== (el._hostTextVal ?? null) || fresh) {
+					hostDomChanged = true;
 					el._hostTextVal = text;
 					if (text === null) {
 						if (el._hostText?.parentNode === el) el._detach(el._hostText);
@@ -4816,6 +4959,7 @@
 				if (el._scroll) el._scrollTop = undefined;
 				const value = n.value ?? undefined;
 				if (value !== el._hostValue) {
+					hostDomChanged = true;
 					el._hostValue = value;
 					el._value = undefined;
 				}
@@ -4828,6 +4972,7 @@
 			// badge in a cell its row; an observer hears of the top alone).
 			const gone = new Map();
 			for (const [k, el] of hosts) if (!seen.has(k)) gone.set(el, k);
+			if (gone.size) hostDomChanged = true;
 			for (const [el, k] of gone) {
 				hosts.delete(k);
 				if (el.parentNode && !el._pluginMoved && !gone.has(el.parentNode)) el.remove();
@@ -4858,6 +5003,7 @@
 						ok = p === prev;
 					}
 					if (!ok) {
+						hostDomChanged = true;
 						let ref = null;
 						if (prev) {
 							for (let i = kids.indexOf(prev) + 1; i < kids.length; i++)
@@ -4874,6 +5020,7 @@
 			}
 		} finally {
 			reconciling = false;
+			if (hostDomChanged) bumpHost();
 		}
 		// Where the UI drew the plugin elements scripts read the boxes of.
 		for (const [id, r] of tree.node_rects ?? []) {
@@ -5043,6 +5190,7 @@
 			if (d.checked !== undefined) el._checked = !!d.checked;
 			el._value = String(d.value);
 			if (el._hostKey !== undefined) el._hostValue = String(d.value);
+			else bumpInjVer(el);
 			// What the UI shows of a box, a field or a choice is the
 			// overlay's value, so a change it made goes out as one (and
 			// `:checked` styles follow it), whatever else is or is not
@@ -5148,13 +5296,22 @@
 					return v !== undefined && v.trim() !== "" ? D.resolveVars(v, vars).trim() : all;
 				})
 			: m;
+	const memoStack = [];
+	const regVNode = (id, node) => {
+		vnodes.set(id, node);
+		if (memoStack.length) memoStack.at(-1).vnodes.push([id, node]);
+	};
+	const regShown = (el, v) => {
+		shownNodes.set(el, v);
+		if (memoStack.length) memoStack.at(-1).shown.push([el, v]);
+	};
 	const buildVNode = (n, comp, anchor) => {
 		if (nodeBudget <= 0) {
 			overBudget = true;
 			return null;
 		}
-		nodeBudget--;
 		if (n instanceof Text) {
+			nodeBudget--;
 			if (n._data.trim() !== "") return { id: vidOf(n), tag: "#text", text: n._data };
 			// White space between two siblings is the gap between words
 			// that flow in a line (radiant-lyrics' word spans, a " " text
@@ -5162,108 +5319,150 @@
 			// as a browser does in flex and grid boxes.
 			return n.previousSibling && n.nextSibling ? { id: vidOf(n), tag: "#text", text: " " } : null;
 		}
-		if (!(n instanceof Element) || SKIP.has(n.localName)) return null;
-		const v = { id: vidOf(n), tag: n.localName };
-		if (n === focused) v.focused = true;
-		if (n._animGen) v.anim_gen = n._animGen;
-		shownNodes.set(n, v);
-		const attrs = [];
-		for (const k of n._attrs.keys()) if (k !== "style") attrs.push([k, n.getAttribute(k)]);
-		if (attrs.length) v.attrs = attrs;
-		const st = comp.get(n);
-		if (st) v.style = st;
-		// First shown with a style newer than its first style pass: where its
-		// transitions start from.
-		if (n._before) {
-			if (!shownBefore.has(v.id)) {
-				const from = beforeOf(n._before, st);
-				if (from) v.from = from;
-			}
-			n._before = undefined;
+		if (!(n instanceof Element) || SKIP.has(n.localName)) {
+			nodeBudget--;
+			return null;
 		}
-		const ls = listensUp(n, anchor);
-		if (ls.length) v.listens = ls;
-		if (n.localName === "svg") {
-			let m = serialize(n);
-			if (!/^<svg[^>]*\sxmlns=/.test(m)) m = m.replace(/^<svg/, `<svg xmlns="${SVG_NS}"`);
-			if (m.includes("var(")) m = svgVars(m, n._cc?.myVars);
-			v.markup = m.includes("<use") ? inlineUses(m) : m;
-			return v;
+		const memo = n._vMemo;
+		const ver = n._injTreeVer ?? 0;
+		if (
+			memo &&
+			memo.ver === ver &&
+			memo.lsVer === lsVer &&
+			memo.anchor === anchor &&
+			(!memo.hasMedia || memo.mediaVer === mediaVer) &&
+			!n._before &&
+			!slotStyled.has(n) &&
+			nodeBudget >= memo.count
+		) {
+			nodeBudget -= memo.count;
+			for (let i = 0; i < memo.vnodes.length; i++) regVNode(memo.vnodes[i][0], memo.vnodes[i][1]);
+			for (let i = 0; i < memo.shown.length; i++) regShown(memo.shown[i][0], memo.shown[i][1]);
+			if (memo.hasMedia && memoStack.length) memoStack.at(-1).hasMedia = true;
+			return memo.v;
 		}
-		if (n.localName === "img") {
-			const src = n.getAttribute("src");
-			if (src) v.markup = n.src;
-			if (n._nw > 0 && n._nh > 0) v.natural = [n._nw, n._nh];
-		}
-		if (n.localName === "canvas") {
-			const key = L.media?.canvasKey(n);
-			if (key != null) v.markup = `canvas:${key}`;
-		}
-		if (n.localName === "video") {
-			const key = L.media?.videoKey?.(n);
-			if (key != null) v.markup = `video:${key}`;
-		}
-		if (/^(input|textarea|select)$/.test(n.localName)) {
-			const t = (n.getAttribute("type") ?? "").toLowerCase();
-			v.value = t === "checkbox" || t === "radio" ? (n.checked ? "true" : "false") : n.value;
-			if (t === "range" && L.css?.rangeParts) {
-				const parts = L.css.rangeParts(n);
-				if (parts?.track) v.track = parts.track;
-				if (parts?.thumb) v.thumb = parts.thumb;
-			}
-		}
-		const kids = [];
-		// The flat tree: a host draws its shadow tree; a slot there draws
-		// what it is assigned, in its place (`display: contents`, as
-		// Chromium's slots are unless a rule gives them a box).
-		// A slot drawn as its contents still passes on what it inherits:
-		// its own inherited properties go on the boxes it shows, and its
-		// text goes in an inline box of their own (Chromium's slotted text
-		// takes the slot's colour and weight, not its background).
-		const addKids = (of, inh) => {
-			for (const c of D.flatKids(of)) {
-				if (c instanceof Element && c.localName === "slot" && treeOf(c) && (comp.get(c)?.display ?? "contents") === "contents") {
-					const st = comp.get(c);
-					let next = inh;
-					for (const k of LIFT_INHERITED) if (st?.[k] !== undefined) next = { ...next, [k]: st[k] };
-					addKids(c, next);
-					continue;
-				}
-				const k = buildVNode(c, comp, anchor);
-				if (!k) continue;
-				if (inh && k.tag === "#text" && k.text.trim() !== "") {
-					c._slotVid ??= vidSeq++;
-					vnodes.set(c._slotVid, c.parentNode);
-					kids.push({ id: c._slotVid, tag: "span", style: { ...inh, display: "inline" }, children: [k] });
-					continue;
-				}
-				if (inh && !k.tag.startsWith("#")) {
-					const add = {};
-					for (const [p, x] of Object.entries(inh)) if (k.style?.[p] === undefined) add[p] = x;
-					k.style = { ...add, ...k.style };
-					slotStyled.add(c);
-				}
-				kids.push(k);
-			}
+		const startBudget = nodeBudget;
+		nodeBudget--;
+		const isInputLike = n.localName === "input" || n.localName === "textarea" || n.localName === "select";
+		const inputType = isInputLike ? (n.getAttribute("type") ?? "").toLowerCase() : "";
+		const frame = {
+			vnodes: [],
+			shown: [],
+			hasMedia: n.localName === "img",
+			ok: !n._before && !slotStyled.has(n) && !treeOf(n) && n.localName !== "canvas" && n.localName !== "video" && !(n.localName === "input" && inputType === "range"),
 		};
-		addKids(n, null);
-		// Its own `::before` and `::after` boxes, as its first and last child
-		// (ids of their own, kept with the element; events go to it).
-		const boxes = curBoxes?.get(n);
-		if (boxes) {
-			n._pv ??= { before: vidSeq++, after: vidSeq++, beforeText: vidSeq++, afterText: vidSeq++ };
-			for (const kind of ["before", "after"]) {
-				const b = boxes[kind];
-				if (!b) continue;
-				vnodes.set(n._pv[kind], n);
-				const p = { id: n._pv[kind], tag: `::${kind}`, style: b.style };
-				if (b.text) p.children = [{ id: n._pv[`${kind}Text`], tag: "#text", text: b.text }];
-				if (kind === "before") kids.unshift(p);
-				else kids.push(p);
+		memoStack.push(frame);
+		let v = null;
+		try {
+			v = { id: vidOf(n), tag: n.localName };
+			if (n === focused) v.focused = true;
+			if (n._animGen) v.anim_gen = n._animGen;
+			regShown(n, v);
+			const attrs = [];
+			for (const k of n._attrs.keys()) if (k !== "style") attrs.push([k, n.getAttribute(k)]);
+			if (attrs.length) v.attrs = attrs;
+			const st = comp.get(n);
+			if (st) v.style = st;
+			// First shown with a style newer than its first style pass: where its
+			// transitions start from.
+			if (n._before) {
+				if (!shownBefore.has(v.id)) {
+					const from = beforeOf(n._before, st);
+					if (from) v.from = from;
+				}
+				n._before = undefined;
+			}
+			const ls = listensUp(n, anchor);
+			if (ls.length) v.listens = ls;
+			if (n.localName === "svg") {
+				let m = serialize(n);
+				if (!/^<svg[^>]*\sxmlns=/.test(m)) m = m.replace(/^<svg/, `<svg xmlns="${SVG_NS}"`);
+				if (m.includes("var(")) m = svgVars(m, n._cc?.myVars);
+				v.markup = m.includes("<use") ? inlineUses(m) : m;
+				return v;
+			}
+			if (n.localName === "img") {
+				const src = n.getAttribute("src");
+				if (src) v.markup = n.src;
+				if (n._nw > 0 && n._nh > 0) v.natural = [n._nw, n._nh];
+			}
+			if (n.localName === "canvas") {
+				const key = L.media?.canvasKey(n);
+				if (key != null) v.markup = `canvas:${key}`;
+			}
+			if (n.localName === "video") {
+				const key = L.media?.videoKey?.(n);
+				if (key != null) v.markup = `video:${key}`;
+			}
+			if (isInputLike) {
+				v.value = inputType === "checkbox" || inputType === "radio" ? (n.checked ? "true" : "false") : n.value;
+				if (inputType === "range" && L.css?.rangeParts) {
+					const parts = L.css.rangeParts(n);
+					if (parts?.track) v.track = parts.track;
+					if (parts?.thumb) v.thumb = parts.thumb;
+				}
+			}
+			const kids = [];
+			const addKids = (of, inh) => {
+				for (const c of D.flatKids(of)) {
+					if (c instanceof Element && c.localName === "slot" && treeOf(c) && (comp.get(c)?.display ?? "contents") === "contents") {
+						const st = comp.get(c);
+						let next = inh;
+						for (const k of LIFT_INHERITED) if (st?.[k] !== undefined) next = { ...next, [k]: st[k] };
+						addKids(c, next);
+						continue;
+					}
+					const k = buildVNode(c, comp, anchor);
+					if (!k) continue;
+					if (inh && k.tag === "#text" && k.text.trim() !== "") {
+						c._slotVid ??= vidSeq++;
+						regVNode(c._slotVid, c.parentNode);
+						kids.push({ id: c._slotVid, tag: "span", style: { ...inh, display: "inline" }, children: [k] });
+						continue;
+					}
+					if (inh && !k.tag.startsWith("#")) {
+						const add = {};
+						for (const [p, x] of Object.entries(inh)) if (k.style?.[p] === undefined) add[p] = x;
+						k.style = { ...add, ...k.style };
+						slotStyled.add(c);
+						frame.ok = false;
+					}
+					kids.push(k);
+				}
+			};
+			addKids(n, null);
+			// Its own `::before` and `::after` boxes, as its first and last child
+			// (ids of their own, kept with the element; events go to it).
+			const boxes = curBoxes?.get(n);
+			if (boxes) {
+				n._pv ??= { before: vidSeq++, after: vidSeq++, beforeText: vidSeq++, afterText: vidSeq++ };
+				for (const kind of ["before", "after"]) {
+					const b = boxes[kind];
+					if (!b) continue;
+					regVNode(n._pv[kind], n);
+					const p = { id: n._pv[kind], tag: `::${kind}`, style: b.style };
+					if (b.text) p.children = [{ id: n._pv[`${kind}Text`], tag: "#text", text: b.text }];
+					if (kind === "before") kids.unshift(p);
+					else kids.push(p);
+				}
+			}
+			if (kids.length) v.children = kids;
+			return v;
+		} finally {
+			memoStack.pop();
+			const parentFrame = memoStack.at(-1);
+			if (parentFrame) {
+				for (let i = 0; i < frame.vnodes.length; i++) parentFrame.vnodes.push(frame.vnodes[i]);
+				for (let i = 0; i < frame.shown.length; i++) parentFrame.shown.push(frame.shown[i]);
+				if (frame.hasMedia) parentFrame.hasMedia = true;
+				if (!frame.ok || overBudget) parentFrame.ok = false;
+			}
+			if (frame.ok && !overBudget && !slotStyled.has(n) && v) {
+				n._vMemo = { ver, lsVer, anchor, hasMedia: frame.hasMedia, mediaVer, count: startBudget - nodeBudget, vnodes: frame.vnodes, shown: frame.shown, v };
+			} else {
+				n._vMemo = null;
 			}
 		}
-		if (kids.length) v.children = kids;
-		return v;
 	};
 	let curBoxes = null;
 	// Elements drawn with what a slot passes on (a style patch alone would
@@ -5271,7 +5470,7 @@
 	let slotStyled = new WeakSet();
 	const vidOf = (n) => {
 		n._vid ??= vidSeq++;
-		vnodes.set(n._vid, n);
+		regVNode(n._vid, n);
 		return n._vid;
 	};
 	const isHost = (n) => n._hostKey !== undefined;
@@ -5291,6 +5490,8 @@
 			if (L.stringify(v.style ?? null) === L.stringify(st ?? null)) continue;
 			if (st) v.style = st;
 			else delete v.style;
+			vnodeJson.delete(v);
+			bumpInjVer(el);
 			out.push([v.id, st ?? {}]);
 		}
 		if (!out.length) return true;
@@ -5308,6 +5509,10 @@
 		D.stylePatches = (D.stylePatches ?? 0) + 1;
 		return true;
 	};
+	let lastHostOut = null;
+	let lastHostCrossings = false;
+	let lastHostMutGen = -1;
+	let lastCssIx = null;
 	const build = () => {
 		// Counted for the tests that check what a change builds again.
 		D.overlayBuilds = (D.overlayBuilds ?? 0) + 1;
@@ -5374,34 +5579,52 @@
 		const liftFixed = (v) => {
 			const out = [];
 			const walk = (node, inh, positionedAbove) => {
-				if (!node.children || String(node.style?.display ?? "").trim() === "none") return;
-				node.children = node.children.filter((c) => {
-					if (c.tag.startsWith("#") || c.tag.startsWith("::")) return true;
+				if (!node.children || String(node.style?.display ?? "").trim() === "none") return node;
+				let changed = false;
+				const nextKids = [];
+				for (const c of node.children) {
+					if (c.tag.startsWith("#") || c.tag.startsWith("::")) {
+						nextKids.push(c);
+						continue;
+					}
 					const st = c.style ?? {};
 					const pos = String(st.position ?? "").trim();
 					if (pos === "fixed" || (pos === "absolute" && !positionedAbove)) {
 						const add = {};
-						for (const k of LIFT_INHERITED) if (inh[k] !== undefined && st[k] === undefined) add[k] = inh[k];
-						if (Object.keys(add).length) c.style = { ...add, ...st };
-						out.push(c);
-						return false;
+						let hasAdd = false;
+						for (const k of LIFT_INHERITED)
+							if (inh[k] !== undefined && st[k] === undefined) {
+								add[k] = inh[k];
+								hasAdd = true;
+							}
+						out.push(hasAdd ? { ...c, style: { ...add, ...st } } : c);
+						changed = true;
+						continue;
 					}
-					if (st.transform || st.filter) return true;
+					if (st.transform || st.filter) {
+						nextKids.push(c);
+						continue;
+					}
 					const next = { ...inh };
 					for (const k of LIFT_INHERITED) if (st[k] !== undefined) next[k] = st[k];
-					walk(c, next, positionedAbove || POSITIONED.test(pos));
-					return true;
-				});
-				if (!node.children.length) delete node.children;
+					const c2 = walk(c, next, positionedAbove || POSITIONED.test(pos));
+					if (c2 !== c) changed = true;
+					nextKids.push(c2);
+				}
+				if (!changed) return node;
+				const copy = { ...node };
+				if (nextKids.length) copy.children = nextKids;
+				else delete copy.children;
+				return copy;
 			};
 			if (!v.style?.transform && !v.style?.filter) {
 				const inh = {};
 				for (const k of LIFT_INHERITED) if (v.style?.[k] !== undefined) inh[k] = v.style[k];
-				walk(v, inh, String(v.style?.position ?? "").trim() === "relative");
+				v = walk(v, inh, String(v.style?.position ?? "").trim() === "relative");
 			}
-			return out;
+			return { v, out };
 		};
-		const hostsOut = {};
+		let hostsOut = {};
 		// Some element or the document listens for the pointer crossing
 		// into or out of an element (`mouseover`, `mouseleave`, ...).
 		let crossings = false;
@@ -5413,13 +5636,17 @@
 		};
 		// Plugin nodes, grouped by the host node they sit in or next to.
 		const scan = (parent, anchorKey) => {
+			if (!L.page && !(parent._injCount > 0)) return;
 			const kids = parent.childNodes;
 			const hostIdx = [];
 			kids.forEach((k, i) => {
 				if (isHost(k) || k === parent._hostText) hostIdx.push(i);
 			});
 			kids.forEach((k, i) => {
-				if (isHost(k)) return scan(k, k._hostKey);
+				if (isHost(k)) {
+					if (k._injCount > 0) scan(k, k._hostKey);
+					return;
+				}
 				if (k === parent._hostText) return;
 				// Text a plugin wrote straight into a host element is the
 				// element's own text (`text` below), not an element beside
@@ -5427,7 +5654,10 @@
 				// title twice.
 				if (k instanceof Text && isHost(parent) && parent._textTouched) return;
 				if (k._sprite || (k instanceof Element && SKIP.has(k.localName))) return;
-				if (k === wimp || k === body || k === html) return scan(k, "");
+				if (k === wimp || k === body || k === html) {
+					if (k._injCount > 0) scan(k, "");
+					return;
+				}
 				const before = hostIdx.filter((j) => j < i);
 				const after = hostIdx.filter((j) => j > i);
 				let anchor = anchorKey,
@@ -5448,17 +5678,23 @@
 					}
 				}
 				if (anchor === undefined || anchor === null) return;
-				const v = buildVNode(k, comp, isHost(parent) ? parent : null);
+				let v = buildVNode(k, comp, isHost(parent) ? parent : null);
 				if (!v) return;
 				// Inside an app element CSS hides, a plugin's element is
 				// hidden with it.
 				const style = hiddenBy(parent, k, v.style);
 				if (style !== v.style) {
-					v.style = style;
+					v = { ...v, style };
 					shownNodes.delete(k);
 				}
-				push(anchor, pos, v);
-				if (anchor === "" && !/^(fixed|absolute|sticky)$/.test(String(v.style?.position ?? "").trim())) for (const f of liftFixed(v)) push(anchor, pos, f);
+				if (anchor === "" && !/^(fixed|absolute|sticky)$/.test(String(v.style?.position ?? "").trim())) {
+					const lifted = liftFixed(v);
+					v = lifted.v;
+					push(anchor, pos, v);
+					for (const f of lifted.out) push(anchor, pos, f);
+				} else {
+					push(anchor, pos, v);
+				}
 			});
 		};
 		// A plugin window's page is drawn whole, from its root element, as
@@ -5471,138 +5707,147 @@
 		} else scan(html, "");
 		if (L.stat) L.stat("overlay scan", ts);
 		const th = L.stat ? Date.now() : 0;
-		// The types listened for on each app element and every node an
-		// event on it reaches (`listensUp`), worked out once a build from its
-		// parent's: each element walked its ancestors to the window, and any
-		// node put in or taken out anywhere (a plugin's badge, a row of the
-		// list) made every app element's entry again for that alone.
-		const upCache = new Map();
-		const listensOn = (n) => {
-			if (!n) return NO_TYPES;
-			let v = upCache.get(n);
-			if (v !== undefined) return v;
-			const above = listensOn(parentForEvents(n));
-			const own = listenTypes(n);
-			v = own.every((t) => above.includes(t)) ? above : [...new Set([...above, ...own])].sort();
-			upCache.set(n, v);
-			return v;
-		};
-		// Whether a click on an element meets a `click` listener before
-		// TIDAL's root (`#wimp`, where React's handlers run) hears it
-		// bubble: a capture listener anywhere up the tree, or any listener
-		// between the element and the root. Only such a listener can stop
-		// what TIDAL does with the click; one that runs after (a document's
-		// bubbling listener closing a menu) cannot, and so costs no wait.
-		const earlyCache = new Map();
-		const earlyOn = (n) => {
-			if (!n) return [false, false];
-			let v = earlyCache.get(n);
-			if (v !== undefined) return v;
-			const up = parentForEvents(n);
-			const [above, aboveInside] = earlyOn(up);
-			const inside = up === wimp || aboveInside;
-			const ls = n._ls?.get("click");
-			const own = !!(ls?.some((l) => l.capture || inside) || (inside && typeof n._on?.click === "function"));
-			v = [above || own, inside];
-			earlyCache.set(n, v);
-			return v;
-		};
-		for (const [key, el] of hosts) {
-			// What the entry is made of. While all of it is as it was (the
-			// clock's second rewrites the tree every second, and the progress
-			// bar's inline style with it), the entry made last time is the
-			// entry: making it again for every app element cost an overlay
-			// build most of its time with nothing changed.
-			const st = comp.get(el);
-			const ps = css.pseudo?.get(el);
-			const sel = !!css.selectable?.has(el);
-			const gone = !!el._pluginRemoved || (!el.isConnected && !el._pluginMoved);
-			const up = gone ? null : el.parentElement;
-			const hidden = up ? goneAt(up) : false;
-			const invisible = up ? invisibleAt(up) : false;
-			const hostClass = el._hostAttrs.get("class") ?? "";
-			const curClass = el._attrs.get("class") ?? "";
-			const ls = listensOn(el);
-			if (!crossings && ls.some((t) => CROSSING.test(t))) crossings = true;
-			const early = earlyOn(el)[0];
-			const animGen = el._animGen ?? 0;
-			const memo = el._ovMemo;
-			if (
-				memo &&
-				!el._pluginAttrs?.size &&
-				!el._textTouched &&
-				memo.st === st &&
-				memo.ps === ps &&
-				memo.sel === sel &&
-				memo.gone === gone &&
-				memo.up === up &&
-				memo.hidden === hidden &&
-				memo.invisible === invisible &&
-				memo.hostClass === hostClass &&
-				memo.curClass === curClass &&
-				memo.early === early &&
-				memo.animGen === animGen &&
-				sameTypes(memo.ls, ls)
-			) {
-				if (memo.keep) hostsOut[key] = memo.o;
-				continue;
+		if (css.fastInj && lastHostOut && lastHostMutGen === hostMutGen && lastCssIx === css.ix) {
+			hostsOut = lastHostOut;
+			crossings = lastHostCrossings;
+		} else {
+			// The types listened for on each app element and every node an
+			// event on it reaches (`listensUp`), worked out once a build from its
+			// parent's: each element walked its ancestors to the window, and any
+			// node put in or taken out anywhere (a plugin's badge, a row of the
+			// list) made every app element's entry again for that alone.
+			const upCache = new Map();
+			const listensOn = (n) => {
+				if (!n) return NO_TYPES;
+				let v = upCache.get(n);
+				if (v !== undefined) return v;
+				const above = listensOn(parentForEvents(n));
+				const own = listenTypes(n);
+				v = own.every((t) => above.includes(t)) ? above : [...new Set([...above, ...own])].sort();
+				upCache.set(n, v);
+				return v;
+			};
+			// Whether a click on an element meets a `click` listener before
+			// TIDAL's root (`#wimp`, where React's handlers run) hears it
+			// bubble: a capture listener anywhere up the tree, or any listener
+			// between the element and the root. Only such a listener can stop
+			// what TIDAL does with the click; one that runs after (a document's
+			// bubbling listener closing a menu) cannot, and so costs no wait.
+			const earlyCache = new Map();
+			const earlyOn = (n) => {
+				if (!n) return [false, false];
+				let v = earlyCache.get(n);
+				if (v !== undefined) return v;
+				const up = parentForEvents(n);
+				const [above, aboveInside] = earlyOn(up);
+				const inside = up === wimp || aboveInside;
+				const ls = n._ls?.get("click");
+				const own = !!(ls?.some((l) => l.capture || inside) || (inside && typeof n._on?.click === "function"));
+				v = [above || own, inside];
+				earlyCache.set(n, v);
+				return v;
+			};
+			for (const [key, el] of hosts) {
+				// What the entry is made of. While all of it is as it was (the
+				// clock's second rewrites the tree every second, and the progress
+				// bar's inline style with it), the entry made last time is the
+				// entry: making it again for every app element cost an overlay
+				// build most of its time with nothing changed.
+				const st = comp.get(el);
+				const ps = css.pseudo?.get(el);
+				const sel = !!css.selectable?.has(el);
+				const gone = !!el._pluginRemoved || (!el.isConnected && !el._pluginMoved);
+				const up = gone ? null : el.parentElement;
+				const hidden = up ? goneAt(up) : false;
+				const invisible = up ? invisibleAt(up) : false;
+				const hostClass = el._hostAttrs.get("class") ?? "";
+				const curClass = el._attrs.get("class") ?? "";
+				const ls = listensOn(el);
+				if (!crossings && ls.some((t) => CROSSING.test(t))) crossings = true;
+				const early = earlyOn(el)[0];
+				const animGen = el._animGen ?? 0;
+				const memo = el._ovMemo;
+				if (
+					memo &&
+					!el._pluginAttrs?.size &&
+					!el._textTouched &&
+					memo.st === st &&
+					memo.ps === ps &&
+					memo.sel === sel &&
+					memo.gone === gone &&
+					memo.up === up &&
+					memo.hidden === hidden &&
+					memo.invisible === invisible &&
+					memo.hostClass === hostClass &&
+					memo.curClass === curClass &&
+					memo.early === early &&
+					memo.animGen === animGen &&
+					sameTypes(memo.ls, ls)
+				) {
+					if (memo.keep) hostsOut[key] = memo.o;
+					continue;
+				}
+				D.hostBuilds = (D.hostBuilds ?? 0) + 1;
+				const o = {};
+				if (st) o.style = { ...st };
+				// TIDAL's own panel glass is drawn natively: the host says only
+				// that a theme's rules left it in place.
+				const glass = L.css?.panelGlass;
+				if (glass && o.style && String(o.style["background-image"] ?? "").replace(/\s+/g, " ").trim() === glass) {
+					delete o.style["background-image"];
+					o.glass = true;
+					if (!Object.keys(o.style).length) delete o.style;
+				}
+				// So is its own border while a theme leaves it as it is.
+				const line = L.css?.panelBorder;
+				if (line && o.style && String(o.style.border ?? "").replace(/\s+/g, " ").trim() === line && /(^|\s)_container_b3e8f28(\s|$)/.test(el.getAttribute("class") ?? "")) {
+					delete o.style.border;
+					if (!Object.keys(o.style).length) delete o.style;
+				}
+				if (ps?.before) o.before = ps.before;
+				if (ps?.after) o.after = ps.after;
+				if (ps?.selection) o.selection = ps.selection;
+				if (sel) o.selectable = true;
+				if (gone) o.style = { ...(o.style ?? {}), display: "none" };
+				else {
+					// An app element inside one CSS hides is hidden with it.
+					const style = hiddenBy(up, el, o.style);
+					if (style !== o.style) o.style = style;
+				}
+				const hostCls = hostClass.split(/\s+/);
+				const curCls = curClass.split(/\s+/);
+				const added = curCls.filter((c) => c && !hostCls.includes(c));
+				if (added.length) o.classes = added;
+				// TIDAL's own classes a plugin took away (AltPlay moves the
+				// sidebar's `_selected_` to its own link).
+				const removed = hostCls.filter((c) => c && !curCls.includes(c));
+				if (removed.length) o.removed = removed;
+				if (el._pluginAttrs?.size) {
+					const at = [];
+					for (const k of el._pluginAttrs) if (el._attrs.has(k) && el._attrs.get(k) !== el._hostAttrs.get(k)) at.push([k, el._attrs.get(k)]);
+					if (at.length) o.attrs = at;
+				}
+				if (el._textTouched) {
+					let own = "";
+					for (const c of el.childNodes) if (c instanceof Text) own += c._data;
+					if (own !== (el._hostTextVal ?? "")) o.text = own;
+				}
+				if (ls.length) o.listens = ls;
+				if (early) o.cancels_click = true;
+				if (animGen) o.anim_gen = animGen;
+				const keep = Object.keys(o).length > 0;
+				el._ovMemo = { st, ps, sel, gone, up, hidden, invisible, hostClass, curClass, ls, early, animGen, keep, o };
+				if (keep) hostsOut[key] = o;
 			}
-			D.hostBuilds = (D.hostBuilds ?? 0) + 1;
-			const o = {};
-			if (st) o.style = { ...st };
-			// TIDAL's own panel glass is drawn natively: the host says only
-			// that a theme's rules left it in place.
-			const glass = L.css?.panelGlass;
-			if (glass && o.style && String(o.style["background-image"] ?? "").replace(/\s+/g, " ").trim() === glass) {
-				delete o.style["background-image"];
-				o.glass = true;
-				if (!Object.keys(o.style).length) delete o.style;
-			}
-			// So is its own border while a theme leaves it as it is.
-			const line = L.css?.panelBorder;
-			if (line && o.style && String(o.style.border ?? "").replace(/\s+/g, " ").trim() === line && /(^|\s)_container_b3e8f28(\s|$)/.test(el.getAttribute("class") ?? "")) {
-				delete o.style.border;
-				if (!Object.keys(o.style).length) delete o.style;
-			}
-			if (ps?.before) o.before = ps.before;
-			if (ps?.after) o.after = ps.after;
-			if (ps?.selection) o.selection = ps.selection;
-			if (sel) o.selectable = true;
-			if (gone) o.style = { ...(o.style ?? {}), display: "none" };
-			else {
-				// An app element inside one CSS hides is hidden with it.
-				const style = hiddenBy(up, el, o.style);
-				if (style !== o.style) o.style = style;
-			}
-			const hostCls = hostClass.split(/\s+/);
-			const curCls = curClass.split(/\s+/);
-			const added = curCls.filter((c) => c && !hostCls.includes(c));
-			if (added.length) o.classes = added;
-			// TIDAL's own classes a plugin took away (AltPlay moves the
-			// sidebar's `_selected_` to its own link).
-			const removed = hostCls.filter((c) => c && !curCls.includes(c));
-			if (removed.length) o.removed = removed;
-			if (el._pluginAttrs?.size) {
-				const at = [];
-				for (const k of el._pluginAttrs) if (el._attrs.has(k) && el._attrs.get(k) !== el._hostAttrs.get(k)) at.push([k, el._attrs.get(k)]);
-				if (at.length) o.attrs = at;
-			}
-			if (el._textTouched) {
-				let own = "";
-				for (const c of el.childNodes) if (c instanceof Text) own += c._data;
-				if (own !== (el._hostTextVal ?? "")) o.text = own;
-			}
-			if (ls.length) o.listens = ls;
-			if (early) o.cancels_click = true;
-			if (animGen) o.anim_gen = animGen;
-			const keep = Object.keys(o).length > 0;
-			el._ovMemo = { st, ps, sel, gone, up, hidden, invisible, hostClass, curClass, ls, early, animGen, keep, o };
-			if (keep) hostsOut[key] = o;
+			const docLs = [...new Set([...listenTypes(doc), ...listenTypes(winTarget), ...listenTypes(body), ...listenTypes(html)])].sort();
+			if (docLs.length) hostsOut[""] = { listens: docLs };
+			if (!crossings && docLs.some((t) => CROSSING.test(t))) crossings = true;
+			lastHostOut = hostsOut;
+			lastHostCrossings = crossings;
+			lastHostMutGen = hostMutGen;
+			lastCssIx = css.ix ?? null;
 		}
 		if (L.stat) L.stat("overlay hosts", th);
-		const docLs = [...new Set([...listenTypes(doc), ...listenTypes(winTarget), ...listenTypes(body), ...listenTypes(html)])].sort();
-		if (docLs.length) hostsOut[""] = { listens: docLs };
-		if (!crossings && docLs.some((t) => CROSSING.test(t))) crossings = true;
 		const ov = { vars: css.vars, page: css.page, hosts: hostsOut, injected, fonts: [...css.fonts, ...fontFaces()], scroll_to: scrollTo, css_bytes: css.bytes };
 		if (css.wimpFill) ov.wimp_fill = css.wimpFill;
 		if (scrollTop) ov.scroll_top = scrollTop;
@@ -5645,15 +5890,28 @@
 	let went = null;
 	const wentOf = (ov) => {
 		const top = new Map();
+		const topVals = new Map();
 		const hostsWent = new Map();
 		for (const [k, v] of Object.entries(ov)) {
 			if (k === "hosts") for (const [key, o] of Object.entries(v)) hostsWent.set(key, { o, json: null });
-			else if (k !== "injected") top.set(k, L.stringify(v));
+			else if (k !== "injected") {
+				const json = L.stringify(v);
+				top.set(k, json);
+				topVals.set(k, v);
+			}
 		}
-		return { seq: (went?.seq ?? 0) + 1, top, hosts: hostsWent, groups: ov.injected.map(groupOf) };
+		return { seq: (went?.seq ?? 0) + 1, top, topVals, hosts: hostsWent, hostsObj: ov.hosts, groups: ov.injected.map(groupOf) };
 	};
 	// A group of plugin elements at one place, each top element as JSON.
-	const groupOf = (g) => ({ anchor: g.anchor, position: g.position, nodes: g.nodes.map((n) => L.stringify(n)) });
+	const nodeJson = (n) => {
+		let j = vnodeJson.get(n);
+		if (j === undefined) {
+			j = L.stringify(n);
+			vnodeJson.set(n, j);
+		}
+		return j;
+	};
+	const groupOf = (g) => ({ anchor: g.anchor, position: g.position, nodes: g.nodes.map(nodeJson) });
 	const groupJson = (g) => `{"anchor":${L.stringify(g.anchor)},"position":${L.stringify(g.position)},"nodes":[${g.nodes.join(",")}]}`;
 	const sendChanges = (ov) => {
 		if (!went || L.page || D.wholeOverlays) return false;
@@ -5662,25 +5920,29 @@
 		const unset = [];
 		for (const [k, v] of Object.entries(ov)) {
 			if (k === "hosts" || k === "injected" || v === undefined) continue;
+			if (went.topVals.get(k) === v && went.top.has(k)) continue;
 			const json = L.stringify(v);
-			if (went.top.get(k) !== json) set.push([k, json]);
+			if (went.top.get(k) !== json) set.push([k, json, v]);
+			else went.topVals.set(k, v);
 		}
 		for (const k of went.top.keys()) if (ov[k] === undefined) unset.push(k);
 		// An app element's entry is the object made last time while nothing
 		// it is made of moved (`_ovMemo`): only the others are compared.
 		const hostSet = [];
-		for (const [key, o] of Object.entries(ov.hosts)) {
-			const was = went.hosts.get(key);
-			if (was?.o === o) continue;
-			const json = L.stringify(o);
-			if (was && (was.json ?? L.stringify(was.o)) === json) {
-				went.hosts.set(key, { o, json });
-				continue;
-			}
-			hostSet.push([key, o, json]);
-		}
 		const hostGone = [];
-		for (const key of went.hosts.keys()) if (!Object.hasOwn(ov.hosts, key)) hostGone.push(key);
+		if (went.hostsObj !== ov.hosts) {
+			for (const [key, o] of Object.entries(ov.hosts)) {
+				const was = went.hosts.get(key);
+				if (was?.o === o) continue;
+				const json = L.stringify(o);
+				if (was && (was.json ?? L.stringify(was.o)) === json) {
+					went.hosts.set(key, { o, json });
+					continue;
+				}
+				hostSet.push([key, o, json]);
+			}
+			for (const key of went.hosts.keys()) if (!Object.hasOwn(ov.hosts, key)) hostGone.push(key);
+		}
 		// A group at the same place sends the run of its elements that
 		// changed, between those that are as they were at its start and at
 		// its end (one added or taken out, one restyled); any other, the
@@ -5718,8 +5980,15 @@
 		if (out === "missing") return false;
 		if (out === true) boxesPending = true;
 		went.seq++;
-		for (const [k, json] of set) went.top.set(k, json);
-		for (const k of unset) went.top.delete(k);
+		went.hostsObj = ov.hosts;
+		for (const [k, json, val] of set) {
+			went.top.set(k, json);
+			went.topVals.set(k, val);
+		}
+		for (const k of unset) {
+			went.top.delete(k);
+			went.topVals.delete(k);
+		}
 		for (const [key, o, json] of hostSet) went.hosts.set(key, { o, json });
 		for (const key of hostGone) went.hosts.delete(key);
 		went.groups = groups;
@@ -6359,6 +6628,7 @@
 		constructor(family, source, desc = {}) {
 			Object.assign(this, { family: String(family), source, status: "loaded", style: "normal", weight: "normal", display: "auto", ...desc });
 			this.loaded = Promise.resolve(this);
+			this._by = L.pluginFromStack?.();
 		}
 		load() {
 			return Promise.resolve(this);
@@ -6381,7 +6651,12 @@
 	};
 	const fonts = {
 		status: "loaded",
-		add: (f) => (fontSet.add(f), markDirty(), fonts),
+		add: (f) => {
+			if (f && f._by === undefined) f._by = L.pluginFromStack?.();
+			fontSet.add(f);
+			markDirty();
+			return fonts;
+		},
 		delete: (f) => (markDirty(), fontSet.delete(f)),
 		clear: () => (markDirty(), fontSet.clear()),
 		has: (f) => fontSet.has(f),

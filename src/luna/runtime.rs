@@ -4275,9 +4275,12 @@ impl Engine {
         let json = {
             let mut i = self.inner.borrow_mut();
             i.laid_out = tree.laid_out;
-            let json = serde_json::to_string(&tree.wire(i.sent_tree.as_deref()));
-            i.sent_tree = json.is_ok().then_some(tree);
-            json
+            let mut buf =
+                Vec::with_capacity(tree.nodes.len().saturating_mul(48).saturating_add(256));
+            let res = serde_json::to_writer(&mut buf, &tree.wire(i.sent_tree.as_deref()))
+                .map(|()| String::from_utf8(buf).unwrap_or_default());
+            i.sent_tree = res.is_ok().then_some(tree);
+            res
         };
         match json {
             Ok(json) => self.dom_call("sync", json),
