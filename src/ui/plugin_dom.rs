@@ -38,8 +38,8 @@ pub use anchor_look::{
     AnchorLook, MENU_BOX_MARK, SUBMENU_BOX_MARK, anchor_look, box_transform, card_inset,
     context_menu_line, look_text, mark_opacity, menu_box_looks, menu_see_through, paint_anchor_box,
     paint_box_in, paint_card, paint_look, paint_look_with_fill, paint_part, paint_sides,
-    paint_words_box, paints_beyond_fill, part_card, scale_shapes, scaled, shapes_mark,
-    submenu_box_look,
+    paint_words_box, paints_beyond_fill, part_card, positioned_box_in, scale_shapes, scaled,
+    shapes_mark, submenu_box_look,
 };
 #[cfg(any(test, feature = "demo"))]
 #[path = "look_dump.rs"]
@@ -1602,33 +1602,43 @@ fn host_labels(
         {
             // Words only: a picture (`url()`, or its unwrapped `data:`/`http:` URL),
             // a gradient, a counter or an attribute is not a label to write out.
-            let Some(text) = p.content.as_deref().map(str::trim).filter(|t| {
-                let low = t.to_ascii_lowercase();
-                !t.is_empty()
-                    && ![
-                        "data:image/",
-                        "data:application/",
-                        "blob:",
-                        "http://",
-                        "https://",
-                    ]
-                    .iter()
-                    .any(|prefix| low.starts_with(prefix))
-                    && ![
-                        "url(",
-                        "counter(",
-                        "counters(",
-                        "attr(",
-                        "image-set(",
-                        "linear-gradient(",
-                        "radial-gradient(",
-                        "conic-gradient(",
-                    ]
-                    .iter()
-                    .any(|f| low.contains(f))
-            }) else {
+            let Some(raw) = p.content.as_deref() else {
                 continue;
             };
+            let trimmed = raw.trim();
+            let low = trimmed.to_ascii_lowercase();
+            if trimmed.is_empty()
+                || [
+                    "data:image/",
+                    "data:application/",
+                    "blob:",
+                    "http://",
+                    "https://",
+                ]
+                .iter()
+                .any(|prefix| low.starts_with(prefix))
+                || [
+                    "url(",
+                    "counter(",
+                    "counters(",
+                    "attr(",
+                    "image-set(",
+                    "linear-gradient(",
+                    "radial-gradient(",
+                    "conic-gradient(",
+                ]
+                .iter()
+                .any(|f| low.contains(f))
+            {
+                continue;
+            }
+            let after_words = after
+                && words
+                && !p
+                    .position
+                    .as_deref()
+                    .is_some_and(|v| matches!(v.trim(), "absolute" | "fixed"));
+            let text = if after_words { raw } else { trimmed };
             if p.hidden() {
                 continue;
             }
@@ -1685,12 +1695,7 @@ fn host_labels(
                 weight,
                 color,
                 fill,
-                after_words: after
-                    && words
-                    && !p
-                        .position
-                        .as_deref()
-                        .is_some_and(|v| matches!(v.trim(), "absolute" | "fixed")),
+                after_words,
             });
         }
     }
@@ -6524,20 +6529,24 @@ fn translation_em(transform: &str, em: f32) -> egui::Vec2 {
     let mut total = egui::Vec2::ZERO;
     let mut rest = lower.as_str();
     while let Some(open) = rest.find('(') {
-        let name = rest[..open].trim().rsplit(' ').next().unwrap_or("");
-        let Some(close) = rest[open..].find(')') else {
+        let name = rest[..open]
+            .trim()
+            .rsplit([' ', ')'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Some(close) = anchor_look::matching_paren(&rest[open..]) else {
             break;
         };
-        let args = &rest[open + 1..open + close];
+        let args = anchor_look::split_top_args(&rest[open + 1..open + close]);
         let len = |v: &str| css::length(v.trim(), em, 0.0, [0.0, 0.0]).unwrap_or(0.0);
         match name {
-            "translate" => {
-                let mut parts = args.split(',');
-                total.x += parts.next().map_or(0.0, len);
-                total.y += parts.next().map_or(0.0, len);
+            "translate" | "translate3d" => {
+                total.x += args.first().map_or(0.0, |a| len(a));
+                total.y += args.get(1).map_or(0.0, |a| len(a));
             }
-            "translatex" => total.x += len(args),
-            "translatey" => total.y += len(args),
+            "translatex" => total.x += args.first().map_or(0.0, |a| len(a)),
+            "translatey" => total.y += args.first().map_or(0.0, |a| len(a)),
             _ => {}
         }
         rest = &rest[open + close + 1..];
@@ -9481,6 +9490,15 @@ pub fn dom_key(key: egui::Key, shift: bool) -> (String, String) {
 /// the page's background and text colour, the colour rules give TIDAL's
 /// words). Returns the palette unchanged while Luna is off or nothing is overridden, so the
 /// user's theme comes back when plugins stop.
+/// Whether a Luna theme is currently styling the app's palette (false when
+/// Luna is off or running plugins only without a theme).
+pub fn is_themed() -> bool {
+    if !on() {
+        return false;
+    }
+    with(|s| s.theme.as_ref().is_some_and(|(_, _, p)| p.themed))
+}
+
 pub fn themed_palette(base: Palette) -> Palette {
     if !on() {
         return base;

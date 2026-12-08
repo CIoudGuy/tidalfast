@@ -954,8 +954,27 @@
 			case "router/REPLACE":
 			case "router/NAVIGATED": {
 				const path = typeof p === "string" ? p : (p?.pathname ?? p?.path ?? p?.location?.pathname);
-				// TIDAL's reducer takes the route's parameters from NAVIGATED.
-				const params = type === "router/NAVIGATED" && p?.params && typeof p.params === "object" ? { currentParams: { ...p.params } } : {};
+				// TIDAL's reducer updates currentParams with the active route's parameters.
+				// Populate them from `p.params` when given, or parse standard route segments
+				// immediately on PUSH/REPLACE so plugins reading `router.currentParams` see
+				// the new id without waiting for a host round-trip.
+				const parseParams = (raw) => {
+					const clean = String(raw).split(/[?#]/)[0];
+					const parts = clean.split("/").filter(Boolean);
+					const map = { album: "albumId", artist: "artistId", playlist: "playlistId", mix: "mixId", track: "trackId", video: "videoId", folder: "folderId", user: "userId", profile: "userId" };
+					const out = {};
+					for (let i = 0; i + 1 < parts.length; i++) {
+						const k = map[parts[i]];
+						if (k && !(k in out)) out[k] = parts[i + 1];
+					}
+					return out;
+				};
+				const params =
+					type === "router/NAVIGATED" && p?.params && typeof p.params === "object"
+						? { currentParams: { ...p.params } }
+						: typeof path === "string"
+							? { currentParams: parseParams(path) }
+							: {};
 				if (typeof path === "string") set("router", { previousPath: local.router.currentPath, currentPath: path, currentSearch: p?.search ?? "", search: p?.search ?? "", history: [...local.router.history.slice(-49), path], ...params });
 				return;
 			}
@@ -2530,6 +2549,7 @@
 		dropListenersOf(name);
 		L.contextMenuDrop?.(name);
 		L.node?.closeAll?.(name);
+		L.wsCloseAll?.(name);
 		L.node?.dropShortcuts?.(name);
 		L.domFlagReset(name);
 	};

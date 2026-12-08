@@ -2211,20 +2211,37 @@ fn header_action_drawn(
         // caption.
         let card = super::plugin_dom::part_card(&key);
         let slot = card.as_ref().map(|_| ui.painter().add(egui::Shape::Noop));
-        let tint = if super::plugin_dom::on() {
-            let btn_look = super::plugin_dom::anchor_look(&key);
-            let from_btn = super::plugin_dom::look_text(&key, btn_look.as_deref(), tint);
-            let lbl_look = super::plugin_dom::anchor_look(&label);
-            super::plugin_dom::look_text(&label, lbl_look.as_deref(), from_btn)
+        let icon_base = if super::plugin_dom::is_themed()
+            && !ui.visuals().dark_mode
+            && tint == ui.visuals().text_color()
+        {
+            egui::Color32::WHITE
         } else {
             tint
         };
+        let (icon_tint, label_tint) = if super::plugin_dom::on() {
+            let btn_look = super::plugin_dom::anchor_look(&key);
+            let icon_key = format!("{key}:icon");
+            let icon_from_btn = super::plugin_dom::look_text(&key, btn_look.as_deref(), icon_base);
+            let icon_look = super::plugin_dom::anchor_look(&icon_key);
+            let icon_tint = icon_look
+                .as_deref()
+                .and_then(|l| l.icon)
+                .unwrap_or(icon_from_btn);
+            let label_from_btn = super::plugin_dom::look_text(&key, btn_look.as_deref(), tint);
+            let lbl_look = super::plugin_dom::anchor_look(&label);
+            let label_tint =
+                super::plugin_dom::look_text(&label, lbl_look.as_deref(), label_from_btn);
+            (icon_tint, label_tint)
+        } else {
+            (icon_base, tint)
+        };
         let drawn = if stack == Shown::Drawn {
-            captioned_parts(ui, icon, &shown, tint, parts)
+            captioned_parts(ui, icon, &shown, icon_tint, label_tint, parts)
         } else {
             ui.scope(|ui| {
                 ui.set_invisible();
-                captioned_parts(ui, icon, &shown, tint, parts)
+                captioned_parts(ui, icon, &shown, icon_tint, label_tint, parts)
             })
             .inner
         };
@@ -2577,7 +2594,7 @@ pub(super) fn captioned_button_tinted(
     caption: &str,
     tint: egui::Color32,
 ) -> egui::Response {
-    captioned_parts(ui, icon, caption, tint, [Shown::Drawn; 2]).response
+    captioned_parts(ui, icon, caption, tint, tint, [Shown::Drawn; 2]).response
 }
 
 /// A captioned button and where its parts were drawn.
@@ -2598,7 +2615,8 @@ pub(super) fn captioned_parts(
     ui: &mut egui::Ui,
     icon: Icon,
     caption: &str,
-    tint: egui::Color32,
+    icon_tint: egui::Color32,
+    caption_tint: egui::Color32,
     [icon_shown, caption_shown]: [Shown; 2],
 ) -> Captioned {
     let (width, labels) = ui
@@ -2609,7 +2627,12 @@ pub(super) fn captioned_parts(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), caption)
     });
     // TIDAL's header buttons fade to half opacity under the pointer.
-    let color = header_button_color(ui.ctx(), &response, tint);
+    let icon_color = header_button_color(ui.ctx(), &response, icon_tint);
+    let label_color = if caption_tint == icon_tint {
+        icon_color
+    } else {
+        header_button_color(ui.ctx(), &response, caption_tint)
+    };
     let labels = labels && caption_shown != Shown::Gone;
     let has_icon = icon_shown != Shown::Gone;
     let icon_y = if labels {
@@ -2622,7 +2645,7 @@ pub(super) fn captioned_parts(
     if let Some(r) = icon_rect
         && icon_shown == Shown::Drawn
     {
-        theme::paint_icon(ui, icon, r, 20.0, color);
+        theme::paint_icon(ui, icon, r, 20.0, icon_color);
     }
     let caption_rect = labels.then(|| {
         let y = if has_icon {
@@ -2630,12 +2653,12 @@ pub(super) fn captioned_parts(
         } else {
             rect.center().y
         };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(caption.to_string(), theme::semibold(12.0), color);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(caption.to_string(), theme::semibold(12.0), label_color);
         let r = egui::Align2::CENTER_CENTER.anchor_size(pos2(rect.center().x, y), galley.size());
         if caption_shown == Shown::Drawn {
-            ui.painter().galley(r.min, galley, color);
+            ui.painter().galley(r.min, galley, label_color);
         }
         r
     });

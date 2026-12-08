@@ -74,6 +74,7 @@ pub mod video;
 mod wasm;
 mod webm;
 mod writes;
+mod ws;
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -1190,6 +1191,8 @@ pub(crate) enum Msg {
         json: String,
     },
     Net(net::NetEvent),
+    /// A plugin WebSocket event (`src/luna/ws.rs`).
+    Ws(ws::WsEvent),
     /// A program a plugin started did something.
     Child(child::ChildEvent),
     /// A forked process (`child_process.fork`) did something or asks for

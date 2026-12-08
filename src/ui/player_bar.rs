@@ -1794,11 +1794,15 @@ fn transport(
     // A time a plugin hid is not drawn (radiant-lyrics' integrated seek
     // bar hides TIDAL's).
     let time_shown = |key: &str| plugin_dom::shown(key) == plugin_dom::Shown::Drawn;
+    let time_row = Rect::from_x_y_ranges(region.x_range(), (row_cy - 8.0)..=(row_cy + 8.0));
+    let mut current_time_rect =
+        Rect::from_center_size(pos2(slider_left - 24.0, row_cy), vec2(32.0, 14.0));
     if time_shown(keys::CURRENT_TIME) {
-        time_text(
+        current_time_rect = time_text(
             ui,
             [keys::CURRENT_TIME_WRAP, keys::CURRENT_TIME],
             pos2(seek_start(region), row_cy),
+            time_row,
             plugin_dom::text(
                 keys::CURRENT_TIME,
                 &util::format_duration_ms(shown_position),
@@ -1808,20 +1812,6 @@ fn transport(
     }
     let slider_rect =
         Rect::from_center_size(pos2(region.center().x, row_cy), vec2(slider_width, 16.0));
-    if plugin_dom::on() {
-        plugin_dom::player_part(PlayerPart::Progress, slider_rect);
-        plugin_dom::player_part(
-            PlayerPart::CurrentTime,
-            Rect::from_center_size(pos2(slider_left - 24.0, row_cy), vec2(32.0, 14.0)),
-        );
-        plugin_dom::player_part(
-            PlayerPart::Duration,
-            Rect::from_center_size(
-                pos2(slider_left + slider_width + 32.0, row_cy),
-                vec2(32.0, 14.0),
-            ),
-        );
-    }
     let mut slider_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(slider_rect)
@@ -1892,36 +1882,66 @@ fn transport(
         }
         SliderEvent::None => {}
     }
+    let mut duration_rect = Rect::from_center_size(
+        pos2(slider_left + slider_width + 32.0, row_cy),
+        vec2(32.0, 14.0),
+    );
     if time_shown(keys::DURATION) {
-        time_text(
+        duration_rect = time_text(
             ui,
             [keys::DURATION_WRAP, keys::DURATION],
             pos2(slider_left + slider_width + 16.0, row_cy),
+            time_row,
             plugin_dom::text(keys::DURATION, &util::format_duration_ms(duration)),
             duration_color,
         );
     }
+    if plugin_dom::on() {
+        plugin_dom::player_part(PlayerPart::Progress, slider_rect);
+        plugin_dom::player_part(PlayerPart::CurrentTime, current_time_rect);
+        plugin_dom::player_part(PlayerPart::Duration, duration_rect);
+    }
 }
 
 /// One of the progress row's times, its left middle at `at`, as the theme
-/// scales its two boxes (`keys`: the wrapper and the time, the cotton
-/// candy family's `scale(.96)` on each) about the words' box.
+/// positions or scales its two boxes (`keys`: the wrapper and the time, e.g.
+/// Cotton Candy's `scale(.96)` or Tidal TUI's `position: absolute; left: 50%;
+/// width: 175px; transform: translateX(...)`). Returns the drawn text box.
 fn time_text(
     ui: &mut egui::Ui,
     keys: [&str; 2],
     at: egui::Pos2,
+    row: Rect,
     text: impl ToString,
     color: Color32,
-) {
+) -> Rect {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), theme::regular(12.0), color);
+    if let Some((css_box, align)) = plugin_dom::positioned_box_in(keys[1], row, galley.size()) {
+        let anchor = match align {
+            Some(egui::Align::Min) => egui::Align2::LEFT_CENTER,
+            Some(egui::Align::Max) => egui::Align2::RIGHT_CENTER,
+            _ => egui::Align2::CENTER_CENTER,
+        };
+        let point = match align {
+            Some(egui::Align::Min) => pos2(css_box.left(), css_box.center().y),
+            Some(egui::Align::Max) => pos2(css_box.right(), css_box.center().y),
+            _ => css_box.center(),
+        };
+        let r = anchor.anchor_size(point, galley.size());
+        plugin_dom::scaled(ui, keys[0], r, |ui| {
+            ui.painter().galley(r.min, galley, color);
+        });
+        return r;
+    }
     let r = egui::Align2::LEFT_CENTER.anchor_size(at, galley.size());
     plugin_dom::scaled(ui, keys[0], r, |ui| {
         plugin_dom::scaled(ui, keys[1], r, |ui| {
             ui.painter().galley(r.min, galley, color);
         });
     });
+    r
 }
 
 /// The bar's right side, TIDAL's order from left to right: play queue,
@@ -2365,9 +2385,13 @@ fn in_box<R>(ui: &mut egui::Ui, size: Vec2, add: impl FnOnce(&mut egui::Ui) -> R
 /// (`._indicator_[data-test=progress-indicator]`: Lunallena's and Giorgeous's 7 %
 /// white, none under Tidal TUI, whose colour variable has no value), else
 /// `#progressBar`'s colour, which TIDAL's fill takes (`currentColor`: Tidal
-/// Tags tints it with the quality's colour). `None` keeps the app's.
+/// Tags tints it with the quality's colour), else TIDAL's
+/// `--wave-color-solid-contrast-fill` token when the theme overrides it
+/// (Synthwave '77's neon purple). `None` keeps the app's.
 pub(crate) fn progress_fill() -> Option<Color32> {
-    plugin_dom::fill(keys::PROGRESS_INDICATOR).or_else(|| plugin_dom::color(keys::PROGRESS_BAR))
+    plugin_dom::fill(keys::PROGRESS_INDICATOR)
+        .or_else(|| plugin_dom::color(keys::PROGRESS_BAR))
+        .or_else(|| plugin_dom::root_token("--wave-color-solid-contrast-fill"))
 }
 
 /// A theme's colour for a button on the bar's right (Cotton Candy
@@ -4133,5 +4157,91 @@ mod narrow_tests {
         };
         let got = bar_colour(None, Some(themed));
         assert!(near(got, [34, 34, 34]), "{got:?}");
+    }
+
+    /// Themes that override `--wave-color-solid-contrast-fill` without
+    /// styling `[data-test="progress-indicator"]` directly (Synthwave '77's
+    /// `#e100ff`) colour the progress fill with that token, while an explicit
+    /// `#progressBar` colour (Tidal Tags) still takes precedence over it.
+    #[test]
+    fn progress_fill_falls_back_to_contrast_fill_token_under_progress_bar_color() {
+        use crate::luna::dom::{HostOverride, Style};
+        let mut o = overlay();
+        o.vars
+            .insert("--wave-color-solid-contrast-fill".into(), "#e100ff".into());
+        plugin_dom::test_overlay(Some(o.clone()));
+        assert_eq!(progress_fill(), Some(Color32::from_rgb(0xe1, 0x00, 0xff)));
+
+        let gold = Color32::from_rgb(0xff, 0xd4, 0x32);
+        o.hosts.insert(
+            keys::PROGRESS_BAR.into(),
+            HostOverride {
+                style: Style {
+                    color: Some("#ffd432".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        plugin_dom::test_overlay(Some(o));
+        assert_eq!(progress_fill(), Some(gold));
+        plugin_dom::test_overlay(None);
+    }
+
+    /// Absolutely positioned `<time>` elements using `left: 50%`, an explicit
+    /// `width`, and nested `calc(...)` inside `translateX(...)` resolve their
+    /// CSS boxes cleanly inside the scrubber row (centering `1:23 / 3:00`
+    /// under the transport controls).
+    #[test]
+    fn positioned_time_anchors_resolve_nested_calc_translate() {
+        use crate::luna::dom::{HostOverride, Style};
+        let mut o = overlay();
+        o.hosts.insert(
+            keys::CURRENT_TIME.into(),
+            HostOverride {
+                style: Style {
+                    position: Some("absolute".into()),
+                    left: Some("50%".into()),
+                    width: Some("175px".into()),
+                    transform: Some("translateX(calc(-100% + 70px)) translateY(3px)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            keys::DURATION.into(),
+            HostOverride {
+                style: Style {
+                    position: Some("absolute".into()),
+                    left: Some("50%".into()),
+                    width: Some("175px".into()),
+                    transform: Some("translateX(-60px) translateY(3px)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        plugin_dom::test_overlay(Some(o));
+        let row = Rect::from_min_size(pos2(240.0, 740.0), vec2(800.0, 16.0));
+        let mid = row.center().x; // 640.0
+        let (cur_box, _) = plugin_dom::positioned_box_in(keys::CURRENT_TIME, row, vec2(32.0, 14.0))
+            .expect("current-time positioned box");
+        let (dur_box, _) = plugin_dom::positioned_box_in(keys::DURATION, row, vec2(32.0, 14.0))
+            .expect("duration positioned box");
+        // calc(-100% + 70px) of 175px = -105px; box center = mid - 17.5.
+        assert!((cur_box.left() - (mid - 105.0)).abs() < 0.5, "{cur_box:?}");
+        assert!(
+            (cur_box.center().x - (mid - 17.5)).abs() < 0.5,
+            "{cur_box:?}"
+        );
+        assert!((cur_box.center().y - (row.center().y + 3.0)).abs() < 0.5);
+        // translateX(-60px); box center = mid + 27.5.
+        assert!((dur_box.left() - (mid - 60.0)).abs() < 0.5, "{dur_box:?}");
+        assert!(
+            (dur_box.center().x - (mid + 27.5)).abs() < 0.5,
+            "{dur_box:?}"
+        );
+        plugin_dom::test_overlay(None);
     }
 }

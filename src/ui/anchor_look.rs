@@ -602,14 +602,10 @@ pub fn box_transform(ctx: &egui::Context, key: &str, r: Rect) -> Option<egui::em
             .next()
             .unwrap_or("")
             .trim();
-        let Some(close) = rest[open..].find(')') else {
+        let Some(close) = matching_paren(&rest[open..]) else {
             break;
         };
-        let args: Vec<&str> = rest[open + 1..open + close]
-            .split([',', ' '])
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .collect();
+        let args = split_top_args(&rest[open + 1..open + close]);
         rest = &rest[open + close + 1..];
         let arg =
             |i: usize, reference: f32| args.get(i).and_then(|a| len(a, reference)).unwrap_or(0.0);
@@ -1369,4 +1365,157 @@ fn replace_mark(shape: egui::Shape, boxed: &[egui::Shape]) -> egui::Shape {
         }
         other => other,
     }
+}
+
+/// Byte offset of the closing `)` matching the opening `(` at `s[0]`,
+/// respecting nested parentheses such as `translateX(calc(-100% + 70px))`.
+pub(super) fn matching_paren(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits a CSS function's argument list on commas or top-level whitespace
+/// without splitting inside nested calls such as `calc(-100% + 70px)`.
+pub(super) fn split_top_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => {
+                start.get_or_insert(i);
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            ',' | ' ' | '\t' | '\n' | '\r' if depth == 0 => {
+                if let Some(a) = start.take() {
+                    let part = s[a..i].trim();
+                    if !part.is_empty() {
+                        out.push(part);
+                    }
+                }
+            }
+            _ => {
+                start.get_or_insert(i);
+            }
+        }
+    }
+    if let Some(a) = start {
+        let part = s[a..].trim();
+        if !part.is_empty() {
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// Resolves an anchor styled with `position: absolute|fixed`, inset offsets
+/// (`left`/`right`/`top`/`bottom`), CSS `width`/`height`, and `transform:
+/// translate(...)` (including nested `calc(...)`) inside `container`.
+/// Returns the positioned CSS box and any explicit `text-align`.
+pub fn positioned_box_in(
+    key: &str,
+    container: Rect,
+    fallback_size: egui::Vec2,
+) -> Option<(Rect, Option<egui::Align>)> {
+    let vp = super::viewport();
+    let out = super::with(|s| {
+        if !super::on() {
+            return None;
+        }
+        let h = s.overlay.hosts.get(key)?;
+        if h.hidden() {
+            return None;
+        }
+        let st = &h.style;
+        let pos = st.position.as_deref()?.trim();
+        if !matches!(pos, "absolute" | "fixed") {
+            return None;
+        }
+        let parse_len = |opt: &Option<String>, reference: f32| -> Option<f32> {
+            let raw = opt.as_deref()?;
+            let resolved = css::resolve_vars(raw, &s.vars);
+            let clean = resolved.trim().trim_end_matches("!important").trim();
+            css::length(clean, 14.0, reference, vp).filter(|v| v.is_finite())
+        };
+        let left = parse_len(&st.left, container.width());
+        let right = parse_len(&st.right, container.width());
+        let top = parse_len(&st.top, container.height());
+        let bottom = parse_len(&st.bottom, container.height());
+        if left.is_none() && right.is_none() && top.is_none() && bottom.is_none() {
+            return None;
+        }
+        let box_w = parse_len(&st.width, container.width()).unwrap_or(fallback_size.x);
+        let box_h = parse_len(&st.height, container.height()).unwrap_or(fallback_size.y);
+        let x = match (left, right) {
+            (Some(l), _) => container.left() + l,
+            (None, Some(r)) => container.right() - r - box_w,
+            (None, None) => container.left(),
+        };
+        let y = match (top, bottom) {
+            (Some(t), _) => container.top() + t,
+            (None, Some(b)) => container.bottom() - b - box_h,
+            (None, None) => container.center().y - box_h / 2.0,
+        };
+        let mut tx = 0.0_f32;
+        let mut ty = 0.0_f32;
+        if let Some(raw_xf) = st.transform.as_deref() {
+            let resolved = css::resolve_vars(raw_xf, &s.vars).to_ascii_lowercase();
+            let mut rest = resolved.as_str();
+            while let Some(open) = rest.find('(') {
+                let name = rest[..open]
+                    .trim()
+                    .rsplit([' ', ')'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let Some(close) = matching_paren(&rest[open..]) else {
+                    break;
+                };
+                let args = split_top_args(&rest[open + 1..open + close]);
+                rest = &rest[open + close + 1..];
+                let arg = |i: usize, reference: f32| {
+                    args.get(i)
+                        .and_then(|a| css::length(a.trim(), 14.0, reference, vp))
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                };
+                match name {
+                    "translate" | "translate3d" => {
+                        tx += arg(0, box_w);
+                        ty += arg(1, box_h);
+                    }
+                    "translatex" => tx += arg(0, box_w),
+                    "translatey" => ty += arg(0, box_h),
+                    _ => {}
+                }
+            }
+        }
+        let align = st.text_align.as_deref().and_then(|a| match a.trim() {
+            "left" | "start" => Some(egui::Align::Min),
+            "right" | "end" => Some(egui::Align::Max),
+            "center" => Some(egui::Align::Center),
+            _ => None,
+        });
+        Some((
+            Rect::from_min_size(egui::pos2(x + tx, y + ty), egui::vec2(box_w, box_h)),
+            align,
+        ))
+    })?;
+    super::underlay::claim_transform_of(key);
+    Some(out)
 }

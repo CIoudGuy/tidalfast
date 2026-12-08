@@ -1022,6 +1022,7 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
     };
     let fit = header_fit(ui.available_width(), true, set, false);
     let pill_rect = allocate_header(ui, &fit);
+    note_controls_extent(ui, &artist.id, pill_rect);
     let btn_rect = pill_rect;
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -1075,6 +1076,7 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
             .max_rect(btn_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
+    let neutral_ink = artist_action_ink(&palette);
     set_button_style(&right, &fit);
     {
         let ui = &mut right;
@@ -1085,7 +1087,7 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
                 "more-button",
                 Icon::Ellipsis,
                 &gettext(locale, "More"),
-                palette.text,
+                neutral_ink,
                 None,
             )
         {
@@ -1099,7 +1101,7 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
                 "share-button",
                 Icon::Share,
                 &gettext(locale, "Share"),
-                palette.text,
+                neutral_ink,
                 None,
             )
         {
@@ -1114,7 +1116,7 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
                 "mix-button",
                 Icon::Radio,
                 &gettext(locale, "Artist radio"),
-                palette.text,
+                neutral_ink,
                 None,
             )
             .is_some_and(|r| r.clicked())
@@ -1133,7 +1135,7 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
             (
                 Icon::Plus,
                 pgettext(locale, "artist", "Follow"),
-                palette.text,
+                neutral_ink,
             )
         };
         if header_action(ui, "favorite-button", icon, &caption, color, None)
@@ -1367,9 +1369,7 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
     let url = url.to_string();
     let mut palette = app.palette;
     palette.window = portrait_fade(palette.window);
-    let veil = Rect::from_min_size(page.min, vec2(page.width(), 480.0));
-    let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(veil));
-    layer.set_clip_rect(veil.intersect(ui.clip_rect()));
+    ui.data_mut(|d| d.insert_temp(backdrop_top_id(), page.top()));
     let bg_key = crate::luna::dom_anchors::keys::ARTIST_BACKGROUND;
     let img_key = crate::luna::dom_anchors::keys::ARTIST_BACKDROP;
     let custom_bg = super::plugin_dom::has_paint_layers(bg_key)
@@ -1378,6 +1378,20 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
         || super::plugin_dom::anchor_look(bg_key)
             .as_deref()
             .is_some_and(|l| l.backdrop.is_some());
+    // When a light/gradient theme clears `#main` without styling the artist
+    // portrait backdrop, TIDAL's portrait still fades into solid dark base.
+    // Extend the veil down past the header controls so the dark edge never
+    // cuts horizontally across the Play/Shuffle/Share/More buttons.
+    let veil_h = if !custom_bg && palette.window != app.palette.window {
+        ui.data(|d| d.get_temp::<f32>(controls_extent_id(id)))
+            .unwrap_or(480.0)
+            .clamp(480.0, 620.0)
+    } else {
+        480.0
+    };
+    let veil = Rect::from_min_size(page.min, vec2(page.width(), veil_h));
+    let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(veil));
+    layer.set_clip_rect(veil.intersect(ui.clip_rect()));
     let side_filter = custom_bg
         .then(|| super::plugin_dom::host_filter(img_key))
         .flatten();
@@ -1476,6 +1490,45 @@ pub(crate) fn portrait_fade(window: egui::Color32) -> egui::Color32 {
             .unwrap_or(egui::Color32::BLACK);
     }
     window
+}
+
+fn backdrop_top_id() -> egui::Id {
+    egui::Id::new("artist-backdrop-top")
+}
+
+fn controls_extent_id(id: &str) -> egui::Id {
+    egui::Id::new(("artist-controls-extent", id))
+}
+
+/// Records the scroll-invariant distance from the page backdrop's top to just
+/// past `pill_rect`, so `backdrop()` can keep the dark portrait veil extending
+/// cleanly past the header actions on light/gradient themes.
+fn note_controls_extent(ui: &egui::Ui, id: &str, pill_rect: Rect) {
+    let Some(top) = ui.data(|d| d.get_temp::<f32>(backdrop_top_id())) else {
+        return;
+    };
+    let extent = ((ui.clip_rect().top() - top) + (pill_rect.bottom() - ui.min_rect().top()) + 16.0)
+        .max(480.0);
+    let key = controls_extent_id(id);
+    let prev = ui.data(|d| d.get_temp::<f32>(key));
+    if prev.is_none_or(|p| (p - extent).abs() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(key, extent));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Default ink for neutral artist header actions (`Share`, `More`, `Follow`,
+/// `Artist radio`). When a light/gradient theme leaves the artist backdrop
+/// fading into TIDAL's dark base colour, neutral controls on that dark hero
+/// default to white (overridable by theme CSS rules on the buttons/icons).
+fn artist_action_ink(palette: &theme::Palette) -> egui::Color32 {
+    if palette.themed {
+        let fade = portrait_fade(palette.window);
+        if fade != palette.window && fade.r() < 80 && fade.g() < 80 && fade.b() < 80 {
+            return egui::Color32::WHITE;
+        }
+    }
+    palette.text
 }
 
 /// One copy of the portrait in TIDAL's backdrop.
@@ -2143,6 +2196,7 @@ fn pinned_button(
             icon,
             &words,
             tint,
+            tint,
             [super::plugin_dom::Shown::Drawn; 2],
         );
         if super::collection::icon_only(ui) {
@@ -2435,6 +2489,7 @@ fn own_actions(
     };
     let fit = header_fit(ui.available_width(), playable, set, false);
     let pill_rect = allocate_header(ui, &fit);
+    note_controls_extent(ui, &artist.id, pill_rect);
     let btn_rect = pill_rect;
     if playable {
         let mut child = ui.new_child(
@@ -3060,6 +3115,18 @@ mod tests {
             portrait_fade(pink),
             egui::Color32::BLACK,
             "clearing #main over a gradient page without overriding --wave-color-solid-base-fill must fade to black like TIDAL"
+        );
+        let light_themed = crate::theme::Palette {
+            themed: true,
+            dark: false,
+            window: pink,
+            text: egui::Color32::from_rgb(12, 12, 16),
+            ..crate::theme::Palette::light()
+        };
+        assert_eq!(
+            artist_action_ink(&light_themed),
+            egui::Color32::WHITE,
+            "neutral artist header actions over a dark portrait fade must default to white on light themes"
         );
         crate::ui::plugin_dom::test_overlay(None);
     }

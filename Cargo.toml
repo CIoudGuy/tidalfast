@@ -132,6 +132,13 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 # dependency happens to turn it on, which is why leaving it out built
 # there and nowhere else. `net` is the local HTTP-proxy tests.
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
+# Browser `WebSocket` (`ws://` and `wss://`) for Luna plugins (`src/luna/ws.rs`).
+# Reuses the tokio, rustls, tokio-rustls, and rustls-native-certs stack already
+# compiled for reqwest.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+# Already in the dependency tree via reqwest/tokio-tungstenite; provides
+# `StreamExt`/`SinkExt` for `WebSocketStream` (`src/luna/ws.rs`).
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 sha1 = "0.10"
 sha2 = "0.10"
 # Ed25519 signatures on update manifests (already built for fastframe-update).

@@ -1540,6 +1540,10 @@ struct Inherit {
     /// `list-style-type`, inherited from the list: what a list item's
     /// marker is.
     marker: Marker,
+    /// Bitmask of `SIBLING_BACKS` entries already composited into `back` by
+    /// an ancestor box, preventing semi-transparent sibling layers from being
+    /// applied more than once down a subtree.
+    seen_backs: u64,
 }
 
 /// A list item's marker (`list-style-type`).
@@ -1667,6 +1671,7 @@ impl Inherit {
             blur: 0.0,
             ellipsis: false,
             marker: Marker::Disc,
+            seen_backs: 0,
         }
     }
 
@@ -5484,6 +5489,14 @@ thread_local! {
     /// `overflow: clip` element so positioned/blurred gradient meshes stay
     /// strictly inside its rounded padding box.
     static OVERFLOW_CLIP: std::cell::Cell<Option<(Rect, CornerRadius)>> = const { std::cell::Cell::new(None) };
+    /// Non-transparent backgrounds painted by `under` or `between` positioned
+    /// siblings of the current container, so transparent flow children above
+    /// them (such as an active segmented-control button over an absolute white
+    /// pill) compute `readable()` against the actual painted backdrop.
+    static SIBLING_BACKS: std::cell::RefCell<Vec<(Rect, Color32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// True while painting `under`/`between` positioned layers so their solid
+    /// fills are pushed into `SIBLING_BACKS`.
+    static RECORDING_BACKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn clips_overflow(style: &Style) -> bool {
@@ -5891,12 +5904,40 @@ fn draw_box(
     let fill = cx
         .color(&style.background_color)
         .or_else(|| bg_resolved.as_deref().and_then(css::first_color_in));
+    let recording_backs = RECORDING_BACKS.with(|r| r.get());
+    let mut under_lit = false;
+    let has_sibling_backs = !recording_backs && SIBLING_BACKS.with(|b| !b.borrow().is_empty());
+    if has_sibling_backs
+        && let Some(prev_box) =
+            ui.data(|d| d.get_temp::<Rect>(egui::Id::new(("luna-box", node.id))))
+    {
+        let center = prev_box.center();
+        SIBLING_BACKS.with(|b| {
+            for (idx, &(sr, sc)) in b.borrow().iter().enumerate() {
+                if idx < 64 && (inherit.seen_backs & (1u64 << idx)) == 0 && sr.contains(center) {
+                    inherit.back = over(sc, inherit.back);
+                    inherit.seen_backs |= 1u64 << idx;
+                    under_lit = true;
+                }
+            }
+        });
+    }
     // The box's fill lies over what is behind it; the text over it is the
     // plugin's colour when that reads there.
     if let Some(fill) = fill {
         inherit.back = over(fill, inherit.back);
+        if fill.a() == 255 {
+            SIBLING_BACKS.with(|b| {
+                let n = b.borrow().len().min(64);
+                if n == 64 {
+                    inherit.seen_backs = u64::MAX;
+                } else if n > 0 {
+                    inherit.seen_backs |= (1u64 << n) - 1;
+                }
+            });
+        }
     }
-    if fill.is_some() || style.color.is_some() {
+    if fill.is_some() || under_lit || style.color.is_some() {
         inherit.color = readable(inherit.color, inherit.back);
     }
     // The shorthand, then the sides a longhand sets after it (miniplayer's
@@ -6465,6 +6506,7 @@ fn draw_box(
             OVERFLOW_CLIP.with(|c| c.set(prev));
         }
     };
+    let backs_before = SIBLING_BACKS.with(|b| b.borrow().len());
     let under_box: Option<Rect> = (!under.is_empty() || !between.is_empty())
         .then(|| ui.data(|d| d.get_temp(box_id)))
         .flatten();
@@ -6481,6 +6523,8 @@ fn draw_box(
             } else {
                 None
             };
+            let record = inside || fill.is_none_or(|f| f.a() < 255);
+            let prev_rec = RECORDING_BACKS.with(|rec| rec.replace(record));
             for child in under.iter().filter(|c| !c.style.hidden()) {
                 if inside {
                     positioned(ui, child, padding_box(r), parent, cx);
@@ -6489,6 +6533,7 @@ fn draw_box(
                 }
                 drawn = true;
             }
+            RECORDING_BACKS.with(|rec| rec.set(prev_rec));
             if let Some(prev) = prev_ov {
                 OVERFLOW_CLIP.with(|c| c.set(prev));
                 ui.set_clip_rect(saved_ui_clip);
@@ -6530,10 +6575,12 @@ fn draw_box(
                     } else {
                         None
                     };
+                    let prev_rec = RECORDING_BACKS.with(|rec| rec.replace(true));
                     for child in between.iter().filter(|c| !c.style.hidden()) {
                         positioned(ui, child, padding_box(r), parent, cx);
                         drawn = true;
                     }
+                    RECORDING_BACKS.with(|rec| rec.set(prev_rec));
                     if let Some(prev) = prev_ov {
                         OVERFLOW_CLIP.with(|c| c.set(prev));
                         ui.set_clip_rect(saved_ui_clip);
@@ -7541,7 +7588,7 @@ fn draw_box(
         }
     }
     let border_box = rect - margin.map_or(Margin::ZERO, margin_of);
-    if !under.is_empty() || !between.is_empty() {
+    if !under.is_empty() || !between.is_empty() || has_sibling_backs {
         let last: Option<Rect> = ui.data(|d| d.get_temp(box_id));
         if last.is_none_or(|l| {
             (l.min - border_box.min).length() > 0.5 || (l.size() - border_box.size()).length() > 0.5
@@ -7578,6 +7625,26 @@ fn draw_box(
         if !child.style.hidden() {
             place(ui, child, border_box, inherit);
             drawn = true;
+        }
+    }
+    SIBLING_BACKS.with(|b| b.borrow_mut().truncate(backs_before));
+    if recording_backs
+        && let Some(f) = fill
+        && f.a() > 0
+    {
+        let eff = if let Some(o) = opacity {
+            let [r, g, b, a] = f.to_srgba_unmultiplied();
+            Color32::from_rgba_unmultiplied(
+                r,
+                g,
+                b,
+                (f32::from(a) * o).round().clamp(0.0, 255.0) as u8,
+            )
+        } else {
+            f
+        };
+        if eff.a() > 0 {
+            SIBLING_BACKS.with(|b| b.borrow_mut().push((border_box, eff)));
         }
     }
     // `pointer-events: none` (radiant-lyrics' full-window background canvas)
@@ -10600,6 +10667,97 @@ mod tests {
         // A placed layer with no `z-index` stacks at level 0: under the
         // one at 10, though it comes later in the tree.
         assert!(at(green) < at(red));
+    }
+
+    /// A transparent flow child (`position: relative; z-index: 1`) sitting
+    /// over a solid `position: absolute` sibling pill (`between`) evaluates
+    /// `readable()` against the pill's fill rather than the dark container's
+    /// background, so dark text over a white active thumb stays dark instead
+    /// of flipping to white-on-white.
+    #[test]
+    fn flow_child_over_positioned_sibling_pill_keeps_contrasting_dark_text() {
+        let thumb = VNode {
+            id: 102,
+            tag: "span".into(),
+            style: Style {
+                position: Some("absolute".into()),
+                top: Some("0".into()),
+                left: Some("0".into()),
+                width: Some("120px".into()),
+                height: Some("36px".into()),
+                background_color: Some("#f5f6f7".into()),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let active_btn = VNode {
+            id: 103,
+            tag: "button".into(),
+            text: Some("Active".into()),
+            style: Style {
+                position: Some("relative".into()),
+                z_index: Some("1".into()),
+                width: Some("120px".into()),
+                height: Some("36px".into()),
+                background_color: Some("transparent".into()),
+                color: Some("#141619".into()),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let inactive_btn = VNode {
+            id: 104,
+            tag: "button".into(),
+            text: Some("Idle".into()),
+            style: Style {
+                position: Some("relative".into()),
+                z_index: Some("1".into()),
+                width: Some("120px".into()),
+                height: Some("36px".into()),
+                background_color: Some("transparent".into()),
+                color: Some("#b0b4bb".into()),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let segment = VNode {
+            id: 101,
+            tag: "div".into(),
+            style: Style {
+                position: Some("fixed".into()),
+                top: Some("20px".into()),
+                left: Some("20px".into()),
+                display: Some("flex".into()),
+                width: Some("240px".into()),
+                height: Some("36px".into()),
+                background_color: Some("#16181c".into()),
+                ..Style::default()
+            },
+            children: vec![thumb, active_btn, inactive_btn],
+            ..VNode::default()
+        };
+        let shapes = floating_shapes(vec![segment]);
+        let color_of = |label: &str| {
+            shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Text(t) if t.galley.job.text == label => {
+                        t.galley.job.sections.first().map(|sec| sec.format.color)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("text '{label}' not painted"))
+        };
+        let active_c = color_of("Active");
+        let idle_c = color_of("Idle");
+        assert!(
+            luminance(active_c) < 0.05,
+            "dark text over white sibling pill must stay dark, got {active_c:?}"
+        );
+        assert!(
+            luminance(idle_c) > 0.35,
+            "light text over dark container outside pill must stay light, got {idle_c:?}"
+        );
     }
 
     /// The shapes a floating overlay of `nodes` paints in an 800 by 600

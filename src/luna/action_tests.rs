@@ -76,6 +76,9 @@ impl LunaHost for ActionHost {
             {
                 NetVerdict::Ask("change a playlist".into())
             }
+            NetRequest::Tcp { host, .. } if host == "blocked.test" => {
+                NetVerdict::Deny("blocked by test".into())
+            }
             _ => NetVerdict::Allow,
         }
     }
@@ -2818,6 +2821,161 @@ unloads.add(async () => {
         host.wait(&luna, "the next run", |h| h.notes().len() == run);
     }
     assert_eq!(host.notes(), vec!["start: new".to_string(); 3]);
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Dispatching `router/PUSH` or `router/REPLACE` populates
+/// `router.currentParams` immediately from the route path so plugins reading
+/// `albumId`/`artistId`/`videoId` right after navigation do not see stale params.
+#[test]
+fn router_push_and_replace_populate_current_params_immediately() {
+    let (luna, host, dir) = start(
+        r#"
+lib.redux.store.dispatch({ type: "router/PUSH", payload: "/album/123456" });
+const afterPush = lib.redux.store.getState().router.currentParams;
+lib.redux.store.dispatch({ type: "router/REPLACE", payload: "/artist/98765/video/555?ref=test" });
+const afterReplace = lib.redux.store.getState().router.currentParams;
+say(JSON.stringify({ afterPush, afterReplace }));
+"#,
+        PlaybackSnapshot::default(),
+    );
+    host.wait(&luna, "router params", |h| !h.notes().is_empty());
+    let got: Value = serde_json::from_str(&host.notes()[0]).unwrap();
+    assert_eq!(got["afterPush"], json!({ "albumId": "123456" }));
+    assert_eq!(
+        got["afterReplace"],
+        json!({ "artistId": "98765", "videoId": "555" })
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Browser `globalThis.WebSocket` supports RFC 6455 connections: subprotocol
+/// negotiation, text and binary ArrayBuffer echo, clean close frames,
+/// synchronous SyntaxError on bad URLs, and async error+close(1006) when
+/// outbound policy denies the host.
+#[test]
+fn browser_websocket_roundtrips_text_binary_subprotocol_close_and_policy() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::http::header::HeaderValue;
+
+    let (port_tx, port_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _ = port_tx.send(port);
+            if let Ok((stream, _)) = listener.accept().await {
+                #[allow(clippy::result_large_err)]
+                let cb = |req: &Request, mut resp: Response| {
+                    if let Some(p) = req.headers().get("sec-websocket-protocol")
+                        && p.to_str().is_ok_and(|s| s.contains("jam.v1"))
+                    {
+                        resp.headers_mut()
+                            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("jam.v1"));
+                    }
+                    Ok(resp)
+                };
+                if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, cb).await {
+                    while let Some(Ok(msg)) = ws.next().await {
+                        match msg {
+                            Message::Text(t) => {
+                                let _ = ws.send(Message::Text(format!("echo:{t}").into())).await;
+                            }
+                            Message::Binary(b) => {
+                                let mut out = b.to_vec();
+                                out.reverse();
+                                let _ = ws.send(Message::Binary(out.into())).await;
+                            }
+                            Message::Close(_) => {
+                                let _ = ws.flush().await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+    });
+    let port = port_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let code = format!(
+        r#"
+const results = {{}};
+results.consts = [WebSocket.CONNECTING, WebSocket.OPEN, WebSocket.CLOSING, WebSocket.CLOSED];
+try {{
+	new WebSocket("ftp://example.com/");
+	results.badScheme = "no-throw";
+}} catch (e) {{
+	results.badScheme = e.name;
+}}
+try {{
+	new WebSocket("ws://127.0.0.1:{port}/#frag");
+	results.frag = "no-throw";
+}} catch (e) {{
+	results.frag = e.name;
+}}
+
+const blocked = new WebSocket("ws://blocked.test:8080/ws");
+let blockedErr = false;
+blocked.addEventListener("error", () => {{ blockedErr = true; }});
+blocked.addEventListener("close", (ev) => {{
+	results.blocked = {{ err: blockedErr, code: ev.code, clean: ev.wasClean }};
+	checkDone();
+}});
+
+const ws = new WebSocket("http://127.0.0.1:{port}/room", ["jam.v1", "fallback"]);
+ws.binaryType = "arraybuffer";
+const seen = [];
+ws.onopen = () => {{
+	results.proto = ws.protocol;
+	results.url = ws.url;
+	ws.send("hello");
+	ws.send(new Uint8Array([1, 2, 3, 4]));
+}};
+ws.onmessage = (ev) => {{
+	if (typeof ev.data === "string") seen.push(ev.data);
+	else seen.push([...new Uint8Array(ev.data)]);
+	if (seen.length === 2) ws.close(1000, "done");
+}};
+ws.onclose = (ev) => {{
+	results.seen = seen;
+	results.closed = {{ code: ev.code, reason: ev.reason, clean: ev.wasClean, state: ws.readyState }};
+	checkDone();
+}};
+function checkDone() {{
+	if (results.blocked && results.closed) say(JSON.stringify(results));
+}}
+"#
+    );
+    let (luna, host, dir) = start(&code, PlaybackSnapshot::default());
+    host.wait(&luna, "websocket roundtrip", |h| !h.notes().is_empty());
+    let got: Value = serde_json::from_str(&host.notes()[0]).unwrap();
+    assert_eq!(got["consts"], json!([0, 1, 2, 3]));
+    assert_eq!(got["badScheme"], json!("SyntaxError"));
+    assert_eq!(got["frag"], json!("SyntaxError"));
+    assert_eq!(
+        got["blocked"],
+        json!({ "err": true, "code": 1006, "clean": false })
+    );
+    assert_eq!(got["proto"], json!("jam.v1"));
+    assert_eq!(got["url"], json!(format!("ws://127.0.0.1:{port}/room")));
+    assert_eq!(got["seen"], json!(["echo:hello", [4, 3, 2, 1]]));
+    assert_eq!(
+        got["closed"],
+        json!({ "code": 1000, "reason": "done", "clean": true, "state": 3 })
+    );
+    let _ = server.join();
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }

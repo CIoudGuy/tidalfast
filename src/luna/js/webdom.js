@@ -1945,4 +1945,193 @@
 			this.artwork = Array.isArray(init?.artwork) ? init.artwork.map((a) => ({ ...a })) : [];
 		}
 	};
+
+	// Standard browser WebSocket client backed by Rust (`src/luna/ws.rs`).
+	const wsMap = new Map();
+	const wsProtoToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+	const wsCall = (op, owner, extra) => L.callOp(op, owner ? { plugin: owner, ...extra } : extra);
+	class WebSocket extends g.EventTarget {
+		constructor(url, protocols = []) {
+			super();
+			if (arguments.length < 1) throw new TypeError("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
+			let parsed;
+			try {
+				parsed = new g.URL(String(url), g.location?.href ?? "https://desktop.tidal.com/");
+			} catch {
+				throw domErr(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`, "SyntaxError");
+			}
+			if (parsed.hash) {
+				throw domErr(`Failed to construct 'WebSocket': The URL contains a fragment identifier ('${parsed.hash}').`, "SyntaxError");
+			}
+			if (parsed.protocol === "http:") parsed.protocol = "ws:";
+			else if (parsed.protocol === "https:") parsed.protocol = "wss:";
+			if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+				throw domErr(`Failed to construct 'WebSocket': The URL's scheme must be either 'ws' or 'wss'. '${parsed.protocol}' is not allowed.`, "SyntaxError");
+			}
+			const list = typeof protocols === "string" ? [protocols] : Array.from(protocols ?? [], String);
+			const seen = new Set();
+			for (const p of list) {
+				if (!wsProtoToken.test(p) || seen.has(p)) {
+					throw domErr(`Failed to construct 'WebSocket': The subprotocol '${p}' is invalid.`, "SyntaxError");
+				}
+				seen.add(p);
+			}
+			this._url = parsed.href;
+			this._origin = parsed.origin === "null" ? `${parsed.protocol}//${parsed.host}` : parsed.origin;
+			this._readyState = 0;
+			this._protocol = "";
+			this._extensions = "";
+			this._bufferedAmount = 0;
+			this._binaryType = "blob";
+			this._owner = L.pluginFromStack?.() ?? L.running ?? "";
+			this._handle = 0;
+			this._on = { open: null, message: null, error: null, close: null };
+			try {
+				const h = wsCall("ws.open", this._owner, { url: this._url, protocols: list });
+				this._handle = h;
+				wsMap.set(h, this);
+			} catch {
+				// Policy denials and socket caps fail asynchronously with error + close(1006),
+				// matching browser WebSocket failure behavior.
+				g.setTimeout(() => {
+					if (this._readyState === 3) return;
+					this._fire("error", new g.Event("error"));
+					this._finishClose(1006, "", false);
+				}, 0);
+			}
+		}
+		get url() { return this._url; }
+		get readyState() { return this._readyState; }
+		get protocol() { return this._protocol; }
+		get extensions() { return this._extensions; }
+		get bufferedAmount() { return this._bufferedAmount; }
+		get binaryType() { return this._binaryType; }
+		set binaryType(v) {
+			if (v === "blob" || v === "arraybuffer") this._binaryType = v;
+		}
+		get onopen() { return this._on.open; }
+		set onopen(fn) { this._on.open = typeof fn === "function" ? fn : null; }
+		get onmessage() { return this._on.message; }
+		set onmessage(fn) { this._on.message = typeof fn === "function" ? fn : null; }
+		get onerror() { return this._on.error; }
+		set onerror(fn) { this._on.error = typeof fn === "function" ? fn : null; }
+		get onclose() { return this._on.close; }
+		set onclose(fn) { this._on.close = typeof fn === "function" ? fn : null; }
+		send(data) {
+			if (this._readyState === 0) throw domErr("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", "InvalidStateError");
+			if (this._readyState >= 2 || !this._handle) return;
+			if (typeof data === "string") {
+				wsCall("ws.send", this._owner, { handle: this._handle, text: data });
+				return;
+			}
+			if (data instanceof g.Blob) {
+				const handle = this._handle;
+				data.arrayBuffer().then((buf) => {
+					if (this._readyState !== 1 || this._handle !== handle) return;
+					wsCall("ws.send", this._owner, { handle, binary: L.b64enc(new Uint8Array(buf)) });
+				}).catch(L.reportError);
+				return;
+			}
+			if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+				const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+				wsCall("ws.send", this._owner, { handle: this._handle, binary: L.b64enc(bytes) });
+				return;
+			}
+			wsCall("ws.send", this._owner, { handle: this._handle, text: String(data) });
+		}
+		close(code, reason) {
+			let c;
+			if (code !== undefined) {
+				c = Number(code);
+				if (!Number.isInteger(c) || (c !== 1000 && (c < 3000 || c > 4999))) {
+					throw domErr("Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999.", "InvalidAccessError");
+				}
+			}
+			let r = "";
+			if (reason !== undefined) {
+				r = String(reason);
+				if (L.utf8enc(r).byteLength > 123) {
+					throw domErr("Failed to execute 'close' on 'WebSocket': The close reason must not be greater than 123 UTF-8 bytes.", "SyntaxError");
+				}
+			}
+			if (this._readyState >= 2) return;
+			this._readyState = 2;
+			if (this._handle) {
+				try {
+					wsCall("ws.close", this._owner, { handle: this._handle, ...(c !== undefined ? { code: c } : {}), reason: r });
+				} catch {
+					this._finishClose(1006, "", false);
+				}
+			}
+		}
+		_fire(type, ev) {
+			const prev = L.running;
+			if (this._owner) L.running = this._owner;
+			try {
+				ev.target ??= this;
+				ev.currentTarget = this;
+				const h = this._on[type];
+				if (typeof h === "function") {
+					try {
+						h.call(this, ev);
+					} catch (err) {
+						L.reportError(err);
+					}
+				}
+				this.dispatchEvent(ev);
+			} finally {
+				L.running = prev;
+			}
+		}
+		_finishClose(code, reason, wasClean) {
+			if (this._handle) {
+				wsMap.delete(this._handle);
+				this._handle = 0;
+			}
+			if (this._readyState === 3) return;
+			this._readyState = 3;
+			this._fire("close", new g.CloseEvent("close", { code, reason, wasClean: !!wasClean }));
+		}
+		_event(kind, data, code, wasClean) {
+			switch (kind) {
+				case "open":
+					if (this._readyState !== 0) return;
+					this._readyState = 1;
+					this._protocol = data || "";
+					this._fire("open", new g.Event("open"));
+					break;
+				case "text":
+					if (this._readyState !== 1) return;
+					this._fire("message", new g.MessageEvent("message", { data, origin: this._origin }));
+					break;
+				case "binary": {
+					if (this._readyState !== 1) return;
+					const bytes = L.b64dec(data);
+					const payload = this._binaryType === "arraybuffer" ? bytes.buffer : new g.Blob([bytes]);
+					this._fire("message", new g.MessageEvent("message", { data: payload, origin: this._origin }));
+					break;
+				}
+				case "error":
+					if (this._readyState === 3) return;
+					this._fire("error", new g.Event("error"));
+					break;
+				case "close":
+					this._finishClose(code, data || "", wasClean);
+					break;
+			}
+		}
+	}
+	consts([WebSocket, WebSocket.prototype], { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+	g.WebSocket = WebSocket;
+	if (g.window && g.window !== g) g.window.WebSocket = WebSocket;
+	g.__luna_ws = (handle, kind, data, code, wasClean) => wsMap.get(handle)?._event(kind, data, code, wasClean);
+	L.wsCloseAll = (plugin) => {
+		for (const ws of [...wsMap.values()]) {
+			if (ws._owner === plugin) {
+				try {
+					ws.close(1000);
+				} catch {}
+			}
+		}
+	};
 })();

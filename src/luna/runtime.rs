@@ -39,6 +39,7 @@ use super::redux::{
 };
 use super::settings::{SettingValue, SettingsNode};
 use super::storage::{self, LOCAL_STORAGE, PLUGIN_STORAGE, Storage, StoredClaims};
+use super::ws::WsHub;
 use super::{
     ContextMenuItem, ContextTarget, LogLevel, LogLine, LunaConfig, LunaSnapshot, Msg, Permission,
     PluginInfo, PluginStatus, StoreInfo, StorePlugin,
@@ -200,6 +201,7 @@ struct Inner {
     shared: Arc<Mutex<LunaSnapshot>>,
     storage: Storage,
     net: NetHub,
+    ws: WsHub,
     children: ChildHub,
     /// Plugins' forked processes (`child_process.fork`, see [`super::fork`]).
     forks: super::fork::ForkHub,
@@ -503,6 +505,7 @@ impl Inner {
     fn close_plugin_io(&mut self, name: &str) {
         super::downloads::stop_plugin(self.id, name);
         self.net.close_plugin(name);
+        self.ws.close_plugin(name);
         self.children.close_plugin(name);
         self.forks.close_plugin(name);
         if !self.pages.close_plugin(name).is_empty() {
@@ -2591,6 +2594,77 @@ It is installed and switched on; what it may do is asked when it does it, and it
             let mut i = inner.borrow_mut();
             if i.net.owned_by(handle, &plugin) {
                 i.net.close(handle);
+            }
+            Ok(Value::Null)
+        }
+        "ws.open" => {
+            let plugin = who.acting()?;
+            let raw_url = str_of(a, "url");
+            let (parsed, host_name, port) = super::ws::parse_ws_target(raw_url)?;
+            let protocols: Vec<String> = a
+                .get("protocols")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let host = inner.borrow().host.clone();
+            match host.outbound(
+                Some(&plugin),
+                &NetRequest::Tcp {
+                    host: host_name,
+                    port,
+                },
+            ) {
+                NetVerdict::Allow
+                | NetVerdict::Respond { .. }
+                | NetVerdict::Redirect(_)
+                | NetVerdict::AskOpenApi
+                | NetVerdict::ReadStream => {}
+                NetVerdict::Deny(why) | NetVerdict::Ask(why) => {
+                    return Err(format!("ECONNREFUSED: {why}"));
+                }
+            }
+            let mut i = inner.borrow_mut();
+            if i.record(&plugin).is_none() {
+                return Err(format!("EACCES: unknown plugin {plugin}"));
+            }
+            i.used(&plugin, Permission::Network);
+            let tx = i.tx.clone();
+            let h =
+                i.ws.connect(&plugin, parsed.to_string(), protocols, move |ev| {
+                    let _ = tx.send(Msg::Ws(ev));
+                })?;
+            Ok(json!(h))
+        }
+        "ws.send" => {
+            let plugin = who.acting()?;
+            let handle = a["handle"].as_u64().unwrap_or(0) as u32;
+            let i = inner.borrow();
+            if !i.ws.owned_by(handle, &plugin) {
+                return Err("EPIPE: WebSocket is closed".into());
+            }
+            if let Some(text) = a.get("text").and_then(Value::as_str) {
+                i.ws.send_text(handle, text.to_string())?;
+            } else if let Some(b64) = a.get("binary").and_then(Value::as_str) {
+                let data = B64.decode(b64).map_err(|e| e.to_string())?;
+                i.ws.send_binary(handle, data)?;
+            } else {
+                return Err("EINVAL: ws.send needs text or binary".into());
+            }
+            Ok(Value::Null)
+        }
+        "ws.close" => {
+            let plugin = who.acting()?;
+            let handle = a["handle"].as_u64().unwrap_or(0) as u32;
+            let code = a.get("code").and_then(Value::as_u64).map(|c| c as u16);
+            let reason = str_of(a, "reason").to_string();
+            let i = inner.borrow();
+            if i.ws.owned_by(handle, &plugin) {
+                i.ws.close(handle, code, reason);
             }
             Ok(Value::Null)
         }
@@ -5428,6 +5502,22 @@ impl Engine {
                     self.pump();
                 }
             }
+            Msg::Ws(mut ev) => {
+                if ev.kind == "close" {
+                    self.inner.borrow_mut().ws.forget(ev.handle);
+                }
+                let args = vec![
+                    Arg::N(ev.handle as f64),
+                    Arg::S(ev.kind.into()),
+                    Arg::S(std::mem::take(&mut ev.data)),
+                    Arg::N(ev.code as f64),
+                    Arg::B(ev.was_clean),
+                ];
+                if let Err(f) = self.call("__luna_ws", args) {
+                    self.on_failure(f);
+                }
+                self.pump();
+            }
             Msg::Child(ev) => {
                 let last = ev.kind == "close";
                 let mine = {
@@ -6269,6 +6359,7 @@ fn setup_with(
         tx,
         shared,
         net: NetHub::default(),
+        ws: WsHub::default(),
         children: ChildHub::default(),
         forks: super::fork::ForkHub::default(),
         pages: super::page::PageHub::new(pages),
@@ -6527,6 +6618,7 @@ const ENTRY_POINTS: &[&str] = &[
     "__luna_dispatch",
     "__luna_dom",
     "__luna_net",
+    "__luna_ws",
     "__luna_ipc",
     "__luna_child",
     "__luna_fork",
@@ -6534,7 +6626,7 @@ const ENTRY_POINTS: &[&str] = &[
 
 /// Removes the natives and entry points from the global object once the
 /// shims hold them.
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__canvas", "__wasm", "__video", "__depth", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ipc", "__luna_child", "__luna_fork"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__canvas", "__wasm", "__video", "__depth", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork"]) delete globalThis[k];"#;
 
 fn run(
     cfg: LunaConfig,
