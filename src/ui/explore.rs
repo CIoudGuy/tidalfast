@@ -349,12 +349,14 @@ fn pill_row(app: &mut App, ui: &mut egui::Ui, links: &[PageLink]) {
                 vec2(fade + 2.0, PILL_HEIGHT),
             )
         };
-        let (from, to) = if left {
-            (palette.window, Color32::TRANSPARENT)
-        } else {
-            (Color32::TRANSPARENT, palette.window)
-        };
-        paint_horizontal_gradient(ui, band, from, to);
+        if !super::plugin_dom::page_see_through() {
+            let (from, to) = if left {
+                (palette.window, Color32::TRANSPARENT)
+            } else {
+                (Color32::TRANSPARENT, palette.window)
+            };
+            paint_horizontal_gradient(ui, band, from, to);
+        }
         let button = if left {
             Rect::from_min_size(row.min, vec2(32.0, PILL_HEIGHT))
         } else {

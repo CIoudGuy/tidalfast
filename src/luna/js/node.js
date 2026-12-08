@@ -3697,9 +3697,11 @@
 		focus() {
 			this._set({ raise: true });
 		}
-		// Electron raises the window without focusing it; the windowing
-		// layer has no such call, and a window kept on top is on top already.
-		moveTop() {}
+		// Electron raises the window without focusing it; the UI re-asserts
+		// window z-order (`retop`) without taking keyboard focus.
+		moveTop() {
+			this._set({ retop: true });
+		}
 		blur() {}
 		isFocused() {
 			return this._main ? windowState().focused : !!this._focused;
@@ -3786,9 +3788,9 @@
 		getTitle() {
 			return this.title;
 		}
-		setAlwaysOnTop(v) {
+		setAlwaysOnTop(v, _level) {
 			this._top = !!v;
-			this._set({ alwaysOnTop: this._top });
+			this._set(this._top ? { alwaysOnTop: true, retop: true } : { alwaysOnTop: false });
 		}
 		isAlwaysOnTop() {
 			return !!this._top;

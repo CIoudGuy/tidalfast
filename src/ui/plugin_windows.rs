@@ -28,6 +28,8 @@ use crate::luna::page::{PageWindow, WindowSpec};
 use super::plugin_dom::{self, HoverKey, PageScope};
 use super::plugin_slots::{self, css};
 
+type OpenedBounds = ([f32; 2], Option<[f32; 2]>);
+
 /// The UI's own state for one window, kept from pass to pass.
 #[derive(Default)]
 struct Win {
@@ -48,10 +50,16 @@ struct Win {
     focused: Option<bool>,
     /// The size and place the window was opened with (the builder keeps
     /// them, so egui never moves the window back by itself).
-    opened: Option<([f32; 2], Option<[f32; 2]>)>,
-    /// The spec's `placed` and `raised` counters already carried out.
+    opened: Option<OpenedBounds>,
+    /// The spec's `placed`, `raised`, and `retopped` counters already carried out.
     placed: u64,
     raised: u64,
+    retopped: u64,
+    /// Dynamic window properties already applied to the native viewport.
+    always_on_top: Option<bool>,
+    visible: Option<bool>,
+    resizable: Option<bool>,
+    title: Option<String>,
 }
 
 thread_local! {
@@ -107,31 +115,9 @@ pub fn show(ctx: &egui::Context, luna: Option<&Luna>) {
         let builder = WINDOWS.with(|m| {
             let mut m = m.borrow_mut();
             let win = m.entry(w.id).or_default();
-            let opened = *win.opened.get_or_insert((
-                [spec.width, spec.height],
-                spec.x.zip(spec.y).map(|(x, y)| [x, y]),
-            ));
-            if win.placed == 0 && win.raised == 0 {
-                win.placed = spec.placed;
-                win.raised = spec.raised;
-            }
-            // What the plugin asked for after opening it. A development
-            // place (`TIDALFAST_PLUGIN_WINDOW_POS`) keeps the window there.
-            if spec.placed != win.placed {
-                win.placed = spec.placed;
-                if let (Some(x), Some(y)) = (spec.x, spec.y)
-                    && dev_place().is_none()
-                {
-                    ctx.send_viewport_cmd_to(id, ViewportCommand::OuterPosition(egui::pos2(x, y)));
-                }
-                ctx.send_viewport_cmd_to(
-                    id,
-                    ViewportCommand::InnerSize(egui::vec2(spec.width, spec.height)),
-                );
-            }
-            if spec.raised != win.raised {
-                win.raised = spec.raised;
-                ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+            let (opened, cmds) = sync_window_commands(win, &spec, dev_place().is_some());
+            for cmd in cmds {
+                ctx.send_viewport_cmd_to(id, cmd);
             }
             builder(&spec, opened)
         });
@@ -140,8 +126,92 @@ pub fn show(ctx: &egui::Context, luna: Option<&Luna>) {
     }
 }
 
+/// Synchronizes post-open [`WindowSpec`] updates into [`ViewportCommand`]s for
+/// the native viewport. On the very first pass (`win.opened` empty), records
+/// the initial state handled by [`builder`] and emits no extra commands.
+fn sync_window_commands(
+    win: &mut Win,
+    spec: &WindowSpec,
+    dev_placed: bool,
+) -> (OpenedBounds, Vec<ViewportCommand>) {
+    if let Some(opened) = win.opened {
+        let mut cmds = Vec::new();
+        // What the plugin asked for after opening it. A development place
+        // (`TIDALFAST_PLUGIN_WINDOW_POS`) keeps the window there.
+        if spec.placed != win.placed {
+            win.placed = spec.placed;
+            if let (Some(x), Some(y)) = (spec.x, spec.y)
+                && !dev_placed
+            {
+                cmds.push(ViewportCommand::OuterPosition(egui::pos2(x, y)));
+            }
+            cmds.push(ViewportCommand::InnerSize(egui::vec2(
+                spec.width,
+                spec.height,
+            )));
+        }
+        if spec.raised != win.raised {
+            win.raised = spec.raised;
+            cmds.push(ViewportCommand::Focus);
+        }
+        if win.visible != Some(spec.visible) {
+            win.visible = Some(spec.visible);
+            cmds.push(ViewportCommand::Visible(spec.visible));
+        }
+        if win.resizable != Some(spec.resizable) {
+            win.resizable = Some(spec.resizable);
+            cmds.push(ViewportCommand::Resizable(spec.resizable));
+        }
+        if win.title.as_deref() != Some(spec.title.as_str()) {
+            win.title = Some(spec.title.clone());
+            let title = if spec.title.is_empty() {
+                "Tidalfast".to_string()
+            } else {
+                spec.title.clone()
+            };
+            cmds.push(ViewportCommand::Title(title));
+        }
+        if win.always_on_top != Some(spec.always_on_top) {
+            win.always_on_top = Some(spec.always_on_top);
+            win.retopped = spec.retopped;
+            cmds.push(ViewportCommand::WindowLevel(if spec.always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            }));
+        } else if spec.retopped != win.retopped {
+            win.retopped = spec.retopped;
+            if spec.always_on_top {
+                // Toggling Normal -> AlwaysOnTop re-asserts topmost z-order
+                // (e.g. over the Windows taskbar) without stealing focus.
+                cmds.push(ViewportCommand::WindowLevel(WindowLevel::Normal));
+                cmds.push(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+            } else {
+                // Raising a normal window to the top of the normal z-order
+                // without activating/stealing keyboard focus (`moveTop`).
+                cmds.push(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+                cmds.push(ViewportCommand::WindowLevel(WindowLevel::Normal));
+            }
+        }
+        return (opened, cmds);
+    }
+    let opened = (
+        [spec.width, spec.height],
+        spec.x.zip(spec.y).map(|(x, y)| [x, y]),
+    );
+    win.opened = Some(opened);
+    win.placed = spec.placed;
+    win.raised = spec.raised;
+    win.retopped = spec.retopped;
+    win.always_on_top = Some(spec.always_on_top);
+    win.visible = Some(spec.visible);
+    win.resizable = Some(spec.resizable);
+    win.title = Some(spec.title.clone());
+    (opened, Vec::new())
+}
+
 /// The native window for `spec`, opened at `opened` (size, place).
-fn builder(spec: &WindowSpec, opened: ([f32; 2], Option<[f32; 2]>)) -> ViewportBuilder {
+fn builder(spec: &WindowSpec, opened: OpenedBounds) -> ViewportBuilder {
     let title = if spec.title.is_empty() {
         "Tidalfast"
     } else {
@@ -824,5 +894,57 @@ mod tests {
         let (rest, wanted) = frame_delay(&Arc::new(page_overlay()), true, 4);
         assert_eq!(wanted, None);
         assert!(rest > Duration::from_secs(1), "{rest:?}");
+    }
+
+    #[test]
+    fn sync_window_commands_retops_without_focus_and_tracks_dynamic_properties() {
+        let mut win = Win::default();
+        let mut spec = WindowSpec {
+            title: "Miniplayer".into(),
+            width: 300.0,
+            height: 40.0,
+            always_on_top: true,
+            visible: true,
+            resizable: false,
+            ..WindowSpec::default()
+        };
+        // Initial open records baseline without redundant commands.
+        let (_, init_cmds) = sync_window_commands(&mut win, &spec, false);
+        assert!(init_cmds.is_empty(), "{init_cmds:?}");
+
+        // setAlwaysOnTop(true, "screen-saver") or moveTop() on an already-topmost
+        // window bumps `retopped`: must re-assert Normal -> AlwaysOnTop without Focus.
+        spec.retopped += 1;
+        let (_, retop_cmds) = sync_window_commands(&mut win, &spec, false);
+        assert_eq!(
+            retop_cmds,
+            vec![
+                ViewportCommand::WindowLevel(WindowLevel::Normal),
+                ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop),
+            ]
+        );
+
+        // Dynamic toggles of always_on_top, visible, resizable, and title propagate.
+        spec.always_on_top = false;
+        spec.visible = false;
+        spec.resizable = true;
+        spec.title = "Mini".into();
+        let (_, prop_cmds) = sync_window_commands(&mut win, &spec, false);
+        assert!(prop_cmds.contains(&ViewportCommand::Visible(false)));
+        assert!(prop_cmds.contains(&ViewportCommand::Resizable(true)));
+        assert!(prop_cmds.contains(&ViewportCommand::Title("Mini".into())));
+        assert!(prop_cmds.contains(&ViewportCommand::WindowLevel(WindowLevel::Normal)));
+
+        // moveTop() on a non-topmost window raises z-order via AlwaysOnTop -> Normal
+        // without stealing focus.
+        spec.retopped += 1;
+        let (_, raise_cmds) = sync_window_commands(&mut win, &spec, false);
+        assert_eq!(
+            raise_cmds,
+            vec![
+                ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop),
+                ViewportCommand::WindowLevel(WindowLevel::Normal),
+            ]
+        );
     }
 }

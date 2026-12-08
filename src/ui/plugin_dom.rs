@@ -36,10 +36,10 @@ use super::plugin_slots::css;
 mod anchor_look;
 pub use anchor_look::{
     AnchorLook, MENU_BOX_MARK, SUBMENU_BOX_MARK, anchor_look, box_transform, card_inset,
-    context_menu_line, look_text, mark_opacity, menu_box_looks, menu_see_through, paint_anchor_box,
-    paint_box_in, paint_card, paint_look, paint_look_with_fill, paint_part, paint_sides,
-    paint_words_box, paints_beyond_fill, part_card, positioned_box_in, scale_shapes, scaled,
-    shapes_mark, submenu_box_look,
+    card_surface_fill, context_menu_line, look_text, mark_opacity, menu_box_looks,
+    menu_see_through, paint_anchor_box, paint_box_in, paint_card, paint_card_into, paint_look,
+    paint_look_with_fill, paint_part, paint_sides, paint_words_box, paints_beyond_fill, part_card,
+    positioned_box_in, scale_shapes, scaled, shapes_mark, submenu_box_look,
 };
 #[cfg(any(test, feature = "demo"))]
 #[path = "look_dump.rs"]
@@ -4124,7 +4124,9 @@ pub fn row_text(list: &str, index: usize, window: Color32) -> Option<RowText> {
     if let Some(hit) = theme_boxes(|b| {
         b.row_text
             .get(list)
-            .and_then(|rows| rows.get(&index).copied())
+            .and_then(|rows| rows.get(&index))
+            .filter(|(cached_window, _)| *cached_window == window)
+            .map(|(_, text)| *text)
     }) {
         return hit;
     }
@@ -4162,7 +4164,7 @@ pub fn row_text(list: &str, index: usize, window: Color32) -> Option<RowText> {
         b.row_text
             .entry(list.to_string())
             .or_default()
-            .insert(index, made);
+            .insert(index, (window, made));
     });
     made
 }
@@ -5317,7 +5319,10 @@ struct ThemeBoxes {
     /// The text colours rules give a track row's cells, by list and row:
     /// a theme colours every row alike, but a plugin may colour one
     /// (scroll-to-playing's playing row).
-    row_text: std::collections::HashMap<String, std::collections::HashMap<usize, Option<RowText>>>,
+    row_text: std::collections::HashMap<
+        String,
+        std::collections::HashMap<usize, (Color32, Option<RowText>)>,
+    >,
     /// Cached track-row wrapper borders (`slot`, `inner`) by list and row.
     row_wrapper_borders:
         std::collections::HashMap<String, std::collections::HashMap<usize, RowWrapperBorders>>,
@@ -7364,7 +7369,36 @@ pub fn confirm_modal(
                 .iter()
                 .map(|(label, r)| (label.to_string(), rect(*r)))
                 .collect(),
+            is_dialog: false,
         });
+    });
+}
+
+/// Records an open general modal dialog (`ReactModal__Content`) so themes
+/// styling dialogs reach it, without firing `modal/SHOW_CONFIRM` or replacing
+/// an active duplicate-track confirm modal.
+pub fn dialog_modal(rect_of: Rect) {
+    if !on() {
+        return;
+    }
+    with(|s| {
+        if s.frame.modal.is_none() {
+            s.frame.modal = Some(dom_anchors::ConfirmModal {
+                rect: rect(rect_of),
+                is_dialog: true,
+                ..dom_anchors::ConfirmModal::default()
+            });
+        }
+    });
+}
+
+/// Records the open search dropdown popover (`div[data-test=query-suggestions]`).
+pub fn search_popover(rect_of: Rect) {
+    if !on() {
+        return;
+    }
+    with(|s| {
+        s.frame.shell.search_popover = rect(rect_of);
     });
 }
 
@@ -8851,6 +8885,27 @@ pub fn queue_title_color() -> Option<Color32> {
         return None;
     }
     color(dom_anchors::keys::QUEUE_TITLE).filter(|c| c.a() > 0)
+}
+
+/// The title and artist colours a theme's rules give one row of the floating
+/// play queue (`queue-item:<id>:title`, `:title-link`, `:artist:0`, `:artists`),
+/// each `None` where no rule names it.
+pub fn queue_row_colors(key: &str, current: bool) -> (Option<Color32>, Option<Color32>) {
+    if !on() {
+        return (None, None);
+    }
+    let own = |suffix: &str| {
+        let full = if suffix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{key}:{suffix}")
+        };
+        color(&full).filter(|c| c.a() > 0)
+    };
+    let row = (!current).then(|| own("")).flatten();
+    let title = own("title").or_else(|| own("title-link")).or(row);
+    let artist = own("artist:0").or_else(|| own("artists")).or(row);
+    (title, artist)
 }
 
 /// The play queue's title as a theme's `text-transform` for its `h2`
@@ -19615,6 +19670,152 @@ mod tests {
         // After the throttle window elapses, the settled scroll frame syncs.
         std::thread::sleep(SCROLL_SYNC_THROTTLE + Duration::from_millis(5));
         assert_eq!(step(96.0, 4), (true, true));
+        test_overlay(None);
+    }
+
+    #[test]
+    fn row_text_cache_invalidates_when_window_background_changes() {
+        let mut o = DomOverlay {
+            version: 77,
+            ..DomOverlay::default()
+        };
+        o.vars.insert(
+            "--wave-color-solid-contrast-fill".into(),
+            "rgb(12, 10, 20)".into(),
+        );
+        o.hosts.insert(
+            "row:main:0".into(),
+            HostOverride {
+                style: Style {
+                    color: Some("var(--wave-color-solid-contrast-fill)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let dark_window = Color32::BLACK;
+        let light_window = Color32::from_rgb(0xFF, 0xE8, 0xF0);
+        // Frame 1 during a theme transition: new overlay arrives while the old
+        // dark window palette is still active -> dark title is lifted to light
+        // for contrast against `#000`.
+        let first = row_text("main", 0, dark_window).expect("row text on dark");
+        assert!(
+            readable_text(first.title.unwrap(), Color32::TRANSPARENT, dark_window).is_some(),
+            "expected readable title on dark window, got {:?}",
+            first.title
+        );
+        // Frame 2: palette switches to light pink on the SAME overlay version.
+        // Cache must NOT return the stale light title from Frame 1.
+        let second = row_text("main", 0, light_window).expect("row text on light");
+        assert_eq!(
+            second.title,
+            Some(Color32::from_rgb(12, 10, 20)),
+            "stale row_text from dark window leaked into light window"
+        );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn queue_row_colors_reads_themed_title_and_artist_colors() {
+        let mut o = DomOverlay {
+            version: 78,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "queue-row:0:title-link".into(),
+            HostOverride {
+                style: Style {
+                    color: Some("rgb(20, 30, 40)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "queue-row:0:artist:0".into(),
+            HostOverride {
+                style: Style {
+                    color: Some("rgb(90, 40, 120)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let (title, artist) = queue_row_colors("queue-row:0", false);
+        assert_eq!(title, Some(Color32::from_rgb(20, 30, 40)));
+        assert_eq!(artist, Some(Color32::from_rgb(90, 40, 120)));
+        test_overlay(None);
+    }
+
+    #[test]
+    fn modal_and_search_popover_anchors_and_card_surface_theming() {
+        let mut frame = dom_anchors::Frame::default();
+        frame.shell.search = Some([100.0, 8.0, 300.0, 36.0]);
+        frame.shell.search_popover = Some([100.0, 52.0, 300.0, 240.0]);
+        frame.modal = Some(dom_anchors::ConfirmModal {
+            rect: Some([200.0, 100.0, 620.0, 420.0]),
+            is_dialog: true,
+            ..dom_anchors::ConfirmModal::default()
+        });
+        let tree = dom_anchors::build(&frame);
+        let popover = tree
+            .nodes
+            .iter()
+            .find(|n| n.key == dom_anchors::keys::SEARCH_POPOVER)
+            .expect("search popover anchor emitted");
+        assert!(
+            popover
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "data-test" && v == "query-suggestions"),
+            "search popover must carry data-test=query-suggestions"
+        );
+        let modal = tree
+            .nodes
+            .iter()
+            .find(|n| n.key == dom_anchors::keys::MODAL)
+            .expect("modal anchor emitted");
+        assert!(
+            modal
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v.contains("ReactModal__Content")),
+            "modal anchor must expose ReactModal__Content class"
+        );
+        assert!(
+            !modal
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "data-test" && v == "confirm-modal"),
+            "general dialog must not masquerade as duplicate confirm-modal"
+        );
+
+        let mut o = DomOverlay {
+            version: 79,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            dom_anchors::keys::MODAL.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgba(255, 255, 255, 0.8)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let eff = card_surface_fill(
+            dom_anchors::keys::MODAL,
+            Color32::from_rgb(24, 24, 28),
+            Color32::BLACK,
+        );
+        assert!(
+            eff.r() > 180 && eff.g() > 180 && eff.b() > 180,
+            "translucent light modal fill must composite bright for contrast check: {eff:?}"
+        );
         test_overlay(None);
     }
 }

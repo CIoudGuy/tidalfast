@@ -6260,22 +6260,71 @@ fn draw_box(
     } else if let Some(fill) = fill {
         frame = frame.fill(fill);
     }
+    // `overflow-y: auto|scroll` (or `overflow`): a box of a definite height,
+    // or one held to a `max-height`, scrolls what it holds instead of
+    // growing past it (DownloadManager's About window keeps 440 by 540).
+    let scrolls = style
+        .overflow_y
+        .as_deref()
+        .or_else(|| {
+            style
+                .overflow
+                .as_deref()
+                .and_then(|o| css::words(o).last().copied())
+        })
+        .is_some_and(|o| matches!(o.trim(), "auto" | "scroll" | "overlay"));
+    let scroll_height = height.map(|h| match outer_h {
+        Some(oh) if oh < block_inset => (oh - bw[0] - bw[2]).max(0.0) * stretch.y,
+        _ => h + pads.map_or(0.0, |p| p[0].max(0.0) + p[2].max(0.0)),
+    });
+    let scroll = scrolls
+        .then(|| {
+            scroll_height.map(|h| (h, true)).or_else(|| {
+                cx.len(&style.max_height, font, basis)
+                    .map(|m| ((m - bw[0] - bw[2]).max(0.0), false))
+            })
+        })
+        .flatten();
+    // In CSS Overflow, a scroll container's top and bottom padding scroll
+    // with its content and count toward `scrollHeight`, rather than staying
+    // pinned outside the scrollport.
+    let scroll_pad = if scroll.is_some() {
+        pads.map_or([0.0, 0.0], |p| [p[0].max(0.0), p[2].max(0.0)])
+    } else {
+        [0.0, 0.0]
+    };
+    let scroll_pad_y = scroll_pad[0] + scroll_pad[1];
+    let scroll_min_height = if scroll.is_some() {
+        cx.len(&style.min_height, font, 0.0)
+            .map(|h| (h - bw[0] - bw[2]).max(0.0))
+    } else {
+        min_height
+    };
     // A bare `<button>` as TIDAL draws one: its stylesheet takes away the
     // background and border, Chromium's `padding: 1px 6px` stays.
     if let Some(w) = widths {
         // The frame's stroke is one width all round: the sides' own widths
         // are room inside it instead, and drawn by hand.
         let p = pads.unwrap_or([0.0; 4]);
-        frame = frame.inner_margin(margin_of([
-            p[0] + w[0],
-            p[1] + w[1],
-            p[2] + w[2],
-            p[3] + w[3],
-        ]));
+        let (pt, pb) = if scroll.is_some() {
+            (0.0, 0.0)
+        } else {
+            (p[0], p[2])
+        };
+        frame = frame.inner_margin(margin_of([pt + w[0], p[1] + w[1], pb + w[2], p[3] + w[3]]));
     } else if let Some(p) = padding {
-        frame = frame.inner_margin(margin_of(p));
+        let inner = if scroll.is_some() {
+            [0.0, p[1], 0.0, p[3]]
+        } else {
+            p
+        };
+        frame = frame.inner_margin(margin_of(inner));
     } else if is_button {
-        frame = frame.inner_margin(Margin::symmetric(6, 1));
+        frame = frame.inner_margin(if scroll.is_some() {
+            Margin::symmetric(6, 0)
+        } else {
+            Margin::symmetric(6, 1)
+        });
     }
     if let Some(m) = margin {
         frame = frame.outer_margin(margin_of(m));
@@ -6419,27 +6468,6 @@ fn draw_box(
             c.tag != "#text" || c.text.as_deref().is_some_and(|t| !t.trim().is_empty())
         });
     }
-    // `overflow-y: auto|scroll` (or `overflow`): a box of a definite height,
-    // or one held to a `max-height`, scrolls what it holds instead of
-    // growing past it (DownloadManager's About window keeps 440 by 540).
-    let scrolls = style
-        .overflow_y
-        .as_deref()
-        .or_else(|| {
-            style
-                .overflow
-                .as_deref()
-                .and_then(|o| css::words(o).last().copied())
-        })
-        .is_some_and(|o| matches!(o.trim(), "auto" | "scroll" | "overlay"));
-    let scroll = scrolls
-        .then(|| {
-            height.map(|h| (h, true)).or_else(|| {
-                cx.len(&style.max_height, font, basis)
-                    .map(|m| ((m - block_inset).max(0.0), false))
-            })
-        })
-        .flatten();
     // A flex column held to a `max-height`, with no height of its own, is
     // as tall as what it holds up to that: once what it holds would run
     // past it, it is that tall, and its growing items share what its other
@@ -6632,13 +6660,18 @@ fn draw_box(
                         ui.set_max_width((w - inset).max(1.0));
                     }
                 }
-                if let Some(h) = height.or(min_height) {
+                let frame_h = if scroll.is_some() {
+                    scroll_height
+                } else {
+                    height
+                };
+                if let Some(h) = frame_h.or(scroll_min_height) {
                     ui.set_min_height(h);
                 }
                 // A definite height is the box's own: what it holds is laid
                 // out in it, so a child's `height: 100%` is that height
                 // (a 6-pixel progress bar's fill), not the window's.
-                if let Some(h) = height {
+                if let Some(h) = frame_h {
                     ui.set_max_height(h.max(1.0));
                 }
                 let end = style
@@ -6771,8 +6804,19 @@ fn draw_box(
                     ui.available_size()
                 };
                 let offset = asked.as_ref().and_then(|a| a.top);
+                let inner_room = if scroll_pad_y > 0.0 {
+                    vec2(room.x, (room.y - scroll_pad_y).max(0.0))
+                } else {
+                    room
+                };
                 scroll_box(ui, node.id, scroll, style, offset, |ui| {
-                    ui.allocate_ui_with_layout(room, layout, |ui| {
+                    if scroll_pad_y > 0.0 {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                    }
+                    if scroll_pad[0] > 0.0 {
+                        ui.allocate_exact_size(vec2(0.0, scroll_pad[0]), Sense::hover());
+                    }
+                    let out = ui.allocate_ui_with_layout(inner_room, layout, |ui| {
                         if shrink {
                             // Its width is what it holds, which must not depend
                             // on the room it got last frame.
@@ -7405,7 +7449,11 @@ fn draw_box(
                                 plugin_dom::request_frame(ui.ctx());
                             }
                         }
-                    })
+                    });
+                    if scroll_pad[1] > 0.0 {
+                        ui.allocate_exact_size(vec2(0.0, scroll_pad[1]), Sense::hover());
+                    }
+                    out
                 });
             })
             .response;
@@ -15700,6 +15748,97 @@ mod tests {
         assert!(
             shadows_title.top() >= otomo_sub.bottom() + 4.0,
             "second queue row must not overlap first row's subtitle: first_sub={otomo_sub:?} second_title={shadows_title:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_container_vertical_padding_scrolls_and_counts_in_scroll_height() {
+        let mut children = Vec::new();
+        for i in 0..8u64 {
+            children.push(VNode {
+                id: 500 + i,
+                tag: "div".into(),
+                style: Style {
+                    height: Some("30px".into()),
+                    ..Style::default()
+                },
+                children: vec![VNode {
+                    id: 600 + i,
+                    tag: "#text".into(),
+                    text: Some(format!("Line {i}")),
+                    ..VNode::default()
+                }],
+                ..VNode::default()
+            });
+        }
+        let scroller = VNode {
+            id: 499,
+            tag: "div".into(),
+            style: Style {
+                display: Some("flex".into()),
+                flex_direction: Some("column".into()),
+                width: Some("240px".into()),
+                height: Some("120px".into()),
+                padding: Some("40px 10px 40px 10px".into()),
+                overflow_y: Some("auto".into()),
+                ..Style::default()
+            },
+            children,
+            ..VNode::default()
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [1280.0, 800.0],
+            keyframes: &keyframes,
+        };
+        plugin_dom::test_overlay(Some(DomOverlay::default()));
+        let _ = plugin_dom::take_test_events();
+        let mut box_h = 0.0f32;
+        let mut line0_y = 0.0f32;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let top = ui.cursor().top();
+                    draw(ui, &scroller, Inherit::root(ui), &cx);
+                    box_h = ui.min_rect().max.y - top;
+                },
+            );
+            out.textures_delta.clear();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape
+                    && t.galley.text() == "Line 0"
+                {
+                    line0_y = t.pos.y;
+                }
+            }
+        }
+        assert!(
+            (box_h - 120.0).abs() <= 2.0,
+            "outer border-box height must stay 120px, got {box_h}"
+        );
+        assert!(
+            line0_y >= 38.0,
+            "top padding (40px) must offset first line inside scrollport, got y={line0_y}"
+        );
+        let scroll_height = plugin_dom::take_test_events()
+            .into_iter()
+            .filter(|e| e.kind == "scroll")
+            .filter_map(|e| e.data.get("scrollHeight").and_then(|v| v.as_f64()))
+            .next_back()
+            .expect("scroll event emitted with scrollHeight");
+        plugin_dom::test_overlay(None);
+        // 8 lines * 30px = 240px + 40px top pad + 40px bottom pad = 320px.
+        assert!(
+            scroll_height >= 310.0,
+            "scrollHeight must include vertical padding (>= 310), got {scroll_height}"
         );
     }
 }

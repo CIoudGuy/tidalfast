@@ -1369,18 +1369,16 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
         }
         None => theme::medium(13.0),
     };
-    let title = widgets::ellipsized(
-        ui,
-        &words,
-        title_font,
-        if current {
-            palette.accent
-        } else {
-            palette.text
-        },
-        text.width(),
-        1,
-    );
+    let (themed_title, themed_artist) = key
+        .as_deref()
+        .map(|k| super::plugin_dom::queue_row_colors(k, current))
+        .unwrap_or((None, None));
+    let title_color = themed_title.unwrap_or(if current {
+        palette.accent
+    } else {
+        palette.text
+    });
+    let title = widgets::ellipsized(ui, &words, title_font, title_color, text.width(), 1);
     let mut title_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(line(10.0))
@@ -1406,7 +1404,11 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
     );
     let mut artist_links = Vec::new();
     if drawn(part("artists")) {
-        let colors = super::now_playing::queue_name_colors(&app.palette);
+        let (rest, hover) = super::now_playing::queue_name_colors(&app.palette);
+        let colors = match themed_artist {
+            Some(c) => (c, c),
+            None => (rest, hover),
+        };
         artist_links =
             super::now_playing::names_in(app, &mut artists_ui, &artists, artist_font, colors);
     }

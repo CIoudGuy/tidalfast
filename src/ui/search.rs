@@ -1427,7 +1427,27 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
     if app.search.highlight.is_some_and(|i| i >= len) {
         app.search.highlight = None;
     }
-    let palette = app.palette;
+    let saved_palette = app.palette;
+    let popover_key = crate::luna::dom_anchors::keys::SEARCH_POPOVER;
+    let native_fill = saved_palette.search_popup_bg();
+    let effective_fill =
+        super::plugin_dom::card_surface_fill(popover_key, native_fill, saved_palette.window);
+    let palette = super::dialogs::overlay_palette(&saved_palette, effective_fill);
+    app.palette = palette;
+    let native_stroke = egui::Stroke::new(
+        1.0,
+        palette
+            .text
+            // TIDAL desktop's #2f2f2f edge on its #171717.
+            .gamma_multiply(0.1),
+    );
+    let native_corners = CornerRadius::same(12);
+    let native_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(if palette.dark { 120 } else { 48 }),
+    };
     // The pill the text box sits in, not the text box.
     let pill = super::widgets::search_pill(&ctx, field.id).unwrap_or(field.rect);
     let width = pill.width();
@@ -1445,23 +1465,10 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
         .order(egui::Order::Foreground)
         .fixed_pos(dropdown_rect(pill, 0.0).min)
         .show(&ctx, |ui| {
-            egui::Frame::new()
-                .fill(palette.search_popup_bg())
-                .stroke(egui::Stroke::new(
-                    1.0,
-                    palette
-                        .text
-                        // TIDAL desktop's #2f2f2f edge on its #171717.
-                        .gamma_multiply(0.1),
-                ))
-                .corner_radius(CornerRadius::same(12))
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let card = egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0, egui::Color32::TRANSPARENT))
                 .inner_margin(egui::Margin::symmetric(8, 8))
-                .shadow(egui::Shadow {
-                    offset: [0, 8],
-                    blur: 24,
-                    spread: 0,
-                    color: egui::Color32::from_black_alpha(if palette.dark { 120 } else { 48 }),
-                })
                 .show(ui, |ui| {
                     // The frame's margins and stroke come out of the width.
                     ui.set_width(width - 18.0);
@@ -1492,7 +1499,19 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
                             }
                         });
                 });
+            super::plugin_dom::paint_card_into(
+                ui,
+                bg_slot,
+                popover_key,
+                card.response.rect,
+                native_corners,
+                native_fill,
+                native_stroke,
+                native_shadow,
+            );
         });
+    app.palette = saved_palette;
+    super::plugin_dom::search_popover(area.response.rect);
     // A press on the dropdown raises it above everything else drawn at its
     // order, a menu opened from one of its rows included: put the other
     // layers back above it, in their order, while a menu is open.

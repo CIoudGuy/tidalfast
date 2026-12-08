@@ -1036,6 +1036,88 @@ pub fn paint_box_in(
     ui.painter().set(slot, egui::Shape::Vec(shapes));
 }
 
+/// Paints a floating card or popover (`MODAL`, `SEARCH_POPOVER`) into the
+/// reserved under-content `slot` using `key`'s themed [`AnchorLook`] when a
+/// theme styles it, falling back to `native_fill`, `native_stroke`, and
+/// `native_shadow` in `native_corners` when unstyled (or for properties the
+/// theme did not override).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_card_into(
+    ui: &egui::Ui,
+    slot: egui::layers::ShapeIdx,
+    key: &str,
+    r: Rect,
+    native_corners: CornerRadius,
+    native_fill: Color32,
+    native_stroke: egui::Stroke,
+    native_shadow: egui::epaint::Shadow,
+) {
+    let Some(look) = anchor_look(key) else {
+        let mut shapes = Vec::new();
+        if native_shadow != egui::epaint::Shadow::NONE {
+            shapes.push(egui::Shape::from(native_shadow.as_shape(r, native_corners)));
+        }
+        if native_fill.a() > 0 {
+            shapes.push(egui::Shape::rect_filled(r, native_corners, native_fill));
+        }
+        if native_stroke.width > 0.0 && native_stroke.color != Color32::TRANSPARENT {
+            shapes.push(egui::Shape::rect_stroke(
+                r,
+                native_corners,
+                native_stroke,
+                egui::StrokeKind::Inside,
+            ));
+        }
+        ui.painter().set(slot, egui::Shape::Vec(shapes));
+        return;
+    };
+    let corner = look.corners_or(native_corners);
+    let ctx = ui.ctx();
+    let layer = ui.layer_id();
+    let scratch = egui::LayerId::new(layer.order, egui::Id::new(("anchor-look-scratch", layer)));
+    let from = ctx.graphics_mut(|g| g.entry(scratch).next_idx().0);
+    let scratch_ui = egui::Ui::new(
+        ctx.clone(),
+        scratch.id,
+        egui::UiBuilder::new().layer_id(scratch).max_rect(r),
+    );
+    if look.shadow.is_none() && native_shadow != egui::epaint::Shadow::NONE {
+        scratch_ui.painter().add(native_shadow.as_shape(r, corner));
+    }
+    paint_with(&scratch_ui, key, &look, r, native_corners, native_fill);
+    if look.sides.is_none()
+        && !look.layers
+        && native_stroke.width > 0.0
+        && native_stroke.color != Color32::TRANSPARENT
+    {
+        scratch_ui
+            .painter()
+            .rect_stroke(r, corner, native_stroke, egui::StrokeKind::Inside);
+    }
+    let shapes = take_scratch_shapes(ctx, scratch, from);
+    ui.painter().set(slot, egui::Shape::Vec(shapes));
+}
+
+/// The effective surface fill behind text on a themed card/popover `key`
+/// (compositing translucent fills over `backdrop`), for `overlay_palette`.
+pub fn card_surface_fill(key: &str, native_fill: Color32, backdrop: Color32) -> Color32 {
+    let Some(fill) = anchor_look(key).and_then(|l| l.fill).filter(|c| c.a() > 0) else {
+        return native_fill;
+    };
+    let [fr, fg, fb, fa] = fill.to_srgba_unmultiplied();
+    if fa == 255 {
+        return fill;
+    }
+    let [br, bg, bb, _] = backdrop.to_srgba_unmultiplied();
+    let a = f32::from(fa) / 255.0;
+    let inv = 1.0 - a;
+    Color32::from_rgb(
+        (f32::from(fr) * a + f32::from(br) * inv).round() as u8,
+        (f32::from(fg) * a + f32::from(bg) * inv).round() as u8,
+        (f32::from(fb) * a + f32::from(bb) * inv).round() as u8,
+    )
+}
+
 /// The colour of anchor `key`'s words: the look's, on its way there by the
 /// anchor's `transition` for `color`, else `native`.
 pub fn look_text(key: &str, look: Option<&AnchorLook>, native: Color32) -> Color32 {

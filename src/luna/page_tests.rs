@@ -551,3 +551,25 @@ document.addEventListener("keydown", () => probe.send("probe.read", [b.scrollTop
         json!([[40, 3000]])
     );
 }
+
+#[test]
+fn set_retop_and_always_on_top_bump_retop_without_raising_focus() {
+    let mut page = open("<body></body>", "data:text/html,x", None);
+    let w = page.window();
+    assert_eq!(w.spec().retopped, 0);
+    assert_eq!(w.spec().raised, 0);
+    page.hub
+        .set("Probe", 2, &json!({ "alwaysOnTop": true, "retop": true }))
+        .unwrap();
+    assert!(w.spec().always_on_top);
+    assert_eq!(w.spec().retopped, 1);
+    assert_eq!(w.spec().raised, 0);
+    page.hub.set("Probe", 2, &json!({ "retop": true })).unwrap();
+    assert_eq!(w.spec().retopped, 2);
+    assert_eq!(w.spec().raised, 0);
+    page.hub
+        .set("Probe", 2, &json!({ "alwaysOnTop": false }))
+        .unwrap();
+    assert!(!w.spec().always_on_top);
+    assert_eq!(w.spec().retopped, 2);
+}

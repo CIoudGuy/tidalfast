@@ -1396,9 +1396,16 @@ fn compact_actions_id() -> egui::Id {
     egui::Id::new("tidal-compact-actions")
 }
 
-/// The filter field's outline: TIDAL's token (see [`filter_field`]), or
-/// white at 30 % while the field has the focus.
+/// The filter field's outline: TIDAL's token (see [`filter_field`]), white on
+/// dark surfaces, or neutral dark ink on Tidalfast's unstyled Light theme.
 pub(crate) fn filter_outline(palette: &theme::Palette, focused: bool) -> egui::Color32 {
+    if !palette.dark && !palette.themed {
+        return if focused {
+            egui::Color32::from_black_alpha(77)
+        } else {
+            egui::Color32::from_black_alpha(38)
+        };
+    }
     if focused {
         return egui::Color32::from_white_alpha(77);
     }
@@ -2147,6 +2154,16 @@ pub(crate) fn native_pill(
     primary: bool,
     hovered: f32,
 ) -> (egui::Color32, egui::Color32) {
+    if !palette.dark && !palette.themed && !primary {
+        return (
+            crate::motion::blend(
+                egui::Color32::from_black_alpha(18),
+                egui::Color32::from_black_alpha(36),
+                hovered,
+            ),
+            palette.text,
+        );
+    }
     if primary {
         // TIDAL 2.47.0's hover fill, with or without a theme: its dark-mode
         // `--market-button-normal-variant-primary-rank-hover-state-
@@ -8058,5 +8075,39 @@ mod tests {
         );
         let (glowing, _, _) = shapes(Some("inset 0 0 8px rgb(255, 255, 255)"));
         assert!(glowing > flat + 3, "inset glow: {flat} -> {glowing}");
+    }
+
+    #[test]
+    fn light_theme_pills_and_filter_outline_keep_contrast() {
+        let light = Palette::light();
+        let idle = filter_outline(&light, false);
+        let focused = filter_outline(&light, true);
+        assert_eq!(
+            idle.r(),
+            0,
+            "light filter outline must use dark alpha, not white"
+        );
+        assert!(idle.a() > 0 && focused.a() > idle.a());
+
+        let (play_fill, play_ink) = native_pill(&light, true, 0.0);
+        assert_eq!(play_fill, egui::Color32::WHITE);
+        assert!(
+            super::super::plugin_dom::readable_text(
+                play_ink,
+                egui::Color32::TRANSPARENT,
+                play_fill
+            )
+            .is_some(),
+            "light primary pill label must contrast with its fill"
+        );
+
+        let (shuf_fill, shuf_ink) = native_pill(&light, false, 0.0);
+        assert_eq!(
+            shuf_fill.r(),
+            0,
+            "light secondary pill must tint with dark alpha"
+        );
+        assert!(shuf_fill.a() > 0);
+        assert_eq!(shuf_ink, light.text);
     }
 }

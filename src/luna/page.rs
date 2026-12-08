@@ -91,8 +91,12 @@ pub struct WindowSpec {
     /// applies the new bounds once and otherwise leaves where the user put
     /// it.
     pub placed: u64,
-    /// Bumped by `focus()` and `moveTop()`.
+    /// Bumped by `focus()`.
     pub raised: u64,
+    /// Bumped by `moveTop()` and `setAlwaysOnTop(true, ...)` so the UI
+    /// re-asserts z-order (e.g. keeping taskbar widgets above the taskbar)
+    /// without stealing keyboard focus.
+    pub retopped: u64,
 }
 
 impl Default for WindowSpec {
@@ -118,6 +122,7 @@ impl Default for WindowSpec {
             background_color: None,
             placed: 0,
             raised: 0,
+            retopped: 0,
         }
     }
 }
@@ -474,6 +479,9 @@ impl PageHub {
         let mut v = serde_json::to_value(&*spec).map_err(|e| e.to_string())?;
         if let (Some(v), Some(p)) = (v.as_object_mut(), patch.as_object()) {
             for (k, x) in p {
+                if k == "raise" || k == "retop" {
+                    continue;
+                }
                 v.insert(k.clone(), x.clone());
             }
         }
@@ -486,6 +494,11 @@ impl PageHub {
         }
         if patch.get("raise").and_then(Value::as_bool) == Some(true) {
             next.raised = spec.raised + 1;
+        }
+        if patch.get("retop").and_then(Value::as_bool) == Some(true)
+            || patch.get("alwaysOnTop").and_then(Value::as_bool) == Some(true)
+        {
+            next.retopped = spec.retopped + 1;
         }
         *spec = next;
         drop(spec);

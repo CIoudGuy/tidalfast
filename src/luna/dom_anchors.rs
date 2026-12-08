@@ -81,6 +81,8 @@ pub mod keys {
     pub const SEARCH_FIELD: &str = "search-field";
     pub const SEARCH_INPUT: &str = "search-input";
     pub const SEARCH_ICON: &str = "search-field:icon";
+    /// `div[data-test=query-suggestions]`, the search dropdown popover while open.
+    pub const SEARCH_POPOVER: &str = "search-popover";
     /// `div._scrollSentinel_a7a9ac2`, `main`'s first child.
     pub const MAIN_SENTINEL: &str = "main-sentinel";
     pub const MAIN_CONTENT: &str = "main-content";
@@ -2517,6 +2519,8 @@ pub struct Shell {
     pub nav_disabled: [bool; 2],
     pub search: Option<Rect>,
     pub search_text: String,
+    /// The open search suggestions popover (`div[data-test=query-suggestions]`).
+    pub search_popover: Option<Rect>,
     /// The account button, with its picture inside.
     pub profile: Option<Rect>,
     /// The account picture's address, the `img`'s `src`.
@@ -3579,6 +3583,9 @@ pub struct ConfirmModal {
     /// The message under the title.
     pub body: String,
     pub buttons: Vec<(String, Option<Rect>)>,
+    /// True for general modal dialogs (Create Playlist, Shortcuts, Track
+    /// Credits, etc.) rather than TIDAL's duplicate-track confirm modal.
+    pub is_dialog: bool,
 }
 
 /// Everything the UI drew this frame that plugins can see.
@@ -4445,6 +4452,14 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
                 [x, y + inset, w, h - 2.0 * inset]
             })),
     );
+    if let Some(popover) = s.search_popover {
+        out.push(
+            el(SEARCH_POPOVER, Some(SEARCH), "div")
+                .test("query-suggestions")
+                .modules(&["popover", "searchPopover", "querySuggestions"])
+                .at(Some(popover)),
+        );
+    }
     // TIDAL 2.46.0's account button (captured): `div._buttonContainer_
     // d207640 > button[data-test=header-profile-menu-button]._headerButton_
     // 6ea2754._profileMenuButton_c237480._enabled_d9eea2a > img.
@@ -10331,21 +10346,26 @@ pub fn context_menu(out: &mut Vec<HostNode>, menu: &ContextMenu) {
     }
 }
 
-/// `[data-test=confirm-modal]` with its button row (last = primary).
+/// `[data-test=confirm-modal]` (or general `ReactModal__Content` dialog)
+/// with its button row (last = primary).
 pub fn confirm_modal(out: &mut Vec<HostNode>, modal: &ConfirmModal) {
     use keys::*;
-    out.push(
-        el(MODAL, None, "div")
-            .modules(&["modal"])
-            .test("confirm-modal")
-            .attr("role", "dialog")
-            .at(modal.rect),
-    );
-    out.push(
-        el(MODAL_TITLE, Some(MODAL), "h2")
-            .modules(&["modalTitle"])
-            .text(modal.title.clone()),
-    );
+    let mut node = el(MODAL, None, "div")
+        .class("ReactModal__Content")
+        .modules(&["modal", "dialog"])
+        .attr("role", "dialog")
+        .at(modal.rect);
+    if !modal.is_dialog {
+        node = node.test("confirm-modal");
+    }
+    out.push(node);
+    if !modal.is_dialog || !modal.title.is_empty() {
+        out.push(
+            el(MODAL_TITLE, Some(MODAL), "h2")
+                .modules(&["modalTitle"])
+                .text(modal.title.clone()),
+        );
+    }
     if !modal.body.is_empty() {
         out.push(
             el(MODAL_BODY, Some(MODAL), "div")
@@ -10353,14 +10373,16 @@ pub fn confirm_modal(out: &mut Vec<HostNode>, modal: &ConfirmModal) {
                 .text(modal.body.clone()),
         );
     }
-    out.push(el(MODAL_BUTTONS, Some(MODAL), "div").modules(&["modalButtonWrapper"]));
-    for (i, (label, rect)) in modal.buttons.iter().enumerate() {
-        out.push(
-            el(keys::modal_button(i), Some(MODAL_BUTTONS), "button")
-                .modules(&["button"])
-                .text(label.clone())
-                .at(*rect),
-        );
+    if !modal.is_dialog || !modal.buttons.is_empty() {
+        out.push(el(MODAL_BUTTONS, Some(MODAL), "div").modules(&["modalButtonWrapper"]));
+        for (i, (label, rect)) in modal.buttons.iter().enumerate() {
+            out.push(
+                el(keys::modal_button(i), Some(MODAL_BUTTONS), "button")
+                    .modules(&["button"])
+                    .text(label.clone())
+                    .at(*rect),
+            );
+        }
     }
 }
 

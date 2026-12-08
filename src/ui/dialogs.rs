@@ -148,36 +148,38 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     } else {
         palette.overlay
     };
-    let dlg_palette = overlay_palette(&palette, fill);
-    let frame = Frame::new()
-        .fill(fill)
-        .stroke(if (tidal_card || shortcuts) && dlg_palette.dark {
-            Stroke::NONE
-        } else {
-            Stroke::new(1.0, dlg_palette.outline)
-        })
-        .corner_radius(CornerRadius::same(if shortcuts {
-            16
-        } else if tidal_card {
-            12
-        } else {
-            theme::RADIUS + 4
-        }))
-        .inner_margin(Margin::same(if tidal_card { 25 } else { 24 }))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 10],
-            blur: 40,
-            spread: 0,
-            color: dlg_palette.shadow,
-        });
+    let modal_key = crate::luna::dom_anchors::keys::MODAL;
+    let effective_fill = super::plugin_dom::card_surface_fill(modal_key, fill, palette.window);
+    let dlg_palette = overlay_palette(&palette, effective_fill);
+    let native_stroke = if (tidal_card || shortcuts) && dlg_palette.dark {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, dlg_palette.outline)
+    };
+    let native_corners = CornerRadius::same(if shortcuts {
+        16
+    } else if tidal_card {
+        12
+    } else {
+        theme::RADIUS + 4
+    });
+    let native_shadow = egui::epaint::Shadow {
+        offset: [0, 10],
+        blur: 40,
+        spread: 0,
+        color: dlg_palette.shadow,
+    };
+    let pad = if tidal_card { 25 } else { 24 };
     let saved_palette = app.palette;
     app.palette = dlg_palette;
     let palette = dlg_palette;
     let response = egui::Modal::new(egui::Id::new("dialog"))
         .area(area)
-        .frame(frame)
+        .frame(Frame::NONE)
         .backdrop_color(egui::Color32::TRANSPARENT)
         .show(ctx, |ui| {
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let card = Frame::new().inner_margin(Margin::same(pad)).show(ui, |ui| {
             theme::apply_local(ui, &palette);
             super::cursor::keep_arrow_around(ui);
             if shown < 1.0 {
@@ -418,9 +420,21 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 Dialog::Shortcuts => shortcuts_card(app, ui),
             }
+            });
+            super::plugin_dom::paint_card_into(
+                ui,
+                bg_slot,
+                modal_key,
+                card.response.rect,
+                native_corners,
+                fill,
+                native_stroke,
+                native_shadow,
+            );
         });
     app.palette = saved_palette;
     app.dialog_rect = Some(response.response.rect);
+    super::plugin_dom::dialog_modal(response.response.rect);
     if response.should_close() && !popup_open {
         let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let first_frame = frame_nr == guard.opened_frame;
@@ -1965,20 +1979,33 @@ fn shortcuts_card(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     };
-    // Taller than a small window: the rows scroll inside the card.
-    let room = (ui.ctx().content_rect().height() - 220.0).max(120.0);
-    if per_column as f32 * 55.0 <= room {
-        body(ui);
+    // Taller than a small window: snap the scroll height to whole 55-point
+    // rows so keycaps are never sliced in half at the bottom edge.
+    match shortcuts_scroll_room(ui.ctx().content_rect().height(), per_column) {
+        None => body(ui),
+        Some(room) => {
+            crate::autoscroll::show(
+                ui,
+                egui::ScrollArea::vertical()
+                    .max_height(room)
+                    .min_scrolled_height(room)
+                    .auto_shrink([false, true]),
+                egui::Vec2b::new(false, true),
+                body,
+            );
+        }
+    }
+}
+
+/// Scroll viewport height for the Shortcuts modal when its `rows` per column
+/// exceed the available room; `None` when all rows fit cleanly without scroll.
+pub(crate) fn shortcuts_scroll_room(window_height: f32, rows: usize) -> Option<f32> {
+    const ROW_H: f32 = 55.0;
+    let room = (window_height - 156.0).max(ROW_H * 2.0);
+    if rows as f32 * ROW_H <= room {
+        None
     } else {
-        crate::autoscroll::show(
-            ui,
-            egui::ScrollArea::vertical()
-                .max_height(room)
-                .min_scrolled_height(room)
-                .auto_shrink([false, true]),
-            egui::Vec2b::new(false, true),
-            body,
-        );
+        Some((room / ROW_H).floor().max(2.0) * ROW_H)
     }
 }
 
@@ -2254,5 +2281,20 @@ mod tests {
             .is_some(),
             "dialog secondary text must be readable on dark overlay"
         );
+    }
+
+    #[test]
+    fn shortcuts_scroll_room_fits_at_900_and_snaps_to_whole_rows() {
+        // 13 rows per column (26 shortcuts) fit completely inside a 900px window.
+        assert_eq!(super::shortcuts_scroll_room(900.0, 13), None);
+        // On shorter windows where scrolling is required, the scrollport snaps
+        // cleanly to an exact multiple of 55px so keycaps are never cut in half.
+        let room = super::shortcuts_scroll_room(720.0, 13).expect("must scroll at 720px");
+        assert_eq!(
+            room % 55.0,
+            0.0,
+            "scroll room must be a whole row multiple: {room}"
+        );
+        assert_eq!(room, 550.0);
     }
 }
