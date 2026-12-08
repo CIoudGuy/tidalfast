@@ -603,10 +603,8 @@ fn artist_hero_own(
     // under the top bar (TIDAL: 315 in a page starting at 56).
     ui.add_space(ARTIST_NAME_TOP);
     let (name_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    let name_color = super::plugin_dom::title_color(
-        super::plugin_dom::Title::ArtistName,
-        super::plugin_dom::market_text(&palette),
-    );
+    let (hero_ink, hero_secondary) = artist_hero_ink(&palette);
+    let name_color = super::plugin_dom::title_color(super::plugin_dom::Title::ArtistName, hero_ink);
     let name_galley = super::plugin_dom::title_galley(
         ui,
         super::plugin_dom::Title::ArtistName,
@@ -632,18 +630,21 @@ fn artist_hero_own(
         } else {
             followers_label(locale, count)
         };
+        let fans_color = super::plugin_dom::color(keys::PAGE_ARTIST_FANS_TEXT)
+            .or_else(|| super::plugin_dom::color(keys::PAGE_ARTIST_FANS))
+            .unwrap_or(hero_secondary);
         // TIDAL's count is an element: a plugin's words are drawn, and one
         // that hides it leaves its room empty.
         let galley = ui.painter().layout_no_wrap(
             super::plugin_dom::text(keys::PAGE_ARTIST_FANS_TEXT, &label).to_string(),
             theme::semibold(16.0),
-            palette.secondary,
+            fans_color,
         );
         // The count's box is its words', as TIDAL's button.
         let words = egui::Align2::LEFT_CENTER
             .anchor_size(pos2(fans.left(), fans.center().y), galley.size());
         if !super::plugin_dom::hidden(keys::PAGE_ARTIST_FANS_TEXT) {
-            ui.painter().galley(words.min, galley, palette.secondary);
+            ui.painter().galley(words.min, galley, fans_color);
         }
         super::plugin_dom::artist_fans(words, &label);
     } else {
@@ -687,11 +688,20 @@ fn artist_bio(app: &mut App, ui: &mut egui::Ui, id: &str, page: &crate::model::A
     if pieces.is_empty() {
         return 0.0;
     }
+    let (hero_ink, _) = artist_hero_ink(&palette);
+    let bio_base = super::plugin_dom::color(&keys::page_biography_p(0))
+        .or_else(|| super::plugin_dom::color(keys::PAGE_BIOGRAPHY_TEXT))
+        .or_else(|| super::plugin_dom::color(keys::PAGE_BIOGRAPHY))
+        .unwrap_or(hero_ink);
+    let bio_body = bio_base.gamma_multiply(0.8);
+    let read_more_ink = super::plugin_dom::color(keys::PAGE_READ_MORE_TEXT)
+        .or_else(|| super::plugin_dom::color(keys::PAGE_READ_MORE))
+        .unwrap_or(bio_base);
     let (job, links) = bio_job(
         &pieces,
         theme::semibold(16.0),
-        palette.text.gamma_multiply(0.8),
-        palette.text,
+        bio_body,
+        bio_base,
         24.0,
         width,
         Some(2),
@@ -703,7 +713,7 @@ fn artist_bio(app: &mut App, ui: &mut egui::Ui, id: &str, page: &crate::model::A
             if super::plugin_dom::hidden(keys::PAGE_BIOGRAPHY) {
                 ui.set_invisible();
             }
-            bio_text(ui, job, &links, palette.text.gamma_multiply(0.8))
+            bio_text(ui, job, &links, bio_body)
         })
         .inner;
     open_target(app, target, false);
@@ -722,7 +732,7 @@ fn artist_bio(app: &mut App, ui: &mut egui::Ui, id: &str, page: &crate::model::A
                 {
                     ui.set_invisible();
                 }
-                theme::link(ui, words.as_ref(), theme::semibold(16.0), palette.text)
+                theme::link(ui, words.as_ref(), theme::semibold(16.0), read_more_ink)
             })
             .inner;
         read_more = Some((label.as_ref(), response.rect));
@@ -1529,6 +1539,18 @@ fn artist_action_ink(palette: &theme::Palette) -> egui::Color32 {
         }
     }
     palette.text
+}
+
+/// Primary and secondary fallback inks for artist hero text (name, fans, bio):
+/// stays crisp white over a dark portrait fade on light themes when CSS does
+/// not explicitly recolor those hero elements, while preserving native inks
+/// otherwise.
+fn artist_hero_ink(palette: &theme::Palette) -> (egui::Color32, egui::Color32) {
+    if !palette.dark && artist_action_ink(palette) == egui::Color32::WHITE {
+        (egui::Color32::WHITE, egui::Color32::from_white_alpha(190))
+    } else {
+        (super::plugin_dom::market_text(palette), palette.secondary)
+    }
 }
 
 /// One copy of the portrait in TIDAL's backdrop.
@@ -3127,6 +3149,39 @@ mod tests {
             artist_action_ink(&light_themed),
             egui::Color32::WHITE,
             "neutral artist header actions over a dark portrait fade must default to white on light themes"
+        );
+        let (hero_primary, hero_secondary) = artist_hero_ink(&light_themed);
+        assert_eq!(
+            hero_primary,
+            egui::Color32::WHITE,
+            "unstyled artist hero title over a dark portrait fade must default to white on light themes"
+        );
+        assert!(
+            hero_secondary.r() > 160 && hero_secondary.a() > 150,
+            "unstyled artist hero secondary text must remain readable over a dark portrait fade"
+        );
+        // Explicit CSS color on `theme-artist-name` still wins over the fallback.
+        let mut custom = DomOverlay {
+            version: 2,
+            ..DomOverlay::default()
+        };
+        custom.hosts.insert(
+            keys::THEME_ARTIST_NAME.into(),
+            HostOverride {
+                style: Style {
+                    color: Some("#02000e".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        crate::ui::plugin_dom::test_overlay(Some(custom));
+        assert_eq!(
+            crate::ui::plugin_dom::title_color(
+                crate::ui::plugin_dom::Title::ArtistName,
+                hero_primary,
+            ),
+            egui::Color32::from_rgb(0x02, 0x00, 0x0e)
         );
         crate::ui::plugin_dom::test_overlay(None);
     }

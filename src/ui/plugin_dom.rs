@@ -8337,6 +8337,47 @@ pub fn mask_image(key: &str) -> Option<String> {
     })
 }
 
+/// A plugin's CSS `order` integer for an anchor, if set.
+pub fn css_order(key: &str) -> Option<i32> {
+    host(key, |h, vars| {
+        let v = css::resolve_vars(h.style.order.as_deref()?, vars);
+        v.trim().trim_end_matches("!important").trim().parse().ok()
+    })
+}
+
+/// A plugin's CSS `width` and `height` lengths for an anchor, resolved against
+/// `reference` and the current viewport.
+pub fn css_size(key: &str, reference: egui::Vec2) -> (Option<f32>, Option<f32>) {
+    let vp = viewport();
+    host(key, |h, vars| {
+        let em = own_em(&h.style, vars);
+        let parse = |raw: Option<&String>, basis: f32| {
+            let v = css::resolve_vars(raw?, vars);
+            let clean = v.trim().trim_end_matches("!important").trim();
+            css::length(clean, em, basis, vp).filter(|n| n.is_finite() && *n >= 0.0)
+        };
+        Some((
+            parse(h.style.width.as_ref(), reference.x),
+            parse(h.style.height.as_ref(), reference.y),
+        ))
+    })
+    .unwrap_or((None, None))
+}
+
+/// Whether an anchor establishes a CSS containing block (`position` other than
+/// `static`).
+pub fn is_positioned(key: &str) -> bool {
+    host(key, |h, vars| {
+        let v = css::resolve_vars(h.style.position.as_deref()?, vars);
+        let clean = v.trim().trim_end_matches("!important").trim();
+        Some(matches!(
+            clean,
+            "relative" | "absolute" | "fixed" | "sticky"
+        ))
+    })
+    .unwrap_or(false)
+}
+
 /// A plugin's corner radius for an anchor, in points.
 pub fn radius(key: &str) -> Option<f32> {
     host(key, |h, vars| {
@@ -9497,6 +9538,20 @@ pub fn is_themed() -> bool {
         return false;
     }
     with(|s| s.theme.as_ref().is_some_and(|(_, _, p)| p.themed))
+}
+
+/// Whether any Luna theme or stylesheet has active visual overrides (palette
+/// changes, host CSS rules, or root CSS variables). False when Luna is off or
+/// enabled with no active theme/styles.
+pub fn has_visual_theme() -> bool {
+    if !on() {
+        return false;
+    }
+    with(|s| {
+        s.has_host_styles
+            || !s.overlay.vars.is_empty()
+            || s.theme.as_ref().is_some_and(|(_, _, p)| p.themed)
+    })
 }
 
 pub fn themed_palette(base: Palette) -> Palette {

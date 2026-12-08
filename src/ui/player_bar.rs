@@ -15,7 +15,7 @@ use crate::luna::dom::Position;
 use crate::luna::dom_anchors::{self, PlayerPart, keys};
 
 use super::quality_pill::PillTone;
-use super::widgets::{SliderEvent, railed_slider};
+use super::widgets::{SliderEvent, styled_railed_slider};
 use super::{plugin_dom, plugin_slots};
 
 /// The palette the bar draws its words and icons in. Over the now-playing
@@ -269,7 +269,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 plugin_dom::Shown::Gone => left.left(),
             };
 
-            transport(app, ui, now.as_ref(), center, rules);
+            transport(app, ui, now.as_ref(), center, behind, rules);
 
             let right_band =
                 Rect::from_min_size(pos2(rect.right() - side, cy - 20.0), vec2(side, 40.0));
@@ -1442,6 +1442,7 @@ fn transport(
     ui: &mut egui::Ui,
     now: Option<&NowPlaying>,
     region: Rect,
+    bar_rect: Rect,
     rules: BarRules,
 ) {
     let palette = bar_palette(app, ui.ctx());
@@ -1451,10 +1452,16 @@ fn transport(
     //
     // The buttons row (36) and the progress row (~15, after a 6px gap) form
     // one cluster, centred as a group in the 88px bar: the buttons sit 8px
-    // above the bar's midline and the progress row 23px below it. Measured
-    // on screen this puts equal breathing room above and beneath the
-    // cluster.
-    let cy = region.top() + 32.0;
+    // above the bar's midline and the progress row 23px below it. When a
+    // theme reorders the scrubber row before the buttons (`order: -1`), the
+    // two vertical bands swap so the times sit above the transport controls.
+    let scrubber_above =
+        plugin_dom::on() && plugin_dom::css_order(keys::PROGRESS).is_some_and(|order| order < 0);
+    let cy = if scrubber_above {
+        region.top() + 56.0
+    } else {
+        region.top() + 32.0
+    };
     let enabled = now.is_some_and(|now| now.can_control) || app.is_connected();
     let playing = now.is_some_and(|now| now.playing);
     let loading = now.is_some_and(|now| now.loading);
@@ -1752,11 +1759,15 @@ fn transport(
         app.actions.push(Action::CycleRepeat);
     }
 
-    // Progress row, just below the buttons (disc bottom + 6px gap + half of
-    // the time text's line height).
+    // Progress row, below the buttons by default (or above them when
+    // `._scrubberRow_` sets a negative flex `order`).
     // TIDAL: a 704-point bar 67 under the top, the times 12-point in white
     // at 35 %, 8 into 40-point cells 8 off the bar's ends.
-    let row_cy = region.top() + 67.0;
+    let row_cy = if scrubber_above {
+        region.top() + 22.0
+    } else {
+        region.top() + 67.0
+    };
     let slider_width = slider_width(region.width());
     let (position, duration) = now
         .map(|now| (now.position_ms, now.duration_ms))
@@ -1795,13 +1806,74 @@ fn transport(
     // bar hides TIDAL's).
     let time_shown = |key: &str| plugin_dom::shown(key) == plugin_dom::Shown::Drawn;
     let time_row = Rect::from_x_y_ranges(region.x_range(), (row_cy - 8.0)..=(row_cy + 8.0));
+    // A theme that lifts `._scrubberBar_` out of the scrubber row with
+    // `position: absolute` (e.g. a full-width top-edge seek bar) resolves its
+    // CSS box against its containing block (`._scrubberRow_` when positioned,
+    // otherwise the fixed `#footerPlayer` bar).
+    let bar_css_h = plugin_dom::on()
+        .then(|| {
+            plugin_dom::css_size(keys::SCRUBBER_BAR, bar_rect.size())
+                .1
+                .or_else(|| plugin_dom::css_size(keys::PROGRESS_BAR, bar_rect.size()).1)
+        })
+        .flatten();
+    let css_bar = plugin_dom::on()
+        .then(|| {
+            let container = if plugin_dom::is_positioned(keys::PROGRESS) {
+                time_row
+            } else {
+                bar_rect
+            };
+            plugin_dom::positioned_box_in(
+                keys::SCRUBBER_BAR,
+                container,
+                vec2(slider_width, bar_css_h.unwrap_or(4.0)),
+            )
+        })
+        .flatten()
+        .map(|(rect, _)| rect);
+    let bar_thickness = css_bar
+        .map(|r| r.height())
+        .or(bar_css_h)
+        .unwrap_or(4.0)
+        .clamp(2.0, 16.0);
+    let bar_radius = plugin_dom::on()
+        .then(|| {
+            plugin_dom::radius(keys::PROGRESS_RANGE)
+                .or_else(|| plugin_dom::radius(keys::PROGRESS_INDICATOR))
+        })
+        .flatten();
+    // When `._scrubberBar_` is taken out of flow and `._scrubberRow_` sets an
+    // explicit CSS `width`, the two remaining in-flow flex children (current
+    // time and duration) sit at the left and right edges of that centred box.
+    let css_row_width = (css_bar.is_some() && plugin_dom::on())
+        .then(|| plugin_dom::css_size(keys::PROGRESS, region.size()).0)
+        .flatten()
+        .map(|w| w.clamp(60.0, region.width()));
+    let (current_time_at, current_time_anchor, duration_at, duration_anchor) =
+        if let Some(row_w) = css_row_width {
+            (
+                pos2(region.center().x - row_w / 2.0, row_cy),
+                egui::Align2::LEFT_CENTER,
+                pos2(region.center().x + row_w / 2.0, row_cy),
+                egui::Align2::RIGHT_CENTER,
+            )
+        } else {
+            (
+                pos2(seek_start(region), row_cy),
+                egui::Align2::LEFT_CENTER,
+                pos2(slider_left + slider_width + 16.0, row_cy),
+                egui::Align2::LEFT_CENTER,
+            )
+        };
     let mut current_time_rect =
         Rect::from_center_size(pos2(slider_left - 24.0, row_cy), vec2(32.0, 14.0));
     if time_shown(keys::CURRENT_TIME) {
         current_time_rect = time_text(
             ui,
             [keys::CURRENT_TIME_WRAP, keys::CURRENT_TIME],
-            pos2(seek_start(region), row_cy),
+            current_time_at,
+            current_time_anchor,
             time_row,
             plugin_dom::text(
                 keys::CURRENT_TIME,
@@ -1810,13 +1882,33 @@ fn transport(
             current_time_color,
         );
     }
-    let slider_rect =
-        Rect::from_center_size(pos2(region.center().x, row_cy), vec2(slider_width, 16.0));
+    let (slider_rect, slider_w) = if let Some(css_r) = css_bar {
+        (
+            Rect::from_center_size(css_r.center(), vec2(css_r.width(), bar_thickness.max(16.0))),
+            css_r.width(),
+        )
+    } else {
+        (
+            Rect::from_center_size(pos2(region.center().x, row_cy), vec2(slider_width, 16.0)),
+            slider_width,
+        )
+    };
     let mut slider_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(slider_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
+    if let Some(css_r) = css_bar {
+        slider_ui.set_clip_rect(bar_rect);
+        if let Some(look) = plugin_dom::anchor_look(keys::SCRUBBER_BAR) {
+            let corner = egui::CornerRadius::same(
+                bar_radius
+                    .unwrap_or(bar_thickness / 2.0)
+                    .clamp(0.0, bar_thickness / 2.0) as u8,
+            );
+            plugin_dom::paint_look(&slider_ui, keys::SCRUBBER_BAR, &look, css_r, corner);
+        }
+    }
     let fraction = if duration > 0 {
         position as f32 / duration as f32
     } else {
@@ -1828,7 +1920,7 @@ fn transport(
         && app.seek_preview.is_none()
         && !crate::theme::unseen(ui.ctx())
     {
-        let pixels = slider_width * ui.ctx().pixels_per_point();
+        let pixels = slider_w * ui.ctx().pixels_per_point();
         if let Some(wait) = progress_step_wait(position, duration, pixels) {
             ui.ctx().request_repaint_after(wait);
         }
@@ -1842,7 +1934,7 @@ fn transport(
         SliderEvent::None
     } else {
         let tinted;
-        let palette = match progress_fill() {
+        let palette = match effective_progress_fill(&palette) {
             Some(color) => {
                 tinted = crate::theme::Palette {
                     text: color,
@@ -1860,15 +1952,17 @@ fn transport(
             .filter(|c| c.a() > 0)
             .or_else(|| plugin_dom::fill(keys::PROGRESS_WRAPPER).filter(|c| c.a() > 0))
             .or_else(|| plugin_dom::fill(keys::PROGRESS_RANGE));
-        railed_slider(
+        styled_railed_slider(
             &mut slider_ui,
             palette,
             egui::Id::new("seek-slider"),
             &gettext(app.locale, "Playback position (%)"),
             fraction,
-            slider_width,
+            slider_w,
             None,
             rail,
+            bar_thickness,
+            bar_radius,
         )
     };
     match slider_event {
@@ -1890,7 +1984,8 @@ fn transport(
         duration_rect = time_text(
             ui,
             [keys::DURATION_WRAP, keys::DURATION],
-            pos2(slider_left + slider_width + 16.0, row_cy),
+            duration_at,
+            duration_anchor,
             time_row,
             plugin_dom::text(keys::DURATION, &util::format_duration_ms(duration)),
             duration_color,
@@ -1903,21 +1998,29 @@ fn transport(
     }
 }
 
-/// One of the progress row's times, its left middle at `at`, as the theme
-/// positions or scales its two boxes (`keys`: the wrapper and the time, e.g.
-/// Cotton Candy's `scale(.96)` or Tidal TUI's `position: absolute; left: 50%;
-/// width: 175px; transform: translateX(...)`). Returns the drawn text box.
+/// One of the progress row's times, anchored at `at`, as the theme
+/// positions, sizes or scales its two boxes (`keys`: the wrapper and the time,
+/// e.g. Cotton Candy's `scale(.96)` or Tidal TUI's `position: absolute; left:
+/// 50%; width: 175px; transform: translateX(...)`). Returns the drawn text box.
 fn time_text(
     ui: &mut egui::Ui,
     keys: [&str; 2],
     at: egui::Pos2,
+    anchor: egui::Align2,
     row: Rect,
     text: impl ToString,
     color: Color32,
 ) -> Rect {
+    let size = if plugin_dom::on() {
+        plugin_dom::font_size(keys[1])
+            .or_else(|| plugin_dom::font_size(keys[0]))
+            .map_or(12.0, |s| s.clamp(8.0, 24.0))
+    } else {
+        12.0
+    };
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), theme::regular(12.0), color);
+        .layout_no_wrap(text.to_string(), theme::regular(size), color);
     if let Some((css_box, align)) = plugin_dom::positioned_box_in(keys[1], row, galley.size()) {
         let anchor = match align {
             Some(egui::Align::Min) => egui::Align2::LEFT_CENTER,
@@ -1935,7 +2038,7 @@ fn time_text(
         });
         return r;
     }
-    let r = egui::Align2::LEFT_CENTER.anchor_size(at, galley.size());
+    let r = anchor.anchor_size(at, galley.size());
     plugin_dom::scaled(ui, keys[0], r, |ui| {
         plugin_dom::scaled(ui, keys[1], r, |ui| {
             ui.painter().galley(r.min, galley, color);
@@ -2392,6 +2495,17 @@ pub(crate) fn progress_fill() -> Option<Color32> {
     plugin_dom::fill(keys::PROGRESS_INDICATOR)
         .or_else(|| plugin_dom::color(keys::PROGRESS_BAR))
         .or_else(|| plugin_dom::root_token("--wave-color-solid-contrast-fill"))
+}
+
+/// Progress fill colour drawn on the bar: the explicit [`progress_fill`]
+/// override, else TIDAL's default `--wave-color-solid-contrast-fill` (`#ffffff`)
+/// when a Luna theme stylesheet is active on a dark palette so themes that do
+/// not restyle the progress indicator match TIDAL's white bar rather than
+/// Tidalfast's cyan, while Luna-on with no theme still draws identically to
+/// Luna-off.
+pub(crate) fn effective_progress_fill(palette: &crate::theme::Palette) -> Option<Color32> {
+    progress_fill()
+        .or_else(|| (plugin_dom::has_visual_theme() && palette.dark).then_some(Color32::WHITE))
 }
 
 /// A theme's colour for a button on the bar's right (Cotton Candy
@@ -4242,6 +4356,170 @@ mod narrow_tests {
             (dur_box.center().x - (mid + 27.5)).abs() < 0.5,
             "{dur_box:?}"
         );
+        plugin_dom::test_overlay(None);
+    }
+
+    /// On a dark palette with an active Luna theme stylesheet and no explicit
+    /// progress override, the progress fill falls back to TIDAL's white
+    /// contrast fill instead of Tidalfast's native cyan accent, while light
+    /// palettes, Luna-off, and Luna-on with no theme keep `None`.
+    #[test]
+    fn effective_progress_fill_defaults_to_white_when_luna_theme_is_on_dark_palette() {
+        let dark = crate::theme::Palette::dark();
+        let light = crate::theme::Palette::light();
+        plugin_dom::test_overlay(None);
+        assert_eq!(effective_progress_fill(&dark), None);
+
+        // Luna on with an empty overlay (no theme CSS) stays identical to Luna off.
+        plugin_dom::test_overlay(Some(overlay()));
+        assert_eq!(effective_progress_fill(&dark), None);
+
+        // Any active theme stylesheet without a progress override uses TIDAL's white fill.
+        let mut themed = overlay();
+        themed
+            .vars
+            .insert("--wave-color-solid-accent-fill".into(), "#22aa88".into());
+        plugin_dom::test_overlay(Some(themed));
+        assert_eq!(effective_progress_fill(&dark), Some(Color32::WHITE));
+        assert_eq!(effective_progress_fill(&light), None);
+        plugin_dom::test_overlay(None);
+    }
+
+    /// An absolutely positioned `._scrubberBar_` (`width: 100vw; left: 50%;
+    /// top: 0px; height: 7px; transform: translateX(-50%)`) with a reordered
+    /// `._scrubberRow_` (`order: -1; width: 90px`) paints a full-width,
+    /// square-ended 7px bar flush with the top of `#footerPlayer` and places
+    /// the 14px times centred above the transport buttons.
+    #[test]
+    fn positioned_scrubber_bar_and_reordered_progress_row_render_at_bar_top() {
+        use crate::luna::dom::{HostOverride, Style};
+        let (ctx, mut app) = setup();
+        let mut o = overlay();
+        o.hosts.insert(
+            keys::PROGRESS.into(),
+            HostOverride {
+                style: Style {
+                    position: Some("static".into()),
+                    width: Some("90px".into()),
+                    order: Some("-1".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            keys::SCRUBBER_BAR.into(),
+            HostOverride {
+                style: Style {
+                    position: Some("absolute".into()),
+                    width: Some("100vw".into()),
+                    left: Some("50%".into()),
+                    top: Some("0px".into()),
+                    height: Some("7px".into()),
+                    transform: Some("translateX(-50%)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            keys::PROGRESS_RANGE.into(),
+            HostOverride {
+                style: Style {
+                    border_radius: Some("0".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        let mint = Color32::from_rgb(56, 255, 172);
+        o.hosts.insert(
+            keys::PROGRESS_INDICATOR.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(56, 255, 172)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        for key in [keys::CURRENT_TIME, keys::DURATION] {
+            o.hosts.insert(
+                key.into(),
+                HostOverride {
+                    style: Style {
+                        font_size: Some("14px".into()),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+        }
+        plugin_dom::test_overlay(Some(o));
+        plugin_dom::test_viewport([1280.0, 820.0]);
+        crate::demo::apply_flags(&mut app, Some("home"), None);
+        let drawn = shapes(&ctx, &mut app, 1280.0);
+        // The footer bar occupies y = 732..820 in the 820px test viewport.
+        let indicator = drawn
+            .iter()
+            .find_map(|s| match s {
+                egui::epaint::Shape::Rect(r) if r.fill == mint => Some(r.clone()),
+                _ => None,
+            })
+            .expect("mint progress indicator rect");
+        assert!(
+            indicator.rect.left().abs() < 0.5,
+            "bar starts at window left edge: {:?}",
+            indicator.rect
+        );
+        assert!(
+            (indicator.rect.top() - 732.0).abs() < 1.0,
+            "bar sits flush at footer top: {:?}",
+            indicator.rect
+        );
+        assert!(
+            (indicator.rect.height() - 7.0).abs() < 0.5,
+            "bar height is 7px: {:?}",
+            indicator.rect
+        );
+        assert!(
+            indicator.rect.width() > 300.0,
+            "full-width played span exceeds default centred width: {:?}",
+            indicator.rect
+        );
+        assert_eq!(
+            indicator.corner_radius,
+            egui::CornerRadius::ZERO,
+            "border-radius: 0 keeps square ends"
+        );
+        // Times sit near y = 754 (above the transport buttons at y = 788) and
+        // fit within the 90px centred scrubber row around x = 640.
+        let times: Vec<_> = drawn
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Text(t)
+                    if matches!(t.galley.text(), "1:23" | "3:00") && t.pos.y > 732.0 =>
+                {
+                    Some((t.pos, t.galley.rect.size(), t.galley.text().to_string()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times.len(), 2, "both scrubber times drawn: {times:?}");
+        for (pos, size, label) in &times {
+            assert!(
+                pos.y < 765.0,
+                "time {label:?} should sit above controls: pos={pos:?}"
+            );
+            assert!(
+                pos.x >= 590.0 && pos.x + size.x <= 690.0,
+                "time {label:?} should stay inside 90px centred row: pos={pos:?} size={size:?}"
+            );
+            assert!(
+                size.y >= 15.0,
+                "14px time font should be taller than 12px default: {label:?} size={size:?}"
+            );
+        }
         plugin_dom::test_overlay(None);
     }
 }

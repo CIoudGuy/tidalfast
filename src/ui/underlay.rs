@@ -1922,15 +1922,16 @@ pub(super) fn flush(ctx: &egui::Context) {
                             }
                         }
                     }
-                    let clamp_clip = |clip: Rect| match (in_main, main_clip) {
-                        (true, Some(mc)) => clip.intersect(mc),
-                        _ => clip,
-                    };
                     for &i in &whole {
                         list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
                             c.shape.transform(t);
                             if around.expand(2.0).contains_rect(orig_clips[i]) {
-                                c.clip_rect = clamp_clip(t.mul_rect(c.clip_rect));
+                                c.clip_rect = shift_clip_in_viewport(
+                                    orig_clips[i],
+                                    c.clip_rect,
+                                    t,
+                                    in_main.then_some(main_clip).flatten(),
+                                );
                             } else if in_main && let Some(mc) = main_clip {
                                 c.clip_rect = c.clip_rect.intersect(mc);
                             }
@@ -1946,7 +1947,12 @@ pub(super) fn flush(ctx: &egui::Context) {
                                 }
                             }
                             if own && around.expand(2.0).contains_rect(orig_clips[i]) {
-                                c.clip_rect = clamp_clip(t.mul_rect(c.clip_rect));
+                                c.clip_rect = shift_clip_in_viewport(
+                                    orig_clips[i],
+                                    c.clip_rect,
+                                    t,
+                                    in_main.then_some(main_clip).flatten(),
+                                );
                             } else if in_main && let Some(mc) = main_clip {
                                 c.clip_rect = c.clip_rect.intersect(mc);
                             }
@@ -2450,7 +2456,72 @@ pub(super) fn evict_claims<'a>(keys: impl IntoIterator<Item = &'a str>) {
     drop_from(&LAID);
 }
 
+/// Shifts a shape's clip rect by `t` while keeping any edge of `orig` that was
+/// already pinned to the scroll viewport (`main_clip`) from being pulled inward
+/// when the transform moves content *into* the viewport.
+fn shift_clip_in_viewport(
+    orig: Rect,
+    current: Rect,
+    t: egui::emath::TSTransform,
+    main_clip: Option<Rect>,
+) -> Rect {
+    let mut shifted = t.mul_rect(current);
+    if let Some(mc) = main_clip {
+        let dx = t.translation.x;
+        let dy = t.translation.y;
+        if dy < 0.0 && orig.max.y >= mc.max.y - 1.0 {
+            shifted.max.y = shifted.max.y.max(mc.max.y);
+        }
+        if dy > 0.0 && orig.min.y <= mc.min.y + 1.0 {
+            shifted.min.y = shifted.min.y.min(mc.min.y);
+        }
+        if dx < 0.0 && orig.max.x >= mc.max.x - 1.0 {
+            shifted.max.x = shifted.max.x.max(mc.max.x);
+        }
+        if dx > 0.0 && orig.min.x <= mc.min.x + 1.0 {
+            shifted.min.x = shifted.min.x.min(mc.min.x);
+        }
+        shifted = shifted.intersect(mc);
+    }
+    shifted
+}
+
 #[cfg(test)]
 pub(super) fn test_clear_claims() {
     clear_claims();
+}
+
+#[cfg(test)]
+mod clip_shift_tests {
+    use super::*;
+    use egui::{pos2, vec2};
+
+    #[test]
+    fn upward_shift_preserves_viewport_clipped_bottom_edge() {
+        let mc = Rect::from_min_max(pos2(240.0, 26.0), pos2(1280.0, 712.0));
+        // A track title cell clipped against the viewport bottom before shifting up by 28px.
+        let cell_clipped = Rect::from_min_max(pos2(380.0, 686.0), pos2(615.0, 712.0));
+        let t = egui::emath::TSTransform::from_translation(vec2(0.0, -28.0));
+        let shifted = shift_clip_in_viewport(cell_clipped, cell_clipped, t, Some(mc));
+        assert_eq!(shifted.left(), 380.0);
+        assert_eq!(shifted.right(), 615.0);
+        assert_eq!(shifted.top(), 658.0);
+        assert_eq!(
+            shifted.bottom(),
+            712.0,
+            "viewport-clipped bottom edge must stay at viewport bottom instead of slicing the shifted row at 684px"
+        );
+    }
+
+    #[test]
+    fn upward_shift_still_moves_interior_cell_clip_edges() {
+        let mc = Rect::from_min_max(pos2(240.0, 26.0), pos2(1280.0, 712.0));
+        let interior = Rect::from_min_max(pos2(380.0, 400.0), pos2(615.0, 454.0));
+        let t = egui::emath::TSTransform::from_translation(vec2(0.0, -28.0));
+        let shifted = shift_clip_in_viewport(interior, interior, t, Some(mc));
+        assert_eq!(
+            shifted,
+            Rect::from_min_max(pos2(380.0, 372.0), pos2(615.0, 426.0))
+        );
+    }
 }

@@ -6635,7 +6635,31 @@ pub fn railed_slider(
     wheel_step: Option<f32>,
     rail: Option<Color32>,
 ) -> SliderEvent {
-    let (_, rect) = ui.allocate_space(vec2(width, 16.0));
+    styled_railed_slider(
+        ui, palette, id, label, value, width, wheel_step, rail, 4.0, None,
+    )
+}
+
+/// [`railed_slider`] with explicit bar thickness and optional corner radius
+/// (`None` rounds each end to half the bar thickness).
+#[allow(clippy::too_many_arguments)]
+pub fn styled_railed_slider(
+    ui: &mut Ui,
+    palette: &Palette,
+    id: egui::Id,
+    label: &str,
+    value: f32,
+    width: f32,
+    wheel_step: Option<f32>,
+    rail: Option<Color32>,
+    thickness: f32,
+    corner_radius: Option<f32>,
+) -> SliderEvent {
+    let thickness = thickness.clamp(1.0, 24.0);
+    let corner = corner_radius
+        .unwrap_or(thickness / 2.0)
+        .clamp(0.0, thickness / 2.0);
+    let (_, rect) = ui.allocate_space(vec2(width, thickness.max(16.0)));
     let response = ui.interact(rect, id, Sense::click_and_drag());
     let dragging_value = ui.data(|data| data.get_temp::<f32>(id));
     let pointer_value = response
@@ -6727,7 +6751,7 @@ pub fn railed_slider(
             || response.has_focus()
             || response.dragged()
             || dragging_value.is_some();
-        let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
+        let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), thickness));
         // TIDAL desktop: a #404040 rail on its #1e1e1e bar.
         let track_color = if palette.dark {
             Color32::from_white_alpha(38)
@@ -6735,13 +6759,13 @@ pub fn railed_slider(
             Color32::from_black_alpha(40)
         };
         ui.painter()
-            .rect_filled(bar, 2.0, rail.unwrap_or(track_color));
+            .rect_filled(bar, corner, rail.unwrap_or(track_color));
         let filled = Rect::from_min_max(
             bar.min,
             pos2(bar.left() + bar.width() * shown.clamp(0.0, 1.0), bar.max.y),
         );
         // TIDAL's knob fades in on hover (`opacity .15s`); the bar keeps its
-        // 4-point thickness.
+        // thickness.
         let knob = crate::motion::progress(
             ui.ctx(),
             id.with("knob"),
@@ -6749,7 +6773,7 @@ pub fn railed_slider(
             crate::motion::tidal::KNOB,
         );
         // TIDAL desktop fills the played part in its accent, pointer or not.
-        ui.painter().rect_filled(filled, 2.0, palette.accent);
+        ui.painter().rect_filled(filled, corner, palette.accent);
         if knob > 0.0 {
             ui.painter().circle_filled(
                 pos2(filled.right(), bar.center().y),

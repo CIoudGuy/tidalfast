@@ -4437,6 +4437,36 @@ fn draw_inline_flow(
     drawn
 }
 
+/// Join sibling `#text` children into one inline text run, collapsing ASCII
+/// whitespace runs unless `preserve_ws` (`white-space: pre` / `pre-wrap`).
+fn join_text_nodes(flow: &[&VNode], preserve_ws: bool) -> Option<String> {
+    let mut raw = String::new();
+    for c in flow {
+        if let Some(t) = c.text.as_deref() {
+            raw.push_str(t);
+        }
+    }
+    if preserve_ws {
+        return (!raw.is_empty()).then_some(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn heading_size(tag: &str) -> Option<f32> {
     Some(match tag {
         "h1" => 28.0,
@@ -6699,10 +6729,10 @@ fn draw_box(
                         wrapped
                             .unwrap_or(ui.available_width())
                             .min(ui.available_width()),
-                        // A line box is `line-height` tall when it says.
+                        // A line box is at least `line-height` tall when set,
+                        // without capping a multi-line child inside a flex row.
                         height
                             .or(min_height)
-                            .or(inherit.line_height.map(|l| l.points(inherit.size)))
                             .unwrap_or_else(|| {
                                 // A row inside another box is as tall as
                                 // what it holds, as in CSS (DownloadManager's
@@ -6719,10 +6749,12 @@ fn draw_box(
                                         | "textarea"
                                         | "select"
                                 );
+                                let line_h =
+                                    inherit.line_height.map_or(0.0, |l| l.points(inherit.size));
                                 let least = if nested && !replaced {
-                                    0.0
+                                    line_h
                                 } else {
-                                    ui.spacing().interact_size.y
+                                    ui.spacing().interact_size.y.max(line_h)
                                 };
                                 held.unwrap_or(least).max(least)
                             })
@@ -6843,6 +6875,7 @@ fn draw_box(
                         // tallest.
                         let mut natural_more = 0.0f32;
                         let mut natural_row: Option<f32> = None;
+                        let mut shared_tallest: Option<f32> = None;
                         drawn |= leaf(ui, node, inherit, width, height, rot, cx);
                         if let Some(text) = node.text.as_deref().filter(|t| !t.is_empty())
                             && !matches!(
@@ -6950,6 +6983,51 @@ fn draw_box(
                         } else if flows {
                             let align = style.text_align.as_deref().map_or("", str::trim);
                             drawn |= draw_inline_flow(ui, node.id, &flow, align, inherit, cx);
+                        } else if !display.contains("flex")
+                            && !display.contains("grid")
+                            && !matches!(
+                                node.tag.as_str(),
+                                "input"
+                                    | "textarea"
+                                    | "select"
+                                    | "svg"
+                                    | "img"
+                                    | "canvas"
+                                    | "video"
+                            )
+                            && flow.len() >= 2
+                            && flow.iter().all(|c| c.tag == "#text")
+                        {
+                            // Multiple sibling `#text` nodes inside a block or
+                            // inline box (such as React `{artist} · {source}`)
+                            // form one inline text run, not stacked lines.
+                            let preserve_ws = style
+                                .white_space
+                                .as_deref()
+                                .is_some_and(|w| w.trim().starts_with("pre"));
+                            if let Some(joined) = join_text_nodes(&flow, preserve_ws) {
+                                let wrap = if ellipsis {
+                                    Some(egui::TextWrapMode::Truncate)
+                                } else if style
+                                    .white_space
+                                    .as_deref()
+                                    .is_some_and(|w| w.contains("nowrap"))
+                                {
+                                    Some(egui::TextWrapMode::Extend)
+                                } else {
+                                    (!breakable(&joined)).then_some(egui::TextWrapMode::Extend)
+                                };
+                                let text = rich(ui.ctx(), &joined, inherit, style);
+                                match text_place {
+                                    Some(align) if !ellipsis => {
+                                        add_aligned(ui, text, inherit, align);
+                                    }
+                                    _ => {
+                                        add_text(ui, text, wrap, inherit);
+                                    }
+                                }
+                                drawn = true;
+                            }
                         } else if !matches!(
                             node.tag.as_str(),
                             "select" | "svg" | "canvas" | "video"
@@ -7020,7 +7098,14 @@ fn draw_box(
                                     }
                                     let n = natural_of(ui, child.id).unwrap_or(took);
                                     natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
-                                    ui.allocate_exact_size(vec2(share, h), Sense::hover());
+                                    shared_tallest =
+                                        Some(shared_tallest.map_or(took, |m| m.max(took)));
+                                    let alloc_h = if free_height {
+                                        (skip + took).max(min_height.unwrap_or(0.0))
+                                    } else {
+                                        h
+                                    };
+                                    ui.allocate_exact_size(vec2(share, alloc_h), Sense::hover());
                                 }
                             } else if row && total > 0.0 {
                                 // Some items grow (AltPlay's `flex: 1` spacer
@@ -7298,7 +7383,7 @@ fn draw_box(
                             }
                         }
                         if free_height {
-                            let h = ui.min_rect().height();
+                            let h = shared_tallest.unwrap_or_else(|| ui.min_rect().height());
                             if held.is_none_or(|l| (l - h).abs() > 0.5) {
                                 ui.data_mut(|d| d.insert_temp(row_height_id, h));
                                 plugin_dom::request_frame(ui.ctx());
@@ -15390,5 +15475,231 @@ mod tests {
         assert!(!out.contains(r#"width="0""#), "{out}");
         assert!(!out.contains(r#"height="0px""#), "{out}");
         assert!(out.contains(r#"width="16""#), "{out}");
+    }
+
+    #[test]
+    fn sibling_text_nodes_in_block_render_on_one_line() {
+        let node = VNode {
+            id: 201,
+            tag: "div".into(),
+            style: Style {
+                font_size: Some("11px".into()),
+                white_space: Some("nowrap".into()),
+                overflow: Some("hidden".into()),
+                text_overflow: Some("ellipsis".into()),
+                width: Some("220px".into()),
+                ..Style::default()
+            },
+            children: vec![
+                VNode {
+                    id: 202,
+                    tag: "#text".into(),
+                    text: Some("Khruangbin".into()),
+                    ..VNode::default()
+                },
+                VNode {
+                    id: 203,
+                    tag: "#text".into(),
+                    text: Some(" · ".into()),
+                    ..VNode::default()
+                },
+                VNode {
+                    id: 204,
+                    tag: "#text".into(),
+                    text: Some("TIDAL".into()),
+                    ..VNode::default()
+                },
+            ],
+            ..VNode::default()
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [1280.0, 800.0],
+            keyframes: &keyframes,
+        };
+        let mut texts: Vec<(String, Rect)> = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                draw(ui, &node, Inherit::root(ui), &cx);
+            },
+        );
+        out.textures_delta.clear();
+        for s in &out.shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                texts.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                ));
+            }
+        }
+        assert_eq!(
+            texts.len(),
+            1,
+            "sibling #text nodes must join into one line: {texts:?}"
+        );
+        assert_eq!(texts[0].0, "Khruangbin · TIDAL");
+        assert!(
+            texts[0].1.height() < 22.0,
+            "single line height expected: {:?}",
+            texts[0].1
+        );
+    }
+
+    #[test]
+    fn nested_auto_height_shared_flex_row_preserves_multiline_child_height() {
+        let make_item = |base_id: u64, title: &str, artist: &str| VNode {
+            id: base_id,
+            tag: "div".into(),
+            style: Style {
+                display: Some("flex".into()),
+                align_items: Some("center".into()),
+                gap: Some("8px".into()),
+                padding: Some("6px 8px".into()),
+                ..Style::default()
+            },
+            children: vec![
+                VNode {
+                    id: base_id + 1,
+                    tag: "button".into(),
+                    style: Style {
+                        flex: Some("1".into()),
+                        min_width: Some("0".into()),
+                        display: Some("flex".into()),
+                        align_items: Some("center".into()),
+                        padding: Some("0".into()),
+                        ..Style::default()
+                    },
+                    children: vec![VNode {
+                        id: base_id + 2,
+                        tag: "div".into(),
+                        style: Style {
+                            flex: Some("1".into()),
+                            min_width: Some("0".into()),
+                            ..Style::default()
+                        },
+                        children: vec![
+                            VNode {
+                                id: base_id + 3,
+                                tag: "div".into(),
+                                style: Style {
+                                    font_size: Some("12px".into()),
+                                    ..Style::default()
+                                },
+                                children: vec![VNode {
+                                    id: base_id + 4,
+                                    tag: "#text".into(),
+                                    text: Some(title.into()),
+                                    ..VNode::default()
+                                }],
+                                ..VNode::default()
+                            },
+                            VNode {
+                                id: base_id + 5,
+                                tag: "div".into(),
+                                style: Style {
+                                    font_size: Some("11px".into()),
+                                    ..Style::default()
+                                },
+                                children: vec![
+                                    VNode {
+                                        id: base_id + 6,
+                                        tag: "#text".into(),
+                                        text: Some(artist.into()),
+                                        ..VNode::default()
+                                    },
+                                    VNode {
+                                        id: base_id + 7,
+                                        tag: "#text".into(),
+                                        text: Some(" · ".into()),
+                                        ..VNode::default()
+                                    },
+                                    VNode {
+                                        id: base_id + 8,
+                                        tag: "#text".into(),
+                                        text: Some("TIDAL".into()),
+                                        ..VNode::default()
+                                    },
+                                ],
+                                ..VNode::default()
+                            },
+                        ],
+                        ..VNode::default()
+                    }],
+                    ..VNode::default()
+                },
+                VNode {
+                    id: base_id + 9,
+                    tag: "div".into(),
+                    style: Style {
+                        width: Some("20px".into()),
+                        height: Some("20px".into()),
+                        ..Style::default()
+                    },
+                    ..VNode::default()
+                },
+            ],
+            ..VNode::default()
+        };
+        let list = VNode {
+            id: 300,
+            tag: "div".into(),
+            style: Style {
+                display: Some("flex".into()),
+                flex_direction: Some("column".into()),
+                gap: Some("4px".into()),
+                width: Some("260px".into()),
+                ..Style::default()
+            },
+            children: vec![
+                make_item(310, "Otomo", "Bonobo"),
+                make_item(330, "Shadows", "Khruangbin"),
+            ],
+            ..VNode::default()
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [1280.0, 800.0],
+            keyframes: &keyframes,
+        };
+        let mut rects: BTreeMap<String, Rect> = BTreeMap::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    draw(ui, &list, Inherit::root(ui), &cx);
+                },
+            );
+            out.textures_delta.clear();
+            rects.clear();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    rects.insert(
+                        t.galley.text().to_string(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                    );
+                }
+            }
+        }
+        let otomo_sub = rects["Bonobo · TIDAL"];
+        let shadows_title = rects["Shadows"];
+        assert!(
+            shadows_title.top() >= otomo_sub.bottom() + 4.0,
+            "second queue row must not overlap first row's subtitle: first_sub={otomo_sub:?} second_title={shadows_title:?}"
+        );
     }
 }
