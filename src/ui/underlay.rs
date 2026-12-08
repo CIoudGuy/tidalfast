@@ -84,9 +84,51 @@ use super::{on, with};
 use crate::luna::dom::HostTree;
 use crate::luna::dom_anchors::keys;
 
+/// Reusable stack for the anchor key currently being read by a native part,
+/// avoiding a `String` allocation on every [`reading`] call.
+struct ReadingStack {
+    slots: Vec<String>,
+    depth: usize,
+}
+
+impl ReadingStack {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    fn push(&mut self, key: &str) {
+        if self.depth < self.slots.len() {
+            self.slots[self.depth].clear();
+            self.slots[self.depth].push_str(key);
+        } else {
+            self.slots.push(key.to_string());
+        }
+        self.depth += 1;
+    }
+
+    fn pop(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn top(&self) -> Option<&str> {
+        self.depth.checked_sub(1).map(|i| self.slots[i].as_str())
+    }
+}
+
+struct ReadingGuard;
+
+impl Drop for ReadingGuard {
+    fn drop(&mut self) {
+        READING.with(|r| r.borrow_mut().pop());
+    }
+}
+
 thread_local! {
     /// The anchor whose style a native part is reading ([`super::host`]).
-    static READING: RefCell<Option<String>> = const { RefCell::new(None) };
+    static READING: RefCell<ReadingStack> = const { RefCell::new(ReadingStack::new()) };
     /// The anchors whose boxes native parts paint. Kept apart from the
     /// bridge's state: fills are resolved while that is borrowed.
     static CLAIMED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
@@ -187,9 +229,11 @@ pub(super) fn claim_fill() {
     if QUIET.with(Cell::get) > 0 {
         return;
     }
-    if let Some(key) = READING.with(|r| r.borrow().clone()) {
-        insert_claim(&CLAIMED_FILL, &key);
-    }
+    READING.with(|r| {
+        if let Some(key) = r.borrow().top() {
+            insert_claim(&CLAIMED_FILL, key);
+        }
+    });
 }
 
 /// A native part already paints `key`'s background fill.
@@ -245,10 +289,12 @@ pub(super) fn backdrop_claimed(key: &str) -> bool {
 
 /// While `f` runs, a fill resolved is `key`'s ([`claim_fill`]).
 pub(super) fn reading<R>(key: &str, f: impl FnOnce() -> R) -> R {
-    let before = READING.with(|r| r.borrow_mut().replace(key.to_string()));
-    let out = f();
-    READING.with(|r| *r.borrow_mut() = before);
-    out
+    if QUIET.with(Cell::get) > 0 {
+        return f();
+    }
+    READING.with(|r| r.borrow_mut().push(key));
+    let _guard = ReadingGuard;
+    f()
 }
 
 /// A native part paints `key`'s box.
@@ -299,9 +345,11 @@ pub(super) fn claim_layout() {
     if QUIET.with(Cell::get) > 0 {
         return;
     }
-    if let Some(key) = READING.with(|r| r.borrow().clone()) {
-        claim_layout_of(&key);
-    }
+    READING.with(|r| {
+        if let Some(key) = r.borrow().top() {
+            claim_layout_of(key);
+        }
+    });
 }
 
 fn layout_claimed(key: &str) -> bool {
@@ -329,9 +377,11 @@ pub(super) fn claim_transform() {
     if QUIET.with(Cell::get) > 0 {
         return;
     }
-    if let Some(key) = READING.with(|r| r.borrow().clone()) {
-        claim_transform_of(&key);
-    }
+    READING.with(|r| {
+        if let Some(key) = r.borrow().top() {
+            claim_transform_of(key);
+        }
+    });
 }
 
 /// A native part colours `key`'s words from the theme.
@@ -355,9 +405,11 @@ pub(super) fn claim_words() {
     if QUIET.with(Cell::get) > 0 {
         return;
     }
-    if let Some(key) = READING.with(|r| r.borrow().clone()) {
-        claim_words_of(&key);
-    }
+    READING.with(|r| {
+        if let Some(key) = r.borrow().top() {
+            claim_words_of(key);
+        }
+    });
 }
 
 fn words_claimed(key: &str) -> bool {
@@ -398,15 +450,11 @@ pub(super) fn claim_filter() {
     if QUIET.with(Cell::get) > 0 {
         return;
     }
-    if let Some(key) = READING.with(|r| r.borrow().clone()) {
-        FILTERED.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() > 50_000 {
-                c.clear();
-            }
-            c.insert(key);
-        });
-    }
+    READING.with(|r| {
+        if let Some(key) = r.borrow().top() {
+            insert_claim(&FILTERED, key);
+        }
+    });
 }
 
 fn filter_claimed(key: &str) -> bool {
@@ -774,8 +822,18 @@ struct Boxed {
     rect: Rect,
     /// Original DOM rect used to match drawn shapes (`inside` / `mostly_in` / `round`).
     match_rect: Rect,
-    /// The styled elements it is in.
+    /// The styled ancestor elements with `opacity` set.
     within: Vec<String>,
+    /// Native pill/circle button (`_marketButton_` / `_iconOnly_`): keeps full
+    /// pill/circle rounding when a theme styles its fill without overriding
+    /// `border-radius`.
+    native_round: bool,
+}
+
+fn node_native_round(node: &crate::luna::dom::HostNode) -> bool {
+    node.attrs
+        .iter()
+        .any(|(k, v)| k == "class" && (v.contains("_iconOnly_") || v.contains("_marketButton_")))
 }
 
 /// Border widths `[top, right, bottom, left]` and whether `box-sizing: content-box`.
@@ -877,6 +935,10 @@ struct Placed {
 }
 
 /// What the bridge's state keeps for this.
+/// Border widths `[top, right, bottom, left]` and whether `box-sizing: content-box`.
+type BorderInfo = ([f32; 4], bool);
+type BorderInfoCache = (u64, [f32; 2], HashMap<String, Option<BorderInfo>>);
+
 #[derive(Default)]
 pub(super) struct Underlay {
     /// The parts that painted their own theme layers this pass: the layer
@@ -896,6 +958,8 @@ pub(super) struct Underlay {
     /// Synthetic `HostOverride`s for placed `::before`/`::after` boxes of the
     /// current overlay version (avoids `Arc::make_mut` on `State::overlay`).
     pseudo_hosts: (u64, HashMap<String, crate::luna::dom::HostOverride>),
+    /// Memoized parsed [`host_border_info`] per host key for `(overlay.version, viewport)`.
+    border_info: BorderInfoCache,
     /// The elements whose boxes were painted here last pass (for the looks
     /// report).
     #[cfg(any(test, feature = "demo"))]
@@ -903,6 +967,44 @@ pub(super) struct Underlay {
 }
 
 impl Underlay {
+    /// Carries overlay-keyed underlay caches (`pseudo`, `pseudo_hosts`,
+    /// `border_info`) across differential overlay updates when root theme
+    /// globals stayed unchanged, retaining only entries whose host override
+    /// is identical in `old` and `new`.
+    pub(super) fn carry_overlay(
+        &mut self,
+        from: u64,
+        to: u64,
+        old: &crate::luna::dom::DomOverlay,
+        new: &crate::luna::dom::DomOverlay,
+        all_hosts_same: bool,
+    ) {
+        let same_host = |key: &str| {
+            let base = key
+                .strip_suffix("::before")
+                .or_else(|| key.strip_suffix("::after"))
+                .unwrap_or(key);
+            old.hosts.get(base) == new.hosts.get(base)
+        };
+        if self.pseudo.0 == from {
+            if !all_hosts_same {
+                self.pseudo.1.retain(|k, _| same_host(k));
+            }
+            self.pseudo.0 = to;
+        }
+        if self.pseudo_hosts.0 == from {
+            if !all_hosts_same {
+                self.pseudo_hosts.1.retain(|k, _| same_host(k));
+            }
+            self.pseudo_hosts.0 = to;
+        }
+        if self.border_info.0 == from {
+            if !all_hosts_same {
+                self.border_info.2.retain(|k, _| same_host(k));
+            }
+            self.border_info.0 = to;
+        }
+    }
     /// Clears per-frame pass tracking at frame start (`begin_frame`), keeping
     /// `seen` intact after `end_frame` so `looks_report` reads accurate status.
     pub(super) fn begin_frame(&mut self) {
@@ -1088,13 +1190,23 @@ pub(super) fn flush(ctx: &egui::Context) {
                 sized
             },
         );
-        // The `::before` and `::after` boxes of this overlay.
+        // The `::before` and `::after` boxes and parsed border info of this overlay.
         if s.underlay.pseudo.0 != s.overlay.version {
             s.underlay.pseudo = (s.overlay.version, HashMap::new());
             s.underlay.pseudo_hosts = (s.overlay.version, HashMap::new());
         } else if s.underlay.pseudo_hosts.0 != s.overlay.version {
             s.underlay.pseudo_hosts = (s.overlay.version, HashMap::new());
         }
+        if s.underlay.border_info.0 != s.overlay.version
+            || s.underlay.border_info.1 != s.frame.viewport
+        {
+            s.underlay.border_info = (s.overlay.version, s.frame.viewport, HashMap::new());
+        }
+        let np_covers = pos
+            .get(keys::NOW_PLAYING)
+            .and_then(|&idx| tree.nodes[idx].rect)
+            .is_some_and(|b| b[2] > 0.0 && b[3] > 0.0);
+        let mut behind_np = vec![false; tree.nodes.len()];
         // Per-node effective outer rect and inner content box (accounting for
         // parent `border-box` borders so same-rect child borders/fills nest
         // cleanly inside parent borders).
@@ -1133,6 +1245,37 @@ pub(super) fn flush(ctx: &egui::Context) {
             let above = parent_idx.is_some_and(|p| hidden[p]);
             let own_hidden = s.overlay.hosts.get(&node.key).is_some_and(|h| h.hidden());
             hidden[i] = above || own_hidden;
+            if np_covers {
+                let above_np_root = matches!(
+                    node.key.as_str(),
+                    keys::NOW_PLAYING
+                        | keys::QUEUE_WRAPPER
+                        | keys::QUEUE_PANEL
+                        | keys::FOOTER
+                        | keys::BAR
+                        | keys::MODAL
+                        | keys::CONTEXT_MENU
+                );
+                let behind_np_root = matches!(
+                    node.key.as_str(),
+                    keys::MAIN_CONTAINER
+                        | keys::CONTAINER_ROW
+                        | keys::SIDEBAR
+                        | keys::MAIN
+                        | keys::MAIN_CONTENT
+                        | keys::HEADER
+                );
+                behind_np[i] = if above_np_root {
+                    false
+                } else if behind_np_root {
+                    true
+                } else {
+                    parent_idx.is_some_and(|p| behind_np[p])
+                };
+                if behind_np[i] {
+                    continue;
+                }
+            }
             let own = node
                 .rect
                 .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
@@ -1213,7 +1356,15 @@ pub(super) fn flush(ctx: &egui::Context) {
                 }
             });
             let host_ref = s.overlay.hosts.get(&node.key);
-            let border_info = host_ref.and_then(|h| host_border_info(h, &s.vars, s.frame.viewport));
+            let border_info = host_ref.and_then(|h| {
+                if let Some(&cached) = s.underlay.border_info.2.get(&node.key) {
+                    cached
+                } else {
+                    let computed = host_border_info(h, &s.vars, s.frame.viewport);
+                    s.underlay.border_info.2.insert(node.key.clone(), computed);
+                    computed
+                }
+            });
             if let Some(r) = clamped_r {
                 match border_info {
                     Some((sides, true)) => {
@@ -1274,11 +1425,16 @@ pub(super) fn flush(ctx: &egui::Context) {
                 continue;
             }
             let slot = slot_of(&mut boxes);
-            // The styled elements it is in: their `opacity` is its own too.
+            // The styled ancestors with `opacity`: their `opacity` multiplies
+            // into this element's painted box too.
             let mut within = Vec::new();
             let mut up = node.parent.as_deref();
             while let Some(p) = up {
-                if s.overlay.hosts.contains_key(p) {
+                if s.overlay
+                    .hosts
+                    .get(p)
+                    .is_some_and(|h| h.style.opacity.is_some())
+                {
                     within.push(p.to_string());
                 }
                 up = pos
@@ -1315,7 +1471,9 @@ pub(super) fn flush(ctx: &egui::Context) {
                         movers.push((layer, key.clone(), at, of));
                     }
                     let mut inside = within.clone();
-                    inside.insert(0, node.key.clone());
+                    if host.style.opacity.is_some() {
+                        inside.insert(0, node.key.clone());
+                    }
                     match s.underlay.pseudo_hosts.1.entry(key.clone()) {
                         std::collections::hash_map::Entry::Occupied(mut o) => {
                             if o.get().style != *style {
@@ -1335,6 +1493,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                         rect: at,
                         match_rect: at,
                         within: inside,
+                        native_round: false,
                     });
                 }
             }
@@ -1344,6 +1503,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 rect: r,
                 match_rect: raw_r,
                 within,
+                native_round: node_native_round(node),
             });
         }
         movers.reverse();
@@ -1841,6 +2001,7 @@ fn paint_boxes(
             rect: r,
             match_rect,
             within,
+            native_round,
         } in boxes
         {
             let skip_fill = fill_claimed(&key);
@@ -1898,13 +2059,18 @@ fn paint_boxes(
                 continue;
             }
             PAINTING.with(|p| p.set(true));
+            let native_corner = if native_round {
+                CornerRadius::same((r.width().min(r.height()) / 2.0).round().clamp(0.0, 255.0) as u8)
+            } else {
+                CornerRadius::ZERO
+            };
             let (under, border) = quiet(|| {
                 super::anchor_look::paint_look_split_granular(
                     &ui,
                     &key,
                     &look,
                     r,
-                    CornerRadius::ZERO,
+                    native_corner,
                     skip_fill,
                     skip_border,
                     skip_layers,
@@ -2224,6 +2390,38 @@ pub(super) fn clear_claims() {
     FILTERED.with(|c| c.borrow_mut().clear());
     MOVED.with(|c| c.borrow_mut().clear());
     LAID.with(|c| c.borrow_mut().clear());
+}
+
+/// Evicts claim entries only for host keys whose override changed or left,
+/// avoiding a full rebuild of all 10 claim sets during scroll updates.
+pub(super) fn evict_claims<'a>(keys: impl IntoIterator<Item = &'a str>) {
+    let mut list: Vec<&'a str> = keys.into_iter().collect();
+    if list.is_empty() {
+        return;
+    }
+    list.sort_unstable();
+    list.dedup();
+    let drop_from = |set: &'static std::thread::LocalKey<RefCell<HashSet<String>>>| {
+        set.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_empty() {
+                return;
+            }
+            for k in &list {
+                c.remove(*k);
+            }
+        });
+    };
+    drop_from(&CLAIMED);
+    drop_from(&CLAIMED_FILL);
+    drop_from(&CLAIMED_BORDERS);
+    drop_from(&CLAIMED_LAYERS);
+    drop_from(&CLAIMED_SHADOW);
+    drop_from(&CLAIMED_BACKDROP);
+    drop_from(&WORDS);
+    drop_from(&FILTERED);
+    drop_from(&MOVED);
+    drop_from(&LAID);
 }
 
 #[cfg(test)]

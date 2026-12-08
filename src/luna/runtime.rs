@@ -1285,11 +1285,17 @@ fn publish_overlay(inner: &S, mut ov: DomOverlay) -> Result<Value, String> {
         ov.version = cur.version;
         // Worked out here, off the UI thread: the looks the UI
         // resolved from the theme stay while this holds.
-        ov.theme_version = if cur.same_theme(&ov) {
-            cur.theme_version
+        ov.root_theme_version = if cur.same_root_theme(&ov) {
+            cur.root_theme_version
         } else {
-            cur.theme_version + 1
+            cur.root_theme_version + 1
         };
+        ov.theme_version =
+            if ov.root_theme_version == cur.root_theme_version && cur.hosts == ov.hosts {
+                cur.theme_version
+            } else {
+                cur.theme_version + 1
+            };
         if **cur == ov {
             None
         } else {

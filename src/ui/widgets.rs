@@ -1985,26 +1985,31 @@ fn track_row_contents(
     // Luna's `div[data-test=tracklist-row]` for the rows on screen. The
     // row's anchor key is made once for its lookups.
     let row_on = super::plugin_dom::on();
-    if row_on {
-        let list = &super::plugin_dom::row_list(row.context, row.index);
+    let row_list_owned = if row_on {
+        let pre_list = super::plugin_dom::row_list(row.context, row.index);
         // The heart's state and the index column's number (TIDAL's
         // `add-to-favorites-button`, `mt-index-col`).
         let saved = app.is_saved(row.item.uri());
         let number = row.numbered.then(|| row.number.unwrap_or(row.index + 1));
         // A theme's borders on the boxes round the row take their room
         // inside `rect`, as in TIDAL: the row is the box within them.
-        let walls = row_wrapper_borders(list, row.index);
+        let pre_walls = super::plugin_dom::row_wrapper_borders_cached(&pre_list, row.index);
+        let has_pre_walls = pre_walls.iter().any(Option::is_some);
         let inset = |r: Rect, slot: bool| {
-            walls.iter().filter(|w| w.3 == slot).fold(r, |r, (s, ..)| {
-                Rect::from_min_max(
-                    pos2(r.left() + s[3], r.top() + s[0]),
-                    pos2(r.right() - s[1], r.bottom() - s[2]),
-                )
-            })
+            pre_walls
+                .iter()
+                .flatten()
+                .filter(|w| w.3 == slot)
+                .fold(r, |r, (s, ..)| {
+                    Rect::from_min_max(
+                        pos2(r.left() + s[3], r.top() + s[0]),
+                        pos2(r.right() - s[1], r.bottom() - s[2]),
+                    )
+                })
         };
         let inner = inset(rect, true);
         let inside = inset(inner, false);
-        let row_rect = if walls.is_empty() { rect } else { inside };
+        let row_rect = if !has_pre_walls { rect } else { inside };
         super::plugin_dom::row(
             ui,
             super::plugin_dom::list_id(row.context),
@@ -2013,7 +2018,7 @@ fn track_row_contents(
             |r| {
                 super::plugin_dom::fill_row(r, row.item, row.picked, is_current);
                 r.title_rect = super::plugin_dom::rect(row_rect);
-                if !walls.is_empty() {
+                if has_pre_walls {
                     r.wrapper_rects =
                         Some([rect, inner].map(|b| [b.left(), b.top(), b.width(), b.height()]));
                 }
@@ -2023,13 +2028,18 @@ fn track_row_contents(
         );
         // Placed: the row reads its own table from here on (`tracks#2`
         // for a page's second table of songs given one by one).
-        let list = &super::plugin_dom::row_list(row.context, row.index);
-        let key = &crate::luna::dom_anchors::keys::row(list, row.index);
-        if let Some(fill) = super::plugin_dom::fill(key) {
+        let list = super::plugin_dom::row_list(row.context, row.index);
+        let walls = if *list == *pre_list {
+            pre_walls
+        } else {
+            super::plugin_dom::row_wrapper_borders_cached(&list, row.index)
+        };
+        let decor = super::plugin_dom::row_decor_cached(&list, row.index, app.palette.accent);
+        if let Some(fill) = decor.fill {
             ui.painter().rect_filled(rect, 4.0, fill);
         }
         // An inset edge (scroll-to-playing's bar down the playing row).
-        if let Some((width, color)) = super::plugin_dom::inset_edge(key) {
+        if let Some((width, color)) = decor.inset_edge {
             let (bar, corners) = if width > 0.0 {
                 (
                     Rect::from_min_size(rect.min, vec2(width, rect.height())),
@@ -2053,12 +2063,21 @@ fn track_row_contents(
             };
             ui.painter().rect_filled(bar, corners, color);
         }
+        if let Some((sides, color)) = decor.outline {
+            // A `border-image` paints the border's sides in its picture
+            // instead of the colour (corners take no rounding then).
+            match decor.border_image.as_deref() {
+                Some(g) => paint_border_image(ui.painter(), rect, sides, g),
+                None => paint_border(ui.painter(), rect, sides, color, 4.0),
+            }
+        }
+        let row_hidden = decor.hidden;
         // The boxes TIDAL's virtual list holds the row in, then the row's own.
-        for (sides, color, radius, slot) in row_wrapper_borders(list, row.index) {
+        for (sides, color, radius, slot) in walls.into_iter().flatten() {
             // An album's or playlist's first row shares its outer box with
             // the heading.
-            let joined = (slot && row.index == 0 && joins_heading(list))
-                .then(|| joined_header_top(ui.ctx(), list))
+            let joined = (slot && row.index == 0 && joins_heading(&list))
+                .then(|| joined_header_top(ui.ctx(), &list))
                 .flatten()
                 .filter(|top| *top < rect.top());
             let boxed = joined.map_or(rect, |top| {
@@ -2066,26 +2085,16 @@ fn track_row_contents(
             });
             paint_border(ui.painter(), boxed, sides, color, radius);
         }
-        if let Some((sides, color)) = super::plugin_dom::outline_sides(key, app.palette.accent) {
-            // A `border-image` paints the border's sides in its picture
-            // instead of the colour (corners take no rounding then).
-            match super::plugin_dom::border_image(key) {
-                Some(g) => paint_border_image(ui.painter(), rect, sides, &g),
-                None => paint_border(ui.painter(), rect, sides, color, 4.0),
-            }
+        // A plugin hid the row (`display: none`): its place stays, empty. Its
+        // anchor was noted above, so the rule keeps matching it.
+        if row_hidden {
+            return (response, None);
         }
-    }
-    // A plugin hid the row (`display: none`): its place stays, empty. Its
-    // anchor was noted above, so the rule keeps matching it.
-    let row_key = row_on.then(|| {
-        crate::luna::dom_anchors::keys::row(
-            &super::plugin_dom::row_list(row.context, row.index),
-            row.index,
-        )
-    });
-    if row_key.as_deref().is_some_and(super::plugin_dom::hidden) {
-        return (response, None);
-    }
+        Some(list)
+    } else {
+        None
+    };
+    let row_list_ref = row_list_owned.as_deref();
     // TIDAL rows have an instant hover fill and nothing for a press: a row a
     // mouse click focused keeps no highlight once the pointer leaves; only
     // keyboard navigation does.
@@ -2102,6 +2111,7 @@ fn track_row_contents(
                 is_current,
                 playing,
                 unavailable,
+                row_list_ref,
             ))
         } else {
             classic_row_cells(
@@ -3465,16 +3475,9 @@ pub(crate) fn table_header_border(list: Option<&str>) -> Option<([f32; 4], Color
 /// box's own corners; the last field is `true` for the outer box. Empty
 /// without a theme.
 pub(crate) fn row_wrapper_borders(list: &str, index: usize) -> Vec<([f32; 4], Color32, f32, bool)> {
-    use crate::luna::dom_anchors::keys::row_cell;
-    if !super::plugin_dom::on() {
-        return Vec::new();
-    }
-    ["slot", "inner"]
+    super::plugin_dom::row_wrapper_borders_cached(list, index)
         .into_iter()
-        .filter_map(|part| {
-            super::plugin_dom::box_border(&row_cell(list, index, part))
-                .map(|(sides, color, radius)| (sides, color, radius, part == "slot"))
-        })
+        .flatten()
         .collect()
 }
 
@@ -3578,7 +3581,6 @@ fn paint_border_image(
             continue;
         }
         // The strip's share of the gradient over the whole row.
-        let mut part = g.clone();
         let horizontal = (g.angle - 90.0).abs() < 0.01 || (g.angle - 270.0).abs() < 0.01;
         let (from, to) = if horizontal {
             (
@@ -3591,8 +3593,10 @@ fn paint_border_image(
                 (strip.max.y - rect.min.y) / rect.height().max(1.0),
             )
         };
-        if (to - from) < 1.0 - 1e-3 {
-            part.stops = (0..=8)
+        let part: std::borrow::Cow<'_, super::theme_gradient::Angled> = if (to - from) < 1.0 - 1e-3
+        {
+            let mut sliced = g.clone();
+            sliced.stops = (0..=8)
                 .map(|i| {
                     let at = i as f32 / 8.0;
                     (
@@ -3601,7 +3605,10 @@ fn paint_border_image(
                     )
                 })
                 .collect();
-        }
+            std::borrow::Cow::Owned(sliced)
+        } else {
+            std::borrow::Cow::Borrowed(g)
+        };
         // A strip across the gradient's line (a top or bottom one under a
         // gradient to the right, a side one under one downward) lies at
         // the row's fractional place: Chromium covers the pixels it partly
@@ -3612,19 +3619,30 @@ fn paint_border_image(
         let across_x = vertical && side % 2 == 1;
         if across_y || across_x {
             let ppp = painter.ctx().pixels_per_point();
-            for (piece, cover) in pixel_cover(strip, across_y, ppp) {
-                let mut shaded = part.clone();
-                for s in &mut shaded.stops {
-                    s.1 = s.1.gamma_multiply(cover);
+            for (piece, cover) in pixel_cover(strip, across_y, ppp).into_iter().flatten() {
+                if (cover - 1.0).abs() < 1e-3 {
+                    super::theme_gradient::paint(
+                        painter,
+                        piece,
+                        None,
+                        &part,
+                        part.angle,
+                        part.position,
+                    );
+                } else {
+                    let mut shaded = part.as_ref().clone();
+                    for s in &mut shaded.stops {
+                        s.1 = s.1.gamma_multiply(cover);
+                    }
+                    super::theme_gradient::paint(
+                        painter,
+                        piece,
+                        None,
+                        &shaded,
+                        shaded.angle,
+                        shaded.position,
+                    );
                 }
-                super::theme_gradient::paint(
-                    painter,
-                    piece,
-                    None,
-                    &shaded,
-                    shaded.angle,
-                    shaded.position,
-                );
             }
         } else {
             super::theme_gradient::paint(painter, strip, None, &part, part.angle, part.position);
@@ -3635,7 +3653,7 @@ fn paint_border_image(
 /// `strip` cut along y (`along_y`) or x into whole device pixels, each with
 /// the share of it the strip covers: the partly covered pixel at each end,
 /// and the fully covered ones between. A strip on whole pixels is itself.
-fn pixel_cover(strip: Rect, along_y: bool, ppp: f32) -> Vec<(Rect, f32)> {
+fn pixel_cover(strip: Rect, along_y: bool, ppp: f32) -> [Option<(Rect, f32)>; 3] {
     let (a, b) = if along_y {
         (strip.min.y * ppp, strip.max.y * ppp)
     } else {
@@ -3651,24 +3669,27 @@ fn pixel_cover(strip: Rect, along_y: bool, ppp: f32) -> Vec<(Rect, f32)> {
     const EPS: f32 = 1e-3;
     let (first, last) = (a.floor(), b.ceil());
     if b - a <= EPS {
-        return Vec::new();
+        return [None; 3];
     }
     if (a - a.round()).abs() < EPS && (b - b.round()).abs() < EPS {
-        return vec![(strip, 1.0)];
+        return [Some((strip, 1.0)), None, None];
     }
     if last - first <= 1.0 {
-        return vec![(piece(first, last), b - a)];
+        return [Some((piece(first, last), b - a)), None, None];
     }
-    let mut out = Vec::new();
+    let mut out = [None; 3];
+    let mut len = 0;
     let (inner_a, inner_b) = (a.ceil(), b.floor());
     if inner_a - a > EPS {
-        out.push((piece(first, inner_a), inner_a - a));
+        out[len] = Some((piece(first, inner_a), inner_a - a));
+        len += 1;
     }
     if inner_b > inner_a {
-        out.push((piece(inner_a, inner_b), 1.0));
+        out[len] = Some((piece(inner_a, inner_b), 1.0));
+        len += 1;
     }
     if b - inner_b > EPS {
-        out.push((piece(inner_b, last), b - inner_b));
+        out[len] = Some((piece(inner_b, last), b - inner_b));
     }
     out
 }
@@ -3726,27 +3747,9 @@ pub(crate) fn paint_border(
 /// the row's cells, so its ends take the first and the last cell's radius
 /// (Tidal TUI's `div:first-child`, `div:last-child { border-radius }`
 /// squares them), TIDAL's 5 where no theme gives one.
+#[cfg(test)]
 pub(crate) fn row_fill_corners(list: &str, index: usize) -> CornerRadius {
-    use super::plugin_dom::radius;
-    use crate::luna::dom_anchors::keys::row_cell;
-    if !super::plugin_dom::on() {
-        return CornerRadius::same(5);
-    }
-    let corner = |r: Option<f32>| r.map_or(5, |r| r.clamp(0.0, 255.0).round() as u8);
-    // The row's first cell: the index column where the row has one (TIDAL
-    // 2.46.0), else the thumbnail's or the title's.
-    let first = corner(
-        radius(&row_cell(list, index, "index-col"))
-            .or_else(|| radius(&row_cell(list, index, "image-col")))
-            .or_else(|| radius(&row_cell(list, index, "title"))),
-    );
-    let last = corner(radius(&row_cell(list, index, "context")));
-    CornerRadius {
-        nw: first,
-        sw: first,
-        ne: last,
-        se: last,
-    }
+    super::plugin_dom::row_fill_corners_cached(list, index)
 }
 
 /// Paints TIDAL's cells of one track row: #, cover, title, artist, album,
@@ -3762,6 +3765,7 @@ fn tidal_row_cells(
     is_current: bool,
     playing: bool,
     unavailable: bool,
+    list: Option<&str>,
 ) -> Rect {
     let palette = app.palette;
     let painter = ui.painter().clone();
@@ -3779,27 +3783,17 @@ fn tidal_row_cells(
     let lit = hovered && !unavailable;
     if row.picked || lit {
         let alpha = if row.picked && lit { 38 } else { 26 };
-        painter.rect_filled(
-            rect,
-            row_fill_corners(
-                &super::plugin_dom::row_list(row.context, row.index),
-                row.index,
-            ),
-            Color32::from_white_alpha(alpha),
-        );
+        let corners = list.map_or(CornerRadius::same(5), |l| {
+            super::plugin_dom::row_fill_corners_cached(l, row.index)
+        });
+        painter.rect_filled(rect, corners, Color32::from_white_alpha(alpha));
     }
     let text_font = theme::semibold(14.0);
     let text_color = palette.text;
     // A theme's colours for the cells (`[id^="titleCell"] { color }`), kept
     // off the rows that are unavailable (dim) or playing (accent title).
-    let themed_text = (!unavailable && super::plugin_dom::on())
-        .then(|| {
-            super::plugin_dom::row_text(
-                &super::plugin_dom::row_list(row.context, row.index),
-                row.index,
-                palette.window,
-            )
-        })
+    let themed_text = (!unavailable)
+        .then(|| list.and_then(|l| super::plugin_dom::row_text(l, row.index, palette.window)))
         .flatten()
         .unwrap_or_default();
     let title_color = themed_text.title.unwrap_or(text_color);
@@ -3819,15 +3813,14 @@ fn tidal_row_cells(
     let pending = app.play_pending(row.item.uri());
     // The row's own anchors a plugin hid (`mt-index-col`, its number and
     // Play button, the "…", add and heart buttons) are not painted.
-    let list = super::plugin_dom::on().then(|| super::plugin_dom::row_list(row.context, row.index));
-    let list = list.as_deref();
     let drawn = |cell: &str| {
         list.is_none_or(|l| {
-            super::plugin_dom::shown(&crate::luna::dom_anchors::keys::row_cell(
-                l, row.index, cell,
-            )) == super::plugin_dom::Shown::Drawn
+            super::plugin_dom::with_row_cell_key(l, row.index, cell, |k| {
+                super::plugin_dom::shown(k) == super::plugin_dom::Shown::Drawn
+            })
         })
     };
+    let mut painted_num_width: Option<f32> = None;
     if cols.number == 0.0 || !drawn("index-col") || !drawn("index") {
         // Painted over the cover below, or hidden.
     } else if pending {
@@ -3847,9 +3840,10 @@ fn tidal_row_cells(
         // `._playButton_4942431 { transform: scale(.8) }`).
         match list {
             Some(l) => {
-                let key = crate::luna::dom_anchors::keys::row_cell(l, row.index, "play");
-                super::plugin_dom::scaled(ui, &key, number, |ui| {
-                    theme::paint_icon(ui, icon, number, 16.0, palette.text);
+                super::plugin_dom::with_row_cell_key(l, row.index, "play", |key| {
+                    super::plugin_dom::scaled(ui, key, number, |ui| {
+                        theme::paint_icon(ui, icon, number, 16.0, palette.text);
+                    });
                 });
             }
             None => theme::paint_icon(ui, icon, number, 16.0, palette.text),
@@ -3864,37 +3858,41 @@ fn tidal_row_cells(
         };
         let num_color = list
             .map(|l| {
-                let num_key =
-                    crate::luna::dom_anchors::keys::row_cell(l, row.index, "index-number");
-                let col_key = crate::luna::dom_anchors::keys::row_cell(l, row.index, "index-col");
-                let col_look = super::plugin_dom::anchor_look(&col_key);
                 let after_col =
-                    super::plugin_dom::look_text(&col_key, col_look.as_deref(), base_num);
-                let num_look = super::plugin_dom::anchor_look(&num_key);
-                super::plugin_dom::look_text(&num_key, num_look.as_deref(), after_col)
+                    super::plugin_dom::with_row_cell_key(l, row.index, "index-col", |k| {
+                        let look = super::plugin_dom::anchor_look(k);
+                        super::plugin_dom::look_text(k, look.as_deref(), base_num)
+                    });
+                super::plugin_dom::with_row_cell_key(l, row.index, "index-number", |k| {
+                    let look = super::plugin_dom::anchor_look(k);
+                    super::plugin_dom::look_text(k, look.as_deref(), after_col)
+                })
             })
             .unwrap_or(base_num);
-        painter.text(
+        let text_rect = painter.text(
             number.center(),
             egui::Align2::CENTER_CENTER,
             row.number.unwrap_or(row.index + 1).to_string(),
             theme::medium(14.0),
             num_color,
         );
+        painted_num_width = Some(text_rect.width());
     }
     // The number's words, TIDAL's `span[data-test=mt-index-col]`, on its
-    // 20-point line.
+    // 20-point line. Reuse the width already laid out when the number was painted.
     if let Some(l) = list
         && cols.number > 0.0
     {
-        let width = painter
-            .layout_no_wrap(
-                row.number.unwrap_or(row.index + 1).to_string(),
-                theme::medium(14.0),
-                Color32::PLACEHOLDER,
-            )
-            .size()
-            .x;
+        let width = painted_num_width.unwrap_or_else(|| {
+            painter
+                .layout_no_wrap(
+                    row.number.unwrap_or(row.index + 1).to_string(),
+                    theme::medium(14.0),
+                    Color32::PLACEHOLDER,
+                )
+                .size()
+                .x
+        });
         let words =
             super::plugin_dom::rect(Rect::from_center_size(number.center(), vec2(width, 20.0)));
         super::plugin_dom::row_note(l, row.index, |r| r.number_words = words);
@@ -3904,13 +3902,12 @@ fn tidal_row_cells(
         let cover = Rect::from_min_size(pos2(x, rect.center().y - 21.0), Vec2::splat(42.0));
         // The cover is the row's `img` for plugins: one they hid is not
         // painted, and a picture they put in it is the one shown.
-        let (hidden, plugin_image) = if super::plugin_dom::on() {
-            let list = &super::plugin_dom::row_list(row.context, row.index);
-            let themed = super::plugin_dom::row_image(list, row.index, cover);
+        let (hidden, plugin_image) = if let Some(l) = list {
+            let themed = super::plugin_dom::row_image(l, row.index, cover);
             (
                 themed.is_some_and(|s| s.opacity <= 0.0),
                 super::plugin_dom::picture(|| {
-                    crate::luna::dom_anchors::keys::row_cell(list, row.index, "image-img")
+                    crate::luna::dom_anchors::keys::row_cell(l, row.index, "image-img")
                 }),
             )
         } else {
@@ -3963,12 +3960,8 @@ fn tidal_row_cells(
     // Title, the explicit badge after it.
     {
         let title_rect = cell(x, cols.title);
-        if super::plugin_dom::on() {
-            super::plugin_dom::row_title_rect(
-                &super::plugin_dom::row_list(row.context, row.index),
-                row.index,
-                title_rect,
-            );
+        if let Some(l) = list {
+            super::plugin_dom::row_title_rect(l, row.index, title_rect);
         }
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -3979,44 +3972,48 @@ fn tidal_row_cells(
         child.spacing_mut().item_spacing = vec2(4.0, 0.0);
         // The playing title is the accent, or a theme's colour for it.
         let color = if is_current && !unavailable {
-            super::plugin_dom::playing_title(
-                &super::plugin_dom::row_list(row.context, row.index),
-                row.index,
-                palette.window,
-            )
-            .unwrap_or(palette.accent)
+            list.and_then(|l| super::plugin_dom::playing_title(l, row.index, palette.window))
+                .unwrap_or(palette.accent)
         } else {
             title_color
         };
-        // Luna plugins may rewrite the title and add tags after it.
-        let cell_key = |cell: &str| {
-            super::plugin_dom::on().then(|| {
-                crate::luna::dom_anchors::keys::row_cell(
-                    &super::plugin_dom::row_list(row.context, row.index),
-                    row.index,
-                    cell,
-                )
-            })
-        };
         // A plugin that hid the title cell or its wrapper hides the title
         // and its badges with it.
-        if ["title", "title-wrap"].into_iter().any(|cell| {
-            cell_key(cell)
-                .is_some_and(|k| super::plugin_dom::shown(&k) != super::plugin_dom::Shown::Drawn)
-        }) {
+        if let Some(l) = list
+            && ["title", "title-wrap"].into_iter().any(|c| {
+                super::plugin_dom::with_row_cell_key(l, row.index, c, |k| {
+                    super::plugin_dom::shown(k) != super::plugin_dom::Shown::Drawn
+                })
+            })
+        {
             child.set_invisible();
         }
-        let link_key = cell_key("title-text");
-        let title = match &link_key {
-            Some(key) => super::plugin_dom::text(key, app.row_title(row.item)),
-            None => std::borrow::Cow::Borrowed(app.row_title(row.item)),
+        let raw_title = app.row_title(row.item);
+        let title: std::borrow::Cow<'_, str> = match list {
+            Some(l) => super::plugin_dom::with_row_cell_key(l, row.index, "title-text", |key| {
+                match super::plugin_dom::text(key, raw_title) {
+                    std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(raw_title),
+                    std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
+                }
+            }),
+            None => std::borrow::Cow::Borrowed(raw_title),
         };
         // A plugin hid the title's text (`display: none`): the badges stay.
         let mut title_words = None;
-        if !link_key.as_deref().is_some_and(super::plugin_dom::hidden) {
-            let right = link_key.as_deref().map_or(0.0, |key| {
+        let title_hidden = list.is_some_and(|l| {
+            super::plugin_dom::with_row_cell_key(
+                l,
+                row.index,
+                "title-text",
+                super::plugin_dom::hidden,
+            )
+        });
+        if !title_hidden {
+            let right = list.map_or(0.0, |l| {
                 let font = text_font.clone();
-                super::plugin_dom::paint_words_box(&mut child, key, &title, font, color)
+                super::plugin_dom::with_row_cell_key(l, row.index, "title-text", |key| {
+                    super::plugin_dom::paint_words_box(&mut child, key, &title, font, color)
+                })
             });
             title_words =
                 Some(theme::text(&mut child, title.as_ref(), text_font.clone(), color).rect);
@@ -4025,9 +4022,12 @@ fn tidal_row_cells(
             }
         }
         let PlayableItem::Track(track) = row.item;
-        let explicit = track
-            .explicit
-            .then(|| explicit_badge_key(&mut child, &palette, cell_key("explicit").as_deref()));
+        let explicit = track.explicit.then(|| match list {
+            Some(l) => super::plugin_dom::with_row_cell_key(l, row.index, "explicit", |k| {
+                explicit_badge_key(&mut child, &palette, Some(k))
+            }),
+            None => explicit_badge_key(&mut child, &palette, None),
+        });
         if track.ai {
             ai_badge(&mut child, &palette);
         }
@@ -4037,41 +4037,40 @@ fn tidal_row_cells(
         offline_badge(&mut child, &app.downloads, &palette, row.item.uri());
         // The words' box and the box round them and their badges, TIDAL's
         // `span._titleText_` and `div._flexWrapper_`.
-        if super::plugin_dom::on() {
+        if let Some(l) = list {
             let wrap = child.min_rect();
-            super::plugin_dom::row_note(
-                &super::plugin_dom::row_list(row.context, row.index),
-                row.index,
-                |r| {
-                    r.explicit_rect = explicit.and_then(super::plugin_dom::rect);
-                    r.title_words = title_words.and_then(super::plugin_dom::rect);
-                    r.title_wrap = wrap
-                        .is_positive()
-                        .then(|| super::plugin_dom::rect(wrap))
-                        .flatten();
-                },
-            );
-        }
-        if let (Some(link), Some(title_cell)) = (link_key, cell_key("title")) {
+            super::plugin_dom::row_note(l, row.index, |r| {
+                r.explicit_rect = explicit.and_then(super::plugin_dom::rect);
+                r.title_words = title_words.and_then(super::plugin_dom::rect);
+                r.title_wrap = wrap
+                    .is_positive()
+                    .then(|| super::plugin_dom::rect(wrap))
+                    .flatten();
+            });
             use crate::luna::dom::Position;
-            super::plugin_slots::inline(&mut child, &link, Position::After);
+            super::plugin_dom::with_row_cell_key(l, row.index, "title-text", |link| {
+                super::plugin_slots::inline(&mut child, link, Position::After);
+            });
             // The end of TIDAL's `_textAndBadges_` box, which holds the
             // title and its badges (tidal-genres' tags go there), then the
             // end of the title cell.
-            if let Some(wrap) = cell_key("title-wrap") {
-                super::plugin_slots::inline(&mut child, &wrap, Position::Append);
-            }
-            super::plugin_slots::inline(&mut child, &title_cell, Position::Append);
-            let actions = cell_key("actions").unwrap_or_default();
-            if let Some(drawn) = super::plugin_slots::at(
-                ui,
-                &actions,
-                Position::Prepend,
-                rect.right_center() - vec2(96.0, 0.0),
-                egui::Align2::RIGHT_CENTER,
-            ) {
-                super::plugin_dom::note_row_actions(drawn.width());
-            }
+            super::plugin_dom::with_row_cell_key(l, row.index, "title-wrap", |wrap| {
+                super::plugin_slots::inline(&mut child, wrap, Position::Append);
+            });
+            super::plugin_dom::with_row_cell_key(l, row.index, "title", |title_cell| {
+                super::plugin_slots::inline(&mut child, title_cell, Position::Append);
+            });
+            super::plugin_dom::with_row_cell_key(l, row.index, "actions", |actions| {
+                if let Some(drawn) = super::plugin_slots::at(
+                    ui,
+                    actions,
+                    Position::Prepend,
+                    rect.right_center() - vec2(96.0, 0.0),
+                    egui::Align2::RIGHT_CENTER,
+                ) {
+                    super::plugin_dom::note_row_actions(drawn.width());
+                }
+            });
         }
         x += cols.title;
     }
@@ -4085,12 +4084,8 @@ fn tidal_row_cells(
         );
         child.set_clip_rect(artist_rect.intersect(ui.clip_rect()));
         let PlayableItem::Track(track) = row.item;
-        let list =
-            super::plugin_dom::on().then(|| super::plugin_dom::row_list(row.context, row.index));
-        let artists = match &list {
-            Some(list) => super::plugin_dom::artist_names(&track.artists, |i| {
-                crate::luna::dom_anchors::keys::row_cell(list, row.index, &format!("artist:{i}"))
-            }),
+        let artists = match list {
+            Some(l) => super::plugin_dom::row_artist_names(&track.artists, l, row.index),
             None => std::borrow::Cow::Borrowed(track.artists.as_slice()),
         };
         child.data_mut(|d| d.insert_temp(egui::Id::new(ARTIST_LINK_RECTS), Vec::<Rect>::new()));
@@ -4100,9 +4095,9 @@ fn tidal_row_cells(
             .unwrap_or_default();
         // The cell and its words, TIDAL's `div._artistColumn_ >
         // span._artistText_`.
-        if let Some(list) = &list {
+        if let Some(l) = list {
             let words = child.min_rect();
-            super::plugin_dom::row_note(list, row.index, |r| {
+            super::plugin_dom::row_note(l, row.index, |r| {
                 r.artist_rect = super::plugin_dom::rect(artist_rect);
                 r.artist_links = links.iter().map(|l| super::plugin_dom::rect(*l)).collect();
                 r.artist_words = words
@@ -4125,22 +4120,20 @@ fn tidal_row_cells(
                     .layout(Layout::left_to_right(Align::Center)),
             );
             child.set_clip_rect(album_rect.intersect(ui.clip_rect()));
-            let name = if super::plugin_dom::on() {
-                let key = crate::luna::dom_anchors::keys::row_cell(
-                    &super::plugin_dom::row_list(row.context, row.index),
-                    row.index,
-                    "album-link",
-                );
-                super::plugin_dom::text(&key, &album.name).into_owned()
-            } else {
-                album.name.clone()
+            let (name, hidden) = match list {
+                Some(l) => {
+                    super::plugin_dom::with_row_cell_key(l, row.index, "album-link", |key| {
+                        let hidden = super::plugin_dom::hidden(key);
+                        let name = if hidden {
+                            String::new()
+                        } else {
+                            super::plugin_dom::text(key, &album.name).into_owned()
+                        };
+                        (name, hidden)
+                    })
+                }
+                None => (album.name.clone(), false),
             };
-            let hidden = super::plugin_dom::on()
-                && super::plugin_dom::hidden(&crate::luna::dom_anchors::keys::row_cell(
-                    &super::plugin_dom::row_list(row.context, row.index),
-                    row.index,
-                    "album-link",
-                ));
             if !hidden {
                 let link = theme::link(&mut child, name, text_font.clone(), album_color);
                 if link.clicked() && !album.id.is_empty() {
@@ -4149,9 +4142,8 @@ fn tidal_row_cells(
                 }
                 // The cell and its link's words, TIDAL's `div._albumColumn_
                 // > a._albumText_`.
-                if super::plugin_dom::on() {
-                    let list = &super::plugin_dom::row_list(row.context, row.index);
-                    super::plugin_dom::row_note(list, row.index, |r| {
+                if let Some(l) = list {
+                    super::plugin_dom::row_note(l, row.index, |r| {
                         r.album_rect = super::plugin_dom::rect(album_rect);
                         r.album_words = super::plugin_dom::rect(link.rect);
                     });
@@ -4169,13 +4161,8 @@ fn tidal_row_cells(
         .flatten()
         .filter(|added| !added.starts_with("1970-01-01"))
         .map(|added| util::format_date(app.locale, added));
-    if super::plugin_dom::on() {
-        super::plugin_dom::row_added(
-            &super::plugin_dom::row_list(row.context, row.index),
-            row.index,
-            shown_added_by,
-            shown_added.as_deref(),
-        );
+    if let Some(l) = list {
+        super::plugin_dom::row_added(l, row.index, shown_added_by, shown_added.as_deref());
     }
     if cols.added_by > 0.0 {
         if let Some(adder) = shown_added_by {
@@ -4229,31 +4216,33 @@ fn tidal_row_cells(
         x += cols.added;
     }
     if cols.extra > 0.0 {
-        super::plugin_dom::extra_cells(
-            ui,
-            &crate::luna::dom_anchors::keys::row_cell(
-                &super::plugin_dom::row_list(row.context, row.index),
-                row.index,
-                "duration",
-            ),
-            pos2(x, rect.center().y),
-            &super::plugin_dom::extra_column_widths(cols.time),
-            super::plugin_slots::Look {
-                color: time_color,
-                size: 14.0,
-                weight: 600,
-                upper: false,
-            },
-        );
+        if let Some(l) = list {
+            super::plugin_dom::with_row_cell_key(l, row.index, "duration", |dur_key| {
+                super::plugin_dom::extra_cells(
+                    ui,
+                    dur_key,
+                    pos2(x, rect.center().y),
+                    &super::plugin_dom::extra_column_widths(cols.time),
+                    super::plugin_slots::Look {
+                        color: time_color,
+                        size: 14.0,
+                        weight: 600,
+                        upper: false,
+                    },
+                );
+            });
+        }
         x += cols.extra;
     }
     if cols.time > 0.0 {
-        let hidden = super::plugin_dom::on()
-            && super::plugin_dom::hidden(&crate::luna::dom_anchors::keys::row_cell(
-                &super::plugin_dom::row_list(row.context, row.index),
+        let hidden = list.is_some_and(|l| {
+            super::plugin_dom::with_row_cell_key(
+                l,
                 row.index,
                 "duration",
-            ));
+                super::plugin_dom::hidden,
+            )
+        });
         let words = if hidden {
             None
         } else {
@@ -4376,12 +4365,8 @@ fn tidal_row_cells(
     // buttons column grew by on its left; the buttons keep the right edge.
     let x = x + super::plugin_dom::row_actions_width();
     // A plugin's `.click()` on the row's `[data-type=contextmenu-open]`.
-    if super::plugin_dom::on()
-        && super::plugin_dom::take_click(&crate::luna::dom_anchors::keys::row_cell(
-            &super::plugin_dom::row_list(row.context, row.index),
-            row.index,
-            "menu",
-        ))
+    if let Some(l) = list
+        && super::plugin_dom::with_row_cell_key(l, row.index, "menu", super::plugin_dom::take_click)
     {
         egui::Popup::open_id(ui.ctx(), menu_id);
     }
@@ -4399,9 +4384,9 @@ fn tidal_row_cells(
         Rect::from_min_size(pos2(left, rect.center().y - 12.0), Vec2::splat(24.0))
     };
     // The index column and the buttons, for the row's anchors.
-    if super::plugin_dom::on() {
+    if let Some(l) = list {
         super::plugin_dom::row_controls(
-            &super::plugin_dom::row_list(row.context, row.index),
+            l,
             row.index,
             (cols.number > 0.0).then_some(number),
             [
@@ -4412,14 +4397,13 @@ fn tidal_row_cells(
         );
     }
     let quiet = palette.text.gamma_multiply(0.6);
-    let glyph = |name: &str, color: Color32, hover: Color32| {
-        row_glyph_colors(
-            &super::plugin_dom::row_list(row.context, row.index),
-            row.index,
-            name,
-            color,
-            hover,
-        )
+    let glyph = |name: &'static str, color: Color32, hover: Color32| match list {
+        Some(l) => match super::plugin_dom::row_glyph_cached(l, row.index, name) {
+            (Some(c), _) => (c, c),
+            (None, Some(c)) => (c, hover),
+            (None, None) => (color, hover),
+        },
+        None => (color, hover),
     };
     if drawn("menu") {
         let mut child = ui.new_child(
@@ -4507,6 +4491,7 @@ fn tidal_row_cells(
 /// Meteor Night's `* { color }` reaches it) stays on it, hovered or not; a
 /// theme's colour for the button that beats TIDAL's class rule (Sugarcoat's
 /// nested `button { color }` in the table) is the glyph's until hovered.
+#[cfg(test)]
 pub(crate) fn row_glyph_colors(
     list: &str,
     index: usize,

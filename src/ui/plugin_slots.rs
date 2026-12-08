@@ -1520,6 +1520,10 @@ struct Inherit {
     upper: bool,
     /// SVG `fill` set by CSS on the element or an ancestor.
     fill: Option<Color32>,
+    /// Inherited CSS SVG presentation properties (`fill`, `stroke`,
+    /// `stroke-width`, `stroke-linecap`, `stroke-linejoin`) applied to inline
+    /// `<svg>` elements that omit matching attributes.
+    svg: SvgStyle,
     /// `line-height`, inherited as CSS does: a number scales each
     /// element's own font size, a length is kept. `None` is `normal` (the
     /// face's own row height).
@@ -1619,6 +1623,32 @@ impl LineHeight {
     }
 }
 
+/// A CSS `fill` or `stroke` paint value inherited into inline `<svg>` nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SvgPaint {
+    #[default]
+    Unset,
+    None,
+    CurrentColor,
+    Color(Color32),
+}
+
+/// Inherited CSS SVG stroke and fill presentation attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SvgStyle {
+    fill: SvgPaint,
+    stroke: SvgPaint,
+    stroke_width: Option<f32>,
+    stroke_linecap: Option<&'static str>,
+    stroke_linejoin: Option<&'static str>,
+}
+
+impl SvgStyle {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl Inherit {
     /// What a slot starts from: the app's text on its panel.
     fn root(ui: &egui::Ui) -> Self {
@@ -1631,6 +1661,7 @@ impl Inherit {
             family: None,
             upper: false,
             fill: None,
+            svg: SvgStyle::default(),
             line_height: None,
             shadow: [None; 2],
             blur: 0.0,
@@ -4565,8 +4596,10 @@ fn grid_tracks(template: &str, room: f32, font: f32, viewport: [f32; 2]) -> Opti
 /// or `end`).
 struct GridSpec<'a> {
     tracks: &'a [Track],
+    row_tracks: Option<&'a [Track]>,
     gaps: [f32; 2],
     align: Align,
+    align_stretch: bool,
     justify: Align,
     definite_height: Option<f32>,
 }
@@ -4580,8 +4613,10 @@ fn draw_grid(
 ) -> bool {
     let GridSpec {
         tracks,
+        row_tracks,
         gaps,
         align,
+        align_stretch,
         justify,
         definite_height,
     } = spec;
@@ -4596,21 +4631,66 @@ fn draw_grid(
     }
     let cols = track_widths(tracks, ui.available_width(), gaps[1], &content);
     let num_rows = items.len().div_ceil(n);
+    let resolved_rows: Option<(Vec<Track>, Vec<f32>)> = row_tracks.map(|rt| {
+        let mut explicit = Vec::with_capacity(num_rows);
+        let mut row_content = vec![0.0f32; num_rows];
+        for (ri, row) in items.chunks(n).enumerate() {
+            explicit.push(rt.get(ri).copied().unwrap_or(Track::Auto));
+            for c in row {
+                if let Some(h) = ui.data(|d| d.get_temp::<f32>(height_id(c))) {
+                    row_content[ri] = row_content[ri].max(h);
+                }
+            }
+        }
+        let avail_h = definite_height
+            .unwrap_or_else(|| ui.available_height())
+            .max(0.0);
+        let heights = track_widths(&explicit, avail_h, gaps[0], &row_content);
+        (explicit, heights)
+    });
     let mut drawn = false;
     let room = vec2(ui.available_width(), ui.available_height());
     ui.allocate_ui_with_layout(room, Layout::top_down(Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = gaps[0];
-        for row in items.chunks(n) {
+        for (row_idx, row) in items.chunks(n).enumerate() {
             let heights: Vec<Option<f32>> = row
                 .iter()
                 .map(|c| ui.data(|d| d.get_temp::<f32>(height_id(c))))
                 .collect();
-            let mut row_h = heights.iter().flatten().fold(0.0f32, |a, h| a.max(*h));
+            let row_track = resolved_rows
+                .as_ref()
+                .and_then(|(tr, _)| tr.get(row_idx).copied());
+            let explicit_h = resolved_rows
+                .as_ref()
+                .and_then(|(_, hs)| hs.get(row_idx).copied());
+            if let Some(h) = explicit_h
+                && h <= 0.0
+                && row_track == Some(Track::Fixed(0.0))
+            {
+                let all_clipped = row.iter().all(|c| {
+                    c.style
+                        .overflow
+                        .as_deref()
+                        .is_some_and(|o| o.contains("hidden") || o.contains("clip"))
+                        || c.style
+                            .overflow_y
+                            .as_deref()
+                            .is_some_and(|o| o.contains("hidden") || o.contains("clip"))
+                        || c.children.is_empty() && c.text.as_deref().is_none_or(str::is_empty)
+                });
+                if all_clipped {
+                    ui.allocate_exact_size(vec2(ui.available_width(), 0.0), Sense::hover());
+                    continue;
+                }
+            }
+            let mut row_h = explicit_h
+                .unwrap_or_else(|| heights.iter().flatten().fold(0.0f32, |a, h| a.max(*h)));
             // A single-row grid inside a definite height stretches its track
             // to the container height (CSS Grid `align-content: normal`), so
             // `align-items: center` / `place-items: center` centres the item
             // vertically inside the box.
-            if num_rows == 1
+            if explicit_h.is_none()
+                && num_rows == 1
                 && let Some(dh) = definite_height
             {
                 row_h = row_h.max(dh);
@@ -4619,17 +4699,35 @@ fn draw_grid(
                 ui.spacing_mut().item_spacing.x = gaps[1];
                 for (((child, w), track), own) in row.iter().zip(&cols).zip(tracks).zip(&heights) {
                     let own_w: Option<f32> = ui.data(|d| d.get_temp(width_id(child)));
-                    let skip_y = own.map_or(0.0, |own| match align {
-                        Align::Center => ((row_h - own) / 2.0).max(0.0),
-                        Align::Max => (row_h - own).max(0.0),
-                        Align::Min => 0.0,
-                    });
+                    let stretch_child = explicit_h.is_some()
+                        && row_h > 0.0
+                        && align_stretch
+                        && child
+                            .style
+                            .align_self
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(|a| matches!(a, "" | "auto" | "normal" | "stretch"));
+                    let child_given = stretch_child.then_some(row_h);
+                    let skip_y = if stretch_child {
+                        0.0
+                    } else {
+                        own.map_or(0.0, |own| match align {
+                            Align::Center => ((row_h - own) / 2.0).max(0.0),
+                            Align::Max => (row_h - own).max(0.0),
+                            Align::Min => 0.0,
+                        })
+                    };
                     let skip_x = own_w.map_or(0.0, |ow| match justify {
                         Align::Center => ((*w - ow) / 2.0).max(0.0),
                         Align::Max => (*w - ow).max(0.0),
                         Align::Min => 0.0,
                     });
-                    let cell_h = row_h.max(ui.available_height());
+                    let cell_h = if explicit_h.is_some() {
+                        row_h.max(0.0)
+                    } else {
+                        row_h.max(ui.available_height())
+                    };
                     ui.allocate_ui_with_layout(
                         vec2(*w, cell_h),
                         Layout::top_down(Align::Min),
@@ -4640,6 +4738,7 @@ fn draw_grid(
                             let prev_fit = FIT_ITEM.with(|s| s.get());
                             let prev_col = IN_COLUMN.with(|s| s.get());
                             let used = if justify == Align::Min {
+                                let origin = ui.cursor().min;
                                 if skip_y > 0.0 {
                                     ui.add_space(skip_y);
                                 }
@@ -4650,9 +4749,17 @@ fn draw_grid(
                                     ui.set_width(*w);
                                     IN_COLUMN.with(|s| s.set(true));
                                 }
-                                let r = ui.scope(|ui| draw(ui, child, inherit, cx));
+                                let r =
+                                    ui.scope(|ui| draw_given(ui, child, child_given, inherit, cx));
                                 drawn |= r.inner;
-                                r.response.rect.size()
+                                let used = r.response.rect.size();
+                                if explicit_h.is_some() && row_h > 0.0 {
+                                    ui.expand_to_include_rect(Rect::from_min_size(
+                                        origin,
+                                        vec2(if auto { used.x } else { *w }, row_h),
+                                    ));
+                                }
+                                used
                             } else {
                                 let origin = ui.cursor().min;
                                 let content_rect = Rect::from_min_size(
@@ -4673,7 +4780,8 @@ fn draw_grid(
                                     FIT_ITEM.with(|s| s.set(true));
                                     IN_COLUMN.with(|s| s.set(false));
                                 }
-                                let r = cell.scope(|ui| draw(ui, child, inherit, cx));
+                                let r = cell
+                                    .scope(|ui| draw_given(ui, child, child_given, inherit, cx));
                                 drawn |= r.inner;
                                 let used = r.response.rect.size();
                                 let claim_w = if auto { used.x + skip_x } else { *w };
@@ -4693,7 +4801,7 @@ fn draw_grid(
                                 ui.data_mut(|d| d.insert_temp(width_id(child), used.x));
                                 plugin_dom::request_frame(ui.ctx());
                             }
-                            if own.is_none_or(|l| (l - used.y).abs() > 0.5) {
+                            if !stretch_child && own.is_none_or(|l| (l - used.y).abs() > 0.5) {
                                 ui.data_mut(|d| d.insert_temp(height_id(child), used.y));
                                 plugin_dom::request_frame(ui.ctx());
                             }
@@ -5662,8 +5770,69 @@ fn draw_box(
     if let Some(t) = &style.text_transform {
         inherit.upper = t.trim() == "uppercase";
     }
-    if let Some(fill) = cx.color(&style.fill) {
-        inherit.fill = Some(fill);
+    if let Some(raw_fill) = style.fill.as_deref().map(str::trim)
+        && !raw_fill.is_empty()
+        && !raw_fill.eq_ignore_ascii_case("inherit")
+    {
+        let resolved = css::resolve_vars_cow(raw_fill, cx.vars);
+        let f = resolved.trim();
+        if f.eq_ignore_ascii_case("none") {
+            inherit.fill = None;
+            inherit.svg.fill = SvgPaint::None;
+        } else if f.eq_ignore_ascii_case("currentcolor") {
+            inherit.fill = Some(inherit.color);
+            inherit.svg.fill = SvgPaint::CurrentColor;
+        } else if let Some(fill) = css::color(f) {
+            inherit.fill = Some(fill);
+            inherit.svg.fill = SvgPaint::Color(fill);
+        }
+    }
+    if let Some(raw_stroke) = style.stroke.as_deref().map(str::trim)
+        && !raw_stroke.is_empty()
+        && !raw_stroke.eq_ignore_ascii_case("inherit")
+    {
+        let resolved = css::resolve_vars_cow(raw_stroke, cx.vars);
+        let s = resolved.trim();
+        if s.eq_ignore_ascii_case("none") {
+            inherit.svg.stroke = SvgPaint::None;
+        } else if s.eq_ignore_ascii_case("currentcolor") {
+            inherit.svg.stroke = SvgPaint::CurrentColor;
+        } else if let Some(c) = css::color(s) {
+            inherit.svg.stroke = SvgPaint::Color(c);
+        }
+    }
+    if let Some(raw_sw) = style.stroke_width.as_deref().map(str::trim)
+        && !raw_sw.is_empty()
+        && !raw_sw.eq_ignore_ascii_case("inherit")
+    {
+        let resolved = css::resolve_vars_cow(raw_sw, cx.vars);
+        let s = resolved.trim();
+        if let Some(w) = css::length(s, inherit.size, 0.0, cx.viewport)
+            .or_else(|| s.parse::<f32>().ok())
+            .filter(|w| w.is_finite() && *w >= 0.0)
+        {
+            inherit.svg.stroke_width = Some(w);
+        }
+    }
+    if let Some(raw_cap) = style.stroke_linecap.as_deref().map(str::trim) {
+        let resolved = css::resolve_vars_cow(raw_cap, cx.vars);
+        match resolved.trim().to_ascii_lowercase().as_str() {
+            "butt" => inherit.svg.stroke_linecap = Some("butt"),
+            "round" => inherit.svg.stroke_linecap = Some("round"),
+            "square" => inherit.svg.stroke_linecap = Some("square"),
+            _ => {}
+        }
+    }
+    if let Some(raw_join) = style.stroke_linejoin.as_deref().map(str::trim) {
+        let resolved = css::resolve_vars_cow(raw_join, cx.vars);
+        match resolved.trim().to_ascii_lowercase().as_str() {
+            "miter" => inherit.svg.stroke_linejoin = Some("miter"),
+            "round" => inherit.svg.stroke_linejoin = Some("round"),
+            "bevel" => inherit.svg.stroke_linejoin = Some("bevel"),
+            "arcs" => inherit.svg.stroke_linejoin = Some("arcs"),
+            "miter-clip" => inherit.svg.stroke_linejoin = Some("miter-clip"),
+            _ => {}
+        }
     }
     if let Some(lh) = style
         .line_height
@@ -6659,12 +6828,28 @@ fn draw_box(
                                 })
                                 .unwrap_or_else(|| vec![Track::Share(1.0)])
                         });
+                        let row_tracks = display
+                            .contains("grid")
+                            .then(|| {
+                                style.grid_template_rows.as_deref().and_then(|t| {
+                                    grid_tracks(
+                                        &css::resolve_vars(t, cx.vars),
+                                        definite.unwrap_or_else(|| ui.available_height()),
+                                        font,
+                                        cx.viewport,
+                                    )
+                                })
+                            })
+                            .flatten();
                         if let Some(tracks) = &grid {
-                            let align = match style.align_items.as_deref().map(str::trim) {
+                            let align_raw = style.align_items.as_deref().map(str::trim);
+                            let align = match align_raw {
                                 Some("center") => Align::Center,
                                 Some("end" | "flex-end" | "self-end") => Align::Max,
                                 _ => Align::Min,
                             };
+                            let align_stretch =
+                                matches!(align_raw, None | Some("" | "normal" | "stretch"));
                             let grid_justify = match style
                                 .justify_items
                                 .as_deref()
@@ -6680,8 +6865,10 @@ fn draw_box(
                                 &flow,
                                 GridSpec {
                                     tracks,
+                                    row_tracks: row_tracks.as_deref(),
                                     gaps: grid_gaps,
                                     align,
+                                    align_stretch,
                                     justify: grid_justify,
                                     definite_height: definite,
                                 },
@@ -7677,7 +7864,13 @@ fn leaf(
                     h.unwrap_or(inherit.size + 4.0),
                 ),
             };
-            let Some(source) = image_source(node, inherit.color, inherit.fill, inherit.back) else {
+            let Some(source) = image_source_styled(
+                node,
+                inherit.color,
+                inherit.fill,
+                inherit.back,
+                &inherit.svg,
+            ) else {
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 let _ = rect;
                 return true;
@@ -7752,18 +7945,32 @@ enum ImageSource {
 /// by egui_extras' resvg loader; `currentColor` takes the text colour, and
 /// TIDAL's sprite icons (`__luna-paint__`) the CSS `fill`, else the text
 /// colour.
+#[cfg(test)]
 fn image_source(
     node: &VNode,
     color: Color32,
     fill: Option<Color32>,
     back: Color32,
 ) -> Option<ImageSource> {
+    image_source_styled(node, color, fill, back, &SvgStyle::default())
+}
+
+fn image_source_styled(
+    node: &VNode,
+    color: Color32,
+    fill: Option<Color32>,
+    back: Color32,
+    svg_style: &SvgStyle,
+) -> Option<ImageSource> {
     let markup = node.markup.as_deref().or_else(|| attr(node, "src"))?;
-    let markup: std::borrow::Cow<'_, str> = if markup.contains(PAINT) {
+    let mut markup: std::borrow::Cow<'_, str> = if markup.contains(PAINT) {
         sprite_paint(markup, fill.unwrap_or(color)).into()
     } else {
         markup.into()
     };
+    if !svg_style.is_empty() && markup.trim_start().starts_with("<svg") {
+        markup = apply_svg_css_attrs(&markup, color, svg_style).into();
+    }
     if luminance(back) > 0.4 && markup.trim_start().starts_with('<') && !plugin_dom::drawing_page()
     {
         let resolved = if markup.contains("var(") {
@@ -7774,6 +7981,120 @@ fn image_source(
         return source_of(&light_ink(&resolved, back), color);
     }
     source_of(&markup, color)
+}
+
+/// Whether an SVG opening tag already declares attribute `name=`.
+fn has_svg_attr(open_tag: &str, name: &str) -> bool {
+    let bytes = open_tag.as_bytes();
+    let target = name.as_bytes();
+    let mut i = 0;
+    while i + target.len() < bytes.len() {
+        if bytes[i..].starts_with(target) {
+            let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<';
+            let mut after = i + target.len();
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if before_ok && after < bytes.len() && bytes[after] == b'=' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Injects CSS-inherited SVG presentation attributes (`fill`, `stroke`,
+/// `stroke-width`, `stroke-linecap`, `stroke-linejoin`) onto the opening
+/// `<svg ...>` tag when not already specified as attributes on `<svg>`.
+fn apply_svg_css_attrs(markup: &str, color: Color32, style: &SvgStyle) -> String {
+    let Some(svg_start) = markup.find("<svg") else {
+        return markup.to_string();
+    };
+    let bytes = markup.as_bytes();
+    let mut i = svg_start + 4;
+    let mut quote: Option<u8> = None;
+    let mut tag_end = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => {
+                tag_end = Some(i);
+                break;
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    let Some(end) = tag_end else {
+        return markup.to_string();
+    };
+    let insert_at = if end > svg_start && bytes[end - 1] == b'/' {
+        end - 1
+    } else {
+        end
+    };
+    let open_tag = &markup[svg_start..insert_at];
+    let mut attrs = String::new();
+    let mut push_paint = |attr_name: &str, paint: SvgPaint| {
+        if matches!(paint, SvgPaint::Unset) || has_svg_attr(open_tag, attr_name) {
+            return;
+        }
+        match paint {
+            SvgPaint::Unset => {}
+            SvgPaint::None => {
+                attrs.push_str(&format!(" {attr_name}=\"none\""));
+            }
+            SvgPaint::CurrentColor => {
+                let [r, g, b, a] = color.to_srgba_unmultiplied();
+                attrs.push_str(&format!(" {attr_name}=\"#{r:02x}{g:02x}{b:02x}\""));
+                if a < 255 && !has_svg_attr(open_tag, &format!("{attr_name}-opacity")) {
+                    attrs.push_str(&format!(
+                        " {attr_name}-opacity=\"{:.3}\"",
+                        f32::from(a) / 255.0
+                    ));
+                }
+            }
+            SvgPaint::Color(c) => {
+                let [r, g, b, a] = c.to_srgba_unmultiplied();
+                attrs.push_str(&format!(" {attr_name}=\"#{r:02x}{g:02x}{b:02x}\""));
+                if a < 255 && !has_svg_attr(open_tag, &format!("{attr_name}-opacity")) {
+                    attrs.push_str(&format!(
+                        " {attr_name}-opacity=\"{:.3}\"",
+                        f32::from(a) / 255.0
+                    ));
+                }
+            }
+        }
+    };
+    push_paint("fill", style.fill);
+    push_paint("stroke", style.stroke);
+    if let Some(w) = style.stroke_width
+        && !has_svg_attr(open_tag, "stroke-width")
+    {
+        attrs.push_str(&format!(" stroke-width=\"{w}\""));
+    }
+    if let Some(cap) = style.stroke_linecap
+        && !has_svg_attr(open_tag, "stroke-linecap")
+    {
+        attrs.push_str(&format!(" stroke-linecap=\"{cap}\""));
+    }
+    if let Some(join) = style.stroke_linejoin
+        && !has_svg_attr(open_tag, "stroke-linejoin")
+    {
+        attrs.push_str(&format!(" stroke-linejoin=\"{join}\""));
+    }
+    if attrs.is_empty() {
+        return markup.to_string();
+    }
+    let mut out = String::with_capacity(markup.len() + attrs.len());
+    out.push_str(&markup[..insert_at]);
+    out.push_str(&attrs);
+    out.push_str(&markup[insert_at..]);
+    out
 }
 
 /// SVG paints a plugin chose for TIDAL's dark window (star-ratings' 28 %
@@ -14598,5 +14919,132 @@ mod tests {
             "{fixed}"
         );
         assert!(fixed.contains(r#"transform="translate(4 0)""#), "{fixed}");
+    }
+
+    #[test]
+    fn svg_css_stroke_and_fill_none_apply_to_inline_svg() {
+        let mut node = VNode {
+            tag: "svg".into(),
+            markup: Some(
+                r#"<svg viewBox="0 0 24 24"><path d="M6 6L18 18M18 6L6 18"/></svg>"#.into(),
+            ),
+            ..VNode::default()
+        };
+        let svg_style = SvgStyle {
+            fill: SvgPaint::None,
+            stroke: SvgPaint::CurrentColor,
+            stroke_width: Some(1.8),
+            stroke_linecap: Some("round"),
+            stroke_linejoin: Some("round"),
+        };
+        let Some(ImageSource::Bytes(_, bytes)) = image_source_styled(
+            &node,
+            Color32::from_rgb(240, 240, 245),
+            None,
+            Color32::BLACK,
+            &svg_style,
+        ) else {
+            panic!("expected svg bytes");
+        };
+        let svg = String::from_utf8(bytes).unwrap();
+        assert!(svg.contains(r##"fill="none""##), "{svg}");
+        assert!(svg.contains(r##"stroke="#f0f0f5""##), "{svg}");
+        assert!(svg.contains(r##"stroke-width="1.8""##), "{svg}");
+        assert!(svg.contains(r##"stroke-linecap="round""##), "{svg}");
+        assert!(svg.contains(r##"stroke-linejoin="round""##), "{svg}");
+
+        // Existing attributes on `<svg>` are not duplicated (avoids XML parse errors).
+        node.markup = Some(r#"<svg viewBox="0 0 24 24" fill="none"><path d="M0 0"/></svg>"#.into());
+        let Some(ImageSource::Bytes(_, bytes2)) =
+            image_source_styled(&node, Color32::WHITE, None, Color32::BLACK, &svg_style)
+        else {
+            panic!("expected svg bytes");
+        };
+        let svg2 = String::from_utf8(bytes2).unwrap();
+        assert_eq!(svg2.matches("fill=").count(), 1, "{svg2}");
+        assert_eq!(svg2.matches("stroke=").count(), 1, "{svg2}");
+    }
+
+    #[test]
+    fn grid_template_rows_lays_out_fixed_fr_and_zero_tracks() {
+        let make_row = |id: u64, bg: &str, overflow: Option<&str>| VNode {
+            id,
+            tag: "div".into(),
+            style: Style {
+                background_color: Some(bg.into()),
+                overflow: overflow.map(str::to_string),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let frame = VNode {
+            id: 1,
+            tag: "div".into(),
+            style: Style {
+                display: Some("grid".into()),
+                width: Some("400px".into()),
+                height: Some("600px".into()),
+                grid_template_columns: Some("minmax(0, 1fr)".into()),
+                grid_template_rows: Some("64px 1fr 0px 120px 72px".into()),
+                ..Style::default()
+            },
+            children: vec![
+                make_row(2, "#ff0000", None),
+                make_row(3, "#00ff00", None),
+                make_row(4, "#ffff00", Some("hidden")),
+                make_row(5, "#0000ff", None),
+                make_row(6, "#ff00ff", None),
+            ],
+            ..VNode::default()
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [800.0, 600.0],
+            keyframes: &keyframes,
+        };
+        let mut last_shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    draw(ui, &frame, Inherit::root(ui), &cx);
+                },
+            );
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+        let rect_of = |c: Color32| {
+            last_shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == c => Some(r.rect),
+                _ => None,
+            })
+        };
+        let r_top = rect_of(Color32::from_rgb(255, 0, 0)).expect("row 0");
+        let r_hero = rect_of(Color32::from_rgb(0, 255, 0)).expect("row 1");
+        let r_notice = rect_of(Color32::from_rgb(255, 255, 0));
+        let r_lyrics = rect_of(Color32::from_rgb(0, 0, 255)).expect("row 3");
+        let r_dock = rect_of(Color32::from_rgb(255, 0, 255)).expect("row 4");
+        assert!((r_top.height() - 64.0).abs() <= 1.0, "{r_top:?}");
+        assert!(
+            (r_hero.height() - 344.0).abs() <= 1.5,
+            "1fr should take 600 - 64 - 0 - 120 - 72 = 344: {r_hero:?}"
+        );
+        assert!(
+            r_notice.is_none(),
+            "0px overflow:hidden row should collapse"
+        );
+        assert!((r_lyrics.height() - 120.0).abs() <= 1.0, "{r_lyrics:?}");
+        assert!((r_dock.height() - 72.0).abs() <= 1.0, "{r_dock:?}");
+        assert!(
+            (r_dock.bottom() - (r_top.top() + 600.0)).abs() <= 2.0,
+            "dock should sit at bottom of 600px grid: top={r_top:?} dock={r_dock:?}"
+        );
     }
 }

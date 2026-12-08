@@ -39,10 +39,10 @@ fn large_host_tree(row_count: usize, rect_offset: f32) -> HostTree {
             attrs: vec![
                 (
                     Cow::Borrowed("class"),
-                    format!("_row_a1b2c3d perf-row-{}", i % 8),
+                    format!("_row_a1b2c3d perf-row-{}", i % 8).into(),
                 ),
-                (Cow::Borrowed("role"), "row".to_owned()),
-                (Cow::Borrowed("data-test"), "perf-row".to_owned()),
+                (Cow::Borrowed("role"), Cow::Borrowed("row")),
+                (Cow::Borrowed("data-test"), Cow::Borrowed("perf-row")),
             ],
             text: None,
             rect: Some([0.0, i as f32 * 40.0 + rect_offset, 800.0, 40.0]),
@@ -54,7 +54,10 @@ fn large_host_tree(row_count: usize, rect_offset: f32) -> HostTree {
                 key: format!("perf-cell:{i}:{j}"),
                 parent: Some(row_key.clone()),
                 tag: Cow::Borrowed("span"),
-                attrs: vec![(Cow::Borrowed("class"), format!("_cell_e4f5a6b cell-{j}"))],
+                attrs: vec![(
+                    Cow::Borrowed("class"),
+                    format!("_cell_e4f5a6b cell-{j}").into(),
+                )],
                 text: Some(format!("cell-{i}-{j}")),
                 rect: Some([j as f32 * 100.0, i as f32 * 40.0 + rect_offset, 100.0, 40.0]),
                 value: None,
@@ -94,7 +97,7 @@ fn host_tree_wire_fast_path_on_large_aligned_and_shifted_trees() {
             key: "inserted-mid".to_owned(),
             parent: shifted.nodes[0].parent.clone(),
             tag: Cow::Borrowed("div"),
-            attrs: vec![(Cow::Borrowed("class"), "new-row".to_owned())],
+            attrs: vec![(Cow::Borrowed("class"), Cow::Borrowed("new-row"))],
             text: Some("hi".to_owned()),
             rect: Some([0.0, 0.0, 10.0, 10.0]),
             value: None,
@@ -249,7 +252,7 @@ setTimeout(run, 10);
         key: "empty-host".to_owned(),
         parent: None,
         tag: Cow::Borrowed("div"),
-        attrs: vec![(Cow::Borrowed("class"), "empty-box".to_owned())],
+        attrs: vec![(Cow::Borrowed("class"), Cow::Borrowed("empty-box"))],
         text: None,
         rect: Some([0.0, 0.0, 40.0, 40.0]),
         value: None,
@@ -342,7 +345,7 @@ setTimeout(go, 10);
         key: "ps-target".to_owned(),
         parent: None,
         tag: Cow::Borrowed("div"),
-        attrs: vec![(Cow::Borrowed("id"), "ps-target".to_owned())],
+        attrs: vec![(Cow::Borrowed("id"), Cow::Borrowed("ps-target"))],
         text: None,
         rect: Some([0.0, 0.0, 20.0, 20.0]),
         value: None,
@@ -690,7 +693,8 @@ fn overlay_vnode<'a>(o: &'a super::dom::DomOverlay, id: &str) -> Option<&'a VNod
 fn tree_with_step(step: &str) -> HostTree {
     let mut t = tree();
     if let Some(n) = t.nodes.iter_mut().find(|n| n.key == "footer-player") {
-        n.attrs.push((Cow::Borrowed("data-step"), step.to_owned()));
+        n.attrs
+            .push((Cow::Borrowed("data-step"), step.to_owned().into()));
     }
     t
 }
@@ -1133,7 +1137,7 @@ setup();
         key: "sib-host".to_owned(),
         parent: None,
         tag: Cow::Borrowed("span"),
-        attrs: vec![(Cow::Borrowed("class"), "sib-host".to_owned())],
+        attrs: vec![(Cow::Borrowed("class"), Cow::Borrowed("sib-host"))],
         text: None,
         rect: Some([0.0, 0.0, 40.0, 20.0]),
         value: None,
@@ -1153,7 +1157,7 @@ setup();
         key: "sib-host".to_owned(),
         parent: None,
         tag: Cow::Borrowed("span"),
-        attrs: vec![(Cow::Borrowed("class"), "sib-host".to_owned())],
+        attrs: vec![(Cow::Borrowed("class"), Cow::Borrowed("sib-host"))],
         text: None,
         rect: Some([0.0, 0.0, 40.0, 20.0]),
         value: None,
@@ -1176,7 +1180,7 @@ setup();
         key: "sib-host".to_owned(),
         parent: None,
         tag: Cow::Borrowed("span"),
-        attrs: vec![(Cow::Borrowed("class"), "sib-host".to_owned())],
+        attrs: vec![(Cow::Borrowed("class"), Cow::Borrowed("sib-host"))],
         text: None,
         rect: Some([0.0, 0.0, 40.0, 20.0]),
         value: None,

@@ -663,10 +663,13 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
         }
         let overlay = luna.dom_overlay();
         if overlay.version != s.overlay.version {
-            if overlay.theme_version != s.overlay.theme_version
-                || overlay.version < s.overlay.version
+            if overlay.version < s.overlay.version
+                || overlay.root_theme_version != s.overlay.root_theme_version
             {
                 underlay::clear_claims();
+            } else if overlay.theme_version != s.overlay.theme_version {
+                let changed = diff_host_keys(&s.overlay.hosts, &overlay.hosts);
+                underlay::evict_claims(changed.iter().copied());
             }
             carry_looks(s, &overlay);
             let old = std::mem::replace(&mut s.overlay, overlay);
@@ -738,17 +741,129 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
     forward_drop(ctx);
 }
 
+/// Keys whose `HostOverride` was added, removed, or changed between two
+/// overlays, computed in a single linear merge over the sorted `BTreeMap`s.
+fn diff_host_keys<'a>(
+    old: &'a BTreeMap<String, HostOverride>,
+    new: &'a BTreeMap<String, HostOverride>,
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut a = old.iter().peekable();
+    let mut b = new.iter().peekable();
+    loop {
+        match (a.peek(), b.peek()) {
+            (Some(&(ka, va)), Some(&(kb, vb))) => match ka.cmp(kb) {
+                std::cmp::Ordering::Less => {
+                    out.push(ka.as_str());
+                    a.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push(kb.as_str());
+                    b.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    if va != vb {
+                        out.push(ka.as_str());
+                    }
+                    a.next();
+                    b.next();
+                }
+            },
+            (Some(&(ka, _)), None) => {
+                out.push(ka.as_str());
+                a.next();
+            }
+            (None, Some(&(kb, _))) => {
+                out.push(kb.as_str());
+                b.next();
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Parses a `row:<list>:<index>` or `row:<list>:<index>:<cell...>` host key
+/// into `(<list>, <index>)` for selective row-cache eviction.
+fn parse_row_host_key(key: &str) -> Option<(&str, usize)> {
+    let rest = key.strip_prefix("row:")?;
+    let mut it = rest.split(':');
+    let first = it.next()?;
+    // List ids can themselves contain a colon (`album:abc`, `playlist:pl0`).
+    // Find the first numeric segment after the list id.
+    let mut split_at = first.len();
+    for seg in it {
+        if let Ok(index) = seg.parse::<usize>() {
+            return Some((&rest[..split_at], index));
+        }
+        split_at += 1 + seg.len();
+    }
+    None
+}
+
 /// A new overlay is taken: what was resolved from the theme for the overlay
 /// before (the palette, every anchor's look, box layers, the page's layers,
 /// the shell's geometry) answers for the new one when it leaves the theme's
-/// parts as they were ([`DomOverlay::theme_version`]). What resolved lengths
-/// keeps the window size it was resolved at, and is made again at another.
-/// A plugin's own element that changes (a counter, a sprite, the sung line)
-/// made all of them again on the next frame.
+/// parts as they were ([`DomOverlay::theme_version`]). When only individual
+/// `hosts` entries entered, left, or changed while root theme globals stayed
+/// identical ([`DomOverlay::root_theme_version`], e.g. virtualized track rows
+/// scrolling), unchanged entries stay cached instead of nuking every cache.
 fn carry_looks(s: &mut State, new: &DomOverlay) {
     let (from, to) = (s.overlay.version, new.version);
     // A runtime that started again counts its versions from the start.
-    if new.theme_version != s.overlay.theme_version || to < from {
+    if to < from || new.root_theme_version != s.overlay.root_theme_version {
+        return;
+    }
+    if new.theme_version == s.overlay.theme_version {
+        if let Some((v, _, _)) = s.theme.as_mut()
+            && *v == from
+        {
+            *v = to;
+        }
+        if let Some((v, _)) = s.page_layers.as_mut()
+            && *v == from
+        {
+            *v = to;
+        }
+        if let Some((v, _, _, _)) = s.box_layers.as_mut()
+            && *v == from
+        {
+            *v = to;
+        }
+        if let Some((v, _, _)) = s.nav_blur.as_mut()
+            && *v == from
+        {
+            *v = to;
+        }
+        if let Some((v, _, _)) = s.theme_boxes.as_mut()
+            && *v == from
+        {
+            *v = to;
+        }
+        if let Some(((v, _), _)) = s.layout.as_mut()
+            && *v == from
+        {
+            *v = to;
+        }
+        s.underlay.carry_overlay(from, to, &s.overlay, new, true);
+        return;
+    }
+    // Differential carry: root globals (`vars`, `page`, `wimp_fill`, `keyframes`)
+    // are unchanged; only specific `hosts` keys changed.
+    let changed_keys = diff_host_keys(&s.overlay.hosts, &new.hosts);
+    let changed: std::collections::HashSet<&str> = changed_keys.iter().copied().collect();
+    let any_changed = |keys: &[&str]| keys.iter().any(|k| changed.contains(*k));
+    const PALETTE_KEYS: &[&str] = &[
+        dom_anchors::keys::MAIN_CONTAINER,
+        dom_anchors::keys::MAIN,
+        dom_anchors::keys::THEME_TEXT,
+        dom_anchors::keys::THEME_SECONDARY,
+        dom_anchors::keys::THEME_MENU,
+        dom_anchors::keys::THEME_MENU_BOX,
+    ];
+    if any_changed(PALETTE_KEYS) {
+        // Palette (and therefore `s.vars`) may change; let `themed_palette`
+        // recompute and clear var-dependent caches.
         return;
     }
     if let Some((v, _, _)) = s.theme.as_mut()
@@ -761,24 +876,104 @@ fn carry_looks(s: &mut State, new: &DomOverlay) {
     {
         *v = to;
     }
-    if let Some((v, _, _, _)) = s.box_layers.as_mut()
-        && *v == from
-    {
-        *v = to;
-    }
     if let Some((v, _, _)) = s.nav_blur.as_mut()
         && *v == from
     {
         *v = to;
     }
-    if let Some((v, _, _)) = s.theme_boxes.as_mut()
+    const LAYOUT_KEYS: &[&str] = &[
+        dom_anchors::keys::FOOTER,
+        dom_anchors::keys::SIDEBAR,
+        dom_anchors::keys::SIDEBAR_NAV,
+        dom_anchors::keys::HEADER,
+        dom_anchors::keys::HEADER_BAR,
+        dom_anchors::keys::MAIN,
+        dom_anchors::keys::MAIN_CONTENT,
+        dom_anchors::keys::CONTENT_AREA,
+        dom_anchors::keys::BAR,
+        dom_anchors::keys::QUEUE_WRAPPER,
+        dom_anchors::keys::QUEUE_PANEL,
+    ];
+    if !any_changed(LAYOUT_KEYS)
+        && let Some(((v, _), _)) = s.layout.as_mut()
         && *v == from
     {
         *v = to;
     }
-    if let Some(((v, _), _)) = s.layout.as_mut()
+    let unchanged_base = |key: &str| {
+        let base = key
+            .strip_suffix("::before")
+            .or_else(|| key.strip_suffix("::after"))
+            .unwrap_or(key);
+        !changed.contains(base)
+    };
+    if let Some((v, _, _, (normal, painting))) = s.box_layers.as_mut()
         && *v == from
     {
+        normal.retain(|k, _| unchanged_base(k));
+        painting.retain(|k, _| unchanged_base(k));
+        s.moving_layers.retain(|k, _| unchanged_base(k));
+        *v = to;
+    }
+    s.underlay.carry_overlay(from, to, &s.overlay, new, false);
+    if let Some((v, _, boxes)) = s.theme_boxes.as_mut()
+        && *v == from
+    {
+        boxes.looks.retain(|k, _| unchanged_base(k));
+        boxes.border_images.retain(|k, _| unchanged_base(k));
+        let mut row_cover_dirty = false;
+        let mut badge_dirty = false;
+        let mut panel_dirty = false;
+        let mut grid_dirty = false;
+        let mut covers_dirty = false;
+        for &k in &changed_keys {
+            if let Some((list, idx)) = parse_row_host_key(k) {
+                if let Some(rows) = boxes.row_text.get_mut(list) {
+                    rows.remove(&idx);
+                }
+                if let Some(rows) = boxes.row_wrapper_borders.get_mut(list) {
+                    rows.remove(&idx);
+                }
+                if let Some(rows) = boxes.row_fill_corners.get_mut(list) {
+                    rows.remove(&idx);
+                }
+                if let Some(rows) = boxes.row_glyph.get_mut(list) {
+                    rows.retain(|&(r_idx, _), _| r_idx != idx);
+                }
+                if let Some(rows) = boxes.row_decor.get_mut(list) {
+                    rows.remove(&idx);
+                }
+                if k.ends_with(":image") || k.ends_with(":image-img") {
+                    row_cover_dirty = true;
+                }
+            } else {
+                if k == dom_anchors::keys::QUALITY_BADGE || k.starts_with("quality-") {
+                    badge_dirty = true;
+                }
+                if k.starts_with("sidebar") || k.starts_with("queue") {
+                    panel_dirty = true;
+                }
+                if k.starts_with("tile-item:") || k.starts_with("card:") || k.starts_with("shelf") {
+                    grid_dirty = true;
+                    covers_dirty = true;
+                }
+            }
+        }
+        if row_cover_dirty {
+            boxes.row_cover = None;
+        }
+        if badge_dirty {
+            boxes.badge.clear();
+        }
+        if panel_dirty {
+            boxes.panel_text = [None, None];
+        }
+        if grid_dirty {
+            boxes.grid.clear();
+        }
+        if covers_dirty {
+            boxes.covers.clear();
+        }
         *v = to;
     }
 }
@@ -945,6 +1140,7 @@ pub fn end_frame(ctx: &egui::Context) {
         // The boxes themes give unpainted elements go where this pass drew
         // them: the tree sent, unless this pass made a newer one.
         s.underlay.now = s.sent.clone();
+        let mut sent_this_frame = false;
         if !unchanged || ack.is_some() {
             #[cfg(test)]
             TREE_BUILDS.with(|n| n.set(n.get() + 1));
@@ -985,7 +1181,7 @@ pub fn end_frame(ctx: &egui::Context) {
                     free_later(old);
                 }
                 s.sent_at = Some(Instant::now());
-                s.last_frame = Some(frame.clone());
+                sent_this_frame = true;
                 if rehover {
                     ctx.request_repaint();
                 }
@@ -1003,8 +1199,14 @@ pub fn end_frame(ctx: &egui::Context) {
         if let Some(next) = s.motion_events.next_due() {
             ctx.request_repaint_after(next.saturating_duration_since(motion_now));
         }
-        // Keep the allocations for the next frame's notes.
-        let mut next = frame;
+        // Keep the allocations for the next frame's notes: swap `frame` into
+        // `last_frame` when sent and recycle the displaced frame's buffers
+        // instead of deep-cloning `Frame` on every send.
+        let mut next = if sent_this_frame {
+            s.last_frame.replace(frame).unwrap_or_default()
+        } else {
+            frame
+        };
         next.lists.iter_mut().for_each(|l| l.rows.clear());
         next.lists.clear();
         s.row_table = None;
@@ -1985,6 +2187,34 @@ pub fn page_title(ui: &mut egui::Ui, title: &str, r: Rect, alone: bool) -> f32 {
 /// Artist links with the names plugins wrote over their DOM links (a
 /// translation, uwu-ifier), `key(i)` being the `i`th link's anchor; the
 /// links themselves unchanged while no plugin touched them.
+/// Zero-allocation scratch-key lookup for track-row artist names: borrows
+/// `artists` directly with no heap allocations unless a plugin rewrites or
+/// hides an artist link.
+pub fn row_artist_names<'a>(
+    artists: &'a [crate::api::models::ArtistRef],
+    list: &str,
+    index: usize,
+) -> Cow<'a, [crate::api::models::ArtistRef]> {
+    if !on() {
+        return Cow::Borrowed(artists);
+    }
+    let mut changed = false;
+    for (i, a) in artists.iter().enumerate() {
+        if with_row_artist_key(list, index, i, |k| {
+            hidden(k) || matches!(text(k, &a.name), Cow::Owned(_))
+        }) {
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return Cow::Borrowed(artists);
+    }
+    artist_names(artists, |i| {
+        dom_anchors::keys::row_cell(list, index, &format!("artist:{i}"))
+    })
+}
+
 pub fn artist_names<'a>(
     artists: &'a [crate::api::models::ArtistRef],
     key: impl Fn(usize) -> String,
@@ -3700,11 +3930,11 @@ pub fn row_text(list: &str, index: usize, window: Color32) -> Option<RowText> {
         })
         .filter(|c| c.a() > 0)
     };
-    let row = own(&dom_anchors::keys::row(list, index));
+    let row = with_row_key(list, index, own);
     let read = |cells: &[&str]| {
         cells
             .iter()
-            .find_map(|cell| own(&dom_anchors::keys::row_cell(list, index, cell)))
+            .find_map(|cell| with_row_cell_key(list, index, cell, own))
             .or(row)
             .and_then(|c| readable_text(c, Color32::TRANSPARENT, window))
     };
@@ -3742,12 +3972,237 @@ pub fn playing_title(list: &str, index: usize, window: Color32) -> Option<Color3
     if !on() {
         return None;
     }
-    host(
-        &dom_anchors::keys::row_cell(list, index, "title-text"),
-        |h, vars| style_color(&h.style, |s| s.color.as_ref(), vars),
-    )
+    with_row_cell_key(list, index, "title-text", |key| {
+        host(key, |h, vars| {
+            style_color(&h.style, |s| s.color.as_ref(), vars)
+        })
+    })
     .filter(|c| c.a() > 0)
     .and_then(|c| readable_text(c, Color32::TRANSPARENT, window))
+}
+
+/// Cached borders for a track row's virtual-list wrapper boxes (`slot`, `inner`).
+pub type RowWrapperBorder = ([f32; 4], Color32, f32, bool);
+pub type RowWrapperBorders = [Option<RowWrapperBorder>; 2];
+type RowGlyphColors = (Option<Color32>, Option<Color32>);
+type RowDecorCache =
+    std::collections::HashMap<String, std::collections::HashMap<usize, (Color32, RowDecor)>>;
+
+/// Cached borders of a track row's virtual-list wrapper boxes (`slot` and
+/// `inner`), resolved at most once per `(overlay, list, row)` without heap
+/// allocation on hit.
+pub fn row_wrapper_borders_cached(list: &str, index: usize) -> RowWrapperBorders {
+    if !on() {
+        return [None; 2];
+    }
+    if let Some(hit) = theme_boxes(|b| {
+        b.row_wrapper_borders
+            .get(list)
+            .and_then(|rows| rows.get(&index).copied())
+    }) {
+        return hit;
+    }
+    let slot = with_row_cell_key(list, index, "slot", box_border)
+        .map(|(sides, color, radius)| (sides, color, radius, true));
+    let inner = with_row_cell_key(list, index, "inner", box_border)
+        .map(|(sides, color, radius)| (sides, color, radius, false));
+    let made = [slot, inner];
+    theme_boxes(|b| {
+        b.row_wrapper_borders
+            .entry(list.to_string())
+            .or_default()
+            .insert(index, made);
+    });
+    made
+}
+
+/// Cached corners of a track row's hover/picked fill (`index-col`, `image-col`,
+/// `title`, `context`), resolved once per `(overlay, list, row)`.
+pub fn row_fill_corners_cached(list: &str, index: usize) -> egui::CornerRadius {
+    if !on() {
+        return egui::CornerRadius::same(5);
+    }
+    if let Some(hit) = theme_boxes(|b| {
+        b.row_fill_corners
+            .get(list)
+            .and_then(|rows| rows.get(&index).copied())
+    }) {
+        return hit;
+    }
+    let corner = |r: Option<f32>| r.map_or(5, |r| r.clamp(0.0, 255.0).round() as u8);
+    let first = corner(
+        with_row_cell_key(list, index, "index-col", radius)
+            .or_else(|| with_row_cell_key(list, index, "image-col", radius))
+            .or_else(|| with_row_cell_key(list, index, "title", radius)),
+    );
+    let last = corner(with_row_cell_key(list, index, "context", radius));
+    let made = egui::CornerRadius {
+        nw: first,
+        sw: first,
+        ne: last,
+        se: last,
+    };
+    theme_boxes(|b| {
+        b.row_fill_corners
+            .entry(list.to_string())
+            .or_default()
+            .insert(index, made);
+    });
+    made
+}
+
+/// Cached `(icon_fill, button_color)` for a track row action glyph (`menu`,
+/// `add`, `favorite`), resolved once per `(overlay, list, row, name)`.
+pub fn row_glyph_cached(
+    list: &str,
+    index: usize,
+    name: &'static str,
+) -> (Option<Color32>, Option<Color32>) {
+    if !on() {
+        return (None, None);
+    }
+    if let Some(hit) = theme_boxes(|b| {
+        b.row_glyph
+            .get(list)
+            .and_then(|rows| rows.get(&(index, name)).copied())
+    }) {
+        return hit;
+    }
+    let icon = with_row_cell_suffix_key(list, index, name, "-icon", |k| icon_fill(k, k));
+    let btn = if icon.is_some() {
+        None
+    } else {
+        with_row_cell_key(list, index, name, color)
+    };
+    let made = (icon, btn);
+    theme_boxes(|b| {
+        b.row_glyph
+            .entry(list.to_string())
+            .or_default()
+            .insert((index, name), made);
+    });
+    made
+}
+
+/// Cached per-row paint decoration (fill, inset edge, outline sides, border
+/// image, hidden) resolved once per `(overlay, list, row)` instead of re-parsing
+/// CSS vars and gradients on every scroll frame.
+#[derive(Clone, Debug, Default)]
+pub struct RowDecor {
+    pub fill: Option<Color32>,
+    pub inset_edge: Option<(f32, Color32)>,
+    pub outline: Option<([f32; 4], Color32)>,
+    pub border_image: Option<Arc<super::theme_gradient::Angled>>,
+    pub hidden: bool,
+}
+
+/// Cached row decoration (`fill`, `inset_edge`, `outline_sides`, `border_image`,
+/// `hidden`) for `row:<list>:<index>`.
+pub fn row_decor_cached(list: &str, index: usize, accent: Color32) -> RowDecor {
+    if !on() {
+        return RowDecor::default();
+    }
+    if let Some(hit) = theme_boxes(|b| {
+        b.row_decor
+            .get(list)
+            .and_then(|rows| rows.get(&index))
+            .filter(|(a, _)| *a == accent)
+            .map(|(_, d)| d.clone())
+    }) {
+        if hit.fill.is_some() || hit.outline.is_some() {
+            with_row_key(list, index, |key| {
+                if hit.fill.is_some() {
+                    underlay::claim_fill_of(key);
+                }
+                if hit.outline.is_some() {
+                    underlay::claim_border_of(key);
+                }
+            });
+        }
+        return hit;
+    }
+    let made = with_row_key(list, index, |key| {
+        let fill = fill(key);
+        let inset_edge = inset_edge(key);
+        let outline = outline_sides(key, accent);
+        let border_image = if outline.is_some() {
+            border_image(key)
+        } else {
+            None
+        };
+        let hidden = hidden(key);
+        RowDecor {
+            fill,
+            inset_edge,
+            outline,
+            border_image,
+            hidden,
+        }
+    });
+    theme_boxes(|b| {
+        b.row_decor
+            .entry(list.to_string())
+            .or_default()
+            .insert(index, (accent, made.clone()));
+    });
+    made
+}
+
+// Reusable thread-local scratch buffer for building `row:<list>:<index>` and
+// `row:<list>:<index>:<cell>` anchor keys without allocating a `String` per lookup.
+thread_local! {
+    static ROW_KEY_SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub fn with_row_key<R>(list: &str, index: usize, f: impl FnOnce(&str) -> R) -> R {
+    use std::fmt::Write as _;
+    let mut buf = ROW_KEY_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    buf.clear();
+    let _ = write!(buf, "row:{list}:{index}");
+    let out = f(&buf);
+    ROW_KEY_SCRATCH.with(|s| *s.borrow_mut() = buf);
+    out
+}
+
+pub fn with_row_cell_key<R>(list: &str, index: usize, cell: &str, f: impl FnOnce(&str) -> R) -> R {
+    use std::fmt::Write as _;
+    let mut buf = ROW_KEY_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    buf.clear();
+    let _ = write!(buf, "row:{list}:{index}:{cell}");
+    let out = f(&buf);
+    ROW_KEY_SCRATCH.with(|s| *s.borrow_mut() = buf);
+    out
+}
+
+fn with_row_cell_suffix_key<R>(
+    list: &str,
+    index: usize,
+    cell: &str,
+    suffix: &str,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    use std::fmt::Write as _;
+    let mut buf = ROW_KEY_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    buf.clear();
+    let _ = write!(buf, "row:{list}:{index}:{cell}{suffix}");
+    let out = f(&buf);
+    ROW_KEY_SCRATCH.with(|s| *s.borrow_mut() = buf);
+    out
+}
+
+fn with_row_artist_key<R>(
+    list: &str,
+    index: usize,
+    artist_idx: usize,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    use std::fmt::Write as _;
+    let mut buf = ROW_KEY_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    buf.clear();
+    let _ = write!(buf, "row:{list}:{index}:artist:{artist_idx}");
+    let out = f(&buf);
+    ROW_KEY_SCRATCH.with(|s| *s.borrow_mut() = buf);
+    out
 }
 
 /// What a theme made of a row the sidebar draws itself (a navigation row,
@@ -4111,8 +4566,36 @@ pub fn cloud_pill(r: Rect, palette: &Palette) -> Option<NavStyle> {
     if style.fill.is_none() {
         style.fill = Some(token.unwrap_or(Color32::from_white_alpha(51)));
     }
-    if palette.themed {
-        style.color = style.color.or(Some(palette.text));
+    if style.color.is_none() && palette.themed {
+        // TIDAL's Explore pill (`a._button_3357ce6._subtitle_9a4d361`) uses
+        // `--wave-color-solid-contrast-fill` or inherited `body`/`#main` text
+        // colour, not `--wave-color-text-main` (Sugarcoat sets
+        // `--wave-color-text-main: black` while keeping light Explore pills).
+        // A theme that paints `#main` solid or sets `#main` text uses
+        // `palette.text`; one that only clears `#main` over a light backdrop
+        // keeps TIDAL's light pill ink.
+        let explicit = with(|s| {
+            let o = &s.overlay;
+            o.vars
+                .get("--wave-color-solid-contrast-fill")
+                .and_then(|v| css::color(&css::resolve_vars(v, &o.vars)))
+                .filter(|c| c.a() > 0)
+                .or_else(|| {
+                    o.page
+                        .color
+                        .as_deref()
+                        .and_then(|v| css::color(&css::resolve_vars(v, &o.vars)))
+                        .filter(|c| c.a() > 0)
+                })
+        });
+        let main_styled = solid_fill(dom_anchors::keys::MAIN).is_some()
+            || with(|s| {
+                s.overlay
+                    .hosts
+                    .get(dom_anchors::keys::MAIN)
+                    .is_some_and(|h| h.style.color.is_some())
+            });
+        style.color = explicit.or_else(|| main_styled.then_some(palette.text));
     }
     Some(style)
 }
@@ -4628,6 +5111,21 @@ struct ThemeBoxes {
     /// a theme colours every row alike, but a plugin may colour one
     /// (scroll-to-playing's playing row).
     row_text: std::collections::HashMap<String, std::collections::HashMap<usize, Option<RowText>>>,
+    /// Cached track-row wrapper borders (`slot`, `inner`) by list and row.
+    row_wrapper_borders:
+        std::collections::HashMap<String, std::collections::HashMap<usize, RowWrapperBorders>>,
+    /// Cached track-row hover/picked corner radii by list and row.
+    row_fill_corners:
+        std::collections::HashMap<String, std::collections::HashMap<usize, egui::CornerRadius>>,
+    /// Cached track-row action glyph colours by list and `(row, glyph_name)`.
+    row_glyph: std::collections::HashMap<
+        String,
+        std::collections::HashMap<(usize, &'static str), RowGlyphColors>,
+    >,
+    /// Cached track-row fill/inset/border/border-image/hidden state by list and row.
+    row_decor: RowDecorCache,
+    /// Cached `border-image` gradients by anchor key.
+    border_images: std::collections::HashMap<String, Option<Arc<super::theme_gradient::Angled>>>,
     /// The text, secondary and dim colours TIDAL's sidebar and play queue
     /// take ([`tidal_panel_text`]).
     panel_text: [Option<(Color32, Color32, Color32)>; 2],
@@ -4993,6 +5491,19 @@ pub fn shelf_header(mut header: dom_anchors::ShelfHeader) {
 pub fn next_section_header_index() -> Option<usize> {
     on().then(|| with(|s| s.frame.page.as_ref().map(|p| p.section_headers.len())))
         .flatten()
+}
+
+/// Records the outer box of an artist page's modules section
+/// (`div._moduleContainer_c7ad3d9`).
+pub fn artist_modules_rect(r: Rect) {
+    if !on() {
+        return;
+    }
+    note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.artist_modules_rect = rect(r);
+        }
+    });
 }
 
 /// The header of a module that is not a shelf, as drawn (Explore's Genres
@@ -6367,14 +6878,14 @@ pub fn row_table(list: &str, index: usize) -> String {
 /// id, or for a page's later table of songs given one by one its own name
 /// (`tracks#2`), as [`row`] places it. Each table's rows read their own
 /// table's elements.
-pub fn row_list(context: &crate::model::RowContext, index: usize) -> String {
+pub fn row_list(context: &crate::model::RowContext, index: usize) -> Cow<'_, str> {
     let list = list_id(context);
     // Only a list of songs given one by one shares its name with other
     // tables; an album's, a playlist's or the queue's rows are its own.
     if !on() || !matches!(context, crate::model::RowContext::Uris(_)) {
-        return list.to_string();
+        return Cow::Borrowed(list);
     }
-    row_table(list, index)
+    Cow::Owned(row_table(list, index))
 }
 
 /// A stable list id for a row context (`album:<id>`, `queue`, ...),
@@ -7378,14 +7889,21 @@ pub fn outline_sides(key: &str, fallback: Color32) -> Option<([f32; 4], Color32)
 /// The gradient a theme's `border-image` paints a box's border with (the
 /// cotton candy family's track rows: `border-image: linear-gradient(to
 /// right, ...) 1`, a line that fades in and out), `None` without one.
-pub fn border_image(key: &str) -> Option<super::theme_gradient::Angled> {
+pub fn border_image(key: &str) -> Option<Arc<super::theme_gradient::Angled>> {
     if !on() {
         return None;
     }
-    host(key, |h, vars| {
+    if let Some(hit) = theme_boxes(|b| b.border_images.get(key).cloned()) {
+        return hit;
+    }
+    let made = host(key, |h, vars| {
         let v = css::resolve_vars(h.style.border_image.as_deref()?, vars);
-        super::theme_gradient::parse_any(&v)
-    })
+        super::theme_gradient::parse_any_cached(&v)
+    });
+    theme_boxes(|b| {
+        b.border_images.insert(key.to_string(), made.clone());
+    });
+    made
 }
 
 /// A theme's own border on a box that has no look of its own in Tidalfast
@@ -11918,12 +12436,14 @@ fn paint_linear_rounded(
         stops[i].lerp_to_gamma(stops[i + 1], k - i as f32)
     };
     let mut mesh = egui::Mesh::default();
+    let mut scratch = Vec::with_capacity(outline.len() + 4);
+    let mut poly = Vec::with_capacity(outline.len() + 4);
     for band in 0..n {
         let (a, b) = (
             lo + len * band as f32 / n as f32,
             lo + len * (band + 1) as f32 / n as f32,
         );
-        let poly = clip_band(&outline, along, a, b);
+        clip_band_into(&outline, along, a, b, &mut scratch, &mut poly);
         if poly.len() < 3 {
             continue;
         }
@@ -11938,33 +12458,65 @@ fn paint_linear_rounded(
     painter.add(mesh);
 }
 
+/// `poly` (convex) cut to `a <= along(p) <= b`, reusing `scratch` and `out`.
+pub(super) fn clip_band_into(
+    poly: &[egui::Pos2],
+    along: impl Fn(egui::Pos2) -> f32,
+    a: f32,
+    b: f32,
+    scratch: &mut Vec<egui::Pos2>,
+    out: &mut Vec<egui::Pos2>,
+) {
+    scratch.clear();
+    out.clear();
+    let n = poly.len();
+    if n == 0 {
+        return;
+    }
+    for i in 0..n {
+        let p = poly[i];
+        let q = poly[(i + 1) % n];
+        let (ap, aq) = (along(p), along(q));
+        let (pk, qk) = (ap >= a, aq >= a);
+        if pk {
+            scratch.push(p);
+        }
+        if pk != qk {
+            let t = (a - ap) / (aq - ap);
+            scratch.push(p + (q - p) * t);
+        }
+    }
+    let m = scratch.len();
+    if m == 0 {
+        return;
+    }
+    for i in 0..m {
+        let p = scratch[i];
+        let q = scratch[(i + 1) % m];
+        let (ap, aq) = (along(p), along(q));
+        let (pk, qk) = (ap <= b, aq <= b);
+        if pk {
+            out.push(p);
+        }
+        if pk != qk {
+            let t = (b - ap) / (aq - ap);
+            out.push(p + (q - p) * t);
+        }
+    }
+}
+
 /// `poly` (convex) cut to `a <= along(p) <= b`.
+#[cfg(test)]
 pub(super) fn clip_band(
     poly: &[egui::Pos2],
     along: impl Fn(egui::Pos2) -> f32,
     a: f32,
     b: f32,
 ) -> Vec<egui::Pos2> {
-    let cut = |input: Vec<egui::Pos2>, keep: &dyn Fn(f32) -> bool, edge: f32| {
-        let mut out = Vec::with_capacity(input.len() + 2);
-        for (i, &p) in input.iter().enumerate() {
-            let q = input[(i + 1) % input.len()];
-            let (pk, qk) = (keep(along(p)), keep(along(q)));
-            if pk {
-                out.push(p);
-            }
-            if pk != qk {
-                let t = (edge - along(p)) / (along(q) - along(p));
-                out.push(p + (q - p) * t);
-            }
-        }
-        out
-    };
-    let lower = cut(poly.to_vec(), &|v| v >= a, a);
-    if lower.is_empty() {
-        return lower;
-    }
-    cut(lower, &|v| v <= b, b)
+    let mut scratch = Vec::with_capacity(poly.len() + 2);
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    clip_band_into(poly, along, a, b, &mut scratch, &mut out);
+    out
 }
 
 /// A rounded rectangle's outline as points, clockwise from the top left.
@@ -12127,20 +12679,40 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
         let (edge, to) = (b - a, p - a);
         edge.x * to.y - edge.y * to.x
     };
-    // Where a pill's arcs meet, an "edge" is rounding noise, and may even
-    // point backwards.
-    let edges = || {
-        (0..outline.len())
-            .map(|i| (outline[i], outline[(i + 1) % outline.len()]))
-            .filter(|(a, b)| a.distance(*b) > 0.01)
-    };
+    // Pre-filter degenerate edges once and compute the outline's AABB so
+    // triangles wholly outside the box are rejected without clipping.
+    let mut edges: Vec<(egui::Pos2, egui::Pos2)> = Vec::with_capacity(outline.len());
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (i, &a) in outline.iter().enumerate() {
+        min_x = min_x.min(a.x);
+        min_y = min_y.min(a.y);
+        max_x = max_x.max(a.x);
+        max_y = max_y.max(a.y);
+        let b = outline[(i + 1) % outline.len()];
+        if a.distance(b) > 0.01 {
+            edges.push((a, b));
+        }
+    }
+    if edges.is_empty() {
+        return egui::Mesh::default();
+    }
     let inside: Vec<bool> = mesh
         .vertices
         .iter()
-        .map(|v| edges().all(|(a, b)| side(v.pos, a, b) >= 0.0))
+        .map(|v| {
+            v.pos.x >= min_x
+                && v.pos.x <= max_x
+                && v.pos.y >= min_y
+                && v.pos.y <= max_y
+                && edges.iter().all(|&(a, b)| side(v.pos, a, b) >= 0.0)
+        })
         .collect();
     let mut out = egui::Mesh::default();
     let mut kept: Vec<Option<u32>> = vec![None; mesh.vertices.len()];
+    // Reuse polygon clip buffers across every triangle and edge instead of
+    // allocating a new `Vec` per `(triangle, outline_edge)` pair.
+    let mut poly: Vec<(egui::Pos2, Color32)> = Vec::with_capacity(16);
+    let mut cut: Vec<(egui::Pos2, Color32)> = Vec::with_capacity(16);
     for tri in mesh.indices.as_chunks::<3>().0 {
         let ids = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         if ids.iter().all(|&i| inside[i]) {
@@ -12153,14 +12725,42 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
             }
             continue;
         }
-        let mut poly: Vec<(egui::Pos2, Color32)> = ids
-            .iter()
-            .map(|&i| (mesh.vertices[i].pos, mesh.vertices[i].color))
-            .collect();
-        for (a, b) in edges() {
-            let mut cut = Vec::with_capacity(poly.len() + 1);
-            for (i, &(p, pc)) in poly.iter().enumerate() {
-                let (q, qc) = poly[(i + 1) % poly.len()];
+        let v0 = mesh.vertices[ids[0]];
+        let v1 = mesh.vertices[ids[1]];
+        let v2 = mesh.vertices[ids[2]];
+        if (v0.pos.x < min_x && v1.pos.x < min_x && v2.pos.x < min_x)
+            || (v0.pos.x > max_x && v1.pos.x > max_x && v2.pos.x > max_x)
+            || (v0.pos.y < min_y && v1.pos.y < min_y && v2.pos.y < min_y)
+            || (v0.pos.y > max_y && v1.pos.y > max_y && v2.pos.y > max_y)
+        {
+            continue;
+        }
+        poly.clear();
+        poly.push((v0.pos, v0.color));
+        poly.push((v1.pos, v1.color));
+        poly.push((v2.pos, v2.color));
+        for &(a, b) in &edges {
+            let mut all_in = true;
+            let mut any_in = false;
+            for &(p, _) in &poly {
+                if side(p, a, b) >= 0.0 {
+                    any_in = true;
+                } else {
+                    all_in = false;
+                }
+            }
+            if all_in {
+                continue;
+            }
+            if !any_in {
+                poly.clear();
+                break;
+            }
+            cut.clear();
+            let n = poly.len();
+            for i in 0..n {
+                let (p, pc) = poly[i];
+                let (q, qc) = poly[(i + 1) % n];
                 let (ps, qs) = (side(p, a, b), side(q, a, b));
                 if ps >= 0.0 {
                     cut.push((p, pc));
@@ -12170,7 +12770,7 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
                     cut.push((p + (q - p) * t, pc.lerp_to_gamma(qc, t)));
                 }
             }
-            poly = cut;
+            std::mem::swap(&mut poly, &mut cut);
             if poly.is_empty() {
                 break;
             }
@@ -13424,7 +14024,7 @@ mod tests {
             attrs: if class.is_empty() {
                 Vec::new()
             } else {
-                vec![("class".into(), class.to_string())]
+                vec![("class".into(), class.to_string().into())]
             },
             rect: Some(rect),
             ..HostNode::default()
@@ -15230,7 +15830,7 @@ mod tests {
                 .iter()
                 .find(|n| n.key == dom_anchors::keys::NP_ARTWORK_TILT)
                 .and_then(|n| n.attrs.iter().find(|(k, _)| k == "style"))
-                .map(|(_, v)| v.clone())
+                .map(|(_, v)| v.to_string())
                 .unwrap_or_default();
             (style, asked)
         };
@@ -15514,7 +16114,7 @@ mod tests {
             for top in [100.0, 500.0] {
                 for i in 0..2 {
                     row(ui, "tracks", i, at(top + 48.0 * i as f32), |_| {});
-                    seen.push(row_list(&uris, i));
+                    seen.push(row_list(&uris, i).into_owned());
                 }
             }
         });
@@ -18123,5 +18723,255 @@ mod tests {
             at_top.r() > 210 && at_top.g() > 115 && at_top.b() > 170,
             "translucent pink bar must composite over blue CentralPanel: got {at_top:?}"
         );
+    }
+
+    #[test]
+    fn now_playing_suppresses_main_underlay_boxes() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        use crate::luna::dom_anchors::keys;
+        let main_fill = Color32::from_rgb(200, 30, 40);
+        let queue_fill = Color32::from_rgb(30, 200, 40);
+        let mut o = DomOverlay {
+            version: 201,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            keys::MAIN_CONTENT.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(200, 30, 40)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            keys::QUEUE_WRAPPER.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(30, 200, 40)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let node = |key: &str, parent: Option<&str>, rect: [f32; 4]| HostNode {
+            key: key.into(),
+            parent: parent.map(str::to_string),
+            tag: "div".into(),
+            rect: Some(rect),
+            ..HostNode::default()
+        };
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                node(keys::SHELL, None, [0.0, 0.0, 800.0, 600.0]),
+                node(
+                    keys::MAIN_CONTAINER,
+                    Some(keys::SHELL),
+                    [0.0, 0.0, 800.0, 600.0],
+                ),
+                node(
+                    keys::CONTAINER_ROW,
+                    Some(keys::MAIN_CONTAINER),
+                    [0.0, 0.0, 800.0, 600.0],
+                ),
+                node(
+                    keys::MAIN,
+                    Some(keys::CONTAINER_ROW),
+                    [200.0, 0.0, 600.0, 600.0],
+                ),
+                node(
+                    keys::MAIN_CONTENT,
+                    Some(keys::MAIN),
+                    [200.0, 0.0, 600.0, 600.0],
+                ),
+                node(
+                    keys::QUEUE_WRAPPER,
+                    Some(keys::CONTAINER_ROW),
+                    [500.0, 0.0, 300.0, 600.0],
+                ),
+                node(
+                    keys::NOW_PLAYING,
+                    Some(keys::SHELL),
+                    [0.0, 0.0, 800.0, 600.0],
+                ),
+            ],
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let has_fill = |c: Color32| {
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == c))
+        };
+        assert!(
+            !has_fill(main_fill),
+            "main-content underlay must be skipped while #nowPlaying covers the window"
+        );
+        assert!(
+            has_fill(queue_fill),
+            "queue-wrapper above #nowPlaying must still paint its underlay"
+        );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn market_icon_only_button_keeps_circular_default_radius_in_underlay() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        use crate::luna::dom_anchors::keys;
+        let blue = Color32::from_rgb(137, 180, 250);
+        let mut o = DomOverlay {
+            version: 202,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            keys::QUEUE_CLOSE.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(137, 180, 250)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                HostNode {
+                    key: keys::QUEUE_PANEL.into(),
+                    tag: "aside".into(),
+                    rect: Some([0.0, 0.0, 400.0, 400.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: keys::QUEUE_CLOSE.into(),
+                    parent: Some(keys::QUEUE_PANEL.into()),
+                    tag: "button".into(),
+                    attrs: vec![(
+                        "class".into(),
+                        "_marketButton_1d16h_1 _tertiary_1d16h_8 _small_1d16h_3 _iconOnly_1d16h_1"
+                            .into(),
+                    )],
+                    rect: Some([340.0, 20.0, 32.0, 32.0]),
+                    ..HostNode::default()
+                },
+            ],
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let corner = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == blue => Some(r.corner_radius),
+            _ => None,
+        });
+        assert_eq!(
+            corner,
+            Some(egui::CornerRadius::same(16)),
+            "32x32 _iconOnly_ Market button must keep circular 16px corner radius"
+        );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn cloud_pill_keeps_light_ink_when_theme_only_paints_light_backdrop() {
+        let mut o = DomOverlay {
+            version: 203,
+            page: crate::luna::dom::Style {
+                background_image: Some("linear-gradient(#ffb8e6, #ffe0f4)".into()),
+                ..Default::default()
+            },
+            ..DomOverlay::default()
+        };
+        o.vars
+            .insert("--market-core-text-10-color".into(), "black".into());
+        o.vars
+            .insert("--wave-color-text-main".into(), "black".into());
+        test_overlay(Some(o));
+        let mut palette = Palette::light();
+        palette.themed = true;
+        let style = cloud_pill(
+            Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80.0, 32.0)),
+            &palette,
+        )
+        .expect("themed pill style");
+        assert_eq!(
+            style.color, None,
+            "without --wave-color-solid-contrast-fill / body color / #main style / pill color, Explore pills keep TIDAL's light ink"
+        );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn differential_carry_preserves_unchanged_looks_on_host_scroll() {
+        use crate::luna::dom::{HostOverride, Style};
+        let make_host = |bg: &str| HostOverride {
+            style: Style {
+                background_color: Some(bg.into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let mut o1 = DomOverlay {
+            version: 10,
+            theme_version: 2,
+            root_theme_version: 1,
+            ..DomOverlay::default()
+        };
+        o1.hosts
+            .insert("stable-box".into(), make_host("rgb(10, 20, 30)"));
+        o1.hosts
+            .insert("row:pl0:0".into(), make_host("rgb(40, 50, 60)"));
+        test_overlay(Some(o1));
+        let _ = themed_palette(Palette::dark());
+        let stable_before = anchor_look("stable-box").expect("stable look");
+        let row0_before = anchor_look("row:pl0:0").expect("row 0 look");
+        assert!(row0_before.paints_box());
+
+        let mut o2 = DomOverlay {
+            version: 11,
+            theme_version: 3,
+            root_theme_version: 1,
+            ..DomOverlay::default()
+        };
+        o2.hosts
+            .insert("stable-box".into(), make_host("rgb(10, 20, 30)"));
+        o2.hosts
+            .insert("row:pl0:1".into(), make_host("rgb(70, 80, 90)"));
+        with(|s| {
+            carry_looks(s, &o2);
+            s.overlay = Arc::new(o2);
+            assert!(
+                s.theme.as_ref().is_some_and(|(v, _, _)| *v == 11),
+                "s.theme must carry when palette keys are unchanged"
+            );
+            let boxes = s.theme_boxes.as_ref().expect("theme_boxes carried");
+            assert_eq!(boxes.0, 11);
+            assert!(
+                boxes.2.looks.contains_key("stable-box"),
+                "unchanged host look must remain cached"
+            );
+            assert!(
+                !boxes.2.looks.contains_key("row:pl0:0"),
+                "evicted row host look must be removed"
+            );
+        });
+        let stable_after = anchor_look("stable-box").expect("stable look after");
+        assert!(
+            Arc::ptr_eq(&stable_before, &stable_after),
+            "unchanged host look Arc must be reused without re-parsing"
+        );
+        test_overlay(None);
     }
 }

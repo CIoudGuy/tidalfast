@@ -1581,12 +1581,12 @@ fn promo_nodes(out: &mut Vec<HostNode>, page: &Page) {
             out.push(
                 el(part(&boxed), Some(&part("stack")), "div")
                     .class("tidal-ui__spacer")
-                    .class(spacer)
+                    .class(*spacer)
                     .at(line.line),
             );
             out.push(
                 el(part(name), Some(&part(&boxed)), "span")
-                    .class(words)
+                    .class(*words)
                     .text(line.words.clone())
                     .at(line.rect),
             );
@@ -1662,11 +1662,15 @@ pub fn module_class(name: &str) -> String {
 /// Appends [`module_class`]`(name)` to `out`. A tree has a few hundred of
 /// these: the literals are found in a map, not by a walk of the list, and
 /// the class is written where it goes.
-fn push_module_class(out: &mut String, name: &str) {
+fn literal_module_class(name: &str) -> Option<&'static str> {
     static LITERALS: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> =
         std::sync::OnceLock::new();
     let literals = LITERALS.get_or_init(|| LITERAL_CLASSES.iter().copied().collect());
-    if let Some(literal) = literals.get(name) {
+    literals.get(name).copied()
+}
+
+fn push_module_class(out: &mut String, name: &str) {
+    if let Some(literal) = literal_module_class(name) {
         out.push_str(literal);
         return;
     }
@@ -1711,7 +1715,7 @@ fn shelf_header_nodes(
         .class("_headerContainer_5618a8d")
         .at(header.rect);
     if let Some(module) = module {
-        node = node.test(&format!("horizontal-list--{module}-header"));
+        node = node.test(format!("horizontal-list--{module}-header"));
     }
     out.push(node);
     out.push(
@@ -1971,7 +1975,7 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
     let play = |test: String, parent: &str| {
         el(keys::card_play(i), Some(parent), "button")
             .class("_noPadding_9cb3eea _iconButton_4b3ed40")
-            .test(&test)
+            .test(test)
             .attr("aria-label", "Play")
             .attr("title", "Play")
             .attr("type", "button")
@@ -2079,7 +2083,7 @@ fn card_buttons(out: &mut Vec<HostNode>, i: usize, card: &GridCard, collection: 
         out.push(
             el(keys::card_favorite(i), Some(&favorite_box), "button")
                 .class("_button_c372e89")
-                .test(&format!("favorite-button-{}", item.id))
+                .test(format!("favorite-button-{}", item.id))
                 .attr(
                     "aria-label",
                     if item.saved == Some(true) {
@@ -2317,24 +2321,28 @@ pub fn el(key: impl Into<String>, parent: Option<&str>, tag: &'static str) -> Ho
 
 /// Builder methods on [`HostNode`].
 pub trait NodeBuild: Sized {
-    fn attr(self, name: &'static str, value: impl Into<String>) -> Self;
+    fn attr(self, name: &'static str, value: impl Into<std::borrow::Cow<'static, str>>) -> Self;
     /// Append CSS-module classes (`_name_<hash>`), in order.
     fn modules(self, names: &[&str]) -> Self;
     /// Append plain classes (`nowPlayingVisible`, `mainContent`).
-    fn class(self, class: &str) -> Self;
+    fn class(self, class: impl Into<std::borrow::Cow<'static, str>>) -> Self;
     fn text(self, text: impl Into<String>) -> Self;
     fn at(self, rect: Option<Rect>) -> Self;
     fn value(self, value: impl Into<String>) -> Self;
-    fn test(self, value: &str) -> Self {
+    fn test(self, value: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         self.attr("data-test", value)
     }
-    fn id(self, value: &str) -> Self {
+    fn id(self, value: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         self.attr("id", value)
     }
 }
 
 impl NodeBuild for HostNode {
-    fn attr(mut self, name: &'static str, value: impl Into<String>) -> Self {
+    fn attr(
+        mut self,
+        name: &'static str,
+        value: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> Self {
         let value = value.into();
         match self.attrs.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => slot.1 = value,
@@ -2347,14 +2355,28 @@ impl NodeBuild for HostNode {
         if names.is_empty() {
             return self;
         }
-        let at = match self.attrs.iter().position(|(n, _)| n == "class") {
+        let existing = self.attrs.iter().position(|(n, _)| n == "class");
+        if existing.is_none()
+            && names.len() == 1
+            && let Some(lit) = literal_module_class(names[0])
+        {
+            self.attrs.push((
+                std::borrow::Cow::Borrowed("class"),
+                std::borrow::Cow::Borrowed(lit),
+            ));
+            return self;
+        }
+        let at = match existing {
             Some(at) => at,
             None => {
-                self.attrs.push(("class".into(), String::new()));
+                self.attrs.push((
+                    std::borrow::Cow::Borrowed("class"),
+                    std::borrow::Cow::Owned(String::new()),
+                ));
                 self.attrs.len() - 1
             }
         };
-        let class = &mut self.attrs[at].1;
+        let class = self.attrs[at].1.to_mut();
         for name in names {
             if !class.is_empty() {
                 class.push(' ');
@@ -2364,14 +2386,18 @@ impl NodeBuild for HostNode {
         self
     }
 
-    fn class(mut self, class: &str) -> Self {
+    fn class(mut self, class: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        let class = class.into();
         match self.attrs.iter_mut().find(|(n, _)| n == "class") {
             Some(slot) if !slot.1.is_empty() => {
-                slot.1.push(' ');
-                slot.1.push_str(class);
+                let s = slot.1.to_mut();
+                s.push(' ');
+                s.push_str(&class);
             }
-            Some(slot) => slot.1 = class.to_string(),
-            None => self.attrs.push(("class".into(), class.to_string())),
+            Some(slot) => slot.1 = class,
+            None => self
+                .attrs
+                .push((std::borrow::Cow::Borrowed("class"), class)),
         }
         self
     }
@@ -2397,7 +2423,7 @@ pub fn attr<'a>(node: &'a HostNode, name: &str) -> Option<&'a str> {
     node.attrs
         .iter()
         .find(|(n, _)| n == name)
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v.as_ref())
 }
 
 /// `m:ss` (or `h:mm:ss`), as TIDAL shows times.
@@ -2706,6 +2732,8 @@ pub struct Page {
     pub promos: Vec<PromoCard>,
     /// An album's credits page's tabs and cards, as drawn.
     pub credits: Option<CreditsPage>,
+    /// An artist page's modules box (`div._moduleContainer_c7ad3d9`), as drawn.
+    pub artist_modules_rect: Option<Rect>,
 }
 
 /// An album's credits page below its header, which the tree marks up as
@@ -4318,7 +4346,7 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
         .and_then(|p| p.page_id.as_deref())
         .and_then(page_test_name)
     {
-        main = main.attr("data-test-page-name", name);
+        main = main.attr("data-test-page-name", name.to_string());
     }
     main.scroll = frame.main_scroll;
     out.push(main);
@@ -4634,7 +4662,7 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
             // gone, so rules for it (Abyss Neptune's grey labels, Tidal
             // Light's hover) reach nothing in TIDAL.
             .modules(&["navigationItem"])
-            .test(&item.test)
+            .test(item.test.clone())
             .at(item.rect);
         if item.selected {
             // `selected` is too generic a module for a theme's class to
@@ -5006,7 +5034,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         node = node.attr("data-track--page-id", id.clone());
     }
     if let Some(test) = &page.test {
-        node = node.test(test);
+        node = node.test(test.clone());
     } else if collection {
         node = node.test("page-title-container");
     }
@@ -5109,7 +5137,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         );
         for tab in &page.vibe_tabs {
             let mut node = el(vibe_tab(&tab.name), Some(VIBE_TABS), "div")
-                .test(&format!("vibe-tab-{}", tab.name))
+                .test(format!("vibe-tab-{}", tab.name))
                 .class("_marketPagingTab_wl3o7_1")
                 .class("_small_wl3o7_73");
             if tab.selected {
@@ -5147,7 +5175,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         // a playlist's in `div._items_8615603`, each round the list's
         // `div._tableContainer_556e9aa[data-test=media-table]`; other
         // lists keep the `TRACK_LIST` module of earlier captures.
-        let module = |name: &str| {
+        let module = |name: &'static str| {
             el(LIST_PANEL, Some(PAGE), "div")
                 .class("is-intersecting")
                 .class("_occlusion_de6b9d3")
@@ -5196,7 +5224,8 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             el(keys::ARTIST_MODULES, Some(PAGE), "div")
                 .class("_moduleContainer_c7ad3d9")
                 .class("_refreshed_b4cf9c0")
-                .class("_sectionHeadings_40f4027"),
+                .class("_sectionHeadings_40f4027")
+                .at(page.artist_modules_rect),
         );
     }
     section_heading_nodes(out, page);
@@ -5263,7 +5292,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         }
         .at(*rect);
         if let Some(module) = module.filter(|_| !promos) {
-            row = row.test(&format!("horizontal-list--{module}-scroll"));
+            row = row.test(format!("horizontal-list--{module}-scroll"));
         }
         out.push(row);
     }
@@ -5354,12 +5383,16 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 return None;
             })
         });
+        let has_id = id.is_some();
         let mut node = el(
             keys::card(i),
             Some(&parent),
             if cell { "article" } else { "div" },
         )
-        .test(id.as_deref().unwrap_or("grid-item"))
+        .test(
+            id.map(std::borrow::Cow::Owned)
+                .unwrap_or(std::borrow::Cow::Borrowed("grid-item")),
+        )
         .modules(modules)
         .attr("role", "presentation");
         if cell {
@@ -5370,10 +5403,10 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 .class("_isCellSelectedDefault_cb7847e")
                 .attr("data-type", "cell");
             if let Some(word) = item.and_then(|item| item.kind.word()) {
-                node = node.class(&format!("cell-{word}"));
+                node = node.class(format!("cell-{word}"));
             }
         }
-        if cell && let Some(item) = item.filter(|_| id.is_some()) {
+        if cell && let Some(item) = item.filter(|_| has_id) {
             node = node.attr("data-test-element-id", item.id.clone());
         }
         out.push(node.at(card.rect));
@@ -5842,7 +5875,7 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     }
     if has_data {
         let mut data = el(PAGE_DATA, Some(header_parent), "div")
-            .class(&page_data_class(header_id))
+            .class(page_data_class(header_id))
             .at(data_rect);
         // A playlist's header box is `[data-test=header-background]` in
         // TIDAL 2.46.0 (the cotton candy family nests its playlist title
@@ -6035,8 +6068,8 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             out.push(
                 el(PAGE_QUALITY, Some(PAGE_META), "span")
                     .class("wave-badge wave-badge-text wave-text-badge-bold")
-                    .class(&format!("wave-badge-color-{}", badge.colour()))
-                    .test(&format!("quality-badge-{}", badge.tier))
+                    .class(format!("wave-badge-color-{}", badge.colour()))
+                    .test(format!("quality-badge-{}", badge.tier))
                     .text(badge.words())
                     .at(badge.rect),
             );
@@ -6320,7 +6353,7 @@ fn settings_nodes(out: &mut Vec<HostNode>, s: &SettingsPage) {
         let key = settings_tab(i);
         let mut a = el(key.clone(), Some(SETTINGS_TABS), "a")
             .class("_tab_8819e3e")
-            .test(&format!("settings-tab--{}", tab.name))
+            .test(format!("settings-tab--{}", tab.name))
             .attr("href", format!("/settings/{}", tab.name));
         let mut span = el(format!("{key}:text"), Some(key.as_str()), "span")
             .class("wave-text-description-demi")
@@ -6349,7 +6382,7 @@ fn settings_nodes(out: &mut Vec<HostNode>, s: &SettingsPage) {
         .reduce(union);
     out.push(
         el(SETTINGS_PANEL, Some(PAGE), "div")
-            .test(&format!("settings-page-{}", s.panel))
+            .test(format!("settings-page-{}", s.panel))
             .at(panel_rect),
     );
     for (i, sec) in s.sections.iter().enumerate() {
@@ -6418,18 +6451,21 @@ fn settings_row(
     row: &SettingsRow,
     rect: Option<Rect>,
 ) {
-    let words = |out: &mut Vec<HostNode>, parent: &str, title: &[&str], description: &[&str]| {
+    let words = |out: &mut Vec<HostNode>,
+                 parent: &str,
+                 title: &[&'static str],
+                 description: &[&'static str]| {
         if let Some((text, rect)) = &row.title {
             let mut n = el(format!("{key}:title"), Some(parent), "span");
             for c in title {
-                n = n.class(c);
+                n = n.class(*c);
             }
             out.push(n.text(text.clone()).at(*rect));
         }
         if let Some((text, rect)) = &row.description {
             let mut n = el(format!("{key}:description"), Some(parent), "span");
             for c in description {
-                n = n.class(c);
+                n = n.class(*c);
             }
             out.push(n.text(text.clone()).at(*rect));
         }
@@ -6546,7 +6582,7 @@ fn settings_row(
             out.push(
                 el(option.clone(), Some(picker.as_str()), "button")
                     .class("_option_9754b5d")
-                    .test(&format!("appearance-{name}"))
+                    .test(format!("appearance-{name}"))
                     .attr("role", "radio")
                     .attr("aria-checked", if selected { "true" } else { "false" })
                     .at(c.rect),
@@ -6704,7 +6740,7 @@ fn page_link_nodes(out: &mut Vec<HostNode>, page: &Page) {
             out.push(
                 el(keys::page_link(i), Some(&list), "a")
                     .class("_item_8056dae")
-                    .test(&format!("page-link-{title}"))
+                    .test(format!("page-link-{title}"))
                     .attr("role", "menuitem")
                     .at(*link),
             );
@@ -6846,7 +6882,7 @@ fn header_actions(out: &mut Vec<HostNode>, actions: &[HeaderAction], markup: &He
     };
     let mut small = el(PAGE_SMALL_BUTTONS, Some(parent), "div").at(around(&sorted));
     for class in markup.small {
-        small = small.class(class);
+        small = small.class(*class);
     }
     if let Some(test) = markup.small_test {
         small = small.test(test);
@@ -6879,7 +6915,7 @@ fn header_actions(out: &mut Vec<HostNode>, actions: &[HeaderAction], markup: &He
         }
         let mut button = el(key.clone(), Some(parent), "button")
             .class("_buttonStates_91bed47")
-            .test(&a.test)
+            .test(a.test.clone())
             .attr("type", "button")
             .attr("data-type", "button")
             .at(a.rect);
@@ -7041,7 +7077,7 @@ fn artist_action_nodes(out: &mut Vec<HostNode>, a: &HeaderAction, key: &str, par
         Some(parent),
         if link { "a" } else { "button" },
     )
-    .test(&a.test)
+    .test(a.test.clone())
     .at(a.rect);
     button = if link {
         button.class("_button_b988d60").class("_link_6a45a19")
@@ -7373,7 +7409,7 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
     let test = format!("search-results-top-hit-{}", hit.id);
     out.push(
         el(root.clone(), Some(SEARCH_HITS), "div")
-            .test(&test)
+            .test(test.clone())
             .class("_topHit_0cb5475")
             .at(hit.rect),
     );
@@ -7384,13 +7420,13 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
     );
     out.push(
         el(part("cell"), Some(&part("full")), "span")
-            .test(&format!("{test}-cell"))
+            .test(format!("{test}-cell"))
             .attr("data-type", "cell")
             .at(hit.rect),
     );
     out.push(
         el(part("article"), Some(&part("cell")), "article")
-            .test(&format!("list-item-{}", hit.kind))
+            .test(format!("list-item-{}", hit.kind))
             .class("_cell_00209c9")
             .class("_cellContainer_af71977")
             .at(hit.rect),
@@ -7486,7 +7522,7 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
     out.push(
         el(part("title"), Some(&part("title-box")), "span")
             .class("wave-text-description-demi")
-            .class(&quality)
+            .class(quality)
             .class("_title_e58df15")
             .text(hit.title.clone())
             .at(hit.title_words.or(hit.title_rect)),
@@ -7529,7 +7565,7 @@ fn search_hit_nodes(out: &mut Vec<HostNode>, hit: &SearchHit) {
             .class("_link_222030a")
             .class("_link_6a45a19")
             .class("_disableUnderline_8e517ad")
-            .test(&format!("{test}-link"))
+            .test(format!("{test}-link"))
             .attr("href", hit.href.clone()),
     );
     out.push(
@@ -7872,7 +7908,7 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
             .attr("role", "columnheader")
             .at(rect);
         for class in classes {
-            node = node.class(class);
+            node = node.class(*class);
         }
         // 2.47.0's time class beside 2.46.0's, which themes name.
         if module == "timeColumn" {
@@ -8040,10 +8076,17 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
     let cell = |name: &str| keys::row_cell(list, row.index, name);
     let mut node = el(key.clone(), Some(parent), "tr")
         .class("_rowContainer_ebb4cfc")
-        .test(&format!("tracklist-row--selected-{}", row.selected))
+        .test(if row.selected {
+            "tracklist-row--selected-true"
+        } else {
+            "tracklist-row--selected-false"
+        })
         .attr("data-track-id", row.track_id.clone())
         .attr("data-index", row.index.to_string())
-        .attr("data-test-is-playing", row.playing.to_string())
+        .attr(
+            "data-test-is-playing",
+            if row.playing { "true" } else { "false" },
+        )
         .at(row.rect);
     if row.selected {
         node = node.attr("aria-selected", "true");
@@ -8063,7 +8106,7 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
         out.push(
             el(cell("image"), Some(&cell("image-col")), "button")
                 .class("_imageContainer_c364a1f")
-                .test(&format!("image-container-track-{}", row.track_id))
+                .test(format!("image-container-track-{}", row.track_id))
                 .attr("aria-label", "Play")
                 .at(row.image_rect),
         );
@@ -8195,10 +8238,7 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
         el(cell("menu"), Some(&context), "button")
             .class("_button_a3412d0")
             .class("_contextButton_8b81bec")
-            .test(&format!(
-                "tracklist-id-{}-context-menu-button",
-                row.track_id
-            ))
+            .test(format!("tracklist-id-{}-context-menu-button", row.track_id))
             .attr("aria-label", "Show options")
             .attr("title", "Show options")
             .attr("data-type", "contextmenu-open")
@@ -8224,9 +8264,9 @@ fn artist_track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &Tra
                 "_gray_c82f8e6"
             })
             .class("_favoriteButton_4a8bf40")
-            .test(&format!("tracklist-save-item-{}", row.track_id))
+            .test(format!("tracklist-save-item-{}", row.track_id))
             .attr("role", "switch")
-            .attr("aria-checked", saved.to_string())
+            .attr("aria-checked", if saved { "true" } else { "false" })
             .attr(
                 "aria-label",
                 if saved {
@@ -8689,7 +8729,7 @@ fn collection_submenu(out: &mut Vec<HostNode>, side: &Sidebar) {
         let key = sidebar_item(&item.test);
         let mut link = el(key.clone(), Some(COLLECTION_SUBMENU), "a")
             .class("_submenuItem_3d0e609")
-            .test(&item.test)
+            .test(item.test.clone())
             .attr("role", "menuitem")
             .attr("href", item.href.clone())
             .at(item.rect);
@@ -8756,7 +8796,7 @@ fn collection_section(out: &mut Vec<HostNode>, section: &CollectionSection, coll
         // TIDAL's class list exactly, which themes name whole.
         let mut node = el(key.clone(), Some(COLLECTION_SECTION), "a")
             .class("_navigationItem_4e9deae")
-            .test(&row.test)
+            .test(row.test.clone())
             .at(row.rect);
         if row.selected {
             node = node.class("_selected_29027d1").attr("aria-current", "page");
@@ -9079,7 +9119,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .test("play-controls")
             .at(transport),
     );
-    let button = |key: &str, test: &str, label: &str, rect| {
+    let button = |key: &str, test: &'static str, label: &'static str, rect| {
         el(key, Some(CONTROLS), "button")
             .test(test)
             .attr("aria-label", label)
@@ -9089,7 +9129,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     // TIDAL 2.46.0's previous, play or pause and next carry their words as
     // a title too; shuffle and repeat are switches (`role=switch`,
     // `aria-checked`, captured).
-    let titled = |node: HostNode, label: &str| node.attr("title", label);
+    let titled = |node: HostNode, label: &'static str| node.attr("title", label);
     out.push(
         button(SHUFFLE, "shuffle", "Shuffle", square(p.rect(P::Shuffle)))
             .modules(&["shuffleButton"])
@@ -9440,9 +9480,12 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
         out.push(
             el(QUALITY_BADGE, Some(QUALITY), "a")
                 .modules(classes)
-                .test(&test)
-                .attr("data-test-media-state-indicator-streaming-quality", q)
-                .attr("data-test-quality-badge-streaming-quality", q)
+                .test(test)
+                .attr(
+                    "data-test-media-state-indicator-streaming-quality",
+                    q.to_string(),
+                )
+                .attr("data-test-quality-badge-streaming-quality", q.to_string())
                 .at(pill_rect),
         );
         for (key, module) in [
@@ -9618,7 +9661,7 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
         "_small_1d16h_3",
     ];
     let market = |node: HostNode, icon: bool| {
-        let node = MARKET.iter().fold(node, |n, c| n.class(c));
+        let node = MARKET.iter().fold(node, |n, c| n.class(*c));
         if icon {
             node.class("_iconOnly_1d16h_1")
         } else {
@@ -9639,8 +9682,8 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
         let key = keys::now_playing_tab(tab.name);
         let mut button = market(el(key.clone(), Some(NP_CONTENT_BUTTONS), "button"), false)
             .class("_toggleButton_934359e")
-            .test(&format!("toggle-{}", tab.name))
-            .attr("aria-pressed", tab.pressed.to_string())
+            .test(format!("toggle-{}", tab.name))
+            .attr("aria-pressed", if tab.pressed { "true" } else { "false" })
             .at(tab.rect);
         if tab.pressed {
             button = button.class("_toggleButtonActive_b595428");
@@ -10273,7 +10316,7 @@ pub fn context_menu(out: &mut Vec<HostNode>, menu: &ContextMenu) {
                 .attr("data-track--playlist-uuid", uuid.clone())
                 .attr("data-tracktype--playlist-uuid", "string"),
             None if item.action.is_empty() => link,
-            None => link.test(&item.action),
+            None => link.test(item.action.clone()),
         };
         if item.disabled {
             link = link.modules(&["disabled"]);

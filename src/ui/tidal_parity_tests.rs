@@ -1569,7 +1569,7 @@ fn m4_player_bar_and_now_playing_anchor_rects_and_title_span_classes() {
             .attrs
             .iter()
             .find(|(a, _)| a == "class")
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.as_ref())
             .unwrap_or("")
     };
 
@@ -1687,7 +1687,7 @@ fn m4_artist_home_byline_thumb_and_bpm_key_anchor_rects() {
             .attrs
             .iter()
             .find(|(a, _)| a == "class")
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.as_ref())
             .unwrap_or("")
     };
 

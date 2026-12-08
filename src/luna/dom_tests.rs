@@ -171,6 +171,7 @@ lib.observe(unloads, "._utilityButtons_4d7aaf9", (el) => {
         .find(|(k, _)| k == "class")
         .unwrap()
         .1
+        .to_mut()
         .push_str(" is-fullscreen");
     let title = keys::TITLE_SPAN;
     node(&mut t, title).text = Some("Song Changed".into());
@@ -1020,7 +1021,12 @@ const id = setInterval(look, 30);
 unloads.add(() => clearInterval(id));
 "##,
     );
-    fn shell(t: &mut HostTree) -> &mut Vec<(std::borrow::Cow<'static, str>, String)> {
+    fn shell(
+        t: &mut HostTree,
+    ) -> &mut Vec<(
+        std::borrow::Cow<'static, str>,
+        std::borrow::Cow<'static, str>,
+    )> {
         &mut node(t, keys::SHELL).attrs
     }
     let t0 = tree();
@@ -1062,6 +1068,7 @@ unloads.add(() => clearInterval(id));
         .find(|(k, _)| k == "class")
         .unwrap()
         .1
+        .to_mut()
         .push_str(" is-fullscreen");
     luna.sync_dom(t2.clone());
     let s = state(&|s| s["recs"].as_array().is_some_and(|r| r.len() == 2));
@@ -3436,7 +3443,7 @@ R.done = true;
 fn with_progress(t: &mut HostTree, style: &str) {
     let bar = node(t, keys::PROGRESS_BAR);
     bar.attrs.retain(|(k, _)| k != "style");
-    bar.attrs.push(("style".into(), style.into()));
+    bar.attrs.push(("style".into(), style.to_string().into()));
 }
 
 /// TIDAL's progress bar sets `--progress` every second. While no rule reads
@@ -3747,14 +3754,15 @@ unloads.add(() => clearInterval(id));
         let bar = node(t, keys::FOOTER);
         for (k, v) in bar.attrs.iter_mut() {
             if k == "class" {
-                *v = v
+                let mut next = v
                     .split_whitespace()
                     .filter(|c| *c != "lit")
                     .collect::<Vec<_>>()
                     .join(" ");
                 if lit {
-                    v.push_str(" lit");
+                    next.push_str(" lit");
                 }
+                *v = next.into();
             }
         }
     };
@@ -3784,7 +3792,7 @@ unloads.add(() => clearInterval(id));
         bar.attrs.retain(|(k, _)| k != "style");
         bar.attrs.push((
             "style".into(),
-            format!("--fill: rgb({}, {}, {})", fill[0], fill[1], fill[2]),
+            format!("--fill: rgb({}, {}, {})", fill[0], fill[1], fill[2]).into(),
         ));
         luna.sync_dom(t.clone());
         step("an inline custom property a rule reads", &t, fill);
@@ -6296,7 +6304,7 @@ const wait = setInterval(() => {
         key: key.into(),
         parent: Some(parent.into()),
         tag: tag.into(),
-        attrs: vec![("data-test".into(), test.into())],
+        attrs: vec![("data-test".into(), test.to_string().into())],
         text: None,
         rect: None,
         value: None,

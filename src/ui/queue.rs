@@ -82,8 +82,9 @@ fn save_button_response(
     locale: Locale,
 ) -> Option<egui::Response> {
     offer.then(|| {
-        theme::icon_button(
+        queue_header_icon_button(
             ui,
+            crate::luna::dom_anchors::keys::QUEUE_SAVE,
             Icon::ListPlus,
             18.0,
             palette.secondary,
@@ -91,6 +92,70 @@ fn save_button_response(
             &gettext(locale, "Save as a playlist"),
         )
     })
+}
+
+/// Queue header icon button (`QUEUE_SAVE` / `QUEUE_CLOSE`): paints a theme's
+/// circular button fill/border on top of the queue panel's own background and
+/// tints the icon with the button's themed text colour when set.
+fn queue_header_icon_button(
+    ui: &mut egui::Ui,
+    key: &str,
+    icon: Icon,
+    size: f32,
+    default_color: egui::Color32,
+    default_hover: egui::Color32,
+    tooltip: &str,
+) -> egui::Response {
+    if !super::plugin_dom::on() {
+        return theme::icon_button(ui, icon, size, default_color, default_hover, tooltip);
+    }
+    let look = super::plugin_dom::anchor_look(key);
+    let themed_box = look.as_ref().is_some_and(|l| l.paints_box());
+    let edge = if themed_box {
+        (size + theme::ICON_BUTTON_PAD).max(32.0)
+    } else {
+        size + theme::ICON_BUTTON_PAD
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(edge), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+    });
+    if ui.is_rect_visible(rect) {
+        if themed_box {
+            super::plugin_dom::paint_themed_box(ui, key, rect, egui::CornerRadius::same(127));
+        }
+        let btn_ink = look
+            .as_ref()
+            .map(|l| super::plugin_dom::look_text(key, Some(l), default_color))
+            .unwrap_or(default_color);
+        let icon_key = format!("{key}:icon");
+        let ink = super::plugin_dom::anchor_look(&icon_key)
+            .as_ref()
+            .map(|l| super::plugin_dom::look_text(&icon_key, Some(l), btn_ink))
+            .unwrap_or(btn_ink);
+        let hover = if ink != default_color {
+            ink
+        } else {
+            default_hover
+        };
+        let tint = crate::motion::color(
+            ui.ctx(),
+            response.id.with("tint"),
+            response.hovered() || response.has_focus(),
+            ink,
+            hover,
+            crate::motion::tidal::ICON,
+        );
+        let scale =
+            crate::motion::press_scale(ui.ctx(), &response, 1.0, crate::motion::tidal::PRESS_SCALE);
+        theme::paint_icon(ui, icon, rect, size * scale, tint);
+    }
+    theme::focus_ring(ui, &response);
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
 }
 
 /// Clears manual rows from the active local queue.
@@ -916,8 +981,9 @@ fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
             }
         },
         |ui| {
-            let close_button = theme::icon_button(
+            let close_button = queue_header_icon_button(
                 ui,
+                crate::luna::dom_anchors::keys::QUEUE_CLOSE,
                 Icon::X,
                 16.0,
                 palette.secondary,
@@ -2342,5 +2408,60 @@ mod beside_page_tests {
         // never less.
         let tiny = Rect::from_min_max(pos2(240.0, 60.0), pos2(500.0, 600.0));
         assert_eq!(page_reserve(true, tiny, 158.0), tiny.width());
+    }
+
+    #[test]
+    fn queue_header_icon_button_paints_circular_themed_fill_on_top() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        use crate::luna::dom_anchors::keys;
+        use crate::theme::Icon;
+        use egui::{Color32, CornerRadius, Shape};
+
+        let blue = Color32::from_rgb(137, 180, 250);
+        let mut o = DomOverlay {
+            version: 210,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            keys::QUEUE_CLOSE.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(137, 180, 250)".into()),
+                    color: Some("rgb(17, 17, 27)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        super::super::plugin_dom::test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = super::queue_header_icon_button(
+                ui,
+                keys::QUEUE_CLOSE,
+                Icon::X,
+                16.0,
+                Color32::LIGHT_GRAY,
+                Color32::WHITE,
+                "Close",
+            );
+        });
+        out.textures_delta.clear();
+        super::super::plugin_dom::test_overlay(None);
+
+        let mut circular_blue = false;
+        for clipped in &out.shapes {
+            if let Shape::Rect(r) = &clipped.shape
+                && r.fill == blue
+                && r.corner_radius == CornerRadius::same(127)
+            {
+                circular_blue = true;
+            }
+        }
+        assert!(
+            circular_blue,
+            "themed queue header button must paint its circular fill natively on top of the panel"
+        );
     }
 }

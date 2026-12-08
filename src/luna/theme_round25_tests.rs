@@ -1258,7 +1258,7 @@ fn the_pages_box_is_tidals_docked_player_box() {
         .attrs
         .iter()
         .find(|(k, _)| k == "class")
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v.as_ref())
         .unwrap_or_default();
     assert!(class.contains("_hasDockedPlayer_b3ed021"), "{class}");
     assert!(class.contains("_nowPlayingVisible_"), "{class}");

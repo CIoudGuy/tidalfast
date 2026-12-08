@@ -597,13 +597,15 @@ pub fn mesh(
         a.1.lerp_to_gamma(b.1, ((t - a.0) / span).clamp(0.0, 1.0))
     };
     // Band edges: the box's own extent and every stop inside it, iterated
-    // without allocating a temporary `Vec<f32>`.
+    // without allocating a temporary `Vec<f32>` or per-band clip buffers.
     let mut mesh = egui::Mesh::default();
+    let mut scratch = Vec::with_capacity(outline.len() + 4);
+    let mut poly = Vec::with_capacity(outline.len() + 4);
     let mut emit_band = |a: f32, b: f32| {
         if b - a < 1e-6 {
             return;
         }
-        let poly = super::plugin_dom::clip_band(outline, along, a, b);
+        super::plugin_dom::clip_band_into(outline, along, a, b, &mut scratch, &mut poly);
         if poly.len() < 3 {
             return;
         }

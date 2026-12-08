@@ -45,9 +45,10 @@ pub struct HostNode {
     /// for most frames.
     pub tag: Cow<'static, str>,
     /// Attributes, including `class`, `id`, `data-test`, `aria-*`,
-    /// `data-track-id` and the like.
+    /// `data-track-id` and the like. Static literals borrow instead of
+    /// allocating on every frame tree build.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attrs: Vec<(Cow<'static, str>, String)>,
+    pub attrs: Vec<(Cow<'static, str>, Cow<'static, str>)>,
     /// Text content of this element itself (children are separate nodes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -294,6 +295,12 @@ pub struct Style {
     /// SVG paint (`fill`), inherited: TIDAL's sprite icons take it
     /// (LuckyLP's 60 % white shuffle).
     pub fill: Option<String>,
+    /// SVG stroke properties, inherited: CSS-styled line-icon SVGs
+    /// (`stroke: currentColor; stroke-width: 1.8; stroke-linecap: round`).
+    pub stroke: Option<String>,
+    pub stroke_width: Option<String>,
+    pub stroke_linecap: Option<String>,
+    pub stroke_linejoin: Option<String>,
     pub white_space: Option<String>,
     pub flex: Option<String>,
     /// `wrap` lets a flex row's items run onto more lines
@@ -317,6 +324,8 @@ pub struct Style {
     /// `display: grid` columns (AltPlay's library table): lengths, `fr`
     /// shares, `minmax()`, `repeat()`.
     pub grid_template_columns: Option<String>,
+    /// `display: grid` explicit row tracks (`64px 1fr 0px 120px 72px`).
+    pub grid_template_rows: Option<String>,
     /// Running CSS animations, normalised by the runtime: per animation
     /// `name duration_s delay_s count direction timing state fill`, comma
     /// separated (`count` is `infinite` or a number, `fill` is `none`,
@@ -545,6 +554,12 @@ pub struct DomOverlay {
     /// from the theme stay (see [`DomOverlay::same_theme`]).
     #[serde(skip_serializing_if = "is_zero")]
     pub theme_version: u64,
+    /// Changes only when root theme globals change (`vars`, `page`,
+    /// `wimp_fill`, `keyframes`). When only `hosts` entries enter, leave, or
+    /// change (e.g. virtualized track rows scrolling), the UI can keep
+    /// cached looks for unchanged hosts instead of rebuilding every cache.
+    #[serde(skip)]
+    pub root_theme_version: u64,
     /// CSS custom properties set on `:root`, `html`, `body` or `#wimp`
     /// (`--wave-color-solid-accent-fill` -> `#ff0000`).
     pub vars: BTreeMap<String, String>,
@@ -674,20 +689,26 @@ impl Style {
             flex_wrap,
             order,
             grid_template_columns,
+            grid_template_rows,
         )
     }
 }
 
 impl DomOverlay {
+    /// Whether `new` keeps the same root theme globals (variables, page style,
+    /// `#wimp` fill, and keyframes), even if individual `hosts` entries changed.
+    pub fn same_root_theme(&self, new: &DomOverlay) -> bool {
+        self.vars == new.vars
+            && self.page == new.page
+            && self.wimp_fill == new.wimp_fill
+            && self.keyframes == new.keyframes
+    }
+
     /// Whether `new` gives the app's elements the same look as this overlay:
     /// the same anchor overrides, variables, page style and keyframes (a
     /// plugin's own elements may differ).
     pub fn same_theme(&self, new: &DomOverlay) -> bool {
-        self.hosts == new.hosts
-            && self.vars == new.vars
-            && self.page == new.page
-            && self.wimp_fill == new.wimp_fill
-            && self.keyframes == new.keyframes
+        self.same_root_theme(new) && self.hosts == new.hosts
     }
 
     /// Whether `new` can lay the app's elements out differently from this

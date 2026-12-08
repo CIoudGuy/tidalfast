@@ -85,7 +85,7 @@ fn names(node: &HostNode) -> Vec<String> {
         node.attrs
             .iter()
             .find(|(k, _)| k == n)
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.as_ref())
     };
     let tag = node.tag.as_ref();
     let mut out = Vec::new();

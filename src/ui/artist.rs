@@ -50,393 +50,436 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
             let used = artist_bio(app, ui, id, &page);
             artist_actions(app, ui, artist, used);
 
-            // Top Tracks: TIDAL's 19-point heading with View all at the right,
-            // 16 above the table.
-            let more = match &page.top_tracks {
-                Loadable::Loaded(tracks) => tracks.len() > 5,
-                _ => false,
-            };
-            let (heading, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
-            // TIDAL's heading and View all are elements: a plugin's words on
-            // them are drawn.
-            let title = gettext(locale, "Top Tracks");
-            let title_color =
-                super::plugin_dom::subheadline_color(super::plugin_dom::market_text(&palette));
-            let title_galley = super::plugin_dom::subheadline_galley(
-                ui,
-                super::plugin_dom::text(keys::PAGE_SECTION_TITLE, &title).into_owned(),
-                super::plugin_dom::subheadline_font(19.0),
-                title_color,
-            );
-            let title_box = egui::Align2::LEFT_CENTER.anchor_size(
-                pos2(heading.left(), heading.center().y),
-                title_galley.size(),
-            );
-            ui.painter()
-                .galley(title_box.min, title_galley, title_color);
-            let mut view_all_rect = None;
-            let all_label = gettext(locale, "View all");
-            if more {
-                let label = super::plugin_dom::text(keys::PAGE_SECTION_ALL_TEXT, &all_label);
-                let look = super::plugin_dom::anchor_look(keys::PAGE_SECTION_ALL);
-                let boxed = look.as_deref().is_some_and(|l| l.paints_box());
-                let pad = look
-                    .as_deref()
-                    .and_then(|l| l.pad())
-                    .unwrap_or([0.0; 4])
-                    .map(|p| p.clamp(0.0, 24.0));
-                let galley = ui.painter().layout_no_wrap(
-                    label.to_string(),
-                    theme::semibold(14.0),
-                    egui::Color32::PLACEHOLDER,
-                );
-                let width = galley.size().x + pad[1] + pad[3];
-                let height = (galley.size().y + pad[0] + pad[2]).max(22.0);
-                let rect = Rect::from_min_size(
-                    pos2(heading.right() - width, heading.center().y - height / 2.0),
-                    vec2(width, height),
-                );
-                view_all_rect = Some(rect);
-                let response = ui.interact(rect, ui.id().with("top-tracks-all"), Sense::click());
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref())
-                });
-                if boxed && let Some(look) = look.as_deref() {
-                    super::plugin_dom::paint_look(
-                        ui,
-                        keys::PAGE_SECTION_ALL,
-                        look,
-                        rect,
-                        egui::CornerRadius::ZERO,
+            // Apply `._moduleContainer_c7ad3d9` padding natively when themed so
+            // full-width children (`View all`, track rows) shrink cleanly inside
+            // the card instead of being pushed past the right edge.
+            let modules_pad = super::plugin_dom::anchor_look(keys::ARTIST_MODULES)
+                .and_then(|l| l.pad())
+                .unwrap_or([0.0; 4])
+                .map(|p| p.clamp(0.0, 64.0));
+            let modules_frame = egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    top: modules_pad[0].round() as i8,
+                    right: modules_pad[1].round() as i8,
+                    bottom: modules_pad[2].round() as i8,
+                    left: modules_pad[3].round() as i8,
+                })
+                .show(ui, |ui| {
+                    // Top Tracks: TIDAL's 19-point heading with View all at the right,
+                    // 16 above the table.
+                    let more = match &page.top_tracks {
+                        Loadable::Loaded(tracks) => tracks.len() > 5,
+                        _ => false,
+                    };
+                    let (heading, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 26.0),
+                        Sense::hover(),
                     );
-                }
-                let themed_rest =
-                    super::plugin_dom::color(keys::PAGE_SECTION_ALL_TEXT).or_else(|| {
-                        look.as_deref().filter(|l| l.words().is_some()).map(|l| {
-                            super::plugin_dom::look_text(
-                                keys::PAGE_SECTION_ALL,
-                                Some(l),
-                                palette.secondary,
+                    // TIDAL's heading and View all are elements: a plugin's words on
+                    // them are drawn.
+                    let title = gettext(locale, "Top Tracks");
+                    let title_color = super::plugin_dom::subheadline_color(
+                        super::plugin_dom::market_text(&palette),
+                    );
+                    let title_galley = super::plugin_dom::subheadline_galley(
+                        ui,
+                        super::plugin_dom::text(keys::PAGE_SECTION_TITLE, &title).into_owned(),
+                        super::plugin_dom::subheadline_font(19.0),
+                        title_color,
+                    );
+                    let title_box = egui::Align2::LEFT_CENTER.anchor_size(
+                        pos2(heading.left(), heading.center().y),
+                        title_galley.size(),
+                    );
+                    ui.painter()
+                        .galley(title_box.min, title_galley, title_color);
+                    let mut view_all_rect = None;
+                    let all_label = gettext(locale, "View all");
+                    if more {
+                        let label =
+                            super::plugin_dom::text(keys::PAGE_SECTION_ALL_TEXT, &all_label);
+                        let look = super::plugin_dom::anchor_look(keys::PAGE_SECTION_ALL);
+                        let boxed = look.as_deref().is_some_and(|l| l.paints_box());
+                        let pad = look
+                            .as_deref()
+                            .and_then(|l| l.pad())
+                            .unwrap_or([0.0; 4])
+                            .map(|p| p.clamp(0.0, 24.0));
+                        let galley = ui.painter().layout_no_wrap(
+                            label.to_string(),
+                            theme::semibold(14.0),
+                            egui::Color32::PLACEHOLDER,
+                        );
+                        let width = galley.size().x + pad[1] + pad[3];
+                        let height = (galley.size().y + pad[0] + pad[2]).max(22.0);
+                        let rect = Rect::from_min_size(
+                            pos2(heading.right() - width, heading.center().y - height / 2.0),
+                            vec2(width, height),
+                        );
+                        view_all_rect = Some(rect);
+                        let response =
+                            ui.interact(rect, ui.id().with("top-tracks-all"), Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                label.as_ref(),
                             )
-                        })
-                    });
-                let rest = themed_rest.unwrap_or(palette.secondary);
-                let hover = themed_rest.unwrap_or(palette.text);
-                // TIDAL's View all: `color .3s`.
-                let color = crate::motion::color(
-                    ui.ctx(),
-                    response.id.with("tint"),
-                    response.hovered(),
-                    rest,
-                    hover,
-                    crate::motion::Transition::new(0.3, crate::motion::ease::EASE),
-                );
-                ui.painter().galley(
-                    pos2(
-                        rect.left() + pad[3],
-                        rect.center().y - galley.size().y / 2.0,
-                    ),
-                    galley,
-                    color,
-                );
-                if response.clicked() {
-                    app.actions
-                        .push(Action::Open(Page::ArtistTopTracks(id.to_string())));
-                }
-            }
-            // The title's box is its words', as TIDAL's h2 (the line's
-            // height).
-            let title_rect = egui::Rect::from_x_y_ranges(title_box.x_range(), heading.y_range());
-            super::plugin_dom::section_heading(
-                heading,
-                &title,
-                title_rect,
-                view_all_rect.map(|r| (all_label.as_ref(), r)),
-            );
-            ui.add_space(16.0);
-            match &page.top_tracks {
-                Loadable::Loaded(tracks) if !tracks.is_empty() => {
-                    // A song played from here plays the artist from that
-                    // song, as the Play button does: all of their songs,
-                    // under the artist's name. Not just these 20, after
-                    // which autoplay took over with no name to show. The
-                    // rows are kept between passes, not copied each one.
-                    let rows = super::home::list_rows(
-                        ui,
-                        egui::Id::new(("artist-top-tracks", id)),
-                        tracks,
-                    );
-                    let context = RowContext::Context {
-                        uri: artist.uri.clone(),
-                        editable_playlist: None,
-                    };
-                    let items = rows.items;
-                    let limit = 5;
-                    // TIDAL's BPM and KEY columns show where it has analysed the tracks.
-                    let dj = tracks.iter().any(|track| track.audio_analysis.is_some());
-                    let render_top = |ui: &mut egui::Ui, app: &mut App| {
-                        // TIDAL's Top Tracks rows are 54 high.
-                        widgets::with_row_height(ui, 54.0, |ui| {
-                            for (index, item) in items.iter().take(limit).enumerate() {
-                                widgets::track_row(
-                                    ui,
-                                    app,
-                                    TrackRow {
-                                        index,
-                                        number: Some(index + 1),
-                                        item,
-                                        context: &context,
-                                        show_cover: true,
-                                        numbered: false,
-                                        show_album: true,
-                                        added_at: None,
-                                        show_added: false,
-                                        added_by: None,
-                                        show_added_by: false,
-                                        compact: false,
-                                        shift: 0.0,
-                                        picked: false,
-                                        picked_songs: &[],
-                                    },
-                                );
-                            }
                         });
-                    };
-                    let draw_table = |ui: &mut egui::Ui, app: &mut App| {
-                        // TIDAL's Top Tracks have no # column; the cover plays.
-                        widgets::table_header(
+                        if boxed && let Some(look) = look.as_deref() {
+                            super::plugin_dom::paint_look(
+                                ui,
+                                keys::PAGE_SECTION_ALL,
+                                look,
+                                rect,
+                                egui::CornerRadius::ZERO,
+                            );
+                        }
+                        let themed_rest = super::plugin_dom::color(keys::PAGE_SECTION_ALL_TEXT)
+                            .or_else(|| {
+                                look.as_deref().filter(|l| l.words().is_some()).map(|l| {
+                                    super::plugin_dom::look_text(
+                                        keys::PAGE_SECTION_ALL,
+                                        Some(l),
+                                        palette.secondary,
+                                    )
+                                })
+                            });
+                        let rest = themed_rest.unwrap_or(palette.secondary);
+                        let hover = themed_rest.unwrap_or(palette.text);
+                        // TIDAL's View all: `color .3s`.
+                        let color = crate::motion::color(
+                            ui.ctx(),
+                            response.id.with("tint"),
+                            response.hovered(),
+                            rest,
+                            hover,
+                            crate::motion::Transition::new(0.3, crate::motion::ease::EASE),
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                rect.left() + pad[3],
+                                rect.center().y - galley.size().y / 2.0,
+                            ),
+                            galley,
+                            color,
+                        );
+                        if response.clicked() {
+                            app.actions
+                                .push(Action::Open(Page::ArtistTopTracks(id.to_string())));
+                        }
+                    }
+                    // The title's box is its words', as TIDAL's h2 (the line's
+                    // height).
+                    let title_rect =
+                        egui::Rect::from_x_y_ranges(title_box.x_range(), heading.y_range());
+                    super::plugin_dom::section_heading(
+                        heading,
+                        &title,
+                        title_rect,
+                        view_all_rect.map(|r| (all_label.as_ref(), r)),
+                    );
+                    ui.add_space(16.0);
+                    match &page.top_tracks {
+                        Loadable::Loaded(tracks) if !tracks.is_empty() => {
+                            // A song played from here plays the artist from that
+                            // song, as the Play button does: all of their songs,
+                            // under the artist's name. Not just these 20, after
+                            // which autoplay took over with no name to show. The
+                            // rows are kept between passes, not copied each one.
+                            let rows = super::home::list_rows(
+                                ui,
+                                egui::Id::new(("artist-top-tracks", id)),
+                                tracks,
+                            );
+                            let context = RowContext::Context {
+                                uri: artist.uri.clone(),
+                                editable_playlist: None,
+                            };
+                            let items = rows.items;
+                            let limit = 5;
+                            // TIDAL's BPM and KEY columns show where it has analysed the tracks.
+                            let dj = tracks.iter().any(|track| track.audio_analysis.is_some());
+                            let render_top = |ui: &mut egui::Ui, app: &mut App| {
+                                // TIDAL's Top Tracks rows are 54 high.
+                                widgets::with_row_height(ui, 54.0, |ui| {
+                                    for (index, item) in items.iter().take(limit).enumerate() {
+                                        widgets::track_row(
+                                            ui,
+                                            app,
+                                            TrackRow {
+                                                index,
+                                                number: Some(index + 1),
+                                                item,
+                                                context: &context,
+                                                show_cover: true,
+                                                numbered: false,
+                                                show_album: true,
+                                                added_at: None,
+                                                show_added: false,
+                                                added_by: None,
+                                                show_added_by: false,
+                                                compact: false,
+                                                shift: 0.0,
+                                                picked: false,
+                                                picked_songs: &[],
+                                            },
+                                        );
+                                    }
+                                });
+                            };
+                            let draw_table = |ui: &mut egui::Ui, app: &mut App| {
+                                // TIDAL's Top Tracks have no # column; the cover plays.
+                                widgets::table_header(
+                                    ui,
+                                    &palette,
+                                    locale,
+                                    true,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    None,
+                                    Some(super::plugin_dom::list_id(&context)),
+                                );
+                                if !app.network_reachable {
+                                    ui.add_enabled_ui(false, |ui| {
+                                        ui.multiply_opacity(0.55);
+                                        render_top(ui, app);
+                                    });
+                                } else {
+                                    render_top(ui, app);
+                                }
+                            };
+                            widgets::with_top_tracks_columns(|| {
+                                if dj {
+                                    widgets::with_dj_columns(|| draw_table(ui, app));
+                                } else {
+                                    draw_table(ui, app);
+                                }
+                            });
+                        }
+                        Loadable::Loaded(_) => {
+                            theme::subtle(
+                                ui,
+                                &palette,
+                                &gettext(locale, "No popular tracks to show."),
+                            );
+                        }
+                        Loadable::Loading | Loadable::NotLoaded => {
+                            skeleton::track_rows(ui, &palette, 5, 54.0, skeleton::Columns::MIX);
+                        }
+                        Loadable::Failed(error) => {
+                            let error = error.clone();
+                            widgets::error_row(ui, app, &error, None);
+                        }
+                    }
+                    ui.add_space(40.0);
+
+                    // Discography: TIDAL's separate shelves.
+                    discography(app, ui, id, &page);
+                    ui.add_space(20.0);
+
+                    // Playlists: TIDAL's editorial playlists featuring the artist.
+                    let playlists: Vec<crate::api::models::Playlist> = page
+                        .modules
+                        .get()
+                        .map(|modules| modules.playlists.clone())
+                        .unwrap_or_default();
+                    if !playlists.is_empty() {
+                        let title = gettext(locale, "Playlists");
+                        let view_all = gettext(locale, "View all");
+                        let overflows = playlists.len()
+                            > widgets::CardSizing::FEED.columns(ui.available_width());
+                        super::plugin_dom::shelf_module("ARTIST_PLAYLIST");
+                        let opened = widgets::shelf_more(
                             ui,
                             &palette,
-                            locale,
-                            true,
-                            false,
-                            false,
-                            true,
-                            false,
-                            None,
-                            Some(super::plugin_dom::list_id(&context)),
-                        );
-                        if !app.network_reachable {
-                            ui.add_enabled_ui(false, |ui| {
-                                ui.multiply_opacity(0.55);
-                                render_top(ui, app);
-                            });
-                        } else {
-                            render_top(ui, app);
-                        }
-                    };
-                    widgets::with_top_tracks_columns(|| {
-                        if dj {
-                            widgets::with_dj_columns(|| draw_table(ui, app));
-                        } else {
-                            draw_table(ui, app);
-                        }
-                    });
-                }
-                Loadable::Loaded(_) => {
-                    theme::subtle(ui, &palette, &gettext(locale, "No popular tracks to show."));
-                }
-                Loadable::Loading | Loadable::NotLoaded => {
-                    skeleton::track_rows(ui, &palette, 5, 54.0, skeleton::Columns::MIX);
-                }
-                Loadable::Failed(error) => {
-                    let error = error.clone();
-                    widgets::error_row(ui, app, &error, None);
-                }
-            }
-            ui.add_space(40.0);
-
-            // Discography: TIDAL's separate shelves.
-            discography(app, ui, id, &page);
-            ui.add_space(20.0);
-
-            // Playlists: TIDAL's editorial playlists featuring the artist.
-            let playlists: Vec<crate::api::models::Playlist> = page
-                .modules
-                .get()
-                .map(|modules| modules.playlists.clone())
-                .unwrap_or_default();
-            if !playlists.is_empty() {
-                let title = gettext(locale, "Playlists");
-                let view_all = gettext(locale, "View all");
-                let overflows =
-                    playlists.len() > widgets::CardSizing::FEED.columns(ui.available_width());
-                super::plugin_dom::shelf_module("ARTIST_PLAYLIST");
-                let opened = widgets::shelf_more(
-                    ui,
-                    &palette,
-                    &format!("artist-playlists-{id}"),
-                    &title,
-                    overflows.then_some(view_all.as_ref()),
-                    |ui| {
-                        for playlist in &playlists {
-                            playlist_card(app, ui, playlist);
-                        }
-                    },
-                );
-                if opened {
-                    app.actions.push(Action::Open(Page::ArtistSection(
-                        id.to_string(),
-                        ArtistSection::Playlists,
-                    )));
-                }
-                ui.add_space(40.0);
-            }
-
-            // Videos.
-            let videos: Vec<crate::api::models::Video> = page.videos.items.clone();
-            if !videos.is_empty() {
-                let title = gettext(locale, "Videos");
-                let view_all = gettext(locale, "View all");
-                let sizing = super::videos::SHELF_SIZING;
-                let overflows = videos.len() > sizing.columns(ui.available_width());
-                super::plugin_dom::shelf_module("ARTIST_VIDEOS");
-                let opened = widgets::shelf_sized(
-                    ui,
-                    &palette,
-                    &format!("artist-videos-{id}"),
-                    &title,
-                    overflows.then_some(view_all.as_ref()),
-                    sizing,
-                    |ui| {
-                        for video in &videos {
-                            super::videos::shelf_card(app, ui, video, &videos, None);
-                        }
-                    },
-                );
-                if opened {
-                    app.actions.push(Action::Open(Page::ArtistSection(
-                        id.to_string(),
-                        ArtistSection::Videos,
-                    )));
-                }
-                ui.add_space(40.0);
-            }
-
-            // Related.
-            if let Loadable::Loaded(related) = &page.related
-                && !related.is_empty()
-            {
-                let title = gettext(locale, "Fans also like");
-                let view_all = gettext(locale, "View all");
-                let overflows =
-                    related.len() > widgets::CardSizing::FEED.columns(ui.available_width());
-                super::plugin_dom::shelf_module("ARTIST_SIMILAR_ARTISTS");
-                let opened = widgets::shelf_more(
-                    ui,
-                    &palette,
-                    "related",
-                    &title,
-                    overflows.then_some(view_all.as_ref()),
-                    |ui| {
-                        for artist in related {
-                            let context_here = app.playing_context_is(artist.uri.as_str());
-                            let playing_here = context_here && app.believed_playing();
-                            let card_art = app.art_px(widgets::CARD_ART);
-                            super::plugin_dom::next_card(CardItem {
-                                kind: CardKind::Artist,
-                                id: artist.id.clone(),
-                                ..CardItem::default()
-                            });
-                            let card = widgets::card(
-                                ui,
-                                app,
-                                pick_image(&artist.images, card_art),
-                                &artist.name,
-                                "",
-                                widgets::CardCover::portrait(playing_here),
-                            );
-                            if card.play {
-                                if context_here {
-                                    app.actions.push(Action::TogglePlay);
-                                } else {
-                                    app.actions.push(Action::PlayContext {
-                                        uri: artist.uri.clone(),
-                                        offset_uri: None,
-                                        offset_index: None,
-                                    });
+                            &format!("artist-playlists-{id}"),
+                            &title,
+                            overflows.then_some(view_all.as_ref()),
+                            |ui| {
+                                for playlist in &playlists {
+                                    playlist_card(app, ui, playlist);
                                 }
-                            }
-                            if card.clicked {
-                                app.actions
-                                    .push(Action::Open(Page::Artist(artist.id.clone())));
-                            }
-                            egui::Popup::context_menu(&card.response)
-                                .id(widgets::menu_id(ui, "related-artist-menu", &artist.uri))
-                                .frame(widgets::menu_frame(&palette))
-                                .show(|ui| widgets::artist_menu(ui, app, artist));
+                            },
+                        );
+                        if opened {
+                            app.actions.push(Action::Open(Page::ArtistSection(
+                                id.to_string(),
+                                ArtistSection::Playlists,
+                            )));
                         }
-                    },
-                );
-                if opened {
-                    app.actions.push(Action::Open(Page::ArtistSection(
-                        id.to_string(),
-                        ArtistSection::Related,
-                    )));
-                }
-            }
-
-            // Credits: the tracks the artist is credited on, with the
-            // BPM and key columns where TIDAL has analysed them.
-            let credits: Vec<crate::api::models::Track> = page
-                .modules
-                .get()
-                .map(|modules| modules.credits.clone())
-                .unwrap_or_default();
-            if !credits.is_empty() {
-                ui.add_space(20.0);
-                let (heading, _) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
-                let color =
-                    super::plugin_dom::subheadline_color(super::plugin_dom::market_text(&palette));
-                let title_galley = super::plugin_dom::subheadline_galley(
-                    ui,
-                    gettext(locale, "Credits").into_owned(),
-                    super::plugin_dom::subheadline_font(19.0),
-                    color,
-                );
-                let title_box = egui::Align2::LEFT_CENTER.anchor_size(
-                    pos2(heading.left(), heading.center().y),
-                    title_galley.size(),
-                );
-                ui.painter().galley(title_box.min, title_galley, color);
-                if credits.len() > 5 {
-                    let label = gettext(locale, "View all");
-                    let galley = ui.painter().layout_no_wrap(
-                        label.to_string(),
-                        theme::semibold(14.0),
-                        palette.secondary,
-                    );
-                    let rect = Rect::from_min_size(
-                        pos2(heading.right() - galley.size().x, heading.center().y - 11.0),
-                        vec2(galley.size().x, 22.0),
-                    );
-                    let response = ui.interact(rect, ui.id().with("credits-all"), Sense::click());
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref())
-                    });
-                    let color = if response.hovered() {
-                        palette.text
-                    } else {
-                        palette.secondary
-                    };
-                    ui.painter().galley(
-                        pos2(rect.left(), heading.center().y - galley.size().y / 2.0),
-                        galley,
-                        color,
-                    );
-                    if response.clicked() {
-                        app.actions.push(Action::Open(Page::ArtistSection(
-                            id.to_string(),
-                            ArtistSection::Credits,
-                        )));
+                        ui.add_space(40.0);
                     }
-                }
-                ui.add_space(16.0);
-                track_table(app, ui, &credits, 5);
-                ui.add_space(40.0);
-            }
+
+                    // Videos.
+                    let videos: Vec<crate::api::models::Video> = page.videos.items.clone();
+                    if !videos.is_empty() {
+                        let title = gettext(locale, "Videos");
+                        let view_all = gettext(locale, "View all");
+                        let sizing = super::videos::SHELF_SIZING;
+                        let overflows = videos.len() > sizing.columns(ui.available_width());
+                        super::plugin_dom::shelf_module("ARTIST_VIDEOS");
+                        let opened = widgets::shelf_sized(
+                            ui,
+                            &palette,
+                            &format!("artist-videos-{id}"),
+                            &title,
+                            overflows.then_some(view_all.as_ref()),
+                            sizing,
+                            |ui| {
+                                for video in &videos {
+                                    super::videos::shelf_card(app, ui, video, &videos, None);
+                                }
+                            },
+                        );
+                        if opened {
+                            app.actions.push(Action::Open(Page::ArtistSection(
+                                id.to_string(),
+                                ArtistSection::Videos,
+                            )));
+                        }
+                        ui.add_space(40.0);
+                    }
+
+                    // Related.
+                    if let Loadable::Loaded(related) = &page.related
+                        && !related.is_empty()
+                    {
+                        let title = gettext(locale, "Fans also like");
+                        let view_all = gettext(locale, "View all");
+                        let overflows =
+                            related.len() > widgets::CardSizing::FEED.columns(ui.available_width());
+                        super::plugin_dom::shelf_module("ARTIST_SIMILAR_ARTISTS");
+                        let opened = widgets::shelf_more(
+                            ui,
+                            &palette,
+                            "related",
+                            &title,
+                            overflows.then_some(view_all.as_ref()),
+                            |ui| {
+                                for artist in related {
+                                    let context_here = app.playing_context_is(artist.uri.as_str());
+                                    let playing_here = context_here && app.believed_playing();
+                                    let card_art = app.art_px(widgets::CARD_ART);
+                                    super::plugin_dom::next_card(CardItem {
+                                        kind: CardKind::Artist,
+                                        id: artist.id.clone(),
+                                        ..CardItem::default()
+                                    });
+                                    let card = widgets::card(
+                                        ui,
+                                        app,
+                                        pick_image(&artist.images, card_art),
+                                        &artist.name,
+                                        "",
+                                        widgets::CardCover::portrait(playing_here),
+                                    );
+                                    if card.play {
+                                        if context_here {
+                                            app.actions.push(Action::TogglePlay);
+                                        } else {
+                                            app.actions.push(Action::PlayContext {
+                                                uri: artist.uri.clone(),
+                                                offset_uri: None,
+                                                offset_index: None,
+                                            });
+                                        }
+                                    }
+                                    if card.clicked {
+                                        app.actions
+                                            .push(Action::Open(Page::Artist(artist.id.clone())));
+                                    }
+                                    egui::Popup::context_menu(&card.response)
+                                        .id(widgets::menu_id(
+                                            ui,
+                                            "related-artist-menu",
+                                            &artist.uri,
+                                        ))
+                                        .frame(widgets::menu_frame(&palette))
+                                        .show(|ui| widgets::artist_menu(ui, app, artist));
+                                }
+                            },
+                        );
+                        if opened {
+                            app.actions.push(Action::Open(Page::ArtistSection(
+                                id.to_string(),
+                                ArtistSection::Related,
+                            )));
+                        }
+                    }
+
+                    // Credits: the tracks the artist is credited on, with the
+                    // BPM and key columns where TIDAL has analysed them.
+                    let credits: Vec<crate::api::models::Track> = page
+                        .modules
+                        .get()
+                        .map(|modules| modules.credits.clone())
+                        .unwrap_or_default();
+                    if !credits.is_empty() {
+                        ui.add_space(20.0);
+                        let (heading, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 26.0),
+                            Sense::hover(),
+                        );
+                        let color = super::plugin_dom::subheadline_color(
+                            super::plugin_dom::market_text(&palette),
+                        );
+                        let title_galley = super::plugin_dom::subheadline_galley(
+                            ui,
+                            gettext(locale, "Credits").into_owned(),
+                            super::plugin_dom::subheadline_font(19.0),
+                            color,
+                        );
+                        let title_box = egui::Align2::LEFT_CENTER.anchor_size(
+                            pos2(heading.left(), heading.center().y),
+                            title_galley.size(),
+                        );
+                        ui.painter().galley(title_box.min, title_galley, color);
+                        if credits.len() > 5 {
+                            let label = gettext(locale, "View all");
+                            let galley = ui.painter().layout_no_wrap(
+                                label.to_string(),
+                                theme::semibold(14.0),
+                                palette.secondary,
+                            );
+                            let rect = Rect::from_min_size(
+                                pos2(heading.right() - galley.size().x, heading.center().y - 11.0),
+                                vec2(galley.size().x, 22.0),
+                            );
+                            let response =
+                                ui.interact(rect, ui.id().with("credits-all"), Sense::click());
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    label.as_ref(),
+                                )
+                            });
+                            let color = if response.hovered() {
+                                palette.text
+                            } else {
+                                palette.secondary
+                            };
+                            ui.painter().galley(
+                                pos2(rect.left(), heading.center().y - galley.size().y / 2.0),
+                                galley,
+                                color,
+                            );
+                            if response.clicked() {
+                                app.actions.push(Action::Open(Page::ArtistSection(
+                                    id.to_string(),
+                                    ArtistSection::Credits,
+                                )));
+                            }
+                        }
+                        ui.add_space(16.0);
+                        track_table(app, ui, &credits, 5);
+                        ui.add_space(40.0);
+                    }
+                });
+            super::plugin_dom::artist_modules_rect(modules_frame.response.rect);
         }
         Loadable::Loading | Loadable::NotLoaded => {
             if let Some(artist) = &preview {
@@ -1328,11 +1371,15 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
     let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(veil));
     layer.set_clip_rect(veil.intersect(ui.clip_rect()));
     let bg_key = crate::luna::dom_anchors::keys::ARTIST_BACKGROUND;
+    let img_key = crate::luna::dom_anchors::keys::ARTIST_BACKDROP;
     let custom_bg = super::plugin_dom::has_paint_layers(bg_key)
-        || (super::plugin_dom::page_see_through()
-            && super::plugin_dom::clears_fill(crate::luna::dom_anchors::keys::MAIN));
+        || super::plugin_dom::clears_fill(bg_key)
+        || super::plugin_dom::clears_fill(img_key)
+        || super::plugin_dom::anchor_look(bg_key)
+            .as_deref()
+            .is_some_and(|l| l.backdrop.is_some());
     let side_filter = custom_bg
-        .then(|| super::plugin_dom::host_filter(crate::luna::dom_anchors::keys::ARTIST_BACKDROP))
+        .then(|| super::plugin_dom::host_filter(img_key))
         .flatten();
     if !custom_bg {
         // Where no copy reaches: #0c0c0c at 40 % into the page colour.
@@ -1414,9 +1461,21 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
 }
 
 /// What the portrait fades into at the foot of the header: the page's own
-/// fill, which a theme may have coloured (Mocha Blue's `#main`).
+/// fill, which a theme may have coloured (Mocha Blue's `#main`), or TIDAL's
+/// `--wave-color-solid-base-fill` (black by default) when `#main` is cleared
+/// over a custom page background without overriding `._profileBackground_`.
 pub(crate) fn portrait_fade(window: egui::Color32) -> egui::Color32 {
-    super::plugin_dom::solid_fill(crate::luna::dom_anchors::keys::MAIN).unwrap_or(window)
+    if let Some(fill) = super::plugin_dom::solid_fill(crate::luna::dom_anchors::keys::MAIN) {
+        return fill;
+    }
+    if super::plugin_dom::page_see_through()
+        && super::plugin_dom::clears_fill(crate::luna::dom_anchors::keys::MAIN)
+    {
+        return super::plugin_dom::root_token("--wave-color-solid-base-fill")
+            .filter(|c| c.a() == 255)
+            .unwrap_or(egui::Color32::BLACK);
+    }
+    window
 }
 
 /// One copy of the portrait in TIDAL's backdrop.
@@ -2971,5 +3030,37 @@ mod tests {
         use crate::i18n::Locale;
         assert_eq!(fans_label(Locale::English, 2), "2 fans");
         assert_eq!(fans_label(Locale::English, 1), "1 fan");
+    }
+
+    #[test]
+    fn portrait_fade_keeps_dark_base_when_main_is_cleared_without_custom_backdrop() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        use crate::luna::dom_anchors::keys;
+        let mut o = DomOverlay {
+            version: 1,
+            page: Style {
+                background_image: Some("linear-gradient(#ffb8e6, #ffe0f4)".into()),
+                ..Style::default()
+            },
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            keys::MAIN.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("transparent".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        crate::ui::plugin_dom::test_overlay(Some(o));
+        let pink = egui::Color32::from_rgb(255, 190, 230);
+        assert_eq!(
+            portrait_fade(pink),
+            egui::Color32::BLACK,
+            "clearing #main over a gradient page without overriding --wave-color-solid-base-fill must fade to black like TIDAL"
+        );
+        crate::ui::plugin_dom::test_overlay(None);
     }
 }

@@ -97,7 +97,7 @@ fn credits_not_circle_play_button_keeps_24px_inline_size() {
         .attrs
         .iter()
         .find(|(k, _)| k == "style")
-        .map(|(_, v)| v.as_str());
+        .map(|(_, v)| v.as_ref());
     assert_eq!(inline, Some("height: 24px; width: 24px;"));
 
     let o = themed(
@@ -164,7 +164,7 @@ fn owned_playlist_hero_cover_is_editable_and_followed_is_not() {
         .attrs
         .iter()
         .find(|(k, _)| k == "class")
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v.as_ref())
         .unwrap_or("");
     assert!(cls.split(' ').any(|c| c == "_editable_28a13bc"), "{cls}");
     assert_eq!(tidal_pseudo::of(hero, false), Some(TidalPseudo::None));
@@ -204,7 +204,7 @@ fn owned_playlist_hero_cover_is_editable_and_followed_is_not() {
         .attrs
         .iter()
         .find(|(k, _)| k == "class")
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v.as_ref())
         .unwrap_or("");
     assert!(!fcls.split(' ').any(|c| c == "_editable_28a13bc"), "{fcls}");
     assert!(

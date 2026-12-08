@@ -6109,7 +6109,7 @@ mod tests {
                 .iter()
                 .find(|n| n.key == keys::QUALITY_BADGE)
                 .and_then(|n| n.attrs.iter().find(|(k, _)| k == "data-test"))
-                .map(|(_, v)| v.clone());
+                .map(|(_, v)| v.to_string());
             let words = sent
                 .nodes
                 .iter()
@@ -6164,7 +6164,7 @@ mod tests {
                 node.attrs
                     .iter()
                     .find(|(k, _)| k == name)
-                    .map(|(_, v)| v.clone())
+                    .map(|(_, v)| v.to_string())
             };
             let words = sent
                 .nodes
@@ -6302,7 +6302,7 @@ mod tests {
                     n.attrs
                         .iter()
                         .find(|(k, _)| k == "class")
-                        .map(|(_, v)| v.clone())
+                        .map(|(_, v)| v.to_string())
                 })
             };
             let drawn: Vec<_> = [
