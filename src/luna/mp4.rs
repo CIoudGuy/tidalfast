@@ -76,11 +76,17 @@ fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A full box (version 0, `flags`) of `kind` around `body`.
-fn full_box(kind: &[u8; 4], flags: u32, body: &[u8]) -> Vec<u8> {
-    let mut b = (flags & 0xFF_FFFF).to_be_bytes().to_vec();
+/// A full box (`version`, `flags`) of `kind` around `body`.
+fn full_box_v(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let head = (u32::from(version) << 24) | (flags & 0xFF_FFFF);
+    let mut b = head.to_be_bytes().to_vec();
     b.extend_from_slice(body);
     boxed(kind, &b)
+}
+
+/// A full box (version 0, `flags`) of `kind` around `body`.
+fn full_box(kind: &[u8; 4], flags: u32, body: &[u8]) -> Vec<u8> {
+    full_box_v(kind, 0, flags, body)
 }
 
 /// Where an `mvhd`, `mdhd` or `tkhd` body keeps its duration, and how wide
@@ -794,6 +800,627 @@ pub fn finalize_dash(path: &Path, tags: Option<&FlacTags>) -> Result<(), String>
     result
 }
 
+/// Largest progressive MP4 accepted for in-memory CMAF fragmentation.
+pub(crate) const MAX_FRAGMENT_INPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Largest number of audio samples accepted in one file (>3 hours at 44.1 kHz).
+const MAX_FRAGMENT_SAMPLES: usize = 500_000;
+
+/// A progressive (or already-fragmented) audio MP4 packaged as CMAF DASH
+/// (`init.mp4` + `seg-N.m4s` media segments), without decoding or re-encoding
+/// the audio samples.
+#[derive(Clone, Debug)]
+pub(crate) struct FragmentedMp4 {
+    pub init: Vec<u8>,
+    pub segments: Vec<Vec<u8>>,
+    pub timescale: u32,
+    pub total_duration: u64,
+    pub segment_durations: Vec<u32>,
+    pub sample_rate: u32,
+    pub codecs: String,
+    pub bandwidth: u32,
+}
+
+impl FragmentedMp4 {
+    /// Total in-memory size of the init and media segments.
+    pub(crate) fn byte_len(&self) -> usize {
+        self.init.len() + self.segments.iter().map(Vec::len).sum::<usize>()
+    }
+
+    /// Renders a static DASH MPD manifest describing `init` and `segments`.
+    pub(crate) fn mpd_xml(
+        &self,
+        init_url: &str,
+        media_template: &str,
+        codecs_override: Option<&str>,
+    ) -> String {
+        let secs = self.total_duration as f64 / f64::from(self.timescale.max(1));
+        let codecs = xml_attr(codecs_override.unwrap_or(&self.codecs));
+        let init_esc = xml_attr(init_url);
+        let media_esc = xml_attr(media_template);
+        let mut timeline = String::new();
+        for (i, (dur, count)) in runs(self.segment_durations.iter().copied())
+            .into_iter()
+            .enumerate()
+        {
+            timeline.push_str("<S ");
+            if i == 0 {
+                timeline.push_str("t=\"0\" ");
+            }
+            timeline.push_str(&format!("d=\"{dur}\""));
+            if count > 1 {
+                timeline.push_str(&format!(" r=\"{}\"", count - 1));
+            }
+            timeline.push_str("/>");
+        }
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT{secs:.3}S\" minBufferTime=\"PT2S\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\">\
+<Period id=\"0\">\
+<AdaptationSet id=\"0\" contentType=\"audio\" mimeType=\"audio/mp4\" segmentAlignment=\"true\">\
+<Representation id=\"0\" codecs=\"{codecs}\" bandwidth=\"{}\" audioSamplingRate=\"{}\">\
+<SegmentTemplate timescale=\"{}\" initialization=\"{init_esc}\" media=\"{media_esc}\" startNumber=\"1\">\
+<SegmentTimeline>{timeline}</SegmentTimeline>\
+</SegmentTemplate>\
+</Representation>\
+</AdaptationSet>\
+</Period>\
+</MPD>",
+            self.bandwidth, self.sample_rate, self.timescale
+        )
+    }
+}
+
+fn xml_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn track_id_of(tkhd: &[u8]) -> Option<u32> {
+    let at = if *tkhd.first()? == 1 { 4 + 16 } else { 4 + 8 };
+    u32_at(tkhd, at)
+}
+
+fn with_timescale_and_duration(
+    kind: &[u8; 4],
+    body: &[u8],
+    scale: u32,
+    duration: u64,
+) -> Option<Vec<u8>> {
+    let v1 = *body.first()? == 1;
+    let scale_at = if v1 { 4 + 16 } else { 4 + 8 };
+    let (dur_at, width) = duration_field(kind, body)?;
+    let mut b = body.to_vec();
+    if b.len() < scale_at + 4 {
+        return None;
+    }
+    b[scale_at..scale_at + 4].copy_from_slice(&scale.to_be_bytes());
+    if width == 4 {
+        b[dur_at..dur_at + 4].copy_from_slice(&u32::try_from(duration).ok()?.to_be_bytes());
+    } else {
+        b[dur_at..dur_at + 8].copy_from_slice(&duration.to_be_bytes());
+    }
+    Some(boxed(kind, &b))
+}
+
+fn is_audio_trak(trak: &[u8]) -> bool {
+    let Some(tboxes) = children(trak) else {
+        return false;
+    };
+    let Some((_, mdia)) = child(&tboxes, b"mdia") else {
+        return false;
+    };
+    let Some(mboxes) = children(mdia) else {
+        return false;
+    };
+    let Some((_, hdlr)) = child(&mboxes, b"hdlr") else {
+        return false;
+    };
+    hdlr.get(8..12) == Some(b"soun")
+}
+
+/// Reads an ISO 14496-1 base descriptor length (up to 4 variable-length bytes).
+fn read_desc_len(buf: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut len = 0usize;
+    for _ in 0..4 {
+        let b = *buf.get(*pos)?;
+        *pos += 1;
+        len = (len << 7) | usize::from(b & 0x7f);
+        if b & 0x80 == 0 {
+            return Some(len);
+        }
+    }
+    Some(len)
+}
+
+/// Extracts `(objectTypeIndication, audioObjectType)` from an `esds` box body.
+fn parse_esds_codec(esds: &[u8]) -> Option<(u8, u8)> {
+    let mut pos = 4; // skip full-box version + flags
+    let mut oti = None;
+    let mut aot = None;
+    while pos < esds.len() {
+        let tag = *esds.get(pos)?;
+        pos += 1;
+        let len = read_desc_len(esds, &mut pos)?;
+        let end = pos.checked_add(len)?.min(esds.len());
+        match tag {
+            0x03 => {
+                // ES_Descriptor: ES_ID(2) + flags(1) + optional fields, then nested descriptors.
+                if pos + 3 > end {
+                    break;
+                }
+                let flags = esds[pos + 2];
+                pos += 3;
+                if flags & 0x80 != 0 {
+                    pos = pos.checked_add(2)?;
+                }
+                if flags & 0x40 != 0 {
+                    let url_len = usize::from(*esds.get(pos)?);
+                    pos = pos.checked_add(1 + url_len)?;
+                }
+                if flags & 0x20 != 0 {
+                    pos = pos.checked_add(2)?;
+                }
+            }
+            0x04 => {
+                // DecoderConfigDescriptor: objectTypeIndication(1) + streamType(1) + bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4)
+                if pos + 13 > end {
+                    break;
+                }
+                oti = Some(esds[pos]);
+                pos += 13;
+            }
+            0x05 => {
+                // DecoderSpecificInfo: AudioSpecificConfig (top 5 bits = audioObjectType)
+                if pos < end {
+                    aot = Some(esds[pos] >> 3);
+                }
+                break;
+            }
+            _ => pos = end,
+        }
+    }
+    Some((oti.unwrap_or(0x40), aot.unwrap_or(2)))
+}
+
+fn parse_stsd_audio(stsd: &[u8], fallback_sr: u32) -> (u32, String) {
+    let Some(entries) = stsd.get(8..).and_then(children) else {
+        return (fallback_sr, "mp4a.40.2".to_string());
+    };
+    let Some((kind, _, body)) = entries.first() else {
+        return (fallback_sr, "mp4a.40.2".to_string());
+    };
+    let sr = u32_at(body, 24)
+        .map(|v| v >> 16)
+        .filter(|&sr| sr > 0)
+        .unwrap_or(fallback_sr);
+    let codec = match kind {
+        b"mp4a" => {
+            let parsed = body
+                .get(28..)
+                .and_then(children)
+                .and_then(|c| child(&c, b"esds").map(|(_, b)| b))
+                .and_then(parse_esds_codec);
+            match parsed {
+                Some((oti, aot)) if aot > 0 => format!("mp4a.{oti:02x}.{aot}"),
+                _ => "mp4a.40.2".to_string(),
+            }
+        }
+        b"fLaC" => "flac".to_string(),
+        b"Opus" => "opus".to_string(),
+        _ => String::from_utf8_lossy(kind).into_owned(),
+    };
+    (sr, codec)
+}
+
+/// Reads `(file_offset, byte_size, duration)` for every sample of a progressive MP4 track.
+fn read_progressive_samples(
+    stbl_boxes: &[Child<'_>],
+    bytes_len: usize,
+) -> Result<Vec<(usize, usize, u32)>, String> {
+    let bad = |msg: &str| format!("MP4: {msg}");
+    let (_, stts) = child(stbl_boxes, b"stts").ok_or_else(|| bad("missing stts"))?;
+    let stts_count = u32_at(stts, 4).ok_or_else(|| bad("bad stts"))? as usize;
+    let mut durations = Vec::new();
+    for i in 0..stts_count {
+        let base = 8 + i * 8;
+        let run = u32_at(stts, base).ok_or_else(|| bad("truncated stts"))? as usize;
+        let delta = u32_at(stts, base + 4).ok_or_else(|| bad("truncated stts"))?;
+        if durations.len().saturating_add(run) > MAX_FRAGMENT_SAMPLES {
+            return Err(bad("too many samples in stts"));
+        }
+        durations.extend(std::iter::repeat_n(delta, run));
+    }
+
+    let (_, stsz) = child(stbl_boxes, b"stsz").ok_or_else(|| bad("missing stsz"))?;
+    let uniform = u32_at(stsz, 4).ok_or_else(|| bad("bad stsz"))?;
+    let sample_count = u32_at(stsz, 8).ok_or_else(|| bad("bad stsz"))? as usize;
+    if sample_count == 0 || sample_count > MAX_FRAGMENT_SAMPLES {
+        return Err(bad("invalid sample count in stsz"));
+    }
+    let mut sizes = Vec::with_capacity(sample_count);
+    if uniform > 0 {
+        sizes.resize(sample_count, uniform);
+    } else {
+        for i in 0..sample_count {
+            sizes.push(u32_at(stsz, 12 + i * 4).ok_or_else(|| bad("truncated stsz"))?);
+        }
+    }
+    if durations.len() != sizes.len() {
+        return Err(bad("stts/stsz sample count mismatch"));
+    }
+
+    let (_, stsc) = child(stbl_boxes, b"stsc").ok_or_else(|| bad("missing stsc"))?;
+    let stsc_count = u32_at(stsc, 4).ok_or_else(|| bad("bad stsc"))? as usize;
+    if stsc_count == 0 {
+        return Err(bad("empty stsc"));
+    }
+    let mut stsc_entries = Vec::with_capacity(stsc_count);
+    let mut prev_first = 0u32;
+    for i in 0..stsc_count {
+        let base = 8 + i * 12;
+        let first_chunk = u32_at(stsc, base).ok_or_else(|| bad("truncated stsc"))?;
+        let per_chunk = u32_at(stsc, base + 4).ok_or_else(|| bad("truncated stsc"))?;
+        if first_chunk < 1 || first_chunk <= prev_first || per_chunk == 0 {
+            return Err(bad("invalid stsc entry"));
+        }
+        prev_first = first_chunk;
+        stsc_entries.push((first_chunk, per_chunk));
+    }
+
+    let chunk_offsets: Vec<u64> = if let Some((_, stco)) = child(stbl_boxes, b"stco") {
+        let n = u32_at(stco, 4).ok_or_else(|| bad("bad stco"))? as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(u64::from(
+                u32_at(stco, 8 + i * 4).ok_or_else(|| bad("truncated stco"))?,
+            ));
+        }
+        out
+    } else if let Some((_, co64)) = child(stbl_boxes, b"co64") {
+        let n = u32_at(co64, 4).ok_or_else(|| bad("bad co64"))? as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(u64_at(co64, 8 + i * 8).ok_or_else(|| bad("truncated co64"))?);
+        }
+        out
+    } else {
+        return Err(bad("missing stco/co64"));
+    };
+    if chunk_offsets.is_empty() {
+        return Err(bad("no chunks in stco/co64"));
+    }
+
+    let mut samples = Vec::with_capacity(sample_count);
+    let mut sample_idx = 0usize;
+    let mut stsc_idx = 0usize;
+    for (ci, &chunk_off) in chunk_offsets.iter().enumerate() {
+        if sample_idx >= sample_count {
+            break;
+        }
+        let chunk_num = (ci + 1) as u32;
+        while stsc_idx + 1 < stsc_entries.len() && stsc_entries[stsc_idx + 1].0 <= chunk_num {
+            stsc_idx += 1;
+        }
+        let per_chunk = stsc_entries[stsc_idx].1 as usize;
+        let mut off = chunk_off;
+        for _ in 0..per_chunk {
+            if sample_idx >= sample_count {
+                break;
+            }
+            let sz = sizes[sample_idx] as usize;
+            let start = usize::try_from(off).map_err(|_| bad("sample offset overflow"))?;
+            let end = start
+                .checked_add(sz)
+                .ok_or_else(|| bad("sample end overflow"))?;
+            if end > bytes_len {
+                return Err(bad("sample runs past end of file"));
+            }
+            samples.push((start, sz, durations[sample_idx]));
+            off = off.saturating_add(sz as u64);
+            sample_idx += 1;
+        }
+    }
+    if sample_idx != sample_count {
+        return Err(bad("chunks cover fewer samples than stsz"));
+    }
+    Ok(samples)
+}
+
+/// Reads `(file_offset, byte_size, duration)` for every sample of an already-fragmented MP4.
+fn read_fragmented_samples(
+    bytes: &[u8],
+    moov_boxes: &[Child<'_>],
+    id: u32,
+) -> Result<Vec<(usize, usize, u32)>, String> {
+    let bad = |msg: &str| format!("MP4: {msg}");
+    let mut trex = Defaults::default();
+    if let Some((_, mvex)) = child(moov_boxes, b"mvex") {
+        for (kind, _, b) in children(mvex).ok_or_else(|| bad("bad mvex"))? {
+            if &kind == b"trex" && u32_at(b, 4) == Some(id) {
+                trex = Defaults {
+                    description: u32_at(b, 8).ok_or_else(|| bad("bad trex"))?,
+                    duration: u32_at(b, 12).ok_or_else(|| bad("bad trex"))?,
+                    size: u32_at(b, 16).ok_or_else(|| bad("bad trex"))?,
+                };
+            }
+        }
+    }
+    let mut raw = Samples::default();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let mut size =
+            u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap_or_default()) as usize;
+        let kind: [u8; 4] = bytes[at + 4..at + 8].try_into().unwrap_or_default();
+        let mut header = 8;
+        if size == 1 {
+            size = usize::try_from(u64_at(bytes, at + 8).ok_or_else(|| bad("bad box"))?)
+                .map_err(|_| bad("box too big"))?;
+            header = 16;
+        } else if size == 0 {
+            size = bytes.len() - at;
+        }
+        if size < header || at + size > bytes.len() {
+            return Err(bad("truncated top-level box"));
+        }
+        if &kind == b"moof" {
+            read_moof(
+                &bytes[at + header..at + size],
+                at as u64,
+                id,
+                trex,
+                &mut raw,
+            )
+            .ok_or_else(|| bad("bad moof"))?;
+            if raw.sizes.len() > MAX_FRAGMENT_SAMPLES {
+                return Err(bad("too many samples in fragments"));
+            }
+        }
+        at += size;
+    }
+    if raw.sizes.is_empty() {
+        return Err(bad("no samples in fragments"));
+    }
+    let mut samples = Vec::with_capacity(raw.sizes.len());
+    let mut idx = 0usize;
+    for (chunk_off, _, count, _) in raw.chunks {
+        let mut off = chunk_off;
+        for _ in 0..count {
+            let sz = *raw.sizes.get(idx).ok_or_else(|| bad("fragment mismatch"))? as usize;
+            let dur = *raw
+                .durations
+                .get(idx)
+                .ok_or_else(|| bad("fragment mismatch"))?;
+            let start = usize::try_from(off).map_err(|_| bad("sample offset overflow"))?;
+            let end = start
+                .checked_add(sz)
+                .ok_or_else(|| bad("sample end overflow"))?;
+            if end > bytes.len() {
+                return Err(bad("fragment sample runs past end of file"));
+            }
+            samples.push((start, sz, dur));
+            off = off.saturating_add(sz as u64);
+            idx += 1;
+        }
+    }
+    Ok(samples)
+}
+
+/// Packages a progressive (or already-fragmented) audio MP4 in memory as a CMAF
+/// DASH init segment and `segment_secs`-second media segments (`styp`, `moof`,
+/// `mdat`), preserving the original `stsd`/`esds` and encoder delay (`elst`)
+/// without decoding or re-encoding any samples.
+pub(crate) fn fragment_mp4(bytes: &[u8], segment_secs: u32) -> Result<FragmentedMp4, String> {
+    let bad = |msg: &str| format!("MP4: {msg}");
+    if bytes.is_empty() || bytes.len() > MAX_FRAGMENT_INPUT_BYTES {
+        return Err(bad("input size out of range"));
+    }
+    let top = children(bytes).ok_or_else(|| bad("invalid MP4 box structure"))?;
+    let (_, moov) = child(&top, b"moov").ok_or_else(|| bad("missing moov"))?;
+    let moov_boxes = children(moov).ok_or_else(|| bad("invalid moov"))?;
+    let _ = child(&moov_boxes, b"mvhd").ok_or_else(|| bad("missing mvhd"))?;
+    let (_, trak) = moov_boxes
+        .iter()
+        .find(|(k, _, b)| k == b"trak" && is_audio_trak(b))
+        .or_else(|| moov_boxes.iter().find(|(k, _, _)| k == b"trak"))
+        .map(|(_, w, b)| (*w, *b))
+        .ok_or_else(|| bad("missing audio trak"))?;
+    let trak_boxes = children(trak).ok_or_else(|| bad("invalid trak"))?;
+    let (_, tkhd) = child(&trak_boxes, b"tkhd").ok_or_else(|| bad("missing tkhd"))?;
+    let id = track_id_of(tkhd).ok_or_else(|| bad("bad tkhd"))?;
+    let (_, mdia) = child(&trak_boxes, b"mdia").ok_or_else(|| bad("missing mdia"))?;
+    let mdia_boxes = children(mdia).ok_or_else(|| bad("invalid mdia"))?;
+    let (_, mdhd) = child(&mdia_boxes, b"mdhd").ok_or_else(|| bad("missing mdhd"))?;
+    let media_scale = timescale(mdhd)
+        .filter(|&s| s > 0)
+        .ok_or_else(|| bad("bad mdhd timescale"))?;
+    let (_, minf) = child(&mdia_boxes, b"minf").ok_or_else(|| bad("missing minf"))?;
+    let minf_boxes = children(minf).ok_or_else(|| bad("invalid minf"))?;
+    let (_, stbl) = child(&minf_boxes, b"stbl").ok_or_else(|| bad("missing stbl"))?;
+    let stbl_boxes = children(stbl).ok_or_else(|| bad("invalid stbl"))?;
+    let (stsd_whole, stsd_body) = child(&stbl_boxes, b"stsd").ok_or_else(|| bad("missing stsd"))?;
+    let (sample_rate, codecs) = parse_stsd_audio(stsd_body, media_scale);
+
+    let has_moof = top.iter().any(|(k, _, _)| k == b"moof");
+    let samples = if has_moof {
+        read_fragmented_samples(bytes, &moov_boxes, id)?
+    } else {
+        read_progressive_samples(&stbl_boxes, bytes.len())?
+    };
+
+    let total_duration: u64 = samples.iter().map(|(_, _, d)| u64::from(*d)).sum();
+    let total_media_bytes: u64 = samples.iter().map(|(_, sz, _)| *sz as u64).sum();
+    let default_duration = samples.first().map_or(1024, |(_, _, d)| *d).max(1);
+    let bandwidth = if total_duration > 0 {
+        ((u128::from(total_media_bytes) * 8 * u128::from(media_scale)) / u128::from(total_duration))
+            .clamp(32_000, 100_000_000) as u32
+    } else {
+        320_000
+    };
+
+    // Build CMAF init segment (ftyp + moov with empty sample tables + mvex).
+    let ftyp = {
+        let mut b = b"iso6".to_vec();
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(b"iso6dashcmfcmp41");
+        boxed(b"ftyp", &b)
+    };
+    let empty_stbl = {
+        let mut s = stsd_whole.to_vec();
+        s.extend(full_box(b"stts", 0, &[0; 4]));
+        s.extend(full_box(b"stsc", 0, &[0; 4]));
+        s.extend(full_box(b"stsz", 0, &[0; 8]));
+        s.extend(full_box(b"stco", 0, &[0; 4]));
+        boxed(b"stbl", &s)
+    };
+    let mut new_minf = Vec::new();
+    for (kind, whole, _) in &minf_boxes {
+        if kind == b"stbl" {
+            new_minf.extend_from_slice(&empty_stbl);
+        } else {
+            new_minf.extend_from_slice(whole);
+        }
+    }
+    let mut new_mdia = Vec::new();
+    for (kind, whole, body) in &mdia_boxes {
+        match kind {
+            b"mdhd" => new_mdia.extend(with_duration(kind, body, 0).ok_or_else(|| bad("mdhd"))?),
+            b"minf" => new_mdia.extend(boxed(b"minf", &new_minf)),
+            _ => new_mdia.extend_from_slice(whole),
+        }
+    }
+    let mut edts = media_time(trak)
+        .and_then(|delay| i32::try_from(delay).ok())
+        .map(|delay| edit_list(0, delay));
+    let mut new_trak = Vec::new();
+    for (kind, whole, body) in &trak_boxes {
+        match kind {
+            b"tkhd" => {
+                new_trak.extend(with_duration(kind, body, 0).ok_or_else(|| bad("tkhd"))?);
+                if let Some(e) = edts.take() {
+                    new_trak.extend(e);
+                }
+            }
+            b"edts" => {}
+            b"mdia" => new_trak.extend(boxed(b"mdia", &new_mdia)),
+            _ => new_trak.extend_from_slice(whole),
+        }
+    }
+    let mvex = {
+        let mehd = full_box_v(b"mehd", 1, 0, &total_duration.to_be_bytes());
+        let mut trex = Vec::with_capacity(20);
+        for v in [id, 1, default_duration, 0, 0] {
+            trex.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut body = mehd;
+        body.extend(full_box(b"trex", 0, &trex));
+        boxed(b"mvex", &body)
+    };
+    let mut new_moov = Vec::new();
+    let mut trak_written = false;
+    for (kind, whole, body) in &moov_boxes {
+        match kind {
+            b"mvhd" => new_moov.extend(
+                with_timescale_and_duration(kind, body, media_scale, 0)
+                    .ok_or_else(|| bad("mvhd"))?,
+            ),
+            b"trak" if !trak_written => {
+                new_moov.extend(boxed(b"trak", &new_trak));
+                trak_written = true;
+            }
+            b"trak" | b"mvex" => {}
+            _ => new_moov.extend_from_slice(whole),
+        }
+    }
+    new_moov.extend_from_slice(&mvex);
+    let mut init = ftyp;
+    init.extend(boxed(b"moov", &new_moov));
+
+    // Group samples into ~segment_secs media segments (styp + moof + mdat).
+    let target_ticks = u64::from(media_scale).saturating_mul(u64::from(segment_secs.max(1)));
+    let styp = {
+        let mut b = b"msdh".to_vec();
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(b"msdhmsixcmfc");
+        boxed(b"styp", &b)
+    };
+    let mut segments = Vec::new();
+    let mut segment_durations = Vec::new();
+    let mut seg_start_idx = 0usize;
+    let mut base_decode_time = 0u64;
+    let mut seq = 1u32;
+    while seg_start_idx < samples.len() {
+        let mut seg_end_idx = seg_start_idx;
+        let mut seg_dur = 0u64;
+        let mut seg_bytes = 0usize;
+        while seg_end_idx < samples.len() {
+            let (_, sz, dur) = samples[seg_end_idx];
+            seg_dur = seg_dur.saturating_add(u64::from(dur));
+            seg_bytes = seg_bytes.saturating_add(sz);
+            seg_end_idx += 1;
+            if seg_dur >= target_ticks {
+                break;
+            }
+        }
+        let slice = &samples[seg_start_idx..seg_end_idx];
+        let build_moof = |data_offset: i32| {
+            let mfhd = full_box(b"mfhd", 0, &seq.to_be_bytes());
+            let tfhd = full_box(b"tfhd", 0x02_0000, &id.to_be_bytes());
+            let tfdt = full_box_v(b"tfdt", 1, 0, &base_decode_time.to_be_bytes());
+            let mut trun_body = Vec::with_capacity(8 + slice.len() * 8);
+            trun_body.extend_from_slice(&(slice.len() as u32).to_be_bytes());
+            trun_body.extend_from_slice(&data_offset.to_be_bytes());
+            for &(_, sz, dur) in slice {
+                trun_body.extend_from_slice(&dur.to_be_bytes());
+                trun_body.extend_from_slice(&(sz as u32).to_be_bytes());
+            }
+            let trun = full_box(b"trun", 0x00_0301, &trun_body);
+            let mut traf_body = tfhd;
+            traf_body.extend_from_slice(&tfdt);
+            traf_body.extend_from_slice(&trun);
+            let mut moof_body = mfhd;
+            moof_body.extend(boxed(b"traf", &traf_body));
+            boxed(b"moof", &moof_body)
+        };
+        let moof_len = build_moof(0).len();
+        let data_offset = i32::try_from(moof_len + 8).map_err(|_| bad("segment too big"))?;
+        let moof = build_moof(data_offset);
+        let mut payload = Vec::with_capacity(seg_bytes);
+        for &(off, sz, _) in slice {
+            payload.extend_from_slice(&bytes[off..off + sz]);
+        }
+        let mdat = boxed(b"mdat", &payload);
+        let mut seg = Vec::with_capacity(styp.len() + moof.len() + mdat.len());
+        seg.extend_from_slice(&styp);
+        seg.extend_from_slice(&moof);
+        seg.extend_from_slice(&mdat);
+        segments.push(seg);
+        segment_durations.push(u32::try_from(seg_dur).unwrap_or(u32::MAX));
+        base_decode_time = base_decode_time.saturating_add(seg_dur);
+        seg_start_idx = seg_end_idx;
+        seq += 1;
+    }
+
+    Ok(FragmentedMp4 {
+        init,
+        segments,
+        timescale: media_scale,
+        total_duration,
+        segment_durations,
+        sample_rate,
+        codecs,
+        bandwidth,
+    })
+}
+
 /// A made-up DASH download as TIDAL's CMAF segments join: an
 /// initialisation segment (`ftyp`, `moov` with a 16-bit PCM track, an edit
 /// list skipping 1024 samples of encoder delay, `mvex`) and two media
@@ -1089,5 +1716,109 @@ mod tests {
         assert_eq!(js_float("-8.2"), Some(-8.2));
         assert_eq!(js_float("1e-3dB"), Some(0.001));
         assert_eq!(js_float("."), None);
+    }
+
+    /// A progressive MP4 (made by `finalize_dash` from `made_up_dash`) converts
+    /// cleanly back into CMAF DASH segments + MPD, preserves the encoder delay
+    /// (`elst`), and yields sample-identical packets in symphonia.
+    #[test]
+    fn fragment_mp4_round_trips_progressive_mp4_into_valid_cmaf_and_mpd() {
+        let dir = std::env::temp_dir().join(format!("tf-frag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prog.m4a");
+        let (source, samples) = made_up_dash();
+        std::fs::write(&path, &source).unwrap();
+        finalize_dash(&path, None).unwrap();
+        let progressive = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let frag = fragment_mp4(&progressive, 4).expect("fragment progressive MP4");
+        assert_eq!(frag.timescale, 44100);
+        assert_eq!(frag.total_duration, 7168);
+        assert_eq!(frag.segments.len(), 1);
+        assert_eq!(frag.segment_durations, vec![7168]);
+        let mpd = frag.mpd_xml(
+            "https://sp-ad-cf.audio.tidal.com/__tidalfast_dash/tok/init.mp4",
+            "https://sp-ad-cf.audio.tidal.com/__tidalfast_dash/tok/seg-$Number$.m4s",
+            Some("mp4a.40.2"),
+        );
+        assert!(mpd.contains("<MPD "), "{mpd}");
+        assert!(mpd.contains("codecs=\"mp4a.40.2\""), "{mpd}");
+        assert!(mpd.contains("<S t=\"0\" d=\"7168\"/>"), "{mpd}");
+
+        // Joined init + segments decode identically through symphonia.
+        let mut joined = frag.init.clone();
+        for seg in &frag.segments {
+            joined.extend_from_slice(seg);
+        }
+        let mss = MediaSourceStream::new(
+            Box::new(std::io::Cursor::new(joined)),
+            MediaSourceStreamOptions::default(),
+        );
+        let mut reader =
+            symphonia::default::formats::IsoMp4Reader::try_new(mss, &FormatOptions::default())
+                .unwrap();
+        let mut read = Vec::new();
+        let mut durations = Vec::new();
+        while let Ok(p) = reader.next_packet() {
+            read.push(p.data.to_vec());
+            durations.push(p.dur);
+        }
+        assert_eq!(read, samples);
+        assert_eq!(durations, [1024, 1024, 1024, 2048, 2048]);
+    }
+
+    /// Real AAC audio fixture (`he-aac.mp4`, converted to progressive MP4 first
+    /// via `finalize_dash` and also directly fragmented) fragments cleanly into
+    /// valid CMAF segments whose `stsd`/`esds` and packets decode through
+    /// symphonia with identical payload bytes.
+    #[test]
+    fn fragment_mp4_preserves_real_aac_esds_and_samples() {
+        let raw = include_bytes!("../tidal_engine/fixtures/he-aac.mp4");
+        let dir = std::env::temp_dir().join(format!("tf-frag-aac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("he-aac-prog.m4a");
+        std::fs::write(&path, raw).unwrap();
+        finalize_dash(&path, None).unwrap();
+        let progressive = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Confirm `finalize_dash` actually produced a progressive MP4 (no moof).
+        assert!(
+            children(&progressive)
+                .unwrap()
+                .iter()
+                .all(|(k, _, _)| k != b"moof")
+        );
+
+        let from_prog = fragment_mp4(&progressive, 1).expect("fragment progressive AAC");
+        let from_frag = fragment_mp4(raw, 1).expect("fragment already-fragmented AAC");
+        assert!(
+            from_prog.codecs.starts_with("mp4a.40."),
+            "{}",
+            from_prog.codecs
+        );
+        assert_eq!(from_prog.total_duration, from_frag.total_duration);
+        assert!(!from_prog.segments.is_empty());
+
+        let read_packets = |buf: Vec<u8>| {
+            let mss = MediaSourceStream::new(
+                Box::new(std::io::Cursor::new(buf)),
+                MediaSourceStreamOptions::default(),
+            );
+            let mut reader =
+                symphonia::default::formats::IsoMp4Reader::try_new(mss, &FormatOptions::default())
+                    .unwrap();
+            let mut pkts = Vec::new();
+            while let Ok(p) = reader.next_packet() {
+                pkts.push((p.dur, p.data.to_vec()));
+            }
+            pkts
+        };
+        let mut joined = from_prog.init.clone();
+        for s in &from_prog.segments {
+            joined.extend_from_slice(s);
+        }
+        assert_eq!(read_packets(joined), read_packets(progressive));
     }
 }

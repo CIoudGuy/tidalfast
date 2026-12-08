@@ -93,7 +93,7 @@
 	// The names a worker module sees as its scope's own (when it does not
 	// declare them itself). `window` and `document` are shadowed to undefined
 	// so modules checking `typeof window === "undefined"` detect worker scope.
-	const SCOPE_NAMES = ["self", "window", "document", "postMessage", "close", "addEventListener", "removeEventListener", "dispatchEvent", "importScripts", "WorkerGlobalScope", "DedicatedWorkerGlobalScope"];
+	const SCOPE_NAMES = ["self", "window", "document", "fetch", "postMessage", "close", "addEventListener", "removeEventListener", "dispatchEvent", "importScripts", "WorkerGlobalScope", "DedicatedWorkerGlobalScope"];
 
 	const makeScope = (worker, name) => {
 		const scope = new DedicatedWorkerGlobalScope();
@@ -110,18 +110,23 @@
 			if (worker._dead) return;
 			deliver(worker, cloneMessage(data, transferList(transfer)), () => worker._dead, L.reportError);
 		};
+		// Workers have their own clean `fetch`, insulated from page plugins
+		// that monkey-patch `window.fetch` (matching browser Worker isolation
+		// and preserving the worker's own stack attribution).
+		scope.fetch = (...args) => L.nativeFetch(...args);
 		scope.close = () => worker.terminate();
 		scope.importScripts = () => {
 			throw new g.DOMException("importScripts is not available in Tidalfast's workers; use a module worker", "NotSupportedError");
 		};
 		// Everything else a worker reads from `self` is the shared global's
-		// (fetch, timers, OffscreenCanvas, WebCodecs, navigator without a GPU),
+		// (timers, OffscreenCanvas, WebCodecs, navigator without a GPU),
 		// except DOM globals (`window`, `document`) that do not exist in workers.
 		const self = new Proxy(scope, {
 			get: (t, k) => (k === "window" || k === "document" ? undefined : k in t ? Reflect.get(t, k, t) : g[k]),
 			has: (t, k) => (k === "window" || k === "document" ? false : k in t || k in g),
 		});
 		const own = { self, window: undefined, document: undefined, WorkerGlobalScope, DedicatedWorkerGlobalScope };
+		own.fetch = (...args) => scope.fetch(...args);
 		for (const k of ["postMessage", "close", "importScripts"]) own[k] = scope[k];
 		for (const k of ["addEventListener", "removeEventListener", "dispatchEvent"]) own[k] = scope[k].bind(scope);
 		scope._bindings = own;

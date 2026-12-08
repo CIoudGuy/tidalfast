@@ -46,7 +46,7 @@ pub mod host;
 pub mod hotkeys;
 pub mod import;
 mod layout;
-mod mp4;
+pub(crate) mod mp4;
 mod net;
 mod onnx;
 mod onnx_run;

@@ -2105,6 +2105,41 @@ impl TidalClient {
             .ok()
     }
 
+    /// Downloads an unauthenticated CDN stream URL up to `max_bytes` (for
+    /// converting an unencrypted progressive MP4 BTS stream into CMAF DASH
+    /// segments when a `SaveAudio`-permitted plugin reads desktop
+    /// `playbackinfo`). Never sends account credentials.
+    pub async fn fetch_stream_bytes(&self, url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let client = self.http.client().ok()?;
+        let mut response = client
+            .get(url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(
+            response
+                .content_length()
+                .map_or(0, |n| (n as usize).min(max_bytes)),
+        );
+        while let Ok(Some(chunk)) = response.chunk().await {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return None;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// A v1 catalogue answer as TIDAL sends it (`tracks/{id}`,
     /// `albums/{id}/items`, ...), for the Luna plugin runtime, whose plugins
     /// read TIDAL's own JSON. GET only; `path` is relative to the v1 base.

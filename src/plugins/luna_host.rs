@@ -72,6 +72,140 @@ pub struct AppHost {
     /// app looks them up, then what it found)`.
     app_lyrics: Mutex<Option<(String, AppLyrics)>>,
     app_lyrics_ready: std::sync::Condvar,
+    /// In-memory CMAF DASH segments synthesised on demand when a
+    /// `SaveAudio`-permitted plugin reads `desktop.tidal.com/.../playbackinfo`
+    /// and TIDAL answers a progressive `audio/mp4` BTS stream (which PKCE and
+    /// Device sign-ins receive instead of Desktop's native DASH).
+    dash_cache: Mutex<DashCache>,
+}
+
+/// Synthetic segment URL prefix served from [`AppHost::dash_cache`] behind the
+/// plugin's `SaveAudio` grant.
+const SYNTH_DASH_ORIGIN: &str = "https://sp-ad-cf.audio.tidal.com/__tidalfast_dash/";
+const DASH_CACHE_MAX_ENTRIES: usize = 8;
+const DASH_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const DASH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+struct DashEntry {
+    plugin: String,
+    created: std::time::Instant,
+    data: crate::luna::mp4::FragmentedMp4,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct DashCache {
+    entries: VecDeque<(String, DashEntry)>,
+    total_bytes: usize,
+}
+
+impl DashCache {
+    fn purge_expired(&mut self, now: std::time::Instant) {
+        self.entries.retain(|(_, entry)| {
+            let keep = now.saturating_duration_since(entry.created) < DASH_CACHE_TTL;
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+            keep
+        });
+    }
+
+    fn insert(&mut self, plugin: String, data: crate::luna::mp4::FragmentedMp4) -> String {
+        let now = std::time::Instant::now();
+        self.purge_expired(now);
+        let bytes = data.byte_len();
+        while self.entries.len() >= DASH_CACHE_MAX_ENTRIES
+            || (self.total_bytes.saturating_add(bytes) > DASH_CACHE_MAX_BYTES
+                && !self.entries.is_empty())
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        let token = format!("{:032x}", rand::random::<u128>());
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back((
+            token.clone(),
+            DashEntry {
+                plugin,
+                created: now,
+                data,
+                bytes,
+            },
+        ));
+        token
+    }
+
+    fn serve(&mut self, token: &str, file: &str, plugin: Option<&str>, whole: bool) -> NetVerdict {
+        if !whole {
+            return NetVerdict::Respond {
+                status: 403,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"save-audio permission required".to_vec(),
+            };
+        }
+        self.purge_expired(std::time::Instant::now());
+        let Some((_, entry)) = self.entries.iter().find(|(k, _)| k == token) else {
+            return NetVerdict::Respond {
+                status: 404,
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+        };
+        if plugin != Some(entry.plugin.as_str()) {
+            return NetVerdict::Respond {
+                status: 403,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"segment belongs to another plugin".to_vec(),
+            };
+        }
+        let payload = if file == "init.mp4" {
+            Some(entry.data.init.clone())
+        } else if let Some(num) = file
+            .strip_prefix("seg-")
+            .and_then(|s| s.strip_suffix(".m4s"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+        {
+            entry.data.segments.get(num - 1).cloned()
+        } else {
+            None
+        };
+        match payload {
+            Some(body) => NetVerdict::Respond {
+                status: 200,
+                headers: vec![("Content-Type".into(), "audio/mp4".into())],
+                body,
+            },
+            None => NetVerdict::Respond {
+                status: 404,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        }
+    }
+}
+
+/// Parses `https://sp-ad-cf.audio.tidal.com/__tidalfast_dash/<token>/<file>`.
+fn synth_dash_path(url: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str()? != "sp-ad-cf.audio.tidal.com"
+        || parsed.port().is_some()
+    {
+        return None;
+    }
+    let rest = parsed.path().strip_prefix("/__tidalfast_dash/")?;
+    let (token, file) = rest.split_once('/')?;
+    if token.len() != 32
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || file.is_empty()
+        || file.contains('/')
+        || file.contains("..")
+    {
+        return None;
+    }
+    Some((token.to_string(), file.to_string()))
 }
 
 /// The app's words for a song: `None` while it looks them up, then what it
@@ -148,6 +282,7 @@ impl AppHost {
             tidal_pace: Pace::new(TIDAL_GAP),
             app_lyrics: Mutex::new(None),
             app_lyrics_ready: std::sync::Condvar::new(),
+            dash_cache: Mutex::new(DashCache::default()),
         }
     }
 
@@ -895,8 +1030,22 @@ impl LunaHost for AppHost {
 
     /// A read of a playback answer as the account: the app makes it with
     /// its session, and only a plugin the user allowed to save audio (the
-    /// runtime checked) sees more than the format.
+    /// runtime checked) sees more than the format. When `whole` is true and
+    /// TIDAL answers a desktop `playbackinfo` request with an unencrypted
+    /// progressive `audio/mp4` BTS stream (as PKCE and Device sign-in clients
+    /// receive), the progressive MP4 is packaged into in-memory CMAF DASH
+    /// segments so plugins expecting TIDAL Desktop's `application/dash+xml`
+    /// stream work identically.
     fn stream_read(&self, plugin: Option<&str>, request: &NetRequest, whole: bool) -> NetVerdict {
+        if let NetRequest::Fetch { url, .. } = request
+            && let Some((token, file)) = synth_dash_path(url)
+        {
+            return self
+                .dash_cache
+                .lock()
+                .unwrap_or_else(|l| l.into_inner())
+                .serve(&token, &file, plugin, whole);
+        }
         match self.account_call(plugin, request, "read") {
             NetVerdict::Respond {
                 status,
@@ -910,6 +1059,18 @@ impl LunaHost for AppHost {
                     .to_string()
                     .into_bytes(),
             },
+            NetVerdict::Respond {
+                status: 200,
+                headers,
+                body,
+            } if whole && !body.is_empty() && is_desktop_playbackinfo(request) => {
+                let body = self.maybe_bts_mp4_to_dash(plugin, &body).unwrap_or(body);
+                NetVerdict::Respond {
+                    status: 200,
+                    headers,
+                    body,
+                }
+            }
             answer => answer,
         }
     }
@@ -988,6 +1149,13 @@ impl LunaHost for AppHost {
                     return NetVerdict::ReadStream;
                 }
                 self.account_call(plugin, request, "read")
+            }
+            NetRequest::Fetch { method, url, .. } if synth_dash_path(url).is_some() => {
+                if method.eq_ignore_ascii_case("GET") {
+                    NetVerdict::ReadStream
+                } else {
+                    NetVerdict::Deny("synthetic DASH segments are read-only".into())
+                }
             }
             NetRequest::Fetch { .. } => NetVerdict::Allow,
             NetRequest::Tcp { host, .. } => {
@@ -1106,6 +1274,111 @@ impl AppHost {
             },
         }
     }
+
+    /// Converts an unencrypted progressive `audio/mp4` (`mp4a.*`) BTS
+    /// `playbackinfo` answer into a static CMAF `application/dash+xml` answer
+    /// backed by [`AppHost::dash_cache`]. Returns `None` for FLAC, encrypted
+    /// streams, existing DASH manifests, or any download/parse error so the
+    /// caller falls back to TIDAL's original response unchanged.
+    fn maybe_bts_mp4_to_dash(&self, plugin: Option<&str>, body: &[u8]) -> Option<Vec<u8>> {
+        use base64::Engine as _;
+        let plugin_name = plugin?;
+        let mut answer: Value = serde_json::from_slice(body).ok()?;
+        if answer.get("manifestMimeType").and_then(Value::as_str)
+            != Some("application/vnd.tidal.bts")
+        {
+            return None;
+        }
+        let manifest_b64 = answer.get("manifest").and_then(Value::as_str)?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(manifest_b64.trim())
+            .ok()?;
+        let bts: Value = serde_json::from_slice(&decoded).ok()?;
+        if bts
+            .get("encryptionType")
+            .and_then(Value::as_str)
+            .is_some_and(|e| !e.eq_ignore_ascii_case("NONE"))
+        {
+            return None;
+        }
+        if !bts
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("audio/mp4"))
+        {
+            return None;
+        }
+        let codecs = bts.get("codecs").and_then(Value::as_str)?;
+        if !codecs.to_ascii_lowercase().starts_with("mp4a") {
+            return None;
+        }
+        let url = bts
+            .get("urls")
+            .and_then(Value::as_array)?
+            .first()?
+            .as_str()?
+            .to_string();
+        let allowed_url = url.starts_with("https://")
+            || ((cfg!(test) || luna_demo())
+                && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")));
+        if !allowed_url {
+            return None;
+        }
+        let tidal = self.tidal.as_ref()?;
+        let url_for_fetch = url.clone();
+        let mp4_bytes = tidal
+            .block_on(move |client| async move {
+                Ok::<_, crate::api::client::ApiError>(
+                    client
+                        .fetch_stream_bytes(
+                            &url_for_fetch,
+                            crate::luna::mp4::MAX_FRAGMENT_INPUT_BYTES,
+                        )
+                        .await,
+                )
+            })
+            .flatten()?;
+        let fragmented = match crate::luna::mp4::fragment_mp4(&mp4_bytes, 4) {
+            Ok(f) => f,
+            Err(err) => {
+                log::warn!("Luna BTS-to-DASH fragmentation skipped for {plugin_name}: {err}");
+                return None;
+            }
+        };
+        let codecs_owned = codecs.to_string();
+        let mpd_init = |tok: &str| format!("{SYNTH_DASH_ORIGIN}{tok}/init.mp4");
+        let mpd_media = |tok: &str| format!("{SYNTH_DASH_ORIGIN}{tok}/seg-$Number$.m4s");
+        let (token, mpd) = {
+            let mut cache = self.dash_cache.lock().unwrap_or_else(|l| l.into_inner());
+            let token = cache.insert(plugin_name.to_string(), fragmented);
+            let mpd = cache.entries.back().map(|(_, e)| {
+                e.data
+                    .mpd_xml(&mpd_init(&token), &mpd_media(&token), Some(&codecs_owned))
+            })?;
+            (token, mpd)
+        };
+        log::info!(
+            "Luna plugin {plugin_name}: synthesised CMAF DASH ({}) for progressive audio/mp4 playbackinfo",
+            &token[..8]
+        );
+        answer["manifestMimeType"] = json!("application/dash+xml");
+        answer["manifest"] = json!(base64::engine::general_purpose::STANDARD.encode(mpd));
+        Some(answer.to_string().into_bytes())
+    }
+}
+
+fn is_desktop_playbackinfo(request: &NetRequest) -> bool {
+    let NetRequest::Fetch { method, url, .. } = request else {
+        return false;
+    };
+    if !method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.host_str() == Some("desktop.tidal.com")
+        && account_api(url).is_some_and(|(_, path, _)| stream_path(&path))
 }
 
 /// Which playlist a write to this v1 path changed: `Some(Some(id))` one

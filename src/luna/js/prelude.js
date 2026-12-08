@@ -398,7 +398,7 @@
 	g.setInterval = (cb, ms, ...args) => addTimer(cb, ms, args, true);
 	g.setImmediate = (cb, ...args) => addTimer(cb, 0, args, false);
 	g.clearTimeout = g.clearInterval = g.clearImmediate = (t) => void timers.delete(timerId(t));
-	g.requestAnimationFrame = (cb) => addTimer(() => cb(Date.now()), 16, [], false);
+	g.requestAnimationFrame = (cb) => addTimer(() => cb(g.performance.now()), 16, [], false);
 	g.cancelAnimationFrame = g.clearTimeout;
 	g.requestIdleCallback = (cb) => addTimer(() => cb({ didTimeout: false, timeRemaining: () => 10 }), 1, [], false);
 	g.cancelIdleCallback = g.clearTimeout;
@@ -1333,6 +1333,7 @@
 	const baseFetch = (owner, input, init) => (fetchHook ? fetchHook(owner, input, init, (i, o) => fetchFor(owner, i, o)) : fetchFor(owner, input, init));
 	const shimFetch = (input, ...rest) => baseFetch(undefined, input, rest[0]);
 	g.fetch = shimFetch;
+	lunaInternal.nativeFetch = shimFetch;
 	lunaInternal.setFetchHook = (fn) => {
 		fetchHook = fn;
 	};
