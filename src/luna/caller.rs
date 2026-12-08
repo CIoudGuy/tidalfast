@@ -106,6 +106,10 @@ thread_local! {
     /// caused is handled.
     static BLAME: RefCell<Option<Caller>> = const { RefCell::new(None) };
     static DEFERRALS: Cell<u32> = const { Cell::new(0) };
+    /// Set whenever [`interrupt_now`] deferred a `Caller::Host` poll so the
+    /// microtask pump can nudge QuickJS's `interrupt_counter` by one tick and
+    /// break even-divisor phase locks (e.g. `() => Promise.resolve().then(f)`).
+    static DEFERRED_SHIFT: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn set_context(ctx: Option<NonNull<rquickjs::qjs::JSContext>>) {
@@ -149,6 +153,7 @@ pub(super) fn interrupt_now() -> bool {
             n
         });
         if n <= MAX_DEFERRALS {
+            DEFERRED_SHIFT.with(|f| f.set(true));
             return false;
         }
     }
@@ -159,6 +164,13 @@ pub(super) fn interrupt_now() -> bool {
 /// A new watchdog budget starts.
 pub(super) fn new_turn() {
     DEFERRALS.with(|d| d.set(0));
+    DEFERRED_SHIFT.with(|f| f.set(false));
+}
+
+/// Returns whether [`interrupt_now`] deferred a `Caller::Host` poll since the
+/// last check, clearing the flag.
+pub(super) fn take_deferred() -> bool {
+    DEFERRED_SHIFT.with(|f| f.replace(false))
 }
 
 /// Who the last watchdog interrupt caught, if one happened since the last

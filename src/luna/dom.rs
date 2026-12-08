@@ -191,7 +191,7 @@ enum WireNode<'a> {
 /// Resolved CSS for one element: plain CSS values as strings, only the
 /// properties the native renderer understands. Unset fields mean "native
 /// default".
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Style {
     pub display: Option<String>,
@@ -451,7 +451,7 @@ pub struct Injected {
 }
 
 /// What plugins changed on one host element.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostOverride {
     /// Plugin CSS rules + inline style set on the host element.
@@ -509,6 +509,20 @@ pub struct HostOverride {
 impl HostOverride {
     pub fn hidden(&self) -> bool {
         self.style.hidden()
+    }
+
+    /// Whether this override affects rendering (styles, pseudo-elements,
+    /// text/attrs/classes, or glass), as opposed to a listeners-only entry.
+    pub fn has_visual_override(&self) -> bool {
+        !self.style.is_empty()
+            || self.before.is_some()
+            || self.after.is_some()
+            || self.selection.is_some()
+            || self.text.is_some()
+            || !self.classes.is_empty()
+            || !self.removed.is_empty()
+            || !self.attrs.is_empty()
+            || self.glass
     }
 }
 
@@ -720,6 +734,36 @@ impl DomOverlay {
     /// it, so such an overlay is drawn, and its boxes sent back, without
     /// waiting.
     pub fn may_move_boxes(&self, new: &DomOverlay) -> bool {
+        let hosts = self.hosts.len() != new.hosts.len()
+            || self.hosts.iter().zip(&new.hosts).any(|((ka, a), (kb, b))| {
+                ka != kb
+                    || !a.style.same_layout(&b.style)
+                    || a.text != b.text
+                    || a.before != b.before
+                    || a.after != b.after
+            });
+        hosts || self.may_move_non_host_boxes(new)
+    }
+
+    /// Equivalent to [`Self::may_move_boxes`], reusing a precomputed list of
+    /// host keys added, removed, or changed between `self` and `new` to avoid
+    /// scanning unchanged host entries a second time.
+    pub fn may_move_boxes_with_diff(&self, new: &DomOverlay, changed_hosts: &[&str]) -> bool {
+        let hosts = changed_hosts
+            .iter()
+            .any(|&k| match (self.hosts.get(k), new.hosts.get(k)) {
+                (Some(a), Some(b)) => {
+                    !a.style.same_layout(&b.style)
+                        || a.text != b.text
+                        || a.before != b.before
+                        || a.after != b.after
+                }
+                _ => true,
+            });
+        hosts || self.may_move_non_host_boxes(new)
+    }
+
+    fn may_move_non_host_boxes(&self, new: &DomOverlay) -> bool {
         // Elements only: a text node replaced (`textContent = ...` each
         // second) is a change of words.
         fn same_shape(a: &[VNode], b: &[VNode]) -> bool {
@@ -736,22 +780,13 @@ impl DomOverlay {
                 }
             }
         }
-        let hosts = self.hosts.len() != new.hosts.len()
-            || self.hosts.iter().zip(&new.hosts).any(|((ka, a), (kb, b))| {
-                ka != kb
-                    || !a.style.same_layout(&b.style)
-                    || a.text != b.text
-                    || a.before != b.before
-                    || a.after != b.after
-            });
         // A script waits for the boxes of elements it newly reads. Both
         // lists are sorted (`dom.js`), and can hold every plugin element.
         let measured = new
             .measure
             .iter()
             .any(|id| self.measure.binary_search(id).is_err());
-        hosts
-            || measured
+        measured
             || self.injected.len() != new.injected.len()
             || self.injected.iter().zip(&new.injected).any(|(a, b)| {
                 a.anchor != b.anchor || a.position != b.position || !same_shape(&a.nodes, &b.nodes)

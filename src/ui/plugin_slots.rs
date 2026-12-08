@@ -4412,6 +4412,7 @@ fn draw_inline_flow(
                         let r = ui.scope(|ui| {
                             if too_wide {
                                 ui.set_max_width(avail);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                             } else {
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             }
@@ -6605,26 +6606,48 @@ fn draw_box(
                 // than the column last frame: it then fills it and its words
                 // wrap (CSS's fit-content).
                 let last_used: Option<f32> = ui.data(|d| d.get_temp(shrink_id));
-                let fits = fit_item && last_used.is_none_or(|w| w <= ui.available_width() + 0.5);
-                let shrink = (shrink
+                let avail_w = ui.available_width();
+                let fits = fit_item && last_used.is_none_or(|w| w <= avail_w + 0.5);
+                // An inline-level text box (`span`, `inline-block`) that
+                // overflowed its container's width must wrap to `avail_w`
+                // instead of forcing `Extend` past the container's right edge
+                // (Radiant Lyrics' long line-synced lyric spans).
+                let wraps_overflow = row
+                    && !display.contains("flex")
+                    && !display.contains("grid")
+                    && width.is_none()
+                    && !ellipsis
+                    && !style
+                        .white_space
+                        .as_deref()
+                        .is_some_and(|w| w.contains("nowrap") || w.trim() == "pre")
+                    && (ui.style().wrap_mode == Some(egui::TextWrapMode::Wrap)
+                        || last_used.is_some_and(|w| w > avail_w + 0.5));
+                let shrink = ((shrink
                     && (row || (plugin_dom::drawing_page() && (cross_center || end)))
+                    && !wraps_overflow)
                     || fits)
                     && width.is_none()
                     && !matches!(
                         node.tag.as_str(),
                         "img" | "svg" | "canvas" | "input" | "textarea" | "select"
                     );
+                let layout = if wraps_overflow {
+                    Layout::top_down(Align::Min)
+                } else {
+                    layout
+                };
                 let wrapped: Option<f32> = shrink.then_some(last_used).flatten();
                 // A row with no height of its own is as tall as what it held
                 // last frame, so it centres that: egui's 18-point row hung a
                 // taller child from its top (the audio-visualizer's panel
                 // sat 11 points low in its group).
                 let row_height_id = egui::Id::new(("luna-row-height", node.id));
-                let free_height = row && height.or(min_height).is_none();
+                let free_height = row && !wraps_overflow && height.or(min_height).is_none();
                 let held: Option<f32> = free_height
                     .then(|| ui.data(|d| d.get_temp(row_height_id)))
                     .flatten();
-                let room = if row {
+                let room = if row && !wraps_overflow {
                     vec2(
                         wrapped
                             .unwrap_or(ui.available_width())
@@ -6675,6 +6698,8 @@ fn draw_box(
                             // Its width is what it holds, which must not depend
                             // on the room it got last frame.
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        } else if wraps_overflow {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                         }
                         if row {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -8189,6 +8214,7 @@ fn source_of(markup: &str, color: Color32) -> Option<ImageSource> {
         };
         let svg = svg_local_only(&svg);
         let svg = sanitize_svg_transforms(&svg);
+        let svg = sanitize_svg_zero_rects(&svg);
         let svg = if svg.contains("xmlns=") {
             svg.into_owned()
         } else {
@@ -8251,6 +8277,82 @@ fn svg_local_only(svg: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Omit `<rect ...>` elements with a zero `width` or `height` attribute
+/// (`width="0"`, `width="0px"`): valid invisible SVG 2 shapes (for example empty
+/// `<clipPath>` rating/progress masks) that `usvg` skips with a warning.
+fn sanitize_svg_zero_rects(svg: &str) -> std::borrow::Cow<'_, str> {
+    if !svg.contains("<rect") {
+        return std::borrow::Cow::Borrowed(svg);
+    }
+    let is_zero_dim = |attrs: &str, name: &str| -> bool {
+        let mut rest = attrs;
+        while let Some(at) = rest.find(name) {
+            let prev_ok = at == 0
+                || rest.as_bytes()[at - 1].is_ascii_whitespace()
+                || rest.as_bytes()[at - 1] == b'<';
+            let after = &rest[at + name.len()..];
+            if prev_ok && let Some(after_eq) = after.trim_start().strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                if let Some(q) = after_eq.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let body = &after_eq[1..];
+                    if let Some(end) = body.find(q) {
+                        let raw = body[..end].trim();
+                        let num = raw
+                            .strip_suffix("px")
+                            .or_else(|| raw.strip_suffix('%'))
+                            .unwrap_or(raw)
+                            .trim();
+                        if num.parse::<f32>().is_ok_and(|v| v <= 0.0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            rest = after;
+        }
+        false
+    };
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    let mut changed = false;
+    while let Some(at) = rest.find("<rect") {
+        let after_tag = &rest[at + 5..];
+        let next_ok = after_tag
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace() || c == '/' || c == '>');
+        if !next_ok {
+            out.push_str(&rest[..at + 5]);
+            rest = after_tag;
+            continue;
+        }
+        let Some(gt) = after_tag.find('>') else {
+            break;
+        };
+        let tag_body = &after_tag[..gt];
+        let self_closing = tag_body.trim_end().ends_with('/');
+        let elem_end = if self_closing {
+            at + 5 + gt + 1
+        } else if let Some(close) = after_tag[gt + 1..].find("</rect>") {
+            at + 5 + gt + 1 + close + 7
+        } else {
+            at + 5 + gt + 1
+        };
+        if is_zero_dim(tag_body, "width") || is_zero_dim(tag_body, "height") {
+            out.push_str(&rest[..at]);
+            changed = true;
+        } else {
+            out.push_str(&rest[..elem_end]);
+        }
+        rest = &rest[elem_end..];
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(svg);
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Normalize CSS units and 1D shorthands inside SVG `transform="..."`
@@ -15046,5 +15148,89 @@ mod tests {
             (r_dock.bottom() - (r_top.top() + 600.0)).abs() <= 2.0,
             "dock should sit at bottom of 600px grid: top={r_top:?} dock={r_dock:?}"
         );
+    }
+
+    #[test]
+    fn wide_inline_block_span_wraps_inside_narrow_column() {
+        let line = VNode {
+            id: 10,
+            tag: "div".into(),
+            style: Style {
+                display: Some("block".into()),
+                width: Some("360px".into()),
+                line_height: Some("1.15".into()),
+                ..Style::default()
+            },
+            children: vec![VNode {
+                id: 11,
+                tag: "span".into(),
+                style: Style {
+                    display: Some("inline-block".into()),
+                    font_size: Some("40px".into()),
+                    font_weight: Some("700".into()),
+                    ..Style::default()
+                },
+                text: Some("Your mighty love has set me free".into()),
+                ..VNode::default()
+            }],
+            ..VNode::default()
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [1280.0, 800.0],
+            keyframes: &keyframes,
+        };
+        let mut last_rows = 0usize;
+        let mut last_right = 0.0f32;
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(360.0, 400.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            draw(ui, &line, Inherit::root(ui), &cx);
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            last_rows = 0;
+            last_right = 0.0;
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    last_rows += t.galley.rows.len();
+                    last_right = last_right.max(t.pos.x + t.galley.size().x);
+                }
+            }
+        }
+        assert!(
+            last_rows >= 2,
+            "40px inline-block line wider than 360px should wrap onto 2+ rows, got {last_rows} (right={last_right})"
+        );
+        assert!(
+            last_right <= 368.0,
+            "wrapped inline-block line should stay within 360px column, right={last_right}"
+        );
+    }
+
+    #[test]
+    fn svg_zero_dimension_clip_rects_are_omitted_while_nonzero_stay() {
+        let svg = r#"<svg viewBox="0 0 32 32"><defs><clipPath id="s1"><rect x="0" y="0" width="0" height="32"/></clipPath><clipPath id="s2"><rect x="0" y="0" width="16" height="32"/></clipPath><clipPath id="s3"><rect x="0" y="0" width="32" height="0px"></rect></clipPath></defs><path d="M0 0h32v32H0z"/></svg>"#;
+        let Some(ImageSource::Bytes(_, bytes)) = source_of(svg, Color32::WHITE) else {
+            panic!("no svg source");
+        };
+        let out = String::from_utf8(bytes).unwrap();
+        assert!(!out.contains(r#"width="0""#), "{out}");
+        assert!(!out.contains(r#"height="0px""#), "{out}");
+        assert!(out.contains(r#"width="16""#), "{out}");
     }
 }

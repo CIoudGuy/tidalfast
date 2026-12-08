@@ -137,7 +137,7 @@
 	};
 	const isSheetConnected = (sh) => {
 		if (!sh) return false;
-		if (sh === tidal || sh === themedTidal || sh === looks || sh === userAgentSheet) return true;
+		if (sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet) return true;
 		if (sh.ownerNode) return !!sh.ownerNode.isConnected;
 		if (g.document._adopted?.includes(sh)) return true;
 		return (D.shadowRoots?.() ?? []).some((r) => r._adopted?.includes(sh));
@@ -647,24 +647,38 @@
 					// its own player, copying its class).
 					'[class^="_fullscreen_"] { background-color: #000; opacity: 0; pointer-events: none; z-index: 80; position: fixed; inset: 0; }\n' +
 					'.is-fullscreen [class^="_fullscreen_"], .is-compact-mode [class^="_fullscreen_"] { opacity: 1; pointer-events: auto; }\n' +
-					// TIDAL's own `withBackground` buttons (the queue button) keep
-					// their disc: the bare button's look is for plugin buttons
-					// that copy its class. Its padding, border and fill weigh
-					// nothing: TIDAL's button has the browser's padding and lighter
-					// rules of its own, so a theme's `button` or `*` rule sets them.
-					'[class^="_utilityButtons_"] > button:where(:not(.withBackground)) { display: flex; width: 32px; height: 32px; align-items: center; justify-content: center; cursor: pointer; }\n' +
-					':where([class^="_utilityButtons_"] > button:not(.withBackground)) { padding: 1px 6px; border: 0; background-color: transparent; }\n' +
-					'[class^="_utilityButtons_"] > button svg { width: 16px; height: 16px; }\n' +
 					// The badge's words take the tier's colour over a theme's rule
 					// on all of TIDAL's text (`._marketText_ { color }`).
 					":root { --market-core-teal-text-color: #16d8a7; --market-core-yellow-text-color: #ffd432; }\n" +
-					"._high_4b5525b ._badgeText_1c9dd30 { color: var(--market-core-teal-text-color); }\n" +
-					"._max_894bc7c ._badgeText_1c9dd30 { color: var(--market-core-yellow-text-color); }\n" +
-					"._soundOutputButton_a6d011c { min-width: 32px; min-height: 32px; }\n" +
 					// A disabled button in the player is at half strength
 					// (TIDAL 2.46.0's own rule): OneClickLyrics' button for a
 					// song without words.
-					":is(._player_8c80ae6 button):disabled { opacity: 0.5; }\n" +
+					":is(._player_8c80ae6 button):disabled { opacity: 0.5; }\n",
+			);
+		}
+		return tidal;
+	};
+	// TIDAL's own host-element cascade rules that only matter when at least one
+	// author stylesheet (theme or plugin `<style>` / `adoptedStyleSheets`) is
+	// active. Keeping these (especially the `:hover` row play-button rules) off
+	// when no author stylesheets exist avoids running `:hover` matching and
+	// per-row cascade work on every scroll frame with 0 themes installed.
+	let tidalAuthor = null;
+	const tidalAuthorSheet = () => {
+		if (!tidalAuthor) {
+			tidalAuthor = new CSSStyleSheet();
+			tidalAuthor.replaceSync(
+				// TIDAL's own `withBackground` buttons (the queue button) keep
+				// their disc: the bare button's look is for plugin buttons
+				// that copy its class. Its padding, border and fill weigh
+				// nothing: TIDAL's button has the browser's padding and lighter
+				// rules of its own, so a theme's `button` or `*` rule sets them.
+				'[class^="_utilityButtons_"] > button:where(:not(.withBackground)) { display: flex; width: 32px; height: 32px; align-items: center; justify-content: center; cursor: pointer; }\n' +
+					':where([class^="_utilityButtons_"] > button:not(.withBackground)) { padding: 1px 6px; border: 0; background-color: transparent; }\n' +
+					'[class^="_utilityButtons_"] > button svg { width: 16px; height: 16px; }\n' +
+					"._high_4b5525b ._badgeText_1c9dd30 { color: var(--market-core-teal-text-color); }\n" +
+					"._max_894bc7c ._badgeText_1c9dd30 { color: var(--market-core-yellow-text-color); }\n" +
+					"._soundOutputButton_a6d011c { min-width: 32px; min-height: 32px; }\n" +
 					"._artistVariant_63c8c96 ._round_5776dee { border-radius: 50%; }\n" +
 					"._artistText_73966a1 { color: initial; }\n" +
 					"._navigationItem_4e9deae { color: initial; }\n" +
@@ -711,7 +725,7 @@
 					`._container_b3e8f28 { background: ${PANEL_GLASS}; border: ${PANEL_BORDER}; }`,
 			);
 		}
-		return tidal;
+		return tidalAuthor;
 	};
 	// TIDAL's look of its own elements, for plugin elements that copy their
 	// class (AltPlay's sidebar link takes `a[data-test=sidebar-music]`'s
@@ -733,7 +747,11 @@
 				'[class*="_navigationItem_"] { display: flex; align-items: center; gap: 8px; padding: 8px; margin: 0 16px; width: 192px; height: 24px; border-radius: 12px; font-size: 14px; font-weight: 600; color: rgba(255, 255, 255, 0.55); }' +
 					'[class*="_navigationItem_"][class*="_selected_"] { color: rgb(255, 255, 255); background-color: rgba(255, 255, 255, 0.1); }' +
 					'[class*="_toggleButton_934359e"] { display: flex; align-items: center; height: 30px; padding: 0 11px; border-radius: 15px; font-size: 14px; font-weight: 600; color: #b4b4b8; }' +
-					'[class*="_toggleButton_934359e"][aria-pressed="true"] { color: #101010; background-color: #fff; }',
+					'[class*="_toggleButton_934359e"][aria-pressed="true"] { color: #101010; background-color: #fff; }' +
+					'[class^="_utilityButtons_"] > button:where(:not(.withBackground)) { display: flex; width: 32px; height: 32px; align-items: center; justify-content: center; cursor: pointer; }' +
+					':where([class^="_utilityButtons_"] > button:not(.withBackground)) { padding: 1px 6px; border: 0; background-color: transparent; }' +
+					'[class^="_utilityButtons_"] > button svg { width: 16px; height: 16px; }' +
+					"._soundOutputButton_a6d011c { min-width: 32px; min-height: 32px; }",
 			);
 		}
 		return looks;
@@ -1021,7 +1039,8 @@
 		// A plugin window's page has only its own sheets: TIDAL's are the
 		// app page's.
 		const themed = !L.page && els.some((el) => el.hasAttribute?.("data-luna-theme"));
-		const sheets = [...(L.page ? [userAgentSheet].filter(Boolean) : [tidalSheet(), looksSheet()]), ...(themed ? [themedTidalSheet()] : []), ...els.map(sheetOf), ...(g.document.adoptedStyleSheets ?? [])];
+		const hasAuthor = !L.page && (els.length > 0 || (g.document.adoptedStyleSheets?.length ?? 0) > 0);
+		const sheets = [...(L.page ? [userAgentSheet].filter(Boolean) : [tidalSheet(), looksSheet()]), ...(hasAuthor ? [tidalAuthorSheet()] : []), ...(themed ? [themedTidalSheet()] : []), ...els.map(sheetOf), ...(g.document.adoptedStyleSheets ?? [])];
 		// The sheets of each shadow tree in the document, whose rules match
 		// in that tree alone (and its host, slotted nodes and parts).
 		const treeOfSheet = new Map();
@@ -1097,8 +1116,8 @@
 			if (sh._media && !D.evalMedia(sh._media)) continue;
 			const pluginOnly = sh === looks;
 			const tree = treeOfSheet.get(sh) ?? null;
-			const own = sh === tidal || sh === themedTidal || sh === looks || sh === userAgentSheet;
-			if (sh !== tidal && sh !== themedTidal && sh !== looks) {
+			const own = sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet;
+			if (sh !== tidal && sh !== tidalAuthor && sh !== themedTidal && sh !== looks) {
 				const sz = sheetSize(sh);
 				if (bytes + sz > MAX_CSS_BYTES) {
 					skipped++;

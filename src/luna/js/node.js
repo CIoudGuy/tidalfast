@@ -3203,7 +3203,20 @@
 			return this._title ?? "";
 		}
 		isDestroyed() {
+			if (this._viewOnly) return !!this._destroyed;
 			return !!windows.get(this.id)?._destroyed;
+		}
+		isCrashed() {
+			return false;
+		}
+		close() {
+			if (this._viewOnly) {
+				if (this._destroyed) return;
+				this._destroyed = true;
+				this.emit("destroyed");
+				return;
+			}
+			windows.get(this.id)?.close();
 		}
 		isLoading() {
 			return !!this._loading;
@@ -3232,7 +3245,13 @@
 		}
 		// A Monaco editor page (Themer's CSS editor) is shown as Tidalfast's
 		// own editor: `window.editor.setValue(text)` opens it with the text.
+		// Live plugin windows execute code in their page runtime (`page.rs`).
+		// Detached `WebContentsView` stubs reject clearly instead of resolving
+		// `undefined` (which produced cryptic `JSON.parse(undefined)` errors).
 		executeJavaScript(code) {
+			if (this._viewOnly) {
+				return Promise.reject(new Error("WebContentsView needs a browser engine, which Tidalfast does not have"));
+			}
 			const m = this._editor && /^\s*window\.editor\.setValue\(([\s\S]*)\)\s*;?\s*$/.exec(String(code));
 			if (m) {
 				let text = "";
@@ -3245,6 +3264,21 @@
 				const win = windows.get(this.id);
 				if (win && !win._exposed) win._exposed = win._preload ? runPreload(win, win._preload) : {};
 				callOp("editor.open", { window: this.id, title: this._editor.title, language: this._editor.language, text });
+				return Promise.resolve(undefined);
+			}
+			const win = windows.get(this.id);
+			if (win?._live && !win._destroyed && !this._editor) {
+				const pending = (this._evals ??= new Map());
+				const op = (this._evalSeq = (this._evalSeq ?? 0) + 1);
+				return new Promise((resolve, reject) => {
+					pending.set(op, { resolve, reject });
+					try {
+						win._call("window.eval", { op, code: String(code ?? "") });
+					} catch (err) {
+						pending.delete(op);
+						reject(err);
+					}
+				});
 			}
 			return Promise.resolve(undefined);
 		}
@@ -3400,6 +3434,27 @@
 				const done = wc._loaded;
 				wc._loaded = null;
 				done?.();
+				return;
+			}
+			case "eval_done": {
+				const pending = wc._evals;
+				const op = Number(arg.op);
+				const entry = pending?.get(op);
+				if (!entry) return;
+				pending.delete(op);
+				if (arg.ok) {
+					try {
+						entry.resolve(ipcDecode(String(arg.json ?? "null"), true));
+					} catch (err) {
+						entry.reject(err);
+					}
+				} else {
+					let msg = "executeJavaScript failed";
+					try {
+						msg = String(JSON.parse(String(arg.json ?? '""')) || msg);
+					} catch {}
+					entry.reject(new Error(msg));
+				}
 				return;
 			}
 			case "close":
@@ -3603,6 +3658,11 @@
 				this._call("window.close", {});
 				this.webContents._loaded?.();
 				this.webContents._loaded = null;
+				if (this.webContents._evals?.size) {
+					const err = new Error("Window was closed");
+					for (const { reject } of this.webContents._evals.values()) reject(err);
+					this.webContents._evals.clear();
+				}
 				this.webContents.emit("destroyed");
 				this.emit("closed");
 				return;
@@ -4241,8 +4301,10 @@
 		WebContentsView: class WebContentsView {
 			constructor() {
 				this.webContents = new WebContents(0);
+				this.webContents._viewOnly = true;
 			}
 			setBounds() {}
+			setBackgroundColor() {}
 		},
 		webContents: { getAllWebContents: () => [...windows.values()].map((w) => w.webContents), getFocusedWebContents: () => null, fromId: (id) => windows.get(id)?.webContents ?? null },
 		dialog: { showOpenDialog: (a, b) => L.fileDialog("open", a, b), showOpenDialogSync: () => (L.noFileDialog("dialog.showOpenDialogSync"), undefined), showSaveDialog: (a, b) => L.fileDialog("save", a, b), showSaveDialogSync: () => (L.noFileDialog("dialog.showSaveDialogSync"), undefined), showMessageBox: async (a, b) => {

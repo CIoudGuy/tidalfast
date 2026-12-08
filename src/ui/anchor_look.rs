@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Rect};
 
-use super::{css, host, host_moved, moving, on, own_fill, style_color, theme_boxes, viewport};
+use super::{css, host, host_moved, moving, on, own_fill, style_color, viewport};
 use crate::luna::dom::{HostOverride, Style};
 
 /// The anchor a look was read for. Every look compares alike in it.
@@ -181,19 +181,55 @@ pub fn anchor_look(key: &str) -> Option<Arc<AnchorLook>> {
     if !on() {
         return None;
     }
-    if let Some(hit) = theme_boxes(|b| b.looks.get(key).cloned()) {
-        return hit;
-    }
-    let viewport = viewport();
-    // The look is read for more than its box: what paints the box claims it.
-    let made = super::underlay::quiet(|| {
-        host(key, |h, vars| look_of(h, vars, viewport)).map(|mut look| {
-            look.key = LookKey(Some(Arc::from(key)));
-            Arc::new(look)
+    let vp = viewport();
+    super::underlay::quiet(|| {
+        super::with(|s| {
+            let version = s.overlay.version;
+            if s.theme_boxes
+                .as_ref()
+                .is_none_or(|(v, at, _)| *v != version || *at != vp)
+            {
+                s.theme_boxes = Some((version, vp, super::ThemeBoxes::default()));
+            }
+            if let Some(hit) = s
+                .theme_boxes
+                .as_ref()
+                .and_then(|(_, _, b)| b.looks.get(key).cloned())
+            {
+                return hit;
+            }
+            let made = if let Some(h) = s.host(key) {
+                let hash = super::hash_host(h);
+                let reused = s
+                    .theme_boxes
+                    .as_ref()
+                    .and_then(|(_, _, b)| b.looks_by_hash.get(&hash))
+                    .and_then(|(sample, tmpl)| (s.host(sample) == Some(h)).then(|| tmpl.clone()));
+                let tmpl = match reused {
+                    Some(tmpl) => tmpl,
+                    None => {
+                        let parsed = look_of(h, &s.vars, vp);
+                        if let Some((_, _, b)) = s.theme_boxes.as_mut() {
+                            b.looks_by_hash
+                                .entry(hash)
+                                .or_insert_with(|| (key.to_string(), parsed.clone()));
+                        }
+                        parsed
+                    }
+                };
+                tmpl.map(|mut look| {
+                    look.key = LookKey(Some(Arc::from(key)));
+                    Arc::new(look)
+                })
+            } else {
+                None
+            };
+            if let Some((_, _, b)) = s.theme_boxes.as_mut() {
+                b.looks.insert(key.to_string(), made.clone());
+            }
+            made
         })
-    });
-    theme_boxes(|b| b.looks.insert(key.to_string(), made.clone()));
-    made
+    })
 }
 
 /// [`anchor_look`] for one host's override.

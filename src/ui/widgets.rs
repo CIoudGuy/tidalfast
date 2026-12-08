@@ -2785,7 +2785,15 @@ pub fn paint_explicit(ui: &Ui, palette: &Palette, rect: Rect) {
 }
 
 pub(crate) fn paint_explicit_key(ui: &Ui, palette: &Palette, rect: Rect, key: Option<&str>) {
-    let (default_fill, default_ink) = if palette.dark {
+    let luna = key.is_some() && super::plugin_dom::on();
+    let look = key
+        .filter(|_| luna)
+        .and_then(super::plugin_dom::anchor_look);
+    // Real TIDAL paints its explicit chip light neutral (`#e6e6e6`) with dark
+    // ink on both dark and light Luna themes (`tidal-light`, `tidalcustomtheme`),
+    // while keeping Tidalfast's un-themed light look identical when no theme runs.
+    let themed_badge = luna && (palette.themed || look.is_some());
+    let (default_fill, default_ink) = if palette.dark || themed_badge {
         (
             Color32::from_gray(0xe6),
             Color32::from_rgb(0x10, 0x10, 0x10),
@@ -2794,16 +2802,19 @@ pub(crate) fn paint_explicit_key(ui: &Ui, palette: &Palette, rect: Rect, key: Op
         (palette.secondary, palette.window)
     };
     let (fill, ink) = if let Some(key) = key
-        && super::plugin_dom::on()
+        && luna
     {
-        let look = super::plugin_dom::anchor_look(key);
-        let fill = look
-            .as_ref()
-            .and_then(|l| l.fill)
-            .filter(|c| c.a() > 0)
-            .unwrap_or(default_fill);
+        let explicit_fill = look.as_ref().and_then(|l| l.fill).filter(|c| c.a() > 0);
         let ink = super::plugin_dom::look_text(key, look.as_deref(), default_ink);
+        let fill = explicit_fill.unwrap_or_else(|| {
+            if !themed_badge || super::plugin_dom::contrast(default_fill, ink) >= 2.0 {
+                default_fill
+            } else {
+                Color32::from_rgb(0x18, 0x18, 0x1b)
+            }
+        });
         super::plugin_dom::claim_fill_of(key);
+        super::plugin_dom::claim_words_of(key);
         (fill, ink)
     } else {
         (default_fill, default_ink)
@@ -9897,5 +9908,82 @@ mod tests {
         let mut output = ctx.run_ui(input, |ui| cancel_drag_on_escape(ui.ctx()));
         output.textures_delta.clear();
         assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+    }
+
+    #[test]
+    fn explicit_badge_stays_readable_on_light_luna_themes() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        let key = "test-explicit-badge";
+        let crimson = Color32::from_rgb(138, 18, 72);
+        let mut o = DomOverlay {
+            version: 77,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            key.into(),
+            HostOverride {
+                style: Style {
+                    color: Some("rgb(138, 18, 72)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            format!("{key}-icon"),
+            HostOverride {
+                style: Style {
+                    color: Some("rgb(138, 18, 72)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        crate::ui::plugin_dom::test_overlay(Some(o));
+        let mut light = Palette::light();
+        light.secondary = crimson;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let badge_rect = Rect::from_min_size(pos2(8.0, 8.0), vec2(16.0, 16.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_explicit_key(ui, &light, badge_rect, Some(key));
+        });
+        out.textures_delta.clear();
+        let fill = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == badge_rect => Some(r.fill),
+                _ => None,
+            })
+            .expect("explicit badge rect");
+        assert_ne!(
+            fill, crimson,
+            "badge fill must not match the themed crimson ink"
+        );
+        assert!(
+            crate::ui::plugin_dom::contrast(fill, crimson) >= 2.0,
+            "explicit badge fill {fill:?} and ink {crimson:?} must stay readable"
+        );
+        // Also verify `underlay::flush` does not re-tint the `<svg>` explicit
+        // badge solid crimson when a theme applies `svg { color: crimson }`.
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_explicit_key(ui, &light, badge_rect, Some(key));
+            crate::ui::plugin_dom::test_underlay_flush_single_svg(ui.ctx(), key, badge_rect);
+        });
+        out2.textures_delta.clear();
+        let flushed_fill = out2
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == badge_rect => Some(r.fill),
+                _ => None,
+            })
+            .expect("explicit badge rect after underlay flush");
+        assert_eq!(
+            flushed_fill, fill,
+            "underlay svg tinting must not overwrite the claimed explicit badge"
+        );
+        crate::ui::plugin_dom::test_overlay(None);
     }
 }

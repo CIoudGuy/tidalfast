@@ -1957,8 +1957,8 @@ It is installed and switched on; what it may do is asked when it does it, and it
         }
         // Plugins' own windows (`BrowserWindow`, see `page.rs`): made,
         // loaded, changed, messaged and closed by the plugin that owns them.
-        "window.create" | "window.load" | "window.set" | "window.send" | "window.reply"
-        | "window.close" => window_op(inner, &who.acting()?, name, a),
+        "window.create" | "window.load" | "window.set" | "window.send" | "window.eval"
+        | "window.reply" | "window.close" => window_op(inner, &who.acting()?, name, a),
         // A plugin's `<audio>` stands in for TIDAL's muted player element
         // (media.js): Tidalfast's engine plays its address for the song.
         "host.replace_audio" => {
@@ -2688,6 +2688,12 @@ fn window_op(inner: &S, plugin: &str, name: &str, a: &Value) -> Result<Value, St
             id,
             str_of(a, "channel").to_string(),
             str_of(a, "args").to_string(),
+        )?,
+        "window.eval" => i.pages.eval(
+            plugin,
+            id,
+            a["op"].as_f64().unwrap_or(0.0),
+            str_of(a, "code").to_string(),
         )?,
         "window.reply" => i.pages.reply(
             plugin,
@@ -3869,6 +3875,24 @@ impl Engine {
             match self.rt.execute_pending_job() {
                 Ok(true) => {
                     ran = true;
+                    // QuickJS can turn a watchdog interrupt inside a promise
+                    // reaction job into a rejected promise (`Ok(true)`) instead
+                    // of returning `Err(ex)`. Drain `caller::take_blame()` here
+                    // so runaway microtask loops still disable the offending
+                    // plugin and break out of the spent turn.
+                    if let Some(blamed) = super::caller::take_blame() {
+                        interrupted = true;
+                        self.blame_interrupted(blamed);
+                        break;
+                    }
+                    // If the watchdog deferred because the poll landed on an
+                    // empty stack between jobs, run one trivial JS frame to
+                    // shift QuickJS's `interrupt_counter` by 1 and break
+                    // phase-locks on tight microtask loops whose period divides
+                    // `JS_INTERRUPT_COUNTER_INIT` (10000).
+                    if super::caller::take_deferred() {
+                        let _ = self.ctx.with(|ctx| ctx.eval::<(), _>("0"));
+                    }
                     continue;
                 }
                 Ok(false) => break,
@@ -3897,6 +3921,10 @@ impl Engine {
                     }
                 }
             }
+        }
+        if !interrupted && let Some(blamed) = super::caller::take_blame() {
+            interrupted = true;
+            self.blame_interrupted(blamed);
         }
         self.report_rejections();
         self.deadline.set(None);
@@ -3992,6 +4020,15 @@ impl Engine {
             FromPage::Loaded { window, title } => self.host_call(
                 "page",
                 json!({ "window": window, "kind": "loaded", "title": title }),
+            ),
+            FromPage::EvalDone {
+                window,
+                id,
+                ok,
+                json,
+            } => self.host_call(
+                "page",
+                json!({ "window": window, "kind": "eval_done", "op": id, "ok": ok, "json": json }),
             ),
             FromPage::User { window, kind, data } => self.host_call(
                 "page",
@@ -4153,6 +4190,19 @@ impl Engine {
             };
             i.to_disable.push((p, format!("Stopped: the plugin {why}")));
         }
+    }
+
+    fn blame_interrupted(&self, blamed: super::caller::Caller) {
+        self.inner.borrow_mut().sent_tree = None;
+        let Some(p) = blamed.plugin() else {
+            return;
+        };
+        let mut i = self.inner.borrow_mut();
+        let secs = i.cfg.watchdog.as_secs_f32();
+        let why = format!("ran for more than {secs:.0}s without yielding");
+        i.log(Some(p), LogLevel::Error, format!("interrupted ({why})"));
+        i.to_disable
+            .push((p.to_string(), format!("Stopped: the plugin {why}")));
     }
 
     /// The JS heap is at least 90% of its limit (a real out-of-memory, not

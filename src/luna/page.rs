@@ -126,6 +126,8 @@ impl Default for WindowSpec {
 pub enum ToPage {
     /// `webContents.send(channel, ...args)`: the arguments, serialised.
     Ipc { channel: String, args: String },
+    /// `webContents.executeJavaScript(code)` on a live plugin window.
+    Eval { id: f64, code: String },
     /// User input on the window.
     Event(DomEvent),
     /// A new tree from the UI is in the window's `TreeCell`.
@@ -144,6 +146,13 @@ pub enum FromPage {
         channel: String,
         args: String,
         invoke: Option<f64>,
+    },
+    /// The page finished `webContents.executeJavaScript(code)`.
+    EvalDone {
+        window: u32,
+        id: f64,
+        ok: bool,
+        json: String,
     },
     /// The page finished loading.
     Loaded { window: u32, title: String },
@@ -494,6 +503,16 @@ impl PageHub {
         Ok(())
     }
 
+    /// `webContents.executeJavaScript(code)` on a live plugin window.
+    pub fn eval(&self, plugin: &str, id: u32, op: f64, code: String) -> Result<(), String> {
+        if code.len() > MAX_MESSAGE {
+            return Err("the script is too large".into());
+        }
+        self.owned(plugin, id)?
+            .to_page(ToPage::Eval { id: op, code });
+        Ok(())
+    }
+
     /// The plugin's answer to the page's `ipcRenderer.invoke`.
     pub fn reply(
         &self,
@@ -601,9 +620,10 @@ const ENTRIES: &[&str] = &[
     "__luna_dom",
     "__page_load",
     "__page_ipc",
+    "__page_eval",
 ];
 
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fs_bytes", "__lunaInternal", "__luna_tick", "__luna_resolve", "__luna_dom", "__page_load", "__page_ipc"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fs_bytes", "__lunaInternal", "__luna_tick", "__luna_resolve", "__luna_dom", "__page_load", "__page_ipc", "__page_eval"]) delete globalThis[k];"#;
 
 /// The shims a page runs, in order: the browser-ish globals, the document
 /// and the cascade (in page mode, set in between), then `page.js`.
@@ -868,6 +888,25 @@ fn op(s: &State, name: &str, a: &Value) -> Result<Value, String> {
             let _ = s.luna.send(Msg::Page(FromPage::Loaded {
                 window: s.window.id,
                 title: str_of("title").to_string(),
+            }));
+            Ok(Value::Null)
+        }
+        "page.eval_done" => {
+            let json = str_of("json");
+            if json.len() > MAX_MESSAGE {
+                let _ = s.luna.send(Msg::Page(FromPage::EvalDone {
+                    window: s.window.id,
+                    id: a["id"].as_f64().unwrap_or(0.0),
+                    ok: false,
+                    json: json!("the result is too large").to_string(),
+                }));
+                return Ok(Value::Null);
+            }
+            let _ = s.luna.send(Msg::Page(FromPage::EvalDone {
+                window: s.window.id,
+                id: a["id"].as_f64().unwrap_or(0.0),
+                ok: a["ok"].as_bool().unwrap_or(false),
+                json: json.to_string(),
             }));
             Ok(Value::Null)
         }
@@ -1183,6 +1222,18 @@ fn drive(
             let r = match msg {
                 ToPage::Ipc { channel, args } => {
                     entries.call(s, ctx, "__page_ipc", vec![Arg::S(channel), Arg::S(args)])
+                }
+                ToPage::Eval { id, code } => {
+                    let r = entries.call(s, ctx, "__page_eval", vec![Arg::N(id), Arg::S(code)]);
+                    if let Err(e) = &r {
+                        let _ = s.luna.send(Msg::Page(FromPage::EvalDone {
+                            window: s.window.id,
+                            id,
+                            ok: false,
+                            json: json!(e).to_string(),
+                        }));
+                    }
+                    r
                 }
                 ToPage::Event(ev) => match serde_json::to_string(&ev) {
                     Ok(json) => entries.call(

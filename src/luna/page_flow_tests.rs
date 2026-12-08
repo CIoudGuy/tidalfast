@@ -235,3 +235,75 @@ R.done = true;
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `BrowserWindow.webContents.executeJavaScript` evaluates inside the live
+/// window's page runtime and resolves with the result; `WebContentsView`
+/// rejects with a clear error instead of returning `undefined`, and default
+/// TIDAL feature flags expose `player-market-ui`.
+#[test]
+fn execute_javascript_runs_in_browser_window_and_rejects_on_web_contents_view() {
+    let body = format!(
+        r#"const n = await native("Probe/eval.native.ts", {native});
+await check("bw", () => n("bw"));
+await check("wcv", () => n("wcv"));
+await check("flag", () => {{
+	const flags = lib.redux.store.getState().featureFlags?.flags ?? {{}};
+	return flags["player-market-ui"]?.value ?? null;
+}});
+R.done = true;
+"#,
+        native = serde_json::to_string(
+            r#""use strict";
+const { BrowserWindow, WebContentsView } = require("electron");
+exports.bw = async () => {
+	const w = new BrowserWindow({ width: 320, height: 200, show: false });
+	await w.loadURL("data:text/html," + encodeURIComponent("<!doctype html><html><body><p id='n'>40</p><script>window.__add = (x) => Number(document.getElementById('n').textContent) + x;</script></body></html>"));
+	const sync = await w.webContents.executeJavaScript("window.__add(2)");
+	const asyncVal = await w.webContents.executeJavaScript("Promise.resolve(window.__add(5))");
+	let errMsg = null;
+	try {
+		await w.webContents.executeJavaScript("throw new Error('boom')");
+	} catch (err) {
+		errMsg = String(err?.message ?? err);
+	}
+	w.destroy();
+	return { sync, asyncVal, errMsg };
+};
+exports.wcv = async () => {
+	const v = new WebContentsView();
+	try {
+		await v.webContents.executeJavaScript("1 + 1");
+		return { ok: true };
+	} catch (err) {
+		const before = v.webContents.isDestroyed();
+		v.webContents.close();
+		const after = v.webContents.isDestroyed();
+		return { ok: false, msg: String(err?.message ?? err), before, after };
+	}
+};
+"#
+        )
+        .unwrap()
+    );
+    let (r, luna, _host, dir) = run("Probe", &body);
+    assert_eq!(r["bw"]["sync"], json!(42), "{r}");
+    assert_eq!(r["bw"]["asyncVal"], json!(45), "{r}");
+    assert!(
+        r["bw"]["errMsg"]
+            .as_str()
+            .is_some_and(|s| s.contains("boom")),
+        "{r}"
+    );
+    assert_eq!(r["wcv"]["ok"], json!(false), "{r}");
+    assert!(
+        r["wcv"]["msg"]
+            .as_str()
+            .is_some_and(|s| s.contains("browser engine")),
+        "{r}"
+    );
+    assert_eq!(r["wcv"]["before"], json!(false), "{r}");
+    assert_eq!(r["wcv"]["after"], json!(true), "{r}");
+    assert_eq!(r["flag"], json!(true), "{r}");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -841,7 +841,13 @@
 			updateAvailable: false,
 			urls: { accessibility: "https://tidal.com/accessibility", betaParticipationAgreement: "https://tidal.com/beta-participation-agreement", earlyAccess: "https://tidal.com/early-access", privacy: "https://tidal.com/privacy", support: "https://support.tidal.com", terms: "https://tidal.com/terms" },
 		},
-		featureFlags: { ready: true, flags: {}, userOverrides: {} },
+		featureFlags: {
+			ready: true,
+			flags: {
+				"player-market-ui": { name: "player-market-ui", value: true },
+			},
+			userOverrides: {},
+		},
 		router: { currentPath: "/", currentParams: {}, currentSearch: "", search: "", previousPath: null, history: ["/"] },
 		search: {
 			searchPhrase: "",

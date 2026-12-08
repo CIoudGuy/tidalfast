@@ -1042,10 +1042,7 @@ fn now_playing_block(
     // A theme's colour for the artist links (Cotton Candy Twilight's
     // `._trackContent_ a { color }`).
     let artist_color = plugin_dom::on()
-        .then(|| {
-            plugin_dom::color(&format!("{}:0", keys::ARTIST))
-                .or_else(|| plugin_dom::color(keys::ARTIST))
-        })
+        .then(|| plugin_dom::color("footer-artist:0").or_else(|| plugin_dom::color(keys::ARTIST)))
         .flatten()
         .unwrap_or(if palette.tidal_dark() {
             Color32::from_white_alpha(140)

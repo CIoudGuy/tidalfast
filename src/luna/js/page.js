@@ -254,6 +254,23 @@
 			}
 		}
 	};
+	// `webContents.executeJavaScript(code)` from the plugin: runs in the page's
+	// global scope and returns the resolved value (or error) back to the plugin.
+	g.__page_eval = (id, code) => {
+		const done = (ok, json) => callOp("page.eval_done", { id: Number(id), ok, json });
+		Promise.resolve()
+			.then(() => (0, eval)(String(code ?? "")))
+			.then(
+				(val) => {
+					try {
+						done(true, encode(val));
+					} catch (err) {
+						done(false, JSON.stringify(String(err?.message ?? err)));
+					}
+				},
+				(err) => done(false, JSON.stringify(`${err?.name ?? "Error"}: ${err?.message ?? err}`)),
+			);
+	};
 	// `contextBridge` hands the page a copy of what the preload exposes, as
 	// Electron does: values are copied, functions stay callable.
 	const bridgeCopy = (x, seen = new Map()) => {

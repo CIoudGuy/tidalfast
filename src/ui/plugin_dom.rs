@@ -103,6 +103,12 @@ const SETTLE: Duration = Duration::from_millis(100);
 /// runtime a reconcile; the lean changed on every pass while the pointer
 /// moved over the view, up to the display's rate.
 const TILT_THROTTLE: Duration = Duration::from_millis(33);
+/// Active list/page scrolling adds and removes virtualized rows every frame or
+/// two while route, shell, and viewport stay unchanged. Syncing the full host
+/// tree (and passive stationary-cursor hover updates) at 30 Hz matches
+/// `dom.js`'s flush cadence and keeps Luna CPU low while the settled frame
+/// always syncs promptly.
+const SCROLL_SYNC_THROTTLE: Duration = Duration::from_millis(33);
 
 /// Hover state kept from frame to frame for enter/leave events.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -146,6 +152,10 @@ struct State {
     /// The newest such version a tree said so for.
     laid_out: u64,
     overlay: Arc<DomOverlay>,
+    /// Whether `overlay.hosts` contains any non-root entry with visual overrides
+    /// (styles, pseudo-elements, text, attrs, classes, or glass), as opposed to
+    /// document-level listeners only.
+    has_host_styles: bool,
     /// Some plugin set an `<img>`'s `src` in this overlay ([`picture`]).
     pictures: bool,
     luna: Option<Luna>,
@@ -216,6 +226,10 @@ struct State {
     main_top: Option<f32>,
     /// TIDAL's `--wave-*` tokens from the palette, then plugin variables.
     vars: Arc<BTreeMap<String, String>>,
+    /// The `root_theme_version` that `vars` was built from (so `themed_palette`
+    /// can skip rebuilding `vars` and clearing caches when the resolved palette
+    /// did not change).
+    vars_root_version: Option<u64>,
     /// The deepest plugin element under the pointer this frame: its id, its
     /// drawn box, and whether it (or an ancestor up to its anchor) listens
     /// for `mousemove`/`pointermove`.
@@ -278,6 +292,9 @@ struct State {
     layout: Option<LayoutCache>,
     /// The `:hover` target last told to the runtime.
     hover_sent: Option<DomTarget>,
+    /// Pointer position and timestamp of the last `:hover` send, used to
+    /// throttle passive hover churn while rows scroll under a stationary cursor.
+    hover_at: Option<(Option<egui::Pos2>, Instant)>,
     /// Pointer position last sent as `mousemove`, and when.
     mouse_sent: Option<(egui::Pos2, Instant)>,
     /// Where the primary button went down (a drag is a release far from it).
@@ -663,18 +680,25 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
         }
         let overlay = luna.dom_overlay();
         if overlay.version != s.overlay.version {
-            if overlay.version < s.overlay.version
-                || overlay.root_theme_version != s.overlay.root_theme_version
-            {
+            let old = std::mem::replace(&mut s.overlay, Arc::clone(&overlay));
+            let root_changed = overlay.version < old.version
+                || overlay.root_theme_version != old.root_theme_version;
+            let boxes_moved = if root_changed {
                 underlay::clear_claims();
-            } else if overlay.theme_version != s.overlay.theme_version {
-                let changed = diff_host_keys(&s.overlay.hosts, &overlay.hosts);
-                underlay::evict_claims(changed.iter().copied());
-            }
-            carry_looks(s, &overlay);
-            let old = std::mem::replace(&mut s.overlay, overlay);
+                old.may_move_boxes(&overlay)
+            } else if overlay.theme_version == old.theme_version {
+                carry_looks_with_diff(s, &old, &overlay, None);
+                old.may_move_boxes_with_diff(&overlay, &[])
+            } else {
+                let changed_keys = diff_host_keys(&old.hosts, &overlay.hosts);
+                let changed: HashSet<&str> = changed_keys.iter().copied().collect();
+                underlay::evict_claims(changed_keys.iter().copied());
+                carry_looks_with_diff(s, &old, &overlay, Some((&changed_keys, &changed)));
+                old.may_move_boxes_with_diff(&overlay, &changed_keys)
+            };
+            s.has_host_styles = overlay_has_host_styles(&s.overlay);
             s.pictures = sets_pictures(&s.overlay);
-            if old.may_move_boxes(&s.overlay) {
+            if boxes_moved {
                 s.boxes_moved = true;
                 // A plugin reading a box now waits for this frame's
                 // layout, which the next pass's tree carries.
@@ -683,6 +707,7 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
             // The transitions and animations this overlay starts, timed
             // from now, when the UI starts drawing them.
             s.motion_events.schedule(&old, &s.overlay, Instant::now());
+            free_overlay_later(old);
             if let Some((key, seq)) = &s.overlay.scroll_to
                 && *seq != s.scroll_seq
             {
@@ -808,13 +833,33 @@ fn parse_row_host_key(key: &str) -> Option<(&str, usize)> {
 /// `hosts` entries entered, left, or changed while root theme globals stayed
 /// identical ([`DomOverlay::root_theme_version`], e.g. virtualized track rows
 /// scrolling), unchanged entries stay cached instead of nuking every cache.
+#[cfg(test)]
 fn carry_looks(s: &mut State, new: &DomOverlay) {
-    let (from, to) = (s.overlay.version, new.version);
-    // A runtime that started again counts its versions from the start.
-    if to < from || new.root_theme_version != s.overlay.root_theme_version {
+    let old = Arc::clone(&s.overlay);
+    if new.version < old.version || new.root_theme_version != old.root_theme_version {
         return;
     }
-    if new.theme_version == s.overlay.theme_version {
+    if new.theme_version == old.theme_version {
+        carry_looks_with_diff(s, &old, new, None);
+    } else {
+        let changed_keys = diff_host_keys(&old.hosts, &new.hosts);
+        let changed: HashSet<&str> = changed_keys.iter().copied().collect();
+        carry_looks_with_diff(s, &old, new, Some((&changed_keys, &changed)));
+    }
+}
+
+fn carry_looks_with_diff(
+    s: &mut State,
+    old: &DomOverlay,
+    new: &DomOverlay,
+    diff: Option<(&[&str], &HashSet<&str>)>,
+) {
+    let (from, to) = (old.version, new.version);
+    // A runtime that started again counts its versions from the start.
+    if to < from || new.root_theme_version != old.root_theme_version {
+        return;
+    }
+    let Some((changed_keys, changed)) = diff else {
         if let Some((v, _, _)) = s.theme.as_mut()
             && *v == from
         {
@@ -845,13 +890,21 @@ fn carry_looks(s: &mut State, new: &DomOverlay) {
         {
             *v = to;
         }
-        s.underlay.carry_overlay(from, to, &s.overlay, new, true);
+        if let Some((v, _, _)) = s.outlines.as_mut()
+            && *v == from
+        {
+            *v = to;
+        }
+        if let Some((v, _, _)) = s.labels.as_mut()
+            && *v == from
+        {
+            *v = to;
+        }
+        s.underlay.carry_overlay(from, to, None);
         return;
-    }
+    };
     // Differential carry: root globals (`vars`, `page`, `wimp_fill`, `keyframes`)
     // are unchanged; only specific `hosts` keys changed.
-    let changed_keys = diff_host_keys(&s.overlay.hosts, &new.hosts);
-    let changed: std::collections::HashSet<&str> = changed_keys.iter().copied().collect();
     let any_changed = |keys: &[&str]| keys.iter().any(|k| changed.contains(*k));
     const PALETTE_KEYS: &[&str] = &[
         dom_anchors::keys::MAIN_CONTAINER,
@@ -862,9 +915,15 @@ fn carry_looks(s: &mut State, new: &DomOverlay) {
         dom_anchors::keys::THEME_MENU_BOX,
     ];
     if any_changed(PALETTE_KEYS) {
-        // Palette (and therefore `s.vars`) may change; let `themed_palette`
-        // recompute and clear var-dependent caches.
-        return;
+        // Palette (and therefore `s.vars`) may change; only bail out if the
+        // resolved palette actually differs from what `s.theme` cached.
+        let palette_same = s
+            .theme
+            .as_ref()
+            .is_some_and(|(v, base, prev)| *v == from && themed(base, new) == *prev);
+        if !palette_same {
+            return;
+        }
     }
     if let Some((v, _, _)) = s.theme.as_mut()
         && *v == from
@@ -877,6 +936,31 @@ fn carry_looks(s: &mut State, new: &DomOverlay) {
         *v = to;
     }
     if let Some((v, _, _)) = s.nav_blur.as_mut()
+        && *v == from
+    {
+        *v = to;
+    }
+    let outline_changed = changed_keys.iter().any(|&k| {
+        old.hosts.get(k).is_some_and(|h| h.style.outline.is_some())
+            || new.hosts.get(k).is_some_and(|h| h.style.outline.is_some())
+    });
+    if !outline_changed
+        && let Some((v, _, _)) = s.outlines.as_mut()
+        && *v == from
+    {
+        *v = to;
+    }
+    let label_changed = changed_keys.iter().any(|&k| {
+        let has_label = |o: &DomOverlay| {
+            o.hosts.get(k).is_some_and(|h| {
+                h.before.as_ref().is_some_and(|p| p.content.is_some())
+                    || h.after.as_ref().is_some_and(|p| p.content.is_some())
+            })
+        };
+        has_label(old) || has_label(new)
+    });
+    if !label_changed
+        && let Some((v, _, _)) = s.labels.as_mut()
         && *v == from
     {
         *v = to;
@@ -910,23 +994,24 @@ fn carry_looks(s: &mut State, new: &DomOverlay) {
     if let Some((v, _, _, (normal, painting))) = s.box_layers.as_mut()
         && *v == from
     {
-        normal.retain(|k, _| unchanged_base(k));
-        painting.retain(|k, _| unchanged_base(k));
+        normal.retain_unchanged(unchanged_base);
+        painting.retain_unchanged(unchanged_base);
         s.moving_layers.retain(|k, _| unchanged_base(k));
         *v = to;
     }
-    s.underlay.carry_overlay(from, to, &s.overlay, new, false);
+    s.underlay.carry_overlay(from, to, Some(changed));
     if let Some((v, _, boxes)) = s.theme_boxes.as_mut()
         && *v == from
     {
         boxes.looks.retain(|k, _| unchanged_base(k));
+        boxes.looks_by_hash.retain(|_, (k, _)| unchanged_base(k));
         boxes.border_images.retain(|k, _| unchanged_base(k));
         let mut row_cover_dirty = false;
         let mut badge_dirty = false;
         let mut panel_dirty = false;
         let mut grid_dirty = false;
         let mut covers_dirty = false;
-        for &k in &changed_keys {
+        for &k in changed_keys {
             if let Some((list, idx)) = parse_row_host_key(k) {
                 if let Some(rows) = boxes.row_text.get_mut(list) {
                     rows.remove(&idx);
@@ -1077,7 +1162,11 @@ pub fn end_frame(ctx: &egui::Context) {
         s.hovered = std::mem::take(&mut s.hovered_now);
         let floats = std::mem::take(&mut s.floats_now);
         s.last_pointer_node = s.pointer_node;
-        pointer_events(ctx, s, &floats);
+        let scrolling = s
+            .last_frame
+            .as_ref()
+            .is_some_and(|last| same_but_scroll(last, &s.frame));
+        pointer_events(ctx, s, &floats, scrolling);
         s.last_floats = floats;
         if std::mem::take(&mut s.secondary_released) {
             s.contextmenu_sent = false;
@@ -1137,9 +1226,32 @@ pub fn end_frame(ctx: &egui::Context) {
                 unchanged = true;
             }
         }
+        // Active list/page scrolling changes virtualized rows every frame or
+        // two while the viewport, route, and shell stay the same. Throttle
+        // `sync_dom` (and tree building when no theme/plugin overlays read it)
+        // to `SCROLL_SYNC_THROTTLE`; the settled frame always syncs after.
+        let scroll_wait = if !unchanged
+            && ack.is_none()
+            && !force
+            && s.last_frame
+                .as_ref()
+                .is_some_and(|last| same_but_scroll(last, &frame))
+        {
+            let since = s.sent_at.map_or(SCROLL_SYNC_THROTTLE, |t| t.elapsed());
+            (since < SCROLL_SYNC_THROTTLE).then(|| SCROLL_SYNC_THROTTLE - since)
+        } else {
+            None
+        };
+        if let Some(wait) = scroll_wait
+            && !s.has_host_styles
+            && s.overlay.injected.is_empty()
+        {
+            ctx.request_repaint_after(wait);
+            unchanged = true;
+        }
         // The boxes themes give unpainted elements go where this pass drew
         // them: the tree sent, unless this pass made a newer one.
-        s.underlay.now = s.sent.clone();
+        replace_underlay_now(s, s.sent.clone());
         let mut sent_this_frame = false;
         if !unchanged || ack.is_some() {
             #[cfg(test)]
@@ -1147,19 +1259,24 @@ pub fn end_frame(ctx: &egui::Context) {
             let mut tree = dom_anchors::build(&frame);
             tree.laid_out = s.laid_out;
             let tree = Arc::new(tree);
-            s.underlay.now = Some(Arc::clone(&tree));
-            let send = match &s.sent {
-                Some(old) if **old == *tree => false,
-                Some(old) if same_but_rects(old, &tree) => {
-                    let since = s.sent_at.map_or(RECT_THROTTLE, |t| t.elapsed());
-                    if since >= RECT_THROTTLE || force || settling {
-                        true
-                    } else {
-                        ctx.request_repaint_after(RECT_THROTTLE - since);
-                        false
+            replace_underlay_now(s, Some(Arc::clone(&tree)));
+            let send = if let Some(wait) = scroll_wait {
+                ctx.request_repaint_after(wait);
+                false
+            } else {
+                match &s.sent {
+                    Some(old) if **old == *tree => false,
+                    Some(old) if same_but_rects(old, &tree) => {
+                        let since = s.sent_at.map_or(RECT_THROTTLE, |t| t.elapsed());
+                        if since >= RECT_THROTTLE || force || settling {
+                            true
+                        } else {
+                            ctx.request_repaint_after(RECT_THROTTLE - since);
+                            false
+                        }
                     }
+                    _ => true,
                 }
-                _ => true,
             };
             if send {
                 // `:hover` was worked out this frame from the boxes sent
@@ -1243,24 +1360,50 @@ pub fn end_frame(ctx: &egui::Context) {
     underlay::flush(ctx);
 }
 
-/// Frees a tree the window sent and no longer needs on a thread of its
-/// own (when the runtime is done with it too). Freeing it on the window's
-/// thread took about 0.15 ms of every frame while a list scrolled under
-/// Luna: a tree is a few hundred elements of a few strings each.
-fn free_later(tree: Arc<HostTree>) {
-    static FREER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Arc<HostTree>>>> =
+#[allow(dead_code)]
+enum FreeItem {
+    Tree(Arc<HostTree>),
+    Overlay(Arc<DomOverlay>),
+}
+
+fn free_item_later(item: FreeItem) {
+    static FREER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<FreeItem>>> =
         std::sync::OnceLock::new();
     let freer = FREER.get_or_init(|| {
-        let (tx, rx) = channel::<Arc<HostTree>>();
+        let (tx, rx) = channel::<FreeItem>();
         std::thread::Builder::new()
             .name("luna-free".into())
             .spawn(move || rx.into_iter().for_each(drop))
             .ok()
             .map(|_| tx)
     });
-    // Without the thread (or with it gone), the tree is freed here.
+    // Without the thread (or with it gone), the item is freed here.
     if let Some(tx) = freer {
-        let _ = tx.send(tree);
+        let _ = tx.send(item);
+    }
+}
+
+/// Frees a tree the window sent and no longer needs on a thread of its
+/// own (when the runtime is done with it too). Freeing it on the window's
+/// thread took about 0.15 ms of every frame while a list scrolled under
+/// Luna: a tree is a few hundred elements of a few strings each.
+fn free_later(tree: Arc<HostTree>) {
+    free_item_later(FreeItem::Tree(tree));
+}
+
+/// Frees a superseded `DomOverlay` off the UI thread so dropping hundreds of
+/// `HostOverride` strings never stalls a frame when an overlay arrives.
+fn free_overlay_later(overlay: Arc<DomOverlay>) {
+    free_item_later(FreeItem::Overlay(overlay));
+}
+
+/// Replaces `s.underlay.now`, offloading any unshared previous tree to the
+/// background freer instead of dropping it on the UI thread.
+fn replace_underlay_now(s: &mut State, next: Option<Arc<HostTree>>) {
+    if let Some(old) = std::mem::replace(&mut s.underlay.now, next)
+        && !s.sent.as_ref().is_some_and(|sent| Arc::ptr_eq(sent, &old))
+    {
+        free_later(old);
     }
 }
 
@@ -1713,7 +1856,7 @@ pub fn float_host(key: &str, r: Rect) {
 /// under the pointer (a plugin element drawn this frame, else the deepest
 /// anchor whose rect holds the pointer) and the pointer position, at most
 /// ~30 times a second.
-fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)]) {
+fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)], scrolling: bool) {
     let under = s.pointer_node.take();
     let node = under.map(|(id, _, _)| id);
     let luna = &s.luna;
@@ -1739,24 +1882,41 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)])
     if s.overlay.hover {
         let t = target();
         if s.hover_sent.as_ref() != Some(&t) {
-            emit(
-                luna,
-                DomEvent {
-                    target: t.clone(),
-                    kind: "hover".into(),
-                    // Where the pointer is, for the events it fires crossing
-                    // into the element (`mouseover`, `mouseenter`).
-                    data: pos.map_or(serde_json::Value::Null, |p| {
-                        let m = ctx.input(|i| i.modifiers);
-                        json!({
-                            "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y,
-                            "screenX": p.x, "screenY": p.y, "button": 0, "buttons": 0,
-                            "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
-                        })
-                    }),
-                },
-            );
-            s.hover_sent = Some(t.clone());
+            let had_target = matches!(&s.hover_sent, Some(DomTarget::Node(_)))
+                || matches!(&s.hover_sent, Some(DomTarget::Host(k)) if !k.is_empty());
+            let passive_scroll =
+                scrolling && had_target && s.hover_at.is_some_and(|(p, _)| p == pos);
+            let wait = if passive_scroll {
+                s.hover_at
+                    .map(|(_, when)| when.elapsed())
+                    .filter(|&e| e < SCROLL_SYNC_THROTTLE)
+                    .map(|e| SCROLL_SYNC_THROTTLE - e)
+            } else {
+                None
+            };
+            if let Some(wait) = wait {
+                ctx.request_repaint_after(wait);
+            } else {
+                emit(
+                    luna,
+                    DomEvent {
+                        target: t.clone(),
+                        kind: "hover".into(),
+                        // Where the pointer is, for the events it fires crossing
+                        // into the element (`mouseover`, `mouseenter`).
+                        data: pos.map_or(serde_json::Value::Null, |p| {
+                            let m = ctx.input(|i| i.modifiers);
+                            json!({
+                                "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y,
+                                "screenX": p.x, "screenY": p.y, "button": 0, "buttons": 0,
+                                "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+                            })
+                        }),
+                    },
+                );
+                s.hover_sent = Some(t.clone());
+                s.hover_at = Some((pos, Instant::now()));
+            }
         }
         hover_target = Some(t);
     }
@@ -2053,6 +2213,48 @@ fn only_tilt_moved(last: &Frame, frame: &mut Frame) -> bool {
         now.tilt = tilt;
     }
     same
+}
+
+/// Whether `next` differs from `last` only because the main area or play queue
+/// scrolled (no route, viewport, shell, sidebar, player, now-playing, modal,
+/// context menu, or filter change).
+fn same_but_scroll(last: &Frame, next: &Frame) -> bool {
+    let scrolled = last.main_scroll != next.main_scroll
+        || (!last.queue_rows.is_empty()
+            && !next.queue_rows.is_empty()
+            && last.queue_rows.first().map(|r| r.rect) != next.queue_rows.first().map(|r| r.rect));
+    if !scrolled {
+        return false;
+    }
+    let same_page_head = match (&last.page, &next.page) {
+        (Some(a), Some(b)) => {
+            a.page_id == b.page_id
+                && a.test == b.test
+                && a.title == b.title
+                && a.filter.as_ref().map(|f| &f.value) == b.filter.as_ref().map(|f| &f.value)
+                && a.settings.is_some() == b.settings.is_some()
+                && a.credits.is_some() == b.credits.is_some()
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    last.viewport == next.viewport
+        && last.path == next.path
+        && last.light == next.light
+        && last.reduced_motion == next.reduced_motion
+        && last.shell == next.shell
+        && last.sidebar == next.sidebar
+        && last.player == next.player
+        && last.now_playing == next.now_playing
+        && last.queue_title == next.queue_title
+        && last.queue_header_buttons == next.queue_header_buttons
+        && last.queue_panel == next.queue_panel
+        && last.queue_sidebar == next.queue_sidebar
+        && last.context_menu == next.context_menu
+        && last.modal == next.modal
+        && last.under_now_playing == next.under_now_playing
+        && last.node_rects == next.node_rects
+        && same_page_head
 }
 
 /// The trees have the same anchors in the same boxes (what `:hover` is
@@ -5131,6 +5333,9 @@ struct ThemeBoxes {
     panel_text: [Option<(Color32, Color32, Color32)>; 2],
     /// Every anchor's whole look ([`anchor_look`]).
     looks: std::collections::HashMap<String, Option<Arc<AnchorLook>>>,
+    /// Structural dedup for [`AnchorLook`] parses across hosts with identical
+    /// `HostOverride` values (e.g. 20 virtualized track rows entering at once).
+    looks_by_hash: std::collections::HashMap<u64, (String, Option<AnchorLook>)>,
 }
 
 fn theme_boxes<R>(f: impl FnOnce(&mut ThemeBoxes) -> R) -> R {
@@ -7364,6 +7569,12 @@ pub fn claim_backdrop_of(key: &str) {
     underlay::claim_backdrop_of(key);
 }
 
+/// A native part paints `key`'s text/icon colour from the theme itself, so the
+/// underlay pass does not re-tint the element's shapes.
+pub fn claim_words_of(key: &str) {
+    underlay::claim_words_of(key);
+}
+
 /// The margins a theme gives the anchor, top right bottom left, in points
 /// (`em` of TIDAL's 14-point words): `None` on a side no rule sets, which
 /// keeps the part's own room.
@@ -9283,10 +9494,17 @@ pub fn themed_palette(base: Palette) -> Palette {
             return *themed;
         }
         let themed = themed(&base, &s.overlay);
+        let same_vars = s.theme.as_ref().is_some_and(|(_, prev_base, prev_themed)| {
+            *prev_base == base && *prev_themed == themed
+        }) && s.vars_root_version == Some(s.overlay.root_theme_version);
         s.theme = Some((version, base, themed));
+        if same_vars {
+            return themed;
+        }
         let mut vars = wave_tokens(&themed);
         vars.extend(s.overlay.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
         s.vars = Arc::new(vars);
+        s.vars_root_version = Some(s.overlay.root_theme_version);
         s.page_layers = None;
         s.box_layers = None;
         s.nav_blur = None;
@@ -10119,11 +10337,83 @@ type LayoutCache = (
     Option<Arc<super::theme_layout::ThemeLayout>>,
 );
 
-/// Parsed box layers by anchor key.
-type BoxLayerCache = (
-    HashMap<String, Arc<Vec<BoxLayer>>>,
-    HashMap<String, Arc<Vec<BoxLayer>>>,
-);
+fn overlay_has_host_styles(o: &DomOverlay) -> bool {
+    o.hosts
+        .iter()
+        .any(|(k, h)| !k.is_empty() && h.has_visual_override())
+}
+
+pub(super) fn hash_host(h: &HostOverride) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    h.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Parsed box layers by anchor key, plus a structural `HostOverride` hash
+/// table so identical scrolled-in rows share one `Arc<Vec<BoxLayer>>`.
+#[derive(Default)]
+struct BoxLayerMap {
+    by_key: HashMap<String, Arc<Vec<BoxLayer>>>,
+    by_hash: HashMap<u64, (String, Arc<Vec<BoxLayer>>)>,
+}
+
+impl BoxLayerMap {
+    #[cfg(test)]
+    fn get(&self, key: &str) -> Option<&Arc<Vec<BoxLayer>>> {
+        self.by_key.get(key)
+    }
+
+    fn retain_unchanged(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.by_key.retain(|k, _| keep(k));
+        self.by_hash.retain(|_, (k, _)| keep(k));
+    }
+}
+
+type BoxLayerCache = (BoxLayerMap, BoxLayerMap);
+
+fn resolve_box_layers(
+    s: &mut State,
+    key: &str,
+    viewport: [f32; 2],
+    painting: bool,
+) -> Option<Arc<Vec<BoxLayer>>> {
+    let host = s.host(key)?;
+    let slot = if painting {
+        &s.box_layers.as_ref()?.3.1
+    } else {
+        &s.box_layers.as_ref()?.3.0
+    };
+    if let Some(hit) = slot.by_key.get(key) {
+        return Some(hit.clone());
+    }
+    let h = hash_host(host);
+    let reused = slot
+        .by_hash
+        .get(&h)
+        .and_then(|(sample, layers)| (s.host(sample) == Some(host)).then(|| layers.clone()));
+    if let Some(layers) = reused {
+        let slot = if painting {
+            &mut s.box_layers.as_mut()?.3.1
+        } else {
+            &mut s.box_layers.as_mut()?.3.0
+        };
+        slot.by_key.insert(key.to_string(), layers.clone());
+        return Some(layers);
+    }
+    let vars = s.vars.clone();
+    let built = Arc::new(box_layers(host, &vars, viewport));
+    let slot = if painting {
+        &mut s.box_layers.as_mut()?.3.1
+    } else {
+        &mut s.box_layers.as_mut()?.3.0
+    };
+    slot.by_key.insert(key.to_string(), built.clone());
+    slot.by_hash
+        .entry(h)
+        .or_insert_with(|| (key.to_string(), built.clone()));
+    Some(built)
+}
 
 fn cached_box_layers(
     s: &mut State,
@@ -10137,27 +10427,10 @@ fn cached_box_layers(
         .as_ref()
         .is_none_or(|(v, at, a, _)| *v != version || *at != viewport || *a != avail)
     {
-        s.box_layers = Some((version, viewport, avail, (HashMap::new(), HashMap::new())));
+        s.box_layers = Some((version, viewport, avail, BoxLayerCache::default()));
         s.moving_layers.clear();
     }
-    let host = s.host(key)?;
-    let slot = if painting {
-        &s.box_layers.as_ref()?.3.1
-    } else {
-        &s.box_layers.as_ref()?.3.0
-    };
-    if let Some(hit) = slot.get(key) {
-        return Some(hit.clone());
-    }
-    let vars = s.vars.clone();
-    let built = Arc::new(box_layers(host, &vars, viewport));
-    let slot = if painting {
-        &mut s.box_layers.as_mut()?.3.1
-    } else {
-        &mut s.box_layers.as_mut()?.3.0
-    };
-    slot.insert(key.to_string(), built.clone());
-    Some(built)
+    resolve_box_layers(s, key, viewport, painting)
 }
 
 pub(super) fn has_border_layer(key: &str) -> bool {
@@ -10577,7 +10850,7 @@ fn paint_own_layers_filtered(
             .as_ref()
             .is_none_or(|(v, at, a, _)| *v != version || *at != viewport || *a != avail)
         {
-            s.box_layers = Some((version, viewport, avail, (HashMap::new(), HashMap::new())));
+            s.box_layers = Some((version, viewport, avail, BoxLayerCache::default()));
             s.moving_layers.clear();
         }
         let host = s.host(key)?;
@@ -10618,22 +10891,7 @@ fn paint_own_layers_filtered(
                 .insert(key.to_string(), (values, layers.clone()));
             return Some(layers);
         }
-        let hit = {
-            let bl = s.box_layers.as_ref()?;
-            let cache = if painting { &bl.3.1 } else { &bl.3.0 };
-            cache.get(key).cloned()
-        };
-        if let Some(hit) = hit {
-            return Some(hit);
-        }
-        let built = Arc::new(box_layers(host, &vars, viewport));
-        let cache = if painting {
-            &mut s.box_layers.as_mut()?.3.1
-        } else {
-            &mut s.box_layers.as_mut()?.3.0
-        };
-        cache.insert(key.to_string(), built.clone());
-        Some(built)
+        resolve_box_layers(s, key, viewport, painting)
     });
     let Some(layers) = layers.filter(|l| !l.is_empty() || glass.is_some()) else {
         return;
@@ -12859,6 +13117,14 @@ pub(crate) fn fonts_tick(ctx: &egui::Context) {
         };
         let elements = match &s.element_families {
             Some((v, list)) if *v == version => list.clone(),
+            prev if s.overlay.injected.is_empty() && pages.is_empty() => {
+                let list = prev
+                    .as_ref()
+                    .map(|(_, list)| list.clone())
+                    .unwrap_or_else(|| Arc::new(Vec::new()));
+                s.element_families = Some((version, list.clone()));
+                list
+            }
             _ => {
                 fn walk(
                     n: &crate::luna::dom::VNode,
@@ -12906,6 +13172,46 @@ pub(crate) fn fonts_tick(ctx: &egui::Context) {
             elements
         };
         let o = &s.overlay;
+        // Hash declared fonts by reference first so unchanged frames never
+        // clone `o.fonts` (`Vec<FontFace>` with web/data URLs) on every tick.
+        let family = page_font_family(o).map(str::trim).unwrap_or("");
+        let has_page_fonts = pages.iter().any(|p| !p.fonts.is_empty());
+        let key =
+            if o.fonts.is_empty() && !has_page_fonts && family.is_empty() && elements.is_empty() {
+                0
+            } else {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for f in &o.fonts {
+                    f.family.hash(&mut h);
+                    f.src.hash(&mut h);
+                }
+                if has_page_fonts {
+                    let mut extra = Vec::new();
+                    for f in pages.iter().flat_map(|p| &p.fonts) {
+                        if !o
+                            .fonts
+                            .iter()
+                            .chain(extra.iter().copied())
+                            .any(|g| g.family == f.family && g.src == f.src)
+                        {
+                            f.family.hash(&mut h);
+                            f.src.hash(&mut h);
+                            extra.push(f);
+                        }
+                    }
+                }
+                family.hash(&mut h);
+                elements.hash(&mut h);
+                h.finish() | 1
+            };
+        if s.fonts_key == Some(key) || (s.fonts_key.is_none() && key == 0) {
+            return None;
+        }
+        s.fonts_key = Some(key);
+        if key == 0 {
+            return Some((Vec::new(), None, HashMap::new()));
+        }
         // The fonts plugins declared, then those plugin windows' pages
         // declared (each source once).
         let mut fonts = o.fonts.clone();
@@ -12913,29 +13219,6 @@ pub(crate) fn fonts_tick(ctx: &egui::Context) {
             if !fonts.iter().any(|g| g.family == f.family && g.src == f.src) {
                 fonts.push(f.clone());
             }
-        }
-        // Hashed as written, so nothing is parsed per frame: the page's
-        // families are read below only once the fonts change.
-        let family = page_font_family(o).map(str::trim).unwrap_or("");
-        let key = if fonts.is_empty() && family.is_empty() && elements.is_empty() {
-            0
-        } else {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            for f in &fonts {
-                f.family.hash(&mut h);
-                f.src.hash(&mut h);
-            }
-            family.hash(&mut h);
-            elements.hash(&mut h);
-            h.finish() | 1
-        };
-        if s.fonts_key == Some(key) || (s.fonts_key.is_none() && key == 0) {
-            return None;
-        }
-        s.fonts_key = Some(key);
-        if key == 0 {
-            return Some((Vec::new(), None, HashMap::new()));
         }
         let primary = page_font_family(o).and_then(css::first_family);
         // The families the page lists, in order, for installed fonts no
@@ -13320,9 +13603,36 @@ pub(crate) fn test_hover() -> Option<DomTarget> {
 /// A new overlay for a test, keeping what moves (an overlay arriving while
 /// transitions run).
 #[cfg(test)]
+pub(crate) fn test_underlay_flush_single_svg(ctx: &egui::Context, key: &str, r: Rect) {
+    let icon_key = format!("{key}-icon");
+    let tree = Arc::new(HostTree {
+        nodes: vec![
+            crate::luna::dom::HostNode {
+                key: key.into(),
+                tag: "i".into(),
+                rect: rect(r),
+                ..Default::default()
+            },
+            crate::luna::dom::HostNode {
+                key: icon_key,
+                parent: Some(key.into()),
+                tag: "svg".into(),
+                rect: rect(r),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    with(|s| s.underlay.now = Some(tree));
+    underlay::flush(ctx);
+}
+
+#[cfg(test)]
 pub(crate) fn test_overlay_keep(o: DomOverlay) {
     with(|s| {
         s.vars = Arc::new(o.vars.clone());
+        s.vars_root_version = None;
+        s.has_host_styles = overlay_has_host_styles(&o);
         s.pictures = sets_pictures(&o);
         s.overlay = Arc::new(o);
     });
@@ -13457,6 +13767,8 @@ pub(crate) fn test_overlay(overlay: Option<DomOverlay>) {
             ON.with(|on| on.set(true));
             with(|s| {
                 s.vars = Arc::new(o.vars.clone());
+                s.vars_root_version = None;
+                s.has_host_styles = overlay_has_host_styles(&o);
                 s.extra_cols = extra_column_mins(&o);
                 s.pictures = sets_pictures(&o);
                 s.overlay = Arc::new(o);
@@ -18823,6 +19135,91 @@ mod tests {
     }
 
     #[test]
+    fn now_playing_cover_claims_container_and_background_from_underlay() {
+        use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
+        use crate::luna::dom_anchors::keys;
+        let pink = Color32::from_rgb(245, 194, 231);
+        let bg_pink = Color32::from_rgb(242, 180, 224);
+        let cover_fill = Color32::from_rgb(16, 20, 28);
+        let mut o = DomOverlay {
+            version: 205,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            keys::NOW_PLAYING.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(245, 194, 231)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            keys::NP_BACKGROUND.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(242, 180, 224)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                HostNode {
+                    key: keys::SHELL.into(),
+                    tag: "div".into(),
+                    rect: Some([0.0, 0.0, 800.0, 600.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: keys::NOW_PLAYING.into(),
+                    parent: Some(keys::SHELL.into()),
+                    tag: "div".into(),
+                    rect: Some([0.0, 0.0, 800.0, 600.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: keys::NP_BACKGROUND.into(),
+                    parent: Some(keys::NOW_PLAYING.into()),
+                    tag: "div".into(),
+                    rect: Some([0.0, 0.0, 800.0, 600.0]),
+                    ..HostNode::default()
+                },
+            ],
+            ..HostTree::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::now_playing::backdrop_layers(ui, rect, rect, |ui| {
+                ui.painter().rect_filled(rect, 0.0, cover_fill);
+            });
+            with(|s| s.underlay.now = Some(Arc::clone(&tree)));
+            underlay::flush(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let has_fill = |c: Color32| {
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == c))
+        };
+        assert!(has_fill(cover_fill), "blurred cover backdrop must be drawn");
+        assert!(
+            !has_fill(pink),
+            "underlay must not paint #nowPlaying fill over the blurred cover"
+        );
+        assert!(
+            !has_fill(bg_pink),
+            "underlay must not paint #nowPlaying background box over the blurred cover"
+        );
+        test_overlay(None);
+    }
+
+    #[test]
     fn market_icon_only_button_keeps_circular_default_radius_in_underlay() {
         use crate::luna::dom::{HostNode, HostOverride, HostTree, Style};
         use crate::luna::dom_anchors::keys;
@@ -18972,6 +19369,179 @@ mod tests {
             Arc::ptr_eq(&stable_before, &stable_after),
             "unchanged host look Arc must be reused without re-parsing"
         );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn carry_looks_preserves_caches_when_palette_key_changes_non_palette_style() {
+        use crate::luna::dom::{HostOverride, Style};
+        let mut o1 = DomOverlay {
+            version: 20,
+            theme_version: 2,
+            root_theme_version: 1,
+            ..DomOverlay::default()
+        };
+        o1.hosts.insert(
+            "stable-box".into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(10, 20, 30)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o1.hosts.insert(
+            dom_anchors::keys::MAIN.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(12, 14, 18)".into()),
+                    opacity: Some("1".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o1));
+        let _ = themed_palette(Palette::dark());
+        let stable_before = anchor_look("stable-box").expect("stable look");
+        with(|s| {
+            s.outlines = Some((20, s.frame.viewport, Vec::new()));
+            s.labels = Some((20, s.frame.viewport, Vec::new()));
+        });
+
+        let mut o2 = DomOverlay {
+            version: 21,
+            theme_version: 3,
+            root_theme_version: 1,
+            ..DomOverlay::default()
+        };
+        o2.hosts.insert(
+            "stable-box".into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(10, 20, 30)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        // Only a non-palette property on `#main` changed (`opacity`); the
+        // resolved `Palette` is identical, so caches must carry instead of wiping.
+        o2.hosts.insert(
+            dom_anchors::keys::MAIN.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(12, 14, 18)".into()),
+                    opacity: Some("0.98".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        with(|s| {
+            carry_looks(s, &o2);
+            s.overlay = Arc::new(o2);
+            assert!(
+                s.theme.as_ref().is_some_and(|(v, _, _)| *v == 21),
+                "s.theme must carry when resolved palette did not change"
+            );
+            assert!(
+                s.outlines.as_ref().is_some_and(|(v, _, _)| *v == 21),
+                "s.outlines must carry when no changed host has an outline"
+            );
+            assert!(
+                s.labels.as_ref().is_some_and(|(v, _, _)| *v == 21),
+                "s.labels must carry when no changed host has pseudo-element content"
+            );
+        });
+        let stable_after = anchor_look("stable-box").expect("stable look after");
+        assert!(
+            Arc::ptr_eq(&stable_before, &stable_after),
+            "unchanged host look Arc must survive non-palette changes on #main"
+        );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn scroll_only_frames_throttle_dom_sync_and_hover_events() {
+        test_overlay(Some(DomOverlay {
+            version: 1,
+            hover: true,
+            ..DomOverlay::default()
+        }));
+        TEST_EVENTS.with(|e| e.borrow_mut().clear());
+        let ctx = egui::Context::default();
+        let pointer = egui::pos2(200.0, 220.0);
+        let mut time = 0.0;
+        let mut step = |scroll_top: f32, first_row: usize| {
+            time += 0.008;
+            let builds_before = TREE_BUILDS.with(Cell::get);
+            let sent_before = with(|s| s.sent_at);
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    time: Some(time),
+                    events: vec![egui::Event::PointerMoved(pointer)],
+                    ..Default::default()
+                },
+                |ui| {
+                    note(|f| {
+                        f.viewport = [800.0, 600.0];
+                        f.path = "/playlist/pl0".into();
+                        f.main_scroll = Some([scroll_top, 4000.0]);
+                        f.lists.push(dom_anchors::TrackList {
+                            id: "playlist:pl0".into(),
+                            rows: (first_row..first_row + 5)
+                                .map(|i| dom_anchors::TrackRow {
+                                    index: i,
+                                    track_id: format!("t{i}"),
+                                    title: format!("Track {i}"),
+                                    rect: Some([
+                                        100.0,
+                                        100.0 + ((i - first_row) as f32) * 56.0,
+                                        600.0,
+                                        56.0,
+                                    ]),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            ..Default::default()
+                        });
+                    });
+                    end_frame(ui.ctx());
+                },
+            )
+            .textures_delta
+            .clear();
+            let built = TREE_BUILDS.with(Cell::get) > builds_before;
+            let synced = with(|s| s.sent_at) != sent_before;
+            (built, synced)
+        };
+        // First scroll frame builds and syncs immediately; a second pass at the
+        // same scroll position settles initial hover on the rendered tree.
+        assert_eq!(step(0.0, 0), (true, true));
+        let _ = step(0.0, 0);
+        let hover_baseline =
+            TEST_EVENTS.with(|e| e.borrow().iter().filter(|ev| ev.kind == "hover").count());
+        // Rapid scroll frames within 33 ms with no theme/plugin overlays skip
+        // both tree building and `sync_dom` while scheduling a follow-up pass.
+        assert_eq!(step(24.0, 1), (false, false));
+        assert_eq!(step(48.0, 2), (false, false));
+        assert_eq!(step(72.0, 3), (false, false));
+        // Passive hover updates under a stationary cursor during scroll stay throttled.
+        let hover_after_scroll =
+            TEST_EVENTS.with(|e| e.borrow().iter().filter(|ev| ev.kind == "hover").count());
+        assert_eq!(
+            hover_after_scroll, hover_baseline,
+            "rapid scroll frames must not flood hover events"
+        );
+        // After the throttle window elapses, the settled scroll frame syncs.
+        std::thread::sleep(SCROLL_SYNC_THROTTLE + Duration::from_millis(5));
+        assert_eq!(step(96.0, 4), (true, true));
         test_overlay(None);
     }
 }

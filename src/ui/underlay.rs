@@ -937,7 +937,12 @@ struct Placed {
 /// What the bridge's state keeps for this.
 /// Border widths `[top, right, bottom, left]` and whether `box-sizing: content-box`.
 type BorderInfo = ([f32; 4], bool);
-type BorderInfoCache = (u64, [f32; 2], HashMap<String, Option<BorderInfo>>);
+type BorderInfoCache = (
+    u64,
+    [f32; 2],
+    HashMap<String, Option<BorderInfo>>,
+    HashMap<u64, (String, Option<BorderInfo>)>,
+);
 
 #[derive(Default)]
 pub(super) struct Underlay {
@@ -969,38 +974,32 @@ pub(super) struct Underlay {
 impl Underlay {
     /// Carries overlay-keyed underlay caches (`pseudo`, `pseudo_hosts`,
     /// `border_info`) across differential overlay updates when root theme
-    /// globals stayed unchanged, retaining only entries whose host override
-    /// is identical in `old` and `new`.
-    pub(super) fn carry_overlay(
-        &mut self,
-        from: u64,
-        to: u64,
-        old: &crate::luna::dom::DomOverlay,
-        new: &crate::luna::dom::DomOverlay,
-        all_hosts_same: bool,
-    ) {
-        let same_host = |key: &str| {
+    /// globals stayed unchanged, retaining only entries whose base host key
+    /// is not in `changed` (`None` means all host overrides are identical).
+    pub(super) fn carry_overlay(&mut self, from: u64, to: u64, changed: Option<&HashSet<&str>>) {
+        let unchanged = |key: &str, changed: &HashSet<&str>| {
             let base = key
                 .strip_suffix("::before")
                 .or_else(|| key.strip_suffix("::after"))
                 .unwrap_or(key);
-            old.hosts.get(base) == new.hosts.get(base)
+            !changed.contains(base)
         };
         if self.pseudo.0 == from {
-            if !all_hosts_same {
-                self.pseudo.1.retain(|k, _| same_host(k));
+            if let Some(changed) = changed {
+                self.pseudo.1.retain(|k, _| unchanged(k, changed));
             }
             self.pseudo.0 = to;
         }
         if self.pseudo_hosts.0 == from {
-            if !all_hosts_same {
-                self.pseudo_hosts.1.retain(|k, _| same_host(k));
+            if let Some(changed) = changed {
+                self.pseudo_hosts.1.retain(|k, _| unchanged(k, changed));
             }
             self.pseudo_hosts.0 = to;
         }
         if self.border_info.0 == from {
-            if !all_hosts_same {
-                self.border_info.2.retain(|k, _| same_host(k));
+            if let Some(changed) = changed {
+                self.border_info.2.retain(|k, _| unchanged(k, changed));
+                self.border_info.3.retain(|_, (k, _)| unchanged(k, changed));
             }
             self.border_info.0 = to;
         }
@@ -1095,7 +1094,7 @@ pub(super) fn flush(ctx: &egui::Context) {
         #[cfg(any(test, feature = "demo"))]
         s.underlay.painted.clear();
         let tree = s.underlay.now.clone();
-        if s.overlay.hosts.is_empty() {
+        if !s.has_host_styles {
             return None;
         }
         let tree = tree?;
@@ -1200,7 +1199,12 @@ pub(super) fn flush(ctx: &egui::Context) {
         if s.underlay.border_info.0 != s.overlay.version
             || s.underlay.border_info.1 != s.frame.viewport
         {
-            s.underlay.border_info = (s.overlay.version, s.frame.viewport, HashMap::new());
+            s.underlay.border_info = (
+                s.overlay.version,
+                s.frame.viewport,
+                HashMap::new(),
+                HashMap::new(),
+            );
         }
         let np_covers = pos
             .get(keys::NOW_PLAYING)
@@ -1315,13 +1319,20 @@ pub(super) fn flush(ctx: &egui::Context) {
                 any_ink |= key.is_some();
                 inked.push((layer, r, key));
                 let free = |key: &str| !claimed(key) && !words_claimed(key);
+                let parent_claimed_same_rect = parent_idx.is_some_and(|p| {
+                    words_claimed(&tree.nodes[p].key) && tree.nodes[p].rect == node.rect
+                });
                 let inks = |key: &str| {
                     s.overlay
                         .hosts
                         .get(key)
                         .is_some_and(|h| h.style.fill.is_some() || h.style.color.is_some())
                 };
-                if node.tag == "svg" && free(&node.key) && inks(&node.key) {
+                if node.tag == "svg"
+                    && !parent_claimed_same_rect
+                    && free(&node.key)
+                    && inks(&node.key)
+                {
                     icons.push((layer, r, node.key.clone(), node.key.clone()));
                 }
             }
@@ -1360,7 +1371,21 @@ pub(super) fn flush(ctx: &egui::Context) {
                 if let Some(&cached) = s.underlay.border_info.2.get(&node.key) {
                     cached
                 } else {
-                    let computed = host_border_info(h, &s.vars, s.frame.viewport);
+                    let hash = super::hash_host(h);
+                    let computed = if let Some((sample, cached)) =
+                        s.underlay.border_info.3.get(&hash)
+                        && s.overlay.hosts.get(sample.as_str()) == Some(h)
+                    {
+                        *cached
+                    } else {
+                        let parsed = host_border_info(h, &s.vars, s.frame.viewport);
+                        s.underlay
+                            .border_info
+                            .3
+                            .entry(hash)
+                            .or_insert_with(|| (node.key.clone(), parsed));
+                        parsed
+                    };
                     s.underlay.border_info.2.insert(node.key.clone(), computed);
                     computed
                 }
@@ -1452,13 +1477,18 @@ pub(super) fn flush(ctx: &egui::Context) {
                         continue;
                     };
                     let key = format!("{}::{}", node.key, if after { "after" } else { "before" });
-                    let style = s
+                    if !s.underlay.pseudo.1.contains_key(key.as_str()) {
+                        let computed = pseudo_style(node, after, st);
+                        s.underlay.pseudo.1.insert(key.clone(), computed);
+                    }
+                    let Some(style) = s
                         .underlay
                         .pseudo
                         .1
-                        .entry(key.clone())
-                        .or_insert_with(|| pseudo_style(node, after, st));
-                    let Some(style) = style.as_ref().filter(|st| !st.hidden()) else {
+                        .get(key.as_str())
+                        .and_then(Option::as_ref)
+                        .filter(|st| !st.hidden())
+                    else {
                         continue;
                     };
                     let Some(at) = pseudo_rect(style, pseudo_host_r, &s.vars, s.frame.viewport)
@@ -1474,18 +1504,14 @@ pub(super) fn flush(ctx: &egui::Context) {
                     if host.style.opacity.is_some() {
                         inside.insert(0, node.key.clone());
                     }
-                    match s.underlay.pseudo_hosts.1.entry(key.clone()) {
-                        std::collections::hash_map::Entry::Occupied(mut o) => {
-                            if o.get().style != *style {
-                                o.get_mut().style = style.clone();
-                            }
-                        }
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert(crate::luna::dom::HostOverride {
+                    if !s.underlay.pseudo_hosts.1.contains_key(key.as_str()) {
+                        s.underlay.pseudo_hosts.1.insert(
+                            key.clone(),
+                            crate::luna::dom::HostOverride {
                                 style: style.clone(),
                                 ..Default::default()
-                            });
-                        }
+                            },
+                        );
                     }
                     boxes[slot].1.push(Boxed {
                         key,

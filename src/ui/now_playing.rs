@@ -109,9 +109,18 @@ pub(crate) fn backdrop_layers(
         beside_backdrop(ui, rect, clip, crate::luna::dom::Position::After);
         return;
     }
-    // The theme's own layers on `#nowPlaying` lie under the cover, which
-    // is opaque: nothing of them shows.
+    // The theme's own layers on `#nowPlaying` and its background box lie under
+    // the cover, which is opaque: claim them so the underlay pass does not
+    // repaint them on top of the blurred cover (TidalCustomTheme's pink
+    // `[class^="_nowPlayingContainer_"]` and `#nowPlaying > div[class^="_background"]`).
     if super::plugin_dom::on() {
+        let host = crate::luna::dom_anchors::now_playing_host(
+            super::plugin_dom::window_fullscreen(ui.ctx()),
+        );
+        super::plugin_dom::claim_fill_of(host);
+        super::plugin_dom::claim_layers_of(host);
+        super::plugin_dom::claim_fill_of(crate::luna::dom_anchors::keys::NP_BACKGROUND);
+        super::plugin_dom::claim_layers_of(crate::luna::dom_anchors::keys::NP_BACKGROUND);
         beside_backdrop(ui, rect, clip, crate::luna::dom::Position::Before);
     }
     cover(ui);
