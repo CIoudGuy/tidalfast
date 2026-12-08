@@ -40,6 +40,15 @@ class History(unittest.TestCase):
         found = self.history("8.0.0-beta.1")
         self.assertEqual(found[0]["version"], "8.0.0-beta.1")
 
+    def test_prerelease_numbers_sort_numerically(self):
+        for version in ("8.0.0-alpha.2", "8.0.0-alpha.9", "8.0.0-alpha.10"):
+            (self.dir / f"v{version}.md").write_text(f"Notes {version}\n", encoding="utf-8")
+        found = self.history("8.0.0-alpha.10")
+        versions = [e["version"] for e in found[:3]]
+        self.assertEqual(versions, ["8.0.0-alpha.10", "8.0.0-alpha.9", "8.0.0-alpha.2"])
+        earlier = self.history("8.0.0-alpha.9")
+        self.assertNotIn("8.0.0-alpha.10", [e["version"] for e in earlier])
+
     def test_limit(self):
         self.assertEqual(len(self.history("8.0.0", limit=2)), 2)
 

@@ -66,8 +66,14 @@ def version_key(version):
     if not match:
         return None
     major, minor, patch, pre = match.groups()
-    # A pre-release sorts below its release.
-    return (int(major), int(minor), int(patch), pre is None)
+    # A pre-release sorts below its release; numeric pre-release identifiers
+    # sort numerically and below alphanumeric ones (SemVer 2.0.0 section 11).
+    pre_parts = (
+        tuple((0, int(part)) if part.isdigit() else (1, part) for part in pre.split("."))
+        if pre is not None
+        else ()
+    )
+    return (int(major), int(minor), int(patch), pre is None, pre_parts)
 
 
 def release_history(version, notes_dir=None, metainfo=None, limit=HISTORY_LIMIT):
