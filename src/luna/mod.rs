@@ -72,6 +72,7 @@ pub mod tidal_pseudo;
 pub mod versions;
 pub mod video;
 mod wasm;
+mod webcodecs;
 mod webm;
 mod writes;
 mod ws;

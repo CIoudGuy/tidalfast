@@ -2551,6 +2551,7 @@
 		L.node?.closeAll?.(name);
 		L.wsCloseAll?.(name);
 		L.node?.dropShortcuts?.(name);
+		L.clearTidalFetches?.(name);
 		L.domFlagReset(name);
 	};
 	const themeTags = {};
@@ -2559,6 +2560,8 @@
 		switch (kind) {
 			case "load":
 				return void loadPlugin(arg);
+			case "clear_tidal_fetches":
+				return void L.clearTidalFetches?.(arg.plugin);
 			case "unload":
 				// A load still in flight is cancelled with it.
 				delete loadTokens[arg.name];

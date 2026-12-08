@@ -3119,7 +3119,7 @@ fn permit(inner: &S, who: &Who, arg: &str, id: f64) {
     match i.permits.ask(&plugin, access.clone(), detail, id) {
         super::permits::Standing::Allowed => {
             // Its calls run on worker threads, which do not see the record.
-            if access == super::Access::OpenApi {
+            if matches!(access, super::Access::OpenApi | super::Access::SaveAudio) {
                 i.used(&plugin, access.permission());
             }
             settle(true, json!(true))
@@ -3876,6 +3876,7 @@ impl Drop for Engine {
         // Wasm memories lent to JS as ArrayBuffers go before the runtime.
         self.ctx.with(|ctx| super::wasm::teardown(&ctx));
         super::canvas::shutdown();
+        super::webcodecs::shutdown();
         super::video::shutdown();
     }
 }
@@ -5606,6 +5607,9 @@ impl Engine {
                     if answer.allowed && answer.access == super::Access::OpenApi {
                         i.used(&answer.plugin, Permission::TidalOpenApi);
                     }
+                    if answer.allowed && answer.access == super::Access::SaveAudio {
+                        i.used(&answer.plugin, Permission::SaveAudio);
+                    }
                     for op in answer.ops {
                         if op == super::permits::NO_OP {
                             continue;
@@ -5639,6 +5643,8 @@ impl Engine {
                     | super::Access::ExclusiveOutput
                     | super::Access::OpenApi => {}
                 }
+                let clear_fetches =
+                    matches!(access, super::Access::SaveAudio | super::Access::OpenApi);
                 let what = access.log_name();
                 i.log(
                     Some(&plugin),
@@ -5646,6 +5652,10 @@ impl Engine {
                     format!("No longer allowed to {what}"),
                 );
                 i.dirty = true;
+                drop(i);
+                if clear_fetches {
+                    self.host_call("clear_tidal_fetches", json!({ "plugin": plugin }));
+                }
             }
             Msg::Hotkey {
                 plugin,
@@ -6540,6 +6550,7 @@ fn setup_with(
             super::canvas::install(&ctx, notify.clone())?;
             super::video::install(&ctx, notify)?;
             super::depth::install(&ctx)?;
+            super::webcodecs::install(&ctx)?;
         }
         {
             let i = inner.borrow();
@@ -6626,7 +6637,7 @@ const ENTRY_POINTS: &[&str] = &[
 
 /// Removes the natives and entry points from the global object once the
 /// shims hold them.
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__canvas", "__wasm", "__video", "__depth", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork"]) delete globalThis[k];"#;
 
 fn run(
     cfg: LunaConfig,

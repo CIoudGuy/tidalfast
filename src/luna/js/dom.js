@@ -2036,6 +2036,7 @@
 			}
 			const before = k === "style" ? (this._style?._m ?? declsOf(old)) : NO_DECLS;
 			if (k === "style" && this._style) this._style._setSilently("");
+			if (k === "popover") this._popoverOpen = false;
 			if (!reconciling) {
 				if (this._hostKey !== undefined) bumpHost();
 				else bumpInjVer(this);
@@ -3584,6 +3585,10 @@
 				return pressed !== null && pressed.isConnected && flatContains(e, pressed);
 			case "hover":
 				return hovered !== null && hovered.isConnected && flatContains(e, hovered);
+			case "popover-open":
+				return !!e._popoverOpen && e.isConnected && e.hasAttribute("popover");
+			case "modal":
+				return !!e._modal && e.isConnected && e.hasAttribute("open");
 			default:
 				// :visited, :target, ...: states that never hold here.
 				return false;

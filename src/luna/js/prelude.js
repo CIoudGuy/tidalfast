@@ -1276,7 +1276,17 @@
 			lunaInternal.captureFetch.push({ url, method: req.method });
 			throw Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
 		}
-		const plugin = lunaInternal.pluginFromStack() ?? owner;
+		// If `fetchAs` routed a plugin's call through another plugin's passive
+		// `window.fetch` wrapper that forwarded the exact same URL, method, and
+		// headers unchanged, consume the single-use handoff and unwind the
+		// wrapper's stack frame so the runtime attributes the call to the
+		// original caller instead of the wrapper.
+		let delegatedOwner = null;
+		if (activeFetch && url === activeFetch.url && req.method === activeFetch.method && headersEqual(headers, activeFetch.headers)) {
+			delegatedOwner = activeFetch.owner;
+			activeFetch = null;
+		}
+		const plugin = delegatedOwner ?? lunaInternal.pluginFromStack() ?? owner;
 		// A write to the signed-in account (playlist-tools removing
 		// duplicates) goes ahead only after the user said yes to that plugin;
 		// the runtime checks the answer again before the host carries it out.
@@ -1286,6 +1296,7 @@
 		if (lunaInternal.isOpenApiCall(url, headers) && !(await lunaInternal.allowOpenApi(plugin))) {
 			throw new TypeError("fetch failed: you did not allow this plugin to use TIDAL's official API as your account");
 		}
+		if (delegatedOwner) await Promise.resolve();
 		const body = bodyBytes(req._body);
 		if (body !== undefined && !req.headers.has("content-type") && typeof req._body === "string") headers["content-type"] = "text/plain;charset=UTF-8";
 		if (req._body instanceof URLSearchParams && !req.headers.has("content-type")) headers["content-type"] = "application/x-www-form-urlencoded;charset=UTF-8";
@@ -1311,6 +1322,14 @@
 		return new Response(lunaInternal.b64dec(res.body), { status: res.status, statusText: res.statusText, headers: res.headers, url: res.url, [internalResponse]: "basic" });
 	};
 	let fetchHook = null;
+	let activeFetch = null;
+	const headersEqual = (a, b) => {
+		const ak = Object.keys(a);
+		const bk = Object.keys(b);
+		if (ak.length !== bk.length) return false;
+		for (const k of ak) if (a[k] !== b[k]) return false;
+		return true;
+	};
 	const baseFetch = (owner, input, init) => (fetchHook ? fetchHook(owner, input, init, (i, o) => fetchFor(owner, i, o)) : fetchFor(owner, input, init));
 	const shimFetch = (input, ...rest) => baseFetch(undefined, input, rest[0]);
 	g.fetch = shimFetch;
@@ -1319,8 +1338,26 @@
 	};
 	// The library's fetch for `owner`, through a `fetch` a plugin put in
 	// place of the global one if there is one (as TidaLuna's library calls
-	// the global), which then names its own plugin.
-	lunaInternal.fetchAs = (owner, input, init) => (g.fetch === shimFetch ? baseFetch(owner, input, init) : g.fetch(input, init));
+	// the global), while preserving `owner` when a passive wrapper forwards
+	// the same URL, method, and headers unchanged.
+	lunaInternal.fetchAs = (owner, input, init) => {
+		if (g.fetch === shimFetch) return baseFetch(owner, input, init);
+		if (!owner) return g.fetch(input, init);
+		let next = null;
+		try {
+			const req = new Request(input, init);
+			const headers = {};
+			for (const [k, v] of req.headers) headers[k] = v;
+			next = { owner, url: new URL(req.url).href, method: req.method, headers };
+		} catch {}
+		const prev = activeFetch;
+		activeFetch = next;
+		try {
+			return g.fetch(input, init);
+		} finally {
+			activeFetch = prev;
+		}
+	};
 
 	// ---------------------------------------------------------------- web streams (minimal)
 	// Enough for libraries that build on them at load time (undici); not a

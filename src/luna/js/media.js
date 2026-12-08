@@ -15,9 +15,11 @@
 	const g = globalThis;
 	const L = g.__lunaInternal;
 	const N = g.__canvas;
+	const WC = g.__webcodecs;
 	const M = (L.media = {});
 	const TAU = Math.PI * 2;
 	const reg = typeof g.FinalizationRegistry === "function" ? new g.FinalizationRegistry((id) => N.free(id)) : null;
+	const wcReg = typeof g.FinalizationRegistry === "function" && WC ? new g.FinalizationRegistry((id) => WC.close(id)) : null;
 	const domErr = (msg, name) => new (g.DOMException ?? Error)(msg, name);
 
 	// ---------------------------------------------------------------- colours
@@ -2937,4 +2939,404 @@
 			fire("playing");
 		}
 	}, 0);
+
+	// ---------------------------------------------------------------- WebCodecs audio
+	// Standard W3C EncodedAudioChunk, AudioData, and AudioDecoder backed by
+	// native decoding in src/luna/webcodecs.rs (`__webcodecs`). Lives on
+	// globalThis so both window code and Web Workers inherit it.
+	if (WC) {
+		const viewSlice = (src, name = "data") => {
+			if (src instanceof ArrayBuffer) return { buffer: src, byteOffset: 0, byteLength: src.byteLength };
+			if (ArrayBuffer.isView(src)) return { buffer: src.buffer, byteOffset: src.byteOffset, byteLength: src.byteLength };
+			throw new TypeError(`${name} must be an ArrayBuffer or ArrayBufferView`);
+		};
+		const copyBytes = (src, name = "data") => {
+			const v = viewSlice(src, name);
+			return new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice();
+		};
+		const AUDIO_FORMATS = {
+			u8: { bps: 1, planar: false },
+			s16: { bps: 2, planar: false },
+			s32: { bps: 4, planar: false },
+			f32: { bps: 4, planar: false },
+			"u8-planar": { bps: 1, planar: true },
+			"s16-planar": { bps: 2, planar: true },
+			"s32-planar": { bps: 4, planar: true },
+			"f32-planar": { bps: 4, planar: true },
+		};
+		const clamp = (x) => (x < -1 ? -1 : x > 1 ? 1 : x);
+		const toPlanarF32 = (format, bytes, channels, frames) => {
+			const out = new Float32Array(channels * frames);
+			const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+			const meta = AUDIO_FORMATS[format];
+			const readSample = (off) => {
+				if (format.startsWith("f32")) return dv.getFloat32(off, true);
+				if (format.startsWith("s16")) return dv.getInt16(off, true) / 32768;
+				if (format.startsWith("s32")) return dv.getInt32(off, true) / 2147483648;
+				return (dv.getUint8(off) - 128) / 128;
+			};
+			if (meta.planar) {
+				if (format === "f32-planar" && bytes.byteOffset % 4 === 0) {
+					out.set(new Float32Array(bytes.buffer, bytes.byteOffset, channels * frames));
+					return out;
+				}
+				for (let ch = 0; ch < channels; ch++) {
+					const base = ch * frames;
+					for (let i = 0; i < frames; i++) out[base + i] = readSample((base + i) * meta.bps);
+				}
+			} else {
+				for (let i = 0; i < frames; i++) {
+					for (let ch = 0; ch < channels; ch++) {
+						out[ch * frames + i] = readSample((i * channels + ch) * meta.bps);
+					}
+				}
+			}
+			return out;
+		};
+
+		class EncodedAudioChunk {
+			constructor(init) {
+				if (!init || typeof init !== "object") throw new TypeError("EncodedAudioChunkInit must be an object");
+				if (init.type !== "key" && init.type !== "delta") throw new TypeError(`Invalid EncodedAudioChunk type '${init.type}'`);
+				const ts = Number(init.timestamp);
+				if (!Number.isFinite(ts)) throw new TypeError("EncodedAudioChunk timestamp must be a finite number");
+				this._type = init.type;
+				this._timestamp = Math.trunc(ts);
+				this._duration = init.duration === undefined || init.duration === null ? null : Math.max(0, Math.trunc(Number(init.duration)));
+				this._data = copyBytes(init.data, "EncodedAudioChunk.data");
+			}
+			get type() {
+				return this._type;
+			}
+			get timestamp() {
+				return this._timestamp;
+			}
+			get duration() {
+				return this._duration;
+			}
+			get byteLength() {
+				return this._data.byteLength;
+			}
+			copyTo(destination) {
+				const d = viewSlice(destination, "destination");
+				if (d.byteLength < this._data.byteLength) throw new TypeError("Destination buffer is too small");
+				new Uint8Array(d.buffer, d.byteOffset, this._data.byteLength).set(this._data);
+			}
+		}
+
+		class AudioData {
+			constructor(init) {
+				if (!init || typeof init !== "object") throw new TypeError("AudioDataInit must be an object");
+				const fmt = String(init.format ?? "");
+				const meta = AUDIO_FORMATS[fmt];
+				if (!meta) throw new TypeError(`Unsupported AudioSampleFormat '${fmt}'`);
+				const sr = Number(init.sampleRate);
+				const frames = Math.trunc(Number(init.numberOfFrames));
+				const channels = Math.trunc(Number(init.numberOfChannels));
+				const ts = Math.trunc(Number(init.timestamp));
+				if (!(sr > 0 && Number.isFinite(sr)) || !(frames > 0) || !(channels > 0) || !Number.isFinite(ts)) {
+					throw new TypeError("Invalid AudioData dimensions or sampleRate");
+				}
+				const need = channels * frames * meta.bps;
+				let planar;
+				if (init._planar instanceof Float32Array && init._planar.length === channels * frames) {
+					planar = init._planar;
+				} else {
+					const v = viewSlice(init.data, "AudioData.data");
+					if (v.byteLength < need) throw new TypeError("AudioData.data is smaller than required");
+					planar = toPlanarF32(fmt, new Uint8Array(v.buffer, v.byteOffset, need), channels, frames);
+				}
+				this._format = fmt;
+				this._sampleRate = sr;
+				this._frames = frames;
+				this._channels = channels;
+				this._timestamp = ts;
+				this._planar = planar;
+				this._closed = false;
+			}
+			get format() {
+				return this._closed ? null : this._format;
+			}
+			get sampleRate() {
+				return this._closed ? 0 : this._sampleRate;
+			}
+			get numberOfFrames() {
+				return this._closed ? 0 : this._frames;
+			}
+			get numberOfChannels() {
+				return this._closed ? 0 : this._channels;
+			}
+			get duration() {
+				return this._closed ? 0 : Math.round((this._frames * 1e6) / this._sampleRate);
+			}
+			get timestamp() {
+				return this._closed ? 0 : this._timestamp;
+			}
+			_copyBounds(options) {
+				if (this._closed) throw domErr("AudioData is closed.", "InvalidStateError");
+				if (!options || typeof options !== "object") throw new TypeError("AudioDataCopyToOptions must be an object");
+				const fmt = options.format ?? this._format;
+				const meta = AUDIO_FORMATS[fmt];
+				if (!meta) throw new TypeError(`Unsupported AudioSampleFormat '${fmt}'`);
+				const planeIndex = Math.trunc(Number(options.planeIndex));
+				const maxPlane = meta.planar ? this._channels : 1;
+				if (!Number.isInteger(planeIndex) || planeIndex < 0 || planeIndex >= maxPlane) {
+					throw new RangeError(`planeIndex ${options.planeIndex} out of range`);
+				}
+				const frameOffset = options.frameOffset === undefined ? 0 : Math.trunc(Number(options.frameOffset));
+				if (!Number.isInteger(frameOffset) || frameOffset < 0 || frameOffset > this._frames) {
+					throw new RangeError(`frameOffset ${options.frameOffset} out of range`);
+				}
+				const avail = this._frames - frameOffset;
+				const frameCount = options.frameCount === undefined ? avail : Math.trunc(Number(options.frameCount));
+				if (!Number.isInteger(frameCount) || frameCount < 0 || frameCount > avail) {
+					throw new RangeError(`frameCount ${options.frameCount} out of range`);
+				}
+				const stride = meta.planar ? 1 : this._channels;
+				return { fmt, meta, planeIndex, frameOffset, frameCount, bytes: frameCount * stride * meta.bps };
+			}
+			allocationSize(options) {
+				return this._copyBounds(options).bytes;
+			}
+			copyTo(destination, options) {
+				const { fmt, meta, planeIndex, frameOffset, frameCount, bytes } = this._copyBounds(options);
+				const d = viewSlice(destination, "destination");
+				if (d.byteLength < bytes) throw new RangeError("Destination buffer is too small");
+				if (frameCount === 0) return;
+				const src = this._planar;
+				// Fast path for planar float32 (zero conversion, single typed copy).
+				if (fmt === "f32-planar") {
+					const start = planeIndex * this._frames + frameOffset;
+					const sub = src.subarray(start, start + frameCount);
+					if (d.byteOffset % 4 === 0) {
+						new Float32Array(d.buffer, d.byteOffset, frameCount).set(sub);
+					} else {
+						new Uint8Array(d.buffer, d.byteOffset, bytes).set(new Uint8Array(sub.buffer, sub.byteOffset, bytes));
+					}
+					return;
+				}
+				const dv = new DataView(d.buffer, d.byteOffset, bytes);
+				const writeSample = (off, v) => {
+					if (fmt.startsWith("f32")) dv.setFloat32(off, v, true);
+					else if (fmt.startsWith("s16")) dv.setInt16(off, Math.round(clamp(v) * 32767), true);
+					else if (fmt.startsWith("s32")) dv.setInt32(off, Math.round(clamp(v) * 2147483647), true);
+					else dv.setUint8(off, Math.round((clamp(v) + 1) * 127.5));
+				};
+				if (meta.planar) {
+					const base = planeIndex * this._frames + frameOffset;
+					for (let i = 0; i < frameCount; i++) writeSample(i * meta.bps, src[base + i]);
+				} else {
+					const chs = this._channels;
+					const f = this._frames;
+					for (let i = 0; i < frameCount; i++) {
+						for (let ch = 0; ch < chs; ch++) {
+							writeSample((i * chs + ch) * meta.bps, src[ch * f + frameOffset + i]);
+						}
+					}
+				}
+			}
+			clone() {
+				if (this._closed) throw domErr("AudioData is closed.", "InvalidStateError");
+				return new AudioData({
+					format: this._format,
+					sampleRate: this._sampleRate,
+					numberOfFrames: this._frames,
+					numberOfChannels: this._channels,
+					timestamp: this._timestamp,
+					_planar: this._planar.slice(),
+				});
+			}
+			close() {
+				this._closed = true;
+				this._planar = null;
+			}
+		}
+
+		class AudioDecoder extends g.EventTarget {
+			constructor(init) {
+				super();
+				if (!init || typeof init.output !== "function" || typeof init.error !== "function") {
+					throw new TypeError("AudioDecoderInit requires output and error callbacks");
+				}
+				this._output = init.output;
+				this._error = init.error;
+				this._state = "unconfigured";
+				this._id = null;
+				this._queue = [];
+				this._flushes = [];
+				this._scheduled = false;
+				this._ondequeue = null;
+			}
+			get state() {
+				return this._state;
+			}
+			get decodeQueueSize() {
+				return this._queue.length;
+			}
+			get ondequeue() {
+				return this._ondequeue;
+			}
+			set ondequeue(fn) {
+				if (this._ondequeue) this.removeEventListener("dequeue", this._ondequeue);
+				this._ondequeue = typeof fn === "function" ? fn : null;
+				if (this._ondequeue) this.addEventListener("dequeue", this._ondequeue);
+			}
+			static async isConfigSupported(config) {
+				if (!config || typeof config !== "object" || typeof config.codec !== "string" || !config.codec.trim()) {
+					throw new TypeError("AudioDecoderConfig requires a non-empty codec string");
+				}
+				const sr = Number(config.sampleRate);
+				const ch = Number(config.numberOfChannels);
+				if (!(sr > 0 && Number.isFinite(sr)) || !(ch > 0 && Number.isFinite(ch))) {
+					throw new TypeError("AudioDecoderConfig requires positive sampleRate and numberOfChannels");
+				}
+				let desc = null;
+				let dBuf = null;
+				let dOff = 0;
+				let dLen = 0;
+				if (config.description !== undefined && config.description !== null) {
+					desc = copyBytes(config.description, "AudioDecoderConfig.description");
+					dBuf = desc.buffer;
+					dOff = desc.byteOffset;
+					dLen = desc.byteLength;
+				}
+				const supported = !!WC.isSupported(config.codec, sr, ch, dBuf, dOff, dLen);
+				const out = { codec: config.codec, sampleRate: sr, numberOfChannels: ch };
+				if (desc) out.description = desc.buffer;
+				return { supported, config: out };
+			}
+			configure(config) {
+				if (this._state === "closed") throw domErr("Cannot configure a closed AudioDecoder.", "InvalidStateError");
+				if (!config || typeof config !== "object" || typeof config.codec !== "string" || !config.codec.trim()) {
+					throw new TypeError("AudioDecoderConfig requires a non-empty codec string");
+				}
+				const sr = Number(config.sampleRate);
+				const ch = Number(config.numberOfChannels);
+				if (!(sr > 0 && Number.isFinite(sr)) || !(ch > 0 && Number.isFinite(ch))) {
+					throw new TypeError("AudioDecoderConfig requires positive sampleRate and numberOfChannels");
+				}
+				let dBuf = null;
+				let dOff = 0;
+				let dLen = 0;
+				if (config.description !== undefined && config.description !== null) {
+					const v = viewSlice(config.description, "AudioDecoderConfig.description");
+					dBuf = v.buffer;
+					dOff = v.byteOffset;
+					dLen = v.byteLength;
+				}
+				this._releaseNative();
+				try {
+					this._id = WC.open(config.codec, sr, ch, dBuf, dOff, dLen);
+					wcReg?.register(this, this._id, this);
+					this._state = "configured";
+				} catch (err) {
+					this._fail(domErr(String(err?.message ?? err), "NotSupportedError"));
+				}
+			}
+			decode(chunk) {
+				if (this._state !== "configured") throw domErr("AudioDecoder is not configured.", "InvalidStateError");
+				if (!(chunk instanceof EncodedAudioChunk)) throw new TypeError("chunk must be an EncodedAudioChunk");
+				this._queue.push(chunk);
+				this._schedule();
+			}
+			flush() {
+				if (this._state !== "configured") {
+					return Promise.reject(domErr("AudioDecoder is not configured.", "InvalidStateError"));
+				}
+				if (this._queue.length === 0) return Promise.resolve();
+				return new Promise((resolve, reject) => {
+					this._flushes.push({ resolve, reject });
+					this._schedule();
+				});
+			}
+			reset() {
+				if (this._state === "closed") throw domErr("Cannot reset a closed AudioDecoder.", "InvalidStateError");
+				this._queue.length = 0;
+				const err = domErr("AudioDecoder was reset.", "AbortError");
+				for (const f of this._flushes.splice(0)) f.reject(err);
+				this._releaseNative();
+				this._state = "unconfigured";
+			}
+			close() {
+				if (this._state === "closed") return;
+				this._state = "closed";
+				this._queue.length = 0;
+				const err = domErr("AudioDecoder was closed.", "AbortError");
+				for (const f of this._flushes.splice(0)) f.reject(err);
+				this._releaseNative();
+			}
+			_releaseNative() {
+				if (this._id !== null) {
+					wcReg?.unregister(this);
+					WC.close(this._id);
+					this._id = null;
+				}
+			}
+			_fail(err) {
+				if (this._state === "closed") return;
+				this._state = "closed";
+				this._queue.length = 0;
+				for (const f of this._flushes.splice(0)) f.reject(err);
+				this._releaseNative();
+				L.internalTimeout(() => {
+					try {
+						this._error(err);
+					} catch (e) {
+						L.reportError(e);
+					}
+				}, 0);
+			}
+			_schedule() {
+				if (this._scheduled || this._state !== "configured") return;
+				this._scheduled = true;
+				L.internalTimeout(() => this._drain(), 0);
+			}
+			_drain() {
+				this._scheduled = false;
+				if (this._state !== "configured" || this._id === null) return;
+				// Yield after ~6 ms or 16 chunks so heavy plugin DSP callbacks never starve UI frames.
+				const deadline = g.performance.now() + 6;
+				let count = 0;
+				while (this._state === "configured" && this._queue.length > 0 && (count === 0 || (count < 16 && g.performance.now() < deadline))) {
+					const chunk = this._queue.shift();
+					count++;
+					let decoded;
+					try {
+						const bytes = chunk._data;
+						decoded = WC.decode(this._id, bytes.buffer, bytes.byteOffset, bytes.byteLength);
+					} catch (err) {
+						this._fail(domErr(String(err?.message ?? err), "EncodingError"));
+						return;
+					}
+					if (decoded && decoded.frames > 0 && this._state === "configured") {
+						const ad = new AudioData({
+							format: "f32-planar",
+							sampleRate: decoded.sampleRate,
+							numberOfFrames: decoded.frames,
+							numberOfChannels: decoded.channels,
+							timestamp: chunk._timestamp,
+							_planar: new Float32Array(decoded.data),
+						});
+						try {
+							this._output(ad);
+						} catch (err) {
+							L.reportError(err);
+						}
+					}
+				}
+				if (count > 0 && this._state === "configured") {
+					this.dispatchEvent(new g.Event("dequeue"));
+				}
+				if (this._state === "configured" && this._queue.length > 0) {
+					this._schedule();
+				} else if (this._state === "configured" && this._queue.length === 0 && this._flushes.length > 0) {
+					for (const f of this._flushes.splice(0)) f.resolve();
+				}
+			}
+		}
+
+		g.EncodedAudioChunk ??= EncodedAudioChunk;
+		g.AudioData ??= AudioData;
+		g.AudioDecoder ??= AudioDecoder;
+	}
 })();

@@ -188,6 +188,8 @@ mod tidal_cascade_tests;
 mod tree9_tests;
 #[path = "use_tests.rs"]
 mod use_tests;
+#[path = "webcodecs_tests.rs"]
+mod webcodecs_tests;
 
 #[derive(Default)]
 struct MockHost {

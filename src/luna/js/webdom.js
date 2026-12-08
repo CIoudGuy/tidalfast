@@ -2,7 +2,7 @@
 // constants, reflected content attributes, the legacy and newer members of
 // TIDAL's Chromium, form-control state and the document's collections.
 // Each member does what Chromium's does on a page like TIDAL's. A feature
-// Tidalfast cannot have (picture-in-picture, pointer lock, popovers, the
+// Tidalfast cannot have (picture-in-picture, pointer lock, the
 // privacy sandbox, XPath, Typed OM, device APIs) stays absent, as in a
 // browser without it, so feature detection says no; a method of a feature
 // that is here but cannot do one thing (DRM keys, navigating the page)
@@ -177,6 +177,18 @@
 		inert: bool("inert"),
 		inputMode: enm("inputmode", ["none", "text", "tel", "url", "email", "numeric", "decimal", "search"], ""),
 		nonce: str("nonce"),
+		popover: {
+			get() {
+				const v = this.getAttribute("popover");
+				if (v === null) return null;
+				const l = v.toLowerCase();
+				return l === "" || l === "auto" ? "auto" : l === "hint" ? "hint" : "manual";
+			},
+			set(v) {
+				if (v === null) this.removeAttribute("popover");
+				else this.setAttribute("popover", String(v));
+			},
+		},
 		translate: {
 			get() {
 				for (let n = this; n && n.getAttribute; n = n.parentElement) {
@@ -245,6 +257,57 @@
 			}
 			return false;
 		},
+	});
+	// HTML Popover API (`popover` attribute, `showPopover`/`hidePopover`/`togglePopover`).
+	const openPopovers = new Set();
+	const popoverState = (el) => {
+		if (!el.hasAttribute("popover")) {
+			throw domErr("Not supported on elements that are not popovers.", "NotSupportedError");
+		}
+		return el.popover;
+	};
+	addFn(HE, "showPopover", function () {
+		const mode = popoverState(this);
+		if (!this.isConnected) throw domErr("Invalid on disconnected popover elements.", "InvalidStateError");
+		if (this._popoverOpen) return;
+		const before = new g.ToggleEvent("beforetoggle", { oldState: "closed", newState: "open", cancelable: true });
+		if (!this.dispatchEvent(before) || !this.isConnected || !this.hasAttribute("popover")) return;
+		if (mode === "auto") {
+			for (const other of [...openPopovers]) {
+				if (other !== this && other.popover === "auto" && !other.contains?.(this)) {
+					try {
+						other.hidePopover();
+					} catch {}
+				}
+			}
+		}
+		this._popoverOpen = true;
+		openPopovers.add(this);
+		L.dom?.markDirty?.();
+		setTimeout(() => this.dispatchEvent(new g.ToggleEvent("toggle", { oldState: "closed", newState: "open" })), 0);
+	});
+	addFn(HE, "hidePopover", function () {
+		popoverState(this);
+		if (!this._popoverOpen) return;
+		this.dispatchEvent(new g.ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
+		this._popoverOpen = false;
+		openPopovers.delete(this);
+		L.dom?.markDirty?.();
+		setTimeout(() => this.dispatchEvent(new g.ToggleEvent("toggle", { oldState: "open", newState: "closed" })), 0);
+	});
+	addFn(HE, "togglePopover", function (force) {
+		popoverState(this);
+		const want =
+			force === undefined
+				? !this._popoverOpen
+				: typeof force === "object" && force !== null
+					? force.force === undefined
+						? !this._popoverOpen
+						: !!force.force
+					: !!force;
+		if (want) this.showPopover();
+		else this.hidePopover();
+		return !!this._popoverOpen;
 	});
 
 	// ------------------------------------------------------------ form controls

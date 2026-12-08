@@ -39,6 +39,10 @@
 			if (seen.has(x)) return seen.get(x);
 			if (moved.has(x) || x instanceof g.ImageBitmap || x instanceof g.Blob || (g.MessagePort && x instanceof g.MessagePort)) return x;
 			if (x instanceof ArrayBuffer) return x.slice(0);
+			if (x instanceof DataView) {
+				const buf = moved.has(x.buffer) ? x.buffer : x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength);
+				return new DataView(buf, moved.has(x.buffer) ? x.byteOffset : 0, x.byteLength);
+			}
 			if (ArrayBuffer.isView(x)) return moved.has(x.buffer) ? x : x.slice();
 			if (x instanceof Date) return new Date(x.getTime());
 			if (x instanceof RegExp) return new RegExp(x.source, x.flags);
@@ -87,8 +91,9 @@
 	class WorkerGlobalScope extends g.EventTarget {}
 	class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
 	// The names a worker module sees as its scope's own (when it does not
-	// declare them itself).
-	const SCOPE_NAMES = ["self", "postMessage", "close", "addEventListener", "removeEventListener", "dispatchEvent", "importScripts", "WorkerGlobalScope", "DedicatedWorkerGlobalScope"];
+	// declare them itself). `window` and `document` are shadowed to undefined
+	// so modules checking `typeof window === "undefined"` detect worker scope.
+	const SCOPE_NAMES = ["self", "window", "document", "postMessage", "close", "addEventListener", "removeEventListener", "dispatchEvent", "importScripts", "WorkerGlobalScope", "DedicatedWorkerGlobalScope"];
 
 	const makeScope = (worker, name) => {
 		const scope = new DedicatedWorkerGlobalScope();
@@ -110,12 +115,13 @@
 			throw new g.DOMException("importScripts is not available in Tidalfast's workers; use a module worker", "NotSupportedError");
 		};
 		// Everything else a worker reads from `self` is the shared global's
-		// (fetch, timers, OffscreenCanvas, navigator without a GPU).
+		// (fetch, timers, OffscreenCanvas, WebCodecs, navigator without a GPU),
+		// except DOM globals (`window`, `document`) that do not exist in workers.
 		const self = new Proxy(scope, {
-			get: (t, k) => (k in t ? Reflect.get(t, k, t) : g[k]),
-			has: (t, k) => k in t || k in g,
+			get: (t, k) => (k === "window" || k === "document" ? undefined : k in t ? Reflect.get(t, k, t) : g[k]),
+			has: (t, k) => (k === "window" || k === "document" ? false : k in t || k in g),
 		});
-		const own = { self, WorkerGlobalScope, DedicatedWorkerGlobalScope };
+		const own = { self, window: undefined, document: undefined, WorkerGlobalScope, DedicatedWorkerGlobalScope };
 		for (const k of ["postMessage", "close", "importScripts"]) own[k] = scope[k];
 		for (const k of ["addEventListener", "removeEventListener", "dispatchEvent"]) own[k] = scope[k].bind(scope);
 		scope._bindings = own;

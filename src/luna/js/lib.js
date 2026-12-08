@@ -1987,6 +1987,10 @@
 			let memo = tidalFetches.get(owner);
 			if (!memo) {
 				memo = memoize(async (u) => {
+					// Stream manifests (playbackinfo, urlpostpaywall, ...) need
+					// the user's SaveAudio permission to include the manifest;
+					// if denied, the call still returns format-only metadata.
+					if (owner && isTidalStreamUrl(u)) await L.permit({ plugin: owner, kind: "save_audio" }).catch(() => {});
 					const res = await L.fetchAs(owner, u, { headers: await TidalApi.getAuthHeaders() });
 					if (res.status >= 200 && res.status < 300) return res.json();
 					if (res.status === 403 || res.status === 404) return undefined;
@@ -2000,7 +2004,28 @@
 	// Luna's TidalApi is a class of statics.
 	class TidalApi {}
 	Object.assign(TidalApi, tidalApi);
+	const isTidalStreamUrl = (raw) => {
+		let u;
+		try {
+			u = new URL(raw);
+		} catch {
+			return false;
+		}
+		if (u.protocol !== "https:" || !/^(desktop|api|listen)\.tidal\.com$/.test(u.hostname) || !u.pathname.startsWith("/v1/")) return false;
+		let decoded = u.pathname;
+		try {
+			decoded = decodeURIComponent(decoded);
+		} catch {}
+		return decoded
+			.toLowerCase()
+			.split(/[/;]/)
+			.some((w) => w.includes("playbackinfo") || w.includes("urlpostpaywall") || w.includes("streamurl") || w.includes("offlineurl"));
+	};
 	const tidalFetches = new Map();
+	L.clearTidalFetches = (name) => {
+		if (name) tidalFetches.delete(name);
+		else tidalFetches.clear();
+	};
 	TidalApi.fetch.clear = (...args) => {
 		for (const memo of tidalFetches.values()) memo.clear(...args);
 	};
