@@ -116,7 +116,7 @@
                 pname = "tidalfast";
                 version = (pkgs.lib.importTOML ./Cargo.toml).package.version;
                 src = self;
-                hash = "sha256-GEkjMW0516LF/rlOpWFRbtqT/UXsC+kwbmpeaOMHgM0=";
+                hash = "sha256-ijZ86zQqTzwzmebT7fxlnu6W/iR5AVnIP+RUPQclpwM=";
               };
               nativeBuildInputs =
                 with pkgs;
