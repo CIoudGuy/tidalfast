@@ -379,10 +379,36 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     };
     let lyrics = match app.shown_lyrics() {
         Loadable::NotLoaded | Loadable::Loading => {
-            skeleton::lines(ui, &palette, 8, 56.0, 36.0, true);
+            if !app.network_reachable {
+                widgets::empty_state(
+                    ui,
+                    &palette,
+                    Icon::WifiOff,
+                    &gettext(app.locale, "You're offline"),
+                    &gettext(
+                        app.locale,
+                        "Tidalfast will reconnect automatically when your connection returns.",
+                    ),
+                );
+            } else {
+                skeleton::lines(ui, &palette, 8, 56.0, 36.0, true);
+            }
             return;
         }
         Loadable::Failed(error) => {
+            if !app.network_reachable {
+                widgets::empty_state(
+                    ui,
+                    &palette,
+                    Icon::WifiOff,
+                    &gettext(app.locale, "You're offline"),
+                    &gettext(
+                        app.locale,
+                        "Tidalfast will reconnect automatically when your connection returns.",
+                    ),
+                );
+                return;
+            }
             let message = failure_message(app.locale, error);
             ui.add_space(8.0);
             theme::text(ui, message, theme::regular(13.0), palette.text);
@@ -891,5 +917,61 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn fullscreen_lyrics_shows_offline_state_when_unloaded_offline() {
+        let root = crate::paths::unique_test_dir("lyrics-fullscreen-offline");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.settings.offline_mode = true;
+        app.network_reachable = false;
+        app.local.track = Some(crate::tidal_engine::LocalTrack {
+            uri: "tidal:track:99".into(),
+            title: "Song".into(),
+            artists: Vec::new(),
+            album: String::new(),
+            art_url: None,
+            art_small_url: None,
+            duration_ms: 180_000,
+            album_uri: None,
+            isrc: None,
+        });
+        app.local.playback = crate::tidal_engine::Playback::Playing;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| fullscreen_contents(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        let has_offline = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) => t.galley.text() == "You're offline",
+            _ => false,
+        });
+        assert!(
+            has_offline,
+            "expected offline state in fullscreen lyrics when unloaded offline"
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

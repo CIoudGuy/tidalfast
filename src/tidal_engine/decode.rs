@@ -1010,11 +1010,36 @@ fn open_video(source: Source, uri: &str, start_ms: u32) -> Result<HlsMedia> {
                 .first()
                 .ok_or_else(|| anyhow!("This video isn't available: {uri}"))?;
             let resolved = video::resolve(&client, url, video.quality, video.hub.fit_height())?;
-            Ok(HlsMedia::open(
+            let refresh: Refresh = {
+                let catalog = Arc::clone(&catalog);
+                let client = client.clone();
+                let id = id.to_string();
+                let quality = video.quality;
+                let hub = Arc::clone(&video.hub);
+                Arc::new(move || {
+                    let info = catalog
+                        .video_stream(&id)
+                        .map_err(|error| format!("{error:#}"))?;
+                    let url = info
+                        .urls
+                        .first()
+                        .ok_or_else(|| format!("This video isn't available: tidal:video:{id}"))?;
+                    let resolved = video::resolve(&client, url, quality, hub.fit_height())
+                        .map_err(|error| format!("{error:#}"))?;
+                    Ok(resolved
+                        .playlist
+                        .segments
+                        .into_iter()
+                        .map(|segment| segment.url)
+                        .collect())
+                })
+            };
+            Ok(HlsMedia::open_with_refresh(
                 client,
                 resolved,
                 Some(video.hub.open(uri)),
                 start_ms,
+                Some(refresh),
             ))
         }
         Source::Replaced { .. } => bail!("a plugin's source is not a video"),

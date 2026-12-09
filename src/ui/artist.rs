@@ -192,12 +192,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                                 egui::Id::new(("artist-top-tracks", id)),
                                 tracks,
                             );
-                            let context = RowContext::Context {
-                                uri: artist.uri.clone(),
-                                editable_playlist: None,
+                            let context = if app.network_reachable {
+                                RowContext::Context {
+                                    uri: artist.uri.clone(),
+                                    editable_playlist: None,
+                                }
+                            } else {
+                                let uris: Arc<[String]> = tracks
+                                    .iter()
+                                    .map(|track| track.uri.clone())
+                                    .collect::<Vec<_>>()
+                                    .into();
+                                RowContext::Uris(uris)
                             };
                             let items = rows.items;
                             let limit = 5;
+                            let has_kept = items
+                                .iter()
+                                .take(limit)
+                                .any(|item| app.downloads.is_kept(item.uri()));
                             // TIDAL's BPM and KEY columns show where it has analysed the tracks.
                             let dj = tracks.iter().any(|track| track.audio_analysis.is_some());
                             let render_top = |ui: &mut egui::Ui, app: &mut App| {
@@ -242,7 +255,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                                     None,
                                     Some(super::plugin_dom::list_id(&context)),
                                 );
-                                if !app.network_reachable {
+                                if !app.network_reachable && !has_kept {
                                     ui.add_enabled_ui(false, |ui| {
                                         ui.multiply_opacity(0.55);
                                         render_top(ui, app);
@@ -1904,6 +1917,7 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
             });
         }
     }
+    let (empty_message, empty_icon) = section_empty_state(locale, section);
     super::library::footer(
         app,
         ui,
@@ -1913,9 +1927,26 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
         can_load,
         empty,
         &title,
-        &gettext(locale, "No popular tracks to show."),
-        Icon::Disc,
+        &empty_message,
+        empty_icon,
     );
+}
+
+fn section_empty_state(
+    locale: crate::i18n::Locale,
+    section: ArtistSection,
+) -> (std::borrow::Cow<'static, str>, Icon) {
+    match section {
+        ArtistSection::Albums => (gettext(locale, "No albums to show."), Icon::Disc),
+        ArtistSection::Singles => (gettext(locale, "No singles or EPs to show."), Icon::Disc),
+        ArtistSection::Compilations => (gettext(locale, "No compilations to show."), Icon::Disc),
+        ArtistSection::LiveAlbums => (gettext(locale, "No live albums to show."), Icon::Disc),
+        ArtistSection::AppearsOn => (gettext(locale, "No appearances to show."), Icon::Disc),
+        ArtistSection::Videos => (gettext(locale, "No videos to show."), Icon::Videos),
+        ArtistSection::Related => (gettext(locale, "No related artists to show."), Icon::Users),
+        ArtistSection::Playlists => (gettext(locale, "No playlists to show."), Icon::ListMusic),
+        ArtistSection::Credits => (gettext(locale, "No credits to show."), Icon::Music),
+    }
 }
 
 /// The releases a section lists: every version TIDAL's page lists, in its
@@ -2311,6 +2342,10 @@ fn track_table(
         .into();
     let context = RowContext::Uris(Arc::clone(&uris));
     let items: Vec<PlayableItem> = tracks.iter().cloned().map(PlayableItem::Track).collect();
+    let has_kept = items
+        .iter()
+        .take(limit)
+        .any(|item| app.downloads.is_kept(item.uri()));
     let dj = tracks.iter().any(|track| track.audio_analysis.is_some());
     let render = |ui: &mut egui::Ui, app: &mut App| {
         widgets::with_row_height(ui, 54.0, |ui| {
@@ -2352,7 +2387,7 @@ fn track_table(
             None,
             Some(super::plugin_dom::list_id(&context)),
         );
-        if !app.network_reachable {
+        if !app.network_reachable && !has_kept {
             ui.add_enabled_ui(false, |ui| {
                 ui.multiply_opacity(0.55);
                 render(ui, app);
@@ -3235,6 +3270,73 @@ mod tests {
             bottom.color,
             crate::theme::Palette::light().outline,
             "sticky_header bottom hairline must use palette.outline in light mode"
+        );
+    }
+
+    #[test]
+    fn artist_sections_use_accurate_empty_states_and_offline_kept_tracks_stay_playable() {
+        for (section, expected) in [
+            (ArtistSection::Albums, "No albums to show."),
+            (ArtistSection::Singles, "No singles or EPs to show."),
+            (ArtistSection::Compilations, "No compilations to show."),
+            (ArtistSection::LiveAlbums, "No live albums to show."),
+            (ArtistSection::AppearsOn, "No appearances to show."),
+            (ArtistSection::Videos, "No videos to show."),
+            (ArtistSection::Related, "No related artists to show."),
+            (ArtistSection::Playlists, "No playlists to show."),
+            (ArtistSection::Credits, "No credits to show."),
+        ] {
+            let (message, _) = section_empty_state(crate::i18n::Locale::English, section);
+            assert_eq!(message, expected, "section {section:?}");
+        }
+
+        // Offline artist top tracks: a downloaded track remains clickable and plays via PlayUris.
+        let mut fixture = Fixture::new();
+        fixture.app.open(Page::Artist("art0".into()));
+        let song = match &fixture.app.artist_pages["art0"].top_tracks {
+            Loadable::Loaded(tracks) => tracks[0].clone(),
+            _ => panic!("the demo artist has top tracks"),
+        };
+        fixture.app.network_reachable = false;
+        fixture.app.downloads.kept.insert(song.uri.clone());
+        fixture.frame(vec![]);
+        let title = fixture
+            .frame(vec![])
+            .into_iter()
+            .filter(|(label, _)| *label == song.name)
+            .map(|(_, rect)| rect)
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .expect("the kept song row");
+        fixture.app.actions.clear();
+        let pos = pos2(title.right() + 12.0, title.center().y);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        fixture.frame(vec![
+            egui::Event::PointerMoved(pos),
+            click(true),
+            click(false),
+            click(true),
+            click(false),
+        ]);
+        assert!(
+            fixture.app.actions.iter().any(|action| matches!(
+                action,
+                Action::PlayUris { uris, index: 0 }
+                    if uris.first().map(String::as_str) == Some(song.uri.as_str())
+            ) || matches!(
+                action,
+                Action::PlayFromRow {
+                    context: RowContext::Uris(uris),
+                    index: 0,
+                    ..
+                } if uris.first().map(String::as_str) == Some(song.uri.as_str())
+            )),
+            "offline kept track on artist page should emit offline Play action, got {:?}",
+            fixture.app.actions
         );
     }
 }

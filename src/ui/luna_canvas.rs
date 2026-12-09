@@ -181,6 +181,77 @@ struct GlTex {
     h: i32,
     /// Version of the pixels uploaded last.
     version: u64,
+    /// Last sampler parameters applied to this GL texture object.
+    params: Option<[u32; 4]>,
+}
+
+/// Stack-backed list of GL indices (vertex attribute locations or texture
+/// units) to avoid per-draw heap allocations for the common `<= 16` case.
+struct SmallU32s {
+    inline: [u32; 16],
+    len: usize,
+    overflow: Vec<u32>,
+}
+
+impl SmallU32s {
+    fn new() -> Self {
+        Self {
+            inline: [0; 16],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, value: u32) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            self.overflow.push(value);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.inline[..self.len]
+            .iter()
+            .copied()
+            .chain(self.overflow.iter().copied())
+    }
+}
+
+/// Packs the four blit-quad vertices (`[x*w, y*w, 0, w, u, t]` x 4) into a
+/// stack byte buffer with zero heap allocation.
+fn pack_blit_quad(corners: [(egui::Pos2, f32); 4], viewport: Rect) -> [u8; 96] {
+    let mut floats = [0.0f32; 24];
+    let inv_w = viewport.width().max(1e-3);
+    let inv_h = viewport.height().max(1e-3);
+    // A strip: left-top, right-top, left-bottom, right-bottom; the
+    // picture's first row is the canvas's bottom.
+    for (slot, (i, [u, t])) in [
+        (0, [0.0, 1.0]),
+        (1, [1.0, 1.0]),
+        (3, [0.0, 0.0]),
+        (2, [1.0, 0.0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (p, w) = corners[i];
+        let x = (p.x - viewport.min.x) / inv_w * 2.0 - 1.0;
+        let y = 1.0 - (p.y - viewport.min.y) / inv_h * 2.0;
+        let base = slot * 6;
+        floats[base] = x * w;
+        floats[base + 1] = y * w;
+        floats[base + 2] = 0.0;
+        floats[base + 3] = w;
+        floats[base + 4] = u;
+        floats[base + 5] = t;
+    }
+    let mut bytes = [0u8; 96];
+    for (idx, f) in floats.into_iter().enumerate() {
+        bytes[idx * 4..idx * 4 + 4].copy_from_slice(&f.to_ne_bytes());
+    }
+    bytes
 }
 
 #[derive(Default)]
@@ -621,21 +692,7 @@ impl GlCache {
                 self.blit = Some(Blit { prog, alpha, buf });
             }
             let Some(b) = &self.blit else { return };
-            let mut v: Vec<f32> = Vec::with_capacity(24);
-            // A strip: left-top, right-top, left-bottom, right-bottom; the
-            // picture's first row is the canvas's bottom.
-            for (i, [u, t]) in [
-                (0, [0.0, 1.0]),
-                (1, [1.0, 1.0]),
-                (3, [0.0, 0.0]),
-                (2, [1.0, 0.0]),
-            ] {
-                let (p, w) = corners[i];
-                let x = (p.x - viewport.min.x) / viewport.width().max(1e-3) * 2.0 - 1.0;
-                let y = 1.0 - (p.y - viewport.min.y) / viewport.height().max(1e-3) * 2.0;
-                v.extend([x * w, y * w, 0.0, w, u, t]);
-            }
-            let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_ne_bytes()).collect();
+            let bytes = pack_blit_quad(corners, viewport);
             gl.use_program(Some(b.prog));
             gl.uniform_1_f32(b.alpha.as_ref(), opacity.clamp(0.0, 1.0));
             gl.active_texture(glow::TEXTURE0);
@@ -673,6 +730,13 @@ impl GlCache {
             }
             self.uses = self.uses.wrapping_add(1);
             if self.uses.is_multiple_of(600) {
+                self.programs.retain(|k, p| {
+                    let keep = lc::gl_program(*k).is_some();
+                    if !keep && let Some(prog) = p.prog {
+                        gl.delete_program(prog);
+                    }
+                    keep
+                });
                 self.buffers.retain(|k, (_, b, _)| {
                     let keep = lc::gl_buffer(*k).is_some();
                     if !keep {
@@ -747,10 +811,10 @@ impl GlCache {
                 }
                 _ => true,
             };
-            let tex = match self.textures.get(&key) {
-                Some(t) => t.tex,
+            let (tex, prev_params) = match self.textures.get(&key) {
+                Some(t) => (t.tex, (!fresh).then_some(t.params).flatten()),
                 None => match gl.create_texture() {
-                    Ok(t) => t,
+                    Ok(t) => (t, None),
                     Err(_) => return,
                 },
             };
@@ -813,6 +877,7 @@ impl GlCache {
                     w,
                     h,
                     version: uploaded.unwrap_or(version),
+                    params: prev_params,
                 },
             );
         }
@@ -1025,13 +1090,17 @@ impl Replay<'_> {
                 gl.uniform_4_f32(Some(l), xf[0], xf[1], xf[2], xf[3]);
             }
             for (name, kind, v) in &d.uniforms {
-                let loc = p
-                    .uniforms
-                    .entry(name.clone())
-                    .or_insert_with(|| gl.get_uniform_location(prog, name));
-                if let Some(loc) = loc {
+                if let Some(cached) = p.uniforms.get(name.as_str()) {
+                    if let Some(loc) = cached {
+                        set_uniform(gl, loc, kind, v);
+                    }
+                    continue;
+                }
+                let found = gl.get_uniform_location(prog, name);
+                if let Some(loc) = &found {
                     set_uniform(gl, loc, kind, v);
                 }
+                p.uniforms.insert(name.clone(), found);
             }
             // Upload what the draw reads, then check it against those very
             // bytes, as WebGL does: desktop GL would read past a buffer.
@@ -1050,8 +1119,9 @@ impl Replay<'_> {
             }
             // The buffers as checked (not uploaded again: the plugin may have
             // replaced one since).
-            let checked = |k: u64| cache.buffers.get(&k).map(|(_, b, _)| *b);
-            let mut enabled = Vec::new();
+            let buffers = &cache.buffers;
+            let checked = |k: u64| buffers.get(&k).map(|(_, b, _)| *b);
+            let mut enabled = SmallU32s::new();
             for a in &d.attribs {
                 let Some(b) = checked(a.buffer) else { continue };
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(b));
@@ -1059,23 +1129,30 @@ impl Replay<'_> {
                 gl.vertex_attrib_pointer_f32(a.loc, a.size, glow::FLOAT, false, a.stride, a.offset);
                 enabled.push(a.loc);
             }
-            let mut units = Vec::new();
+            let mut units = SmallU32s::new();
             for b in &d.tex {
-                let Some(t) = cache.textures.get(&b.tex) else {
+                let Some(t) = cache.textures.get_mut(&b.tex) else {
                     continue;
                 };
                 gl.active_texture(glow::TEXTURE0 + b.unit);
                 gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
-                for (param, value) in [
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::TEXTURE_WRAP_S,
-                    glow::TEXTURE_WRAP_T,
-                ]
-                .into_iter()
-                .zip(b.params)
-                {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, param, value as i32);
+                if t.params != Some(b.params) {
+                    let prev = t.params;
+                    for (idx, (param, value)) in [
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::TEXTURE_MAG_FILTER,
+                        glow::TEXTURE_WRAP_S,
+                        glow::TEXTURE_WRAP_T,
+                    ]
+                    .into_iter()
+                    .zip(b.params)
+                    .enumerate()
+                    {
+                        if prev.is_none_or(|p| p[idx] != value) {
+                            gl.tex_parameter_i32(glow::TEXTURE_2D, param, value as i32);
+                        }
+                    }
+                    t.params = Some(b.params);
                 }
                 units.push(b.unit);
             }
@@ -1110,10 +1187,10 @@ impl Replay<'_> {
                     None => gl.draw_arrays(d.mode, d.first, d.count),
                 }
             }
-            for l in enabled {
+            for l in enabled.iter() {
                 gl.disable_vertex_attrib_array(l);
             }
-            for u in units {
+            for u in units.iter() {
                 gl.active_texture(glow::TEXTURE0 + u);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
@@ -1232,5 +1309,36 @@ mod tests {
         assert_eq!(got_big_i, (0..20).collect::<Vec<i32>>());
         let got_big_u = with_u32_slice(&big, |s| s.to_vec());
         assert_eq!(got_big_u, (0..20).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn stack_blit_quad_and_small_u32_buffer_match_expected_layout() {
+        let vp = Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(110.0, 220.0));
+        let corners = [
+            (egui::pos2(10.0, 20.0), 1.0),
+            (egui::pos2(110.0, 20.0), 1.0),
+            (egui::pos2(110.0, 220.0), 1.0),
+            (egui::pos2(10.0, 220.0), 1.0),
+        ];
+        let bytes = pack_blit_quad(corners, vp);
+        let floats: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
+            .collect();
+        assert_eq!(floats.len(), 24);
+        // Strip order: left-top (-1, 1, uv 0,1), right-top (1, 1, uv 1,1),
+        // left-bottom (-1, -1, uv 0,0), right-bottom (1, -1, uv 1,0).
+        assert_eq!(&floats[0..6], &[-1.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(&floats[6..12], &[1.0, 1.0, 0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(&floats[12..18], &[-1.0, -1.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(&floats[18..24], &[1.0, -1.0, 0.0, 1.0, 1.0, 0.0]);
+
+        let mut locs = SmallU32s::new();
+        for i in 0..20u32 {
+            locs.push(i);
+        }
+        assert_eq!(locs.iter().collect::<Vec<_>>(), (0..20).collect::<Vec<_>>());
     }
 }

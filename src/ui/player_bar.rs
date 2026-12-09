@@ -576,6 +576,29 @@ const PILL: usize = 1;
 const QUALITY_APPENDED: usize = 2;
 const QUALITY_PREPENDED: usize = 3;
 const RIGHT_RANK: [u8; RIGHT_ITEMS] = [3, 0, 2, 2, 1, 1, 1, 1, 1, 1, 1, 3, 3];
+const RIGHT_ORDER: [usize; RIGHT_ITEMS] = {
+    let mut order = [0usize; RIGHT_ITEMS];
+    let mut i = 0;
+    while i < RIGHT_ITEMS {
+        order[i] = i;
+        i += 1;
+    }
+    let mut a = 1;
+    while a < RIGHT_ITEMS {
+        let key = order[a];
+        let mut b = a;
+        while b > 0
+            && (RIGHT_RANK[order[b - 1]] > RIGHT_RANK[key]
+                || (RIGHT_RANK[order[b - 1]] == RIGHT_RANK[key] && order[b - 1] > key))
+        {
+            order[b] = order[b - 1];
+            b -= 1;
+        }
+        order[b] = key;
+        a += 1;
+    }
+    order
+};
 
 /// What the right side measured last frame: the room its native buttons
 /// take and each optional item's width (-1: not seen yet, 0: nothing).
@@ -607,11 +630,9 @@ impl RightFit {
     /// aside for a frame first, never drawn where it does not belong.
     fn shown(&self, budget: f32) -> [bool; RIGHT_ITEMS] {
         let mut shown = [true; RIGHT_ITEMS];
-        let mut order: Vec<usize> = (0..RIGHT_ITEMS).collect();
-        order.sort_by_key(|&i| (RIGHT_RANK[i], i));
         let mut used = self.natives;
         let mut fits = true;
-        for i in order {
+        for i in RIGHT_ORDER {
             let width = self.widths[i];
             if width < 0.0 {
                 shown[i] = false;
@@ -998,12 +1019,20 @@ fn now_playing_block(
     let title_hidden = [keys::TITLE, keys::TITLE_LINK, keys::TITLE_SPAN]
         .into_iter()
         .any(plugin_dom::hidden);
-    let title_response = if title_hidden {
-        text_ui.allocate_response(vec2(0.0, 17.0), Sense::hover())
+    let (title_response, title_natural_width) = if title_hidden {
+        let w = ui
+            .painter()
+            .layout_no_wrap(title_text.into_owned(), theme::semibold(14.0), palette.text)
+            .size()
+            .x;
+        (
+            text_ui.allocate_response(vec2(0.0, 17.0), Sense::hover()),
+            w,
+        )
     } else {
-        theme::link(
+        theme::link_measured(
             &mut text_ui,
-            title_text.as_ref(),
+            title_text.into_owned(),
             theme::semibold(14.0),
             title_color,
         )
@@ -1057,22 +1086,33 @@ fn now_playing_block(
     if !artist_gone {
         line_at(&mut text_ui, line_top + ARTIST_LINE.1, small_row);
     }
-    let artist_row = text_ui.horizontal_top(|ui| {
+    let artist_row = text_ui.horizontal_top(|ui| -> Option<f32> {
         let shown = artist_shown;
         if artist_gone {
-            return;
+            return Some(0.0);
         }
         if shown.contains(&plugin_dom::Shown::Invisible) {
             ui.allocate_space(vec2(0.0, 15.0));
-            return;
+            return Some(
+                ui.painter()
+                    .layout_no_wrap(
+                        now.subtitle.clone(),
+                        theme::regular(12.0),
+                        palette.secondary,
+                    )
+                    .size()
+                    .x,
+            );
         }
         if artists_hidden(&now.artists) {
             // The plugin's own line takes the row's place.
             ui.allocate_space(vec2(0.0, 15.0));
-            return;
+            return Some(0.0);
         }
         if now.artists.is_empty() {
-            theme::link(ui, &now.subtitle, theme::regular(12.0), artist_color);
+            let (_, width) =
+                theme::link_measured(ui, &now.subtitle, theme::regular(12.0), artist_color);
+            Some(width)
         } else {
             let artists =
                 plugin_dom::artist_names(&now.artists, |i| format!("{}:{i}", keys::ARTIST));
@@ -1086,8 +1126,12 @@ fn now_playing_block(
                     }
                 });
             }
+            None
         }
     });
+    let subtitle_natural_width = artist_row
+        .inner
+        .unwrap_or_else(|| artist_row.response.rect.width());
     if plugin_dom::on() {
         let artist_rect = artist_row.response.rect;
         plugin_dom::player_part(PlayerPart::Artist, artist_rect);
@@ -1140,12 +1184,15 @@ fn now_playing_block(
     // from the cover, the empty space around the words, or the words.
     if let Some(item) = &song {
         for response in [&cover_response, &info_response, &title_response] {
-            egui::Popup::context_menu(response)
-                .frame(super::widgets::menu_frame(&app.palette))
-                .show(|ui| {
-                    let context = app.editable_context_playlist();
-                    super::widgets::playing_menu(ui, app, item, context.as_ref());
-                });
+            let popup_id = egui::Popup::default_response_id(response);
+            if response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), popup_id) {
+                egui::Popup::context_menu(response)
+                    .frame(super::widgets::menu_frame(&app.palette))
+                    .show(|ui| {
+                        let context = app.editable_context_playlist();
+                        super::widgets::playing_menu(ui, app, item, context.as_ref());
+                    });
+            }
         }
     }
 
@@ -1170,20 +1217,15 @@ fn now_playing_block(
     // Sit the heart just past the actual text, not at the region's far
     // edge, so it stays visually attached to the title.
     let natural = {
-        let title = ui.painter().layout_no_wrap(
-            title_text.to_string(),
-            theme::semibold(14.0),
-            palette.text,
-        );
-        let subtitle = ui.painter().layout_no_wrap(
-            now.subtitle.clone(),
-            theme::regular(12.0),
-            palette.secondary,
-        );
         // What plugins put after the title (SongReleaseDate's date) or in
         // place of the artists is part of the words: the heart clears it.
         let plugin_line = (line_end - text_left).max(0.0);
-        words_width(title.size().x, subtitle.size().x, plugin_line, text_width)
+        words_width(
+            title_natural_width,
+            subtitle_natural_width,
+            plugin_line,
+            text_width,
+        )
     };
     let heart_x =
         (text_left + natural + rules.words_gap + 12.0).min(region.right() - 16.0 - more_shift);
@@ -4649,5 +4691,13 @@ mod narrow_tests {
         );
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn right_order_matches_rank_sorted_indices() {
+        let mut expected: Vec<usize> = (0..RIGHT_ITEMS).collect();
+        expected.sort_by_key(|&i| (RIGHT_RANK[i], i));
+        assert_eq!(RIGHT_ORDER.as_slice(), expected.as_slice());
+        assert_eq!(RIGHT_ORDER, [1, 4, 5, 6, 7, 8, 9, 10, 2, 3, 0, 11, 12]);
     }
 }

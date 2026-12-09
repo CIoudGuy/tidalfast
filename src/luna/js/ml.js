@@ -29,6 +29,12 @@
 	// ---------------------------------------------------------------- workers
 	let workerSeq = 1;
 	const scopes = new Map();
+	const activeWorkers = new Set();
+	L.sweepWorkers = (plugin) => {
+		for (const w of [...activeWorkers]) {
+			if (w._owner === plugin) w.terminate();
+		}
+	};
 	// What a message carries over: transferred buffers and image bitmaps
 	// as they are, everything else copied as structured clone would.
 	const cloneMessage = (value, transfer) => {
@@ -77,6 +83,7 @@
 	const deliver = (target, data, isDead, onError) =>
 		g.setTimeout(() => {
 			if (isDead()) return;
+			target._syncHandlers?.();
 			// The `onmessage` handler runs as one of the target's listeners
 			// (EventTarget's `on*` handlers): calling it here as well ran it
 			// twice for every message.
@@ -93,7 +100,8 @@
 	// The names a worker module sees as its scope's own (when it does not
 	// declare them itself). `window` and `document` are shadowed to undefined
 	// so modules checking `typeof window === "undefined"` detect worker scope.
-	const SCOPE_NAMES = ["self", "window", "document", "fetch", "postMessage", "close", "addEventListener", "removeEventListener", "dispatchEvent", "importScripts", "WorkerGlobalScope", "DedicatedWorkerGlobalScope"];
+	const SCOPE_NAMES = ["self", "window", "document", "fetch", "postMessage", "close", "addEventListener", "removeEventListener", "dispatchEvent", "importScripts", "WorkerGlobalScope", "DedicatedWorkerGlobalScope", "onmessage", "onerror", "onmessageerror"];
+	const HANDLER_NAMES = new Set(["onmessage", "onerror", "onmessageerror"]);
 
 	const makeScope = (worker, name) => {
 		const scope = new DedicatedWorkerGlobalScope();
@@ -101,7 +109,21 @@
 		scope.onmessageerror = null;
 		scope.onerror = null;
 		scope.name = name ?? "";
+		let readHandlers = null;
+		let writeHandler = null;
+		const lastHandlers = { onmessage: null, onerror: null, onmessageerror: null };
+		scope._syncHandlers = () => {
+			if (!readHandlers) return;
+			const cur = readHandlers();
+			for (const k of HANDLER_NAMES) {
+				if (k in cur && cur[k] !== lastHandlers[k]) {
+					lastHandlers[k] = cur[k];
+					scope[k] = cur[k];
+				}
+			}
+		};
 		const raise = (err) => {
+			scope._syncHandlers();
 			L.reportError(err);
 			if (!worker._dead) worker.dispatchEvent(new g.ErrorEvent("error", { message: String(err?.message ?? err), error: err }));
 		};
@@ -122,10 +144,32 @@
 		// (timers, OffscreenCanvas, WebCodecs, navigator without a GPU),
 		// except DOM globals (`window`, `document`) that do not exist in workers.
 		const self = new Proxy(scope, {
-			get: (t, k) => (k === "window" || k === "document" ? undefined : k in t ? Reflect.get(t, k, t) : g[k]),
+			get: (t, k) => {
+				if (k === "window" || k === "document") return undefined;
+				if (HANDLER_NAMES.has(k)) t._syncHandlers();
+				return k in t ? Reflect.get(t, k, t) : g[k];
+			},
+			set: (t, k, v) => {
+				const ok = Reflect.set(t, k, v, t);
+				if (HANDLER_NAMES.has(k)) {
+					lastHandlers[k] = v;
+					writeHandler?.(k, v);
+				}
+				return ok;
+			},
 			has: (t, k) => (k === "window" || k === "document" ? false : k in t || k in g),
 		});
-		const own = { self, window: undefined, document: undefined, WorkerGlobalScope, DedicatedWorkerGlobalScope };
+		const own = {
+			self,
+			window: undefined,
+			document: undefined,
+			WorkerGlobalScope,
+			DedicatedWorkerGlobalScope,
+			_bindHandlers(read, write) {
+				readHandlers = read;
+				writeHandler = write;
+			},
+		};
 		own.fetch = (...args) => scope.fetch(...args);
 		for (const k of ["postMessage", "close", "importScripts"]) own[k] = scope[k];
 		for (const k of ["addEventListener", "removeEventListener", "dispatchEvent"]) own[k] = scope[k].bind(scope);
@@ -139,6 +183,7 @@
 			this.onmessage = null;
 			this.onmessageerror = null;
 			this.onerror = null;
+			this._owner = L.pluginFromStack() ?? L.running ?? null;
 			const id = workerSeq++;
 			this._dead = false;
 			this._queue = [];
@@ -147,19 +192,26 @@
 			const scope = makeScope(this, options?.name);
 			this._scope = scope;
 			scopes.set(id, scope);
+			activeWorkers.add(this);
 			this._id = id;
 			const fail = (msg, err) => {
 				if (this._dead) return;
 				const ev = new g.ErrorEvent("error", { message: msg, error: err });
 				this.dispatchEvent(ev);
-				L.callOp("log", { plugin: L.pluginFromStack(), level: "warn", msg: `Worker ${href}: ${msg}` });
+				L.callOp("log", { plugin: this._owner ?? L.pluginFromStack(), level: "warn", msg: `Worker ${href}: ${msg}` });
 			};
-			if (!L.blobModules.has(href)) {
+			// Snapshot the blob source synchronously before `import()` so
+			// immediate `URL.revokeObjectURL(url)` right after `new Worker(url)`
+			// still loads cleanly.
+			const snap = L.blobModules.get(href);
+			if (!snap) {
 				g.setTimeout(() => fail("Tidalfast runs workers from blob: URLs of JavaScript the plugin made"), 0);
 				return;
 			}
+			scope._snapshot = { owner: snap.owner, bytes: snap.bytes.slice() };
 			import(`${href}#worker=${id}`).then(
 				() => {
+					scope._syncHandlers();
 					this._ready = true;
 					for (const data of this._queue.splice(0)) this._send(data);
 				},
@@ -179,6 +231,7 @@
 		terminate() {
 			this._dead = true;
 			this._queue = [];
+			activeWorkers.delete(this);
 			scopes.delete(this._id);
 		}
 	}
@@ -190,7 +243,8 @@
 	const declares = (src, name) => new RegExp(`\\b(?:var|let|const|function|class)\\s+${name}\\b`).test(src);
 
 	g.__luna_module = (kind, url, worker) => {
-		const blob = L.blobModules.get(String(url));
+		const scope = worker ? scopes.get(Number(worker)) : undefined;
+		const blob = L.blobModules.get(String(url)) ?? scope?._snapshot;
 		if (kind === "owner") return blob?.owner ?? null;
 		if (!blob) return null;
 		const src = L.utf8dec(blob.bytes);
@@ -202,11 +256,16 @@
 				.join(" ")} export default __luna_h;`;
 		}
 		if (!worker) return src;
-		const scope = scopes.get(Number(worker));
 		if (!scope) throw new Error("The worker was terminated");
 		const names = SCOPE_NAMES.filter((n) => !declares(src, n));
-		const bind = names.map((n) => `${n} = __luna_h.${n}`).join(", ");
-		return `${handoff(scope._bindings)}${bind ? `const ${bind}; ` : ""}${src}`;
+		const constNames = names.filter((n) => !HANDLER_NAMES.has(n));
+		const handlerNames = names.filter((n) => HANDLER_NAMES.has(n));
+		const constBind = constNames.map((n) => `${n} = __luna_h.${n}`).join(", ");
+		const letBind = handlerNames.map((n) => `${n} = null`).join(", ");
+		const hook = handlerNames.length
+			? `__luna_h._bindHandlers(() => ({ ${handlerNames.join(", ")} }), (__k, __v) => { ${handlerNames.map((n) => `if (__k === "${n}") ${n} = __v;`).join(" ")} }); `
+			: "";
+		return `${handoff(scope._bindings)}${constBind ? `const ${constBind}; ` : ""}${letBind ? `let ${letBind}; ` : ""}${hook}${src}`;
 	};
 
 	// ---------------------------------------------------------------- transformers.js

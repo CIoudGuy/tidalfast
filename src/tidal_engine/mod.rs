@@ -874,6 +874,8 @@ impl Core {
                 self.check_preload();
             }
             PlayerCommand::Toggle => self.toggle(),
+            PlayerCommand::Play => self.set_playing(true),
+            PlayerCommand::Pause => self.set_playing(false),
             PlayerCommand::Next => self.next_track(),
             PlayerCommand::Previous => self.previous(),
             PlayerCommand::ClearQueue => {
@@ -906,8 +908,12 @@ impl Core {
             }
             PlayerCommand::Shuffle(shuffle) => {
                 self.shuffle_since_load = Some(shuffle);
-                lock(&self.queue).set_shuffle(shuffle);
-                self.prefer_album &= !shuffle;
+                let prefer_album = {
+                    let mut queue = lock(&self.queue);
+                    queue.set_shuffle(shuffle);
+                    prefer_album_gain(queue.context_uri(), shuffle, queue.is_autoplay())
+                };
+                self.prefer_album = prefer_album;
                 self.check_preload();
                 self.update(|state| set(&mut state.shuffle, shuffle));
             }
@@ -1166,12 +1172,7 @@ impl Core {
 
     /// Starts a load's first song, playing as the listener last asked.
     fn begin_load(&mut self, first: LocalTrack, shuffle: bool, spec: &LoadSpec, position_ms: u32) {
-        self.prefer_album = !shuffle
-            && spec
-                .context_uri
-                .as_deref()
-                .and_then(crate::util::uri_kind)
-                .is_some_and(|kind| kind == "album");
+        self.prefer_album = prefer_album_gain(spec.context_uri.as_deref(), shuffle, spec.autoplay);
         self.update(|state| set(&mut state.shuffle, shuffle));
         self.next = None;
         self.failures = 0;
@@ -1674,46 +1675,79 @@ impl Core {
     }
 
     fn toggle(&mut self) {
+        let playing = if self.current.is_none() && self.autoplay_waiting {
+            true
+        } else if self.current.is_none()
+            && let Some(play) = self.load_play
+        {
+            play
+        } else if self.current.is_none() && self.placing.is_some() {
+            self.playing
+        } else if self.current.is_none() {
+            false
+        } else {
+            self.playing
+        };
+        self.set_playing(!playing);
+    }
+
+    /// Idempotent Play (`want_play = true`) or Pause (`want_play = false`).
+    fn set_playing(&mut self, want_play: bool) {
         if self.current.is_none() && self.autoplay_waiting {
             // The songs ended and autoplay's answer is still on its way:
-            // the music still reads as playing, so this is a pause. The
-            // last song does not start again, and the answer, when it
-            // comes, starts nothing.
-            log::info!("paused while waiting for autoplay");
-            return self.stop();
+            // the music still reads as playing, so Pause stops it while Play
+            // keeps waiting.
+            if !want_play {
+                log::info!("paused while waiting for autoplay");
+                self.stop();
+            }
+            return;
         }
         if self.current.is_none()
             && let Some(play) = &mut self.load_play
         {
-            // A load still on its way to its song: Play or Space decides
+            // A load still on its way to its song: Play or Pause decides
             // whether it plays when it starts. The song of the queue it
             // replaces does not start again meanwhile.
-            *play = !*play;
-            let held = !*play;
-            log::info!(
-                "{} once the loading song starts",
-                if held { "paused" } else { "playing" }
-            );
-            self.update(|state| set(&mut state.held_paused, held));
+            if *play != want_play {
+                *play = want_play;
+                let held = !want_play;
+                log::info!(
+                    "{} once the loading song starts",
+                    if held { "paused" } else { "playing" }
+                );
+                self.update(|state| set(&mut state.held_paused, held));
+            }
             return;
         }
         if self.current.is_none() && self.placing.is_some() {
             // The next song waits for the context: it plays or not as asked.
-            self.playing = !self.playing;
-            let held = !self.playing;
-            self.update(|state| set(&mut state.held_paused, held));
+            if self.playing != want_play {
+                self.playing = want_play;
+                let held = !want_play;
+                self.update(|state| set(&mut state.held_paused, held));
+            }
             return;
         }
         if self.current.is_none() {
-            // Stopped at the end: Play starts the last song again.
-            let track = lock(&self.queue).current().cloned();
-            if let Some(track) = track {
+            // Stopped at the end: Play starts the last song again; Pause is a no-op.
+            let next = if want_play {
+                lock(&self.queue).current().cloned()
+            } else {
+                None
+            };
+            if let Some(track) = next {
                 self.start_track(track, 0, true, false);
             }
             return;
         }
+        if !want_play {
+            if self.playing {
+                self.pause();
+            }
+            return;
+        }
         if self.playing {
-            self.pause();
             return;
         }
         self.playing = true;
@@ -1783,8 +1817,23 @@ impl Core {
         if self.step_while_loading(-1) {
             return;
         }
+        if self.current.is_none() {
+            let track = {
+                let mut queue = lock(&self.queue);
+                queue.previous().or_else(|| queue.current().cloned())
+            };
+            if let Some(track) = track {
+                self.autoplay_waiting = false;
+                self.autoplay_id = None;
+                self.next = None;
+                self.start_track(track, 0, true, false);
+            } else {
+                self.audio.stopped();
+            }
+            return;
+        }
         let position = lock(&self.state).position_now();
-        if position > RESTART_AFTER_MS || self.current.is_none() {
+        if position > RESTART_AFTER_MS {
             return self.seek(0);
         }
         let previous = lock(&self.queue).previous();
@@ -2330,15 +2379,23 @@ impl Core {
     }
 
     fn restore(&mut self, snapshot: &Snapshot) {
-        let (track, shuffle, repeat) = {
+        let (track, shuffle, repeat, prefer_album) = {
             let mut queue = lock(&self.queue);
             let blocked = queue.blocked().clone();
             *queue = snapshot.queue.clone();
             queue.set_blocked(blocked);
             // No context is on its way to the restored queue.
             queue.hold_for_context(false);
-            (queue.current().cloned(), queue.shuffle(), queue.repeat())
+            let shuffle = queue.shuffle();
+            let prefer_album = prefer_album_gain(queue.context_uri(), shuffle, queue.is_autoplay());
+            (
+                queue.current().cloned(),
+                shuffle,
+                queue.repeat(),
+                prefer_album,
+            )
         };
+        self.prefer_album = prefer_album;
         self.bump_load();
         self.load_play = None;
         self.load_steps = 0;
@@ -2353,6 +2410,16 @@ impl Core {
             self.start_track(track, snapshot.position_ms, snapshot.playing, false);
         }
     }
+}
+
+/// Whether ReplayGain should use album loudness rather than track loudness:
+/// unshuffled playback of an album context (never autoplay).
+fn prefer_album_gain(context_uri: Option<&str>, shuffle: bool, autoplay: bool) -> bool {
+    !shuffle
+        && !autoplay
+        && context_uri
+            .and_then(crate::util::uri_kind)
+            .is_some_and(|kind| kind == "album")
 }
 
 /// What the listener is told about a song that was skipped: which one, in
@@ -2494,7 +2561,7 @@ fn resolve_online(catalog: &dyn Catalog, spec: &LoadSpec) -> Result<Vec<LocalTra
         return catalog.autoplay(&seed);
     }
     match &spec.context_uri {
-        Some(context) if crate::util::uri_kind(context) == Some("track") => {
+        Some(context) if matches!(crate::util::uri_kind(context), Some("track" | "video")) => {
             catalog.tracks(std::slice::from_ref(context))
         }
         Some(context) => catalog.context_tracks(context),
@@ -2932,5 +2999,199 @@ mod video_safety_tests {
         wait_state(&states, |s| s.playback == Playback::Stopped && !s.loading);
         assert!(lock(&video_catalog.autoplay_seeds).is_empty());
         engine.shutdown();
+    }
+
+    struct SilentSink;
+
+    impl AudioSink for SilentSink {
+        fn start(&mut self) -> crate::sink::OutputResult<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> crate::sink::OutputResult<()> {
+            Ok(())
+        }
+        fn write(&mut self, packet: Packet) -> crate::sink::OutputResult<()> {
+            let frames = packet.samples.len() / 2;
+            let rate = packet.rate.max(1);
+            thread::sleep(Duration::from_secs_f64(frames as f64 / f64::from(rate)));
+            Ok(())
+        }
+    }
+
+    fn make_silent_engine(
+        catalog: Arc<dyn Catalog>,
+        autoplay: bool,
+    ) -> (Engine, Receiver<LocalState>) {
+        let (sender, states) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let notify: Notify = Arc::new(move |event| {
+            if let EngineEvent::State(state) = event {
+                let _ = lock(&sender).send(state);
+            }
+        });
+        let config = EngineConfig {
+            device_name: "Tidalfast".into(),
+            quality: Quality::Lossless,
+            adaptive: false,
+            normalisation: true,
+            autoplay,
+            gapless: true,
+            audio_device: None,
+            initial_volume: u16::MAX / 2,
+            volume_dir: std::path::PathBuf::new(),
+            audio_cache_dir: None,
+            audio_cache_limit: None,
+            crossfade_ms: 0,
+            offline_dir: None,
+            buffer_ms: crate::sink::DEFAULT_BUFFER_MS,
+            eq: crate::eq::shared(),
+            proxy: crate::settings::ProxyConfig::Off,
+            bit_perfect: false,
+            release_device_when_paused: true,
+            video: Default::default(),
+        };
+        let engine = Engine::with_outputs(
+            config,
+            catalog,
+            notify,
+            exclusive::platform_opener(),
+            Some(Arc::new(|| Box::new(SilentSink) as Box<dyn AudioSink>)),
+        )
+        .unwrap();
+        wait_state(&states, |s| s.connected);
+        (engine, states)
+    }
+
+    #[test]
+    fn prefer_album_gain_restores_after_unshuffling_and_rejects_autoplay() {
+        assert!(prefer_album_gain(Some("tidal:album:1"), false, false));
+        assert!(!prefer_album_gain(Some("tidal:album:1"), true, false));
+        assert!(!prefer_album_gain(Some("tidal:album:1"), false, true));
+        assert!(!prefer_album_gain(Some("tidal:playlist:1"), false, false));
+        assert!(!prefer_album_gain(None, false, false));
+    }
+
+    #[test]
+    fn resolve_online_handles_video_context_uri() {
+        let catalog = MixedAutoplayCatalog {
+            song_url: String::new(),
+            playlist_url: String::new(),
+            autoplay_seeds: Mutex::new(Vec::new()),
+        };
+        let tracks = resolve_online(
+            &catalog,
+            &LoadSpec {
+                context_uri: Some("tidal:video:42".into()),
+                ..LoadSpec::default()
+            },
+        )
+        .expect("video context URI should resolve via catalog.tracks");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].uri, "tidal:video:42");
+    }
+
+    #[test]
+    fn explicit_play_and_pause_commands_are_idempotent() {
+        let song = tests::serve(wav(decode::RATE, 4.0), None);
+        let catalog = Arc::new(MixedAutoplayCatalog {
+            song_url: song.url.clone(),
+            playlist_url: String::new(),
+            autoplay_seeds: Mutex::new(Vec::new()),
+        });
+        let (engine, states) = make_silent_engine(catalog, false);
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:track:1".into()],
+                play: false,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        wait_state(&states, |s| s.playback == Playback::Paused && !s.loading);
+
+        // Two rapid Play commands stay playing rather than toggling back to paused.
+        engine.command(PlayerCommand::Play).unwrap();
+        engine.command(PlayerCommand::Play).unwrap();
+        engine
+            .command(PlayerCommand::Repeat(RepeatMode::Context))
+            .unwrap();
+        let after_plays = wait_state(&states, |s| s.repeat == RepeatMode::Context);
+        assert_eq!(after_plays.playback, Playback::Playing);
+
+        // Two rapid Pause commands stay paused rather than toggling back to playing.
+        engine.command(PlayerCommand::Pause).unwrap();
+        engine.command(PlayerCommand::Pause).unwrap();
+        engine
+            .command(PlayerCommand::Repeat(RepeatMode::Off))
+            .unwrap();
+        let after_pauses = wait_state(&states, |s| s.repeat == RepeatMode::Off);
+        assert_eq!(after_pauses.playback, Playback::Paused);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn previous_at_end_of_queue_steps_back_or_replays_last_track() {
+        let song = tests::serve(wav(decode::RATE, 4.0), None);
+        let catalog = Arc::new(MixedAutoplayCatalog {
+            song_url: song.url.clone(),
+            playlist_url: String::new(),
+            autoplay_seeds: Mutex::new(Vec::new()),
+        });
+        let (engine, states) = make_silent_engine(catalog, false);
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:track:1".into(), "tidal:track:2".into()],
+                offset_uri: Some("tidal:track:2".into()),
+                play: false,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        wait_state(&states, |s| {
+            s.playback == Playback::Paused
+                && !s.loading
+                && s.track.as_ref().is_some_and(|t| t.uri == "tidal:track:2")
+        });
+        // Advance past end of queue with autoplay off so current becomes None.
+        engine.command(PlayerCommand::Next).unwrap();
+        wait_state(&states, |s| s.playback == Playback::Stopped && !s.loading);
+
+        engine.command(PlayerCommand::Previous).unwrap();
+        let resumed = wait_state(&states, |s| {
+            s.playback == Playback::Playing
+                && !s.loading
+                && s.track.as_ref().is_some_and(|t| t.uri == "tidal:track:1")
+        });
+        assert_eq!(resumed.track.unwrap().uri, "tidal:track:1");
+        engine.shutdown();
+
+        // Single-track queue stopped at end replays that track on Previous.
+        let catalog2 = Arc::new(MixedAutoplayCatalog {
+            song_url: song.url.clone(),
+            playlist_url: String::new(),
+            autoplay_seeds: Mutex::new(Vec::new()),
+        });
+        let (engine2, states2) = make_silent_engine(catalog2, false);
+        engine2
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:track:9".into()],
+                play: false,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        wait_state(&states2, |s| {
+            s.playback == Playback::Paused
+                && !s.loading
+                && s.track.as_ref().is_some_and(|t| t.uri == "tidal:track:9")
+        });
+        engine2.command(PlayerCommand::Next).unwrap();
+        wait_state(&states2, |s| s.playback == Playback::Stopped && !s.loading);
+
+        engine2.command(PlayerCommand::Previous).unwrap();
+        let replayed = wait_state(&states2, |s| {
+            s.playback == Playback::Playing
+                && !s.loading
+                && s.track.as_ref().is_some_and(|t| t.uri == "tidal:track:9")
+        });
+        assert_eq!(replayed.track.unwrap().uri, "tidal:track:9");
+        engine2.shutdown();
     }
 }

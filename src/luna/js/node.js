@@ -655,7 +655,16 @@
 			},
 			{ bigint: () => BigInt(Math.round(performance.now() * 1e6)) },
 		),
-		memoryUsage: Object.assign(() => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }), { rss: () => 0 }),
+		memoryUsage: (() => {
+			const read = () => {
+				const m = callOp("heap.stats", null) || {};
+				const rss = Number(m.mallocSize) || 0;
+				const heapTotal = Number(m.limit) || rss;
+				const heapUsed = Number(m.usedSize) || rss;
+				return { rss, heapTotal, heapUsed, external: 0, arrayBuffers: 0 };
+			};
+			return Object.assign(read, { rss: () => read().rss });
+		})(),
 		cpuUsage: () => ({ user: 0, system: 0 }),
 		resourceUsage: () => ({}),
 		nextTick: (cb, ...a) => queueMicrotask(() => cb(...a)),
@@ -1567,18 +1576,51 @@
 				return r;
 			},
 			createWriteStream: (p, o) => {
-				const parts = [];
-				return new Writable({
-					write: (c, e, cb) => (parts.push(Buffer.from(c)), cb()),
+				const flags = typeof o === "string" ? o : String(o?.flags ?? "w");
+				const appendMode = flags.startsWith("a");
+				let wrote = false;
+				let opened = false;
+				const ws = new Writable({
+					write: (c, e, cb) => {
+						try {
+							const buf = bufferOf(c, e);
+							bytesOp("write", p, { append: appendMode || wrote }, buf);
+							wrote = true;
+							ws.bytesWritten += buf.byteLength;
+							cb();
+						} catch (err) {
+							cb(err);
+						}
+					},
 					final: (cb) => {
 						try {
-							o?.flags === "a" ? sync.appendFileSync(p, Buffer.concat(parts)) : sync.writeFileSync(p, Buffer.concat(parts));
+							if (!wrote && !appendMode) {
+								bytesOp("write", p, { append: false }, new ArrayBuffer(0));
+								wrote = true;
+							}
 							cb();
-						} catch (e) {
-							cb(e);
+						} catch (err) {
+							cb(err);
 						}
 					},
 				});
+				ws.path = String(p instanceof URL ? url.fileURLToPath(p) : p);
+				ws.bytesWritten = 0;
+				ws.pending = true;
+				ws.fd = null;
+				ws.close = (cb) => {
+					ws.destroy();
+					if (typeof cb === "function") queueMicrotask(cb);
+				};
+				queueMicrotask(() => {
+					if (ws.destroyed || opened) return;
+					opened = true;
+					ws.pending = false;
+					ws.fd = 1;
+					ws.emit("open", 1);
+					ws.emit("ready");
+				});
+				return ws;
 			},
 			watch: () => ({ close() {}, on() {} }),
 			watchFile: () => {},
@@ -2752,6 +2794,7 @@
 			g.fetch(this._url.href, { method: this.method, headers, body: this.method === "GET" || this.method === "HEAD" ? undefined : body, signal: this._ctl.signal })
 				.then(async (res) => {
 					const buf = Buffer.from(await res.arrayBuffer());
+					this._clearTimeout();
 					if (this.aborted) return;
 					const m = new IncomingMessage();
 					m.statusCode = res.status;
@@ -2769,14 +2812,22 @@
 					this.emit("close");
 				})
 				.catch((err) => {
+					this._clearTimeout();
 					if (this.aborted) return;
 					this.emit("error", Object.assign(err instanceof Error ? err : new Error(String(err)), { code: err?.code ?? "ECONNRESET" }));
 					this.emit("close");
 				});
 		}
+		_clearTimeout() {
+			if (this._timeoutTimer !== undefined) {
+				g.clearTimeout(this._timeoutTimer);
+				this._timeoutTimer = undefined;
+			}
+		}
 		abort() {
 			if (this.aborted) return;
 			this.aborted = true;
+			this._clearTimeout();
 			this._ctl?.abort();
 			this.emit("abort");
 			this.emit("close");
@@ -2787,7 +2838,16 @@
 			return this;
 		}
 		setTimeout(ms, cb) {
-			if (cb) this.once("timeout", cb);
+			this._clearTimeout();
+			if (typeof cb === "function") this.once("timeout", cb);
+			const delay = Math.max(0, Number(ms) || 0);
+			this._timeoutMs = delay;
+			if (delay > 0 && !this.aborted && !this.res) {
+				this._timeoutTimer = g.setTimeout(() => {
+					this._timeoutTimer = undefined;
+					if (!this.aborted && !this.res) this.emit("timeout");
+				}, delay);
+			}
 			return this;
 		}
 		setNoDelay() {}
@@ -3520,7 +3580,7 @@
 				if (arg.invoke !== null && arg.invoke !== undefined) {
 					const op = Number(arg.invoke);
 					const answer = (ok, json) => win._call("window.reply", { op, ok, json });
-					const handler = ipcMain._handlers.get(channel);
+					const handler = ipcMain._takeHandler(channel);
 					if (!handler) {
 						answer(false, JSON.stringify(`No handler registered for '${channel}'`));
 						return;
@@ -3627,7 +3687,7 @@
 			contextBridge: { exposeInMainWorld: (k, api) => void (exposed[k] = api), exposeInIsolatedWorld: (_, k, api) => void (exposed[k] = api) },
 			ipcRenderer: {
 				send: (ch, ...a) => void ipcMain.emit(String(ch), event(), ...a),
-				invoke: async (ch, ...a) => ipcMain._handlers.get(String(ch))?.(event(), ...a),
+				invoke: async (ch, ...a) => ipcMain._takeHandler(String(ch))?.(event(), ...a),
 				on() {},
 				once() {},
 				removeListener() {},
@@ -4068,7 +4128,7 @@
 	// TIDAL's own window (id 1): what native code sends to its webContents
 	// reaches the plugin's renderer side (`ipcRenderer.on`), as in Luna.
 	const tidalWindow = new BrowserWindow({ __lunaMain: true, title: "TIDAL", width: 1280, height: 800 });
-	tidalWindow.webContents.send = (ch, ...a) => L.lunaIpc(String(ch), JSON.stringify(a));
+	tidalWindow.webContents.send = (ch, ...a) => L.lunaIpc(String(ch), ipcEncode(a, true));
 	// `webContents.executeJavaScript` on TIDAL's window runs the code in the
 	// plugin renderer's realm, as in Luna (the API plugins call
 	// `window.__apiInvokeAction?.(...)` this way for play, pause and next).
@@ -4128,24 +4188,137 @@
 		getLoginItemSettings: () => ({ openAtLogin: false }),
 		setLoginItemSettings() {},
 		getGPUFeatureStatus: () => ({}),
-		getAppMetrics: () => [],
+		getAppMetrics: () => {
+			const m = callOp("heap.stats", null) || {};
+			const workingSetSize = Math.round((Number(m.mallocSize) || 0) / 1024);
+			return [
+				{
+					pid: process.pid,
+					type: "Browser",
+					creationTime: Date.now() - Math.round(performance.now()),
+					cpu: { percentCPUUsage: 0, idleWakeupsPerSecond: 0 },
+					memory: { workingSetSize, peakWorkingSetSize: workingSetSize, privateBytes: workingSetSize },
+					sandboxed: true,
+					integrityLevel: "medium",
+				},
+			];
+		},
 		setBadgeCount: () => false,
 		getBadgeCount: () => 0,
 		disableHardwareAcceleration() {},
 		commandLine: { appendSwitch() {}, appendArgument() {}, hasSwitch: () => false, getSwitchValue: () => "", removeSwitch() {} },
 	});
+	const ipcMainListenerOwners = new Map();
 	const ipcMain = Object.assign(new EventEmitter(), {
 		_handlers: new Map(),
+		_onceHandlers: new Set(),
+		_handlerOwners: new Map(),
+		_takeHandler(ch) {
+			const key = String(ch);
+			const fn = this._handlers.get(key);
+			if (fn && this._onceHandlers.has(key)) {
+				this._handlers.delete(key);
+				this._onceHandlers.delete(key);
+				this._handlerOwners.delete(key);
+			}
+			return fn;
+		},
 		handle(ch, fn) {
-			this._handlers.set(ch, fn);
+			const key = String(ch);
+			this._handlers.set(key, fn);
+			this._onceHandlers.delete(key);
+			this._handlerOwners.set(key, L.pluginFromStack() ?? L.running ?? null);
 		},
 		handleOnce(ch, fn) {
-			this._handlers.set(ch, fn);
+			const key = String(ch);
+			this._handlers.set(key, fn);
+			this._onceHandlers.add(key);
+			this._handlerOwners.set(key, L.pluginFromStack() ?? L.running ?? null);
 		},
 		removeHandler(ch) {
-			this._handlers.delete(ch);
+			const key = String(ch);
+			this._handlers.delete(key);
+			this._onceHandlers.delete(key);
+			this._handlerOwners.delete(key);
 		},
 	});
+	{
+		const origOn = ipcMain.on.bind(ipcMain);
+		const origOnce = ipcMain.once.bind(ipcMain);
+		const origOff = ipcMain.off.bind(ipcMain);
+		const origRemoveAll = ipcMain.removeAllListeners.bind(ipcMain);
+		const trackListener = (ch, fn) => {
+			const owner = L.pluginFromStack() ?? L.running ?? null;
+			if (!owner || typeof fn !== "function") return;
+			let set = ipcMainListenerOwners.get(owner);
+			if (!set) ipcMainListenerOwners.set(owner, (set = new Set()));
+			set.add([String(ch), fn]);
+		};
+		ipcMain.on = ipcMain.addListener = (ch, fn) => {
+			trackListener(ch, fn);
+			return origOn(ch, fn);
+		};
+		ipcMain.once = (ch, fn) => {
+			trackListener(ch, fn);
+			return origOnce(ch, fn);
+		};
+		ipcMain.off = ipcMain.removeListener = (ch, fn) => {
+			const key = String(ch);
+			for (const set of ipcMainListenerOwners.values()) {
+				for (const entry of [...set]) if (entry[0] === key && entry[1] === fn) set.delete(entry);
+			}
+			return origOff(ch, fn);
+		};
+		ipcMain.removeAllListeners = (ch) => {
+			if (ch === undefined) ipcMainListenerOwners.clear();
+			else {
+				const key = String(ch);
+				for (const set of ipcMainListenerOwners.values()) {
+					for (const entry of [...set]) if (entry[0] === key) set.delete(entry);
+				}
+			}
+			return origRemoveAll(ch);
+		};
+	}
+	const makeRendererIpcEvent = () => ({
+		sender: tidalWindow.webContents,
+		senderFrame: { url: tidalWindow.webContents._url, routingId: 1 },
+		frameId: 1,
+		processId: process.pid,
+		ports: [],
+		returnValue: undefined,
+		reply: (ch, ...a) => tidalWindow.webContents.send(ch, ...a),
+		type: "frame",
+		preventDefault() {},
+	});
+	L.node.ipcEncode = ipcEncode;
+	L.node.ipcDecode = ipcDecode;
+	L.node.ipcMainInvoke = async (channel, args) => {
+		const key = String(channel);
+		const handler = ipcMain._takeHandler(key);
+		if (!handler) return { handled: false, value: undefined };
+		const decodedArgs = ipcDecode(ipcEncode(args, true), true);
+		const res = await handler(makeRendererIpcEvent(), ...decodedArgs);
+		return { handled: true, value: ipcDecode(ipcEncode(res, true), true) };
+	};
+	L.node.ipcMainSend = (channel, args) => {
+		const key = String(channel);
+		const decodedArgs = ipcDecode(ipcEncode(args, true), true);
+		const event = makeRendererIpcEvent();
+		tidalWindow.webContents.emit("ipc-message", event, key, ...decodedArgs);
+		return ipcMain.emit(key, event, ...decodedArgs);
+	};
+	L.node.dropIpcMain = (plugin) => {
+		for (const [ch, owner] of [...ipcMain._handlerOwners]) {
+			if (owner !== plugin) continue;
+			ipcMain.removeHandler(ch);
+		}
+		const entries = ipcMainListenerOwners.get(plugin);
+		if (entries) {
+			for (const [ch, fn] of [...entries]) ipcMain.removeListener(ch, fn);
+			ipcMainListenerOwners.delete(plugin);
+		}
+	};
 	// Shortcuts work while Tidalfast's window has focus, from the key events
 	// the window delivers. Where the system has them (Windows), a plugin the
 	// user allowed also holds them system-wide (asked at the first
@@ -4323,7 +4496,11 @@
 		return want;
 	};
 	L.node.dropShortcuts = (plugin) => {
-		for (const [acc, s] of [...shortcuts]) if (s.plugin === plugin) shortcuts.delete(acc);
+		for (const [acc, s] of [...shortcuts]) {
+			if (s.plugin !== plugin) continue;
+			releaseGlobally(acc, s);
+			shortcuts.delete(acc);
+		}
 	};
 	let shortcutHook = false;
 	const onShortcutKey = (e) => {
@@ -4359,11 +4536,19 @@
 		},
 		isRegistered: (acc) => shortcuts.has(acc),
 		unregister: (acc) => {
-			releaseGlobally(acc, shortcuts.get(acc));
+			const caller = L.pluginFromStack() ?? L.running;
+			const cur = shortcuts.get(acc);
+			if (cur && caller && cur.plugin && cur.plugin !== caller) return;
+			releaseGlobally(acc, cur);
 			shortcuts.delete(acc);
 		},
 		unregisterAll: () => {
-			for (const [acc, s] of shortcuts) releaseGlobally(acc, s);
+			const caller = L.pluginFromStack() ?? L.running;
+			if (caller) {
+				L.node.dropShortcuts(caller);
+				return;
+			}
+			for (const [acc, s] of [...shortcuts]) releaseGlobally(acc, s);
 			shortcuts.clear();
 		},
 	};
@@ -4532,7 +4717,15 @@
 		},
 		TouchBar: class TouchBar {},
 		contextBridge: { exposeInMainWorld() {}, exposeInIsolatedWorld() {} },
-		ipcRenderer: { invoke: async () => undefined, send() {}, on() {}, once() {}, removeListener() {}, removeAllListeners() {} },
+		ipcRenderer: {
+			invoke: (...a) => g.__ipcRenderer?.invoke(...a),
+			send: (...a) => g.__ipcRenderer?.send(...a),
+			on: (...a) => g.__ipcRenderer?.on(...a),
+			once: (...a) => g.__ipcRenderer?.once(...a),
+			off: (...a) => g.__ipcRenderer?.off?.(...a),
+			removeListener: (...a) => g.__ipcRenderer?.removeListener?.(...a),
+			removeAllListeners: (...a) => g.__ipcRenderer?.removeAllListeners?.(...a),
+		},
 		webFrame: { setZoomFactor() {}, getZoomFactor: () => 1, insertCSS: () => "", executeJavaScript: async () => undefined },
 	};
 	// A permissive stand-in for core modules we do not emulate, so code that

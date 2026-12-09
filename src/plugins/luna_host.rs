@@ -77,6 +77,96 @@ pub struct AppHost {
     /// and TIDAL answers a progressive `audio/mp4` BTS stream (which PKCE and
     /// Device sign-ins receive instead of Desktop's native DASH).
     dash_cache: Mutex<DashCache>,
+    /// Set when the runtime publishes an unanswered prompt so `change_delay`
+    /// wakes the window immediately even while unfocused or hidden.
+    urgent_prompts: std::sync::atomic::AtomicBool,
+    /// Shared list of favourite video ids cached by the app for `favorites.videos`.
+    favorite_videos: Mutex<Arc<Vec<String>>>,
+    /// Tracks natural track completion so `playbackControls/ENDED` can be emitted.
+    track_end: Mutex<TrackEndTracker>,
+}
+
+/// Tracks the last playing media item so natural completion (advancing near
+/// duration, stopping near duration, or a plugin-replaced stream finishing)
+/// emits `playbackControls/ENDED`.
+#[derive(Default)]
+struct TrackEndTracker {
+    /// `(uri, sequence, id, kind, position_s, duration_s)` of the last active
+    /// playing occurrence.
+    last_playing: Option<(String, u64, String, &'static str, f64, f64)>,
+    last_replace_ended: u64,
+}
+
+impl TrackEndTracker {
+    fn observe(
+        &mut self,
+        current: Option<(
+            &str,
+            u64,
+            &str,
+            &'static str,
+            crate::luna::PlaybackState,
+            f64,
+            f64,
+        )>,
+        replace_ended: u64,
+        opening_provisional: bool,
+    ) -> Option<(String, &'static str)> {
+        let mut ended = None;
+        if replace_ended > self.last_replace_ended {
+            self.last_replace_ended = replace_ended;
+            if let Some((_, _, id, kind, _, _)) = &self.last_playing {
+                ended = Some((id.clone(), *kind));
+            } else if let Some((_, _, id, kind, _, _, _)) = current {
+                ended = Some((id.to_string(), kind));
+            }
+        }
+        match current {
+            Some((uri, seq, id, kind, state, pos, dur)) => {
+                if ended.is_none()
+                    && !opening_provisional
+                    && let Some((prev_uri, prev_seq, prev_id, prev_kind, prev_pos, prev_dur)) =
+                        &self.last_playing
+                {
+                    let near_end = *prev_dur > 0.0 && (*prev_pos + 3.0 >= *prev_dur);
+                    let switched = prev_uri != uri || *prev_seq != seq;
+                    let stopped_same = !switched
+                        && matches!(
+                            state,
+                            crate::luna::PlaybackState::Idle
+                                | crate::luna::PlaybackState::NotPlaying
+                        );
+                    if near_end && (switched || stopped_same) {
+                        ended = Some((prev_id.clone(), *prev_kind));
+                    }
+                }
+                if state == crate::luna::PlaybackState::Playing && dur > 0.0 {
+                    self.last_playing =
+                        Some((uri.to_string(), seq, id.to_string(), kind, pos, dur));
+                } else if ended.is_some()
+                    || matches!(
+                        state,
+                        crate::luna::PlaybackState::Idle | crate::luna::PlaybackState::NotPlaying
+                    )
+                {
+                    self.last_playing = None;
+                }
+            }
+            None => {
+                if ended.is_none()
+                    && let Some((_, _, prev_id, prev_kind, prev_pos, prev_dur)) =
+                        self.last_playing.take()
+                    && prev_dur > 0.0
+                    && prev_pos + 3.0 >= prev_dur
+                {
+                    ended = Some((prev_id, prev_kind));
+                } else {
+                    self.last_playing = None;
+                }
+            }
+        }
+        ended
+    }
 }
 
 /// Synthetic segment URL prefix served from [`AppHost::dash_cache`] behind the
@@ -289,7 +379,51 @@ impl AppHost {
             app_lyrics: Mutex::new(None),
             app_lyrics_ready: std::sync::Condvar::new(),
             dash_cache: Mutex::new(DashCache::default()),
+            urgent_prompts: std::sync::atomic::AtomicBool::new(false),
+            favorite_videos: Mutex::new(Arc::new(Vec::new())),
+            track_end: Mutex::new(TrackEndTracker::default()),
         }
+    }
+
+    pub fn set_urgent_prompts(&self, urgent: bool) {
+        self.urgent_prompts
+            .store(urgent, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn set_favorite_videos(&self, videos: Vec<String>) {
+        *self
+            .favorite_videos
+            .lock()
+            .unwrap_or_else(|l| l.into_inner()) = Arc::new(videos);
+    }
+
+    pub fn favorite_videos(&self) -> Arc<Vec<String>> {
+        Arc::clone(
+            &self
+                .favorite_videos
+                .lock()
+                .unwrap_or_else(|l| l.into_inner()),
+        )
+    }
+
+    pub(crate) fn observe_track_end(
+        &self,
+        current: Option<(
+            &str,
+            u64,
+            &str,
+            &'static str,
+            crate::luna::PlaybackState,
+            f64,
+            f64,
+        )>,
+        replace_ended: u64,
+        opening_provisional: bool,
+    ) -> Option<(String, &'static str)> {
+        self.track_end
+            .lock()
+            .unwrap_or_else(|l| l.into_inner())
+            .observe(current, replace_ended, opening_provisional)
     }
 
     /// The words the app has for song `id`: `None` while it looks them up,
@@ -401,6 +535,12 @@ impl AppHost {
         now: std::time::Instant,
         boxes: bool,
     ) -> Option<std::time::Duration> {
+        if self
+            .urgent_prompts
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
         let focused = self
             .window
             .lock()
@@ -1085,6 +1225,10 @@ impl LunaHost for AppHost {
     /// paints it (the frame reads both as it starts), now or, in the
     /// background, with its next pass ([`AppHost::change_delay`]).
     fn changed(&self) {
+        self.urgent_prompts.store(
+            crate::luna::is_urgent_change(),
+            std::sync::atomic::Ordering::Release,
+        );
         self.wake_for_change(false);
     }
 
@@ -1310,7 +1454,7 @@ impl AppHost {
         if !bts
             .get("mimeType")
             .and_then(Value::as_str)
-            .is_some_and(|m| m.eq_ignore_ascii_case("audio/mp4"))
+            .is_some_and(is_audio_mp4_mime)
         {
             return None;
         }
@@ -1331,19 +1475,32 @@ impl AppHost {
             return None;
         }
         let tidal = self.tidal.as_ref()?;
-        let url_for_fetch = url.clone();
-        let mp4_bytes = tidal
-            .block_on(move |client| async move {
-                Ok::<_, crate::api::client::ApiError>(
-                    client
-                        .fetch_stream_bytes(
-                            &url_for_fetch,
-                            crate::luna::mp4::MAX_FRAGMENT_INPUT_BYTES,
-                        )
-                        .await,
-                )
-            })
-            .flatten()?;
+        let fetch_once = || {
+            let url_for_fetch = url.clone();
+            tidal
+                .block_on(move |client| async move {
+                    Ok::<_, crate::api::client::ApiError>(
+                        client
+                            .fetch_stream_bytes(
+                                &url_for_fetch,
+                                crate::luna::mp4::MAX_FRAGMENT_INPUT_BYTES,
+                            )
+                            .await,
+                    )
+                })
+                .flatten()
+        };
+        let Some(mp4_bytes) = fetch_once().or_else(|| {
+            log::warn!(
+                "Luna BTS-to-DASH fetch failed once for {plugin_name}; retrying stream download"
+            );
+            fetch_once()
+        }) else {
+            log::warn!(
+                "Luna BTS-to-DASH skipped for {plugin_name}: failed to download progressive audio/mp4 stream after retry"
+            );
+            return None;
+        };
         let fragmented = match crate::luna::mp4::fragment_mp4(&mp4_bytes, 4) {
             Ok(f) => f,
             Err(err) => {
@@ -1373,6 +1530,13 @@ impl AppHost {
     }
 }
 
+fn is_audio_mp4_mime(mime: &str) -> bool {
+    mime.split(';')
+        .next()
+        .map(str::trim)
+        .is_some_and(|m| m.eq_ignore_ascii_case("audio/mp4"))
+}
+
 fn is_desktop_playbackinfo(request: &NetRequest) -> bool {
     let NetRequest::Fetch { method, url, .. } = request else {
         return false;
@@ -1383,8 +1547,10 @@ fn is_desktop_playbackinfo(request: &NetRequest) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    parsed.host_str() == Some("desktop.tidal.com")
-        && account_api(url).is_some_and(|(_, path, _)| stream_path(&path))
+    matches!(
+        parsed.host_str(),
+        Some("desktop.tidal.com" | "api.tidal.com" | "listen.tidal.com")
+    ) && account_api(url).is_some_and(|(_, path, _)| stream_path(&path))
 }
 
 /// Which playlist a write to this v1 path changed: `Some(Some(id))` one
@@ -2546,5 +2712,112 @@ mod tests {
             matches!(after_second, NetVerdict::Respond { status: 404, .. }),
             "unaccessed oldest DashCache entry #1 must be evicted first"
         );
+    }
+
+    #[test]
+    fn urgent_prompts_bypass_background_change_delay() {
+        let host = AppHost::new(None, None);
+        host.set_window(WindowState {
+            focused: false,
+            ..Default::default()
+        });
+        host.set_hidden(true);
+        let now = std::time::Instant::now();
+        assert!(host.change_delay(now, false).is_some());
+        host.set_urgent_prompts(true);
+        assert_eq!(host.change_delay(now, false), None);
+        host.set_urgent_prompts(false);
+    }
+
+    #[test]
+    fn audio_mp4_mime_strips_parameters_and_playbackinfo_accepts_tidal_hosts() {
+        assert!(is_audio_mp4_mime("audio/mp4"));
+        assert!(is_audio_mp4_mime("audio/mp4; codecs=\"mp4a.40.2\""));
+        assert!(is_audio_mp4_mime(" AUDIO/MP4 ; profile=lc "));
+        assert!(!is_audio_mp4_mime("audio/flac"));
+        for host in ["desktop.tidal.com", "api.tidal.com", "listen.tidal.com"] {
+            let req = NetRequest::Fetch {
+                method: "GET".into(),
+                url: format!("https://{host}/v1/tracks/42/playbackinfo?audioquality=LOSSLESS"),
+                headers: serde_json::Map::new(),
+                body: None,
+            };
+            assert!(is_desktop_playbackinfo(&req), "{host} should be accepted");
+        }
+        let other = NetRequest::Fetch {
+            method: "GET".into(),
+            url: "https://example.com/v1/tracks/42/playbackinfo".into(),
+            headers: serde_json::Map::new(),
+            body: None,
+        };
+        assert!(!is_desktop_playbackinfo(&other));
+    }
+
+    #[test]
+    fn track_end_tracker_emits_only_on_natural_completion() {
+        use crate::luna::PlaybackState as S;
+        let mut t = TrackEndTracker::default();
+        // Mid-track manual skip must NOT emit ENDED.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:1", 1, "1", "track", S::Playing, 30.0, 200.0)),
+                0,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:2", 2, "2", "track", S::Playing, 0.0, 180.0)),
+                0,
+                false
+            ),
+            None
+        );
+        // Playing near end then advancing to next track emits ENDED for track 2.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:2", 2, "2", "track", S::Playing, 178.5, 180.0)),
+                0,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:3", 3, "3", "track", S::Playing, 0.0, 150.0)),
+                0,
+                false
+            ),
+            Some(("2".into(), "track"))
+        );
+        // Repeat One replay near end (same URI, new sequence) emits ENDED for track 3.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:3", 3, "3", "track", S::Playing, 149.0, 150.0)),
+                0,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:3", 4, "3", "track", S::Playing, 0.0, 150.0)),
+                0,
+                false
+            ),
+            Some(("3".into(), "track"))
+        );
+        // Stopping at end of queue emits ENDED once and does not double-fire.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:video:9", 5, "9", "video", S::Playing, 119.0, 120.0)),
+                0,
+                false
+            ),
+            None
+        );
+        assert_eq!(t.observe(None, 0, false), Some(("9".into(), "video")));
+        assert_eq!(t.observe(None, 0, false), None);
     }
 }

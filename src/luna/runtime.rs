@@ -333,6 +333,11 @@ struct Inner {
     pending_local_permits: Vec<PendingLocalPlayback>,
     /// Local playback lookups waiting for JS `local_playback.reply`.
     inflight_local_playback: HashMap<u64, PendingLocalPlayback>,
+    /// Plugins whose synchronous `child_process` (`spawnSync`/`execSync`) filed
+    /// an `ask_for_later` program prompt and failed with `EACCES`. When the user
+    /// grants that prompt (`Once` or `Always`), the plugin reloads automatically
+    /// so it starts working without an app restart.
+    sync_program_asks: HashSet<String>,
 }
 
 pub(crate) type OverlayCell = Arc<Mutex<Arc<DomOverlay>>>;
@@ -890,11 +895,14 @@ impl Inner {
         self.last_publish = Instant::now();
         self.version += 1;
         let snap = self.snapshot();
+        let has_prompts = !snap.program_requests.is_empty()
+            || !snap.permission_requests.is_empty()
+            || !snap.message_boxes.is_empty();
         if let Ok(mut s) = self.shared.lock() {
             *s = snap;
         }
         REPAINTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.host.changed();
+        super::with_urgent_change(has_prompts, || self.host.changed());
     }
 }
 
@@ -1873,6 +1881,7 @@ fn op_sync_inner(inner: &S, who: &Who, name: &str, a: &Value) -> Result<Value, S
                 install: None,
             });
             i.dirty = true;
+            i.publish();
             Ok(json!(id))
         }
         // `LunaPlugin#install` of a plugin that is not installed: the user
@@ -1925,6 +1934,7 @@ It is installed and switched on; what it may do is asked when it does it, and it
                 install: Some(url),
             });
             i.dirty = true;
+            i.publish();
             Ok(json!(id))
         }
         "open_url" => {
@@ -2149,6 +2159,7 @@ It is installed and switched on; what it may do is asked when it does it, and it
                         }
                         super::permits::Standing::Ask => {
                             i.dirty = true;
+                            i.publish();
                             ActionOutcome::Bookkeeping(EXCLUSIVE_ASKED)
                         }
                         super::permits::Standing::Denied => {
@@ -2981,15 +2992,17 @@ fn child_spawn(inner: &S, plugin: &str, sync: bool, a: &Value) -> Result<Value, 
         i.record(&plugin)
             .is_some_and(|r| r.programs.iter().any(|x| child::same_program(x, program)))
     };
-    i.dirty = true;
-    match prepared {
+    let result = match prepared {
         Err(e) => Ok(json!(i.children.reject(&notify, &e))),
         Ok(p) => {
             let allowed = allowed_for(&i, &p.program);
             let (handle, _) = i.children.submit(&plugin, p, allowed, &notify);
             Ok(json!(handle))
         }
-    }
+    };
+    i.dirty = true;
+    i.publish();
+    result
 }
 
 /// `child_process.fork`: the module the plugin named, read through its own
@@ -3087,7 +3100,9 @@ fn sync_program(inner: &S, plugin: &str, a: &Value) -> Result<child::Spec, Strin
     }) && p.remember;
     if !allowed && !i.children.take_once(&plugin, &p.program) {
         i.children.ask_for_later(&plugin, &p);
+        i.sync_program_asks.insert(plugin.clone());
         i.dirty = true;
+        i.publish();
         return Err(format!(
             "EACCES: {} is not allowed yet. The user was asked: call again after they answered",
             p.name
@@ -3251,7 +3266,10 @@ fn permit(inner: &S, who: &Who, arg: &str, id: f64) {
             settle(true, json!(true))
         }
         super::permits::Standing::Denied => settle(false, json!(denied(&access))),
-        super::permits::Standing::Ask => i.dirty = true,
+        super::permits::Standing::Ask => {
+            i.dirty = true;
+            i.publish();
+        }
     }
 }
 
@@ -3667,9 +3685,46 @@ fn op_async_run(
                 host.audio_source(Some(plugin), id, a.get("quality").and_then(Value::as_str))?;
             Ok(json!(super::audio::drain(runtime, plugin, source)?))
         }
-        "host.playback_info" => Ok(host
-            .playback_info(id, a.get("quality").and_then(Value::as_str))
-            .unwrap_or(Value::Null)),
+        "host.playback_info" => {
+            let quality = a.get("quality").and_then(Value::as_str);
+            let plugin = a.get("plugin").and_then(Value::as_str);
+            if let Some(plugin_name) = plugin
+                && !id.is_empty()
+                && id.chars().all(|c| c.is_ascii_digit())
+                && grants
+                    .permits
+                    .allowed(plugin_name, &super::Access::SaveAudio)
+            {
+                let q = quality
+                    .filter(|q| q.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+                    .unwrap_or("LOSSLESS");
+                let url = format!(
+                    "https://desktop.tidal.com/v1/tracks/{id}/playbackinfo?audioquality={q}&playbackmode=STREAM&assetpresentation=FULL"
+                );
+                let req = NetRequest::Fetch {
+                    method: "GET".into(),
+                    url,
+                    headers: [(
+                        "Authorization".into(),
+                        Value::String("Bearer tidalfast-account".into()),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    body: None,
+                };
+                if let NetVerdict::Respond {
+                    status: 200..=299,
+                    body,
+                    ..
+                } = host.stream_read(Some(plugin_name), &req, true)
+                    && let Ok(val) = serde_json::from_slice::<Value>(&body)
+                    && !val.is_null()
+                {
+                    return Ok(val);
+                }
+            }
+            Ok(host.playback_info(id, quality).unwrap_or(Value::Null))
+        }
         "host.video_playback_info" => Ok(host
             .video_playback_info(id, a.get("quality").and_then(Value::as_str))
             .unwrap_or(Value::Null)),
@@ -3977,11 +4032,198 @@ fn fetch(
 
 // ------------------------------------------------------------------ engine
 
+/// CPU time consumed by the current OS thread (kernel + user), so background
+/// scheduling stalls (heavy apps, sleep, antivirus scans) do not consume a
+/// plugin's watchdog budget. Falls back to `None` on platforms without a
+/// thread CPU clock implementation.
+#[cfg(windows)]
+fn thread_cpu_time() -> Option<Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle and the four
+    // output `FILETIME` pointers refer to valid stack variables.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    let total_100ns = ticks(kernel).saturating_add(ticks(user));
+    Some(Duration::from_nanos(total_100ns.saturating_mul(100)))
+}
+
+#[cfg(target_os = "linux")]
+fn thread_cpu_time() -> Option<Duration> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `CLOCK_THREAD_CPUTIME_ID` writes to the stack `timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return None;
+    }
+    Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
+}
+
+/// Wall-clock safety backstop for a single JS slice, so a truly wedged call
+/// still terminates even if it burns no CPU time.
+fn wall_backstop(budget: Duration) -> Duration {
+    budget.saturating_mul(6).max(Duration::from_secs(60))
+}
+
+/// Per-plugin CPU-time watchdog accounting for the current JS turn (`call` or
+/// `pump`), with wall-clock backstop and wasm credit synchronization.
+struct WatchdogTracker {
+    active: bool,
+    budget: Duration,
+    last_cpu: Option<Duration>,
+    last_wall: Instant,
+    last_wall_deadline: Instant,
+    turn_wall_deadline: Instant,
+    spent: HashMap<Option<String>, Duration>,
+    last_plugin: Option<String>,
+    ctx_raw: Option<std::ptr::NonNull<rquickjs::qjs::JSContext>>,
+}
+
+impl WatchdogTracker {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            active: false,
+            budget: Duration::from_secs(15),
+            last_cpu: None,
+            last_wall: now,
+            last_wall_deadline: now,
+            turn_wall_deadline: now,
+            spent: HashMap::new(),
+            last_plugin: None,
+            ctx_raw: None,
+        }
+    }
+
+    fn set_context(&mut self, ctx: Option<std::ptr::NonNull<rquickjs::qjs::JSContext>>) {
+        self.ctx_raw = ctx;
+    }
+
+    fn start(&mut self, budget: Duration, deadline: &Cell<Option<Instant>>) {
+        let now = Instant::now();
+        let wall_deadline = now + wall_backstop(budget);
+        self.active = true;
+        self.budget = budget;
+        self.last_cpu = thread_cpu_time();
+        self.last_wall = now;
+        self.last_wall_deadline = wall_deadline;
+        self.turn_wall_deadline = wall_deadline;
+        self.spent.clear();
+        self.last_plugin = None;
+        deadline.set(Some(wall_deadline));
+    }
+
+    fn reset_slice(&mut self, deadline: &Cell<Option<Instant>>) {
+        if !self.active {
+            return;
+        }
+        let now = Instant::now();
+        let wall_deadline = now + wall_backstop(self.budget);
+        self.last_cpu = thread_cpu_time();
+        self.last_wall = now;
+        self.last_wall_deadline = wall_deadline;
+        self.turn_wall_deadline = wall_deadline;
+        self.spent.remove(&None);
+        deadline.set(Some(wall_deadline));
+    }
+
+    fn stop(&mut self, deadline: &Cell<Option<Instant>>) {
+        self.active = false;
+        self.spent.clear();
+        self.last_plugin = None;
+        deadline.set(None);
+    }
+
+    fn poll(&mut self, deadline: &Cell<Option<Instant>>) -> bool {
+        let Some(wall_deadline) = deadline.get() else {
+            return false;
+        };
+        let now = Instant::now();
+        if !self.active {
+            return now > wall_deadline;
+        }
+        let cur_cpu = thread_cpu_time();
+        // `wasm::Wasm::credit` advances `deadline` by wasm execution time; do
+        // not count that interval against JS CPU budget.
+        if wall_deadline > self.last_wall_deadline {
+            self.turn_wall_deadline = self.turn_wall_deadline.max(wall_deadline);
+            self.last_wall_deadline = wall_deadline;
+            self.last_cpu = cur_cpu;
+            self.last_wall = now;
+            return false;
+        }
+        let dt = match (self.last_cpu, cur_cpu) {
+            (Some(prev), Some(cur)) => cur.saturating_sub(prev),
+            _ => now.saturating_duration_since(self.last_wall),
+        };
+        self.last_cpu = cur_cpu;
+        self.last_wall = now;
+        let active_plugin = self.ctx_raw.and_then(|raw| {
+            // SAFETY: `ctx_raw` is the live Luna context on this thread, set
+            // right after creation and cleared in `Engine::drop`.
+            let ctx = unsafe { Ctx::from_raw(raw) };
+            super::caller::caller(&ctx).plugin().map(str::to_string)
+        });
+        // Switching to a different plugin refreshes the wall-clock backstop so
+        // earlier plugins cannot starve a later plugin's safety margin.
+        if let Some(ref plugin) = active_plugin
+            && self.last_plugin.as_deref() != Some(plugin.as_str())
+        {
+            self.last_plugin = Some(plugin.clone());
+            let fresh_wall = now + wall_backstop(self.budget);
+            self.turn_wall_deadline = fresh_wall;
+            self.last_wall_deadline = fresh_wall;
+            deadline.set(Some(fresh_wall));
+        }
+        let entry = self.spent.entry(active_plugin).or_default();
+        *entry = entry.saturating_add(dt);
+        let plugin_spent = *entry;
+        let host_spent = self.spent.get(&None).copied().unwrap_or_default();
+        now > self.turn_wall_deadline || plugin_spent > self.budget || host_spent > self.budget
+    }
+}
+
 struct Engine {
     rt: Runtime,
     ctx: Context,
     inner: S,
     deadline: Rc<Cell<Option<Instant>>>,
+    watchdog_tracker: Rc<RefCell<WatchdogTracker>>,
     /// The shim functions Rust calls ([`ENTRY_POINTS`]), kept here: the
     /// globals are gone before plugin code runs.
     entries: HashMap<&'static str, Persistent<Function<'static>>>,
@@ -3996,6 +4238,7 @@ enum Arg {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.watchdog_tracker.borrow_mut().set_context(None);
         super::caller::set_context(None);
         self.entries.clear();
         MODULE_ENTRY.with(|e| e.borrow_mut().take());
@@ -4015,7 +4258,9 @@ impl Engine {
     /// Call a shim entry point ([`ENTRY_POINTS`]); returns its result as
     /// JSON.
     fn call(&self, func: &str, args: Vec<Arg>) -> Result<Value, JsFailure> {
-        self.deadline.set(Some(Instant::now() + self.watchdog()));
+        self.watchdog_tracker
+            .borrow_mut()
+            .start(self.watchdog(), &self.deadline);
         super::caller::new_turn();
         let r = self.ctx.with(|ctx| {
             let f: Function = match self.entries.get(func).cloned().map(|p| p.restore(&ctx)) {
@@ -4059,16 +4304,18 @@ impl Engine {
                 Err(e) => Err(describe(&ctx, e)),
             }
         });
-        self.deadline.set(None);
+        self.watchdog_tracker.borrow_mut().stop(&self.deadline);
         r
     }
 
-    /// Run queued promise jobs, all of them within one watchdog budget: an
+    /// Run queued promise jobs with per-plugin CPU-time watchdog budgets: an
     /// endless promise chain (`const f = async () => { await null; f(); }`)
-    /// is a runaway like an endless loop, and is stopped the same way.
-    /// Returns whether any job ran.
+    /// is stopped without letting one slow plugin spend another plugin's
+    /// budget. Returns whether any job ran.
     fn pump(&self) -> bool {
-        self.deadline.set(Some(Instant::now() + self.watchdog()));
+        self.watchdog_tracker
+            .borrow_mut()
+            .start(self.watchdog(), &self.deadline);
         super::caller::new_turn();
         let mut ran = false;
         let mut interrupted = false;
@@ -4128,7 +4375,7 @@ impl Engine {
             self.blame_interrupted(blamed);
         }
         self.report_rejections();
-        self.deadline.set(None);
+        self.watchdog_tracker.borrow_mut().stop(&self.deadline);
         self.apply_disables();
         // A job cut short (a mutation observer's delivery among them): what
         // it left waiting for others goes on (see `stopped` in dom.js).
@@ -4460,6 +4707,11 @@ impl Engine {
             // Its WebAssembly memory too (a plugin stopped for using too much
             // would otherwise keep it until Luna stops).
             self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, &name));
+            // Release any pending permission ops or run-scoped state created
+            // before or during unload.
+            let mut i = self.inner.borrow_mut();
+            i.end_run(&name);
+            i.publish();
         }
     }
 
@@ -4610,9 +4862,21 @@ impl Engine {
                 break;
             }
         }
-        // Plugins turned on again while they stopped load now it is done.
+        // Sweep expired `closing` unloads first so a plugin queued in
+        // `load_after` loads in this same tick instead of waiting up to 60 s.
+        let now = Instant::now();
         let ready: Vec<String> = {
             let mut i = self.inner.borrow_mut();
+            let late: Vec<String> = i
+                .closing
+                .iter()
+                .filter(|(_, at)| **at <= now)
+                .map(|(n, _)| n.clone())
+                .collect();
+            for n in late {
+                i.closing.remove(&n);
+                i.close_plugin_io(&n);
+            }
             let ready: Vec<String> = i
                 .load_after
                 .iter()
@@ -4624,26 +4888,18 @@ impl Engine {
             }
             ready
         };
+        let loaded_ready = !ready.is_empty();
         for n in ready {
             if self.inner.borrow().record(&n).is_some_and(|r| r.enabled) {
                 self.load_plugin(&n);
             }
         }
         let mut i = self.inner.borrow_mut();
-        // Stopped plugins whose unloads ran past the deadline.
-        let now = Instant::now();
-        let late: Vec<String> = i
-            .closing
-            .iter()
-            .filter(|(_, at)| **at <= now)
-            .map(|(n, _)| n.clone())
-            .collect();
-        for n in late {
-            i.closing.remove(&n);
-            i.close_plugin_io(&n);
+        if loaded_ready || i.load_after.iter().any(|n| !i.closing.contains_key(n)) {
+            next = Some(Duration::ZERO);
         }
         if let Some(at) = i.closing.values().min() {
-            let left = at.saturating_duration_since(now);
+            let left = at.saturating_duration_since(Instant::now());
             next = Some(next.map_or(left, |n| n.min(left)));
         }
         i.publish();
@@ -5683,25 +5939,54 @@ impl Engine {
             Msg::Page(m) => self.page_msg(m),
             Msg::ProgramAnswer { id, choice } => {
                 let notify = notifier(self.inner.borrow().tx.clone());
-                let mut i = self.inner.borrow_mut();
-                if let Some((plugin, program)) = i.children.answer(id, choice, &notify) {
-                    let added = match i.record_mut(&plugin) {
-                        Some(r) if !r.programs.iter().any(|p| child::same_program(p, &program)) => {
-                            r.programs.push(program.clone());
-                            true
+                let reload_plugin = {
+                    let mut i = self.inner.borrow_mut();
+                    let req_plugin = i
+                        .children
+                        .requests()
+                        .into_iter()
+                        .find(|r| r.id == id)
+                        .map(|r| r.plugin);
+                    if let Some((plugin, program)) = i.children.answer(id, choice, &notify) {
+                        let added = match i.record_mut(&plugin) {
+                            Some(r)
+                                if !r.programs.iter().any(|p| child::same_program(p, &program)) =>
+                            {
+                                r.programs.push(program.clone());
+                                true
+                            }
+                            _ => false,
+                        };
+                        if added {
+                            i.save_records();
                         }
-                        _ => false,
-                    };
-                    if added {
-                        i.save_records();
+                        i.log(
+                            Some(&plugin),
+                            LogLevel::Info,
+                            format!("Allowed to run {program} from now on"),
+                        );
                     }
-                    i.log(
-                        Some(&plugin),
-                        LogLevel::Info,
-                        format!("Allowed to run {program} from now on"),
-                    );
+                    let should_reload = req_plugin.filter(|p| {
+                        let had_sync_ask = i.sync_program_asks.remove(p);
+                        let failed = i.rts.get(p).is_some_and(|rt| {
+                            matches!(rt.status, Some(PluginStatus::Failed(_)))
+                                || rt.message.is_some()
+                        });
+                        had_sync_ask
+                            && failed
+                            && matches!(
+                                choice,
+                                super::ProgramChoice::Once | super::ProgramChoice::Always
+                            )
+                            && i.record(p).is_some_and(|r| r.enabled)
+                    });
+                    i.dirty = true;
+                    i.publish();
+                    should_reload
+                };
+                if let Some(plugin) = reload_plugin {
+                    self.load_plugin(&plugin);
                 }
-                i.dirty = true;
             }
             Msg::PermissionAnswer { id, choice } => {
                 let mut i = self.inner.borrow_mut();
@@ -5791,6 +6076,7 @@ impl Engine {
                     }
                 }
                 i.dirty = true;
+                i.publish();
                 drop(i);
                 if let Some(plugin) = clear_plugin {
                     self.host_call("clear_tidal_fetches", json!({ "plugin": plugin }));
@@ -5834,6 +6120,7 @@ impl Engine {
                     format!("No longer allowed to {what}"),
                 );
                 i.dirty = true;
+                i.publish();
                 drop(i);
                 if clear_fetches {
                     self.host_call("clear_tidal_fetches", json!({ "plugin": plugin }));
@@ -5876,6 +6163,7 @@ impl Engine {
                     let before = i.boxes.len();
                     i.boxes.retain(|b| b.id != id);
                     i.dirty = true;
+                    i.publish();
                     (i.boxes.len() != before, install)
                 };
                 // The question was whether to install a plugin: the first
@@ -6563,13 +6851,19 @@ fn setup_with(
     rt.set_memory_limit(cfg.memory_limit);
     rt.set_max_stack_size(8 * 1024 * 1024);
     let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let watchdog_tracker = Rc::new(RefCell::new(WatchdogTracker::new()));
     let gc = GcCap::new(cfg.memory_limit);
     {
         let d = deadline.clone();
+        let w = watchdog_tracker.clone();
         let gc = gc.clone();
         rt.set_interrupt_handler(Some(Box::new(move || {
             gc.check();
-            d.get().is_some_and(|t| Instant::now() > t) && super::caller::interrupt_now()
+            let exceeded = match w.try_borrow_mut() {
+                Ok(mut tracker) => tracker.poll(&d),
+                Err(_) => d.get().is_some_and(|t| Instant::now() > t),
+            };
+            exceeded && super::caller::interrupt_now()
         })));
     }
     let writes = Arc::new(super::writes::Grants::default());
@@ -6682,6 +6976,7 @@ fn setup_with(
         next_local_playback: 1,
         pending_local_permits: Vec::new(),
         inflight_local_playback: HashMap::new(),
+        sync_program_asks: HashSet::new(),
     }));
     super::register_local_playback_runtime(id, inner.borrow().tx.clone());
     ext::load_saved(&inner);
@@ -6727,6 +7022,9 @@ fn setup_with(
     )));
     let ctx = Context::full(&rt)?;
     super::caller::set_context(Some(ctx.as_raw()));
+    watchdog_tracker
+        .borrow_mut()
+        .set_context(Some(ctx.as_raw()));
     gc.attach(&ctx);
     // The engine exists before any shim runs: when one throws, dropping it
     // lets go of what the natives keep (the wasm host function, the module
@@ -6737,12 +7035,19 @@ fn setup_with(
         ctx,
         inner,
         deadline,
+        watchdog_tracker,
         entries: HashMap::new(),
     };
-    let (inner, deadline) = (engine.inner.clone(), engine.deadline.clone());
+    let (inner, deadline, watchdog_tracker) = (
+        engine.inner.clone(),
+        engine.deadline.clone(),
+        engine.watchdog_tracker.clone(),
+    );
     let entries = engine.ctx.with(|ctx| -> anyhow::Result<HashMap<&'static str, Persistent<Function<'static>>>> {
         let g = ctx.globals();
         let i = inner.clone();
+        let w = watchdog_tracker.clone();
+        let wd = deadline.clone();
         g.set(
             "__op",
             Function::new(
@@ -6752,6 +7057,12 @@ fn setup_with(
                     // read through this context (`v8.getHeapStatistics`).
                     if name == "heap.stats" {
                         return heap_stats(&c, &i);
+                    }
+                    if name == "watchdog.reset" {
+                        if super::caller::caller(&c) == Caller::Host {
+                            w.borrow_mut().reset_slice(&wd);
+                        }
+                        return json!({ "ok": null }).to_string();
                     }
                     let who = Who {
                         caller: super::caller::caller(&c),
@@ -7325,5 +7636,55 @@ mod setup_tests {
             err.contains("broken.js") && err.contains("a broken shim"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn wall_backstop_scales_with_budget_and_has_floor() {
+        assert_eq!(
+            wall_backstop(Duration::from_secs(1)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            wall_backstop(Duration::from_secs(15)),
+            Duration::from_secs(90)
+        );
+    }
+
+    #[test]
+    fn thread_cpu_clock_is_monotonic_when_supported() {
+        if let Some(a) = thread_cpu_time() {
+            let mut acc = 0u64;
+            for n in 0..50_000u64 {
+                acc = acc.wrapping_add(n.wrapping_mul(31));
+            }
+            std::hint::black_box(acc);
+            let b = thread_cpu_time().expect("second thread_cpu_time sample");
+            assert!(b >= a, "CPU time went backwards: {b:?} < {a:?}");
+        }
+    }
+
+    #[test]
+    fn watchdog_tracker_respects_wasm_credit_and_slice_reset() {
+        let deadline = Cell::new(None);
+        let mut tracker = WatchdogTracker::new();
+        tracker.start(Duration::from_secs(15), &deadline);
+        let initial_wall = deadline.get().expect("wall deadline armed");
+        // Simulate wasm::Wasm::credit shifting deadline forward.
+        deadline.set(Some(initial_wall + Duration::from_secs(5)));
+        assert!(!tracker.poll(&deadline));
+        assert!(tracker.last_wall_deadline >= initial_wall + Duration::from_secs(5));
+        // Simulating unattributed host spend then switching plugins clears None spend.
+        tracker.spent.insert(None, Duration::from_secs(10));
+        tracker
+            .spent
+            .insert(Some("plugin-a".into()), Duration::from_secs(14));
+        tracker.reset_slice(&deadline);
+        assert!(!tracker.spent.contains_key(&None));
+        assert_eq!(
+            tracker.spent.get(&Some("plugin-a".into())).copied(),
+            Some(Duration::from_secs(14))
+        );
+        tracker.stop(&deadline);
+        assert!(deadline.get().is_none());
     }
 }

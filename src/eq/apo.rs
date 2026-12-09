@@ -123,9 +123,9 @@ fn filter(text: &str) -> Result<Option<Band>, String> {
     let kind_word = words.next().ok_or("no filter type")?;
     let kind = match kind_word {
         "pk" | "peq" | "modal" => FilterKind::Peak,
-        "ls" | "lsc" | "lsq" | "lp1" => FilterKind::LowShelf,
+        "ls" | "lsc" | "lsq" => FilterKind::LowShelf,
         "hs" | "hsc" | "hsq" => FilterKind::HighShelf,
-        "lp" | "lpq" => FilterKind::LowPass,
+        "lp" | "lpq" | "lp1" => FilterKind::LowPass,
         "hp" | "hpq" => FilterKind::HighPass,
         "no" => FilterKind::Notch,
         "bp" => FilterKind::BandPass,
@@ -381,5 +381,13 @@ Include: other.txt
         let profile = parse(&text).unwrap();
         assert_eq!(profile.bands.len(), MAX_BANDS);
         assert_eq!(profile.dropped, 5);
+    }
+
+    #[test]
+    fn lp1_is_parsed_as_low_pass_not_low_shelf() {
+        let profile = parse("Filter 1: ON LP1 Fc 12000 Hz").unwrap();
+        assert_eq!(profile.bands.len(), 1);
+        assert_eq!(profile.bands[0].kind, FilterKind::LowPass);
+        assert_eq!(profile.bands[0].hz, 12_000.0);
     }
 }

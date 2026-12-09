@@ -144,27 +144,106 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     all(app, ui, &results);
                 });
         }
-        SearchFilter::Songs => songs(app, ui, results.tracks.as_ref(), usize::MAX),
-        SearchFilter::Uploads => songs(app, ui, results.uploads.as_ref(), usize::MAX),
-        SearchFilter::Artists => artists_grid(app, ui, &results),
-        SearchFilter::Albums => albums_grid(app, ui, &results),
-        SearchFilter::Playlists => playlists_grid(app, ui, &results),
+        SearchFilter::Songs => {
+            if results.tracks.as_ref().is_none_or(|p| p.items.is_empty()) {
+                if app.search.catalogue_pending {
+                    skeleton::list_rows(ui, &palette, 6, 84.0, 64.0, false);
+                } else {
+                    tab_empty_state(app, ui, SearchFilter::Songs);
+                }
+            } else {
+                songs(app, ui, results.tracks.as_ref(), usize::MAX);
+            }
+        }
+        SearchFilter::Uploads => {
+            if results.uploads.as_ref().is_none_or(|p| p.items.is_empty()) {
+                if app.search.catalogue_pending {
+                    skeleton::list_rows(ui, &palette, 6, 84.0, 64.0, false);
+                } else {
+                    tab_empty_state(app, ui, SearchFilter::Uploads);
+                }
+            } else {
+                songs(app, ui, results.uploads.as_ref(), usize::MAX);
+            }
+        }
+        SearchFilter::Artists => {
+            if results.artists.as_ref().is_none_or(|p| p.items.is_empty()) {
+                if app.search.catalogue_pending {
+                    skeleton::list_rows(ui, &palette, 6, 84.0, 64.0, false);
+                } else {
+                    tab_empty_state(app, ui, SearchFilter::Artists);
+                }
+            } else {
+                artists_grid(app, ui, &results);
+            }
+        }
+        SearchFilter::Albums => {
+            if results.albums.as_ref().is_none_or(|p| p.items.is_empty()) {
+                if app.search.catalogue_pending {
+                    skeleton::list_rows(ui, &palette, 6, 84.0, 64.0, false);
+                } else {
+                    tab_empty_state(app, ui, SearchFilter::Albums);
+                }
+            } else {
+                albums_grid(app, ui, &results);
+            }
+        }
+        SearchFilter::Playlists => {
+            if results
+                .playlists
+                .as_ref()
+                .is_none_or(|p| p.items.is_empty())
+            {
+                if app.search.playlists_pending {
+                    skeleton::list_rows(ui, &palette, 6, 84.0, 64.0, false);
+                } else {
+                    tab_empty_state(app, ui, SearchFilter::Playlists);
+                }
+            } else {
+                playlists_grid(app, ui, &results);
+            }
+        }
         SearchFilter::Videos => {
             let videos = results
                 .videos
                 .as_ref()
                 .map(|page| page.items.clone())
                 .unwrap_or_default();
-            ui.add_space(16.0);
-            let from = crate::model::PlayingFrom {
-                name: gettext(app.locale, "Search").into_owned(),
-                page: Some(Page::Search),
-            };
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(12, 0))
-                .show(ui, |ui| super::videos::grid(app, ui, &videos, Some(&from)));
+            if videos.is_empty() {
+                if app.search.catalogue_pending {
+                    skeleton::list_rows(ui, &palette, 6, 84.0, 64.0, false);
+                } else {
+                    tab_empty_state(app, ui, SearchFilter::Videos);
+                }
+            } else {
+                ui.add_space(16.0);
+                let from = crate::model::PlayingFrom {
+                    name: gettext(app.locale, "Search").into_owned(),
+                    page: Some(Page::Search),
+                };
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 0))
+                    .show(ui, |ui| super::videos::grid(app, ui, &videos, Some(&from)));
+            }
         }
     }
+}
+
+/// Empty state shown when one search filter tab has no hits while other tabs do.
+fn tab_empty_state(app: &App, ui: &mut egui::Ui, filter: SearchFilter) {
+    let locale = app.locale;
+    let (icon, title) = match filter {
+        SearchFilter::Songs => (Icon::Music, gettext(locale, "No tracks found")),
+        SearchFilter::Uploads => (Icon::Upload, gettext(locale, "No uploads found")),
+        SearchFilter::Artists => (Icon::User, gettext(locale, "No artists found")),
+        SearchFilter::Albums => (Icon::Disc, gettext(locale, "No albums found")),
+        SearchFilter::Playlists => (Icon::ListMusic, gettext(locale, "No playlists found")),
+        SearchFilter::Videos => (Icon::Videos, gettext(locale, "No videos found")),
+        SearchFilter::All => (Icon::Search, gettext(locale, "No results found")),
+    };
+    let body = gettext(locale, "No matching results for “{query}”.")
+        .replace("{query}", &app.search.committed);
+    widgets::empty_state(ui, &app.palette, icon, &title, &body);
 }
 
 /// TIDAL's correction of the query, when it is not the query itself (a
@@ -448,6 +527,7 @@ fn recent(app: &mut App, ui: &mut egui::Ui) {
         let none = RowState {
             selected: false,
             activate: false,
+            scroll_to: false,
         };
         for entry in &rows {
             recent_item_row(app, ui, entry, none);
@@ -499,6 +579,24 @@ enum RowMenu<'a> {
     Video(&'a crate::api::models::Video),
 }
 
+fn track_play_action(
+    uri: &str,
+    is_upload: bool,
+    track_uris: &[String],
+    upload_uris: &[String],
+) -> RowAction {
+    let pool = if is_upload { upload_uris } else { track_uris };
+    if let Some(index) = pool
+        .iter()
+        .position(|candidate| candidate == uri)
+        .and_then(|index| u32::try_from(index).ok())
+    {
+        RowAction::Play(pool.to_vec(), index)
+    } else {
+        RowAction::Play(vec![uri.to_string()], 0)
+    }
+}
+
 /// TIDAL's "Top results": one list mixing the best match with tracks,
 /// albums, profiles and playlists, ranked together.
 fn all(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
@@ -506,6 +604,11 @@ fn all(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
     let art = app.art_px(64.0);
     let track_uris: Vec<String> = results
         .tracks
+        .as_ref()
+        .map(|page| page.items.iter().map(|track| track.uri.clone()).collect())
+        .unwrap_or_default();
+    let upload_uris: Vec<String> = results
+        .uploads
         .as_ref()
         .map(|page| page.items.iter().map(|track| track.uri.clone()).collect())
         .unwrap_or_default();
@@ -569,6 +672,12 @@ fn all(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
             rows.push((
                 track.uri.clone(),
                 ResultRowOwned::Track(Box::new(app.retitled(track))),
+            ));
+        }
+        Some(TopHit::Upload(track)) => {
+            rows.push((
+                track.uri.clone(),
+                ResultRowOwned::Upload(Box::new(app.retitled(track))),
             ));
         }
         Some(TopHit::Playlist(playlist)) => {
@@ -689,13 +798,11 @@ fn all(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
                     })
                     .collect(),
                 meta: None,
-                action: RowAction::Play(
-                    track_uris.clone(),
-                    track_uris
-                        .iter()
-                        .position(|uri| *uri == track.uri)
-                        .and_then(|index| u32::try_from(index).ok())
-                        .unwrap_or(0),
+                action: track_play_action(
+                    &track.uri,
+                    matches!(row, ResultRowOwned::Upload(_)),
+                    &track_uris,
+                    &upload_uris,
                 ),
                 menu: RowMenu::Track(track),
             },
@@ -1408,11 +1515,13 @@ pub fn dropdown_rect(field: Rect, height: f32) -> Rect {
     )
 }
 
-/// How a row stands: lit by the arrow keys, and whether Enter just took it.
+/// How a row stands: lit by the arrow keys, whether Enter just took it,
+/// and whether keyboard navigation just moved here so it should scroll in.
 #[derive(Clone, Copy)]
 struct RowState {
     selected: bool,
     activate: bool,
+    scroll_to: bool,
 }
 
 fn dropdown_rows(app: &App) -> DropdownRows {
@@ -1458,13 +1567,16 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
     if field.gained_focus() || field.changed() {
         app.search.dropdown = true;
     }
+    let last_highlight_id = egui::Id::new("search-dropdown-last-highlight");
     if !app.search.dropdown {
         app.search.highlight = None;
+        ctx.data_mut(|data| data.insert_temp::<Option<usize>>(last_highlight_id, None));
         return;
     }
     if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
         app.search.dropdown = false;
         app.search.highlight = None;
+        ctx.data_mut(|data| data.insert_temp::<Option<usize>>(last_highlight_id, None));
         return;
     }
     let rows = dropdown_rows(app);
@@ -1505,9 +1617,15 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
     let height = dropdown_height(content, top, ctx.content_rect().bottom());
     let enter = field.lost_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter));
     let highlight = app.search.highlight;
+    let prev_highlight = ctx
+        .data(|data| data.get_temp::<Option<usize>>(last_highlight_id))
+        .flatten();
+    let highlight_changed = highlight != prev_highlight;
+    ctx.data_mut(|data| data.insert_temp(last_highlight_id, highlight));
     let state = |index: usize| RowState {
         selected: highlight == Some(index),
         activate: enter && highlight == Some(index),
+        scroll_to: highlight_changed && highlight == Some(index),
     };
     let id = egui::Id::new("search-dropdown");
     let area = egui::Area::new(id)
@@ -1649,8 +1767,9 @@ fn recent_header(app: &mut App, ui: &mut egui::Ui) {
         Vec2::splat(24.0),
     );
     let clear = ui.interact(cross, ui.id().with("clear-recent-searches"), Sense::click());
+    let clear_label = gettext(app.locale, "Clear recent searches");
     clear.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear recent searches")
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, clear_label.as_ref())
     });
     let lit = clear.hovered() || clear.has_focus();
     ui.painter().circle_filled(
@@ -1746,7 +1865,13 @@ fn recent_item_row(
     let round = entry.kind == crate::recent_searches::RecentKind::Artist;
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), RECENT_ROW), Sense::click());
+    if state.scroll_to {
+        response.scroll_to_me(None);
+    }
     if !ui.is_rect_visible(rect) {
+        if state.activate {
+            take_recent(app, entry);
+        }
         return;
     }
     dropdown_hover(ui, &palette, rect, &response, state, false);
@@ -1778,22 +1903,36 @@ fn recent_item_row(
     } else {
         rect.center().y - 10.0
     };
-    let clip = ui.painter().with_clip_rect(Rect::from_min_size(
-        pos2(left, rect.top()),
-        vec2(width, RECENT_ROW),
-    ));
-    let title = ui.painter().layout(
-        entry.title.clone(),
+    let text_rect = Rect::from_min_size(pos2(left, rect.top()), vec2(width, RECENT_ROW));
+    let clip = ui.painter().with_clip_rect(text_rect);
+    let title = crate::bidi::layout(
+        ui.painter(),
+        &entry.title,
         theme::bold(14.0),
         palette.text,
-        f32::INFINITY,
+        width,
+        1,
+        Some(crate::bidi::ELLIPSIS),
     );
-    clip.galley(pos2(left, title_top), title, palette.text);
+    let title_box = Rect::from_min_size(pos2(left, title_top), vec2(width, title.size().y));
+    clip.galley(
+        crate::bidi::galley_pos(title_box, &title),
+        title,
+        palette.text,
+    );
     if let Some(subtitle) = subtitle {
-        let galley = ui
-            .painter()
-            .layout(subtitle, theme::semibold(14.0), secondary, f32::INFINITY);
-        clip.galley(pos2(left, rect.top() + 37.0), galley, secondary);
+        let galley = crate::bidi::layout(
+            ui.painter(),
+            &subtitle,
+            theme::semibold(14.0),
+            secondary,
+            width,
+            1,
+            Some(crate::bidi::ELLIPSIS),
+        );
+        let sub_box =
+            Rect::from_min_size(pos2(left, rect.top() + 37.0), vec2(width, galley.size().y));
+        clip.galley(crate::bidi::galley_pos(sub_box, &galley), galley, secondary);
     }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, entry.title.as_str())
@@ -1815,6 +1954,9 @@ fn suggestion_row(
     let palette = app.palette;
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), TEXT_ROW), Sense::click());
+    if state.scroll_to {
+        response.scroll_to_me(None);
+    }
     dropdown_hover(ui, &palette, rect, &response, state, false);
     let circle = pos2(rect.left() + 28.0, rect.center().y);
     ui.painter().circle_filled(
@@ -1960,6 +2102,9 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
     };
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), HIT_ROW), Sense::click());
+    if state.scroll_to {
+        response.scroll_to_me(None);
+    }
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -2074,7 +2219,10 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
             palette.secondary
         },
     );
-    more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More"));
+    let more_label = gettext(locale, "More");
+    more.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, more_label.as_ref())
+    });
     let hit_menu = |ui: &mut egui::Ui, app: &mut App| match hit {
         TopHit::Track(track) | TopHit::Upload(track) => {
             widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
@@ -2403,6 +2551,7 @@ mod dropdown_tests {
                     RowState {
                         selected: false,
                         activate: false,
+                        scroll_to: false,
                     },
                 );
                 hit_row(
@@ -2413,6 +2562,7 @@ mod dropdown_tests {
                     RowState {
                         selected: false,
                         activate: false,
+                        scroll_to: false,
                     },
                 );
             },
@@ -2526,6 +2676,7 @@ mod dropdown_tests {
                     RowState {
                         selected: true,
                         activate: true,
+                        scroll_to: false,
                     },
                 );
             },
@@ -2566,6 +2717,7 @@ mod dropdown_tests {
                     RowState {
                         selected: true,
                         activate: false,
+                        scroll_to: false,
                     },
                 );
             },
@@ -2585,6 +2737,140 @@ mod dropdown_tests {
             hover_rect.fill,
             egui::Color32::from_black_alpha(14),
             "light palette over dark visuals must use dark-alpha hover wash"
+        );
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_upload_and_unlisted_top_hit_play_exact_uri_and_empty_tabs_render_state() {
+        let tracks = vec!["tidal:track:1".to_string(), "tidal:track:2".to_string()];
+        let uploads = vec!["tidal:track:900".to_string(), "tidal:track:901".to_string()];
+
+        // Upload plays from upload_uris at its exact index, not track_uris[0].
+        match track_play_action("tidal:track:901", true, &tracks, &uploads) {
+            RowAction::Play(uris, index) => {
+                assert_eq!(uris, uploads);
+                assert_eq!(index, 1);
+            }
+            _ => panic!("expected RowAction::Play"),
+        }
+        // Upload absent from upload_uris falls back to playing just itself.
+        match track_play_action("tidal:track:999", true, &tracks, &uploads) {
+            RowAction::Play(uris, index) => {
+                assert_eq!(uris, vec!["tidal:track:999"]);
+                assert_eq!(index, 0);
+            }
+            _ => panic!("expected RowAction::Play"),
+        }
+        // TopHit::Track absent from results.tracks plays itself instead of track_uris[0].
+        match track_play_action("tidal:track:42", false, &tracks, &uploads) {
+            RowAction::Play(uris, index) => {
+                assert_eq!(uris, vec!["tidal:track:42"]);
+                assert_eq!(index, 0);
+            }
+            _ => panic!("expected RowAction::Play"),
+        }
+        // Track present in results.tracks plays from track_uris at its index.
+        match track_play_action("tidal:track:2", false, &tracks, &uploads) {
+            RowAction::Play(uris, index) => {
+                assert_eq!(uris, tracks);
+                assert_eq!(index, 1);
+            }
+            _ => panic!("expected RowAction::Play"),
+        }
+
+        let root = crate::paths::unique_test_dir("search-tab-empty-and-rtl");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.search.committed = "daft".into();
+        app.search.filter = SearchFilter::Albums;
+        app.search.results = Loadable::Loaded(Arc::new(SearchResults {
+            tracks: Some(crate::api::models::Page {
+                items: vec![crate::api::models::Track {
+                    id: Some("1".into()),
+                    uri: "tidal:track:1".into(),
+                    name: "One More Time".into(),
+                    ..Default::default()
+                }],
+                total: 1,
+                limit: 50,
+                offset: 0,
+                next: None,
+            }),
+            ..Default::default()
+        }));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 500.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                show(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+        let mut rects = Vec::new();
+        let mut circles = Vec::new();
+        let mut texts = Vec::new();
+        for s in &out.shapes {
+            collect_shapes(&s.shape, &mut rects, &mut circles, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|(t, _)| t == "No albums found"),
+            "empty Albums tab must render per-tab empty state, got {texts:?}"
+        );
+
+        // RTL recent search entry shapes and aligns with Align::RIGHT via bidi::layout.
+        let recent = crate::recent_searches::RecentSearch {
+            kind: crate::recent_searches::RecentKind::Track,
+            id: "tidal:track:55".into(),
+            title: "مرحبا بالعالم".into(),
+            names: "فيروز".into(),
+            images: Vec::new(),
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                recent_item_row(
+                    &mut app,
+                    ui,
+                    &recent,
+                    RowState {
+                        selected: false,
+                        activate: false,
+                        scroll_to: false,
+                    },
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let has_rtl_title = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) => t.galley.job.halign == Align::RIGHT,
+            _ => false,
+        });
+        assert!(
+            has_rtl_title,
+            "recent_item_row must shape RTL titles with Align::RIGHT"
         );
 
         app.backend.shutdown();

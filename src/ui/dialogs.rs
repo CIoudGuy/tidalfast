@@ -618,14 +618,72 @@ fn above_plugins(id: egui::Id) -> egui::Modal {
     egui::Modal::new(id).area(egui::Modal::default_area(id).order(egui::Order::Tooltip))
 }
 
+#[derive(Clone, Copy)]
+struct PromptOpenGuard {
+    request_id: u64,
+    opened_frame: u64,
+    last_frame: u64,
+    opened_at: f64,
+    opened_pos: Option<egui::Pos2>,
+}
+
+fn prompt_open_guard(ctx: &egui::Context, key: &'static str, request_id: u64) -> PromptOpenGuard {
+    let guard_id = egui::Id::new(key);
+    let frame_nr = ctx.cumulative_frame_nr();
+    let (now, latest_pos) = ctx.input(|i| (i.time, i.pointer.latest_pos()));
+    ctx.data_mut(|d| {
+        let next = match d.get_temp::<PromptOpenGuard>(guard_id) {
+            Some(mut prev)
+                if prev.request_id == request_id
+                    && frame_nr <= prev.last_frame.saturating_add(1) =>
+            {
+                prev.last_frame = frame_nr;
+                prev
+            }
+            _ => PromptOpenGuard {
+                request_id,
+                opened_frame: frame_nr,
+                last_frame: frame_nr,
+                opened_at: now,
+                opened_pos: latest_pos,
+            },
+        };
+        d.insert_temp(guard_id, next);
+        next
+    })
+}
+
+fn prompt_may_dismiss(ctx: &egui::Context, guard: PromptOpenGuard) -> bool {
+    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if escape_pressed {
+        return true;
+    }
+    let frame_nr = ctx.cumulative_frame_nr();
+    let now = ctx.input(|i| i.time);
+    let first_frame = frame_nr == guard.opened_frame;
+    let rapid_reclick = (now - guard.opened_at) < 0.6
+        && ctx.input(|i| {
+            i.pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+                || guard.opened_pos.is_some_and(|op| {
+                    i.pointer
+                        .latest_pos()
+                        .is_some_and(|p| p.distance(op) <= 12.0)
+                })
+        });
+    !first_frame && !rapid_reclick
+}
+
 /// "<plugin> wants to run <program> on your computer": a Luna plugin asks to
 /// start a program (`child_process`). Nothing runs until Allow once or Always
 /// is clicked; Esc and Deny refuse. It is drawn over everything, whichever
 /// page or dialog is open, because a plugin can ask at any moment.
 pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
     let Some(request) = app.plugins.pending_program() else {
+        ctx.data_mut(|d| d.remove::<PromptOpenGuard>(egui::Id::new("luna-program-prompt-guard")));
         return;
     };
+    let guard = prompt_open_guard(ctx, "luna-program-prompt-guard", request.id);
     let palette = overlay_palette(&app.palette, app.palette.overlay);
     let locale = app.locale;
     let t = |s: &'static str| gettext(locale, s).into_owned();
@@ -642,7 +700,7 @@ pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
         });
     let alpha = if palette.dark { 102 } else { 80 };
     let mut choice = None;
-    let response = above_plugins(egui::Id::new("luna-program-prompt"))
+    let response = above_plugins(egui::Id::new(("luna-program-prompt", request.id)))
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(alpha))
         .show(ctx, |ui| {
@@ -727,7 +785,7 @@ pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
-    if response.should_close() {
+    if response.should_close() && prompt_may_dismiss(ctx, guard) {
         choice = Some(crate::luna::ProgramChoice::Deny);
     }
     if let Some(choice) = choice {
@@ -796,11 +854,18 @@ pub(crate) fn permission_text(
 /// program prompt (which goes first when both are waiting).
 pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
     if app.plugins.pending_program().is_some() {
+        ctx.data_mut(|d| {
+            d.remove::<PromptOpenGuard>(egui::Id::new("luna-permission-prompt-guard"));
+        });
         return;
     }
     let Some(request) = app.plugins.pending_permission() else {
+        ctx.data_mut(|d| {
+            d.remove::<PromptOpenGuard>(egui::Id::new("luna-permission-prompt-guard"));
+        });
         return;
     };
+    let guard = prompt_open_guard(ctx, "luna-permission-prompt-guard", request.id);
     let palette = overlay_palette(&app.palette, app.palette.overlay);
     let locale = app.locale;
     let t = |s: &'static str| gettext(locale, s).into_owned();
@@ -898,7 +963,7 @@ pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
-    if response.should_close() {
+    if response.should_close() && prompt_may_dismiss(ctx, guard) {
         choice = Some(crate::luna::ProgramChoice::Deny);
     }
     if let Some(choice) = choice {
@@ -2644,5 +2709,62 @@ mod tests {
         let (title, body) = super::permission_text(Locale::English, &req);
         assert!(title.contains("LocalPlayer"));
         assert!(body.contains("loopback"));
+    }
+
+    #[test]
+    fn prompt_open_guard_blocks_first_frame_click_outside_but_allows_later_dismiss() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 700.0));
+        // Frame 1: prompt opens with a click at (10, 10) -> must NOT dismiss.
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(10.0, 10.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(10.0, 10.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let guard = super::prompt_open_guard(ui.ctx(), "test-prompt-guard", 7);
+                assert!(
+                    !super::prompt_may_dismiss(ui.ctx(), guard),
+                    "first-frame outside click must not auto-deny prompt"
+                );
+            },
+        );
+        out1.textures_delta.clear();
+
+        // Frame 2: later click elsewhere -> allowed to dismiss.
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(700.0, 600.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(700.0, 600.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let guard = super::prompt_open_guard(ui.ctx(), "test-prompt-guard", 7);
+                assert!(
+                    super::prompt_may_dismiss(ui.ctx(), guard),
+                    "deliberate outside click on a later frame should dismiss"
+                );
+            },
+        );
+        out2.textures_delta.clear();
     }
 }

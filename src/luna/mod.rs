@@ -427,7 +427,7 @@ impl LunaConfig {
                 .map(|(old, new)| (old.to_string(), new.to_string()))
                 .collect(),
             dev_store: Some(DEV_STORE.to_string()),
-            watchdog: Duration::from_secs(5),
+            watchdog: Duration::from_secs(15),
             wasm_watchdog: Duration::from_secs(30),
             memory_limit: 512 * 1024 * 1024,
             wasm_memory_limit: 128 * 1024 * 1024,
@@ -1894,5 +1894,54 @@ pub fn resolve_plugin_stream(
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Some(Err("the plugin stopped before providing audio".into()))
         }
+    }
+}
+
+// Thread-local flag set synchronously around `LunaHost::changed()` when the
+// publishing runtime holds an unanswered prompt (program, permission, or
+// message box). `AppHost::changed()` reads this flag and updates its own
+// per-host atomic so prompts wake the UI immediately without global cross-host
+// state.
+thread_local! {
+    static URGENT_CHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn is_urgent_change() -> bool {
+    URGENT_CHANGE.with(std::cell::Cell::get)
+}
+
+pub(crate) fn with_urgent_change<R>(urgent: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            URGENT_CHANGE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = URGENT_CHANGE.with(|c| c.replace(urgent));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+mod config_and_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn default_watchdog_is_fifteen_seconds() {
+        let cfg = LunaConfig::new(PathBuf::from("luna-test"));
+        assert_eq!(cfg.watchdog, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn urgent_change_flag_is_scoped_to_callback() {
+        assert!(!is_urgent_change());
+        with_urgent_change(true, || {
+            assert!(is_urgent_change());
+            with_urgent_change(false, || {
+                assert!(!is_urgent_change());
+            });
+            assert!(is_urgent_change());
+        });
+        assert!(!is_urgent_change());
     }
 }

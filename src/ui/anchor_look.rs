@@ -61,6 +61,11 @@ pub struct AnchorLook {
     /// The first inset `box-shadow` layer: colour, blur, spread (the cotton
     /// candy family's glow inside the selected navigation pill).
     pub glow: Option<(Color32, f32, f32)>,
+    /// All parsed CSS `box-shadow` layers (outer and inset) in declaration
+    /// order with full floating-point offsets, blur, and spread.
+    pub box_shadows: Vec<super::super::theme_layout::BoxShadowLayer>,
+    /// All parsed CSS `text-shadow` layers in declaration order.
+    pub text_shadow: Vec<super::super::theme_layout::TextShadowLayer>,
     /// The box's `opacity`.
     pub opacity: Option<f32>,
     /// The colour of the box's words.
@@ -124,6 +129,17 @@ impl AnchorLook {
             || self.sides.is_some()
             || self.shadow.is_some()
             || self.glow.is_some()
+            || !self.box_shadows.is_empty()
+    }
+
+    /// Whether the look has any outer `box-shadow` layer.
+    pub fn has_outer_shadow(&self) -> bool {
+        self.shadow.is_some() || self.box_shadows.iter().any(|l| !l.inset)
+    }
+
+    /// Whether the look has any inset `box-shadow` layer.
+    pub fn has_inset_shadow(&self) -> bool {
+        self.glow.is_some() || self.box_shadows.iter().any(|l| l.inset)
     }
 
     /// The part's corners: the theme's, else `native`.
@@ -286,16 +302,37 @@ pub(super) fn look_of(
         .as_deref()
         .and_then(|v| corners(v, vars, viewport, em, own_size(s, vars, viewport, em)));
     let sides = some_sides(s, vars, viewport);
-    let shadow = super::super::theme_layout::shadow(s.box_shadow.as_deref(), vars, viewport);
-    let glow = super::super::theme_layout::inset_shadow(s.box_shadow.as_deref(), vars, viewport);
+    let box_shadows =
+        super::super::theme_layout::box_shadows(s.box_shadow.as_deref(), vars, viewport, em);
+    let shadow = box_shadows
+        .iter()
+        .find(|l| !l.inset)
+        .map(|l| egui::epaint::Shadow {
+            offset: [
+                l.offset_x.clamp(-64.0, 64.0).round() as i8,
+                l.offset_y.clamp(-64.0, 64.0).round() as i8,
+            ],
+            blur: l.blur.clamp(0.0, 96.0).round() as u8,
+            spread: l.spread.clamp(0.0, 64.0).round() as u8,
+            color: l.color,
+        });
+    let glow = box_shadows
+        .iter()
+        .find(|l| l.inset)
+        .map(|l| (l.color, l.blur, l.spread.max(0.0)));
+    let text_shadow =
+        super::super::theme_layout::text_shadows(s.text_shadow.as_deref(), vars, viewport, em);
     let opacity = s.opacity.as_deref().and_then(css::opacity);
-    let text = style_color(s, |s| s.color.as_ref(), vars).filter(|c| c.a() > 0);
+    // Preserve explicit `color: transparent` / `fill: transparent` (e.g.
+    // ASCII/glyph icon replacement themes), except when `background-clip: text`
+    // is active where transparent text fill relies on a text-clipped gradient.
+    let text = style_color(s, |s| s.color.as_ref(), vars).filter(|c| c.a() > 0 || !on_words);
     let text_inherits = s
         .color
         .as_deref()
         .is_some_and(|c| c.trim().eq_ignore_ascii_case("inherit"));
     let icon = style_color(s, |s| s.fill.as_ref(), vars)
-        .filter(|c| c.a() > 0)
+        .filter(|c| c.a() > 0 || !on_words)
         .or(text);
     let font_weight = s.font_weight.as_deref().and_then(|v| {
         let v = super::resolve_vars_cow(v, vars);
@@ -327,6 +364,8 @@ pub(super) fn look_of(
         sides,
         shadow,
         glow,
+        box_shadows,
+        text_shadow,
         opacity,
         text,
         text_inherits,
@@ -820,9 +859,10 @@ pub(super) fn paint_look_split_granular(
     let backdrop_opacity = (ui.opacity() * opacity).clamp(0.0, 1.0);
     let scratch = egui::LayerId::new(layer.order, egui::Id::new(("anchor-look-scratch", layer)));
     let need_under_layers = look.layers && !skip_layers;
+    let has_outer = !skip_shadow && look.has_outer_shadow();
     let has_under = need_under_layers
         || (!skip_backdrop && look.backdrop.is_some())
-        || (!skip_shadow && look.shadow.is_some())
+        || has_outer
         || (!skip_fill && look.fill.is_some());
     let mut under = if has_under {
         if need_under_layers {
@@ -840,8 +880,8 @@ pub(super) fn paint_look_split_granular(
             {
                 painter.add(shape);
             }
-            if !skip_shadow && let Some(shadow) = look.shadow {
-                super::paint_outer_shadow(painter, r, corner, shadow);
+            if has_outer {
+                paint_outer_shadows(painter, r, corner, look, backdrop_opacity);
             }
             if !skip_fill {
                 let spec = host(key, |h, _| Some(moving(&h.style, "background-color"))).flatten();
@@ -870,11 +910,8 @@ pub(super) fn paint_look_split_granular(
             {
                 shapes.push(shape);
             }
-            if !skip_shadow && let Some(shadow) = look.shadow {
-                let shape = super::outer_shadow_shape(r, corner, shadow);
-                if !matches!(shape, egui::Shape::Noop) {
-                    shapes.push(shape);
-                }
+            if has_outer {
+                push_outer_shadows(&mut shapes, r, corner, look, backdrop_opacity);
             }
             if !skip_fill {
                 let spec = host(key, |h, _| Some(moving(&h.style, "background-color"))).flatten();
@@ -889,7 +926,8 @@ pub(super) fn paint_look_split_granular(
     } else {
         Vec::new()
     };
-    let has_border = !skip_border && (look.layers || look.sides.is_some() || look.glow.is_some());
+    let has_inset = !skip_border && look.has_inset_shadow();
+    let has_border = !skip_border && (look.layers || look.sides.is_some() || has_inset);
     let mut border = if has_border {
         let from = ctx.graphics_mut(|g| g.entry(scratch).next_idx().0);
         let scratch_ui = egui::Ui::new(
@@ -910,8 +948,8 @@ pub(super) fn paint_look_split_granular(
         } else if let Some((sides, color)) = look.sides {
             paint_sides(scratch_ui.painter(), r, sides, color);
         }
-        if let Some((color, blur, spread)) = look.glow {
-            super::paint_inset_glow(scratch_ui.painter(), r, corner, color, blur, spread);
+        if has_inset {
+            paint_inset_shadows(scratch_ui.painter(), r, corner, look, backdrop_opacity);
         }
         take_scratch_shapes(ctx, scratch, from)
     } else {
@@ -953,7 +991,7 @@ pub fn paint_part(
 /// The look draws more than one colour: a shadow, gradients or pictures,
 /// `::before` / `::after` boxes, borders or an inset glow.
 pub fn paints_beyond_fill(look: &AnchorLook) -> bool {
-    look.layers || look.sides.is_some() || look.shadow.is_some() || look.glow.is_some()
+    look.layers || look.sides.is_some() || look.has_outer_shadow() || look.has_inset_shadow()
 }
 
 /// [`paint_look`] for a part that works its fill out itself from the
@@ -1091,7 +1129,7 @@ pub fn paint_card_into(
         scratch.id,
         egui::UiBuilder::new().layer_id(scratch).max_rect(r),
     );
-    if look.shadow.is_none() && native_shadow != egui::epaint::Shadow::NONE {
+    if !look.has_outer_shadow() && native_shadow != egui::epaint::Shadow::NONE {
         scratch_ui.painter().add(native_shadow.as_shape(r, corner));
     }
     paint_with(&scratch_ui, key, &look, r, native_corners, native_fill);
@@ -1176,6 +1214,62 @@ fn unsnap(shape: &mut egui::Shape) {
     }
 }
 
+fn push_outer_shadows(
+    shapes: &mut Vec<egui::Shape>,
+    r: Rect,
+    corner: CornerRadius,
+    look: &AnchorLook,
+    opacity: f32,
+) {
+    let mut painted_any = false;
+    for layer in look.box_shadows.iter().rev().filter(|l| !l.inset) {
+        painted_any = true;
+        if let Some(shape) = super::outer_shadow_layer_shape(r, corner, layer, opacity) {
+            shapes.push(shape);
+        }
+    }
+    if !painted_any && let Some(shadow) = look.shadow {
+        let shape = super::outer_shadow_shape(r, corner, shadow);
+        if !matches!(shape, egui::Shape::Noop) {
+            shapes.push(shape);
+        }
+    }
+}
+
+fn paint_outer_shadows(
+    painter: &egui::Painter,
+    r: Rect,
+    corner: CornerRadius,
+    look: &AnchorLook,
+    opacity: f32,
+) {
+    let mut painted_any = false;
+    for layer in look.box_shadows.iter().rev().filter(|l| !l.inset) {
+        painted_any = true;
+        super::paint_outer_shadow_layer(painter, r, corner, layer, opacity);
+    }
+    if !painted_any && let Some(shadow) = look.shadow {
+        super::paint_outer_shadow(painter, r, corner, shadow);
+    }
+}
+
+fn paint_inset_shadows(
+    painter: &egui::Painter,
+    r: Rect,
+    corner: CornerRadius,
+    look: &AnchorLook,
+    opacity: f32,
+) {
+    let mut painted_any = false;
+    for layer in look.box_shadows.iter().rev().filter(|l| l.inset) {
+        painted_any = true;
+        super::paint_inset_shadow_layer(painter, r, corner, layer, opacity);
+    }
+    if !painted_any && let Some((color, blur, spread)) = look.glow {
+        super::paint_inset_glow_at(painter, r, corner, color, blur, spread, opacity);
+    }
+}
+
 fn paint_box(
     ui: &egui::Ui,
     key: &str,
@@ -1186,13 +1280,14 @@ fn paint_box(
 ) {
     let corner = look.corners_or(native);
     let painter = ui.painter();
+    let opacity = painter.opacity();
     // What lies behind the box, filtered, before anything of the box.
     if let Some(backdrop) = &look.backdrop {
         super::super::backdrop::paint(painter, r, corner, backdrop);
         super::underlay::claim_backdrop_of(key);
     }
-    if let Some(shadow) = look.shadow {
-        super::paint_outer_shadow(painter, r, corner, shadow);
+    if look.has_outer_shadow() {
+        paint_outer_shadows(painter, r, corner, look, opacity);
         super::underlay::claim_shadow_of(key);
     }
     let spec = host(key, |h, _| Some(moving(&h.style, "background-color"))).flatten();
@@ -1218,8 +1313,8 @@ fn paint_box(
         paint_sides(painter, r, sides, color);
         super::underlay::claim_border_of(key);
     }
-    if let Some((color, blur, spread)) = look.glow {
-        super::paint_inset_glow(painter, r, corner, color, blur, spread);
+    if look.has_inset_shadow() {
+        paint_inset_shadows(painter, r, corner, look, opacity);
         super::underlay::claim_border_of(key);
     }
     super::underlay::part_painted(ui, key);
@@ -1313,7 +1408,7 @@ pub fn menu_box_looks() -> Option<[Option<Arc<AnchorLook>>; 2]> {
     let menu = anchor_look(THEME_MENU);
     let more = |l: &Option<Arc<AnchorLook>>| {
         l.as_ref()
-            .is_some_and(|l| l.layers || l.sides.is_some() || l.glow.is_some())
+            .is_some_and(|l| l.layers || l.sides.is_some() || l.has_inset_shadow())
     };
     let outer_more = outer.as_ref().is_some_and(|l| l.paints_box());
     (outer_more || more(&menu)).then_some([outer, menu])
@@ -1403,14 +1498,14 @@ pub fn paint_menu_boxes(ctx: &egui::Context, native_fill: Color32) {
                         if look.backdrop.is_some() {
                             super::underlay::claim_backdrop_of(CONTEXT_MENU);
                         }
-                        if look.shadow.is_some() {
+                        if look.has_outer_shadow() {
                             super::underlay::claim_shadow_of(CONTEXT_MENU);
                         }
                         if look.layers && super::has_paint_layers(THEME_MENU) {
                             super::underlay::claim_layers_of(CONTEXT_MENU);
                         }
                         if look.sides.is_some()
-                            || look.glow.is_some()
+                            || look.has_inset_shadow()
                             || super::has_border_layer(THEME_MENU)
                         {
                             super::underlay::claim_border_of(CONTEXT_MENU);

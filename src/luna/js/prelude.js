@@ -443,6 +443,7 @@
 		// that follow this tick (they belong to the same timer task), then resets
 		// at the end of that microtask turn.
 		let deepest = 0;
+		let prevPlugin = undefined;
 		try {
 			for (const [id, t] of due) {
 				if (!timers.has(id)) continue;
@@ -450,6 +451,12 @@
 					const step = t.internal ? t.every : Math.max(t.every, clampFloor());
 					t.due = now + step;
 				} else timers.delete(id);
+				if (t.plugin !== prevPlugin) {
+					prevPlugin = t.plugin;
+					try {
+						callOp("watchdog.reset", null);
+					} catch {}
+				}
 				const t0 = stat ? Date.now() : 0;
 				lunaInternal.running = t.plugin;
 				nestNow = t.nesting ?? 0;
@@ -684,18 +691,44 @@
 		#l = new Map();
 		addEventListener(type, cb, opts) {
 			if (!cb) return;
-			if (!this.#l.has(type)) this.#l.set(type, []);
-			this.#l.get(type).push({ cb, once: typeof opts === "object" && !!opts?.once });
+			const capture = typeof opts === "boolean" ? opts : !!opts?.capture;
+			const once = typeof opts === "object" && !!opts?.once;
+			const signal = typeof opts === "object" ? opts?.signal : undefined;
+			if (signal?.aborted) return;
+			let list = this.#l.get(type);
+			if (!list) {
+				list = [];
+				this.#l.set(type, list);
+			}
+			if (list.some((x) => x.cb === cb && x.capture === capture)) return;
+			const entry = { cb, once, capture, signal: null, onAbort: null };
+			if (signal && typeof signal.addEventListener === "function") {
+				entry.signal = signal;
+				entry.onAbort = () => this.removeEventListener(type, cb, capture);
+				signal.addEventListener("abort", entry.onAbort, { once: true });
+			}
+			list.push(entry);
 		}
-		removeEventListener(type, cb) {
-			const l = this.#l.get(type);
-			if (l) this.#l.set(type, l.filter((x) => x.cb !== cb));
+		removeEventListener(type, cb, opts) {
+			const list = this.#l.get(type);
+			if (!list) return;
+			const capture = typeof opts === "boolean" ? opts : !!opts?.capture;
+			const next = [];
+			for (const x of list) {
+				if (x.cb === cb && x.capture === capture) {
+					if (x.signal && x.onAbort) x.signal.removeEventListener("abort", x.onAbort);
+					continue;
+				}
+				next.push(x);
+			}
+			if (next.length) this.#l.set(type, next);
+			else this.#l.delete(type);
 		}
 		dispatchEvent(ev) {
 			ev.target ??= this;
 			ev.currentTarget = this;
 			for (const x of [...(this.#l.get(ev.type) ?? [])]) {
-				if (x.once) this.removeEventListener(ev.type, x.cb);
+				if (x.once) this.removeEventListener(ev.type, x.cb, x.capture);
 				try {
 					typeof x.cb === "function" ? x.cb.call(this, ev) : x.cb.handleEvent(ev);
 				} catch (err) {
@@ -743,9 +776,26 @@
 		}
 		static any(signals) {
 			const c = new AbortController();
-			for (const s of signals) {
-				if (s.aborted) c.abort(s.reason);
-				else s.addEventListener("abort", () => c.abort(s.reason));
+			const list = [...signals];
+			for (const s of list) {
+				if (s?.aborted) {
+					c.abort(s.reason);
+					return c.signal;
+				}
+			}
+			const bindings = [];
+			const cleanup = () => {
+				for (const [sig, fn] of bindings) sig.removeEventListener("abort", fn);
+				bindings.length = 0;
+			};
+			for (const s of list) {
+				if (!s || typeof s.addEventListener !== "function") continue;
+				const onAbort = () => {
+					cleanup();
+					c.abort(s.reason);
+				};
+				bindings.push([s, onAbort]);
+				s.addEventListener("abort", onAbort, { once: true });
 			}
 			return c.signal;
 		}
@@ -877,16 +927,20 @@
 		static createObjectURL(blob) {
 			const url = "blob:luna/" + crypto.randomUUID();
 			if (blob && typeof blob === "object") {
+				const owner = lunaInternal.pluginFromStack() ?? lunaInternal.running ?? null;
 				lunaInternal.blobUrls.set(url, blob);
+				blobOwners.set(url, owner);
 				if (blob._bytes instanceof Uint8Array && /^(text|application)\/(x-)?(java|ecma)script\b/i.test(String(blob.type ?? ""))) {
-					lunaInternal.blobModules.set(url, { owner: lunaInternal.pluginFromStack() ?? null, bytes: blob._bytes.slice() });
+					lunaInternal.blobModules.set(url, { owner, bytes: blob._bytes.slice() });
 				}
 			}
 			return url;
 		}
 		static revokeObjectURL(url) {
-			lunaInternal.blobUrls.delete(String(url));
-			lunaInternal.blobModules.delete(String(url));
+			const k = String(url);
+			blobOwners.delete(k);
+			lunaInternal.blobUrls.delete(k);
+			lunaInternal.blobModules.delete(k);
 		}
 		get href() {
 			return this.#c.href;
@@ -961,6 +1015,15 @@
 			return this.href;
 		}
 	}
+	const blobOwners = new Map();
+	lunaInternal.sweepBlobs = (plugin) => {
+		for (const [url, owner] of [...blobOwners]) {
+			if (owner !== plugin) continue;
+			blobOwners.delete(url);
+			lunaInternal.blobUrls.delete(url);
+			lunaInternal.blobModules.delete(url);
+		}
+	};
 	g.URL = URL;
 
 	// ---------------------------------------------------------------- Blob / fetch
@@ -1301,6 +1364,9 @@
 			activeFetch = null;
 		}
 		const plugin = delegatedOwner ?? lunaInternal.pluginFromStack() ?? owner;
+		// Unwind any passive `window.fetch` wrapper frame before permission
+		// checks run so `who.acting()` attributes the prompt to `plugin`.
+		if (delegatedOwner) await Promise.resolve();
 		// A write to the signed-in account (playlist-tools removing
 		// duplicates) goes ahead only after the user said yes to that plugin;
 		// the runtime checks the answer again before the host carries it out.
@@ -1310,7 +1376,6 @@
 		if (lunaInternal.isOpenApiCall(url, headers) && !(await lunaInternal.allowOpenApi(plugin))) {
 			throw new TypeError("fetch failed: you did not allow this plugin to use TIDAL's official API as your account");
 		}
-		if (delegatedOwner) await Promise.resolve();
 		const body = bodyBytes(req._body);
 		if (body !== undefined && !req.headers.has("content-type") && typeof req._body === "string") headers["content-type"] = "text/plain;charset=UTF-8";
 		if (req._body instanceof URLSearchParams && !req.headers.has("content-type")) headers["content-type"] = "application/x-www-form-urlencoded;charset=UTF-8";
@@ -1381,50 +1446,120 @@
 		constructor(source = {}, strategy) {
 			this._queue = [];
 			this._closed = false;
+			this._errored = false;
+			this._error = undefined;
 			this._waiters = [];
 			this.locked = false;
+			this._source = source;
 			const controller = {
 				enqueue: (c) => {
+					if (this._closed || this._errored) return;
 					const w = this._waiters.shift();
-					w ? w({ value: c, done: false }) : this._queue.push(c);
+					w ? w.resolve({ value: c, done: false }) : this._queue.push(c);
 				},
 				close: () => {
+					if (this._closed || this._errored) return;
 					this._closed = true;
-					for (const w of this._waiters.splice(0)) w({ value: undefined, done: true });
+					for (const w of this._waiters.splice(0)) w.resolve({ value: undefined, done: true });
 				},
 				error: (e) => {
+					if (this._closed || this._errored) return;
+					this._errored = true;
 					this._error = e;
+					this._queue.length = 0;
+					for (const w of this._waiters.splice(0)) w.reject(e);
 				},
 				desiredSize: 1,
 			};
 			try {
-				source.start?.(controller);
-			} catch {}
+				const started = source.start?.(controller);
+				if (started && typeof started.then === "function") started.catch((e) => controller.error(e));
+			} catch (e) {
+				controller.error(e);
+			}
 			this._pull = () => source.pull?.(controller);
 		}
 		getReader() {
+			if (this.locked) throw new TypeError("ReadableStream is locked");
 			this.locked = true;
+			const self = this;
 			return {
 				read: async () => {
-					if (this._error) throw this._error;
-					if (this._queue.length) return { value: this._queue.shift(), done: false };
-					if (this._closed) return { value: undefined, done: true };
-					await this._pull();
-					if (this._queue.length) return { value: this._queue.shift(), done: false };
-					if (this._closed) return { value: undefined, done: true };
-					return new Promise((r) => this._waiters.push(r));
+					if (self._errored) throw self._error;
+					if (self._queue.length) return { value: self._queue.shift(), done: false };
+					if (self._closed) return { value: undefined, done: true };
+					await self._pull();
+					if (self._errored) throw self._error;
+					if (self._queue.length) return { value: self._queue.shift(), done: false };
+					if (self._closed) return { value: undefined, done: true };
+					return new Promise((resolve, reject) => self._waiters.push({ resolve, reject }));
 				},
-				releaseLock: () => (this.locked = false),
-				cancel: async () => (this._closed = true),
+				releaseLock: () => (self.locked = false),
+				cancel: async (reason) => self.cancel(reason),
 				closed: Promise.resolve(),
 			};
 		}
-		cancel() {
+		async cancel(reason) {
+			if (this._closed || this._errored) return;
 			this._closed = true;
-			return Promise.resolve();
+			this._queue.length = 0;
+			for (const w of this._waiters.splice(0)) w.resolve({ value: undefined, done: true });
+			await this._source?.cancel?.(reason);
 		}
 		tee() {
-			return [this, this];
+			const reader = this.getReader();
+			let reading = false;
+			let closedOrErrored = false;
+			let canceled1 = false;
+			let canceled2 = false;
+			let reason1;
+			let reason2;
+			let c1;
+			let c2;
+			const pull = async () => {
+				if (reading || closedOrErrored) return;
+				reading = true;
+				try {
+					const { value, done } = await reader.read();
+					reading = false;
+					if (done) {
+						closedOrErrored = true;
+						if (!canceled1) c1.close();
+						if (!canceled2) c2.close();
+						return;
+					}
+					if (!canceled1) c1.enqueue(value);
+					if (!canceled2) c2.enqueue(value);
+				} catch (err) {
+					reading = false;
+					closedOrErrored = true;
+					if (!canceled1) c1.error(err);
+					if (!canceled2) c2.error(err);
+				}
+			};
+			const b1 = new ReadableStream({
+				start(c) {
+					c1 = c;
+				},
+				pull,
+				cancel(reason) {
+					canceled1 = true;
+					reason1 = reason;
+					if (canceled2) return reader.cancel([reason1, reason2]);
+				},
+			});
+			const b2 = new ReadableStream({
+				start(c) {
+					c2 = c;
+				},
+				pull,
+				cancel(reason) {
+					canceled2 = true;
+					reason2 = reason;
+					if (canceled1) return reader.cancel([reason1, reason2]);
+				},
+			});
+			return [b1, b2];
 		}
 		async *[Symbol.asyncIterator]() {
 			const r = this.getReader();
@@ -1549,10 +1684,85 @@
 			return this.entries();
 		}
 	};
+	class MessagePort extends EventTarget {
+		constructor() {
+			super();
+			this._peer = null;
+			this._queue = [];
+			this._started = false;
+			this._closed = false;
+			this._scheduled = false;
+			this._onmessage = null;
+			this._onmessageerror = null;
+		}
+		get onmessage() {
+			return this._onmessage;
+		}
+		set onmessage(fn) {
+			this._onmessage = typeof fn === "function" ? fn : null;
+			if (this._onmessage) this.start();
+		}
+		get onmessageerror() {
+			return this._onmessageerror;
+		}
+		set onmessageerror(fn) {
+			this._onmessageerror = typeof fn === "function" ? fn : null;
+		}
+		start() {
+			if (this._closed || this._started) return;
+			this._started = true;
+			this._scheduleFlush();
+		}
+		close() {
+			if (this._closed) return;
+			this._closed = true;
+			this._queue.length = 0;
+			const peer = this._peer;
+			this._peer = null;
+			if (peer && peer._peer === this) peer._peer = null;
+		}
+		postMessage(data, transfer) {
+			const peer = this._peer;
+			if (this._closed || !peer || peer._closed) return;
+			const ports = Array.isArray(transfer) ? transfer.filter((x) => x instanceof MessagePort) : [];
+			let cloned = data;
+			try {
+				cloned = g.structuredClone(data);
+			} catch {}
+			peer._queue.push({ data: cloned, ports });
+			if (peer._started) peer._scheduleFlush();
+		}
+		_scheduleFlush() {
+			if (this._scheduled || !this._started || this._closed || this._queue.length === 0) return;
+			this._scheduled = true;
+			g.setTimeout(() => {
+				this._scheduled = false;
+				while (this._started && !this._closed && this._queue.length > 0) {
+					const item = this._queue.shift();
+					const ev = Object.assign(new Event("message"), {
+						data: item.data,
+						ports: item.ports,
+						origin: "",
+						lastEventId: "",
+						source: null,
+					});
+					try {
+						this._onmessage?.call(this, ev);
+					} catch (err) {
+						lunaInternal.reportError(err);
+					}
+					this.dispatchEvent(ev);
+				}
+			}, 0);
+		}
+	}
+	g.MessagePort ??= MessagePort;
 	g.MessageChannel ??= class MessageChannel {
 		constructor() {
-			this.port1 = new EventTarget();
-			this.port2 = new EventTarget();
+			this.port1 = new MessagePort();
+			this.port2 = new MessagePort();
+			this.port1._peer = this.port2;
+			this.port2._peer = this.port1;
 		}
 	};
 	// ---------------------------------------------------------------- DOMMatrix

@@ -182,6 +182,14 @@ pub fn cached_member_uris(
     members
 }
 
+fn recommended_hover_fill(palette: &theme::Palette) -> egui::Color32 {
+    if palette.dark {
+        egui::Color32::from_white_alpha(26)
+    } else {
+        egui::Color32::from_black_alpha(14)
+    }
+}
+
 /// One suggestion, laid out in `cols` as a row of the playlist's table:
 /// the play control where its # sits, the cover, the title with its
 /// badge, the artists, the album, the time, and the add button in the
@@ -210,7 +218,7 @@ fn recommended_row(
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(5),
-            egui::Color32::from_white_alpha(26),
+            recommended_hover_fill(&palette),
         );
     }
     let font = theme::semibold(14.0);
@@ -476,5 +484,17 @@ mod tests {
         assert_eq!(role_label("Executive Producer"), "Executive Producer");
         assert_eq!(role_label("A&R"), "A&R");
         assert_eq!(role_label("Mixing Engineer"), "Mixing Engineer");
+    }
+
+    #[test]
+    fn recommended_row_hover_uses_dark_alpha_in_light_theme() {
+        assert_eq!(
+            super::recommended_hover_fill(&crate::theme::Palette::dark()),
+            egui::Color32::from_white_alpha(26)
+        );
+        assert_eq!(
+            super::recommended_hover_fill(&crate::theme::Palette::light()),
+            egui::Color32::from_black_alpha(14)
+        );
     }
 }

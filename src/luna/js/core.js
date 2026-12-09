@@ -1696,6 +1696,7 @@
 					return listener(...a);
 				}
 			: listener;
+		if (once) wrapped._raw = listener;
 		if (!ipcListeners.has(channel)) ipcListeners.set(channel, new Set());
 		ipcListeners.get(channel).add(wrapped);
 		// A listener for the player's signals hears where the song is now,
@@ -1708,6 +1709,31 @@
 			return ipcListeners.get(channel)?.delete(wrapped);
 		};
 		return unload;
+	};
+	const ipcOff = (channel, listener) => {
+		const set = ipcListeners.get(channel);
+		if (!set) return;
+		for (const fn of [...set]) {
+			if (fn === listener || fn._raw === listener) {
+				ipcOwners.delete(fn);
+				set.delete(fn);
+			}
+		}
+	};
+	const ipcRemoveAll = (channel) => {
+		const caller = L.pluginFromStack() ?? L.running;
+		const channels = channel === undefined ? [...ipcListeners.keys()] : [channel];
+		for (const ch of channels) {
+			const set = ipcListeners.get(ch);
+			if (!set) continue;
+			for (const fn of [...set]) {
+				const own = ipcOwners.get(fn)?.[1];
+				if (caller && own && own !== caller) continue;
+				ipcOwners.delete(fn);
+				set.delete(fn);
+			}
+			if (set.size === 0) ipcListeners.delete(ch);
+		}
 	};
 	// A subscription the library itself makes when a plugin first needs it
 	// (shared by every plugin from then on) belongs to no plugin.
@@ -1735,7 +1761,10 @@
 			}
 		}
 	};
-	g.__luna_ipc = (channel, json) => ipcEmit(channel, ...(json ? JSON.parse(json) : []));
+	g.__luna_ipc = (channel, json) => {
+		const decoded = json ? (L.node?.ipcDecode ? L.node.ipcDecode(json, true) : JSON.parse(json)) : [];
+		return ipcEmit(channel, ...(Array.isArray(decoded) ? decoded : [decoded]));
+	};
 	// Whether anything listens on a channel, so signals nobody hears cost nothing.
 	L.ipcListening = (channel) => (ipcListeners.get(channel)?.size ?? 0) > 0;
 	// The shims' own handles on these entry points (Rust removes the globals).
@@ -1952,10 +1981,12 @@
 		if (caller) return caller;
 		throw new Error("Native code can only be registered by a plugin's own code");
 	};
+	const nativeOwners = new Map();
 	const registerNative = async (fileName, code) => {
 		const plugin = nativeOwner();
 		const exports = await L.node.loadNative(plugin, fileName, code, nativeExports);
 		nativeExports[fileName] = exports;
+		nativeOwners.set(fileName, plugin);
 		const channel = `__LunaNative.${fileName}`;
 		return channel;
 	};
@@ -1972,15 +2003,23 @@
 				if (typeof fn !== "function") throw new Error(`[Luna.native] (${fileName}).${exportName} is not a function`);
 				return await fn(...rest);
 			}
+			if (L.node?.ipcMainInvoke) {
+				const res = await L.node.ipcMainInvoke(channel, args);
+				if (res.handled) return res.value;
+			}
 			coreTrace.warn("ipcRenderer.invoke", `Unsupported channel ${channel}`);
 			return undefined;
 		},
 		send(channel, ...args) {
 			if (devLog.render) callOp("log", { plugin: null, level: "info", msg: `(IPC Render > Native) ${channel} ${devText(args)}` });
-			coreTrace.debug("ipcRenderer.send", channel);
+			const heard = L.node?.ipcMainSend?.(channel, args);
+			if (!heard) coreTrace.debug("ipcRenderer.send", channel);
 		},
 		on: (channel, listener) => ipcOn(channel, listener, false),
 		once: (channel, listener) => ipcOn(channel, listener, true),
+		off: (channel, listener) => ipcOff(channel, listener),
+		removeListener: (channel, listener) => ipcOff(channel, listener),
+		removeAllListeners: (channel) => ipcRemoveAll(channel),
 	};
 
 	// ---------------------------------------------------------------- unknown APIs
@@ -2583,6 +2622,16 @@
 		L.node?.closeAll?.(name);
 		L.wsCloseAll?.(name);
 		L.node?.dropShortcuts?.(name);
+		L.node?.dropIpcMain?.(name);
+		for (const [fileName, owner] of [...nativeOwners]) {
+			if (owner !== name) continue;
+			nativeOwners.delete(fileName);
+			delete nativeExports[fileName];
+		}
+		L.media?.sweepPlugin?.(name);
+		L.sweepWorkers?.(name);
+		L.sweepBlobs?.(name);
+		L.sweepObserve?.(name);
 		L.clearTidalFetches?.(name);
 		L.domFlagReset(name);
 		let droppedTracks = false;

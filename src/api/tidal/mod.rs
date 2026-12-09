@@ -798,7 +798,7 @@ impl TidalClient {
         let mut attempt = 0;
         loop {
             self.wait_cooldown().await;
-            let _permit = self
+            let permit = self
                 .limiter
                 .acquire()
                 .await
@@ -831,6 +831,7 @@ impl TidalClient {
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if call.idempotent() && attempt < RETRIES => {
+                    drop(permit);
                     attempt += 1;
                     log::debug!("TIDAL request failed, retrying: {}", error.without_url());
                     tokio::time::sleep(backoff(attempt)).await;
@@ -845,6 +846,7 @@ impl TidalClient {
                 // Cut off on the way (the network went): no answer, as if
                 // none had come, never an empty one to misread.
                 Err(error) if call.idempotent() && attempt < RETRIES => {
+                    drop(permit);
                     attempt += 1;
                     log::debug!("TIDAL answer cut off, retrying: {}", error.without_url());
                     tokio::time::sleep(backoff(attempt)).await;
@@ -852,6 +854,7 @@ impl TidalClient {
                 }
                 Err(error) => return Err(ApiError::Network(error.without_url().to_string())),
             };
+            drop(permit);
             let path = call.url.split('?').next().unwrap_or_default();
             // Path, status, time and size only: never the query or headers.
             log::debug!(
@@ -1047,30 +1050,91 @@ impl TidalClient {
     /// A user's profile (`v2/profiles/{id}`) with their public playlists
     /// (`v2/user-playlists/{id}/public`). The profile's name and picture
     /// fall back to the account's own (`users/{id}`) for the signed-in
-    /// user; a missing profile is no failure when the playlists answer.
+    /// user; a missing or private profile (400/403/404) is no failure when
+    /// the playlists answer, while transient and auth failures propagate.
     pub async fn profile(&self, user_id: &str) -> Result<crate::api::models::Profile> {
         let own = self.user_id().ok().map(|id| id.to_string()) == Some(user_id.to_string());
         let (profile, playlists, account) = tokio::join!(
-            self.get_optional::<Value>(Call::new(
+            self.get::<Value>(Call::new(
                 Method::GET,
                 self.v2(&format!("profiles/{user_id}"))
             )),
-            self.get::<Value>(
-                Call::new(
-                    Method::GET,
-                    self.v2(&format!("user-playlists/{user_id}/public"))
-                )
-                .query("limit", 50)
-            ),
+            self.profile_public_playlists(user_id),
             async { if own { self.me().await.ok() } else { None } },
         );
-        let profile = profile.ok().flatten().unwrap_or(Value::Null);
+        let profile = match profile {
+            Ok(value) => value,
+            Err(ApiError::Status {
+                status: 400 | 403 | 404,
+                ..
+            }) => Value::Null,
+            Err(error) => return Err(error),
+        };
         let playlists = match playlists {
             Ok(value) => value,
+            Err(error @ ApiError::SignInExpired { .. }) => return Err(error),
             Err(error) if profile.is_null() && account.is_none() => return Err(error),
             Err(_) => Value::Null,
         };
         Ok(parse_profile(user_id, &profile, &playlists, account))
+    }
+
+    async fn profile_public_playlists(&self, user_id: &str) -> Result<Value> {
+        const PAGE_SIZE: u32 = 50;
+        const MAX_PAGES: usize = 20;
+
+        let mut all_items: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut offset: u32 = 0;
+
+        for page_index in 0..MAX_PAGES {
+            let mut call = Call::new(
+                Method::GET,
+                self.v2(&format!("user-playlists/{user_id}/public")),
+            )
+            .query("limit", PAGE_SIZE);
+            if let Some(cursor) = &cursor {
+                call = call.query("cursor", cursor);
+            } else if offset > 0 {
+                call = call.query("offset", offset);
+            }
+            let page = match self.get::<Value>(call).await {
+                Ok(page) => page,
+                Err(error)
+                    if page_index == 0 || matches!(error, ApiError::SignInExpired { .. }) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => break,
+            };
+            let count = page["items"].as_array().map_or(0, |items| {
+                all_items.extend(items.iter().cloned());
+                items.len()
+            });
+            if count == 0 {
+                break;
+            }
+            if let Some(next) = page["cursor"].as_str().filter(|next| !next.is_empty()) {
+                if Some(next) == cursor.as_deref() {
+                    break;
+                }
+                cursor = Some(next.to_string());
+                continue;
+            }
+            if page.get("cursor").is_some() {
+                break;
+            }
+            offset = offset.saturating_add(count as u32);
+            if let Some(total) = page["totalNumberOfItems"].as_u64() {
+                if u64::from(offset) >= total {
+                    break;
+                }
+            } else if count < PAGE_SIZE as usize {
+                break;
+            }
+        }
+
+        Ok(serde_json::json!({ "items": all_items }))
     }
 
     /// The name behind a user id (`v2/profiles/{id}`), for a playlist's
@@ -1944,7 +2008,8 @@ impl TidalClient {
     }
 
     /// Moves the item at `range_start` to before `insert_before` (TIDAL's
-    /// convention; TIDAL's `toIndex` is an insertion point too).
+    /// convention; TIDAL's `toIndex` is an insertion point too). Falls back
+    /// to openapi v2 for playlists containing videos.
     pub async fn reorder_playlist(
         &self,
         id: &str,
@@ -1952,6 +2017,11 @@ impl TidalClient {
         insert_before: u32,
         _snapshot_id: Option<&str>,
     ) -> Result<Option<String>> {
+        if self.playlist_is_v1_broken(id) {
+            self.reorder_playlist_via_v2(id, range_start, insert_before)
+                .await?;
+            return Ok(None);
+        }
         let url = self.v1(&format!("playlists/{id}/items/{range_start}"));
         let reply = self
             .playlist_edit(id, |etag, _| {
@@ -1959,8 +2029,16 @@ impl TidalClient {
                     .etag(etag)
                     .form("toIndex", insert_before)
             })
-            .await?;
-        Ok(last_updated(&reply.body))
+            .await;
+        match reply {
+            Ok(reply) => Ok(last_updated(&reply.body)),
+            Err(ApiError::Status { status, .. }) if status >= 500 => {
+                self.reorder_playlist_via_v2(id, range_start, insert_before)
+                    .await?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Adds someone else's playlist to the collection.
@@ -2213,11 +2291,17 @@ impl TidalClient {
                 .content_length()
                 .map_or(0, |n| (n as usize).min(max_bytes)),
         );
-        while let Ok(Some(chunk)) = response.chunk().await {
-            if out.len().saturating_add(chunk.len()) > max_bytes {
-                return None;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if out.len().saturating_add(chunk.len()) > max_bytes {
+                        return None;
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return None,
             }
-            out.extend_from_slice(&chunk);
         }
         (!out.is_empty()).then_some(out)
     }
@@ -2943,6 +3027,17 @@ impl TidalClient {
     /// `album`, `playlist`, `video`); other types are ignored. TIDAL's top hit
     /// is in `top_hit`.
     pub async fn search(&self, query: &str, types: &[&str]) -> Result<SearchResults> {
+        self.search_page(query, types, 0).await
+    }
+
+    /// Searches TIDAL starting at `offset` so callers can paginate past the
+    /// first 50 results.
+    pub async fn search_page(
+        &self,
+        query: &str,
+        types: &[&str],
+        offset: u32,
+    ) -> Result<SearchResults> {
         let types: Vec<&str> = types
             .iter()
             .filter_map(|kind| match *kind {
@@ -2961,7 +3056,7 @@ impl TidalClient {
         // (ranked top hits, genres, videos, uploads); v1 stays the
         // fallback and answers single-kind searches.
         if types.len() >= 4 {
-            match self.search_v2(query).await {
+            match self.search_v2(query, offset).await {
                 Ok(results) if !results.is_empty() || !results.genres.is_empty() => {
                     return Ok(results);
                 }
@@ -2975,18 +3070,18 @@ impl TidalClient {
                     .query("query", query)
                     .query("types", types.join(","))
                     .query("limit", SEARCH_LIMIT)
-                    .query("offset", 0)
+                    .query("offset", offset)
                     .query("includeContributors", true),
             )
             .await?;
         Ok(search_results(raw))
     }
 
-    async fn search_v2(&self, query: &str) -> Result<SearchResults> {
+    async fn search_v2(&self, query: &str, offset: u32) -> Result<SearchResults> {
         let mut call = Call::new(Method::GET, self.v2("search/"))
             .query("query", query)
             .query("types", search::TYPES);
-        for (key, value) in search::search_params() {
+        for (key, value) in search::search_params(offset) {
             call = call.query(key, value);
         }
         let value: Value = self.get(call).await?;
@@ -4242,5 +4337,300 @@ mod video_api_tests {
         assert_eq!(parsed["data"][0]["id"], "441699021");
         assert_eq!(parsed["data"][0]["type"], "videos");
         assert_eq!(parsed["data"][0]["meta"]["itemId"], "item-b");
+    }
+
+    #[tokio::test]
+    async fn fetch_stream_bytes_returns_none_on_truncated_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            // First connection declares 1000 bytes but closes after 5.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nhello",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+            drop(socket);
+
+            // Second connection sends the full body cleanly.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        });
+
+        let client = mock_client(&base);
+        let truncated = client
+            .fetch_stream_bytes(&format!("{base}/truncated.m4s"), 4096)
+            .await;
+        assert_eq!(truncated, None);
+
+        let intact = client
+            .fetch_stream_bytes(&format!("{base}/intact.m4s"), 4096)
+            .await;
+        assert_eq!(intact, Some(b"hello".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn send_keeping_releases_semaphore_permit_during_retry_backoff() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let first_failed = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&first_failed);
+        let track1_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::clone(&track1_attempts);
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let notify = Arc::clone(&notify);
+                let attempts = Arc::clone(&attempts);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = if req.starts_with("GET /tracks/1") {
+                        let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if attempt == 0 {
+                            (
+                                "500 Internal Server Error",
+                                r#"{"status":500,"userMessage":"transient"}"#,
+                            )
+                        } else {
+                            ("200 OK", r#"{"id":1,"title":"Recovered"}"#)
+                        }
+                    } else {
+                        ("200 OK", r#"{"id":2,"title":"Unblocked"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    if status.starts_with("500") {
+                        notify.notify_one();
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(mock_client(&base));
+        // Hold all permits except one so a stuck permit during backoff would block track("2").
+        let _held = client
+            .limiter
+            .acquire_many((MAX_IN_FLIGHT - 1) as u32)
+            .await
+            .unwrap();
+
+        let retrying_client = Arc::clone(&client);
+        let req1 = tokio::spawn(async move { retrying_client.track("1").await });
+        first_failed.notified().await;
+
+        let track2 = tokio::time::timeout(Duration::from_millis(250), client.track("2"))
+            .await
+            .expect("second request must not starve while first sleeps in retry backoff")
+            .unwrap();
+        assert_eq!(track2.name, "Unblocked");
+
+        let track1 = req1.await.unwrap().unwrap();
+        assert_eq!(track1.name, "Recovered");
+    }
+
+    #[tokio::test]
+    async fn reorder_playlist_falls_back_to_openapi_v2_and_skips_v1_when_broken() {
+        let v2_doc = r#"{"data":[
+            {"id":"5","type":"tracks","meta":{"addedAt":"2026-10-18T09:00:00Z","itemId":"item-a"}},
+            {"id":"441699021","type":"videos","meta":{"addedAt":"2026-10-18T09:01:00Z","itemId":"item-b"}}
+        ],"included":[
+            {"id":"5","type":"tracks","attributes":{"title":"First","duration":"PT3M"}},
+            {"id":"441699021","type":"videos","attributes":{"title":"Clip","duration":"PT4M"}}
+        ]}"#
+        .to_string();
+        let (base, seen) = mock_server(vec![
+            // First reorder: v1 ETag read falls back from items (4x 500) to playlist, then POST fails 500.
+            ("500 Internal Server Error", "", "{}".into()),
+            ("500 Internal Server Error", "", "{}".into()),
+            ("500 Internal Server Error", "", "{}".into()),
+            ("500 Internal Server Error", "", "{}".into()),
+            (
+                "200 OK",
+                "ETag: \"77\"\r\n",
+                r#"{"uuid":"p-1","title":"V","numberOfTracks":1,"numberOfVideos":1}"#.into(),
+            ),
+            ("500 Internal Server Error", "", "{}".into()),
+            // v2 fallback reads items and sends PATCH with positionBefore.
+            ("200 OK", "", v2_doc.clone()),
+            ("200 OK", "", "{}".into()),
+            // Second reorder: playlist is marked broken, so skips v1 completely and moves to end.
+            ("200 OK", "", v2_doc),
+            ("200 OK", "", "{}".into()),
+        ])
+        .await;
+        let client = mock_client(&base);
+        client.reorder_playlist("p-1", 1, 0, None).await.unwrap();
+        client.reorder_playlist("p-1", 0, 2, None).await.unwrap();
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 10);
+        let first_patch = &reqs[7];
+        assert!(
+            first_patch.starts_with("PATCH /playlists/p-1/relationships/items"),
+            "{first_patch}"
+        );
+        let body1: Value =
+            serde_json::from_str(first_patch.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body1["data"][0]["id"], "441699021");
+        assert_eq!(body1["data"][0]["type"], "videos");
+        assert_eq!(body1["data"][0]["meta"]["itemId"], "item-b");
+        assert_eq!(body1["meta"]["positionBefore"], "item-a");
+
+        assert!(
+            reqs[8].starts_with("GET /playlists/p-1/relationships/items"),
+            "{}",
+            reqs[8]
+        );
+        let second_patch = &reqs[9];
+        assert!(
+            second_patch.starts_with("PATCH /playlists/p-1/relationships/items"),
+            "{second_patch}"
+        );
+        let body2: Value =
+            serde_json::from_str(second_patch.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body2["data"][0]["id"], "5");
+        assert_eq!(body2["data"][0]["type"], "tracks");
+        assert_eq!(body2["data"][0]["meta"]["itemId"], "item-a");
+        assert!(body2.get("meta").is_none());
+    }
+
+    #[tokio::test]
+    async fn profile_propagates_rate_limit_and_paginates_public_playlists() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let page1_items: Vec<Value> = (0..50)
+            .map(|i| serde_json::json!({"uuid": format!("pl-{i}"), "title": format!("List {i}")}))
+            .collect();
+        let page1 = serde_json::json!({ "items": page1_items, "cursor": "next-page" }).to_string();
+        let page2 = serde_json::json!({
+            "items": [
+                {"uuid": "pl-50", "title": "List 50"},
+                {"uuid": "pl-51", "title": "List 51"}
+            ]
+        })
+        .to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let page1 = page1.clone();
+                let page2 = page2.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let (status, extra, body): (&str, &str, String) =
+                        if line.starts_with("GET /profiles/99") {
+                            ("429 Too Many Requests", "Retry-After: 0\r\n", "{}".into())
+                        } else if line.starts_with("GET /user-playlists/99/public") {
+                            ("200 OK", "", r#"{"items":[]}"#.into())
+                        } else if line.starts_with("GET /profiles/42") {
+                            ("200 OK", "", r#"{"name":"Alice"}"#.into())
+                        } else if line.starts_with("GET /user-playlists/42/public") {
+                            if line.contains("cursor=next-page") {
+                                ("200 OK", "", page2)
+                            } else {
+                                ("200 OK", "", page1)
+                            }
+                        } else if line.starts_with("GET /profiles/43") {
+                            ("404 Not Found", "", "{}".into())
+                        } else if line.starts_with("GET /user-playlists/43/public") {
+                            (
+                                "200 OK",
+                                "",
+                                r#"{"items":[{"uuid":"only-1","title":"Only"}]}"#.into(),
+                            )
+                        } else {
+                            ("404 Not Found", "", "{}".into())
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let client = mock_client(&base);
+        let rate_limited = client.profile("99").await.unwrap_err();
+        assert!(
+            matches!(rate_limited, ApiError::RateLimited),
+            "expected RateLimited, got {rate_limited:?}"
+        );
+
+        let paged = client.profile("42").await.unwrap();
+        assert_eq!(paged.name, "Alice");
+        assert_eq!(paged.playlists.len(), 52);
+        assert_eq!(paged.playlists[0].id, "pl-0");
+        assert_eq!(paged.playlists[51].id, "pl-51");
+
+        let missing_profile = client.profile("43").await.unwrap();
+        assert_eq!(missing_profile.playlists.len(), 1);
+        assert_eq!(missing_profile.playlists[0].id, "only-1");
+    }
+
+    #[tokio::test]
+    async fn search_page_forwards_offset_to_v2_and_v1_requests() {
+        let (base, seen) = mock_server(vec![
+            (
+                "200 OK",
+                "",
+                r#"{"tracks":{"limit":50,"offset":50,"totalNumberOfItems":60,"items":[{"id":7,"title":"Page Two","duration":180}]}}"#
+                    .into(),
+            ),
+            (
+                "200 OK",
+                "",
+                r#"{"videos":{"limit":25,"offset":25,"totalNumberOfItems":30,"items":[{"id":9,"title":"Video Page Two","duration":200}]}}"#
+                    .into(),
+            ),
+        ])
+        .await;
+        let client = mock_client(&base);
+
+        let v2 = client
+            .search_page(
+                "daft",
+                &["track", "artist", "album", "playlist", "video"],
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v2.tracks.unwrap().items.len(), 1);
+
+        let v1 = client.search_page("daft", &["video"], 25).await.unwrap();
+        assert_eq!(v1.videos.unwrap().items.len(), 1);
+
+        let reqs = seen.lock().unwrap();
+        assert!(reqs[0].contains("offset=50"), "{}", reqs[0]);
+        assert!(reqs[1].contains("offset=25"), "{}", reqs[1]);
     }
 }

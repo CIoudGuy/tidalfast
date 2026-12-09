@@ -3,14 +3,19 @@
 //! and dispatches, [`LunaEvent`] -> action for `redux.intercept(...)`, and
 //! the `redux.store.getState()` slices built from a [`PlaybackSnapshot`].
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
 use super::host::{
     HostCommand, LunaEvent, NotifyLevel, PlaybackSnapshot, PluginTrack, QueueSource, RepeatMode,
 };
+
+/// Internal `PlaybackSnapshot::track_lists` key carrying favourite video ids
+/// into `favorites.videos` without leaking into `content.trackLists`.
+pub const FAVORITE_VIDEOS_LIST_KEY: &str = "__tidalfast_favorite_videos";
 
 /// Every action type Tidalfast itself dispatches (from [`LunaEvent`]s and
 /// context menus). Plugins intercepting anything else wait for an action
@@ -19,6 +24,7 @@ pub const EMITTED_ACTIONS: &[&str] = &[
     "playbackControls/MEDIA_PRODUCT_TRANSITION",
     "player/PRELOAD_ITEM",
     "playbackControls/SET_PLAYBACK_STATE",
+    "playbackControls/ENDED",
     "playbackControls/SEEK",
     "playbackControls/TIME_UPDATE",
     "playbackControls/SET_VOLUME",
@@ -195,7 +201,13 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
         "playbackControls/DECREASE_VOLUME" => one(C::SetVolume(
             (snap.volume - num(payload).unwrap_or(10.0)).clamp(0.0, 100.0),
         )),
-        "playbackControls/SET_MUTE" => one(C::SetMuted(payload.as_bool().unwrap_or(true))),
+        "playbackControls/SET_MUTE" => one(C::SetMuted(
+            payload
+                .as_bool()
+                .or_else(|| payload.get("mute").and_then(Value::as_bool))
+                .or_else(|| payload.get("muted").and_then(Value::as_bool))
+                .unwrap_or(true),
+        )),
         "playbackControls/TOGGLE_MUTE" => one(C::SetMuted(!snap.muted)),
         "playQueue/ENABLE_SHUFFLE_MODE" | "playQueue/ENABLE_SHUFFLE_MODE_AND_SHUFFLE_ITEMS" => {
             one(C::SetShuffle(true))
@@ -266,8 +278,18 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
             place(payload, list.to_vec(), index("fromIndex").unwrap_or(0))
         }
         "playQueue/ADD_NEXT" => one(C::PlayNext(ids(&payload["mediaItemIds"]))),
-        "playQueue/ADD_LAST" | "playQueue/ADD_MEDIA_ITEMS_TO_QUEUE" => {
-            one(C::AddToQueue(ids(&payload["mediaItemIds"])))
+        "playQueue/ADD_LAST" => one(C::AddToQueue(ids(&payload["mediaItemIds"]))),
+        "playQueue/ADD_MEDIA_ITEMS_TO_QUEUE" => {
+            let list = ids(&payload["mediaItemIds"]);
+            if payload.get("position").and_then(Value::as_str).is_some() {
+                place(payload, list, index("fromIndex").unwrap_or(0))
+            } else if list.is_empty() {
+                Ignored
+            } else {
+                let mut cmds = vec![C::AddToQueue(list)];
+                cmds.extend(shuffle_flag(payload));
+                Commands(cmds)
+            }
         }
         "playQueue/ADD_AT_INDEX" => one(C::AddAt {
             ids: ids(&payload["mediaItemIds"]),
@@ -478,6 +500,10 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
                 "album" => snap.favorite_albums.iter().any(|f| f == id),
                 "artist" => snap.favorite_artists.iter().any(|f| f == id),
                 "playlist" => snap.favorite_playlists.iter().any(|f| f == id),
+                "video" => snap
+                    .track_lists
+                    .get(FAVORITE_VIDEOS_LIST_KEY)
+                    .is_some_and(|v| v.iter().any(|f| f == id)),
                 _ => false,
             };
             let add = payload["forceFavorite"].as_bool() == Some(true)
@@ -899,13 +925,69 @@ fn quality_or_default(snap: &PlaybackSnapshot) -> &str {
     snap.audio_quality.as_deref().unwrap_or("LOSSLESS")
 }
 
-/// `playbackControls.playbackContext` for the current track.
-pub fn playback_context(snap: &PlaybackSnapshot, id: Option<&str>) -> Value {
+/// Monotonic session counter so Repeat One / replays get fresh `playbackSessionId`
+/// values while repeated `getState()` reads for the active track stay stable.
+static PLAYBACK_SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+static PLAYBACK_SESSIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn playback_sessions() -> &'static Mutex<HashMap<String, u64>> {
+    PLAYBACK_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_playback_session_id(id: &str) -> String {
+    let seq = PLAYBACK_SESSION_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut map = playback_sessions()
+        .lock()
+        .unwrap_or_else(|l| l.into_inner());
+    if map.len() >= 64 && !map.contains_key(id) {
+        map.clear();
+    }
+    map.insert(id.to_string(), seq);
+    format!("tidalfast-{id}-{seq}")
+}
+
+fn current_playback_session_id(id: &str) -> String {
+    let mut map = playback_sessions()
+        .lock()
+        .unwrap_or_else(|l| l.into_inner());
+    let seq = if let Some(&seq) = map.get(id) {
+        seq
+    } else {
+        let seq = PLAYBACK_SESSION_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(id.to_string(), seq);
+        seq
+    };
+    format!("tidalfast-{id}-{seq}")
+}
+
+fn product_type_for(snap: &PlaybackSnapshot, id: Option<&str>) -> &'static str {
+    let entry = snap
+        .current_index
+        .and_then(|i| snap.queue.get(i))
+        .filter(|e| id.is_none() || Some(e.id.as_str()) == id)
+        .or_else(|| id.and_then(|wanted| snap.queue.iter().find(|e| e.id == wanted)));
+    if entry.is_some_and(|e| e.kind.eq_ignore_ascii_case("video")) {
+        "video"
+    } else {
+        "track"
+    }
+}
+
+fn playback_context_with_session(
+    snap: &PlaybackSnapshot,
+    id: Option<&str>,
+    session_id: Option<String>,
+) -> Value {
     let id = id.map(str::to_string).or_else(|| {
         snap.current_index
             .and_then(|i| snap.queue.get(i))
             .map(|e| e.id.clone())
     });
+    let product_type = product_type_for(snap, id.as_deref());
+    let session = session_id.or_else(|| id.as_deref().map(current_playback_session_id));
     json!({
         "actualProductId": id,
         "actualAudioMode": "STEREO",
@@ -913,14 +995,19 @@ pub fn playback_context(snap: &PlaybackSnapshot, id: Option<&str>) -> Value {
         "actualAssetPresentation": "FULL",
         "actualDuration": snap.duration,
         "actualStreamType": null,
-        "actualVideoQuality": null,
+        "actualVideoQuality": if product_type == "video" { json!("HIGH") } else { Value::Null },
         "assetPosition": snap.position,
         "bitDepth": snap.bit_depth,
         "sampleRate": snap.sample_rate,
         "codec": snap.codec,
         "bitrate": snap.bitrate,
-        "playbackSessionId": id.as_deref().map(|i| format!("tidalfast-{i}")),
+        "playbackSessionId": session,
     })
+}
+
+/// `playbackControls.playbackContext` for the current track.
+pub fn playback_context(snap: &PlaybackSnapshot, id: Option<&str>) -> Value {
+    playback_context_with_session(snap, id, None)
 }
 
 fn source_type(snap: &PlaybackSnapshot) -> String {
@@ -977,8 +1064,8 @@ struct SongsPart(
     Arc<BTreeMap<String, Value>>,
     Option<(String, String, Value)>,
 );
-/// Favourite tracks, albums, artists and playlists.
-struct FavoritesPart([Arc<Vec<String>>; 3], Vec<String>);
+/// Favourite tracks, albums, artists, playlists, and videos.
+struct FavoritesPart([Arc<Vec<String>>; 3], Vec<String>, Option<Arc<Vec<String>>>);
 /// The loaded lists' ids by name.
 struct ListsPart(BTreeMap<String, Arc<Vec<String>>>);
 
@@ -1009,8 +1096,15 @@ impl StateParts {
                 Arc::clone(&snap.favorite_artists),
             ],
             snap.favorite_playlists.clone(),
+            snap.track_lists.get(FAVORITE_VIDEOS_LIST_KEY).cloned(),
         );
-        let lists = ListsPart(snap.track_lists.clone());
+        let lists = ListsPart(
+            snap.track_lists
+                .iter()
+                .filter(|(k, _)| k.as_str() != FAVORITE_VIDEOS_LIST_KEY)
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect(),
+        );
         [
             tag(&mut self.next, &mut self.queue, queue, |a, b| {
                 Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1
@@ -1019,7 +1113,12 @@ impl StateParts {
                 Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1
             }),
             tag(&mut self.next, &mut self.favorites, favorites, |a, b| {
-                a.0.iter().zip(&b.0).all(|(x, y)| Arc::ptr_eq(x, y)) && a.1 == b.1
+                let same_videos = match (&a.2, &b.2) {
+                    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                    (None, None) => true,
+                    _ => false,
+                };
+                a.0.iter().zip(&b.0).all(|(x, y)| Arc::ptr_eq(x, y)) && a.1 == b.1 && same_videos
             }),
             tag(&mut self.next, &mut self.lists, lists, |a, b| {
                 a.0.len() == b.0.len()
@@ -1085,15 +1184,17 @@ fn redux_state_with(snap: &PlaybackSnapshot, include: impl Fn(Part) -> bool) -> 
             media_items.insert(id, json!({ "item": item, "type": kind }));
         }
         for (id, item) in snap.known_items.iter() {
+            let kind = product_type_for(snap, Some(id));
             media_items
                 .entry(id.clone())
-                .or_insert_with(|| json!({ "item": item, "type": "track" }));
+                .or_insert_with(|| json!({ "item": item, "type": kind }));
         }
         media_items
     });
     let track_lists = include(Part::Lists).then(|| {
         snap.track_lists
             .iter()
+            .filter(|(name, _)| name.as_str() != FAVORITE_VIDEOS_LIST_KEY)
             .map(|(name, list)| {
                 let items: Vec<Value> = list.iter().map(|s| id_value(s)).collect();
                 (
@@ -1121,7 +1222,7 @@ fn redux_state_with(snap: &PlaybackSnapshot, include: impl Fn(Part) -> bool) -> 
             "startAt": 0,
             "mediaProduct": {
                 "productId": current_id,
-                "productType": "track",
+                "productType": product_type_for(snap, current_id.as_deref()),
                 "referenceId": src.id,
                 "sourceId": src.id,
                 "sourceType": src.kind,
@@ -1175,7 +1276,11 @@ fn redux_state_with(snap: &PlaybackSnapshot, include: impl Fn(Part) -> bool) -> 
             "playlists": snap.favorite_playlists,
             "mixes": [],
             "users": [],
-            "videos": [],
+            "videos": snap
+                .track_lists
+                .get(FAVORITE_VIDEOS_LIST_KEY)
+                .map(|v| v.iter().map(|s| id_value(s)).collect::<Vec<_>>())
+                .unwrap_or_default(),
         })
     });
     // The parts left out are absent (not `null`): the reader keeps its own.
@@ -1208,17 +1313,19 @@ pub fn event_action(event: &LunaEvent, snap: &PlaybackSnapshot) -> Option<(Strin
     Some(match event {
         LunaEvent::TrackChanged { id } => {
             let src = snap.source.clone().unwrap_or_default();
+            let product_type = product_type_for(snap, Some(id));
+            let session_id = next_playback_session_id(id);
             (
                 s("playbackControls/MEDIA_PRODUCT_TRANSITION"),
                 json!({
-                    "mediaProduct": { "productId": id, "productType": "track", "referenceId": src.id, "sourceId": src.id, "sourceType": src.kind },
-                    "playbackContext": playback_context(snap, Some(id)),
+                    "mediaProduct": { "productId": id, "productType": product_type, "referenceId": src.id, "sourceId": src.id, "sourceType": src.kind },
+                    "playbackContext": playback_context_with_session(snap, Some(id), Some(session_id)),
                 }),
             )
         }
         LunaEvent::Preload { id } => (
             s("player/PRELOAD_ITEM"),
-            json!({ "productId": id, "productType": "track" }),
+            json!({ "productId": id, "productType": product_type_for(snap, Some(id)) }),
         ),
         LunaEvent::PlaybackState(st) => (
             s("playbackControls/SET_PLAYBACK_STATE"),
@@ -1247,4 +1354,140 @@ pub fn event_action(event: &LunaEvent, snap: &PlaybackSnapshot) -> Option<(Strin
         LunaEvent::OpenUrl(_) => return None,
         LunaEvent::Action { kind, payload } => (kind.clone(), payload.clone()),
     })
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::luna::host::QueueEntry;
+
+    #[test]
+    fn add_media_items_to_queue_honors_position_and_defaults_to_last() {
+        let snap = PlaybackSnapshot::default();
+        assert_eq!(
+            action_outcome(
+                "playQueue/ADD_MEDIA_ITEMS_TO_QUEUE",
+                &json!({ "mediaItemIds": ["10", "20"], "position": "next" }),
+                &snap
+            ),
+            ActionOutcome::Commands(vec![HostCommand::PlayNext(vec!["10".into(), "20".into()])])
+        );
+        assert_eq!(
+            action_outcome(
+                "playQueue/ADD_MEDIA_ITEMS_TO_QUEUE",
+                &json!({ "mediaItemIds": ["10", "20"], "position": "now", "fromIndex": 1 }),
+                &snap
+            ),
+            ActionOutcome::Commands(vec![HostCommand::PlayNowFrom {
+                ids: vec!["10".into(), "20".into()],
+                index: 1,
+            }])
+        );
+        assert_eq!(
+            action_outcome(
+                "playQueue/ADD_MEDIA_ITEMS_TO_QUEUE",
+                &json!({ "mediaItemIds": ["10"] }),
+                &snap
+            ),
+            ActionOutcome::Commands(vec![HostCommand::AddToQueue(vec!["10".into()])])
+        );
+    }
+
+    #[test]
+    fn set_mute_accepts_bool_or_object_fields() {
+        let snap = PlaybackSnapshot::default();
+        assert_eq!(
+            action_outcome("playbackControls/SET_MUTE", &json!(false), &snap),
+            ActionOutcome::Commands(vec![HostCommand::SetMuted(false)])
+        );
+        assert_eq!(
+            action_outcome(
+                "playbackControls/SET_MUTE",
+                &json!({ "mute": false }),
+                &snap
+            ),
+            ActionOutcome::Commands(vec![HostCommand::SetMuted(false)])
+        );
+        assert_eq!(
+            action_outcome(
+                "playbackControls/SET_MUTE",
+                &json!({ "muted": true }),
+                &snap
+            ),
+            ActionOutcome::Commands(vec![HostCommand::SetMuted(true)])
+        );
+    }
+
+    #[test]
+    fn video_product_type_and_favorite_videos_are_exposed_cleanly() {
+        let mut snap = PlaybackSnapshot {
+            queue: Arc::new(vec![QueueEntry {
+                uid: "555:0".into(),
+                id: "555".into(),
+                kind: "video".into(),
+            }]),
+            current_index: Some(0),
+            ..Default::default()
+        };
+        snap.track_lists.insert(
+            FAVORITE_VIDEOS_LIST_KEY.into(),
+            Arc::new(vec!["555".into(), "777".into()]),
+        );
+        let state = redux_state(&snap);
+        assert_eq!(
+            state["playbackControls"]["mediaProduct"]["productType"],
+            "video"
+        );
+        assert_eq!(
+            state["playbackControls"]["playbackContext"]["actualVideoQuality"],
+            "HIGH"
+        );
+        assert_eq!(state["favorites"]["videos"], json!([555, 777]));
+        assert!(
+            state["content"]["trackLists"]
+                .as_object()
+                .is_some_and(|m| !m.contains_key(FAVORITE_VIDEOS_LIST_KEY)),
+            "internal favorite videos key must not leak into content.trackLists"
+        );
+        let (_, payload) =
+            event_action(&LunaEvent::TrackChanged { id: "555".into() }, &snap).unwrap();
+        assert_eq!(payload["mediaProduct"]["productType"], "video");
+        let (_, preload) = event_action(&LunaEvent::Preload { id: "555".into() }, &snap).unwrap();
+        assert_eq!(preload["productType"], "video");
+    }
+
+    #[test]
+    fn playback_session_id_increments_on_replay_and_stays_stable_within_session() {
+        let snap = PlaybackSnapshot {
+            queue: Arc::new(vec![QueueEntry {
+                uid: "9001:0".into(),
+                id: "9001".into(),
+                kind: "track".into(),
+            }]),
+            current_index: Some(0),
+            ..Default::default()
+        };
+        let (_, first_ev) =
+            event_action(&LunaEvent::TrackChanged { id: "9001".into() }, &snap).unwrap();
+        let s1 = first_ev["playbackContext"]["playbackSessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let read1 = redux_state(&snap)["playbackControls"]["playbackContext"]["playbackSessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(s1, read1, "getState must keep the active session id");
+        let (_, replay_ev) =
+            event_action(&LunaEvent::TrackChanged { id: "9001".into() }, &snap).unwrap();
+        let s2 = replay_ev["playbackContext"]["playbackSessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(
+            s1, s2,
+            "Repeat One / replay must get a fresh playbackSessionId"
+        );
+        assert!(EMITTED_ACTIONS.contains(&"playbackControls/ENDED"));
+    }
 }

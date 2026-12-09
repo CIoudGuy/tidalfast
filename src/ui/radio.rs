@@ -198,6 +198,7 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
         None => (gettext(locale, "Mix").into_owned(), None, Vec::new(), None),
     };
     let generation = page.generation;
+    let revision = page.tracks.revision;
     let songs = page.tracks.items.clone();
     let loading = page.tracks.loading || !page.tracks.loaded_once;
     let error = page.tracks.error.clone().or_else(|| match &page.mix {
@@ -227,14 +228,14 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
         },
     );
     let names = app.user_names_revision;
-    let items = match table_items_hit(app, &key, generation, generation, names) {
+    let items = match table_items_hit(app, &key, generation, revision, names) {
         Some(items) => items,
         None => {
             let rows = songs
                 .iter()
                 .map(|track| (PlayableItem::Track(track.clone()), None, None))
                 .collect();
-            remember_table_items(app, key.clone(), generation, generation, names, rows)
+            remember_table_items(app, key.clone(), generation, revision, names, rows)
         }
     };
     let saved = app.is_saved(&uri).unwrap_or(false);
@@ -291,7 +292,7 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
             error: error.as_deref(),
             can_load_more,
             filter: "",
-            items_revision: generation,
+            items_revision: revision,
             volumes: &[],
         },
     );
@@ -426,5 +427,75 @@ mod tests {
             .as_deref(),
             Some("With A, B, C and more")
         );
+    }
+
+    #[test]
+    fn mix_page_updates_cached_rows_when_tracks_arrive() {
+        let root = crate::paths::unique_test_dir("mix-table-cache");
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        let id = "daily-discovery";
+        let page_key = crate::model::Page::Mix(id.to_string());
+        app.mix_pages.insert(id.to_string(), Default::default());
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        // Frame 1: tracks not loaded yet (generation 0, revision 0).
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            super::mix(&mut app, ui, id);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            super::table_items_hit(&app, &page_key, 0, 0, app.user_names_revision)
+                .map(|rows| rows.len()),
+            Some(0)
+        );
+
+        // Tracks arrive on the same generation (0), bumping tracks.revision to 1.
+        let track = Track {
+            id: Some("101".into()),
+            uri: "tidal:track:101".into(),
+            name: "Daybreak".into(),
+            duration_ms: 180_000,
+            ..by(&["Nujabes"])
+        };
+        app.mix_pages
+            .get_mut(id)
+            .unwrap()
+            .tracks
+            .restore_cached(vec![track], 1, None);
+        let revision = app.mix_pages[id].tracks.revision;
+        assert_eq!(app.mix_pages[id].generation, 0);
+        assert!(revision > 0);
+
+        // Frame 2: cache must miss the stale revision-0 entry and populate the loaded track.
+        let mut out = ctx.run_ui(input, |ui| {
+            super::mix(&mut app, ui, id);
+        });
+        out.textures_delta.clear();
+        let cached = super::table_items_hit(&app, &page_key, 0, revision, app.user_names_revision)
+            .expect("updated mix cache entry");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].0.uri(), "tidal:track:101");
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

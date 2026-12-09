@@ -3235,10 +3235,11 @@
 	// with TIDAL builds and between modules of one name; the anchors carry
 	// hashes of their own (TIDAL's exact one only where themes pin one
 	// module to one hash). A theme naming a module by a full hashed class
-	// (`._dataContainer_5bb6028`, `[class="_wrapper_512d5f4"]`) matches
+	// (`._dataContainer_5bb6028`, `[class*="_wrapper_512d5f4"]`) matches
 	// that module's anchor whatever the hash, unless the name is too
-	// generic to say which module it is or the anchor carries TIDAL's
-	// exact hash (then that one must match).
+	// generic to say which module it is, the anchor carries TIDAL's exact
+	// current-build hash on an exact `[class="..."]` selector (then that
+	// exact class must match), or the hash is of an older build.
 	const MODULE_RE = /^_([A-Za-z][A-Za-z0-9]*)_[0-9a-f]{7}$/;
 	const GENERIC_MODULES = new Set(["container", "wrapper", "header", "title", "button", "icon", "link", "item", "items", "text", "content", "inner", "root", "list", "row", "image", "label", "cell", "column", "section", "body", "footer", "grid", "info", "name", "subtitle", "description", "actions", "active", "selected", "visible", "hidden", "small", "large", "primary", "secondary", "default", "base", "outer", "main", "img", "overlay", "background", "gradient"]);
 	const literalModules = new Set(g.__lunaModuleLiterals ?? []);
@@ -3436,12 +3437,42 @@
 		for (const k of e._attrs.keys()) if (k.toLowerCase() === name) return e._attrs.get(k);
 		return null;
 	};
+	// Known current-build TIDAL module tokens on `e` (cached on `elClasses(e)`):
+	// on exact `[class="..."]` attribute selectors, every current-build TIDAL
+	// module class carried by `e` must appear literally in the selector value,
+	// preventing cross-module or unknown-hash false matches (e.g.
+	// `[class="_detailContainer_32ed9f5"]` against `_detailContainer_5b36b6c`)
+	// while still allowing fuzzy matching on synthetic/stand-in classes.
+	const elNowTokens = (e) => {
+		const cc = elClasses(e);
+		if (!cc.nowTokens) {
+			let now = null;
+			for (const k of elClassList(e)) {
+				const m = MODULE_RE.exec(k);
+				if (m && tidalBuildOf(m[1], k.slice(-7)) === "now") (now ??= []).push(k);
+			}
+			cc.nowTokens = now ?? NO_EXACT;
+		}
+		return cc.nowTokens;
+	};
 	const attrTest = (e, t) => {
 		let a = attrVal(e, t.name);
 		if (a === null || a === undefined) return false;
 		if (t.op === null) return true;
 		let v = t.val;
 		if (t.name === "class" && t.op !== "|=" && t.op !== "$=" && (t.hashed ??= /_[0-9a-f]{7}/.test(v))) {
+			if (t.op === "=") {
+				const nowTokens = elNowTokens(e);
+				if (nowTokens.length) {
+					const vTokens = (t.tokens ??= String(v).split(/\s+/).filter(Boolean));
+					if (t.ci) {
+						const vLow = (t.tokensLow ??= vTokens.map((x) => x.toLowerCase()));
+						if (nowTokens.some((k) => !vLow.includes(k.toLowerCase()))) return false;
+					} else if (nowTokens.some((k) => !vTokens.includes(k))) {
+						return false;
+					}
+				}
+			}
 			a = elClasses(e).str;
 			const exact = (t.exact ??= exactOf(String(v).split(/\s+/).filter(Boolean)));
 			v = t.cval ??= canonClasses(v) + (/\s$/.test(v) ? " " : "");

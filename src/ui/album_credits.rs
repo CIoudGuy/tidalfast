@@ -92,9 +92,12 @@ fn contents(
                 true,
             );
             ui.data_mut(|data| data.insert_temp(collection::credits_page_id(), true));
-            if loaded && app.network_reachable {
+            let offline_view = (!app.network_reachable)
+                .then(|| collection::offline_kept_track_uris(app, &album.uri, &page.tracks.items))
+                .flatten();
+            if loaded && (app.network_reachable || offline_view.is_some()) {
                 let saved = app.is_saved(&album.uri).unwrap_or(false);
-                let actions = collection::album_actions(app.locale, album, saved, None);
+                let actions = collection::album_actions(app.locale, album, saved, offline_view);
                 collection::actions_row(app, ui, actions, None);
             } else {
                 collection::album_loading_actions(app, ui, album);
@@ -557,6 +560,10 @@ fn credits_tab(app: &mut App, ui: &mut egui::Ui, id: &str, credits: &Loadable<Ar
             return;
         }
         Loadable::Loading | Loadable::NotLoaded => {
+            if !app.network_reachable {
+                super::downloads::offline_blank(app, ui);
+                return;
+            }
             ui.add_space(24.0);
             theme::spinner(ui, 32.0, palette.text);
             return;
@@ -856,6 +863,10 @@ fn info_tab(app: &mut App, ui: &mut egui::Ui, id: &str, page: &AlbumPage) {
             return;
         }
         Loadable::Loading | Loadable::NotLoaded if review.is_none() => {
+            if !app.network_reachable {
+                super::downloads::offline_blank(app, ui);
+                return;
+            }
             ui.add_space(24.0);
             theme::spinner(ui, 32.0, palette.text);
             return;

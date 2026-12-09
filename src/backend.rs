@@ -2582,6 +2582,9 @@ impl Worker {
         self.plays.finish_listen();
         self.plays.set_account(None);
         self.cancel_search();
+        for (_, job) in self.offline_jobs.drain() {
+            job.cancel();
+        }
         self.signed_in = false;
         self.unverified = None;
         self.resume = None;
@@ -2935,37 +2938,17 @@ impl Worker {
                 percent,
                 flag,
                 repeat,
-            } => {
-                let state = self
-                    .local
-                    .lock()
-                    .unwrap_or_else(|lock| lock.into_inner())
-                    .clone();
-                let playing = state.will_play();
-                let result = match action {
-                    RemoteAction::Play => match play {
-                        Some(play) => send(PlayerCommand::Load(load_spec(play, None))),
-                        None if !playing => send(PlayerCommand::Toggle),
-                        None => Ok(()),
-                    },
-                    RemoteAction::Pause if playing => send(PlayerCommand::Toggle),
-                    RemoteAction::Pause => Ok(()),
-                    RemoteAction::Next => send(PlayerCommand::Next),
-                    RemoteAction::Previous => send(PlayerCommand::Previous),
-                    RemoteAction::Seek => send(PlayerCommand::Seek(*position_ms)),
-                    RemoteAction::Volume => send(PlayerCommand::Volume(
-                        (u32::from((*percent).min(100)) * 65_535 / 100) as u16,
-                    )),
-                    RemoteAction::Shuffle => send(PlayerCommand::Shuffle(*flag)),
-                    RemoteAction::Repeat => {
-                        send(PlayerCommand::Repeat(RepeatMode::from_api(repeat)))
-                    }
-                };
-                ApiResponse::Remote {
-                    action: *action,
-                    result,
-                }
-            }
+            } => ApiResponse::Remote {
+                action: *action,
+                result: send(remote_player_command(
+                    *action,
+                    play.as_ref(),
+                    *position_ms,
+                    *percent,
+                    *flag,
+                    repeat,
+                )),
+            },
             ApiRequest::ShufflePlay { play } => ApiResponse::Remote {
                 action: RemoteAction::Play,
                 result: send(PlayerCommand::Load(load_spec(play, Some(true)))),
@@ -3219,10 +3202,12 @@ impl Worker {
         let generation = *self.session.borrow();
         tokio::spawn(async move {
             let send = move |commands: &mpsc::UnboundedSender<Command>, response| {
+                let response = ApiResponse::Upload(response);
+                let expired = response_expired(&response);
                 let _ = commands.send(Command::ApiFinished {
                     generation,
-                    response: Box::new(ApiResponse::Upload(response)),
-                    expired: false,
+                    response: Box::new(response),
+                    expired,
                 });
             };
             let client = match api.tidal_ready().await {
@@ -3485,6 +3470,31 @@ pub fn load_spec(request: &PlayRequest, shuffle: Option<bool>) -> LoadSpec {
     }
 }
 
+fn remote_player_command(
+    action: RemoteAction,
+    play: Option<&PlayRequest>,
+    position_ms: u32,
+    percent: u8,
+    flag: bool,
+    repeat: &str,
+) -> PlayerCommand {
+    match action {
+        RemoteAction::Play => match play {
+            Some(play) => PlayerCommand::Load(load_spec(play, None)),
+            None => PlayerCommand::Play,
+        },
+        RemoteAction::Pause => PlayerCommand::Pause,
+        RemoteAction::Next => PlayerCommand::Next,
+        RemoteAction::Previous => PlayerCommand::Previous,
+        RemoteAction::Seek => PlayerCommand::Seek(position_ms),
+        RemoteAction::Volume => {
+            PlayerCommand::Volume((u32::from(percent.min(100)) * 65_535 / 100) as u16)
+        }
+        RemoteAction::Shuffle => PlayerCommand::Shuffle(flag),
+        RemoteAction::Repeat => PlayerCommand::Repeat(RepeatMode::from_api(repeat)),
+    }
+}
+
 /// The engine's track as the catalogue's.
 pub fn track_from_local(track: &LocalTrack) -> Track {
     let images = |url: &Option<String>, size: u32| {
@@ -3494,8 +3504,17 @@ pub fn track_from_local(track: &LocalTrack) -> Track {
             height: Some(size),
         })
     };
+    let album_uri = track.album_uri.clone().unwrap_or_default();
+    let album_id = track
+        .album_uri
+        .as_deref()
+        .and_then(crate::util::uri_id)
+        .unwrap_or_default()
+        .to_string();
     let album = Album {
+        id: album_id,
         name: track.album.clone(),
+        uri: album_uri,
         images: images(&track.art_url, 640)
             .into_iter()
             .chain(images(&track.art_small_url, 160))
@@ -3509,6 +3528,9 @@ pub fn track_from_local(track: &LocalTrack) -> Track {
         duration_ms: track.duration_ms,
         artists: track.artists.clone(),
         album: Some(album),
+        external_ids: crate::api::models::ExternalIds {
+            isrc: track.isrc.clone(),
+        },
         ..Track::default()
     }
 }
@@ -3554,15 +3576,100 @@ fn playback_state(state: &LocalState, context: Option<String>) -> Option<Playbac
 }
 
 fn response_expired(response: &ApiResponse) -> bool {
+    use crate::upload_jobs::UploadResponse;
+
     fn expired<T>(result: &ApiResult<T>) -> bool {
         matches!(result, Err(ApiError::SignInExpired { .. }))
     }
     match response {
         ApiResponse::Me(result) => expired(result),
-        ApiResponse::MyPlaylists { result, .. } => expired(result),
-        ApiResponse::SavedTracks { result, .. } => expired(result),
+        ApiResponse::Upload(upload) => match upload {
+            UploadResponse::List { result, .. } => expired(result),
+            UploadResponse::Artist(result) => expired(result),
+            UploadResponse::Tracks { result, .. } => expired(result),
+            UploadResponse::AlbumCreated { result, .. } => expired(result),
+            UploadResponse::Progress { .. } => false,
+            UploadResponse::FileDone { result, .. } => expired(result),
+            UploadResponse::Suggested { result, .. } => expired(result),
+            UploadResponse::Written { result, .. } => expired(result),
+        },
+        ApiResponse::PlaybackState { result, .. } => expired(result),
+        ApiResponse::Queue { result, .. } => expired(result),
+        ApiResponse::RecentlyPlayed { result, .. } => expired(result),
+        ApiResponse::TopTracks { result, .. } => expired(result),
+        ApiResponse::TopArtists { result, .. } => expired(result),
+        ApiResponse::Recommendations { result, .. } => expired(result),
         ApiResponse::Home { result, .. } => expired(result),
-        _ => false,
+        ApiResponse::HomeShelf { result, .. } => expired(result),
+        ApiResponse::FavoriteMixes { result, .. } => expired(result),
+        ApiResponse::FavoriteVideos { result, .. } => expired(result),
+        ApiResponse::Mix { result, .. } => expired(result),
+        ApiResponse::MixTracks { result, .. } => expired(result),
+        ApiResponse::ArtistTopList { result, .. } => expired(result),
+        ApiResponse::MyPlaylists { result, .. } => expired(result),
+        ApiResponse::Playlist { result, .. } => expired(result),
+        ApiResponse::PlaylistItems { result, .. } => expired(result),
+        ApiResponse::PlaylistSample { result, .. } => expired(result),
+        ApiResponse::PlaylistCreated(result) => expired(result),
+        ApiResponse::PlaylistUpdated { result, .. } => expired(result),
+        ApiResponse::ContextSongs { result, .. } => expired(result),
+        ApiResponse::ContextQueueSongs { result, .. } => expired(result),
+        ApiResponse::PlaylistFolders(result) => expired(result),
+        ApiResponse::FolderChanged { result } => expired(result),
+        ApiResponse::PlaylistDuplicatesChecked { result, .. } => expired(result),
+        ApiResponse::PlaylistItemsChanged { result, .. } => expired(result),
+        ApiResponse::PlaylistFollowChanged { result, .. } => expired(result),
+        ApiResponse::SavedTracks { result, .. } => expired(result),
+        ApiResponse::SavedAlbums { result, .. } => expired(result),
+        ApiResponse::FollowedArtists { result, .. } => expired(result),
+        ApiResponse::SavedChanged { result, .. } => expired(result),
+        ApiResponse::TrackBlocked { result, .. } => expired(result),
+        ApiResponse::BlockedArtists { result } => expired(result),
+        ApiResponse::BlockedContent { result } => expired(result),
+        ApiResponse::TrackUnblocked { result, .. } => expired(result),
+        ApiResponse::ArtistBlockSet { result, .. } => expired(result),
+        ApiResponse::SaveLater { result, .. } => expired(result),
+        ApiResponse::SaveLaterChanged { result, .. } => expired(result),
+        ApiResponse::SaveLaterDetail { result, .. } => expired(result),
+        ApiResponse::Purchases { result } => expired(result),
+        ApiResponse::Contains { result, .. } => expired(result),
+        ApiResponse::SearchStarted { .. } => false,
+        ApiResponse::Search { result, .. } => expired(result),
+        ApiResponse::Suggestions { result, .. } => expired(result),
+        ApiResponse::PlaySearch { result, .. } => expired(result),
+        ApiResponse::Artist { result, .. } => expired(result),
+        ApiResponse::ArtistTopTracks { result, .. } => expired(result),
+        ApiResponse::ArtistAlbums { result, .. } => expired(result),
+        ApiResponse::RelatedArtists { result, .. } => expired(result),
+        ApiResponse::ArtistVideos { result, .. } => expired(result),
+        ApiResponse::ArtistModules { result, .. } => expired(result),
+        ApiResponse::ArtistModuleAll { result, .. } => expired(result),
+        ApiResponse::ArtistBio { result, .. } => expired(result),
+        ApiResponse::AlbumReview { result, .. } => expired(result),
+        ApiResponse::AlbumCredits { result, .. } => expired(result),
+        ApiResponse::AlbumShelves { result, .. } => expired(result),
+        ApiResponse::PlaylistRecommendations { result, .. } => expired(result),
+        ApiResponse::ArtistFollowers { result, .. } => expired(result),
+        ApiResponse::Profile { result, .. } => expired(result),
+        ApiResponse::UserNames(result) => {
+            expired(result)
+                || result
+                    .as_ref()
+                    .is_ok_and(|answers| answers.iter().any(|(_, answer)| expired(answer)))
+        }
+        ApiResponse::Feed { result, .. } => expired(result),
+        ApiResponse::FeedUnseen { result, .. } => expired(result),
+        ApiResponse::FeedSeen { result, .. } => expired(result),
+        ApiResponse::HomeTab { result, .. } => expired(result),
+        ApiResponse::PagePath { result, .. } => expired(result),
+        ApiResponse::Album { result, .. } => expired(result),
+        ApiResponse::AlbumTracks { result, .. } => expired(result),
+        ApiResponse::AlbumQueueTracks { result, .. } => expired(result),
+        ApiResponse::Track { result, .. } => expired(result),
+        ApiResponse::Video { result, .. } => expired(result),
+        ApiResponse::Remote { result, .. } => expired(result),
+        ApiResponse::QueueAdded { result, .. } => expired(result),
+        ApiResponse::QueueBatchAdded { result, .. } => expired(result),
     }
 }
 
@@ -5035,5 +5142,263 @@ mod playlist_cache_tests {
             "discard the failed checkpoint"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod backend_regression_tests {
+    use super::*;
+    use crate::api::ApiSource;
+    use crate::tidal_engine::{Catalog, OfflineEvent, OfflineStore, Quality, StreamInfo};
+    use crate::upload_jobs::UploadResponse;
+
+    fn expired_err() -> ApiError {
+        ApiError::SignInExpired {
+            api_source: ApiSource::Shared,
+        }
+    }
+
+    #[test]
+    fn response_expired_detects_sign_in_expired_across_all_variants() {
+        assert!(response_expired(&ApiResponse::Playlist {
+            id: "p1".into(),
+            generation: 1,
+            result: Err(expired_err()),
+        }));
+        assert!(response_expired(&ApiResponse::Search {
+            query: "test".into(),
+            serial: 1,
+            result: Err(expired_err()),
+        }));
+        assert!(response_expired(&ApiResponse::Album {
+            id: "a1".into(),
+            result: Err(expired_err()),
+        }));
+        assert!(response_expired(&ApiResponse::Track {
+            id: "t1".into(),
+            result: Err(expired_err()),
+        }));
+        assert!(response_expired(&ApiResponse::Profile {
+            id: "u1".into(),
+            result: Err(expired_err()),
+        }));
+        assert!(response_expired(&ApiResponse::Upload(
+            UploadResponse::Tracks {
+                album_id: "a1".into(),
+                result: Err(expired_err()),
+            }
+        )));
+        assert!(response_expired(&ApiResponse::Upload(
+            UploadResponse::FileDone {
+                job: 1,
+                index: 0,
+                result: Err(expired_err()),
+            }
+        )));
+        assert!(response_expired(&ApiResponse::UserNames(Ok(vec![(
+            "42".into(),
+            Err(expired_err()),
+        )]))));
+
+        assert!(!response_expired(&ApiResponse::SearchStarted {
+            query: "test".into(),
+            serial: 1,
+        }));
+        assert!(!response_expired(&ApiResponse::Upload(
+            UploadResponse::Progress {
+                job: 1,
+                index: 0,
+                percent: 50,
+            }
+        )));
+        assert!(!response_expired(&ApiResponse::Album {
+            id: "a1".into(),
+            result: Err(ApiError::RateLimited),
+        }));
+        assert!(!response_expired(&ApiResponse::Track {
+            id: "t1".into(),
+            result: Ok(Track::default()),
+        }));
+    }
+
+    #[test]
+    fn track_from_local_preserves_album_id_uri_and_isrc() {
+        let local = LocalTrack {
+            uri: "tidal:track:12345".into(),
+            title: "Song".into(),
+            album: "Record".into(),
+            album_uri: Some("tidal:album:998877".into()),
+            isrc: Some("USRC17607839".into()),
+            duration_ms: 180_000,
+            ..LocalTrack::default()
+        };
+        let track = track_from_local(&local);
+        assert_eq!(track.id.as_deref(), Some("12345"));
+        let album = track.album.as_ref().expect("album");
+        assert_eq!(album.id, "998877");
+        assert_eq!(album.uri, "tidal:album:998877");
+        assert_eq!(track.external_ids.isrc.as_deref(), Some("USRC17607839"));
+
+        let no_album_uri = LocalTrack {
+            uri: "tidal:track:2".into(),
+            ..LocalTrack::default()
+        };
+        let track = track_from_local(&no_album_uri);
+        let album = track.album.as_ref().expect("album");
+        assert!(album.id.is_empty());
+        assert!(album.uri.is_empty());
+        assert_eq!(track.external_ids.isrc, None);
+    }
+
+    #[test]
+    fn remote_play_and_pause_map_to_idempotent_player_commands() {
+        assert_eq!(
+            remote_player_command(RemoteAction::Play, None, 0, 0, false, "off"),
+            PlayerCommand::Play
+        );
+        assert_eq!(
+            remote_player_command(RemoteAction::Pause, None, 0, 0, false, "off"),
+            PlayerCommand::Pause
+        );
+        let play_req = PlayRequest {
+            uris: vec!["tidal:track:7".into()],
+            ..PlayRequest::default()
+        };
+        assert_eq!(
+            remote_player_command(RemoteAction::Play, Some(&play_req), 0, 0, false, "off"),
+            PlayerCommand::Load(load_spec(&play_req, None))
+        );
+    }
+
+    struct BlockingCatalog {
+        started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Catalog for BlockingCatalog {
+        fn context_tracks(&self, _context_uri: &str) -> anyhow::Result<Vec<LocalTrack>> {
+            Ok(Vec::new())
+        }
+
+        fn tracks(&self, _uris: &[String]) -> anyhow::Result<Vec<LocalTrack>> {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = self.release.lock().unwrap().recv();
+            anyhow::bail!("cancelled in test")
+        }
+
+        fn stream(&self, _track_id: &str, _quality: Quality) -> anyhow::Result<StreamInfo> {
+            anyhow::bail!("no stream")
+        }
+
+        fn autoplay(&self, _seed_track_id: &str) -> anyhow::Result<Vec<LocalTrack>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn end_session_cancels_offline_jobs_and_local_queue_works_offline() {
+        let root = crate::paths::unique_test_dir("backend-session-offline-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let config = crate::app::engine_config(
+            &dirs,
+            &crate::settings::Settings::default(),
+            ProxyConfig::Off,
+            Arc::default(),
+        );
+        let store = Arc::new(OfflineStore::open(root.join("offline")));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let catalog: Arc<dyn Catalog> = Arc::new(BlockingCatalog {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let (offline_tx, offline_rx) = std::sync::mpsc::channel();
+        // Construct blocking reqwest client outside any Tokio runtime.
+        let blocking_http = reqwest::blocking::Client::new();
+        let job = store.download(
+            Arc::clone(&catalog),
+            blocking_http,
+            Quality::Lossless,
+            vec!["tidal:track:1".into(), "tidal:track:2".into()],
+            None,
+            move |event| {
+                let _ = offline_tx.send(event);
+            },
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("offline job started");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine =
+            Arc::new(Engine::new(config.clone(), catalog, Arc::new(|_| {})).expect("engine"));
+
+        runtime.block_on(async {
+            let gate = RuntimeGate::new(tokio::runtime::Handle::current());
+            let http = Http::unavailable("test offline".into());
+            let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+            let activity = Arc::new(NetActivity::default());
+            let (event_tx, _event_rx) = std::sync::mpsc::channel();
+            let (command_tx, _command_rx) = mpsc::unbounded_channel();
+            let mut worker = Worker::new(
+                gate,
+                dirs.clone(),
+                config,
+                http,
+                art,
+                activity,
+                event_tx,
+                command_tx,
+                Waker::default(),
+            );
+            worker.engine = Some(engine);
+            worker.network_reachable = false;
+            worker.offline_jobs.insert("tidal:track:1".into(), job);
+
+            // Local queue snapshot succeeds while network_reachable is false.
+            let queue_response = worker
+                .engine_request(&ApiRequest::Queue { seq: 7 })
+                .expect("queue handled locally");
+            match queue_response {
+                ApiResponse::Queue { seq, result } => {
+                    assert_eq!(seq, 7);
+                    assert!(result.is_ok(), "local queue should succeed offline");
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+
+            // Sign-out / end_session cancels and drains in-flight offline downloads.
+            worker.end_session();
+            assert!(worker.offline_jobs.is_empty());
+            worker.plays.shutdown().await;
+        });
+        drop(runtime);
+
+        let _ = release_tx.send(());
+        let mut cancelled = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match offline_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(OfflineEvent::Cancelled { uri }) => cancelled.push(uri),
+                Ok(OfflineEvent::Finished) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            cancelled,
+            vec!["tidal:track:1".to_string(), "tidal:track:2".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

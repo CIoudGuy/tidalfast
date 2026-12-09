@@ -207,6 +207,69 @@ impl TidalClient {
         state.entries.remove(id);
         Ok(())
     }
+
+    /// Moves the playlist entry at `range_start` to before `insert_before`
+    /// through the openapi v2 relationship (`PATCH /playlists/{id}/relationships/items`),
+    /// using the `itemId`s returned by a v2 read.
+    pub(super) async fn reorder_playlist_via_v2(
+        &self,
+        id: &str,
+        range_start: u32,
+        insert_before: u32,
+    ) -> Result<()> {
+        let entries = self.read_playlist_v2(id).await?;
+        let from = range_start as usize;
+        let to = insert_before as usize;
+        let Some(entry) = entries.get(from) else {
+            return Err(ApiError::Decode(
+                "playlist index out of range for reorder".into(),
+            ));
+        };
+        if from == to || from + 1 == to {
+            return Ok(());
+        }
+        let item_id = entry["itemId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::Decode("TIDAL gave no item id to reorder in the playlist".into())
+            })?;
+        let resource_id = text_id(&entry["item"]["id"]).ok_or_else(|| {
+            ApiError::Decode("TIDAL gave no resource id to reorder in the playlist".into())
+        })?;
+        let kind = match entry["type"].as_str() {
+            Some("video") => "videos",
+            _ => "tracks",
+        };
+        let moved = json!({
+            "id": resource_id,
+            "type": kind,
+            "meta": { "itemId": item_id },
+        });
+        let body = if to < entries.len() {
+            let before_id = entries[to]["itemId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::Decode(
+                        "TIDAL gave no target item id to reorder in the playlist".into(),
+                    )
+                })?;
+            json!({
+                "data": [moved],
+                "meta": { "positionBefore": before_id },
+            })
+        } else {
+            json!({ "data": [moved] })
+        };
+        let url = format!("{}/playlists/{id}/relationships/items", self.openapi_base);
+        self.send(Call::new(Method::PATCH, url).json_api(&body))
+            .await?;
+        let mut state = V2Playlists::lock(self);
+        state.broken.insert(id.to_string(), Instant::now());
+        state.entries.remove(id);
+        Ok(())
+    }
 }
 
 /// `{ limit, offset, totalNumberOfItems, items }` for the slice asked for.
@@ -261,6 +324,31 @@ pub(crate) fn entries_of(document: &Value) -> Vec<Value> {
             let item_id = link["meta"]["itemId"].clone();
             let entry_type = match kind {
                 "tracks" => {
+                    if let Some(attributes) = attributes {
+                        let tags = media_tags(attributes);
+                        if !tags.is_empty() {
+                            item["mediaMetadata"] = json!({ "tags": &tags });
+                        }
+                        if let Some(quality) = attributes["audioQuality"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| quality_from_tags(&tags))
+                        {
+                            item["audioQuality"] = Value::String(quality.to_string());
+                        }
+                        let streamable = attributes["availability"].as_array().map(|values| {
+                            values.iter().any(|value| value.as_str() == Some("STREAM"))
+                        });
+                        if let Some(allow) = attributes["allowStreaming"].as_bool().or(streamable) {
+                            item["allowStreaming"] = Value::Bool(allow);
+                        }
+                        if let Some(ready) = attributes["streamReady"].as_bool().or(streamable) {
+                            item["streamReady"] = Value::Bool(ready);
+                        }
+                        if let Some(isrc) = attributes["isrc"].as_str().filter(|s| !s.is_empty()) {
+                            item["isrc"] = Value::String(isrc.to_string());
+                        }
+                    }
                     if let Some(resource) = resource {
                         let artists = artists(resource);
                         item["artist"] = artists.first().cloned().unwrap_or(Value::Null);
@@ -298,4 +386,105 @@ pub(crate) fn entries_of(document: &Value) -> Vec<Value> {
             Some(json!({ "item": item, "type": entry_type, "created": created, "itemId": item_id }))
         })
         .collect()
+}
+
+fn media_tags(attributes: &Value) -> Vec<String> {
+    let source = attributes["mediaTags"]
+        .as_array()
+        .or_else(|| attributes["mediaMetadata"]["tags"].as_array());
+    source
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn quality_from_tags(tags: &[String]) -> Option<&'static str> {
+    if tags
+        .iter()
+        .any(|tag| tag == "HIRES_LOSSLESS" || tag == "HI_RES_LOSSLESS")
+    {
+        Some("HI_RES_LOSSLESS")
+    } else if tags.iter().any(|tag| tag == "LOSSLESS") {
+        Some("LOSSLESS")
+    } else if tags.iter().any(|tag| tag == "HIGH") {
+        Some("HIGH")
+    } else if tags.iter().any(|tag| tag == "LOW") {
+        Some("LOW")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tidal::convert::{self, RawTrack};
+
+    #[test]
+    fn entries_of_preserves_quality_tags_availability_and_isrc() {
+        let document = json!({
+            "data": [
+                {"id": "10", "type": "tracks", "meta": {"addedAt": "2026-10-18T09:00:00Z", "itemId": "a"}},
+                {"id": "11", "type": "tracks", "meta": {"addedAt": "2026-10-18T09:01:00Z", "itemId": "b"}},
+                {"id": "12", "type": "tracks", "meta": {"addedAt": "2026-10-18T09:02:00Z", "itemId": "c"}}
+            ],
+            "included": [
+                {
+                    "id": "10",
+                    "type": "tracks",
+                    "attributes": {
+                        "title": "HiRes Song",
+                        "duration": "PT3M10S",
+                        "isrc": "USRC17607839",
+                        "mediaTags": ["HIRES_LOSSLESS", "LOSSLESS"],
+                        "availability": ["STREAM"]
+                    }
+                },
+                {
+                    "id": "11",
+                    "type": "tracks",
+                    "attributes": {
+                        "title": "Unavailable Song",
+                        "duration": "PT2M",
+                        "mediaMetadata": {"tags": ["DOLBY_ATMOS"]},
+                        "audioQuality": "LOSSLESS",
+                        "availability": []
+                    }
+                },
+                {
+                    "id": "12",
+                    "type": "tracks",
+                    "attributes": {
+                        "title": "Minimal Song",
+                        "duration": "PT1M"
+                    }
+                }
+            ]
+        });
+
+        let entries = entries_of(&document);
+        assert_eq!(entries.len(), 3);
+
+        let hires: RawTrack = serde_json::from_value(entries[0]["item"].clone()).unwrap();
+        let hires = convert::track(hires);
+        assert_eq!(hires.audio_quality.as_deref(), Some("HI_RES_LOSSLESS"));
+        assert_eq!(hires.quality_tags, vec!["HIRES_LOSSLESS", "LOSSLESS"]);
+        assert_eq!(hires.is_playable, Some(true));
+        assert_eq!(hires.external_ids.isrc.as_deref(), Some("USRC17607839"));
+
+        let unavail: RawTrack = serde_json::from_value(entries[1]["item"].clone()).unwrap();
+        let unavail = convert::track(unavail);
+        assert_eq!(unavail.audio_quality.as_deref(), Some("LOSSLESS"));
+        assert_eq!(unavail.quality_tags, vec!["DOLBY_ATMOS"]);
+        assert_eq!(unavail.is_playable, Some(false));
+
+        let minimal: RawTrack = serde_json::from_value(entries[2]["item"].clone()).unwrap();
+        let minimal = convert::track(minimal);
+        assert_eq!(minimal.is_playable, None);
+        assert!(minimal.quality_tags.is_empty());
+        assert_eq!(minimal.audio_quality, None);
+    }
 }

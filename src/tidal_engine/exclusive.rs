@@ -116,6 +116,16 @@ pub trait Device {
     }
     /// Sets that control to `gain`, 0 (muted) to 1 (full).
     fn set_volume(&mut self, _gain: f64) {}
+    /// Hook invoked on skip/seek interrupts to clear queued audio and wake a
+    /// blocked writer without waiting for the next write.
+    fn interrupt_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
+    /// Whether the underlying device failed or switched away (for example,
+    /// when the system default output changed).
+    fn is_lost(&self) -> bool {
+        false
+    }
 }
 
 /// What a device takes exclusively, for the output device picker.
@@ -411,8 +421,20 @@ impl ExclusiveSink {
 
     /// Lets the exclusive device go after playing out what it holds.
     fn close_device(&mut self) {
+        self.control.clear_exclusive();
         if let Some(mut device) = self.device.take() {
             device.drain(DRAIN_TIMEOUT);
+        }
+        self.opened_for = None;
+        self.volume_set = None;
+    }
+
+    /// Drops the exclusive device immediately without draining queued sound.
+    fn drop_device(&mut self) {
+        self.control.clear_exclusive();
+        if let Some(mut device) = self.device.take() {
+            device.flush();
+            device.pause();
         }
         self.opened_for = None;
         self.volume_set = None;
@@ -438,9 +460,12 @@ impl ExclusiveSink {
     }
 
     /// Makes the output fit the music playing now: the exclusive device at
-    /// its format, or the shared chain when that was refused.
-    fn settle(&mut self) {
-        if self.device.is_some() && self.opened_for == Some(self.want) {
+    /// its format, or the shared chain when that was refused. When
+    /// `immediate` is set (after an explicit skip or seek), stale queued audio
+    /// is dropped rather than drained before switching format.
+    fn settle(&mut self, immediate: bool) {
+        let lost = self.device.as_ref().is_some_and(|device| device.is_lost());
+        if self.device.is_some() && !lost && self.opened_for == Some(self.want) {
             return;
         }
         if self.device.is_none()
@@ -452,27 +477,37 @@ impl ExclusiveSink {
         {
             return;
         }
-        // Another format: what is queued plays out, then the device opens
-        // again. The shared chain lets the device go first, since an
-        // exclusive open fails while a shared stream holds it.
-        self.close_device();
+        // Another format or lost device: drop stale audio on skips/disconnects
+        // or drain on a natural gapless track boundary, then open again. The
+        // shared chain lets the device go first, since an exclusive open fails
+        // while a shared stream holds it.
+        if immediate || lost {
+            self.drop_device();
+        } else {
+            self.close_device();
+        }
         self.close_fallback();
         match self.try_open() {
-            Ok(mut device) => {
+            Ok(device) => {
                 log::info!(
                     "exclusive output: {} at {:?} for {} music",
                     device.name(),
                     device.format(),
                     self.want.describe()
                 );
-                if self.running {
-                    device.play();
+                if let Some(hook) = device.interrupt_hook() {
+                    self.control.register_exclusive(hook);
                 }
                 self.device = Some(device);
                 self.opened_for = Some(self.want);
                 self.refused = None;
                 self.volume_set = None;
                 self.follow_volume();
+                if self.running
+                    && let Some(device) = &mut self.device
+                {
+                    device.play();
+                }
             }
             Err(refusal) => self.fall_back(&refusal, refusal.reason().to_string()),
         }
@@ -496,6 +531,12 @@ impl ExclusiveSink {
             let _ = fallback.start();
         }
         self.fallback = Some(fallback);
+    }
+}
+
+impl Drop for ExclusiveSink {
+    fn drop(&mut self) {
+        self.control.clear_exclusive();
     }
 }
 
@@ -533,15 +574,15 @@ impl AudioSink for ExclusiveSink {
         Ok(())
     }
 
-    /// Plays out what is queued and lets the device go, so a paused player
-    /// does not keep other apps from the device; or, with releasing turned
-    /// off, holds it silent for an instant resume.
+    /// Stops immediately without draining stale queued audio, releasing the
+    /// device when configured to or pausing it silent for a quick resume.
     fn stop(&mut self) -> OutputResult<()> {
         self.running = false;
+        self.control.set_output_delay(Duration::ZERO);
         if self.release_on_pause {
-            self.close_device();
+            self.drop_device();
         } else if let Some(device) = &mut self.device {
-            device.drain(DRAIN_TIMEOUT);
+            device.flush();
             device.pause();
         }
         if let Some(fallback) = &mut self.fallback {
@@ -567,15 +608,23 @@ impl AudioSink for ExclusiveSink {
             thread::sleep(Duration::from_secs_f64(frames as f64 / f64::from(rate)));
             return Ok(());
         }
-        self.settle();
+        // Check for a skip/seek reset before settling format so switching
+        // sample rates drops stale audio instead of draining it. Only consume
+        // the flag when an exclusive device is open so a shared fallback's
+        // Processing wrapper still sees it.
+        let reset = if self.device.is_some() {
+            self.control.take_processing_reset()
+        } else {
+            false
+        };
+        if reset && let Some(device) = &mut self.device {
+            device.flush();
+        }
+        self.settle(reset);
         if let Some(fallback) = &mut self.fallback {
             return fallback.write(packet);
         }
-        if self.control.take_processing_reset()
-            && let Some(device) = &mut self.device
-        {
-            device.flush();
-        }
+        let _ = self.control.take_processing_reset();
         self.follow_volume();
         let Some(device) = &mut self.device else {
             return Err(OutputError::NotConnected(
@@ -594,20 +643,37 @@ impl AudioSink for ExclusiveSink {
             // Unplugged, or taken away: open it (or the default) again, or
             // carry on through the shared output.
             log::warn!("the exclusive output was lost: {lost}");
+            self.control.clear_exclusive();
             self.device = None;
             self.opened_for = None;
             self.volume_set = None;
             match self.try_open() {
-                Ok(mut device) => {
-                    if self.running {
-                        device.play();
+                Ok(device) => {
+                    if let Some(hook) = device.interrupt_hook() {
+                        self.control.register_exclusive(hook);
                     }
                     let format = device.format();
-                    let mut bytes = Vec::new();
-                    encode(&packet.samples, &format, &mut bytes);
-                    let _ = device.write(&bytes);
                     self.device = Some(device);
                     self.opened_for = Some(self.want);
+                    // Apply hardware volume before starting playback or writing audio.
+                    self.follow_volume();
+                    let mut bytes = std::mem::take(&mut self.bytes);
+                    bytes.clear();
+                    encode(&packet.samples, &format, &mut bytes);
+                    let written = if let Some(device) = &mut self.device {
+                        if self.running {
+                            device.play();
+                        }
+                        device.write(&bytes)
+                    } else {
+                        Ok(())
+                    };
+                    self.bytes = bytes;
+                    if let Err(error) = written {
+                        self.drop_device();
+                        self.report();
+                        return Err(OutputError::Write(error));
+                    }
                 }
                 Err(refusal) => {
                     let reason = format!(
@@ -1364,5 +1430,206 @@ pub(crate) mod tests {
             ]
             .concat()
         );
+    }
+
+    struct InstrumentedDevice {
+        format: DeviceFormat,
+        events: Arc<Mutex<Vec<String>>>,
+        fail_write: bool,
+        has_volume: bool,
+    }
+
+    impl Device for InstrumentedDevice {
+        fn name(&self) -> &str {
+            "instrumented"
+        }
+        fn format(&self) -> DeviceFormat {
+            self.format
+        }
+        fn write(&mut self, _: &[u8]) -> Result<(), String> {
+            self.events.lock().unwrap().push("write".into());
+            if self.fail_write {
+                Err("disconnected".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn play(&mut self) {
+            self.events.lock().unwrap().push("play".into());
+        }
+        fn pause(&mut self) {
+            self.events.lock().unwrap().push("pause".into());
+        }
+        fn drain(&mut self, _: Duration) {
+            self.events.lock().unwrap().push("drain".into());
+        }
+        fn flush(&mut self) {
+            self.events.lock().unwrap().push("flush".into());
+        }
+        fn has_volume(&self) -> bool {
+            self.has_volume
+        }
+        fn set_volume(&mut self, gain: f64) {
+            self.events.lock().unwrap().push(format!("volume:{gain}"));
+        }
+        fn interrupt_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+            let events = Arc::clone(&self.events);
+            Some(Arc::new(move || {
+                events.lock().unwrap().push("interrupt".into());
+            }))
+        }
+    }
+
+    #[test]
+    fn stop_flushes_without_draining_and_clears_output_delay() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let open: Opener = {
+            let events = Arc::clone(&events);
+            Arc::new(move |_: Option<&str>, want: Want, _: Duration| {
+                Ok(Box::new(InstrumentedDevice {
+                    format: candidates(want)[0],
+                    events: Arc::clone(&events),
+                    fail_write: false,
+                    has_volume: false,
+                }) as Box<dyn Device>)
+            })
+        };
+        let control = AudioControl::new(100);
+        let mut sink = ExclusiveSink::new(
+            None,
+            100,
+            open,
+            Box::new(|| Box::new(Discard) as Box<dyn AudioSink>),
+            Arc::clone(&control),
+            Arc::new(|_| {}),
+        );
+        sink.release_when_paused(false);
+        sink.track_format(&stream_format(44_100, 16));
+        sink.start().unwrap();
+        sink.write(Packet::new(44_100, vec![0.1; 64])).unwrap();
+        assert!(control.output_delay() > Duration::ZERO);
+
+        events.lock().unwrap().clear();
+        sink.stop().unwrap();
+        assert_eq!(control.output_delay(), Duration::ZERO);
+        assert_eq!(*events.lock().unwrap(), ["flush", "pause"]);
+    }
+
+    #[test]
+    fn skip_across_sample_rates_drops_without_draining_and_interrupt_clears_ring() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let open: Opener = {
+            let events = Arc::clone(&events);
+            Arc::new(move |_: Option<&str>, want: Want, _: Duration| {
+                Ok(Box::new(InstrumentedDevice {
+                    format: candidates(want)[0],
+                    events: Arc::clone(&events),
+                    fail_write: false,
+                    has_volume: false,
+                }) as Box<dyn Device>)
+            })
+        };
+        let control = AudioControl::new(100);
+        let mut sink = ExclusiveSink::new(
+            None,
+            100,
+            open,
+            Box::new(|| Box::new(Discard) as Box<dyn AudioSink>),
+            Arc::clone(&control),
+            Arc::new(|_| {}),
+        );
+        sink.track_format(&stream_format(44_100, 16));
+        sink.start().unwrap();
+        sink.write(Packet::new(44_100, vec![0.1; 64])).unwrap();
+        events.lock().unwrap().clear();
+
+        control.interrupt();
+        assert_eq!(*events.lock().unwrap(), ["interrupt"]);
+        control.track_changed();
+
+        sink.track_format(&stream_format(96_000, 24));
+        sink.write(Packet::new(96_000, vec![0.1; 64])).unwrap();
+        let recorded = events.lock().unwrap().clone();
+        assert!(
+            !recorded.iter().any(|event| event == "drain"),
+            "format change after skip must not drain stale audio: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn device_lost_recovery_sets_volume_before_play_and_propagates_write_error() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let attempt = Arc::new(Mutex::new(0u32));
+        let open: Opener = {
+            let (events, attempt) = (Arc::clone(&events), Arc::clone(&attempt));
+            Arc::new(move |_: Option<&str>, want: Want, _: Duration| {
+                let mut count = attempt.lock().unwrap();
+                *count += 1;
+                let fail_write = *count == 1 || *count == 3;
+                Ok(Box::new(InstrumentedDevice {
+                    format: candidates(want)[0],
+                    events: Arc::clone(&events),
+                    fail_write,
+                    has_volume: true,
+                }) as Box<dyn Device>)
+            })
+        };
+        let mut sink = ExclusiveSink::new(
+            None,
+            100,
+            open,
+            Box::new(|| Box::new(Discard) as Box<dyn AudioSink>),
+            AudioControl::new(100),
+            Arc::new(|_| {}),
+        );
+        sink.set_volume(Box::new(FixedGain(Arc::new(Mutex::new(0.25)))));
+        sink.track_format(&stream_format(44_100, 16));
+        sink.start().unwrap();
+        sink.write(Packet::new(44_100, vec![0.1; 64])).unwrap();
+        let recorded = events.lock().unwrap().clone();
+        // First open: volume -> play -> write (fails).
+        // Recovery open: volume -> play -> write (succeeds).
+        let second_vol = recorded
+            .iter()
+            .rposition(|e| e == "volume:0.25")
+            .expect("recovery sets volume");
+        let second_play = recorded
+            .iter()
+            .rposition(|e| e == "play")
+            .expect("recovery starts device");
+        let second_write = recorded
+            .iter()
+            .rposition(|e| e == "write")
+            .expect("recovery writes packet");
+        assert!(
+            second_vol < second_play && second_play < second_write,
+            "volume must be set before play and write on recovery: {recorded:?}"
+        );
+
+        // When recovery write itself also fails, propagate Err(OutputError::Write).
+        let open_always_fails: Opener = {
+            let events = Arc::clone(&events);
+            Arc::new(move |_: Option<&str>, want: Want, _: Duration| {
+                Ok(Box::new(InstrumentedDevice {
+                    format: candidates(want)[0],
+                    events: Arc::clone(&events),
+                    fail_write: true,
+                    has_volume: true,
+                }) as Box<dyn Device>)
+            })
+        };
+        let mut failing_sink = ExclusiveSink::new(
+            None,
+            100,
+            open_always_fails,
+            Box::new(|| Box::new(Discard) as Box<dyn AudioSink>),
+            AudioControl::new(100),
+            Arc::new(|_| {}),
+        );
+        failing_sink.start().unwrap();
+        assert!(matches!(
+            failing_sink.write(Packet::new(44_100, vec![0.1; 64])),
+            Err(OutputError::Write(_))
+        ));
     }
 }

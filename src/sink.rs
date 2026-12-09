@@ -189,6 +189,7 @@ pub struct AudioControl {
 struct AudioTarget {
     sink: Weak<rodio::Sink>,
     envelope: Option<Arc<Envelope>>,
+    exclusive_interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl AudioControl {
@@ -222,8 +223,14 @@ impl AudioControl {
         match event {
             OutputEvent::TrackChanged => self.track_changed(),
             OutputEvent::Seeked => {
-                let target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(sink) = target.sink.upgrade() {
+                let (sink, exclusive_interrupt) = {
+                    let target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
+                    (target.sink.upgrade(), target.exclusive_interrupt.clone())
+                };
+                if let Some(flush) = exclusive_interrupt {
+                    flush();
+                }
+                if let Some(sink) = sink {
                     sink.stop();
                 }
                 self.reset_output.store(true, Ordering::SeqCst);
@@ -244,10 +251,17 @@ impl AudioControl {
         if self.waiting_for_track.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (sink, envelope) = {
+        let (sink, envelope, exclusive_interrupt) = {
             let target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
-            (target.sink.upgrade(), target.envelope.clone())
+            (
+                target.sink.upgrade(),
+                target.envelope.clone(),
+                target.exclusive_interrupt.clone(),
+            )
         };
+        if let Some(flush) = exclusive_interrupt {
+            flush();
+        }
         if let (Some(sink), Some(envelope)) = (&sink, &envelope) {
             envelope.fade_out();
             let wait =
@@ -293,6 +307,18 @@ impl AudioControl {
         let mut target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
         target.sink = Arc::downgrade(sink);
         target.envelope = Some(envelope);
+    }
+
+    /// Registers a hook for an exclusive output so skips and confirmed seeks
+    /// flush its ring buffer and wake any blocked writer immediately.
+    pub(crate) fn register_exclusive(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let mut target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
+        target.exclusive_interrupt = Some(hook);
+    }
+
+    pub(crate) fn clear_exclusive(&self) {
+        let mut target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
+        target.exclusive_interrupt = None;
     }
 }
 
@@ -589,6 +615,20 @@ struct Output {
     last_write: Option<Instant>,
 }
 
+/// What [`Output::run`] observed while maintaining the device stream.
+struct RunOutcome {
+    /// The mixer queue was replaced and needs the player volume applied again.
+    replaced: bool,
+    /// The system default output switched to another device.
+    default_changed: bool,
+}
+
+/// Whether a reopen reason means a different output device may now be active,
+/// so sample rates refused by the previous device should be retried.
+fn clears_refused(reason: Reason) -> bool {
+    matches!(reason, Reason::DefaultChanged)
+}
+
 impl Output {
     fn failed(&self) -> bool {
         self.device.failed()
@@ -615,9 +655,8 @@ impl Output {
 
     /// Has the device ask for sound, reopening it if it failed, moved to a
     /// new default output, stopped playing, or was let go after a long
-    /// pause. Returns whether the queue was replaced, which needs the volume
-    /// set again.
-    fn run(&mut self, control: &AudioControl) -> Result<bool, OpenError> {
+    /// pause.
+    fn run(&mut self, control: &AudioControl) -> Result<RunOutcome, OpenError> {
         self.device.resume();
         for error in self.device.take_errors() {
             if error.is_fatal() {
@@ -626,22 +665,28 @@ impl Output {
                 log::warn!("audio stream error: {error}");
             }
         }
+        let mut default_changed = false;
         match self.device.maintain() {
             Maintained::Reopened {
                 device,
                 sample_rate,
                 reason,
                 ..
-            } => match reason {
-                // A stream can stop asking for sound without reporting an
-                // error, and then nothing would ever make room (#731).
-                Reason::Stalled => log::warn!(
-                    "the audio output stopped playing; opened it again: {device} at {sample_rate} Hz"
-                ),
-                Reason::Failed | Reason::DefaultChanged | Reason::Resumed => {
-                    log::info!("audio output reopened ({reason:?}): {device} at {sample_rate} Hz")
+            } => {
+                default_changed = clears_refused(reason);
+                match reason {
+                    // A stream can stop asking for sound without reporting an
+                    // error, and then nothing would ever make room (#731).
+                    Reason::Stalled => log::warn!(
+                        "the audio output stopped playing; opened it again: {device} at {sample_rate} Hz"
+                    ),
+                    Reason::Failed | Reason::DefaultChanged | Reason::Resumed => {
+                        log::info!(
+                            "audio output reopened ({reason:?}): {device} at {sample_rate} Hz"
+                        )
+                    }
                 }
-            },
+            }
             Maintained::Failed(error) => return Err(error.into()),
             Maintained::Unchanged | Maintained::Released => {}
         }
@@ -651,10 +696,16 @@ impl Output {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let Some(mixer) = made else {
-            return Ok(false);
+            return Ok(RunOutcome {
+                replaced: false,
+                default_changed,
+            });
         };
         self.attach(mixer, control);
-        Ok(true)
+        Ok(RunOutcome {
+            replaced: true,
+            default_changed,
+        })
     }
 }
 
@@ -815,7 +866,11 @@ impl RodioSink {
     fn open_if_needed(&mut self) -> Result<(), OpenError> {
         match &mut self.output {
             Some(output) => {
-                if output.run(&self.control)? {
+                let outcome = output.run(&self.control)?;
+                if outcome.default_changed {
+                    self.refused.clear();
+                }
+                if outcome.replaced {
                     self.applied_volume = -1.0;
                 }
             }
@@ -890,9 +945,13 @@ impl RodioSink {
     /// per rate, not at every Play.
     fn reopen_for_rate(&mut self) {
         if let Some(output) = &self.output
-            && crate::resample::system()
-            && output.asked != self.rate
-            && output.sample_rate != self.rate
+            && should_reopen_for_rate(
+                crate::resample::system(),
+                self.rate,
+                output.asked,
+                output.sample_rate,
+                &self.refused,
+            )
             && output.device.is_paused()
             && output.sink.empty()
         {
@@ -1066,8 +1125,11 @@ impl AudioSink for RodioSink {
             // output moves to the one to use now and the music carries on.
             // Only an output that will not open stops it.
             match output.run(&self.control) {
-                Ok(replaced) if !output.failed() => {
-                    if replaced {
+                Ok(outcome) if !output.failed() => {
+                    if outcome.default_changed {
+                        self.refused.clear();
+                    }
+                    if outcome.replaced {
                         self.applied_volume = -1.0;
                     }
                 }
@@ -1254,6 +1316,19 @@ fn refused_rate(asked: u32, got: u32) -> Option<u32> {
 /// rate and the device has not already refused this one.
 fn should_follow(system: bool, rate: u32, stream_rate: u32, refused: &[u32]) -> bool {
     system && rate != stream_rate && !refused.contains(&rate)
+}
+
+/// Whether a paused output should be dropped before Play so it reopens at
+/// `rate`: skips rates the device already refused to avoid reopening across
+/// pauses.
+fn should_reopen_for_rate(
+    system: bool,
+    rate: u32,
+    asked: u32,
+    stream_rate: u32,
+    refused: &[u32],
+) -> bool {
+    system && asked != rate && stream_rate != rate && !refused.contains(&rate)
 }
 
 fn open_output(
@@ -1954,5 +2029,43 @@ mod tests {
         queued.wait_for_room(100);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(queued.wake_at.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reopen_for_rate_respects_refused_and_default_change_clears_refused() {
+        assert!(!should_reopen_for_rate(
+            true,
+            96_000,
+            44_100,
+            48_000,
+            &[96_000],
+        ));
+        assert!(should_reopen_for_rate(true, 96_000, 44_100, 48_000, &[]));
+        assert!(!should_reopen_for_rate(false, 96_000, 44_100, 48_000, &[]));
+        assert!(clears_refused(Reason::DefaultChanged));
+        assert!(!clears_refused(Reason::Failed));
+        assert!(!clears_refused(Reason::Resumed));
+        assert!(!clears_refused(Reason::Stalled));
+    }
+
+    #[test]
+    fn interrupt_and_seek_invoke_the_registered_exclusive_hook() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let hits = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&hits);
+        control.register_exclusive(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        control.interrupt();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        control.track_changed();
+
+        control.handle_event(OutputEvent::Seeked);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        control.clear_exclusive();
+        control.interrupt();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

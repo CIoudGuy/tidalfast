@@ -424,6 +424,7 @@ pub fn picture_in_picture(app: &mut App, ctx: &egui::Context) {
         .with_title(gettext(app.locale, "Picture-in-picture").into_owned())
         .with_inner_size([400.0, 225.0])
         .with_min_inner_size([240.0, 135.0])
+        .with_resizable(true)
         .with_always_on_top()
         .with_decorations(false)
         .with_active(false);
@@ -448,11 +449,7 @@ pub fn picture_in_picture(app: &mut App, ctx: &egui::Context) {
                 .frame(egui::Frame::NONE.fill(Color32::BLACK))
                 .show(window, |ui| {
                     let rect = ui.max_rect();
-                    let drag =
-                        ui.interact(rect, egui::Id::new("pip-drag"), Sense::click_and_drag());
-                    if drag.drag_started() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
+                    pip_window_drag_or_resize(ui, rect);
                     picture(app, ui, &now, rect);
                     if ui.rect_contains_pointer(rect) {
                         (close, expand) = pip_controls(app, ui, &now, rect);
@@ -471,6 +468,24 @@ pub fn picture_in_picture(app: &mut App, ctx: &egui::Context) {
     }
     if expand && !app.now_playing_view {
         app.actions.push(Action::ToggleNowPlaying);
+    }
+}
+
+/// Handles frameless PiP edge/corner resizing and interior window dragging.
+fn pip_window_drag_or_resize(ui: &egui::Ui, rect: Rect) {
+    let ctx = ui.ctx();
+    let resize = ctx
+        .input(|input| input.pointer.hover_pos())
+        .and_then(|pos| super::resize_direction(rect, pos));
+    let drag = ui.interact(rect, egui::Id::new("pip-drag"), Sense::click_and_drag());
+    super::cursor::keep_arrow(ctx, drag.id);
+    if let Some((direction, cursor)) = resize {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|input| input.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    } else if drag.drag_started() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
 }
 
@@ -792,5 +807,103 @@ mod tests {
         );
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pip_edges_resize_and_center_drags() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, 225.0));
+
+        // Pressing on the bottom-right corner initiates a SouthEast resize, not a move drag.
+        let corner = egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![
+                    egui::Event::PointerMoved(corner),
+                    egui::Event::PointerButton {
+                        pos: corner,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                pip_window_drag_or_resize(ui, rect);
+            },
+        );
+        out.textures_delta.clear();
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            commands.contains(&egui::ViewportCommand::BeginResize(
+                egui::ResizeDirection::SouthEast
+            )),
+            "expected BeginResize(SouthEast), got {commands:?}"
+        );
+        assert!(
+            !commands.contains(&egui::ViewportCommand::StartDrag),
+            "edge press must not start window drag: {commands:?}"
+        );
+        assert_eq!(
+            out.platform_output.cursor_icon,
+            egui::CursorIcon::ResizeNwSe
+        );
+
+        // Release, then drag from the center to move the window.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![egui::Event::PointerButton {
+                    pos: corner,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                pip_window_drag_or_resize(ui, rect);
+            },
+        );
+        out.textures_delta.clear();
+
+        let center = rect.center();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                pip_window_drag_or_resize(ui, rect);
+            },
+        );
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![egui::Event::PointerMoved(center + vec2(12.0, 8.0))],
+                ..Default::default()
+            },
+            |ui| {
+                pip_window_drag_or_resize(ui, rect);
+            },
+        );
+        out.textures_delta.clear();
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            commands.contains(&egui::ViewportCommand::StartDrag),
+            "center drag should emit StartDrag, got {commands:?}"
+        );
     }
 }

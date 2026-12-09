@@ -26,11 +26,101 @@ enum Step {
     Blur(f32),
 }
 
-/// The colour functions of a `filter` value, in order.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ColorFilter(Vec<Step>);
+/// The colour functions of a `filter` value, in order, together with
+/// pre-multiplied colour matrices so [`ColorFilter::apply_color`] performs zero
+/// heap allocations per vertex/pixel.
+#[derive(Clone, Debug)]
+pub struct ColorFilter {
+    steps: Vec<Step>,
+    /// Pre-composed affine colour matrices (`[r0,g0,b0,d0, r1,g1,b1,d1, r2,g2,b2,d2]`)
+    /// for all non-blur steps. Adjacent matrices are multiplied once at parse
+    /// time whenever the preceding matrix maps `[0, 1]^3` into `[0, 1]^3` (so
+    /// intermediate clamping is a no-op); clamping boundaries are preserved
+    /// whenever a step can exceed `[0, 1]` (e.g. `brightness(2) contrast(.5)`).
+    fused: Vec<[f32; 12]>,
+}
+
+impl PartialEq for ColorFilter {
+    fn eq(&self, other: &Self) -> bool {
+        self.steps == other.steps
+    }
+}
+
+/// Byte offset of the closing `)` matching the opening `(` at `s[0]`,
+/// supporting nested function calls such as `drop-shadow(0 0 4px rgb(0, 0, 0))`.
+fn matching_paren(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether affine matrix `m` maps every point in `[0, 1]^3` inside `[0, 1]^3`,
+/// meaning CSS's per-step clamping after `m` can never alter any channel.
+fn maps_unit_cube_inside(m: &[f32; 12]) -> bool {
+    for row in 0..3 {
+        let base = row * 4;
+        let (a, b, c, d) = (m[base], m[base + 1], m[base + 2], m[base + 3]);
+        let lo = a.min(0.0) + b.min(0.0) + c.min(0.0) + d;
+        let hi = a.max(0.0) + b.max(0.0) + c.max(0.0) + d;
+        if lo < -1e-5 || hi > 1.0 + 1e-5 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compose `next(prev(c))` into a single 3x4 affine colour matrix.
+fn compose_matrix(next: &[f32; 12], prev: &[f32; 12]) -> [f32; 12] {
+    let mut out = [0.0f32; 12];
+    for r in 0..3 {
+        let nr = r * 4;
+        let (n0, n1, n2, nd) = (next[nr], next[nr + 1], next[nr + 2], next[nr + 3]);
+        for c in 0..4 {
+            out[nr + c] = n0 * prev[c] + n1 * prev[4 + c] + n2 * prev[8 + c];
+        }
+        out[nr + 3] += nd;
+    }
+    out
+}
+
+fn fuse_color_steps(steps: &[Step]) -> Vec<[f32; 12]> {
+    let mut fused: Vec<[f32; 12]> = Vec::new();
+    for step in steps {
+        if matches!(step, Step::Blur(_)) {
+            continue;
+        }
+        let m = step.matrix();
+        if let Some(prev) = fused.last_mut()
+            && maps_unit_cube_inside(prev)
+        {
+            *prev = compose_matrix(&m, prev);
+        } else {
+            fused.push(m);
+        }
+    }
+    fused
+}
 
 impl ColorFilter {
+    fn from_steps(steps: Vec<Step>) -> Option<Self> {
+        if steps.is_empty() {
+            return None;
+        }
+        let fused = fuse_color_steps(&steps);
+        Some(Self { steps, fused })
+    }
+
     /// The colour functions and `blur()` in `value`, or `None` when it has
     /// none that change a pixel (`none`, `opacity(.5)`, `blur(0)`,
     /// `brightness(1)`).
@@ -40,7 +130,7 @@ impl ColorFilter {
         let mut rest = lower.trim();
         while let Some(open) = rest.find('(') {
             let name = rest[..open].trim();
-            let Some(close) = rest[open..].find(')') else {
+            let Some(close) = matching_paren(&rest[open..]) else {
                 break;
             };
             let arg = rest[open + 1..open + close].trim();
@@ -62,14 +152,14 @@ impl ColorFilter {
                 steps.push(step);
             }
         }
-        (!steps.is_empty()).then_some(Self(steps))
+        Self::from_steps(steps)
     }
 
     /// The filter as CSS again: it parses back to the same filter, and
     /// names a picture's filtered copy.
     pub fn css(&self) -> String {
         let mut out = String::new();
-        for step in &self.0 {
+        for step in &self.steps {
             if !out.is_empty() {
                 out.push(' ');
             }
@@ -91,7 +181,7 @@ impl ColorFilter {
     /// is in the picture's own pixels from here on (to a tenth of one).
     pub fn at_scale(&self, k: f32) -> Option<Self> {
         let steps: Vec<Step> = self
-            .0
+            .steps
             .iter()
             .filter_map(|step| match *step {
                 Step::Blur(r) => {
@@ -101,33 +191,31 @@ impl ColorFilter {
                 other => Some(other),
             })
             .collect();
-        (!steps.is_empty()).then_some(Self(steps))
+        Self::from_steps(steps)
     }
 
     /// What the colour functions make of one opaque colour (a blur leaves a
-    /// flat colour as it is).
+    /// flat colour as it is). Uses pre-multiplied matrices with zero heap
+    /// allocation.
     pub fn apply_color(&self, rgb: [u8; 3]) -> [u8; 3] {
-        let run: Vec<[f32; 12]> = self
-            .0
-            .iter()
-            .filter(|s| !matches!(s, Step::Blur(_)))
-            .map(Step::matrix)
-            .collect();
+        if self.fused.is_empty() {
+            return rgb;
+        }
         let mut px = [rgb[0], rgb[1], rgb[2], 255];
-        recolour(&mut px, &run);
+        recolour(&mut px, &self.fused);
         [px[0], px[1], px[2]]
     }
 
     /// Whether the filter blurs.
     pub fn blurs(&self) -> bool {
-        self.0.iter().any(|s| matches!(s, Step::Blur(_)))
+        self.steps.iter().any(|s| matches!(s, Step::Blur(_)))
     }
 
     /// The standard deviation of the filter's blur (the sum of their
     /// variances when it has several), in its units; `None` without one.
     pub fn blur_sigma(&self) -> Option<f32> {
         let variance: f32 = self
-            .0
+            .steps
             .iter()
             .filter_map(|s| match *s {
                 Step::Blur(r) => Some(r * r),
@@ -141,7 +229,7 @@ impl ColorFilter {
     /// offset]` on colours from 0 to 1, clamped after each (the blur left
     /// out).
     pub fn color_rows(&self) -> Vec<[f32; 12]> {
-        self.0
+        self.steps
             .iter()
             .filter(|s| !matches!(s, Step::Blur(_)))
             .map(Step::matrix)
@@ -152,7 +240,7 @@ impl ColorFilter {
     /// `height` picture, function by function.
     pub fn apply(&self, rgba: &mut [u8], width: usize, height: usize) {
         let mut run: Vec<[f32; 12]> = Vec::new();
-        for step in &self.0 {
+        for step in &self.steps {
             match *step {
                 Step::Blur(sigma) => {
                     recolour(rgba, &run);
@@ -401,11 +489,16 @@ impl Step {
     }
 }
 
-/// A number or a percentage as a fraction (`.5`, `50%`).
+/// A number or a percentage as a fraction (`.5`, `50%`). Per CSS Filter
+/// Effects Level 1, an empty argument defaults to `1.0` (`100%`).
 fn amount(arg: &str) -> Option<f32> {
-    let n = match arg.strip_suffix('%') {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Some(1.0);
+    }
+    let n = match trimmed.strip_suffix('%') {
         Some(p) => p.trim().parse::<f32>().ok()? / 100.0,
-        None => arg.parse::<f32>().ok()?,
+        None => trimmed.parse::<f32>().ok()?,
     };
     n.is_finite().then_some(n)
 }
@@ -577,5 +670,41 @@ mod tests {
         );
         assert!(drop_shadows("blur(2px)").is_empty());
         assert!(drop_shadows("drop-shadow(0 0 4px red").is_empty());
+    }
+
+    #[test]
+    fn nested_parens_in_drop_shadow_do_not_swallow_following_functions() {
+        let css = "drop-shadow(0px 0px .4em rgb(255, 128, 64)) brightness(1.1)";
+        let parsed = ColorFilter::parse(css).expect("brightness after nested drop-shadow");
+        assert_eq!(parsed.css(), "brightness(1.1)");
+        assert_eq!(drop_shadows(css), vec!["0px 0px .4em rgb(255, 128, 64)"]);
+        // Empty argument defaults to 1.0 per CSS Filter Effects L1.
+        assert_eq!(
+            ColorFilter::parse("invert()")
+                .expect("invert() defaults to 1")
+                .apply_color([10, 200, 255]),
+            [245, 55, 0]
+        );
+        assert_eq!(
+            ColorFilter::parse("grayscale()")
+                .expect("grayscale() defaults to 1")
+                .apply_color([255, 0, 0]),
+            [54, 54, 54]
+        );
+        assert_eq!(ColorFilter::parse("brightness()"), None);
+        // Fused pre-multiplied matrix matches exact sequential clamping semantics.
+        let clamp_case = ColorFilter::parse("brightness(2) contrast(.5)").expect("filter");
+        assert_eq!(clamp_case.apply_color([200, 0, 0]), [191, 64, 64]);
+        let unit_chain =
+            ColorFilter::parse("brightness(0.8) grayscale(0.5) invert(1)").expect("filter");
+        assert_eq!(
+            unit_chain.fused.len(),
+            1,
+            "unit-cube chain pre-multiplies into 1 matrix"
+        );
+        assert_eq!(
+            unit_chain.apply_color([100, 150, 200]),
+            run("brightness(0.8) grayscale(0.5) invert(1)", [100, 150, 200])
+        );
     }
 }

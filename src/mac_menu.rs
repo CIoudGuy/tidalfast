@@ -35,6 +35,42 @@ pub fn dock_play_pause_label(playing: bool) -> &'static str {
     if playing { "Pause" } else { "Play" }
 }
 
+/// Key equivalent for a menu bar command when safe to register globally on
+/// `NSMenuItem`. Arrow chords (`Cmd+Arrow` and `Shift+Arrow`) return `None`
+/// because AppKit dispatches menu key equivalents ahead of focused text
+/// fields, which would steal cursor movement and selection; `ui/keys.rs`
+/// handles them when no text field is focused.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn menu_key_equivalent(command: MenuCommand) -> Option<&'static str> {
+    match command {
+        MenuCommand::Settings => Some(","),
+        MenuCommand::Cut => Some("x"),
+        MenuCommand::Copy => Some("c"),
+        MenuCommand::Paste => Some("v"),
+        MenuCommand::SelectAll => Some("a"),
+        MenuCommand::Back => Some("["),
+        MenuCommand::Forward => Some("]"),
+        MenuCommand::Home => Some("H"),
+        MenuCommand::Search => Some("f"),
+        MenuCommand::LikedSongs => Some("l"),
+        MenuCommand::Sidebar => Some("b"),
+        MenuCommand::Queue => Some("u"),
+        MenuCommand::Shortcuts => Some("/"),
+        MenuCommand::PlayPause
+        | MenuCommand::Next
+        | MenuCommand::Previous
+        | MenuCommand::SeekForward
+        | MenuCommand::SeekBackward
+        | MenuCommand::ToggleShuffle
+        | MenuCommand::CycleRepeat
+        | MenuCommand::VolumeUp
+        | MenuCommand::VolumeDown
+        | MenuCommand::ToggleMute
+        | MenuCommand::CheckForUpdates
+        | MenuCommand::OpenRepo => None,
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn init() {}
 
@@ -68,7 +104,7 @@ mod mac_impl {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{MenuCommand, dock_play_pause_label};
+    use super::{MenuCommand, dock_play_pause_label, menu_key_equivalent};
 
     static COMMANDS: Mutex<Vec<MenuCommand>> = Mutex::new(Vec::new());
     static WAKER: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
@@ -503,12 +539,17 @@ mod mac_impl {
         menubar.addItem(&edit_item);
 
         // 4. Playback menu
+        // Cmd+arrow and Shift+arrow have no key equivalents here on purpose:
+        // a menu key equivalent fires ahead of the focused view, so binding
+        // them would steal line/document caret movement and selection from
+        // text fields. `ui/keys.rs` handles those chords when `!editing_text`.
+        let key_for = |cmd: MenuCommand| NSString::from_str(menu_key_equivalent(cmd).unwrap_or(""));
         let (playback_item, playback_menu) = create_menu(mtm, ns_string!("Playback"));
         playback_menu.addItem(&create_item(
             mtm,
             ns_string!("Play / Pause"),
             Some(sel!(playPause:)),
-            ns_string!(""),
+            &key_for(MenuCommand::PlayPause),
             None,
             Some(target),
         ));
@@ -516,28 +557,24 @@ mod mac_impl {
             mtm,
             ns_string!("Next Track"),
             Some(sel!(nextTrack:)),
-            &NSString::from_str("\u{F703}"), // Right arrow
-            Some(NSEventModifierFlags::Command),
+            &key_for(MenuCommand::Next),
+            None,
             Some(target),
         ));
         playback_menu.addItem(&create_item(
             mtm,
             ns_string!("Previous Track"),
             Some(sel!(previousTrack:)),
-            &NSString::from_str("\u{F702}"), // Left arrow
-            Some(NSEventModifierFlags::Command),
+            &key_for(MenuCommand::Previous),
+            None,
             Some(target),
         ));
         playback_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        // Shift+arrow has no key equivalent here on purpose: a menu key
-        // equivalent fires ahead of the focused view, so binding it would
-        // take shift-arrow selection away from every text field. The window
-        // handles the same chord itself, and only when nothing has focus.
         playback_menu.addItem(&create_item(
             mtm,
             ns_string!("Seek Forward (10s)"),
             Some(sel!(seekForward:)),
-            ns_string!(""),
+            &key_for(MenuCommand::SeekForward),
             None,
             Some(target),
         ));
@@ -545,7 +582,7 @@ mod mac_impl {
             mtm,
             ns_string!("Seek Backward (10s)"),
             Some(sel!(seekBackward:)),
-            ns_string!(""),
+            &key_for(MenuCommand::SeekBackward),
             None,
             Some(target),
         ));
@@ -554,7 +591,7 @@ mod mac_impl {
             mtm,
             ns_string!("Shuffle"),
             Some(sel!(toggleShuffle:)),
-            ns_string!(""),
+            &key_for(MenuCommand::ToggleShuffle),
             None,
             Some(target),
         ));
@@ -562,7 +599,7 @@ mod mac_impl {
             mtm,
             ns_string!("Repeat"),
             Some(sel!(cycleRepeat:)),
-            ns_string!(""),
+            &key_for(MenuCommand::CycleRepeat),
             None,
             Some(target),
         ));
@@ -571,23 +608,23 @@ mod mac_impl {
             mtm,
             ns_string!("Increase Volume"),
             Some(sel!(volumeUp:)),
-            &NSString::from_str("\u{F700}"), // Up arrow
-            Some(NSEventModifierFlags::Command),
+            &key_for(MenuCommand::VolumeUp),
+            None,
             Some(target),
         ));
         playback_menu.addItem(&create_item(
             mtm,
             ns_string!("Decrease Volume"),
             Some(sel!(volumeDown:)),
-            &NSString::from_str("\u{F701}"), // Down arrow
-            Some(NSEventModifierFlags::Command),
+            &key_for(MenuCommand::VolumeDown),
+            None,
             Some(target),
         ));
         playback_menu.addItem(&create_item(
             mtm,
             ns_string!("Mute"),
             Some(sel!(toggleMute:)),
-            ns_string!(""),
+            &key_for(MenuCommand::ToggleMute),
             None,
             Some(target),
         ));
@@ -730,5 +767,19 @@ mod tests {
     fn the_dock_menu_offers_what_a_click_will_do() {
         assert_eq!(dock_play_pause_label(true), "Pause");
         assert_eq!(dock_play_pause_label(false), "Play");
+    }
+
+    #[test]
+    fn arrow_playback_commands_do_not_register_global_menu_key_equivalents() {
+        for cmd in [
+            MenuCommand::Next,
+            MenuCommand::Previous,
+            MenuCommand::VolumeUp,
+            MenuCommand::VolumeDown,
+            MenuCommand::SeekForward,
+            MenuCommand::SeekBackward,
+        ] {
+            assert_eq!(menu_key_equivalent(cmd), None, "{cmd:?}");
+        }
     }
 }

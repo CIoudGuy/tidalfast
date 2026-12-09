@@ -407,6 +407,10 @@ pub enum PlayerCommand {
     /// from now on (TIDAL's apps filter what they play the same way).
     SetBlocked(BlockedSet),
     Toggle,
+    /// Start or resume playback; no-op when already playing or loading to play.
+    Play,
+    /// Pause playback; no-op when already paused or stopped.
+    Pause,
     Next,
     Previous,
     /// Remove manually queued tracks and keep context tracks.

@@ -737,13 +737,20 @@ fn nav_arrows(
     super::plugin_dom::note(|f| f.shell.nav_disabled = [!can_back, !can_forward]);
     let mut clicked = [false; 2];
     let mut slot = 0;
-    for (index, (icon, enabled, label, key)) in [
-        (Icon::ChevronLeft, can_back, back_label, keys::NAV_BACK),
+    for (index, (icon, enabled, label, key, icon_key)) in [
+        (
+            Icon::ChevronLeft,
+            can_back,
+            back_label,
+            keys::NAV_BACK,
+            keys::NAV_BACK_ICON,
+        ),
         (
             Icon::ChevronRight,
             can_forward,
             forward_label,
             keys::NAV_FORWARD,
+            keys::NAV_FORWARD_ICON,
         ),
     ]
     .into_iter()
@@ -805,7 +812,9 @@ fn nav_arrows(
             None if enabled => palette.text,
             None => palette.text.gamma_multiply(0.15),
         };
-        theme::paint_icon(ui, icon, button, 16.0, color);
+        if super::plugin_dom::shown(icon_key) == super::plugin_dom::Shown::Drawn {
+            theme::paint_icon(ui, icon, button, 16.0, color);
+        }
         if enabled {
             clicked[index] = response.on_hover_text(label).clicked();
         }
@@ -1382,5 +1391,73 @@ mod topbar_fit_tests {
             "show_tab must paint themed header borders through paint_part"
         );
         app.backend.shutdown();
+    }
+
+    #[test]
+    fn nav_arrows_hide_native_chevron_when_theme_hides_svg() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        let palette = theme::Palette::dark();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        crate::motion::apply(&ctx, true);
+        let run = |o: Option<DomOverlay>| -> usize {
+            crate::ui::plugin_dom::test_overlay(o);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(200.0, 60.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        nav_arrows(ui, &palette, true, true, "Back", "Forward");
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            crate::ui::plugin_dom::test_overlay(None);
+            fn count_icons(s: &egui::Shape) -> usize {
+                match s {
+                    egui::Shape::Rect(r)
+                        if (r.rect.width() - 16.0).abs() < 0.5
+                            && (r.rect.height() - 16.0).abs() < 0.5 =>
+                    {
+                        1
+                    }
+                    egui::Shape::Mesh(_) => 1,
+                    egui::Shape::Vec(v) => v.iter().map(count_icons).sum(),
+                    _ => 0,
+                }
+            }
+            out.shapes.iter().map(|cs| count_icons(&cs.shape)).sum()
+        };
+        let visible_icons = run(None);
+        assert_eq!(
+            visible_icons, 2,
+            "unthemed nav_arrows must paint 2 chevrons"
+        );
+        let mut o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        for key in [keys::NAV_BACK_ICON, keys::NAV_FORWARD_ICON] {
+            o.hosts.insert(
+                key.to_string(),
+                HostOverride {
+                    style: Style {
+                        display: Some("none".into()),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+        }
+        let hidden_icons = run(Some(o));
+        assert_eq!(
+            hidden_icons, 0,
+            "hiding nav arrow svg icons with display: none must omit native chevrons"
+        );
     }
 }

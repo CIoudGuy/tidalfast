@@ -349,16 +349,21 @@ pub(super) fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
 /// The transitions of anchors' colours and opacities, by anchor key and
 /// property, with the frame each was last asked for (one not asked for
 /// over a frame starts over, as an element shown again does).
+///
+/// Stored keyed by anchor `String` with a tiny per-anchor `Vec` of properties
+/// so steady-state probes in [`host_moved`] look up `&str` with zero String
+/// heap allocations.
+type EasedColorEntries = Vec<(&'static str, super::css_motion::Eased<Color32>, u64)>;
+type EasedFloatEntries = Vec<(&'static str, super::css_motion::Eased<f32>, u64)>;
+
 #[derive(Default)]
 struct HostMotion {
     now: f64,
     frame: u64,
     reduced: bool,
     wake: Option<f64>,
-    colors:
-        std::collections::HashMap<(String, &'static str), (super::css_motion::Eased<Color32>, u64)>,
-    numbers:
-        std::collections::HashMap<(String, &'static str), (super::css_motion::Eased<f32>, u64)>,
+    colors: std::collections::HashMap<String, EasedColorEntries>,
+    numbers: std::collections::HashMap<String, EasedFloatEntries>,
 }
 
 impl HostMotion {
@@ -368,8 +373,14 @@ impl HostMotion {
         self.reduced = crate::motion::reduced(ctx);
         if self.frame.is_multiple_of(600) {
             let frame = self.frame;
-            self.colors.retain(|_, (_, f)| *f + 2 >= frame);
-            self.numbers.retain(|_, (_, f)| *f + 2 >= frame);
+            self.colors.retain(|_, entries| {
+                entries.retain(|(_, _, f)| *f + 2 >= frame);
+                !entries.is_empty()
+            });
+            self.numbers.retain(|_, entries| {
+                entries.retain(|(_, _, f)| *f + 2 >= frame);
+                !entries.is_empty()
+            });
         }
     }
 }
@@ -386,8 +397,8 @@ fn host_moved<V: super::css_motion::Lerp>(
     map: impl Fn(
         &mut HostMotion,
     ) -> &mut std::collections::HashMap<
-        (String, &'static str),
-        (super::css_motion::Eased<V>, u64),
+        String,
+        Vec<(&'static str, super::css_motion::Eased<V>, u64)>,
     >,
 ) -> Option<V> {
     let value = value?;
@@ -400,19 +411,37 @@ fn host_moved<V: super::css_motion::Lerp>(
     with(|s| {
         let m = &mut s.host_motion;
         let (now, frame, reduced) = (m.now, m.frame, m.reduced);
-        let id = (key.to_string(), property);
         if reduced {
-            map(m).remove(&id);
+            if let Some(entries) = map(m).get_mut(key) {
+                entries.retain(|(p, _, _)| *p != property);
+                if entries.is_empty() {
+                    map(m).remove(key);
+                }
+            }
             return Some(value);
         }
-        let entry = map(m)
-            .entry(id)
-            .or_insert_with(|| (super::css_motion::Eased::new(value.clone()), frame));
-        if entry.1 + 1 < frame {
-            entry.0 = super::css_motion::Eased::new(value.clone());
+        let table = map(m);
+        if !table.contains_key(key) {
+            table.insert(key.to_string(), Vec::new());
         }
-        entry.1 = frame;
-        let (shown, wake) = entry.0.step(value, Some(&spec), now);
+        let entries = table.get_mut(key).expect("key inserted");
+        let idx = match entries.iter().position(|(p, _, _)| *p == property) {
+            Some(i) => i,
+            None => {
+                entries.push((
+                    property,
+                    super::css_motion::Eased::new(value.clone()),
+                    frame,
+                ));
+                entries.len() - 1
+            }
+        };
+        let entry = &mut entries[idx];
+        if entry.2 + 1 < frame {
+            entry.1 = super::css_motion::Eased::new(value.clone());
+        }
+        entry.2 = frame;
+        let (shown, wake) = entry.1.step(value, Some(&spec), now);
         if let Some(w) = wake {
             m.wake = Some(m.wake.map_or(w, |o: f64| o.min(w)));
         }
@@ -1566,7 +1595,8 @@ fn host_outlines(
 }
 
 /// Words a theme's `::before` / `::after` draws on an app element (Tidal
-/// TUI's `Tabs` and `Playing` box labels): where, how big, in what colour.
+/// TUI's `Tabs` and `Playing` box labels, or ASCII glyph icon replacements):
+/// where, how big, in what colour, and any `text-shadow`.
 #[derive(Clone, Debug, PartialEq)]
 struct HostLabel {
     key: String,
@@ -1574,19 +1604,71 @@ struct HostLabel {
     /// From the element's top-left corner: the box's margins, `top` /
     /// `left` and `translate`.
     offset: egui::Vec2,
+    /// Percentage `left` / `top` relative to the host's width / height.
+    anchor_frac: egui::Vec2,
+    /// Percentage `translate` relative to the label's own galley size.
+    self_frac: egui::Vec2,
+    center_x: bool,
+    center_y: bool,
     size: f32,
     weight: u16,
     /// `None` takes the element's own colour, else the page's words.
     color: Option<Color32>,
     fill: Option<Color32>,
+    text_shadow: Vec<super::theme_layout::TextShadowLayer>,
     /// An `::after` in the flow of an element with words (Tidalify's
     /// `LIFY` after the title bar's name): from its right edge.
     after_words: bool,
 }
 
-/// The labels themes draw on the app's elements, for this overlay. Buttons,
-/// links, pictures and fields are left out: their glyph `content` (Tidal
-/// TUI's `▶` on Play) stands for an icon Tidalfast draws itself.
+fn pct_value(raw: Option<&String>, vars: &BTreeMap<String, String>) -> Option<f32> {
+    let v = css::resolve_vars(raw?, vars);
+    let clean = v.trim().trim_end_matches("!important").trim();
+    clean
+        .strip_suffix('%')
+        .and_then(|n| n.trim().parse::<f32>().ok())
+        .filter(|n| n.is_finite())
+        .map(|n| n / 100.0)
+}
+
+fn translate_pcts(raw: &str) -> egui::Vec2 {
+    let low = raw.to_ascii_lowercase();
+    let mut rest = low.as_str();
+    let mut out = egui::Vec2::ZERO;
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open]
+            .trim()
+            .rsplit([' ', ')'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Some(close) = anchor_look::matching_paren(&rest[open..]) else {
+            break;
+        };
+        let args = anchor_look::split_top_args(&rest[open + 1..open + close]);
+        rest = &rest[open + close + 1..];
+        let pct = |i: usize| -> f32 {
+            args.get(i)
+                .and_then(|a| a.trim().strip_suffix('%'))
+                .and_then(|n| n.trim().parse::<f32>().ok())
+                .filter(|n| n.is_finite())
+                .map_or(0.0, |n| n / 100.0)
+        };
+        match name {
+            "translate" | "translate3d" => {
+                out.x += pct(0);
+                out.y += pct(1);
+            }
+            "translatex" => out.x += pct(0),
+            "translatey" => out.y += pct(0),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The labels themes draw on the app's elements via `::before` / `::after`
+/// `content`, for this overlay.
 fn host_labels(
     o: &DomOverlay,
     tags: &BTreeMap<&str, (&str, bool)>,
@@ -1599,18 +1681,16 @@ fn host_labels(
     };
     let mut out = Vec::new();
     for (key, h) in &o.hosts {
+        let Some((tag, words)) = tags.get(key.as_str()).copied() else {
+            continue;
+        };
         if h.style.hidden()
-            || tags.get(key.as_str()).is_none_or(|(t, _)| {
-                // Replaced elements have no `::before`; a button, a link
-                // and a time have, beside their own icon or words (Tidal
-                // TUI's `▶` on Play, whose icon it makes see-through, and
-                // its ` / ` after the elapsed time).
-                matches!(*t, "input" | "img" | "svg" | "use" | "textarea")
-            })
+            // Replaced elements have no `::before`; buttons, links, spans,
+            // divs, and time anchors can render glyph or text `content`.
+            || matches!(tag, "input" | "img" | "svg" | "use" | "textarea")
         {
             continue;
         }
-        let words = tags.get(key.as_str()).is_some_and(|(_, w)| *w);
         for (after, p) in [(false, h.before.as_ref()), (true, h.after.as_ref())]
             .into_iter()
             .filter_map(|(a, p)| Some((a, p?)))
@@ -1670,14 +1750,29 @@ fn host_labels(
                 .padding
                 .as_deref()
                 .map_or([0.0; 4], |m| css::sides(&css::resolve_vars(m, vars), size));
+            let left_frac = pct_value(p.left.as_ref(), vars).unwrap_or(0.0);
+            let top_frac = pct_value(p.top.as_ref(), vars).unwrap_or(0.0);
+            let left_px = if left_frac != 0.0 {
+                0.0
+            } else {
+                len(p.left.as_ref(), size).unwrap_or(0.0)
+            };
+            let top_px = if top_frac != 0.0 {
+                0.0
+            } else {
+                len(p.top.as_ref(), size).unwrap_or(0.0)
+            };
             let left = len(p.margin_left.as_ref(), size).unwrap_or(margin[3])
-                + len(p.left.as_ref(), size).unwrap_or(0.0)
+                + left_px
                 + len(p.padding_left.as_ref(), size).unwrap_or(padding[3]);
-            let top = len(p.margin_top.as_ref(), size).unwrap_or(margin[0])
-                + len(p.top.as_ref(), size).unwrap_or(0.0);
-            let moved = p.transform.as_deref().map_or(egui::Vec2::ZERO, |t| {
-                translation(&css::resolve_vars(t, vars))
-            });
+            let top = len(p.margin_top.as_ref(), size).unwrap_or(margin[0]) + top_px;
+            let (moved, self_frac) =
+                p.transform
+                    .as_deref()
+                    .map_or((egui::Vec2::ZERO, egui::Vec2::ZERO), |t| {
+                        let resolved = css::resolve_vars(t, vars);
+                        (translation(&resolved), translate_pcts(&resolved))
+                    });
             let weight = p
                 .font_weight
                 .as_deref()
@@ -1693,7 +1788,8 @@ fn host_labels(
                     .as_deref()
                     .and_then(|c| css::color(&css::resolve_vars(c, vars)))
             };
-            let color = own(p).or_else(|| own(&h.style));
+            let host_color = own(&h.style);
+            let color = own(p).or(host_color);
             if color.is_some_and(|c| c.a() == 0) {
                 continue;
             }
@@ -1702,14 +1798,48 @@ fn host_labels(
                 .as_deref()
                 .and_then(|c| css::color(&css::resolve_vars(c, vars)))
                 .filter(|c| c.a() > 0);
+            let text_shadow = super::theme_layout::text_shadows(
+                p.text_shadow.as_deref().or(h.style.text_shadow.as_deref()),
+                vars,
+                viewport,
+                size,
+            );
+            let explicit_center_x = p
+                .text_align
+                .as_deref()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("center"))
+                || p.justify_content
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("center"));
+            let explicit_center_y = p
+                .align_items
+                .as_deref()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("center"));
+            // When a theme hides an icon button's native glyph (`color: transparent`
+            // or icon-only button without words) and replaces it with `::before` /
+            // `::after` `content`, center the replacement glyph inside the button
+            // unless explicit offsets were specified.
+            let icon_button_center = tag == "button"
+                && !after_words
+                && !words
+                && left == 0.0
+                && top == 0.0
+                && left_frac == 0.0
+                && top_frac == 0.0
+                && moved == egui::Vec2::ZERO;
             out.push(HostLabel {
                 key: key.clone(),
                 text: text.to_string(),
                 offset: egui::vec2(left, top) + moved,
+                anchor_frac: egui::vec2(left_frac, top_frac),
+                self_frac,
+                center_x: explicit_center_x || icon_button_center,
+                center_y: explicit_center_y || icon_button_center,
                 size,
                 weight,
                 color,
                 fill,
+                text_shadow,
                 after_words,
             });
         }
@@ -1717,10 +1847,73 @@ fn host_labels(
     out
 }
 
+/// Paint a `text-shadow` halo behind a `Shape::Text` (Gaussian 1+6+6 tap ring
+/// for soft glows, single offset copy for crisp shadows). Reuses the existing
+/// `Arc<Galley>` with zero re-layout.
+pub(super) fn text_shadow_shapes(
+    base: &egui::epaint::TextShape,
+    layers: &[super::theme_layout::TextShadowLayer],
+) -> Vec<egui::Shape> {
+    const INNER_RING: [(f32, f32); 6] = [
+        (1.0, 0.0),
+        (0.5, 0.866_025_4),
+        (-0.5, 0.866_025_4),
+        (-1.0, 0.0),
+        (-0.5, -0.866_025_4),
+        (0.5, -0.866_025_4),
+    ];
+    const OUTER_RING: [(f32, f32); 6] = [
+        (0.866_025_4, 0.5),
+        (0.0, 1.0),
+        (-0.866_025_4, 0.5),
+        (-0.866_025_4, -0.5),
+        (0.0, -1.0),
+        (0.866_025_4, -0.5),
+    ];
+    let fallback = base.override_text_color.unwrap_or(base.fallback_color);
+    let mut out = Vec::new();
+    // CSS paints the first listed shadow on top, so emit in reverse order.
+    for layer in layers.iter().rev() {
+        let color = layer.color.unwrap_or(fallback);
+        if color.a() == 0 {
+            continue;
+        }
+        let shift = egui::vec2(layer.offset_x, layer.offset_y);
+        if layer.blur <= 0.5 {
+            let mut copy = base.clone();
+            copy.pos += shift;
+            copy.override_text_color = Some(color);
+            out.push(egui::Shape::Text(copy));
+            continue;
+        }
+        let sigma = (layer.blur * 0.5).min(24.0);
+        let r_inner = sigma * 0.65;
+        let r_outer = sigma * 1.35;
+        let mut emit = |dx: f32, dy: f32, weight: f32| {
+            let c = color.gamma_multiply(weight);
+            if c.a() == 0 {
+                return;
+            }
+            let mut copy = base.clone();
+            copy.pos += shift + egui::vec2(dx, dy);
+            copy.override_text_color = Some(c);
+            out.push(egui::Shape::Text(copy));
+        };
+        emit(0.0, 0.0, 0.34);
+        for (ux, uy) in INNER_RING {
+            emit(ux * r_inner, uy * r_inner, 0.22);
+        }
+        for (ux, uy) in OUTER_RING {
+            emit(ux * r_outer, uy * r_outer, 0.11);
+        }
+    }
+    out
+}
+
 /// Words themes draw on the app's elements in `::before` / `::after`
-/// (Tidal TUI's `Tabs` over the navigation and `Playing` over the player
-/// bar), at the element's corner moved as the box's margins and transform
-/// say. Read once per overlay; nothing is drawn while no rule draws words.
+/// (Tidal TUI's `Tabs` over the navigation, `Playing` over the player bar,
+/// and ASCII icon glyphs on buttons), positioned cleanly with margins, `%`
+/// anchoring, centering, transforms, and `text-shadow`.
 fn paint_host_labels(ctx: &egui::Context, s: &mut State) {
     let key = (s.overlay.version, s.frame.viewport);
     if s.labels.as_ref().map(|(v, at, _)| (*v, *at)) != Some(key) {
@@ -1765,22 +1958,39 @@ fn paint_host_labels(ctx: &egui::Context, s: &mut State) {
         if w <= 0.0 || h <= 0.0 {
             continue;
         }
-        // Kept inside the window: the app's sidebar lies nearer its edge
-        // than TIDAL's under the theme's margins, and a label pulled out
-        // by its negative margin would lose its first letter.
-        let at = egui::pos2(if l.after_words { x + w } else { x }, y) + l.offset;
-        let at = egui::pos2(at.x.max(4.0), at.y.max(0.0));
-        let galley = painter.layout_no_wrap(
-            l.text.clone(),
-            font_at(l.size, l.weight),
-            l.color.unwrap_or(text),
+        let color = l.color.unwrap_or(text);
+        let galley = painter.layout_no_wrap(l.text.clone(), font_at(l.size, l.weight), color);
+        let gsize = galley.size();
+        let base_x = if l.after_words {
+            x + w
+        } else if l.center_x && l.anchor_frac.x == 0.0 {
+            x + (w - gsize.x) * 0.5
+        } else {
+            x + w * l.anchor_frac.x
+        };
+        let base_y = if l.center_y && l.anchor_frac.y == 0.0 {
+            y + (h - gsize.y) * 0.5
+        } else {
+            y + h * l.anchor_frac.y
+        };
+        let at = egui::pos2(
+            base_x + l.offset.x + gsize.x * l.self_frac.x,
+            base_y + l.offset.y + gsize.y * l.self_frac.y,
         );
+        // Keep inside the window edge without shifting centered glyphs.
+        let at = egui::pos2(at.x.max(4.0), at.y.max(0.0));
         if let Some(fill) = l.fill {
             painter.rect_filled(
-                Rect::from_min_size(at, galley.size()).expand2(egui::vec2(3.0, 0.0)),
+                Rect::from_min_size(at, gsize).expand2(egui::vec2(3.0, 0.0)),
                 0.0,
                 fill,
             );
+        }
+        if !l.text_shadow.is_empty() {
+            let base = egui::epaint::TextShape::new(at, Arc::clone(&galley), color);
+            for sh in text_shadow_shapes(&base, &l.text_shadow) {
+                painter.add(sh);
+            }
         }
         painter.galley(at, galley, text);
     }
@@ -2612,6 +2822,30 @@ pub fn paint_themed_box(ui: &egui::Ui, key: &str, r: Rect, native: egui::CornerR
 
 /// An outer `box-shadow` round `r`, outside it only, as a browser draws
 /// one: a see-through box (the cotton candy family's glass card and track
+/// Paints an outer `box-shadow` layer with full `f32` offset, blur, and spread
+/// using the analytical GPU shader (with smooth CPU fallback).
+pub(super) fn paint_outer_shadow_layer(
+    painter: &egui::Painter,
+    r: Rect,
+    corner: egui::CornerRadius,
+    layer: &super::theme_layout::BoxShadowLayer,
+    opacity: f32,
+) {
+    if let Some(shape) = outer_shadow_layer_shape(r, corner, layer, opacity) {
+        painter.add(shape);
+    }
+}
+
+/// Shape for an outer `box-shadow` layer with full `f32` offset, blur, and spread.
+pub(crate) fn outer_shadow_layer_shape(
+    r: Rect,
+    corner: egui::CornerRadius,
+    layer: &super::theme_layout::BoxShadowLayer,
+    opacity: f32,
+) -> Option<egui::Shape> {
+    super::shadow_shader::outer_shape(r, corner, layer, opacity)
+}
+
 /// list) shows the page through it, never its own shadow. Full colour over
 /// the spread, then fading out across the blur.
 fn paint_outer_shadow(
@@ -2620,6 +2854,18 @@ fn paint_outer_shadow(
     corner: egui::CornerRadius,
     shadow: egui::epaint::Shadow,
 ) {
+    if super::shadow_shader::available() {
+        let layer = super::theme_layout::BoxShadowLayer {
+            offset_x: f32::from(shadow.offset[0]),
+            offset_y: f32::from(shadow.offset[1]),
+            blur: f32::from(shadow.blur),
+            spread: f32::from(shadow.spread),
+            color: shadow.color,
+            inset: false,
+        };
+        paint_outer_shadow_layer(painter, r, corner, &layer, painter.opacity());
+        return;
+    }
     if let egui::Shape::Vec(rings) = outer_shadow_shape(r, corner, shadow) {
         for ring in rings {
             painter.add(ring);
@@ -2635,6 +2881,18 @@ pub(crate) fn outer_shadow_shape(
     corner: egui::CornerRadius,
     shadow: egui::epaint::Shadow,
 ) -> egui::Shape {
+    if super::shadow_shader::available() {
+        let layer = super::theme_layout::BoxShadowLayer {
+            offset_x: f32::from(shadow.offset[0]),
+            offset_y: f32::from(shadow.offset[1]),
+            blur: f32::from(shadow.blur),
+            spread: f32::from(shadow.spread),
+            color: shadow.color,
+            inset: false,
+        };
+        return super::shadow_shader::outer_shape(r, corner, &layer, 1.0)
+            .unwrap_or(egui::Shape::Noop);
+    }
     outer_shadow_shape_f32(
         r,
         [
@@ -2843,70 +3101,67 @@ fn shadow_band_f32(
 /// (Sugarcoat's opaque pink `aside#sidebar` over its wrapper's white
 /// `inset 0 0 6em`), a see-through one lets that much of it through.
 pub fn paint_glow(ui: &egui::Ui, key: &str, r: Rect, corner: egui::CornerRadius) {
-    if let Some((color, blur, spread)) = anchor_look(key).and_then(|l| l.glow) {
-        underlay::claim_border_of(key);
-        let through = nested(key)
-            .iter()
-            .filter_map(|k| fill(k))
-            .map(|c| 1.0 - f32::from(c.a()) / 255.0)
-            .product::<f32>();
-        if through > 0.0 {
-            paint_inset_glow(
-                ui.painter(),
-                r,
-                corner,
-                color.gamma_multiply(through),
-                blur,
-                spread,
-            );
-        }
+    let Some(look) = anchor_look(key) else {
+        return;
+    };
+    if !look.has_inset_shadow() {
+        return;
+    }
+    underlay::claim_border_of(key);
+    let through = nested(key)
+        .iter()
+        .filter_map(|k| fill(k))
+        .map(|c| 1.0 - f32::from(c.a()) / 255.0)
+        .product::<f32>();
+    if through <= 0.0 {
+        return;
+    }
+    let opacity = ui.painter().opacity() * through;
+    let mut painted_any = false;
+    for layer in look.box_shadows.iter().rev().filter(|l| l.inset) {
+        painted_any = true;
+        paint_inset_shadow_layer(ui.painter(), r, corner, layer, opacity);
+    }
+    if !painted_any && let Some((color, blur, spread)) = look.glow {
+        paint_inset_glow_at(ui.painter(), r, corner, color, blur, spread, opacity);
     }
 }
 
-/// An inset `box-shadow` inside `r`: full `color` over its `spread`, then
-/// fading out across its `blur`, as a browser's Gaussian falls off (half
-/// strength at the blur's start, nothing past its end).
-fn paint_inset_glow(
+/// Paints a single inset `box-shadow` layer inside `r` via the analytical GPU
+/// rounded-box shadow shader (or smooth per-vertex-alpha `Mesh` fallback).
+pub(super) fn paint_inset_shadow_layer(
+    painter: &egui::Painter,
+    r: Rect,
+    corner: egui::CornerRadius,
+    layer: &super::theme_layout::BoxShadowLayer,
+    opacity: f32,
+) {
+    if let Some(shape) = super::shadow_shader::inset_shape(r, corner, layer, opacity) {
+        painter.add(shape);
+    }
+}
+
+/// An inset `box-shadow` inside `r` at explicit `opacity`: delegates to the
+/// single-quad analytical GPU rounded-box shadow shader (with smooth CPU mesh
+/// fallback when OpenGL is unavailable).
+pub(super) fn paint_inset_glow_at(
     painter: &egui::Painter,
     r: Rect,
     corner: egui::CornerRadius,
     color: Color32,
     blur: f32,
     spread: f32,
+    opacity: f32,
 ) {
-    let depth = (spread + blur).min(r.width().min(r.height()) / 2.0);
-    if depth <= 0.0 {
-        return;
-    }
-    let steps = (depth / 2.0).ceil().clamp(1.0, 48.0);
-    let width = depth / steps;
-    for i in 0..steps as usize {
-        let d = i as f32 * width;
-        let coverage = if d < spread {
-            1.0
-        } else if blur > 0.0 {
-            let t = ((d - spread) / blur).clamp(0.0, 1.0);
-            0.5 * (1.0 - t) * (1.0 - t)
-        } else {
-            0.0
-        };
-        if coverage <= 0.0 {
-            continue;
-        }
-        let shrink = |c: u8| (f32::from(c) - d).max(0.0).round() as u8;
-        let radius = egui::CornerRadius {
-            nw: shrink(corner.nw),
-            ne: shrink(corner.ne),
-            sw: shrink(corner.sw),
-            se: shrink(corner.se),
-        };
-        painter.rect_stroke(
-            r.shrink(d + width / 2.0),
-            radius,
-            egui::Stroke::new(width, color.gamma_multiply(coverage)),
-            egui::StrokeKind::Middle,
-        );
-    }
+    let layer = super::theme_layout::BoxShadowLayer {
+        offset_x: 0.0,
+        offset_y: 0.0,
+        blur: blur.max(0.0),
+        spread,
+        color,
+        inset: true,
+    };
+    paint_inset_shadow_layer(painter, r, corner, &layer, opacity);
 }
 
 /// The page's filter pill is drawn in `r`: paints a theme's box for it
@@ -5256,12 +5511,13 @@ pub fn bar_icon(key: &str) -> Option<Color32> {
 }
 
 /// The colour a theme gives one of the sidebar's icons (`key`, its `svg`):
-/// its `fill`, else its `color`. `None` without one.
+/// its `fill`, else its `color` (preserving explicit `transparent` so glyph
+/// replacement themes can hide native icons). `None` without one.
 pub fn sidebar_icon(key: &str) -> Option<Color32> {
     if !on() {
         return None;
     }
-    icon_fill(key, key).filter(|c| c.a() > 0)
+    icon_fill(key, key)
 }
 
 /// A header pill's label font: the theme's size and weight on the label
@@ -12245,6 +12501,221 @@ pub(crate) fn parse_radial_mask(
     })
 }
 
+/// A parsed `linear-gradient(...)` `mask-image` evaluated on a box: maps any
+/// point along the gradient axis to mask alpha in `0..=1`.
+#[derive(Clone, Debug)]
+pub(crate) struct LinearMask {
+    pub center: egui::Pos2,
+    pub dir: egui::Vec2,
+    pub len: f32,
+    pub stops: Vec<(f32, f32)>,
+}
+
+impl LinearMask {
+    pub(crate) fn alpha_at_t(&self, t: f32) -> f32 {
+        let Some(&(first_t, first_a)) = self.stops.first() else {
+            return 1.0;
+        };
+        if t <= first_t {
+            return first_a;
+        }
+        for pair in self.stops.windows(2) {
+            let ((t0, a0), (t1, a1)) = (pair[0], pair[1]);
+            if t <= t1 {
+                if (t1 - t0).abs() <= 1e-6 {
+                    return a1;
+                }
+                let f = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                return a0 + (a1 - a0) * f;
+            }
+        }
+        self.stops.last().map_or(1.0, |s| s.1)
+    }
+
+    pub(crate) fn alpha_at(&self, p: egui::Pos2) -> f32 {
+        let t = ((p - self.center).dot(self.dir) / self.len + 0.5).clamp(0.0, 1.0);
+        self.alpha_at_t(t)
+    }
+}
+
+/// Whether `value` is a single-layer `linear-gradient(...)` suitable for
+/// [`parse_linear_mask`].
+pub(crate) fn is_linear_mask(value: &str) -> bool {
+    let v = value.trim();
+    (css::starts_with_ignore_ascii_case(v, "linear-gradient(")
+        || css::starts_with_ignore_ascii_case(v, "-webkit-linear-gradient("))
+        && css::split_top_iter(v, ',').nth(1).is_none()
+}
+
+/// Parse a `linear-gradient(...)` `mask-image` for `r`, supporting any angle
+/// and both `%` and `px` stop positions.
+pub(crate) fn parse_linear_mask(value: &str, r: Rect) -> Option<LinearMask> {
+    if !is_linear_mask(value) || r.width() <= 0.0 || r.height() <= 0.0 {
+        return None;
+    }
+    let v = value.trim();
+    let normalized = if css::starts_with_ignore_ascii_case(v, "-webkit-") {
+        &v["-webkit-".len()..]
+    } else {
+        v
+    };
+    let parsed = super::theme_gradient::parse_any_cached(normalized)?;
+    if parsed.stops.len() < 2 {
+        return None;
+    }
+    let rad = (parsed.angle - 90.0).to_radians();
+    let dir = egui::vec2(rad.cos(), rad.sin());
+    let len = r.width() * dir.x.abs() + r.height() * dir.y.abs();
+    if len <= 1e-4 {
+        return None;
+    }
+    let sized = super::theme_gradient::for_line(&parsed, len);
+    let stops: Vec<(f32, f32)> = sized
+        .stops
+        .iter()
+        .map(|&(t, c)| (t.clamp(0.0, 1.0), f32::from(c.a()) / 255.0))
+        .collect();
+    // Skip masks that are completely opaque everywhere (no visual change).
+    if stops.iter().all(|&(_, a)| a >= 0.999) {
+        return None;
+    }
+    Some(LinearMask {
+        center: r.center(),
+        dir,
+        len,
+        stops,
+    })
+}
+
+fn lerp_vertex(a: egui::epaint::Vertex, b: egui::epaint::Vertex, t: f32) -> egui::epaint::Vertex {
+    egui::epaint::Vertex {
+        pos: a.pos.lerp(b.pos, t),
+        uv: a.uv.lerp(b.uv, t),
+        color: a.color.lerp_to_gamma(b.color, t),
+    }
+}
+
+/// Slice a single triangle along the line `dot(p - center, dir) = d`, returning
+/// 1 to 3 sub-triangles so every vertex lies cleanly on or beside stop planes.
+fn slice_tri_by_plane(
+    tri: [egui::epaint::Vertex; 3],
+    center: egui::Pos2,
+    dir: egui::Vec2,
+    d: f32,
+    out: &mut Vec<[egui::epaint::Vertex; 3]>,
+) {
+    let s = [
+        (tri[0].pos - center).dot(dir) - d,
+        (tri[1].pos - center).dot(dir) - d,
+        (tri[2].pos - center).dot(dir) - d,
+    ];
+    let pos = [s[0] > 1e-4, s[1] > 1e-4, s[2] > 1e-4];
+    let neg = [s[0] < -1e-4, s[1] < -1e-4, s[2] < -1e-4];
+    if !pos.iter().any(|&b| b) || !neg.iter().any(|&b| b) {
+        out.push(tri);
+        return;
+    }
+    // Find the lone vertex on one side of the plane.
+    let lone = if pos.iter().filter(|&&b| b).count() == 1 {
+        pos.iter().position(|&b| b).unwrap()
+    } else if neg.iter().filter(|&&b| b).count() == 1 {
+        neg.iter().position(|&b| b).unwrap()
+    } else {
+        out.push(tri);
+        return;
+    };
+    let i0 = lone;
+    let i1 = (lone + 1) % 3;
+    let i2 = (lone + 2) % 3;
+    let t01 = (s[i0] / (s[i0] - s[i1])).clamp(0.0, 1.0);
+    let t02 = (s[i0] / (s[i0] - s[i2])).clamp(0.0, 1.0);
+    let p01 = lerp_vertex(tri[i0], tri[i1], t01);
+    let p02 = lerp_vertex(tri[i0], tri[i2], t02);
+    out.push([tri[i0], p01, p02]);
+    out.push([p01, tri[i1], tri[i2]]);
+    out.push([p01, tri[i2], p02]);
+}
+
+/// Modulate any vertex/textured `egui::Mesh` in-place by a [`LinearMask`],
+/// slicing triangles along all stop planes so hard and soft stops render
+/// crisply at any angle without altering z-order.
+pub(crate) fn mask_mesh_linear(mesh: &egui::Mesh, mask: &LinearMask) -> egui::Mesh {
+    let mut tris: Vec<[egui::epaint::Vertex; 3]> = mesh
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter_map(|c| {
+            let a = *mesh.vertices.get(c[0] as usize)?;
+            let b = *mesh.vertices.get(c[1] as usize)?;
+            let d = *mesh.vertices.get(c[2] as usize)?;
+            Some([a, b, d])
+        })
+        .collect();
+    if tris.is_empty() {
+        return mesh.clone();
+    }
+    let mut planes: Vec<f32> = mask
+        .stops
+        .iter()
+        .map(|&(t, _)| t)
+        .filter(|&t| t > 1e-4 && t < 1.0 - 1e-4)
+        .collect();
+    planes.sort_by(|a, b| a.total_cmp(b));
+    planes.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    let mut next = Vec::new();
+    for t in planes {
+        let d = (t - 0.5) * mask.len;
+        next.clear();
+        for tri in &tris {
+            slice_tri_by_plane(*tri, mask.center, mask.dir, d, &mut next);
+        }
+        std::mem::swap(&mut tris, &mut next);
+    }
+    let mut out = egui::Mesh::with_texture(mesh.texture_id);
+    out.vertices.reserve(tris.len() * 3);
+    out.indices.reserve(tris.len() * 3);
+    for tri in tris {
+        let mut a = tri[0];
+        let mut b = tri[1];
+        let mut c = tri[2];
+        let aa = mask.alpha_at(a.pos);
+        let ab = mask.alpha_at(b.pos);
+        let ac = mask.alpha_at(c.pos);
+        if aa <= 0.001 && ab <= 0.001 && ac <= 0.001 {
+            continue;
+        }
+        a.color = a.color.gamma_multiply(aa);
+        b.color = b.color.gamma_multiply(ab);
+        c.color = c.color.gamma_multiply(ac);
+        let base = out.vertices.len() as u32;
+        out.vertices.extend_from_slice(&[a, b, c]);
+        out.add_triangle(base, base + 1, base + 2);
+    }
+    out
+}
+
+/// Convert a solid filled rounded rectangle into a linear-gradient masked mesh.
+pub(crate) fn rect_to_linear_masked_mesh(
+    r: Rect,
+    corners: egui::CornerRadius,
+    fill: Color32,
+    mask: &LinearMask,
+) -> Option<egui::Mesh> {
+    if fill.a() == 0 || !r.is_positive() {
+        return None;
+    }
+    let mut base = egui::Mesh::default();
+    base.add_colored_rect(r, fill);
+    let clipped = if corners == egui::CornerRadius::ZERO {
+        base
+    } else {
+        clip_mesh_rounded(&base, r, corners)
+    };
+    let masked = mask_mesh_linear(&clipped, mask);
+    (!masked.vertices.is_empty()).then_some(masked)
+}
+
 /// Build an expanded rect and smooth Gaussian radial alpha mask approximating
 /// `filter: blur(sigma)` on a decorative box fill or gradient so blurred
 /// ambient glows feather smoothly to zero instead of painting a hard edge.
@@ -13768,18 +14239,88 @@ fn sfnt(bytes: Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
-/// A font a plugin's `@font-face` names on the web, fetched once per run.
-/// HTTPS only (plain HTTP only from this computer), every redirect held to
-/// it, and never a local or network path: opening a UNC path makes Windows
-/// sign in to that server. Called off the UI thread.
+/// Bounded LRU cache for `@font-face` web font downloads (max 64 MiB total,
+/// max 32 fonts) so switching themes or pages never leaks unbounded RAM.
+struct WebFontCache {
+    max_bytes: usize,
+    max_entries: usize,
+    seq: u64,
+    total_bytes: usize,
+    entries: HashMap<String, (Option<Vec<u8>>, u64)>,
+}
+
+impl WebFontCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            max_bytes,
+            max_entries,
+            seq: 0,
+            total_bytes: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, url: &str) -> Option<Option<Vec<u8>>> {
+        let entry = self.entries.get_mut(url)?;
+        self.seq = self.seq.wrapping_add(1);
+        entry.1 = self.seq;
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, url: String, data: Option<Vec<u8>>) {
+        let bytes = data.as_ref().map_or(0, Vec::len);
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some((old, _)) = self.entries.remove(&url) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old.as_ref().map_or(0, Vec::len));
+        }
+        while (!self.entries.is_empty())
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((old, _)) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(old.as_ref().map_or(0, Vec::len));
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(url, (data, self.seq));
+    }
+}
+
+const WEB_FONT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const WEB_FONT_CACHE_MAX_ENTRIES: usize = 32;
+
+/// A font a plugin's `@font-face` names on the web, cached in a bounded LRU
+/// (64 MiB / 32 fonts). HTTPS only (plain HTTP only from this computer),
+/// every redirect held to it, and never a local or network path: opening a
+/// UNC path makes Windows sign in to that server. Called off the UI thread.
 fn web_font(url: &str) -> Option<Vec<u8>> {
-    type Fetched = std::sync::Mutex<HashMap<String, Option<Vec<u8>>>>;
-    static FETCHED: std::sync::LazyLock<Fetched> = std::sync::LazyLock::new(Default::default);
+    static FETCHED: std::sync::LazyLock<std::sync::Mutex<WebFontCache>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Mutex::new(WebFontCache::new(
+                WEB_FONT_CACHE_MAX_BYTES,
+                WEB_FONT_CACHE_MAX_ENTRIES,
+            ))
+        });
     if !crate::luna::is_secure_source(url) {
         return None;
     }
     if let Some(hit) = FETCHED.lock().ok()?.get(url) {
-        return hit.clone();
+        return hit;
     }
     let fetched = (|| {
         let client = reqwest::blocking::Client::builder()
@@ -20412,5 +20953,64 @@ mod tests {
                 "clipped vertex UV must match interpolated position: {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn linear_mask_modulates_mesh_alpha_and_preserves_texture_id() {
+        let tex_id = egui::TextureId::Managed(7);
+        let r = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 40.0));
+        let mask = parse_linear_mask(
+            "linear-gradient(to right, black 0%, black 50%, transparent 100%)",
+            r,
+        )
+        .expect("linear mask");
+        assert!((mask.alpha_at(egui::pos2(10.0, 20.0)) - 1.0).abs() < 1e-3);
+        assert!((mask.alpha_at(egui::pos2(75.0, 20.0)) - 0.5).abs() < 0.05);
+        assert!(mask.alpha_at(egui::pos2(100.0, 20.0)) < 0.01);
+
+        let mut mesh = egui::Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(
+            r,
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let masked = mask_mesh_linear(&mesh, &mask);
+        assert_eq!(masked.texture_id, tex_id);
+        assert!(
+            masked.vertices.len() > 4,
+            "stop plane at 50% should slice the quad"
+        );
+        let right_max_alpha = masked
+            .vertices
+            .iter()
+            .filter(|v| v.pos.x > 99.0)
+            .map(|v| v.color.a())
+            .max()
+            .unwrap_or(255);
+        assert!(
+            right_max_alpha <= 2,
+            "right edge should fade to transparent: {right_max_alpha}"
+        );
+    }
+
+    #[test]
+    fn web_font_cache_evicts_lru_by_entry_count_and_byte_budget() {
+        let mut cache = WebFontCache::new(100, 3);
+        cache.insert("https://a".into(), Some(vec![1; 40]));
+        cache.insert("https://b".into(), Some(vec![2; 40]));
+        // Touch `a` so `b` becomes least-recently-used.
+        assert_eq!(cache.get("https://a"), Some(Some(vec![1; 40])));
+        // Inserting `c` (40 bytes) exceeds 100 bytes -> evicts `b`, keeps `a`.
+        cache.insert("https://c".into(), Some(vec![3; 40]));
+        assert_eq!(cache.get("https://b"), None);
+        assert!(cache.get("https://a").is_some());
+        assert!(cache.get("https://c").is_some());
+        assert_eq!(cache.total_bytes, 80);
+
+        // Exceeding entry cap (3) evicts LRU even when under byte budget.
+        cache.insert("https://d".into(), Some(vec![4; 5]));
+        cache.insert("https://e".into(), Some(vec![5; 5]));
+        assert!(cache.entries.len() <= 3);
+        assert!(cache.total_bytes <= 100);
     }
 }

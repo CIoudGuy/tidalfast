@@ -2223,7 +2223,169 @@
 			this.Q = new AudioParam(1);
 			this.gain = new AudioParam(0);
 		}
-		getFrequencyResponse() {}
+		getFrequencyResponse(frequencyHz, magResponse, phaseResponse) {
+			if (!(frequencyHz instanceof Float32Array) || !(magResponse instanceof Float32Array) || !(phaseResponse instanceof Float32Array)) {
+				throw new TypeError("getFrequencyResponse requires Float32Array arguments");
+			}
+			const len = frequencyHz.length;
+			if (magResponse.length !== len || phaseResponse.length !== len) {
+				throw domErr("The Float32Array parameters must be of the same length.", "InvalidAccessError");
+			}
+			const fs = this.context?.sampleRate || 48000;
+			const nyquist = fs * 0.5;
+			const rawFreq = (Number(this.frequency?.value) || 0) * Math.pow(2, (Number(this.detune?.value) || 0) / 1200);
+			const f0 = Math.max(0, Math.min(nyquist, Number.isFinite(rawFreq) ? rawFreq : 0));
+			const qVal = Number(this.Q?.value) || 0;
+			const gainDb = Number(this.gain?.value) || 0;
+			const w0 = (TAU * f0) / fs;
+			const cosW0 = Math.cos(w0);
+			const sinW0 = Math.sin(w0);
+			let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
+			switch (this.type) {
+				case "lowpass": {
+					if (f0 <= 0) {
+						b0 = 0;
+					} else if (f0 < nyquist) {
+						const alpha = sinW0 / (2 * Math.pow(10, qVal / 20));
+						b0 = (1 - cosW0) * 0.5;
+						b1 = 1 - cosW0;
+						b2 = b0;
+						a0 = 1 + alpha;
+						a1 = -2 * cosW0;
+						a2 = 1 - alpha;
+					}
+					break;
+				}
+				case "highpass": {
+					if (f0 >= nyquist) {
+						b0 = 0;
+					} else if (f0 > 0) {
+						const alpha = sinW0 / (2 * Math.pow(10, qVal / 20));
+						b0 = (1 + cosW0) * 0.5;
+						b1 = -(1 + cosW0);
+						b2 = b0;
+						a0 = 1 + alpha;
+						a1 = -2 * cosW0;
+						a2 = 1 - alpha;
+					}
+					break;
+				}
+				case "bandpass": {
+					if (f0 <= 0 || f0 >= nyquist) {
+						b0 = 0;
+					} else {
+						const alpha = sinW0 / (2 * Math.max(1e-6, qVal));
+						b0 = alpha;
+						b1 = 0;
+						b2 = -alpha;
+						a0 = 1 + alpha;
+						a1 = -2 * cosW0;
+						a2 = 1 - alpha;
+					}
+					break;
+				}
+				case "notch": {
+					if (f0 > 0 && f0 < nyquist) {
+						const alpha = sinW0 / (2 * Math.max(1e-6, qVal));
+						b0 = 1;
+						b1 = -2 * cosW0;
+						b2 = 1;
+						a0 = 1 + alpha;
+						a1 = -2 * cosW0;
+						a2 = 1 - alpha;
+					}
+					break;
+				}
+				case "allpass": {
+					if (f0 > 0 && f0 < nyquist) {
+						const alpha = sinW0 / (2 * Math.max(1e-6, qVal));
+						b0 = 1 - alpha;
+						b1 = -2 * cosW0;
+						b2 = 1 + alpha;
+						a0 = 1 + alpha;
+						a1 = -2 * cosW0;
+						a2 = 1 - alpha;
+					}
+					break;
+				}
+				case "peaking": {
+					const A = Math.pow(10, gainDb / 40);
+					if (f0 > 0 && f0 < nyquist && qVal > 0) {
+						const alpha = sinW0 / (2 * qVal);
+						b0 = 1 + alpha * A;
+						b1 = -2 * cosW0;
+						b2 = 1 - alpha * A;
+						a0 = 1 + alpha / A;
+						a1 = -2 * cosW0;
+						a2 = 1 - alpha / A;
+					}
+					break;
+				}
+				case "lowshelf": {
+					const A = Math.pow(10, gainDb / 40);
+					if (f0 >= nyquist) {
+						b0 = A * A;
+					} else if (f0 > 0) {
+						const twoSqrtAAlpha = 2 * Math.sqrt(A) * sinW0 * Math.SQRT1_2;
+						b0 = A * (A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha);
+						b1 = 2 * A * (A - 1 - (A + 1) * cosW0);
+						b2 = A * (A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha);
+						a0 = A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha;
+						a1 = -2 * (A - 1 + (A + 1) * cosW0);
+						a2 = A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha;
+					}
+					break;
+				}
+				case "highshelf": {
+					const A = Math.pow(10, gainDb / 40);
+					if (f0 <= 0) {
+						b0 = A * A;
+					} else if (f0 < nyquist) {
+						const twoSqrtAAlpha = 2 * Math.sqrt(A) * sinW0 * Math.SQRT1_2;
+						b0 = A * (A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha);
+						b1 = -2 * A * (A - 1 + (A + 1) * cosW0);
+						b2 = A * (A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha);
+						a0 = A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha;
+						a1 = 2 * (A - 1 - (A + 1) * cosW0);
+						a2 = A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha;
+					}
+					break;
+				}
+			}
+			const invA0 = a0 !== 0 ? 1 / a0 : 1;
+			b0 *= invA0;
+			b1 *= invA0;
+			b2 *= invA0;
+			a1 *= invA0;
+			a2 *= invA0;
+			for (let i = 0; i < len; i++) {
+				const f = frequencyHz[i];
+				if (!(f >= 0 && f <= nyquist)) {
+					magResponse[i] = NaN;
+					phaseResponse[i] = NaN;
+					continue;
+				}
+				const w = (TAU * f) / fs;
+				const c1 = Math.cos(w);
+				const s1 = Math.sin(w);
+				const c2 = Math.cos(2 * w);
+				const s2 = Math.sin(2 * w);
+				const numRe = b0 + b1 * c1 + b2 * c2;
+				const numIm = -(b1 * s1 + b2 * s2);
+				const denRe = 1 + a1 * c1 + a2 * c2;
+				const denIm = -(a1 * s1 + a2 * s2);
+				const den2 = denRe * denRe + denIm * denIm;
+				if (den2 === 0) {
+					magResponse[i] = Infinity;
+					phaseResponse[i] = 0;
+				} else {
+					const hRe = (numRe * denRe + numIm * denIm) / den2;
+					const hIm = (numIm * denRe - numRe * denIm) / den2;
+					magResponse[i] = Math.hypot(hRe, hIm);
+					phaseResponse[i] = Math.atan2(hIm, hRe);
+				}
+			}
+		}
 	}
 	class OscillatorNode extends AudioScheduledSourceNode {
 		constructor(ctx) {
@@ -2371,6 +2533,8 @@
 			return Promise.reject(err);
 		}
 	}
+	const activeAudioContexts = new Set();
+	const activeDecoders = new Set();
 	class AudioContext extends BaseAudioContext {
 		constructor(opts) {
 			super();
@@ -2378,13 +2542,19 @@
 			this.outputLatency = 0.02;
 			this.sinkId = "";
 			this._opts = opts;
+			this._owner = L.pluginFromStack?.() ?? L.running ?? null;
+			this._sourcedEls = new Set();
+			activeAudioContexts.add(this);
 		}
 		createMediaStreamSource(stream) {
 			return this._add(new MediaStreamAudioSourceNode(this, { mediaStream: stream }));
 		}
 		createMediaElementSource(el) {
 			if (el?._sourced) throw domErr("HTMLMediaElement already connected previously to a different MediaElementSourceNode.", "InvalidStateError");
-			if (el) el._sourced = true;
+			if (el) {
+				el._sourced = true;
+				this._sourcedEls.add(el);
+			}
 			return this._add(new MediaElementAudioSourceNode(this, { mediaElement: el }));
 		}
 		createMediaStreamDestination() {
@@ -2407,6 +2577,9 @@
 		close() {
 			this._tEnd = this.currentTime;
 			this._state("closed");
+			activeAudioContexts.delete(this);
+			for (const el of this._sourcedEls) delete el._sourced;
+			this._sourcedEls.clear();
 			return Promise.resolve();
 		}
 		setSinkId() {
@@ -2685,8 +2858,10 @@
 	const demo = !!N.demo();
 	const pstate = { paused: !demo, readyState: demo ? 4 : 0, currentTime: 0, duration: NaN, volume: 1, muted: false, ended: false, src: "", sync: g.performance.now() };
 	const fire = (type) => player.dispatchEvent(new Event(type));
-	// Muted by a plugin (`player.muted = true`), apart from the volume.
-	let mutedByPlugin = false;
+	// Muted by one or more plugins (`player.muted = true`), tracked per plugin
+	// so unloading a plugin releases its mute without affecting others.
+	const mutedByPlugins = new Set();
+	const isMutedByPlugin = () => mutedByPlugins.size > 0;
 	let scheduleSwap = () => {};
 	Object.defineProperties(player, {
 		paused: { get: () => pstate.paused, configurable: true },
@@ -2705,11 +2880,13 @@
 			configurable: true,
 		},
 		muted: {
-			get: () => pstate.muted || mutedByPlugin,
+			get: () => pstate.muted || isMutedByPlugin(),
 			set(v) {
-				if (mutedByPlugin === !!v) return;
-				mutedByPlugin = !!v;
-				scheduleSwap();
+				const who = L.pluginFromStack?.() ?? L.running ?? "__anon";
+				const was = isMutedByPlugin();
+				if (v) mutedByPlugins.add(who);
+				else mutedByPlugins.delete(who);
+				if (was !== isMutedByPlugin()) scheduleSwap();
 			},
 			configurable: true,
 		},
@@ -2721,7 +2898,33 @@
 	g.document.head?.appendChild(player);
 	M.player = player;
 	let lastTrack = null;
+	let lastMediaSessionSig = "";
 	let timeTimer = null;
+	const wantsTimeUpdate = () => !!(player._ls?.has("timeupdate") || g.document._ls?.has("timeupdate") || player._on?.timeupdate);
+	const stopTimeTimer = () => {
+		if (timeTimer !== null) {
+			clearInterval(timeTimer);
+			timeTimer = null;
+		}
+	};
+	const origPlayerRemoveListener = player.removeEventListener.bind(player);
+	player.removeEventListener = (type, cb, opts) => {
+		origPlayerRemoveListener(type, cb, opts);
+		if (type === "timeupdate" && !wantsTimeUpdate()) stopTimeTimer();
+	};
+	M.sweepPlugin = (plugin) => {
+		for (const ctx of [...activeAudioContexts]) {
+			if (ctx._owner === plugin) ctx.close().catch?.(() => {});
+		}
+		for (const dec of [...activeDecoders]) {
+			if (dec._owner === plugin) {
+				try {
+					dec.close();
+				} catch {}
+			}
+		}
+		if (mutedByPlugins.delete(plugin)) scheduleSwap();
+	};
 
 	// ------------------------------------------------------------ a plugin's <audio> for the song
 	// AltPlay mutes TIDAL's player element and plays the song from the
@@ -2749,7 +2952,8 @@
 		queued = false;
 		const el = lastSrc?.getAttribute("src") ? lastSrc : null;
 		const track = lastTrack == null ? null : String(lastTrack);
-		const want = (mutedByPlugin || el?._own) && el && track && /^\d+$/.test(track) && el._srcTrack === track ? { el, track, src: el.getAttribute("src"), failed: false, own: !!el._own && !mutedByPlugin } : null;
+		const mutedNow = isMutedByPlugin();
+		const want = (mutedNow || el?._own) && el && track && /^\d+$/.test(track) && el._srcTrack === track ? { el, track, src: el.getAttribute("src"), failed: false, own: !!el._own && !mutedNow } : null;
 		if (want?.el === swap?.el && want?.track === swap?.track && want?.src === swap?.src && want?.own === swap?.own) return;
 		const prev = swap;
 		swap = want;
@@ -2847,7 +3051,7 @@
 	AP.play = function () {
 		const src = this.getAttribute("src") || "";
 		this._wantsPlay = true;
-		if (!mutedByPlugin && !this._own && /^https?:/i.test(src)) {
+		if (!isMutedByPlugin() && !this._own && /^https?:/i.test(src)) {
 			setTimeout(() => {
 				if (this._wantsPlay && !this._own && pstate.paused && lastTrack != null && this.getAttribute("src") === src) {
 					this._own = true;
@@ -2952,18 +3156,46 @@
 			fire("timeupdate");
 			playerSignal(false);
 		}
+		const ms = g.navigator?.mediaSession;
+		if (ms) {
+			const nextState = track ? (playing ? "playing" : "paused") : "none";
+			if (ms.playbackState !== nextState) ms.playbackState = nextState;
+			const item = track && items ? items[track]?.item : null;
+			const title = item?.title ? String(item.title) : "";
+			const artist =
+				Array.isArray(item?.artists) && item.artists.length
+					? item.artists.map((a) => a?.name).filter(Boolean).join(", ")
+					: String(item?.artist?.name ?? "");
+			const album = String(item?.album?.title ?? "");
+			const cover = item?.album?.cover;
+			const artworkUrl = cover
+				? `https://resources.tidal.com/images/${String(cover).replace(/-/g, "/")}/640x640.jpg`
+				: (item?.album?._coverUrl ?? null);
+			const sig = `${track ?? ""}|${title}|${artist}|${album}|${artworkUrl ?? ""}`;
+			if (sig !== lastMediaSessionSig) {
+				lastMediaSessionSig = sig;
+				if (!track || !item) {
+					ms.metadata = null;
+				} else {
+					const artwork = artworkUrl ? [{ src: artworkUrl, sizes: "640x640", type: "image/jpeg" }] : [];
+					ms.metadata = typeof g.MediaMetadata === "function" ? new g.MediaMetadata({ title, artist, album, artwork }) : { title, artist, album, artwork };
+				}
+			}
+		}
 		// While playing, TIDAL's element reports the time about four times a
 		// second; only kept up while someone listens for it.
-		const wants = !!(player._ls?.has("timeupdate") || g.document._ls?.has("timeupdate") || player._on?.timeupdate);
-		if (playing && wants && !timeTimer)
+		const wants = wantsTimeUpdate();
+		if (playing && wants && !timeTimer) {
 			timeTimer = L.sharedInterval(() => {
-				if (pstate.paused) {
-					clearInterval(timeTimer);
-					timeTimer = null;
+				if (pstate.paused || !wantsTimeUpdate()) {
+					stopTimeTimer();
 					return;
 				}
 				fire("timeupdate");
 			}, 250);
+		} else if ((!playing || !wants) && timeTimer) {
+			stopTimeTimer();
+		}
 	};
 	L.reduxStore?.subscribe?.(update);
 	setTimeout(() => {
@@ -3201,6 +3433,8 @@
 				this._scheduled = false;
 				this._ondequeue = null;
 				this._decodedBytes = 0;
+				this._owner = L.pluginFromStack?.() ?? L.running ?? null;
+				activeDecoders.add(this);
 			}
 			get state() {
 				return this._state;
@@ -3293,6 +3527,7 @@
 				this._state = "unconfigured";
 			}
 			close() {
+				activeDecoders.delete(this);
 				if (this._state === "closed") return;
 				this._state = "closed";
 				this._queue.length = 0;
@@ -3308,6 +3543,7 @@
 				}
 			}
 			_fail(err) {
+				activeDecoders.delete(this);
 				if (this._state === "closed") return;
 				this._state = "closed";
 				this._queue.length = 0;

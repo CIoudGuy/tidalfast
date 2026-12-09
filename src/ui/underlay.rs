@@ -30,7 +30,8 @@
 //! painted box included: flat colours and words exactly, a picture by the
 //! tint the filter makes of white (its brightness; a picture's own hues
 //! are the part's to filter). A part that filters its anchor itself
-//! claims it. `blur()` and `drop-shadow()` are not drawn here.
+//! claims it. `drop-shadow()` is painted behind filtered shapes; `blur()` is
+//! not drawn here.
 //!
 //! An element a theme gives a `color` whose words no native part colours
 //! from the theme has them coloured here: the words the pass drew in the
@@ -126,35 +127,27 @@ impl Drop for ReadingGuard {
     }
 }
 
+const CLAIM_ALL: u16 = 1 << 0;
+const CLAIM_FILL: u16 = 1 << 1;
+const CLAIM_BORDERS: u16 = 1 << 2;
+const CLAIM_LAYERS: u16 = 1 << 3;
+const CLAIM_SHADOW: u16 = 1 << 4;
+const CLAIM_BACKDROP: u16 = 1 << 5;
+const CLAIM_WORDS: u16 = 1 << 6;
+const CLAIM_FILTERED: u16 = 1 << 7;
+const CLAIM_MOVED: u16 = 1 << 8;
+const CLAIM_LAID: u16 = 1 << 9;
+
 thread_local! {
     /// The anchor whose style a native part is reading ([`super::host`]).
     static READING: RefCell<ReadingStack> = const { RefCell::new(ReadingStack::new()) };
-    /// The anchors whose boxes native parts paint. Kept apart from the
-    /// bridge's state: fills are resolved while that is borrowed.
-    static CLAIMED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The anchors whose background fill alone native parts read (their
-    /// borders and layers may still need painting at the end of the pass).
-    static CLAIMED_FILL: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The anchors whose borders native parts already paint.
-    static CLAIMED_BORDERS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The anchors whose `background-image` / `::before` / `::after` layers
-    /// native parts already paint.
-    static CLAIMED_LAYERS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The anchors whose outer `box-shadow` native parts already paint.
-    static CLAIMED_SHADOW: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The anchors whose GPU `backdrop-filter` native parts already paint.
-    static CLAIMED_BACKDROP: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The anchors whose words native parts colour from the theme.
-    static WORDS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The anchors whose `filter` native parts apply.
-    static FILTERED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The filter being applied to shapes ([`filter_shape`]).
+    /// Per-anchor native claim bitflags (`CLAIM_*`), collapsed from 10 separate
+    /// `HashSet<String>` tables into a single map so each claim/evict hits one
+    /// bucket and allocates each anchor key at most once.
+    static CLAIMS: RefCell<HashMap<String, u16>> = RefCell::new(HashMap::new());
+    /// The filter being applied to shapes ([`filter_color`]).
     static FILTER: RefCell<Option<(Option<crate::css_filter::ColorFilter>, f32)>> =
         const { RefCell::new(None) };
-    /// The anchors whose transform native parts apply.
-    static MOVED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The anchors native parts lay out by the theme's padding.
-    static LAID: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The colour being given to an icon's shapes ([`icon_color`]).
     static ICON: Cell<egui::Color32> = const { Cell::new(egui::Color32::TRANSPARENT) };
     /// Resolving here, not for a native part.
@@ -206,21 +199,27 @@ const SHELL_LAYOUT: &[&str] = &[
     keys::THEME_SUBMENU,
 ];
 
-fn insert_claim(set: &'static std::thread::LocalKey<RefCell<HashSet<String>>>, key: &str) {
+fn insert_claim(key: &str, flag: u16) {
     if QUIET.with(Cell::get) > 0 {
         return;
     }
-    set.with(|c| {
+    CLAIMS.with(|c| {
         let mut c = c.borrow_mut();
-        if !c.contains(key) {
+        if let Some(bits) = c.get_mut(key) {
+            *bits |= flag;
+        } else {
             // Keys are the anchors' names; a session that somehow piles
             // up names starts over rather than grow.
             if c.len() > 50_000 {
                 c.clear();
             }
-            c.insert(key.to_string());
+            c.insert(key.to_string(), flag);
         }
     });
+}
+
+fn has_claim(key: &str, mask: u16) -> bool {
+    CLAIMS.with(|c| c.borrow().get(key).is_some_and(|bits| (*bits & mask) != 0))
 }
 
 /// A native part resolved the fill of the anchor it is reading (without
@@ -231,60 +230,55 @@ pub(super) fn claim_fill() {
     }
     READING.with(|r| {
         if let Some(key) = r.borrow().top() {
-            insert_claim(&CLAIMED_FILL, key);
+            insert_claim(key, CLAIM_FILL);
         }
     });
 }
 
 /// A native part already paints `key`'s background fill.
 pub fn claim_fill_of(key: &str) {
-    insert_claim(&CLAIMED_FILL, key);
+    insert_claim(key, CLAIM_FILL);
 }
 
 /// A native part already paints `key`'s borders.
 pub fn claim_border_of(key: &str) {
-    insert_claim(&CLAIMED_BORDERS, key);
+    insert_claim(key, CLAIM_BORDERS);
 }
 
 /// A native part already paints `key`'s `background-image` / `::before` /
 /// `::after` layers (without claiming fill or borders).
 pub fn claim_layers_of(key: &str) {
-    insert_claim(&CLAIMED_LAYERS, key);
+    insert_claim(key, CLAIM_LAYERS);
 }
 
 /// A native part already paints `key`'s outer `box-shadow`.
 pub(super) fn claim_shadow_of(key: &str) {
-    insert_claim(&CLAIMED_SHADOW, key);
+    insert_claim(key, CLAIM_SHADOW);
 }
 
 /// A native part already paints `key`'s GPU `backdrop-filter`.
 pub fn claim_backdrop_of(key: &str) {
-    insert_claim(&CLAIMED_BACKDROP, key);
+    insert_claim(key, CLAIM_BACKDROP);
 }
 
 pub(super) fn fill_claimed(key: &str) -> bool {
-    SHELL_FILL.contains(&key)
-        || CLAIMED.with(|c| c.borrow().contains(key))
-        || CLAIMED_FILL.with(|c| c.borrow().contains(key))
+    SHELL_FILL.contains(&key) || has_claim(key, CLAIM_ALL | CLAIM_FILL)
 }
 
 pub(super) fn border_claimed(key: &str) -> bool {
-    SHELL_BORDERS.contains(&key)
-        || CLAIMED.with(|c| c.borrow().contains(key))
-        || CLAIMED_BORDERS.with(|c| c.borrow().contains(key))
+    SHELL_BORDERS.contains(&key) || has_claim(key, CLAIM_ALL | CLAIM_BORDERS)
 }
 
 pub(super) fn layers_claimed(key: &str) -> bool {
-    CLAIMED.with(|c| c.borrow().contains(key)) || CLAIMED_LAYERS.with(|c| c.borrow().contains(key))
+    has_claim(key, CLAIM_ALL | CLAIM_LAYERS)
 }
 
 pub(super) fn shadow_claimed(key: &str) -> bool {
-    CLAIMED.with(|c| c.borrow().contains(key)) || CLAIMED_SHADOW.with(|c| c.borrow().contains(key))
+    has_claim(key, CLAIM_ALL | CLAIM_SHADOW)
 }
 
 pub(super) fn backdrop_claimed(key: &str) -> bool {
-    CLAIMED.with(|c| c.borrow().contains(key))
-        || CLAIMED_BACKDROP.with(|c| c.borrow().contains(key))
+    has_claim(key, CLAIM_ALL | CLAIM_BACKDROP)
 }
 
 /// While `f` runs, a fill resolved is `key`'s ([`claim_fill`]).
@@ -299,20 +293,7 @@ pub(super) fn reading<R>(key: &str, f: impl FnOnce() -> R) -> R {
 
 /// A native part paints `key`'s box.
 pub(super) fn claim_key(key: &str) {
-    if QUIET.with(Cell::get) > 0 {
-        return;
-    }
-    CLAIMED.with(|c| {
-        let mut c = c.borrow_mut();
-        if !c.contains(key) {
-            // Keys are the anchors' names; a session that somehow piles
-            // up names starts over rather than grow.
-            if c.len() > 50_000 {
-                c.clear();
-            }
-            c.insert(key.to_string());
-        }
-    });
+    insert_claim(key, CLAIM_ALL);
 }
 
 /// `f` with nothing it resolves claimed (a look read for its words, the
@@ -326,18 +307,7 @@ pub(super) fn quiet<R>(f: impl FnOnce() -> R) -> R {
 
 /// A native part lays `key` out by the theme's padding.
 pub(super) fn claim_layout_of(key: &str) {
-    if QUIET.with(Cell::get) > 0 {
-        return;
-    }
-    LAID.with(|c| {
-        let mut c = c.borrow_mut();
-        if !c.contains(key) {
-            if c.len() > 50_000 {
-                c.clear();
-            }
-            c.insert(key.to_string());
-        }
-    });
+    insert_claim(key, CLAIM_LAID);
 }
 
 /// A native part resolved the padding of the anchor it is reading.
@@ -347,29 +317,18 @@ pub(super) fn claim_layout() {
     }
     READING.with(|r| {
         if let Some(key) = r.borrow().top() {
-            claim_layout_of(key);
+            insert_claim(key, CLAIM_LAID);
         }
     });
 }
 
 fn layout_claimed(key: &str) -> bool {
-    SHELL_LAYOUT.contains(&key) || LAID.with(|c| c.borrow().contains(key))
+    SHELL_LAYOUT.contains(&key) || has_claim(key, CLAIM_LAID)
 }
 
 /// A native part moves or scales `key`'s box as the theme transforms it.
 pub(super) fn claim_transform_of(key: &str) {
-    if QUIET.with(Cell::get) > 0 {
-        return;
-    }
-    MOVED.with(|c| {
-        let mut c = c.borrow_mut();
-        if !c.contains(key) {
-            if c.len() > 50_000 {
-                c.clear();
-            }
-            c.insert(key.to_string());
-        }
-    });
+    insert_claim(key, CLAIM_MOVED);
 }
 
 /// A native part resolved the transform of the anchor it is reading.
@@ -379,25 +338,14 @@ pub(super) fn claim_transform() {
     }
     READING.with(|r| {
         if let Some(key) = r.borrow().top() {
-            claim_transform_of(key);
+            insert_claim(key, CLAIM_MOVED);
         }
     });
 }
 
 /// A native part colours `key`'s words from the theme.
 pub(super) fn claim_words_of(key: &str) {
-    if QUIET.with(Cell::get) > 0 {
-        return;
-    }
-    WORDS.with(|c| {
-        let mut c = c.borrow_mut();
-        if !c.contains(key) {
-            if c.len() > 50_000 {
-                c.clear();
-            }
-            c.insert(key.to_string());
-        }
-    });
+    insert_claim(key, CLAIM_WORDS);
 }
 
 /// A native part resolved the `color` of the anchor it is reading.
@@ -407,13 +355,13 @@ pub(super) fn claim_words() {
     }
     READING.with(|r| {
         if let Some(key) = r.borrow().top() {
-            claim_words_of(key);
+            insert_claim(key, CLAIM_WORDS);
         }
     });
 }
 
 fn words_claimed(key: &str) -> bool {
-    WORDS.with(|c| c.borrow().contains(key))
+    has_claim(key, CLAIM_WORDS)
 }
 
 /// The words in `shape` take `color`.
@@ -452,13 +400,13 @@ pub(super) fn claim_filter() {
     }
     READING.with(|r| {
         if let Some(key) = r.borrow().top() {
-            insert_claim(&FILTERED, key);
+            insert_claim(key, CLAIM_FILTERED);
         }
     });
 }
 
 fn filter_claimed(key: &str) -> bool {
-    SHELL_LAYOUT.contains(&key) || FILTERED.with(|c| c.borrow().contains(key))
+    SHELL_LAYOUT.contains(&key) || has_claim(key, CLAIM_FILTERED)
 }
 
 /// The `opacity()` functions of a `filter`, multiplied.
@@ -517,11 +465,11 @@ fn filter_color(c: &mut egui::Color32) {
 }
 
 fn transform_claimed(key: &str) -> bool {
-    SHELL_LAYOUT.contains(&key) || MOVED.with(|c| c.borrow().contains(key))
+    SHELL_LAYOUT.contains(&key) || has_claim(key, CLAIM_MOVED)
 }
 
 fn claimed(key: &str) -> bool {
-    CLAIMED.with(|c| c.borrow().contains(key))
+    has_claim(key, CLAIM_ALL)
 }
 
 /// Y-axis bucket index for fast spatial queries over rects without changing
@@ -880,14 +828,29 @@ struct Boxed {
     native_round: bool,
 }
 
-fn node_native_round(node: &crate::luna::dom::HostNode) -> bool {
-    let has_class = |needle: &str| {
-        node.attrs
-            .iter()
-            .any(|(k, v)| k == "class" && v.contains(needle))
-    };
+fn node_has_class(node: &crate::luna::dom::HostNode, needle: &str) -> bool {
+    node.attrs
+        .iter()
+        .any(|(k, v)| k == "class" && v.contains(needle))
+}
+
+fn node_native_round(
+    node: &crate::luna::dom::HostNode,
+    parent: Option<&crate::luna::dom::HostNode>,
+) -> bool {
+    let has_class = |needle: &str| node_has_class(node, needle);
+    let parent_has = |needle: &str| parent.is_some_and(|p| node_has_class(p, needle));
     has_class("_iconOnly_")
         || has_class("_marketButton_")
+        || has_class("_fx_e9c441f")
+        || has_class("css-75d7zy")
+        || has_class("css-bzw2lh")
+        || has_class("_button_c372e89")
+        || has_class("_round_5776dee")
+        || has_class("_playButtonCentered_")
+        || (has_class("_iconButton_4b3ed40") && !has_class("_notCircleIcon_"))
+        || (node.tag == "button" && parent_has("_favoriteButtonContainer_"))
+        || (has_class("_overlay_91ba65b") && parent_has("_round_5776dee"))
         || (node.tag == "label"
             && (has_class("_label_") || has_class("_checked_") || has_class("_unchecked_")))
 }
@@ -1310,6 +1273,16 @@ pub(super) fn flush(ctx: &egui::Context) {
         // Every drawn element's box, and whether its words are to colour.
         let mut inked: Vec<(LayerId, Rect, Option<String>)> = Vec::new();
         let mut any_ink = false;
+        // Every drawn element's box and its effective inherited `text-shadow` layers.
+        let mut text_shadows: Vec<(
+            LayerId,
+            Rect,
+            Vec<super::super::theme_layout::TextShadowLayer>,
+        )> = Vec::new();
+        let mut text_shadow_owner: Vec<Option<usize>> = vec![None; tree.nodes.len()];
+        let mut any_text_shadow = false;
+        // Native anchors carrying `mask-image: linear-gradient(...)`.
+        let mut linear_masks: Vec<(LayerId, Rect, String, usize)> = Vec::new();
         // The icons a theme colours and no part reads: the `svg`, and
         // what it holds that the theme fills.
         let mut icons: Vec<(LayerId, Rect, String, String)> = Vec::new();
@@ -1395,6 +1368,54 @@ pub(super) fn flush(ctx: &egui::Context) {
                     .map(|_| node.key.clone());
                 any_ink |= key.is_some();
                 inked.push((layer, r, key));
+                let own_ts = s
+                    .overlay
+                    .hosts
+                    .get(&node.key)
+                    .and_then(|h| h.style.text_shadow.as_deref());
+                text_shadow_owner[i] = match own_ts {
+                    Some(raw) => {
+                        let clean = raw.trim().trim_end_matches("!important").trim();
+                        if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
+                            None
+                        } else {
+                            Some(i)
+                        }
+                    }
+                    None => parent_idx.and_then(|p| text_shadow_owner[p]),
+                };
+                if let Some(owner_idx) = text_shadow_owner[i]
+                    && let Some(owner_host) = s.overlay.hosts.get(&tree.nodes[owner_idx].key)
+                {
+                    let em = owner_host
+                        .style
+                        .font_size
+                        .as_deref()
+                        .and_then(|v| {
+                            super::css::length(
+                                &super::resolve_vars_cow(v, &s.vars),
+                                14.0,
+                                14.0,
+                                s.frame.viewport,
+                            )
+                        })
+                        .filter(|n| *n > 0.0)
+                        .unwrap_or(14.0);
+                    let parsed = super::super::theme_layout::text_shadows(
+                        owner_host.style.text_shadow.as_deref(),
+                        &s.vars,
+                        s.frame.viewport,
+                        em,
+                    );
+                    if !parsed.is_empty() {
+                        any_text_shadow = true;
+                        text_shadows.push((layer, r, parsed));
+                    } else {
+                        text_shadows.push((layer, r, Vec::new()));
+                    }
+                } else {
+                    text_shadows.push((layer, r, Vec::new()));
+                }
                 let free = |key: &str| !claimed(key) && !words_claimed(key);
                 let parent_claimed_same_rect = parent_idx.is_some_and(|p| {
                     words_claimed(&tree.nodes[p].key) && tree.nodes[p].rect == node.rect
@@ -1518,6 +1539,12 @@ pub(super) fn flush(ctx: &egui::Context) {
                     i,
                 ));
             }
+            if let Some(m) = host.style.mask_image.as_deref() {
+                let resolved = super::resolve_vars_cow(m, &s.vars);
+                if super::is_linear_mask(&resolved) {
+                    linear_masks.push((layer, r, resolved.into_owned(), i));
+                }
+            }
             let skip_fill = fill_claimed(&node.key);
             let skip_border = border_claimed(&node.key);
             let skip_layers = layers_claimed(&node.key);
@@ -1606,12 +1633,15 @@ pub(super) fn flush(ctx: &egui::Context) {
                 rect: r,
                 match_rect: raw_r,
                 within,
-                native_round: node_native_round(node),
+                native_round: node_native_round(node, parent_idx.map(|p| &tree.nodes[p])),
             });
         }
         movers.reverse();
         if !any_ink {
             inked.clear();
+        }
+        if !any_text_shadow {
+            text_shadows.clear();
         }
         // O(N) parent-keyed check for non-img siblings without img descendants sharing a preceding img rect.
         let mut prev_imgs: HashMap<&str, Vec<[f32; 4]>> = HashMap::new();
@@ -1645,12 +1675,16 @@ pub(super) fn flush(ctx: &egui::Context) {
             || !movers.is_empty()
             || !filters.is_empty()
             || !inked.is_empty()
+            || !text_shadows.is_empty()
+            || !linear_masks.is_empty()
             || !icons.is_empty())
         .then_some((
             boxes,
             movers,
             filters,
             inked,
+            text_shadows,
+            linear_masks,
             icons,
             drawn,
             over_img,
@@ -1665,6 +1699,8 @@ pub(super) fn flush(ctx: &egui::Context) {
         movers,
         filters,
         inked,
+        text_shadows,
+        linear_masks,
         icons,
         drawn,
         over_img,
@@ -1713,9 +1749,10 @@ pub(super) fn flush(ctx: &egui::Context) {
         main_clip,
         &shelf_clip,
     );
-    // The icons a theme colours and no part reads.
+    // The icons a theme colours and no part reads (preserving explicit
+    // `color: transparent` / `fill: transparent` for glyph-replacement themes).
     for (layer, r, icon, filled) in icons {
-        let Some(colour) = quiet(|| super::icon_fill(&icon, &filled)).filter(|c| c.a() > 0) else {
+        let Some(colour) = quiet(|| super::icon_fill(&icon, &filled)) else {
             continue;
         };
         ctx.graphics_mut(|g| {
@@ -1751,10 +1788,18 @@ pub(super) fn flush(ctx: &egui::Context) {
             .iter()
             .filter(|(l, _, _)| *l == layer)
             .map(|(_, r, key)| {
-                let colour = key
-                    .as_deref()
-                    .and_then(|k| quiet(|| super::color(k)))
-                    .filter(|c| c.a() > 0);
+                let colour = key.as_deref().and_then(|k| {
+                    let clipped_text = super::host(k, |h, _| {
+                        Some(h.style.background_clip.as_deref().is_some_and(|v| {
+                            v.trim()
+                                .trim_end_matches("!important")
+                                .trim()
+                                .eq_ignore_ascii_case("text")
+                        }))
+                    })
+                    .unwrap_or(false);
+                    quiet(|| super::color(k)).filter(|c| c.a() > 0 || !clipped_text)
+                });
                 (*r, colour)
             })
             .collect();
@@ -1796,6 +1841,63 @@ pub(super) fn flush(ctx: &egui::Context) {
             }
         });
     }
+    // Native anchor `text-shadow`: each run of words takes the smallest
+    // enclosing anchor's effective (inherited) text-shadow layers, wrapped
+    // in-place so `placed` indices remain stable for `movers`.
+    if !text_shadows.is_empty() {
+        let mut ts_layers: Vec<LayerId> = Vec::new();
+        for (l, _, ls) in &text_shadows {
+            if !ls.is_empty() && !ts_layers.contains(l) {
+                ts_layers.push(*l);
+            }
+        }
+        for layer in ts_layers {
+            let boxes_ts: Vec<(Rect, &[super::super::theme_layout::TextShadowLayer])> =
+                text_shadows
+                    .iter()
+                    .filter(|(l, _, _)| *l == layer)
+                    .map(|(_, r, ls)| (*r, ls.as_slice()))
+                    .collect();
+            let ts_bands = YBands::from_y_ranges(
+                boxes_ts.iter().map(|(r, _)| (r.min.y - 2.0, r.max.y + 2.0)),
+                boxes_ts.len(),
+            );
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                let found: Vec<(usize, usize)> = list
+                    .all_entries()
+                    .enumerate()
+                    .filter(|(_, c)| words(&c.shape))
+                    .filter_map(|(i, c)| {
+                        let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                        if !b.is_positive() {
+                            return None;
+                        }
+                        let center = b.center();
+                        let owner = ts_bands
+                            .band(center.y)
+                            .iter()
+                            .copied()
+                            .filter(|&ci| boxes_ts[ci].0.expand(2.0).contains(center))
+                            .min_by(|&ai, &bi| {
+                                boxes_ts[ai]
+                                    .0
+                                    .area()
+                                    .total_cmp(&boxes_ts[bi].0.area())
+                                    .then(bi.cmp(&ai))
+                            })?;
+                        (!boxes_ts[owner].1.is_empty()).then_some((i, owner))
+                    })
+                    .collect();
+                for (i, owner) in found {
+                    let layers_slice = boxes_ts[owner].1;
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                        apply_text_shadow(&mut c.shape, layers_slice);
+                    });
+                }
+            });
+        }
+    }
     // What a theme filters, the boxes just painted too (grouped per layer).
     if !filters.is_empty() {
         let mut filter_layers: Vec<LayerId> = Vec::new();
@@ -1804,6 +1906,8 @@ pub(super) fn flush(ctx: &egui::Context) {
                 filter_layers.push(*l);
             }
         }
+        let vp = super::viewport();
+        let empty_vars = BTreeMap::new();
         for layer in filter_layers {
             struct PreparedFilter {
                 r: Rect,
@@ -1811,6 +1915,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 filter: Option<crate::css_filter::ColorFilter>,
                 opacity: f32,
                 inverts: bool,
+                drop_shadows: Vec<super::super::theme_layout::BoxShadowLayer>,
             }
             let prepared: Vec<PreparedFilter> = filters
                 .iter()
@@ -1818,7 +1923,20 @@ pub(super) fn flush(ctx: &egui::Context) {
                 .filter_map(|(_, r, value, node)| {
                     let filter = crate::css_filter::ColorFilter::parse(value);
                     let opacity = filter_opacity(value);
-                    if filter.is_none() && opacity >= 0.999 {
+                    let drop_shadows: Vec<super::super::theme_layout::BoxShadowLayer> =
+                        crate::css_filter::drop_shadows(value)
+                            .into_iter()
+                            .flat_map(|args| {
+                                super::super::theme_layout::box_shadows(
+                                    Some(args),
+                                    &empty_vars,
+                                    vp,
+                                    14.0,
+                                )
+                            })
+                            .filter(|l| !l.inset)
+                            .collect();
+                    if filter.is_none() && opacity >= 0.999 && drop_shadows.is_empty() {
                         return None;
                     }
                     let inverts = super::contains_ascii_icase(value, "invert(");
@@ -1828,6 +1946,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                         filter,
                         opacity,
                         inverts,
+                        drop_shadows,
                     })
                 })
                 .collect();
@@ -1850,7 +1969,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                     let is_mesh = matches!(c.shape, egui::Shape::Mesh(_));
                     for &fi in fbands.band(b.center().y) {
                         let f = &prepared[fi];
-                        if is_mesh && !drawn.has_content(f.node) {
+                        if is_mesh && !drawn.has_content(f.node) && f.drop_shadows.is_empty() {
                             continue;
                         }
                         if f.r.expand(2.0).contains_rect(b) && drawn.mine(layer, i, b, f.node) {
@@ -1864,17 +1983,25 @@ pub(super) fn flush(ctx: &egui::Context) {
                 for (i, matched) in hits {
                     for fi in matched {
                         let f = &prepared[fi];
-                        FILTER
-                            .with(|cell| *cell.borrow_mut() = Some((f.filter.clone(), f.opacity)));
-                        list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                            if f.inverts && picture(&c.shape) {
-                                return;
-                            }
-                            egui::epaint::shape_transform::adjust_colors(
-                                &mut c.shape,
-                                filter_color,
-                            );
-                        });
+                        if f.filter.is_some() || f.opacity < 0.999 {
+                            FILTER.with(|cell| {
+                                *cell.borrow_mut() = Some((f.filter.clone(), f.opacity))
+                            });
+                            list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                                if f.inverts && picture(&c.shape) {
+                                    return;
+                                }
+                                egui::epaint::shape_transform::adjust_colors(
+                                    &mut c.shape,
+                                    filter_color,
+                                );
+                            });
+                        }
+                        if !f.drop_shadows.is_empty() {
+                            list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                                apply_drop_shadows(&mut c.shape, &f.drop_shadows);
+                            });
+                        }
                     }
                 }
                 FILTER.with(|cell| *cell.borrow_mut() = None);
@@ -2054,6 +2181,312 @@ pub(super) fn flush(ctx: &egui::Context) {
                 }
             });
         }
+    }
+    // Native anchor `mask-image: linear-gradient(...)`: modulate meshes and
+    // rects smoothly in-place (preserving exact z-order), and fade text/other
+    // shapes with `plugin_slots::mask_bands`.
+    if !linear_masks.is_empty() {
+        let ppp = ctx.pixels_per_point();
+        for (layer, r, value, node) in linear_masks {
+            let Some(mask) = super::parse_linear_mask(&value, r) else {
+                continue;
+            };
+            let bands = super::super::plugin_slots::mask_bands(r, ppp, &value);
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                let end = list.next_idx().0;
+                let mut mesh_hits: Vec<usize> = Vec::new();
+                let mut band_hits: Vec<usize> = Vec::new();
+                for (i, c) in list.all_entries().take(end).enumerate() {
+                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    if !b.is_positive()
+                        || !r.expand(2.0).contains_rect(b)
+                        || !drawn.mine(layer, i, b, node)
+                    {
+                        continue;
+                    }
+                    if can_mask_shape_in_place(&c.shape) {
+                        mesh_hits.push(i);
+                    } else if bands.is_some() {
+                        band_hits.push(i);
+                    }
+                }
+                for i in mesh_hits {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                        mask_shape_linear_in_place(&mut c.shape, &mask);
+                    });
+                }
+                if let Some(bands) = bands
+                    && !band_hits.is_empty()
+                {
+                    let mut painted = Vec::with_capacity(band_hits.len());
+                    for i in band_hits {
+                        list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                            if !matches!(c.shape, egui::Shape::Noop) {
+                                painted.push(c.clone());
+                                c.shape = egui::Shape::Noop;
+                            }
+                        });
+                    }
+                    for c in painted {
+                        let bounds = c.shape.visual_bounding_rect();
+                        for (band, alpha) in &bands {
+                            let clip = c.clip_rect.intersect(*band);
+                            if !clip.is_positive()
+                                || (bounds.is_finite() && !bounds.intersects(*band))
+                            {
+                                continue;
+                            }
+                            let mut shape = c.shape.clone();
+                            if *alpha < 1.0 {
+                                fade_masked_shape(&mut shape, *alpha);
+                            }
+                            list.add(clip, shape);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Wraps every `Shape::Text` inside `shape` in-place with its `text-shadow`
+/// copies painted behind it.
+fn apply_text_shadow(
+    shape: &mut egui::Shape,
+    layers: &[super::super::theme_layout::TextShadowLayer],
+) {
+    match shape {
+        egui::Shape::Text(t) => {
+            let mut out = super::text_shadow_shapes(t, layers);
+            if !out.is_empty() {
+                let orig = std::mem::replace(shape, egui::Shape::Noop);
+                out.push(orig);
+                *shape = egui::Shape::Vec(out);
+            }
+        }
+        egui::Shape::Vec(all) => {
+            for s in all {
+                apply_text_shadow(s, layers);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Applies `filter: drop-shadow(...)` layers behind `shape` in-place so
+/// icons, buttons, rectangles, and text render soft drop shadows without
+/// painting square boxes behind transparent icon glyphs.
+fn apply_drop_shadows(
+    shape: &mut egui::Shape,
+    layers: &[super::super::theme_layout::BoxShadowLayer],
+) {
+    match shape {
+        egui::Shape::Noop | egui::Shape::Callback(_) => {}
+        egui::Shape::Vec(all) => {
+            for s in all {
+                apply_drop_shadows(s, layers);
+            }
+        }
+        egui::Shape::Text(_) => {
+            let ts: Vec<super::super::theme_layout::TextShadowLayer> = layers
+                .iter()
+                .map(|l| super::super::theme_layout::TextShadowLayer {
+                    offset_x: l.offset_x,
+                    offset_y: l.offset_y,
+                    blur: l.blur,
+                    color: Some(l.color),
+                })
+                .collect();
+            apply_text_shadow(shape, &ts);
+        }
+        egui::Shape::Rect(rs) => {
+            let rect = rs.rect;
+            let cr = rs.corner_radius;
+            let mut out = Vec::new();
+            for l in layers.iter().rev() {
+                if let Some(s) = super::outer_shadow_layer_shape(rect, cr, l, 1.0) {
+                    out.push(s);
+                }
+            }
+            if !out.is_empty() {
+                let orig = std::mem::replace(shape, egui::Shape::Noop);
+                out.push(orig);
+                *shape = egui::Shape::Vec(out);
+            }
+        }
+        egui::Shape::Circle(cs) => {
+            let rect = Rect::from_center_size(cs.center, egui::Vec2::splat(cs.radius * 2.0));
+            let cr = CornerRadius::same(cs.radius.round().clamp(0.0, 255.0) as u8);
+            let mut out = Vec::new();
+            for l in layers.iter().rev() {
+                if let Some(s) = super::outer_shadow_layer_shape(rect, cr, l, 1.0) {
+                    out.push(s);
+                }
+            }
+            if !out.is_empty() {
+                let orig = std::mem::replace(shape, egui::Shape::Noop);
+                out.push(orig);
+                *shape = egui::Shape::Vec(out);
+            }
+        }
+        egui::Shape::Mesh(m) => {
+            let mut bounds = Rect::NOTHING;
+            for v in &m.vertices {
+                bounds.extend_with(v.pos);
+            }
+            if !bounds.is_positive() {
+                return;
+            }
+            let mut out = Vec::new();
+            let is_icon = bounds.width() <= 48.0 && bounds.height() <= 48.0;
+            for l in layers.iter().rev() {
+                if is_icon {
+                    push_mesh_drop_shadow(&mut out, m, l);
+                } else if let Some(s) =
+                    super::outer_shadow_layer_shape(bounds, CornerRadius::ZERO, l, 1.0)
+                {
+                    out.push(s);
+                }
+            }
+            if !out.is_empty() {
+                let orig = std::mem::replace(shape, egui::Shape::Noop);
+                out.push(orig);
+                *shape = egui::Shape::Vec(out);
+            }
+        }
+        egui::Shape::Path(_) | egui::Shape::LineSegment { .. } => {
+            let mut out = Vec::new();
+            for l in layers.iter().rev() {
+                let mut copy = shape.clone();
+                copy.translate(egui::vec2(l.offset_x, l.offset_y));
+                let shadow_color = l.color;
+                egui::epaint::shape_transform::adjust_colors(&mut copy, move |c| {
+                    if *c != egui::Color32::PLACEHOLDER && c.a() > 0 {
+                        *c = shadow_color.gamma_multiply(f32::from(c.a()) / 255.0);
+                    }
+                });
+                out.push(copy);
+            }
+            if !out.is_empty() {
+                let orig = std::mem::replace(shape, egui::Shape::Noop);
+                out.push(orig);
+                *shape = egui::Shape::Vec(out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_mesh_drop_shadow(
+    out: &mut Vec<egui::Shape>,
+    mesh: &egui::Mesh,
+    layer: &super::super::theme_layout::BoxShadowLayer,
+) {
+    const RING6: [(f32, f32); 6] = [
+        (1.0, 0.0),
+        (0.5, 0.866_025_4),
+        (-0.5, 0.866_025_4),
+        (-1.0, 0.0),
+        (-0.5, -0.866_025_4),
+        (0.5, -0.866_025_4),
+    ];
+    const RING6_OUT: [(f32, f32); 6] = [
+        (0.866_025_4, 0.5),
+        (0.0, 1.0),
+        (-0.866_025_4, 0.5),
+        (-0.866_025_4, -0.5),
+        (0.0, -1.0),
+        (0.866_025_4, -0.5),
+    ];
+    let shift = egui::vec2(layer.offset_x, layer.offset_y);
+    let mut emit = |offset: egui::Vec2, weight: f32| {
+        let tinted = layer.color.gamma_multiply(weight);
+        if tinted.a() == 0 {
+            return;
+        }
+        let mut copy = mesh.clone();
+        for v in &mut copy.vertices {
+            v.pos += shift + offset;
+            let va = f32::from(v.color.a()) / 255.0;
+            v.color = tinted.gamma_multiply(va);
+        }
+        out.push(egui::Shape::mesh(copy));
+    };
+    if layer.blur <= 0.5 {
+        emit(egui::Vec2::ZERO, 1.0);
+        return;
+    }
+    let sigma = (layer.blur * 0.5).min(16.0);
+    if layer.blur <= 4.0 {
+        emit(egui::Vec2::ZERO, 0.45);
+        let r = sigma * 1.1;
+        for (ux, uy) in RING6 {
+            emit(egui::vec2(ux * r, uy * r), 0.25);
+        }
+    } else {
+        emit(egui::Vec2::ZERO, 0.34);
+        let r_in = sigma * 0.65;
+        let r_out = sigma * 1.35;
+        for (ux, uy) in RING6 {
+            emit(egui::vec2(ux * r_in, uy * r_in), 0.22);
+        }
+        for (ux, uy) in RING6_OUT {
+            emit(egui::vec2(ux * r_out, uy * r_out), 0.11);
+        }
+    }
+}
+
+fn can_mask_shape_in_place(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Mesh(_) => true,
+        egui::Shape::Rect(rs) => rs.fill.a() > 0 && rs.stroke.width <= 0.0 && rs.brush.is_none(),
+        egui::Shape::Vec(all) => !all.is_empty() && all.iter().all(can_mask_shape_in_place),
+        _ => false,
+    }
+}
+
+fn mask_shape_linear_in_place(shape: &mut egui::Shape, mask: &super::LinearMask) {
+    match shape {
+        egui::Shape::Mesh(m) => {
+            let masked = super::mask_mesh_linear(m, mask);
+            if masked.vertices.is_empty() {
+                *shape = egui::Shape::Noop;
+            } else {
+                *shape = egui::Shape::mesh(masked);
+            }
+        }
+        egui::Shape::Rect(rs) => {
+            if let Some(masked) =
+                super::rect_to_linear_masked_mesh(rs.rect, rs.corner_radius, rs.fill, mask)
+            {
+                *shape = egui::Shape::mesh(masked);
+            } else {
+                *shape = egui::Shape::Noop;
+            }
+        }
+        egui::Shape::Vec(all) => {
+            for s in all {
+                mask_shape_linear_in_place(s, mask);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fade_masked_shape(shape: &mut egui::Shape, alpha: f32) {
+    match shape {
+        egui::Shape::Vec(all) => {
+            for s in all {
+                fade_masked_shape(s, alpha);
+            }
+        }
+        egui::Shape::Text(t) => t.opacity_factor *= alpha,
+        _ => egui::epaint::shape_transform::adjust_colors(shape, move |c| {
+            if *c != egui::Color32::PLACEHOLDER {
+                *c = c.gamma_multiply(alpha);
+            }
+        }),
     }
 }
 
@@ -2526,48 +2959,21 @@ fn paint_boxes(
 /// Clears per-anchor native claims when the active theme or Luna runtime
 /// resets so claims from one theme cannot suppress another's boxes.
 pub(super) fn clear_claims() {
-    CLAIMED.with(|c| c.borrow_mut().clear());
-    CLAIMED_FILL.with(|c| c.borrow_mut().clear());
-    CLAIMED_BORDERS.with(|c| c.borrow_mut().clear());
-    CLAIMED_LAYERS.with(|c| c.borrow_mut().clear());
-    CLAIMED_SHADOW.with(|c| c.borrow_mut().clear());
-    CLAIMED_BACKDROP.with(|c| c.borrow_mut().clear());
-    WORDS.with(|c| c.borrow_mut().clear());
-    FILTERED.with(|c| c.borrow_mut().clear());
-    MOVED.with(|c| c.borrow_mut().clear());
-    LAID.with(|c| c.borrow_mut().clear());
+    CLAIMS.with(|c| c.borrow_mut().clear());
 }
 
 /// Evicts claim entries only for host keys whose override changed or left,
-/// avoiding a full rebuild of all 10 claim sets during scroll updates.
+/// hitting the single claim map instead of 10 separate sets.
 pub(super) fn evict_claims<'a>(keys: impl IntoIterator<Item = &'a str>) {
-    let mut list: Vec<&'a str> = keys.into_iter().collect();
-    if list.is_empty() {
-        return;
-    }
-    list.sort_unstable();
-    list.dedup();
-    let drop_from = |set: &'static std::thread::LocalKey<RefCell<HashSet<String>>>| {
-        set.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.is_empty() {
-                return;
-            }
-            for k in &list {
-                c.remove(*k);
-            }
-        });
-    };
-    drop_from(&CLAIMED);
-    drop_from(&CLAIMED_FILL);
-    drop_from(&CLAIMED_BORDERS);
-    drop_from(&CLAIMED_LAYERS);
-    drop_from(&CLAIMED_SHADOW);
-    drop_from(&CLAIMED_BACKDROP);
-    drop_from(&WORDS);
-    drop_from(&FILTERED);
-    drop_from(&MOVED);
-    drop_from(&LAID);
+    CLAIMS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_empty() {
+            return;
+        }
+        for k in keys {
+            c.remove(k);
+        }
+    });
 }
 
 /// Shifts a shape's clip rect by `t` while keeping any edge of `orig` that was
@@ -2659,7 +3065,7 @@ mod theme_underlay_tests {
             value: None,
         };
         assert!(
-            node_native_round(&switch),
+            node_native_round(&switch, None),
             "pill toggle label must be recognized as native round so themed fills do not paint square corners behind the pill"
         );
     }
@@ -2930,5 +3336,93 @@ mod theme_underlay_tests {
         out.textures_delta.clear();
         assert_eq!(zero_count, 0, "opacity 0 must suppress backdrop callback");
         assert_eq!(half_count, 1, "opacity 0.5 must emit backdrop callback");
+    }
+
+    #[test]
+    fn node_native_round_covers_circular_card_overlay_controls() {
+        let make = |tag: &str, cls: &str| crate::luna::dom::HostNode {
+            key: "k".into(),
+            parent: None,
+            tag: std::borrow::Cow::Owned(tag.into()),
+            attrs: vec![(
+                std::borrow::Cow::Borrowed("class"),
+                std::borrow::Cow::Owned(cls.into()),
+            )],
+            text: None,
+            rect: None,
+            value: None,
+            scroll: None,
+        };
+        assert!(node_native_round(
+            &make("div", "css-75d7zy _fx_e9c441f"),
+            None
+        ));
+        assert!(node_native_round(
+            &make("button", "tidal-ui__button css-bzw2lh"),
+            None
+        ));
+        assert!(node_native_round(&make("button", "_button_c372e89"), None));
+        assert!(node_native_round(
+            &make("button", "_noPadding_9cb3eea _iconButton_4b3ed40"),
+            None,
+        ));
+        assert!(!node_native_round(
+            &make("button", "_iconButton_4b3ed40 _notCircleIcon_dad7d82"),
+            None,
+        ));
+        let fav_box = make("div", "_favoriteButtonContainer_9320e1a");
+        assert!(node_native_round(&make("button", "plain"), Some(&fav_box)));
+        let round_cover = make("div", "_round_5776dee");
+        assert!(node_native_round(
+            &make("div", "_overlay_91ba65b"),
+            Some(&round_cover)
+        ));
+        assert!(!node_native_round(&make("div", "_overlay_91ba65b"), None));
+    }
+
+    #[test]
+    fn single_claim_map_tracks_and_evicts_granular_flags() {
+        clear_claims();
+        claim_fill_of("anchor-a");
+        claim_border_of("anchor-a");
+        assert!(fill_claimed("anchor-a"));
+        assert!(border_claimed("anchor-a"));
+        assert!(!layers_claimed("anchor-a"));
+        assert!(!shadow_claimed("anchor-a"));
+        claim_key("anchor-b");
+        assert!(fill_claimed("anchor-b"));
+        assert!(border_claimed("anchor-b"));
+        assert!(layers_claimed("anchor-b"));
+        evict_claims(["anchor-a"]);
+        assert!(!fill_claimed("anchor-a"));
+        assert!(!border_claimed("anchor-a"));
+        assert!(fill_claimed("anchor-b"));
+        clear_claims();
+        assert!(!fill_claimed("anchor-b"));
+    }
+
+    #[test]
+    fn drop_shadow_wraps_small_icon_mesh_without_square_box() {
+        let mut icon = egui::Mesh::default();
+        icon.add_colored_rect(
+            Rect::from_min_size(pos2(10.0, 10.0), vec2(16.0, 16.0)),
+            egui::Color32::WHITE,
+        );
+        let mut shape = egui::Shape::mesh(icon);
+        let shadow = super::super::super::theme_layout::BoxShadowLayer {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur: 1.5,
+            spread: 0.0,
+            color: egui::Color32::WHITE,
+            inset: false,
+        };
+        apply_drop_shadows(&mut shape, &[shadow]);
+        let egui::Shape::Vec(parts) = shape else {
+            panic!("expected Shape::Vec with drop-shadow meshes + original icon");
+        };
+        // 1 center + 6 halo taps + 1 original icon = 8 meshes.
+        assert_eq!(parts.len(), 8);
+        assert!(parts.iter().all(|s| matches!(s, egui::Shape::Mesh(_))));
     }
 }

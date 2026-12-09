@@ -995,18 +995,112 @@ pub fn radii(
     CornerRadius { nw, ne, se, sw }
 }
 
-/// The first outer layer of a `box-shadow` (inset layers glow inside the
-/// box and are not drawn).
-pub fn shadow(
+/// One parsed CSS `box-shadow` layer with full floating-point offsets, blur,
+/// and spread (no 160 px inset blur cap or `i8`/`u8` truncation).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxShadowLayer {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color32,
+    pub inset: bool,
+}
+
+/// One parsed CSS `text-shadow` layer (offsets, blur radius, and optional
+/// color; `None` falls back to the glyph's `currentColor`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextShadowLayer {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub color: Option<Color32>,
+}
+
+/// All valid layers of a CSS `box-shadow` in declaration order (CSS paints
+/// the first layer on top, so callers draw in reverse order). Uses `em` as the
+/// element's computed font size for `em` units.
+pub fn box_shadows(
     value: Option<&str>,
     vars: &BTreeMap<String, String>,
     viewport: [f32; 2],
-) -> Option<Shadow> {
-    let v = css::resolve_vars(value?, vars);
+    em: f32,
+) -> Vec<BoxShadowLayer> {
+    let Some(raw) = value else {
+        return Vec::new();
+    };
+    let v = css::resolve_vars(raw, vars);
     let v = v.trim().trim_end_matches("!important").trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let em = if em.is_finite() && em > 0.0 { em } else { EM };
+    let mut out = Vec::new();
     for layer in css::split_top(v, ',') {
         let words = css::words(layer.trim());
-        if words.iter().any(|w| w.eq_ignore_ascii_case("inset"))
+        if words.is_empty()
+            || words
+                .first()
+                .is_some_and(|w| w.eq_ignore_ascii_case("none"))
+        {
+            continue;
+        }
+        let inset = words.iter().any(|w| w.eq_ignore_ascii_case("inset"));
+        let mut lengths = Vec::new();
+        let mut color = None;
+        for w in &words {
+            if w.eq_ignore_ascii_case("inset") {
+                continue;
+            }
+            if let Some(n) = css::length(w, em, 0.0, viewport).filter(|n| n.is_finite()) {
+                lengths.push(n);
+            } else if let Some(c) = css::color(w) {
+                color = Some(c);
+            }
+        }
+        if lengths.len() < 2 || lengths.len() > 4 {
+            continue;
+        }
+        // Negative blur radius is invalid per CSS Backgrounds Level 3.
+        if lengths.get(2).is_some_and(|&b| b < 0.0) {
+            continue;
+        }
+        let color = color.unwrap_or(Color32::from_black_alpha(128));
+        if color.a() == 0 {
+            continue;
+        }
+        out.push(BoxShadowLayer {
+            offset_x: lengths[0],
+            offset_y: lengths[1],
+            blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
+            spread: lengths.get(3).copied().unwrap_or(0.0),
+            color,
+            inset,
+        });
+    }
+    out
+}
+
+/// All valid layers of a CSS `text-shadow` in declaration order (first on top).
+pub fn text_shadows(
+    value: Option<&str>,
+    vars: &BTreeMap<String, String>,
+    viewport: [f32; 2],
+    em: f32,
+) -> Vec<TextShadowLayer> {
+    let Some(raw) = value else {
+        return Vec::new();
+    };
+    let v = css::resolve_vars(raw, vars);
+    let v = v.trim().trim_end_matches("!important").trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let em = if em.is_finite() && em > 0.0 { em } else { EM };
+    let mut out = Vec::new();
+    for layer in css::split_top(v, ',') {
+        let words = css::words(layer.trim());
+        if words.is_empty()
             || words
                 .first()
                 .is_some_and(|w| w.eq_ignore_ascii_case("none"))
@@ -1016,31 +1110,50 @@ pub fn shadow(
         let mut lengths = Vec::new();
         let mut color = None;
         for w in &words {
-            if let Some(n) = css::length(w, EM, 0.0, viewport) {
+            if let Some(n) = css::length(w, em, 0.0, viewport).filter(|n| n.is_finite()) {
                 lengths.push(n);
             } else if let Some(c) = css::color(w) {
                 color = Some(c);
             }
         }
-        if lengths.len() < 2 {
+        if lengths.len() < 2 || lengths.len() > 3 {
             continue;
         }
-        let px = |i: usize, lo: f32, hi: f32| lengths.get(i).copied().unwrap_or(0.0).clamp(lo, hi);
-        let color = color.unwrap_or(Color32::from_black_alpha(128));
-        if color.a() == 0 {
+        if lengths.get(2).is_some_and(|&b| b < 0.0) {
             continue;
         }
-        return Some(Shadow {
-            offset: [
-                px(0, -64.0, 64.0).round() as i8,
-                px(1, -64.0, 64.0).round() as i8,
-            ],
-            blur: px(2, 0.0, 96.0).round() as u8,
-            spread: px(3, 0.0, 64.0).round() as u8,
+        if color.is_some_and(|c| c.a() == 0) {
+            continue;
+        }
+        out.push(TextShadowLayer {
+            offset_x: lengths[0],
+            offset_y: lengths[1],
+            blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
             color,
         });
     }
-    None
+    out
+}
+
+/// The first outer layer of a `box-shadow` (inset layers glow inside the
+/// box and are not drawn).
+pub fn shadow(
+    value: Option<&str>,
+    vars: &BTreeMap<String, String>,
+    viewport: [f32; 2],
+) -> Option<Shadow> {
+    let layer = box_shadows(value, vars, viewport, EM)
+        .into_iter()
+        .find(|l| !l.inset)?;
+    Some(Shadow {
+        offset: [
+            layer.offset_x.clamp(-64.0, 64.0).round() as i8,
+            layer.offset_y.clamp(-64.0, 64.0).round() as i8,
+        ],
+        blur: layer.blur.clamp(0.0, 96.0).round() as u8,
+        spread: layer.spread.clamp(0.0, 64.0).round() as u8,
+        color: layer.color,
+    })
 }
 
 /// The first `inset` layer of a `box-shadow`: the glow a box casts inward
@@ -1050,30 +1163,10 @@ pub fn inset_shadow(
     vars: &BTreeMap<String, String>,
     viewport: [f32; 2],
 ) -> Option<(Color32, f32, f32)> {
-    let v = css::resolve_vars(value?, vars);
-    let v = v.trim().trim_end_matches("!important").trim();
-    for layer in css::split_top(v, ',') {
-        let words = css::words(layer.trim());
-        if !words.iter().any(|w| w.eq_ignore_ascii_case("inset")) {
-            continue;
-        }
-        let mut lengths = Vec::new();
-        let mut color = None;
-        for w in &words {
-            if let Some(n) = css::length(w, EM, 0.0, viewport) {
-                lengths.push(n);
-            } else if let Some(c) = css::color(w) {
-                color = Some(c);
-            }
-        }
-        let color = color.unwrap_or(Color32::from_black_alpha(128));
-        if lengths.len() < 2 || color.a() == 0 {
-            continue;
-        }
-        let at = |i: usize| lengths.get(i).copied().unwrap_or(0.0).max(0.0);
-        return Some((color, at(2).min(160.0), at(3).min(64.0)));
-    }
-    None
+    let layer = box_shadows(value, vars, viewport, EM)
+        .into_iter()
+        .find(|l| l.inset)?;
+    Some((layer.color, layer.blur, layer.spread.max(0.0)))
 }
 
 #[cfg(test)]
@@ -1476,5 +1569,55 @@ mod tests {
         .expect("header tab with calc translateX");
         assert!((tab_calc.shift_fraction - (-0.5)).abs() < 1e-4);
         assert!((tab_calc.shift - 12.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn box_shadows_preserves_all_layers_large_blur_em_and_signed_spread() {
+        let vars = BTreeMap::new();
+        // Multiple layers: outer glow with large blur + Sugarcoat-style 22em inset glow + offset inset rim.
+        let raw = "0 0 180px -4px rgba(10, 20, 30, 0.5), inset 0 0 22em rgba(255, 255, 255, 0.25), inset 2px -3px 1.5em 4px #112233";
+        let layers = box_shadows(Some(raw), &vars, VIEW, 14.0);
+        assert_eq!(layers.len(), 3);
+        assert!(!layers[0].inset);
+        assert!((layers[0].blur - 180.0).abs() < 1e-3);
+        assert!((layers[0].spread - (-4.0)).abs() < 1e-3);
+        assert!(layers[1].inset);
+        assert!(
+            (layers[1].blur - 308.0).abs() < 1e-2,
+            "22em at 14px must not clamp to 160px: {}",
+            layers[1].blur
+        );
+        assert!(layers[2].inset);
+        assert!((layers[2].offset_x - 2.0).abs() < 1e-3);
+        assert!((layers[2].offset_y - (-3.0)).abs() < 1e-3);
+        assert!((layers[2].blur - 21.0).abs() < 1e-2);
+        assert!((layers[2].spread - 4.0).abs() < 1e-3);
+
+        // Element with custom computed font size (20px) resolves em against 20px.
+        let big_em = box_shadows(Some("inset 0 0 2em #fff"), &vars, VIEW, 20.0);
+        assert_eq!(big_em.len(), 1);
+        assert!((big_em[0].blur - 40.0).abs() < 1e-3);
+
+        // Negative blur radius is invalid per CSS Backgrounds L3.
+        assert!(box_shadows(Some("0 2px -5px #000"), &vars, VIEW, 14.0).is_empty());
+    }
+
+    #[test]
+    fn text_shadows_parses_multiple_layers_and_optional_color() {
+        let vars = BTreeMap::new();
+        let layers = text_shadows(
+            Some("0 0 8px rgba(255, 0, 128, 0.8), 1px 2px 0.5em"),
+            &vars,
+            VIEW,
+            16.0,
+        );
+        assert_eq!(layers.len(), 2);
+        assert!((layers[0].blur - 8.0).abs() < 1e-3);
+        assert!(layers[0].color.is_some());
+        assert!((layers[1].offset_x - 1.0).abs() < 1e-3);
+        assert!((layers[1].offset_y - 2.0).abs() < 1e-3);
+        assert!((layers[1].blur - 8.0).abs() < 1e-3);
+        assert_eq!(layers[1].color, None);
+        assert!(text_shadows(Some("none"), &vars, VIEW, 14.0).is_empty());
     }
 }

@@ -236,11 +236,13 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     }
     match &app.queue {
         Loadable::Loaded(_) => {}
-        Loadable::Loading | Loadable::NotLoaded if !app.network_reachable => {
-            // Nothing to wait for: the queue is read from TIDAL.
+        Loadable::Loading | Loadable::NotLoaded
+            if !app.network_reachable && !app.local.is_active() && app.manual_queue.is_empty() =>
+        {
             super::downloads::offline_blank(app, ui);
             return;
         }
+        Loadable::Loading | Loadable::NotLoaded if !app.network_reachable => {}
         Loadable::Loading | Loadable::NotLoaded => {
             skeleton::list_rows(ui, &palette, 6, 56.0, 40.0, false);
             return;
@@ -467,9 +469,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
         }
         ui.add_space(SECTION_GAP);
     }
-    // With Playing next empty, the panel holds no drop target at all: every
-    // row on it belongs to Next up, which plays from the context and is never
-    // rewritten. The player bar's Queue button still takes the drop.
     if queue_len > queued_len {
         if compact {
             // A list of songs has no name to follow "from": the heading
@@ -2553,6 +2552,93 @@ mod beside_page_tests {
             egui::Color32::from_black_alpha(20),
             "Light-mode current floating_row must use dark-alpha fill"
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_queue_renders_items_and_accepts_track_drop_when_playing_next_is_empty() {
+        let root = crate::paths::unique_test_dir("queue-offline-and-drop");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.settings.offline_mode = true;
+        app.network_reachable = false;
+        let current = crate::api::models::Track {
+            id: Some("1".into()),
+            uri: "tidal:track:1".into(),
+            name: "Local Playing".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        let upcoming = crate::api::models::Track {
+            id: Some("2".into()),
+            uri: "tidal:track:2".into(),
+            name: "Context Next Up".into(),
+            duration_ms: 210_000,
+            ..Default::default()
+        };
+        app.local.track = Some(crate::tidal_engine::LocalTrack {
+            uri: current.uri.clone(),
+            title: current.name.clone(),
+            artists: Vec::new(),
+            album: String::new(),
+            art_url: None,
+            art_small_url: None,
+            duration_ms: current.duration_ms,
+            album_uri: None,
+            isrc: None,
+        });
+        app.local.playback = crate::tidal_engine::Playback::Playing;
+        app.queue = crate::model::Loadable::Loaded(crate::api::models::Queue {
+            currently_playing: Some(crate::api::models::PlayableItem::Track(current)),
+            queue: vec![crate::api::models::PlayableItem::Track(upcoming)],
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(380.0, 480.0));
+
+        // Offline queue renders the local queue normally rather than "Offline mode is on".
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                super::contents(&mut app, ui, true);
+            },
+        );
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Context Next Up"),
+            "offline queue must show upcoming local items, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Offline mode")),
+            "offline queue with local items must not show Offline mode blank, got {texts:?}"
+        );
+
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

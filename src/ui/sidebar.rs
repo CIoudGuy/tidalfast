@@ -176,16 +176,18 @@ fn grid_play_button(
     let size = rect.width();
     let button = ui.interact(rect, ui.id().with("library-grid-play"), Sense::click());
     let playing = playing_here && app.believed_playing();
-    let label = if playing {
-        // Translators: The play button on a Library card. {name} is the playlist, album, or artist.
-        gettext(app.locale, "Pause {name}")
-    } else {
-        // Translators: The play button on a Library card. {name} is the playlist, album, or artist.
-        gettext(app.locale, "Play {name}")
-    }
-    .replace("{name}", &entry.name);
+    let locale = app.locale;
+    let entry_name = &entry.name;
     button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label.clone())
+        let label = if playing {
+            // Translators: The play button on a Library card. {name} is the playlist, album, or artist.
+            gettext(locale, "Pause {name}")
+        } else {
+            // Translators: The play button on a Library card. {name} is the playlist, album, or artist.
+            gettext(locale, "Play {name}")
+        }
+        .replace("{name}", entry_name);
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
     if parent.hovered() || playing_here || button.has_focus() {
         let fill = if button.hovered() {
@@ -757,10 +759,7 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
     }
 
     let sort = selected_sort(app, Filter::Playlists);
-    let mut entries: Vec<Entry> = Vec::new();
-    playlist_rows(app, sort, "", &mut entries);
-    order_entries(app, Filter::Playlists, sort, &mut entries);
-    entries.retain(|entry| !entry.liked && entry.folder.is_none());
+    let (entries, _) = cached_entries(app, Filter::Playlists, sort, "", false, true);
     let playing_context = app.playing_context_uri();
     let context_playing = app.believed_playing();
     egui::ScrollArea::vertical()
@@ -1487,6 +1486,276 @@ fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<E
             entries.push(entry);
         }
     }
+}
+
+/// Memoized sidebar entry list so steady-state frames avoid rebuilding and
+/// cloning `Entry` strings for every playlist, album, artist, or mix.
+struct CachedSidebarEntries {
+    filter: Filter,
+    sort: LibrarySort,
+    locale: Locale,
+    grid: bool,
+    rail: bool,
+    by_you: bool,
+    art_row: u32,
+    art_grid: u32,
+    user_names_revision: u64,
+    liked_total: Option<u32>,
+    data_hash: u64,
+    filter_text: String,
+    user_id: String,
+    entries: std::sync::Arc<Vec<Entry>>,
+    pinned_rows: usize,
+}
+
+fn shelf_data_hash(app: &App, filter: Filter, sort: LibrarySort, grid: bool, rail: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    app.settings.pinned_contexts.hash(&mut h);
+    app.settings.liked_songs_pinned.hash(&mut h);
+    if sort == LibrarySort::Local {
+        app.settings.sidebar_order.hash(&mut h);
+    }
+    if sort == LibrarySort::RecentlyPlayed {
+        app.recent_contexts.hash(&mut h);
+    }
+    if filter == Filter::Playlists && !grid && !rail {
+        app.settings.collapsed_folders.hash(&mut h);
+    }
+    match filter {
+        Filter::Playlists => {
+            app.library.playlists_generation.hash(&mut h);
+            if let Some(playlists) = app.library.playlists.get() {
+                playlists.len().hash(&mut h);
+                for p in playlists {
+                    p.id.hash(&mut h);
+                    p.name.hash(&mut h);
+                    p.uri.hash(&mut h);
+                    p.owner_name().hash(&mut h);
+                    p.items_count
+                        .as_ref()
+                        .or(p.tracks.as_ref())
+                        .map(|c| c.total)
+                        .hash(&mut h);
+                    p.images.first().map(|img| img.url.as_str()).hash(&mut h);
+                }
+            }
+            if !grid && !rail {
+                app.library.folders.len().hash(&mut h);
+                for f in &app.library.folders {
+                    f.id.hash(&mut h);
+                    f.parent_id.hash(&mut h);
+                    f.name.hash(&mut h);
+                    f.playlist_ids.hash(&mut h);
+                }
+            }
+        }
+        Filter::Albums => {
+            app.library.albums.revision.hash(&mut h);
+            app.library.albums.items.len().hash(&mut h);
+            for saved in &app.library.albums.items {
+                saved.album.id.hash(&mut h);
+                saved.album.name.hash(&mut h);
+                saved.added_at.hash(&mut h);
+            }
+        }
+        Filter::Artists => {
+            app.library.artists.items.len().hash(&mut h);
+            for artist in &app.library.artists.items {
+                artist.id.hash(&mut h);
+                artist.name.hash(&mut h);
+                artist
+                    .images
+                    .first()
+                    .map(|img| img.url.as_str())
+                    .hash(&mut h);
+            }
+        }
+        Filter::Mixes => {
+            app.library.mixes.revision.hash(&mut h);
+            app.library.mixes.items.len().hash(&mut h);
+            for mix in &app.library.mixes.items {
+                mix.id.hash(&mut h);
+                mix.name.hash(&mut h);
+                mix.subtitle.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn cached_entries(
+    app: &App,
+    filter: Filter,
+    sort: LibrarySort,
+    raw_filter: &str,
+    grid: bool,
+    rail: bool,
+) -> (std::sync::Arc<Vec<Entry>>, usize) {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<CachedSidebarEntries>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let filter_trimmed = raw_filter.trim();
+    let art = EntryArt::of(app);
+    let user_id = app.user_id().unwrap_or("");
+    let liked_total = app.library.liked.total;
+    let by_you = app.settings.library_by_you;
+    let data_hash = shelf_data_hash(app, filter, sort, grid, rail);
+
+    let hit = CACHE.with(|cell| {
+        let guard = cell.borrow();
+        let c = guard.as_ref()?;
+        if c.filter == filter
+            && c.sort == sort
+            && c.locale == app.locale
+            && c.grid == grid
+            && c.rail == rail
+            && c.by_you == by_you
+            && c.art_row == art.row
+            && c.art_grid == art.grid
+            && c.user_names_revision == app.user_names_revision
+            && c.liked_total == liked_total
+            && c.data_hash == data_hash
+            && c.filter_text == filter_trimmed
+            && c.user_id == user_id
+        {
+            Some((std::sync::Arc::clone(&c.entries), c.pinned_rows))
+        } else {
+            None
+        }
+    });
+    if let Some(hit) = hit {
+        return hit;
+    }
+
+    let needle = filter_trimmed.to_lowercase();
+    let locale = app.locale;
+    let mut entries: Vec<Entry> = Vec::new();
+    match filter {
+        Filter::Playlists => {
+            playlist_rows(app, sort, &needle, &mut entries);
+        }
+        Filter::Albums => {
+            for saved in &app.library.albums.items {
+                let album = &saved.album;
+                if !needle.is_empty()
+                    && !album.name.to_lowercase().contains(&needle)
+                    && !album
+                        .artists
+                        .iter()
+                        .any(|a| a.name.to_lowercase().contains(&needle))
+                {
+                    continue;
+                }
+                let artists = crate::api::models::join_names(
+                    album.artists.iter().map(|artist| artist.name.as_str()),
+                );
+                entries.push(Entry {
+                    image: pick_image(&album.images, art.row).map(str::to_string),
+                    grid_image: pick_image(&album.images, art.grid).map(str::to_string),
+                    name: album.name.clone(),
+                    subtitle: format!("{} • {artists}", app.album_kind_label(album)),
+                    grid_subtitle: artists,
+                    page: Page::Album(album.id.clone()),
+                    uri: album.uri.clone(),
+                    round: false,
+                    liked: false,
+                    owned: false,
+                    editable: false,
+                    playlist_index: None,
+                    folder: None,
+                    depth: 0,
+                    added_at: saved_time(saved.added_at.as_deref()),
+                });
+            }
+        }
+        Filter::Artists => {
+            for artist in &app.library.artists.items {
+                if !needle.is_empty() && !artist.name.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                entries.push(Entry {
+                    image: pick_image(&artist.images, art.row).map(str::to_string),
+                    grid_image: pick_image(&artist.images, art.grid).map(str::to_string),
+                    name: artist.name.clone(),
+                    subtitle: gettext(locale, "Artist").into_owned(),
+                    grid_subtitle: String::new(),
+                    page: Page::Artist(artist.id.clone()),
+                    uri: artist.uri.clone(),
+                    round: true,
+                    liked: false,
+                    owned: false,
+                    editable: false,
+                    playlist_index: None,
+                    folder: None,
+                    depth: 0,
+                    added_at: None,
+                });
+            }
+        }
+        Filter::Mixes => {
+            for mix in &app.library.mixes.items {
+                if !needle.is_empty() && !mix.name.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let subtitle = mix.subtitle.clone().unwrap_or_default();
+                entries.push(Entry {
+                    image: pick_image(&mix.images, art.row).map(str::to_string),
+                    grid_image: pick_image(&mix.images, art.grid).map(str::to_string),
+                    name: mix.name.clone(),
+                    subtitle: subtitle.clone(),
+                    grid_subtitle: subtitle,
+                    page: Page::Mix(mix.id.clone()),
+                    uri: mix.uri.clone(),
+                    round: false,
+                    liked: false,
+                    owned: false,
+                    editable: false,
+                    playlist_index: None,
+                    folder: None,
+                    depth: 0,
+                    added_at: None,
+                });
+            }
+        }
+    }
+    order_entries(app, filter, sort, &mut entries);
+    // TIDAL lists Liked Songs under My Collection > Tracks, not here.
+    if rail {
+        entries.retain(|entry| !entry.liked && entry.folder.is_none());
+    } else {
+        entries.retain(|entry| !entry.liked);
+    }
+    let pins = app.settings.library_pins();
+    let pinned_rows = entries
+        .iter()
+        .take_while(|entry| pins.iter().any(|key| key == entry.ordering_key()))
+        .count();
+    if !rail && filter == Filter::Playlists && needle.is_empty() && !grid {
+        group_folders(app, &mut entries, pinned_rows);
+    }
+    let arc = std::sync::Arc::new(entries);
+    CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(CachedSidebarEntries {
+            filter,
+            sort,
+            locale,
+            grid,
+            rail,
+            by_you,
+            art_row: art.row,
+            art_grid: art.grid,
+            user_names_revision: app.user_names_revision,
+            liked_total,
+            data_hash,
+            filter_text: filter_trimmed.to_string(),
+            user_id: user_id.to_string(),
+            entries: std::sync::Arc::clone(&arc),
+            pinned_rows,
+        });
+    });
+    (arc, pinned_rows)
 }
 
 /// The artwork widths a row and a grid card ask for on this display.
@@ -2753,54 +3022,16 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
         }
     }
 
-    let needle = app.library.filter.trim().to_lowercase();
-    let mut entries: Vec<Entry> = Vec::new();
-    let art = EntryArt::of(app);
     let mut loading = false;
     let mut error: Option<String> = None;
     let mut more_page: Option<Page> = None;
     match filter {
-        Filter::Playlists => {
-            playlist_rows(app, sort, &needle, &mut entries);
-            match &app.library.playlists {
-                Loadable::Loaded(_) => {}
-                Loadable::Loading | Loadable::NotLoaded => loading = true,
-                Loadable::Failed(message) => error = Some(message.clone()),
-            }
-        }
+        Filter::Playlists => match &app.library.playlists {
+            Loadable::Loaded(_) => {}
+            Loadable::Loading | Loadable::NotLoaded => loading = true,
+            Loadable::Failed(message) => error = Some(message.clone()),
+        },
         Filter::Albums => {
-            for saved in &app.library.albums.items {
-                let album = &saved.album;
-                if !needle.is_empty()
-                    && !album.name.to_lowercase().contains(&needle)
-                    && !album
-                        .artists
-                        .iter()
-                        .any(|a| a.name.to_lowercase().contains(&needle))
-                {
-                    continue;
-                }
-                let artists = crate::api::models::join_names(
-                    album.artists.iter().map(|artist| artist.name.as_str()),
-                );
-                entries.push(Entry {
-                    image: pick_image(&album.images, art.row).map(str::to_string),
-                    grid_image: pick_image(&album.images, art.grid).map(str::to_string),
-                    name: album.name.clone(),
-                    subtitle: format!("{} • {artists}", app.album_kind_label(album)),
-                    grid_subtitle: artists,
-                    page: Page::Album(album.id.clone()),
-                    uri: album.uri.clone(),
-                    round: false,
-                    liked: false,
-                    owned: false,
-                    editable: false,
-                    playlist_index: None,
-                    folder: None,
-                    depth: 0,
-                    added_at: saved_time(saved.added_at.as_deref()),
-                });
-            }
             loading = app.library.albums.loading && app.library.albums.items.is_empty();
             error = app.library.albums.error.clone();
             if app.library.albums.error.is_none() && app.library.albums.can_load_more() {
@@ -2808,28 +3039,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             }
         }
         Filter::Artists => {
-            for artist in &app.library.artists.items {
-                if !needle.is_empty() && !artist.name.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                entries.push(Entry {
-                    image: pick_image(&artist.images, art.row).map(str::to_string),
-                    grid_image: pick_image(&artist.images, art.grid).map(str::to_string),
-                    name: artist.name.clone(),
-                    subtitle: gettext(locale, "Artist").into_owned(),
-                    grid_subtitle: String::new(),
-                    page: Page::Artist(artist.id.clone()),
-                    uri: artist.uri.clone(),
-                    round: true,
-                    liked: false,
-                    owned: false,
-                    editable: false,
-                    playlist_index: None,
-                    folder: None,
-                    depth: 0,
-                    added_at: None,
-                });
-            }
             loading = app.library.artists.loading && app.library.artists.items.is_empty();
             error = app.library.artists.error.clone();
             if app.library.artists.error.is_none() && app.library.artists.can_load_more() {
@@ -2837,29 +3046,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             }
         }
         Filter::Mixes => {
-            for mix in &app.library.mixes.items {
-                if !needle.is_empty() && !mix.name.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                let subtitle = mix.subtitle.clone().unwrap_or_default();
-                entries.push(Entry {
-                    image: pick_image(&mix.images, art.row).map(str::to_string),
-                    grid_image: pick_image(&mix.images, art.grid).map(str::to_string),
-                    name: mix.name.clone(),
-                    subtitle: subtitle.clone(),
-                    grid_subtitle: subtitle,
-                    page: Page::Mix(mix.id.clone()),
-                    uri: mix.uri.clone(),
-                    round: false,
-                    liked: false,
-                    owned: false,
-                    editable: false,
-                    playlist_index: None,
-                    folder: None,
-                    depth: 0,
-                    added_at: None,
-                });
-            }
             loading = app.library.mixes.loading && app.library.mixes.items.is_empty();
             error = app.library.mixes.error.clone();
             if app.library.mixes.error.is_none() && app.library.mixes.can_load_more() {
@@ -2868,18 +3054,17 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
         }
     }
 
-    order_entries(app, filter, sort, &mut entries);
-    // TIDAL lists Liked Songs under My Collection > Tracks, not here.
-    entries.retain(|entry| !entry.liked);
+    let filter_empty = app.library.filter.trim().is_empty();
+    let (entries, pinned_rows) = cached_entries(
+        app,
+        filter,
+        sort,
+        &app.library.filter,
+        app.settings.sidebar_grid,
+        false,
+    );
     let custom_order = filter == Filter::Playlists && sort == LibrarySort::Local;
     let pins = app.settings.library_pins();
-    let pinned_rows = entries
-        .iter()
-        .take_while(|entry| pins.iter().any(|key| key == entry.ordering_key()))
-        .count();
-    if filter == Filter::Playlists && needle.is_empty() && !app.settings.sidebar_grid {
-        group_folders(app, &mut entries, pinned_rows);
-    }
     let playing_context = app.playing_context_uri();
     let context_playing = app.believed_playing();
     let current_page = app.page().clone();
@@ -2911,7 +3096,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 theme::subtle(
                     ui,
                     &palette,
-                    &if needle.is_empty() {
+                    &if filter_empty {
                         gettext(app.locale, "Nothing here yet.")
                     } else {
                         gettext(app.locale, "No matches.")
@@ -4725,8 +4910,11 @@ mod nav_label_tests {
         };
         let (flat, flat_verts, fills) = shapes(None);
         assert_eq!(fills, 1, "the theme's fill");
-        let (glowing, _, _) = shapes(Some("inset 0px 0px .9em rgb(255, 120, 220)"));
-        assert!(glowing > flat + 4, "inset glow: {flat} -> {glowing}");
+        let (glowing, glowing_verts, _) = shapes(Some("inset 0px 0px .9em rgb(255, 120, 220)"));
+        assert!(
+            glowing > flat && glowing_verts > flat_verts + 50,
+            "inset glow: {flat} ({flat_verts}v) -> {glowing} ({glowing_verts}v)"
+        );
         let (shadowed, shadowed_verts, _) = shapes(Some("0 0 1em rgba(0, 0, 0, .4)"));
         assert!(
             shadowed > flat && shadowed_verts > flat_verts + 100,
@@ -5328,6 +5516,66 @@ mod feed_counter_tests {
             uses_panel_fill,
             "paint_grid_art_mask must use panel_fill so themed sidebars have no corner seam"
         );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn cached_entries_reuses_arc_on_identical_inputs_and_invalidates_on_change() {
+        let mut app = app("sidebar-cache", 3);
+        app.library.playlists = Loadable::Loaded(vec![
+            crate::api::models::Playlist {
+                id: "pl-1".into(),
+                name: "Playlist 1".into(),
+                ..Default::default()
+            },
+            crate::api::models::Playlist {
+                id: "pl-2".into(),
+                name: "Playlist 2".into(),
+                ..Default::default()
+            },
+        ]);
+        let (a, _) = cached_entries(
+            &app,
+            Filter::Playlists,
+            LibrarySort::Library,
+            "",
+            false,
+            false,
+        );
+        let (b, _) = cached_entries(
+            &app,
+            Filter::Playlists,
+            LibrarySort::Library,
+            "",
+            false,
+            false,
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "unchanged sidebar inputs must reuse cached Vec<Entry> without reallocating"
+        );
+        // Changing filter text invalidates the cache.
+        let (filtered, _) = cached_entries(
+            &app,
+            Filter::Playlists,
+            LibrarySort::Library,
+            "1",
+            false,
+            false,
+        );
+        assert!(!std::sync::Arc::ptr_eq(&a, &filtered));
+        assert_ne!(a.len(), filtered.len());
+        // Mutating playlists invalidates the cache.
+        app.library.playlists_generation += 1;
+        let (after_gen, _) = cached_entries(
+            &app,
+            Filter::Playlists,
+            LibrarySort::Library,
+            "",
+            false,
+            false,
+        );
+        assert!(!std::sync::Arc::ptr_eq(&a, &after_gen));
         app.backend.shutdown();
     }
 }

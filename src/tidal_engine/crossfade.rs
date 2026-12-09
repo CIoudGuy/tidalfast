@@ -11,6 +11,18 @@ use std::collections::VecDeque;
 
 use super::decode::{Poll, TrackStream};
 
+/// Length of the recovery fade that brings `incoming` smoothly to 1.0 when
+/// the outgoing track exhausts before the scheduled overlap finishes.
+const RECOVERY_FADE_MS: usize = 30;
+
+/// Linear ramp bringing incoming gain from `start` to 1.0 over `total` frames
+/// after the outgoing stream runs dry early.
+struct RecoveryRamp {
+    start: f64,
+    total: usize,
+    step: usize,
+}
+
 /// The outgoing track of a crossfade.
 pub struct Crossfade {
     stream: TrackStream,
@@ -24,6 +36,8 @@ pub struct Crossfade {
     done: usize,
     /// The outgoing track has nothing more to give.
     exhausted: bool,
+    /// Smooth ramp to unity once `outgoing` runs out before `frames`.
+    recovery: Option<RecoveryRamp>,
 }
 
 impl Crossfade {
@@ -37,12 +51,17 @@ impl Crossfade {
             frames: frames.max(1),
             done: 0,
             exhausted: false,
+            recovery: None,
         }
     }
 
-    /// Whether the overlap is over.
+    /// Whether the overlap (including any early-exhaustion recovery ramp) is over.
     pub fn finished(&self) -> bool {
-        self.done >= self.frames || (self.exhausted && self.pending.is_empty())
+        if let Some(ramp) = &self.recovery {
+            ramp.step >= ramp.total
+        } else {
+            self.done >= self.frames
+        }
     }
 
     /// Takes what the outgoing track has decoded, without waiting, until
@@ -68,20 +87,54 @@ impl Crossfade {
 
     /// Mixes the outgoing track into `incoming`, interleaved stereo at the
     /// same rate, fading `incoming` in and the outgoing track out. An
-    /// outgoing track that falls behind is silent where it has nothing.
+    /// outgoing track that falls behind is silent where it has nothing; one
+    /// that finishes before the overlap ends hands `incoming` to a short
+    /// smooth ramp up to 1.0 instead of jumping instantaneously.
     pub fn mix(&mut self, incoming: &mut [f64]) {
-        let frames = incoming.len() / 2;
-        let left = self.frames.saturating_sub(self.done).min(frames);
-        self.fill(left * 2);
         let (pairs, _) = incoming.as_chunks_mut::<2>();
-        for (index, frame) in pairs.iter_mut().take(left).enumerate() {
-            let (rise, fall) = gains(self.done + index, self.frames);
+        if self.recovery.is_none() {
+            let left = self.frames.saturating_sub(self.done).min(pairs.len());
+            self.fill(left * 2);
+        }
+        for frame in pairs.iter_mut() {
+            if let Some(ramp) = &mut self.recovery {
+                if ramp.step < ramp.total {
+                    ramp.step += 1;
+                    let t = ramp.step as f64 / ramp.total as f64;
+                    let rise = ramp.start + (1.0 - ramp.start) * t;
+                    frame[0] *= rise;
+                    frame[1] *= rise;
+                }
+                continue;
+            }
+            if self.done >= self.frames {
+                break;
+            }
+            if self.exhausted && self.pending.len() < 2 {
+                self.pending.clear();
+                let start = gains(self.done, self.frames).0;
+                let remaining = self.frames.saturating_sub(self.done);
+                let max_ramp = ((self.rate as usize) * RECOVERY_FADE_MS / 1000).max(1);
+                let total = remaining.min(max_ramp).max(1);
+                let ramp = RecoveryRamp {
+                    start,
+                    total,
+                    step: 1,
+                };
+                let t = ramp.step as f64 / ramp.total as f64;
+                let rise = ramp.start + (1.0 - ramp.start) * t;
+                frame[0] *= rise;
+                frame[1] *= rise;
+                self.recovery = Some(ramp);
+                continue;
+            }
+            let (rise, fall) = gains(self.done, self.frames);
             let out_left = self.pending.pop_front().unwrap_or(0.0);
             let out_right = self.pending.pop_front().unwrap_or(0.0);
             frame[0] = frame[0] * rise + out_left * fall;
             frame[1] = frame[1] * rise + out_right * fall;
+            self.done += 1;
         }
-        self.done += frames;
     }
 }
 
@@ -172,5 +225,55 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(fade.finished());
+    }
+
+    /// When the outgoing track exhausts well before the scheduled crossfade
+    /// completes, the incoming track ramps smoothly from its current gain to
+    /// 1.0 over ~30ms instead of jumping instantaneously to 1.0.
+    #[test]
+    fn early_outgoing_exhaustion_ramps_incoming_smoothly_to_unity() {
+        let mut outgoing = stream(wav(RATE, 0.05), 0);
+        // Drain the outgoing track so it finishes almost immediately.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match outgoing.wait(Duration::from_secs(10)) {
+                Poll::Ended => break,
+                Poll::Pcm { .. } => {
+                    assert!(std::time::Instant::now() < deadline);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let mut fade = Crossfade::new(outgoing, 1.0, RATE, RATE as usize);
+        let mut left_channel = Vec::new();
+        let mut packets = 0;
+        while !fade.finished() && packets < 20 {
+            let mut packet = vec![1.0; 2 * 441];
+            fade.mix(&mut packet);
+            left_channel.extend(packet.iter().step_by(2).copied());
+            packets += 1;
+        }
+        assert!(fade.finished(), "recovery ramp finishes quickly");
+        assert!(
+            packets >= 3,
+            "recovery ramp spans ~30ms (~3 packets of 10ms), got {packets}"
+        );
+        assert!(
+            left_channel[0] < 0.05,
+            "starts near zero instead of jumping to 1.0: {}",
+            left_channel[0]
+        );
+        assert!(
+            (left_channel[left_channel.len() - 1] - 1.0).abs() < 1e-6,
+            "reaches unity by the end"
+        );
+        for pair in left_channel.windows(2) {
+            assert!(
+                pair[1] >= pair[0] - 1e-12 && (pair[1] - pair[0]) < 0.01,
+                "smooth monotonic rise without a jump: {} -> {}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 }

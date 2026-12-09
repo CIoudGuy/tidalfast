@@ -28,6 +28,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
             return;
         }
         _ => {
+            if !app.network_reachable {
+                super::downloads::offline_blank(app, ui);
+                return;
+            }
             skeleton::loading(ui, ("profile", id));
             skeleton::page_header(ui, &palette, true);
             skeleton::collection_grid(ui, &palette, 1, super::home::DETAILED_CARD_TEXT, false);
@@ -163,4 +167,47 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_shows_offline_state_when_unloaded_offline() {
+        let root = crate::paths::unique_test_dir("profile-offline");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.settings.offline_mode = true;
+        app.network_reachable = false;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| show(&mut app, ui, "user-42"),
+        );
+        out.textures_delta.clear();
+        let has_offline = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Offline mode"),
+            _ => false,
+        });
+        assert!(has_offline, "expected offline state for unloaded Profile");
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

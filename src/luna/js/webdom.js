@@ -1967,6 +1967,7 @@
 		}
 	};
 	if (!g.MediaSession) {
+		const VALID_STATES = new Set(["none", "paused", "playing"]);
 		class MediaSession {
 			constructor() {
 				throw new TypeError("Illegal constructor");
@@ -1981,10 +1982,17 @@
 				return this._playbackState ?? "none";
 			}
 			set playbackState(v) {
-				this._playbackState = String(v);
+				const s = String(v);
+				if (VALID_STATES.has(s)) this._playbackState = s;
 			}
-			setActionHandler() {}
-			setPositionState() {}
+			setActionHandler(action, handler) {
+				this._handlers ??= new Map();
+				if (typeof handler === "function") this._handlers.set(String(action), handler);
+				else this._handlers.delete(String(action));
+			}
+			setPositionState(state) {
+				this._positionState = state ? { ...state } : null;
+			}
 		}
 		const ms = g.navigator?.mediaSession;
 		if (ms && typeof ms === "object") {
@@ -1997,6 +2005,8 @@
 			Object.setPrototypeOf(ms, MediaSession.prototype);
 			ms._metadata = meta;
 			ms._playbackState = state;
+			ms._handlers = new Map();
+			ms._positionState = null;
 		}
 		g.MediaSession = MediaSession;
 	}
@@ -2008,6 +2018,35 @@
 			this.artwork = Array.isArray(init?.artwork) ? init.artwork.map((a) => ({ ...a })) : [];
 		}
 	};
+	// Sync navigator.mediaSession immediately from the initial Redux snapshot
+	// so plugins reading it synchronously at load see the active track and state.
+	try {
+		const ms = g.navigator?.mediaSession;
+		const st = L.reduxStore?.getState?.();
+		const pc = st?.playbackControls;
+		if (ms && pc) {
+			const track = pc.mediaProduct?.productId ?? null;
+			const playing = pc.playbackState === "PLAYING";
+			ms.playbackState = track ? (playing ? "playing" : "paused") : "none";
+			const item = track ? st.content?.mediaItems?.[track]?.item : null;
+			if (track && item) {
+				const artist =
+					Array.isArray(item.artists) && item.artists.length
+						? item.artists.map((a) => a?.name).filter(Boolean).join(", ")
+						: String(item.artist?.name ?? "");
+				const cover = item.album?.cover;
+				const artworkUrl = cover
+					? `https://resources.tidal.com/images/${String(cover).replace(/-/g, "/")}/640x640.jpg`
+					: (item.album?._coverUrl ?? null);
+				ms.metadata = new g.MediaMetadata({
+					title: item.title ?? "",
+					artist,
+					album: item.album?.title ?? "",
+					artwork: artworkUrl ? [{ src: artworkUrl, sizes: "640x640", type: "image/jpeg" }] : [],
+				});
+			}
+		}
+	} catch {}
 
 	// Standard browser WebSocket client backed by Rust (`src/luna/ws.rs`).
 	const wsMap = new Map();

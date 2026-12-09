@@ -80,6 +80,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, path: &str) {
             return;
         }
         _ => {
+            if !app.network_reachable {
+                heading(ui, app, &title);
+                super::downloads::offline_blank(app, ui);
+                return;
+            }
             skeleton::loading(ui, ("explore", path));
             if title.is_empty() {
                 skeleton::text_line(ui, &palette, 0.2, 32.0, 27.0);
@@ -1054,6 +1059,44 @@ mod tests {
             has_duration,
             "expected videos::grid card with duration badge"
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explore_shows_offline_state_instead_of_skeleton_when_unloaded_offline() {
+        let root = crate::paths::unique_test_dir("explore-offline");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.settings.offline_mode = true;
+        app.network_reachable = false;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| show(&mut app, ui, PATH),
+        );
+        out.textures_delta.clear();
+        let has_offline = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Offline mode"),
+            _ => false,
+        });
+        assert!(has_offline, "expected offline state for unloaded Explore");
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

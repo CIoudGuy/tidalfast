@@ -57,6 +57,7 @@ pub mod save_later;
 pub mod scroll_anchor;
 pub mod search;
 pub mod settings;
+pub mod shadow_shader;
 pub mod sidebar;
 pub mod skeleton;
 pub mod sticky;

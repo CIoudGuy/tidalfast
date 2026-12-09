@@ -79,6 +79,17 @@ fn track_uri(id: &str) -> String {
     format!("tidal:track:{id}")
 }
 
+/// Extracts `(id, kind)` for either `tidal:track:<id>` or `tidal:video:<id>`.
+fn media_id_kind(uri: &str) -> Option<(&str, &'static str)> {
+    if let Some(id) = tidal_id_str(uri, "track") {
+        Some((id, "track"))
+    } else if let Some(id) = tidal_id_str(uri, "video") {
+        Some((id, "video"))
+    } else {
+        None
+    }
+}
+
 /// The words the app shows for song `id`, as TIDAL's lyrics JSON
 /// (`subtitles` in LRC when they are timed).
 fn luna_lyrics(id: &str, lyrics: &crate::lyrics::Lyrics) -> Value {
@@ -124,10 +135,11 @@ thread_local! {
 fn track_json(track: &Track) -> Value {
     #[cfg(test)]
     TRACK_JSONS.with(|n| n.set(n.get() + 1));
+    let is_video = tidal_id_str(&track.uri, "video").is_some();
     let id = track
         .id
         .clone()
-        .or_else(|| tidal_id(&track.uri, "track"))
+        .or_else(|| media_id_kind(&track.uri).map(|(id, _)| id.to_string()))
         .unwrap_or_default();
     let numeric = |id: &str| id.parse::<u64>().map_or(json!(id), |n| json!(n));
     let artists: Vec<Value> = track
@@ -165,7 +177,10 @@ fn track_json(track: &Track) -> Value {
         "artist": artists.first().cloned(),
         "artists": artists,
         "album": album,
-        "url": format!("http://www.tidal.com/track/{id}"),
+        "url": format!(
+            "http://www.tidal.com/{}/{id}",
+            if is_video { "video" } else { "track" }
+        ),
         "streamReady": true,
         "allowStreaming": true,
         // What TIDAL said of its quality: Luna's `bestQuality` and
@@ -234,8 +249,8 @@ fn preload_event(told: &mut Option<u64>, local: &LocalState) -> Option<LunaEvent
         return None;
     }
     *told = Some(local.preload_sequence);
-    let id = tidal_id(local.preloading.as_deref()?, "track")?;
-    Some(LunaEvent::Preload { id })
+    let (id, _) = media_id_kind(local.preloading.as_deref()?)?;
+    Some(LunaEvent::Preload { id: id.to_string() })
 }
 
 fn luna_repeat(mode: RepeatMode) -> LunaRepeat {
@@ -498,20 +513,20 @@ impl App {
         self.plugins.seen.page_list = Some(key);
     }
 
-    /// The play queue as plugins see it: the playing track, then Next up.
-    /// Row `uid`s are the track id and which copy of it this is, so a row
+    /// The play queue as plugins see it: the playing item, then Next up.
+    /// Row `uid`s are the item id and which copy of it this is, so a row
     /// keeps its uid when others before it go.
     fn luna_queue(&self, playing_uri: Option<&str>) -> Vec<QueueEntry> {
         let mut seen: HashMap<&str, usize> = HashMap::new();
         self.luna_queue_ids(playing_uri)
-            .map(|id| {
+            .map(|(id, kind)| {
                 #[cfg(test)]
                 QUEUE_ROWS.with(|n| n.set(n.get() + 1));
                 let n = seen.entry(id).or_default();
                 let row = QueueEntry {
                     uid: format!("{id}:{n}"),
                     id: id.to_string(),
-                    kind: "track".into(),
+                    kind: kind.into(),
                 };
                 *n += 1;
                 row
@@ -519,13 +534,13 @@ impl App {
             .collect()
     }
 
-    /// The track ids of [`Self::luna_queue`]'s rows in order, read from the
-    /// app's queue without making anything: a pass compares them with the
-    /// rows plugins have.
+    /// The item `(id, kind)` pairs of [`Self::luna_queue`]'s rows in order,
+    /// read from the app's queue without making anything: a pass compares them
+    /// with the rows plugins have.
     fn luna_queue_ids<'a>(
         &'a self,
         playing_uri: Option<&'a str>,
-    ) -> impl Iterator<Item = &'a str> + 'a {
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
         let loaded = self.queue.get().filter(|q| !q.queue.is_empty());
         // The remembered song, shown paused before anything plays: what
         // follows it is the queue it was saved with (songs queued by hand,
@@ -546,7 +561,7 @@ impl App {
             .into_iter()
             .chain(next_up)
             .chain(resumed)
-            .filter_map(|uri| tidal_id_str(uri, "track"))
+            .filter_map(|uri| media_id_kind(uri))
     }
 
     /// What plugins read of the queue and of the library, kept from pass to
@@ -561,7 +576,7 @@ impl App {
         let rows = &self.plugins.seen.queue_rows;
         let same = if now.is_some() {
             rows.iter()
-                .map(|row| row.id.as_str())
+                .map(|row| (row.id.as_str(), row.kind.as_str()))
                 .eq(self.luna_queue_ids(playing_uri))
         } else {
             rows.is_empty()
@@ -646,6 +661,9 @@ impl App {
         let print = self.favorites_print();
         if self.plugins.seen.favorites_key != Some(print) {
             self.plugins.seen.favorite_lists = self.luna_favorites().map(Arc::new);
+            self.plugins
+                .host
+                .set_favorite_videos(self.luna_favorite_videos());
             self.plugins.seen.favorites_key = Some(print);
         }
     }
@@ -702,9 +720,30 @@ impl App {
         ]
     }
 
-    /// What [`Self::luna_favorites`] is made of, as one number: the saved
-    /// flags' revision and the library's albums and artists. Read every
-    /// pass; nothing is made.
+    /// Favourite video ids from the library list plus local saved flags.
+    fn luna_favorite_videos(&self) -> Vec<String> {
+        let mut videos: std::collections::BTreeSet<String> = self
+            .library
+            .videos
+            .items
+            .iter()
+            .map(|v| v.id.clone())
+            .collect();
+        for (uri, saved) in &self.saved {
+            if let Some(id) = tidal_id(uri, "video") {
+                if *saved {
+                    videos.insert(id);
+                } else {
+                    videos.remove(&id);
+                }
+            }
+        }
+        videos.into_iter().filter(|id| !id.is_empty()).collect()
+    }
+
+    /// What [`Self::luna_favorites`] and [`Self::luna_favorite_videos`] are
+    /// made of, as one number: the saved flags' revision and the library's
+    /// albums, artists and videos. Read every pass; nothing is made.
     fn favorites_print(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -717,32 +756,41 @@ impl App {
         for artist in &self.library.artists.items {
             artist.id.hash(&mut h);
         }
+        self.library.videos.items.len().hash(&mut h);
+        for video in &self.library.videos.items {
+            video.id.hash(&mut h);
+        }
         h.finish()
     }
 
-    /// The queue's songs as TIDAL JSON, for `content.mediaItems`: from the
-    /// app's cache, else from the queue's own rows, which carry the whole
-    /// song. A plugin reading a row's length (Total Play Time sums the whole
-    /// queue every second) then finds it at once; a song the store lacks is
-    /// fetched from TIDAL one by one, and those answers arrive late and out
+    /// The queue's songs and videos as TIDAL JSON, for `content.mediaItems`:
+    /// from the app's cache, else from the queue's own rows, which carry the
+    /// whole item. A plugin reading a row's length (Total Play Time sums the
+    /// whole queue every second) then finds it at once; a song the store lacks
+    /// is fetched from TIDAL one by one, and those answers arrive late and out
     /// of order, so the sum jumps between the queue as it was and as it is.
     fn luna_queue_items(&self, queue: &[QueueEntry]) -> std::collections::BTreeMap<String, Value> {
-        let rows: HashMap<String, &Track> = self
+        let rows: HashMap<(String, &'static str), &Track> = self
             .queue
             .get()
             .into_iter()
             .flat_map(|q| q.queue.iter())
             .filter_map(|item| {
                 let PlayableItem::Track(track) = item;
-                tidal_id(&track.uri, "track").map(|id| (id, track))
+                media_id_kind(&track.uri).map(|(id, kind)| ((id.to_string(), kind), track))
             })
             .collect();
         queue
             .iter()
             .filter_map(|e| {
-                self.track_cache
-                    .get(&e.id)
-                    .or_else(|| rows.get(&e.id).copied())
+                let kind = if e.kind == "video" { "video" } else { "track" };
+                let cached = if kind == "video" {
+                    self.track_cache.get(&format!("video:{}", e.id))
+                } else {
+                    self.track_cache.get(&e.id)
+                };
+                cached
+                    .or_else(|| rows.get(&(e.id.clone(), kind)).copied())
                     .map(|t| (e.id.clone(), track_json(t)))
             })
             .collect()
@@ -1013,6 +1061,13 @@ impl App {
             known_items: Arc::clone(&seen.items),
             ..PlaybackSnapshot::default()
         };
+        let fav_videos = self.plugins.host.favorite_videos();
+        if !fav_videos.is_empty() {
+            snap.track_lists.insert(
+                crate::luna::redux::FAVORITE_VIDEOS_LIST_KEY.to_string(),
+                fav_videos,
+            );
+        }
         let Some(now) = now else {
             snap.volume = f64::from(volume_to_percent(self.local.volume));
             return snap;
@@ -1040,7 +1095,7 @@ impl App {
         snap.muted = now.volume_percent == 0;
         snap.shuffle = now.shuffle;
         snap.repeat = luna_repeat(now.repeat);
-        if tidal_id_str(&now.uri, "track").is_some() {
+        if media_id_kind(&now.uri).is_some() {
             snap.current_index = Some(0);
         }
         snap.queue = Arc::clone(&self.plugins.seen.queue_rows);
@@ -1068,11 +1123,17 @@ impl App {
                 name,
             })
         });
-        snap.current_item = now
-            .id
-            .as_ref()
-            .and_then(|id| self.track_cache.get(id))
-            .map(track_json);
+        snap.current_item = if tidal_id_str(&now.uri, "video").is_some() {
+            now.id
+                .as_ref()
+                .and_then(|id| self.track_cache.get(&format!("video:{id}")))
+                .map(track_json)
+        } else {
+            now.id
+                .as_ref()
+                .and_then(|id| self.track_cache.get(id))
+                .map(track_json)
+        };
         // The stream's format is the playing song's only once the engine
         // plays that song: a song just double-clicked is shown at once,
         // while the engine still reports the one before it, whose format
@@ -1177,28 +1238,47 @@ impl App {
         let engine_position_ms = self.local.position_ms;
         let engine_uri = self.local.track.as_ref().map(|t| t.uri.clone());
         let mut events = Vec::new();
+        let host = &self.plugins.host;
         let seen = &mut self.plugins.seen;
         if let Some(now) = now {
             // A song the app shows before the engine has it (the one just
             // asked for, or the remembered one shown paused at the start) is
             // not yet an occurrence of the engine's: it has no sequence.
             let provisional = now.local && engine_uri.as_deref() != Some(now.uri.as_str());
-            let occurrence = (
-                now.uri.clone(),
-                if provisional { 0 } else { track_sequence },
-            );
+            let occurrence_seq = if provisional { 0 } else { track_sequence };
+            let occurrence = (now.uri.clone(), occurrence_seq);
+            let opening = seen.track_provisional
+                && !provisional
+                && seen.track.as_ref().is_some_and(|(uri, _)| *uri == now.uri);
+            if let Some((ended_id, ended_kind)) = host.observe_track_end(
+                media_id_kind(&now.uri).map(|(id, kind)| {
+                    (
+                        now.uri.as_str(),
+                        occurrence_seq,
+                        id,
+                        kind,
+                        snap.state,
+                        snap.position,
+                        snap.duration.unwrap_or(0.0),
+                    )
+                }),
+                snap.replace_ended,
+                opening,
+            ) {
+                events.push(LunaEvent::Action {
+                    kind: "playbackControls/ENDED".into(),
+                    payload: json!({ "productId": ended_id, "productType": ended_kind }),
+                });
+            }
             if seen.track.as_ref() != Some(&occurrence) {
                 // The engine opening the song that was shown first is that
                 // song, which plugins were told of when it was shown: TIDAL's
                 // player sends one transition for it.
-                let opening = seen.track_provisional
-                    && !provisional
-                    && seen.track.as_ref().is_some_and(|(uri, _)| *uri == now.uri);
                 seen.track = Some(occurrence);
                 seen.track_provisional = provisional;
                 if !opening {
-                    if let Some(id) = tidal_id(&now.uri, "track") {
-                        events.push(LunaEvent::TrackChanged { id });
+                    if let Some((id, _)) = media_id_kind(&now.uri) {
+                        events.push(LunaEvent::TrackChanged { id: id.to_string() });
                     }
                     seen.position_s = None;
                 }
@@ -1223,6 +1303,13 @@ impl App {
                 seen.position_s = Some(second);
                 events.push(LunaEvent::Position(snap.position));
             }
+        } else if let Some((ended_id, ended_kind)) =
+            host.observe_track_end(None, snap.replace_ended, false)
+        {
+            events.push(LunaEvent::Action {
+                kind: "playbackControls/ENDED".into(),
+                payload: json!({ "productId": ended_id, "productType": ended_kind }),
+            });
         }
         if seen.state != Some(snap.state) {
             seen.state = Some(snap.state);
@@ -1254,8 +1341,10 @@ impl App {
             }
             seen.queue = Some(seen.queue_made);
         }
-        let favorites =
-            snap.favorite_tracks.len() + snap.favorite_albums.len() + snap.favorite_artists.len();
+        let favorites = snap.favorite_tracks.len()
+            + snap.favorite_albums.len()
+            + snap.favorite_artists.len()
+            + host.favorite_videos().len();
         if seen.favorites != Some(favorites) {
             if seen.favorites.is_some() {
                 events.push(LunaEvent::FavoritesChanged);
@@ -3631,6 +3720,20 @@ for (const t of ["playbackControls/SET_PLAYBACK_STATE", "playbackControls/SEEK",
             "ConfirmDeletePlaylist must not be closed by plugins"
         );
 
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn luna_queue_and_favorites_expose_video_kind_and_favorite_videos() {
+        let mut app = app("video-parity");
+        app.saved.insert("tidal:video:888".into(), true);
+        let q = app.luna_queue(Some("tidal:video:888"));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, "888");
+        assert_eq!(q[0].kind, "video");
+        let snap = app.luna_playback(None);
+        let state = crate::luna::redux::redux_state(&snap);
+        assert_eq!(state["favorites"]["videos"], json!([888]));
         app.backend.shutdown();
     }
 }

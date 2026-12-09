@@ -20,16 +20,19 @@
 	// stop) and slices, instead of walking and copying one character at a
 	// time.
 	//
-	// From a quote at `i`: the index after its closing quote, or, when the
-	// text ends inside it, where the scan stopped (an escape at the very
-	// end steps one past the end).
+	// From a quote at `i`: the index after its closing quote, or at an
+	// unescaped newline (CSS Syntax Level 3 bad-string recovery), or, when the
+	// text ends inside it, `-j` where the scan stopped.
 	const skipQuoted = (s, i) => {
 		const q = s[i];
 		let j = i + 1;
 		for (; j < s.length; j++) {
 			const ch = s[j];
-			if (ch === "\\") j++;
-			else if (ch === q) return j + 1;
+			if (ch === "\\") {
+				if (s[j + 1] === "\r" && s[j + 2] === "\n") j += 2;
+				else j++;
+			} else if (ch === q) return j + 1;
+			else if (ch === "\n" || ch === "\r" || ch === "\f") return j;
 		}
 		return -j;
 	};
@@ -645,7 +648,7 @@
 					// it covers the window, black, and shows only while the root
 					// is `.is-fullscreen` (betterFullscreen takes its place with
 					// its own player, copying its class).
-					'[class^="_fullscreen_"] { background-color: #000; opacity: 0; pointer-events: none; z-index: 80; position: fixed; inset: 0; }\n' +
+					'[class^="_fullscreen_"] { background-color: var(--market-core-fill-black-color, #000); opacity: 0; pointer-events: none; z-index: 80; position: fixed; inset: 0; }\n' +
 					'.is-fullscreen [class^="_fullscreen_"], .is-compact-mode [class^="_fullscreen_"] { opacity: 1; pointer-events: auto; }\n' +
 					// The badge's words take the tier's colour over a theme's rule
 					// on all of TIDAL's text (`._marketText_ { color }`).
@@ -687,6 +690,9 @@
 					"._textHigh_ee6a2ff, ._textHigh_ee6a2ff span { color: initial; }\n" +
 					"._textHigh_bbc1075 { color: var(--wave-color-solid-accent-fill); }\n" +
 					"._title_2bc5e10 { color: var(--wave-color-solid-contrast-fill); }\n" +
+					'[data-test="progress-indicator"] { background-color: currentColor; }\n' +
+					"._knob_34bda21 { background-color: var(--wave-color-solid-contrast-fill); }\n" +
+					"._tableHeader_ebaf366, ._trackcells-sort_ecf19dd, ._button_c25ce4d, ._contextMenuButton_4c9ff38, ._gray_c82f8e6 { color: var(--wave-color-opacity-contrast-fill-thick); }\n" +
 					// TIDAL's medium market buttons (the header's Play and
 					// Shuffle) set their text in 16 points, so `em` in a
 					// theme's corners for them is 16 (TIDAL 2.46.0, computed).
@@ -2479,7 +2485,7 @@
 	// Chromium's initial values (its default font is Times New Roman, 16px),
 	// for `all: initial`; `color` is CanvasText of the element's scheme.
 	const ALL_INITIAL = { display: "inline", "font-family": "Times New Roman", "font-size": "16px", "font-weight": "400", "font-style": "normal", "line-height": "normal", "letter-spacing": "normal", "text-align": "start", "text-transform": "none", "white-space": "normal", cursor: "auto", visibility: "visible" };
-	const INHERITED = new Set(["color", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type"]);
+	const INHERITED = new Set(["color", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "text-shadow", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type"]);
 	const isImage = (v) => /url\(|gradient\(|image-set\(/i.test(v);
 	// The colour in a `background` shorthand without an image (`0 0`,
 	// `red`, `center / cover #111`): transparent when it names none.
@@ -3162,8 +3168,6 @@
 	// above the window's foot.
 	const TIDAL_VARS = [
 		["--os-title-bar-height", "30px"],
-		["--wave-color-opacity-contrast-fill-thick", "#fff9"],
-		["--wave-color-opacity-contrast-fill-ultra-thick", "#fffc"],
 		["--wave-border-radius--none", "0"],
 		["--wave-border-radius--extra-small", "4px"],
 		["--wave-border-radius--small", "8px"],
@@ -3260,6 +3264,17 @@
 			else if (ink < 0 && inh?.[prop] !== undefined) {
 				inh = { ...inh };
 				delete inh[prop];
+			}
+		}
+		// Resolve `background-color: currentColor` (e.g. progress-indicator taking
+		// `[class^="_progressBarWrapper"] { color }` from its parent).
+		if (st && /^\s*currentcolor\s*$/i.test(String(st["background-color"] ?? ""))) {
+			const c = st.color ?? parentStyle?.color;
+			if (c !== undefined) st = { ...st, "background-color": c };
+			else if (el._hostKey !== undefined) {
+				st = { ...st };
+				delete st["background-color"];
+				if (!Object.keys(st).length) st = null;
 			}
 		}
 		if (cc !== undefined && el._hostKey === undefined) D.bumpInjVer?.(el);
@@ -3675,6 +3690,8 @@
 		["--wave-color-solid-accent-fill", "#3fe"],
 		["--wave-color-solid-contrast-fill", "#fff"],
 		["--wave-color-solid-base-fill", "#000"],
+		["--wave-color-opacity-contrast-fill-thick", "#fff9"],
+		["--wave-color-opacity-contrast-fill-ultra-thick", "#fffc"],
 	];
 	const ROOT_CS = { props: new Map(), vars: new Map([...TIDAL_VARS, ...TIDAL_COLOR_VARS]) };
 	let csTok = null;

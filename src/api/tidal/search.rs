@@ -183,10 +183,10 @@ pub fn suggestions(query: &str, value: &Value) -> SearchSuggestions {
 }
 
 /// The query string for a `v2/search/` call, besides `query` and `types`.
-pub(super) fn search_params() -> [(&'static str, String); 8] {
+pub(super) fn search_params(offset: u32) -> [(&'static str, String); 8] {
     [
         ("limit", "50".into()),
-        ("offset", "0".into()),
+        ("offset", offset.to_string()),
         ("includeContributors", "true".into()),
         ("includeDidYouMean", "true".into()),
         ("includeUserPlaylists", "true".into()),
@@ -312,5 +312,16 @@ mod tests {
         ] {
             assert_eq!(read(none), None);
         }
+    }
+
+    #[test]
+    fn search_params_encodes_requested_offset() {
+        let first = search_params(0);
+        assert!(first.contains(&("limit", "50".to_string())));
+        assert!(first.contains(&("offset", "0".to_string())));
+
+        let next = search_params(50);
+        assert!(next.contains(&("limit", "50".to_string())));
+        assert!(next.contains(&("offset", "50".to_string())));
     }
 }

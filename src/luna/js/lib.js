@@ -146,13 +146,20 @@
 	});
 	const observe = (u, selector, cb) => {
 		document.querySelector(selector);
-		const entry = [selector, cb];
+		const owner = L.pluginFromStack() ?? L.running ?? null;
+		const entry = [selector, cb, owner];
 		observed.add(entry);
 		if (!observing) {
 			observing = true;
 			domObserver.observe(document.documentElement, { childList: true, subtree: true });
 		}
-		const unload = () => observed.delete(entry);
+		const unload = () => {
+			observed.delete(entry);
+			if (observed.size === 0 && observing) {
+				domObserver.disconnect();
+				observing = false;
+			}
+		};
 		u?.add(unload);
 		// In TIDAL, plugins load before its UI mounts, so the mount reports
 		// every match. Here the UI is usually there first: what already
@@ -172,6 +179,15 @@
 				}
 			}, 0);
 		return unload;
+	};
+	L.sweepObserve = (name) => {
+		for (const entry of [...observed]) {
+			if (entry[2] === name) observed.delete(entry);
+		}
+		if (observed.size === 0 && observing) {
+			domObserver.disconnect();
+			observing = false;
+		}
 	};
 	// TIDAL's DOM is live; here the app's elements arrive with its next
 	// drawn frame, which a background window draws less often. A wait that
@@ -394,13 +410,32 @@
 		const res = opts?.res ?? "1280";
 		return `https://resources.tidal.com/${type}s/${uuid.split("-").join("/")}/${res}x${res}.${type === "image" ? "jpg" : "mp4"}`;
 	};
+	const CACHE_LRU_MAX = 512;
 	const instances = { mediaItems: {}, albums: {}, artists: {}, playlists: {} };
+	const instanceOrder = { mediaItems: new Map(), albums: new Map(), artists: new Map(), playlists: new Map() };
+	const touchInstance = (kind, id) => {
+		const order = instanceOrder[kind];
+		if (!order) return;
+		const key = String(id);
+		order.delete(key);
+		order.set(key, true);
+		while (order.size > CACHE_LRU_MAX) {
+			const oldest = order.keys().next().value;
+			order.delete(oldest);
+			delete instances[kind][oldest];
+		}
+	};
 	const fromStore = async (kind, id, make) => {
-		if (instances[kind][id] !== undefined) return instances[kind][id];
+		if (instances[kind][id] !== undefined) {
+			touchInstance(kind, id);
+			return instances[kind][id];
+		}
 		const fromState = reduxStore.getState().content?.[kind]?.[id];
 		const inst = await make(fromState);
 		if (inst === undefined) return;
-		return (instances[kind][id] = inst);
+		instances[kind][id] = inst;
+		touchInstance(kind, id);
+		return inst;
 	};
 	const hostGet = async (op, arg) => {
 		try {
@@ -821,6 +856,20 @@
 	}
 	let lastTransitionId;
 	const qualityCache = {};
+	const qualityOrder = new Map();
+	const qualityEntry = (id) => {
+		const key = String(id);
+		let entry = qualityCache[key];
+		if (entry === undefined) entry = qualityCache[key] = {};
+		qualityOrder.delete(key);
+		qualityOrder.set(key, true);
+		while (qualityOrder.size > CACHE_LRU_MAX) {
+			const oldest = qualityOrder.keys().next().value;
+			qualityOrder.delete(oldest);
+			delete qualityCache[oldest];
+		}
+		return entry;
+	};
 	// Luna's FLAC tags for a song (MediaItem.tags.ts): `download` writes
 	// them into a FLAC it saves, and a plugin that tags its own files reads them.
 	const makeTags = async (mediaItem) => {
@@ -964,7 +1013,7 @@
 			this.coverUrl = memoize(async (opts) => ContentBase.getAlbumCoverUrl(this.tidalItem.album, opts) ?? (await this.album())?.coverUrl(opts));
 			// What a spatial-only track really is, once its playback info
 			// has been asked for (Luna keeps it in a persistent cache).
-			Object.defineProperty(this, "cache", { value: cache ?? (qualityCache[id] ??= {}), enumerable: false });
+			Object.defineProperty(this, "cache", { value: cache ?? qualityEntry(id), enumerable: false });
 			this.fetchBestQuality = memoize(async () => {
 				const allTags = Quality.fromMetaTags(this.tidalItem.mediaMetadata?.tags);
 				const spatialOnly = allTags.some((q) => q === Quality.Atmos || q === Quality.Sony630) && !allTags.some((q) => q !== Quality.Atmos && q !== Quality.Sony630);
@@ -985,14 +1034,32 @@
 				}
 				return best.id === this.id ? undefined : best;
 			});
-			this.playbackInfo = memoize(async (audioQuality) => {
-				audioQuality ??= Quality.Max.audioQuality;
-				const info = await hostGet("host.playback_info", { id: String(this.id), quality: audioQuality });
-				if (!info) return undefined;
-				if (info.audioQuality) this.cache.actualAudioQuality = info.audioQuality;
-				rememberInfoFormat(this, audioQuality, info);
-				return info;
-			});
+			const playbackInfoCache = new Map();
+			this.playbackInfo = (audioQuality) => {
+				const owner = L.pluginFromStack() ?? L.running ?? null;
+				const q = audioQuality ?? Quality.Max.audioQuality;
+				const key = `${owner ?? ""}\u0000${q}`;
+				if (playbackInfoCache.has(key)) return playbackInfoCache.get(key);
+				const p = (async () => {
+					const info = await hostGet("host.playback_info", { id: String(this.id), quality: q, plugin: owner });
+					if (!info) return undefined;
+					if (info.audioQuality) this.cache.actualAudioQuality = info.audioQuality;
+					rememberInfoFormat(this, q, info);
+					return info;
+				})();
+				p.catch(() => playbackInfoCache.delete(key));
+				playbackInfoCache.set(key, p);
+				return p;
+			};
+			this.playbackInfo.clear = (audioQuality) => {
+				if (audioQuality === undefined) playbackInfoCache.clear();
+				else {
+					const suffix = `\u0000${audioQuality}`;
+					for (const k of [...playbackInfoCache.keys()]) {
+						if (k.endsWith(suffix)) playbackInfoCache.delete(k);
+					}
+				}
+			};
 			this.flacTags = memoize(() => makeTags(this));
 			this.formatListeners = new Set();
 			// The item's own members, as TidaLuna's. TidaLuna memoises
@@ -1949,8 +2016,9 @@
 		},
 		lyrics: (id) => hostGet("host.lyrics", { id: String(id) }),
 		playbackInfo: (id, q) => {
+			const owner = L.pluginFromStack() ?? L.running ?? null;
 			const playingId = reduxStore.getState().playbackControls?.playbackContext?.actualProductId;
-			const run = () => hostGet("host.playback_info", { id: String(id), quality: q ?? null });
+			const run = () => hostGet("host.playback_info", { id: String(id), quality: q ?? null, plugin: owner });
 			return playingId !== undefined && String(playingId) === String(id) ? TidalApi.playbackInfoSemaphore.withFirst(run) : TidalApi.playbackInfoSemaphore.with(run);
 		},
 		videoPlaybackInfo: (videoId, videoQuality = "HIGH") => {
@@ -1998,7 +2066,11 @@
 				let p = inflight.get(url);
 				if (!p) {
 					p = (async () => {
-						if (owner) await L.permit({ plugin: owner, kind: "save_audio" }).catch(() => {});
+						if (owner) {
+							await L.permit({ plugin: owner, kind: "save_audio" }).catch((err) => {
+								callOp("log", { plugin: owner, level: "warn", msg: `TidalApi.fetch stream access denied (${url}): ${err?.message ?? err}` });
+							});
+						}
 						const res = await L.fetchAs(owner, url, { headers: await TidalApi.getAuthHeaders() });
 						if (res.status >= 200 && res.status < 300) return res.json();
 						if (res.status === 403 || res.status === 404) return undefined;
@@ -2051,6 +2123,9 @@
 			tidalFetches.clear();
 			streamFetches.clear();
 		}
+		for (const item of Object.values(instances.mediaItems)) {
+			item?.playbackInfo?.clear?.();
+		}
 	};
 	TidalApi.fetch.clear = (...args) => {
 		for (const memo of tidalFetches.values()) memo.clear(...args);
@@ -2101,6 +2176,7 @@
 	// getPlaybackInfo never hands out manifests). The same plain-JSON shape:
 	// { duration, tracks: { all, videos, audios, subtitles } }, each track
 	// with id, type, codec, bitrate { bps, kbps, mbps, gbps } and segments.
+	const DASH_MAX_SEGMENTS = 100_000;
 	const parseDasha = async (...args) => {
 		let [text, manifestUrl = "", fallbackLanguage] = args;
 		text = String(text ?? "");
@@ -2175,10 +2251,22 @@
 						const media = join(base, tpl.attrs.media);
 						const timeline = kid(tpl, "SegmentTimeline");
 						if (timeline) {
+							const timescale = Number(tpl.attrs.timescale ?? 1) || 1;
+							const totalTicks = periodDuration ? Math.round(periodDuration * timescale) : 0;
+							const entries = kids(timeline, "S");
 							let t = 0, n = start;
-							for (const s of kids(timeline, "S")) {
-								if (s.attrs.t) t = Number(s.attrs.t);
-								for (let r = 0; r <= Number(s.attrs.r ?? 0); r++, n++, t += Number(s.attrs.d)) segments.push({ url: fill(media, { ...fields, Number: n, Time: t }) });
+							for (let idx = 0; idx < entries.length; idx++) {
+								const s = entries[idx];
+								if (s.attrs.t !== undefined) t = Number(s.attrs.t);
+								const d = Number(s.attrs.d);
+								if (!(d > 0)) continue;
+								let repeat = Number(s.attrs.r ?? 0);
+								if (repeat < 0) {
+									const nextT = entries[idx + 1]?.attrs.t !== undefined ? Number(entries[idx + 1].attrs.t) : totalTicks;
+									repeat = nextT > t ? Math.max(0, Math.ceil((nextT - t) / d) - 1) : 0;
+								}
+								const capped = Math.min(repeat, Math.max(0, DASH_MAX_SEGMENTS - segments.length - 1));
+								for (let r = 0; r <= capped; r++, n++, t += d) segments.push({ url: fill(media, { ...fields, Number: n, Time: t }) });
 							}
 						} else if (tpl.attrs.duration) {
 							const count = periodDuration ? Math.ceil(periodDuration / (Number(tpl.attrs.duration) / Number(tpl.attrs.timescale ?? 1))) : 35;
@@ -2235,7 +2323,6 @@
 	};
 
 	const dashAudioCodecs = new Map(Object.entries({ mp4a: "AAC", "ac-3": "DD", "ec-3": "DD+", opus: "OPUS", dtsc: "DTS", alac: "ALAC", flac: "FLAC" }));
-	const DASH_MAX_SEGMENTS = 100_000;
 	const parseDashDuration = (duration = "") => {
 		const [, d = 0, h = 0, m = 0, s = 0] = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?$/.exec(duration) ?? [];
 		return +d * 86400 + +h * 3600 + +m * 60 + +s;
@@ -2286,12 +2373,23 @@
 				let number = Number(template.getAttribute("startNumber") ?? 1);
 				const timeline = childOf(template, "SegmentTimeline");
 				if (timeline !== undefined) {
+					const timescale = Number(template.getAttribute("timescale") ?? 1) || 1;
+					const totalTicks = duration > 0 ? Math.round(duration * timescale) : 0;
+					const entries = childrenOf(timeline, "S");
 					let time = 0;
-					for (const s of childrenOf(timeline, "S")) {
-						time = Number(s.getAttribute("t") ?? time);
+					for (let idx = 0; idx < entries.length; idx++) {
+						const s = entries[idx];
+						const tAttr = s.getAttribute("t");
+						if (tAttr !== null) time = Number(tAttr);
 						const d = Number(s.getAttribute("d"));
-						const repeat = Number(s.getAttribute("r") ?? 0);
-						if (!(d > 0) || !(repeat >= 0)) throw new Error("Unsupported DASH SegmentTimeline");
+						const rawRepeat = Number(s.getAttribute("r") ?? 0);
+						if (!(d > 0) || Number.isNaN(rawRepeat)) throw new Error("Unsupported DASH SegmentTimeline");
+						let repeat = rawRepeat;
+						if (repeat < 0) {
+							const nextAttr = entries[idx + 1]?.getAttribute("t");
+							const endTicks = nextAttr !== null && nextAttr !== undefined ? Number(nextAttr) : totalTicks;
+							repeat = endTicks > time ? Math.max(0, Math.ceil((endTicks - time) / d) - 1) : 0;
+						}
 						if (segmentCount + repeat >= DASH_MAX_SEGMENTS) throw new Error("DASH manifest has too many segments");
 						for (let i = 0; i <= repeat; i++, time += d) push(media, { Number: number++, Time: time });
 					}

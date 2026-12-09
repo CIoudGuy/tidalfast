@@ -349,6 +349,53 @@ fn vertical_slider(
 /// white 8 % line, radius 12, padding 4, rows 40 high with radius 12.
 const MENU_WIDTH: f32 = 300.0;
 const ROW_HEIGHT: f32 = 44.0;
+const POPOVER_CHROME: f32 = 8.0 + 36.0 + 9.0 + 56.0 + 4.0;
+const MAX_DEVICE_LIST_HEIGHT: f32 = ROW_HEIGHT * 8.0;
+
+fn unplugged_selection<'a>(names: &[String], current: Option<&'a str>) -> Option<&'a str> {
+    let selected = current?;
+    (!names.iter().any(|name| name == selected)).then_some(selected)
+}
+
+/// Computes `(popover_height, list_height)` bounded to `max_height` so the
+/// device list scrolls instead of overflowing the window and has no empty void.
+fn sound_output_heights(
+    device_names: Option<&[String]>,
+    current: Option<&str>,
+    max_height: f32,
+) -> (f32, f32) {
+    let rows = match device_names {
+        Some(names) => 1 + names.len() + usize::from(unplugged_selection(names, current).is_some()),
+        None => 2,
+    };
+    let ideal_list = rows as f32 * ROW_HEIGHT;
+    let available_list = (max_height - POPOVER_CHROME).max(ROW_HEIGHT);
+    let list_height = ideal_list.min(available_list).min(MAX_DEVICE_LIST_HEIGHT);
+    (POPOVER_CHROME + list_height, list_height)
+}
+
+/// Formats an exclusive output's sample bit depth and rate, noting float output.
+fn format_device_format(
+    locale: crate::i18n::Locale,
+    format: crate::tidal_engine::DeviceFormat,
+) -> String {
+    let bits = if format.valid_bits > 0 {
+        format.valid_bits
+    } else {
+        format.container_bits
+    };
+    let depth = if format.float {
+        format!("{bits}-bit float")
+    } else {
+        format!("{bits}-bit")
+    };
+    format!(
+        "{} · {} {:.1}kHz",
+        gettext(locale, "Exclusive"),
+        depth,
+        f64::from(format.sample_rate) / 1000.0
+    )
+}
 
 /// The sound output button. Its popover lists this computer's output
 /// devices, the playing one checked, and the bit-perfect (exclusive)
@@ -391,8 +438,14 @@ pub(super) fn sound_output(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
         return button;
     }
     let ctx = ui.ctx().clone();
-    let rows = 2 + devices.names().map_or(1, |names| names.len());
-    let height = 8.0 + 36.0 + rows as f32 * ROW_HEIGHT + 9.0 + 56.0;
+    let names = devices.names();
+    let max_height = (button.rect.top() - 12.0 - ctx.content_rect().top() - 8.0)
+        .max(POPOVER_CHROME + ROW_HEIGHT);
+    let (height, _) = sound_output_heights(
+        names.as_deref(),
+        app.settings.audio_device.as_deref(),
+        max_height,
+    );
     let right = (button.rect.right() + 40.0).min(ctx.content_rect().right() - 8.0);
     let rect = Rect::from_min_size(
         pos2(right - MENU_WIDTH, button.rect.top() - 12.0 - height),
@@ -403,7 +456,7 @@ pub(super) fn sound_output(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
         .fixed_pos(rect.min)
         .constrain(true)
         .show(&ctx, |ui| {
-            popover(app, ui, rect, &devices);
+            popover_with_devices(app, ui, rect, names.as_deref());
         });
     // A click elsewhere, or Escape, closes it.
     let clicked_away = ctx.input(|input| input.pointer.any_pressed())
@@ -416,7 +469,18 @@ pub(super) fn sound_output(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
     button
 }
 
+#[cfg(test)]
 fn popover(app: &mut App, ui: &mut egui::Ui, rect: Rect, devices: &super::settings::DeviceList) {
+    let names = devices.names();
+    popover_with_devices(app, ui, rect, names.as_deref());
+}
+
+fn popover_with_devices(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    device_names: Option<&[String]>,
+) {
     let _ = ui.allocate_rect(rect, Sense::hover());
     let palette = app.palette;
     let unstyled_dark = palette.unstyled_dark_menu();
@@ -471,40 +535,65 @@ fn popover(app: &mut App, ui: &mut egui::Ui, rect: Rect, devices: &super::settin
     let output = app.local.output.clone();
     let mut choice: Option<Option<String>> = None;
     let system = gettext(app.locale, "System default").to_string();
-    let mut entries: Vec<(Option<String>, String)> = vec![(None, system)];
-    let loading = match devices.names() {
+    let mut entries: Vec<(Option<String>, String, bool)> = vec![(None, system, false)];
+    let loading = match device_names {
         Some(names) => {
-            entries.extend(names.into_iter().map(|name| (Some(name.clone()), name)));
+            if let Some(missing) = unplugged_selection(names, current.as_deref()) {
+                entries.push((Some(missing.to_owned()), missing.to_owned(), true));
+            }
+            entries.extend(
+                names
+                    .iter()
+                    .map(|name| (Some(name.clone()), name.clone(), false)),
+            );
             false
         }
         None => true,
     };
-    for (index, (value, name)) in entries.iter().enumerate() {
-        let row = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), ROW_HEIGHT));
-        y += ROW_HEIGHT;
-        let selected = *value == current;
-        // The exclusive output names the device it holds.
-        let held = selected && output.exclusive;
-        if device_row(
-            ui,
-            row,
-            Id::new(("sound-output-row", index)),
-            name,
-            selected,
-            held,
-            &output,
-            &palette,
-            app.locale,
-        ) && !selected
-        {
-            choice = Some(value.clone());
-        }
-    }
-    if loading {
-        let row = Rect::from_min_size(pos2(inner.left() + 12.0, y + 14.0), vec2(140.0, 14.0));
-        ui.painter().rect_filled(row, 4.0, skeleton_fill);
-        y += ROW_HEIGHT;
-    }
+    let list_height = (rect.height() - POPOVER_CHROME).max(ROW_HEIGHT);
+    let list_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), list_height));
+    let mut list_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(list_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("sound-output-devices")
+        .max_height(list_height)
+        .auto_shrink([false, false])
+        .show(&mut list_ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (index, (value, name, unavailable)) in entries.iter().enumerate() {
+                let (_, row) = ui.allocate_space(vec2(ui.available_width(), ROW_HEIGHT));
+                let selected = *value == current;
+                // The exclusive output names the device it holds.
+                let held = selected && !*unavailable && output.exclusive;
+                if device_row(
+                    ui,
+                    row,
+                    Id::new(("sound-output-row", index)),
+                    name,
+                    selected,
+                    held,
+                    *unavailable,
+                    &output,
+                    &palette,
+                    app.locale,
+                ) && !selected
+                {
+                    choice = Some(value.clone());
+                }
+            }
+            if loading {
+                let (_, row) = ui.allocate_space(vec2(ui.available_width(), ROW_HEIGHT));
+                let bar = Rect::from_min_size(
+                    pos2(row.left() + 12.0, row.top() + 14.0),
+                    vec2(140.0, 14.0),
+                );
+                ui.painter().rect_filled(bar, 4.0, skeleton_fill);
+            }
+        });
+    y += list_height;
     // The bit-perfect switch, as in Settings → Playback.
     y += 4.0;
     ui.painter().hline(
@@ -563,15 +652,26 @@ fn popover(app: &mut App, ui: &mut egui::Ui, rect: Rect, devices: &super::settin
         } else {
             secondary_ink
         };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(status, theme::regular(12.0), status_color);
-        let clip = ui.painter().with_clip_rect(text_rect);
-        clip.galley(
-            pos2(text_rect.left(), row.center().y + 3.0),
-            galley,
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            status.clone(),
+            theme::regular(12.0),
             status_color,
         );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width());
+        let galley = ui.painter().layout_job(job);
+        let elided = galley.elided;
+        let status_pos = pos2(text_rect.left(), row.center().y + 3.0);
+        let status_rect = Rect::from_min_size(status_pos, galley.size());
+        let clip = ui.painter().with_clip_rect(text_rect);
+        clip.galley(status_pos, galley, status_color);
+        if elided {
+            ui.interact(
+                status_rect.intersect(text_rect),
+                Id::new("sound-output-status-tooltip"),
+                Sense::hover(),
+            )
+            .on_hover_text(status);
+        }
     }
     if let Some(device) = choice {
         app.actions.push(Action::SetOutputDevice(device));
@@ -588,6 +688,7 @@ fn device_row(
     name: &str,
     selected: bool,
     held: bool,
+    unavailable: bool,
     output: &crate::tidal_engine::OutputStatus,
     palette: &theme::Palette,
     locale: crate::i18n::Locale,
@@ -630,19 +731,18 @@ fn device_row(
         row.min + vec2(12.0, 0.0),
         pos2(row.right() - 40.0, row.bottom()),
     );
-    let detail = held.then(|| {
-        output
-            .device_format
-            .map(|format| {
-                format!(
-                    "{} · {}-bit {:.1}kHz",
-                    gettext(locale, "Exclusive"),
-                    format.valid_bits,
-                    f64::from(format.sample_rate) / 1000.0
-                )
-            })
-            .unwrap_or_else(|| gettext(locale, "Exclusive").to_string())
-    });
+    let detail = if unavailable {
+        Some(gettext(locale, "(Unavailable)").to_string())
+    } else if held {
+        Some(
+            output
+                .device_format
+                .map(|format| format_device_format(locale, format))
+                .unwrap_or_else(|| gettext(locale, "Exclusive").to_string()),
+        )
+    } else {
+        None
+    };
     let painter = ui.painter().with_clip_rect(text_rect);
     let mut job = egui::text::LayoutJob::simple_singleline(
         name.to_owned(),
@@ -845,5 +945,96 @@ mod tests {
             "dark token_popup_fill with dark palette text must flip range ink to white"
         );
         assert!(super::super::plugin_dom::contrast(ink, fill) >= 4.5);
+    }
+
+    #[test]
+    fn sound_output_popover_heights_unplugged_device_and_float_format() {
+        // Exact height for 2 devices has no extra 44px blank row at the bottom.
+        let two = vec!["Speakers".to_string(), "Headphones".to_string()];
+        let (height, list_height) = sound_output_heights(Some(&two), None, 600.0);
+        assert_eq!(list_height, 3.0 * ROW_HEIGHT);
+        assert_eq!(height, POPOVER_CHROME + 3.0 * ROW_HEIGHT);
+
+        // Many devices stay bounded within max_height and MAX_DEVICE_LIST_HEIGHT.
+        let many: Vec<String> = (1..=15).map(|i| format!("Device {i}")).collect();
+        let (bounded_h, bounded_list) = sound_output_heights(Some(&many), None, 400.0);
+        assert!(bounded_h <= 400.0, "height {bounded_h} exceeded viewport");
+        assert!(bounded_list <= MAX_DEVICE_LIST_HEIGHT);
+
+        // Unplugged selected device adds an (Unavailable) checked row.
+        assert_eq!(unplugged_selection(&two, Some("USB DAC")), Some("USB DAC"));
+        assert_eq!(unplugged_selection(&two, Some("Speakers")), None);
+
+        let root = crate::paths::unique_test_dir("sound-output-unplugged");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings {
+                audio_device: Some("USB DAC".into()),
+                ..Default::default()
+            },
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let (h, _) = sound_output_heights(Some(&two), app.settings.audio_device.as_deref(), 600.0);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(MENU_WIDTH, h));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                popover_with_devices(&mut app, ui, rect, Some(&two));
+            },
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_text_colors(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|(t, _)| t == "USB DAC"),
+            "expected unplugged device row in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "(Unavailable)"),
+            "expected (Unavailable) label in {texts:?}"
+        );
+
+        // 32-bit float format reports "32-bit float".
+        let float_fmt = crate::tidal_engine::DeviceFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            container_bits: 32,
+            valid_bits: 32,
+            float: true,
+        };
+        assert_eq!(
+            format_device_format(crate::i18n::Locale::English, float_fmt),
+            "Exclusive · 32-bit float 48.0kHz"
+        );
+        let int_fmt = crate::tidal_engine::DeviceFormat {
+            sample_rate: 96_000,
+            channels: 2,
+            container_bits: 24,
+            valid_bits: 24,
+            float: false,
+        };
+        assert_eq!(
+            format_device_format(crate::i18n::Locale::English, int_fmt),
+            "Exclusive · 24-bit 96.0kHz"
+        );
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

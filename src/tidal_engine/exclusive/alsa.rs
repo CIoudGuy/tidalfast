@@ -270,12 +270,27 @@ impl Device for Alsa {
         self.shared.change(|ring| ring.data.clear());
     }
 
+    fn pause(&mut self) {
+        self.shared.change(|ring| ring.playing = false);
+    }
+
     fn has_volume(&self) -> bool {
         self.hardware_volume
     }
 
     fn set_volume(&mut self, gain: f64) {
         self.shared.change(|ring| ring.volume = Some(gain));
+    }
+
+    fn interrupt_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let shared = Arc::clone(&self.shared);
+        Some(Arc::new(move || {
+            shared.change(|ring| ring.data.clear());
+        }))
+    }
+
+    fn is_lost(&self) -> bool {
+        self.shared.lock().failed.is_some()
     }
 }
 
@@ -454,40 +469,61 @@ impl Stream {
 
     /// Plays until the device is let go or fails.
     fn run(self, shared: &Shared) {
+        enum Action {
+            Close,
+            Volume(f64),
+            Pause,
+            Play,
+        }
+
         let block = self.format.block_align();
         let mut period = vec![0u8; self.period_frames * block];
         let io = self.pcm.io_bytes();
         let mut started = false;
         let failure = loop {
-            let volume = {
+            let action = {
                 let mut ring = shared.lock();
                 loop {
-                    if ring.closing || ring.volume.is_some() {
-                        break;
+                    if ring.closing {
+                        break Action::Close;
+                    }
+                    if let Some(gain) = ring.volume.take() {
+                        break Action::Volume(gain);
+                    }
+                    if should_drop_on_pause(started, ring.playing) {
+                        break Action::Pause;
                     }
                     // Paused, then playing again: wait for a queue to
                     // start on, so the card does not begin on one packet
                     // and play silence between the next ones.
-                    started &= ring.playing;
                     if ring.playing && (started || ring.ready_to_start()) {
-                        break;
+                        break Action::Play;
                     }
                     ring = shared
                         .changed
                         .wait(ring)
                         .unwrap_or_else(PoisonError::into_inner);
                 }
-                if ring.closing {
-                    break None;
-                }
-                ring.volume.take()
             };
-            if let Some(gain) = volume {
-                // Set outside the queue's lock.
-                if let Some(control) = &self.volume {
-                    control.set(gain);
+            match action {
+                Action::Close => break None,
+                Action::Volume(gain) => {
+                    // Set outside the queue's lock.
+                    if let Some(control) = &self.volume {
+                        control.set(gain);
+                    }
+                    continue;
                 }
-                continue;
+                Action::Pause => {
+                    // Drop the hardware PCM buffer immediately so audio stops
+                    // without a buffered tail or stale audio after pause+seek+resume,
+                    // then prepare for the next resume.
+                    let _ = self.pcm.drop();
+                    let _ = self.pcm.prepare();
+                    started = false;
+                    continue;
+                }
+                Action::Play => {}
             }
             started = true;
             shared.take_into(&mut period, block);
@@ -515,6 +551,11 @@ impl Stream {
             shared.fail(message);
         }
     }
+}
+
+/// Whether the ALSA PCM buffer must be dropped and re-prepared on pause.
+fn should_drop_on_pause(started: bool, playing: bool) -> bool {
+    started && !playing
 }
 
 /// The mixer elements that are a card's overall playback level, best
@@ -761,5 +802,12 @@ mod tests {
                 Err(refusal) => println!("{rate} Hz {bits:?}: {refusal:?}"),
             }
         }
+    }
+
+    #[test]
+    fn pause_after_start_requests_pcm_drop() {
+        assert!(should_drop_on_pause(true, false));
+        assert!(!should_drop_on_pause(false, false));
+        assert!(!should_drop_on_pause(true, true));
     }
 }

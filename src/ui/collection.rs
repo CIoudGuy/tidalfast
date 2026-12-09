@@ -145,11 +145,6 @@ pub(super) fn hero_with_spatial(
         },
     );
     let palette = app.palette;
-    let art = app.backend.art().clone();
-    let softened = hero
-        .images
-        .thumbnail
-        .and_then(|uri| app.softened_covers.texture(ui.ctx(), &art, uri));
     // TIDAL: the 240-point cover 24 under the header, radius 2 with a
     // 0 16 32 black 40 % shadow, and the data column 32 to its right,
     // centred on the cover.
@@ -157,6 +152,11 @@ pub(super) fn hero_with_spatial(
     if (hero.stack_narrow && ui.available_width() < HEADER_NARROW)
         || ui.available_width() < HERO_ART + 32.0 + 36.0
     {
+        let art = app.backend.art().clone();
+        let softened = hero
+            .images
+            .thumbnail
+            .and_then(|uri| app.softened_covers.texture(ui.ctx(), &art, uri));
         stacked_hero_with_spatial(app, ui, &hero, softened.as_ref(), spatial);
         ui.add_space(HERO_GAP);
         return;
@@ -166,6 +166,15 @@ pub(super) fn hero_with_spatial(
     let narrow = ui.available_width() <= HERO_NARROW;
     let cover_size = HERO_ART;
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), cover_size), Sense::hover());
+    if !narrow && !ui.is_rect_visible(row) && !super::plugin_dom::on() {
+        ui.add_space(HERO_GAP);
+        return;
+    }
+    let art = app.backend.art().clone();
+    let softened = hero
+        .images
+        .thumbnail
+        .and_then(|uri| app.softened_covers.texture(ui.ctx(), &art, uri));
     let rect = Rect::from_min_size(row.min, Vec2::splat(cover_size));
     hero_cover(app, ui, &hero, rect, softened.as_ref());
     // A theme's box round the details (TIDAL's `div._detailContainer_`
@@ -1653,17 +1662,28 @@ fn actions_row_contents(
         // TIDAL's album header lists Credits between Add and Share.
         if let Some(id) = credits_shown(ui, &actions)
             && fit.keeps_credits()
-            && header_action(
-                ui,
-                "credits-button",
-                Icon::Info,
-                &gettext(locale, "Credits"),
-                palette.text,
-                None,
-            )
-            .is_some_and(|r| r.clicked())
         {
-            app.actions.push(Action::ShowAlbumCredits(id.to_string()));
+            let credits_ready = app.network_reachable
+                || app
+                    .album_pages
+                    .get(id)
+                    .is_some_and(|p| p.credits.get().is_some() || p.review.get().is_some());
+            if ui
+                .add_enabled_ui(credits_ready, |ui| {
+                    header_action(
+                        ui,
+                        "credits-button",
+                        Icon::Info,
+                        &gettext(locale, "Credits"),
+                        palette.text,
+                        None,
+                    )
+                })
+                .inner
+                .is_some_and(|r| r.clicked())
+            {
+                app.actions.push(Action::ShowAlbumCredits(id.to_string()));
+            }
         }
         if let Some(uri) = &actions.play_uri
             && actions.save_radio.is_none()
@@ -1675,7 +1695,11 @@ fn actions_row_contents(
         }
         if let Some(seed) = &actions.save_radio
             && keeps(FirstButton::SaveRadio)
-            && save_as_playlist_button(ui, &palette, &gettext(locale, "Save as playlist"))
+            && ui
+                .add_enabled_ui(app.network_reachable, |ui| {
+                    save_as_playlist_button(ui, &palette, &gettext(locale, "Save as playlist"))
+                })
+                .inner
                 .is_some_and(|r| r.clicked())
         {
             app.actions.push(Action::SaveRadio(seed.clone()));
@@ -1696,15 +1720,19 @@ fn actions_row_contents(
                     &actions.saved_tooltips.0,
                 )
             };
-            if header_action(
-                ui,
-                "favorite-button",
-                icon,
-                &caption,
-                palette.text,
-                Some(*saved),
-            )
-            .is_some_and(|r| r.on_hover_text(tooltip.as_ref()).clicked())
+            if ui
+                .add_enabled_ui(app.network_reachable, |ui| {
+                    header_action(
+                        ui,
+                        "favorite-button",
+                        icon,
+                        &caption,
+                        palette.text,
+                        Some(*saved),
+                    )
+                })
+                .inner
+                .is_some_and(|r| r.on_hover_text(tooltip.as_ref()).clicked())
             {
                 app.actions.push(Action::ToggleSaved(uri.clone()));
             }
@@ -1719,15 +1747,19 @@ fn actions_row_contents(
                 } else {
                     (Icon::Lock, gettext(locale, "Private"))
                 };
-                if header_action(
-                    ui,
-                    "public-toggle-button",
-                    icon,
-                    &caption,
-                    palette.text,
-                    Some(public),
-                )
-                .is_some_and(|r| r.clicked())
+                if ui
+                    .add_enabled_ui(app.network_reachable, |ui| {
+                        header_action(
+                            ui,
+                            "public-toggle-button",
+                            icon,
+                            &caption,
+                            palette.text,
+                            Some(public),
+                        )
+                    })
+                    .inner
+                    .is_some_and(|r| r.clicked())
                 {
                     app.actions.push(Action::SetPlaylistPublic {
                         id: playlist.id.clone(),
@@ -1736,15 +1768,19 @@ fn actions_row_contents(
                 }
             }
             if keeps(FirstButton::Edit)
-                && header_action(
-                    ui,
-                    "edit-button",
-                    Icon::Pencil,
-                    &gettext(locale, "Edit"),
-                    palette.text,
-                    None,
-                )
-                .is_some_and(|r| r.clicked())
+                && ui
+                    .add_enabled_ui(app.network_reachable, |ui| {
+                        header_action(
+                            ui,
+                            "edit-button",
+                            Icon::Pencil,
+                            &gettext(locale, "Edit"),
+                            palette.text,
+                            None,
+                        )
+                    })
+                    .inner
+                    .is_some_and(|r| r.clicked())
             {
                 playlist_dialog(app, playlist);
             }
@@ -1765,7 +1801,10 @@ pub(super) fn press_play(
     context_here: bool,
 ) {
     let play_view = actions.view.is_some()
-        && (!app.playing_context_shuffle() || filtered || actions.save_radio.is_some());
+        && (!app.playing_context_shuffle()
+            || filtered
+            || actions.save_radio.is_some()
+            || !app.network_reachable);
     if context_here {
         app.actions.push(Action::TogglePlay);
     } else if let Some(uris) = actions.view.clone()
@@ -1796,7 +1835,7 @@ pub(super) fn press_play(
 /// is filtered, and a radio is mixed afresh each time.
 pub(super) fn press_shuffle(app: &mut App, uri: &str, actions: &Actions<'_>, filtered: bool) {
     match actions.view.clone() {
-        Some(uris) if filtered || actions.save_radio.is_some() => {
+        Some(uris) if filtered || actions.save_radio.is_some() || !app.network_reachable => {
             app.actions.push(Action::ShufflePlayView {
                 uris,
                 context_uri: uri.to_string(),
@@ -1830,6 +1869,59 @@ pub(super) fn play_face(app: &App, uri: &str) -> (Icon, std::borrow::Cow<'static
 pub(super) fn more_menu(ui: &mut egui::Ui, app: &mut App, uri: &str, actions: &Actions<'_>) {
     let palette = app.palette;
     let locale = app.locale;
+    if !app.network_reachable {
+        ui.set_min_width(super::menus::MENU_WIDTH);
+        ui.set_max_width(super::menus::MENU_WIDTH);
+        let can_start = actions.view.as_ref().is_none_or(|uris| !uris.is_empty());
+        if can_start {
+            if widgets::menu_item(ui, &palette, Some(Icon::Play), &gettext(locale, "Play now")) {
+                press_play(app, uri, actions, false, false);
+            }
+            if widgets::menu_item(
+                ui,
+                &palette,
+                Some(Icon::Shuffle),
+                &gettext(locale, "Shuffle"),
+            ) {
+                press_shuffle(app, uri, actions, false);
+            }
+        }
+        if app.downloads.collection(uri).is_some() {
+            if widgets::menu_item(
+                ui,
+                &palette,
+                Some(Icon::Trash),
+                &gettext(locale, "Remove download"),
+            ) {
+                app.actions.push(Action::RemoveCollection(uri.to_string()));
+            }
+        } else if let Some(uris) = &actions.view {
+            let kept: Vec<String> = uris
+                .iter()
+                .filter(|u| app.downloads.is_kept(u))
+                .cloned()
+                .collect();
+            if !kept.is_empty()
+                && widgets::menu_item(
+                    ui,
+                    &palette,
+                    Some(Icon::Trash),
+                    &gettext(locale, "Remove download"),
+                )
+            {
+                app.actions.push(Action::RemoveOffline(kept));
+            }
+        }
+        if widgets::menu_item(
+            ui,
+            &palette,
+            Some(Icon::Link),
+            &gettext(locale, "Copy link"),
+        ) {
+            app.actions.push(Action::CopyLink(uri.to_string()));
+        }
+        return;
+    }
     if let Some(seed) = &actions.save_radio {
         // As wide as every other item menu.
         ui.set_min_width(super::menus::MENU_WIDTH);
@@ -1911,13 +2003,19 @@ fn download_toggle(
     } else {
         (gettext(locale, "Download"), palette.text)
     };
-    let Some(response) = header_action_drawn(
-        ui,
-        crate::luna::dom_anchors::keys::DOWNLOAD_ACTION_TEST,
-        Icon::Download,
-        &caption,
-        tint,
-    ) else {
+    let can_click = app.network_reachable || kept || loose;
+    let Some(response) = ui
+        .add_enabled_ui(can_click, |ui| {
+            header_action_drawn(
+                ui,
+                crate::luna::dom_anchors::keys::DOWNLOAD_ACTION_TEST,
+                Icon::Download,
+                &caption,
+                tint,
+            )
+        })
+        .inner
+    else {
         super::plugin_dom::page_action_download(&caption, None, None, None);
         return;
     };
@@ -3085,6 +3183,102 @@ fn view_context(base: &RowContext, view_uris: Option<&Arc<[String]>>) -> RowCont
     }
 }
 
+/// Offline-playable URIs for a collection page when `!app.network_reachable`.
+/// Returns `Some(uris)` when at least one visible item is kept offline, or
+/// `Some([])` when the collection itself is kept offline (so filter and Remove
+/// download stay usable even if the filter currently matches 0 rows).
+fn offline_kept_uris(
+    app: &App,
+    context_uri: Option<&str>,
+    items: &[TableItem],
+    visible: &[usize],
+) -> Option<Arc<[String]>> {
+    let kept: Vec<String> = visible
+        .iter()
+        .filter_map(|&index| items.get(index))
+        .map(|(item, _, _)| item.uri())
+        .filter(|uri| !uri.is_empty() && app.downloads.is_kept(uri))
+        .map(str::to_string)
+        .collect();
+    if !kept.is_empty() {
+        return Some(kept.into());
+    }
+    let collection_kept = context_uri.is_some_and(|uri| app.downloads.collection(uri).is_some());
+    let any_item_kept = items
+        .iter()
+        .any(|(item, _, _)| !item.uri().is_empty() && app.downloads.is_kept(item.uri()));
+    (collection_kept || any_item_kept).then(|| Arc::from([]))
+}
+
+/// Offline-playable track URIs for an album header (such as Album Credits).
+pub(super) fn offline_kept_track_uris(
+    app: &App,
+    context_uri: &str,
+    tracks: &[crate::api::models::Track],
+) -> Option<Arc<[String]>> {
+    let kept: Vec<String> = tracks
+        .iter()
+        .filter(|track| !track.uri.is_empty() && app.downloads.is_kept(&track.uri))
+        .map(|track| track.uri.clone())
+        .collect();
+    if !kept.is_empty() {
+        return Some(kept.into());
+    }
+    app.downloads.collection(context_uri).map(|collection| {
+        collection
+            .tracks
+            .iter()
+            .filter(|uri| app.downloads.is_kept(uri))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into()
+    })
+}
+
+#[derive(Clone)]
+struct DuplicateUriCache {
+    revision: u64,
+    len: usize,
+    duplicates: Arc<std::collections::HashSet<String>>,
+}
+
+/// Caches URIs appearing more than once in `items`, keyed by `(page, revision, len)`
+/// so scrolling a large playlist never rebuilds a per-frame URI frequency map.
+fn cached_duplicate_uris(
+    ui: &egui::Ui,
+    page: &Page,
+    items: &[TableItem],
+    revision: u64,
+) -> Arc<std::collections::HashSet<String>> {
+    let key = egui::Id::new(("table-duplicate-uris", page));
+    if let Some(hit) = ui.data(|data| data.get_temp::<DuplicateUriCache>(key))
+        && hit.revision == revision
+        && hit.len == items.len()
+    {
+        return hit.duplicates;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut duplicates = std::collections::HashSet::new();
+    for (item, _, _) in items {
+        let uri = item.uri();
+        if !uri.is_empty() && !seen.insert(uri) {
+            duplicates.insert(uri.to_string());
+        }
+    }
+    let duplicates = Arc::new(duplicates);
+    ui.data_mut(|data| {
+        data.insert_temp(
+            key,
+            DuplicateUriCache {
+                revision,
+                len: items.len(),
+                duplicates: Arc::clone(&duplicates),
+            },
+        );
+    });
+    duplicates
+}
+
 pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
     let palette = app.palette;
     // Every song on the Downloaded page is kept on this computer: it plays
@@ -3100,7 +3294,13 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         );
         return;
     }
-    if needs_network {
+    let has_kept = needs_network
+        && !app.downloads.kept.is_empty()
+        && table
+            .items
+            .iter()
+            .any(|(item, _, _)| app.downloads.is_kept(item.uri()));
+    if needs_network && !has_kept {
         ui.add_enabled_ui(false, |ui| {
             ui.multiply_opacity(0.55);
             table_contents(app, ui, table);
@@ -3325,12 +3525,19 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
     });
     // Selection uses display indices. Clear it when the view or items change,
     // including a refresh that replaces songs without changing the row count.
-    let view = format!(
-        "{sort:?}|{needle}|{}|{}|{}",
-        entry.visible.len(),
-        table.row_offset,
-        table.items_revision
-    );
+    let view_cell = std::cell::OnceCell::new();
+    let view_str = || {
+        view_cell
+            .get_or_init(|| {
+                format!(
+                    "{sort:?}|{needle}|{}|{}|{}",
+                    entry.visible.len(),
+                    table.row_offset,
+                    table.items_revision
+                )
+            })
+            .as_str()
+    };
     let item_index = |row: usize| -> Option<usize> {
         if let Some(page) = finite {
             let local = row.checked_sub(table.row_offset as usize)?;
@@ -3345,17 +3552,9 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             entry.visible.get(row).copied()
         }
     };
-    app.keep_picked_rows_for(&table.page, &view);
-    let picked: std::collections::BTreeSet<usize> =
-        app.picked_rows(&table.page).cloned().unwrap_or_default();
-    // Keep complete rows for immediate optimistic playlist additions.
-    let picked_songs: Vec<PlayableItem> = picked
-        .iter()
-        .filter_map(|row| item_index(*row))
-        .filter_map(|index| table.items.get(index))
-        .filter(|(item, _, _)| !item.uri().is_empty())
-        .map(|(item, _, _)| item.clone())
-        .collect();
+    if app.picked_rows(&table.page).is_some() {
+        app.keep_picked_rows_for(&table.page, view_str());
+    }
     let is_playlist_context = matches!(
         &table.context,
         RowContext::Context {
@@ -3366,38 +3565,41 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             ..
         }
     );
-    let mut uri_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    if is_playlist_context {
-        for (item, _, _) in table.items {
-            let uri = item.uri();
-            if !uri.is_empty() {
-                *uri_counts.entry(uri).or_insert(0) += 1;
-            }
-        }
-    }
+    let duplicate_uris = is_playlist_context
+        .then(|| cached_duplicate_uris(ui, &table.page, table.items, table.items_revision));
     let partial_playlist = is_playlist_context
         && (table
             .pagination
             .is_some_and(|p| table.row_offset > 0 || (p.total as usize) > p.loaded_count)
             || table.can_load_more);
+    // Keep complete rows for immediate optimistic playlist additions without
+    // cloning the selection BTreeSet every frame.
+    let mut picked_songs: Vec<PlayableItem> = Vec::new();
     let mut picked_indices: Vec<u32> = Vec::new();
     let mut picked_has_duplicate = false;
-    if is_playlist_context {
-        for row in &picked {
-            if let Some(index) = item_index(*row)
+    if let Some(picked) = app.picked_rows(&table.page) {
+        picked_songs.reserve(picked.len());
+        for &row in picked {
+            if let Some(index) = item_index(row)
                 && let Some((item, _, _)) = table.items.get(index)
                 && !item.uri().is_empty()
             {
-                let local_index = table
-                    .pagination
-                    .and_then(|page| page.positions)
-                    .map_or(index, |positions| positions[index]);
-                let actual_index = absolute_row_index(table.row_offset, local_index);
-                if let Ok(idx) = u32::try_from(actual_index) {
-                    picked_indices.push(idx);
-                }
-                if uri_counts.get(item.uri()).copied().unwrap_or(0) > 1 {
-                    picked_has_duplicate = true;
+                picked_songs.push(item.clone());
+                if is_playlist_context {
+                    let local_index = table
+                        .pagination
+                        .and_then(|page| page.positions)
+                        .map_or(index, |positions| positions[index]);
+                    let actual_index = absolute_row_index(table.row_offset, local_index);
+                    if let Ok(idx) = u32::try_from(actual_index) {
+                        picked_indices.push(idx);
+                    }
+                    if duplicate_uris
+                        .as_deref()
+                        .is_some_and(|dups| dups.contains(item.uri()))
+                    {
+                        picked_has_duplicate = true;
+                    }
                 }
             }
         }
@@ -3406,6 +3608,21 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         && (partial_playlist || picked_has_duplicate)
         && picked_indices.len() == picked_songs.len())
     .then_some(picked_indices.as_slice());
+    let anim_duration = crate::motion::seconds(ui.ctx(), 0.12);
+    let move_anim_id = ui.id().with("table-move-anim-until");
+    let move_anim_active = if move_slot.is_some() {
+        let now = ui.input(|input| input.time);
+        ui.data_mut(|data| {
+            data.insert_temp(move_anim_id, now + f64::from(anim_duration) + 0.05);
+        });
+        true
+    } else if move_playlist.is_some() {
+        let now = ui.input(|input| input.time);
+        ui.data(|data| data.get_temp::<f64>(move_anim_id))
+            .is_some_and(|until| now <= until)
+    } else {
+        false
+    };
     let mut pick = None;
     let mut row_responses = Vec::new();
     let mut missing = None;
@@ -3461,25 +3678,35 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             );
             return;
         }
-        // Shift neighboring rows around the current drop slot.
-        let shift = ui.ctx().animate_value_with_time(
-            ui.id().with(("table-move-shift", row)),
-            match move_slot {
-                Some(slot) if row < slot => -4.0,
-                Some(_) => 4.0,
-                None => 0.0,
-            },
-            crate::motion::seconds(ui.ctx(), 0.12),
-        );
+        // Shift neighboring rows around the current drop slot only while a drag
+        // is active or settling so normal scrolling never populates egui's
+        // AnimationManager with every row id.
+        let shift = if move_anim_active {
+            ui.ctx().animate_value_with_time(
+                ui.id().with(("table-move-shift", row)),
+                match move_slot {
+                    Some(slot) if row < slot => -4.0,
+                    Some(_) => 4.0,
+                    None => 0.0,
+                },
+                anim_duration,
+            )
+        } else {
+            0.0
+        };
         if in_flow {
             for (sides, ..) in widgets::row_wrapper_borders(list_id, actual_index) {
                 row_border_seen = row_border_seen.max(sides[0] + sides[2]);
             }
         }
         let row_playlist_index = (is_playlist_context
-            && (partial_playlist || uri_counts.get(item.uri()).copied().unwrap_or(0) > 1))
-            .then(|| u32::try_from(actual_index).ok())
-            .flatten();
+            && (partial_playlist
+                || duplicate_uris
+                    .as_deref()
+                    .is_some_and(|dups| dups.contains(item.uri()))))
+        .then(|| u32::try_from(actual_index).ok())
+        .flatten();
+        let row_picked = app.is_row_picked(&table.page, row);
         let (response, asked) = widgets::track_row_response_in_playlist(
             ui,
             app,
@@ -3507,7 +3734,7 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
                 show_added_by: table.show_added_by,
                 compact: false,
                 shift,
-                picked: picked.contains(&row),
+                picked: row_picked,
                 picked_songs: &picked_songs,
             },
             row_playlist_index,
@@ -3560,13 +3787,14 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
     if app.dialog.is_none()
         && let Some((current, next, extend)) = navigate_song_rows(ui, &row_responses)
     {
+        let view = view_str();
         if extend {
             if app.picked_rows(&table.page).is_none() {
-                app.pick_rows(&table.page, &view, [current].into_iter().collect());
+                app.pick_rows(&table.page, view, [current].into_iter().collect());
             }
-            app.pick_row(&table.page, &view, next, RowPick::Range, rows);
+            app.pick_row(&table.page, view, next, RowPick::Range, rows);
         } else {
-            app.pick_rows(&table.page, &view, [next].into_iter().collect());
+            app.pick_rows(&table.page, view, [next].into_iter().collect());
         }
     }
     if let Some(position) = missing
@@ -3579,22 +3807,24 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         });
     }
     if let Some((row, asked)) = pick {
-        app.pick_row(&table.page, &view, row, asked, rows);
+        app.pick_row(&table.page, view_str(), row, asked, rows);
     }
     list_shortcuts(
         ui,
         app,
         &table,
-        &view,
+        &view_str,
         rows,
         &item_index,
         picked_songs,
-        &uri_counts,
+        duplicate_uris.as_deref(),
         partial_playlist,
         picked_playlist_indices,
     );
     // Escape clears the current selection.
-    if !picked.is_empty() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+    if app.picked_rows(&table.page).is_some()
+        && ui.input(|input| input.key_pressed(egui::Key::Escape))
+    {
         app.clear_picked_rows();
     }
     if let Some(slot) = move_slot {
@@ -3675,15 +3905,15 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
 /// text field keeps these keys for its own text, and an open dialog keeps
 /// them from the list behind it.
 #[expect(clippy::too_many_arguments)]
-fn list_shortcuts(
+fn list_shortcuts<'v>(
     ui: &egui::Ui,
     app: &mut App,
     table: &Table<'_>,
-    view: &str,
+    view: &dyn Fn() -> &'v str,
     rows: usize,
     item_index: &dyn Fn(usize) -> Option<usize>,
     picked_songs: Vec<PlayableItem>,
-    uri_counts: &std::collections::HashMap<&str, usize>,
+    duplicate_uris: Option<&std::collections::HashSet<String>>,
     partial_playlist: bool,
     picked_playlist_indices: Option<&[u32]>,
 ) {
@@ -3742,7 +3972,7 @@ fn list_shortcuts(
                     .is_some_and(|(item, _, _)| !item.uri().is_empty())
             })
             .collect();
-        app.pick_rows(&table.page, view, all);
+        app.pick_rows(&table.page, view(), all);
     }
     if delete && let Some(playlist_id) = &editable {
         let mut uris = Vec::new();
@@ -3762,7 +3992,7 @@ fn list_shortcuts(
                 if let Ok(idx) = u32::try_from(actual_index) {
                     indices.push(idx);
                 }
-                if uri_counts.get(item.uri()).copied().unwrap_or(0) > 1 {
+                if duplicate_uris.is_some_and(|dups| dups.contains(item.uri())) {
                     has_duplicate = true;
                 }
             }
@@ -4232,7 +4462,6 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
             let owner_id = playlist.owner.id.as_deref();
             let others = other_adders(owner_id, &page.contributors, &user_id);
             let made_together = playlist.collaborative || !others.is_empty();
-            let mut byline = owner_byline(app, playlist);
             let duration = if page.items.is_complete() {
                 Some(duration_ms)
             } else {
@@ -4240,17 +4469,64 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     .duration_secs
                     .map(|secs| u64::from(secs).saturating_mul(1000))
             };
-            byline.push((tracks_and_time(app.locale, count, duration), None));
-            if let Some(saves) = playlist.followers.as_ref().map(|followers| followers.total) {
-                byline.push((saves_text(app.locale, saves), None));
-            }
-            if !others.is_empty() {
-                let named: Vec<String> = others
-                    .iter()
-                    .filter_map(|id| app.user_names.get(*id)?.clone())
-                    .collect();
-                byline.push((contributors_text(app.locale, &named, others.len()), None));
-            }
+            let saves = playlist.followers.as_ref().map(|followers| followers.total);
+            let hero_cache_id = egui::Id::new(("playlist-hero-strings", id));
+            let cached_hero = ui
+                .data(|data| data.get_temp::<PlaylistHeroCache>(hero_cache_id))
+                .filter(|cached| {
+                    cached.generation == page.generation
+                        && cached.locale == app.locale
+                        && cached.user_names_revision == app.user_names_revision
+                        && cached.count == count
+                        && cached.duration == duration
+                        && cached.saves == saves
+                        && cached.contributors_len == others.len()
+                        && cached.owner_id.as_deref() == owner_id
+                        && cached.owner_display_name == playlist.owner.display_name
+                        && cached.raw_description == playlist.description
+                        && cached.user_id == user_id
+                })
+                .unwrap_or_else(|| {
+                    let mut byline = owner_byline(app, playlist);
+                    byline.push((tracks_and_time(app.locale, count, duration), None));
+                    if let Some(saves) = saves {
+                        byline.push((saves_text(app.locale, saves), None));
+                    }
+                    if !others.is_empty() {
+                        let named: Vec<String> = others
+                            .iter()
+                            .filter_map(|id| app.user_names.get(*id)?.clone())
+                            .collect();
+                        byline.push((contributors_text(app.locale, &named, others.len()), None));
+                    }
+                    let meta = byline
+                        .iter()
+                        .skip(1)
+                        .map(|(text, _)| text.clone())
+                        .reduce(|line, text| format!("{line} • {text}"))
+                        .into_iter()
+                        .collect();
+                    let byline = byline.into_iter().take(1).collect();
+                    let description = playlist.description.as_deref().map(util::strip_html);
+                    let built = PlaylistHeroCache {
+                        generation: page.generation,
+                        locale: app.locale,
+                        user_names_revision: app.user_names_revision,
+                        count,
+                        duration,
+                        saves,
+                        contributors_len: others.len(),
+                        owner_id: playlist.owner.id.clone(),
+                        owner_display_name: playlist.owner.display_name.clone(),
+                        raw_description: playlist.description.clone(),
+                        user_id: user_id.clone(),
+                        byline,
+                        meta,
+                        description,
+                    };
+                    ui.data_mut(|data| data.insert_temp(hero_cache_id, built.clone()));
+                    built
+                });
             let images = hero_images(
                 &playlist.images,
                 preview
@@ -4262,43 +4538,93 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
             // A Blend is made together, but only TIDAL writes to it, so it
             // is no collaborative playlist anyone could add to.
             let collaborative = playlist.collaborative || (made_together && !tidal_owned(owner_id));
-            playlist_hero(app, ui, playlist, images, byline, collaborative);
+            hero(
+                app,
+                ui,
+                Hero {
+                    images,
+                    liked: false,
+                    kind: if collaborative {
+                        gettext(app.locale, "Collaborative Playlist")
+                    } else if playlist.public == Some(true) {
+                        gettext(app.locale, "Public Playlist")
+                    } else {
+                        gettext(app.locale, "Playlist")
+                    },
+                    title: &playlist.name,
+                    description: cached_hero.description,
+                    meta: cached_hero.meta,
+                    byline: cached_hero.byline,
+                    avatar: None,
+                    round: false,
+                    badge: None,
+                    title_color: None,
+                    radio: false,
+                    add_collaborator: app
+                        .user_id()
+                        .is_some_and(|user| playlist.owned_by(user))
+                        .then(|| playlist.id.clone()),
+                    stack_narrow: true,
+                },
+            );
+            let page_key = Page::Playlist(id.to_string());
             let owned = playlist.owned_by(&user_id);
             let saved = app.is_saved(&playlist.uri).unwrap_or(false);
             let needle = page.filter.trim().to_lowercase();
-            let sort = app
-                .table_sorts
-                .get(&Page::Playlist(id.to_string()))
-                .copied();
+            let sort = app.table_sorts.get(&page_key).copied();
             let table_view = prepare_table_view(
                 ui,
                 app,
-                &Page::Playlist(id.to_string()),
+                &page_key,
                 &items,
                 &needle,
                 sort,
                 page.items.revision,
             );
-            let view_play = table_view.view_uris.as_ref().map(Arc::clone);
+            let offline_view = (!app.network_reachable)
+                .then(|| offline_kept_uris(app, Some(&playlist.uri), &items, &table_view.visible))
+                .flatten();
+            let view_play = if !app.network_reachable {
+                offline_view.clone()
+            } else {
+                table_view.view_uris.as_ref().map(Arc::clone)
+            };
             let reload_action = if app.network_reachable {
-                Some((Page::Playlist(id.to_string()), page.items.loading))
+                Some((page_key.clone(), page.items.loading))
             } else {
                 None
             };
             let actions =
                 playlist_actions(app.locale, playlist, owned, saved, view_play, reload_action);
-            if !app.network_reachable {
+            if !app.network_reachable && offline_view.is_none() {
                 disabled_actions_row(app, ui, actions, Some(&mut page.filter));
             } else {
                 actions_row(app, ui, actions, Some(&mut page.filter));
             }
             if page.items.base_offset > 0 && !page.filter.trim().is_empty() {
-                app.actions
-                    .push(Action::LoadMore(Page::Playlist(id.to_string())));
+                app.actions.push(Action::LoadMore(page_key.clone()));
             }
             let editable = app
                 .can_edit_playlist(playlist)
                 .then(|| (playlist.id.clone(), playlist.snapshot_id.clone()));
+            // TIDAL's own mixes carry no dates, or only the epoch
+            // it stamps on dates it never recorded: no column for them.
+            let show_added = items.iter().any(|(_, added_at, _)| {
+                added_at
+                    .as_deref()
+                    .is_some_and(|a| !a.starts_with("1970-01-01"))
+            });
+            let table_context = if !app.network_reachable
+                && app.downloads.collection(&playlist.uri).is_none()
+                && let Some(kept_uris) = offline_view
+            {
+                RowContext::Uris(kept_uris)
+            } else {
+                RowContext::Context {
+                    uri: playlist.uri.clone(),
+                    editable_playlist: editable,
+                }
+            };
             skeleton::fade_in(ui, ("playlist", id));
             table(
                 app,
@@ -4311,22 +4637,13 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                         loaded_count: page.items.items.len(),
                         positions: Some(&positions),
                     }),
-                    context: RowContext::Context {
-                        uri: playlist.uri.clone(),
-                        editable_playlist: editable,
-                    },
+                    context: table_context,
                     show_album: true,
                     show_cover: true,
                     numbered: true,
-                    // TIDAL's own mixes carry no dates, or only the epoch
-                    // it stamps on dates it never recorded: no column for them.
-                    show_added: items.iter().any(|(_, added_at, _)| {
-                        added_at
-                            .as_deref()
-                            .is_some_and(|a| !a.starts_with("1970-01-01"))
-                    }),
+                    show_added,
                     show_added_by: made_together,
-                    page: Page::Playlist(id.to_string()),
+                    page: page_key,
                     loading: page.items.loading,
                     error: page.items.error.as_deref(),
                     can_load_more: page.items.can_load_more(),
@@ -4353,11 +4670,7 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                         loading: page.recommendations_loading,
                         error: page.recommendations_error.as_deref(),
                         members: &members,
-                        show_added: items.iter().any(|(_, added_at, _)| {
-                            added_at
-                                .as_deref()
-                                .is_some_and(|a| !a.starts_with("1970-01-01"))
-                        }),
+                        show_added,
                         show_added_by: made_together,
                     },
                 );
@@ -4437,31 +4750,31 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
             let generation = page.generation;
             let revision = page.tracks.revision;
             let names = app.user_names_revision;
-            let key = Page::Album(id.to_string());
-            let items = if let Some(items) = table_items_hit(app, &key, generation, revision, names)
-            {
-                items
-            } else {
-                let rows = page
-                    .tracks
-                    .items
-                    .iter()
-                    .cloned()
-                    .map(|mut track| {
-                        if track.album.is_none() {
-                            track.album = Some(Album {
-                                id: album.id.clone(),
-                                name: album.name.clone(),
-                                uri: album.uri.clone(),
-                                images: album.images.clone(),
-                                ..Album::default()
-                            });
-                        }
-                        (PlayableItem::Track(track), None, None)
-                    })
-                    .collect();
-                remember_table_items(app, key, generation, revision, names, rows)
-            };
+            let page_key = Page::Album(id.to_string());
+            let items =
+                if let Some(items) = table_items_hit(app, &page_key, generation, revision, names) {
+                    items
+                } else {
+                    let rows = page
+                        .tracks
+                        .items
+                        .iter()
+                        .cloned()
+                        .map(|mut track| {
+                            if track.album.is_none() {
+                                track.album = Some(Album {
+                                    id: album.id.clone(),
+                                    name: album.name.clone(),
+                                    uri: album.uri.clone(),
+                                    images: album.images.clone(),
+                                    ..Album::default()
+                                });
+                            }
+                            (PlayableItem::Track(track), None, None)
+                        })
+                        .collect();
+                    remember_table_items(app, page_key.clone(), generation, revision, names, rows)
+                };
             if items.is_empty() && !app.network_reachable {
                 widgets::empty_state(
                     ui,
@@ -4478,19 +4791,19 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
             }
             album_hero(app, ui, album, &page.tracks, preview.as_deref(), false);
             let saved = app.is_saved(&album.uri).unwrap_or(false);
-            let sort = app.table_sorts.get(&Page::Album(id.to_string())).copied();
-            let table_view = prepare_table_view(
-                ui,
-                app,
-                &Page::Album(id.to_string()),
-                &items,
-                "",
-                sort,
-                page.tracks.revision,
-            );
-            let album_view = table_view.view_uris.as_ref().map(Arc::clone);
+            let sort = app.table_sorts.get(&page_key).copied();
+            let table_view =
+                prepare_table_view(ui, app, &page_key, &items, "", sort, page.tracks.revision);
+            let offline_view = (!app.network_reachable)
+                .then(|| offline_kept_uris(app, Some(&album.uri), &items, &table_view.visible))
+                .flatten();
+            let album_view = if !app.network_reachable {
+                offline_view.clone()
+            } else {
+                table_view.view_uris.as_ref().map(Arc::clone)
+            };
             let actions = album_actions(app.locale, album, saved, album_view);
-            if !app.network_reachable {
+            if !app.network_reachable && offline_view.is_none() {
                 disabled_actions_row(app, ui, actions, None);
             } else {
                 actions_row(app, ui, actions, None);
@@ -4502,6 +4815,17 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                 volume_spans(&items)
             } else {
                 Vec::new()
+            };
+            let table_context = if !app.network_reachable
+                && app.downloads.collection(&album.uri).is_none()
+                && let Some(kept_uris) = offline_view
+            {
+                RowContext::Uris(kept_uris)
+            } else {
+                RowContext::Context {
+                    uri: album.uri.clone(),
+                    editable_playlist: None,
+                }
             };
             table(
                 app,
@@ -4518,16 +4842,13 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                         loaded_count: items.len(),
                         positions: None,
                     }),
-                    context: RowContext::Context {
-                        uri: album.uri.clone(),
-                        editable_playlist: None,
-                    },
+                    context: table_context,
                     show_album: false,
                     show_cover: false,
                     numbered: true,
                     show_added: false,
                     show_added_by: false,
-                    page: Page::Album(id.to_string()),
+                    page: page_key,
                     loading: page.tracks.loading,
                     error: page.tracks.error.as_deref(),
                     can_load_more: page.tracks.can_load_more(),
@@ -4771,6 +5092,37 @@ fn disabled_actions_row(
     ui.add_enabled_ui(false, |ui| actions_row(app, ui, actions, filter));
 }
 
+#[derive(Clone)]
+struct PlaylistHeroCache {
+    generation: u64,
+    locale: Locale,
+    user_names_revision: u64,
+    count: u32,
+    duration: Option<u64>,
+    saves: Option<u64>,
+    contributors_len: usize,
+    owner_id: Option<String>,
+    owner_display_name: Option<String>,
+    raw_description: Option<String>,
+    user_id: String,
+    byline: Vec<(String, Option<Page>)>,
+    meta: Vec<String>,
+    description: Option<String>,
+}
+
+#[derive(Clone)]
+struct AlbumHeroCache {
+    locale: Locale,
+    revision: u64,
+    complete: bool,
+    count: u32,
+    full_date: bool,
+    release_date: Option<String>,
+    artists: Vec<crate::api::models::ArtistRef>,
+    byline: Vec<(String, Option<Page>)>,
+    meta: Vec<String>,
+}
+
 /// The album's header. The Credits page dates it in full ("September 27,
 /// 2011") where the album page gives the year.
 pub(super) fn album_hero(
@@ -4781,30 +5133,58 @@ pub(super) fn album_hero(
     preview: Option<&Album>,
     full_date: bool,
 ) {
-    let byline: Vec<(String, Option<Page>)> = album
-        .artists
-        .iter()
-        .map(|artist| (artist.name.clone(), artist.id.clone().map(Page::Artist)))
-        .collect();
     let count = album.total_tracks.unwrap_or(tracks.items.len() as u32);
-    let duration: u64 = tracks
-        .items
-        .iter()
-        .map(|track| track.duration_ms as u64)
-        .sum();
-    let mut meta = vec![tracks_and_time(
-        app.locale,
-        count,
-        tracks.is_complete().then_some(duration),
-    )];
-    match (full_date, album.release_date.as_deref()) {
-        (true, Some(date)) => meta.push(super::activity::long_date(app.locale, date)),
-        _ => {
-            if let Some(year) = album.year() {
-                meta.push(year.to_string());
+    let complete = tracks.is_complete();
+    let cache_id = egui::Id::new(("album-hero-strings", &album.id, full_date));
+    let cached = ui
+        .data(|data| data.get_temp::<AlbumHeroCache>(cache_id))
+        .filter(|cached| {
+            cached.locale == app.locale
+                && cached.revision == tracks.revision
+                && cached.complete == complete
+                && cached.count == count
+                && cached.full_date == full_date
+                && cached.release_date == album.release_date
+                && cached.artists == album.artists
+        })
+        .unwrap_or_else(|| {
+            let byline: Vec<(String, Option<Page>)> = album
+                .artists
+                .iter()
+                .map(|artist| (artist.name.clone(), artist.id.clone().map(Page::Artist)))
+                .collect();
+            let duration: u64 = tracks
+                .items
+                .iter()
+                .map(|track| track.duration_ms as u64)
+                .sum();
+            let mut meta = vec![tracks_and_time(
+                app.locale,
+                count,
+                complete.then_some(duration),
+            )];
+            match (full_date, album.release_date.as_deref()) {
+                (true, Some(date)) => meta.push(super::activity::long_date(app.locale, date)),
+                _ => {
+                    if let Some(year) = album.year() {
+                        meta.push(year.to_string());
+                    }
+                }
             }
-        }
-    }
+            let built = AlbumHeroCache {
+                locale: app.locale,
+                revision: tracks.revision,
+                complete,
+                count,
+                full_date,
+                release_date: album.release_date.clone(),
+                artists: album.artists.clone(),
+                byline,
+                meta,
+            };
+            ui.data_mut(|data| data.insert_temp(cache_id, built.clone()));
+            built
+        });
     let mut images = hero_images(
         &album.images,
         preview.map(|album| album.images.as_slice()),
@@ -4821,10 +5201,10 @@ pub(super) fn album_hero(
             kind: app.album_kind_label(album),
             title: &album.name,
             description: None,
-            byline,
+            byline: cached.byline,
             avatar: Some(album_avatar(app, album)),
             round: false,
-            meta,
+            meta: cached.meta,
             badge: QualityBadge::of(&album.quality_tags),
             title_color: None,
             radio: false,
@@ -4948,7 +5328,14 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         sort,
         app.library.liked.revision,
     );
-    let liked_view = table_view.view_uris.as_ref().map(Arc::clone);
+    let offline_view = (!app.network_reachable)
+        .then(|| offline_kept_uris(app, collection_uri.as_deref(), &items, &table_view.visible))
+        .flatten();
+    let liked_view = if !app.network_reachable {
+        offline_view.clone()
+    } else {
+        table_view.view_uris.as_ref().map(Arc::clone)
+    };
     let actions = Actions {
         play_uri: collection_uri.clone(),
         view: liked_view,
@@ -4961,19 +5348,25 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         save_radio: None,
     };
     ui.data_mut(|data| data.insert_temp(compact_actions_id(), true));
-    if !app.network_reachable {
+    if !app.network_reachable && offline_view.is_none() {
         disabled_actions_row(app, ui, actions, Some(&mut filter));
     } else {
         actions_row(app, ui, actions, Some(&mut filter));
     }
     ui.data_mut(|data| data.remove::<bool>(compact_actions_id()));
     ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
-    let context = match collection_uri {
-        Some(uri) if app.library.liked.is_complete() => RowContext::Context {
-            uri,
-            editable_playlist: None,
-        },
-        _ => RowContext::Uris(table_items_uris(app, &Page::LikedSongs, &items)),
+    let context = if !app.network_reachable
+        && let Some(kept_uris) = offline_view
+    {
+        RowContext::Uris(kept_uris)
+    } else {
+        match collection_uri {
+            Some(uri) if app.library.liked.is_complete() => RowContext::Context {
+                uri,
+                editable_playlist: None,
+            },
+            _ => RowContext::Uris(table_items_uris(app, &Page::LikedSongs, &items)),
+        }
     };
     let loading = app.library.liked.loading;
     let error = app.library.liked.error.clone();
@@ -8229,8 +8622,11 @@ mod tests {
             shadowed > flat && shadowed_verts > flat_verts + 100,
             "outer shadow: {flat} ({flat_verts}v) -> {shadowed} ({shadowed_verts}v)"
         );
-        let (glowing, _, _) = shapes(Some("inset 0 0 8px rgb(255, 255, 255)"));
-        assert!(glowing > flat + 3, "inset glow: {flat} -> {glowing}");
+        let (glowing, glowing_verts, _) = shapes(Some("inset 0 0 8px rgb(255, 255, 255)"));
+        assert!(
+            glowing > flat && glowing_verts > flat_verts + 50,
+            "inset glow: {flat} ({flat_verts}v) -> {glowing} ({glowing_verts}v)"
+        );
     }
 
     #[test]
@@ -8776,5 +9172,117 @@ mod tests {
             "light community theme focused filter outline must use dark alpha"
         );
         assert!(focused.a() > idle.a());
+    }
+
+    #[test]
+    fn offline_downloaded_playlist_keeps_actions_and_filter_enabled_and_caches_duplicate_uris() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        let mut app = test_app();
+        app.network_reachable = false;
+        let t1 = crate::api::models::Track {
+            id: Some("1".into()),
+            uri: "tidal:track:1".into(),
+            name: "Offline Hit".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        let t2 = crate::api::models::Track {
+            id: Some("2".into()),
+            uri: "tidal:track:2".into(),
+            name: "Online Only".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        app.downloads.kept.insert(t1.uri.clone());
+        let playlist_model = Playlist {
+            id: "pl-off".into(),
+            uri: "tidal:playlist:pl-off".into(),
+            name: "Downloaded Mix".into(),
+            ..Default::default()
+        };
+        let mut page = crate::model::PlaylistPage {
+            playlist: Loadable::Loaded(playlist_model),
+            ..Default::default()
+        };
+        page.items.restore_cached(
+            vec![
+                crate::api::models::PlaylistItem {
+                    item: Some(PlayableItem::Track(t1.clone())),
+                    ..Default::default()
+                },
+                crate::api::models::PlaylistItem {
+                    item: Some(PlayableItem::Track(t2.clone())),
+                    ..Default::default()
+                },
+            ],
+            2,
+            None,
+        );
+        app.playlist_pages.insert("pl-off".into(), page);
+
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| playlist(&mut app, ui, "pl-off"),
+        );
+        out.textures_delta.clear();
+        let tree = out
+            .platform_output
+            .accesskit_update
+            .expect("accesskit tree");
+        let is_enabled = |label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .map(|(_, n)| !n.is_disabled())
+        };
+        assert_eq!(
+            is_enabled("Play"),
+            Some(true),
+            "Play must stay enabled offline"
+        );
+        assert_eq!(
+            is_enabled("Shuffle"),
+            Some(true),
+            "Shuffle must stay enabled offline"
+        );
+        assert_eq!(
+            is_enabled("More"),
+            Some(true),
+            "More must stay enabled offline"
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, n)| n.role() == egui::accesskit::Role::TextInput && !n.is_disabled()),
+            "Filter input must stay enabled offline"
+        );
+
+        // Duplicate-URI cache returns identical Arc on subsequent frames with same revision.
+        let rows: Vec<TableItem> = vec![
+            (PlayableItem::Track(t1.clone()), None, None),
+            (PlayableItem::Track(t2), None, None),
+            (PlayableItem::Track(t1), None, None),
+        ];
+        let mut first = None;
+        let mut second = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let page_key = Page::Playlist("dup-test".into());
+            first = Some(cached_duplicate_uris(ui, &page_key, &rows, 7));
+            second = Some(cached_duplicate_uris(ui, &page_key, &rows, 7));
+        });
+        out.textures_delta.clear();
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "expected O(1) cache hit");
+        assert!(first.contains("tidal:track:1"));
+        assert!(!first.contains("tidal:track:2"));
+
+        app.backend.shutdown();
     }
 }

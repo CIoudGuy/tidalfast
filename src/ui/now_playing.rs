@@ -915,10 +915,25 @@ fn big_cover(app: &App, ui: &mut egui::Ui, cover: Rect) {
 /// cyan links; then Released and Label. The block sits in the middle of
 /// the column.
 fn credits(app: &mut App, ui: &mut egui::Ui) {
-    app.request_credits();
+    if app.network_reachable {
+        app.request_credits();
+    }
     let credits = match &app.credits {
         Loadable::Loaded(credits) => credits.clone(),
         Loadable::Failed(error) => {
+            if !app.network_reachable {
+                widgets::empty_state(
+                    ui,
+                    &theme::Palette::dark(),
+                    Icon::WifiOff,
+                    &gettext(app.locale, "You're offline"),
+                    &gettext(
+                        app.locale,
+                        "Tidalfast will reconnect automatically when your connection returns.",
+                    ),
+                );
+                return;
+            }
             let message = widgets::sanitize_error_message(error, app.locale).into_owned();
             theme::text(ui, message, theme::regular(14.0), GREY);
             ui.add_space(8.0);
@@ -935,6 +950,19 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
         Loadable::Loading | Loadable::NotLoaded => {
+            if !app.network_reachable {
+                widgets::empty_state(
+                    ui,
+                    &theme::Palette::dark(),
+                    Icon::WifiOff,
+                    &gettext(app.locale, "You're offline"),
+                    &gettext(
+                        app.locale,
+                        "Tidalfast will reconnect automatically when your connection returns.",
+                    ),
+                );
+                return;
+            }
             skeleton::lines(ui, &theme::Palette::dark(), 10, 32.0, 14.0, true);
             return;
         }
@@ -1116,7 +1144,8 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let seed = now.uri.clone();
-    if crate::util::uri_kind(&seed) == Some("track") && !app.radio_pages.contains_key(&seed) {
+    let is_track = crate::util::uri_kind(&seed) == Some("track");
+    if is_track && app.network_reachable && !app.radio_pages.contains_key(&seed) {
         app.ensure_loaded(Page::Radio(seed.clone()));
     }
     let songs = app
@@ -1125,48 +1154,56 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
         .map(|page| page.songs.clone())
         .unwrap_or(Loadable::NotLoaded);
     let art = now.art_small.clone().or_else(|| now.art_url.clone());
+    let first_artist = now.artists.first().and_then(|artist| {
+        artist
+            .id
+            .as_ref()
+            .map(|id| (artist.name.clone(), id.clone()))
+    });
     egui::ScrollArea::vertical()
         .id_salt(("now-playing-similar", &seed))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            theme::text(
-                ui,
-                gettext(app.locale, "Mixes & Radio"),
-                theme::bold(18.0),
-                Color32::WHITE,
-            );
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 15.0;
-                if let Some(artist) = now.artists.first()
-                    && let Some(id) = &artist.id
-                {
-                    radio_card(
-                        app,
-                        ui,
-                        RadioCard {
-                            kind: gettext(app.locale, "Artist Radio").into_owned(),
-                            caption: gettext(app.locale, "Artist radio").into_owned(),
-                            name: artist.name.clone(),
-                            art: art.as_deref(),
-                            seed: format!("tidal:artist:{id}"),
-                        },
-                    );
-                }
-                radio_card(
-                    app,
+            if first_artist.is_some() || is_track {
+                theme::text(
                     ui,
-                    RadioCard {
-                        kind: gettext(app.locale, "Track Radio").into_owned(),
-                        caption: gettext(app.locale, "Track radio").into_owned(),
-                        name: now.title.clone(),
-                        art: art.as_deref(),
-                        seed: seed.clone(),
-                    },
+                    gettext(app.locale, "Mixes & Radio"),
+                    theme::bold(18.0),
+                    Color32::WHITE,
                 );
-            });
-            ui.add_space(40.0);
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 15.0;
+                    if let Some((artist_name, id)) = &first_artist {
+                        radio_card(
+                            app,
+                            ui,
+                            RadioCard {
+                                kind: gettext(app.locale, "Artist Radio").into_owned(),
+                                caption: gettext(app.locale, "Artist radio").into_owned(),
+                                name: artist_name.clone(),
+                                art: art.as_deref(),
+                                seed: format!("tidal:artist:{id}"),
+                            },
+                        );
+                    }
+                    if is_track {
+                        radio_card(
+                            app,
+                            ui,
+                            RadioCard {
+                                kind: gettext(app.locale, "Track Radio").into_owned(),
+                                caption: gettext(app.locale, "Track radio").into_owned(),
+                                name: now.title.clone(),
+                                art: art.as_deref(),
+                                seed: seed.clone(),
+                            },
+                        );
+                    }
+                });
+                ui.add_space(40.0);
+            }
             theme::text(
                 ui,
                 gettext(app.locale, "Suggested tracks"),
@@ -1174,6 +1211,16 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
                 Color32::WHITE,
             );
             ui.add_space(12.0);
+            if !is_track {
+                theme::text(
+                    ui,
+                    gettext(app.locale, "Similar tracks are not available for music videos."),
+                    theme::regular(14.0),
+                    GREY,
+                );
+                ui.add_space(24.0);
+                return;
+            }
             match songs {
                 Loadable::Loaded(songs) => {
                     let uris: Vec<String> = songs.iter().map(|song| song.uri.clone()).collect();
@@ -1182,11 +1229,37 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
                 Loadable::Failed(error) => {
-                    let error = error.clone();
-                    widgets::error_row(ui, app, &error, Some(Page::Radio(seed.clone())));
+                    if !app.network_reachable {
+                        widgets::empty_state(
+                            ui,
+                            &theme::Palette::dark(),
+                            Icon::WifiOff,
+                            &gettext(app.locale, "You're offline"),
+                            &gettext(
+                                app.locale,
+                                "Tidalfast will reconnect automatically when your connection returns.",
+                            ),
+                        );
+                    } else {
+                        let error = error.clone();
+                        widgets::error_row(ui, app, &error, Some(Page::Radio(seed.clone())));
+                    }
                 }
                 Loadable::Loading | Loadable::NotLoaded => {
-                    skeleton::list_rows(ui, &theme::Palette::dark(), 6, 60.0, 52.0, false);
+                    if !app.network_reachable {
+                        widgets::empty_state(
+                            ui,
+                            &theme::Palette::dark(),
+                            Icon::WifiOff,
+                            &gettext(app.locale, "You're offline"),
+                            &gettext(
+                                app.locale,
+                                "Tidalfast will reconnect automatically when your connection returns.",
+                            ),
+                        );
+                    } else {
+                        skeleton::list_rows(ui, &theme::Palette::dark(), 6, 60.0, 52.0, false);
+                    }
                 }
             }
             ui.add_space(24.0);
@@ -1397,8 +1470,10 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
 
 #[cfg(test)]
 mod tests {
-    use super::place;
-    use egui::{Rect, pos2};
+    use super::{credits, place, similar};
+    use crate::app::App;
+    use crate::theme;
+    use egui::{Rect, pos2, vec2};
 
     #[test]
     fn the_cover_matches_tidal_alone_and_beside_a_tab() {
@@ -1602,5 +1677,117 @@ mod tests {
             texts.iter().any(|t| t == "APPEND-PANEL-SLOT"),
             "NP_PANEL_CONTENT Append slot must render even when NP_CREDITS is hidden: {texts:?}"
         );
+    }
+
+    #[test]
+    fn now_playing_credits_and_similar_handle_offline_and_music_videos() {
+        let root = crate::paths::unique_test_dir("np-offline-video");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.settings.offline_mode = true;
+        app.network_reachable = false;
+        app.local.track = Some(crate::tidal_engine::LocalTrack {
+            uri: "tidal:track:7".into(),
+            title: "Offline Track".into(),
+            artists: Vec::new(),
+            album: String::new(),
+            art_url: None,
+            art_small_url: None,
+            duration_ms: 180_000,
+            album_uri: None,
+            isrc: None,
+        });
+        app.local.playback = crate::tidal_engine::Playback::Playing;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 600.0));
+
+        // 1. Offline Credits & Similar show "You're offline" instead of pulsing skeletons.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| credits(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        assert!(
+            out.shapes.iter().any(|c| matches!(
+                &c.shape,
+                egui::Shape::Text(t) if t.galley.text() == "You're offline"
+            )),
+            "expected offline state in Credits"
+        );
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| similar(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        assert!(
+            out.shapes.iter().any(|c| matches!(
+                &c.shape,
+                egui::Shape::Text(t) if t.galley.text() == "You're offline"
+            )),
+            "expected offline state in Similar tracks"
+        );
+
+        // 2. Playing a music video shows clean unavailable note and omits Track Radio card.
+        app.network_reachable = true;
+        app.local.track = Some(crate::tidal_engine::LocalTrack {
+            uri: "tidal:video:441699021".into(),
+            title: "Video Clip".into(),
+            artists: Vec::new(),
+            album: String::new(),
+            art_url: None,
+            art_small_url: None,
+            duration_ms: 210_000,
+            album_uri: None,
+            isrc: None,
+        });
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| similar(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Similar tracks are not available for music videos."),
+            "expected video unavailable note, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Track Radio"),
+            "music video must not render a Track Radio card, got {texts:?}"
+        );
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

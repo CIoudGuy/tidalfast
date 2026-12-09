@@ -522,19 +522,27 @@ fn bottom(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: &NowPlaying) {
     let artist_y = meta_bottom - 20.0;
     let title_y = artist_y - 24.0;
     let grey = Color32::from_white_alpha(140);
-    ui.painter().galley_with_override_text_color(
+    let title_box = Rect::from_min_size(
         pos2(
             content.center().x - title.size().x / 2.0,
             title_y + (24.0 - title.size().y) / 2.0,
         ),
-        title,
-        white,
+        title.size(),
     );
-    ui.painter().galley_with_override_text_color(
+    let artist_box = Rect::from_min_size(
         pos2(
             content.center().x - artist_galley.size().x / 2.0,
             artist_y + (20.0 - artist_galley.size().y) / 2.0,
         ),
+        artist_galley.size(),
+    );
+    ui.painter().galley_with_override_text_color(
+        crate::bidi::galley_pos(title_box, &title),
+        title,
+        white,
+    );
+    ui.painter().galley_with_override_text_color(
+        crate::bidi::galley_pos(artist_box, &artist_galley),
         artist_galley,
         grey,
     );
@@ -579,9 +587,15 @@ fn one_line(
     font: egui::FontId,
     width: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::WHITE);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-    ui.painter().layout_job(job)
+    crate::bidi::layout(
+        ui.painter(),
+        text,
+        font,
+        Color32::WHITE,
+        width,
+        1,
+        Some(crate::bidi::ELLIPSIS),
+    )
 }
 
 /// The progress bar: white over white 20 %; a click or drag seeks.
@@ -639,12 +653,28 @@ fn lyrics_panel(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: Option<&NowPl
         pos2(rect.right() - 24.0, rect.bottom()),
     );
     let message = |ui: &egui::Ui, text: &str| {
-        ui.painter().with_clip_rect(panel).text(
-            pos2(panel.left(), panel.top() + 24.0),
-            egui::Align2::LEFT_TOP,
+        let galley = crate::bidi::layout(
+            ui.painter(),
             text,
             theme::semibold(18.0),
             Color32::from_white_alpha(140),
+            panel.width(),
+            usize::MAX,
+            None,
+        );
+        let rtl = galley.job.halign == egui::Align::RIGHT;
+        let box_rect = if rtl {
+            Rect::from_min_size(
+                pos2(panel.right() - galley.size().x, panel.top() + 24.0),
+                galley.size(),
+            )
+        } else {
+            Rect::from_min_size(pos2(panel.left(), panel.top() + 24.0), galley.size())
+        };
+        ui.painter().with_clip_rect(panel).galley(
+            crate::bidi::galley_pos(box_rect, &galley),
+            galley,
+            Color32::WHITE,
         );
     };
     let Some(now) = now else {
@@ -661,8 +691,60 @@ fn lyrics_panel(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: Option<&NowPl
             message(ui, &gettext(app.locale, "Instrumental"));
             return;
         }
-        Loadable::Loaded(None) | Loadable::Failed(_) => {
+        Loadable::Loaded(None) => {
             message(ui, &gettext(app.locale, "No lyrics"));
+            return;
+        }
+        Loadable::Failed(error) => {
+            if !app.network_reachable {
+                message(ui, &gettext(app.locale, "You're offline"));
+                return;
+            }
+            let text = super::lyrics::failure_message(app.locale, error);
+            let galley = crate::bidi::layout(
+                ui.painter(),
+                &text,
+                theme::semibold(15.0),
+                Color32::from_white_alpha(180),
+                panel.width(),
+                usize::MAX,
+                None,
+            );
+            let rtl = galley.job.halign == egui::Align::RIGHT;
+            let msg_rect = if rtl {
+                Rect::from_min_size(
+                    pos2(panel.right() - galley.size().x, panel.top() + 24.0),
+                    galley.size(),
+                )
+            } else {
+                Rect::from_min_size(pos2(panel.left(), panel.top() + 24.0), galley.size())
+            };
+            ui.painter().with_clip_rect(panel).galley(
+                crate::bidi::galley_pos(msg_rect, &galley),
+                galley,
+                Color32::WHITE,
+            );
+            let button_rect =
+                Rect::from_min_max(pos2(panel.left(), msg_rect.bottom() + 14.0), panel.max);
+            let palette = theme::Palette::dark();
+            let retry = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(button_rect)
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    |ui| {
+                        theme::pill_button(ui, &palette, &gettext(app.locale, "Try again"), false)
+                            .clicked()
+                    },
+                )
+                .inner;
+            if retry {
+                app.actions.push(Action::RetryLyrics);
+            }
+            return;
+        }
+        Loadable::NotLoaded | Loadable::Loading if !app.network_reachable => {
+            message(ui, &gettext(app.locale, "You're offline"));
             return;
         }
         _ => return,
@@ -676,19 +758,28 @@ fn lyrics_panel(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: Option<&NowPl
         .iter()
         .map(|line| {
             let text = if line.text.is_empty() && lyrics.synced {
-                "\u{266a}".to_owned()
+                "\u{266a}"
             } else {
-                line.text.clone()
+                line.text.as_str()
             };
-            ui.painter()
-                .layout(text, font.clone(), Color32::WHITE, panel.width())
+            let galley = crate::bidi::layout(
+                ui.painter(),
+                text,
+                font.clone(),
+                Color32::WHITE,
+                panel.width(),
+                usize::MAX,
+                None,
+            );
+            let rtl = galley.job.halign == egui::Align::RIGHT;
+            (galley, rtl)
         })
         .collect();
     // The sung line rests a fifth of the way down the panel.
     let rest = panel.top() + panel.height() * 0.2;
     let mut tops = Vec::with_capacity(galleys.len());
     let mut y = 0.0;
-    for galley in &galleys {
+    for (galley, _) in &galleys {
         tops.push(y);
         y += galley.size().y + LYRIC_GAP;
     }
@@ -716,7 +807,7 @@ fn lyrics_panel(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: Option<&NowPl
     } else {
         target
     };
-    for (index, galley) in galleys.into_iter().enumerate() {
+    for (index, (galley, rtl)) in galleys.into_iter().enumerate() {
         let top = rest + tops[index] - offset;
         let height = galley.size().y;
         if top > panel.bottom() || top + height < panel.top() {
@@ -740,17 +831,26 @@ fn lyrics_panel(app: &mut App, ui: &mut egui::Ui, rect: Rect, now: Option<&NowPl
             .min((panel.bottom() - top - height / 2.0) / 48.0)
             .clamp(0.0, 1.0);
         let alpha = (LYRIC_DIM + (1.0 - LYRIC_DIM) * lit) * edge * edge * (3.0 - 2.0 * edge);
-        let line_rect = Rect::from_min_size(pos2(panel.left(), top), galley.size());
-        // Scaled about its left middle, on a layer of its own.
-        let pivot = line_rect.left_center();
+        let line_rect = if rtl {
+            Rect::from_min_size(pos2(panel.right() - galley.size().x, top), galley.size())
+        } else {
+            Rect::from_min_size(pos2(panel.left(), top), galley.size())
+        };
+        // Scaled about its reading edge middle, on a layer of its own.
+        let pivot = if rtl {
+            line_rect.right_center()
+        } else {
+            line_rect.left_center()
+        };
         let transform = TSTransform::new(pivot.to_vec2() * (1.0 - scale), scale);
         let layer = LayerId::new(egui::Order::Middle, Id::new(("compact-lyric-layer", index)));
         ctx.set_transform_layer(layer, transform);
         let clip = transform.inverse() * panel;
+        let paint_pos = crate::bidi::galley_pos(line_rect, &galley);
         ctx.layer_painter(layer)
             .with_clip_rect(clip)
             .galley_with_override_text_color(
-                line_rect.min,
+                paint_pos,
                 galley,
                 Color32::WHITE.gamma_multiply(alpha),
             );
@@ -1004,6 +1104,181 @@ mod tests {
             app.actions
         );
         assert_eq!(app.compact_lyrics, before_lyrics);
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_one_line_and_lyrics_panel_align_rtl_and_show_retry_on_failure() {
+        let root = crate::paths::unique_test_dir("compact-rtl-lyrics");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 320.0));
+        let now = NowPlaying {
+            local: true,
+            device_name: None,
+            device_kind: None,
+            uri: "tidal:track:77".into(),
+            id: Some("77".into()),
+            title: "مرحبا بالعالم".into(),
+            artists: Vec::new(),
+            subtitle: "Artist".into(),
+            album_name: String::new(),
+            album_id: None,
+            art_url: None,
+            art_small: None,
+            duration_ms: 180_000,
+            position_ms: 0,
+            playing: false,
+            loading: false,
+            shuffle: false,
+            repeat: crate::tidal_engine::RepeatMode::Off,
+            volume_percent: 100,
+            can_control: true,
+            can_set_volume: true,
+            resuming: false,
+        };
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+
+        // 1. one_line sets Align::RIGHT for RTL titles via bidi::layout.
+        let mut title_halign = egui::Align::LEFT;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                let galley = one_line(ui, &now.title, theme::bold(16.0), 200.0);
+                title_halign = galley.job.halign;
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(title_halign, egui::Align::RIGHT);
+
+        // 2. lyrics_panel right-aligns RTL lyric lines to the right side of the panel.
+        app.lyrics_uri = Some(now.uri.clone());
+        app.lyrics = Loadable::Loaded(Some(crate::lyrics::Lyrics {
+            lines: vec![crate::lyrics::Line {
+                at_ms: Some(0),
+                text: "مرحبا بالعالم".into(),
+            }],
+            synced: true,
+            instrumental: false,
+        }));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                lyrics_panel(&mut app, ui, rect, Some(&now));
+            },
+        );
+        out.textures_delta.clear();
+        let rtl_shape = out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.job.halign == egui::Align::RIGHT => Some(t),
+            _ => None,
+        });
+        let rtl_text = rtl_shape.expect("expected right-aligned RTL lyric galley");
+        assert!(
+            (rtl_text.pos.x - (rect.right() - 24.0)).abs() < 1.0,
+            "expected RTL lyric anchored to panel right ({}), got {}",
+            rect.right() - 24.0,
+            rtl_text.pos.x
+        );
+
+        // 3. Loadable::Failed renders the failure message and a Retry button instead of "No lyrics".
+        app.lyrics = Loadable::Failed(crate::lyrics::UNREACHABLE.into());
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                lyrics_panel(&mut app, ui, rect, Some(&now));
+            },
+        );
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Try again")),
+            "expected Try again button on lyrics failure, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "No lyrics"),
+            "failed lyrics must not show No lyrics, got {texts:?}"
+        );
+        // Clicking the Try again button emits Action::RetryLyrics.
+        let retry_pos = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Try again" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("Try again label position");
+        let click_down = egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(retry_pos),
+                egui::Event::PointerButton {
+                    pos: retry_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(click_down, |ui| {
+            lyrics_panel(&mut app, ui, rect, Some(&now));
+        });
+        out.textures_delta.clear();
+        let click_up = egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(retry_pos),
+                egui::Event::PointerButton {
+                    pos: retry_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(click_up, |ui| {
+            lyrics_panel(&mut app, ui, rect, Some(&now));
+        });
+        out.textures_delta.clear();
+        assert!(
+            app.actions.iter().any(|a| matches!(a, Action::RetryLyrics)),
+            "clicking Try again should emit Action::RetryLyrics, got {:?}",
+            app.actions
+        );
 
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);

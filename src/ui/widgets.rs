@@ -599,8 +599,12 @@ fn paint_cover_url(
         None => crate::images::forget_decoded(ui.ctx(), uri),
     }
     if held {
+        let id = held_id(&cover);
         ui.ctx().data_mut(|data| {
-            data.insert_temp(held_id(&cover), uri.to_string());
+            let same = data.get_temp::<String>(id).is_some_and(|prev| prev == uri);
+            if !same {
+                data.insert_temp(id, uri.to_string());
+            }
         });
     }
     paint_cover_texture(ui, texture, rect, corner, shift_thumbnail);
@@ -1698,14 +1702,16 @@ pub(crate) fn artist_links(
             theme::text(ui, &artist.name, font.clone(), color).rect
         };
         // Each name's box, for a caller that notes them (Luna's links).
-        // Only while a caller collects them.
-        ui.data_mut(|d| {
-            let id = egui::Id::new(ARTIST_LINK_RECTS);
-            if let Some(mut links) = d.get_temp::<Vec<Rect>>(id) {
-                links.push(drawn);
-                d.insert_temp(id, links);
-            }
-        });
+        // Only while Luna is active and a caller collects them.
+        if super::plugin_dom::on() {
+            ui.data_mut(|d| {
+                let id = egui::Id::new(ARTIST_LINK_RECTS);
+                if let Some(mut links) = d.get_temp::<Vec<Rect>>(id) {
+                    links.push(drawn);
+                    d.insert_temp(id, links);
+                }
+            });
+        }
     }
     ui.spacing_mut().item_spacing = spacing;
     clicked
@@ -1717,6 +1723,10 @@ const ARTIST_LINK_RECTS: &str = "artist-link-rects";
 /// Runs `draw` and returns the boxes of the names [`artist_links`] drew in
 /// it.
 pub(crate) fn collect_artist_links(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) -> Vec<Rect> {
+    if !super::plugin_dom::on() {
+        draw(ui);
+        return Vec::new();
+    }
     let id = egui::Id::new(ARTIST_LINK_RECTS);
     let outer = ui.data_mut(|d| d.remove_temp::<Vec<Rect>>(id));
     ui.data_mut(|d| d.insert_temp(id, Vec::<Rect>::new()));
@@ -1740,39 +1750,108 @@ pub(crate) fn artist_links_clipped(
     font: egui::FontId,
     color: Color32,
 ) -> bool {
-    let width = |text: &str| {
-        ui.painter()
-            .layout_no_wrap(text.to_string(), font.clone(), Color32::PLACEHOLDER)
-            .size()
-            .x
-    };
-    let comma = width(", ");
-    let needs: Vec<f32> = artists
-        .iter()
-        .enumerate()
-        .map(|(index, artist)| width(&artist.name) + if index > 0 { comma } else { 0.0 })
-        .collect();
-    let available = ui.available_width();
-    if needs.iter().sum::<f32>() <= available {
+    if artists.is_empty() {
+        return false;
+    }
+    // Single-artist fast path: zero Vec allocation and zero pre-measurement;
+    // `theme::link` / `theme::text` already truncate cleanly with an ellipsis.
+    if artists.len() == 1 {
         return artist_links(ui, app, artists, font, color);
     }
-    let mut used = width(", \u{2026}");
-    let kept = needs
-        .iter()
-        .take_while(|need| {
-            used += **need;
-            used <= available
-        })
-        .count();
-    if kept == 0 {
-        // The first name alone is too long: it ends in its own ellipsis.
-        return artist_links(ui, app, &artists[..1], font, color);
+    let available = ui.available_width();
+    let comma_galley = ui
+        .painter()
+        .layout_no_wrap(", ".to_string(), font.clone(), color);
+    let comma_w = comma_galley.size().x;
+    // Lay out each artist once into its final `Arc<Galley>`, stopping as soon
+    // as cumulative width exceeds `available` so hidden artists are never shaped.
+    let mut galleys: Vec<std::sync::Arc<egui::Galley>> = Vec::with_capacity(artists.len());
+    let mut total_w = 0.0f32;
+    let mut fits_all = true;
+    for (index, artist) in artists.iter().enumerate() {
+        let g = if crate::bidi::is_rtl(&artist.name) {
+            crate::bidi::layout(
+                ui.painter(),
+                &artist.name,
+                font.clone(),
+                color,
+                f32::INFINITY,
+                1,
+                None,
+            )
+        } else {
+            ui.painter()
+                .layout_no_wrap(artist.name.clone(), font.clone(), color)
+        };
+        let step = g.size().x + if index > 0 { comma_w } else { 0.0 };
+        total_w += step;
+        galleys.push(g);
+        if total_w > available {
+            fits_all = false;
+            break;
+        }
     }
-    // The ellipsis follows the last name closely, as a comma does.
-    let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 0.0);
-    let clicked = artist_links(ui, app, &artists[..kept], font.clone(), color);
-    theme::text(ui, ", \u{2026}", font, color);
-    ui.spacing_mut().item_spacing.x = spacing;
+    let (kept, ellipsis_galley) = if fits_all {
+        (artists.len(), None)
+    } else {
+        let ell = ui
+            .painter()
+            .layout_no_wrap(", \u{2026}".to_string(), font.clone(), color);
+        let mut used = ell.size().x;
+        let mut count = 0usize;
+        for (i, g) in galleys.iter().enumerate() {
+            let need = g.size().x + if i > 0 { comma_w } else { 0.0 };
+            used += need;
+            if used <= available {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        if count == 0 {
+            // The first name alone is too long: let `artist_links` truncate it.
+            return artist_links(ui, app, &artists[..1], font, color);
+        }
+        (count, Some(ell))
+    };
+    let spacing = ui.spacing().item_spacing;
+    let mut clicked = false;
+    let track_rects = super::plugin_dom::on();
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for index in 0..kept {
+        if index > 0 {
+            ui.add(egui::Label::new(std::sync::Arc::clone(&comma_galley)).selectable(false));
+        }
+        if index + 1 == kept && ellipsis_galley.is_none() {
+            ui.spacing_mut().item_spacing = spacing;
+        }
+        let artist = &artists[index];
+        let galley = std::sync::Arc::clone(&galleys[index]);
+        let drawn = if let Some(id) = &artist.id {
+            let response = theme::link_galley(ui, galley, color);
+            if response.clicked() {
+                app.actions.push(Action::Open(Page::Artist(id.clone())));
+                clicked = true;
+            }
+            response.rect
+        } else {
+            ui.add(egui::Label::new(galley).selectable(false)).rect
+        };
+        if track_rects {
+            ui.data_mut(|d| {
+                let id = egui::Id::new(ARTIST_LINK_RECTS);
+                if let Some(mut links) = d.get_temp::<Vec<Rect>>(id) {
+                    links.push(drawn);
+                    d.insert_temp(id, links);
+                }
+            });
+        }
+    }
+    if let Some(ell) = ellipsis_galley {
+        ui.spacing_mut().item_spacing = spacing;
+        ui.add(egui::Label::new(ell).selectable(false));
+    }
+    ui.spacing_mut().item_spacing = spacing;
     clicked
 }
 
@@ -2182,39 +2261,48 @@ fn track_row_contents(
             });
         }
     }
-    egui::Popup::context_menu(&response)
-        .frame(menu_frame(&palette))
-        .show(|ui| {
-            // Right-clicking one of several picked rows acts on all of
-            // them; on anything else it is the ordinary single-song menu,
-            // including a picked row that is the only one picked.
-            if row.picked && row.picked_songs.len() > 1 {
-                // Every picked row shares this table's context, so one
-                // editable playlist covers the whole selection, including
-                // a sorted or filtered view where removal stays URI-based.
-                let editable = match row.context {
-                    RowContext::Context {
-                        editable_playlist: Some(playlist),
-                        ..
-                    }
-                    | RowContext::View {
-                        editable_playlist: Some(playlist),
-                        ..
-                    } => Some(playlist),
-                    _ => None,
-                };
-                super::menus::picked_menu_at(ui, app, row.picked_songs, editable, picked_indices);
-            } else {
-                super::menus::item_menu_at(
-                    ui,
-                    app,
-                    row.item,
-                    Some(row.context),
-                    Some(row.index),
-                    playlist_index,
-                );
-            }
-        });
+    let ctx_menu_id = egui::Popup::default_response_id(&response);
+    if response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), ctx_menu_id) {
+        egui::Popup::context_menu(&response)
+            .frame(menu_frame(&palette))
+            .show(|ui| {
+                // Right-clicking one of several picked rows acts on all of
+                // them; on anything else it is the ordinary single-song menu,
+                // including a picked row that is the only one picked.
+                if row.picked && row.picked_songs.len() > 1 {
+                    // Every picked row shares this table's context, so one
+                    // editable playlist covers the whole selection, including
+                    // a sorted or filtered view where removal stays URI-based.
+                    let editable = match row.context {
+                        RowContext::Context {
+                            editable_playlist: Some(playlist),
+                            ..
+                        }
+                        | RowContext::View {
+                            editable_playlist: Some(playlist),
+                            ..
+                        } => Some(playlist),
+                        _ => None,
+                    };
+                    super::menus::picked_menu_at(
+                        ui,
+                        app,
+                        row.picked_songs,
+                        editable,
+                        picked_indices,
+                    );
+                } else {
+                    super::menus::item_menu_at(
+                        ui,
+                        app,
+                        row.item,
+                        Some(row.context),
+                        Some(row.index),
+                        playlist_index,
+                    );
+                }
+            });
+    }
     crate::autoscroll::row(ui, &response);
     (response, pick)
 }
@@ -4136,11 +4224,20 @@ fn tidal_row_cells(
             Some(l) => super::plugin_dom::row_artist_names(&track.artists, l, row.index),
             None => std::borrow::Cow::Borrowed(track.artists.as_slice()),
         };
-        child.data_mut(|d| d.insert_temp(egui::Id::new(ARTIST_LINK_RECTS), Vec::<Rect>::new()));
+        let collect_links = super::plugin_dom::on();
+        if collect_links {
+            child.data_mut(|d| {
+                d.insert_temp(egui::Id::new(ARTIST_LINK_RECTS), Vec::<Rect>::new());
+            });
+        }
         artist_links_clipped(&mut child, app, &artists, text_font.clone(), artist_color);
-        let links: Vec<Rect> = child
-            .data_mut(|d| d.remove_temp(egui::Id::new(ARTIST_LINK_RECTS)))
-            .unwrap_or_default();
+        let links: Vec<Rect> = if collect_links {
+            child
+                .data_mut(|d| d.remove_temp(egui::Id::new(ARTIST_LINK_RECTS)))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // The cell and its words, TIDAL's `div._artistColumn_ >
         // span._artistText_`.
         if let Some(l) = list {
@@ -4473,19 +4570,21 @@ fn tidal_row_cells(
             hover,
             &gettext(app.locale, "More"),
         );
-        crate::ui::widgets::menu_popup(&more)
-            .id(menu_id)
-            .frame(menu_frame(&palette))
-            .show(|ui| {
-                super::menus::item_menu_at(
-                    ui,
-                    app,
-                    row.item,
-                    Some(row.context),
-                    Some(row.index),
-                    playlist_index,
-                );
-            });
+        if more.clicked() || egui::Popup::is_id_open(ui.ctx(), menu_id) {
+            crate::ui::widgets::menu_popup(&more)
+                .id(menu_id)
+                .frame(menu_frame(&palette))
+                .show(|ui| {
+                    super::menus::item_menu_at(
+                        ui,
+                        app,
+                        row.item,
+                        Some(row.context),
+                        Some(row.index),
+                        playlist_index,
+                    );
+                });
+        }
     }
     if !cols.buttons {
         return number;
@@ -4505,12 +4604,14 @@ fn tidal_row_cells(
             hover,
             &gettext(app.locale, "Add to playlist"),
         );
-        crate::ui::widgets::menu_popup(&add)
-            .id(add_id)
-            .frame(menu_frame(&palette))
-            .show(|ui| {
-                super::menus::add_to_playlist_menu(ui, app, std::slice::from_ref(row.item));
-            });
+        if add.clicked() || egui::Popup::is_id_open(ui.ctx(), add_id) {
+            crate::ui::widgets::menu_popup(&add)
+                .id(add_id)
+                .frame(menu_frame(&palette))
+                .show(|ui| {
+                    super::menus::add_to_playlist_menu(ui, app, std::slice::from_ref(row.item));
+                });
+        }
     }
     if !drawn("favorite") {
         return number;
@@ -4584,19 +4685,37 @@ pub(crate) fn row_icon_button(
     hover: Color32,
     tooltip: &str,
 ) -> egui::Response {
+    thread_local! {
+        static ACTIVE_ROW_TINTS: std::cell::RefCell<std::collections::HashSet<egui::Id>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
+    }
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
     });
-    // TIDAL's row buttons: `color .15s`.
-    let color = crate::motion::color(
-        ui.ctx(),
-        response.id.with("tint"),
-        response.hovered(),
-        color,
-        hover,
-        crate::motion::tidal::ICON,
-    );
+    // TIDAL's row buttons: `color .15s`. Skip `animate_bool_with_time` for
+    // non-hovered rows at rest so scrolling thousands of rows never bloats
+    // egui's `AnimationManager`.
+    let hovered = response.hovered();
+    let tint_id = response.id.with("tint");
+    let animate = hovered || ACTIVE_ROW_TINTS.with(|s| s.borrow().contains(&tint_id));
+    let color = if animate {
+        let t = crate::motion::progress(ui.ctx(), tint_id, hovered, crate::motion::tidal::ICON);
+        ACTIVE_ROW_TINTS.with(|s| {
+            let mut s = s.borrow_mut();
+            if hovered || t > 0.0 {
+                if s.len() > 256 {
+                    s.clear();
+                }
+                s.insert(tint_id);
+            } else {
+                s.remove(&tint_id);
+            }
+        });
+        crate::motion::blend(color, hover, t)
+    } else {
+        color
+    };
     theme::paint_icon(ui, icon, rect, row_glyph(icon), color);
     theme::focus_ring(ui, &response);
     response.on_hover_text(tooltip)
@@ -5111,28 +5230,16 @@ pub fn card(
         // The play button's anchor is where it shows; a plugin can hide it.
         let play_shown = playable && super::plugin_dom::card_play(card_key.as_deref(), button_rect);
         if play_shown && overlay > 0.0 {
-            let mut child = ui.new_child(
-                UiBuilder::new()
-                    .id_salt("overlay-play")
-                    .max_rect(button_rect)
-                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-            );
-            let actual_play_id = child.next_auto_id();
-            ui.data_mut(|d| d.insert_temp(play_id_key, actual_play_id));
-            child.multiply_opacity(overlay);
-            play = theme::circle_button(
-                &mut child,
+            play = card_play_circle_button(
+                ui,
                 &response,
-                if playing {
-                    Icon::PauseFilled
-                } else {
-                    Icon::PlayFilled
-                },
+                button_rect,
                 36.0,
-                Color32::WHITE,
-                Color32::from_gray(0xdd),
-                Color32::BLACK,
-                &gettext(app.locale, if playing { "Pause" } else { "Play" }),
+                card_key.as_deref(),
+                playing,
+                overlay,
+                app.locale,
+                play_id_key,
             );
         }
         if !round && overlay > 0.0 {
@@ -5789,28 +5896,16 @@ pub fn collection_card(
         // The play button's anchor is where it shows; a plugin can hide it.
         let play_shown = playable && super::plugin_dom::card_play(card_key.as_deref(), button_rect);
         if play_shown && overlay > 0.0 {
-            let mut child = ui.new_child(
-                UiBuilder::new()
-                    .id_salt("overlay-play")
-                    .max_rect(button_rect)
-                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-            );
-            let actual_play_id = child.next_auto_id();
-            ui.data_mut(|d| d.insert_temp(play_id_key, actual_play_id));
-            child.multiply_opacity(overlay);
-            play = theme::circle_button(
-                &mut child,
+            play = card_play_circle_button(
+                ui,
                 &response,
-                if playing {
-                    Icon::PauseFilled
-                } else {
-                    Icon::PlayFilled
-                },
+                button_rect,
                 40.0,
-                Color32::WHITE,
-                Color32::from_gray(0xdd),
-                Color32::BLACK,
-                &gettext(app.locale, if playing { "Pause" } else { "Play" }),
+                card_key.as_deref(),
+                playing,
+                overlay,
+                app.locale,
+                play_id_key,
             );
         }
         if !circular && overlay > 0.0 {
@@ -5852,6 +5947,162 @@ pub fn collection_card(
     }
 }
 
+/// Circular card/artist Play overlay button that reads and claims the themed
+/// look from `card-play:N:fx` (and `card-play:N` / `card-play:N:icon`) so
+/// themed backgrounds always render cleanly as circles instead of an un-claimed
+/// dark square behind a hardcoded white disc.
+#[expect(clippy::too_many_arguments)]
+fn card_play_circle_button(
+    ui: &mut Ui,
+    parent: &egui::Response,
+    button_rect: Rect,
+    diameter: f32,
+    card_key: Option<&str>,
+    playing: bool,
+    overlay: f32,
+    locale: Locale,
+    play_id_key: egui::Id,
+) -> bool {
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt("overlay-play")
+            .max_rect(button_rect)
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    let actual_play_id = child.next_auto_id();
+    ui.data_mut(|d| d.insert_temp(play_id_key, actual_play_id));
+    child.multiply_opacity(overlay);
+    let icon = if playing {
+        Icon::PauseFilled
+    } else {
+        Icon::PlayFilled
+    };
+    let tooltip = gettext(locale, if playing { "Pause" } else { "Play" });
+    let card_index = card_key.and_then(|k| k.strip_prefix("card:")?.parse::<usize>().ok());
+    let (fx_key, play_key, icon_key) = match card_index {
+        Some(i) if super::plugin_dom::on() => {
+            let base = crate::luna::dom_anchors::keys::card_play(i);
+            (
+                Some(format!("{base}:fx")),
+                Some(base.clone()),
+                Some(format!("{base}:icon")),
+            )
+        }
+        _ => (None, None, None),
+    };
+    let fx_look = fx_key.as_deref().and_then(super::plugin_dom::anchor_look);
+    let play_look = play_key.as_deref().and_then(super::plugin_dom::anchor_look);
+    let icon_look = icon_key.as_deref().and_then(super::plugin_dom::anchor_look);
+
+    let box_styled = fx_look.as_ref().is_some_and(|l| l.paints_box())
+        || play_look.as_ref().is_some_and(|l| l.paints_box());
+    let icon_color = icon_look
+        .as_ref()
+        .and_then(|l| l.icon)
+        .or_else(|| fx_look.as_ref().and_then(|l| l.icon))
+        .or_else(|| play_look.as_ref().and_then(|l| l.icon))
+        .unwrap_or(Color32::BLACK);
+
+    if !box_styled {
+        return theme::circle_button(
+            &mut child,
+            parent,
+            icon,
+            diameter,
+            Color32::WHITE,
+            Color32::from_gray(0xdd),
+            icon_color,
+            &tooltip,
+        );
+    }
+
+    // Claim the themed play-button boxes so underlay.rs never paints an
+    // overlapping square behind the circular control.
+    if let Some(l) = &fx_look {
+        l.claim();
+    }
+    if let Some(l) = &play_look {
+        l.claim();
+    }
+
+    let primary_look = fx_look
+        .as_ref()
+        .filter(|l| l.paints_box())
+        .or(play_look.as_ref());
+    let primary_key = if fx_look.as_ref().is_some_and(|l| l.paints_box()) {
+        fx_key.as_deref()
+    } else {
+        play_key.as_deref()
+    };
+
+    // Rich look (gradients, borders, shadows, backdrop) paints directly into
+    // the press-scaled circle; flat themed fills animate hover cleanly.
+    if let (Some(key), Some(look)) = (primary_key, primary_look)
+        && super::plugin_dom::paints_beyond_fill(look)
+    {
+        let (rect, response) =
+            child.allocate_exact_size(Vec2::splat(diameter), Sense::focusable_noninteractive());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, child.is_enabled(), &tooltip)
+        });
+        let over = child.rect_contains_pointer(rect);
+        let pressed = over && parent.is_pointer_button_down_on();
+        let clicked = parent.clicked()
+            && parent
+                .interact_pointer_pos()
+                .is_some_and(|pos| rect.contains(pos));
+        let keyed = response.has_focus()
+            && child.input(|input| {
+                input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+            });
+        if child.is_rect_visible(rect) {
+            let scale = crate::motion::value(
+                child.ctx(),
+                response.id.with("press-scale"),
+                if pressed {
+                    crate::motion::tidal::PRESS_SCALE
+                } else {
+                    1.0
+                },
+                crate::motion::tidal::PRESS,
+            );
+            let scaled = Rect::from_center_size(rect.center(), Vec2::splat(diameter * scale));
+            let circle =
+                CornerRadius::same((diameter * scale / 2.0).round().clamp(0.0, 255.0) as u8);
+            let native_fill = look.fill.unwrap_or(Color32::WHITE);
+            super::plugin_dom::paint_look_with_fill(
+                &child,
+                key,
+                look,
+                scaled,
+                look.corners_or(circle),
+                native_fill,
+            );
+            let icon_size = diameter * 0.46 * scale;
+            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+            icon.image(icon_color, icon_size)
+                .paint_at(&child, icon_rect);
+        }
+        theme::focus_ring(&child, &response);
+        if over && !tooltip.is_empty() {
+            response.on_hover_text(&*tooltip);
+        }
+        return clicked || keyed;
+    }
+
+    let fill = primary_look.and_then(|l| l.fill).unwrap_or(Color32::WHITE);
+    let fill_hover = if fill == Color32::WHITE {
+        Color32::from_gray(0xdd)
+    } else if fill.a() == 0 {
+        Color32::TRANSPARENT
+    } else {
+        fill.lerp_to_gamma(Color32::WHITE, 0.14)
+    };
+    theme::circle_button(
+        &mut child, parent, icon, diameter, fill, fill_hover, icon_color, &tooltip,
+    )
+}
+
 #[expect(clippy::too_many_arguments)]
 fn card_overlay_actions(
     ui: &mut Ui,
@@ -5870,11 +6121,10 @@ fn card_overlay_actions(
     more_id: egui::Id,
 ) -> (bool, Option<egui::Response>, bool) {
     let card_index = card_key.and_then(|k| k.strip_prefix("card:")?.parse::<usize>().ok());
-    let fav_hidden = card_index.is_some_and(|i| {
-        super::plugin_dom::hidden(&crate::luna::dom_anchors::keys::card_favorite(i))
-    });
-    let menu_hidden = card_index
-        .is_some_and(|i| super::plugin_dom::hidden(&crate::luna::dom_anchors::keys::card_menu(i)));
+    let fav_key = card_index.map(crate::luna::dom_anchors::keys::card_favorite);
+    let menu_key = card_index.map(crate::luna::dom_anchors::keys::card_menu);
+    let fav_hidden = fav_key.as_deref().is_some_and(super::plugin_dom::hidden);
+    let menu_hidden = menu_key.as_deref().is_some_and(super::plugin_dom::hidden);
 
     let mut heart_clicked = false;
     let mut more_response = None;
@@ -5918,6 +6168,7 @@ fn card_overlay_actions(
             color,
             tooltip.as_ref(),
             false,
+            fav_key.as_deref(),
         );
     }
 
@@ -5950,6 +6201,7 @@ fn card_overlay_actions(
             Color32::WHITE,
             gettext(locale, "More options").as_ref(),
             open,
+            menu_key.as_deref(),
         );
         if clicked {
             egui::Popup::toggle_id(ui.ctx(), menu_id);
@@ -5971,6 +6223,7 @@ fn card_overlay_button(
     icon_color: Color32,
     tooltip: &str,
     active: bool,
+    anchor_key: Option<&str>,
 ) -> (bool, egui::Response) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
     let response = ui.interact(rect, button_id, egui::Sense::focusable_noninteractive());
@@ -5987,8 +6240,9 @@ fn card_overlay_button(
         && ui.input(|input| {
             input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
         });
+    let look = anchor_key.and_then(super::plugin_dom::anchor_look);
     if ui.is_rect_visible(rect) {
-        let fill = if over || active {
+        let native_fill = if over || active {
             Color32::from_white_alpha(36)
         } else {
             Color32::TRANSPARENT
@@ -6003,9 +6257,30 @@ fn card_overlay_button(
             },
             crate::motion::tidal::PRESS,
         );
-        if fill != Color32::TRANSPARENT {
+        let scaled = Rect::from_center_size(rect.center(), Vec2::splat(side * scale));
+        let circle = CornerRadius::same((side * scale / 2.0).round().clamp(0.0, 255.0) as u8);
+        let icon_color = look.as_ref().and_then(|l| l.icon).unwrap_or(icon_color);
+        if let (Some(key), Some(l)) = (anchor_key, look.as_ref())
+            && l.paints_box()
+        {
+            l.claim();
+            let themed_fill = l.fill.unwrap_or(native_fill);
+            if super::plugin_dom::paints_beyond_fill(l) {
+                super::plugin_dom::paint_look_with_fill(
+                    ui,
+                    key,
+                    l,
+                    scaled,
+                    l.corners_or(circle),
+                    themed_fill,
+                );
+            } else if themed_fill.a() > 0 {
+                ui.painter()
+                    .rect_filled(scaled, l.corners_or(circle), themed_fill);
+            }
+        } else if native_fill != Color32::TRANSPARENT {
             ui.painter()
-                .circle_filled(rect.center(), side / 2.0 * scale, fill);
+                .circle_filled(rect.center(), side / 2.0 * scale, native_fill);
         }
         let icon_size = (side * 0.46 * scale).round();
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));

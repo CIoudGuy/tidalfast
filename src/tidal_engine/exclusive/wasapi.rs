@@ -7,19 +7,24 @@
 //! object. The engine queues bytes; the thread hands them to the device a
 //! period at a time and plays silence when the queue runs dry.
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 use std::sync::mpsc;
 use std::sync::{Arc, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, E_NOINTERFACE, E_POINTER, HANDLE, PROPERTYKEY, S_OK, WAIT_OBJECT_0,
+};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
     AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_UNSUPPORTED_FORMAT,
-    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE,
-    IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioClient, IAudioRenderClient, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Vtbl, MMDeviceEnumerator,
     WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{
@@ -32,10 +37,10 @@ use windows::Win32::System::Com::{
     CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, ResetEvent,
     WaitForSingleObject,
 };
-use windows::core::{HRESULT, w};
+use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, w};
 
 use super::ring::{Shared, start_at};
 use super::{Capabilities, Device, DeviceFormat, PROBED_RATES, Refusal, Want, candidates};
@@ -77,7 +82,7 @@ pub(super) fn open(
     let render = Arc::clone(&shared);
     let thread = thread::Builder::new()
         .name("wasapi-exclusive".into())
-        .spawn(move || render_thread(name.as_deref(), want, &render, &opened))
+        .spawn(move || render_thread(name.as_deref(), want, render, &opened))
         .map_err(|error| {
             Refusal::Failed(format!("unable to start the exclusive output: {error}"))
         })?;
@@ -154,6 +159,17 @@ impl Device for Wasapi {
     fn set_volume(&mut self, gain: f64) {
         self.shared.change(|ring| ring.volume = Some(gain));
     }
+
+    fn interrupt_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let shared = Arc::clone(&self.shared);
+        Some(Arc::new(move || {
+            shared.change(|ring| ring.data.clear());
+        }))
+    }
+
+    fn is_lost(&self) -> bool {
+        self.shared.lock().failed.is_some()
+    }
 }
 
 impl Drop for Wasapi {
@@ -175,7 +191,7 @@ struct Opened {
 fn render_thread(
     name: Option<&str>,
     want: Want,
-    shared: &Shared,
+    shared: Arc<Shared>,
     opened: &mpsc::Sender<Result<Opened, Refusal>>,
 ) {
     // SAFETY: COM is initialised on this thread, which owns every COM
@@ -183,7 +199,7 @@ fn render_thread(
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     {
         // SAFETY: the stream's COM objects are made and used on this thread.
-        match unsafe { Stream::open(name, want) } {
+        match unsafe { Stream::open(name, want, &shared) } {
             Ok(stream) => {
                 let _ = opened.send(Ok(Opened {
                     name: stream.name.clone(),
@@ -191,7 +207,7 @@ fn render_thread(
                     period: stream.period,
                     hardware_volume: stream.volume.is_some(),
                 }));
-                stream.run(shared);
+                stream.run(&shared);
             }
             Err(refusal) => {
                 let _ = opened.send(Err(refusal));
@@ -204,11 +220,201 @@ fn render_thread(
     }
 }
 
+/// Whether a Windows default-device change event means the console render
+/// endpoint switched away from `opened_id`.
+fn should_switch_default(
+    flow: EDataFlow,
+    role: ERole,
+    opened_id: &str,
+    new_id: Option<&str>,
+) -> bool {
+    flow == eRender
+        && role == eConsole
+        && new_id.is_none_or(|id| !id.eq_ignore_ascii_case(opened_id))
+}
+
+/// Minimal COM object implementing `IMMNotificationClient` so WASAPI exclusive
+/// mode notices Windows default-output switches (such as plugging in a USB DAC)
+/// when following the default device.
+#[repr(C)]
+struct DefaultWatchClient {
+    _vtbl: &'static IMMNotificationClient_Vtbl,
+    refs: AtomicU32,
+    endpoint_id: String,
+    changed: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+}
+
+static DEFAULT_WATCH_VTBL: IMMNotificationClient_Vtbl = IMMNotificationClient_Vtbl {
+    base__: IUnknown_Vtbl {
+        QueryInterface: watch_query_interface,
+        AddRef: watch_add_ref,
+        Release: watch_release,
+    },
+    OnDeviceStateChanged: watch_on_device_state_changed,
+    OnDeviceAdded: watch_on_device_added,
+    OnDeviceRemoved: watch_on_device_removed,
+    OnDefaultDeviceChanged: watch_on_default_device_changed,
+    OnPropertyValueChanged: watch_on_property_value_changed,
+};
+
+unsafe extern "system" fn watch_query_interface(
+    this: *mut c_void,
+    iid: *const GUID,
+    interface: *mut *mut c_void,
+) -> HRESULT {
+    if iid.is_null() || interface.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `iid` and `interface` are non-null COM pointers; `this` points
+    // to a live `DefaultWatchClient`.
+    unsafe {
+        let iid = *iid;
+        if iid == <IUnknown as Interface>::IID || iid == <IMMNotificationClient as Interface>::IID {
+            let client = &*(this as *const DefaultWatchClient);
+            client.refs.fetch_add(1, Ordering::Relaxed);
+            *interface = this;
+            S_OK
+        } else {
+            *interface = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+}
+
+unsafe extern "system" fn watch_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: `this` points to a live `DefaultWatchClient`.
+    let client = unsafe { &*(this as *const DefaultWatchClient) };
+    client.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn watch_release(this: *mut c_void) -> u32 {
+    let ptr = this as *mut DefaultWatchClient;
+    // SAFETY: `ptr` points to a `Box::into_raw` `DefaultWatchClient` with a
+    // positive refcount.
+    let prev = unsafe { (*ptr).refs.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        // SAFETY: last reference dropped; reclaim the boxed allocation once.
+        unsafe { drop(Box::from_raw(ptr)) };
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn watch_on_device_state_changed(
+    _this: *mut c_void,
+    _device_id: PCWSTR,
+    _new_state: DEVICE_STATE,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn watch_on_device_added(_this: *mut c_void, _device_id: PCWSTR) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn watch_on_device_removed(
+    _this: *mut c_void,
+    _device_id: PCWSTR,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn watch_on_default_device_changed(
+    this: *mut c_void,
+    flow: EDataFlow,
+    role: ERole,
+    device_id: PCWSTR,
+) -> HRESULT {
+    // SAFETY: `this` points to a live `DefaultWatchClient` while registered.
+    let client = unsafe { &*(this as *const DefaultWatchClient) };
+    let new_id = if device_id.is_null() {
+        None
+    } else {
+        // SAFETY: MMDevice provides a valid NUL-terminated UTF-16 string.
+        unsafe { device_id.to_string() }.ok()
+    };
+    if should_switch_default(flow, role, &client.endpoint_id, new_id.as_deref()) {
+        client.changed.store(true, Ordering::Release);
+        // Wake a paused render thread under the ring lock so no wakeup is lost.
+        client.shared.change(|_| {});
+    }
+    S_OK
+}
+
+unsafe extern "system" fn watch_on_property_value_changed(
+    _this: *mut c_void,
+    _device_id: PCWSTR,
+    _key: PROPERTYKEY,
+) -> HRESULT {
+    S_OK
+}
+
+fn new_watch_client(
+    endpoint_id: String,
+    changed: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+) -> IMMNotificationClient {
+    let boxed = Box::new(DefaultWatchClient {
+        _vtbl: &DEFAULT_WATCH_VTBL,
+        refs: AtomicU32::new(1),
+        endpoint_id,
+        changed,
+        shared,
+    });
+    let raw = Box::into_raw(boxed).cast::<c_void>();
+    // SAFETY: `raw` is a valid COM object with refcount 1 whose vtable starts
+    // with `IUnknown_Vtbl` and matches `IMMNotificationClient_Vtbl`.
+    unsafe { IMMNotificationClient::from_raw(raw) }
+}
+
+/// Active `IMMNotificationClient` registration for the system default output.
+struct DefaultWatch {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+    changed: Arc<AtomicBool>,
+}
+
+impl DefaultWatch {
+    unsafe fn register(
+        enumerator: IMMDeviceEnumerator,
+        endpoint_id: String,
+        shared: Arc<Shared>,
+    ) -> Option<Self> {
+        let changed = Arc::new(AtomicBool::new(false));
+        let client = new_watch_client(endpoint_id, Arc::clone(&changed), shared);
+        // SAFETY: COM call on this thread's enumerator with a valid client.
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }.ok()?;
+        Some(Self {
+            enumerator,
+            client,
+            changed,
+        })
+    }
+
+    fn changed(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for DefaultWatch {
+    fn drop(&mut self) {
+        // SAFETY: pairs RegisterEndpointNotificationCallback in `register`.
+        unsafe {
+            let _ = self
+                .enumerator
+                .UnregisterEndpointNotificationCallback(&self.client);
+        }
+    }
+}
+
 /// An exclusive stream, open and not yet playing.
 struct Stream {
     name: String,
     format: DeviceFormat,
     period: Duration,
+    /// Unregistered before the COM audio interfaces and thread COM exit.
+    watch: Option<DefaultWatch>,
     client: IAudioClient,
     render: IAudioRenderClient,
     event: HANDLE,
@@ -376,6 +582,17 @@ unsafe fn friendly_name(device: &IMMDevice) -> Option<String> {
     }
 }
 
+/// The endpoint's Windows MMDevice identifier, freed after copying.
+unsafe fn endpoint_id(device: &IMMDevice) -> Option<String> {
+    // SAFETY: `GetId` allocates a CoTaskMem string freed once below.
+    unsafe {
+        let raw = device.GetId().ok()?;
+        let id = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const _));
+        id
+    }
+}
+
 /// The endpoint named `name`, else the default one, with its name.
 unsafe fn endpoint(
     enumerator: &IMMDeviceEnumerator,
@@ -407,10 +624,11 @@ unsafe fn endpoint(
 impl Stream {
     /// Opens the endpoint exclusively at the first format of `want`'s
     /// candidates it takes.
-    unsafe fn open(name: Option<&str>, want: Want) -> Result<Self, Refusal> {
+    unsafe fn open(name: Option<&str>, want: Want, shared: &Arc<Shared>) -> Result<Self, Refusal> {
         // SAFETY: COM calls on this thread's objects; every format pointer
         // points at a local that outlives the call.
         unsafe {
+            let follow_default = name.is_none();
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|error| Refusal::Failed(format!("audio devices: {error}")))?;
@@ -492,17 +710,27 @@ impl Stream {
                     return Err(refusal(&error, &name, want));
                 }
             };
+            let watch = if follow_default && let Some(id) = endpoint_id(&device) {
+                DefaultWatch::register(enumerator, id, Arc::clone(shared))
+            } else {
+                None
+            };
             Ok(Self {
                 volume: EndpointVolume::open(&device),
                 name,
                 format,
                 period: Duration::from_nanos(period.max(0) as u64 * 100),
+                watch,
                 client,
                 render,
                 event,
                 frames,
             })
         }
+    }
+
+    fn default_changed(&self) -> bool {
+        self.watch.as_ref().is_some_and(DefaultWatch::changed)
     }
 
     /// Hands the device a period of queued sound, silence where the queue
@@ -520,81 +748,129 @@ impl Stream {
         }
     }
 
-    /// Plays until the device is let go or fails.
+    /// Plays until the device is let go, default output switches, or fails.
     fn run(self, shared: &Shared) {
+        enum Action {
+            Close,
+            DefaultChanged,
+            Volume(f64),
+            Pause,
+            Play,
+        }
+        enum StopReason {
+            Closed,
+            DefaultChanged,
+            Error(windows::core::Error),
+        }
+
         let mut task = 0u32;
         // SAFETY: joins this thread to MMCSS's Pro Audio class, undone
         // below on the same thread.
         let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.ok();
         let mut started = false;
-        let failure = loop {
-            let volume = {
+        let stop_reason = loop {
+            let action = {
                 let mut ring = shared.lock();
                 loop {
-                    if ring.closing || ring.volume.is_some() {
-                        break;
+                    if ring.closing {
+                        break Action::Close;
+                    }
+                    if self.default_changed() {
+                        break Action::DefaultChanged;
+                    }
+                    if let Some(gain) = ring.volume.take() {
+                        break Action::Volume(gain);
+                    }
+                    if started && !ring.playing {
+                        break Action::Pause;
                     }
                     // A stream that has not started waits for a queue to
                     // start on, so it does not begin on one packet and
                     // play silence between the next ones.
                     if ring.playing && (started || ring.ready_to_start()) {
-                        break;
-                    }
-                    if started && !ring.playing {
-                        // SAFETY: stops this thread's own client.
-                        let _ = unsafe { self.client.Stop() };
-                        started = false;
+                        break Action::Play;
                     }
                     ring = shared
                         .changed
                         .wait(ring)
                         .unwrap_or_else(PoisonError::into_inner);
                 }
-                if ring.closing {
-                    break None;
-                }
-                ring.volume.take()
             };
-            if let Some(gain) = volume {
-                // Set outside the queue's lock: a USB device's control can
-                // take a few milliseconds to answer.
-                if let Some(control) = &self.volume {
-                    control.set(gain);
+            match action {
+                Action::Close => break StopReason::Closed,
+                Action::DefaultChanged => break StopReason::DefaultChanged,
+                Action::Volume(gain) => {
+                    // Set outside the queue's lock: a USB device's control can
+                    // take a few milliseconds to answer.
+                    if let Some(control) = &self.volume {
+                        control.set(gain);
+                    }
+                    continue;
                 }
-                continue;
+                Action::Pause => {
+                    // Stop and reset the hardware buffer so resuming starts
+                    // from an empty buffer instead of failing with
+                    // AUDCLNT_E_BUFFER_TOO_LARGE.
+                    // SAFETY: stops and resets this thread's own client and event.
+                    unsafe {
+                        let _ = self.client.Stop();
+                        let _ = self.client.Reset();
+                        let _ = ResetEvent(self.event);
+                    }
+                    started = false;
+                    continue;
+                }
+                Action::Play => {}
             }
             if !started {
                 // SAFETY: this thread's own client and buffer.
                 let begun = unsafe { self.fill(shared).and_then(|()| self.client.Start()) };
                 if let Err(error) = begun {
-                    break Some(error);
+                    break StopReason::Error(error);
                 }
                 started = true;
             }
             // SAFETY: waits on this stream's own event.
             if unsafe { WaitForSingleObject(self.event, EVENT_TIMEOUT_MS) } != WAIT_OBJECT_0 {
-                break Some(windows::core::Error::new(
+                break StopReason::Error(windows::core::Error::new(
                     AUDCLNT_E_DEVICE_INVALIDATED,
                     "the audio device stopped asking for sound",
                 ));
             }
+            if self.default_changed() {
+                break StopReason::DefaultChanged;
+            }
+            {
+                let ring = shared.lock();
+                if ring.closing || !ring.playing {
+                    continue;
+                }
+            }
             // SAFETY: this thread's own client and buffer.
             if let Err(error) = unsafe { self.fill(shared) } {
-                break Some(error);
+                break StopReason::Error(error);
             }
         };
         if started {
             // SAFETY: stops this thread's own client.
             let _ = unsafe { self.client.Stop() };
         }
-        if let Some(error) = failure {
-            let message = if error.code() == AUDCLNT_E_DEVICE_INVALIDATED {
-                format!("{} was disconnected", self.name)
-            } else {
-                format!("{}: {error}", self.name)
-            };
-            log::warn!("exclusive output failed: {message}");
-            shared.fail(message);
+        match stop_reason {
+            StopReason::Closed => {}
+            StopReason::DefaultChanged => {
+                let message = format!("default audio device changed from {}", self.name);
+                log::info!("exclusive output: {message}; reopening");
+                shared.fail(message);
+            }
+            StopReason::Error(error) => {
+                let message = if error.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                    format!("{} was disconnected", self.name)
+                } else {
+                    format!("{}: {error}", self.name)
+                };
+                log::warn!("exclusive output failed: {message}");
+                shared.fail(message);
+            }
         }
         if let Some(mmcss) = mmcss {
             // SAFETY: reverts the registration made above on this thread.
@@ -780,6 +1056,37 @@ mod tests {
                 }
                 Err(refusal) => println!("{rate} Hz {bits:?}: {refusal:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn default_watch_client_flags_only_console_render_switches() {
+        let changed = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared::default());
+        let client = new_watch_client("endpoint-a".into(), Arc::clone(&changed), shared);
+        let same: Vec<u16> = "ENDPOINT-A".encode_utf16().chain([0]).collect();
+        let other: Vec<u16> = "endpoint-b".encode_utf16().chain([0]).collect();
+
+        // SAFETY: valid NUL-terminated UTF-16 buffers passed to our COM client.
+        unsafe {
+            // Capture flow and communications role are ignored.
+            client
+                .OnDefaultDeviceChanged(EDataFlow(1), eConsole, PCWSTR(other.as_ptr()))
+                .unwrap();
+            client
+                .OnDefaultDeviceChanged(eRender, ERole(2), PCWSTR(other.as_ptr()))
+                .unwrap();
+            // Same endpoint (case-insensitively) is ignored.
+            client
+                .OnDefaultDeviceChanged(eRender, eConsole, PCWSTR(same.as_ptr()))
+                .unwrap();
+            assert!(!changed.load(Ordering::Acquire));
+
+            // A different console render endpoint triggers a switch.
+            client
+                .OnDefaultDeviceChanged(eRender, eConsole, PCWSTR(other.as_ptr()))
+                .unwrap();
+            assert!(changed.load(Ordering::Acquire));
         }
     }
 }

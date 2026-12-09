@@ -22,8 +22,12 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_AAC, CodecParameters, Decoder, DecoderOptions};
 use symphonia::core::formats::Packet;
 
+use super::buffer::Refresh;
 use super::hls::{self, MediaPlaylist, VideoQuality};
 use super::ts;
+
+/// Maximum signed-URL renewals per fetcher run.
+const MAX_REFRESHES: u32 = 3;
 
 /// The message shown, and the queue skips on, for a video that cannot play.
 pub const UNPLAYABLE: &str = "This video can't be played in Tidalfast";
@@ -247,22 +251,70 @@ impl Drop for Fetcher {
 }
 
 impl Fetcher {
-    fn start(client: reqwest::blocking::Client, urls: Vec<String>, first: usize) -> Self {
+    fn start(
+        client: reqwest::blocking::Client,
+        urls: Arc<Mutex<Vec<String>>>,
+        first: usize,
+        refresh: Option<Refresh>,
+    ) -> Self {
         let (sender, receiver) = sync_channel(PREFETCH);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let _ = thread::Builder::new()
             .name("tidal-video-fetch".into())
             .spawn(move || {
-                for (index, url) in urls.iter().enumerate().skip(first) {
+                let mut index = first;
+                let mut refreshes = 0u32;
+                loop {
                     if stopped.load(Ordering::SeqCst) {
                         return;
                     }
-                    let result = fetch(&client, url, &stopped);
+                    let url = {
+                        let current = urls.lock().unwrap_or_else(PoisonError::into_inner);
+                        match current.get(index) {
+                            Some(url) => url.clone(),
+                            None => return,
+                        }
+                    };
+                    let result = match fetch_url(&client, &url, &stopped) {
+                        Ok(bytes) => Ok(bytes),
+                        Err(FetchError::Expired(message)) if refreshes < MAX_REFRESHES => {
+                            if let Some(refresh_fn) = &refresh {
+                                refreshes += 1;
+                                match refresh_fn() {
+                                    Ok(fresh) if index < fresh.len() => {
+                                        log::info!(
+                                            "video segment URL expired; retrying segment {index} with refreshed HLS URLs"
+                                        );
+                                        let retry_url = fresh[index].clone();
+                                        *urls.lock().unwrap_or_else(PoisonError::into_inner) =
+                                            fresh;
+                                        fetch_url(&client, &retry_url, &stopped)
+                                            .map_err(FetchError::into_message)
+                                    }
+                                    Ok(_) => Err(message),
+                                    Err(refresh_error) => {
+                                        log::warn!(
+                                            "unable to renew video HLS URLs: {refresh_error}"
+                                        );
+                                        if super::catalog::is_unreachable(&refresh_error) {
+                                            Err(refresh_error)
+                                        } else {
+                                            Err(message)
+                                        }
+                                    }
+                                }
+                            } else {
+                                Err(message)
+                            }
+                        }
+                        Err(error) => Err(error.into_message()),
+                    };
                     let failed = result.is_err();
                     if sender.send((index, result)).is_err() || failed {
                         return;
                     }
+                    index += 1;
                 }
             });
         Self { receiver, stop }
@@ -284,24 +336,40 @@ impl Fetcher {
     }
 }
 
+enum FetchError {
+    /// HTTP 403 or 410: signed CDN URL expired and should be refreshed once.
+    Expired(String),
+    Failed(String),
+}
+
+impl FetchError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Expired(message) | Self::Failed(message) => message,
+        }
+    }
+}
+
 /// One URL's body, retried a few times. A failure that is no answer from
 /// TIDAL (the network went, a name that does not resolve, a connection
 /// refused, reset or cut off, or a server that fails or asks to wait: 5xx
 /// and 429) begins [`super::catalog::UNREACHABLE`], so the video waits for
-/// the network instead of being skipped. TIDAL's own refusal (4xx) is the
-/// plain error: the video cannot be played.
-fn fetch(
+/// the network instead of being skipped. HTTP 403/410 returns
+/// [`FetchError::Expired`] so the fetcher can renew signed HLS URLs once;
+/// other 4xx refusals fail permanently.
+fn fetch_url(
     client: &reqwest::blocking::Client,
     url: &str,
     stop: &AtomicBool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, FetchError> {
     let mut last = String::new();
     let mut outage = false;
+    let mut expired = false;
     for attempt in 0..4u32 {
         if stop.load(Ordering::SeqCst) {
-            return Err("stopped".into());
+            return Err(FetchError::Failed("stopped".into()));
         }
-        crate::http::guard()?;
+        crate::http::guard().map_err(FetchError::Failed)?;
         if attempt > 0 {
             thread::sleep(Duration::from_millis(250 << attempt));
         }
@@ -315,6 +383,7 @@ fn fetch(
             Err(error) => {
                 let status = error.status().map(|status| status.as_u16());
                 outage = status.is_none_or(|status| status >= 500 || status == 429);
+                expired = matches!(status, Some(403 | 410));
                 last = error.without_url().to_string();
                 // A refused segment will not be given on asking again.
                 if !outage && status.is_some_and(|status| (400..500).contains(&status)) {
@@ -323,18 +392,21 @@ fn fetch(
             }
         }
     }
-    if outage {
-        Err(format!(
+    if expired {
+        Err(FetchError::Expired(format!("video segment: {last}")))
+    } else if outage {
+        Err(FetchError::Failed(format!(
             "{}: video segment: {last}",
             super::catalog::UNREACHABLE
-        ))
+        )))
     } else {
-        Err(format!("video segment: {last}"))
+        Err(FetchError::Failed(format!("video segment: {last}")))
     }
 }
 
 fn fetch_text(client: &reqwest::blocking::Client, url: &str) -> Result<String> {
-    let bytes = fetch(client, url, &AtomicBool::new(false)).map_err(|error| anyhow!(error))?;
+    let bytes = fetch_url(client, url, &AtomicBool::new(false))
+        .map_err(|error| anyhow!(error.into_message()))?;
     String::from_utf8(bytes).context("playlist is not text")
 }
 
@@ -419,6 +491,8 @@ impl Anchor {
 pub struct HlsMedia {
     client: reqwest::blocking::Client,
     playlist: MediaPlaylist,
+    urls: Arc<Mutex<Vec<String>>>,
+    refresh: Option<Refresh>,
     size: (u32, u32),
     fetcher: Fetcher,
     decoder: Option<(Box<dyn Decoder>, [u8; 2])>,
@@ -439,14 +513,27 @@ impl HlsMedia {
         hub: Option<HubHandle>,
         start_ms: u32,
     ) -> Self {
+        Self::open_with_refresh(client, resolved, hub, start_ms, None)
+    }
+
+    pub fn open_with_refresh(
+        client: reqwest::blocking::Client,
+        resolved: Resolved,
+        hub: Option<HubHandle>,
+        start_ms: u32,
+        refresh: Option<Refresh>,
+    ) -> Self {
         if let Some(hub) = &hub {
             hub.set_size(resolved.size);
         }
         let first = resolved.playlist.segment_at(start_ms);
-        let fetcher = Fetcher::start(client.clone(), urls(&resolved.playlist), first);
+        let urls = Arc::new(Mutex::new(urls(&resolved.playlist)));
+        let fetcher = Fetcher::start(client.clone(), Arc::clone(&urls), first, refresh.clone());
         Self {
             client,
             playlist: resolved.playlist,
+            urls,
+            refresh,
             size: resolved.size,
             fetcher,
             decoder: None,
@@ -484,7 +571,12 @@ impl HlsMedia {
     /// before it.
     pub fn seek(&mut self, target_ms: u32) {
         let first = self.playlist.segment_at(target_ms);
-        self.fetcher = Fetcher::start(self.client.clone(), urls(&self.playlist), first);
+        self.fetcher = Fetcher::start(
+            self.client.clone(),
+            Arc::clone(&self.urls),
+            first,
+            self.refresh.clone(),
+        );
         self.pending.clear();
         self.anchor = None;
         if let Some((decoder, _)) = &mut self.decoder {
@@ -796,5 +888,70 @@ mod tests {
         assert_ne!(hub.info("tidal:video:1").unwrap().key.0, before.key.0);
         drop(again);
         assert_eq!(hub.stream_count(), 0);
+    }
+
+    #[test]
+    fn expired_403_and_410_video_segments_refresh_hls_urls_and_retry() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let segment_bytes = Arc::new(ts::fixture::playable_segment(0, 100));
+        for (code, reason) in [(403, "Forbidden"), (410, "Gone")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bytes = Arc::clone(&segment_bytes);
+            let server = thread::spawn(move || {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /expired.ts") {
+                        let resp = format!(
+                            "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&bytes);
+                    }
+                }
+            });
+
+            let resolved = Resolved {
+                playlist: MediaPlaylist {
+                    segments: vec![hls::Segment {
+                        url: format!("http://{addr}/expired.ts"),
+                        start_ms: 0,
+                        duration_ms: 4_000,
+                    }],
+                    ..Default::default()
+                },
+                size: (16, 16),
+            };
+            let refreshed = Arc::new(AtomicU32::new(0));
+            let refresh_count = Arc::clone(&refreshed);
+            let fresh_url = format!("http://{addr}/fresh.ts");
+            let refresh: Refresh = Arc::new(move || {
+                refresh_count.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![fresh_url.clone()])
+            });
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap();
+            let mut media = HlsMedia::open_with_refresh(client, resolved, None, 0, Some(refresh));
+            let cancel = AtomicBool::new(false);
+            let pcm = media
+                .next(&cancel)
+                .expect("refreshed video segment should succeed");
+            assert!(pcm.is_some());
+            assert_eq!(refreshed.load(Ordering::SeqCst), 1);
+            server.join().unwrap();
+        }
     }
 }

@@ -63,25 +63,25 @@ pub fn parse(text: &str) -> Option<String> {
         ));
     }
     let text = text.trim();
-    let mut segments: Vec<&str> = if let Some(rest) = text.strip_prefix("tidal://") {
-        let mut segments = path_segments(rest);
-        if segments.first().is_some_and(|host| is_web_host(host)) {
+    let mut segments: Vec<&str> =
+        if let Some(rest) = strip_prefix_ignore_ascii_case(text, "tidal://") {
+            let mut segments = path_segments(rest);
+            if segments.first().is_some_and(|host| is_web_host(host)) {
+                segments.remove(0);
+            }
+            segments
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(text, "tidal:") {
+            rest.split(':').filter(|part| !part.is_empty()).collect()
+        } else {
+            let rest = strip_prefix_ignore_ascii_case(text, "https://")
+                .or_else(|| strip_prefix_ignore_ascii_case(text, "http://"))?;
+            let mut segments = path_segments(rest);
+            if !segments.first().is_some_and(|host| is_web_host(host)) {
+                return None;
+            }
             segments.remove(0);
-        }
-        segments
-    } else if let Some(rest) = text.strip_prefix("tidal:") {
-        rest.split(':').filter(|part| !part.is_empty()).collect()
-    } else {
-        let rest = text
-            .strip_prefix("https://")
-            .or_else(|| text.strip_prefix("http://"))?;
-        let mut segments = path_segments(rest);
-        if !segments.first().is_some_and(|host| is_web_host(host)) {
-            return None;
-        }
-        segments.remove(0);
-        segments
-    };
+            segments
+        };
     // tidal.com/browse/track/ID
     if segments
         .first()
@@ -110,22 +110,23 @@ pub fn parse(text: &str) -> Option<String> {
 /// survive command-line, D-Bus, Apple Event and line-based socket delivery.
 pub fn search_query(text: &str) -> Option<String> {
     let text = text.trim();
-    let encoded = if text.starts_with("tidal:") && !text.starts_with("tidal://") {
-        let (kind, query) = text.strip_prefix("tidal:")?.split_once(':')?;
+    let encoded = if let Some(rest) = strip_prefix_ignore_ascii_case(text, "tidal:")
+        && !rest.starts_with("//")
+    {
+        let (kind, query) = rest.split_once(':')?;
         if !kind.eq_ignore_ascii_case("search") {
             return None;
         }
         query.to_owned()
     } else {
-        let address = if let Some(rest) = text.strip_prefix("tidal://") {
+        let address = if let Some(rest) = strip_prefix_ignore_ascii_case(text, "tidal://") {
             match rest.split_once('/') {
                 Some((host, path)) if is_web_host(host) => path,
                 _ => rest,
             }
         } else {
-            let rest = text
-                .strip_prefix("https://")
-                .or_else(|| text.strip_prefix("http://"))?;
+            let rest = strip_prefix_ignore_ascii_case(text, "https://")
+                .or_else(|| strip_prefix_ignore_ascii_case(text, "http://"))?;
             let (host, path) = rest.split_once('/')?;
             if !is_web_host(host) {
                 return None;
@@ -134,8 +135,7 @@ pub fn search_query(text: &str) -> Option<String> {
         };
         let path_end = address.find(['?', '#']).unwrap_or(address.len());
         let path = &address[..path_end];
-        let path = path
-            .strip_prefix("browse/")
+        let path = strip_prefix_ignore_ascii_case(path, "browse/")
             .unwrap_or(path)
             .trim_end_matches('/');
         let (kind, rest) = path.split_once('/').unwrap_or((path, ""));
@@ -154,6 +154,13 @@ pub fn search_query(text: &str) -> Option<String> {
         .decode_utf8()
         .ok()?;
     (!query.chars().any(char::is_control)).then(|| query.into_owned())
+}
+
+/// Strips `prefix` from `text` comparing ASCII characters case-insensitively.
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
 }
 
 /// The path of a web address split at slashes, its query and fragment
@@ -305,5 +312,43 @@ mod tests {
             canonical_context_uri("tidal:playlist:abc"),
             "tidal:playlist:abc"
         );
+    }
+
+    #[test]
+    fn schemes_and_browse_prefix_are_ascii_case_insensitive() {
+        for (link, uri) in [
+            ("TIDAL://track/77646170", "tidal:track:77646170"),
+            ("Tidal://BROWSE/album/77646168", "tidal:album:77646168"),
+            ("TIDAL:track:77646170", "tidal:track:77646170"),
+            (
+                "HTTPS://TIDAL.COM/BROWSE/track/77646170",
+                "tidal:track:77646170",
+            ),
+            (
+                "HTTP://LISTEN.TIDAL.COM/video/441699021",
+                "tidal:video:441699021",
+            ),
+            (
+                "HTTPS://tidal.com/BROWSE/search?q=daft+punk",
+                "tidal:search:daft%20punk",
+            ),
+            (
+                "HTTP://listen.tidal.com/Browse/search/daft%20punk",
+                "tidal:search:daft%20punk",
+            ),
+            (
+                "TIDAL://BROWSE/search/daft%20punk",
+                "tidal:search:daft%20punk",
+            ),
+            ("TIDAL:SEARCH:daft%20punk", "tidal:search:daft%20punk"),
+        ] {
+            assert_eq!(parse(link).as_deref(), Some(uri), "{link}");
+        }
+        assert_eq!(
+            search_query("HTTPS://tidal.com/BROWSE/search?q=hello+world").as_deref(),
+            Some("hello world")
+        );
+        // A multi-byte character across a scheme boundary does not panic.
+        assert!(parse("t\u{e9}dal://track/1").is_none());
     }
 }

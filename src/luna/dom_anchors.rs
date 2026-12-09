@@ -76,7 +76,9 @@ pub mod keys {
     pub const NAV_ARROWS: &str = "navigation-arrows";
     /// The back and forward buttons in [`NAV_ARROWS`].
     pub const NAV_BACK: &str = "navigation-arrows:back";
+    pub const NAV_BACK_ICON: &str = "navigation-arrows:back:icon";
     pub const NAV_FORWARD: &str = "navigation-arrows:forward";
+    pub const NAV_FORWARD_ICON: &str = "navigation-arrows:forward:icon";
     pub const SEARCH: &str = "search";
     pub const SEARCH_FIELD: &str = "search-field";
     pub const SEARCH_INPUT: &str = "search-input";

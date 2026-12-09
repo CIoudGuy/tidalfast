@@ -1108,8 +1108,10 @@ pub fn circle_button(
             },
             crate::motion::tidal::PRESS,
         );
-        ui.painter()
-            .circle_filled(rect.center(), diameter / 2.0 * scale, fill);
+        if fill.a() > 0 {
+            ui.painter()
+                .circle_filled(rect.center(), diameter / 2.0 * scale, fill);
+        }
         let icon_size = diameter * 0.46 * scale;
         let offset = play_glyph_offset(icon, icon_size);
         let icon_rect =
@@ -1465,39 +1467,21 @@ pub fn text(
     )
 }
 
-/// Single-line text that acts like a link: underlines on hover, clickable.
-pub fn link(
+/// Single-line text that acts like a link, painted directly from an already
+/// laid-out `Arc<egui::Galley>` with zero re-layout and zero string clones.
+pub(crate) fn link_galley(
     ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
+    galley: std::sync::Arc<egui::Galley>,
     color: Color32,
 ) -> Response {
-    let text = text.into();
-    let response = if crate::bidi::is_rtl(&text) {
-        let galley = crate::bidi::layout(
-            ui.painter(),
-            &text,
-            font,
-            color,
-            ui.available_width(),
-            1,
-            Some(crate::bidi::ELLIPSIS),
-        );
-        ui.add(
-            egui::Label::new(galley)
-                .selectable(false)
-                .sense(Sense::click()),
-        )
-    } else {
-        ui.add(
-            egui::Label::new(egui::RichText::new(text.clone()).font(font).color(color))
-                .truncate()
-                .selectable(false)
-                .sense(Sense::click()),
-        )
-    };
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), &text));
+    let response = ui.add(
+        egui::Label::new(std::sync::Arc::clone(&galley))
+            .selectable(false)
+            .sense(Sense::click()),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), galley.text())
+    });
     focus_ring(ui, &response);
     if response.hovered() {
         let rect = response.rect;
@@ -1505,6 +1489,53 @@ pub fn link(
             .hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, color));
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Single-line text that acts like a link, returning both the widget
+/// response and its natural width (at least `available_width` when truncated)
+/// from a single layout pass.
+pub(crate) fn link_measured(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    font: egui::FontId,
+    color: Color32,
+) -> (Response, f32) {
+    let text = text.into();
+    let max_width = ui.available_width();
+    let galley = if crate::bidi::is_rtl(&text) {
+        crate::bidi::layout(
+            ui.painter(),
+            &text,
+            font,
+            color,
+            max_width,
+            1,
+            Some(crate::bidi::ELLIPSIS),
+        )
+    } else {
+        let mut job = egui::text::LayoutJob::single_section(
+            text,
+            egui::text::TextFormat::simple(font, color),
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(0.0));
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let natural_width = if galley.elided {
+        max_width.max(galley.size().x)
+    } else {
+        galley.size().x
+    };
+    (link_galley(ui, galley, color), natural_width)
+}
+
+/// Single-line text that acts like a link: underlines on hover, clickable.
+pub fn link(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    font: egui::FontId,
+    color: Color32,
+) -> Response {
+    link_measured(ui, text, font, color).0
 }
 
 pub fn section_title(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
