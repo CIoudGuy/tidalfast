@@ -153,8 +153,7 @@ album's: **Play now**, **Play next**, **Add to queue**, **Add to playlist**, **A
 **Remove from**) **My Collection**, **Save for Later**, **Go to artist**,
 **Share**. A song's: **Play next**, **Add to queue**, **Add to playlist**, **Remove from
 playlist** (on a playlist you can edit), **My Collection**, **Save for
-Later**, **Go to track radio**, **Go to album**, **Credits** (for the song
-that is playing), **Go to artist**, **Share**. A mix's: **Play next**, **Add
+Later**, **Go to track radio**, **Go to album**, **Credits**, **Go to artist**, **Share**. A mix's: **Play next**, **Add
 to playlist**, **My Collection**, **Share**. A video's: **Play next**,
 **Add to queue**, **Save for Later**, **Go to artist**, **Share**; TIDAL's **Add to playlist**
 and **Add to My Collection** for videos are not offered yet. Tidalfast's
@@ -236,11 +235,11 @@ Windows is still to do.
 | `Ctrl+↑` / `Ctrl+↓` | Volume |
 | `M` | Mute |
 | `B` | Like or unlike the playing song |
-| `S` / `R` | Shuffle / cycle repeat |
+| `S` or `Ctrl+S` / `R` | Shuffle / cycle repeat |
 | `Q` | Queue panel |
-| `Ctrl+F` or `/` | Search |
+| `Ctrl+F`, `Ctrl+K` or `/` | Search |
 | `Ctrl+B` | Show or hide the sidebar |
-| `Alt+←` / `Alt+→` | Back or forward |
+| `Alt+←` / `Alt+→` or `Ctrl+[` / `Ctrl+]` | Back or forward |
 | `Ctrl+H` / `Ctrl+L` | Home / Favourites |
 | `Ctrl+Shift+A` / `Ctrl+Shift+B` | Playing artist / album |
 | `Ctrl+A` | Select every song in a playlist, album or Favourites |

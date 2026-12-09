@@ -81,6 +81,7 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [cfg-if](https://github.com/rust-lang/cfg-if) | 1.0.4 | MIT OR Apache-2.0 |
 | [cfg_aliases](https://github.com/katharostech/cfg_aliases) | 0.2.2 | MIT |
 | [cgl](https://github.com/servo/cgl-rs) | 0.3.2 | MIT / Apache-2.0 |
+| [chacha20](https://github.com/RustCrypto/stream-ciphers) | 0.10.2 | MIT OR Apache-2.0 |
 | [cipher](https://github.com/RustCrypto/traits) | 0.5.2 | MIT OR Apache-2.0 |
 | [clap](https://github.com/clap-rs/clap) | 4.6.6 | MIT OR Apache-2.0 |
 | [clap_builder](https://github.com/clap-rs/clap) | 4.6.6 | MIT OR Apache-2.0 |
@@ -120,6 +121,7 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [ctutils](https://github.com/RustCrypto/utils) | 0.4.2 | Apache-2.0 OR MIT |
 | [cursor-icon](https://github.com/rust-windowing/cursor-icon) | 1.2.0 | MIT OR Apache-2.0 OR Zlib |
 | [dasp_sample](https://github.com/rustaudio/sample.git) | 0.11.0 | MIT OR Apache-2.0 |
+| [data-encoding](https://github.com/ia0/data-encoding) | 2.11.1 | MIT |
 | [data-url](https://github.com/servo/rust-url) | 0.3.2 | MIT OR Apache-2.0 |
 | [digest](https://github.com/RustCrypto/traits) | 0.10.7 | MIT OR Apache-2.0 |
 | [digest](https://github.com/RustCrypto/traits) | 0.11.3 | MIT OR Apache-2.0 |
@@ -133,14 +135,14 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [downcast-rs](https://github.com/marcianx/downcast-rs) | 1.2.1 | MIT/Apache-2.0 |
 | [dpi](https://github.com/rust-windowing/winit) | 0.1.1 | Apache-2.0 |
 | [dpi](https://github.com/rust-windowing/winit) | 0.1.2 | Apache-2.0 AND MIT |
-| [ecolor](https://github.com/emilk/egui) | 0.36.1 | MIT OR Apache-2.0 |
-| [eframe](https://github.com/emilk/egui/tree/main/crates/eframe) | 0.36.1 | MIT OR Apache-2.0 |
-| [egui](https://github.com/emilk/egui) | 0.36.1 | MIT OR Apache-2.0 |
-| [egui-winit](https://github.com/emilk/egui/tree/main/crates/egui-winit) | 0.36.1 | MIT OR Apache-2.0 |
-| [egui_extras](https://github.com/emilk/egui) | 0.36.1 | MIT OR Apache-2.0 |
-| [egui_glow](https://github.com/emilk/egui/tree/main/crates/egui_glow) | 0.36.1 | MIT OR Apache-2.0 |
+| [ecolor](https://github.com/emilk/egui) | 0.36.2 | MIT OR Apache-2.0 |
+| [eframe](https://github.com/emilk/egui/tree/main/crates/eframe) | 0.36.2 | MIT OR Apache-2.0 |
+| [egui](https://github.com/emilk/egui) | 0.36.2 | MIT OR Apache-2.0 |
+| [egui-winit](https://github.com/emilk/egui/tree/main/crates/egui-winit) | 0.36.2 | MIT OR Apache-2.0 |
+| [egui_extras](https://github.com/emilk/egui) | 0.36.2 | MIT OR Apache-2.0 |
+| [egui_glow](https://github.com/emilk/egui/tree/main/crates/egui_glow) | 0.36.2 | MIT OR Apache-2.0 |
 | [either](https://github.com/rayon-rs/either) | 1.18.0 | MIT OR Apache-2.0 |
-| [emath](https://github.com/emilk/egui/tree/main/crates/emath) | 0.36.1 | MIT OR Apache-2.0 |
+| [emath](https://github.com/emilk/egui/tree/main/crates/emath) | 0.36.2 | MIT OR Apache-2.0 |
 | [encoding_rs](https://github.com/hsivonen/encoding_rs) | 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
 | [endi](https://github.com/zeenix/endi) | 1.1.1 | MIT |
 | [enum-map](https://codeberg.org/xfix/enum-map) | 2.7.3 | MIT OR Apache-2.0 |
@@ -150,8 +152,8 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [enumn](https://github.com/dtolnay/enumn) | 0.1.14 | MIT OR Apache-2.0 |
 | [env_filter](https://github.com/rust-cli/env_logger) | 2.0.0 | MIT OR Apache-2.0 |
 | [env_logger](https://github.com/rust-cli/env_logger) | 0.11.11 | MIT OR Apache-2.0 |
-| [epaint](https://github.com/emilk/egui/tree/main/crates/epaint) | 0.36.1 | MIT OR Apache-2.0 |
-| [epaint_default_fonts](https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts) | 0.36.1 | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 |
+| [epaint](https://github.com/emilk/egui/tree/main/crates/epaint) | 0.36.2 | MIT OR Apache-2.0 |
+| [epaint_default_fonts](https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts) | 0.36.2 | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 |
 | [equivalent](https://github.com/indexmap-rs/equivalent) | 1.0.2 | Apache-2.0 OR MIT |
 | [errno](https://github.com/lambda-fairy/rust-errno) | 0.3.14 | MIT OR Apache-2.0 |
 | [error-code](https://github.com/DoumanAsh/error-code) | 3.4.0 | BSL-1.0 |
@@ -393,8 +395,10 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [quote](https://github.com/dtolnay/quote) | 1.0.47 | MIT OR Apache-2.0 |
 | [r-efi](https://github.com/r-efi/r-efi) | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | [r-efi](https://github.com/r-efi/r-efi) | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
+| [rand](https://github.com/rust-random/rand) | 0.10.2 | MIT OR Apache-2.0 |
 | [rand](https://github.com/rust-random/rand) | 0.9.5 | MIT OR Apache-2.0 |
 | [rand_chacha](https://github.com/rust-random/rand) | 0.9.0 | MIT OR Apache-2.0 |
+| [rand_core](https://github.com/rust-random/rand_core) | 0.10.1 | MIT OR Apache-2.0 |
 | [rand_core](https://github.com/rust-random/rand) | 0.9.5 | MIT OR Apache-2.0 |
 | [raw-window-handle](https://github.com/rust-windowing/raw-window-handle) | 0.6.2 | MIT OR Apache-2.0 OR Zlib |
 | [rawpointer](https://github.com/bluss/rawpointer/) | 0.2.1 | MIT/Apache-2.0 |
@@ -418,10 +422,10 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [rustc_version](https://github.com/djc/rustc-version-rs) | 0.4.1 | MIT OR Apache-2.0 |
 | [rustix](https://github.com/bytecodealliance/rustix) | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | [rustix](https://github.com/bytecodealliance/rustix) | 1.1.4 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
-| [rustls](https://github.com/rustls/rustls) | 0.23.45 | Apache-2.0 OR ISC OR MIT |
+| [rustls](https://github.com/rustls/rustls) | 0.23.46 | Apache-2.0 OR ISC OR MIT |
 | [rustls-native-certs](https://github.com/rustls/rustls-native-certs) | 0.8.4 | Apache-2.0 OR ISC OR MIT |
 | [rustls-pki-types](https://github.com/rustls/pki-types) | 1.15.1 | MIT OR Apache-2.0 |
-| [rustls-webpki](https://github.com/rustls/webpki) | 0.103.15 | ISC |
+| [rustls-webpki](https://github.com/rustls/webpki) | 0.103.16 | ISC |
 | [rustversion](https://github.com/dtolnay/rustversion) | 1.0.23 | MIT OR Apache-2.0 |
 | [rusty_aac](https://github.com/Remade-With-Rust/remade_ffmpeg_rs) | 1.1.0 | Apache-2.0 |
 | [rusty_vp9](https://github.com/Remade-With-Rust/remade_ffmpeg_rs) | 0.1.2 | Apache-2.0 |
@@ -444,6 +448,7 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [serde_spanned](https://github.com/toml-rs/toml) | 1.1.1 | MIT OR Apache-2.0 |
 | [serde_urlencoded](https://github.com/nox/serde_urlencoded) | 0.7.1 | MIT/Apache-2.0 |
 | [sha1](https://github.com/RustCrypto/hashes) | 0.10.7 | MIT OR Apache-2.0 |
+| [sha1](https://github.com/RustCrypto/hashes) | 0.11.0 | MIT OR Apache-2.0 |
 | [sha2](https://github.com/RustCrypto/hashes) | 0.10.9 | MIT OR Apache-2.0 |
 | [sha2](https://github.com/RustCrypto/hashes) | 0.11.0 | MIT OR Apache-2.0 |
 | [shlex](https://github.com/comex/rust-shlex) | 2.0.1 | MIT OR Apache-2.0 |
@@ -472,6 +477,7 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [svgtypes](https://github.com/linebender/svgtypes) | 0.15.3 | Apache-2.0 OR MIT |
 | [symphonia](https://github.com/pdeljanov/Symphonia) | 0.5.5 | MPL-2.0 |
 | [symphonia-bundle-flac](https://github.com/pdeljanov/Symphonia) | 0.5.5 | MPL-2.0 |
+| [symphonia-bundle-mp3](https://github.com/pdeljanov/Symphonia) | 0.5.5 | MPL-2.0 |
 | [symphonia-codec-aac](https://github.com/pdeljanov/Symphonia) | 0.5.5 | MPL-2.0 |
 | [symphonia-codec-alac](https://github.com/pdeljanov/Symphonia) | 0.5.5 | MPL-2.0 |
 | [symphonia-codec-pcm](https://github.com/pdeljanov/Symphonia) | 0.5.5 | MPL-2.0 |
@@ -499,6 +505,7 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [tokio](https://github.com/tokio-rs/tokio) | 1.53.1 | MIT |
 | [tokio-macros](https://github.com/tokio-rs/tokio) | 2.7.2 | MIT |
 | [tokio-rustls](https://github.com/rustls/tokio-rustls) | 0.26.4 | MIT OR Apache-2.0 |
+| [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) | 0.30.0 | MIT |
 | [tokio-util](https://github.com/tokio-rs/tokio) | 0.7.19 | MIT |
 | [toml](https://github.com/toml-rs/toml) | 1.1.4+spec-1.1.0 | MIT OR Apache-2.0 |
 | [toml_datetime](https://github.com/toml-rs/toml) | 1.1.1+spec-1.1.0 | MIT OR Apache-2.0 |
@@ -515,6 +522,7 @@ Generated with `cargo tree --target all -e normal,build --prefix none --format "
 | [trait-variant](https://github.com/rust-lang/impl-trait-utils) | 0.1.3 | MIT OR Apache-2.0 |
 | [tray-icon](https://github.com/tauri-apps/tray-icon) | 0.25.1 | MIT OR Apache-2.0 |
 | [try-lock](https://github.com/seanmonstar/try-lock) | 0.2.5 | MIT |
+| [tungstenite](https://github.com/snapview/tungstenite-rs) | 0.30.0 | MIT OR Apache-2.0 |
 | [typeid](https://github.com/dtolnay/typeid) | 1.0.3 | MIT OR Apache-2.0 |
 | [typenum](https://github.com/paholg/typenum) | 1.20.1 | MIT OR Apache-2.0 |
 | [uds_windows](https://github.com/haraldh/rust_uds_windows) | 1.2.1 | MIT |

@@ -26,7 +26,7 @@ hero:
 features:
   - icon: ⚡
     title: Lightweight
-    details: Opens in well under a second and typically uses just 100–250 MB of memory.
+    details: Opens in well under a second and typically uses just 100 to 250 MB of memory.
   - icon: 🦀
     title: Native, in Rust
     details: "Built with [egui](https://www.egui.rs) and [fastframe](https://fastframe.dev), the framework behind a family of native desktop apps. No browser engine inside."
@@ -38,7 +38,7 @@ features:
     details: Browse your favourites, playlists, albums, artists, and Mixes & Radio. Search the catalogue and edit playlists you own.
   - icon: 🎨
     title: Themes
-    details: Choose TIDAL's dark or light look, or follow your system as it changes, while the music keeps playing. With plugins on, pick from 52 more themes.
+    details: Choose TIDAL's dark or light look, or follow your system as it changes, while the music keeps playing. With plugins on, pick from 51 more themes.
   - icon: 🎧
     title: Now playing
     details: Click the player bar to slide up the big cover with similar tracks, credits, and lyrics, and an equalizer in Settings.

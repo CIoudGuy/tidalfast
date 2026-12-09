@@ -59,7 +59,7 @@ or talks to another program over its pipe; each is off until you allow it.
 **Reset to defaults** on a plugin's card clears its settings, saved data and
 permissions and starts it fresh. Removing a plugin deletes everything it left,
 while turning it off keeps it. The **Plugin Store** tab lists the plugin stores,
-and the **Themes** tab has a catalogue of 52 themes.
+and the **Themes** tab has a catalogue of 51 themes.
 
 ## Light or dark
 

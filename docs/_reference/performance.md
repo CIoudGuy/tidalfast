@@ -1978,7 +1978,7 @@ blurred background, hi-res streaming and crossfade. It stepped up with song
 changes and with use of the window, and stayed flat while idle.
 
 Reproduced with a release demo build of `tidal` (b4b6645a; no memory change
-lies between 1.2.1-alpha.1 and it) on the `lunatest` profile with the same
+lies between 1.2.1-alpha.1 and it) on a test profile with the same
 settings, signed in, at volume 0, the window at `-4000,100` on Home with the
 sidebar's large cover, skipping to the next song every 6 to 8 seconds.
 Scratch counters every 15 seconds: private bytes, the Rust heap (the

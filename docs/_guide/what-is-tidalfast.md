@@ -41,7 +41,7 @@ plays what that account is allowed to play.
 - **Upload and My Activity.** Upload your own music and edit your releases,
   and see your monthly top artists from TIDAL.
 - **Themes and languages.** Choose TIDAL's dark or light look, or follow
-  your system, and add any of 52 plugin themes when plugins are on. The
+  your system, and add any of 51 plugin themes when plugins are on. The
   interface is translated into 16 languages and follows TIDAL's narrow layout
   in a small window.
 

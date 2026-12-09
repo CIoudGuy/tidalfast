@@ -154,16 +154,16 @@ For **Max** (24-bit), use **Log in with Max**, then choose *Settings, Playback, 
 | `Ctrl+↑` / `Ctrl+↓` | Volume up or down |
 | `M` | Mute or unmute |
 | `B` | Add or remove the playing track from My Collection |
-| `S` / `R` | Toggle shuffle / cycle repeat |
+| `S` or `Ctrl+S` / `R` | Toggle shuffle / cycle repeat |
 | `Q` / `L` | Show the queue / the lyrics |
 | `Esc` | Lyrics: leave full screen |
 | `Shift+↑` / `Shift+↓` | Track list: extend or shrink the selection |
 | `Delete` | Remove from this playlist |
 | `Ctrl+A` | Track list: select all |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy, cut or paste track links |
-| `Ctrl+F` or `/` | Search |
+| `Ctrl+F`, `Ctrl+K` or `/` | Search |
 | `Ctrl+B` | Show or hide the sidebar |
-| `Alt+←` / `Alt+→` | Back or forward |
+| `Alt+←` / `Alt+→` or `Ctrl+[` / `Ctrl+]` | Back or forward |
 | `Ctrl+H` / `Ctrl+L` | Home / Tracks |
 | `Ctrl+Shift+A` / `Ctrl+Shift+B` | Go to the playing artist / album |
 | `Ctrl+,` | Settings |
@@ -174,7 +174,7 @@ For **Max** (24-bit), use **Log in with Max**, then choose *Settings, Playback, 
 
 ## TidaLuna plugins
 
-Tidalfast runs plugins and themes made for [TidaLuna](https://github.com/Inrixia/TidaLuna), without a browser. It is **off by default**: turn it on in *Settings, Plugins (TidaLuna)*. From there you can browse the plugin stores, pick from a catalogue of 52 themes, install a plugin or theme from a URL, and import your Luna settings.
+Tidalfast runs plugins and themes made for [TidaLuna](https://github.com/Inrixia/TidaLuna), without a browser. It is **off by default**: turn it on in *Settings, Plugins (TidaLuna)*. From there you can browse the plugin stores, pick from a catalogue of 51 themes, install a plugin or theme from a URL, and import your Luna settings.
 
 - Plugins install over HTTPS only, and the Plugins page shows what each one has done (network, files, programs).
 - A plugin that opens a window of its own, like miniplayer or lyrics-everywhere, opens it as a real window.
