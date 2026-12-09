@@ -1221,7 +1221,7 @@ impl GcCap {
     pub(super) fn new(limit: usize) -> Self {
         Self {
             raw: Rc::new(Cell::new(0)),
-            cap: limit - limit / 8,
+            cap: limit - limit / 4,
         }
     }
 
@@ -5569,6 +5569,7 @@ impl Engine {
             }
             Msg::PermissionAnswer { id, choice } => {
                 let mut i = self.inner.borrow_mut();
+                let mut clear_plugin = None;
                 if let Some(answer) = i.permits.answer(id, choice) {
                     let mut added = false;
                     if answer.always
@@ -5610,6 +5611,14 @@ impl Engine {
                     if answer.allowed && answer.access == super::Access::SaveAudio {
                         i.used(&answer.plugin, Permission::SaveAudio);
                     }
+                    if answer.allowed
+                        && matches!(
+                            answer.access,
+                            super::Access::SaveAudio | super::Access::OpenApi
+                        )
+                    {
+                        clear_plugin = Some(answer.plugin);
+                    }
                     for op in answer.ops {
                         if op == super::permits::NO_OP {
                             continue;
@@ -5622,6 +5631,10 @@ impl Engine {
                     }
                 }
                 i.dirty = true;
+                drop(i);
+                if let Some(plugin) = clear_plugin {
+                    self.host_call("clear_tidal_fetches", json!({ "plugin": plugin }));
+                }
             }
             Msg::RevokePermission { plugin, access } => {
                 let mut i = self.inner.borrow_mut();
@@ -6542,6 +6555,28 @@ fn setup_with(
         FS_INNER.with(|f| *f.borrow_mut() = Some(Rc::downgrade(&inner)));
         g.set("__fs_bytes", Function::new(ctx.clone(), fs_bytes_js)?)?;
         {
+            let limit = inner.borrow().cfg.memory_limit;
+            g.set(
+                "__gc_maybe",
+                Function::new(ctx.clone(), move |c: Ctx<'_>| {
+                    if limit == 0 {
+                        return;
+                    }
+                    // SAFETY: `c` is the active context on the runtime thread; we only
+                    // read memory stats and trigger GC at a safe JS->Rust call boundary.
+                    let rt = unsafe { rquickjs::qjs::JS_GetRuntime(c.as_raw().as_ptr()) };
+                    let mut usage = std::mem::MaybeUninit::<rquickjs::qjs::JSMemoryUsage>::zeroed();
+                    let used = unsafe {
+                        rquickjs::qjs::JS_ComputeMemoryUsage(rt, usage.as_mut_ptr());
+                        usage.assume_init().malloc_size as usize
+                    };
+                    if used >= limit / 2 {
+                        unsafe { rquickjs::qjs::JS_RunGC(rt) };
+                    }
+                })?,
+            )?;
+        }
+        {
             let host = inner.borrow().host.clone();
             let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 REPAINTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6637,7 +6672,7 @@ const ENTRY_POINTS: &[&str] = &[
 
 /// Removes the natives and entry points from the global object once the
 /// shims hold them.
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__gc_maybe", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork"]) delete globalThis[k];"#;
 
 fn run(
     cfg: LunaConfig,

@@ -186,11 +186,12 @@ counts once, and the notification reports only the rows actually added.
     offer **Remove from queue** too). A queued song leaves *Playing next*;
     other copies of it stay. A *Next up* row leaves the list at once and the
     song is left out of the playlist or album for as long as it plays (also in
-    Repeat all rounds); it is back when the playlist or album is started
-    again. A lagging answer from the engine that still lists the row does not
-    bring it back. The playing song and the History rows have a **...** menu
-    instead. This works on this computer's queue only; another device's queue
-    is not rewritten.
+    Repeat all rounds, including wrapped *Next up* rows from the prepared next
+    round under Shuffle + Repeat all, `Queue::skip_context`); it is back when
+    the playlist or album is started again. A lagging answer from the engine
+    that still lists the row does not bring it back. The playing song and the
+    History rows have a **...** menu instead. This works on this computer's
+    queue only; another device's queue is not rewritten.
 
 12. **A plugin can take any row out of the queue, as in TIDAL.** A Luna plugin
     (No Remix removes the remixes of a playlist) that removes a row with
@@ -205,7 +206,9 @@ counts once, and the notification reports only the rows actually added.
     leave what they name out of what they play; so does Tidalfast. A song
     is passed over when its turn comes if its track id is blocked or any
     artist on it, main or featured, is: in the playing context (every
-    Repeat all round too), in *Playing next*, and in autoplay and radio.
+    Repeat all round too, and when stepping backward with Previous, including
+    Repeat all wrap-around and stepping back from a queued song,
+    `Queue::previous()`), in *Playing next*, and in autoplay and radio.
     The rows stay in album and playlist pages and in Liked Songs; only the
     queue panel's *Playing next* and *Next up* leave them out, since they
     will not play. A song started by name (a double-click, or the song a

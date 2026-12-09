@@ -226,6 +226,11 @@ const STORE_INDEX: &[(&str, &str, &str)] = &[
         "@visiuun/optimizer",
     ),
     (
+        "visiuun/tidaluna-plugins",
+        "visiuun.immersive-bloom.mjs",
+        "@visiuun/immersive-bloom",
+    ),
+    (
         "Solomag/lunatic-ui",
         "solomag.lunatic-ui.mjs",
         "@solomag/lunatic-ui",
@@ -322,10 +327,29 @@ fn labels_are_keyed_by_store_and_package_name() {
             "@visiuun/optimizer"
         ]
     );
+    // 3d-cover's Base model and its fade and spinner work, and
+    // immersive-bloom works end-to-end (CMAF DASH synthesis, AudioDecoder
+    // Worker, popover canvas edge glow), so neither carries a label.
+    // @jxnxsdev/total-play-time targets ._moreContainer_f6162c8 (removed in
+    // TIDAL 2.46+), matching TIDAL Desktop, so it also carries no label.
     assert!(
         compat_note(
             &store_url("visiuun/tidaluna-plugins", "visiuun.3d-cover.mjs"),
             Some("@visiuun/3d-cover")
+        )
+        .is_none()
+    );
+    assert!(
+        compat_note(
+            &store_url("visiuun/tidaluna-plugins", "visiuun.immersive-bloom.mjs"),
+            Some("@visiuun/immersive-bloom")
+        )
+        .is_none()
+    );
+    assert!(
+        compat_note(
+            &store_url("jxnxsdev/luna-plugins", "jxnxsdev.total-play-time.mjs"),
+            Some("@jxnxsdev/total-play-time")
         )
         .is_none()
     );

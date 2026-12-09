@@ -50,6 +50,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
                 Action::ToggleQueuePanel,
             );
         }
+        key(Modifiers::COMMAND, Key::S, Action::ToggleShuffle);
         key(Modifiers::COMMAND, Key::F, Action::FocusSearch);
         key(Modifiers::COMMAND, Key::B, Action::ToggleSidebar);
         key(Modifiers::COMMAND, Key::Comma, Action::Open(Page::Settings));
@@ -198,7 +199,10 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
             keys("B"),
             gettext(locale, "Add or remove the playing track from My Collection"),
         ),
-        (keys("S"), gettext(locale, "Toggle shuffle")),
+        (
+            keys(platform_shortcut("Ctrl+S  /  S", "Cmd+S  /  S")),
+            gettext(locale, "Toggle shuffle"),
+        ),
         (keys("R"), gettext(locale, "Cycle repeat")),
         (keys("Q"), gettext(locale, "Show the queue")),
         (keys("L"), gettext(locale, "Show the lyrics")),
@@ -668,6 +672,68 @@ mod tests {
             format!("{:?}", [Action::ToggleSidebar]),
             "the sidebar shortcut still toggles the sidebar"
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn command_s_toggles_shuffle_and_appears_in_shortcuts() {
+        let root = std::env::temp_dir().join(format!(
+            "tidalfast-shuffle-shortcut-test-{}",
+            std::process::id()
+        ));
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        crate::demo::populate(&mut app);
+
+        let command = if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: command,
+            }],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |_ui| handle(&mut app, &ctx));
+        output.textures_delta.clear();
+        assert!(
+            matches!(app.actions.as_slice(), [Action::ToggleShuffle]),
+            "Ctrl/Cmd+S must toggle shuffle, got {:?}",
+            app.actions
+        );
+
+        let expected = platform_shortcut("Ctrl+S", "Cmd+S");
+        let entry = shortcuts(Locale::English)
+            .into_iter()
+            .find(|(_, desc)| desc == "Toggle shuffle")
+            .expect("Toggle shuffle entry in shortcuts");
+        assert!(
+            entry.0.contains(expected),
+            "shortcuts dialog must list {expected}, got {:?}",
+            entry.0
+        );
+
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);
     }

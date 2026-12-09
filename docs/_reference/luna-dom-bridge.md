@@ -478,11 +478,13 @@ included), drawn as thirteen see-through copies of the glyphs spread over a
 Gaussian of that deviation (radiant-lyrics' lines away from the sung one);
 `filter: brightness(<1)` dims the box and what it holds. Other filters are
 not drawn.
-`background-clip: text` paints a box's `linear-gradient()` layers (each
+`background-clip: text` (and `-webkit-background-clip: text`) paints a box's `linear-gradient()` layers (each
 with its own `background-size` and `background-position`, no repeat)
 through its words only, in narrow upright strips, under the words' own
 colour, which hides them unless it is `transparent`: radiant-lyrics' sung
-word, wiped by a gradient an animation widens.
+word, wiped by a gradient an animation widens. `-webkit-text-fill-color` (and `text-fill-color`) is inherited and maps non-resetting colour values onto text `color` in the overlay style (respecting `initial`, `unset`, `revert`, `currentcolor`, and `inherit` resets).
+`Element.checkVisibility(options)` checks connection, ancestor `display: none`, `checkVisibilityCSS`/`visibilityProperty` (`hidden`/`collapse`), and `checkOpacity`/`opacityProperty` (`opacity === 0`).
+`getComputedStyle(el).transformOrigin` resolves keyword, percentage, and length origins into pixel pairs (`"<ox>px <oy>px"`), and SVG serialization forwards cascaded/inline CSS presentation attributes (`fill`, `fill-opacity`, `stroke`, `stroke-width`, `stroke-opacity`, `stroke-dasharray`, `stroke-dashoffset`, `stroke-linecap`, `stroke-linejoin`, `opacity`, resolving `var()` and `currentColor`) onto `<svg>` and child shape elements (`src/luna/js/dom.js`, `src/luna/js/css.js`).
 `mask-image` (and Chromium's `-webkit-mask-image` alias) with one
 `linear-gradient()` running down, up, right or left fades what the box
 paints, its children included, by the gradient's alpha, and nothing of it
@@ -696,10 +698,11 @@ exact `Range` (`selectBetween`). The selected words keep their colour.
 `globalAlpha`, composite modes, dashes, `drawImage` (3 forms),
 `get/put/createImageData`, `toDataURL`/`toBlob` (PNG), `fillText`/
 `strokeText`/`measureText` (interface font outlines, no kerning).
-`webgl2`/`webgl` contexts record a draw list per frame (programs, float
+`webgl2`/`webgl` contexts expose `TEXTURE0..TEXTURE31` (`0x84c0..0x84df`), validate numeric arguments in `enableVertexAttribArray`/`disableVertexAttribArray`/`vertexAttribPointer`/`blendFuncSeparate`/`viewport`/`scissor`/`clearColor`/`_draw`/`drawElements`/`activeTexture`/`texParameteri` (preventing `null`/`NaN` from reaching `glPublish`), and record a draw list per frame (programs, float
 vertex buffers, VAOs, index buffers, uniforms, blend, clear, textures,
 framebuffers); the UI replays it with OpenGL in an egui paint callback
-(`src/ui/luna_canvas.rs`; shaders translated to the context's GLSL).
+(`src/ui/luna_canvas.rs`; GLSL ES 1.00 WebGL 1 shaders translated to desktop GLSL 330 or 140 / ES as appropriate).
+Native `dialogs::show` modals and backdrop paint on `egui::Order::Tooltip` above `plugin_slots::floating` `Order::Foreground` overlays (`z-index > 0` canvases/popovers).
 `texImage2D`/`texSubImage2D`/`texStorage2D` take images, canvases,
 `ImageData` and 8-bit typed arrays (RGBA, RGB, luminance, alpha;
 `UNPACK_FLIP_Y_WEBGL`); pixels are kept on the Rust side by texture key.

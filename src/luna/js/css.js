@@ -2326,7 +2326,7 @@
 	// the playing playlist's name the other names' colour, not the accent).
 	const UNSET_INHERITED = { "font-size": "14px", "font-weight": "500", "line-height": "20px", color: "inherit" };
 	const UNSET_INITIAL = { "background-color": "transparent", "background-image": "none", "border-radius": "0px", "box-shadow": "none" };
-	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "overflow-y", "list-style-type", "scrollbar-width", "border-image", "mask-image", "box-sizing"]);
+	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "background-clip", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "overflow-y", "list-style-type", "scrollbar-width", "border-image", "mask-image", "box-sizing"]);
 	const ANIM_LONG = ["animation-name", "animation-duration", "animation-delay", "animation-iteration-count", "animation-direction", "animation-timing-function", "animation-play-state", "animation-fill-mode"];
 	const seconds = (t) => (/ms$/i.test(t) ? parseFloat(t) / 1000 : parseFloat(t));
 	// A timing function as one word for the lists below: lower case, no spaces
@@ -2444,7 +2444,7 @@
 	// Chromium's initial values (its default font is Times New Roman, 16px),
 	// for `all: initial`; `color` is CanvasText of the element's scheme.
 	const ALL_INITIAL = { display: "inline", "font-family": "Times New Roman", "font-size": "16px", "font-weight": "400", "font-style": "normal", "line-height": "normal", "letter-spacing": "normal", "text-align": "start", "text-transform": "none", "white-space": "normal", cursor: "auto", visibility: "visible" };
-	const INHERITED = new Set(["color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type"]);
+	const INHERITED = new Set(["color", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type"]);
 	const isImage = (v) => /url\(|gradient\(|image-set\(/i.test(v);
 	// The colour in a `background` shorthand without an image (`0 0`,
 	// `red`, `center / cover #111`): transparent when it names none.
@@ -2521,6 +2521,7 @@
 			}
 			st[k] = v;
 		};
+		let textFill;
 		for (const [name, raw] of decls) {
 			if (name.startsWith("--")) continue;
 			const v = fastResolve(raw, vars);
@@ -2534,6 +2535,7 @@
 					const dark = /dark/i.test(String(decls.get("color-scheme") ?? "")) && !/light/i.test(String(decls.get("color-scheme") ?? ""));
 					for (const k in ALL_INITIAL) if (!decls.has(k)) st[k] = ALL_INITIAL[k];
 					if (!decls.has("color")) st.color = dark ? "#ffffff" : "#000000";
+					textFill = null;
 				} else if (w === "inherit") for (const k of STYLE_FIELDS) if (!decls.has(k) && parentStyle?.[k] !== undefined) st[k] = parentStyle[k];
 				continue;
 			}
@@ -2551,7 +2553,9 @@
 				// background-color: var(--tui-main) }` leaves TIDAL's menus
 				// see-through and `border-radius: var(--border-radius)` its
 				// Play and Shuffle square.
-				if (INHERITED.has(name)) {
+				if (name === "-webkit-text-fill-color" || name === "text-fill-color") {
+					if (parentStyle?.["-webkit-text-fill-color"] !== undefined) textFill = parentStyle["-webkit-text-fill-color"];
+				} else if (INHERITED.has(name)) {
 					if (parentStyle?.[name] !== undefined) st[name] = parentStyle[name];
 					else if (!TIDAL_VAR.test(missing) && UNSET_INHERITED[name]) st[name] = UNSET_INHERITED[name];
 				} else if (missing === "--img" && name === "background-image") {
@@ -2570,7 +2574,13 @@
 				continue;
 			}
 			if (name === "background-color" && /^(initial|unset)$/i.test(v.trim())) set(name, "transparent");
-			else if (STYLE_FIELDS.has(name)) set(name, v);
+			else if (name === "background-clip" || name === "-webkit-background-clip") set("background-clip", v.trim().toLowerCase());
+			else if (name === "-webkit-text-fill-color" || name === "text-fill-color") {
+				const t = v.trim();
+				if (/^(initial|unset|revert|revert-layer|currentcolor)$/i.test(t)) textFill = null;
+				else if (/^inherit$/i.test(t)) textFill = parentStyle?.["-webkit-text-fill-color"] ?? null;
+				else if (t) textFill = t;
+			} else if (STYLE_FIELDS.has(name)) set(name, v);
 			else if (name === "background") {
 				if (isImage(v)) set("background-image", v);
 				else if (/^none$/i.test(v.trim())) set("background-image", "none");
@@ -2614,7 +2624,6 @@
 				const [as] = v.trim().split(/\s+/);
 				if (as) set("align-self", as);
 			} else if (name === "text-decoration-line") set("text-decoration", v);
-			else if (name === "background-clip" || name === "-webkit-background-clip") set("background-clip", v.trim().toLowerCase());
 			else if (name === "-webkit-filter") set("filter", v);
 			// Chromium reads `-webkit-mask-image`, `mask`, and `-webkit-mask`
 			// shorthands into `mask-image`.
@@ -2879,6 +2888,11 @@
 			const m = /^(\d*\.?\d+)(%|em)\s*(!important)?$/i.exec(String(st["font-size"]).trim());
 			if (m) st["font-size"] = `${+(parseFloat(m[1]) * (m[2] === "%" ? 0.01 : 1) * fontPx(parentStyle?.["font-size"])).toFixed(4)}px`;
 		}
+		if (textFill === undefined && parentStyle?.["-webkit-text-fill-color"] !== undefined) textFill = parentStyle["-webkit-text-fill-color"];
+		if (typeof textFill === "string" && textFill) {
+			st["-webkit-text-fill-color"] = textFill;
+			st.color = textFill;
+		} else if (textFill === null) st["-webkit-text-fill-color"] = null;
 		return Object.keys(st).length ? st : null;
 	};
 	// An inherited font size in points: TIDAL's 14-point root for none (or
@@ -3118,6 +3132,14 @@
 		}
 		let st = decls ? toStyle(decls, myVars, parentStyle) : null;
 		let inh = st ? { ...(parentStyle ?? {}), ...pickInherited(st) } : parentStyle;
+		if (st?.["-webkit-text-fill-color"] === null) {
+			delete st["-webkit-text-fill-color"];
+			if (inh && "-webkit-text-fill-color" in inh) {
+				inh = { ...inh };
+				delete inh["-webkit-text-fill-color"];
+			}
+			if (!Object.keys(st).length) st = null;
+		}
 		// TIDAL's rules for the element are looked up once, and only for a
 		// property something above it carries: with nothing to inherit or
 		// to hold back, there is nothing to decide.
@@ -3516,7 +3538,7 @@
 	D.computeOverlayStyles = compute;
 	const pickInherited = (st) => {
 		const o = {};
-		for (const k of Object.keys(st)) if (INHERITED.has(k)) o[k] = st[k];
+		for (const k of Object.keys(st)) if (INHERITED.has(k) && st[k] !== null) o[k] = st[k];
 		return o;
 	};
 
@@ -4104,6 +4126,20 @@
 			["z-index", "auto"],
 		])
 			m.set(k, v(x));
+		const resolveOriginPart = (tok, dim, xAxis) => {
+			const s = String(tok ?? "50%").trim().toLowerCase();
+			if (s === "center") return dim * 0.5;
+			if (xAxis && s === "left") return 0;
+			if (xAxis && s === "right") return dim;
+			if (!xAxis && s === "top") return 0;
+			if (!xAxis && s === "bottom") return dim;
+			if (s.endsWith("%")) {
+				const p = parseFloat(s);
+				return Number.isFinite(p) ? (dim * p) / 100 : dim * 0.5;
+			}
+			const n = parseFloat(s);
+			return Number.isFinite(n) ? n : dim * 0.5;
+		};
 		m.set("width", { get value() { return `${box().width}px`; }, important: false });
 		m.set("height", { get value() { return `${box().height}px`; }, important: false });
 		m.set("line-height", v("normal"));
@@ -4115,6 +4151,24 @@
 		// `Number.MAX_SAFE_INTEGER` reads 2147483647), an address quoted.
 		const size = fontSizeOf(el);
 		m.set("font-size", v(`${Math.round(size * 100) / 100}px`));
+		m.set("transform-origin", {
+			get value() {
+				const b = box();
+				const cssW = lengthPx(props.get("width"), size);
+				const cssH = lengthPx(props.get("height"), size);
+				const w = cssW !== null && Number.isFinite(cssW) ? cssW : Number.isFinite(b.width) ? b.width : 0;
+				const h = cssH !== null && Number.isFinite(cssH) ? cssH : Number.isFinite(b.height) ? b.height : 0;
+				const raw = props.get("transform-origin");
+				let parts = raw ? String(raw).trim().split(/\s+/) : [];
+				if (parts.length === 1 && (parts[0].toLowerCase() === "top" || parts[0].toLowerCase() === "bottom")) {
+					parts = ["50%", parts[0]];
+				}
+				const ox = resolveOriginPart(parts[0] ?? "50%", w, true);
+				const oy = resolveOriginPart(parts[1] ?? "50%", h, false);
+				return `${ox}px ${oy}px`;
+			},
+			important: false,
+		});
 		const weight = String(props.get("font-weight") ?? "").trim().toLowerCase();
 		if (weight in WEIGHTS) m.set("font-weight", v(WEIGHTS[weight]));
 		const z = String(props.get("z-index") ?? "").trim();

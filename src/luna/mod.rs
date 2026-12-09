@@ -429,7 +429,7 @@ impl LunaConfig {
             dev_store: Some(DEV_STORE.to_string()),
             watchdog: Duration::from_secs(5),
             wasm_watchdog: Duration::from_secs(30),
-            memory_limit: 256 * 1024 * 1024,
+            memory_limit: 512 * 1024 * 1024,
             wasm_memory_limit: 128 * 1024 * 1024,
             wait_for_dom: Duration::ZERO,
             #[cfg(feature = "demo")]

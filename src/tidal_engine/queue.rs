@@ -86,6 +86,10 @@ pub struct Queue {
     /// The next round of a shuffled repeat-all, made as the last song of
     /// this one plays, so what preloads is what plays.
     next_round: Option<Vec<usize>>,
+    /// Indices into `context` removed from the current pass (via
+    /// [`Self::skip_context`] on a prepared next round), kept out of future
+    /// Repeat all rounds until a new context loads.
+    skipped_indices: HashSet<usize>,
     recent: Recent,
     /// Songs and artists TIDAL's block lists name: never played from the
     /// queue or the context (a song named by hand at a load still is).
@@ -133,6 +137,7 @@ impl Queue {
             avoid: Avoid::default(),
             recent_from: 0,
             next_round: None,
+            skipped_indices: HashSet::new(),
             recent: Recent::default(),
             blocked: BlockedSet::default(),
             partial: false,
@@ -241,6 +246,7 @@ impl Queue {
         self.partial = false;
         self.shuffle = shuffle;
         self.next_round = None;
+        self.skipped_indices.clear();
         if self.context.is_empty() {
             self.order.clear();
             self.pos = None;
@@ -355,6 +361,7 @@ impl Queue {
         }
         self.context = tracks;
         self.next_round = None;
+        self.skipped_indices.clear();
         self.order = self.play_order(Some(at));
         self.pos = Some(if self.shuffle { 0 } else { at });
         self.prepare_round();
@@ -421,14 +428,18 @@ impl Queue {
         self.seen = Dedupe::default();
         if !self.shuffle {
             self.avoid = Avoid::default();
-            self.recent_from = self.context.len();
-            return (0..self.context.len()).collect();
+            let order: Vec<usize> = (0..self.context.len())
+                .filter(|index| Some(*index) == first || !self.skipped_indices.contains(index))
+                .collect();
+            self.recent_from = order.len();
+            return order;
         }
         if let Some(first) = first {
             self.seen.admit(&self.context[first]);
         }
         let mut songs: Vec<usize> = (0..self.context.len())
             .filter(|index| Some(*index) != first)
+            .filter(|index| !self.skipped_indices.contains(index))
             .filter(|index| self.seen.admit(&self.context[*index]))
             .collect();
         // Recent means the last half of the songs at most, so a short
@@ -470,10 +481,15 @@ impl Queue {
         let count = self.order.len();
         let window = NO_REPEAT_WINDOW.min(count / 2);
         let lately: HashSet<usize> = self.order[count - window..].iter().copied().collect();
-        let mut all = self.order.clone();
+        let mut all: Vec<usize> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|index| !self.skipped_indices.contains(index))
+            .collect();
         all.shuffle(&mut self.rng);
-        let mut head = Vec::with_capacity(count);
-        let mut rest = Vec::with_capacity(count);
+        let mut head = Vec::with_capacity(all.len());
+        let mut rest = Vec::with_capacity(all.len());
         for index in all {
             if head.len() < window && !lately.contains(&index) {
                 head.push(index);
@@ -550,16 +566,28 @@ impl Queue {
     }
 
     /// Moves back one song. `None` means there is nothing before it, and
-    /// the playing song starts again instead.
+    /// the playing song starts again instead. Skips blocked tracks and artists.
     pub fn previous(&mut self) -> Option<LocalTrack> {
         let origin = self.origin()?;
+        let len = self.order.len();
+        let wrap = self.repeat == RepeatMode::Context && !self.partial;
         let pos = match (origin, self.pos) {
-            // A queued song goes back to the context song before it.
-            (Origin::Queued, Some(pos)) => pos,
-            (Origin::Queued, None) => return None,
-            (Origin::Context, Some(pos)) if pos > 0 => pos - 1,
-            (Origin::Context, Some(_)) if self.repeat == RepeatMode::Context && !self.partial => {
-                self.order.len().checked_sub(1)?
+            // A queued song goes back to the context song before it,
+            // skipping any that have since been blocked.
+            (Origin::Queued, Some(pos)) if pos < len => {
+                let before = (0..=pos).rev().find(|&at| !self.is_blocked(at));
+                before.or_else(|| {
+                    wrap.then(|| ((pos + 1)..len).rev().find(|&at| !self.is_blocked(at)))
+                        .flatten()
+                })?
+            }
+            (Origin::Queued, _) => return None,
+            (Origin::Context, Some(pos)) if pos < len => {
+                let before = (0..pos).rev().find(|&at| !self.is_blocked(at));
+                before.or_else(|| {
+                    wrap.then(|| (pos..len).rev().find(|&at| !self.is_blocked(at)))
+                        .flatten()
+                })?
             }
             (Origin::Context, _) => return None,
         };
@@ -582,7 +610,7 @@ impl Queue {
         self.pos = match (shuffle, anchor) {
             (_, None) => None,
             (true, Some(_)) => Some(0),
-            (false, Some(anchor)) => Some(anchor),
+            (false, Some(anchor)) => self.order.iter().position(|&index| index == anchor),
         };
         self.next_round = None;
         self.prepare_round();
@@ -617,10 +645,27 @@ impl Queue {
                 seen += 1;
             }
         }
-        if found.is_none()
-            && self.repeat == RepeatMode::Context
-            && !(self.shuffle && self.next_round.is_some())
-        {
+        if found.is_none() && self.repeat == RepeatMode::Context {
+            if self.shuffle
+                && let Some(round) = &mut self.next_round
+            {
+                let mut round_found = None;
+                for (at, &index) in round.iter().enumerate() {
+                    if self.context[index].uri == uri {
+                        if seen == occurrence {
+                            round_found = Some(at);
+                            break;
+                        }
+                        seen += 1;
+                    }
+                }
+                if let Some(at) = round_found {
+                    let removed = round.remove(at);
+                    self.skipped_indices.insert(removed);
+                    return true;
+                }
+                return false;
+            }
             for at in 0..after.min(self.order.len()) {
                 if self.context[self.order[at]].uri == uri {
                     if seen == occurrence {
@@ -724,6 +769,7 @@ impl Queue {
         self.autoplay = true;
         self.partial = false;
         self.next_round = None;
+        self.skipped_indices.clear();
         true
     }
 
@@ -1752,6 +1798,138 @@ mod tests {
         assert_eq!(uri(queue.advance(true)), "tidal:track:3");
         assert_eq!(uri(queue.advance(true)), "tidal:track:4");
         assert_eq!(uri(queue.advance(true)), "tidal:track:1");
+    }
+
+    /// Under Shuffle + Repeat All at the end of a round, removing a wrapped
+    /// row from Next up removes it from the prepared next round so it does
+    /// not play in the upcoming pass or later rounds.
+    #[test]
+    fn skipping_a_wrapped_row_under_shuffle_repeat_all_removes_it_from_next_round() {
+        let mut queue = Queue::seeded(1);
+        queue.load(
+            Some("tidal:playlist:p".into()),
+            album(4),
+            Start::Beginning,
+            true,
+        );
+        queue.set_repeat(RepeatMode::Context);
+        for _ in 0..3 {
+            queue.advance(true);
+        }
+        let before_prev = queue.order[queue.pos.unwrap() - 1];
+        let wrapped: Vec<String> = queue.view(10).next_up.into_iter().map(|t| t.uri).collect();
+        assert_eq!(wrapped.len(), 4);
+        let removed = wrapped[1].clone();
+        assert!(queue.skip_context(&removed, 0));
+        assert!(!queue.skip_context(&removed, 0), "already removed");
+        let after: Vec<String> = queue.view(10).next_up.into_iter().map(|t| t.uri).collect();
+        assert_eq!(after.len(), 3);
+        assert!(!after.contains(&removed));
+        // Previous in the current round stays intact even after removing from next_round.
+        let prev = queue.previous().unwrap();
+        assert_eq!(prev.uri, queue.context[before_prev].uri);
+        assert_eq!(
+            uri(queue.advance(true)),
+            queue.context[*queue.order.last().unwrap()].uri
+        );
+        // Advancing through the full next round and into a third round never plays it.
+        for _ in 0..8 {
+            assert_ne!(uri(queue.advance(true)), removed);
+        }
+    }
+
+    #[test]
+    fn toggling_shuffle_does_not_reintroduce_skipped_wrapped_track() {
+        let mut queue = Queue::seeded(1);
+        queue.load(
+            Some("tidal:playlist:p".into()),
+            album(4),
+            Start::Beginning,
+            true,
+        );
+        queue.set_repeat(RepeatMode::Context);
+        for _ in 0..3 {
+            queue.advance(true);
+        }
+        // Pick a wrapped track in next_round that is NOT the currently playing song.
+        let current = queue.current().unwrap().uri.clone();
+        let removed = queue
+            .view(10)
+            .next_up
+            .into_iter()
+            .map(|t| t.uri)
+            .find(|u| u != &current)
+            .unwrap();
+        assert!(queue.skip_context(&removed, 0));
+
+        // Toggling shuffle off and back on within the same context must not bring it back.
+        queue.set_shuffle(false);
+        assert!(
+            !queue.view(10).next_up.iter().any(|t| t.uri == removed),
+            "unshuffled order must keep {removed} excluded"
+        );
+        queue.set_shuffle(true);
+        for _ in 0..8 {
+            assert_ne!(uri(queue.advance(true)), removed);
+        }
+    }
+
+    /// Previous skips blocked tracks and artists in non-repeat, Repeat all
+    /// wrap-around, and queued-track transitions, and stops cleanly when all
+    /// tracks are blocked.
+    #[test]
+    fn previous_skips_blocked_tracks_and_artists() {
+        // Non-repeat: skips blocked track and blocked artist backward.
+        let mut queue = Queue::seeded(1);
+        queue.load(
+            Some("tidal:album:1".into()),
+            vec![by(1, &["a"]), by(2, &["x"]), by(3, &["b"]), by(4, &["a"])],
+            Start::Uri("tidal:track:4".into()),
+            false,
+        );
+        queue.set_blocked(blocking(&["3"], &["x"]));
+        assert_eq!(queue.previous().unwrap().uri, "tidal:track:1");
+        assert_eq!(queue.previous(), None);
+
+        // Non-repeat when all earlier tracks are blocked returns None.
+        let mut queue = Queue::seeded(1);
+        queue.load(
+            Some("tidal:album:1".into()),
+            vec![by(1, &["x"]), by(2, &["a"])],
+            Start::Uri("tidal:track:2".into()),
+            false,
+        );
+        queue.set_blocked(blocking(&[], &["x"]));
+        assert_eq!(queue.previous(), None);
+
+        // Repeat all wrap-around skips blocked tail tracks.
+        let mut queue = Queue::seeded(1);
+        queue.load(
+            Some("tidal:album:1".into()),
+            vec![by(1, &["a"]), by(2, &["b"]), by(3, &["x"]), by(4, &["c"])],
+            Start::Beginning,
+            false,
+        );
+        queue.set_repeat(RepeatMode::Context);
+        queue.set_blocked(blocking(&["4"], &["x"]));
+        assert_eq!(queue.previous().unwrap().uri, "tidal:track:2");
+
+        // All-blocked queue under Repeat all terminates and returns None.
+        queue.set_blocked(blocking(&["1", "2", "4"], &["x"]));
+        assert_eq!(queue.previous(), None);
+
+        // From a queued song, skips blocked context track before it.
+        let mut queue = Queue::seeded(1);
+        queue.load(
+            Some("tidal:album:1".into()),
+            vec![by(1, &["a"]), by(2, &["x"])],
+            Start::Uri("tidal:track:2".into()),
+            false,
+        );
+        queue.add(by(9, &["c"]));
+        assert_eq!(uri(queue.advance(false)), "tidal:track:9");
+        queue.set_blocked(blocking(&[], &["x"]));
+        assert_eq!(queue.previous().unwrap().uri, "tidal:track:1");
     }
 
     /// 2,000 songs: a shuffle of the first 1,000 and 20 pages of 50.

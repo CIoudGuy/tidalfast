@@ -71,13 +71,28 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.dialog.is_some(),
         crate::motion::tidal::BACKDROP,
     );
+    let backdrop_id = egui::Id::new("dialog-backdrop");
+    let backdrop_foreground_id = egui::Id::new("dialog-backdrop-foreground");
+    let uses_foreground = if let Some(dialog) = &app.dialog {
+        let fg = matches!(dialog, Dialog::Upload(_));
+        ctx.data_mut(|d| d.insert_temp(backdrop_foreground_id, fg));
+        fg
+    } else {
+        ctx.data(|d| d.get_temp::<bool>(backdrop_foreground_id))
+            .unwrap_or(false)
+    };
+    let modal_order = if uses_foreground {
+        egui::Order::Foreground
+    } else {
+        egui::Order::Tooltip
+    };
+    let backdrop_layer = egui::LayerId::new(modal_order, backdrop_id);
     if dim > 0.0 {
-        let area = egui::Area::new(egui::Id::new("dialog-backdrop"))
-            .order(egui::Order::Middle)
+        let area = egui::Area::new(backdrop_id)
+            .order(modal_order)
             .fixed_pos(ctx.content_rect().min)
             .fade_in(false)
             .interactable(false);
-        ctx.move_to_top(area.layer());
         area.show(ctx, |ui| {
             let alpha = if palette.dark { 204.0 } else { 80.0 };
             ui.painter().rect_filled(
@@ -89,6 +104,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     let guard_id = egui::Id::new("dialog-open-guard");
     let Some(dialog) = app.dialog.clone() else {
+        if dim > 0.0 && uses_foreground && !egui::Popup::is_any_open(ctx) {
+            ctx.move_to_top(backdrop_layer);
+        }
         ctx.data_mut(|d| d.remove::<DialogOpenGuard>(guard_id));
         return;
     };
@@ -120,7 +138,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         egui::Id::new("dialog-open"),
         crate::motion::tidal::DIALOG,
     );
-    let area = egui::Modal::default_area(egui::Id::new("dialog")).fade_in(false);
+    let area = egui::Modal::default_area(egui::Id::new("dialog"))
+        .order(modal_order)
+        .fade_in(false);
     let scale = egui::lerp(crate::motion::tidal::DIALOG_SCALE..=1.0, shown);
     let centre = ctx.content_rect().center().to_vec2();
     ctx.set_transform_layer(
@@ -433,6 +453,73 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             );
         });
     app.palette = saved_palette;
+    let dialog_layer = response.response.layer_id;
+    if uses_foreground {
+        let open_popups: Vec<egui::LayerId> = if egui::Popup::is_any_open(ctx) {
+            ctx.memory(|mem| {
+                mem.layer_ids()
+                    .filter(|layer| {
+                        layer.order == egui::Order::Foreground
+                            && egui::Popup::is_id_open(ctx, layer.id)
+                    })
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+        let (top_new_foreign, backdrop_before_dialog) = ctx.memory(|mem| {
+            let mut backdrop_pos = None;
+            let mut dialog_pos = None;
+            let mut top_new = None;
+            for (idx, layer) in mem.layer_ids().enumerate() {
+                if layer == backdrop_layer {
+                    backdrop_pos = Some(idx);
+                } else if layer == dialog_layer {
+                    dialog_pos = Some(idx);
+                } else if layer.order == egui::Order::Foreground
+                    && !open_popups.contains(&layer)
+                    && !mem.areas().visible_last_frame(&layer)
+                {
+                    top_new = Some(layer);
+                }
+            }
+            let ordered = match (backdrop_pos, dialog_pos) {
+                (Some(b), Some(d)) => b < d,
+                _ => true,
+            };
+            (top_new, ordered)
+        });
+        if let Some(parent) = top_new_foreign {
+            if dim > 0.0 {
+                ctx.set_sublayer(parent, backdrop_layer);
+                if !backdrop_before_dialog {
+                    ctx.move_to_top(dialog_layer);
+                }
+            }
+            ctx.set_sublayer(parent, dialog_layer);
+            for popup_layer in open_popups {
+                ctx.move_to_top(popup_layer);
+                ctx.set_sublayer(parent, popup_layer);
+            }
+        } else if open_popups.is_empty() {
+            if dim > 0.0 {
+                ctx.move_to_top(backdrop_layer);
+                ctx.set_sublayer(backdrop_layer, dialog_layer);
+            } else {
+                ctx.move_to_top(dialog_layer);
+            }
+        } else {
+            if dim > 0.0 {
+                ctx.move_to_top(backdrop_layer);
+            }
+            ctx.move_to_top(dialog_layer);
+            for popup_layer in open_popups {
+                ctx.move_to_top(popup_layer);
+            }
+        }
+    } else if dim > 0.0 {
+        ctx.set_sublayer(backdrop_layer, dialog_layer);
+    }
     app.dialog_rect = Some(response.response.rect);
     super::plugin_dom::dialog_modal(response.response.rect);
     if response.should_close() && !popup_open {
@@ -1935,8 +2022,15 @@ fn shortcuts_card(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(24.0);
     let rows = super::keys::shortcuts(locale);
     let per_column = rows.len().div_ceil(2);
+    let scroll_room = shortcuts_scroll_room(ui.ctx().content_rect().height(), per_column);
+    let scrollbar_gutter = if scroll_room.is_some() {
+        let scroll = &ui.spacing().scroll;
+        (scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin).max(16.0)
+    } else {
+        0.0
+    };
     let gap = 30.0;
-    let column = ((ui.available_width() - gap) / 2.0).max(120.0);
+    let column = ((ui.available_width() - scrollbar_gutter - gap) / 2.0).max(120.0);
     let body = |ui: &mut egui::Ui| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -1981,7 +2075,7 @@ fn shortcuts_card(app: &mut App, ui: &mut egui::Ui) {
     };
     // Taller than a small window: snap the scroll height to whole 55-point
     // rows so keycaps are never sliced in half at the bottom edge.
-    match shortcuts_scroll_room(ui.ctx().content_rect().height(), per_column) {
+    match scroll_room {
         None => body(ui),
         Some(room) => {
             crate::autoscroll::show(

@@ -593,6 +593,18 @@ fn tidal_shelves(app: &mut App, ui: &mut egui::Ui) {
             }
             continue;
         }
+        if shelf.layout == ShelfLayout::Compact {
+            let more = ui
+                .scope(|ui| {
+                    skeleton::fade_in(ui, &id);
+                    compact_shelf(app, ui, &id, shelf)
+                })
+                .inner;
+            if more && let Some(path) = &shelf.more {
+                super::explore::open(app, path, &shelf.title);
+            }
+            continue;
+        }
         let view_all = gettext(app.locale, "View all");
         super::plugin_dom::shelf_module(&shelf.module_id);
         let more = ui
@@ -818,7 +830,7 @@ pub(super) fn tidal_card_marked<'a>(
     {
         app.actions.push(Action::Open(page));
     }
-    widgets::context_drag_source(ui, &card.response, uri, title, image);
+    shelf_item_drag_source(ui, app, &card.response, item, uri, title, image);
     let show_menu = |ui: &mut egui::Ui, app: &mut App| match item {
         ShelfItem::Album(album) => widgets::album_menu(ui, app, album),
         ShelfItem::Playlist(playlist) => widgets::playlist_menu(ui, app, playlist),
@@ -827,7 +839,9 @@ pub(super) fn tidal_card_marked<'a>(
         }
         ShelfItem::Mix(mix) => widgets::mix_menu(ui, app, mix),
         ShelfItem::Artist(artist) => widgets::artist_menu(ui, app, artist),
-        ShelfItem::Video(_) => {}
+        ShelfItem::Video(video) => {
+            super::videos::menu(ui, app, video, std::slice::from_ref(video));
+        }
     };
     if let Some(more) = &card.more {
         widgets::menu_popup(more)
@@ -841,7 +855,342 @@ pub(super) fn tidal_card_marked<'a>(
         .show(|ui| show_menu(ui, app));
 }
 
+fn shelf_item_drag_source(
+    ui: &egui::Ui,
+    app: &mut App,
+    response: &egui::Response,
+    item: &ShelfItem,
+    uri: &str,
+    title: &str,
+    image: Option<&str>,
+) {
+    match item {
+        ShelfItem::Track(track) => {
+            if ui.is_enabled() && response.drag_started_by(egui::PointerButton::Primary) {
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    crate::model::DragTrack {
+                        title: track.name.clone(),
+                        image: image.map(str::to_string),
+                        items: vec![PlayableItem::Track(track.clone())],
+                        from: None,
+                        source_playlist: None,
+                    },
+                );
+            }
+        }
+        ShelfItem::Video(video) => {
+            if ui.is_enabled() && response.drag_started_by(egui::PointerButton::Primary) {
+                app.actions.push(Action::CacheVideos(vec![video.clone()]));
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    crate::model::DragTrack {
+                        title: video.name.clone(),
+                        image: pick_image(&video.images, 160).map(str::to_string),
+                        items: vec![PlayableItem::Track(video.as_track())],
+                        from: None,
+                        source_playlist: None,
+                    },
+                );
+            }
+        }
+        _ => widgets::context_drag_source(ui, response, uri, title, image),
+    }
+}
+
+const COMPACT_COVER: f32 = 56.0;
+const COMPACT_ROW_GAP: f32 = 16.0;
+const COMPACT_ROW_PITCH: f32 = COMPACT_COVER + COMPACT_ROW_GAP;
+const COMPACT_COLUMNS: usize = 3;
+const COMPACT_COLUMN_MIN: f32 = 200.0;
+const COMPACT_COL_GAP: f32 = 32.0;
+const COMPACT_ROWS: usize = 3;
+
+fn compact_columns(width: f32) -> usize {
+    (((width + COMPACT_COL_GAP) / (COMPACT_COLUMN_MIN + COMPACT_COL_GAP)).floor() as usize)
+        .clamp(1, COMPACT_COLUMNS)
+}
+
+fn compact_shelf(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    id: &str,
+    shelf: &crate::api::models::Shelf,
+) -> bool {
+    let palette = app.palette;
+    let view_all = gettext(app.locale, "View all");
+    let more_label = shelf.more.as_ref().map(|_| view_all.as_ref());
+    super::plugin_dom::shelf_module(&shelf.module_id);
+    let more = widgets::section_header_link(ui, &palette, &shelf.title, more_label);
+    ui.add_space(16.0);
+    let width = ui.available_width();
+    let columns = compact_columns(width);
+    let col_w = ((width - COMPACT_COL_GAP * (columns - 1) as f32) / columns as f32).max(1.0);
+    let shown = shelf.items.len().min(columns * COMPACT_ROWS);
+    let rows = shown.div_ceil(columns).clamp(1, COMPACT_ROWS);
+    let total_h = rows as f32 * COMPACT_COVER + (rows.saturating_sub(1)) as f32 * COMPACT_ROW_GAP;
+    let (area, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
+    for (position, item) in shelf.items.iter().take(shown).enumerate() {
+        let col = position / rows;
+        let row = position % rows;
+        let rect = Rect::from_min_size(
+            pos2(
+                area.left() + col as f32 * (col_w + COMPACT_COL_GAP),
+                area.top() + row as f32 * COMPACT_ROW_PITCH,
+            ),
+            vec2(col_w, COMPACT_COVER),
+        );
+        let mark = shelf.marks.get(position).copied().unwrap_or_default();
+        compact_item(app, ui, (id, position), rect, item, mark);
+    }
+    ui.add_space(40.0);
+    more
+}
+
+fn compact_item<'a>(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    id: (&str, usize),
+    rect: Rect,
+    item: &'a ShelfItem,
+    mark: crate::api::models::CardMark,
+) {
+    let palette = app.palette;
+    let cover_art = app.art_px(COMPACT_COVER);
+    let names = |artists: &'a [crate::api::models::ArtistRef]| -> std::borrow::Cow<'a, str> {
+        match artists {
+            [only] => std::borrow::Cow::Borrowed(only.name.as_str()),
+            _ => crate::api::models::join_names(artists.iter().map(|a| a.name.as_str())).into(),
+        }
+    };
+    let (uri, title, subtitle, image, circular): (&str, &str, std::borrow::Cow<'_, str>, _, _) =
+        match item {
+            ShelfItem::Album(album) => (
+                &album.uri,
+                &album.name,
+                names(&album.artists),
+                pick_image(&album.images, cover_art),
+                false,
+            ),
+            ShelfItem::Playlist(playlist) => (
+                &playlist.uri,
+                &playlist.name,
+                app.creator_subtitle(playlist).into(),
+                pick_image(&playlist.images, cover_art),
+                false,
+            ),
+            ShelfItem::Mix(mix) => (
+                &mix.uri,
+                &mix.name,
+                mix.subtitle.as_deref().unwrap_or_default().into(),
+                pick_image(&mix.images, cover_art),
+                false,
+            ),
+            ShelfItem::Artist(artist) => (
+                &artist.uri,
+                &artist.name,
+                "".into(),
+                pick_image(&artist.images, cover_art),
+                true,
+            ),
+            ShelfItem::Track(track) => (
+                &track.uri,
+                &track.name,
+                names(&track.artists),
+                track
+                    .album
+                    .as_ref()
+                    .and_then(|album| pick_image(&album.images, cover_art)),
+                false,
+            ),
+            ShelfItem::Video(video) => (
+                &video.uri(),
+                &video.name,
+                names(&video.artists),
+                pick_image(&video.images, cover_art),
+                false,
+            ),
+        };
+    let mark = match item {
+        ShelfItem::Album(album) => mark.with_album(album),
+        ShelfItem::Track(track) => crate::api::models::CardMark {
+            explicit: mark.explicit || track.explicit,
+            ..mark
+        },
+        _ => mark,
+    };
+    let cover = Rect::from_min_size(rect.min, Vec2::splat(COMPACT_COVER));
+    let menu_rect = Rect::from_center_size(
+        pos2(rect.right() - 16.0, rect.center().y),
+        Vec2::splat(32.0),
+    );
+    let response = ui
+        .interact(
+            rect,
+            ui.id().with(("home-compact", id)),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let menu = ui
+        .interact(
+            menu_rect,
+            ui.id().with(("home-compact-menu", id)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered() || menu.hovered();
+    let context_here = app.playing_context_is(uri);
+    let current = context_here || app.current_track_uri().as_deref() == Some(uri);
+    let playing_here = context_here && app.believed_playing();
+    if ui.is_rect_visible(rect) {
+        widgets::paint_cover(
+            ui,
+            &palette,
+            image,
+            cover,
+            if circular { COMPACT_COVER / 2.0 } else { 2.0 },
+            if circular { Icon::User } else { Icon::Music },
+            Some(app.backend.art()),
+        );
+        if hovered {
+            let corner = CornerRadius::same(if circular { 28 } else { 2 });
+            ui.painter()
+                .rect_filled(cover, corner, egui::Color32::from_black_alpha(140));
+            let icon = if playing_here {
+                Icon::PauseFilled
+            } else {
+                Icon::PlayFilled
+            };
+            icon.image(egui::Color32::WHITE, 18.0).paint_at(
+                ui,
+                Rect::from_center_size(cover.center(), Vec2::splat(18.0)),
+            );
+        }
+        let left = cover.right() + 12.0;
+        let room = (menu_rect.left() - 8.0 - left).max(1.0);
+        let badges = widgets::mark_icons(mark);
+        let badges_w = widgets::card_marks_width(mark);
+        let title_color = if current {
+            palette.accent
+        } else {
+            palette.text
+        };
+        let title_galley = crate::bidi::layout(
+            ui.painter(),
+            title,
+            theme::semibold(14.0),
+            title_color,
+            (room - badges_w).max(1.0),
+            1,
+            Some('\u{2026}'),
+        );
+        let title_y = if subtitle.is_empty() {
+            rect.center().y - title_galley.size().y / 2.0
+        } else {
+            rect.center().y - 10.0 - title_galley.size().y / 2.0
+        };
+        let title_rect = Rect::from_min_size(pos2(left, title_y), title_galley.size());
+        ui.painter()
+            .galley(title_rect.min, title_galley, title_color);
+        let mut after = title_rect;
+        if mark.explicit {
+            let badge = Rect::from_min_size(
+                pos2(after.right() + 8.0, after.center().y - 8.0),
+                Vec2::splat(16.0),
+            );
+            widgets::paint_explicit(ui, &palette, badge);
+            after = badge;
+        }
+        widgets::paint_marks(ui, &palette, &badges, after);
+        if !subtitle.is_empty() {
+            let sub_galley = crate::bidi::layout(
+                ui.painter(),
+                &subtitle,
+                theme::regular(14.0),
+                palette.secondary,
+                room,
+                1,
+                Some('\u{2026}'),
+            );
+            ui.painter().galley(
+                pos2(left, rect.center().y + 10.0 - sub_galley.size().y / 2.0),
+                sub_galley,
+                palette.secondary,
+            );
+        }
+        let ellipsis = if menu.hovered() {
+            palette.text
+        } else {
+            palette.text.gamma_multiply(0.35)
+        };
+        Icon::Ellipsis.image(ellipsis, 18.0).paint_at(
+            ui,
+            Rect::from_center_size(menu_rect.center(), Vec2::splat(18.0)),
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    let cover_clicked = response.clicked()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| cover.contains(p));
+    if cover_clicked
+        || (response.clicked() && matches!(item, ShelfItem::Track(_) | ShelfItem::Video(_)))
+    {
+        match item {
+            ShelfItem::Track(track) => app.actions.push(Action::PlayUris {
+                uris: vec![track.uri.clone()],
+                index: 0,
+            }),
+            ShelfItem::Video(video) => {
+                let from = crate::model::PlayingFrom {
+                    name: gettext(app.locale, "Home").into_owned(),
+                    page: Some(Page::Home),
+                };
+                super::videos::play_from(app, video, std::slice::from_ref(video), Some(&from));
+            }
+            _ if context_here => app.actions.push(Action::TogglePlay),
+            _ => app.actions.push(Action::PlayContext {
+                uri: uri.to_string(),
+                offset_uri: None,
+                offset_index: None,
+            }),
+        }
+    } else if response.clicked()
+        && let Some(page) = card_page(item)
+    {
+        app.actions.push(Action::Open(page));
+    }
+    shelf_item_drag_source(ui, app, &response, item, uri, title, image);
+    let show_menu = |ui: &mut egui::Ui, app: &mut App| match item {
+        ShelfItem::Album(album) => widgets::album_menu(ui, app, album),
+        ShelfItem::Playlist(playlist) => widgets::playlist_menu(ui, app, playlist),
+        ShelfItem::Track(track) => {
+            widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
+        }
+        ShelfItem::Mix(mix) => widgets::mix_menu(ui, app, mix),
+        ShelfItem::Artist(artist) => widgets::artist_menu(ui, app, artist),
+        ShelfItem::Video(video) => {
+            super::videos::menu(ui, app, video, std::slice::from_ref(video));
+        }
+    };
+    widgets::menu_popup(&menu)
+        .id(widgets::menu_id(ui, "home-compact-more", uri))
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| show_menu(ui, app));
+    egui::Popup::context_menu(&response)
+        .id(widgets::menu_id(ui, "home-compact-ctx", uri))
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| show_menu(ui, app));
+}
+
 fn recently_played(app: &mut App, ui: &mut egui::Ui) {
+    if let Loadable::Loaded(shelves) = &app.home.shelves
+        && shelves
+            .iter()
+            .any(|s| s.module_id == "CONTINUE_LISTEN_TO" && !s.items.is_empty())
+    {
+        return;
+    }
     let palette = app.palette;
     let history = match app.home.recently_played.clone() {
         Loadable::Loaded(history) => history,
@@ -869,84 +1218,22 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
         }
     };
     let mut seen = std::collections::HashSet::new();
-    let tracks: Vec<_> = history
+    let items: Vec<ShelfItem> = history
         .iter()
         .filter(|entry| entry.track.id.as_deref().is_some_and(|id| seen.insert(id)))
-        .take(16)
+        .take(COMPACT_COLUMNS * COMPACT_ROWS)
+        .map(|entry| ShelfItem::Track(entry.track.clone()))
         .collect();
-    if tracks.is_empty() {
+    if items.is_empty() {
         return;
     }
-    widgets::shelf(
-        ui,
-        &palette,
-        "recent",
-        &gettext(app.locale, "Recently played"),
-        |ui| {
-            for entry in &tracks {
-                let track = &entry.track;
-                let card_art = app.art_px(widgets::CARD_ART);
-                let more_id = widgets::menu_id(ui, "home-recently_played-more", &track.uri);
-                let mut cover = widgets::CardCover::square(false);
-                cover.heart = Some(app.is_saved(&track.uri));
-                cover.more_menu = Some(more_id);
-                let card = widgets::card(
-                    ui,
-                    app,
-                    track.image(card_art),
-                    &track.name,
-                    &track.artist_names(),
-                    cover,
-                );
-                if card.play {
-                    app.actions.push(Action::PlayUris {
-                        uris: vec![track.uri.clone()],
-                        index: 0,
-                    });
-                }
-                if card.heart {
-                    app.actions.push(Action::ToggleSaved(track.uri.clone()));
-                }
-                if card.clicked
-                    && let Some(album) = &track.album
-                    && !album.id.is_empty()
-                {
-                    app.actions
-                        .push(Action::Open(Page::Album(album.id.clone())));
-                }
-                if let Some(more) = &card.more {
-                    widgets::menu_popup(more)
-                        .id(more_id)
-                        .frame(widgets::menu_frame(&palette))
-                        .show(|ui| {
-                            widgets::item_menu(
-                                ui,
-                                app,
-                                &PlayableItem::Track(track.clone()),
-                                None,
-                                None,
-                            );
-                        });
-                }
-                egui::Popup::context_menu(&card.response)
-                    .id(widgets::menu_id(
-                        ui,
-                        "home-recently_played-menu",
-                        &track.uri,
-                    ))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| {
-                        widgets::item_menu(
-                            ui,
-                            app,
-                            &PlayableItem::Track(track.clone()),
-                            None,
-                            None,
-                        );
-                    });
-            }
-        },
-    );
+    let shelf = crate::api::models::Shelf {
+        title: gettext(app.locale, "Recently played").into_owned(),
+        items,
+        layout: ShelfLayout::Compact,
+        ..Default::default()
+    };
+    compact_shelf(app, ui, "recent", &shelf);
 }
 
 fn top_artists(app: &mut App, ui: &mut egui::Ui) {
@@ -1260,5 +1547,14 @@ mod tests {
             .collect();
         assert_eq!(fallback, library);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compact_grid_columns_follow_width() {
+        assert_eq!(compact_columns(1084.8), 3);
+        assert_eq!(compact_columns(680.0), 3);
+        assert_eq!(compact_columns(580.0), 2);
+        assert_eq!(compact_columns(300.0), 1);
+        assert_eq!(compact_columns(10.0), 1);
     }
 }

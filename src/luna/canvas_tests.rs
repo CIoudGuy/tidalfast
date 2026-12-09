@@ -1124,3 +1124,242 @@ Promise.all(urls.map(load)).then(
     assert_eq!(r["sizes"], json!([2048, 4100, 41]), "{r}");
     assert_eq!(r["drawn"], json!([200, 200, 200, 255]), "{r}");
 }
+
+#[test]
+fn webgl_multi_fbo_image_bitmap_closed_after_upload() {
+    use image::ImageEncoder;
+    let files: Files = Arc::default();
+    let mut img = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut img)
+        .write_image(&vec![220u8; 32 * 32], 32, 32, image::ExtendedColorType::L8)
+        .unwrap();
+    files.lock().unwrap().insert("/cover.png".into(), img);
+    let (luna, dir) = start_with(
+        "KawarpLike",
+        r##"
+const canvas = document.createElement("canvas");
+canvas.width = 128;
+canvas.height = 128;
+document.body.appendChild(canvas);
+const gl = canvas.getContext("webgl", { preserveDrawingBuffer: true });
+const vsSrc = `
+  attribute vec2 a_position;
+  attribute vec2 a_texCoord;
+  varying vec2 v_texCoord;
+  void main() {
+    gl_Position = vec4(a_position, 0.0, 1.0);
+    v_texCoord = a_texCoord;
+  }
+`;
+const fsCopy = `
+  precision highp float;
+  uniform sampler2D u_texture;
+  varying vec2 v_texCoord;
+  void main() {
+    gl_FragColor = texture2D(u_texture, v_texCoord);
+  }
+`;
+const mkProg = (vs, fs) => {
+  const s1 = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(s1, vs); gl.compileShader(s1);
+  const s2 = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(s2, fs); gl.compileShader(s2);
+  const p = gl.createProgram(); gl.attachShader(p, s1); gl.attachShader(p, s2); gl.linkProgram(p);
+  return p;
+};
+const p1 = mkProg(vsSrc, fsCopy);
+const p2 = mkProg(vsSrc, fsCopy);
+const posLoc = gl.getAttribLocation(p1, "a_position");
+const uvLoc = gl.getAttribLocation(p1, "a_texCoord");
+const posBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+const uvBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 0,1, 1,0, 1,1]), gl.STATIC_DRAW);
+
+const srcTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, srcTex);
+const fboTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, fboTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 128, 128, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+const fbo = gl.createFramebuffer();
+gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fboTex, 0);
+
+(async () => {
+  try {
+    const resp = await fetch("{base}/cover.png");
+    const blob = await resp.blob();
+    const bm = await createImageBitmap(blob);
+    gl.bindTexture(gl.TEXTURE_2D, srcTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bm);
+    bm.close();
+    // Draw srcTex -> fbo using p1 inside async task (prior frame).
+    gl.useProgram(p1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.enableVertexAttribArray(posLoc); gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf); gl.enableVertexAttribArray(uvLoc); gl.vertexAttribPointer(uvLoc, 2, gl.FLOAT, false, 0, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, 128, 128);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, srcTex);
+    gl.uniform1i(gl.getUniformLocation(p1, "u_texture"), 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    requestAnimationFrame(() => {
+      // Draw fboTex -> screen using p2 without calling activeTexture again.
+      gl.useProgram(p2);
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.enableVertexAttribArray(posLoc); gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf); gl.enableVertexAttribArray(uvLoc); gl.vertexAttribPointer(uvLoc, 2, gl.FLOAT, false, 0, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, 128, 128);
+      gl.bindTexture(gl.TEXTURE_2D, fboTex);
+      gl.uniform1i(gl.getUniformLocation(p2, "u_texture"), 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      R.done = true;
+    });
+  } catch (e) {
+    fail("gl", e);
+    R.done = true;
+  }
+})();
+"##,
+        files,
+    );
+    let r = until(&luna, &dir, 15, |r| r["done"] == json!(true));
+    assert_eq!(r["gl"], Value::Null, "{r}");
+    let o = luna.dom_overlay();
+    let cid = o
+        .injected
+        .iter()
+        .flat_map(|i| i.nodes.iter())
+        .find_map(|n| {
+            n.markup
+                .as_deref()?
+                .strip_prefix("canvas:")?
+                .parse::<u64>()
+                .ok()
+        })
+        .expect("canvas in overlay");
+    let frame = match canvas::frame(cid).expect("gl frame") {
+        Frame::Gl(g) => g,
+        _ => panic!("expected gl frame"),
+    };
+    assert!(!frame.cmds.is_empty(), "screen draw must exist");
+    let has_tex = frame
+        .prior
+        .iter()
+        .chain(std::iter::once(&frame))
+        .flat_map(|f| f.cmds.iter())
+        .any(|c| match c {
+            GlCmd::Tex { tex, w, h, .. } if *w == 32 && *h == 32 => canvas::gl_texture(*tex, |d| {
+                d.and_then(|t| t.rgba.as_ref()).is_some_and(|p| p[0] == 220)
+            }),
+            _ => false,
+        });
+    assert!(
+        has_tex,
+        "uploaded ImageBitmap texture pixels must survive bm.close() for GL upload"
+    );
+    finish(luna, dir);
+}
+
+#[test]
+fn webgl_high_texture_units_and_guarded_u32_fields_publish_cleanly() {
+    let (luna, dir) = start(
+        "CanvasHighUnits",
+        r##"
+try {
+	const c = document.createElement("canvas");
+	c.width = 16;
+	c.height = 16;
+	document.body.appendChild(c);
+	const gl = c.getContext("webgl2");
+	const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; };
+	const p = gl.createProgram();
+	gl.attachShader(p, sh(gl.VERTEX_SHADER, "attribute vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }"));
+	gl.attachShader(p, sh(gl.FRAGMENT_SHADER, "precision mediump float; uniform sampler2D u4; uniform sampler2D u7; void main() { gl_FragColor = vec4(1.0); }"));
+	gl.linkProgram(p);
+	const buf = gl.createBuffer();
+	gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+	gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1]), gl.STATIC_DRAW);
+	const loc = gl.getAttribLocation(p, "a_pos");
+	gl.enableVertexAttribArray(loc);
+	gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+	const missing = gl.getAttribLocation(p, "missing_attr");
+	gl.enableVertexAttribArray(missing);
+	gl.vertexAttribPointer(missing, 2, gl.FLOAT, false, 0, 0);
+
+	const t4 = gl.createTexture();
+	gl.activeTexture(gl.TEXTURE4);
+	gl.bindTexture(gl.TEXTURE_2D, t4);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, undefined);
+	gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 0, 0, 255]));
+
+	const t7 = gl.createTexture();
+	gl.activeTexture(gl.TEXTURE7);
+	gl.bindTexture(gl.TEXTURE_2D, t7);
+	gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 255, 0, 255]));
+
+	// Invalid activeTexture / blend calls must not poison subsequent draws with NaN/null.
+	gl.activeTexture(undefined);
+	gl.enable(gl.BLEND);
+	gl.blendFunc(gl.SRC_ALPHA, undefined);
+
+	R.enum4 = gl.TEXTURE4 ?? null;
+	R.enum7 = gl.TEXTURE7 ?? null;
+
+	requestAnimationFrame(() => {
+		gl.useProgram(p);
+		gl.uniform1i(gl.getUniformLocation(p, "u4"), 4);
+		gl.uniform1i(gl.getUniformLocation(p, "u7"), 7);
+		gl.drawArrays(gl.TRIANGLES, 0, 3);
+		R.id = gl._id;
+	});
+} catch (e) { fail("main", e); }
+"##,
+    );
+    let r = until(&luna, &dir, 15, |r| {
+        !r["id"].is_null() || !r["main"].is_null()
+    });
+    assert_eq!(r["main"], Value::Null, "{r}");
+    assert_eq!(r["enum4"], json!(0x84c4), "{r}");
+    assert_eq!(r["enum7"], json!(0x84c7), "{r}");
+    let id = r["id"].as_u64().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let frame = loop {
+        luna.sync(Duration::from_secs(5));
+        if let Some(Frame::Gl(f)) = canvas::frame(id)
+            && !f.cmds.is_empty()
+        {
+            break f;
+        }
+        assert!(
+            Instant::now() < end,
+            "no GL frame published (check logs for glPublish error)"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let s = luna.snapshot();
+    for p in &s.plugins {
+        for l in &p.logs {
+            assert!(
+                !l.message.contains("glPublish") && !l.message.contains("expected u32"),
+                "unexpected GL publish error log: {}",
+                l.message
+            );
+        }
+    }
+    let units: Vec<u32> = frame
+        .cmds
+        .iter()
+        .filter_map(|c| match c {
+            GlCmd::Draw(d) => Some(d.tex.iter().map(|t| t.unit).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        units.contains(&4) && units.contains(&7),
+        "expected units 4 & 7, got {units:?}"
+    );
+    finish(luna, dir);
+}

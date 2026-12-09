@@ -229,18 +229,28 @@ thread_local! {
 /// canvas's pixel space through `_tf_xf` (origin xy, scale zw).
 fn translate(src: &str, fragment: bool, gl: &glow::Context) -> String {
     let v = gl.version();
+    translate_for_version(src, fragment, v.is_embedded, v.major, v.minor)
+}
+
+fn translate_for_version(
+    src: &str,
+    fragment: bool,
+    is_embedded: bool,
+    major: u32,
+    minor: u32,
+) -> String {
     let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
     let at = lines
         .iter()
         .position(|l| l.trim_start().starts_with("#version"));
     let webgl1 = at.is_none_or(|i| !lines[i].contains("300"));
-    let header = if v.is_embedded {
+    let header = if is_embedded {
         if webgl1 {
             "#version 100"
         } else {
             "#version 300 es"
         }
-    } else if (v.major, v.minor) >= (3, 3) {
+    } else if (major, minor) >= (3, 3) {
         "#version 330"
     } else {
         "#version 140"
@@ -255,7 +265,7 @@ fn translate(src: &str, fragment: bool, gl: &glow::Context) -> String {
         .unwrap_or(0);
     let mut body = lines[at + 1..].join("\n");
     let mut extra = String::new();
-    if webgl1 && !v.is_embedded {
+    if webgl1 && !is_embedded {
         // GLSL ES 1.00 to desktop GLSL 1.40+.
         let word = |s: &str, from: &str, to: &str| {
             let mut out = String::new();
@@ -1121,5 +1131,31 @@ mod tests {
         for s in &sizes {
             assert!(s[0] <= most && s[1] <= most, "{s:?} is over {most}");
         }
+    }
+
+    #[test]
+    fn webgl1_glsl_shaders_translate_cleanly_for_desktop_gl330() {
+        let vs = "attribute vec2 a_position;\nattribute vec2 a_texCoord;\nvarying vec2 v_texCoord;\nvoid main() { gl_Position = vec4(a_position, 0.0, 1.0); v_texCoord = a_texCoord; }";
+        let fs = "precision highp float;\nuniform sampler2D u_texture;\nuniform vec2 u_resolution;\nvarying vec2 v_texCoord;\nhighp float hash(highp vec3 p) { return fract(p.x + p.y + p.z); }\nvoid main() { vec4 c = texture2D(u_texture, v_texCoord); gl_FragColor = c; }";
+        let tv = translate_for_version(vs, false, false, 3, 3);
+        let tf = translate_for_version(fs, true, false, 3, 3);
+        assert!(tv.starts_with("#version 330\n"), "{tv}");
+        assert!(
+            tv.contains("in vec2 a_position;") && tv.contains("out vec2 v_texCoord;"),
+            "{tv}"
+        );
+        assert!(!tv.contains("attribute") && !tv.contains("varying"), "{tv}");
+        assert!(tf.starts_with("#version 330\n"), "{tf}");
+        assert!(
+            tf.contains("out vec4 _tf_color;")
+                && tf.contains("in vec2 v_texCoord;")
+                && tf.contains("texture(u_texture, v_texCoord)")
+                && tf.contains("_tf_color = c;"),
+            "{tf}"
+        );
+        assert!(
+            !tf.contains("gl_FragColor") && !tf.contains("texture2D"),
+            "{tf}"
+        );
     }
 }

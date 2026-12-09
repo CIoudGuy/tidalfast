@@ -6,7 +6,9 @@
 //! is not something the app can open.
 
 /// Resource pages. Search links carry text instead of a resource id.
-const KINDS: [&str; 6] = ["track", "album", "artist", "playlist", "mix", "upload"];
+const KINDS: [&str; 8] = [
+    "track", "album", "artist", "playlist", "mix", "upload", "video", "user",
+];
 
 /// The canonical form of a context URI reported as playing. TIDAL contexts
 /// already have the one shape; this keeps call sites that compare contexts
@@ -243,6 +245,15 @@ mod tests {
                 "https://tidal.com/upload/12345678-90ab-4cde-8f01-234567890abc",
                 "tidal:upload:12345678-90ab-4cde-8f01-234567890abc",
             ),
+            ("tidal:video:441699021", "tidal:video:441699021"),
+            ("https://tidal.com/video/441699021", "tidal:video:441699021"),
+            (
+                "https://tidal.com/browse/video/441699021",
+                "tidal:video:441699021",
+            ),
+            ("tidal:user:12345", "tidal:user:12345"),
+            ("https://tidal.com/user/12345", "tidal:user:12345"),
+            ("https://listen.tidal.com/user/12345", "tidal:user:12345"),
         ] {
             assert_eq!(parse(link).as_deref(), Some(uri), "{link}");
         }
@@ -252,7 +263,6 @@ mod tests {
     fn other_links_are_refused() {
         for link in [
             "",
-            "tidal:video:123",
             "tidal:track:",
             "tidal:track:12 34",
             "https://example.com/browse/track/1",

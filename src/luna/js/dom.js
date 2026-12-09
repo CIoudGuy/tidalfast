@@ -2423,8 +2423,21 @@
 		}
 		setSelectionRange() {}
 		setRangeText() {}
-		checkVisibility() {
-			return this.isConnected && !this._pluginRemoved;
+		checkVisibility(options) {
+			if (!this.isConnected || this._pluginRemoved) return false;
+			if (typeof g.getComputedStyle !== "function") return true;
+			const checkCssVis = !!(options?.checkVisibilityCSS || options?.visibilityProperty);
+			const checkOpacity = !!(options?.checkOpacity || options?.opacityProperty);
+			if (checkCssVis) {
+				const selfVis = g.getComputedStyle(this).visibility;
+				if (selfVis === "hidden" || selfVis === "collapse") return false;
+			}
+			for (let cur = this; cur && cur.nodeType === 1; cur = cur.parentNode) {
+				const cs = g.getComputedStyle(cur);
+				if (cs.display === "none") return false;
+				if (checkOpacity && parseFloat(cs.opacity) === 0) return false;
+			}
+			return true;
 		}
 		get value() {
 			if (this._value !== undefined) return this._value;
@@ -5479,7 +5492,39 @@
 			const ls = listensUp(n, anchor);
 			if (ls.length) v.listens = ls;
 			if (n.localName === "svg") {
-				let m = serialize(n);
+				const SVG_CSS_ATTRS = ["fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "opacity"];
+				const SVG_SHAPES = new Set(["svg", "g", "rect", "circle", "ellipse", "path", "polygon", "polyline", "line", "text", "tspan"]);
+				const serializeSvg = (node, fallbackColor) => {
+					if (!(node instanceof Element)) return serialize(node);
+					const tag = node.localName;
+					let s = `<${tag}`;
+					for (const k of node._attrs.keys()) s += ` ${k}="${escAttr(node.getAttribute(k) ?? "")}"`;
+					if (node._style?.length && !node._attrs.has("style")) s += ` style="${escAttr(node._style.cssText)}"`;
+					const cc = L.css?.cascaded?.(node);
+					const props = cc?.props;
+					const vars = cc?.vars ?? node._cc?.myVars;
+					let curColor = fallbackColor;
+					if (props) {
+						const c = props.get("color");
+						if (c && c !== "inherit") curColor = svgVars(String(c), vars).trim();
+						if (SVG_SHAPES.has(tag)) {
+							for (const prop of SVG_CSS_ATTRS) {
+								if (node._attrs.has(prop)) continue;
+								const inlineVal = node._style?.getPropertyValue?.(prop);
+								let raw = inlineVal ? inlineVal : props.get(prop);
+								if (raw === undefined || raw === null) continue;
+								let val = String(raw).trim();
+								if (!val || val === "inherit" || val === "initial" || val === "unset") continue;
+								if (val.includes("var(")) val = svgVars(val, vars).trim();
+								if (/^currentcolor$/i.test(val) && curColor) val = curColor;
+								s += ` ${prop}="${escAttr(val)}"`;
+							}
+						}
+					}
+					const kids = (tag === "template" && node.content ? node.content.childNodes : node.childNodes).map((c) => serializeSvg(c, curColor)).join("");
+					return `${s}>${kids}</${tag}>`;
+				};
+				let m = serializeSvg(n, null);
 				if (!/^<svg[^>]*\sxmlns=/.test(m)) m = m.replace(/^<svg/, `<svg xmlns="${SVG_NS}"`);
 				if (m.includes("var(")) m = svgVars(m, n._cc?.myVars);
 				v.markup = m.includes("<use") ? inlineUses(m) : m;

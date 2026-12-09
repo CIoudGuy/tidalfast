@@ -899,11 +899,11 @@ fn now_playing_block(
         .map_or([0.0; 4], |c| plugin_dom::card_inset(keys::TRACK_CONTENT, c));
     let text_left = text_left + card_inset[3];
     // Plugin elements after the "…": the words give way to them, down to
-    // a little. Those on the heart's row (star ratings, a genre chip) need
-    // only clear the transport, as the seek row lies below them; a card at
-    // the track info's end (up-next's) is as tall as the bar and must end
+    // a readable minimum. Those on the heart's row (star ratings, a genre chip)
+    // need only clear the transport, as the seek row lies below them; a card
+    // at the track info's end (up-next's) is as tall as the bar and must end
     // before the seek row's start time. Each in turn takes room from the
-    // words down to a little; one that does not fit even then is left out
+    // words down to LEAST_WORDS; one that does not fit even then is left out
     // whole and takes none.
     let words_cap = {
         let width = |key, position| plugin_slots::slot_width(ui.ctx(), key, position);
@@ -1379,7 +1379,7 @@ const TAIL_GAP: f32 = 2.0;
 
 /// The least room the title keeps beside the cover when plugin elements at
 /// the track info's end take the rest.
-const LEAST_WORDS: f32 = 24.0;
+const LEAST_WORDS: f32 = 58.0;
 
 /// The width of the seek bar in a centre `width` wide: TIDAL's 704 points
 /// once there is room, leaving the times beside it.
@@ -3624,6 +3624,63 @@ mod narrow_tests {
                 "at {width}: the title is {shown} wide, {stars_only} with the stars alone"
             );
         }
+        crate::ui::plugin_dom::test_overlay(None);
+    }
+
+    /// Multiple inline plugin chips appended to the title, actions,
+    /// track-content, and track-info anchors must never crush the native
+    /// track title down to a few characters.
+    #[test]
+    fn inline_plugin_chips_keep_the_title_readable() {
+        let (ctx, mut app) = setup();
+        // Match a real short-titled song + source line (as in r2-batchA-album).
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "tidal:track:change".into(),
+            title: "Change".into(),
+            artists: vec![crate::api::models::ArtistRef {
+                id: Some("1".into()),
+                name: "NF".into(),
+                ..Default::default()
+            }],
+            album: "The Search".into(),
+            album_uri: Some("tidal:album:alb0".into()),
+            duration_ms: 234_000,
+            ..Default::default()
+        });
+        app.local.context_uri = Some("tidal:album:alb0".into());
+        app.local.playback = crate::player::Playback::Playing;
+        let at = |anchor: &str, id, text: &str| Injected {
+            anchor: anchor.into(),
+            position: Position::Append,
+            nodes: vec![chip(id, text)],
+        };
+        crate::ui::plugin_dom::test_overlay(None);
+        let whole_width = settled(&ctx, &mut app, 1454.0)
+            .iter()
+            .find(|(text, rect)| text == "Change" && rect.top() > 700.0)
+            .map(|(_, rect)| rect.width())
+            .expect("untruncated title width");
+
+        crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
+            version: 7,
+            injected: vec![
+                at(keys::TITLE, 1, "26-07-2019"),
+                at(keys::TRACK_CONTENT, 2, "Hip Hop"),
+                at(keys::TRACK_INFO, 3, "Up Next: My Stress - NF"),
+            ],
+            ..DomOverlay::default()
+        }));
+        let found = settled(&ctx, &mut app, 1454.0);
+        let drawn_width = found
+            .iter()
+            .find(|(text, rect)| text == "Change" && rect.top() > 700.0)
+            .map(|(_, rect)| rect.width())
+            .expect("title is drawn in player bar");
+        assert!(
+            drawn_width >= whole_width - 0.5,
+            "short title 'Change' should not be crushed (drawn {drawn_width}, whole {whole_width})"
+        );
         crate::ui::plugin_dom::test_overlay(None);
     }
 

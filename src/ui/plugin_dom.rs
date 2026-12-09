@@ -3209,11 +3209,15 @@ pub fn queue_column_fill(page: Color32) -> Option<Color32> {
         if o.page.background_image.is_some() {
             return None;
         }
-        Some(
-            style_color(&o.page, |s| s.background_color.as_ref(), &s.vars)
-                .filter(|c| c.a() > 0)
-                .unwrap_or(Color32::BLACK),
-        )
+        style_color(&o.page, |s| s.background_color.as_ref(), &s.vars)
+            .filter(|c| c.a() > 0)
+            .or_else(|| {
+                let main_themed = o.hosts.get(dom_anchors::keys::MAIN).is_some_and(|h| {
+                    style_color(&h.style, |s| s.background_color.as_ref(), &s.vars)
+                        .is_some_and(|c| c.a() > 0)
+                });
+                main_themed.then_some(Color32::BLACK)
+            })
     })?;
     (behind != page).then_some(behind)
 }
@@ -19815,6 +19819,29 @@ mod tests {
         assert!(
             eff.r() > 180 && eff.g() > 180 && eff.b() > 180,
             "translucent light modal fill must composite bright for contrast check: {eff:?}"
+        );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn queue_column_fill_returns_none_without_theme_in_light_mode() {
+        let mut o = DomOverlay {
+            version: 80,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            dom_anchors::keys::MAIN_CONTAINER.into(),
+            HostOverride::default(),
+        );
+        test_overlay(Some(o));
+        with(|s| {
+            s.frame.light = true;
+        });
+        let light_page = Color32::from_rgb(244, 244, 245);
+        assert_eq!(
+            queue_column_fill(light_page),
+            None,
+            "queue_column_fill must return None in unthemed Light mode instead of painting black"
         );
         test_overlay(None);
     }

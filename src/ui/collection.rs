@@ -4078,14 +4078,14 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
             let others = other_adders(owner_id, &page.contributors, &user_id);
             let made_together = playlist.collaborative || !others.is_empty();
             let mut byline = owner_byline(app, playlist);
-            byline.push((
-                tracks_and_time(
-                    app.locale,
-                    count,
-                    page.items.is_complete().then_some(duration_ms),
-                ),
-                None,
-            ));
+            let duration = if page.items.is_complete() {
+                Some(duration_ms)
+            } else {
+                playlist
+                    .duration_secs
+                    .map(|secs| u64::from(secs).saturating_mul(1000))
+            };
+            byline.push((tracks_and_time(app.locale, count, duration), None));
             if let Some(saves) = playlist.followers.as_ref().map(|followers| followers.total) {
                 byline.push((saves_text(app.locale, saves), None));
             }

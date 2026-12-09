@@ -1430,8 +1430,6 @@
 			};
 		}
 		promises.access = async (p) => sync.accessSync(p);
-		// A plugin window's preload script (Themer's editor bridge).
-		L.node.readText = (p) => sync.readFileSync(p, "utf8");
 		promises.open = async () => {
 			throw new Error("fs.open is not available to plugins");
 		};
@@ -1474,6 +1472,9 @@
 		promises.default = promises;
 		return fs;
 	};
+	// A plugin window's HTML or preload script, always scoped to `who` (or the caller)
+	// rather than whichever plugin last called `require("fs")`.
+	L.node.readText = (p, who) => makeFs(who ?? L.pluginFromStack()).readFileSync(p, "utf8");
 
 	// ---------------------------------------------------------------- crypto
 	const hashAlg = (a) => String(a).toLowerCase().replace(/-/g, "");
@@ -3229,7 +3230,7 @@
 			this._editor = editorPage(this._url);
 			const win = windows.get(this.id);
 			if (this._editor || !win?._live) return Promise.resolve();
-			return win._load(this._url, pageSource(this._url));
+			return win._load(this._url, pageSource(this._url, win._plugin));
 		}
 		loadFile(f) {
 			this._url = `file://${f}`;
@@ -3237,7 +3238,7 @@
 			if (!win?._live) return Promise.resolve();
 			let html = null;
 			try {
-				html = L.node.readText(String(f));
+				html = L.node.readText(String(f), win._plugin);
 			} catch (err) {
 				return Promise.reject(err);
 			}
@@ -3326,7 +3327,7 @@
 	// The HTML of a page a plugin window loads: a `data:` URL's, or a
 	// `file:` URL's file (read through the plugin's own `fs`). Pages from
 	// the web are not loaded (`null`).
-	const pageSource = (address) => {
+	const pageSource = (address, who) => {
 		const m = /^data:text\/html([^,]*?)(;base64)?,([\s\S]*)$/i.exec(address);
 		if (m) {
 			try {
@@ -3337,7 +3338,7 @@
 		}
 		if (/^file:/i.test(address)) {
 			try {
-				return L.node.readText(url.fileURLToPath(address));
+				return L.node.readText(url.fileURLToPath(address), who);
 			} catch {
 				return null;
 			}
@@ -3488,7 +3489,7 @@
 		const exposed = {};
 		let src;
 		try {
-			src = L.node.readText(path);
+			src = L.node.readText(path, win?._plugin);
 		} catch {
 			return exposed;
 		}
@@ -3596,7 +3597,7 @@
 			let preload = null;
 			if (this._preload) {
 				try {
-					preload = L.node.readText(String(this._preload));
+					preload = L.node.readText(String(this._preload), this._plugin);
 				} catch (err) {
 					console.warn(`[Luna] window ${this.id}: its preload script could not be read: ${err?.message ?? err}`);
 				}
@@ -3927,7 +3928,26 @@
 	tidalWindow.destroy = () => {};
 	L.node.tidalWindow = tidalWindow;
 	const app = Object.assign(new EventEmitter(), {
-		getPath: () => process.cwd(),
+		getPath: (name) => {
+			switch (String(name ?? "")) {
+				case "temp":
+					return os.tmpdir();
+				case "exe":
+					return process.execPath;
+				case "home":
+				case "userData":
+				case "appData":
+				case "logs":
+				case "cache":
+				case "crashDumps":
+				case "sessionData": {
+					const home = L.node.homeOf(L.pluginFromStack());
+					return home !== undefined ? home : process.cwd();
+				}
+				default:
+					return process.cwd();
+			}
+		},
 		getAppPath: () => process.cwd(),
 		setPath() {},
 		getVersion: () => g.__lunaVersions.tidal,

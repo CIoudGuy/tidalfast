@@ -616,6 +616,10 @@ struct Drawn {
     sized: Vec<(Rect, usize)>,
     /// Y-band index into `sized` (preserving `sized` order per band).
     sized_bands: YBands,
+    /// Whether each node has media/text/children of its own (not an empty leaf overlay).
+    content: Vec<bool>,
+    /// Whether each node is a media element (`img`/`video`/`canvas`/`svg`).
+    media: Vec<bool>,
 }
 
 impl Drawn {
@@ -624,6 +628,8 @@ impl Drawn {
         up: Vec<Option<usize>>,
         real: usize,
         sized: Vec<(Rect, usize)>,
+        content: Vec<bool>,
+        media: Vec<bool>,
     ) -> Self {
         let mut parts_by_layer: HashMap<LayerId, Vec<(usize, usize, Option<Rect>)>> =
             HashMap::new();
@@ -646,7 +652,17 @@ impl Drawn {
             real,
             sized,
             sized_bands,
+            content,
+            media,
         }
+    }
+
+    fn has_content(&self, node: usize) -> bool {
+        self.content.get(node).copied().unwrap_or(false)
+    }
+
+    fn is_media(&self, node: usize) -> bool {
+        self.media.get(node).copied().unwrap_or(false)
     }
 
     /// Element `a` is `b` or inside it.
@@ -669,12 +685,25 @@ impl Drawn {
         if self.foreign(layer, idx, bounds, node) {
             return false;
         }
+        let media_node = self.is_media(node);
         self.sized_bands
             .band(bounds.center().y)
             .iter()
             .find_map(|&si| {
                 let (r, owner) = self.sized[si];
-                r.expand(2.0).contains_rect(bounds).then_some(owner)
+                if !r.expand(2.0).contains_rect(bounds) {
+                    return None;
+                }
+                // An empty leaf sibling overlay (e.g. a glare/scrim div)
+                // never owns a media element's painted shapes.
+                if media_node
+                    && !self.has_content(owner)
+                    && !self.within(owner, node)
+                    && !self.within(node, owner)
+                {
+                    return None;
+                }
+                Some(owner)
             })
             .is_none_or(|owner| self.within(owner, node))
     }
@@ -831,9 +860,15 @@ struct Boxed {
 }
 
 fn node_native_round(node: &crate::luna::dom::HostNode) -> bool {
-    node.attrs
-        .iter()
-        .any(|(k, v)| k == "class" && (v.contains("_iconOnly_") || v.contains("_marketButton_")))
+    let has_class = |needle: &str| {
+        node.attrs
+            .iter()
+            .any(|(k, v)| k == "class" && v.contains(needle))
+    };
+    has_class("_iconOnly_")
+        || has_class("_marketButton_")
+        || (node.tag == "label"
+            && (has_class("_label_") || has_class("_checked_") || has_class("_unchecked_")))
 }
 
 /// Border widths `[top, right, bottom, left]` and whether `box-sizing: content-box`.
@@ -1155,6 +1190,24 @@ pub(super) fn flush(ctx: &egui::Context) {
                 }
             }
         }
+        let mut has_child = vec![false; tree.nodes.len()];
+        for n in &tree.nodes {
+            if let Some(p) = n.parent.as_deref()
+                && let Some(&pi) = pos.get(p)
+            {
+                has_child[pi] = true;
+            }
+        }
+        let is_media_tag = |idx: usize| {
+            matches!(
+                tree.nodes[idx].tag.as_ref(),
+                "img" | "video" | "canvas" | "svg"
+            )
+        };
+        let media: Vec<bool> = (0..tree.nodes.len()).map(is_media_tag).collect();
+        let content: Vec<bool> = (0..tree.nodes.len())
+            .map(|idx| is_media_tag(idx) || has_child[idx] || tree.nodes[idx].text.is_some())
+            .collect();
         // Whose each shape is.
         let mut drawn = Drawn::new(
             parts.iter().filter_map(|(key, layer, at)| {
@@ -1184,10 +1237,13 @@ pub(super) fn flush(ctx: &egui::Context) {
                         r.is_positive().then_some((r, i))
                     })
                     .collect();
-                // Of boxes the same size, the one deeper in the tree.
+                // Smallest box first; of boxes the same size, deeper in
+                // the tree first (a child inside a same-sized parent wins).
                 sized.sort_by(|a, b| a.0.area().total_cmp(&b.0.area()).then(b.1.cmp(&a.1)));
                 sized
             },
+            content,
+            media,
         );
         // The `::before` and `::after` boxes and parsed border info of this overlay.
         if s.underlay.pseudo.0 != s.overlay.version {
@@ -1770,8 +1826,12 @@ pub(super) fn flush(ctx: &egui::Context) {
                         continue;
                     }
                     let mut matched = Vec::new();
+                    let is_mesh = matches!(c.shape, egui::Shape::Mesh(_));
                     for &fi in fbands.band(b.center().y) {
                         let f = &prepared[fi];
+                        if is_mesh && !drawn.has_content(f.node) {
+                            continue;
+                        }
                         if f.r.expand(2.0).contains_rect(b) && drawn.mine(layer, i, b, f.node) {
                             matched.push(fi);
                         }
@@ -2521,7 +2581,119 @@ mod clip_shift_tests {
         let shifted = shift_clip_in_viewport(interior, interior, t, Some(mc));
         assert_eq!(
             shifted,
-            Rect::from_min_max(pos2(380.0, 372.0), pos2(615.0, 426.0))
+            Rect::from_min_max(pos2(380.0, 400.0 - 28.0), pos2(615.0, 454.0 - 28.0))
+        );
+    }
+}
+
+#[cfg(test)]
+mod theme_underlay_tests {
+    use super::*;
+    use crate::luna::dom::{DomOverlay, HostNode, HostOverride, HostTree, Style};
+    use egui::{pos2, vec2};
+
+    #[test]
+    fn pill_switch_label_receives_native_round_corners() {
+        let switch = HostNode {
+            key: "settings-switch-test".into(),
+            parent: None,
+            tag: "label".into(),
+            attrs: vec![("class".into(), "_label_12bd8cc _checked_3422d33".into())],
+            text: None,
+            rect: Some([100.0, 100.0, 42.0, 26.0]),
+            scroll: None,
+            value: None,
+        };
+        assert!(
+            node_native_round(&switch),
+            "pill toggle label must be recognized as native round so themed fills do not paint square corners behind the pill"
+        );
+    }
+
+    #[test]
+    fn sibling_empty_glare_does_not_steal_image_filter() {
+        use std::sync::Arc;
+        let tree = Arc::new(HostTree {
+            nodes: vec![
+                HostNode {
+                    key: "tilt".into(),
+                    parent: None,
+                    tag: "div".into(),
+                    attrs: vec![("class".into(), "_tilt_test".into())],
+                    text: None,
+                    rect: Some([40.0, 40.0, 200.0, 200.0]),
+                    scroll: None,
+                    value: None,
+                },
+                HostNode {
+                    key: "cover-img".into(),
+                    parent: Some("tilt".into()),
+                    tag: "img".into(),
+                    attrs: vec![("class".into(), "_artworkImage_5bde5a4".into())],
+                    text: None,
+                    rect: Some([40.0, 40.0, 200.0, 200.0]),
+                    scroll: None,
+                    value: None,
+                },
+                HostNode {
+                    key: "glare-div".into(),
+                    parent: Some("tilt".into()),
+                    tag: "div".into(),
+                    attrs: vec![("class".into(), "_glare_fdbaeab".into())],
+                    text: None,
+                    rect: Some([40.0, 40.0, 200.0, 200.0]),
+                    scroll: None,
+                    value: None,
+                },
+            ],
+            ..HostTree::default()
+        });
+        let mut o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "glare-div".into(),
+            HostOverride {
+                style: Style {
+                    filter: Some("sepia(1) hue-rotate(200deg) saturate(399)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        super::super::test_clear_underlay();
+        super::super::test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        let cover_rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(200.0, 200.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let mut mesh = egui::Mesh::with_texture(egui::TextureId::default());
+                mesh.add_rect_with_uv(
+                    cover_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                ui.painter().add(egui::Shape::mesh(mesh));
+                super::super::test_underlay_flush(ui.ctx(), tree.clone());
+            },
+        );
+        out.textures_delta.clear();
+        super::super::test_overlay(None);
+        super::super::test_clear_underlay();
+
+        let tinted = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Mesh(m) => m.vertices.first().map(|v| v.color),
+            _ => None,
+        });
+        assert_eq!(
+            tinted,
+            Some(egui::Color32::WHITE),
+            "empty sibling overlay filter must not tint the sibling cover image mesh: {tinted:?}"
         );
     }
 }

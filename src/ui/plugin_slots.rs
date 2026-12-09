@@ -5025,12 +5025,7 @@ fn draw_turned(
     }
     let holds = node.children.iter().any(|c| !c.tag.starts_with("::"))
         || node.text.as_deref().is_some_and(|t| !t.trim().is_empty());
-    if holds
-        && style
-            .background_clip
-            .as_deref()
-            .is_some_and(|c| c.trim() == "text")
-    {
+    if holds && clips_to_text(style) {
         return draw_clipped_to_text(ui, node, style, stretch, parent, cx);
     }
     if rot == 0.0
@@ -5084,7 +5079,10 @@ fn draw_clipped_to_text(
     let r = ui.scope(|ui| draw_box(ui, node, &plain, 0.0, stretch, parent, cx));
     let to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
     let rect = r.response.rect;
-    let layers = clip_layers(style, rect, parent.size, cx);
+    let font = cx
+        .len(&style.font_size, parent.size, parent.size)
+        .unwrap_or(parent.size);
+    let layers = clip_layers(style, rect, font, cx);
     // The words' own colour lies over the background they show: only where
     // it lets it through (`transparent`) is the background seen.
     let own = cx.color(&style.color).unwrap_or(parent.color);
@@ -5280,29 +5278,34 @@ struct ClipLayer {
     stops: Vec<(f32, Color32)>,
 }
 
+fn clips_to_text(style: &Style) -> bool {
+    style.background_clip.as_deref().is_some_and(|c| {
+        c.trim()
+            .trim_end_matches("!important")
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("text"))
+    })
+}
+
 /// The background layers of `style` over `rect`, top layer first. Only
-/// `linear-gradient()`s are read; their colours run along the box's width.
+/// `linear-gradient()`s and `background-color` (as the bottom layer) are
+/// read; their colours run along the box's width.
 fn clip_layers(style: &Style, rect: Rect, font: f32, cx: &Cx) -> Vec<ClipLayer> {
-    let Some(images) = style.background_image.as_deref() else {
-        return Vec::new();
-    };
-    let images = css::resolve_vars(images, cx.vars);
-    let sizes = style.background_size.clone().unwrap_or_default();
-    let sizes = css::split_top(&sizes, ',');
-    let positions = style.background_position.clone().unwrap_or_default();
-    let positions = css::split_top(&positions, ',');
-    let pick = |list: &[&str], i: usize| -> String {
-        list.get(i)
-            .or(list.last())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default()
-    };
     let w = rect.width();
-    css::split_top(&images, ',')
-        .iter()
-        .enumerate()
-        .filter_map(|(i, image)| {
-            let stops = gradient_stops(image)?;
+    let mut layers = Vec::new();
+    if let Some(images) = style.background_image.as_deref() {
+        let images = css::resolve_vars(images, cx.vars);
+        let sizes = style.background_size.clone().unwrap_or_default();
+        let sizes = css::split_top(&sizes, ',');
+        let positions = style.background_position.clone().unwrap_or_default();
+        let positions = css::split_top(&positions, ',');
+        let pick = |list: &[&str], i: usize| -> String {
+            list.get(i)
+                .or(list.last())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        for (i, image) in css::split_top(&images, ',').iter().enumerate() {
             let size = pick(&sizes, i);
             let width = css::words(&size)
                 .first()
@@ -5310,6 +5313,9 @@ fn clip_layers(style: &Style, rect: Rect, font: f32, cx: &Cx) -> Vec<ClipLayer> 
                 .and_then(|v| css::length(v, font, w, cx.viewport))
                 .unwrap_or(w)
                 .max(0.0);
+            let Some(stops) = gradient_stops(image, font, width, cx.viewport) else {
+                continue;
+            };
             let position = pick(&positions, i);
             let free = w - width;
             let x = match css::words(&position).first().copied().unwrap_or("0") {
@@ -5318,14 +5324,30 @@ fn clip_layers(style: &Style, rect: Rect, font: f32, cx: &Cx) -> Vec<ClipLayer> 
                 "right" => free,
                 v => css::length(v, font, free, cx.viewport).unwrap_or(0.0),
             };
-            Some(ClipLayer { x, width, stops })
-        })
-        .collect()
+            layers.push(ClipLayer { x, width, stops });
+        }
+    }
+    if let Some(bg) = cx.color(&style.background_color)
+        && bg.a() > 0
+        && w > 0.0
+    {
+        layers.push(ClipLayer {
+            x: 0.0,
+            width: w,
+            stops: vec![(0.0, bg), (1.0, bg)],
+        });
+    }
+    layers
 }
 
 /// The colour stops of a `linear-gradient()`, at fractions of its length.
 /// Stops without a place share the room between their neighbours.
-fn gradient_stops(image: &str) -> Option<Vec<(f32, Color32)>> {
+fn gradient_stops(
+    image: &str,
+    font: f32,
+    width: f32,
+    viewport: [f32; 2],
+) -> Option<Vec<(f32, Color32)>> {
     let lower = image.trim().to_ascii_lowercase();
     let inner = css::func(&lower, "linear-gradient")?;
     let mut parts = css::split_top(inner, ',');
@@ -5340,10 +5362,19 @@ fn gradient_stops(image: &str) -> Option<Vec<(f32, Color32)>> {
         let words = css::words(part.trim());
         let colour = css::color(words.first()?)?;
         let at = words.get(1).and_then(|p| {
-            p.strip_suffix('%')
+            let p = p.trim();
+            if p == "0" {
+                Some(0.0)
+            } else if let Some(n) = p
+                .strip_suffix('%')
                 .and_then(|n| n.trim().parse::<f32>().ok())
-                .map(|n| n / 100.0)
-                .or_else(|| (p.trim() == "0").then_some(0.0))
+            {
+                Some(n / 100.0)
+            } else if width > 0.0 {
+                css::length(p, font, width, viewport).map(|px| (px / width).clamp(0.0, 1.0))
+            } else {
+                None
+            }
         });
         stops.push((at, colour));
     }
@@ -5916,13 +5947,20 @@ fn draw_box(
 
     let opacity = style.opacity.as_deref().and_then(css::opacity);
     let font = inherit.size;
-    let bg_resolved = style.background_image.as_deref().map(|b| {
-        let kept = super::theme_gradient::keep_spin_cow(b, cx.vars);
-        match kept {
-            std::borrow::Cow::Borrowed(s) => css::resolve_vars_cow(s, cx.vars),
-            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(css::resolve_vars(&s, cx.vars)),
-        }
-    });
+    let clipped_text = clips_to_text(style);
+    let bg_resolved = if clipped_text {
+        None
+    } else {
+        style.background_image.as_deref().map(|b| {
+            let kept = super::theme_gradient::keep_spin_cow(b, cx.vars);
+            match kept {
+                std::borrow::Cow::Borrowed(s) => css::resolve_vars_cow(s, cx.vars),
+                std::borrow::Cow::Owned(s) => {
+                    std::borrow::Cow::Owned(css::resolve_vars(&s, cx.vars))
+                }
+            }
+        })
+    };
     let mask_resolved = style
         .mask_image
         .as_deref()
@@ -5931,9 +5969,12 @@ fn draw_box(
         .as_deref()
         .is_some_and(plugin_dom::is_radial_mask);
     let gradient = bg_resolved.as_deref().and_then(box_gradients);
-    let fill = cx
-        .color(&style.background_color)
-        .or_else(|| bg_resolved.as_deref().and_then(css::first_color_in));
+    let fill = if clipped_text {
+        None
+    } else {
+        cx.color(&style.background_color)
+            .or_else(|| bg_resolved.as_deref().and_then(css::first_color_in))
+    };
     let recording_backs = RECORDING_BACKS.with(|r| r.get());
     let mut under_lit = false;
     let has_sibling_backs = !recording_backs && SIBLING_BACKS.with(|b| !b.borrow().is_empty());
@@ -11381,6 +11422,128 @@ mod tests {
         assert!(!filled, "no box is filled");
     }
 
+    #[test]
+    fn background_clip_text_with_background_color_and_calc_stop_paints_text_not_rect() {
+        let red = Color32::from_rgb(0xff, 0, 0);
+        let white = Color32::WHITE;
+        let green = Color32::from_rgb(0, 0xff, 0);
+        let wiped = VNode {
+            id: 10,
+            tag: "span".into(),
+            style: Style {
+                display: Some("inline-block".into()),
+                color: Some("transparent".into()),
+                font_size: Some("40px".into()),
+                background_clip: Some("text !important".into()),
+                background_color: Some("#ffffff".into()),
+                background_image: Some(
+                    "linear-gradient(90deg, #ff0000 0, #ff0000 calc(100% - 2em), transparent 85%)"
+                        .into(),
+                ),
+                ..Style::default()
+            },
+            children: vec![text_node(11, "Lyrics")],
+            ..VNode::default()
+        };
+        let solid_only = VNode {
+            id: 12,
+            tag: "span".into(),
+            style: Style {
+                display: Some("inline-block".into()),
+                color: Some("transparent".into()),
+                font_size: Some("40px".into()),
+                background_clip: Some("text".into()),
+                background_color: Some("#00ff00".into()),
+                ..Style::default()
+            },
+            children: vec![text_node(13, "Solid")],
+            ..VNode::default()
+        };
+        let holder = VNode {
+            id: 14,
+            tag: "div".into(),
+            style: Style {
+                position: Some("fixed".into()),
+                top: Some("10px".into()),
+                left: Some("10px".into()),
+                ..Style::default()
+            },
+            children: vec![wiped, solid_only],
+            ..VNode::default()
+        };
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: String::new(),
+                position: Position::Append,
+                nodes: vec![holder],
+            }],
+            ..DomOverlay::default()
+        }));
+        plugin_dom::test_viewport([800.0, 600.0]);
+        let ctx = app_fonts_ctx();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                    ..egui::RawInput::default()
+                },
+                |ui| floating(ui),
+            );
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        plugin_dom::test_overlay(None);
+        let filled = shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Mesh(_) => true,
+            egui::Shape::Rect(r) => r.fill.a() > 0,
+            _ => false,
+        });
+        assert!(
+            !filled,
+            "background-clip: text must not paint an opaque background block"
+        );
+        let wiped_strips: Vec<(Rect, Option<Color32>, Rect)> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Lyrics" => Some((
+                    c.clip_rect,
+                    t.override_text_color,
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert!(wiped_strips.len() > 4, "wiped word painted in strips");
+        let whole = wiped_strips[0].2;
+        assert!(
+            wiped_strips
+                .iter()
+                .any(|(clip, c, _)| clip.max.x < whole.center().x
+                    && c.is_some_and(|c| same_hue(c, red))),
+            "left side should show red gradient: {wiped_strips:?}"
+        );
+        assert!(
+            wiped_strips
+                .iter()
+                .any(|(clip, c, _)| clip.min.x > whole.right() - 10.0
+                    && c.is_some_and(|c| same_hue(c, white))),
+            "right side after calc(100% - 2em) / 85% should reveal white background-color: {wiped_strips:?}"
+        );
+        let solid: Vec<Option<Color32>> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Solid" => Some(t.override_text_color),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !solid.is_empty() && solid.iter().all(|c| c.is_some_and(|c| same_hue(c, green))),
+            "solid background-color with background-clip: text must paint text in that color: {solid:?}"
+        );
+    }
+
     /// `mask-image: linear-gradient(to bottom, transparent, #fff 50%)`
     /// fades the box and its words in from its top, as in Chromium: at its
     /// top edge nothing shows, at its middle and below all of it, between
@@ -15839,6 +16002,205 @@ mod tests {
         assert!(
             scroll_height >= 310.0,
             "scrollHeight must include vertical padding (>= 310), got {scroll_height}"
+        );
+    }
+
+    #[test]
+    fn inline_button_with_relative_position_renders_text_and_background() {
+        let btn = VNode {
+            id: 901,
+            tag: "button".into(),
+            style: Style {
+                border: Some("none".into()),
+                background_color: Some("gray".into()),
+                border_radius: Some("4px".into()),
+                color: Some("white".into()),
+                position: Some("relative".into()),
+                padding: Some("6px 20px".into()),
+                margin_left: Some("8px".into()),
+                margin_top: Some("4px".into()),
+                ..Style::default()
+            },
+            children: vec![VNode {
+                id: 902,
+                tag: "#text".into(),
+                text: Some("Open Miniplayer".into()),
+                ..VNode::default()
+            }],
+            ..VNode::default()
+        };
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: crate::luna::dom_anchors::keys::FIXED_NAV.into(),
+                position: Position::Append,
+                nodes: vec![btn],
+            }],
+            ..DomOverlay::default()
+        }));
+        plugin_dom::test_viewport([1280.0, 800.0]);
+        let ctx = app_fonts_ctx();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            inline(
+                                ui,
+                                crate::luna::dom_anchors::keys::FIXED_NAV,
+                                Position::Append,
+                            );
+                        });
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        plugin_dom::test_overlay(None);
+        let has_text = shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Open Miniplayer"),
+            _ => false,
+        });
+        fn shape_has_fill(s: &egui::Shape, fill: Color32) -> bool {
+            match s {
+                egui::Shape::Rect(r) => r.fill == fill,
+                egui::Shape::Vec(v) => v.iter().any(|c| shape_has_fill(c, fill)),
+                _ => false,
+            }
+        }
+        let has_bg = shapes
+            .iter()
+            .any(|s| shape_has_fill(&s.shape, Color32::from_rgb(128, 128, 128)));
+        assert!(has_text, "sidebar inline button must render its label text");
+        assert!(
+            has_bg,
+            "sidebar inline button must render its gray background"
+        );
+    }
+
+    #[test]
+    fn now_playing_container_append_backdrop_container_and_canvas_measure_nonzero() {
+        let cid = 9_000_002u64;
+        crate::luna::canvas::test_frame(
+            cid,
+            Some(crate::luna::canvas::Frame::Gl(std::sync::Arc::new(
+                crate::luna::canvas::GlFrame {
+                    w: 640,
+                    h: 480,
+                    version: 1,
+                    cmds: vec![crate::luna::canvas::GlCmd::Clear {
+                        color: [0.2, 0.4, 0.8, 1.0],
+                        fb: None,
+                    }],
+                    prior: Vec::new(),
+                },
+            ))),
+        );
+        let canvas = VNode {
+            id: 951,
+            tag: "canvas".into(),
+            markup: Some(format!("canvas:{cid}")),
+            style: Style {
+                position: Some("absolute".into()),
+                left: Some("0px".into()),
+                top: Some("0px".into()),
+                width: Some("100%".into()),
+                height: Some("100%".into()),
+                opacity: Some("0.75".into()),
+                display: Some("block".into()),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let container = VNode {
+            id: 950,
+            tag: "div".into(),
+            style: Style {
+                position: Some("absolute".into()),
+                left: Some("0px".into()),
+                top: Some("0px".into()),
+                width: Some("100%".into()),
+                height: Some("100%".into()),
+                z_index: Some("0".into()),
+                background_color: Some("#000".into()),
+                overflow: Some("hidden".into()),
+                ..Style::default()
+            },
+            children: vec![canvas],
+            ..VNode::default()
+        };
+        let o = DomOverlay {
+            version: 1,
+            measure: vec![950, 951],
+            injected: vec![Injected {
+                anchor: crate::luna::dom_anchors::keys::NOW_PLAYING.into(),
+                position: Position::Append,
+                nodes: vec![container],
+            }],
+            ..DomOverlay::default()
+        };
+        plugin_dom::test_sent(crate::luna::dom::HostTree {
+            nodes: vec![crate::luna::dom::HostNode {
+                key: crate::luna::dom_anchors::keys::NOW_PLAYING.into(),
+                parent: None,
+                tag: "section".into(),
+                attrs: Vec::new(),
+                text: None,
+                rect: Some([240.0, 40.0, 1040.0, 680.0]),
+                scroll: None,
+                value: None,
+            }],
+            ..crate::luna::dom::HostTree::default()
+        });
+        plugin_dom::test_overlay(Some(o));
+        plugin_dom::test_viewport([1280.0, 800.0]);
+        let ctx = app_fonts_ctx();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let _ = plugin_dom::test_frame_reset(None);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    at(
+                        ui,
+                        crate::luna::dom_anchors::keys::NOW_PLAYING,
+                        Position::Append,
+                        egui::pos2(400.0, 500.0),
+                        egui::Align2::CENTER_TOP,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        let rects = plugin_dom::test_frame_reset(None).node_rects;
+        let host_box = rects.iter().find(|(id, _)| *id == 950).map(|(_, r)| *r);
+        let canvas_box = rects.iter().find(|(id, _)| *id == 951).map(|(_, r)| *r);
+        plugin_dom::test_overlay(None);
+        crate::luna::canvas::test_frame(cid, None);
+        assert!(
+            host_box.is_some_and(|b| b[2] > 900.0 && b[3] > 600.0),
+            "absolute 100% container inside now-playing-container Append must measure full host size, got: {host_box:?}"
+        );
+        assert!(
+            canvas_box.is_some_and(|b| b[2] > 900.0 && b[3] > 600.0),
+            "child canvas 100% must measure full container size, got: {canvas_box:?}"
+        );
+        assert!(
+            shapes
+                .iter()
+                .any(|s| matches!(s.shape, egui::Shape::Callback(_))),
+            "WebGL canvas callback must be emitted in shapes"
         );
     }
 }

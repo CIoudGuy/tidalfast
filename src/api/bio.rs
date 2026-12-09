@@ -31,7 +31,6 @@ pub enum BioPiece {
 pub fn parse(markup: &str) -> Vec<Vec<BioPiece>> {
     let mut paragraphs: Vec<Vec<BioPiece>> = vec![Vec::new()];
     let mut text = String::new();
-    let mut breaks = 0usize;
     let mut rest = markup;
     fn flush(paragraphs: &mut [Vec<BioPiece>], text: &mut String) {
         if !text.is_empty() {
@@ -41,11 +40,44 @@ pub fn parse(markup: &str) -> Vec<Vec<BioPiece>> {
                 .push(BioPiece::Text(std::mem::take(text)));
         }
     }
+    fn push_paragraph(paragraphs: &mut Vec<Vec<BioPiece>>, text: &mut String) {
+        flush(paragraphs, text);
+        let has_content = paragraphs.last().is_some_and(|p| {
+            p.iter()
+                .any(|piece| !matches!(piece, BioPiece::Text(s) if s.trim().is_empty()))
+        });
+        if has_content {
+            paragraphs.push(Vec::new());
+        } else if let Some(last) = paragraphs.last_mut() {
+            last.clear();
+        }
+    }
+    fn push_plain(paragraphs: &mut Vec<Vec<BioPiece>>, text: &mut String, chunk: &str) {
+        let normalized = chunk.replace("\r\n", "\n");
+        let mut first_para = true;
+        for part in normalized.split("\n\n") {
+            if !first_para {
+                push_paragraph(paragraphs, text);
+            }
+            first_para = false;
+            let mut first_line = true;
+            for line in part.split('\n') {
+                if !first_line
+                    && !text.is_empty()
+                    && !text.ends_with(char::is_whitespace)
+                    && !line.starts_with(char::is_whitespace)
+                {
+                    text.push(' ');
+                }
+                first_line = false;
+                text.push_str(line);
+            }
+        }
+    }
     while let Some(start) = rest.find(['[', '<']) {
         let (before, tag_and_rest) = rest.split_at(start);
         if !before.is_empty() {
-            text.push_str(before);
-            breaks = 0;
+            push_plain(&mut paragraphs, &mut text, before);
         }
         let close = if tag_and_rest.starts_with('[') {
             ']'
@@ -53,19 +85,25 @@ pub fn parse(markup: &str) -> Vec<Vec<BioPiece>> {
             '>'
         };
         let Some(end) = tag_and_rest.find(close) else {
-            text.push_str(tag_and_rest);
+            push_plain(&mut paragraphs, &mut text, tag_and_rest);
             rest = "";
             break;
         };
         let tag = &tag_and_rest[1..end];
         let after = &tag_and_rest[end + 1..];
         let lower = tag.trim().to_ascii_lowercase();
-        if lower == "br" || lower == "br/" || lower == "br /" {
-            flush(&mut paragraphs, &mut text);
-            breaks += 1;
-            if breaks == 2 {
-                paragraphs.push(Vec::new());
-            }
+        let html_name = lower
+            .trim_start_matches('/')
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if tag_and_rest.starts_with('<')
+            && matches!(
+                html_name,
+                "br" | "p" | "div" | "li" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            )
+        {
+            push_paragraph(&mut paragraphs, &mut text);
             rest = after;
         } else if lower.starts_with("wimplink") {
             let target = attribute(tag, "artistId")
@@ -75,7 +113,6 @@ pub fn parse(markup: &str) -> Vec<Vec<BioPiece>> {
                 Some(close) => (&after[..close], &after[close + "[/wimpLink]".len()..]),
                 None => (after, ""),
             };
-            breaks = 0;
             match target {
                 Some(target) if !label.is_empty() => {
                     flush(&mut paragraphs, &mut text);
@@ -87,13 +124,13 @@ pub fn parse(markup: &str) -> Vec<Vec<BioPiece>> {
                             target,
                         });
                 }
-                _ => text.push_str(label),
+                _ => push_plain(&mut paragraphs, &mut text, label),
             }
             rest = tail;
         } else if lower.starts_with("/wimplink") {
             rest = after;
         } else if tag_and_rest.starts_with('<') {
-            // Some other tag: dropped.
+            // Some other inline tag: dropped.
             rest = after;
         } else {
             // A bracket that is not markup stays as written.
@@ -101,7 +138,7 @@ pub fn parse(markup: &str) -> Vec<Vec<BioPiece>> {
             rest = &tag_and_rest[1..];
         }
     }
-    text.push_str(rest);
+    push_plain(&mut paragraphs, &mut text, rest);
     flush(&mut paragraphs, &mut text);
     for paragraph in &mut paragraphs {
         if let Some(BioPiece::Text(first)) = paragraph.first_mut() {
@@ -162,5 +199,36 @@ mod tests {
             vec![vec![BioPiece::Text("A Nobody [x] bold end".into())]]
         );
         assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn single_breaks_block_tags_and_blank_lines_separate_paragraphs() {
+        let single_br =
+            parse("Woman of Faces (2025).<br/>Not long after.<br>Next sentence.<br />Final line.");
+        assert_eq!(
+            single_br,
+            vec![
+                vec![BioPiece::Text("Woman of Faces (2025).".into())],
+                vec![BioPiece::Text("Not long after.".into())],
+                vec![BioPiece::Text("Next sentence.".into())],
+                vec![BioPiece::Text("Final line.".into())],
+            ]
+        );
+        let block_tags = parse("<p>First paragraph.</p><p>Second paragraph.</p>");
+        assert_eq!(
+            block_tags,
+            vec![
+                vec![BioPiece::Text("First paragraph.".into())],
+                vec![BioPiece::Text("Second paragraph.".into())],
+            ]
+        );
+        let blank_lines = parse("Para one.\n\nPara two.");
+        assert_eq!(
+            blank_lines,
+            vec![
+                vec![BioPiece::Text("Para one.".into())],
+                vec![BioPiece::Text("Para two.".into())],
+            ]
+        );
     }
 }

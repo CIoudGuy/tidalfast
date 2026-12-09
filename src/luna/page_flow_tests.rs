@@ -307,3 +307,166 @@ exports.wcv = async () => {
     luna.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn browser_window_temp_preload_and_show_inactive_opens_window() {
+    use base64::Engine;
+    let html = base64::engine::general_purpose::STANDARD
+        .encode("<!doctype html><html><body><div id='mini'>ok</div></body></html>");
+    let body = format!(
+        r#"const n = await native("Probe/mini.native.ts", {native});
+await check("open", () => n("open"));
+R.done = true;
+"#,
+        native = serde_json::to_string(&format!(
+            r#""use strict";
+const {{ BrowserWindow, app, screen }} = require("electron");
+const fs = require("fs/promises");
+const path = require("path");
+exports.open = async () => {{
+	const preload = path.join(app.getPath("temp"), "mini.preload.js");
+	await fs.writeFile(preload, "window.__ok = true;", "utf-8");
+	const d = screen.getPrimaryDisplay();
+	const w = new BrowserWindow({{
+		x: d.workArea.x + 20,
+		y: d.workArea.y + 20,
+		width: 220,
+		height: 42,
+		frame: false,
+		transparent: true,
+		show: false,
+		alwaysOnTop: true,
+		webPreferences: {{ preload }},
+	}});
+	w.setAlwaysOnTop(true, "screen-saver");
+	w.setVisibleOnAllWorkspaces(true, {{ visibleOnFullScreen: true }});
+	w.showInactive();
+	w.moveTop();
+	await w.loadURL("data:text/html;base64,{html}");
+	return {{ id: w.id, visible: w.isVisible(), tempDir: app.getPath("temp") }};
+}};
+"#
+        ))
+        .unwrap()
+    );
+    let (r, luna, _host, dir) = run("Probe", &body);
+    assert!(
+        r["open"]["id"].is_number(),
+        "BrowserWindow with temp preload + showInactive + data URL must succeed: {r}"
+    );
+    assert_eq!(r["open"]["visible"], json!(true), "{r}");
+    assert!(
+        !luna.plugin_windows().is_empty(),
+        "BrowserWindow must be registered and open in luna.plugin_windows()"
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn browser_window_load_file_and_preload_stay_scoped_to_owning_plugin() {
+    let files: Files = Arc::default();
+    let body_a = format!(
+        r#"const n = await native("PluginA/a.native.ts", {native});
+await n("prepare");
+R.aReady = true;
+while (!globalThis.__bReady) await new Promise((r) => setTimeout(r, 10));
+await check("loadA", () => n("run"));
+R.done = true;
+"#,
+        native = serde_json::to_string(
+            r#""use strict";
+const { BrowserWindow, app, ipcMain } = require("electron");
+const fs = require("fs");
+const path = require("path");
+let htmlPath = "";
+let preloadPath = "";
+let preloadSeen = null;
+ipcMain.on("a.preload", (_ev, val) => { preloadSeen = val; });
+exports.prepare = () => {
+	const dir = app.getPath("userData");
+	htmlPath = path.join(dir, "win_a.html");
+	preloadPath = path.join(dir, "preload_a.js");
+	fs.writeFileSync(htmlPath, "<!doctype html><html><title>WinA</title><body><p id='p'>helloA</p></body></html>", "utf8");
+	fs.writeFileSync(
+		preloadPath,
+		`const { contextBridge, ipcRenderer } = require("electron");
+		ipcRenderer.send("a.preload", "fromA");
+		contextBridge.exposeInMainWorld("aBridge", { ok: true });`,
+		"utf8"
+	);
+	return true;
+};
+exports.run = async () => {
+	const w1 = new BrowserWindow({ show: false, width: 220, height: 120 });
+	await w1.loadFile(htmlPath);
+	const t1 = w1.webContents.getTitle();
+	const body1 = await w1.webContents.executeJavaScript("document.getElementById('p').textContent");
+	w1.destroy();
+
+	const w2 = new BrowserWindow({ show: false, width: 220, height: 120 });
+	const fileUrl = "file://" + (htmlPath.startsWith("/") ? "" : "/") + htmlPath.replace(/\\/g, "/");
+	await w2.loadURL(fileUrl);
+	const body2 = await w2.webContents.executeJavaScript("document.getElementById('p').textContent");
+	w2.destroy();
+
+	const wEd = new BrowserWindow({ show: false, width: 300, height: 200, webPreferences: { preload: preloadPath } });
+	await wEd.loadURL("data:text/html," + encodeURIComponent("<title>EdA</title><script>monaco.editor.create();</script>"));
+	await wEd.webContents.executeJavaScript("window.editor.setValue('body{}')");
+	wEd.destroy();
+
+	return { t1, body1, body2, preloadSeen };
+};
+"#
+        )
+        .unwrap()
+    );
+    let body_b = format!(
+        r#"const n = await native("PluginB/b.native.ts", {native});
+await n("touchFs");
+globalThis.__bReady = true;
+"#,
+        native = serde_json::to_string(
+            r#""use strict";
+const fs = require("fs");
+exports.touchFs = () => {
+	fs.writeFileSync("b.txt", "b", "utf8");
+	return true;
+};
+"#
+        )
+        .unwrap()
+    );
+    for (name, body) in [("PluginA", body_a), ("PluginB", body_b)] {
+        files.lock().unwrap().insert(
+            format!("/{name}.json"),
+            json!({ "name": name, "version": "1.0.0", "hash": name })
+                .to_string()
+                .into_bytes(),
+        );
+        files.lock().unwrap().insert(
+            format!("/{name}.mjs"),
+            format!("{HEADER}{body}").into_bytes(),
+        );
+    }
+    let base = serve(files);
+    let dir = temp_dir("bw-scope");
+    let luna = Luna::start(config(&dir), Arc::new(CompatHost::default())).unwrap();
+    luna.install(&format!("{base}/PluginA.mjs"));
+    wait_until(&luna, 20, |_| results(&dir)["aReady"] == json!(true));
+    luna.install(&format!("{base}/PluginB.mjs"));
+    wait_until(&luna, 20, |_| results(&dir)["done"] == json!(true));
+    let r = results(&dir);
+    assert_eq!(
+        r["loadA"],
+        json!({
+            "t1": "WinA",
+            "body1": "helloA",
+            "body2": "helloA",
+            "preloadSeen": "fromA",
+        }),
+        "{r}"
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

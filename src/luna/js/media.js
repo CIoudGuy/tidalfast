@@ -976,7 +976,7 @@
 		BYTE: 0x1400, UNSIGNED_BYTE: 0x1401, SHORT: 0x1402, UNSIGNED_SHORT: 0x1403, INT: 0x1404, UNSIGNED_INT: 0x1405, FLOAT: 0x1406, HALF_FLOAT: 0x140b,
 		DEPTH_COMPONENT: 0x1902, ALPHA: 0x1906, RGB: 0x1907, RGBA: 0x1908, LUMINANCE: 0x1909, LUMINANCE_ALPHA: 0x190a, RED: 0x1903, RGBA8: 0x8058, R8: 0x8229, R32F: 0x822e, RGBA32F: 0x8814, RGBA16F: 0x881a,
 		FRAGMENT_SHADER: 0x8b30, VERTEX_SHADER: 0x8b31, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82, VALIDATE_STATUS: 0x8b83, DELETE_STATUS: 0x8b80, ATTACHED_SHADERS: 0x8b85, ACTIVE_UNIFORMS: 0x8b86, ACTIVE_ATTRIBUTES: 0x8b89, SHADER_TYPE: 0x8b4f, CURRENT_PROGRAM: 0x8b8d,
-		TEXTURE_2D: 0xde1, TEXTURE_3D: 0x806f, TEXTURE_2D_ARRAY: 0x8c1a, TEXTURE_CUBE_MAP: 0x8513, TEXTURE0: 0x84c0, TEXTURE1: 0x84c1, TEXTURE2: 0x84c2, TEXTURE3: 0x84c3, ACTIVE_TEXTURE: 0x84e0, TEXTURE_MAG_FILTER: 0x2800, TEXTURE_MIN_FILTER: 0x2801, TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803,
+		TEXTURE_2D: 0xde1, TEXTURE_3D: 0x806f, TEXTURE_2D_ARRAY: 0x8c1a, TEXTURE_CUBE_MAP: 0x8513, ...Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`TEXTURE${i}`, 0x84c0 + i])), ACTIVE_TEXTURE: 0x84e0, TEXTURE_MAG_FILTER: 0x2800, TEXTURE_MIN_FILTER: 0x2801, TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803,
 		NEAREST: 0x2600, LINEAR: 0x2601, NEAREST_MIPMAP_NEAREST: 0x2700, LINEAR_MIPMAP_NEAREST: 0x2701, NEAREST_MIPMAP_LINEAR: 0x2702, LINEAR_MIPMAP_LINEAR: 0x2703, REPEAT: 0x2901, CLAMP_TO_EDGE: 0x812f, MIRRORED_REPEAT: 0x8370,
 		FRAMEBUFFER: 0x8d40, RENDERBUFFER: 0x8d41, READ_FRAMEBUFFER: 0x8ca8, DRAW_FRAMEBUFFER: 0x8ca9, COLOR_ATTACHMENT0: 0x8ce0, DEPTH_ATTACHMENT: 0x8d00, FRAMEBUFFER_COMPLETE: 0x8cd5, DEPTH_COMPONENT16: 0x81a5,
 		UNPACK_FLIP_Y_WEBGL: 0x9240, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241, UNPACK_ALIGNMENT: 0xcf5, PACK_ALIGNMENT: 0xd05, CONTEXT_LOST_WEBGL: 0x9242, BROWSER_DEFAULT_WEBGL: 0x9244,
@@ -1343,15 +1343,24 @@
 			return a;
 		}
 		enableVertexAttribArray(i) {
-			this._attrib(i).on = true;
+			const idx = Number(i);
+			if (Number.isInteger(idx) && idx >= 0) this._attrib(idx).on = true;
 		}
 		disableVertexAttribArray(i) {
-			this._attrib(i).on = false;
+			const idx = Number(i);
+			if (Number.isInteger(idx) && idx >= 0) this._attrib(idx).on = false;
 		}
 		vertexAttribPointer(i, size, type, norm, stride, offset) {
-			if (type !== GL.FLOAT || !this._array) return;
-			const a = this._attrib(i);
-			a.ptr = { loc: i, buffer: this._array._key, size, stride, offset };
+			const idx = Number(i);
+			if (!Number.isInteger(idx) || idx < 0 || type !== GL.FLOAT || !this._array) return;
+			const a = this._attrib(idx);
+			a.ptr = {
+				loc: idx,
+				buffer: this._array._key,
+				size: Math.trunc(Number(size) || 0),
+				stride: Math.trunc(Number(stride) || 0),
+				offset: Math.trunc(Number(offset) || 0),
+			};
 			// The vertex array holds the buffer, as WebGL's does: one the
 			// plugin keeps no reference to is not collected (and freed) while
 			// draws still read it.
@@ -1370,19 +1379,20 @@
 			return this._caps.has(cap);
 		}
 		blendFunc(s, d) {
-			this._factors = [s, d, s, d];
+			this.blendFuncSeparate(s, d, s, d);
 		}
 		blendFuncSeparate(s, d, sa, da) {
-			this._factors = [s, d, sa, da];
+			const a = [s, d, sa, da].map((x) => Number(x));
+			if (a.every((x) => Number.isFinite(x) && x >= 0)) this._factors = a.map((x) => Math.trunc(x) >>> 0);
 		}
 		viewport(x, y, w, h) {
-			this._viewport = [x, y, w, h];
+			this._viewport = [x, y, w, h].map((n) => Math.trunc(Number(n) || 0));
 		}
 		scissor(x, y, w, h) {
-			this._scissor = [x, y, w, h];
+			this._scissor = [x, y, w, h].map((n) => Math.trunc(Number(n) || 0));
 		}
 		clearColor(r, gg, b, a) {
-			this._clear = [+r, +gg, +b, +a];
+			this._clear = [r, gg, b, a].map((n) => (Number.isFinite(+n) ? +n : 0));
 		}
 		// The bound framebuffer's colour texture key: null for the canvas,
 		// undefined for a framebuffer without one (its draws go nowhere).
@@ -1397,19 +1407,41 @@
 		_draw(mode, first, count, elements) {
 			const p = this._prog;
 			const fb = this._target();
-			if (!p?._linked || count <= 0 || fb === undefined) return;
+			const m = Number(mode);
+			const cnt = Math.trunc(Number(count) || 0);
+			if (!p?._linked || !Number.isFinite(m) || m < 0 || cnt <= 0 || fb === undefined) return;
 			const attribs = [];
-			for (const a of this._vao._attribs.values()) if (a.on && a.ptr) attribs.push(a.ptr);
+			for (const a of this._vao._attribs.values()) if (a.on && a.ptr && a.ptr.loc >= 0) attribs.push(a.ptr);
 			const tex = [];
-			for (const [unit, t] of this._units) if (t && !t._deleted) tex.push({ unit, tex: t._key, params: t._params.slice() });
-			this._cmd({ k: "draw", prog: p._key, mode, first, count, uniforms: [...p._uniforms.values()], attribs, blend: this._blend ? this._factors.slice() : null, fb, vp: fb === null ? null : this._viewport.slice(), tex, elements });
+			for (const [unit, t] of this._units) {
+				if (t && !t._deleted && Number.isInteger(unit) && unit >= 0) {
+					tex.push({ unit, tex: t._key, params: t._params.slice() });
+				}
+			}
+			this._cmd({
+				k: "draw",
+				prog: p._key,
+				mode: Math.trunc(m) >>> 0,
+				first: Math.trunc(Number(first) || 0),
+				count: cnt,
+				uniforms: [...p._uniforms.values()],
+				attribs,
+				blend: this._blend ? this._factors.slice() : null,
+				fb,
+				vp: fb === null ? null : this._viewport.slice(),
+				tex,
+				elements,
+			});
 		}
 		drawArrays(mode, first, count) {
 			this._draw(mode, first, count, null);
 		}
 		drawElements(mode, count, type, offset) {
 			const e = this._vao._elements;
-			if (e) this._draw(mode, 0, count, [e._key, type, offset]);
+			const ty = Number(type);
+			const t = Number.isFinite(ty) && ty >= 0 ? Math.trunc(ty) >>> 0 : GL.UNSIGNED_SHORT;
+			const off = Math.max(0, Math.trunc(Number(offset) || 0));
+			if (e) this._draw(mode, 0, count, [e._key, t, off]);
 		}
 		drawElementsInstanced(mode, count, type, offset) {
 			this.drawElements(mode, count, type, offset);
@@ -1433,7 +1465,8 @@
 			return t instanceof WebGLTexture;
 		}
 		activeTexture(unit) {
-			this._active = Math.max(0, unit - GL.TEXTURE0);
+			const u = Number(unit) - GL.TEXTURE0;
+			if (Number.isInteger(u) && u >= 0 && u < 32) this._active = u;
 		}
 		bindTexture(target, t) {
 			if (target === GL.TEXTURE_2D) this._units.set(this._active, t ?? null);
@@ -1444,7 +1477,8 @@
 		texParameteri(target, pname, v) {
 			const t = this._tex(target);
 			const i = TEX_PARAMS.indexOf(pname);
-			if (t && i >= 0) t._params[i] = v;
+			const iv = Number(v);
+			if (t && i >= 0 && Number.isFinite(iv) && iv >= 0) t._params[i] = Math.trunc(iv) >>> 0;
 		}
 		texParameterf(target, pname, v) {
 			this.texParameteri(target, pname, v);
@@ -3166,6 +3200,7 @@
 				this._flushes = [];
 				this._scheduled = false;
 				this._ondequeue = null;
+				this._decodedBytes = 0;
 			}
 			get state() {
 				return this._state;
@@ -3298,7 +3333,7 @@
 				const deadline = g.performance.now() + 6;
 				let count = 0;
 				while (this._state === "configured" && this._queue.length > 0 && (count === 0 || (count < 16 && g.performance.now() < deadline))) {
-					const chunk = this._queue.shift();
+					let chunk = this._queue.shift();
 					count++;
 					let decoded;
 					try {
@@ -3309,7 +3344,8 @@
 						return;
 					}
 					if (decoded && decoded.frames > 0 && this._state === "configured") {
-						const ad = new AudioData({
+						this._decodedBytes += decoded.data?.byteLength ?? 0;
+						let ad = new AudioData({
 							format: "f32-planar",
 							sampleRate: decoded.sampleRate,
 							numberOfFrames: decoded.frames,
@@ -3317,11 +3353,19 @@
 							timestamp: chunk._timestamp,
 							_planar: new Float32Array(decoded.data),
 						});
+						decoded = null;
 						try {
 							this._output(ad);
 						} catch (err) {
 							L.reportError(err);
 						}
+						ad = null;
+					}
+					chunk = null;
+					decoded = null;
+					if (this._decodedBytes >= 512 * 1024) {
+						this._decodedBytes = 0;
+						L.maybeGc?.();
 					}
 				}
 				if (count > 0 && this._state === "configured") {
@@ -3330,6 +3374,10 @@
 				if (this._state === "configured" && this._queue.length > 0) {
 					this._schedule();
 				} else if (this._state === "configured" && this._queue.length === 0 && this._flushes.length > 0) {
+					if (this._decodedBytes > 0) {
+						this._decodedBytes = 0;
+						L.maybeGc?.();
+					}
 					for (const f of this._flushes.splice(0)) f.resolve();
 				}
 			}

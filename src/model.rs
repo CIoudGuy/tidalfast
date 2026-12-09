@@ -253,11 +253,15 @@ impl Page {
         let _ = parts.next()?;
         let kind = parts.next()?;
         let id = parts.next()?.to_string();
+        if id.is_empty() {
+            return None;
+        }
         Some(match kind {
             "playlist" => Page::Playlist(id),
             "album" => Page::Album(id),
             "artist" => Page::Artist(id),
             "mix" => Page::Mix(id),
+            "user" => Page::Profile(id),
             _ => return None,
         })
     }
@@ -2265,6 +2269,20 @@ impl Downloads {
         self.pending.retain(|uri, _| !self.kept.contains(uri));
         self.items = items;
         self.revision += 1;
+    }
+}
+
+#[cfg(test)]
+mod page_uri_tests {
+    use super::Page;
+
+    #[test]
+    fn user_uri_opens_profile_page() {
+        assert_eq!(
+            Page::from_uri("tidal:user:12345"),
+            Some(Page::Profile("12345".into()))
+        );
+        assert_eq!(Page::from_uri("tidal:user:"), None);
     }
 }
 

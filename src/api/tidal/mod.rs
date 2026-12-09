@@ -554,6 +554,40 @@ mod profile_tests {
     }
 }
 
+#[cfg(test)]
+mod shelf_filter_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fill_pending_keeps_promo_only_shelves_and_drops_empty_ones() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = TidalClient::new(http, Arc::new(NetActivity::default()));
+        let promo_only = Shelf {
+            title: "Featured".into(),
+            kind: "FEATURED_PROMOTIONS".into(),
+            promos: vec![Promo {
+                kicker: "LISTEN".into(),
+                title: "Uploads for Purchase".into(),
+                text: String::new(),
+                image: None,
+                item: None,
+                link: Some(PromoLink::Page(
+                    "pages/UPLOAD_PAGE_PAYGATED_ALBUMS/view-all?vibe=uploads".into(),
+                )),
+            }],
+            ..Default::default()
+        };
+        let truly_empty = Shelf {
+            title: "Empty".into(),
+            ..Default::default()
+        };
+        let kept = client.fill_pending(vec![promo_only, truly_empty]).await;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].title, "Featured");
+        assert_eq!(kept[0].promos.len(), 1);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseGroup {
     Albums,
@@ -3018,7 +3052,9 @@ impl TidalClient {
         join_all(tasks)
             .await
             .into_iter()
-            .filter(|shelf| !shelf.items.is_empty() || !shelf.links.is_empty())
+            .filter(|shelf| {
+                !shelf.items.is_empty() || !shelf.links.is_empty() || !shelf.promos.is_empty()
+            })
             .collect()
     }
 

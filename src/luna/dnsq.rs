@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn a_server_is_asked_over_udp_and_tcp_when_the_answer_is_cut_short() {
         use std::net::TcpListener;
-        let (udp, tcp, addr) = (0..64)
+        let (udp, tcp, addr) = (0..256)
             .find_map(|_| {
                 let tcp = TcpListener::bind("127.0.0.1:0").ok()?;
                 let addr = tcp.local_addr().ok()?;

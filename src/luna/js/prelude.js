@@ -123,6 +123,7 @@
 		fetchTake: g.__fetch_take,
 		fetchDrop: g.__fetch_drop,
 		fsBytes: g.__fs_bytes,
+		gcMaybe: g.__gc_maybe,
 	};
 	const stringify = JSON.stringify;
 	const parse = JSON.parse;
@@ -388,6 +389,7 @@
 	// Runtime bookkeeping timers: never cleared with a plugin's own timers.
 	lunaInternal.internalTimeout = (cb, ms) => addTimer(cb, ms, [], false, true);
 	lunaInternal.clearInternal = (id) => void timers.delete(id);
+	lunaInternal.maybeGc = () => native.gcMaybe?.();
 	// A timer of the runtime's shared state (the player element's
 	// `timeupdate`), started by whichever plugin's action happened to be on
 	// the stack: no plugin owns it, so disabling that plugin does not stop

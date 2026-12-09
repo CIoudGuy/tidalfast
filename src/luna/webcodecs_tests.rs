@@ -835,3 +835,157 @@ try {
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn tidal_api_fetch_stream_url_is_not_permanently_memoized_across_calls() {
+    let files: Files = Arc::default();
+    let body = r#"
+const u = "https://desktop.tidal.com/v1/tracks/77/playbackinfo?audioquality=HIGH&playbackmode=STREAM&assetpresentation=FULL";
+R.first = await lib.TidalApi.fetch(u);
+R.second = await lib.TidalApi.fetch(u);
+R.done = true;
+"#;
+    files.lock().unwrap().insert(
+        "/StreamFresh.json".into(),
+        json!({ "name": "StreamFresh", "version": "1.0.0", "hash": "sf1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/StreamFresh.mjs".into(),
+        format!("{HEADER}{body}").into_bytes(),
+    );
+    let base = serve(files);
+    let dir = temp_dir("stream-fresh");
+    let host = Arc::new(RecordingHost::default());
+    let luna = Luna::start(config(&dir), host.clone()).unwrap();
+    luna.install(&format!("{base}/StreamFresh.mjs"));
+    let q = wait_question(&luna);
+    assert_eq!(q.access, Access::SaveAudio);
+    luna.answer_permission(q.id, ProgramChoice::Always);
+    let out = until(&luna, &dir, 20, |v| v["done"] == json!(true));
+    assert!(
+        out["first"]["manifest"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{out}"
+    );
+    assert!(
+        out["second"]["manifest"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{out}"
+    );
+    let fetches = host
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, _, u)| u.contains("/tracks/77/playbackinfo"))
+        .count();
+    assert_eq!(
+        fetches, 2,
+        "sequential TidalApi.fetch calls for ephemeral stream playbackinfo must refetch rather than returning a stale memoized DashCache token"
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn worker_audiodecoder_long_stream_and_buffer_growth_do_not_oom() {
+    let (asc, sr, ch, packets) = he_aac_packets();
+    let files: Files = Arc::default();
+    files.lock().unwrap().insert(
+        "/aac_oom.json".into(),
+        json!({ "asc": asc, "sr": sr, "ch": ch, "packets": packets })
+            .to_string()
+            .into_bytes(),
+    );
+    let base = serve(files.clone());
+    let body = format!(
+        r#"
+try {{
+	globalThis.__baseline = new Float32Array(3_750_000);
+	const workerSrc = `
+		self.onmessage = async ({{ data }}) => {{
+			try {{
+				const aac = await (await fetch(data.url)).json();
+				let analysis = new Float32Array(2_500_000);
+				let frames = 0;
+				const dec = new AudioDecoder({{
+					output: (ad) => {{
+						frames += ad.numberOfFrames;
+						const tmp = new Float32Array(ad.numberOfFrames * ad.numberOfChannels);
+						ad.copyTo(tmp, {{ planeIndex: 0, format: "f32-planar" }});
+						const cycle = {{ tmp }};
+						cycle.self = cycle;
+						ad.close();
+					}},
+					error: (e) => self.postMessage({{ err: String(e?.message ?? e) }}),
+				}});
+				dec.configure({{ codec: "mp4a.40.5", sampleRate: aac.sr, numberOfChannels: aac.ch, description: new Uint8Array(aac.asc) }});
+				// Decode a burst of segments that leaves ~10 MB of cyclic decoded
+				// closures below QuickJS's 87.5% GC cap before growing analysis.
+				for (let round = 0; round < 80; round++) {{
+					for (let i = 0; i < aac.packets.length; i++) {{
+						const raw = new Uint8Array(aac.packets[i]);
+						dec.decode(new EncodedAudioChunk({{ type: "key", timestamp: (round * 12 + i) * 46440, data: raw }}));
+					}}
+				}}
+				await dec.flush();
+				dec.close();
+				const grown = new Float32Array(3_500_000);
+				grown.set(analysis);
+				analysis = grown;
+				self.postMessage({{ ok: true, frames, len: analysis.length }});
+			}} catch (e) {{
+				self.postMessage({{ err: String(e?.message ?? e) }});
+			}}
+		}};
+	`;
+	const blobUrl = URL.createObjectURL(new Blob([workerSrc], {{ type: "text/javascript" }}));
+	unloads.add(() => URL.revokeObjectURL(blobUrl));
+	const w = new Worker(blobUrl);
+	unloads.add(() => w.terminate());
+	const msg = await new Promise((resolve, reject) => {{
+		w.onmessage = (ev) => resolve(ev.data);
+		w.onerror = (ev) => reject(new Error(ev.message || "worker error"));
+		w.postMessage({{ url: "{base}/aac_oom.json" }});
+	}});
+	R.ok = msg.ok ?? false;
+	R.err = msg.err ?? null;
+	R.frames = msg.frames ?? 0;
+	R.len = msg.len ?? 0;
+	R.done = true;
+}} catch (e) {{
+	fail("fatal", e);
+	R.done = true;
+}}
+"#
+    );
+    files.lock().unwrap().insert(
+        "/WorkerOom.json".into(),
+        json!({ "name": "WorkerOom", "version": "1.0.0", "hash": "wo1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/WorkerOom.mjs".into(),
+        format!("{HEADER}{body}").into_bytes(),
+    );
+    let base2 = serve(files);
+    let dir = temp_dir("worker-oom");
+    let mut cfg = config(&dir);
+    cfg.memory_limit = 48 * 1024 * 1024;
+    cfg.watchdog = Duration::from_secs(30);
+    let luna = Luna::start(cfg, Arc::new(RecordingHost::default())).unwrap();
+    luna.install(&format!("{base2}/WorkerOom.mjs"));
+    let out = until(&luna, &dir, 45, |v| v["done"] == json!(true));
+    assert!(out.get("fatal").is_none(), "{out}");
+    assert_eq!(out["err"], Value::Null, "{out}");
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(out["len"], json!(3_500_000), "{out}");
+    assert!(out["frames"].as_u64().unwrap_or(0) > 50_000, "{out}");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}

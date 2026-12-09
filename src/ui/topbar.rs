@@ -464,6 +464,16 @@ fn bar_contents(
         if app.search.focus_requested {
             app.search.focus_requested = false;
             response.request_focus();
+            let chars = app.search.query.chars().count();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(chars),
+                )));
+            state.store(ui.ctx(), id);
+            ui.ctx().request_repaint();
         }
         // As TIDAL's: typing shows suggestions in a dropdown over the
         // page; only Enter (or a pick from the dropdown) leaves it.

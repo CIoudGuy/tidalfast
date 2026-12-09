@@ -7446,6 +7446,22 @@ impl App {
                     if let Some(listed) = self.library_entry(&id) {
                         playlist.fill_from(listed);
                     }
+                    if let Some(playlists) = self.library.playlists.get_mut()
+                        && let Some(listed) = playlists.iter_mut().find(|listed| listed.id == id)
+                    {
+                        if playlist.items_count.is_some() {
+                            listed.items_count = playlist.items_count.clone();
+                        }
+                        if playlist.tracks.is_some() {
+                            listed.tracks = playlist.tracks.clone();
+                        }
+                        if playlist.snapshot_id.is_some() {
+                            listed.snapshot_id = playlist.snapshot_id.clone();
+                        }
+                        if playlist.duration_secs.is_some() {
+                            listed.duration_secs = playlist.duration_secs;
+                        }
+                    }
                     if let Some(image) = pick_image(&playlist.images, 64) {
                         self.tint_for(Some(image));
                     }
@@ -7875,6 +7891,7 @@ impl App {
                             }
                         }
                         self.checkpoint_playlist_cache(&id);
+                        self.store_library_cache();
                         // Reconcile metadata in the background. The mutation
                         // response and local rows are enough to keep the page;
                         // no item page is discarded or downloaded again.
@@ -8677,10 +8694,23 @@ impl App {
                         self.track_cache.insert(key.clone(), track);
                         self.track_used.insert(key, Instant::now());
                     }
-                    Err(crate::api::ApiError::Status { status: 404, .. }) => {
-                        self.resume_track_gone(&format!("tidal:video:{id}"), "");
+                    Err(error) => {
+                        if matches!(error, crate::api::ApiError::Status { status: 404, .. }) {
+                            self.resume_track_gone(&format!("tidal:video:{id}"), "");
+                        } else {
+                            log::debug!("video {id}: {error}");
+                        }
+                        if self.pending_link.as_deref()
+                            == Some(format!("tidal:video:{id}").as_str())
+                        {
+                            self.pending_link = None;
+                            self.toast_error(
+                                // Translators: {error} is an error message.
+                                gettext(self.locale, "Cannot open this track: {error}")
+                                    .replace("{error}", &error.to_string()),
+                            );
+                        }
                     }
-                    Err(error) => log::debug!("video {id}: {error}"),
                 }
             }
             ApiResponse::Remote { action, result } => {
@@ -8840,6 +8870,17 @@ impl App {
                 let key = crate::uploads::AlbumKey::Id(id);
                 if self.uploads.album(&key).is_some() {
                     self.open_upload_album(key);
+                }
+            }
+            Some("video") if !id.is_empty() => {
+                let key = format!("video:{id}");
+                if self.track_cache.contains_key(&key) {
+                    self.track_used.insert(key, Instant::now());
+                    self.pending_link = None;
+                    self.play_request(PlayRequest::tracks(vec![uri]).starting_at_index(0), false);
+                    self.now_playing_view = true;
+                } else if self.track_requests.insert(key) {
+                    self.backend.api(ApiRequest::Video { id });
                 }
             }
             Some("track") => {
@@ -10681,6 +10722,13 @@ impl App {
                     })
             })
             .then(|| jiff::Timestamp::now().to_string());
+        let added_secs: i64 = (items
+            .iter()
+            .map(|item| u64::from(item.duration_ms()))
+            .sum::<u64>()
+            / 1000)
+            .try_into()
+            .unwrap_or(i64::MAX);
         if let Some(page) = self.playlist_pages.get_mut(&playlist_id) {
             let current_total = page.items.total.unwrap_or_else(|| {
                 page.items
@@ -10734,6 +10782,7 @@ impl App {
             page.items.revision = page.items.revision.wrapping_add(1);
             if let Some(playlist) = page.playlist.get_mut() {
                 increase_playlist_total(playlist, added);
+                adjust_playlist_duration(playlist, added_secs);
             }
         }
         if let Some(playlists) = self.library.playlists.get_mut()
@@ -10742,6 +10791,7 @@ impl App {
                 .find(|playlist| playlist.id == playlist_id)
         {
             increase_playlist_total(playlist, added);
+            adjust_playlist_duration(playlist, added_secs);
         }
 
         self.backend.api(ApiRequest::AddToPlaylist {
@@ -11559,25 +11609,52 @@ impl App {
                     gettext(self.locale, "Removed from playlist").into_owned(),
                     None,
                 );
-                if let Some(page) = self.playlist_pages.get_mut(&playlist_id) {
-                    page.local_additions
-                        .retain(|uri| !uris.iter().any(|removed| removed == uri));
-                    let before = page.items.items.len();
-                    page.items.retain(|item| {
-                        item.playable()
-                            .is_none_or(|playable| !uris.iter().any(|uri| uri == playable.uri()))
-                    });
-                    let removed = (before - page.items.items.len()) as u32;
-                    page.items.total = page.items.total.map(|total| total.saturating_sub(removed));
-                    page.items.next_offset = page
-                        .items
-                        .next_offset
-                        .map(|offset| offset.saturating_sub(removed));
-                    if let Loadable::Loaded(playlist) = &mut page.playlist
-                        && let Some(count) =
-                            playlist.items_count.as_mut().or(playlist.tracks.as_mut())
+                let (removed, removed_ms) =
+                    if let Some(page) = self.playlist_pages.get_mut(&playlist_id) {
+                        page.local_additions
+                            .retain(|uri| !uris.iter().any(|removed| removed == uri));
+                        let before = page.items.items.len();
+                        let mut removed_ms: u64 = 0;
+                        page.items.retain(|item| {
+                            let keep = item.playable().is_none_or(|playable| {
+                                !uris.iter().any(|uri| uri == playable.uri())
+                            });
+                            if !keep && let Some(playable) = item.playable() {
+                                removed_ms =
+                                    removed_ms.saturating_add(u64::from(playable.duration_ms()));
+                            }
+                            keep
+                        });
+                        let removed = (before - page.items.items.len()) as u32;
+                        let total_delta = if removed == 0 && !page.items.is_complete() {
+                            u32::try_from(uris.len()).unwrap_or(u32::MAX)
+                        } else {
+                            removed
+                        };
+                        page.items.total = page
+                            .items
+                            .total
+                            .map(|total| total.saturating_sub(total_delta));
+                        page.items.next_offset = page
+                            .items
+                            .next_offset
+                            .map(|offset| offset.saturating_sub(removed));
+                        let removed_secs = i64::try_from(removed_ms / 1000).unwrap_or(i64::MAX);
+                        if let Loadable::Loaded(playlist) = &mut page.playlist {
+                            decrease_playlist_total(playlist, total_delta);
+                            adjust_playlist_duration(playlist, -removed_secs);
+                        }
+                        (total_delta, removed_secs)
+                    } else {
+                        (u32::try_from(uris.len()).unwrap_or(u32::MAX), 0)
+                    };
+                if let Some(playlists) = self.library.playlists.get_mut() {
+                    for playlist in playlists
+                        .iter_mut()
+                        .filter(|playlist| playlist.id == playlist_id)
                     {
-                        count.total = count.total.saturating_sub(removed);
+                        decrease_playlist_total(playlist, removed);
+                        adjust_playlist_duration(playlist, -removed_ms);
                     }
                 }
                 self.playlist_write_sent();
@@ -14062,10 +14139,28 @@ fn same_recording_hint(left: &Track, right: &Track) -> bool {
 fn increase_playlist_total(playlist: &mut Playlist, added: u32) {
     if let Some(items) = &mut playlist.items_count {
         items.total = items.total.saturating_add(added);
-    } else if let Some(tracks) = &mut playlist.tracks {
+    }
+    if let Some(tracks) = &mut playlist.tracks {
         tracks.total = tracks.total.saturating_add(added);
-    } else {
+    }
+    if playlist.items_count.is_none() && playlist.tracks.is_none() {
         playlist.items_count = Some(TrackCount { total: added });
+    }
+}
+
+fn decrease_playlist_total(playlist: &mut Playlist, removed: u32) {
+    if let Some(items) = &mut playlist.items_count {
+        items.total = items.total.saturating_sub(removed);
+    }
+    if let Some(tracks) = &mut playlist.tracks {
+        tracks.total = tracks.total.saturating_sub(removed);
+    }
+}
+
+fn adjust_playlist_duration(playlist: &mut Playlist, delta_secs: i64) {
+    if let Some(secs) = &mut playlist.duration_secs {
+        let next = i64::from(*secs).saturating_add(delta_secs).max(0);
+        *secs = u32::try_from(next).unwrap_or(u32::MAX);
     }
 }
 
@@ -26830,6 +26925,55 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_song_updates_the_library_playlist_count_and_duration_immediately() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let mut row_remove = cached_playlist_row("tidal:track:remove");
+        if let Some(PlayableItem::Track(t)) = &mut row_remove.item {
+            t.duration_ms = 120_000;
+        }
+        let mut row_keep = cached_playlist_row("tidal:track:keep");
+        if let Some(PlayableItem::Track(t)) = &mut row_keep.item {
+            t.duration_ms = 180_000;
+        }
+        let mut items = PagedList::default();
+        items.restore_cached(vec![row_remove, row_keep], 2, None);
+        app.playlist_pages.insert(
+            "edit".into(),
+            PlaylistPage {
+                items,
+                playlist: Loadable::Loaded(Playlist {
+                    id: "edit".into(),
+                    items_count: Some(TrackCount { total: 2 }),
+                    tracks: Some(TrackCount { total: 2 }),
+                    duration_secs: Some(300),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        app.library.playlists = Loadable::Loaded(vec![Playlist {
+            id: "edit".into(),
+            uri: "tidal:playlist:edit".into(),
+            items_count: Some(TrackCount { total: 2 }),
+            tracks: Some(TrackCount { total: 2 }),
+            duration_secs: Some(300),
+            ..Default::default()
+        }]);
+        app.apply(
+            Action::RemoveFromPlaylist {
+                playlist_id: "edit".into(),
+                uris: vec!["tidal:track:remove".into()],
+            },
+            &egui::Context::default(),
+        );
+        let listed = &app.library.playlists.get().unwrap()[0];
+        assert_eq!(listed.track_total(), 1);
+        assert_eq!(listed.tracks.as_ref().unwrap().total, 1);
+        assert_eq!(listed.duration_secs, Some(180));
+    }
+
+    #[test]
     fn an_overlapping_window_can_extend_a_restored_partial_prefix() {
         let mut app = headless_app();
         app.backend.set_offline(true);
@@ -28272,6 +28416,63 @@ mod tests {
             app.toasts
                 .iter()
                 .any(|toast| toast.message.contains("cannot open"))
+        );
+    }
+
+    #[test]
+    fn user_and_video_links_open_profile_and_play_video() {
+        let mut app = headless_app();
+        app.local.connected = true;
+        let ctx = egui::Context::default();
+        app.user = Some(User {
+            id: "me".into(),
+            ..User::default()
+        });
+
+        app.actions.push(Action::OpenLink("tidal:user:42".into()));
+        app.apply_actions(&ctx);
+        assert_eq!(app.pending_link, None);
+        assert_eq!(*app.page(), Page::Profile("42".into()));
+
+        app.actions.push(Action::OpenLink("tidal:video:99".into()));
+        app.apply_actions(&ctx);
+        assert_eq!(app.pending_link.as_deref(), Some("tidal:video:99"));
+        assert!(app.track_requests.contains("video:99"));
+
+        app.handle_api(ApiResponse::Video {
+            id: "99".into(),
+            result: Ok(crate::api::models::Video {
+                id: "99".into(),
+                name: "Clip".into(),
+                duration: 180,
+                ..crate::api::models::Video::default()
+            }),
+        });
+        app.open_pending_link();
+        assert_eq!(app.pending_link, None);
+        assert!(app.now_playing_view);
+        let loaded = app.backend.take_player_commands().into_iter().any(|cmd| {
+            matches!(
+                cmd,
+                PlayerCommand::Load(spec) if spec.uris == vec!["tidal:video:99".to_string()]
+            )
+        });
+        assert!(loaded, "video link loads playback");
+
+        app.actions.push(Action::OpenLink("tidal:video:404".into()));
+        app.apply_actions(&ctx);
+        app.handle_api(ApiResponse::Video {
+            id: "404".into(),
+            result: Err(crate::api::client::ApiError::Status {
+                status: 404,
+                message: "not found".into(),
+            }),
+        });
+        assert_eq!(app.pending_link, None);
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.message.contains("Cannot open"))
         );
     }
 

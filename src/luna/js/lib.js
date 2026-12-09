@@ -1984,13 +1984,29 @@
 			const [url] = args;
 			// Whose request it is, before an await leaves only this code on the stack.
 			const owner = L.pluginFromStack() ?? L.running ?? null;
+			// Stream manifests (playbackinfo, urlpostpaywall, ...) carry ephemeral
+			// CDN / DashCache URLs and depend on SaveAudio permit state: coalesce
+			// only concurrent in-flight requests for the same URL rather than
+			// caching settled manifests permanently across tracks or permit changes.
+			if (isTidalStreamUrl(url)) {
+				let inflight = streamFetches.get(owner);
+				if (!inflight) streamFetches.set(owner, (inflight = new Map()));
+				let p = inflight.get(url);
+				if (!p) {
+					p = (async () => {
+						if (owner) await L.permit({ plugin: owner, kind: "save_audio" }).catch(() => {});
+						const res = await L.fetchAs(owner, url, { headers: await TidalApi.getAuthHeaders() });
+						if (res.status >= 200 && res.status < 300) return res.json();
+						if (res.status === 403 || res.status === 404) return undefined;
+						throw new Error(`${res.status} ${res.statusText}`);
+					})().finally(() => inflight.delete(url));
+					inflight.set(url, p);
+				}
+				return p;
+			}
 			let memo = tidalFetches.get(owner);
 			if (!memo) {
 				memo = memoize(async (u) => {
-					// Stream manifests (playbackinfo, urlpostpaywall, ...) need
-					// the user's SaveAudio permission to include the manifest;
-					// if denied, the call still returns format-only metadata.
-					if (owner && isTidalStreamUrl(u)) await L.permit({ plugin: owner, kind: "save_audio" }).catch(() => {});
 					const res = await L.fetchAs(owner, u, { headers: await TidalApi.getAuthHeaders() });
 					if (res.status >= 200 && res.status < 300) return res.json();
 					if (res.status === 403 || res.status === 404) return undefined;
@@ -2022,9 +2038,15 @@
 			.some((w) => w.includes("playbackinfo") || w.includes("urlpostpaywall") || w.includes("streamurl") || w.includes("offlineurl"));
 	};
 	const tidalFetches = new Map();
+	const streamFetches = new Map();
 	L.clearTidalFetches = (name) => {
-		if (name) tidalFetches.delete(name);
-		else tidalFetches.clear();
+		if (name) {
+			tidalFetches.delete(name);
+			streamFetches.delete(name);
+		} else {
+			tidalFetches.clear();
+			streamFetches.clear();
+		}
 	};
 	TidalApi.fetch.clear = (...args) => {
 		for (const memo of tidalFetches.values()) memo.clear(...args);

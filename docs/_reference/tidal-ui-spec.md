@@ -90,7 +90,7 @@ Measured on tidal.com signed in (Cole World: The Sideline Story, 1440 and 2000 w
 - Tidalfast: `src/ui/album_credits.rs` (`Page::AlbumCredits`), cards and lists laid out once per width and kept. The review is only here, not under the album page's songs.
 
 ### Playlist
-- Same as album: cover 240 (r2 + shadow), title 32/40, creator "TIDAL" 14/20 w600 rgba(255,255,255,.55), description 14/20 w500 #afafb6 (2 lines max, y208), meta "100 TRACKS (5:20:15) • 146.7K FANS" 10/16 caps. Gradient 0.4 alpha black -> #000 over 1080px cover, 450 high.
+- Same as album: cover 240 (r2 + shadow), title 32/40, creator "TIDAL" 14/20 w600 rgba(255,255,255,.55), description 14/20 w500 #afafb6 (2 lines max, y208), meta "100 TRACKS (5:20:15) • 146.7K FANS" 10/16 caps. Gradient 0.4 alpha black -> #000 over 1080px cover, 450 high. While a multi-page playlist is still loading additional track pages, Tidalfast displays the total duration from TIDAL's playlist metadata (`duration_secs`), switching to the exact summed item duration once all pages finish loading (`src/ui/collection.rs`).
 ### Artist
 - No cover tile. Hero image: 575x575 at x-22,y0 (offset left), ::before = image cover; ::after = same image with filter blur(10px) brightness(.3) masked by linear-gradient(transparent 20% -> black 100%). Overlay div "_background" 1200x480 at x240: linear-gradient(rgba(12,12,12,.4) -> #0c0c0c 100%).
 - Header container x298,y315 h206 (bottom aligned to hero): name 32/38 w700 ls -0.32; "3.1M fans" etc 14; bio 14/24 max 680px 3 lines + "Read more" (16/24 w600 underline); Play/Shuffle 160x48 at y473; icon cluster right.
@@ -113,8 +113,8 @@ Measured on tidal.com signed in (Cole World: The Sideline Story, 1440 and 2000 w
 - Card: 204 wide; image square 204x204 radius 2 (cover/playlist/album), artist cards circular (border-radius 50%); image bg #242429 until loaded. Title 14/22 w500 white (margin-top 10: image bottom 1131 -> title top 1141 in 22px line), link underline appears on hover (text-decoration-color currentcolor). Subtitle 14/22 w400 rgba(255,255,255,.55) (artist/creator, or "2017 • Album"). Total card h256.
 - Hover: image overlay linear-gradient(transparent -> rgba(0,0,0,.7)) fades in over .3s; 36px white circular play button at bottom-left (x+8, y+h-8-36), shadow 0 2.2px 5.5px rgba(0,0,0,.1); plus heart/more icons bottom-right.
 - Artist circles ("Your favorite artists"): same 204 width circle image, name centered below 14/22 w600.
-- Spotlighted-uploads list (home): 3 columns of 3 rows, row h~56: cover 40-48 r2, title 14/22 w500 (+ upload badge), subtitle 14/22 .55, "..." at right.
-- Promotion cards (`promo-cell`, TIDAL 2.47.0 bundle and live 2026-10-29): image 550:400, then 16, kicker 10/12 caps accent, 8, title 18/24 (one line, two when there is no text), 4, text 14/20 (up to two lines); 284 high at 275.2 with one line each. A page module (Explore, genre pages, Videos: `section.tidal-ui__hscroll`, `boxWidth` 250) shows floor(width / 250) cards across (6 when that is 0), 24 apart: five of 275.2 in the 1472 column (2121 window), three of 238.7 in 764 (1100). Its header arrows appear only when there are more cards than that. Home's feed rows (MAGAZINE cards, preferred width 300) show floor(width / 300) across, 1 to 8, 16 apart: three at 1085, five at 1500; arrows when card width x count passes the row width.
+- Spotlighted-uploads list / Recently played (home): 3 columns of 3 rows (`COMPACT_GRID_CARD` / `CONTINUE_LISTEN_TO`, responsive 1..3 columns via `compact_columns` in `src/ui/home.rs`): cover 56x56 r2 (circular for artists), title 14/22 w500 (+ upload badge), subtitle 14/22 .55, "..." menu button at right.
+- Promotion cards (`promo-cell`, TIDAL 2.47.0 bundle and live 2026-10-29): image 550:400, then 16, kicker 10/12 caps accent, 8, title 18/24 (one line, two when there is no text), 4, text 14/20 (up to two lines); 284 high at 275.2 with one line each. A page module (Explore, genre pages, Videos: `section.tidal-ui__hscroll`, `boxWidth` 250) shows floor(width / 250) cards across (6 when that is 0), 24 apart: five of 275.2 in the 1472 column (2121 window), three of 238.7 in 764 (1100). Its header arrows appear only when there are more cards than that. Home's feed rows (MAGAZINE cards, preferred width 300) show floor(width / 300) across, 1 to 8, 16 apart: three at 1085, five at 1500; arrows when card width x count passes the row width. Explore `FEATURED_PROMOTIONS` keeps promo-only shelves (`fill_pending` preserves shelves with `!shelf.promos.is_empty()`), supports `"PAGE"` links alongside `"CATEGORY_PAGES"` and `"TIDAL_MAGAZINE"` / `"LINK"` alongside `"EXTURL"`, and strips slug prefixes on `"ALBUM" | "ARTIST" | "TRACK" | "VIDEO"` artifact IDs (`src/api/tidal/mod.rs`, `src/api/tidal/pages.rs`).
 - Home tabs: "For you / Staff Picks / Uploads": h36, 14/22 w500, gap 16, active white, inactive rgba(255,255,255,.55), padding 4 0 10, underline indicator.
 - Tidalfast mapping: src/ui/home.rs / artist.rs card helper; RADIUS_SMALL for image (2px -> use 2 or 4), card width = (avail-16*(n-1))/n with n=5 at 1085.
 
@@ -157,9 +157,9 @@ Where it differs from tidal.com above, Tidalfast follows the desktop app.
 - Play queue panel: 334 wide with its border, 8 from the window's right, from 4 under the top bar to 20 above
   the player bar; #171717 with a #2e2e2e border, radius 12; "Play queue" 19/26 w700; rows 60 apart with
   44-point covers. Over the now-playing view it is black 30 % instead. Page backdrops stop at its left edge.
-- Search: the focused field has a 1-point white ring; the dropdown sits 17 under it, #171717 with a white 10 %
-  border; Recent Searches rows are 72 high. On the results, the Top results pill stays grey; a narrower
-  filter's pill is white.
+- Search: the focused field has a 1-point white ring; `Ctrl+F` (`FocusSearch`) selects the existing query so typing replaces it (`src/ui/topbar.rs`); the dropdown sits 17 under it, #171717 with a white 10 % border; Recent Searches rows are 72 high. On the results, the Top results pill stays grey; a narrower filter's pill is white.
+- Keyboard shortcuts & deep links: `Ctrl+S` (Windows/Linux) / `Cmd+S` (macOS) alongside `S` toggles Shuffle (`src/ui/keys.rs`, listed in the Shortcuts modal). Deep links and shared links (`src/link.rs`, `src/model.rs`, `src/app.rs`) also accept `tidal:user:<id>` / `https://tidal.com/user/<id>` (`Page::Profile`) and `tidal:video:<id>` / `https://tidal.com/video/<id>` (opens/plays the music video).
+- Modals & dialogs (`src/ui/dialogs.rs`): native modals and their backdrop render on `egui::Order::Tooltip` so they always stay above window-level plugin overlays (`Order::Foreground`).
 - Settings: cards #0e0e10 with a #18181b border, radius 16, 16 inside, hairlines inset by the same 16;
   switches 42x26 with an 18-point black knob on a #313038 (off) or #e4e4e7 (on) track; dropdowns 32 high,
   #18181a, radius 8, a chevron.
@@ -220,4 +220,4 @@ alike. Normal widths (800 and up) are unchanged.
   keeps (the hairline stays 24 under the pills). It scrolls sideways with the wheel (whichever way it turns, until
   the row's end, then the page takes it), a drag and the thumb that shows while it moves; at normal widths, where
   the pills fit, nothing changed. Tidalfast used to wrap them to a second row.
-- Not matched yet: Explore's pill rows are cut at the content edge with no arrow.
+- Explore's pill rows (`src/ui/explore.rs`): scroll horizontally with a fade band and `Previous` / `Next` chevron paging arrows when pills extend past the column edge.

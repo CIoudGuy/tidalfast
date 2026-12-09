@@ -429,16 +429,8 @@ impl DevScript {
                     self.steps.push_back(Step::Drop(file));
                 }
                 "key" => {
-                    let Some(key) = words.next().and_then(egui::Key::from_name) else {
+                    let Some((key, modifiers)) = parse_key_spec(words.next(), words.next()) else {
                         continue;
-                    };
-                    let mods = words.next().unwrap_or("");
-                    let modifiers = egui::Modifiers {
-                        ctrl: mods.contains("ctrl"),
-                        command: mods.contains("ctrl"),
-                        shift: mods.contains("shift"),
-                        alt: mods.contains("alt"),
-                        mac_cmd: false,
                     };
                     for pressed in [true, false] {
                         self.steps.push_back(Step::Events(vec![egui::Event::Key {
@@ -509,6 +501,63 @@ impl DevScript {
             }
         }
     }
+}
+
+fn parse_key_spec(
+    first: Option<&str>,
+    second: Option<&str>,
+) -> Option<(egui::Key, egui::Modifiers)> {
+    let first = first?;
+    let mut modifiers = egui::Modifiers::NONE;
+    let mut apply_mod = |token: &str| {
+        for part in token.split('+') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => {
+                    modifiers.ctrl = true;
+                    modifiers.command = true;
+                }
+                "cmd" | "command" => {
+                    modifiers.command = true;
+                    if cfg!(target_os = "macos") {
+                        modifiers.mac_cmd = true;
+                    } else {
+                        modifiers.ctrl = true;
+                    }
+                }
+                "shift" => modifiers.shift = true,
+                "alt" | "option" => modifiers.alt = true,
+                _ => {}
+            }
+        }
+    };
+    let lookup_key = |name: &str| {
+        egui::Key::from_name(name).or(match name {
+            "/" => Some(egui::Key::Slash),
+            "?" => Some(egui::Key::Questionmark),
+            "," => Some(egui::Key::Comma),
+            "[" => Some(egui::Key::OpenBracket),
+            "]" => Some(egui::Key::CloseBracket),
+            _ => None,
+        })
+    };
+    if let Some(key) = lookup_key(first) {
+        if let Some(mods) = second {
+            apply_mod(mods);
+        }
+        return Some((key, modifiers));
+    }
+    if first.contains('+') {
+        let mut parts: Vec<&str> = first.split('+').filter(|p| !p.is_empty()).collect();
+        let key_token = parts.pop()?;
+        for m in parts {
+            apply_mod(m);
+        }
+        if let Some(mods) = second {
+            apply_mod(mods);
+        }
+        return lookup_key(key_token).map(|key| (key, modifiers));
+    }
+    None
 }
 
 /// Writes the picture whole: to a file beside `path`, then moved there, so
@@ -743,5 +792,38 @@ move 1 1",
             delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         }
         assert!(delay <= Duration::from_millis(200), "{delay:?}");
+    }
+
+    #[test]
+    fn key_command_parses_combined_and_mixed_case_modifiers() {
+        let mut script = DevScript::default();
+        script.parse(
+            "key Ctrl+F
+key F Ctrl
+key Cmd+Shift+A",
+        );
+        let keys: Vec<(egui::Key, egui::Modifiers)> = script
+            .steps
+            .drain(..)
+            .filter_map(|step| match step {
+                Step::Events(events) => events.into_iter().find_map(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((key, modifiers)),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys.len(), 3, "all three key lines must parse: {keys:?}");
+        assert_eq!(keys[0].0, egui::Key::F);
+        assert!(keys[0].1.ctrl && keys[0].1.command);
+        assert_eq!(keys[1].0, egui::Key::F);
+        assert!(keys[1].1.ctrl && keys[1].1.command);
+        assert_eq!(keys[2].0, egui::Key::A);
+        assert!(keys[2].1.command && keys[2].1.shift);
     }
 }

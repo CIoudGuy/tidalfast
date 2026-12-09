@@ -452,7 +452,15 @@ mod tests {
         assert!(command(&format!("play-uri tidal:{}", "x".repeat(200))).is_none());
         assert!(command("transfer abc").is_none());
         assert!(command("open-link https://example.com/track/x").is_none());
-        assert!(command("open-link tidal:user:someone").is_none());
+        assert!(command("open-link tidal:unknown:someone").is_none());
+        assert_eq!(
+            command("open-link tidal:user:someone"),
+            Some(ControlCommand::OpenLink("tidal:user:someone".into()))
+        );
+        assert_eq!(
+            command("open-link tidal:video:123"),
+            Some(ControlCommand::OpenLink("tidal:video:123".into()))
+        );
         assert!(command("open-link").is_none());
         // A word that is not one of the three is refused rather than read
         // as `off`, which is what `RepeatMode::from_api` would have done.

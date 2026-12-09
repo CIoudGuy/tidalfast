@@ -53,7 +53,16 @@ fn wrapped(value: &Value) -> Option<ShelfItem> {
 fn promotion(value: &Value) -> Option<ShelfItem> {
     let kind = value.get("type")?.as_str()?;
     let id = match value.get("artifactId")? {
-        Value::String(id) => id.clone(),
+        Value::String(id) => {
+            if matches!(kind, "ALBUM" | "ARTIST" | "TRACK" | "VIDEO")
+                && let Some((_, tail)) = id.rsplit_once('/')
+                && !tail.is_empty()
+            {
+                tail.to_string()
+            } else {
+                id.clone()
+            }
+        }
         Value::Number(id) => id.to_string(),
         _ => return None,
     };
@@ -339,13 +348,14 @@ fn feed_shelf(module: &Value) -> Option<Shelf> {
     if marks.iter().all(|mark| *mark == CardMark::default()) {
         marks.clear();
     }
+    let module_id = non_empty(module.get("moduleId")).unwrap_or_default();
     let layout = match module.get("type").and_then(Value::as_str) {
         Some("COMPACT_GRID_CARD") => ShelfLayout::Compact,
         Some("SHORTCUT_LIST") => ShelfLayout::Shortcuts,
+        _ if module_id == "CONTINUE_LISTEN_TO" => ShelfLayout::Compact,
         _ => ShelfLayout::Cards,
     };
     let subtitle = non_empty(module.get("subtitle"));
-    let module_id = non_empty(module.get("moduleId")).unwrap_or_default();
     let info = module
         .get("icons")
         .and_then(Value::as_array)
@@ -462,8 +472,10 @@ fn magazine(data: &Value) -> Option<Promo> {
 fn promotion_link(data: &Value) -> Option<PromoLink> {
     let target = non_empty(data.get("artifactId"))?;
     match data.get("type")?.as_str()? {
-        "CATEGORY_PAGES" => Some(PromoLink::Page(normalize_path(&target))),
-        "EXTURL" if target.starts_with("https://") || target.starts_with("http://") => {
+        "CATEGORY_PAGES" | "PAGE" => Some(PromoLink::Page(normalize_path(&target))),
+        "EXTURL" | "TIDAL_MAGAZINE" | "LINK"
+            if target.starts_with("https://") || target.starts_with("http://") =>
+        {
             Some(PromoLink::Url(target))
         }
         _ => None,
@@ -959,6 +971,59 @@ mod tests {
         );
         assert_eq!(promos[2].title, "Uploads for Purchase");
         assert!(promos.iter().all(|promo| promo.image.is_some()));
+    }
+
+    #[test]
+    fn explore_featured_keeps_page_and_slug_artist_promotions_and_compact_recent() {
+        let page = serde_json::json!({"rows": [{"modules": [{
+            "type": "FEATURED_PROMOTIONS",
+            "title": "Featured",
+            "items": [
+                {
+                    "header": "LISTEN",
+                    "shortHeader": "Uploads for Purchase",
+                    "shortSubHeader": "Support Independent Artists",
+                    "imageId": "67388ba0-b7f5-4800-b381-20571aff048d",
+                    "type": "PAGE",
+                    "artifactId": "pages/UPLOAD_PAGE_PAYGATED_ALBUMS/view-all?vibe=uploads"
+                },
+                {
+                    "header": "TIDAL EXCLUSIVE: FOR PURCHASE",
+                    "shortHeader": "John Legend",
+                    "shortSubHeader": "Buy 'Muse' Vinyl and Signed CD",
+                    "imageId": "95b9d716-f24b-4375-8b37-463a09f7ef23",
+                    "type": "ARTIST",
+                    "artifactId": "john-legend/490"
+                }
+            ]
+        }]}]});
+        let shelves = shelves(&page);
+        assert_eq!(shelves.len(), 1);
+        assert_eq!(shelves[0].promos.len(), 2);
+        assert_eq!(
+            shelves[0].promos[0].link,
+            Some(PromoLink::Page(
+                "pages/UPLOAD_PAGE_PAYGATED_ALBUMS/view-all?vibe=uploads".into()
+            ))
+        );
+        assert!(
+            matches!(&shelves[0].promos[1].item, Some(ShelfItem::Artist(a)) if a.id == "490" && a.uri == "tidal:artist:490"),
+            "slug/id artist promotion must extract numeric artist id: {:?}",
+            shelves[0].promos[1].item
+        );
+
+        let feed = serde_json::json!({"items": [{
+            "type": "HORIZONTAL_LIST",
+            "moduleId": "CONTINUE_LISTEN_TO",
+            "title": "Recently played",
+            "viewAll": "home/pages/CONTINUE_LISTEN_TO",
+            "items": [
+                {"type": "ARTIST", "data": {"id": 3652822, "name": "J. Cole"}}
+            ]
+        }]});
+        let feed = feed_shelves(&feed);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].layout, ShelfLayout::Compact);
     }
 
     /// A Featured module of pages and articles only is still a shelf, not

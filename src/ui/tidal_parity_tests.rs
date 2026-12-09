@@ -2488,3 +2488,573 @@ fn m4_gate_repair_no_full_rect_occlusion_and_native_claim_fixes() {
     plugin_dom::test_overlay(None);
     plugin_dom::test_clear_underlay();
 }
+
+#[test]
+fn native_dialogs_and_backdrop_render_above_floating_plugin_overlays() {
+    let mut h = Harness::new("parity-dialog-zorder");
+    let float_id = egui::Id::new(("luna-float", 9001u64));
+    let backdrop_layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dialog-backdrop"));
+    let dialog_layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dialog"));
+    let float_layer = egui::LayerId::new(egui::Order::Foreground, float_id);
+
+    // 1. Open and close a dialog once so `dialog` already exists in egui's layer list.
+    h.app.dialog = Some(Dialog::ConfirmSignOut);
+    h.run_ui(vec![], |app, ui| {
+        crate::ui::dialogs::show(app, ui.ctx());
+    });
+    h.app.dialog = None;
+    h.run_ui(vec![], |app, ui| {
+        crate::ui::dialogs::show(app, ui.ctx());
+    });
+
+    // 2. Now create a brand-new floating plugin overlay on Order::Foreground (e.g. zIndex > 0 canvas)
+    //    and re-open the native dialog. Both backdrop and dialog must sit above luna-float.
+    h.app.dialog = Some(Dialog::ConfirmSignOut);
+    h.run_ui(vec![], |app, ui| {
+        egui::Area::new(float_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(vec2(400.0, 400.0), egui::Sense::hover());
+            });
+        crate::ui::dialogs::show(app, ui.ctx());
+    });
+
+    let layers: Vec<egui::LayerId> = h.ctx.memory(|m| m.layer_ids().collect());
+    let pos_of = |target: egui::LayerId| {
+        layers
+            .iter()
+            .position(|l| *l == target)
+            .unwrap_or_else(|| panic!("missing layer {target:?} in {layers:?}"))
+    };
+    let float_pos = pos_of(float_layer);
+    let backdrop_pos = pos_of(backdrop_layer);
+    let dialog_pos = pos_of(dialog_layer);
+    assert!(
+        backdrop_pos > float_pos,
+        "dialog-backdrop ({backdrop_pos}) must render above luna-float ({float_pos})"
+    );
+    assert!(
+        dialog_pos > backdrop_pos,
+        "dialog ({dialog_pos}) must render above dialog-backdrop ({backdrop_pos})"
+    );
+}
+
+#[test]
+fn shortcuts_dialog_keycaps_clear_the_vertical_scrollbar() {
+    let mut h = Harness::new("parity-shortcuts-gutter");
+    // 1600x900 at 1.1 scale -> ~1454x818 points, where shortcuts list scrolls vertically.
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1454.5, 818.2));
+    h.app.dialog = Some(Dialog::Shortcuts);
+    h.full_frame(vec![]);
+    let out = h.full_frame(vec![]);
+
+    let keycap_fill = egui::Color32::from_rgb(70, 70, 72);
+    let mut keycap_rects = Vec::new();
+    fn collect_rects(shape: &egui::Shape, keycap_fill: egui::Color32, keycaps: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Vec(v) => v
+                .iter()
+                .for_each(|s| collect_rects(s, keycap_fill, keycaps)),
+            egui::Shape::Rect(r)
+                if r.fill == keycap_fill && (r.rect.height() - 26.0).abs() < 1.0 =>
+            {
+                keycaps.push(r.rect);
+            }
+            _ => {}
+        }
+    }
+    for cs in &out.shapes {
+        collect_rects(&cs.shape, keycap_fill, &mut keycap_rects);
+    }
+    let card = h.app.dialog_rect.expect("dialog_rect must be recorded");
+    // Card has 24pt padding on each side; scrollbar sits at card.max.x - 24.0.
+    let scroll_right = card.max.x - 24.0;
+    let body_keycaps: Vec<Rect> = keycap_rects
+        .into_iter()
+        .filter(|r| r.min.y > card.min.y + 80.0)
+        .collect();
+    assert!(!body_keycaps.is_empty(), "body keycaps must be painted");
+    let max_right = body_keycaps
+        .iter()
+        .map(|r| r.max.x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_right <= scroll_right - 14.0,
+        "right-column keycaps ({max_right}) must clear vertical scrollbar at {scroll_right} (card: {card:?})"
+    );
+}
+
+#[test]
+fn multipage_playlist_header_keeps_total_duration() {
+    let mut h = Harness::new("parity-multipage-playlist-duration");
+    let playlist = Playlist {
+        id: "pl-multi".into(),
+        uri: "tidal:playlist:pl-multi".into(),
+        name: "Big Playlist".into(),
+        owner: Owner {
+            id: Some("100".into()),
+            display_name: Some("Demo".into()),
+            uri: None,
+        },
+        tracks: Some(crate::api::models::TrackCount { total: 593 }),
+        duration_secs: Some(36 * 3600 + 58 * 60 + 22),
+        ..Default::default()
+    };
+    let mut pl_page = crate::model::PlaylistPage {
+        playlist: Loadable::Loaded(playlist),
+        ..Default::default()
+    };
+    pl_page.items.absorb(
+        0,
+        crate::api::models::Page {
+            items: vec![crate::api::models::PlaylistItem {
+                added_at: None,
+                is_local: false,
+                added_by: None,
+                item: Some(PlayableItem::Track(sample_track("1", "Song One"))),
+                track: None,
+            }],
+            total: 593,
+            limit: 100,
+            offset: 0,
+            next: Some("100".into()),
+        },
+    );
+    assert!(!pl_page.items.is_complete());
+    h.app.playlist_pages.insert("pl-multi".into(), pl_page);
+    h.app.open(Page::Playlist("pl-multi".into()));
+
+    h.full_frame(vec![]);
+    let out = h.full_frame(vec![]);
+    let mut texts = Vec::new();
+    fn gather(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| gather(s, out)),
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            _ => {}
+        }
+    }
+    for cs in &out.shapes {
+        gather(&cs.shape, &mut texts);
+    }
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("593 tracks (36:58:22)")),
+        "multi-page playlist header must include total duration from playlist.duration_secs; got: {texts:?}"
+    );
+}
+
+#[test]
+fn home_recently_played_renders_three_column_compact_grid() {
+    let mut h = Harness::new("parity-home-recently-played-compact");
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+    h.app.offline = false;
+    h.app.network_reachable = true;
+    h.app.home.recently_played = Loadable::Loaded(std::sync::Arc::new(Vec::new()));
+    h.app.home.top_artists = Loadable::Loaded(std::sync::Arc::new(Vec::new()));
+    h.app.home.top_tracks = Loadable::Loaded(std::sync::Arc::new(Vec::new()));
+    h.app.home.recommendations = Loadable::Loaded(std::sync::Arc::new(Vec::new()));
+
+    let recent_items = vec![
+        ShelfItem::Artist(Artist {
+            id: "a1".into(),
+            uri: "tidal:artist:a1".into(),
+            name: "J. Cole".into(),
+            ..Default::default()
+        }),
+        ShelfItem::Album(Album {
+            id: "alb1".into(),
+            uri: "tidal:album:alb1".into(),
+            name: "Recovery".into(),
+            artists: vec![ArtistRef {
+                id: Some("a2".into()),
+                name: "Eminem".into(),
+                ..Default::default()
+            }],
+            explicit: true,
+            ..Default::default()
+        }),
+        ShelfItem::Playlist(Playlist {
+            id: "p1".into(),
+            uri: "tidal:playlist:p1".into(),
+            name: "e2".into(),
+            owner: Owner {
+                id: Some("100".into()),
+                display_name: Some("Demo".into()),
+                uri: None,
+            },
+            ..Default::default()
+        }),
+        ShelfItem::Artist(Artist {
+            id: "a3".into(),
+            uri: "tidal:artist:a3".into(),
+            name: "Offset".into(),
+            ..Default::default()
+        }),
+        ShelfItem::Album(Album {
+            id: "alb2".into(),
+            uri: "tidal:album:alb2".into(),
+            name: "GNX".into(),
+            artists: vec![ArtistRef {
+                id: Some("a4".into()),
+                name: "Kendrick Lamar".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ShelfItem::Artist(Artist {
+            id: "a5".into(),
+            uri: "tidal:artist:a5".into(),
+            name: "Logic".into(),
+            ..Default::default()
+        }),
+    ];
+    h.app.home.shelves = Loadable::Loaded(std::sync::Arc::new(vec![crate::api::models::Shelf {
+        title: "Recently played".into(),
+        items: recent_items,
+        more: Some("home/pages/CONTINUE_LISTEN_TO".into()),
+        layout: crate::api::models::ShelfLayout::Compact,
+        module_id: "CONTINUE_LISTEN_TO".into(),
+        ..Default::default()
+    }]));
+    h.app.open(Page::Home);
+
+    let out = h.run_ui(vec![], |app, ui| {
+        crate::ui::home::show(app, ui);
+    });
+
+    let mut big_covers = 0usize;
+    let mut compact_covers = Vec::new();
+    fn scan_covers(shape: &egui::Shape, big: &mut usize, compact: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| scan_covers(s, big, compact)),
+            egui::Shape::Rect(r) => {
+                if (r.rect.width() - 56.0).abs() < 0.5 && (r.rect.height() - 56.0).abs() < 0.5 {
+                    compact.push(r.rect);
+                } else if r.rect.width() >= 180.0 && (r.rect.width() - r.rect.height()).abs() < 2.0
+                {
+                    *big += 1;
+                }
+            }
+            egui::Shape::Circle(c) => {
+                if (c.radius - 28.0).abs() < 0.5 {
+                    compact.push(Rect::from_center_size(c.center, vec2(56.0, 56.0)));
+                } else if c.radius >= 90.0 {
+                    *big += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    for cs in &out.shapes {
+        scan_covers(&cs.shape, &mut big_covers, &mut compact_covers);
+    }
+    assert_eq!(
+        big_covers, 0,
+        "Recently played must not render 204px shelf cards"
+    );
+    assert_eq!(
+        compact_covers.len(),
+        6,
+        "Recently played must render 6 compact 56px item covers; got {compact_covers:?}"
+    );
+    let mut xs: Vec<i32> = compact_covers
+        .iter()
+        .map(|r| r.min.x.round() as i32)
+        .collect();
+    xs.sort_unstable();
+    xs.dedup();
+    let mut ys: Vec<i32> = compact_covers
+        .iter()
+        .map(|r| r.min.y.round() as i32)
+        .collect();
+    ys.sort_unstable();
+    ys.dedup();
+    assert_eq!(xs.len(), 3, "expected 3 columns at 1280px, got {xs:?}");
+    assert_eq!(ys.len(), 2, "expected 2 rows for 6 items, got {ys:?}");
+}
+
+#[test]
+fn ctrl_f_focus_search_selects_existing_query_so_typing_replaces_it() {
+    let mut h = Harness::new("parity-ctrl-f-select-all");
+    h.app.search.query = "nf".into();
+    // Draw once to instantiate the topbar search TextEdit widget.
+    h.full_frame(vec![]);
+
+    // Trigger FocusSearch (as Ctrl+F / '/' does).
+    h.app.apply(Action::FocusSearch, &h.ctx);
+    h.full_frame(vec![]);
+    // Typing on the focused search field must replace "nf", not append to it.
+    h.full_frame(vec![egui::Event::Text("j cole".into())]);
+    assert_eq!(
+        h.app.search.query, "j cole",
+        "FocusSearch must select existing query so typing replaces it"
+    );
+}
+
+#[test]
+fn compact_home_items_drag_tracks_and_open_video_actions() {
+    let mut h = Harness::new("parity-compact-drag-video");
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+    h.app.offline = false;
+    h.app.network_reachable = true;
+    h.app.home.recently_played = Loadable::Loaded(std::sync::Arc::new(Vec::new()));
+    h.app.home.top_artists = Loadable::Loaded(std::sync::Arc::new(Vec::new()));
+    h.app.home.top_tracks = Loadable::Loaded(std::sync::Arc::new(Vec::new()));
+    h.app.home.recommendations = Loadable::Loaded(std::sync::Arc::new(Vec::new()));
+
+    let mut track = sample_track("tr1", "Track One");
+    track.uri = "tidal:track:tr1".into();
+    let video = crate::api::models::Video {
+        id: "vid1".into(),
+        name: "Video One".into(),
+        artist: "Video Artist".into(),
+        artists: vec![ArtistRef {
+            id: Some("va1".into()),
+            name: "Video Artist".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let album = Album {
+        id: "alb1".into(),
+        uri: "tidal:album:alb1".into(),
+        name: "Album One".into(),
+        artists: vec![ArtistRef {
+            id: Some("aa1".into()),
+            name: "Album Artist".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    h.app.home.shelves = Loadable::Loaded(std::sync::Arc::new(vec![crate::api::models::Shelf {
+        title: "Recently played".into(),
+        items: vec![
+            ShelfItem::Track(track),
+            ShelfItem::Video(video),
+            ShelfItem::Album(album),
+        ],
+        layout: crate::api::models::ShelfLayout::Compact,
+        module_id: "CONTINUE_LISTEN_TO".into(),
+        ..Default::default()
+    }]));
+    h.app.open(Page::Home);
+
+    let out = h.run_ui(vec![], |app, ui| {
+        crate::ui::home::show(app, ui);
+    });
+    h.record_tree(&out);
+
+    let button_rect = |title: &str| -> Rect {
+        let node = h
+            .active_nodes()
+            .into_iter()
+            .find_map(|(_, n)| {
+                (n.role() == egui::accesskit::Role::Button && n.label() == Some(title)).then_some(n)
+            })
+            .unwrap_or_else(|| panic!("missing button node for {title:?}"));
+        let b = node.bounds().expect("button node must have bounds");
+        Rect::from_min_max(
+            pos2(b.x0 as f32, b.y0 as f32),
+            pos2(b.x1 as f32, b.y1 as f32),
+        )
+    };
+    let track_rect = button_rect("Track One");
+    let video_rect = button_rect("Video One");
+    let album_rect = button_rect("Album One");
+
+    // 1. Dragging a compact ShelfItem::Track must set DragTrack (not DragContext).
+    let start = track_rect.center();
+    h.run_ui(
+        vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        |app, ui| {
+            crate::ui::home::show(app, ui);
+        },
+    );
+    let mut track_drag_payload = None;
+    let mut track_context_payload = false;
+    h.run_ui(
+        vec![egui::Event::PointerMoved(start + vec2(48.0, 0.0))],
+        |app, ui| {
+            crate::ui::home::show(app, ui);
+            track_drag_payload = egui::DragAndDrop::payload::<crate::model::DragTrack>(ui.ctx());
+            track_context_payload =
+                egui::DragAndDrop::has_payload_of_type::<crate::model::DragContext>(ui.ctx());
+        },
+    );
+    assert!(
+        !track_context_payload,
+        "compact ShelfItem::Track must not set DragContext"
+    );
+    let dragged_track =
+        track_drag_payload.expect("compact ShelfItem::Track must start DragTrack drag");
+    assert_eq!(dragged_track.items.len(), 1);
+    assert_eq!(dragged_track.items[0].uri(), "tidal:track:tr1");
+    h.run_ui(
+        vec![egui::Event::PointerButton {
+            pos: start + vec2(48.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        |app, ui| {
+            crate::ui::home::show(app, ui);
+        },
+    );
+
+    // 2. Dragging a compact ShelfItem::Album must set DragContext.
+    let alb_start = album_rect.center();
+    h.run_ui(
+        vec![
+            egui::Event::PointerMoved(alb_start),
+            egui::Event::PointerButton {
+                pos: alb_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        |app, ui| {
+            crate::ui::home::show(app, ui);
+        },
+    );
+    let mut album_context_payload = None;
+    h.run_ui(
+        vec![egui::Event::PointerMoved(alb_start + vec2(48.0, 0.0))],
+        |app, ui| {
+            crate::ui::home::show(app, ui);
+            album_context_payload =
+                egui::DragAndDrop::payload::<crate::model::DragContext>(ui.ctx());
+        },
+    );
+    let dragged_album =
+        album_context_payload.expect("compact ShelfItem::Album must set DragContext");
+    assert_eq!(dragged_album.uri, "tidal:album:alb1");
+    h.run_ui(
+        vec![egui::Event::PointerButton {
+            pos: alb_start + vec2(48.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        |app, ui| {
+            crate::ui::home::show(app, ui);
+        },
+    );
+
+    // 3. Clicking the body of a compact ShelfItem::Video (outside 56px cover) must play it.
+    let video_body = pos2(video_rect.left() + 80.0, video_rect.center().y);
+    assert!(video_body.x < video_rect.right() - 36.0);
+    let mut video_click_actions = Vec::new();
+    h.click_ui(video_body, &mut |app, ui| {
+        crate::ui::home::show(app, ui);
+        video_click_actions.extend(app.actions.iter().cloned());
+    });
+    assert!(
+        video_click_actions.iter().any(|a| matches!(
+            a,
+            Action::PlayUris { uris, index: 0 } if uris.as_slice() == ["tidal:video:vid1"]
+        )),
+        "clicking compact ShelfItem::Video body must dispatch PlayUris; got {video_click_actions:?}"
+    );
+
+    // 4. Clicking the "..." menu button of compact ShelfItem::Video must render video menu items.
+    let video_more = pos2(video_rect.right() - 16.0, video_rect.center().y);
+    h.click_ui(video_more, &mut |app, ui| {
+        crate::ui::home::show(app, ui);
+    });
+    let menu_out = h.run_ui(vec![], |app, ui| {
+        crate::ui::home::show(app, ui);
+    });
+    let mut texts = Vec::new();
+    fn gather_menu_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| gather_menu_text(s, out)),
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            _ => {}
+        }
+    }
+    for cs in &menu_out.shapes {
+        gather_menu_text(&cs.shape, &mut texts);
+    }
+    assert!(
+        texts.iter().any(|t| t == "Play next") && texts.iter().any(|t| t == "Open on TIDAL"),
+        "compact ShelfItem::Video menu must render video actions; got {texts:?}"
+    );
+}
+
+#[test]
+fn upload_dialog_with_open_popup_stays_above_floating_plugin_overlays() {
+    let mut h = Harness::new("parity-upload-popup-zorder");
+    let float_id = egui::Id::new(("luna-float", 9002u64));
+    let popup_id = egui::Id::new("upload-test-popup");
+    let backdrop_layer =
+        egui::LayerId::new(egui::Order::Foreground, egui::Id::new("dialog-backdrop"));
+    let dialog_layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("dialog"));
+    let float_layer = egui::LayerId::new(egui::Order::Foreground, float_id);
+    let popup_layer = egui::LayerId::new(egui::Order::Foreground, popup_id);
+
+    // 1. Open Dialog::Upload and an Order::Foreground popup inside it.
+    h.app.dialog = Some(Dialog::Upload(Box::new(
+        crate::uploads::UploadDialog::Organize { files: Vec::new() },
+    )));
+    h.run_ui(vec![], |app, ui| {
+        crate::ui::dialogs::show(app, ui.ctx());
+        let anchor = ui.button("Upload menu anchor");
+        egui::Popup::open_id(ui.ctx(), popup_id);
+        egui::Popup::menu(&anchor).id(popup_id).show(|ui| {
+            let _ = ui.button("Upload popup item");
+        });
+    });
+
+    // 2. Next frame (like mod.rs): spawn a brand-new Order::Foreground luna-float Area BEFORE
+    //    dialogs::show while the upload popup remains open. Backdrop + Upload must sit above
+    //    luna-float, and the popup must remain on top of Upload.
+    h.run_ui(vec![], |app, ui| {
+        let anchor = ui.button("Upload menu anchor");
+        egui::Popup::menu(&anchor).id(popup_id).show(|ui| {
+            let _ = ui.button("Upload popup item");
+        });
+        egui::Area::new(float_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(vec2(400.0, 400.0), egui::Sense::hover());
+            });
+        crate::ui::dialogs::show(app, ui.ctx());
+    });
+
+    let layers: Vec<egui::LayerId> = h.ctx.memory(|m| m.layer_ids().collect());
+    let pos_of = |target: egui::LayerId| {
+        layers
+            .iter()
+            .position(|l| *l == target)
+            .unwrap_or_else(|| panic!("missing layer {target:?} in {layers:?}"))
+    };
+    let float_pos = pos_of(float_layer);
+    let backdrop_pos = pos_of(backdrop_layer);
+    let dialog_pos = pos_of(dialog_layer);
+    let popup_pos = pos_of(popup_layer);
+    assert!(
+        backdrop_pos > float_pos,
+        "Upload backdrop ({backdrop_pos}) must render above luna-float ({float_pos}) even with popup open"
+    );
+    assert!(
+        dialog_pos > backdrop_pos,
+        "Upload dialog ({dialog_pos}) must render above backdrop ({backdrop_pos})"
+    );
+    assert!(
+        popup_pos > dialog_pos,
+        "Upload popup ({popup_pos}) must remain above Upload dialog ({dialog_pos})"
+    );
+}

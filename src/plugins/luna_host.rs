@@ -145,20 +145,26 @@ impl DashCache {
             };
         }
         self.purge_expired(std::time::Instant::now());
-        let Some((_, entry)) = self.entries.iter().find(|(k, _)| k == token) else {
+        let Some(pos) = self.entries.iter().position(|(k, _)| k == token) else {
             return NetVerdict::Respond {
                 status: 404,
                 headers: Vec::new(),
                 body: Vec::new(),
             };
         };
-        if plugin != Some(entry.plugin.as_str()) {
+        if plugin != Some(self.entries[pos].1.plugin.as_str()) {
             return NetVerdict::Respond {
                 status: 403,
                 headers: vec![("Content-Type".into(), "text/plain".into())],
                 body: b"segment belongs to another plugin".to_vec(),
             };
         }
+        if pos + 1 < self.entries.len()
+            && let Some(item) = self.entries.remove(pos)
+        {
+            self.entries.push_back(item);
+        }
+        let entry = &self.entries[self.entries.len() - 1].1;
         let payload = if file == "init.mp4" {
             Some(entry.data.init.clone())
         } else if let Some(num) = file
@@ -2449,5 +2455,39 @@ mod tests {
         };
         assert_eq!(host.lyrics("777"), Some(words));
         setter.join().unwrap();
+    }
+
+    #[test]
+    fn dash_cache_serve_promotes_recently_used_entry() {
+        let mut cache = DashCache::default();
+        let mk = || crate::luna::mp4::FragmentedMp4 {
+            init: vec![1, 2, 3, 4],
+            segments: vec![vec![5, 6, 7, 8]],
+            timescale: 44_100,
+            total_duration: 44_100,
+            segment_durations: vec![44_100],
+            sample_rate: 44_100,
+            codecs: "mp4a.40.2".into(),
+            bandwidth: 320_000,
+        };
+        let mut tokens = Vec::new();
+        for _ in 0..DASH_CACHE_MAX_ENTRIES {
+            tokens.push(cache.insert("P".into(), mk()));
+        }
+        // Serve the oldest entry (#0), promoting it so #1 becomes the LRU victim.
+        let hit = cache.serve(&tokens[0], "init.mp4", Some("P"), true);
+        assert!(matches!(hit, NetVerdict::Respond { status: 200, .. }));
+        // Insert one more entry (#8), forcing one eviction.
+        let _newest = cache.insert("P".into(), mk());
+        let after_first = cache.serve(&tokens[0], "init.mp4", Some("P"), true);
+        let after_second = cache.serve(&tokens[1], "init.mp4", Some("P"), true);
+        assert!(
+            matches!(after_first, NetVerdict::Respond { status: 200, .. }),
+            "recently served DashCache entry must stay cached across eviction"
+        );
+        assert!(
+            matches!(after_second, NetVerdict::Respond { status: 404, .. }),
+            "unaccessed oldest DashCache entry #1 must be evicted first"
+        );
     }
 }

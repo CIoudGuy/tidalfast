@@ -8162,3 +8162,319 @@ new lib.StyleTag("dom-test", unloads, `
     );
     finish(luna, dir);
 }
+
+#[test]
+fn mutation_observer_after_inserts_sibling_when_queue_title_appears() {
+    let (luna, _host, dir) = start(
+        r##"
+let box = null;
+function makeBox() {
+	const e = document.createElement("div");
+	e.id = "totalPlayTimeParent";
+	Object.assign(e.style, {
+		padding: "3px 6px",
+		borderRadius: "10px",
+		fontSize: "12px",
+		backgroundColor: "color-mix(in srgb, var(--wave-color-solid-base-brighter), transparent 70%) !important",
+		color: "#fff",
+		display: "flex",
+		alignItems: "center",
+		justifyContent: "center",
+		marginRight: "40px",
+		cursor: "pointer",
+		maxWidth: "fit-content",
+		marginTop: "4px",
+	});
+	const t = document.createElement("div");
+	t.id = "totalPlayTime";
+	Object.assign(t.style, { fontWeight: "bold", fontSize: "12px", textAlign: "center" });
+	e.appendChild(t);
+	return e;
+}
+const navBtn = document.createElement("button");
+navBtn.innerText = "Open Miniplayer";
+navBtn.style = `
+    border: none;
+    background-color: gray;
+    border-radius: 4px;
+    color: white;
+    position: relative;
+    padding: 6px 20px;
+    margin-left: 8px;
+    margin-top: 4px;
+`;
+let navDone = false;
+const obs = new MutationObserver(() => {
+	if (!navDone) {
+		const nav = Array.from(document.getElementsByTagName("div")).find((t) => t.className.includes("_fixedNavigation"));
+		if (nav) {
+			nav.appendChild(navBtn);
+			navDone = true;
+			R.miniBtn = true;
+		}
+	}
+	const title = document.querySelector('[data-test="playqueue-title"]');
+	if (!title || box) return;
+	box = makeBox();
+	title.after(box);
+	const t = box.querySelector("#totalPlayTime");
+	if (t) t.textContent = "00:04:20";
+	R.inserted = true;
+});
+obs.observe(document.body, { childList: true, subtree: true });
+"##,
+    );
+    let mut frame = dom_anchors::sample_frame();
+    frame.queue_title = None;
+    luna.sync_dom(dom_anchors::build(&frame));
+    // Now open the play queue so [data-test="playqueue-title"] appears in the host tree.
+    frame.queue_title = Some(("Play queue".into(), Some([1275.0, 114.0, 204.0, 26.0])));
+    luna.sync_dom(dom_anchors::build(&frame));
+    // Re-sync a second frame while queue stays open (like live UI frames).
+    luna.sync_dom(dom_anchors::build(&frame));
+    let r = results_until(&luna, &dir, 10, |r| {
+        r["inserted"] == json!(true) && r["miniBtn"] == json!(true)
+    });
+    assert_eq!(r["inserted"], json!(true));
+    assert_eq!(r["miniBtn"], json!(true));
+    let o = overlay_until(&luna, 10, |o| {
+        serde_json::to_string(&o.injected)
+            .unwrap()
+            .contains("totalPlayTime")
+    });
+    assert!(
+        o.at(keys::QUEUE_TITLE, Position::After).any(|n| n
+            .attrs
+            .iter()
+            .any(|(k, v)| k == "id" && v == "totalPlayTimeParent")),
+        "element inserted via el.after() on [data-test=playqueue-title] must appear at QUEUE_TITLE After: {:?}",
+        o.injected
+    );
+    let mini = o
+        .at(keys::FIXED_NAV, Position::Append)
+        .find(|n| n.tag == "button")
+        .expect("miniplayer button in FIXED_NAV Append");
+    assert_eq!(
+        mini.style.background_color.as_deref(),
+        Some("gray"),
+        "{mini:?}"
+    );
+    assert_eq!(mini.style.color.as_deref(), Some("white"), "{mini:?}");
+    finish(luna, dir);
+}
+
+#[test]
+fn computed_transform_origin_and_svg_css_presentation_styles() {
+    let (luna, _host, dir) = start(
+        r##"
+const tag = new lib.StyleTag("SvgStyle", unloads, `
+.loader rect { fill: none; stroke: #ffffff; stroke-width: 2.5px; }
+.loader .track { stroke-opacity: 0.22; }
+.loader .run { stroke-linecap: round; stroke-dasharray: 26 74; stroke-dashoffset: 12; }
+`);
+void tag;
+const box = document.createElement("div");
+box.style.width = "120px";
+box.style.height = "80px";
+document.body.appendChild(box);
+const cs = getComputedStyle(box);
+const bw = parseFloat(cs.width);
+const bh = parseFloat(cs.height);
+R.origin = cs.transformOrigin;
+R.originParts = cs.transformOrigin.split(" ").map(parseFloat);
+R.expectedHalf = [bw * 0.5, bh * 0.5];
+box.style.transformOrigin = "100% 25%";
+R.originPct = getComputedStyle(box).transformOrigin.split(" ").map(parseFloat);
+R.expectedPct = [bw, bh * 0.25];
+box.style.transformOrigin = "left bottom";
+R.originKeyword = getComputedStyle(box).transformOrigin.split(" ").map(parseFloat);
+R.expectedKeyword = [0, bh];
+
+const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+svg.setAttribute("class", "loader");
+svg.setAttribute("viewBox", "0 0 100 100");
+const r1 = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+r1.setAttribute("class", "track");
+r1.setAttribute("x", "5");
+r1.setAttribute("y", "5");
+r1.setAttribute("width", "90");
+r1.setAttribute("height", "90");
+const r2 = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+r2.setAttribute("class", "run");
+r2.setAttribute("x", "5");
+r2.setAttribute("y", "5");
+r2.setAttribute("width", "90");
+r2.setAttribute("height", "90");
+svg.append(r1, r2);
+document.body.appendChild(svg);
+R.ready = true;
+"##,
+    );
+    let r = results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
+    assert!(
+        !r["origin"].as_str().unwrap_or("").contains("NaN"),
+        "transformOrigin must never contain NaN: {r}"
+    );
+    assert_eq!(r["originParts"], r["expectedHalf"], "got: {r}");
+    assert_eq!(r["originPct"], r["expectedPct"], "got: {r}");
+    assert_eq!(r["originKeyword"], r["expectedKeyword"], "got: {r}");
+    let o = overlay_until(&luna, 10, |o| {
+        o.injected
+            .iter()
+            .flat_map(|i| i.nodes.iter())
+            .any(|n| n.tag == "svg" && n.markup.is_some())
+    });
+    let markup = o
+        .injected
+        .iter()
+        .flat_map(|i| i.nodes.iter())
+        .find(|n| n.tag == "svg")
+        .and_then(|n| n.markup.as_deref())
+        .expect("svg markup");
+    assert!(
+        markup.contains("fill=\"none\"")
+            && (markup.contains("stroke=\"rgb(255, 255, 255)\"")
+                || markup.contains("stroke=\"#ffffff\"")),
+        "CSS fill/stroke must be forwarded onto serialized SVG <rect> so usvg does not fill black: {markup}"
+    );
+    assert!(
+        markup.contains("stroke-opacity=\"0.22\"") && markup.contains("stroke-dasharray=\"26 74\""),
+        "SVG stroke-opacity/stroke-dasharray must be forwarded: {markup}"
+    );
+    finish(luna, dir);
+}
+
+#[test]
+fn element_check_visibility_respects_display_and_css_visibility() {
+    let (luna, _host, dir) = start(
+        r#"
+const host = document.createElement("section");
+host.style.visibility = "hidden";
+const child = document.createElement("canvas");
+host.appendChild(child);
+document.body.appendChild(host);
+R.whenHiddenCss = child.checkVisibility({ checkVisibilityCSS: true });
+R.whenHiddenNoOpt = child.checkVisibility();
+host.style.visibility = "visible";
+R.whenVisible = child.checkVisibility({ checkVisibilityCSS: true });
+host.style.display = "none";
+R.whenDisplayNone = child.checkVisibility({ checkVisibilityCSS: true });
+host.style.display = "block";
+host.style.opacity = "0";
+R.whenOpacityZero = child.checkVisibility({ opacityProperty: true });
+R.ready = true;
+"#,
+    );
+    let r = results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
+    assert_eq!(r["whenHiddenCss"], json!(false), "{r}");
+    assert_eq!(r["whenHiddenNoOpt"], json!(true), "{r}");
+    assert_eq!(r["whenVisible"], json!(true), "{r}");
+    assert_eq!(r["whenDisplayNone"], json!(false), "{r}");
+    assert_eq!(r["whenOpacityZero"], json!(false), "{r}");
+    finish(luna, dir);
+}
+
+#[test]
+fn webkit_text_fill_color_and_background_clip_text_serialize_to_overlay() {
+    let (luna, _host, dir) = start(
+        r#"
+const css = document.createElement("style");
+css.textContent = `
+  .clip-word {
+    -webkit-text-fill-color: transparent !important;
+    background-color: #ffffff !important;
+    background-image: linear-gradient(90deg, #ff0000 0, #ff0000 calc(100% - 0.5em), transparent 100%) !important;
+    -webkit-background-clip: text !important;
+    background-clip: text !important;
+  }
+  .clip-inner {
+    display: inline;
+  }
+  .clip-reset {
+    -webkit-text-fill-color: initial !important;
+    color: rgb(10, 20, 30) !important;
+  }
+`;
+document.head.appendChild(css);
+const wrap = document.createElement("div");
+const active = document.createElement("span");
+active.className = "clip-word";
+const inner = document.createElement("span");
+inner.className = "clip-inner";
+inner.textContent = "Word";
+active.appendChild(inner);
+const reset = document.createElement("span");
+reset.className = "clip-reset";
+reset.textContent = "Reset";
+active.appendChild(reset);
+wrap.appendChild(active);
+document.body.appendChild(wrap);
+R.ready = true;
+"#,
+    );
+    let _r = results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
+    let o = luna.dom_overlay();
+    let mut nodes = Vec::new();
+    fn collect<'a>(n: &'a dom::VNode, out: &mut Vec<&'a dom::VNode>) {
+        out.push(n);
+        for c in &n.children {
+            collect(c, out);
+        }
+    }
+    for inj in &o.injected {
+        for n in &inj.nodes {
+            collect(n, &mut nodes);
+        }
+    }
+    let active = nodes
+        .iter()
+        .find(|n| {
+            n.attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v == "clip-word")
+        })
+        .expect("active word node");
+    assert_eq!(
+        active.style.background_clip.as_deref(),
+        Some("text"),
+        "background-clip must serialize: {:?}",
+        active.style
+    );
+    assert_eq!(
+        active.style.color.as_deref(),
+        Some("transparent"),
+        "-webkit-text-fill-color: transparent must drive color: {:?}",
+        active.style
+    );
+    let inner = active
+        .children
+        .iter()
+        .find(|c| {
+            c.attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v == "clip-inner")
+        })
+        .expect("inner span");
+    assert_eq!(
+        inner.style.color.as_deref(),
+        Some("transparent"),
+        "child inherits -webkit-text-fill-color: {:?}",
+        inner.style
+    );
+    let reset = active
+        .children
+        .iter()
+        .find(|c| {
+            c.attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v == "clip-reset")
+        })
+        .expect("reset span");
+    assert_eq!(
+        reset.style.color.as_deref(),
+        Some("rgb(10, 20, 30)"),
+        "-webkit-text-fill-color: initial restores element color: {:?}",
+        reset.style
+    );
+    finish(luna, dir);
+}
