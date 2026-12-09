@@ -450,7 +450,25 @@ impl State {
         let path = a["path"].as_str().unwrap_or_default();
         match a["op"].as_str().unwrap_or_default() {
             "read" => {
-                super::fsops::read_bytes(self.runtime, &self.plugin, &self.home, path).map(Some)
+                if a.get("offset").is_some() || a.get("length").is_some() {
+                    let offset = a.get("offset").and_then(Value::as_u64).unwrap_or(0);
+                    let length = a
+                        .get("length")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.min(super::fsops::MAX_READ_RANGE as u64) as usize)
+                        .unwrap_or(super::fsops::MAX_READ_RANGE);
+                    super::fsops::read_range(
+                        self.runtime,
+                        &self.plugin,
+                        &self.home,
+                        path,
+                        offset,
+                        length,
+                    )
+                    .map(Some)
+                } else {
+                    super::fsops::read_bytes(self.runtime, &self.plugin, &self.home, path).map(Some)
+                }
             }
             "write" => super::fsops::write_bytes(
                 self.runtime,

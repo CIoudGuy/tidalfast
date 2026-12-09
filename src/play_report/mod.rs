@@ -233,9 +233,7 @@ impl Reporter {
         {
             log::warn!("unable to record a listen: {error}");
         }
-        // How TIDAL's apps report a video play (its product type and
-        // fields) is not known, so videos stay in the local statistics only.
-        if !self.enabled || crate::tidal_engine::video::is_video_uri(&listen.track.uri) {
+        if !self.enabled {
             return;
         }
         let Some(user_id) = self
@@ -569,6 +567,25 @@ mod tests {
             reporter.network_hold_until,
             2_000 + FIRST_NETWORK_BACKOFF_MS
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn video_listens_are_recorded_and_queued_for_tidal() {
+        let dir = temp_dir();
+        let mut reporter = reporter(&dir, String::new(), true);
+        let mut video_listen = listen("441699021");
+        video_listen.track.uri = "tidal:video:441699021".into();
+        video_listen.context_uri = Some("tidal:video:441699021".into());
+        reporter.on_listen(&video_listen, 1_000);
+        assert_eq!(reporter.log.lock().unwrap().read().unwrap().len(), 1);
+        assert_eq!(reporter.queue.len(), 1);
+        let payload = &reporter.queue.events()[0].body["payload"];
+        assert_eq!(payload["productType"], "VIDEO");
+        assert_eq!(payload["actualProductId"], "441699021");
+        assert_eq!(payload["sourceType"], "VIDEO");
+        assert_eq!(payload["sourceId"], "441699021");
+        assert_eq!(payload["actualQuality"], "HIGH");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

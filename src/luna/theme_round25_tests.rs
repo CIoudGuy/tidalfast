@@ -2007,9 +2007,13 @@ body { background-color: #ffffff !important; }
     let light = tidal_panel_text(themed(&Palette::light(), &o), SidePanel::Queue);
     pd::test_overlay(None);
     assert_eq!(queue_name_colors(&light), (words, words));
-    // A dark window keeps TIDAL's grey, as does no theme.
+    // A dark window keeps TIDAL's grey; unstyled Light mode uses its readable secondary ink.
     let native = queue_name_colors(&Palette::dark());
-    assert_eq!(queue_name_colors(&Palette::light()), native);
+    let unstyled_light = Palette::light();
+    assert_eq!(
+        queue_name_colors(&unstyled_light),
+        (unstyled_light.secondary, unstyled_light.secondary)
+    );
     let css = r#"/* {"name": "Dark page"} */
 :root { --wave-color-solid-accent-fill: #2a9d8f !important; }
 body { background-color: #101010 !important; }

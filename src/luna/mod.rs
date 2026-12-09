@@ -85,8 +85,8 @@ use std::time::{Duration, SystemTime};
 pub use child::{ProgramChoice, ProgramRequest};
 pub use host::{
     AudioParts, AudioSource, FileDialogRequest, HostCommand, LunaEvent, LunaHost, NetRequest,
-    NetVerdict, NotifyLevel, PlaybackSnapshot, PlaybackState, PrivateUrl, QueueEntry, QueueSource,
-    RepeatMode, WindowState,
+    NetVerdict, NotifyLevel, PlaybackSnapshot, PlaybackState, PluginTrack, PrivateUrl, QueueEntry,
+    QueueSource, RepeatMode, WindowState,
 };
 pub use permits::{Access, PermissionRequest};
 pub use settings::{
@@ -483,6 +483,9 @@ pub enum Permission {
     /// Calls TIDAL's official API as the account, through the app, only
     /// after the user said yes ([`Access::OpenApi`]).
     TidalOpenApi,
+    /// Plays local or plugin-supplied audio through Tidalfast, only after
+    /// the user said yes ([`Access::LocalPlayback`]).
+    LocalPlayback,
 }
 
 impl Permission {
@@ -510,6 +513,9 @@ impl Permission {
                 "Switches the output to exclusive (bit-perfect) mode (asks you first)"
             }
             Permission::TidalOpenApi => "Uses TIDAL's official API as you (asks you first)",
+            Permission::LocalPlayback => {
+                "Plays local audio files through Tidalfast (asks you first)"
+            }
         }
     }
 
@@ -554,6 +560,10 @@ impl Permission {
             Permission::TidalOpenApi => {
                 gettext(locale, "Uses TIDAL's official API as you (asks you first)")
             }
+            Permission::LocalPlayback => gettext(
+                locale,
+                "Plays local audio files through Tidalfast (asks you first)",
+            ),
         }
         .into_owned()
     }
@@ -641,9 +651,13 @@ impl CompatNote {
                 locale,
                 "It plays through mpv, which needs your permission to start mpv, talk to it over its pipe and get TIDAL's audio.",
             ),
-            "It marks playlists inside TIDAL's web \"add to playlist\" window, which Tidalfast does not have." => gettext(
+            "It uses TIDAL's official API and Home feeds to build its playlist, which it does only after you allow it." => gettext(
                 locale,
-                "It marks playlists inside TIDAL's web \"add to playlist\" window, which Tidalfast does not have.",
+                "It uses TIDAL's official API and Home feeds to build its playlist, which it does only after you allow it.",
+            ),
+            "It plays your local audio files through Tidalfast, which it does only after you allow it." => gettext(
+                locale,
+                "It plays your local audio files through Tidalfast, which it does only after you allow it.",
             ),
             "It needs a native add-on that Tidalfast cannot load (Tidalfast has its own media controls)." => gettext(
                 locale,
@@ -743,14 +757,6 @@ const COMPAT: &[CompatRow] = &[
         "@jxnxsdev/discord-utils",
         "It sends your TIDAL sign-in to its author's server, which it does only after you allow it.",
     ),
-    CompatRow {
-        repo: "jxnxsdev/luna-plugins",
-        name: "@jxnxsdev/miniplayer",
-        note: CompatNote {
-            level: Compat::PartlySupported,
-            reason: "Its mini player and Windows taskbar widget open in windows of their own, but the widget can end up under the taskbar.",
-        },
-    },
     needs_permission(
         "Aztup/luna-plugins",
         "MediaKeysFixer",
@@ -767,11 +773,6 @@ const COMPAT: &[CompatRow] = &[
         "It plays each song in mpv from TIDAL's stream address, which Tidalfast never gives plugins (it has its own equalizer).",
     ),
     not_supported(
-        "squadgazzz/luna-plugins",
-        "@squadgazzz/playlist-indicator",
-        "It marks playlists inside TIDAL's web \"add to playlist\" window, which Tidalfast does not have.",
-    ),
-    not_supported(
         "FireWall-code/TidaLuna-Plugins",
         "TidalMediaControls",
         "It needs a native add-on that Tidalfast cannot load (Tidalfast has its own media controls).",
@@ -782,14 +783,6 @@ const COMPAT: &[CompatRow] = &[
         "Last.fm scrobbling needs TIDAL's own Last.fm key, which Tidalfast does not have.",
     ),
     CompatRow {
-        repo: "jxnxsdev/luna-plugins",
-        name: "@jxnxsdev/lyrics-everywhere",
-        note: CompatNote {
-            level: Compat::PartlySupported,
-            reason: "The lyrics bubble and the lyrics window work; the window's settings panel still differs a little from TIDAL's.",
-        },
-    },
-    CompatRow {
         repo: "Inrixia/luna-plugins",
         name: "Avatar",
         note: CompatNote {
@@ -797,14 +790,16 @@ const COMPAT: &[CompatRow] = &[
             reason: "As in TIDAL 2.46.0, its picture rule matches nothing, so your account picture stays; plugins get no email for its Gravatar.",
         },
     },
-    CompatRow {
-        repo: "visiuun/tidaluna-plugins",
-        name: "@visiuun/true-taste",
-        note: CompatNote {
-            level: Compat::PartlySupported,
-            reason: "It needs your permission to use TIDAL's official API for its playlist and Home feed; a full run on a real account is not checked.",
-        },
-    },
+    needs_permission(
+        "visiuun/tidaluna-plugins",
+        "@visiuun/true-taste",
+        "It uses TIDAL's official API and Home feeds to build its playlist, which it does only after you allow it.",
+    ),
+    needs_permission(
+        "Drousis3/Tidaluna-nice-to-have-plugins",
+        "@imp/local-files",
+        "It plays your local audio files through Tidalfast, which it does only after you allow it.",
+    ),
     CompatRow {
         repo: "Inrixia/luna-plugins",
         name: "Themer",
@@ -1089,6 +1084,8 @@ pub enum ContextTarget {
     Playlist(String),
     Artist(String),
     Mix(String),
+    AddTo(String),
+    UserProfile,
 }
 
 /// Everything the Plugins page needs, refreshed after each change.
@@ -1259,6 +1256,14 @@ pub(crate) enum Msg {
     },
     /// A plugin window's page, or the user on that window (see [`page`]).
     Page(page::FromPage),
+    /// Resolve a playable loopback stream for a plugin-registered track,
+    /// gated behind [`Access::LocalPlayback`].
+    ResolveLocalPlayback {
+        plugin: String,
+        track_id: String,
+        quality: crate::tidal_engine::Quality,
+        reply: Sender<Result<crate::tidal_engine::StreamInfo, String>>,
+    },
     Shutdown,
 }
 
@@ -1696,6 +1701,198 @@ impl Luna {
         let _ = self.tx.send(Msg::Shutdown);
         if let Some(t) = self.thread.lock().ok().and_then(|mut t| t.take()) {
             let _ = t.join();
+        }
+    }
+}
+
+/// Cap on how many virtual/local tracks one plugin may register at once.
+const MAX_PLUGIN_TRACKS_PER_PLUGIN: usize = 20_000;
+
+/// How long [`resolve_plugin_stream`] waits for the permission prompt and
+/// plugin loopback lookup to settle.
+const LOCAL_PLAYBACK_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct LocalPlaybackRegistry {
+    runtimes: std::collections::BTreeMap<u64, Sender<Msg>>,
+    tracks: std::collections::BTreeMap<u64, std::collections::HashMap<String, PluginTrack>>,
+}
+
+static LOCAL_PLAYBACK: Mutex<Option<LocalPlaybackRegistry>> = Mutex::new(None);
+
+fn with_local_playback<R>(f: impl FnOnce(&mut LocalPlaybackRegistry) -> R) -> R {
+    let mut guard = LOCAL_PLAYBACK.lock().unwrap_or_else(|p| p.into_inner());
+    let reg = guard.get_or_insert_with(LocalPlaybackRegistry::default);
+    f(reg)
+}
+
+pub(crate) fn register_local_playback_runtime(id: RuntimeId, tx: Sender<Msg>) {
+    with_local_playback(|reg| {
+        reg.runtimes.insert(id.0, tx);
+    });
+}
+
+pub(crate) fn unregister_runtime_local_playback(id: RuntimeId) {
+    with_local_playback(|reg| {
+        reg.runtimes.remove(&id.0);
+        reg.tracks.remove(&id.0);
+    });
+}
+
+pub(crate) fn register_plugin_tracks(id: RuntimeId, plugin: &str, items: &[PluginTrack]) {
+    if plugin.is_empty() || items.is_empty() {
+        return;
+    }
+    with_local_playback(|reg| {
+        let map = reg.tracks.entry(id.0).or_default();
+        let mut owned = map.values().filter(|t| t.plugin == plugin).count();
+        for item in items {
+            let track_id = item.id.trim();
+            if track_id.is_empty() {
+                continue;
+            }
+            if let Some(existing) = map.get(track_id) {
+                if existing.plugin != plugin {
+                    continue;
+                }
+            } else {
+                if owned >= MAX_PLUGIN_TRACKS_PER_PLUGIN {
+                    break;
+                }
+                owned += 1;
+            }
+            let mut stored = item.clone();
+            stored.id = track_id.to_string();
+            stored.plugin = plugin.to_string();
+            map.insert(track_id.to_string(), stored);
+        }
+    });
+}
+
+pub(crate) fn unregister_plugin_tracks(id: RuntimeId, plugin: &str) {
+    with_local_playback(|reg| {
+        if let Some(map) = reg.tracks.get_mut(&id.0) {
+            map.retain(|_, track| track.plugin != plugin);
+            if map.is_empty() {
+                reg.tracks.remove(&id.0);
+            }
+        }
+    });
+}
+
+fn find_plugin_track(track_id: &str) -> Option<(u64, PluginTrack)> {
+    with_local_playback(|reg| {
+        reg.tracks
+            .iter()
+            .rev()
+            .find_map(|(&rt_id, map)| map.get(track_id).cloned().map(|track| (rt_id, track)))
+    })
+}
+
+fn plugin_track_to_model(track: PluginTrack) -> crate::api::models::Track {
+    use crate::api::models::{Album, ArtistRef, Image, Track};
+    let images = track
+        .cover_url
+        .filter(|u| !u.trim().is_empty())
+        .map(|url| {
+            vec![Image {
+                url,
+                width: Some(640),
+                height: Some(640),
+            }]
+        })
+        .unwrap_or_default();
+    let album = (!track.album.is_empty() || !images.is_empty()).then(|| Album {
+        id: String::new(),
+        name: track.album,
+        uri: String::new(),
+        images,
+        ..Album::default()
+    });
+    let artists = track
+        .artists
+        .into_iter()
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| ArtistRef {
+            name,
+            ..ArtistRef::default()
+        })
+        .collect();
+    Track {
+        id: Some(track.id.clone()),
+        name: if track.title.is_empty() {
+            track.id.clone()
+        } else {
+            track.title
+        },
+        uri: format!("tidal:track:{}", track.id),
+        duration_ms: track.duration_ms,
+        explicit: track.explicit,
+        artists,
+        album,
+        track_number: (track.track_number > 0).then_some(track.track_number),
+        disc_number: (track.disc_number > 0).then_some(track.disc_number),
+        is_local: true,
+        is_playable: Some(true),
+        audio_quality: track.audio_quality,
+        ..Track::default()
+    }
+}
+
+/// Whether `track_id` is currently registered by an active plugin.
+pub fn has_plugin_track(track_id: &str) -> bool {
+    find_plugin_track(track_id).is_some()
+}
+
+/// Metadata for a plugin-registered track, as an app [`crate::api::models::Track`].
+pub fn plugin_track(track_id: &str) -> Option<crate::api::models::Track> {
+    find_plugin_track(track_id).map(|(_, track)| plugin_track_to_model(track))
+}
+
+/// Metadata for a plugin-registered track, as an engine [`crate::tidal_engine::LocalTrack`].
+pub fn plugin_local_track(track_id: &str) -> Option<crate::tidal_engine::LocalTrack> {
+    plugin_track(track_id).map(crate::api::tidal_catalog::local_track)
+}
+
+/// Resolves a verified loopback stream for a plugin-registered track.
+///
+/// Returns `None` if `track_id` is not registered by any active plugin (so
+/// normal TIDAL tracks fall straight through to TIDAL's API). Returns
+/// `Some(Ok(stream))` when [`Access::LocalPlayback`] is granted and the
+/// owning plugin returns an unencrypted BTS manifest pointing to one of its
+/// own active loopback HTTP listeners.
+pub fn resolve_plugin_stream(
+    track_id: &str,
+    quality: crate::tidal_engine::Quality,
+) -> Option<Result<crate::tidal_engine::StreamInfo, String>> {
+    let (tx, track) = with_local_playback(|reg| {
+        let (rt_id, track) = reg
+            .tracks
+            .iter()
+            .rev()
+            .find_map(|(&rt_id, map)| map.get(track_id).cloned().map(|t| (rt_id, t)))?;
+        let tx = reg.runtimes.get(&rt_id).cloned()?;
+        Some((tx, track))
+    })?;
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    if tx
+        .send(Msg::ResolveLocalPlayback {
+            plugin: track.plugin,
+            track_id: track.id,
+            quality,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return Some(Err("the plugin runtime is no longer running".into()));
+    }
+    match reply_rx.recv_timeout(LOCAL_PLAYBACK_TIMEOUT) {
+        Ok(res) => Some(res),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Some(Err("timed out waiting for local audio playback".into()))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Some(Err("the plugin stopped before providing audio".into()))
         }
     }
 }

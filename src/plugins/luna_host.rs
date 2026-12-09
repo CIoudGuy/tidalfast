@@ -1448,16 +1448,38 @@ fn tidal_v2_collection(url: &str) -> Option<(String, Vec<(String, String)>)> {
     tidal_path(url, "/v2/").filter(|(path, _)| path.starts_with("my-collection/"))
 }
 
-/// The path and query of a read of one of Home's feeds
-/// (`https://api.tidal.com/v2/home/feed/static?...`), which the permission
-/// for TIDAL's official API opens.
+/// Validates a single non-empty path segment for `/v2/home/pages/<section>/view-all`,
+/// rejecting dot-segments and percent-encoded path traversal.
+fn safe_home_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false;
+    }
+    let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+    !decoded.is_empty()
+        && decoded != "."
+        && decoded != ".."
+        && !decoded.contains("..")
+        && !decoded.contains('/')
+        && !decoded.contains('\\')
+        && !decoded.contains(';')
+        && decoded
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// The path and query of a read of one of Home's feeds or page view-all
+/// sections (`https://api.tidal.com/v2/home/feed/static?...`,
+/// `https://api.tidal.com/v2/home/pages/<section>/view-all?...`), which the
+/// permission for TIDAL's official API opens.
 fn tidal_v2_home_feed(url: &str) -> Option<(String, Vec<(String, String)>)> {
     tidal_path(url, "/v2/").filter(|(path, _)| {
-        matches!(
-            path.split('/').collect::<Vec<_>>().as_slice(),
-            ["home", "feed", name]
-                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())
-        )
+        match path.split('/').collect::<Vec<_>>().as_slice() {
+            ["home", "feed", name] => {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())
+            }
+            ["home", "pages", section, "view-all"] => safe_home_segment(section),
+            _ => false,
+        }
     })
 }
 
@@ -1844,6 +1866,41 @@ mod tests {
                 matches!(host.open_api_call(Some("P"), &request), NetVerdict::Deny(_)),
                 "{path}"
             );
+        }
+        assert_eq!(
+            host.outbound(
+                Some("P"),
+                &fetch(
+                    "GET",
+                    "https://api.tidal.com/v2/home/pages/HOME_PAGE_MY_MIXES/view-all?deviceType=BROWSER",
+                    &account
+                )
+            ),
+            NetVerdict::AskOpenApi,
+            "home/pages/<section>/view-all GET is behind OpenApi"
+        );
+        assert!(
+            matches!(
+                host.outbound(
+                    Some("P"),
+                    &fetch(
+                        "POST",
+                        "https://api.tidal.com/v2/home/pages/HOME_PAGE_MY_MIXES/view-all",
+                        &account
+                    )
+                ),
+                NetVerdict::Deny(_)
+            ),
+            "home/pages/<section>/view-all is read-only"
+        );
+        for bad in [
+            "https://api.tidal.com/v2/home/pages/../view-all",
+            "https://api.tidal.com/v2/home/pages/%2e%2e/view-all",
+            "https://api.tidal.com/v2/home/pages/a%2fb/view-all",
+            "https://api.tidal.com/v2/home/pages//view-all",
+            "https://api.tidal.com/v2/home/pages/a/b/view-all",
+        ] {
+            assert_eq!(tidal_v2_home_feed(bad), None, "{bad}");
         }
         assert!(matches!(
             host.outbound(

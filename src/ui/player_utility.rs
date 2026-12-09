@@ -168,12 +168,23 @@ pub(super) fn volume(
 /// A theme's `--wave-color-solid-base-brighter` is the box's fill, as in
 /// TIDAL (Rose Pine's `#26233a` over its otherwise TIDAL-dark window).
 pub(crate) fn volume_popup_colors(palette: &theme::Palette) -> (Color32, Color32) {
-    let (fill, ink) = if palette.themed && !palette.own_surfaces {
+    let (base_fill, preferred_ink) = if palette.themed && !palette.own_surfaces {
         (palette.overlay, palette.text)
     } else {
         (VOLUME_POPUP_FILL, Color32::WHITE)
     };
-    (super::plugin_dom::token_popup_fill().unwrap_or(fill), ink)
+    let fill = super::plugin_dom::token_popup_fill().unwrap_or(base_fill);
+    let ink = super::plugin_dom::readable_text(preferred_ink, Color32::TRANSPARENT, fill)
+        .unwrap_or_else(|| {
+            if super::plugin_dom::contrast(fill, Color32::WHITE)
+                >= super::plugin_dom::contrast(fill, Color32::BLACK)
+            {
+                Color32::WHITE
+            } else {
+                theme::Palette::light().text
+            }
+        });
+    (fill, ink)
 }
 
 /// The popup's body and the tail under it pointing at the speaker.
@@ -804,5 +815,35 @@ mod tests {
                 crate::ui::quality_pill::TEAL
             );
         }
+    }
+
+    #[test]
+    fn volume_popup_colors_recomputes_ink_when_token_popup_fill_is_dark() {
+        use crate::luna::dom::DomOverlay;
+        let mut sugarcoat = theme::Palette::light();
+        sugarcoat.themed = true;
+        sugarcoat.own_surfaces = false;
+        sugarcoat.overlay = Color32::from_rgb(0xff, 0xe8, 0xf2);
+        sugarcoat.text = Color32::BLACK;
+
+        let vars = [("--wave-color-solid-base-brighter", "#2d2d2d")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        super::super::plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            vars,
+            ..DomOverlay::default()
+        }));
+        let (fill, ink) = volume_popup_colors(&sugarcoat);
+        super::super::plugin_dom::test_overlay(None);
+
+        assert_eq!(fill, crate::theme::Palette::TIDAL_MENU);
+        assert_eq!(
+            ink,
+            Color32::WHITE,
+            "dark token_popup_fill with dark palette text must flip range ink to white"
+        );
+        assert!(super::super::plugin_dom::contrast(ink, fill) >= 4.5);
     }
 }

@@ -60,9 +60,54 @@ const LYRIC_FADE: f32 = 32.0;
 /// single-instance handoff behave exactly as they do for the main window.
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
+    handle_keys(app, &ctx);
     remember_geometry(app, &ctx);
     let rect = ctx.content_rect();
     contents(app, ui, rect, true);
+}
+
+/// Keyboard shortcuts while the compact mini-player window is active.
+fn handle_keys(app: &mut App, ctx: &egui::Context) {
+    use egui::{Key, Modifiers};
+    let editing_text = ctx.text_edit_focused();
+    let mut toggle_lyrics = false;
+    ctx.input_mut(|input| {
+        let mut key = |modifiers: Modifiers, key: Key, action: Action| {
+            if input.consume_key(modifiers, key) {
+                app.actions.push(action);
+            }
+        };
+        // Check Shift shortcuts before plain ones so Ctrl+Shift+M is not stolen by M.
+        key(
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Key::M,
+            Action::ToggleCompactMode,
+        );
+        key(Modifiers::COMMAND, Key::Q, Action::Quit);
+        if !editing_text {
+            key(Modifiers::NONE, Key::Space, Action::TogglePlay);
+            key(Modifiers::COMMAND, Key::ArrowLeft, Action::Previous);
+            key(Modifiers::COMMAND, Key::ArrowRight, Action::Next);
+            key(Modifiers::COMMAND, Key::ArrowUp, Action::VolumeBy(5));
+            key(Modifiers::COMMAND, Key::ArrowDown, Action::VolumeBy(-5));
+            key(Modifiers::NONE, Key::M, Action::ToggleMute);
+            if input.consume_key(Modifiers::NONE, Key::L) {
+                toggle_lyrics = true;
+            }
+        }
+    });
+    if toggle_lyrics {
+        app.compact_lyrics = !app.compact_lyrics;
+        if app.compact_lyrics {
+            app.request_lyrics();
+        }
+    }
+    if !editing_text
+        && !egui::Popup::is_any_open(ctx)
+        && ctx.input(|input| input.key_pressed(Key::Escape))
+    {
+        app.actions.push(Action::ToggleCompactMode);
+    }
 }
 
 /// The largest size a remembered compact window is trusted at. The compact
@@ -828,5 +873,139 @@ mod tests {
             fastframe_shell::window::recovered_position(on, &[monitor]),
             None
         );
+    }
+
+    #[test]
+    fn compact_mode_shortcuts_control_playback_lyrics_and_exit() {
+        use egui::{Key, Modifiers};
+        let root = crate::paths::unique_test_dir("compact-keys");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        let command = if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        let ctx = egui::Context::default();
+        let press = |app: &mut App, key: Key, modifiers: Modifiers| {
+            app.actions.clear();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| handle_keys(app, ui.ctx()),
+            );
+            out.textures_delta.clear();
+            format!("{:?}", app.actions)
+        };
+
+        assert_eq!(
+            press(&mut app, Key::Space, Modifiers::NONE),
+            format!("{:?}", [Action::TogglePlay])
+        );
+        assert_eq!(
+            press(&mut app, Key::ArrowLeft, command),
+            format!("{:?}", [Action::Previous])
+        );
+        assert_eq!(
+            press(&mut app, Key::ArrowRight, command),
+            format!("{:?}", [Action::Next])
+        );
+        assert_eq!(
+            press(&mut app, Key::ArrowUp, command),
+            format!("{:?}", [Action::VolumeBy(5)])
+        );
+        assert_eq!(
+            press(&mut app, Key::ArrowDown, command),
+            format!("{:?}", [Action::VolumeBy(-5)])
+        );
+        assert_eq!(
+            press(&mut app, Key::M, Modifiers::NONE),
+            format!("{:?}", [Action::ToggleMute])
+        );
+        assert!(!app.compact_lyrics);
+        assert_eq!(press(&mut app, Key::L, Modifiers::NONE), "[]");
+        assert!(app.compact_lyrics);
+        assert_eq!(
+            press(&mut app, Key::Escape, Modifiers::NONE),
+            format!("{:?}", [Action::ToggleCompactMode])
+        );
+        assert_eq!(
+            press(&mut app, Key::M, command | Modifiers::SHIFT),
+            format!("{:?}", [Action::ToggleCompactMode])
+        );
+        assert_eq!(
+            press(&mut app, Key::Q, command),
+            format!("{:?}", [Action::Quit])
+        );
+
+        // Focused text fields keep Space, M, L and arrow keys for editing.
+        let field = Id::new("compact-test-field");
+        let mut text = String::from("abc");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+        });
+        out.textures_delta.clear();
+        ctx.memory_mut(|m| m.request_focus(field));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+        });
+        out.textures_delta.clear();
+        app.actions.clear();
+        let before_lyrics = app.compact_lyrics;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Key {
+                        key: Key::Space,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::Key {
+                        key: Key::L,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                handle_keys(&mut app, ui.ctx());
+                ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            app.actions.is_empty(),
+            "focused text field stole shortcuts: {:?}",
+            app.actions
+        );
+        assert_eq!(app.compact_lyrics, before_lyrics);
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1100,17 +1100,8 @@ fn submenu<R>(
             super::plugin_dom::paint_menu_hover(ui, rect, action_hover(palette));
         }
         // As the menu's other words: a theme's rule for TIDAL's row words,
-        // else its contrast token as it stands in the menu.
-        let bg = palette.menu_bg();
-        let color = super::plugin_dom::menu_row_words(bg).unwrap_or_else(|| {
-            super::plugin_dom::readable_text(palette.text, Color32::TRANSPARENT, bg).unwrap_or(
-                if palette.unstyled_dark_menu() {
-                    Palette::dark().text
-                } else {
-                    palette.text
-                },
-            )
-        });
+        // else its contrast token checked against the effective menu surface.
+        let color = menu_text_color(palette);
         // TIDAL's menus are text only, a grey 16-point chevron 8 from the
         // row's end closing a submenu (a theme's fill for it, else TIDAL's
         // grey).
@@ -2762,6 +2753,8 @@ pub fn drag_ghost(ctx: &egui::Context, palette: &Palette, locale: Locale) {
     let Some(pos) = ctx.pointer_latest_pos() else {
         return;
     };
+    let fill = palette.overlay;
+    let ghost = super::dialogs::overlay_palette(palette, fill);
     egui::Area::new(egui::Id::new("drag-ghost"))
         .order(egui::Order::Tooltip)
         .interactable(false)
@@ -2769,26 +2762,26 @@ pub fn drag_ghost(ctx: &egui::Context, palette: &Palette, locale: Locale) {
         .show(ctx, |ui| {
             ui.set_opacity(0.9);
             egui::Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline))
+                .fill(fill)
+                .stroke(Stroke::new(1.0, ghost.outline))
                 .corner_radius(CornerRadius::same(theme::RADIUS))
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 4],
                     blur: 16,
                     spread: 0,
-                    color: palette.shadow,
+                    color: ghost.shadow,
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.set_max_width(280.0);
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        cover(ui, palette, image.as_deref(), 24.0, 4.0, Icon::Music);
+                        cover(ui, &ghost, image.as_deref(), 24.0, 4.0, Icon::Music);
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&title)
                                     .font(theme::medium(13.0))
-                                    .color(palette.text),
+                                    .color(ghost.text),
                             )
                             .truncate()
                             .selectable(false),
@@ -3116,7 +3109,7 @@ fn bpm_label(bpm: Option<u32>) -> String {
     bpm.map_or_else(|| "-".to_owned(), |bpm| bpm.to_string())
 }
 
-fn camelot_colors(code: &str) -> (Color32, Color32) {
+fn camelot_colors(code: &str, dark: bool) -> (Color32, Color32) {
     let number: u32 = code
         .trim_end_matches(['A', 'B'])
         .parse()
@@ -3129,10 +3122,17 @@ fn camelot_colors(code: &str) -> (Color32, Color32) {
         6 | 7 => ((51, 0, 9), (255, 90, 118)),
         8 | 9 => ((51, 0, 38), (255, 67, 208)),
         _ => {
-            return (
-                Color32::from_white_alpha(20),
-                Color32::from_white_alpha(140),
-            );
+            return if dark {
+                (
+                    Color32::from_white_alpha(20),
+                    Color32::from_white_alpha(140),
+                )
+            } else {
+                (
+                    Color32::from_black_alpha(16),
+                    Color32::from_black_alpha(160),
+                )
+            };
         }
     };
     (
@@ -3826,11 +3826,15 @@ fn tidal_row_cells(
     // A disabled row does not light up as playable.
     let lit = hovered && !unavailable;
     if row.picked || lit {
-        let alpha = if row.picked && lit { 38 } else { 26 };
+        let fill = if palette.dark {
+            Color32::from_white_alpha(if row.picked && lit { 38 } else { 26 })
+        } else {
+            Color32::from_black_alpha(if row.picked && lit { 24 } else { 14 })
+        };
         let corners = list.map_or(CornerRadius::same(5), |l| {
             super::plugin_dom::row_fill_corners_cached(l, row.index)
         });
-        painter.rect_filled(rect, corners, Color32::from_white_alpha(alpha));
+        painter.rect_filled(rect, corners, fill);
     }
     let text_font = theme::semibold(14.0);
     let text_color = palette.text;
@@ -4370,7 +4374,7 @@ fn tidal_row_cells(
             }
             if let Some(analysis) = keyed {
                 let code = analysis.camelot();
-                let (fill, ink) = camelot_colors(code);
+                let (fill, ink) = camelot_colors(code, palette.dark);
                 let badge = Rect::from_min_size(
                     pos2(x + cols.bpm, rect.center().y - 10.0),
                     vec2(30.0, 20.0),
@@ -5573,7 +5577,11 @@ pub fn collection_card(
     };
     let palette = app.palette;
     let width = card_width(ui);
-    let secondary = Color32::from_rgb(0xaf, 0xaf, 0xb6);
+    let secondary = if palette.dark {
+        Color32::from_rgb(0xaf, 0xaf, 0xb6)
+    } else {
+        palette.secondary
+    };
     let (rect, response) =
         ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click_and_drag());
     response.widget_info(|| {
@@ -6189,12 +6197,17 @@ fn section_header_parts(
                 },
             );
             // TIDAL's paging arrows: `background-color .1s` on the enter curve.
+            let (rest, hover) = if palette.dark {
+                (Color32::from_white_alpha(26), Color32::from_white_alpha(51))
+            } else {
+                (Color32::from_black_alpha(14), Color32::from_black_alpha(28))
+            };
             let fill = crate::motion::color(
                 ui.ctx(),
                 response.id.with("fill"),
                 enabled && response.hovered(),
-                Color32::from_white_alpha(26),
-                Color32::from_white_alpha(51),
+                rest,
+                hover,
                 crate::motion::Transition::new(0.1, crate::motion::ease::ENTER),
             );
             // A theme's box for the arrow, or its clearing of TIDAL's disc.
@@ -6221,9 +6234,15 @@ fn section_header_parts(
                 }
             }
             let color = if enabled {
-                Color32::from_rgb(0xaf, 0xaf, 0xb6)
-            } else {
+                if palette.dark {
+                    Color32::from_rgb(0xaf, 0xaf, 0xb6)
+                } else {
+                    palette.secondary
+                }
+            } else if palette.dark {
                 Color32::from_white_alpha(38)
+            } else {
+                palette.text.gamma_multiply(0.25)
             };
             theme::paint_icon(ui, icon, button, 16.0, color);
             if enabled && response.clicked() {
@@ -7693,18 +7712,20 @@ pub fn tidal_combo_style(ui: &mut Ui, palette: &Palette) {
     } else {
         native_fill
     };
+    let surface = themed_bg.unwrap_or(native_fill);
     let hover = if themed_bg.is_some() {
-        Color32::from_white_alpha(20)
+        let on_dark = menu_surface_is_dark(super::plugin_dom::opaque_over(surface, palette.panel));
+        if on_dark {
+            Color32::from_white_alpha(20)
+        } else {
+            Color32::from_black_alpha(16)
+        }
     } else if palette.tidal_dark() {
         Color32::from_rgb(36, 36, 39)
     } else {
         palette.surface_active
     };
-    let fg = super::plugin_dom::readable_over(
-        palette.text,
-        themed_bg.unwrap_or(native_fill),
-        palette.panel,
-    );
+    let fg = super::plugin_dom::readable_over(palette.text, surface, palette.panel);
     let style = ui.style_mut();
     style.spacing.interact_size.y = 32.0;
     style.spacing.button_padding = vec2(12.0, 7.0);
@@ -9470,10 +9491,15 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                // TIDAL's picked row is white at 10 %; a row focused by a
-                // click (no key press) shows no hover fill of its own.
+                // TIDAL's picked row is white at 10 % on dark themes and a
+                // dark wash on light themes; a row focused by a click (no key
+                // press) shows no hover fill of its own.
                 let expected: Vec<Color32> = if picked {
-                    vec![Color32::from_white_alpha(26)]
+                    vec![if palette.dark {
+                        Color32::from_white_alpha(26)
+                    } else {
+                        Color32::from_black_alpha(14)
+                    }]
                 } else {
                     vec![]
                 };
@@ -10051,5 +10077,87 @@ mod tests {
             "underlay svg tinting must not overwrite the claimed explicit badge"
         );
         crate::ui::plugin_dom::test_overlay(None);
+    }
+
+    #[test]
+    fn light_mode_camelot_submenu_section_arrows_and_combo_hover_keep_contrast() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        // 1. Unknown Camelot code uses dark-alpha pill & ink on Light mode.
+        let (fill_light, ink_light) = camelot_colors("?", false);
+        assert_eq!(fill_light, Color32::from_black_alpha(16));
+        assert_eq!(ink_light, Color32::from_black_alpha(160));
+        let (fill_dark, ink_dark) = camelot_colors("?", true);
+        assert_eq!(fill_dark, Color32::from_white_alpha(20));
+        assert_eq!(ink_dark, Color32::from_white_alpha(140));
+
+        // 2. Submenu checks effective_menu_bg (light THEME_MENU over dark palette).
+        let mut o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            crate::luna::dom_anchors::keys::THEME_MENU.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(245, 245, 247)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        crate::ui::plugin_dom::test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut sub_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            menu_frame(&Palette::dark()).show(ui, |ui| {
+                ui.set_width(MENU_MIN_CONTENT);
+                menu_submenu(ui, &Palette::dark(), None, "Share", |_| {});
+            });
+        });
+        sub_out.textures_delta.clear();
+        crate::ui::plugin_dom::test_overlay(None);
+        let share_ink = sub_out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Share" => {
+                    Some(t.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .expect("Share submenu label");
+        assert!(
+            crate::ui::plugin_dom::contrast(share_ink, Color32::from_rgb(245, 245, 247)) >= 4.5,
+            "submenu label {share_ink:?} must contrast against effective_menu_bg"
+        );
+
+        // 3. Section header paging arrows in Light mode use dark-alpha circles.
+        let light = Palette::light();
+        let mut arrow_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = section_header_parts(ui, &light, "Albums", Some((true, false)), None, None);
+            },
+        );
+        arrow_out.textures_delta.clear();
+        let circles: Vec<Color32> = arrow_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if (c.radius - 12.0).abs() < 0.5 => Some(c.fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(circles.len(), 2, "both section paging arrows drawn");
+        for circle in circles {
+            assert_eq!(
+                (circle.r(), circle.g(), circle.b()),
+                (0, 0, 0),
+                "Light-mode shelf paging circle must use dark alpha, got {circle:?}"
+            );
+        }
     }
 }

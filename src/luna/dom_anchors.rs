@@ -1072,9 +1072,9 @@ pub fn stack_level(key: &str) -> Option<u8> {
     Some(match key {
         PAGE_SMALL_HEADER | PINNED_ARTIST => 1,
         HEADER => 2,
-        NOW_PLAYING => 3,
+        NOW_PLAYING | NP_FULLSCREEN | NP_FULLSCREEN_VIEW => 3,
         FOOTER | QUEUE_PANEL | NP_HEADER => 4,
-        CONTEXT_MENU_BOX | MODAL => 5,
+        CONTEXT_MENU_BOX | MODAL | SEARCH_POPOVER | COLLECTION_SUBMENU => 5,
         _ => return None,
     })
 }
@@ -12846,5 +12846,13 @@ mod tests {
             find(&tidal, "page-byline:creator").text.as_deref(),
             Some("TIDAL")
         );
+    }
+
+    #[test]
+    fn stack_level_assigns_foreground_levels_to_popovers_submenus_and_fullscreen() {
+        assert_eq!(stack_level(keys::SEARCH_POPOVER), Some(5));
+        assert_eq!(stack_level(keys::COLLECTION_SUBMENU), Some(5));
+        assert_eq!(stack_level(keys::NP_FULLSCREEN), Some(3));
+        assert_eq!(stack_level(keys::NP_FULLSCREEN_VIEW), Some(3));
     }
 }

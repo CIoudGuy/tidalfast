@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use egui::{Rect, Sense, Ui, pos2, vec2};
 
-use crate::api::models::{Artist, Mix, Playlist, SavedAlbum};
+use crate::api::models::{Artist, Mix, Playlist, SavedAlbum, Video};
 use crate::app::App;
 use crate::i18n::{Locale, gettext};
 use crate::model::{Action, Dialog, Page};
@@ -52,9 +52,72 @@ pub fn label(locale: Locale, shelf: LibraryShelf, sort: PageSort) -> String {
     gettext(locale, text).into_owned()
 }
 
+/// What My Collection > Videos is sorted by now.
+pub fn selected_videos(app: &App) -> PageSort {
+    let sort = app.settings.videos_page_sort;
+    if sort.supports_videos() {
+        sort
+    } else {
+        PageSort::Added
+    }
+}
+
+/// Label for a My Collection > Videos sort choice.
+pub fn video_label(locale: Locale, sort: PageSort) -> String {
+    let text = match sort {
+        PageSort::Added => "Date added",
+        PageSort::Name => "A-Z",
+        PageSort::Artist => "Artist",
+        _ => "Date added",
+    };
+    gettext(locale, text).into_owned()
+}
+
 /// The button 16 points after the title: 24 square, white 60 %, white under
 /// the pointer, centred on the title's line.
 pub fn options_button(app: &mut App, ui: &mut Ui, page: &Page, heading: Rect, title: Rect) {
+    if matches!(page, Page::Videos) {
+        let palette = app.palette;
+        let rect = Rect::from_center_size(
+            pos2(title.right() + 16.0 + 12.0, heading.center().y),
+            vec2(24.0, 24.0),
+        );
+        let response = ui.interact(
+            rect,
+            ui.id().with(("page-options", "videos")),
+            Sense::click(),
+        );
+        let name = gettext(app.locale, "More");
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name.as_ref())
+        });
+        theme::focus_ring(ui, &response);
+        let color = if response.hovered() {
+            palette.text
+        } else {
+            palette.text.gamma_multiply(0.6)
+        };
+        theme::paint_icon(ui, Icon::Ellipsis, rect, 24.0, color);
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        crate::ui::widgets::menu_popup(&response)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| {
+                let current = selected_videos(app);
+                menus::fixed_width(ui, menus::MENU_WIDTH);
+                for &sort in PageSort::VIDEO_CHOICES {
+                    if widgets::menu_choice(
+                        ui,
+                        &palette,
+                        &video_label(app.locale, sort),
+                        sort == current,
+                    ) {
+                        app.settings.videos_page_sort = sort;
+                        app.mark_settings_dirty();
+                    }
+                }
+            });
+        return;
+    }
     let Some(shelf) = shelf_of(page) else {
         return;
     };
@@ -251,6 +314,42 @@ pub fn playlist_view(items: &[Playlist], needle: &str, sort: PageSort) -> Vec<us
     visible
 }
 
+/// The favourite videos that match `needle` (already lowercased), in `sort`'s
+/// order, as indices into `items`.
+pub fn video_view(items: &[Video], needle: &str, sort: PageSort) -> Vec<usize> {
+    let mut visible: Vec<usize> = (0..items.len())
+        .filter(|&index| {
+            let video = &items[index];
+            contains(&video.name, needle)
+                || contains(&video.artist, needle)
+                || video
+                    .artists
+                    .iter()
+                    .any(|artist| contains(&artist.name, needle))
+        })
+        .collect();
+    let artist_key = |index: usize| {
+        let video = &items[index];
+        if video.artists.is_empty() {
+            video.artist.to_lowercase()
+        } else {
+            video
+                .artists
+                .iter()
+                .map(|artist| artist.name.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    match sort {
+        PageSort::Name => visible.sort_by_cached_key(|&index| items[index].name.to_lowercase()),
+        PageSort::Artist => visible
+            .sort_by_cached_key(|&index| (artist_key(index), items[index].name.to_lowercase())),
+        _ => {}
+    }
+    visible
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +477,47 @@ mod tests {
         assert_eq!(
             labels(LibraryShelf::Playlists),
             ["Created date", "Updated date", "Alphabetical"]
+        );
+    }
+
+    #[test]
+    fn videos_sort_and_filter_by_date_name_and_artist() {
+        let video = |name: &str, artist: &str| Video {
+            id: name.into(),
+            name: name.into(),
+            artist: artist.into(),
+            artists: vec![ArtistRef {
+                id: Some(artist.into()),
+                name: artist.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let items = vec![
+            video("Beta", "Zed"),
+            video("alpha", "Yan"),
+            video("Gamma", "Abe"),
+            video("Delta", "Abe"),
+        ];
+        let by = |needle: &str, sort| -> Vec<&str> {
+            video_view(&items, needle, sort)
+                .into_iter()
+                .map(|i| items[i].name.as_str())
+                .collect()
+        };
+        assert_eq!(by("", PageSort::Added), ["Beta", "alpha", "Gamma", "Delta"]);
+        assert_eq!(by("", PageSort::Name), ["alpha", "Beta", "Delta", "Gamma"]);
+        assert_eq!(
+            by("", PageSort::Artist),
+            ["Delta", "Gamma", "alpha", "Beta"]
+        );
+        assert_eq!(by("abe", PageSort::Name), ["Delta", "Gamma"]);
+        assert_eq!(
+            PageSort::VIDEO_CHOICES
+                .iter()
+                .map(|&s| video_label(Locale::default(), s))
+                .collect::<Vec<_>>(),
+            ["Date added", "A-Z", "Artist"]
         );
     }
 }

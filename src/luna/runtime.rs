@@ -194,6 +194,13 @@ struct PluginRt {
     logs: VecDeque<LogLine>,
 }
 
+struct PendingLocalPlayback {
+    plugin: String,
+    track_id: String,
+    quality: crate::tidal_engine::Quality,
+    reply: Sender<Result<crate::tidal_engine::StreamInfo, String>>,
+}
+
 struct Inner {
     cfg: LunaConfig,
     host: Arc<dyn LunaHost>,
@@ -316,6 +323,16 @@ struct Inner {
     /// Each theme's preview, by URL, with the length and hash of the CSS it
     /// was made from (made once per CSS, on this thread).
     theme_previews: RefCell<HashMap<String, (u64, Arc<crate::ui::theme_preview::Previews>)>>,
+    /// Active loopback TCP listener handle -> owning plugin name.
+    listener_owners: HashMap<u32, String>,
+    /// Active bound loopback TCP listener handle -> (owning plugin name, port).
+    listening_ports: HashMap<u32, (String, u16)>,
+    /// Next id for an in-flight local playback lookup.
+    next_local_playback: u64,
+    /// Local playback lookups waiting on [`super::Access::LocalPlayback`].
+    pending_local_permits: Vec<PendingLocalPlayback>,
+    /// Local playback lookups waiting for JS `local_playback.reply`.
+    inflight_local_playback: HashMap<u64, PendingLocalPlayback>,
 }
 
 pub(crate) type OverlayCell = Arc<Mutex<Arc<DomOverlay>>>;
@@ -499,11 +516,40 @@ impl Inner {
         }
     }
 
+    /// Fail any queued or in-flight local playback lookups for `plugin`
+    /// (`None` fails every plugin's lookups, used at shutdown).
+    fn fail_local_playback(&mut self, plugin: Option<&str>, reason: &str) {
+        let mut kept = Vec::with_capacity(self.pending_local_permits.len());
+        for pending in self.pending_local_permits.drain(..) {
+            if plugin.is_none_or(|p| pending.plugin == p) {
+                let _ = pending.reply.send(Err(reason.to_string()));
+            } else {
+                kept.push(pending);
+            }
+        }
+        self.pending_local_permits = kept;
+        let ids: Vec<u64> = self
+            .inflight_local_playback
+            .iter()
+            .filter(|(_, p)| plugin.is_none_or(|name| p.plugin == name))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(pending) = self.inflight_local_playback.remove(&id) {
+                let _ = pending.reply.send(Err(reason.to_string()));
+            }
+        }
+    }
+
     /// A plugin stopped (unloaded, disabled, failed, the app closing): what
     /// it had open outside the sandbox goes, and calls waiting for a
     /// permission answer fail.
     fn close_plugin_io(&mut self, name: &str) {
         super::downloads::stop_plugin(self.id, name);
+        super::unregister_plugin_tracks(self.id, name);
+        self.listener_owners.retain(|_, owner| owner != name);
+        self.listening_ports.retain(|_, (owner, _)| owner != name);
+        self.fail_local_playback(Some(name), "ECANCELED: the plugin stopped");
         self.net.close_plugin(name);
         self.ws.close_plugin(name);
         self.children.close_plugin(name);
@@ -1611,7 +1657,18 @@ fn fs_bytes(
     };
     let path = str_of(a, "path");
     match str_of(a, "op") {
-        "read" => super::fsops::read_bytes(runtime, &plugin, &home, path).map(Some),
+        "read" => {
+            if let Some(offset) = a.get("offset").and_then(Value::as_u64) {
+                let length = a
+                    .get("length")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(super::fsops::MAX_READ_RANGE as u64)
+                    .min(super::fsops::MAX_READ_RANGE as u64) as usize;
+                super::fsops::read_range(runtime, &plugin, &home, path, offset, length).map(Some)
+            } else {
+                super::fsops::read_bytes(runtime, &plugin, &home, path).map(Some)
+            }
+        }
         "write" => super::fsops::write_bytes(
             runtime,
             &plugin,
@@ -1935,6 +1992,7 @@ It is installed and switched on; what it may do is asked when it does it, and it
             let host = inner.borrow().host.clone();
             match str_of(a, "op") {
                 "minimize" => host.command(HostCommand::Minimize),
+                "focus" => host.command(HostCommand::FocusWindow),
                 "maximize" => host.command(HostCommand::SetMaximized(true)),
                 "unmaximize" | "restore" => host.command(HostCommand::SetMaximized(false)),
                 "close" => host.command(HostCommand::CloseWindow),
@@ -1961,7 +2019,9 @@ It is installed and switched on; what it may do is asked when it does it, and it
         // Plugins' own windows (`BrowserWindow`, see `page.rs`): made,
         // loaded, changed, messaged and closed by the plugin that owns them.
         "window.create" | "window.load" | "window.set" | "window.send" | "window.eval"
-        | "window.reply" | "window.close" => window_op(inner, &who.acting()?, name, a),
+        | "window.insert_css" | "window.remove_css" | "window.reply" | "window.close" => {
+            window_op(inner, &who.acting()?, name, a)
+        }
         // A plugin's `<audio>` stands in for TIDAL's muted player element
         // (media.js): Tidalfast's engine plays its address for the song.
         "host.replace_audio" => {
@@ -2106,6 +2166,21 @@ It is installed and switched on; what it may do is asked when it does it, and it
             match outcome {
                 ActionOutcome::Commands(cmds) => {
                     for c in cmds {
+                        let c = match c {
+                            HostCommand::RegisterPluginTracks(mut tracks) => {
+                                if let Some(p) = plugin {
+                                    let snap = host.playback();
+                                    tracks.retain(|t| !snap.known_items.contains_key(&t.id));
+                                    for t in &mut tracks {
+                                        t.plugin = p.to_string();
+                                    }
+                                    let rt_id = inner.borrow().id;
+                                    super::register_plugin_tracks(rt_id, p, &tracks);
+                                }
+                                HostCommand::RegisterPluginTracks(tracks)
+                            }
+                            other => other,
+                        };
                         inner
                             .borrow_mut()
                             .log(plugin, LogLevel::Debug, format!("{kind} -> {c:?}"));
@@ -2574,6 +2649,7 @@ It is installed and switched on; what it may do is asked when it does it, and it
             let h = i.net.listen(&plugin, port, move |ev| {
                 let _ = tx.send(Msg::Net(ev));
             })?;
+            i.listener_owners.insert(h, plugin);
             Ok(json!(h))
         }
         // A plugin's own sockets only.
@@ -2594,6 +2670,46 @@ It is installed and switched on; what it may do is asked when it does it, and it
             let mut i = inner.borrow_mut();
             if i.net.owned_by(handle, &plugin) {
                 i.net.close(handle);
+                i.listener_owners.remove(&handle);
+                i.listening_ports.remove(&handle);
+            }
+            Ok(Value::Null)
+        }
+        "local_playback.reply" => {
+            if who.caller != Caller::Host {
+                return Err("EACCES: local playback replies are internal".into());
+            }
+            let req_id = a.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let ok = a.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let data = a.get("data").cloned().unwrap_or(Value::Null);
+            let pending = {
+                let mut i = inner.borrow_mut();
+                i.inflight_local_playback.remove(&req_id).map(|req| {
+                    let allowed = i
+                        .permits
+                        .allowed(&req.plugin, &super::Access::LocalPlayback);
+                    let ports: Vec<u16> = i
+                        .listening_ports
+                        .values()
+                        .filter(|(owner, _)| owner == &req.plugin)
+                        .map(|(_, port)| *port)
+                        .collect();
+                    (req, allowed, ports)
+                })
+            };
+            if let Some((req, allowed, ports)) = pending {
+                let result = if !allowed {
+                    Err(denied(&super::Access::LocalPlayback))
+                } else if !ok {
+                    Err(data
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("plugin did not provide a local stream")
+                        .to_string())
+                } else {
+                    parse_verified_local_stream(&data, req.quality, &ports)
+                };
+                let _ = req.reply.send(result);
             }
             Ok(Value::Null)
         }
@@ -2769,6 +2885,15 @@ fn window_op(inner: &S, plugin: &str, name: &str, a: &Value) -> Result<Value, St
             a["op"].as_f64().unwrap_or(0.0),
             str_of(a, "code").to_string(),
         )?,
+        "window.insert_css" => i.pages.insert_css(
+            plugin,
+            id,
+            str_of(a, "cssId").to_string(),
+            str_of(a, "css").to_string(),
+        )?,
+        "window.remove_css" => i
+            .pages
+            .remove_css(plugin, id, str_of(a, "cssId").to_string())?,
         "window.reply" => i.pages.reply(
             plugin,
             id,
@@ -3093,6 +3218,7 @@ fn permit(inner: &S, who: &Who, arg: &str, id: f64) {
         "credentials" => (super::Access::Credentials, None),
         "save_audio" => (super::Access::SaveAudio, None),
         "open_api" => (super::Access::OpenApi, None),
+        "local_playback" => (super::Access::LocalPlayback, None),
         "global_shortcuts" => {
             if !super::hotkeys::SUPPORTED {
                 return settle(
@@ -5454,6 +5580,8 @@ impl Engine {
                     ContextTarget::Playlist(id) => ("playlist", vec![id]),
                     ContextTarget::Artist(id) => ("artist", vec![id]),
                     ContextTarget::Mix(id) => ("mix", vec![id]),
+                    ContextTarget::AddTo(id) => ("add_to", vec![id]),
+                    ContextTarget::UserProfile => ("user_profile", vec![]),
                 };
                 self.host_call("context_menu", json!({ "kind": kind, "ids": ids }));
             }
@@ -5476,8 +5604,16 @@ impl Engine {
                 let last = ev.kind == "close";
                 let mine = {
                     let mut i = self.inner.borrow_mut();
+                    if ev.kind == "listening"
+                        && let Ok(port) = ev.data.trim().parse::<u16>()
+                        && let Some(owner) = i.listener_owners.get(&ev.handle).cloned()
+                    {
+                        i.listening_ports.insert(ev.handle, (owner, port));
+                    }
                     if last {
                         i.net.forget(ev.handle);
+                        i.listener_owners.remove(&ev.handle);
+                        i.listening_ports.remove(&ev.handle);
                     }
                     if let Some(a) = ev.accepted.take() {
                         let accepted = a.handle;
@@ -5570,6 +5706,7 @@ impl Engine {
             Msg::PermissionAnswer { id, choice } => {
                 let mut i = self.inner.borrow_mut();
                 let mut clear_plugin = None;
+                let mut ready_local: Vec<(u64, String)> = Vec::new();
                 if let Some(answer) = i.permits.answer(id, choice) {
                     let mut added = false;
                     if answer.always
@@ -5611,6 +5748,29 @@ impl Engine {
                     if answer.allowed && answer.access == super::Access::SaveAudio {
                         i.used(&answer.plugin, Permission::SaveAudio);
                     }
+                    if answer.access == super::Access::LocalPlayback {
+                        if answer.allowed {
+                            i.used(&answer.plugin, Permission::LocalPlayback);
+                        }
+                        let mut kept = Vec::with_capacity(i.pending_local_permits.len());
+                        let drained = std::mem::take(&mut i.pending_local_permits);
+                        for pending in drained {
+                            if pending.plugin != answer.plugin {
+                                kept.push(pending);
+                                continue;
+                            }
+                            if answer.allowed {
+                                let req_id = i.next_local_playback;
+                                i.next_local_playback = i.next_local_playback.saturating_add(1);
+                                let track_id = pending.track_id.clone();
+                                i.inflight_local_playback.insert(req_id, pending);
+                                ready_local.push((req_id, track_id));
+                            } else {
+                                let _ = pending.reply.send(Err(denied(&answer.access)));
+                            }
+                        }
+                        i.pending_local_permits = kept;
+                    }
                     if answer.allowed
                         && matches!(
                             answer.access,
@@ -5635,6 +5795,12 @@ impl Engine {
                 if let Some(plugin) = clear_plugin {
                     self.host_call("clear_tidal_fetches", json!({ "plugin": plugin }));
                 }
+                for (req_id, track_id) in ready_local {
+                    self.host_call(
+                        "resolve_local_playback",
+                        json!({ "id": req_id, "trackId": track_id }),
+                    );
+                }
             }
             Msg::RevokePermission { plugin, access } => {
                 let mut i = self.inner.borrow_mut();
@@ -5652,6 +5818,9 @@ impl Engine {
                     super::Access::GlobalShortcuts => i.hotkeys.close_plugin(&plugin),
                     super::Access::Pipe { path } => i.net.close_pipe(&plugin, path),
                     super::Access::SaveAudio => super::audio::close_plugin(i.id, &plugin),
+                    super::Access::LocalPlayback => {
+                        i.fail_local_playback(Some(&plugin), &denied(&access));
+                    }
                     super::Access::Credentials
                     | super::Access::ExclusiveOutput
                     | super::Access::OpenApi => {}
@@ -5834,6 +6003,64 @@ impl Engine {
                 "editor",
                 json!({ "window": window, "closed": text.is_none(), "text": text }),
             ),
+            Msg::ResolveLocalPlayback {
+                plugin,
+                track_id,
+                quality,
+                reply,
+            } => {
+                let dispatch = {
+                    let mut i = self.inner.borrow_mut();
+                    if i.record(&plugin).is_none() {
+                        let _ = reply.send(Err("the plugin is no longer loaded".into()));
+                        None
+                    } else {
+                        match i.permits.ask(
+                            &plugin,
+                            super::Access::LocalPlayback,
+                            None,
+                            super::permits::NO_OP,
+                        ) {
+                            super::permits::Standing::Allowed => {
+                                i.used(&plugin, Permission::LocalPlayback);
+                                let req_id = i.next_local_playback;
+                                i.next_local_playback = i.next_local_playback.saturating_add(1);
+                                i.inflight_local_playback.insert(
+                                    req_id,
+                                    PendingLocalPlayback {
+                                        plugin,
+                                        track_id: track_id.clone(),
+                                        quality,
+                                        reply,
+                                    },
+                                );
+                                Some((req_id, track_id))
+                            }
+                            super::permits::Standing::Ask => {
+                                i.pending_local_permits.push(PendingLocalPlayback {
+                                    plugin,
+                                    track_id,
+                                    quality,
+                                    reply,
+                                });
+                                i.dirty = true;
+                                i.publish();
+                                None
+                            }
+                            super::permits::Standing::Denied => {
+                                let _ = reply.send(Err(denied(&super::Access::LocalPlayback)));
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some((req_id, track_id)) = dispatch {
+                    self.host_call(
+                        "resolve_local_playback",
+                        json!({ "id": req_id, "trackId": track_id }),
+                    );
+                }
+            }
             Msg::DomSync => {}
             Msg::Shutdown => return false,
         }
@@ -5871,7 +6098,11 @@ impl Engine {
         for n in names {
             i.close_plugin_io(&n);
         }
+        i.fail_local_playback(None, "the plugin runtime stopped");
+        i.listener_owners.clear();
+        i.listening_ports.clear();
         // What the process kept for this runtime's plugins goes with it.
+        super::unregister_runtime_local_playback(i.id);
         super::downloads::stop_runtime(i.id);
         super::audio::stop_runtime(i.id);
         super::fsops::stop_runtime(i.id);
@@ -6446,7 +6677,13 @@ fn setup_with(
         dev_store: None,
         themes: serde_json::Map::new(),
         theme_previews: RefCell::default(),
+        listener_owners: HashMap::new(),
+        listening_ports: HashMap::new(),
+        next_local_playback: 1,
+        pending_local_permits: Vec::new(),
+        inflight_local_playback: HashMap::new(),
     }));
+    super::register_local_playback_runtime(id, inner.borrow().tx.clone());
     ext::load_saved(&inner);
     inner.borrow_mut().load_source_maps();
     if pinned_added || stores_moved || defaults_added {
@@ -6909,6 +7146,128 @@ pub(crate) fn spawn(
             }
         })?;
     Ok(t)
+}
+
+/// Parses a TIDAL-shaped `playbackinfo` JSON returned by a permitted plugin and
+/// strictly verifies that it is an unencrypted `application/vnd.tidal.bts`
+/// manifest whose first URL targets an active loopback HTTP listener owned by
+/// that exact same plugin.
+pub(super) fn parse_verified_local_stream(
+    body: &Value,
+    requested_quality: crate::tidal_engine::Quality,
+    owned_ports: &[u16],
+) -> Result<crate::tidal_engine::StreamInfo, String> {
+    let manifest_mime = body
+        .get("manifestMimeType")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !manifest_mime.eq_ignore_ascii_case("application/vnd.tidal.bts") {
+        return Err(format!(
+            "local playback requires application/vnd.tidal.bts manifest (got {manifest_mime:?})"
+        ));
+    }
+    let raw_b64 = body
+        .get("manifest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("local playback manifest is missing")?;
+    let bytes = B64
+        .decode(raw_b64.as_bytes())
+        .or_else(|_| {
+            base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(raw_b64.trim_end_matches('=').as_bytes())
+        })
+        .map_err(|_| "local playback manifest is not valid base64")?;
+    let manifest: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "local playback manifest is not valid JSON")?;
+    let encryption = manifest
+        .get("encryptionType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if encryption != "NONE" {
+        return Err(format!(
+            "local playback refused encrypted stream ({encryption})"
+        ));
+    }
+    let raw_url = manifest
+        .get("urls")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("local playback manifest contained no stream URL")?;
+    let parsed =
+        url::Url::parse(raw_url).map_err(|_| "local playback manifest URL could not be parsed")?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+    {
+        return Err(
+            "local playback URL must be an http://127.0.0.1 or http://localhost loopback address"
+                .into(),
+        );
+    }
+    let Some(port) = parsed.port() else {
+        return Err("local playback URL must specify an explicit port".into());
+    };
+    if !owned_ports.contains(&port) {
+        return Err(format!(
+            "local playback refused port {port}: not an active loopback server owned by this plugin"
+        ));
+    }
+    let mime = manifest
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("audio/mpeg")
+        .to_string();
+    let codec = manifest
+        .get("codecs")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let quality = body
+        .get("audioQuality")
+        .and_then(Value::as_str)
+        .and_then(crate::tidal_engine::Quality::from_api)
+        .unwrap_or(requested_quality);
+    Ok(crate::tidal_engine::StreamInfo {
+        urls: vec![parsed.to_string()],
+        mime,
+        codec,
+        sample_rate: body
+            .get("sampleRate")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        bit_depth: body
+            .get("bitDepth")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        bitrate: None,
+        quality,
+        track_gain_db: body
+            .get("trackReplayGain")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32),
+        track_peak: body
+            .get("trackPeakAmplitude")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32),
+        album_gain_db: body
+            .get("albumReplayGain")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32),
+        album_peak: body
+            .get("albumPeakAmplitude")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32),
+    })
 }
 
 #[cfg(test)]

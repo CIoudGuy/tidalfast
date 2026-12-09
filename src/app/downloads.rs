@@ -175,6 +175,9 @@ impl App {
             .collect();
         let before = self.downloads.queue.len();
         for want in wanted {
+            if crate::tidal_engine::video::is_video_uri(&want.uri) {
+                continue;
+            }
             if queued.contains(&want.uri) {
                 continue;
             }
@@ -395,6 +398,7 @@ impl App {
             .collect();
         for item in saved.items {
             if item.uri.is_empty()
+                || crate::tidal_engine::video::is_video_uri(&item.uri)
                 || self.downloads.is_kept(&item.uri)
                 || !queued.insert(item.uri.clone())
             {
@@ -902,6 +906,7 @@ impl App {
         let items: Vec<PlayableItem> = items
             .into_iter()
             .filter(crate::ui::widgets::row_playable)
+            .filter(|item| !crate::tidal_engine::video::is_video_uri(item.uri()))
             .filter(|item| !unavailable.contains(item.uri()))
             .collect();
         let had_songs = !self.downloads.collections[index].tracks.is_empty();
@@ -1704,5 +1709,40 @@ mod tests {
             download_failure_reason("loading x: TIDAL could not find this."),
             "TIDAL could not find this."
         );
+    }
+
+    #[test]
+    fn mixed_playlist_offline_download_skips_videos() {
+        let mut app = app("mixed-videos");
+        app.settings.download_concurrency = 6;
+        let playlist = "tidal:playlist:mixed".to_string();
+        app.download_collection(CollectionHead {
+            uri: playlist.clone(),
+            name: "Mixed".into(),
+            ..CollectionHead::default()
+        });
+        app.backend.take_offline_commands();
+        let video = PlayableItem::Track(Track {
+            uri: "tidal:video:441699021".into(),
+            id: Some("441699021".into()),
+            name: "Music Video".into(),
+            ..Track::default()
+        });
+        app.receive_offline_context(playlist.clone(), Ok((vec![song(1), video, song(2)], 0)));
+        assert_eq!(
+            app.backend.take_offline_commands(),
+            ["download tidal:track:1", "download tidal:track:2"]
+        );
+        assert_eq!(
+            app.downloads.collection(&playlist).unwrap().tracks,
+            [uri(1), uri(2)]
+        );
+        // Direct download_songs also ignores video URIs.
+        app.download_songs(vec!["tidal:video:441699021".into(), uri(3)], None);
+        assert_eq!(
+            app.backend.take_offline_commands(),
+            ["download tidal:track:3"]
+        );
+        app.backend.shutdown();
     }
 }

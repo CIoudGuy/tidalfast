@@ -55,7 +55,7 @@ async fn dropping_an_album_lists_its_songs_page_by_page() {
     let (base, seen) = script(vec![reply(
         "200 OK",
         "",
-        r#"{"limit":100,"offset":0,"totalNumberOfItems":2,"items":[{"id":11,"title":"A"},{"id":12,"title":"B"}]}"#,
+        r#"{"limit":100,"offset":0,"totalNumberOfItems":2,"items":[{"type":"track","item":{"id":11,"title":"A"}},{"type":"track","item":{"id":12,"title":"B"}}]}"#,
     )])
     .await;
     let tracks = client(&base, refresher())
@@ -64,7 +64,7 @@ async fn dropping_an_album_lists_its_songs_page_by_page() {
         .unwrap();
     assert_eq!(tracks.len(), 2);
     assert_eq!(tracks[0].uri, "tidal:track:11");
-    assert!(seen.lock().unwrap()[0].starts_with("GET /albums/99/tracks?"));
+    assert!(seen.lock().unwrap()[0].starts_with("GET /albums/99/items?"));
 }
 
 /// A mix's songs are read from its items, for Play next on a mix whose

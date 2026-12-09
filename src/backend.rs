@@ -3905,7 +3905,10 @@ async fn handle(api: &ApiGateway, request: ApiRequest) -> ApiResponse {
             serial,
         },
         ApiRequest::Search { query, serial } => ApiResponse::Search {
-            result: call!(search(&query, &["track", "artist", "album", "playlist"])),
+            result: call!(search(
+                &query,
+                &["track", "artist", "album", "playlist", "video"]
+            )),
             query,
             serial,
         },
@@ -3929,6 +3932,10 @@ async fn handle(api: &ApiGateway, request: ApiRequest) -> ApiResponse {
                         .playlists
                         .and_then(|p| p.items.into_iter().next())
                         .map(|p| p.uri),
+                    "video" => results
+                        .videos
+                        .and_then(|p| p.items.into_iter().next())
+                        .map(|v| v.uri()),
                     _ => results
                         .tracks
                         .and_then(|p| p.items.into_iter().next())

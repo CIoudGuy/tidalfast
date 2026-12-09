@@ -2097,22 +2097,21 @@ impl Core {
         }
     }
 
-    /// Asks for the station that follows the song `back` songs before the
-    /// last one reached.
+    /// Asks for the station that follows the latest non-video song at or
+    /// before `back` steps from the last one reached.
     fn ask_autoplay(&mut self, back: usize) {
-        let Some(seed) = lock(&self.queue)
-            .seed_back(back)
-            // TIDAL's radio starts from songs, not videos.
-            .filter(|track| !track.is_video())
-            .and_then(|track| crate::util::uri_id(&track.uri).map(str::to_string))
-        else {
+        let found = {
+            let queue = lock(&self.queue);
+            next_autoplay_seed(&queue, back)
+        };
+        let Some((chosen, seed)) = found else {
             if self.autoplay_waiting {
                 log::info!("autoplay has no song to start from");
                 self.stop();
             }
             return;
         };
-        self.autoplay_back = back;
+        self.autoplay_back = chosen;
         self.bump_load();
         let id = self.load_id;
         self.autoplay_id = Some(id);
@@ -2276,6 +2275,9 @@ impl Core {
         let (Some(current), Some(next)) = (&mut self.current, &mut self.next) else {
             return;
         };
+        if !can_crossfade_tracks(&current.track, &next.track) {
+            return;
+        }
         let Some(duration) = current
             .duration_ms()
             .or(Some(current.track.duration_ms).filter(|ms| *ms > 0))
@@ -2705,5 +2707,230 @@ fn spawn_worker(work: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Crossfade only joins audio tracks: overlapping a music video would cut its
+/// picture short.
+fn can_crossfade_tracks(current: &LocalTrack, next: &LocalTrack) -> bool {
+    !current.is_video() && !next.is_video()
+}
+
+/// Scans backwards from `start_back` up to [`AUTOPLAY_SEEDS`] to find the
+/// latest non-video seed track for autoplay.
+fn next_autoplay_seed(queue: &Queue, start_back: usize) -> Option<(usize, String)> {
+    (start_back..AUTOPLAY_SEEDS).find_map(|step| {
+        let track = queue.seed_back(step)?;
+        // TIDAL's radio starts from songs, not videos.
+        if track.is_video() {
+            return None;
+        }
+        let id = crate::util::uri_id(&track.uri)?.to_string();
+        Some((step, id))
+    })
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod video_safety_tests {
+    use super::*;
+    use crate::tidal_engine::decode::tests::wav;
+    use std::sync::mpsc::Receiver;
+
+    fn local_track(uri: &str) -> LocalTrack {
+        LocalTrack {
+            uri: uri.to_string(),
+            title: uri.to_string(),
+            duration_ms: 8_000,
+            ..LocalTrack::default()
+        }
+    }
+
+    #[test]
+    fn crossfade_rejects_current_or_next_video() {
+        let song_a = local_track("tidal:track:1");
+        let song_b = local_track("tidal:track:2");
+        let video = local_track("tidal:video:5");
+        assert!(can_crossfade_tracks(&song_a, &song_b));
+        assert!(!can_crossfade_tracks(&video, &song_b));
+        assert!(!can_crossfade_tracks(&song_a, &video));
+        assert!(!can_crossfade_tracks(&video, &video));
+    }
+
+    #[test]
+    fn autoplay_seed_scan_skips_trailing_videos_and_handles_video_only_queues() {
+        let mut mixed = Queue::seeded(0);
+        mixed.load(
+            Some("tidal:playlist:mixed".into()),
+            vec![
+                local_track("tidal:track:10"),
+                local_track("tidal:video:20"),
+                local_track("tidal:video:21"),
+            ],
+            queue::Start::Index(2),
+            false,
+        );
+        assert_eq!(next_autoplay_seed(&mixed, 0), Some((2, "10".into())));
+        assert_eq!(next_autoplay_seed(&mixed, 3), None);
+
+        let mut video_only = Queue::seeded(0);
+        video_only.load(
+            Some("tidal:playlist:vids".into()),
+            vec![local_track("tidal:video:30"), local_track("tidal:video:31")],
+            queue::Start::Index(1),
+            false,
+        );
+        assert_eq!(next_autoplay_seed(&video_only, 0), None);
+    }
+
+    struct MixedAutoplayCatalog {
+        song_url: String,
+        playlist_url: String,
+        autoplay_seeds: Mutex<Vec<String>>,
+    }
+
+    impl Catalog for MixedAutoplayCatalog {
+        fn context_tracks(&self, _: &str) -> Result<Vec<LocalTrack>> {
+            Err(anyhow!("no contexts"))
+        }
+
+        fn tracks(&self, uris: &[String]) -> Result<Vec<LocalTrack>> {
+            Ok(uris.iter().map(|uri| local_track(uri)).collect())
+        }
+
+        fn stream(&self, _: &str, quality: Quality) -> Result<StreamInfo> {
+            Ok(StreamInfo {
+                urls: vec![self.song_url.clone()],
+                mime: "audio/wav".into(),
+                codec: "pcm".into(),
+                quality,
+                ..StreamInfo::default()
+            })
+        }
+
+        fn video_stream(&self, _: &str) -> Result<StreamInfo> {
+            Ok(StreamInfo {
+                urls: vec![self.playlist_url.clone()],
+                ..StreamInfo::default()
+            })
+        }
+
+        fn autoplay(&self, seed_track_id: &str) -> Result<Vec<LocalTrack>> {
+            lock(&self.autoplay_seeds).push(seed_track_id.to_string());
+            Ok(vec![local_track(&format!("tidal:track:9{seed_track_id}"))])
+        }
+    }
+
+    fn wait_state(states: &Receiver<LocalState>, test: impl Fn(&LocalState) -> bool) -> LocalState {
+        loop {
+            let state = states
+                .recv_timeout(Duration::from_secs(20))
+                .expect("engine never reached expected state");
+            if test(&state) {
+                return state;
+            }
+        }
+    }
+
+    fn make_engine(catalog: Arc<MixedAutoplayCatalog>) -> (Engine, Receiver<LocalState>) {
+        let (sender, states) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let notify: Notify = Arc::new(move |event| {
+            if let EngineEvent::State(state) = event {
+                let _ = lock(&sender).send(state);
+            }
+        });
+        let config = EngineConfig {
+            device_name: "Tidalfast".into(),
+            quality: Quality::Lossless,
+            adaptive: false,
+            normalisation: true,
+            autoplay: true,
+            gapless: true,
+            audio_device: None,
+            initial_volume: u16::MAX / 2,
+            volume_dir: std::path::PathBuf::new(),
+            audio_cache_dir: None,
+            audio_cache_limit: None,
+            crossfade_ms: 0,
+            offline_dir: None,
+            buffer_ms: crate::sink::DEFAULT_BUFFER_MS,
+            eq: crate::eq::shared(),
+            proxy: crate::settings::ProxyConfig::Off,
+            bit_perfect: false,
+            release_device_when_paused: true,
+            video: Default::default(),
+        };
+        let engine = Engine::new(config, catalog as Arc<dyn Catalog>, notify).unwrap();
+        wait_state(&states, |s| s.connected);
+        (engine, states)
+    }
+
+    #[test]
+    fn engine_autoplay_skips_trailing_video_and_stops_on_video_only_playlist() {
+        use super::ts::fixture::playable_segment;
+        let song = tests::serve(wav(decode::RATE, 1.0), None);
+        let seg = tests::serve(playable_segment(900_000, 100), None);
+        let hls = tests::serve(
+            format!("#EXTM3U\n#EXTINF:4,\n{}\n#EXT-X-ENDLIST\n", seg.url).into_bytes(),
+            None,
+        );
+
+        // Mixed list ending on a video: advancing past the video seeds from track 7.
+        let mixed_catalog = Arc::new(MixedAutoplayCatalog {
+            song_url: song.url.clone(),
+            playlist_url: hls.url.clone(),
+            autoplay_seeds: Mutex::new(Vec::new()),
+        });
+        let (engine, states) = make_engine(Arc::clone(&mixed_catalog));
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:track:7".into(), "tidal:video:5".into()],
+                offset_uri: Some("tidal:video:5".into()),
+                play: false,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        wait_state(&states, |s| {
+            s.playback == Playback::Paused
+                && !s.loading
+                && s.track.as_ref().is_some_and(|t| t.uri == "tidal:video:5")
+        });
+        engine.command(PlayerCommand::Next).unwrap();
+        let auto = wait_state(&states, |s| {
+            !s.loading && s.track.as_ref().is_some_and(|t| t.uri == "tidal:track:97")
+        });
+        assert_eq!(auto.context_uri.as_deref(), Some("tidal:station:track:7"));
+        assert_eq!(
+            lock(&mixed_catalog.autoplay_seeds)
+                .first()
+                .map(String::as_str),
+            Some("7")
+        );
+        engine.shutdown();
+
+        // Video-only list on a fresh engine: advancing past the end stops cleanly
+        // without calling autoplay.
+        let video_catalog = Arc::new(MixedAutoplayCatalog {
+            song_url: song.url.clone(),
+            playlist_url: hls.url.clone(),
+            autoplay_seeds: Mutex::new(Vec::new()),
+        });
+        let (engine, states) = make_engine(Arc::clone(&video_catalog));
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:video:5".into()],
+                play: false,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        wait_state(&states, |s| {
+            s.playback == Playback::Paused
+                && !s.loading
+                && s.track.as_ref().is_some_and(|t| t.uri == "tidal:video:5")
+        });
+        engine.command(PlayerCommand::Next).unwrap();
+        wait_state(&states, |s| s.playback == Playback::Stopped && !s.loading);
+        assert!(lock(&video_catalog.autoplay_seeds).is_empty());
+        engine.shutdown();
+    }
+}

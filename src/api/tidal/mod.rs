@@ -1749,15 +1749,16 @@ impl TidalClient {
     }
 
     /// Adds songs or videos at the end of a playlist through the JSON:API
-    /// relationship (`kind` is `tracks` or `videos`), duplicates allowed.
-    async fn add_playlist_relationship(&self, id: &str, kind: &str, ids: &[&str]) -> Result<()> {
+    /// relationship, preserving their order in `items` (`(kind, id)` where
+    /// `kind` is `tracks` or `videos`), duplicates allowed.
+    async fn add_playlist_relationship(&self, id: &str, items: &[(&str, &str)]) -> Result<()> {
         let added = self
             .send(
                 Call::new(
                     Method::POST,
                     format!("{}/playlists/{id}/relationships/items", self.openapi_base),
                 )
-                .json_api(&playlist_items_body(kind, ids)),
+                .json_api(&playlist_relationship_items_body(items)),
             )
             .await;
         self.forget_playlist_read(id);
@@ -1765,15 +1766,44 @@ impl TidalClient {
         Ok(())
     }
 
-    /// Adds tracks at `position`, or at the end.
+    /// Adds tracks and videos at `position`, or at the end. When mixed tracks
+    /// and videos are appended (`position` is `None`), they go in one OpenAPI
+    /// v2 relationship call so their relative order is preserved.
     pub async fn add_playlist_items(
         &self,
         id: &str,
         uris: &[String],
         position: Option<u32>,
     ) -> Result<Option<String>> {
-        let ids: Vec<&str> = uris.iter().filter_map(|uri| uri_id(uri, "track")).collect();
-        let videos: Vec<&str> = uris.iter().filter_map(|uri| uri_id(uri, "video")).collect();
+        let ordered: Vec<(&str, &str)> = uris
+            .iter()
+            .filter_map(|uri| {
+                uri_id(uri, "track")
+                    .map(|id| ("tracks", id))
+                    .or_else(|| uri_id(uri, "video").map(|id| ("videos", id)))
+            })
+            .collect();
+        if ordered.is_empty() {
+            return Ok(None);
+        }
+        let has_tracks = ordered.iter().any(|(kind, _)| *kind == "tracks");
+        let has_videos = ordered.iter().any(|(kind, _)| *kind == "videos");
+        if has_videos && (!has_tracks || position.is_none()) {
+            // Videos (and mixed appends) go through the JSON:API relationship
+            // in their original order.
+            self.add_playlist_relationship(id, &ordered).await?;
+            return Ok(None);
+        }
+        let ids: Vec<&str> = ordered
+            .iter()
+            .filter(|(kind, _)| *kind == "tracks")
+            .map(|(_, id)| *id)
+            .collect();
+        let videos: Vec<(&str, &str)> = ordered
+            .iter()
+            .copied()
+            .filter(|(kind, _)| *kind == "videos")
+            .collect();
         let mut updated = None;
         if !ids.is_empty() {
             let joined = ids.join(",");
@@ -1795,7 +1825,9 @@ impl TidalClient {
                 // Songs for the end of the list go in through the same
                 // relationship a video does.
                 Err(ApiError::Status { status, .. }) if status >= 500 && position.is_none() => {
-                    self.add_playlist_relationship(id, "tracks", &ids).await?;
+                    let tracks: Vec<(&str, &str)> =
+                        ids.iter().map(|track| ("tracks", *track)).collect();
+                    self.add_playlist_relationship(id, &tracks).await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1804,8 +1836,7 @@ impl TidalClient {
             // The v1 `trackIds` field takes songs only. TIDAL's web player
             // adds a video through the JSON:API relationship (live
             // 2026-10-18); the video lands at the end.
-            self.add_playlist_relationship(id, "videos", &videos)
-                .await?;
+            self.add_playlist_relationship(id, &videos).await?;
         }
         Ok(updated)
     }
@@ -1864,7 +1895,9 @@ impl TidalClient {
         self.remove_playlist_indices(id, &indices).await
     }
 
-    /// Removes the items at these positions (of the current order).
+    /// Removes the items at these positions (of the current order). Falls back
+    /// to OpenAPI v2 relationship removal by `itemId` when v1 fails 5xx on a
+    /// playlist containing videos.
     pub async fn remove_playlist_indices(
         &self,
         id: &str,
@@ -1873,9 +1906,16 @@ impl TidalClient {
         let mut indices = indices.to_vec();
         indices.sort_unstable_by(|a, b| b.cmp(a));
         indices.dedup();
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        if self.playlist_is_v1_broken(id) {
+            self.remove_playlist_indices_via_v2(id, &indices).await?;
+            return Ok(None);
+        }
         let mut updated = None;
         // Highest first, so earlier chunks never shift later ones.
-        for chunk in indices.chunks(REMOVE_CHUNK) {
+        for (chunk_idx, chunk) in indices.chunks(REMOVE_CHUNK).enumerate() {
             let list = chunk
                 .iter()
                 .map(u32::to_string)
@@ -1889,8 +1929,16 @@ impl TidalClient {
                         .query("order", "INDEX")
                         .query("orderDirection", "ASC")
                 })
-                .await?;
-            updated = last_updated(&reply.body).or(updated);
+                .await;
+            match reply {
+                Ok(reply) => updated = last_updated(&reply.body).or(updated),
+                Err(ApiError::Status { status, .. }) if status >= 500 => {
+                    let remaining = &indices[chunk_idx * REMOVE_CHUNK..];
+                    self.remove_playlist_indices_via_v2(id, remaining).await?;
+                    return Ok(updated);
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(updated)
     }
@@ -2395,9 +2443,12 @@ impl TidalClient {
         );
         let mut album = convert::album(album?);
         let mut tracks = tracks?;
-        // The album's tracks carry a reference back to it; keep it whole.
+        // The album's tracks carry a reference back to it; keep it whole,
+        // without overwriting a music video's 16:9 thumbnail images.
         for track in &mut tracks.items {
-            if let Some(reference) = &mut track.album {
+            if !crate::tidal_engine::video::is_video_uri(&track.uri)
+                && let Some(reference) = &mut track.album
+            {
                 reference.images.clone_from(&album.images);
             }
         }
@@ -2407,14 +2458,29 @@ impl TidalClient {
 
     pub async fn album_tracks(&self, id: &str, offset: u32, limit: u32) -> Result<Page<Track>> {
         let limit = limit.min(ITEMS_LIMIT);
-        let page: RawPage<RawTrack> = self
-            .get(
-                Call::new(Method::GET, self.v1(&format!("albums/{id}/tracks")))
+        match self
+            .get::<RawPage<Value>>(
+                Call::new(Method::GET, self.v1(&format!("albums/{id}/items")))
                     .query("limit", limit)
                     .query("offset", offset),
             )
-            .await?;
-        Ok(page.map(limit, convert::track))
+            .await
+        {
+            Ok(page) => Ok(album_items_page(page, limit)),
+            Err(ApiError::Status { status, .. })
+                if matches!(status, 404 | 405) || status >= 500 =>
+            {
+                let page: RawPage<RawTrack> = self
+                    .get(
+                        Call::new(Method::GET, self.v1(&format!("albums/{id}/tracks")))
+                            .query("limit", limit)
+                            .query("offset", offset),
+                    )
+                    .await?;
+                Ok(page.map(limit, convert::track))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn artist(&self, id: &str) -> Result<Artist> {
@@ -2805,7 +2871,7 @@ impl TidalClient {
                     .query("offset", offset),
             )
             .await?;
-        Ok(tracks_page(page, limit))
+        Ok(playlist_tracks_page(page, limit))
     }
 
     /// Tracks like this one (track radio).
@@ -2874,7 +2940,7 @@ impl TidalClient {
     }
 
     /// Searches TIDAL. `types` uses the interface's names (`track`, `artist`,
-    /// `album`, `playlist`); other types are ignored. TIDAL's top hit
+    /// `album`, `playlist`, `video`); other types are ignored. TIDAL's top hit
     /// is in `top_hit`.
     pub async fn search(&self, query: &str, types: &[&str]) -> Result<SearchResults> {
         let types: Vec<&str> = types
@@ -2884,6 +2950,7 @@ impl TidalClient {
                 "artist" => Some("ARTISTS"),
                 "album" => Some("ALBUMS"),
                 "playlist" => Some("PLAYLISTS"),
+                "video" => Some("VIDEOS"),
                 _ => None,
             })
             .collect();
@@ -2893,7 +2960,7 @@ impl TidalClient {
         // The whole results page comes from the web player's v2 search
         // (ranked top hits, genres, videos, uploads); v1 stays the
         // fallback and answers single-kind searches.
-        if types.len() == 4 {
+        if types.len() >= 4 {
             match self.search_v2(query).await {
                 Ok(results) if !results.is_empty() || !results.genres.is_empty() => {
                     return Ok(results);
@@ -3493,6 +3560,7 @@ struct RawSearch {
     albums: Option<RawPage<RawAlbum>>,
     playlists: Option<RawPage<RawPlaylist>>,
     tracks: Option<RawPage<RawTrack>>,
+    videos: Option<RawPage<convert::RawVideo>>,
     top_hit: Option<RawTopHit>,
 }
 
@@ -3512,6 +3580,7 @@ fn search_results(raw: RawSearch) -> SearchResults {
             "ALBUMS" => TopHit::Album(convert::album(decode(&value).ok()?)),
             "TRACKS" => TopHit::Track(convert::track(decode(&value).ok()?)),
             "PLAYLISTS" => TopHit::Playlist(convert::playlist(decode(&value).ok()?)),
+            "VIDEOS" => TopHit::Video(convert::video(decode(&value).ok()?)),
             _ => return None,
         })
     });
@@ -3528,6 +3597,9 @@ fn search_results(raw: RawSearch) -> SearchResults {
         playlists: raw
             .playlists
             .map(|page| page.map(SEARCH_LIMIT, convert::playlist)),
+        videos: raw
+            .videos
+            .map(|page| page.map(SEARCH_LIMIT, convert::video)),
         top_hits: top_hit.iter().cloned().collect(),
         top_hit,
         ..SearchResults::default()
@@ -3551,7 +3623,12 @@ fn playlist_entry_track(wrapped: Wrapped<RawTrack>) -> Option<Track> {
         .is_some_and(|kind| kind.eq_ignore_ascii_case("video"));
     let item = wrapped.item?;
     if video {
-        Some(convert::video(item.into()).as_track())
+        let track_number = item.track_number;
+        let disc_number = item.volume_number;
+        let mut row = convert::video(item.into()).as_track();
+        row.track_number = track_number;
+        row.disc_number = disc_number;
+        Some(row)
     } else if wrapped.kind.is_none()
         || wrapped
             .kind
@@ -3576,6 +3653,33 @@ fn playlist_items_page(page: RawPage<Wrapped<RawTrack>>, limit: u32) -> Page<Pla
             track: None,
         }
     })
+}
+
+/// An album page's tracks and music videos: accepts TIDAL's wrapped
+/// `albums/{id}/items` entries as well as bare track objects.
+fn album_items_page(page: RawPage<Value>, limit: u32) -> Page<Track> {
+    let mut mapped = page.map(limit, |entry| {
+        if entry.get("item").is_some() {
+            serde_json::from_value::<Wrapped<RawTrack>>(entry)
+                .ok()
+                .and_then(playlist_entry_track)
+        } else {
+            serde_json::from_value::<RawTrack>(entry)
+                .ok()
+                .map(convert::track)
+        }
+    });
+    let items = std::mem::take(&mut mapped.items)
+        .into_iter()
+        .flatten()
+        .collect();
+    Page {
+        items,
+        total: mapped.total,
+        limit: mapped.limit,
+        offset: mapped.offset,
+        next: mapped.next,
+    }
 }
 
 /// A playlist page's songs and videos (a video plays as a queue row, see
@@ -3666,10 +3770,13 @@ fn access_type(public: bool) -> &'static str {
 }
 
 /// The body that adds songs or videos to a playlist (`POST
-/// playlists/{id}/relationships/items`; `kind` is `tracks` or `videos`).
-fn playlist_items_body(kind: &str, ids: &[&str]) -> Value {
+/// playlists/{id}/relationships/items`), preserving order across mixed kinds.
+fn playlist_relationship_items_body(items: &[(&str, &str)]) -> Value {
     serde_json::json!({
-        "data": ids.iter().map(|id| serde_json::json!({"id": id, "type": kind})).collect::<Vec<_>>(),
+        "data": items
+            .iter()
+            .map(|(kind, id)| serde_json::json!({"id": id, "type": kind}))
+            .collect::<Vec<_>>(),
         "meta": {"onDuplicates": "ADD"},
     })
 }
@@ -3902,5 +4009,238 @@ fn json_id(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::Number(id) => Some(id.to_string()),
         serde_json::Value::String(id) if !id.is_empty() => Some(id.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod video_api_tests {
+    use super::*;
+    use crate::auth::tidal::tests::{FakeRefresher, grant};
+    use std::sync::atomic::AtomicUsize;
+
+    async fn mock_server(
+        replies: Vec<(&'static str, &'static str, String)>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for (status, extra_headers, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text[..head_end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= head_end + 4 + len || n == 0 {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base, seen)
+    }
+
+    fn mock_client(base: &str) -> TidalClient {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = TidalClient::with_bases(
+            http,
+            Arc::new(crate::api::NetActivity::default()),
+            base,
+            base,
+            base,
+        );
+        let far = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let refresher = Arc::new(FakeRefresher {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        client.set_tokens(Some(TidalTokens::new(grant("tok", far), refresher, None)));
+        client
+    }
+
+    #[tokio::test]
+    async fn video_mix_tracks_decode_videos() {
+        let (base, seen) = mock_server(vec![(
+            "200 OK",
+            "",
+            r#"{"limit":100,"offset":0,"totalNumberOfItems":2,"items":[
+                {"type":"video","item":{"id":441699021,"title":"Clip One","duration":200,"imageId":"11111111-2222-3333-4444-555555555555"}},
+                {"type":"track","item":{"id":55,"title":"Song Two","duration":180}}
+            ]}"#
+            .into(),
+        )])
+        .await;
+        let page = mock_client(&base)
+            .mix_tracks("vidmix1", 0, 100)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].uri, "tidal:video:441699021");
+        assert_eq!(page.items[0].name, "Clip One");
+        assert_eq!(page.items[1].uri, "tidal:track:55");
+        assert!(seen.lock().unwrap()[0].starts_with("GET /mixes/vidmix1/items?"));
+    }
+
+    #[tokio::test]
+    async fn album_items_include_videos_and_keep_video_thumbnails() {
+        let (base, seen) = mock_server(vec![(
+            "200 OK",
+            "",
+            r#"{"limit":100,"offset":0,"totalNumberOfItems":2,"items":[
+                {"type":"track","item":{"id":10,"title":"Track One","trackNumber":1,"volumeNumber":1}},
+                {"type":"video","item":{"id":900,"title":"Visual Bonus","duration":240,"trackNumber":2,"volumeNumber":1,"imageId":"11111111-2222-3333-4444-555555555555"}}
+            ]}"#
+            .into(),
+        )])
+        .await;
+        let page = mock_client(&base)
+            .album_tracks("alb-deluxe", 0, 100)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].uri, "tidal:track:10");
+        assert_eq!(page.items[1].uri, "tidal:video:900");
+        assert_eq!(page.items[1].track_number, Some(2));
+        assert_eq!(page.items[1].disc_number, Some(1));
+        assert!(
+            page.items[1]
+                .image(640)
+                .is_some_and(|u| u.contains("11111111/2222/3333/4444/555555555555"))
+        );
+        assert!(seen.lock().unwrap()[0].starts_with("GET /albums/alb-deluxe/items?"));
+    }
+
+    #[tokio::test]
+    async fn v1_search_requests_and_parses_videos() {
+        let (base, seen) = mock_server(vec![(
+            "200 OK",
+            "",
+            r#"{"videos":{"limit":25,"offset":0,"totalNumberOfItems":1,"items":[
+                {"id":441699021,"title":"Found Video","duration":195,"explicit":true,"artists":[{"id":1,"name":"Daft Punk"}]}
+            ]},"topHit":{"type":"VIDEOS","value":{"id":441699021,"title":"Found Video","duration":195}}}"#
+                .into(),
+        )])
+        .await;
+        let results = mock_client(&base)
+            .search("daft punk", &["video"])
+            .await
+            .unwrap();
+        let videos = results.videos.expect("videos page");
+        assert_eq!(videos.items.len(), 1);
+        assert_eq!(videos.items[0].id, "441699021");
+        assert!(videos.items[0].explicit);
+        assert!(matches!(results.top_hit, Some(TopHit::Video(v)) if v.id == "441699021"));
+        assert!(seen.lock().unwrap()[0].contains("types=VIDEOS"));
+    }
+
+    #[tokio::test]
+    async fn mixed_playlist_append_preserves_order_via_openapi_v2() {
+        let (base, seen) = mock_server(vec![(
+            "200 OK",
+            "",
+            r#"{"data":[{"id":"1","type":"tracks"},{"id":"2","type":"videos"},{"id":"3","type":"tracks"}]}"#
+                .into(),
+        )])
+        .await;
+        mock_client(&base)
+            .add_playlist_items(
+                "p-mix",
+                &[
+                    "tidal:track:1".into(),
+                    "tidal:video:2".into(),
+                    "tidal:track:3".into(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].starts_with("POST /playlists/p-mix/relationships/items"));
+        let body = reqs[0].split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let pairs: Vec<(&str, &str)> = parsed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["type"].as_str().unwrap(), e["id"].as_str().unwrap()))
+            .collect();
+        assert_eq!(pairs, [("tracks", "1"), ("videos", "2"), ("tracks", "3")]);
+    }
+
+    #[tokio::test]
+    async fn remove_playlist_indices_falls_back_to_openapi_v2_on_v1_500() {
+        let v2_doc = r#"{"data":[
+            {"id":"5","type":"tracks","meta":{"addedAt":"2026-10-18T09:00:00Z","itemId":"item-a"}},
+            {"id":"441699021","type":"videos","meta":{"addedAt":"2026-10-18T09:01:00Z","itemId":"item-b"}}
+        ],"included":[
+            {"id":"5","type":"tracks","attributes":{"title":"First","duration":"PT3M"}},
+            {"id":"441699021","type":"videos","attributes":{"title":"Clip","duration":"PT4M"}}
+        ]}"#
+        .to_string();
+        let (base, seen) = mock_server(vec![
+            // 4 failed GET /playlists/p-1/items (v1 read retries)
+            ("500 Internal Server Error", "", "{}".into()),
+            ("500 Internal Server Error", "", "{}".into()),
+            ("500 Internal Server Error", "", "{}".into()),
+            ("500 Internal Server Error", "", "{}".into()),
+            // GET /playlists/p-1 succeeds with ETag
+            (
+                "200 OK",
+                "ETag: \"77\"\r\n",
+                r#"{"uuid":"p-1","title":"V","numberOfTracks":1,"numberOfVideos":1}"#.into(),
+            ),
+            // v1 DELETE fails with 500
+            ("500 Internal Server Error", "", "{}".into()),
+            // v2 fallback reads items and sends DELETE with itemId
+            ("200 OK", "", v2_doc),
+            ("200 OK", "", "{}".into()),
+        ])
+        .await;
+        mock_client(&base)
+            .remove_playlist_indices("p-1", &[1])
+            .await
+            .unwrap();
+        let reqs = seen.lock().unwrap();
+        let delete_req = reqs.last().expect("expected OpenAPI v2 DELETE request");
+        assert!(
+            delete_req.starts_with("DELETE /playlists/p-1/relationships/items"),
+            "{delete_req}"
+        );
+        let body = delete_req.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["data"][0]["id"], "441699021");
+        assert_eq!(parsed["data"][0]["type"], "videos");
+        assert_eq!(parsed["data"][0]["meta"]["itemId"], "item-b");
     }
 }

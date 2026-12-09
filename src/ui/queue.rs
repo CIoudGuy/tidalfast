@@ -796,7 +796,7 @@ pub fn floating_panel(app: &mut App, ui: &mut egui::Ui) {
             if shown < 1.0 {
                 ui.multiply_opacity(shown);
             }
-            let over_now_playing = app.now_playing_view;
+            let over_now_playing = super::now_playing::open(app);
             let panel = egui::Rect::from_min_size(ui.max_rect().min, rect.size());
             // A panel a theme runs on under the player bar (Sunken Tidal's)
             // lies under it, as in TIDAL.
@@ -1302,7 +1302,11 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
         hovered,
         egui::CornerRadius::same(6),
         if current || hovered {
-            egui::Color32::from_white_alpha(if current { 22 } else { 12 })
+            if palette.dark {
+                egui::Color32::from_white_alpha(if current { 22 } else { 12 })
+            } else {
+                egui::Color32::from_black_alpha(if current { 20 } else { 12 })
+            }
         } else {
             egui::Color32::TRANSPARENT
         },
@@ -2485,5 +2489,71 @@ mod beside_page_tests {
             super::floating_border(&dark, false),
             egui::Color32::from_gray(46)
         );
+    }
+
+    #[test]
+    fn queue_over_fullscreen_lyrics_and_light_floating_row_use_expected_fills() {
+        let root = crate::paths::unique_test_dir("queue-lyrics-light");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app.palette = crate::theme::Palette::light();
+        app.lyrics_fullscreen = Some(true);
+        assert!(
+            super::super::now_playing::open(&app),
+            "fullscreen lyrics must count as now_playing::open for translucent queue styling"
+        );
+
+        let item = crate::api::models::PlayableItem::Track(crate::api::models::Track {
+            id: Some("1".into()),
+            uri: "tidal:track:1".into(),
+            name: "Current Song".into(),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(380.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                super::floating_row(&mut app, ui, &item, super::FloatingRow::Current);
+            },
+        );
+        out.textures_delta.clear();
+        let current_fill = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.corner_radius == egui::CornerRadius::same(6) => {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .expect("current Light-mode queue row fill");
+        assert_eq!(
+            current_fill,
+            egui::Color32::from_black_alpha(20),
+            "Light-mode current floating_row must use dark-alpha fill"
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

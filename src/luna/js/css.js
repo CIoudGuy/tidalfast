@@ -1468,10 +1468,33 @@
 					break;
 				}
 	};
+	const BG_LONG = ["background-color", "background-image", "background-position", "background-size", "background-repeat"];
+	const RADIUS_LONG = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
+	const TRANS_LONG = ["transition-property", "transition-duration", "transition-delay", "transition-timing-function", "transition-behavior"];
+	const BORDER_LONG = [
+		"border-width",
+		"border-style",
+		"border-color",
+		"border-top",
+		"border-right",
+		"border-bottom",
+		"border-left",
+		"border-top-width",
+		"border-right-width",
+		"border-bottom-width",
+		"border-left-width",
+		"border-top-style",
+		"border-right-style",
+		"border-bottom-style",
+		"border-left-style",
+		"border-top-color",
+		"border-right-color",
+		"border-bottom-color",
+		"border-left-color",
+	];
 	// Writes a declaration so the map's order is the cascade's: a property
 	// written again moves to the end (a Map keeps a key's first place), and
-	// the `background`, `margin` and `padding` shorthands reset their
-	// longhands, as in CSS.
+	// shorthands reset their longhands, as in CSS.
 	const put = (m, name, value) => {
 		// `all` takes the place of every property said before it (custom
 		// properties, `direction` and `unicode-bidi` stay).
@@ -1479,9 +1502,21 @@
 		m.delete(name);
 		if (name === "animation") {
 			for (const k of ANIM_LONG) m.delete(k);
+		} else if (name === "transition") {
+			for (const k of TRANS_LONG) m.delete(k);
 		} else if (name === "background") {
-			m.delete("background-color");
-			m.delete("background-image");
+			for (const k of BG_LONG) m.delete(k);
+		} else if (name === "border") {
+			for (const k of BORDER_LONG) m.delete(k);
+		} else if (name === "border-top" || name === "border-right" || name === "border-bottom" || name === "border-left") {
+			m.delete(`${name}-width`);
+			m.delete(`${name}-style`);
+			m.delete(`${name}-color`);
+		} else if (name === "border-width" || name === "border-style" || name === "border-color") {
+			const prop = name.slice(7);
+			for (const side of ["top", "right", "bottom", "left"]) m.delete(`border-${side}-${prop}`);
+		} else if (name === "border-radius") {
+			for (const k of RADIUS_LONG) m.delete(k);
 		} else if (name === "margin" || name === "padding") {
 			for (const side of ["top", "right", "bottom", "left"]) m.delete(`${name}-${side}`);
 		}
@@ -2532,7 +2567,8 @@
 				// keep what is inherited. Later declarations go on top.
 				const w = v.trim().toLowerCase();
 				if (w === "initial") {
-					const dark = /dark/i.test(String(decls.get("color-scheme") ?? "")) && !/light/i.test(String(decls.get("color-scheme") ?? ""));
+					const cs = String(decls.get("color-scheme") ?? "");
+					const dark = /\bdark\b/i.test(cs) && !/\blight\b/i.test(cs);
 					for (const k in ALL_INITIAL) if (!decls.has(k)) st[k] = ALL_INITIAL[k];
 					if (!decls.has("color")) st.color = dark ? "#ffffff" : "#000000";
 					textFill = null;
@@ -2582,13 +2618,18 @@
 				else if (t) textFill = t;
 			} else if (STYLE_FIELDS.has(name)) set(name, v);
 			else if (name === "background") {
-				if (isImage(v)) set("background-image", v);
-				else if (/^none$/i.test(v.trim())) set("background-image", "none");
-				// Backgrounds are not inherited: `unset` is `initial`, which is
-				// no colour (radiant-lyrics' `main { background: unset }` takes
-				// TIDAL's black away so its backdrop shows).
-				else if (/^(initial|unset)$/i.test(v.trim())) set("background-color", "transparent");
-				else if (/^(inherit|revert|revert-layer)$/i.test(v.trim())) set("background-color", v);
+				const t = v.trim();
+				if (/^(initial|unset)$/i.test(t)) {
+					for (const k of BG_LONG) delete st[k];
+					st["background-color"] = "transparent";
+					st["background-image"] = "none";
+				} else if (/^(inherit|revert|revert-layer)$/i.test(t)) {
+					for (const k of BG_LONG) {
+						delete st[k];
+						set(k, t);
+					}
+				} else if (isImage(v)) set("background-image", v);
+				else if (/^none$/i.test(t)) set("background-image", "none");
 				else set("background-color", bgColor(v));
 			} else if (name === "font") {
 				// The shorthand: `inherit`, or [style] [weight] size[/line] family.
@@ -2798,6 +2839,14 @@
 			const four = [t, r, b, l];
 			// In the order they were written, the later winning.
 			for (const [k, raw] of decls) {
+				if (k === "border-color") {
+					const v = fastResolve(raw, vars).trim();
+					if (v && !undefinedVar(v)) {
+						const [ct, cr = ct, cb = ct, cl = cr] = cssWords(v);
+						if (ct) four.splice(0, 4, ct, cr, cb, cl);
+					}
+					continue;
+				}
 				const m = BORDER_SIDE_COLOR_RE.exec(k);
 				if (!m) continue;
 				const v = fastResolve(raw, vars).trim();
@@ -2857,6 +2906,51 @@
 				}
 			}
 			if (four.some((w) => w !== four[0])) st["border-width"] = four.join(" ");
+		}
+		// Fold per-corner `border-*-radius` longhands (including split TIDAL
+		// cascade sides) back into `border-radius` (`tl tr br bl`).
+		if (RADIUS_LONG.some((k) => decls.has(k))) {
+			let idx = 0,
+				short = -1;
+			const pos = [-1, -1, -1, -1];
+			for (const k of decls.keys()) {
+				if (k === "border-radius") short = idx;
+				else {
+					const ci = RADIUS_LONG.indexOf(k);
+					if (ci >= 0) pos[ci] = idx;
+				}
+				idx++;
+			}
+			const baseRaw = (st["border-radius"] ?? "0px").split("/")[0].trim();
+			const baseParts = cssWords(baseRaw);
+			const [tl, tr = tl, br = tl, bl = tr] = baseParts.length ? baseParts : ["0px"];
+			const four = [tl, tr, br, bl];
+			let any = st["border-radius"] !== undefined;
+			for (let i = 0; i < 4; i++) {
+				if (pos[i] < 0 || pos[i] < short) continue;
+				const resolved = fastResolve(decls.get(RADIUS_LONG[i]), vars).trim();
+				if (!resolved || undefinedVar(resolved)) continue;
+				if (/^(initial|unset|revert|revert-layer)$/i.test(resolved)) {
+					four[i] = "0px";
+					any = true;
+					continue;
+				}
+				if (/^inherit$/i.test(resolved)) {
+					if (parentStyle?.["border-radius"] !== undefined) {
+						const pParts = cssWords(String(parentStyle["border-radius"]).split("/")[0].trim());
+						const [ptl, ptr = ptl, pbr = ptl, pbl = ptr] = pParts.length ? pParts : ["0px"];
+						four[i] = [ptl, ptr, pbr, pbl][i];
+						any = true;
+					}
+					continue;
+				}
+				const first = cssWords(resolved)[0];
+				if (first) {
+					four[i] = first;
+					any = true;
+				}
+			}
+			if (any) st["border-radius"] = four.join(" ");
 		}
 		// The individual transform properties apply before `transform`.
 		const parts = [];
@@ -2967,7 +3061,8 @@
 				}
 			// The words it draws (Tidal TUI's `content: "Tabs"` box labels).
 			const words = hasContent(decls) ? contentText(fastResolve(decls.get("content"), vars)) : "";
-			const st = toStyle(decls, vars, el._cc?.inh ?? null) ?? (words.trim() ? {} : null);
+			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
+			const st = toStyle(decls, vars, pseudoParent) ?? (words.trim() ? {} : null);
 			if (!st) continue;
 			if (words.trim()) st.content = words;
 			// `--img: none` on TIDAL's header art box drops the art its
@@ -2995,7 +3090,8 @@
 					if (vars === (el._cc?.myVars ?? NO_VARS)) vars = new Map(vars);
 					vars.set(k, v);
 				}
-			const st = toStyle(decls, vars, el._cc?.inh ?? null);
+			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
+			const st = toStyle(decls, vars, pseudoParent);
 			if (st) (o ??= {})[kind] = st;
 		}
 		return o;
@@ -3040,7 +3136,8 @@
 					if (vars === (el._cc?.myVars ?? NO_VARS)) vars = new Map(vars);
 					vars.set(k, v);
 				}
-			const st = toStyle(decls, vars, el._cc?.inh ?? null) ?? {};
+			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
+			const st = toStyle(decls, vars, pseudoParent) ?? {};
 			if (/^none$/i.test(String(st.display ?? "").trim())) continue;
 			(o ??= {})[kind] = { style: st, text: contentText(fastResolve(decls.get("content"), vars)) };
 		}
@@ -3118,8 +3215,18 @@
 	// TIDAL, where TIDAL gives them none of their own).
 	const INKS = ["color", "font-family", "font-size", "font-weight", "letter-spacing", "line-height", "text-transform", "visibility", "cursor"];
 	const resolved = (el, decls, vars, parentStyle) => {
+		let needsOwn = false;
+		if (decls) {
+			for (const [k, raw] of decls) {
+				if (!k.startsWith("--") && /^\s*inherit\s*$/i.test(String(raw))) {
+					needsOwn = true;
+					break;
+				}
+			}
+		}
+		const parentOwn = needsOwn ? (D.flatParent(el)?._cc?.st ?? null) : null;
 		const cc = el._cc;
-		if (cc && cc.decls === decls && cc.vars === vars && cc.parent === parentStyle && cc.cls === el._attrs?.get("class")) return cc;
+		if (cc && cc.decls === decls && cc.vars === vars && cc.parent === parentStyle && cc.parentOwn === parentOwn && cc.cls === el._attrs?.get("class")) return cc;
 		let myVars = vars;
 		if (decls) {
 			let own = null;
@@ -3130,7 +3237,8 @@
 				}
 			if (own) myVars = own;
 		}
-		let st = decls ? toStyle(decls, myVars, parentStyle) : null;
+		const parentForStyle = parentOwn ? { ...(parentStyle ?? {}), ...parentOwn } : parentStyle;
+		let st = decls ? toStyle(decls, myVars, parentForStyle) : null;
 		let inh = st ? { ...(parentStyle ?? {}), ...pickInherited(st) } : parentStyle;
 		if (st?.["-webkit-text-fill-color"] === null) {
 			delete st["-webkit-text-fill-color"];
@@ -3155,7 +3263,7 @@
 			}
 		}
 		if (cc !== undefined && el._hostKey === undefined) D.bumpInjVer?.(el);
-		return (el._cc = { decls, vars, parent: parentStyle, cls: el._attrs?.get("class"), myVars, st, inh });
+		return (el._cc = { decls, vars, parent: parentStyle, parentOwn, cls: el._attrs?.get("class"), myVars, st, inh });
 	};
 	// The last `compute`'s index and what `restyle` keeps up to date in it.
 	let computed = null;
@@ -3463,6 +3571,9 @@
 			for (const [el, o] of boxes)
 				for (const kind of ["before", "after"])
 					if (o[kind]?.style?.animation) animated.push([el, o[kind].style, (n) => boxes.set(el, { ...boxes.get(el), [kind]: { ...boxes.get(el)[kind], style: n } })]);
+			for (const [el, o] of pseudo)
+				for (const kind of ["before", "after"])
+					if (o[kind]?.animation) animated.push([el, o[kind], (n) => pseudo.set(el, { ...pseudo.get(el), [kind]: n })]);
 		}
 		if (animated.length)
 			for (const [el, st, setStyle] of animated) {

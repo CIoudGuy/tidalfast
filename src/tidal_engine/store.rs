@@ -723,6 +723,9 @@ impl OfflineStore {
         stop: &Arc<Stop>,
         events: &impl Fn(OfflineEvent),
     ) -> anyhow::Result<()> {
+        if super::video::is_video_uri(uri) {
+            anyhow::bail!("videos cannot be downloaded for offline playback: {uri}");
+        }
         let key = Self::key(uri);
         // A copy from before the quality was held to its tier is replaced,
         // keeping what it was kept for.
@@ -1111,5 +1114,49 @@ mod tests {
             serde_json::from_str(r#"{"uri":"tidal:track:1","contexts":[["tidal:album:1",0]]}"#)
                 .unwrap();
         assert!(!old.kept_alone());
+    }
+
+    #[test]
+    fn keep_rejects_video_uris_before_hitting_track_stream() {
+        struct PanicCatalog;
+        impl Catalog for PanicCatalog {
+            fn context_tracks(&self, _: &str) -> anyhow::Result<Vec<LocalTrack>> {
+                panic!("context_tracks should not be called for a video download");
+            }
+            fn tracks(&self, _: &[String]) -> anyhow::Result<Vec<LocalTrack>> {
+                panic!("tracks should not be called for a video download");
+            }
+            fn stream(&self, _: &str, _: Quality) -> anyhow::Result<StreamInfo> {
+                panic!("stream should not be called for a video download");
+            }
+            fn autoplay(&self, _: &str) -> anyhow::Result<Vec<LocalTrack>> {
+                panic!("autoplay should not be called for a video download");
+            }
+        }
+        let dir = scratch("reject-video");
+        let store = OfflineStore::open(dir.clone());
+        let catalog: Arc<dyn Catalog> = Arc::new(PanicCatalog);
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let stop = Arc::new(Stop::default());
+        let err = store
+            .keep(
+                &catalog,
+                &client,
+                Quality::Lossless,
+                "tidal:video:441699021",
+                None,
+                &stop,
+                &|_| {},
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("video"),
+            "error should explain videos are unsupported: {err}"
+        );
+        assert!(store.list().is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 }

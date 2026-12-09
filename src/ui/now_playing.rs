@@ -1040,7 +1040,7 @@ pub(super) fn names(app: &mut App, ui: &mut egui::Ui, people: &[ArtistRef], font
 /// Under a dark window a theme's own rule for TIDAL's artist line colours
 /// them (Blur's near white), else they keep the grey.
 pub(crate) fn queue_name_colors(palette: &theme::Palette) -> (Color32, Color32) {
-    let plain = if palette.themed && !palette.dark {
+    let plain = if !palette.dark {
         palette.secondary
     } else {
         super::plugin_dom::queue_artist_rule().unwrap_or(GREY)

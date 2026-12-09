@@ -74,6 +74,7 @@ pub fn source(context_uri: Option<&str>) -> (&'static str, String) {
             Some("album") => ("ALBUM", id),
             Some("playlist") => ("PLAYLIST", id),
             Some("track") => ("TRACK", id),
+            Some("video") => ("VIDEO", id),
             _ => ("", String::new()),
         };
     }
@@ -84,6 +85,7 @@ pub fn source(context_uri: Option<&str>) -> (&'static str, String) {
         Some("mix") => ("MIX", id),
         Some("artist") => ("ARTIST", id),
         Some("track") => ("TRACK", id),
+        Some("video") => ("VIDEO", id),
         _ => ("", String::new()),
     }
 }
@@ -92,12 +94,28 @@ fn seconds(ms: u32) -> f64 {
     f64::from(ms) / 1000.0
 }
 
+/// TIDAL video quality enum (`HIGH`, `MEDIUM`, `LOW`, `AUDIO_ONLY`): audio
+/// lossless labels are never valid on a `VIDEO` playback session.
+fn video_quality(quality: Option<crate::tidal_engine::Quality>) -> &'static str {
+    use crate::tidal_engine::Quality;
+    match quality {
+        Some(Quality::Low) => "LOW",
+        Some(Quality::High | Quality::Lossless | Quality::HiResLossless) | None => "HIGH",
+    }
+}
+
 /// The event's `payload`.
 pub fn payload(listen: &Listen) -> Value {
+    let is_video = crate::tidal_engine::video::is_video_uri(&listen.track.uri);
     let track_id = crate::util::uri_id(&listen.track.uri)
         .unwrap_or_default()
         .to_string();
     let (source_type, source_id) = source(listen.context_uri.as_deref());
+    let actual_quality = if is_video {
+        video_quality(listen.quality)
+    } else {
+        listen.quality.unwrap_or_default().api_name()
+    };
     let actions: Vec<Value> = listen
         .actions
         .iter()
@@ -111,12 +129,12 @@ pub fn payload(listen: &Listen) -> Value {
         .collect();
     json!({
         "playbackSessionId": listen.session_id,
-        "productType": "TRACK",
+        "productType": if is_video { "VIDEO" } else { "TRACK" },
         "requestedProductId": track_id,
         "actualProductId": track_id,
         "actualAssetPresentation": "FULL",
         "actualAudioMode": "STEREO",
-        "actualQuality": listen.quality.unwrap_or_default().api_name(),
+        "actualQuality": actual_quality,
         "sourceType": source_type,
         "sourceId": source_id,
         "isPostPaywall": true,
@@ -293,5 +311,47 @@ mod tests {
         assert_eq!(headers["consent-category"], "NECESSARY");
         assert_eq!(headers["authorization"], "tok");
         assert_eq!(headers["requested-sent-timestamp"], "9");
+    }
+
+    #[test]
+    fn video_event_uses_video_product_type_source_and_valid_video_quality() {
+        assert_eq!(
+            source(Some("tidal:video:441699021")),
+            ("VIDEO", "441699021".into())
+        );
+        let make = |quality: Option<Quality>| Listen {
+            session_id: "s-vid".into(),
+            track: LocalTrack {
+                uri: "tidal:video:441699021".into(),
+                duration_ms: 210_000,
+                ..LocalTrack::default()
+            },
+            context_uri: Some("tidal:video:441699021".into()),
+            quality,
+            actions: vec![
+                Action {
+                    kind: ActionType::Start,
+                    position_ms: 0,
+                    timestamp_ms: 1_000,
+                },
+                Action {
+                    kind: ActionType::Stop,
+                    position_ms: 45_000,
+                    timestamp_ms: 46_000,
+                },
+            ],
+            listened_ms: 45_000,
+            completed: false,
+        };
+        let high = payload(&make(Some(Quality::Lossless)));
+        assert_eq!(high["productType"], "VIDEO");
+        assert_eq!(high["requestedProductId"], "441699021");
+        assert_eq!(high["actualProductId"], "441699021");
+        assert_eq!(high["sourceType"], "VIDEO");
+        assert_eq!(high["sourceId"], "441699021");
+        assert_eq!(high["actualQuality"], "HIGH");
+
+        let low = payload(&make(Some(Quality::Low)));
+        assert_eq!(low["actualQuality"], "LOW");
     }
 }

@@ -903,11 +903,12 @@ fn value_box(
     let (rect, response) = ui.allocate_exact_size(vec2(width, 72.0), sense);
     if ui.is_rect_visible(rect) {
         if sense != Sense::hover() && response.hovered() {
-            ui.painter().rect_filled(
-                rect,
-                8.0,
-                Color32::from_white_alpha(if palette.dark { 8 } else { 0 }),
-            );
+            let hover = if palette.dark {
+                Color32::from_white_alpha(8)
+            } else {
+                Color32::from_black_alpha(12)
+            };
+            ui.painter().rect_filled(rect, 8.0, hover);
         }
         ui.painter().rect_stroke(
             rect,
@@ -1735,7 +1736,7 @@ fn edit_name(
     ui.add_space(16.0);
     let before = name.clone();
     let width = ui.available_width();
-    super::dialogs::titled_field(
+    let field = super::dialogs::titled_field(
         ui,
         &palette,
         locale,
@@ -1750,8 +1751,10 @@ fn edit_name(
         name = name.chars().take(255).collect();
     }
     ui.add_space(20.0);
-    let (save, cancel) = save_cancel(ui, &palette, locale, !name.trim().is_empty());
-    if save {
+    let submit = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let can_save = !name.trim().is_empty();
+    let (save, cancel) = save_cancel(ui, &palette, locale, can_save);
+    if (save || submit) && can_save {
         push(
             app,
             UploadAction::RenameArtist {
@@ -1793,7 +1796,7 @@ fn track_details(
     );
     let before = title.clone();
     let width = ui.available_width();
-    super::dialogs::titled_field(
+    let field = super::dialogs::titled_field(
         ui,
         &palette,
         locale,
@@ -1808,8 +1811,10 @@ fn track_details(
         title = title.chars().take(255).collect();
     }
     ui.add_space(20.0);
-    let (save, cancel) = save_cancel(ui, &palette, locale, !title.trim().is_empty());
-    if save {
+    let submit = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let can_save = !title.trim().is_empty();
+    let (save, cancel) = save_cancel(ui, &palette, locale, can_save);
+    if (save || submit) && can_save {
         push(
             app,
             UploadAction::RenameTrack {
@@ -1860,8 +1865,12 @@ fn confirm(
         ui.spacing_mut().item_spacing.x = 16.0;
         delete =
             super::dialogs::confirm_pill(ui, &palette, &gettext(locale, "Delete"), true).clicked();
-        cancel =
-            super::dialogs::confirm_pill(ui, &palette, &gettext(locale, "Cancel"), false).clicked();
+        let cancel_button =
+            super::dialogs::confirm_pill(ui, &palette, &gettext(locale, "Cancel"), false);
+        if super::dialogs::take_initial_focus(ui) || ui.ctx().memory(|m| m.focused().is_none()) {
+            cancel_button.request_focus();
+        }
+        cancel = cancel_button.clicked();
     });
     if delete {
         push(app, yes);
@@ -1918,5 +1927,169 @@ mod tests {
             dialog_width(&UploadDialog::Edit(Box::new(draft)), 500.0),
             420.0
         );
+    }
+
+    fn test_app(name: &str) -> App {
+        let root = crate::paths::unique_test_dir(&format!("uploads-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app
+    }
+
+    #[test]
+    fn value_box_light_mode_hover_paints_visible_dark_alpha() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let light = Palette::light();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, 200.0));
+        let mut box_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let (rect, _) =
+                    value_box(ui, &light, 320.0, "Name", "Artist", None, Sense::click());
+                box_rect = rect;
+            },
+        );
+        out.textures_delta.clear();
+        let mut hovered = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(box_rect.center())],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = value_box(ui, &light, 320.0, "Name", "Artist", None, Sense::click());
+            },
+        );
+        hovered.textures_delta.clear();
+        let hover_fill = hovered
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == box_rect && r.fill.a() > 0 => Some(r.fill),
+                _ => None,
+            })
+            .expect("Light-mode value_box must paint a visible hover fill");
+        assert_eq!(
+            (hover_fill.r(), hover_fill.g(), hover_fill.b()),
+            (0, 0, 0),
+            "Light-mode value_box hover fill must use dark alpha, got {hover_fill:?}"
+        );
+    }
+
+    #[test]
+    fn edit_name_and_track_details_submit_on_enter() {
+        let mut app = test_app("enter-submit");
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(600.0, 500.0));
+        let draft = Box::new(EditDraft::new(
+            AlbumKey::Id("alb-1".into()),
+            &crate::uploads::UploadAlbum::default(),
+            false,
+        ));
+
+        // 1. edit_name submits RenameArtist on Enter.
+        app.dialog = Some(crate::model::Dialog::Upload(Box::new(
+            UploadDialog::EditName {
+                artist_id: "art-1".into(),
+                name: "New Artist".into(),
+                back: draft.clone(),
+            },
+        )));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| super::super::dialogs::show(&mut app, ui.ctx()),
+        );
+        out.textures_delta.clear();
+        app.actions.clear();
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| super::super::dialogs::show(&mut app, ui.ctx()),
+        );
+        out2.textures_delta.clear();
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::Upload(UploadAction::RenameArtist { artist_id, name, .. })
+                    if artist_id == "art-1" && name == "New Artist"
+            )),
+            "Enter in uploads::edit_name must emit RenameArtist, got {:?}",
+            app.actions
+        );
+
+        // 2. track_details submits RenameTrack on Enter.
+        app.dialog = Some(crate::model::Dialog::Upload(Box::new(
+            UploadDialog::TrackDetails {
+                track_id: "trk-1".into(),
+                title: "New Track".into(),
+                back: draft,
+            },
+        )));
+        let mut out3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| super::super::dialogs::show(&mut app, ui.ctx()),
+        );
+        out3.textures_delta.clear();
+        app.actions.clear();
+        let mut out4 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| super::super::dialogs::show(&mut app, ui.ctx()),
+        );
+        out4.textures_delta.clear();
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::Upload(UploadAction::RenameTrack { track_id, title, .. })
+                    if track_id == "trk-1" && title == "New Track"
+            )),
+            "Enter in uploads::track_details must emit RenameTrack, got {:?}",
+            app.actions
+        );
+        app.backend.shutdown();
     }
 }

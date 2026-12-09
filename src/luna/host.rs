@@ -179,6 +179,23 @@ pub struct WindowState {
     pub focused: bool,
 }
 
+/// Metadata for a virtual/local track registered by an active plugin via
+/// `content/LAZY_LOAD_MEDIA_ITEMS_SUCCESS`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginTrack {
+    pub id: String,
+    pub plugin: String,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: String,
+    pub duration_ms: u32,
+    pub cover_url: Option<String>,
+    pub track_number: u32,
+    pub disc_number: u32,
+    pub explicit: bool,
+    pub audio_quality: Option<String>,
+}
+
 /// Something a plugin asked Tidalfast to do (translated from a TIDAL redux
 /// action, see `redux.rs`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -259,6 +276,9 @@ pub enum HostCommand {
     /// edited the titles in a TIDAL answer (Hunminjeongeum's search
     /// results and single items) and the reducer would keep what it wrote.
     RetitleTracks(Vec<(String, String)>),
+    /// Virtual/local tracks registered by a plugin via
+    /// `content/LAZY_LOAD_MEDIA_ITEMS_SUCCESS`, cleared when that plugin unloads.
+    RegisterPluginTracks(Vec<PluginTrack>),
     /// The words a plugin gives the playing song `track_id` in TIDAL's
     /// store (a lyrics entity and the song's relationship to it, read
     /// through the store's `getState`), as TIDAL's lyrics JSON (`lyrics`,
@@ -286,6 +306,16 @@ pub enum HostCommand {
     /// (SmallWindow): `None` gives Tidalfast's own minimum back.
     SetMinSize(Option<[u32; 2]>),
     Minimize,
+    /// Restore and focus the main window (`electron.app.focus()`, main `BrowserWindow.focus()`).
+    FocusWindow,
+    /// Close the active non-security app modal (`modal/CLOSE`).
+    CloseModal,
+    /// Open Tidalfast's native track context menu at `(x, y)` (`contextMenu/OPEN_MEDIA_ITEM`).
+    OpenMediaItemMenu {
+        id: String,
+        x: f32,
+        y: f32,
+    },
     /// Close the main window (as its close button does).
     CloseWindow,
     /// A plugin window that is a code editor (Themer's Monaco CSS editor):

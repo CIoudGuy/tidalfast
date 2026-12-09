@@ -472,6 +472,28 @@ fn write_within(
     Ok(())
 }
 
+/// Maximum bytes returned by one [`read_range`] call (4 MiB).
+pub const MAX_READ_RANGE: usize = 4 << 20;
+
+/// Resolve `p` inside the plugin's sandbox (either a user-picked path granted
+/// via file dialog, or inside `home`).
+fn resolve_readable(
+    runtime: RuntimeId,
+    plugin: &str,
+    home: &Path,
+    p: &str,
+) -> Result<PathBuf, String> {
+    let real = real_path(runtime, plugin, p);
+    match granted_path(&granted_to(runtime, plugin), &real) {
+        Some(path) => Ok(path),
+        None => {
+            std::fs::create_dir_all(home)
+                .map_err(|e| io_err(e, "mkdir", &home.to_string_lossy()))?;
+            resolve(home, &real)
+        }
+    }
+}
+
 /// `fs.readFile` for `runtime`'s `plugin` with the bytes as they are (no
 /// base64), from its data folder `home` or a path the user picked for it.
 pub fn read_bytes(
@@ -480,16 +502,42 @@ pub fn read_bytes(
     home: &Path,
     p: &str,
 ) -> Result<Vec<u8>, String> {
-    let real = real_path(runtime, plugin, p);
-    let path = match granted_path(&granted_to(runtime, plugin), &real) {
-        Some(path) => path,
-        None => {
-            std::fs::create_dir_all(home)
-                .map_err(|e| io_err(e, "mkdir", &home.to_string_lossy()))?;
-            resolve(home, &real)?
-        }
-    };
+    let path = resolve_readable(runtime, plugin, home, p)?;
     std::fs::read(&path).map_err(|e| io_err(e, "open", p))
+}
+
+/// Read up to `length` bytes (capped at [`MAX_READ_RANGE`]) starting at
+/// `offset` from a file inside the plugin's sandbox or user-picked paths.
+pub fn read_range(
+    runtime: RuntimeId,
+    plugin: &str,
+    home: &Path,
+    p: &str,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = resolve_readable(runtime, plugin, home, p)?;
+    let mut file = std::fs::File::open(&path).map_err(|e| io_err(e, "open", p))?;
+    let want = length.min(MAX_READ_RANGE);
+    if want == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| io_err(e, "read", p))?;
+    let mut buf = vec![0u8; want];
+    let mut got = 0;
+    while got < want {
+        let n = file
+            .read(&mut buf[got..])
+            .map_err(|e| io_err(e, "read", p))?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    buf.truncate(got);
+    Ok(buf)
 }
 
 /// `fs.writeFile`/`appendFile` for `runtime`'s `plugin` with the bytes as
@@ -916,6 +964,64 @@ mod tests {
         assert_eq!(stat["size"], json!(4));
         forget_plugin(rt, plugin, &home);
         assert_eq!(unalias(rt, plugin, asked), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_range_reads_slices_respects_sandbox_cap_and_grants() {
+        let base = std::env::temp_dir().join(format!("luna-fs-range-{}", std::process::id()));
+        let (home, chosen) = (base.join("home"), base.join("chosen"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&chosen).unwrap();
+        let data: Vec<u8> = (0u8..=99).collect();
+        std::fs::write(home.join("clip.bin"), &data).unwrap();
+        let picked = chosen.join("song.flac");
+        std::fs::write(&picked, b"fLaC0123456789").unwrap();
+
+        let rt = RuntimeId::unique();
+        let plugin = "range-test";
+
+        // Sandboxed reads inside plugin home return exact slice and empty past EOF.
+        assert_eq!(
+            read_range(rt, plugin, &home, "clip.bin", 10, 5).unwrap(),
+            vec![10, 11, 12, 13, 14]
+        );
+        assert_eq!(
+            read_range(rt, plugin, &home, "clip.bin", 97, 20).unwrap(),
+            vec![97, 98, 99]
+        );
+        assert!(
+            read_range(rt, plugin, &home, "clip.bin", 200, 16)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_range(rt, plugin, &home, "clip.bin", 0, 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Requests larger than MAX_READ_RANGE are capped rather than failing or allocating unboundedly.
+        assert_eq!(
+            read_range(rt, plugin, &home, "clip.bin", 0, MAX_READ_RANGE + 1024)
+                .unwrap()
+                .len(),
+            data.len()
+        );
+
+        // Traversal and ungranted paths outside home are refused.
+        let err = read_range(rt, plugin, &home, "../chosen/song.flac", 0, 4).unwrap_err();
+        assert!(err.starts_with("EACCES"), "{err}");
+        let err = read_range(rt, plugin, &home, &picked.to_string_lossy(), 0, 4).unwrap_err();
+        assert!(err.starts_with("EACCES"), "{err}");
+
+        // Granting the folder allows ranged reads on picked files.
+        grant(rt, plugin, &chosen, true);
+        assert_eq!(
+            read_range(rt, plugin, &home, &picked.to_string_lossy(), 4, 6).unwrap(),
+            b"012345"
+        );
+        forget_plugin(rt, plugin, &home);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

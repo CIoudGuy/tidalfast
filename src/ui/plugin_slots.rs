@@ -168,7 +168,7 @@ pub(crate) mod css {
     }
 
     /// Index of the `)` closing the `(` at `open`.
-    fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    pub(crate) fn matching_paren(s: &str, open: usize) -> Option<usize> {
         let mut depth = 0;
         for (i, c) in s.char_indices().skip_while(|(i, _)| *i < open) {
             match c {
@@ -779,15 +779,26 @@ pub(crate) mod css {
         }
     }
 
+    const GRADIENT_FUNCS: &[&str] = &[
+        "linear-gradient",
+        "radial-gradient",
+        "conic-gradient",
+        "repeating-linear-gradient",
+        "repeating-radial-gradient",
+        "repeating-conic-gradient",
+        "-webkit-linear-gradient",
+        "-webkit-radial-gradient",
+        "-webkit-repeating-linear-gradient",
+        "-webkit-repeating-radial-gradient",
+    ];
+
     /// The colours of a `background`/`background-image` value, in order
     /// (gradient stops or a plain colour).
     pub fn colors_in(value: &str) -> Vec<Color32> {
         let mut out = Vec::new();
         for layer in split_top_iter(value, ',') {
             let layer = layer.trim();
-            let inner = ["linear-gradient", "radial-gradient", "conic-gradient"]
-                .iter()
-                .find_map(|f| func_ci(layer, f));
+            let inner = GRADIENT_FUNCS.iter().find_map(|f| func_ci(layer, f));
             match inner {
                 Some(inner) => {
                     for stop in split_top_iter(inner, ',') {
@@ -813,9 +824,7 @@ pub(crate) mod css {
     pub(crate) fn first_color_in(value: &str) -> Option<Color32> {
         for layer in split_top_iter(value, ',') {
             let layer = layer.trim();
-            let inner = ["linear-gradient", "radial-gradient", "conic-gradient"]
-                .iter()
-                .find_map(|f| func_ci(layer, f));
+            let inner = GRADIENT_FUNCS.iter().find_map(|f| func_ci(layer, f));
             match inner {
                 Some(inner) => {
                     for stop in split_top_iter(inner, ',') {
@@ -2289,10 +2298,16 @@ fn box_gradients(value: &str) -> Option<Vec<BoxGradient>> {
     let mut out = Vec::new();
     for layer in css::split_top_iter(value, ',') {
         let layer = layer.trim();
-        if css::starts_with_ignore_ascii_case(layer, "linear-gradient(") {
+        if css::starts_with_ignore_ascii_case(layer, "linear-gradient(")
+            || css::starts_with_ignore_ascii_case(layer, "repeating-linear-gradient(")
+            || css::starts_with_ignore_ascii_case(layer, "-webkit-linear-gradient(")
+            || css::starts_with_ignore_ascii_case(layer, "-webkit-repeating-linear-gradient(")
+        {
             out.push(BoxGradient::Linear(box_gradient(layer)?));
         } else if css::starts_with_ignore_ascii_case(layer, "radial-gradient(")
+            || css::starts_with_ignore_ascii_case(layer, "repeating-radial-gradient(")
             || css::starts_with_ignore_ascii_case(layer, "-webkit-radial-gradient(")
+            || css::starts_with_ignore_ascii_case(layer, "-webkit-repeating-radial-gradient(")
         {
             out.push(BoxGradient::Radial(layer.to_string()));
         } else if css::starts_with_ignore_ascii_case(layer, "conic-gradient(")
@@ -2311,7 +2326,11 @@ fn box_gradients(value: &str) -> Option<Vec<BoxGradient>> {
 /// colours spread evenly.
 fn box_gradient(value: &str) -> Option<super::theme_gradient::Angled> {
     let trimmed = value.trim();
-    if !css::starts_with_ignore_ascii_case(trimmed, "linear-gradient(") {
+    if !(css::starts_with_ignore_ascii_case(trimmed, "linear-gradient(")
+        || css::starts_with_ignore_ascii_case(trimmed, "repeating-linear-gradient(")
+        || css::starts_with_ignore_ascii_case(trimmed, "-webkit-linear-gradient(")
+        || css::starts_with_ignore_ascii_case(trimmed, "-webkit-repeating-linear-gradient("))
+    {
         return None;
     }
     if let Some(g) = super::theme_gradient::parse(trimmed) {
@@ -2577,8 +2596,36 @@ pub fn page(ui: &mut egui::Ui, root: &VNode, canvas: &Style, rect: Rect) {
     if let Some(fill) = cx.color(&canvas.background_color) {
         ui.painter().rect_filled(rect, 0.0, fill);
     }
-    let idx = ui.painter().add(egui::Shape::Noop);
-    paint_background(ui, idx, rect, canvas, 0.0, &cx);
+    let bg_resolved = canvas.background_image.as_deref().map(|b| {
+        let kept = super::theme_gradient::keep_spin_cow(b, cx.vars);
+        match kept {
+            std::borrow::Cow::Borrowed(s) => css::resolve_vars_cow(s, cx.vars),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(css::resolve_vars(&s, cx.vars)),
+        }
+    });
+    if let Some(bg_val) = bg_resolved.as_deref() {
+        if css::find_ignore_ascii_case(bg_val, "url(").is_some() {
+            let idx = ui.painter().add(egui::Shape::Noop);
+            paint_background(ui, idx, rect, canvas, 0.0, CornerRadius::ZERO, &cx);
+        } else if let Some(layers) = box_gradients(bg_val) {
+            for layer in layers.iter().rev() {
+                let mesh = match layer {
+                    BoxGradient::Linear(g) => {
+                        super::theme_gradient::mesh(rect, None, g, g.angle, g.position)
+                    }
+                    BoxGradient::Radial(raw) => {
+                        plugin_dom::radial_box_mesh_masked(raw, rect, None, 16.0, cx.viewport, None)
+                    }
+                    BoxGradient::Conic(conic) => {
+                        plugin_dom::conic_box_mesh(conic, conic.from_deg, rect, None, None)
+                    }
+                };
+                if let Some(mesh) = mesh {
+                    ui.painter().add(egui::Shape::mesh(mesh));
+                }
+            }
+        }
+    }
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(("luna-page", root.id))
@@ -2709,21 +2756,15 @@ pub fn floating(ui: &egui::Ui) {
     };
     let screen = ui.ctx().content_rect();
     let inherit = Inherit::body(ui);
-    let nodes = overlay
-        .injected
-        .iter()
-        .filter(|i| window_level(&i.anchor, i.position))
-        .flat_map(|i| i.nodes.iter());
-    for node in nodes {
+    let floating_nodes = sorted_floating_nodes(
+        overlay
+            .injected
+            .iter()
+            .filter(|i| window_level(&i.anchor, i.position))
+            .flat_map(|i| i.nodes.iter()),
+    );
+    for (z, node) in floating_nodes {
         let style = &node.style;
-        let positioned_now = style
-            .position
-            .as_deref()
-            .is_some_and(|p| matches!(p.trim(), "fixed" | "absolute" | "sticky"));
-        let z = z_index(style);
-        if style.hidden() || !positioned_now || z < 0 {
-            continue;
-        }
         let inert = style
             .pointer_events
             .as_deref()
@@ -2763,6 +2804,28 @@ pub fn floating(ui: &egui::Ui) {
                 place_layer(ui.ctx(), ("luna-float", node.id), used);
             });
     }
+}
+
+/// Filters visible, non-negative `z-index` positioned floating overlays and
+/// sorts them stably by `(z_index, original_index)`.
+fn sorted_floating_nodes<'a>(nodes: impl Iterator<Item = &'a VNode>) -> Vec<(i64, &'a VNode)> {
+    let mut out: Vec<(i64, usize, &'a VNode)> = nodes
+        .enumerate()
+        .filter_map(|(idx, node)| {
+            let style = &node.style;
+            let positioned_now = style
+                .position
+                .as_deref()
+                .is_some_and(|p| matches!(p.trim(), "fixed" | "absolute" | "sticky"));
+            let z = z_index(style);
+            if style.hidden() || !positioned_now || z < 0 {
+                return None;
+            }
+            Some((z, idx, node))
+        })
+        .collect();
+    out.sort_by_key(|&(z, idx, _)| (z, idx));
+    out.into_iter().map(|(z, _, node)| (z, node)).collect()
 }
 
 // ---------------------------------------------------------------- effects
@@ -2816,22 +2879,35 @@ impl Xf {
         let mut rest = v.as_str();
         while let Some(open) = rest.find('(') {
             let name = rest[..open].trim();
-            let Some(close) = rest[open..].find(')') else {
+            let Some(close) = css::matching_paren(rest, open) else {
                 break;
             };
-            let args: Vec<&str> = rest[open + 1..open + close]
-                .split([',', ' '])
-                .map(str::trim)
-                .filter(|a| !a.is_empty())
-                .collect();
-            rest = &rest[open + close + 1..];
+            let inner = &rest[open + 1..close];
+            let args: Vec<&str> = if css::split_top_iter(inner, ',').nth(1).is_some() {
+                css::split_top_iter(inner, ',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .collect()
+            } else {
+                css::words_iter(inner)
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .collect()
+            };
+            rest = &rest[close + 1..];
             let len = |a: &str| -> (f32, f32) {
                 match a.strip_suffix('%') {
                     Some(p) => (0.0, p.trim().parse::<f32>().unwrap_or(0.0) / 100.0),
-                    None => (
-                        css::length(a, font, 0.0, plugin_dom::viewport()).unwrap_or(0.0),
-                        0.0,
-                    ),
+                    None => {
+                        let vp = plugin_dom::viewport();
+                        match (
+                            css::length(a, font, 0.0, vp).filter(|n| n.is_finite()),
+                            css::length(a, font, 100.0, vp).filter(|n| n.is_finite()),
+                        ) {
+                            (Some(at0), Some(at100)) => (at0, (at100 - at0) / 100.0),
+                            _ => (0.0, 0.0),
+                        }
+                    }
                 }
             };
             let num = |a: &str| match a.strip_suffix('%') {
@@ -3331,12 +3407,31 @@ struct Edges {
     dash: Option<(f32, f32)>,
 }
 
-/// The outline of `q` with corners rounded by `radius`, clockwise from the
-/// top-left corner's arc.
-fn rounded_points(q: Rect, radius: f32) -> Vec<Pos2> {
+/// The outline of `q` with per-corner radii `[nw, ne, se, sw]`, clockwise from
+/// the top-left corner's arc.
+fn rounded_points(q: Rect, radii: [f32; 4]) -> Vec<Pos2> {
     use std::f32::consts::{FRAC_PI_2, PI};
-    let rad = radius.min(q.width() / 2.0).min(q.height() / 2.0).max(0.0);
-    if rad <= 0.0 {
+    let mut r = radii.map(|x| x.max(0.0));
+    let (w, h) = (q.width().max(0.0), q.height().max(0.0));
+    if w > 0.0 && h > 0.0 {
+        let mut scale = 1.0f32;
+        for (sum, limit) in [
+            (r[0] + r[1], w),
+            (r[3] + r[2], w),
+            (r[0] + r[3], h),
+            (r[1] + r[2], h),
+        ] {
+            if sum > limit && sum > 0.0 {
+                scale = scale.min(limit / sum);
+            }
+        }
+        if scale < 1.0 {
+            for x in &mut r {
+                *x *= scale;
+            }
+        }
+    }
+    if r.iter().all(|&x| x <= 0.01) {
         return vec![
             q.left_top(),
             q.right_top(),
@@ -3344,18 +3439,23 @@ fn rounded_points(q: Rect, radius: f32) -> Vec<Pos2> {
             q.left_bottom(),
         ];
     }
-    let centres = [
-        (q.left_top() + vec2(rad, rad), PI),
-        (q.right_top() + vec2(-rad, rad), PI + FRAC_PI_2),
-        (q.right_bottom() + vec2(-rad, -rad), 0.0),
-        (q.left_bottom() + vec2(rad, -rad), FRAC_PI_2),
+    let corners = [
+        (q.left_top(), vec2(r[0], r[0]), PI, r[0]),
+        (q.right_top(), vec2(-r[1], r[1]), PI + FRAC_PI_2, r[1]),
+        (q.right_bottom(), vec2(-r[2], -r[2]), 0.0, r[2]),
+        (q.left_bottom(), vec2(r[3], -r[3]), FRAC_PI_2, r[3]),
     ];
     let steps = 8;
     let mut points = Vec::with_capacity(4 * (steps + 1));
-    for (c, begin) in centres {
-        for i in 0..=steps {
-            let a = begin + FRAC_PI_2 * i as f32 / steps as f32;
-            points.push(c + vec2(a.cos(), a.sin()) * rad);
+    for (pt, off, begin, rad) in corners {
+        if rad <= 0.01 {
+            points.push(pt);
+        } else {
+            let c = pt + off;
+            for i in 0..=steps {
+                let a = begin + FRAC_PI_2 * i as f32 / steps as f32;
+                points.push(c + vec2(a.cos(), a.sin()) * rad);
+            }
         }
     }
     points
@@ -3363,7 +3463,7 @@ fn rounded_points(q: Rect, radius: f32) -> Vec<Pos2> {
 
 fn box_shape(
     r: Rect,
-    radius: f32,
+    radii: [f32; 4],
     fill: Option<Color32>,
     edges: Option<Edges>,
     rot: f32,
@@ -3372,8 +3472,12 @@ fn box_shape(
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
     let mut shapes = Vec::new();
     let c = r.center();
-    let round =
-        (r.width() - r.height()).abs() < 1.0 && radius >= r.width().min(r.height()) / 2.0 - 0.5;
+    let all_same = (radii[0] - radii[1]).abs() < 0.01
+        && (radii[1] - radii[2]).abs() < 0.01
+        && (radii[2] - radii[3]).abs() < 0.01;
+    let round = all_same
+        && (r.width() - r.height()).abs() < 1.0
+        && radii[0] >= r.width().min(r.height()) / 2.0 - 0.5;
     if round {
         let outer = r.width().min(r.height()) / 2.0;
         if let Some(f) = fill {
@@ -3419,6 +3523,29 @@ fn box_shape(
         }
         return egui::Shape::Vec(shapes);
     }
+    let uniform_solid_edge = edges.is_none_or(|e| {
+        e.dash.is_none()
+            && e.widths.iter().all(|w| *w == e.widths[0])
+            && e.colours.iter().all(|col| *col == e.colours[0])
+    });
+    if rot == 0.0 && uniform_solid_edge {
+        let cr = corners_u8(radii);
+        if let Some(f) = fill {
+            shapes.push(egui::Shape::rect_filled(r, cr, f));
+        }
+        if let Some(e) = edges
+            && e.widths[0] > 0.0
+            && e.colours[0].a() > 0
+        {
+            shapes.push(egui::Shape::rect_stroke(
+                r,
+                cr,
+                Stroke::new(e.widths[0], e.colours[0]),
+                egui::StrokeKind::Inside,
+            ));
+        }
+        return egui::Shape::Vec(shapes);
+    }
     let turn = egui::emath::Rot2::from_angle(rot);
     let at = |p: Pos2| c + turn * (p - c);
     let corners = |q: Rect| {
@@ -3431,7 +3558,7 @@ fn box_shape(
         .map(at)
     };
     if let Some(f) = fill {
-        let outline: Vec<Pos2> = rounded_points(r, radius).into_iter().map(at).collect();
+        let outline: Vec<Pos2> = rounded_points(r, radii).into_iter().map(at).collect();
         shapes.push(egui::Shape::convex_polygon(outline, f, Stroke::NONE));
     }
     let Some(e) = edges else {
@@ -3466,11 +3593,13 @@ fn box_shape(
         return egui::Shape::Vec(shapes);
     }
     let w = t;
-    if (radius > 0.0 || e.dash.is_some()) && e.colours.iter().all(|k| *k == e.colours[0]) {
-        let mut path: Vec<Pos2> = rounded_points(r.shrink(w / 2.0), radius - w / 2.0)
-            .into_iter()
-            .map(at)
-            .collect();
+    let any_radius = radii.iter().any(|&x| x > 0.0);
+    if (any_radius || e.dash.is_some()) && e.colours.iter().all(|k| *k == e.colours[0]) {
+        let mut path: Vec<Pos2> =
+            rounded_points(r.shrink(w / 2.0), radii.map(|x| (x - w / 2.0).max(0.0)))
+                .into_iter()
+                .map(at)
+                .collect();
         let stroke = Stroke::new(w, e.colours[0]);
         match e.dash {
             Some((dash, gap)) => {
@@ -3491,12 +3620,25 @@ fn box_shape(
     egui::Shape::Vec(shapes)
 }
 
-/// The first `url(...)` in a background value.
+/// The first `url(...)` in a background value (ASCII case-insensitive, handling
+/// quoted strings and balanced parentheses).
 fn background_url(value: &str) -> Option<&str> {
-    let at = value.find("url(")?;
-    let rest = &value[at + 4..];
-    let end = rest.find(')')?;
-    Some(rest[..end].trim().trim_matches(['"', '\'']))
+    let at = css::find_ignore_ascii_case(value, "url(")?;
+    let open = at + 3;
+    let rest = &value[open + 1..];
+    let trimmed = rest.trim_start();
+    if let Some(q) = trimmed
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|&b| b == b'"' || b == b'\'')
+    {
+        let body = &trimmed[1..];
+        let end = body.find(q as char)?;
+        return Some(&body[..end]);
+    }
+    let close = css::matching_paren(value, open)?;
+    Some(value[open + 1..close].trim())
 }
 
 #[derive(Clone)]
@@ -3548,17 +3690,43 @@ fn cached_bg_source(url: &str, text_color: Color32) -> Option<CachedBgSource> {
     })
 }
 
+/// Parse CSS `background-repeat` into `(repeat_x, repeat_y)`.
+fn parse_bg_repeat(value: Option<&str>) -> (bool, bool) {
+    let Some(raw) = value else {
+        return (true, true);
+    };
+    let first = css::split_top_iter(raw, ',').next().unwrap_or("").trim();
+    let mut words = css::words_iter(first);
+    let Some(w0) = words.next() else {
+        return (true, true);
+    };
+    if let Some(w1) = words.next() {
+        let axis = |w: &str| !w.eq_ignore_ascii_case("no-repeat");
+        return (axis(w0), axis(w1));
+    }
+    if w0.eq_ignore_ascii_case("no-repeat") {
+        (false, false)
+    } else if w0.eq_ignore_ascii_case("repeat-x") {
+        (true, false)
+    } else if w0.eq_ignore_ascii_case("repeat-y") {
+        (false, true)
+    } else {
+        (true, true)
+    }
+}
+
 /// Paint a `url()` background image into `rect` at the painter slot `idx`
 /// (so it sits under the element's content): `background-size`
 /// (`cover`/`contain`/lengths), `background-position` (keywords, `%`, px:
-/// sprite sheets), nearest filtering for `image-rendering: pixelated`, and
-/// the element's rotation.
+/// sprite sheets), `background-repeat`, rounded clipping, nearest filtering
+/// for `image-rendering: pixelated`, and the element's rotation.
 fn paint_background(
     ui: &egui::Ui,
     idx: egui::layers::ShapeIdx,
     rect: Rect,
     style: &Style,
     rot: f32,
+    corners: CornerRadius,
     cx: &Cx,
 ) {
     let Some(value) = style.background_image.as_deref() else {
@@ -3568,34 +3736,91 @@ fn paint_background(
     let Some(url) = background_url(&value) else {
         return;
     };
-    let Some(source) = cached_bg_source(url, ui.visuals().text_color()) else {
-        return;
-    };
+    let size_cow = style
+        .background_size
+        .as_deref()
+        .map(|v| css::resolve_vars_cow(v, cx.vars));
+    let pos_cow = style
+        .background_position
+        .as_deref()
+        .map(|v| css::resolve_vars_cow(v, cx.vars));
+    let rep_cow = style
+        .background_repeat
+        .as_deref()
+        .map(|v| css::resolve_vars_cow(v, cx.vars));
     let nearest = style
         .image_rendering
         .as_deref()
         .is_some_and(|r| r.contains("pixel") || r.contains("crisp"));
+    let blur = style
+        .filter
+        .as_deref()
+        .map(|f| css::resolve_vars_cow(f, cx.vars))
+        .and_then(|f| blur_radius(&f).and_then(|r| css::length(r, 14.0, 0.0, cx.viewport)))
+        .unwrap_or(0.0);
+    paint_url_into(
+        ui,
+        idx,
+        rect,
+        url,
+        size_cow.as_deref(),
+        pos_cow.as_deref(),
+        rep_cow.as_deref(),
+        nearest,
+        blur,
+        rot,
+        corners,
+        cx.viewport,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_url_into(
+    ui: &egui::Ui,
+    idx: egui::layers::ShapeIdx,
+    rect: Rect,
+    url: &str,
+    size_prop: Option<&str>,
+    pos_prop: Option<&str>,
+    repeat_prop: Option<&str>,
+    nearest: bool,
+    blur: f32,
+    rot: f32,
+    corners: CornerRadius,
+    viewport: [f32; 2],
+) {
+    let Some(source) = cached_bg_source(url, ui.visuals().text_color()) else {
+        return;
+    };
     let image = match source {
         CachedBgSource::Uri(uri) => egui::Image::new(uri),
-        CachedBgSource::Bytes(uri, bytes) => egui::Image::from_bytes(uri, bytes),
+        CachedBgSource::Bytes(uri, bytes) => {
+            track_dynamic_image(ui.ctx(), &uri);
+            egui::Image::from_bytes(uri, bytes)
+        }
     }
     .texture_options(if nearest {
         egui::TextureOptions::NEAREST
     } else {
         egui::TextureOptions::LINEAR
     });
-    let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
-    else {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
-        return;
+    let texture = match image.load_for_size(ui.ctx(), rect.size()) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => texture,
+        Ok(egui::load::TexturePoll::Pending { .. }) => {
+            if !crate::theme::unseen(ui.ctx()) {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
+        Err(_) => return,
     };
     let natural = texture.size;
     if natural.x <= 0.0 || natural.y <= 0.0 {
         return;
     }
     let font = 14.0;
-    let size_v = style.background_size.as_deref().unwrap_or("auto").trim();
+    let size_v = size_prop.unwrap_or("auto").trim();
     let size = if size_v.eq_ignore_ascii_case("cover") {
         natural * (rect.width() / natural.x).max(rect.height() / natural.y)
     } else if size_v.eq_ignore_ascii_case("contain") {
@@ -3604,10 +3829,10 @@ fn paint_background(
         let mut parts = css::words_iter(size_v);
         let w = parts
             .next()
-            .and_then(|w| css::length(w, font, rect.width(), cx.viewport));
+            .and_then(|w| css::length(w, font, rect.width(), viewport));
         let h = parts
             .next()
-            .and_then(|h| css::length(h, font, rect.height(), cx.viewport));
+            .and_then(|h| css::length(h, font, rect.height(), viewport));
         match (w, h) {
             (Some(w), Some(h)) => vec2(w, h),
             (Some(w), None) => vec2(w, w * natural.y / natural.x),
@@ -3615,7 +3840,10 @@ fn paint_background(
             (None, None) => natural,
         }
     };
-    let pos_v = style.background_position.as_deref().unwrap_or("0 0");
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let pos_v = pos_prop.unwrap_or("0 0");
     let mut pos_iter = css::words_iter(pos_v);
     let p0 = pos_iter.next().unwrap_or("0");
     let p1 = pos_iter.next();
@@ -3646,35 +3874,15 @@ fn paint_background(
         } else if let Some(p) = v.strip_suffix('%') {
             free * p.parse::<f32>().unwrap_or(0.0) / 100.0
         } else {
-            css::length(v, font, reference, cx.viewport).unwrap_or(0.0)
+            css::length(v, font, reference, viewport).unwrap_or(0.0)
         }
     };
     let x = axis(px, rect.width() - size.x, rect.width());
     let y = axis(py, rect.height() - size.y, rect.height());
-    let img = Rect::from_min_size(rect.min + vec2(x, y), size);
-    let clip = img.intersect(rect);
-    if clip.width() <= 0.0 || clip.height() <= 0.0 {
-        return;
-    }
-    let uv = Rect::from_min_max(
-        Pos2::new(
-            (clip.min.x - img.min.x) / size.x,
-            (clip.min.y - img.min.y) / size.y,
-        ),
-        Pos2::new(
-            (clip.max.x - img.min.x) / size.x,
-            (clip.max.y - img.min.y) / size.y,
-        ),
-    );
+    let (repeat_x, repeat_y) = parse_bg_repeat(repeat_prop);
     let tint = Color32::WHITE.gamma_multiply(ui.opacity());
     // `filter: blur()`: a copy scaled down to about one texel per blur
     // radius, drawn with linear filtering (spinny-cover's backdrop).
-    let blur = style
-        .filter
-        .as_deref()
-        .and_then(blur_radius)
-        .map(|r| css::length(r, font, 0.0, cx.viewport).unwrap_or(0.0))
-        .unwrap_or(0.0);
     let texture_id = if blur >= 1.0 {
         blurred(
             ui.ctx(),
@@ -3687,7 +3895,52 @@ fn paint_background(
         texture.id
     };
     let mut mesh = egui::Mesh::with_texture(texture_id);
-    mesh.add_rect_with_uv(clip, uv, tint);
+    let origin_x = rect.min.x + x;
+    let origin_y = rect.min.y + y;
+    let (kx0, kx1) = if repeat_x && size.x >= 1.0 {
+        let first = ((rect.min.x - origin_x) / size.x).floor() as i32;
+        let last = ((rect.max.x - origin_x) / size.x).ceil() as i32;
+        (first, last.min(first.saturating_add(256)))
+    } else {
+        (0, 1)
+    };
+    let (ky0, ky1) = if repeat_y && size.y >= 1.0 {
+        let first = ((rect.min.y - origin_y) / size.y).floor() as i32;
+        let last = ((rect.max.y - origin_y) / size.y).ceil() as i32;
+        (first, last.min(first.saturating_add(256)))
+    } else {
+        (0, 1)
+    };
+    let mut tiles = 0usize;
+    'tiles: for ky in ky0..ky1 {
+        let ty = origin_y + ky as f32 * size.y;
+        for kx in kx0..kx1 {
+            if tiles >= 1024 {
+                break 'tiles;
+            }
+            let tx = origin_x + kx as f32 * size.x;
+            let img = Rect::from_min_size(Pos2::new(tx, ty), size);
+            let clip = img.intersect(rect);
+            if clip.width() <= 0.0 || clip.height() <= 0.0 {
+                continue;
+            }
+            let uv = Rect::from_min_max(
+                Pos2::new(
+                    (clip.min.x - img.min.x) / size.x,
+                    (clip.min.y - img.min.y) / size.y,
+                ),
+                Pos2::new(
+                    (clip.max.x - img.min.x) / size.x,
+                    (clip.max.y - img.min.y) / size.y,
+                ),
+            );
+            mesh.add_rect_with_uv(clip, uv, tint);
+            tiles += 1;
+        }
+    }
+    if mesh.is_empty() {
+        return;
+    }
     if rot != 0.0 {
         let c = rect.center();
         let rotation = egui::emath::Rot2::from_angle(rot);
@@ -3695,7 +3948,43 @@ fn paint_background(
             v.pos = c + rotation * (v.pos - c);
         }
     }
-    ui.painter().set(idx, egui::Shape::mesh(mesh));
+    if corners != CornerRadius::ZERO {
+        mesh = plugin_dom::clip_mesh_rounded(&mesh, rect, corners);
+    }
+    if let Some((cr, cc)) = OVERFLOW_CLIP.with(|c| c.get()) {
+        mesh = plugin_dom::clip_mesh_rounded(&mesh, cr, cc);
+    }
+    if !mesh.is_empty() {
+        ui.painter().set(idx, egui::Shape::mesh(mesh));
+    }
+}
+
+/// Paint a `url(...)` page background image honoring `background-size`,
+/// `background-position`, `background-repeat`, and rounded corners.
+pub(crate) fn paint_url_background(
+    ui: &egui::Ui,
+    rect: Rect,
+    url: &str,
+    size: Option<&str>,
+    position: Option<&str>,
+    repeat: Option<&str>,
+    corners: CornerRadius,
+) {
+    let idx = ui.painter().add(egui::Shape::Noop);
+    paint_url_into(
+        ui,
+        idx,
+        rect,
+        url,
+        size,
+        position,
+        repeat,
+        false,
+        0.0,
+        0.0,
+        corners,
+        plugin_dom::viewport(),
+    );
 }
 
 /// Paint the `url()` image of `style`'s background into `rect` (an anchor's
@@ -3708,8 +3997,22 @@ pub(crate) fn paint_style_image(ui: &egui::Ui, rect: Rect, style: &Style) {
         viewport: plugin_dom::viewport(),
         keyframes: &none,
     };
+    let corners = style
+        .border_radius
+        .as_deref()
+        .map(|r| {
+            let resolved = css::resolve_vars_cow(r, cx.vars);
+            corners_u8(parse_corners_f32(
+                &resolved,
+                rect.width(),
+                rect.height(),
+                14.0,
+                cx.viewport,
+            ))
+        })
+        .unwrap_or(CornerRadius::ZERO);
     let idx = ui.painter().add(egui::Shape::Noop);
-    paint_background(ui, idx, rect, style, 0.0, &cx);
+    paint_background(ui, idx, rect, style, 0.0, corners, &cx);
 }
 
 /// `filter`/`backdrop-filter` `blur(...)` radius in points.
@@ -3728,24 +4031,94 @@ pub(crate) fn blurred_texture(
     blurred(ctx, uri, size, radius)
 }
 
-/// The length inside a `filter`'s `blur(...)`, if any.
-/// `border-radius: 50%` of a `w` by `h` box: a share of its shorter side.
-fn radius_share(value: &str, w: f32, h: f32) -> Option<f32> {
-    let pct = value.trim().strip_suffix('%')?.trim().parse::<f32>().ok()?;
-    Some(pct / 100.0 * w.min(h))
+/// Parse 1 to 4 CSS `border-radius` values (`px`, `em`, `%`, `calc(...)`,
+/// ignoring the elliptical `/` tail) into `[nw, ne, se, sw]` radii in points.
+fn parse_corners_f32(resolved: &str, w: f32, h: f32, font: f32, viewport: [f32; 2]) -> [f32; 4] {
+    let v = resolved
+        .trim()
+        .trim_end_matches("!important")
+        .trim()
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut vals = [0.0f32; 4];
+    let mut count = 0usize;
+    let short_side = if w > 0.0 && h > 0.0 { w.min(h) } else { 0.0 };
+    for tok in css::words_iter(v) {
+        let r = if let Some(p) = tok.strip_suffix('%') {
+            if short_side > 0.0 {
+                p.trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map_or(0.0, |n| (n / 100.0) * short_side)
+            } else {
+                0.0
+            }
+        } else {
+            css::length(tok, font, short_side, viewport)
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0)
+        };
+        vals[count] = r.max(0.0);
+        count += 1;
+        if count == 4 {
+            break;
+        }
+    }
+    let mut four = match count {
+        1 => [vals[0]; 4],
+        2 => [vals[0], vals[1], vals[0], vals[1]],
+        3 => [vals[0], vals[1], vals[2], vals[1]],
+        4 => vals,
+        _ => [0.0; 4],
+    };
+    if w > 0.0 && h > 0.0 {
+        let mut scale = 1.0f32;
+        for (sum, limit) in [
+            (four[0] + four[1], w),
+            (four[3] + four[2], w),
+            (four[0] + four[3], h),
+            (four[1] + four[2], h),
+        ] {
+            if sum > limit && sum > 0.0 {
+                scale = scale.min(limit / sum);
+            }
+        }
+        if scale < 1.0 {
+            for r in &mut four {
+                *r *= scale;
+            }
+        }
+    }
+    four
 }
 
+fn corners_u8(radii: [f32; 4]) -> CornerRadius {
+    let q = |r: f32| r.round().clamp(0.0, 255.0) as u8;
+    CornerRadius {
+        nw: q(radii[0]),
+        ne: q(radii[1]),
+        se: q(radii[2]),
+        sw: q(radii[3]),
+    }
+}
+
+/// The length inside a `filter`'s `blur(...)`, if any (balanced parens).
 fn blur_radius(filter: &str) -> Option<&str> {
-    let at = filter.find("blur(")?;
-    let rest = &filter[at + 5..];
-    Some(rest[..rest.find(')')?].trim())
+    let at = css::find_ignore_ascii_case(filter, "blur(")?;
+    let open = at + 4;
+    let close = css::matching_paren(filter, open)?;
+    Some(filter[open + 1..close].trim())
 }
 
-/// The factor of a `filter`'s `brightness(...)` (number or percentage).
+/// The factor of a `filter`'s `brightness(...)` (number or percentage, balanced parens).
 fn brightness(filter: &str) -> Option<f32> {
-    let at = filter.find("brightness(")?;
-    let rest = &filter[at + 11..];
-    let v = rest[..rest.find(')')?].trim();
+    let at = css::find_ignore_ascii_case(filter, "brightness(")?;
+    let open = at + 10;
+    let close = css::matching_paren(filter, open)?;
+    let v = filter[open + 1..close].trim();
     let n = match v.strip_suffix('%') {
         Some(p) => p.trim().parse::<f32>().ok()? / 100.0,
         None => v.parse::<f32>().ok()?,
@@ -3755,10 +4128,103 @@ fn brightness(filter: &str) -> Option<f32> {
 
 type BlurKey = (String, u32);
 
+const BLURRED_CAP: usize = 32;
+const DYNAMIC_IMG_CAP: usize = 256;
+
+/// Bounded LRU cache backed by a small `Vec` (MRU at back, LRU at front).
+struct BoundedLru<K, V> {
+    entries: Vec<(K, V)>,
+    cap: usize,
+}
+
+impl<K: PartialEq, V> BoundedLru<K, V> {
+    const fn new(cap: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            cap,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+        }
+        self.entries.last().map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        self.entries.push((key, value));
+        if self.entries.len() > self.cap {
+            Some(self.entries.remove(0))
+        } else {
+            None
+        }
+    }
+}
+
+/// Bounded LRU URI tracker for dynamic `bytes://luna-svg-*` and
+/// `bytes://luna-img-*` images so evicted URIs are released via
+/// `egui::Context::forget_image`.
+struct DynamicImageLru {
+    ticks: std::collections::HashMap<String, u64>,
+    tick: u64,
+    cap: usize,
+}
+
+impl DynamicImageLru {
+    fn new(cap: usize) -> Self {
+        Self {
+            ticks: std::collections::HashMap::new(),
+            tick: 0,
+            cap,
+        }
+    }
+
+    fn touch(&mut self, uri: &str) -> Option<String> {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(t) = self.ticks.get_mut(uri) {
+            *t = self.tick;
+            return None;
+        }
+        let evicted = if self.ticks.len() >= self.cap {
+            self.ticks
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(k, _)| k.clone())
+                .inspect(|old| {
+                    self.ticks.remove(old);
+                })
+        } else {
+            None
+        };
+        self.ticks.insert(uri.to_string(), self.tick);
+        evicted
+    }
+}
+
 thread_local! {
-    /// Blurred copies of background images, by URI and texel width.
-    static BLURRED: std::cell::RefCell<std::collections::HashMap<BlurKey, Option<egui::TextureHandle>>> =
-        std::cell::RefCell::default();
+    /// Blurred copies of background images, by URI and texel width (bounded LRU).
+    static BLURRED: std::cell::RefCell<BoundedLru<BlurKey, Option<egui::TextureHandle>>> =
+        const { std::cell::RefCell::new(BoundedLru::new(BLURRED_CAP)) };
+    /// Dynamic `bytes://luna-svg-*` and `bytes://luna-img-*` URIs registered in egui.
+    static DYNAMIC_IMAGES: std::cell::RefCell<DynamicImageLru> =
+        std::cell::RefCell::new(DynamicImageLru::new(DYNAMIC_IMG_CAP));
+}
+
+fn track_dynamic_image(ctx: &egui::Context, uri: &str) {
+    if !uri.starts_with("bytes://luna-svg-") && !uri.starts_with("bytes://luna-img-") {
+        return;
+    }
+    let evicted = DYNAMIC_IMAGES.with(|lru| lru.borrow_mut().touch(uri));
+    if let Some(old_uri) = evicted {
+        ctx.forget_image(&old_uri);
+    }
 }
 
 /// Blurred images made off the UI thread, waiting to become textures.
@@ -4984,8 +5450,9 @@ fn draw_styled(ui: &mut egui::Ui, node: &VNode, style: &Style, parent: Inherit, 
             })
             .response
             .rect;
-        if last != r {
+        if (last.min - r.min).length() > 0.5 || (last.size() - r.size()).length() > 0.5 {
             ui.data_mut(|d| d.insert_temp(size_id, r));
+            plugin_dom::request_frame(ui.ctx());
         }
         return shown;
     }
@@ -5564,7 +6031,10 @@ fn clips_overflow(style: &Style) -> bool {
     [style.overflow.as_deref(), style.overflow_y.as_deref()]
         .into_iter()
         .flatten()
-        .any(|v| v.split_whitespace().any(|t| matches!(t, "hidden" | "clip")))
+        .any(|v| {
+            v.split_whitespace()
+                .any(|t| matches!(t, "hidden" | "clip" | "auto" | "scroll" | "overlay"))
+        })
 }
 
 /// Where a flex row (`row`, `display`, `style`) puts its items across:
@@ -6046,10 +6516,13 @@ fn draw_box(
         .border_width
         .as_deref()
         .map(|bw| css::resolve_vars_cow(bw, cx.vars));
-    let border = style
+    let border_resolved = style
         .border
         .as_deref()
-        .and_then(|b| css::border(&css::resolve_vars_cow(b, cx.vars)))
+        .map(|b| css::resolve_vars_cow(b, cx.vars));
+    let border = border_resolved
+        .as_deref()
+        .and_then(css::border)
         .or_else(|| {
             // `border: none` and then one side's own (`border-left: 3px
             // solid`: DownloadManager's open nav item has its blue bar):
@@ -6118,7 +6591,7 @@ fn draw_box(
     // with about two widths between (custom-fonts' pink tag: 6 and 4 points
     // at 2), dots one width with one between.
     let dash = border.and_then(|(w, _)| {
-        let v = style.border.as_deref()?;
+        let v = border_resolved.as_deref()?;
         if css::find_ignore_ascii_case(v, "dashed").is_some() {
             Some((3.0 * w, 2.0 * w))
         } else if css::find_ignore_ascii_case(v, "dotted").is_some() {
@@ -6127,16 +6600,13 @@ fn draw_box(
             None
         }
     });
-    // Drawn by hand: a box turned by its transform (a spinner's ring),
-    // sides of different colours or widths, a dashed or dotted border;
-    // otherwise egui's frame draws it.
-    let by_hand = (rot != 0.0 && (border.is_some() || style.background_color.is_some()))
-        || sides.is_some()
-        || widths.is_some()
-        || dash.is_some();
     // Each side's border width (`[top, right, bottom, left]`).
     let bw = widths.unwrap_or([border.map_or(0.0, |(w, _)| w); 4]);
-    let radius = cx.len(&style.border_radius, font, 0.0).unwrap_or(0.0);
+    let radius_resolved = style
+        .border_radius
+        .as_deref()
+        .map(|r| css::resolve_vars_cow(r, cx.vars));
+    let has_pct_radius = radius_resolved.as_deref().is_some_and(|r| r.contains('%'));
     // TIDAL's CSS sizes every box `border-box`: a width or height includes
     // the padding and border (AltPlay's `width: 100%` filter field with
     // padding stays inside its page; OneClickLyrics' `32px` button with
@@ -6197,16 +6667,25 @@ fn draw_box(
     // Its own height (or the share its flex container gave it) is definite:
     // what its children's `%` heights are a share of.
     let definite = height;
-    // A radius that is a share of the box (`50%`: AltPlay's round play
-    // button) is a share of its shorter side, when the box has a size.
-    // The box is its content with padding and border round it, as the
-    // frame draws it, so `50%` of a bordered box is a circle.
-    let radius = match (style.border_radius.as_deref(), width, height) {
+    let init_radii = match (radius_resolved.as_deref(), width, height) {
         (Some(r), Some(w), Some(h)) => {
-            radius_share(r, w + inset, h + block_inset).unwrap_or(radius)
+            parse_corners_f32(r, w + inset, h + block_inset, font, cx.viewport)
         }
-        _ => radius,
+        (Some(r), _, _) => parse_corners_f32(r, 0.0, 0.0, font, cx.viewport),
+        (None, _, _) => [0.0; 4],
     };
+    let deferred_pct_radius = has_pct_radius
+        && (width.is_none() || height.is_none())
+        && (fill.is_some() || border.is_some());
+    // Drawn by hand: a box turned by its transform (a spinner's ring),
+    // sides of different colours or widths, a dashed or dotted border, or a
+    // `%` border-radius on a content-sized box whose size is known only after
+    // layout; otherwise egui's frame draws it.
+    let by_hand = (rot != 0.0 && (border.is_some() || style.background_color.is_some()))
+        || sides.is_some()
+        || widths.is_some()
+        || dash.is_some()
+        || deferred_pct_radius;
     let is_link = node.tag == "a";
     let listens = |kind: &str| node.listens.iter().any(|l| l == kind);
     let inert = style
@@ -6287,10 +6766,9 @@ fn draw_box(
     } else {
         fill
     };
-    let has_url = style
-        .background_image
+    let has_url = bg_resolved
         .as_deref()
-        .is_some_and(|b| b.contains("url("));
+        .is_some_and(|b| css::find_ignore_ascii_case(b, "url(").is_some());
     let box_blur = style
         .filter
         .as_deref()
@@ -6328,15 +6806,15 @@ fn draw_box(
             })
         })
         .flatten();
-    // In CSS Overflow, a scroll container's top and bottom padding scroll
-    // with its content and count toward `scrollHeight`, rather than staying
-    // pinned outside the scrollport.
+    // In CSS Overflow, all four padding sides of a scroll container live
+    // inside the scrollport so the scrollbar hugs the padding-box right edge.
     let scroll_pad = if scroll.is_some() {
-        pads.map_or([0.0, 0.0], |p| [p[0].max(0.0), p[2].max(0.0)])
+        pads.map_or([0.0; 4], |p| p.map(|v| v.max(0.0)))
     } else {
-        [0.0, 0.0]
+        [0.0; 4]
     };
-    let scroll_pad_y = scroll_pad[0] + scroll_pad[1];
+    let scroll_pad_x = scroll_pad[1] + scroll_pad[3];
+    let scroll_pad_y = scroll_pad[0] + scroll_pad[2];
     let scroll_min_height = if scroll.is_some() {
         cx.len(&style.min_height, font, 0.0)
             .map(|h| (h - bw[0] - bw[2]).max(0.0))
@@ -6348,26 +6826,19 @@ fn draw_box(
     if let Some(w) = widths {
         // The frame's stroke is one width all round: the sides' own widths
         // are room inside it instead, and drawn by hand.
-        let p = pads.unwrap_or([0.0; 4]);
-        let (pt, pb) = if scroll.is_some() {
-            (0.0, 0.0)
-        } else {
-            (p[0], p[2])
-        };
-        frame = frame.inner_margin(margin_of([pt + w[0], p[1] + w[1], pb + w[2], p[3] + w[3]]));
-    } else if let Some(p) = padding {
         let inner = if scroll.is_some() {
-            [0.0, p[1], 0.0, p[3]]
+            w
         } else {
-            p
+            let p = pads.unwrap_or([0.0; 4]);
+            [p[0] + w[0], p[1] + w[1], p[2] + w[2], p[3] + w[3]]
         };
         frame = frame.inner_margin(margin_of(inner));
+    } else if scroll.is_some() {
+        frame = frame.inner_margin(Margin::ZERO);
+    } else if let Some(p) = padding {
+        frame = frame.inner_margin(margin_of(p));
     } else if is_button {
-        frame = frame.inner_margin(if scroll.is_some() {
-            Margin::symmetric(6, 0)
-        } else {
-            Margin::symmetric(6, 1)
-        });
+        frame = frame.inner_margin(Margin::symmetric(6, 1));
     }
     if let Some(m) = margin {
         frame = frame.outer_margin(margin_of(m));
@@ -6386,7 +6857,7 @@ fn draw_box(
     // (egui's frame shadow also lies under the box's inside, which a
     // see-through box showed darkened).
     let shadow = super::theme_layout::shadow(style.box_shadow.as_deref(), cx.vars, cx.viewport);
-    frame = frame.corner_radius(CornerRadius::same(radius.clamp(0.0, 255.0) as u8));
+    frame = frame.corner_radius(corners_u8(init_radii));
 
     let row = if display.contains("flex") {
         !style
@@ -6511,6 +6982,24 @@ fn draw_box(
             c.tag != "#text" || c.text.as_deref().is_some_and(|t| !t.trim().is_empty())
         });
     }
+    if (display.contains("flex") || display.contains("grid"))
+        && flow.iter().any(|c| c.style.order.is_some())
+    {
+        flow.sort_by_key(|c| {
+            c.style
+                .order
+                .as_deref()
+                .map(|o| css::resolve_vars_cow(o, cx.vars))
+                .and_then(|o| {
+                    o.trim()
+                        .trim_end_matches("!important")
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                })
+                .unwrap_or(0)
+        });
+    }
     // A flex column held to a `max-height`, with no height of its own, is
     // as tall as what it holds up to that: once what it holds would run
     // past it, it is that tall, and its growing items share what its other
@@ -6566,18 +7055,15 @@ fn draw_box(
     let clips_self = clips_overflow(style);
     let clip_for_box = |box_r: Rect| -> (Rect, CornerRadius) {
         let pb = padding_box(box_r);
-        let eff_r = style
-            .border_radius
-            .as_deref()
-            .and_then(|s| radius_share(s, box_r.width(), box_r.height()))
-            .unwrap_or(radius)
-            .clamp(0.0, 255.0);
-        let inset_r = |side: f32| (eff_r - side).max(0.0).round().clamp(0.0, 255.0) as u8;
+        let eff_r = radius_resolved.as_deref().map_or(init_radii, |s| {
+            parse_corners_f32(s, box_r.width(), box_r.height(), font, cx.viewport)
+        });
+        let inset_r = |r: f32, side: f32| (r - side).max(0.0).round().clamp(0.0, 255.0) as u8;
         let cc = CornerRadius {
-            nw: inset_r(bw[0].max(bw[3])),
-            ne: inset_r(bw[0].max(bw[1])),
-            se: inset_r(bw[2].max(bw[1])),
-            sw: inset_r(bw[2].max(bw[3])),
+            nw: inset_r(eff_r[0], bw[0].max(bw[3])),
+            ne: inset_r(eff_r[1], bw[0].max(bw[1])),
+            se: inset_r(eff_r[2], bw[2].max(bw[1])),
+            sw: inset_r(eff_r[3], bw[2].max(bw[3])),
         };
         if let Some((outer_r, outer_c)) = OVERFLOW_CLIP.with(|c| c.get()) {
             let inter = pb.intersect(outer_r);
@@ -6650,12 +7136,34 @@ fn draw_box(
     // Whether this box sits inside another plugin box (not a slot's own
     // element): its children are nested.
     let nested = NESTED.with(|n| n.replace(true));
+    let has_scene_behind = if plugin_dom::drawing_page() {
+        ui.ctx().graphics(|g| {
+            g.get(ui.layer_id()).is_some_and(|list| {
+                list.all_entries()
+                    .any(|c| !matches!(c.shape, egui::Shape::Noop))
+            })
+        })
+    } else {
+        true
+    };
+    let backdrop = if has_scene_behind {
+        style
+            .backdrop_filter
+            .as_deref()
+            .map(|f| css::resolve_vars_cow(f, cx.vars))
+            .and_then(|f| super::backdrop::Backdrop::parse_cached(&f))
+    } else {
+        None
+    };
     let mut leaf_response: Option<egui::Response> = None;
     let inner = ui.scope(|ui| {
         if let Some(o) = opacity {
             ui.multiply_opacity(o);
         }
         let shadow_slot = shadow.map(|_| ui.painter().add(egui::Shape::Noop));
+        let backdrop_slot = backdrop
+            .as_ref()
+            .map(|_| ui.painter().add(egui::Shape::Noop));
         let hand = by_hand.then(|| ui.painter().add(egui::Shape::Noop));
         let bg =
             (has_url || gradient.is_some() || ((has_radial_mask || blurred_bg) && fill.is_some()))
@@ -6694,14 +7202,15 @@ fn draw_box(
                 // 400-point start menu and 520-point window, both with
                 // `max-width: calc(100vw - ...)`, ran to the window's edge.)
                 if let Some(w) = width {
-                    ui.set_min_width(w);
-                    ui.set_max_width(w.max(1.0));
+                    let fw = w + scroll_pad_x;
+                    ui.set_min_width(fw);
+                    ui.set_max_width(fw.max(1.0));
                 } else {
                     if let Some(w) = min_width {
-                        ui.set_min_width((w - inset).max(0.0));
+                        ui.set_min_width((w - inset + scroll_pad_x).max(0.0));
                     }
                     if let Some(w) = max_width {
-                        ui.set_max_width((w - inset).max(1.0));
+                        ui.set_max_width((w - inset + scroll_pad_x).max(1.0));
                     }
                 }
                 let frame_h = if scroll.is_some() {
@@ -6804,6 +7313,7 @@ fn draw_box(
                 let room = if row && !wraps_overflow {
                     vec2(
                         wrapped
+                            .map(|w| w + scroll_pad_x)
                             .unwrap_or(ui.available_width())
                             .min(ui.available_width()),
                         // A line box is at least `line-height` tall when set,
@@ -6840,6 +7350,7 @@ fn draw_box(
                 } else if shrink {
                     vec2(
                         wrapped
+                            .map(|w| w + scroll_pad_x)
                             .unwrap_or(ui.available_width())
                             .min(ui.available_width()),
                         ui.available_height(),
@@ -6848,268 +7359,148 @@ fn draw_box(
                     ui.available_size()
                 };
                 let offset = asked.as_ref().and_then(|a| a.top);
-                let inner_room = if scroll_pad_y > 0.0 {
-                    vec2(room.x, (room.y - scroll_pad_y).max(0.0))
-                } else {
-                    room
-                };
                 scroll_box(ui, node.id, scroll, style, offset, |ui| {
                     if scroll_pad_y > 0.0 {
                         ui.spacing_mut().item_spacing.y = 0.0;
                     }
                     if scroll_pad[0] > 0.0 {
-                        ui.allocate_exact_size(vec2(0.0, scroll_pad[0]), Sense::hover());
+                        ui.allocate_space(vec2(0.0, scroll_pad[0]));
                     }
-                    let out = ui.allocate_ui_with_layout(inner_room, layout, |ui| {
-                        if shrink {
-                            // Its width is what it holds, which must not depend
-                            // on the room it got last frame.
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        } else if wraps_overflow {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                        }
-                        if row {
-                            ui.spacing_mut().item_spacing.x = gap;
-                        } else {
-                            ui.spacing_mut().item_spacing.y = gap;
-                        }
-                        // `justify-content` centre/end: shift by the free room
-                        // left last frame.
-                        let last: Option<Vec2> = ui.data(|d| d.get_temp(content_id));
-                        // In a page `space-between`, `-around` and `-evenly`
-                        // share the free room out round the items, as CSS
-                        // does (miniplayer's header and time row); `last` is
-                        // then what the items took without it.
-                        let items = flow.iter().filter(|c| !c.style.hidden()).count();
-                        let spaced = !display.contains("grid")
-                            && items > 0
-                            && matches!(justify, "space-between" | "space-around" | "space-evenly");
-                        let mut between = 0.0;
-                        if spaced && let Some(used) = last {
-                            let free = if row {
-                                width.or(min_width).map_or(0.0, |w| w - used.x)
-                            } else {
-                                height.or(min_height).map_or(0.0, |h| h - used.y)
+                    let scroll_avail_w = if scroll.is_some() {
+                        ui.available_width().min(room.x)
+                    } else {
+                        room.x
+                    };
+                    let inner_room = vec2(
+                        (scroll_avail_w - scroll_pad_x).max(0.0),
+                        (room.y - scroll_pad_y).max(0.0),
+                    );
+                    let mut draw_body = |ui: &mut egui::Ui| {
+                        ui.allocate_ui_with_layout(inner_room, layout, |ui| {
+                            if shrink {
+                                // Its width is what it holds, which must not depend
+                                // on the room it got last frame.
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            } else if wraps_overflow {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                             }
-                            .max(0.0);
-                            let n = items as f32;
-                            let (lead, more) = match justify {
-                                "space-between" if items > 1 => (0.0, free / (n - 1.0)),
-                                "space-between" => (0.0, 0.0),
-                                "space-around" => (free / (2.0 * n), free / n),
-                                _ => (free / (n + 1.0), free / (n + 1.0)),
-                            };
-                            if lead > 0.5 {
-                                ui.add_space(lead);
-                            }
-                            between = more;
                             if row {
-                                ui.spacing_mut().item_spacing.x += between;
+                                ui.spacing_mut().item_spacing.x = gap;
                             } else {
-                                ui.spacing_mut().item_spacing.y += between;
+                                ui.spacing_mut().item_spacing.y = gap;
                             }
-                        }
-                        if !display.contains("grid")
-                            && let Some(used) = last
-                            && !spaced
-                            && matches!(
-                                justify,
-                                "center" | "flex-end" | "end" | "space-around" | "space-evenly"
-                            )
-                        {
-                            // Only a box with a definite size has room to share.
-                            let free = if row {
-                                width.or(min_width).map_or(0.0, |w| w - used.x)
-                            } else {
-                                height.or(min_height).map_or(0.0, |h| h - used.y)
-                            };
-                            let part = if justify == "flex-end" || justify == "end" {
-                                1.0
-                            } else {
-                                0.5
-                            };
-                            if free > 0.5 {
-                                ui.add_space(free * part);
-                            }
-                        }
-                        let begin = ui.cursor().min;
-                        // Where a flex row puts its items across (by the
-                        // height of its content: its own, or what it held
-                        // last frame).
-                        let across = across_part(row, display, style, stretch_items);
-                        // An item's own `align-self` over the row's
-                        // `align-items`: where it stands across, and the
-                        // height a stretched one is given.
-                        let flex_line = row && display.contains("flex") && !wraps(style);
-                        let item_part = |child: &VNode| match self_part(child) {
-                            Some(p) if flex_line && child.tag != "#text" => p,
-                            _ => across,
-                        };
-                        let item_stretched = |child: &VNode| match self_part(child) {
-                            Some(Some(_)) if flex_line => None,
-                            Some(None)
-                                if flex_line
-                                    && child.tag != "#text"
-                                    && child.style.height.is_none() =>
-                            {
-                                height
-                            }
-                            _ => stretched(child),
-                        };
-                        let row_h = ui.available_height();
-                        // What the children would take if nothing held
-                        // them: in a column, the sum of the room each
-                        // would take over what it took; in a row, the
-                        // tallest.
-                        let mut natural_more = 0.0f32;
-                        let mut natural_row: Option<f32> = None;
-                        let mut shared_tallest: Option<f32> = None;
-                        let (leaf_drawn, resp) = leaf(ui, node, inherit, width, height, rot, cx);
-                        drawn |= leaf_drawn;
-                        if resp.is_some() {
-                            leaf_response = resp;
-                        }
-                        if let Some(text) = node.text.as_deref().filter(|t| !t.is_empty())
-                            && !matches!(
-                                node.tag.as_str(),
-                                "input" | "textarea" | "select" | "svg" | "img"
-                            )
-                        {
-                            let wrap = if ellipsis {
-                                Some(egui::TextWrapMode::Truncate)
-                            } else {
-                                (!breakable(text)).then_some(egui::TextWrapMode::Extend)
-                            };
-                            let text = rich(ui.ctx(), text, inherit, style);
-                            match text_place {
-                                Some(align) if !ellipsis => {
-                                    add_aligned(ui, text, inherit, align);
+                            // `justify-content` centre/end: shift by the free room
+                            // left last frame.
+                            let last: Option<Vec2> = ui.data(|d| d.get_temp(content_id));
+                            // In a page `space-between`, `-around` and `-evenly`
+                            // share the free room out round the items, as CSS
+                            // does (miniplayer's header and time row); `last` is
+                            // then what the items took without it.
+                            let items = flow.iter().filter(|c| !c.style.hidden()).count();
+                            let spaced = !display.contains("grid")
+                                && items > 0
+                                && matches!(
+                                    justify,
+                                    "space-between" | "space-around" | "space-evenly"
+                                );
+                            let mut between = 0.0;
+                            if spaced && let Some(used) = last {
+                                let free = if row {
+                                    width.or(min_width).map_or(0.0, |w| w - used.x)
+                                } else {
+                                    height.or(min_height).map_or(0.0, |h| h - used.y)
                                 }
-                                _ => {
-                                    add_text(ui, text, wrap, inherit);
+                                .max(0.0);
+                                let n = items as f32;
+                                let (lead, more) = match justify {
+                                    "space-between" if items > 1 => (0.0, free / (n - 1.0)),
+                                    "space-between" => (0.0, 0.0),
+                                    "space-around" => (free / (2.0 * n), free / n),
+                                    _ => (free / (n + 1.0), free / (n + 1.0)),
+                                };
+                                if lead > 0.5 {
+                                    ui.add_space(lead);
+                                }
+                                between = more;
+                                if row {
+                                    ui.spacing_mut().item_spacing.x += between;
+                                } else {
+                                    ui.spacing_mut().item_spacing.y += between;
                                 }
                             }
-                            drawn = true;
-                        }
-                        // A grid's gaps are its own (none unless set):
-                        // `gap: <row> <column>`, `column-gap` over it.
-                        let grid_gaps = {
-                            let gap = style
-                                .gap
-                                .as_deref()
-                                .map(|g| css::resolve_vars(g, cx.vars))
-                                .unwrap_or_default();
-                            let words = css::split_top(gap.trim(), ' ');
-                            let len = |w: Option<&&str>| {
-                                w.and_then(|w| css::length(w, font, 0.0, cx.viewport))
-                                    .unwrap_or(0.0)
-                                    .max(0.0)
-                            };
-                            let row_gap = len(words.first());
-                            let column_gap = cx
-                                .len(&style.column_gap, font, 0.0)
-                                .unwrap_or_else(|| len(words.get(1).or(words.first())));
-                            [row_gap, column_gap.max(0.0)]
-                        };
-                        let grid = display.contains("grid").then(|| {
-                            style
-                                .grid_template_columns
-                                .as_deref()
-                                .and_then(|t| {
-                                    grid_tracks(
-                                        &css::resolve_vars(t, cx.vars),
-                                        ui.available_width(),
-                                        font,
-                                        cx.viewport,
-                                    )
-                                })
-                                .unwrap_or_else(|| vec![Track::Share(1.0)])
-                        });
-                        let row_tracks = display
-                            .contains("grid")
-                            .then(|| {
-                                style.grid_template_rows.as_deref().and_then(|t| {
-                                    grid_tracks(
-                                        &css::resolve_vars(t, cx.vars),
-                                        definite.unwrap_or_else(|| ui.available_height()),
-                                        font,
-                                        cx.viewport,
-                                    )
-                                })
-                            })
-                            .flatten();
-                        if let Some(tracks) = &grid {
-                            let align_raw = style.align_items.as_deref().map(str::trim);
-                            let align = match align_raw {
-                                Some("center") => Align::Center,
-                                Some("end" | "flex-end" | "self-end") => Align::Max,
-                                _ => Align::Min,
-                            };
-                            let align_stretch =
-                                matches!(align_raw, None | Some("" | "normal" | "stretch"));
-                            let grid_justify = match style
-                                .justify_items
-                                .as_deref()
-                                .or(style.justify_content.as_deref())
-                                .map(str::trim)
+                            if !display.contains("grid")
+                                && let Some(used) = last
+                                && !spaced
+                                && matches!(
+                                    justify,
+                                    "center" | "flex-end" | "end" | "space-around" | "space-evenly"
+                                )
                             {
-                                Some("center") => Align::Center,
-                                Some("end" | "flex-end" | "self-end") => Align::Max,
-                                _ => Align::Min,
+                                // Only a box with a definite size has room to share.
+                                let free = if row {
+                                    width.or(min_width).map_or(0.0, |w| w - used.x)
+                                } else {
+                                    height.or(min_height).map_or(0.0, |h| h - used.y)
+                                };
+                                let part = if justify == "flex-end" || justify == "end" {
+                                    1.0
+                                } else {
+                                    0.5
+                                };
+                                if free > 0.5 {
+                                    ui.add_space(free * part);
+                                }
+                            }
+                            let begin = ui.cursor().min;
+                            // Where a flex row puts its items across (by the
+                            // height of its content: its own, or what it held
+                            // last frame).
+                            let across = across_part(row, display, style, stretch_items);
+                            // An item's own `align-self` over the row's
+                            // `align-items`: where it stands across, and the
+                            // height a stretched one is given.
+                            let flex_line = row && display.contains("flex") && !wraps(style);
+                            let item_part = |child: &VNode| match self_part(child) {
+                                Some(p) if flex_line && child.tag != "#text" => p,
+                                _ => across,
                             };
-                            drawn |= draw_grid(
-                                ui,
-                                &flow,
-                                GridSpec {
-                                    tracks,
-                                    row_tracks: row_tracks.as_deref(),
-                                    gaps: grid_gaps,
-                                    align,
-                                    align_stretch,
-                                    justify: grid_justify,
-                                    definite_height: definite,
-                                },
-                                inherit,
-                                cx,
-                            );
-                        } else if flows {
-                            let align = style.text_align.as_deref().map_or("", str::trim);
-                            drawn |= draw_inline_flow(ui, node.id, &flow, align, inherit, cx);
-                        } else if !display.contains("flex")
-                            && !display.contains("grid")
-                            && !matches!(
-                                node.tag.as_str(),
-                                "input"
-                                    | "textarea"
-                                    | "select"
-                                    | "svg"
-                                    | "img"
-                                    | "canvas"
-                                    | "video"
-                            )
-                            && flow.len() >= 2
-                            && flow.iter().all(|c| c.tag == "#text")
-                        {
-                            // Multiple sibling `#text` nodes inside a block or
-                            // inline box (such as React `{artist} · {source}`)
-                            // form one inline text run, not stacked lines.
-                            let preserve_ws = style
-                                .white_space
-                                .as_deref()
-                                .is_some_and(|w| w.trim().starts_with("pre"));
-                            if let Some(joined) = join_text_nodes(&flow, preserve_ws) {
+                            let item_stretched = |child: &VNode| match self_part(child) {
+                                Some(Some(_)) if flex_line => None,
+                                Some(None)
+                                    if flex_line
+                                        && child.tag != "#text"
+                                        && child.style.height.is_none() =>
+                                {
+                                    height
+                                }
+                                _ => stretched(child),
+                            };
+                            let row_h = ui.available_height();
+                            // What the children would take if nothing held
+                            // them: in a column, the sum of the room each
+                            // would take over what it took; in a row, the
+                            // tallest.
+                            let mut natural_more = 0.0f32;
+                            let mut natural_row: Option<f32> = None;
+                            let mut shared_tallest: Option<f32> = None;
+                            let (leaf_drawn, resp) =
+                                leaf(ui, node, inherit, width, height, rot, cx);
+                            drawn |= leaf_drawn;
+                            if resp.is_some() {
+                                leaf_response = resp;
+                            }
+                            if let Some(text) = node.text.as_deref().filter(|t| !t.is_empty())
+                                && !matches!(
+                                    node.tag.as_str(),
+                                    "input" | "textarea" | "select" | "svg" | "img"
+                                )
+                            {
                                 let wrap = if ellipsis {
                                     Some(egui::TextWrapMode::Truncate)
-                                } else if style
-                                    .white_space
-                                    .as_deref()
-                                    .is_some_and(|w| w.contains("nowrap"))
-                                {
-                                    Some(egui::TextWrapMode::Extend)
                                 } else {
-                                    (!breakable(&joined)).then_some(egui::TextWrapMode::Extend)
+                                    (!breakable(text)).then_some(egui::TextWrapMode::Extend)
                                 };
-                                let text = rich(ui.ctx(), &joined, inherit, style);
+                                let text = rich(ui.ctx(), text, inherit, style);
                                 match text_place {
                                     Some(align) if !ellipsis => {
                                         add_aligned(ui, text, inherit, align);
@@ -7120,406 +7511,578 @@ fn draw_box(
                                 }
                                 drawn = true;
                             }
-                        } else if !matches!(
-                            node.tag.as_str(),
-                            "select" | "svg" | "canvas" | "video"
-                        ) {
-                            // A row of a set width whose items all grow shares
-                            // it out by their `flex-grow` (the audiovisualiser's
-                            // bars); otherwise items take their own sizes.
-                            let grows: Vec<f32> =
-                                flow.iter().map(|c| flex_grow(&c.style)).collect();
-                            let total: f32 = grows.iter().sum();
-                            let shared = row
-                                && width.is_some()
-                                && !flow.is_empty()
-                                && grows.iter().all(|g| *g > 0.0);
-                            if shared {
-                                let gaps = gap * (flow.len() - 1) as f32;
-                                let room = (ui.available_width() - gaps).max(0.0);
-                                let h = ui.available_height();
-                                for (child, g) in flow.iter().zip(&grows) {
-                                    let share = room * g / total;
-                                    // `align-items` places the item in its cell
-                                    // by the height its style gives it, else by
-                                    // the height it had last frame.
-                                    let cross_id = egui::Id::new(("luna-cross", child.id));
-                                    let last: Option<f32> = ui.data(|d| d.get_temp(cross_id));
-                                    let own = cx
-                                        .len(&child.style.height, font, h)
-                                        .map(|v| {
-                                            v * child
-                                                .style
-                                                .transform
-                                                .as_deref()
-                                                .map_or(1.0, |t| axis_scale(t).y)
-                                        })
-                                        .or(last)
-                                        .unwrap_or(h)
-                                        .clamp(0.0, h);
-                                    let part = match self_part(child) {
-                                        Some(Some(p)) => p,
-                                        Some(None) => 0.0,
-                                        None if end => 1.0,
-                                        None if center => 0.5,
-                                        None => 0.0,
-                                    };
-                                    let skip = (h - own) * part;
-                                    // The cell keeps the row's height (a `%`
-                                    // height is of it), moved down by `skip`.
-                                    let at = ui.cursor().min;
-                                    let mut cell = ui.new_child(
-                                        UiBuilder::new()
-                                            .max_rect(Rect::from_min_size(
-                                                egui::pos2(at.x, at.y + skip),
-                                                vec2(share, h),
-                                            ))
-                                            .layout(Layout::top_down(Align::Min)),
-                                    );
-                                    drawn |= draw_given(
-                                        &mut cell,
-                                        child,
-                                        item_stretched(child),
-                                        inherit,
-                                        cx,
-                                    );
-                                    let took = cell.min_rect().height();
-                                    if last.is_none_or(|l| (l - took).abs() > 0.5) {
-                                        ui.data_mut(|d| d.insert_temp(cross_id, took));
-                                        plugin_dom::request_frame(ui.ctx());
-                                    }
-                                    let n = natural_of(ui, child.id).unwrap_or(took);
-                                    natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
-                                    shared_tallest =
-                                        Some(shared_tallest.map_or(took, |m| m.max(took)));
-                                    let alloc_h = if free_height {
-                                        (skip + took).max(min_height.unwrap_or(0.0))
-                                    } else {
-                                        h
-                                    };
-                                    ui.allocate_exact_size(vec2(share, alloc_h), Sense::hover());
-                                }
-                            } else if row && total > 0.0 {
-                                // Some items grow (AltPlay's `flex: 1` spacer
-                                // between its status and its buttons): they
-                                // share what the others, as wide as last frame,
-                                // leave, so the ones after them stay inside.
-                                let width_id = |c: &VNode| egui::Id::new(("luna-flex-w", c.id));
-                                let others: f32 = flow
-                                    .iter()
-                                    .zip(&grows)
-                                    .filter(|(_, g)| **g <= 0.0)
-                                    .map(|(c, _)| {
-                                        ui.data(|d| d.get_temp::<f32>(width_id(c))).unwrap_or(0.0)
+                            // A grid's gaps are its own (none unless set):
+                            // `gap: <row> <column>`, `column-gap` over it.
+                            let grid_gaps = {
+                                let gap = style
+                                    .gap
+                                    .as_deref()
+                                    .map(|g| css::resolve_vars(g, cx.vars))
+                                    .unwrap_or_default();
+                                let words = css::split_top(gap.trim(), ' ');
+                                let len = |w: Option<&&str>| {
+                                    w.and_then(|w| css::length(w, font, 0.0, cx.viewport))
+                                        .unwrap_or(0.0)
+                                        .max(0.0)
+                                };
+                                let row_gap = len(words.first());
+                                let column_gap = cx
+                                    .len(&style.column_gap, font, 0.0)
+                                    .unwrap_or_else(|| len(words.get(1).or(words.first())));
+                                [row_gap, column_gap.max(0.0)]
+                            };
+                            let grid = display.contains("grid").then(|| {
+                                style
+                                    .grid_template_columns
+                                    .as_deref()
+                                    .and_then(|t| {
+                                        grid_tracks(
+                                            &css::resolve_vars(t, cx.vars),
+                                            ui.available_width(),
+                                            font,
+                                            cx.viewport,
+                                        )
                                     })
-                                    .sum();
-                                let gaps = gap * flow.len().saturating_sub(1) as f32;
-                                let free = (ui.available_width() - others - gaps).max(0.0);
-                                for (child, g) in flow.iter().zip(&grows) {
-                                    if *g > 0.0
-                                        && let Some(part) = item_part(child)
+                                    .unwrap_or_else(|| vec![Track::Share(1.0)])
+                            });
+                            let row_tracks = display
+                                .contains("grid")
+                                .then(|| {
+                                    style.grid_template_rows.as_deref().and_then(|t| {
+                                        grid_tracks(
+                                            &css::resolve_vars(t, cx.vars),
+                                            definite.unwrap_or_else(|| ui.available_height()),
+                                            font,
+                                            cx.viewport,
+                                        )
+                                    })
+                                })
+                                .flatten();
+                            if let Some(tracks) = &grid {
+                                let align_raw = style.align_items.as_deref().map(str::trim);
+                                let align = match align_raw {
+                                    Some("center") => Align::Center,
+                                    Some("end" | "flex-end" | "self-end") => Align::Max,
+                                    _ => Align::Min,
+                                };
+                                let align_stretch =
+                                    matches!(align_raw, None | Some("" | "normal" | "stretch"));
+                                let grid_justify = match style
+                                    .justify_items
+                                    .as_deref()
+                                    .or(style.justify_content.as_deref())
+                                    .map(str::trim)
+                                {
+                                    Some("center") => Align::Center,
+                                    Some("end" | "flex-end" | "self-end") => Align::Max,
+                                    _ => Align::Min,
+                                };
+                                drawn |= draw_grid(
+                                    ui,
+                                    &flow,
+                                    GridSpec {
+                                        tracks,
+                                        row_tracks: row_tracks.as_deref(),
+                                        gaps: grid_gaps,
+                                        align,
+                                        align_stretch,
+                                        justify: grid_justify,
+                                        definite_height: definite,
+                                    },
+                                    inherit,
+                                    cx,
+                                );
+                            } else if flows {
+                                let align = style.text_align.as_deref().map_or("", str::trim);
+                                drawn |= draw_inline_flow(ui, node.id, &flow, align, inherit, cx);
+                            } else if !display.contains("flex")
+                                && !display.contains("grid")
+                                && !matches!(
+                                    node.tag.as_str(),
+                                    "input"
+                                        | "textarea"
+                                        | "select"
+                                        | "svg"
+                                        | "img"
+                                        | "canvas"
+                                        | "video"
+                                )
+                                && flow.len() >= 2
+                                && flow.iter().all(|c| c.tag == "#text")
+                            {
+                                // Multiple sibling `#text` nodes inside a block or
+                                // inline box (such as React `{artist} · {source}`)
+                                // form one inline text run, not stacked lines.
+                                let preserve_ws = style
+                                    .white_space
+                                    .as_deref()
+                                    .is_some_and(|w| w.trim().starts_with("pre"));
+                                if let Some(joined) = join_text_nodes(&flow, preserve_ws) {
+                                    let wrap = if ellipsis {
+                                        Some(egui::TextWrapMode::Truncate)
+                                    } else if style
+                                        .white_space
+                                        .as_deref()
+                                        .is_some_and(|w| w.contains("nowrap"))
                                     {
-                                        let w = free * g / total;
-                                        let (shown, took) = draw_across(
-                                            ui,
+                                        Some(egui::TextWrapMode::Extend)
+                                    } else {
+                                        (!breakable(&joined)).then_some(egui::TextWrapMode::Extend)
+                                    };
+                                    let text = rich(ui.ctx(), &joined, inherit, style);
+                                    match text_place {
+                                        Some(align) if !ellipsis => {
+                                            add_aligned(ui, text, inherit, align);
+                                        }
+                                        _ => {
+                                            add_text(ui, text, wrap, inherit);
+                                        }
+                                    }
+                                    drawn = true;
+                                }
+                            } else if !matches!(
+                                node.tag.as_str(),
+                                "select" | "svg" | "canvas" | "video"
+                            ) {
+                                // A row of a set width whose items all grow shares
+                                // it out by their `flex-grow` (the audiovisualiser's
+                                // bars); otherwise items take their own sizes.
+                                let grows: Vec<f32> =
+                                    flow.iter().map(|c| flex_grow(&c.style)).collect();
+                                let total: f32 = grows.iter().sum();
+                                let shared = row
+                                    && width.is_some()
+                                    && !flow.is_empty()
+                                    && grows.iter().all(|g| *g > 0.0);
+                                if shared {
+                                    let gaps = gap * (flow.len() - 1) as f32;
+                                    let room = (ui.available_width() - gaps).max(0.0);
+                                    let h = ui.available_height();
+                                    for (child, g) in flow.iter().zip(&grows) {
+                                        let share = room * g / total;
+                                        // `align-items` places the item in its cell
+                                        // by the height its style gives it, else by
+                                        // the height it had last frame.
+                                        let cross_id = egui::Id::new(("luna-cross", child.id));
+                                        let last: Option<f32> = ui.data(|d| d.get_temp(cross_id));
+                                        let own = cx
+                                            .len(&child.style.height, font, h)
+                                            .map(|v| {
+                                                v * child
+                                                    .style
+                                                    .transform
+                                                    .as_deref()
+                                                    .map_or(1.0, |t| axis_scale(t).y)
+                                            })
+                                            .or(last)
+                                            .unwrap_or(h)
+                                            .clamp(0.0, h);
+                                        let part = match self_part(child) {
+                                            Some(Some(p)) => p,
+                                            Some(None) => 0.0,
+                                            None if end => 1.0,
+                                            None if center => 0.5,
+                                            None => 0.0,
+                                        };
+                                        let skip = (h - own) * part;
+                                        // The cell keeps the row's height (a `%`
+                                        // height is of it), moved down by `skip`.
+                                        let at = ui.cursor().min;
+                                        let mut cell = ui.new_child(
+                                            UiBuilder::new()
+                                                .max_rect(Rect::from_min_size(
+                                                    egui::pos2(at.x, at.y + skip),
+                                                    vec2(share, h),
+                                                ))
+                                                .layout(Layout::top_down(Align::Min)),
+                                        );
+                                        drawn |= draw_given(
+                                            &mut cell,
                                             child,
-                                            row_h,
-                                            part,
-                                            Some(w),
+                                            item_stretched(child),
                                             inherit,
                                             cx,
                                         );
-                                        drawn |= shown;
+                                        let took = cell.min_rect().height();
+                                        if last.is_none_or(|l| (l - took).abs() > 0.5) {
+                                            ui.data_mut(|d| d.insert_temp(cross_id, took));
+                                            plugin_dom::request_frame(ui.ctx());
+                                        }
                                         let n = natural_of(ui, child.id).unwrap_or(took);
                                         natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
-                                    } else if *g > 0.0 {
-                                        let w = free * g / total;
-                                        let r = ui.allocate_ui_with_layout(
-                                            vec2(w, ui.available_height()),
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                ui.set_width(w);
-                                                drawn |= draw_given(
-                                                    ui,
-                                                    child,
-                                                    item_stretched(child),
-                                                    inherit,
-                                                    cx,
-                                                );
-                                            },
+                                        shared_tallest =
+                                            Some(shared_tallest.map_or(took, |m| m.max(took)));
+                                        let alloc_h = if free_height {
+                                            (skip + took).max(min_height.unwrap_or(0.0))
+                                        } else {
+                                            h
+                                        };
+                                        ui.allocate_exact_size(
+                                            vec2(share, alloc_h),
+                                            Sense::hover(),
                                         );
-                                        let n = natural_of(ui, child.id)
-                                            .unwrap_or_else(|| r.response.rect.height());
-                                        natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
-                                    } else {
-                                        // In a page an item that does not grow
-                                        // is as wide as what it holds.
-                                        SHRINK.with(|s| s.set(plugin_dom::drawing_page()));
-                                        // A row that centres or ends its items
-                                        // puts one shorter than the row in its
-                                        // middle or at its foot, by the heights
-                                        // of last frame (miniplayer's cover
-                                        // beside its taller song details).
-                                        let r = ui.scope(|ui| match item_part(child) {
-                                            Some(part) => draw_across(
-                                                ui, child, row_h, part, None, inherit, cx,
-                                            ),
-                                            None => {
-                                                let top = ui.cursor().min.y;
-                                                let shown = draw_given(
-                                                    ui,
-                                                    child,
-                                                    item_stretched(child),
-                                                    inherit,
-                                                    cx,
-                                                );
-                                                (shown, ui.min_rect().max.y - top)
-                                            }
-                                        });
-                                        SHRINK.with(|s| s.set(false));
-                                        let (shown, own_h) = r.inner;
-                                        drawn |= shown;
-                                        let n = natural_of(ui, child.id).unwrap_or(own_h);
-                                        natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
-                                        let used = r.response.rect.width();
-                                        let last: Option<f32> =
-                                            ui.data(|d| d.get_temp(width_id(child)));
-                                        if last.is_none_or(|l| (l - used).abs() > 0.5) {
-                                            ui.data_mut(|d| d.insert_temp(width_id(child), used));
-                                            plugin_dom::request_frame(ui.ctx());
-                                        }
                                     }
-                                }
-                            } else if row && wraps(style) {
-                                drawn |= draw_wrapped(ui, &flow, gap, font, inherit, cx);
-                            } else {
-                                // A row of a set height that centres its items
-                                // (a backdrop holding a dialog) puts each box in
-                                // the middle by the height it had last frame,
-                                // and so does a flex row that centres or ends
-                                // them, whatever its height.
-                                let cross = !stretch_items
-                                    && row
-                                    && center
-                                    && height.or(min_height).is_some();
-                                // A column of a definite height shares what its
-                                // other items, as tall as last frame, leave among
-                                // those that grow (DownloadManager's app list,
-                                // `flex: 1`, puts its footer at the menu's foot).
-                                let height_id = |c: &VNode| egui::Id::new(("luna-flex-h", c.id));
-                                let column_free =
-                                    (!row && total > 0.0).then_some(height).flatten().map(|h| {
-                                        let others: f32 = flow
-                                            .iter()
-                                            .zip(&grows)
-                                            .filter(|(_, g)| **g <= 0.0)
-                                            .map(|(c, _)| {
-                                                ui.data(|d| d.get_temp::<f32>(height_id(c)))
-                                                    .unwrap_or(0.0)
-                                            })
-                                            .sum();
-                                        let gaps = gap * flow.len().saturating_sub(1) as f32;
-                                        (h - others - gaps).max(0.0)
-                                    });
-                                for (child, g) in flow.iter().zip(&grows) {
-                                    if let Some(align) = text_place
-                                        && child.tag == "#text"
-                                    {
-                                        if let Some(text) =
-                                            child.text.as_deref().filter(|t| !t.trim().is_empty())
+                                } else if row && total > 0.0 {
+                                    // Some items grow (AltPlay's `flex: 1` spacer
+                                    // between its status and its buttons): they
+                                    // share what the others, as wide as last frame,
+                                    // leave, so the ones after them stay inside.
+                                    let width_id = |c: &VNode| egui::Id::new(("luna-flex-w", c.id));
+                                    let others: f32 = flow
+                                        .iter()
+                                        .zip(&grows)
+                                        .filter(|(_, g)| **g <= 0.0)
+                                        .map(|(c, _)| {
+                                            ui.data(|d| d.get_temp::<f32>(width_id(c)))
+                                                .unwrap_or(0.0)
+                                        })
+                                        .sum();
+                                    let gaps = gap * flow.len().saturating_sub(1) as f32;
+                                    let free = (ui.available_width() - others - gaps).max(0.0);
+                                    for (child, g) in flow.iter().zip(&grows) {
+                                        if *g > 0.0
+                                            && let Some(part) = item_part(child)
                                         {
-                                            add_aligned(
-                                                ui,
-                                                rich(ui.ctx(), text, inherit, &child.style),
-                                                inherit,
-                                                align,
-                                            );
-                                            drawn = true;
-                                        }
-                                        continue;
-                                    }
-                                    if let Some(part) = item_part(child)
-                                        && child.tag != "#text"
-                                    {
-                                        let (shown, _) =
-                                            draw_across(ui, child, row_h, part, None, inherit, cx);
-                                        drawn |= shown;
-                                        continue;
-                                    }
-                                    if cross && child.tag != "#text" && self_part(child).is_none() {
-                                        let full = ui.available_height();
-                                        let hid = egui::Id::new(("luna-cross", child.id));
-                                        let last: Option<f32> = ui.data(|d| d.get_temp(hid));
-                                        let skip = ((full - last.unwrap_or(full)) / 2.0).max(0.0);
-                                        let r = ui.allocate_ui_with_layout(
-                                            vec2(ui.available_width(), full),
-                                            Layout::top_down(Align::Min),
-                                            |ui| {
-                                                ui.add_space(skip);
-                                                let top = ui.cursor().min.y;
-                                                let shown = draw(ui, child, inherit, cx);
-                                                (shown, ui.min_rect().max.y - top)
-                                            },
-                                        );
-                                        let (shown, used) = r.inner;
-                                        drawn |= shown;
-                                        if last.is_none_or(|l| (l - used).abs() > 0.5) {
-                                            ui.data_mut(|d| d.insert_temp(hid, used));
-                                            plugin_dom::request_frame(ui.ctx());
-                                        }
-                                        continue;
-                                    }
-                                    // A centring column's items, and in a page
-                                    // a flex row's, are as wide as what they
-                                    // hold; a flex column's item may say where
-                                    // it stands itself (`align-self`).
-                                    let own = (!row && display.contains("flex"))
-                                        .then(|| self_part(child))
-                                        .flatten();
-                                    let (fit, stretch) = match own {
-                                        Some(Some(_)) => (true, false),
-                                        Some(None) => (false, true),
-                                        None => (
-                                            cross_center || column_end,
-                                            !cross_center && !column_end,
-                                        ),
-                                    };
-                                    SHRINK.with(|s| {
-                                        s.set(
-                                            (!row && fit)
-                                                || (row
-                                                    && plugin_dom::drawing_page()
-                                                    && display.contains("flex")),
-                                        )
-                                    });
-                                    FIT_ITEM
-                                        .with(|s| s.set(!row && fit && display.contains("flex")));
-                                    IN_COLUMN.with(|s| s.set(!row && stretch));
-                                    FLEX_COLUMN.with(|s| {
-                                        s.set(!row && stretch && display.contains("flex"))
-                                    });
-                                    let top = ui.cursor().min.y;
-                                    let item = |ui: &mut egui::Ui| -> bool {
-                                        match column_free {
-                                            Some(free) if *g > 0.0 => {
-                                                let share = free * g / total;
-                                                draw_given(ui, child, Some(share), inherit, cx)
-                                            }
-                                            Some(_) => {
-                                                let r = ui.scope(|ui| draw(ui, child, inherit, cx));
-                                                let used = r.response.rect.height();
-                                                let last: Option<f32> =
-                                                    ui.data(|d| d.get_temp(height_id(child)));
-                                                if last.is_none_or(|l| (l - used).abs() > 0.5) {
-                                                    ui.data_mut(|d| {
-                                                        d.insert_temp(height_id(child), used)
-                                                    });
-                                                    plugin_dom::request_frame(ui.ctx());
-                                                }
-                                                r.inner
-                                            }
-                                            None => draw_given(
+                                            let w = free * g / total;
+                                            let (shown, took) = draw_across(
                                                 ui,
                                                 child,
-                                                item_stretched(child),
+                                                row_h,
+                                                part,
+                                                Some(w),
                                                 inherit,
                                                 cx,
-                                            ),
-                                        }
-                                    };
-                                    // An item that stands elsewhere across the
-                                    // column than its siblings is laid out in a
-                                    // run of its own, placed so.
-                                    drawn |= match own {
-                                        Some(part) => {
-                                            let align = match part {
-                                                Some(p) if p >= 0.75 => Align::Max,
-                                                Some(p) if p >= 0.25 => Align::Center,
-                                                _ => Align::Min,
-                                            };
-                                            ui.allocate_ui_with_layout(
-                                                vec2(ui.available_width(), 0.0),
-                                                Layout::top_down(align),
-                                                item,
-                                            )
-                                            .inner
-                                        }
-                                        None => item(ui),
-                                    };
-                                    if let Some(n) = natural_of(ui, child.id) {
-                                        if row {
+                                            );
+                                            drawn |= shown;
+                                            let n = natural_of(ui, child.id).unwrap_or(took);
+                                            natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
+                                        } else if *g > 0.0 {
+                                            let w = free * g / total;
+                                            let r = ui.allocate_ui_with_layout(
+                                                vec2(w, ui.available_height()),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_width(w);
+                                                    drawn |= draw_given(
+                                                        ui,
+                                                        child,
+                                                        item_stretched(child),
+                                                        inherit,
+                                                        cx,
+                                                    );
+                                                },
+                                            );
+                                            let n = natural_of(ui, child.id)
+                                                .unwrap_or_else(|| r.response.rect.height());
                                             natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
                                         } else {
-                                            natural_more +=
-                                                n - (ui.min_rect().max.y - top).max(0.0);
+                                            // In a page an item that does not grow
+                                            // is as wide as what it holds.
+                                            SHRINK.with(|s| s.set(plugin_dom::drawing_page()));
+                                            // A row that centres or ends its items
+                                            // puts one shorter than the row in its
+                                            // middle or at its foot, by the heights
+                                            // of last frame (miniplayer's cover
+                                            // beside its taller song details).
+                                            let r = ui.scope(|ui| match item_part(child) {
+                                                Some(part) => draw_across(
+                                                    ui, child, row_h, part, None, inherit, cx,
+                                                ),
+                                                None => {
+                                                    let top = ui.cursor().min.y;
+                                                    let shown = draw_given(
+                                                        ui,
+                                                        child,
+                                                        item_stretched(child),
+                                                        inherit,
+                                                        cx,
+                                                    );
+                                                    (shown, ui.min_rect().max.y - top)
+                                                }
+                                            });
+                                            SHRINK.with(|s| s.set(false));
+                                            let (shown, own_h) = r.inner;
+                                            drawn |= shown;
+                                            let n = natural_of(ui, child.id).unwrap_or(own_h);
+                                            natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
+                                            let used = r.response.rect.width();
+                                            let last: Option<f32> =
+                                                ui.data(|d| d.get_temp(width_id(child)));
+                                            if last.is_none_or(|l| (l - used).abs() > 0.5) {
+                                                ui.data_mut(|d| {
+                                                    d.insert_temp(width_id(child), used)
+                                                });
+                                                plugin_dom::request_frame(ui.ctx());
+                                            }
                                         }
                                     }
-                                    SHRINK.with(|s| s.set(false));
-                                    FIT_ITEM.with(|s| s.set(false));
-                                    IN_COLUMN.with(|s| s.set(false));
-                                    FLEX_COLUMN.with(|s| s.set(false));
+                                } else if row && wraps(style) {
+                                    drawn |= draw_wrapped(ui, &flow, gap, font, inherit, cx);
+                                } else {
+                                    // A row of a set height that centres its items
+                                    // (a backdrop holding a dialog) puts each box in
+                                    // the middle by the height it had last frame,
+                                    // and so does a flex row that centres or ends
+                                    // them, whatever its height.
+                                    let cross = !stretch_items
+                                        && row
+                                        && center
+                                        && height.or(min_height).is_some();
+                                    // A column of a definite height shares what its
+                                    // other items, as tall as last frame, leave among
+                                    // those that grow (DownloadManager's app list,
+                                    // `flex: 1`, puts its footer at the menu's foot).
+                                    let height_id =
+                                        |c: &VNode| egui::Id::new(("luna-flex-h", c.id));
+                                    let column_free = (!row && total > 0.0)
+                                        .then_some(height)
+                                        .flatten()
+                                        .map(|h| {
+                                            let others: f32 = flow
+                                                .iter()
+                                                .zip(&grows)
+                                                .filter(|(_, g)| **g <= 0.0)
+                                                .map(|(c, _)| {
+                                                    ui.data(|d| d.get_temp::<f32>(height_id(c)))
+                                                        .unwrap_or(0.0)
+                                                })
+                                                .sum();
+                                            let gaps = gap * flow.len().saturating_sub(1) as f32;
+                                            (h - others - gaps).max(0.0)
+                                        });
+                                    for (child, g) in flow.iter().zip(&grows) {
+                                        if let Some(align) = text_place
+                                            && child.tag == "#text"
+                                        {
+                                            if let Some(text) = child
+                                                .text
+                                                .as_deref()
+                                                .filter(|t| !t.trim().is_empty())
+                                            {
+                                                add_aligned(
+                                                    ui,
+                                                    rich(ui.ctx(), text, inherit, &child.style),
+                                                    inherit,
+                                                    align,
+                                                );
+                                                drawn = true;
+                                            }
+                                            continue;
+                                        }
+                                        if let Some(part) = item_part(child)
+                                            && child.tag != "#text"
+                                        {
+                                            let (shown, _) = draw_across(
+                                                ui, child, row_h, part, None, inherit, cx,
+                                            );
+                                            drawn |= shown;
+                                            continue;
+                                        }
+                                        if cross
+                                            && child.tag != "#text"
+                                            && self_part(child).is_none()
+                                        {
+                                            let full = ui.available_height();
+                                            let hid = egui::Id::new(("luna-cross", child.id));
+                                            let last: Option<f32> = ui.data(|d| d.get_temp(hid));
+                                            let skip =
+                                                ((full - last.unwrap_or(full)) / 2.0).max(0.0);
+                                            let r = ui.allocate_ui_with_layout(
+                                                vec2(ui.available_width(), full),
+                                                Layout::top_down(Align::Min),
+                                                |ui| {
+                                                    ui.add_space(skip);
+                                                    let top = ui.cursor().min.y;
+                                                    let shown = draw(ui, child, inherit, cx);
+                                                    (shown, ui.min_rect().max.y - top)
+                                                },
+                                            );
+                                            let (shown, used) = r.inner;
+                                            drawn |= shown;
+                                            if last.is_none_or(|l| (l - used).abs() > 0.5) {
+                                                ui.data_mut(|d| d.insert_temp(hid, used));
+                                                plugin_dom::request_frame(ui.ctx());
+                                            }
+                                            continue;
+                                        }
+                                        // A centring column's items, and in a page
+                                        // a flex row's, are as wide as what they
+                                        // hold; a flex column's item may say where
+                                        // it stands itself (`align-self`).
+                                        let own = (!row && display.contains("flex"))
+                                            .then(|| self_part(child))
+                                            .flatten();
+                                        let (fit, stretch) = match own {
+                                            Some(Some(_)) => (true, false),
+                                            Some(None) => (false, true),
+                                            None => (
+                                                cross_center || column_end,
+                                                !cross_center && !column_end,
+                                            ),
+                                        };
+                                        SHRINK.with(|s| {
+                                            s.set(
+                                                (!row && fit)
+                                                    || (row
+                                                        && plugin_dom::drawing_page()
+                                                        && display.contains("flex")),
+                                            )
+                                        });
+                                        FIT_ITEM.with(|s| {
+                                            s.set(!row && fit && display.contains("flex"))
+                                        });
+                                        IN_COLUMN.with(|s| s.set(!row && stretch));
+                                        FLEX_COLUMN.with(|s| {
+                                            s.set(!row && stretch && display.contains("flex"))
+                                        });
+                                        let top = ui.cursor().min.y;
+                                        let item = |ui: &mut egui::Ui| -> bool {
+                                            match column_free {
+                                                Some(free) if *g > 0.0 => {
+                                                    let share = free * g / total;
+                                                    draw_given(ui, child, Some(share), inherit, cx)
+                                                }
+                                                Some(_) => {
+                                                    let r =
+                                                        ui.scope(|ui| draw(ui, child, inherit, cx));
+                                                    let used = r.response.rect.height();
+                                                    let last: Option<f32> =
+                                                        ui.data(|d| d.get_temp(height_id(child)));
+                                                    if last.is_none_or(|l| (l - used).abs() > 0.5) {
+                                                        ui.data_mut(|d| {
+                                                            d.insert_temp(height_id(child), used)
+                                                        });
+                                                        plugin_dom::request_frame(ui.ctx());
+                                                    }
+                                                    r.inner
+                                                }
+                                                None => draw_given(
+                                                    ui,
+                                                    child,
+                                                    item_stretched(child),
+                                                    inherit,
+                                                    cx,
+                                                ),
+                                            }
+                                        };
+                                        // An item that stands elsewhere across the
+                                        // column than its siblings is laid out in a
+                                        // run of its own, placed so.
+                                        drawn |= match own {
+                                            Some(part) => {
+                                                let align = match part {
+                                                    Some(p) if p >= 0.75 => Align::Max,
+                                                    Some(p) if p >= 0.25 => Align::Center,
+                                                    _ => Align::Min,
+                                                };
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(ui.available_width(), 0.0),
+                                                    Layout::top_down(align),
+                                                    item,
+                                                )
+                                                .inner
+                                            }
+                                            None => item(ui),
+                                        };
+                                        if let Some(n) = natural_of(ui, child.id) {
+                                            if row {
+                                                natural_row =
+                                                    Some(natural_row.map_or(n, |r| r.max(n)));
+                                            } else {
+                                                natural_more +=
+                                                    n - (ui.min_rect().max.y - top).max(0.0);
+                                            }
+                                        }
+                                        SHRINK.with(|s| s.set(false));
+                                        FIT_ITEM.with(|s| s.set(false));
+                                        IN_COLUMN.with(|s| s.set(false));
+                                        FLEX_COLUMN.with(|s| s.set(false));
+                                    }
                                 }
                             }
-                        }
-                        let took = (ui.min_rect().max.y - begin.y).max(0.0);
-                        content_natural = Some(if row {
-                            natural_row.unwrap_or(took)
-                        } else {
-                            (took + natural_more).max(0.0)
-                        });
-                        if shrink {
-                            let used = ui.min_rect().width();
-                            if wrapped.is_none_or(|w| (w - used).abs() > 0.5) {
-                                ui.data_mut(|d| d.insert_temp(shrink_id, used));
-                                plugin_dom::request_frame(ui.ctx());
-                            }
-                        }
-                        if free_height {
-                            let h = shared_tallest.unwrap_or_else(|| ui.min_rect().height());
-                            if held.is_none_or(|l| (l - h).abs() > 0.5) {
-                                ui.data_mut(|d| d.insert_temp(row_height_id, h));
-                                plugin_dom::request_frame(ui.ctx());
-                            }
-                        }
-                        if !justify.is_empty() {
-                            let used = ui.min_rect().max - begin;
-                            // The items' own room, without what was shared
-                            // out between them.
-                            let shared = between * items.saturating_sub(1) as f32;
-                            let used = if row {
-                                vec2(used.x - shared, used.y)
+                            let took = (ui.min_rect().max.y - begin.y).max(0.0);
+                            content_natural = Some(if row {
+                                natural_row.unwrap_or(took)
                             } else {
-                                vec2(used.x, used.y - shared)
-                            };
-                            let used = vec2(used.x.max(0.0), used.y.max(0.0));
-                            if last.is_none_or(|l| (l - used).length() > 0.5) {
-                                ui.data_mut(|d| d.insert_temp(content_id, used));
-                                plugin_dom::request_frame(ui.ctx());
+                                (took + natural_more).max(0.0)
+                            });
+                            if shrink {
+                                let used = ui.min_rect().width();
+                                if wrapped.is_none_or(|w| (w - used).abs() > 0.5) {
+                                    ui.data_mut(|d| d.insert_temp(shrink_id, used));
+                                    plugin_dom::request_frame(ui.ctx());
+                                }
                             }
-                        }
-                    });
-                    if scroll_pad[1] > 0.0 {
-                        ui.allocate_exact_size(vec2(0.0, scroll_pad[1]), Sense::hover());
+                            if free_height {
+                                let h = shared_tallest.unwrap_or_else(|| ui.min_rect().height());
+                                if held.is_none_or(|l| (l - h).abs() > 0.5) {
+                                    ui.data_mut(|d| d.insert_temp(row_height_id, h));
+                                    plugin_dom::request_frame(ui.ctx());
+                                }
+                            }
+                            if !justify.is_empty() {
+                                let used = ui.min_rect().max - begin;
+                                // The items' own room, without what was shared
+                                // out between them.
+                                let shared = between * items.saturating_sub(1) as f32;
+                                let used = if row {
+                                    vec2(used.x - shared, used.y)
+                                } else {
+                                    vec2(used.x, used.y - shared)
+                                };
+                                let used = vec2(used.x.max(0.0), used.y.max(0.0));
+                                if last.is_none_or(|l| (l - used).length() > 0.5) {
+                                    ui.data_mut(|d| d.insert_temp(content_id, used));
+                                    plugin_dom::request_frame(ui.ctx());
+                                }
+                            }
+                        })
+                    };
+                    let out = if scroll_pad_x > 0.0 {
+                        let origin = ui.cursor().min;
+                        let padded_max = Rect::from_min_size(
+                            egui::pos2(origin.x + scroll_pad[3], origin.y),
+                            vec2(inner_room.x, ui.available_height()),
+                        );
+                        let mut child = ui.new_child(
+                            UiBuilder::new()
+                                .max_rect(padded_max)
+                                .layout(Layout::top_down(Align::Min)),
+                        );
+                        let out = draw_body(&mut child);
+                        let used_h = (child.min_rect().max.y - origin.y).max(0.0);
+                        let used_w = (child.min_rect().width() + scroll_pad_x).min(scroll_avail_w);
+                        ui.allocate_space(vec2(used_w, used_h));
+                        out
+                    } else {
+                        draw_body(ui)
+                    };
+                    if scroll_pad[2] > 0.0 {
+                        ui.allocate_space(vec2(0.0, scroll_pad[2]));
                     }
                     out
                 });
             })
             .response;
         let r_box = shown.rect - margin.map_or(Margin::ZERO, margin_of);
-        // Resolve percentage `border-radius` against the actual laid-out
-        // border box so `inset: 0` / content-sized elements get accurate
-        // corners for shadows, fills, gradients, and filters.
-        let eff_radius = style
-            .border_radius
-            .as_deref()
-            .and_then(|v| radius_share(v, r_box.width(), r_box.height()))
-            .unwrap_or(radius);
-        let eff_corners = CornerRadius::same(eff_radius.round().clamp(0.0, 255.0) as u8);
+        // Resolve percentage and per-corner `border-radius` against the actual
+        // laid-out border box so `inset: 0`, flex-grown, and content-sized
+        // elements get accurate corners for shadows, backdrops, fills,
+        // gradients, and filters.
+        let eff_radii = radius_resolved.as_deref().map_or(init_radii, |v| {
+            parse_corners_f32(v, r_box.width(), r_box.height(), font, cx.viewport)
+        });
+        let eff_corners = corners_u8(eff_radii);
         if let (Some(idx), Some(shadow)) = (shadow_slot, shadow) {
             ui.painter().set(
                 idx,
-                plugin_dom::outer_shadow_shape_f32(r_box, [eff_radius; 4], shadow),
+                plugin_dom::outer_shadow_shape_f32(r_box, eff_radii, shadow),
             );
+        }
+        if let (Some(idx), Some(backdrop)) = (backdrop_slot, &backdrop)
+            && let Some(shape) = super::backdrop::shape(r_box, eff_corners, backdrop, ui.opacity())
+        {
+            ui.painter().set(idx, shape);
         }
         if let Some(idx) = hand {
             let r = r_box;
@@ -7529,15 +8092,14 @@ fn draw_box(
                 dash,
             });
             // `border-radius: 50%` rounds the whole box, border included.
-            let half = style
-                .border_radius
+            let half = radius_resolved
                 .as_deref()
                 .and_then(|v| v.trim().strip_suffix('%')?.trim().parse::<f32>().ok())
                 .is_some_and(|p| p >= 50.0);
-            let hand_radius = if half {
-                r.width().max(r.height())
+            let hand_radii = if half {
+                [r.width().max(r.height()); 4]
             } else {
-                eff_radius
+                eff_radii
             };
             let hand_fill = if has_radial_mask || blurred_bg {
                 None
@@ -7546,18 +8108,18 @@ fn draw_box(
             };
             if let Some(edge) = hand_edge {
                 ui.painter()
-                    .set(idx, box_shape(r, hand_radius, hand_fill, None, rot));
+                    .set(idx, box_shape(r, hand_radii, hand_fill, None, rot));
                 ui.painter()
-                    .set(edge, box_shape(r, hand_radius, None, edges, rot));
+                    .set(edge, box_shape(r, hand_radii, None, edges, rot));
             } else {
                 ui.painter()
-                    .set(idx, box_shape(r, hand_radius, hand_fill, edges, rot));
+                    .set(idx, box_shape(r, hand_radii, hand_fill, edges, rot));
             }
         }
         if let Some(idx) = bg {
             let r = r_box;
             if has_url {
-                paint_background(ui, idx, r, style, rot, cx);
+                paint_background(ui, idx, r, style, rot, eff_corners, cx);
             } else {
                 let radial_mask = mask_resolved
                     .as_deref()
@@ -7670,7 +8232,11 @@ fn draw_box(
         }
         // `filter: brightness(<1)`: the box and what it holds, dimmed (as
         // black over opaque pixels is).
-        if let Some(b) = style.filter.as_deref().and_then(brightness)
+        if let Some(b) = style
+            .filter
+            .as_deref()
+            .map(|f| css::resolve_vars_cow(f, cx.vars))
+            .and_then(|f| brightness(&f))
             && b < 1.0
         {
             ui.painter().rect_filled(
@@ -8178,7 +8744,10 @@ fn leaf(
             };
             let image = match source {
                 ImageSource::Uri(uri) => egui::Image::new(uri),
-                ImageSource::Bytes(uri, bytes) => egui::Image::from_bytes(uri, bytes),
+                ImageSource::Bytes(uri, bytes) => {
+                    track_dynamic_image(ui.ctx(), &uri);
+                    egui::Image::from_bytes(uri, bytes)
+                }
             };
             let pixelated = node
                 .style
@@ -8193,7 +8762,7 @@ fn leaf(
                 image = image.rotate(rot, Vec2::splat(0.5));
             }
             if let Some(r) = image_radius(&node.style, size, inherit.size, cx) {
-                image = image.corner_radius(CornerRadius::same(r));
+                image = image.corner_radius(r);
             }
             ui.add(image);
             (true, None)
@@ -8228,13 +8797,14 @@ fn tidal_styled(node: &VNode) -> bool {
 /// (Chromium's control font: Arial on Windows, else the system's face).
 pub const BUTTON_FONT: &str = "Arial, system-ui";
 
-/// An image's rounded corners: its `border-radius` (a length, or a share
-/// of its shorter side: `50%` is a circle; qr-share's 12 px card).
-fn image_radius(style: &Style, size: Vec2, font: f32, cx: &Cx) -> Option<u8> {
-    let value = style.border_radius.as_deref()?;
-    let r = radius_share(value, size.x, size.y)
-        .or_else(|| cx.len(&style.border_radius, font, size.min_elem()))?;
-    (r > 0.0).then(|| r.min(size.min_elem() / 2.0).min(255.0).round() as u8)
+/// An image's rounded corners: its `border-radius` (1 to 4 corners, lengths,
+/// percentages, or CSS `var(...)`).
+fn image_radius(style: &Style, size: Vec2, font: f32, cx: &Cx) -> Option<CornerRadius> {
+    let raw = style.border_radius.as_deref()?;
+    let resolved = css::resolve_vars_cow(raw, cx.vars);
+    let radii = parse_corners_f32(&resolved, size.x, size.y, font, cx.viewport);
+    let cr = corners_u8(radii);
+    (cr != CornerRadius::ZERO).then_some(cr)
 }
 
 enum ImageSource {
@@ -8480,7 +9050,7 @@ fn source_of(markup: &str, color: Color32) -> Option<ImageSource> {
         } else {
             format!("rgba({r},{g},{b},{:.3})", f32::from(a) / 255.0)
         };
-        let svg = markup.replace("currentColor", &current);
+        let svg = replace_ascii_icase(markup, "currentcolor", &current);
         // `fill="var(--star-off, ...)"` (star-ratings): the SVG renderer
         // knows no CSS variables.
         let svg = if svg.contains("var(") {
@@ -8527,6 +9097,18 @@ fn source_of(markup: &str, color: Color32) -> Option<ImageSource> {
         return Some(ImageSource::Uri(markup.to_string()));
     }
     None
+}
+
+fn replace_ascii_icase(haystack: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(haystack.len());
+    let mut rest = haystack;
+    while let Some(pos) = css::find_ignore_ascii_case(rest, needle) {
+        out.push_str(&rest[..pos]);
+        out.push_str(replacement);
+        rest = &rest[pos + needle.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// SVG markup without references the renderer would load from disk or the
@@ -8973,18 +9555,32 @@ fn input(
             // A checkbox is a square with slightly rounded corners, a radio
             // button a circle.
             let corner = CornerRadius::same(if kind == "radio" { 255 } else { 2 });
+            let light_bg = luminance(inherit.back) > 0.4;
             let response = ui
                 .scope(|ui| {
                     let w = &mut ui.visuals_mut().widgets;
-                    for (s, border) in [
-                        (&mut w.inactive, 0x85),
-                        (&mut w.hovered, 0xac),
-                        (&mut w.active, 0xc4),
-                    ] {
-                        s.bg_fill = Color32::from_rgb(0x3b, 0x3b, 0x3b);
-                        s.bg_stroke = Stroke::new(1.0, Color32::from_gray(border));
-                        s.fg_stroke.color = Color32::WHITE;
-                        s.corner_radius = corner;
+                    if light_bg {
+                        for (s, fill, border) in [
+                            (&mut w.inactive, 0xf2, 0x76),
+                            (&mut w.hovered, 0xe5, 0x4f),
+                            (&mut w.active, 0xd4, 0x33),
+                        ] {
+                            s.bg_fill = Color32::from_gray(fill);
+                            s.bg_stroke = Stroke::new(1.0, Color32::from_gray(border));
+                            s.fg_stroke.color = Color32::from_rgb(0x18, 0x18, 0x1b);
+                            s.corner_radius = corner;
+                        }
+                    } else {
+                        for (s, border) in [
+                            (&mut w.inactive, 0x85),
+                            (&mut w.hovered, 0xac),
+                            (&mut w.active, 0xc4),
+                        ] {
+                            s.bg_fill = Color32::from_rgb(0x3b, 0x3b, 0x3b);
+                            s.bg_stroke = Stroke::new(1.0, Color32::from_gray(border));
+                            s.fg_stroke.color = Color32::WHITE;
+                            s.corner_radius = corner;
+                        }
                     }
                     if kind == "radio" {
                         ui.add_enabled(!disabled, egui::RadioButton::new(checked, label))
@@ -9074,11 +9670,13 @@ fn styled_range(
         }
     }
     let corners = |s: &Style, w: f32, h: f32| {
-        CornerRadius::same(
-            cx.len(&s.border_radius, font, w.min(h))
-                .unwrap_or(0.0)
-                .clamp(0.0, 255.0) as u8,
-        )
+        s.border_radius
+            .as_deref()
+            .map(|r| {
+                let resolved = css::resolve_vars_cow(r, cx.vars);
+                corners_u8(parse_corners_f32(&resolved, w, h, font, cx.viewport))
+            })
+            .unwrap_or(CornerRadius::ZERO)
     };
     let painter = ui.painter();
     let fill = |s: &Style| -> (Option<super::theme_gradient::Angled>, Option<Color32>) {
@@ -9137,7 +9735,12 @@ fn styled_range(
             }
         }
         None => {
-            painter.circle_filled(thumb_rect.center(), thumb_w / 2.0, Color32::WHITE);
+            let thumb_color = if luminance(back) > 0.4 {
+                Color32::from_rgb(0x28, 0x28, 0x28)
+            } else {
+                Color32::WHITE
+            };
+            painter.circle_filled(thumb_rect.center(), thumb_w / 2.0, thumb_color);
         }
     }
     response
@@ -9916,8 +10519,18 @@ mod tests {
 
     #[test]
     fn a_percent_radius_is_a_share_of_the_shorter_side() {
-        assert_eq!(radius_share("50%", 44.0, 40.0), Some(20.0));
-        assert_eq!(radius_share("8px", 44.0, 40.0), None);
+        assert_eq!(
+            parse_corners_f32("50%", 44.0, 40.0, 14.0, [1400.0, 900.0]),
+            [20.0; 4]
+        );
+        assert_eq!(
+            parse_corners_f32("8px", 44.0, 40.0, 14.0, [1400.0, 900.0]),
+            [8.0; 4]
+        );
+        assert_eq!(
+            parse_corners_f32("12px 12px 0 0", 100.0, 40.0, 14.0, [1400.0, 900.0]),
+            [12.0, 12.0, 0.0, 0.0]
+        );
     }
 
     #[test]
@@ -11874,10 +12487,31 @@ mod tests {
             };
             image_radius(&style, size, 14.0, &cx)
         };
-        assert_eq!(radius(Some("12px"), vec2(600.0, 600.0)), Some(12));
-        assert_eq!(radius(Some("50%"), vec2(40.0, 40.0)), Some(20));
-        assert_eq!(radius(Some("1em"), vec2(100.0, 100.0)), Some(14));
-        assert_eq!(radius(Some("80px"), vec2(60.0, 100.0)), Some(30));
+        assert_eq!(
+            radius(Some("12px"), vec2(600.0, 600.0)),
+            Some(CornerRadius::same(12))
+        );
+        assert_eq!(
+            radius(Some("50%"), vec2(40.0, 40.0)),
+            Some(CornerRadius::same(20))
+        );
+        assert_eq!(
+            radius(Some("1em"), vec2(100.0, 100.0)),
+            Some(CornerRadius::same(14))
+        );
+        assert_eq!(
+            radius(Some("80px"), vec2(60.0, 100.0)),
+            Some(CornerRadius::same(30))
+        );
+        assert_eq!(
+            radius(Some("12px 12px 0 0"), vec2(100.0, 40.0)),
+            Some(CornerRadius {
+                nw: 12,
+                ne: 12,
+                se: 0,
+                sw: 0,
+            })
+        );
         assert_eq!(radius(Some("0"), vec2(60.0, 100.0)), None);
         assert_eq!(radius(None, vec2(60.0, 100.0)), None);
     }
@@ -17173,6 +17807,552 @@ unloads.add(() => {
             updated_value.as_deref(),
             Some("b"),
             "overlay select node value must update to b"
+        );
+    }
+
+    #[test]
+    fn draw_box_paints_backdrop_filter_and_skips_transparent_page_root() {
+        let _guard = crate::ui::backdrop::force(true);
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [800.0, 600.0],
+            keyframes: &keyframes,
+        };
+        let glass_node = VNode {
+            id: 7001,
+            tag: "div".into(),
+            style: Style {
+                width: Some("120px".into()),
+                height: Some("40px".into()),
+                border_radius: Some("10px".into()),
+                backdrop_filter: Some("blur(12px)".into()),
+                background_color: Some("rgba(20, 20, 20, 0.5)".into()),
+                ..Style::default()
+            },
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            draw(ui, &glass_node, Inherit::root(ui), &cx);
+        });
+        out.textures_delta.clear();
+        let callbacks = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Callback(_)))
+            .count();
+        assert_eq!(
+            callbacks, 1,
+            "draw_box in normal slot must emit backdrop callback"
+        );
+
+        // Transparent BrowserWindow root with no painted canvas skips backdrop gracefully.
+        let scope = plugin_dom::PageScope::default();
+        let mut transparent_callbacks = 0;
+        let ((), _) = plugin_dom::with_page(scope, || {
+            let mut page_out = ctx.run_ui(Default::default(), |ui| {
+                page(
+                    ui,
+                    &glass_node,
+                    &Style::default(),
+                    Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)),
+                );
+            });
+            page_out.textures_delta.clear();
+            transparent_callbacks = page_out
+                .shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Callback(_)))
+                .count();
+        });
+        assert_eq!(
+            transparent_callbacks, 0,
+            "transparent page root with no scene behind it must skip backdrop callback"
+        );
+
+        // BrowserWindow with a CSS gradient canvas paints the gradient AND allows backdrop.
+        let scope = plugin_dom::PageScope::default();
+        let mut gradient_meshes = 0;
+        let mut gradient_callbacks = 0;
+        let ((), _) = plugin_dom::with_page(scope, || {
+            let canvas = Style {
+                background_image: Some("linear-gradient(135deg, #112233, #445566)".into()),
+                ..Style::default()
+            };
+            let mut page_out = ctx.run_ui(Default::default(), |ui| {
+                page(
+                    ui,
+                    &glass_node,
+                    &canvas,
+                    Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)),
+                );
+            });
+            page_out.textures_delta.clear();
+            gradient_meshes = page_out
+                .shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+                .count();
+            gradient_callbacks = page_out
+                .shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Callback(_)))
+                .count();
+        });
+        assert!(
+            gradient_meshes >= 1,
+            "page() must paint stripped html/body CSS gradients"
+        );
+        assert_eq!(
+            gradient_callbacks, 1,
+            "child over painted gradient canvas must emit backdrop callback"
+        );
+    }
+
+    #[test]
+    fn scroll_container_clips_rounded_and_insets_horizontal_padding_inside_scrollport() {
+        assert!(clips_overflow(&Style {
+            overflow: Some("auto".into()),
+            ..Style::default()
+        }));
+        assert!(clips_overflow(&Style {
+            overflow_y: Some("scroll".into()),
+            ..Style::default()
+        }));
+
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [800.0, 600.0],
+            keyframes: &keyframes,
+        };
+        let scroller = VNode {
+            id: 7002,
+            tag: "div".into(),
+            style: Style {
+                width: Some("240px".into()),
+                height: Some("120px".into()),
+                padding: Some("12px 20px 12px 16px".into()),
+                overflow_y: Some("auto".into()),
+                background_color: Some("#18181b".into()),
+                ..Style::default()
+            },
+            children: vec![VNode {
+                id: 7003,
+                tag: "div".into(),
+                style: Style {
+                    width: Some("80px".into()),
+                    height: Some("24px".into()),
+                    background_color: Some("#ff0000".into()),
+                    ..Style::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            draw(ui, &scroller, Inherit::root(ui), &cx);
+        });
+        out.textures_delta.clear();
+        let mut bg_rect = None;
+        let mut child_rect = None;
+        fn walk(s: &egui::Shape, bg: &mut Option<Rect>, ch: &mut Option<Rect>) {
+            match s {
+                egui::Shape::Rect(r) if r.fill == Color32::from_rgb(0x18, 0x18, 0x1b) => {
+                    *bg = Some(r.rect);
+                }
+                egui::Shape::Rect(r) if r.fill == Color32::from_rgb(0xff, 0x00, 0x00) => {
+                    *ch = Some(r.rect);
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, bg, ch)),
+                _ => {}
+            }
+        }
+        for s in &out.shapes {
+            walk(&s.shape, &mut bg_rect, &mut child_rect);
+        }
+        let bg_r = bg_rect.expect("scroll container rect");
+        let ch_r = child_rect.expect("child rect inside scroll container");
+        assert!(
+            (bg_r.width() - 240.0).abs() < 2.0,
+            "border-box width should stay 240px, got {bg_r:?}"
+        );
+        assert!(
+            (ch_r.min.x - (bg_r.min.x + 16.0)).abs() < 2.0,
+            "left padding 16px must offset child inside scrollport: bg={bg_r:?} child={ch_r:?}"
+        );
+        assert!(
+            (ch_r.min.y - (bg_r.min.y + 12.0)).abs() < 2.0,
+            "top padding 12px must offset child inside scrollport: bg={bg_r:?} child={ch_r:?}"
+        );
+    }
+
+    #[test]
+    fn css_helpers_vars_repeating_gradients_currentcolor_parens_order_and_floating_z() {
+        // Repeating and -webkit- gradients in colors_in / first_color_in / box_gradients.
+        for g in [
+            "repeating-linear-gradient(45deg, #ff0000 0px, #00ff00 10px)",
+            "repeating-radial-gradient(circle, #ff0000, #0000ff)",
+            "repeating-conic-gradient(#ff0000 0deg, #0000ff 90deg)",
+            "-webkit-linear-gradient(left, #ff0000, #0000ff)",
+        ] {
+            assert_eq!(
+                css::first_color_in(g),
+                Some(Color32::from_rgb(255, 0, 0)),
+                "{g}"
+            );
+            assert_eq!(css::colors_in(g).len(), 2, "{g}");
+            assert!(box_gradients(g).is_some(), "box_gradients failed for {g}");
+        }
+
+        // Case-insensitive currentcolor SVG replacement.
+        let Some(ImageSource::Bytes(_, bytes)) = source_of(
+            r#"<svg><path fill="currentcolor" stroke="CURRENTCOLOR"/></svg>"#,
+            Color32::from_rgb(0x12, 0x34, 0x56),
+        ) else {
+            panic!("expected SVG bytes");
+        };
+        let svg_txt = String::from_utf8(bytes).unwrap();
+        assert!(
+            svg_txt.contains(r##"fill="#123456""##) && svg_txt.contains(r##"stroke="#123456""##),
+            "case-insensitive currentcolor must replace cleanly: {svg_txt}"
+        );
+
+        // Balanced matching_paren in Xf::parse, blur_radius, brightness, background_url.
+        let xf = Xf::parse(
+            "translateX(calc(-50% + 10px)) translateY(calc(4px + 6px))",
+            14.0,
+        );
+        assert!(
+            (xf.fx - (-0.5)).abs() < 1e-4 && (xf.tx - 10.0).abs() < 1e-3,
+            "{xf:?}"
+        );
+        assert!((xf.ty - 10.0).abs() < 1e-3, "{xf:?}");
+        assert_eq!(blur_radius("blur(calc(4px * 2))"), Some("calc(4px * 2)"));
+        assert_eq!(brightness("BRIGHTNESS(50%)"), Some(0.5));
+        assert_eq!(
+            background_url(r#"URL("https://example.com/a(1).png")"#),
+            Some("https://example.com/a(1).png")
+        );
+        assert_eq!(parse_bg_repeat(Some("no-repeat")), (false, false));
+        assert_eq!(parse_bg_repeat(Some("repeat-x")), (true, false));
+        assert_eq!(parse_bg_repeat(Some("repeat-y")), (false, true));
+        assert_eq!(parse_bg_repeat(Some("repeat no-repeat")), (true, false));
+
+        // Stable floating overlay sorting by (z_index, original_index).
+        let mk = |id, z: &str| VNode {
+            id,
+            tag: "div".into(),
+            style: Style {
+                position: Some("fixed".into()),
+                z_index: Some(z.into()),
+                ..Style::default()
+            },
+            ..Default::default()
+        };
+        let list = [mk(1, "10"), mk(2, "2"), mk(3, "10"), mk(4, "0")];
+        let ordered: Vec<u64> = sorted_floating_nodes(list.iter())
+            .into_iter()
+            .map(|(_, n)| n.id)
+            .collect();
+        assert_eq!(ordered, vec![4, 2, 1, 3]);
+
+        // Flex `order` controls painted child order in draw_box.
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [800.0, 600.0],
+            keyframes: &keyframes,
+        };
+        let row = VNode {
+            id: 7010,
+            tag: "div".into(),
+            style: Style {
+                display: Some("flex".into()),
+                ..Style::default()
+            },
+            children: vec![
+                VNode {
+                    id: 7011,
+                    tag: "div".into(),
+                    style: Style {
+                        order: Some("2".into()),
+                        width: Some("30px".into()),
+                        height: Some("20px".into()),
+                        background_color: Some("#ff0000".into()),
+                        ..Style::default()
+                    },
+                    ..Default::default()
+                },
+                VNode {
+                    id: 7012,
+                    tag: "div".into(),
+                    style: Style {
+                        order: Some("-1".into()),
+                        width: Some("30px".into()),
+                        height: Some("20px".into()),
+                        background_color: Some("#00ff00".into()),
+                        ..Style::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            draw(ui, &row, Inherit::root(ui), &cx);
+        });
+        out.textures_delta.clear();
+        let mut red_x = None;
+        let mut green_x = None;
+        fn find_rg(s: &egui::Shape, r: &mut Option<f32>, g: &mut Option<f32>) {
+            match s {
+                egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(255, 0, 0) => {
+                    *r = Some(rect.rect.min.x);
+                }
+                egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(0, 255, 0) => {
+                    *g = Some(rect.rect.min.x);
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|x| find_rg(x, r, g)),
+                _ => {}
+            }
+        }
+        for s in &out.shapes {
+            find_rg(&s.shape, &mut red_x, &mut green_x);
+        }
+        assert!(
+            green_x.unwrap() < red_x.unwrap(),
+            "order:-1 green must lay out left of order:2 red: green={green_x:?} red={red_x:?}"
+        );
+
+        // Content-sized box with `border-radius: 50%` resolves against laid-out rect on Frame 1.
+        let mut vars_r = BTreeMap::new();
+        vars_r.insert("--pill-r".into(), "50%".into());
+        let cx_r = Cx {
+            vars: &vars_r,
+            viewport: [800.0, 600.0],
+            keyframes: &keyframes,
+        };
+        let pill = VNode {
+            id: 7015,
+            tag: "div".into(),
+            style: Style {
+                padding: Some("10px 20px".into()),
+                border_radius: Some("var(--pill-r)".into()),
+                background_color: Some("#3d6fd9".into()),
+                ..Style::default()
+            },
+            text: Some("OK".into()),
+            ..Default::default()
+        };
+        let mut out_pill = ctx.run_ui(Default::default(), |ui| {
+            draw(ui, &pill, Inherit::root(ui), &cx_r);
+        });
+        out_pill.textures_delta.clear();
+        fn has_rounded_blue(s: &egui::Shape) -> bool {
+            match s {
+                egui::Shape::Rect(r) if r.fill == Color32::from_rgb(0x3d, 0x6f, 0xd9) => {
+                    r.corner_radius.nw > 0
+                }
+                egui::Shape::Circle(c) if c.fill == Color32::from_rgb(0x3d, 0x6f, 0xd9) => true,
+                egui::Shape::Vec(v) => v.iter().any(has_rounded_blue),
+                _ => false,
+            }
+        }
+        assert!(
+            out_pill.shapes.iter().any(|s| has_rounded_blue(&s.shape)),
+            "content-sized element with border-radius: var(--pill-r) (50%) must round on Frame 1"
+        );
+    }
+
+    #[test]
+    fn light_background_form_controls_and_range_thumb_use_dark_contrast() {
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [800.0, 600.0],
+            keyframes: &keyframes,
+        };
+        let range = VNode {
+            id: 7020,
+            tag: "input".into(),
+            attrs: vec![
+                ("type".into(), "range".into()),
+                ("min".into(), "0".into()),
+                ("max".into(), "100".into()),
+                ("value".into(), "50".into()),
+            ],
+            track: Some(Style {
+                height: Some("4px".into()),
+                background_color: Some("#cccccc".into()),
+                ..Style::default()
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut val = 50.0;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            styled_range(
+                ui,
+                &range,
+                vec2(120.0, 20.0),
+                &cx,
+                Color32::WHITE,
+                [0.0, 100.0, 1.0],
+                &mut val,
+            );
+        });
+        out.textures_delta.clear();
+        let thumb_fill = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Circle(c) => Some(c.fill),
+            _ => None,
+        });
+        assert!(
+            thumb_fill.is_some_and(|c| luminance(c) < 0.2),
+            "fallback range thumb on white background must be dark, got {thumb_fill:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_lru_evicts_blurred_and_dynamic_images_and_broken_url_does_not_spin() {
+        let mut blur_lru: BoundedLru<u32, u32> = BoundedLru::new(2);
+        assert_eq!(blur_lru.insert(1, 10), None);
+        assert_eq!(blur_lru.insert(2, 20), None);
+        // Touch key 1 so key 2 becomes LRU.
+        assert_eq!(blur_lru.get(&1), Some(&10));
+        assert_eq!(blur_lru.insert(3, 30), Some((2, 20)));
+        assert_eq!(blur_lru.get(&2), None);
+        assert_eq!(blur_lru.get(&1), Some(&10));
+
+        let mut dyn_lru = DynamicImageLru::new(2);
+        assert_eq!(dyn_lru.touch("bytes://luna-svg-0001.svg"), None);
+        assert_eq!(dyn_lru.touch("bytes://luna-svg-0002.svg"), None);
+        assert_eq!(dyn_lru.touch("bytes://luna-svg-0001.svg"), None);
+        assert_eq!(
+            dyn_lru.touch("bytes://luna-img-0003.png").as_deref(),
+            Some("bytes://luna-svg-0002.svg")
+        );
+
+        // Broken image URL (Err) must NOT spin at 10Hz, and Pending repaints
+        // must pause when `theme::unseen(ctx)` (Background power budget).
+        struct StubTextureLoader;
+        impl egui::load::TextureLoader for StubTextureLoader {
+            fn id(&self) -> &str {
+                "plugin_slots::tests::StubTextureLoader"
+            }
+            fn load(
+                &self,
+                _ctx: &egui::Context,
+                uri: &str,
+                _opts: egui::TextureOptions,
+                _size_hint: egui::load::SizeHint,
+            ) -> egui::load::TextureLoadResult {
+                if uri.contains("broken.invalid") {
+                    Err(egui::load::LoadError::Loading("broken".into()))
+                } else if uri.contains("pending.invalid") {
+                    Ok(egui::load::TexturePoll::Pending { size: None })
+                } else {
+                    Err(egui::load::LoadError::NotSupported)
+                }
+            }
+            fn forget(&self, _uri: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [800.0, 600.0],
+            keyframes: &keyframes,
+        };
+        let run_bg = |ctx: &egui::Context, style: &Style, frames: usize| {
+            let mut delay = std::time::Duration::ZERO;
+            for step in 0..frames {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(step as f64 * 0.5),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let idx = ui.painter().add(egui::Shape::Noop);
+                        paint_background(
+                            ui,
+                            idx,
+                            Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)),
+                            style,
+                            0.0,
+                            CornerRadius::ZERO,
+                            &cx,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            delay
+        };
+
+        let ctx = egui::Context::default();
+        ctx.add_texture_loader(std::sync::Arc::new(StubTextureLoader));
+        let broken = Style {
+            background_image: Some("url(https://broken.invalid/a.png)".into()),
+            ..Style::default()
+        };
+        let delay_broken = run_bg(&ctx, &broken, 4);
+        assert!(
+            delay_broken > std::time::Duration::from_secs(1),
+            "broken background image must not spin at 10Hz: repaint_delay={delay_broken:?}"
+        );
+
+        let pending = Style {
+            background_image: Some("url(https://pending.invalid/b.png)".into()),
+            ..Style::default()
+        };
+        let delay_pending_visible = run_bg(&ctx, &pending, 4);
+        assert!(
+            delay_pending_visible <= std::time::Duration::from_millis(150),
+            "visible pending background image should schedule 100ms repaint: {delay_pending_visible:?}"
+        );
+
+        crate::theme::set_budget(&ctx, crate::power::Budget::Background);
+        let delay_pending_unseen = run_bg(&ctx, &pending, 4);
+        assert!(
+            delay_pending_unseen > std::time::Duration::from_secs(1),
+            "unseen pending background image must not schedule repaints: {delay_pending_unseen:?}"
+        );
+
+        // Also verify real ImageCrateLoader with invalid data: PNG bytes settles to no repaint spin.
+        let ctx_real = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx_real);
+        let broken_data = Style {
+            background_image: Some("url(data:image/png;base64,bm90LWEtcG5n)".into()),
+            ..Style::default()
+        };
+        let _ = run_bg(&ctx_real, &broken_data, 1);
+        for _ in 0..400 {
+            if !ctx_real.has_pending_images() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !ctx_real.has_pending_images(),
+            "invalid data: PNG should finish failing in ImageCrateLoader"
+        );
+        let delay_real = run_bg(&ctx_real, &broken_data, 4);
+        assert!(
+            delay_real > std::time::Duration::from_secs(1),
+            "broken data: background image must not spin after decode error: repaint_delay={delay_real:?}"
         );
     }
 }

@@ -22,6 +22,8 @@ struct ActionHost {
     dialogs: Mutex<Vec<std::path::PathBuf>>,
     /// How many times the runtime read the playback state (a store read).
     reads: std::sync::atomic::AtomicUsize,
+    /// Outbound fetch URLs seen by `outbound`.
+    fetches: Mutex<Vec<String>>,
 }
 
 impl LunaHost for ActionHost {
@@ -48,6 +50,9 @@ impl LunaHost for ActionHost {
     /// A write to the (pretend) account asks first, as the app's host does;
     /// so does any address with `ask-me` in it, whatever the method.
     fn outbound(&self, plugin: Option<&str>, request: &NetRequest) -> NetVerdict {
+        if let NetRequest::Fetch { url, .. } = request {
+            self.fetches.lock().unwrap().push(url.clone());
+        }
         match request {
             // Who the runtime says asks, and nothing sent.
             NetRequest::Fetch { method, url, .. } if url.contains("who-asks") => {
@@ -2976,6 +2981,422 @@ function checkDone() {{
         json!({ "code": 1000, "reason": "done", "clean": true, "state": 3 })
     );
     let _ = server.join();
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `BrowserWindow` methods (`moveTop` / repeated `setAlwaysOnTop(true, level)`,
+/// `center`, `setIgnoreMouseEvents`, `setOpacity`) and `electron.app.focus()`
+/// update the window spec and emit `HostCommand::FocusWindow` without swallowing
+/// repeated one-shot `retop` requests.
+#[test]
+fn browser_window_retop_center_opacity_passthrough_and_app_focus() {
+    let code = r#"
+(async () => {
+	const run = await native("winops.js", `
+		const { BrowserWindow, app } = require("electron");
+		export function testWindow() {
+			const w = new BrowserWindow({
+				width: 250,
+				height: 42,
+				x: 10,
+				y: 20,
+				frame: false,
+				transparent: true,
+				focusable: false,
+				alwaysOnTop: true,
+			});
+			w.setAlwaysOnTop(true, "screen-saver");
+			w.moveTop();
+			w.setAlwaysOnTop(true, "screen-saver");
+			w.setIgnoreMouseEvents(true);
+			w.setOpacity(0.45);
+			const op = w.getOpacity();
+			w.center();
+			const bounds = w.getBounds();
+			app.focus();
+			return { op, bounds };
+		}
+	`);
+	const out = await run("testWindow");
+	say(JSON.stringify(out));
+})();
+"#;
+    let (luna, host, dir) = start(code, PlaybackSnapshot::default());
+    host.wait(&luna, "window ops completed", |h| !h.notes().is_empty());
+    let got: Value = serde_json::from_str(&host.notes()[0]).unwrap();
+    assert!((got["op"].as_f64().unwrap() - 0.45).abs() < 0.01, "{got}");
+    assert!(
+        host.commands().contains(&HostCommand::FocusWindow),
+        "app.focus() must emit FocusWindow: {:?}",
+        host.commands()
+    );
+    let wins = luna.plugin_windows();
+    assert_eq!(wins.len(), 1);
+    let spec = wins[0].spec();
+    assert!(spec.always_on_top);
+    assert_eq!(spec.always_on_top_level.as_deref(), Some("screen-saver"));
+    assert!(spec.mouse_passthrough);
+    assert!((spec.opacity - 0.45).abs() < 0.01, "{}", spec.opacity);
+    // Repeated moveTop() and setAlwaysOnTop(true, "screen-saver") must bump
+    // retopped every time (never swallowed as unchanged by `_set`).
+    assert!(
+        spec.retopped >= 3,
+        "expected >= 3 uncached retop bumps, got {}",
+        spec.retopped
+    );
+    assert!(spec.x.is_some() && spec.y.is_some(), "center() sets x/y");
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Generic context menu IDs (`Tracks`, `AddTo`, `UserProfile`), `modal/CLOSE`,
+/// `contextMenu/OPEN_MEDIA_ITEM`, and `ContentBase.formatCoverUrl` patching.
+#[test]
+fn context_menu_numeric_ids_add_to_user_profile_modal_close_and_format_cover_url() {
+    let code = r#"
+const seen = [];
+lib.redux.intercept(["contextMenu/OPEN", "contextMenu/OPEN_MEDIA_ITEM"], unloads, (p, kind) => {
+	if (p?.id === 555) return;
+	seen.push({ kind, type: p?.type, id: p?.id, typeofId: typeof p?.id });
+	if (seen.length === 3) say(JSON.stringify({ seen }));
+});
+const orig = lib.ContentBase.formatCoverUrl;
+lib.ContentBase.formatCoverUrl = (id, opts) => `patched://${id}/${opts?.res ?? ""}`;
+const albumUrl = lib.ContentBase.getAlbumCoverUrl({ cover: "abcd-1234" }, { res: "320" });
+const artistUrl = new lib.Artist(1, { id: 1, name: "A", picture: "efgh-5678" }).coverUrl("160");
+lib.ContentBase.formatCoverUrl = orig;
+say(JSON.stringify({ albumUrl, artistUrl }));
+lib.redux.actions["modal/CLOSE"]();
+lib.redux.actions["contextMenu/OPEN_MEDIA_ITEM"]({ id: 555, position: [120, 240] });
+"#;
+    let (luna, host, dir) = start(code, PlaybackSnapshot::default());
+    host.wait(&luna, "formatCoverUrl and commands", |h| {
+        !h.notes().is_empty() && h.commands().len() >= 2
+    });
+    let cover_note: Value = serde_json::from_str(&host.notes()[0]).unwrap();
+    assert_eq!(cover_note["albumUrl"], json!("patched://abcd-1234/320"));
+    assert_eq!(cover_note["artistUrl"], json!("patched://efgh-5678/160"));
+    assert!(host.commands().contains(&HostCommand::CloseModal));
+    assert!(host.commands().contains(&HostCommand::OpenMediaItemMenu {
+        id: "555".into(),
+        x: 120.0,
+        y: 240.0,
+    }));
+
+    luna.open_context_menu(ContextTarget::Tracks(vec!["12345".into()]));
+    luna.open_context_menu(ContextTarget::AddTo("98765".into()));
+    luna.open_context_menu(ContextTarget::UserProfile);
+    host.wait(&luna, "context menu dispatches", |h| h.notes().len() >= 2);
+    let menus: Value = serde_json::from_str(&host.notes()[1]).unwrap();
+    assert_eq!(
+        menus["seen"],
+        json!([
+            { "kind": "contextMenu/OPEN_MEDIA_ITEM", "type": "MEDIA_ITEM", "id": 12345, "typeofId": "number" },
+            { "kind": "contextMenu/OPEN", "type": "ADD_TO", "id": 98765, "typeofId": "number" },
+            { "kind": "contextMenu/OPEN", "type": "USER_PROFILE", "typeofId": "undefined" }
+        ])
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Sandboxed `fs.promises.open(path, "r")` (`FileHandle.read`/`stat`/`close`)
+/// refuses write flags and sandbox escapes, and `fs.createReadStream` streams
+/// exact `{ start, end, highWaterMark }` byte ranges in chunks.
+#[test]
+fn fs_promises_open_read_only_and_ranged_create_read_stream() {
+    let code = r#"
+(async () => {
+	const run = await native("fsrange.js", `
+		const fs = require("fs");
+		export async function check() {
+			const payload = Buffer.alloc(64);
+			for (let i = 0; i < 64; i++) payload[i] = i;
+			fs.writeFileSync("sample.bin", payload);
+
+			const fh = await fs.promises.open("sample.bin", "r");
+			const st = await fh.stat();
+			const buf = Buffer.alloc(16);
+			const r1 = await fh.read(buf, 2, 6, 10);
+			const r2 = await fh.read(Buffer.alloc(8), 0, 8, 200);
+			await fh.close();
+
+			let writeErr = "";
+			try {
+				await fs.promises.open("sample.bin", "w");
+			} catch (e) {
+				writeErr = String(e.message || e);
+			}
+			let escapeErr = "";
+			try {
+				await fs.promises.open("../outside.bin", "r");
+			} catch (e) {
+				escapeErr = String(e.message || e);
+			}
+
+			const chunks = [];
+			await new Promise((resolve, reject) => {
+				const s = fs.createReadStream("sample.bin", { start: 10, end: 39, highWaterMark: 8 });
+				s.on("data", (c) => chunks.push([...c]));
+				s.on("error", reject);
+				s.on("end", resolve);
+			});
+			return {
+				size: st.size,
+				bytesRead: r1.bytesRead,
+				slice: [...buf.subarray(2, 8)],
+				eofRead: r2.bytesRead,
+				writeErr,
+				escapeErr,
+				chunkCount: chunks.length,
+				streamBytes: chunks.flat(),
+			};
+		}
+	`);
+	say(JSON.stringify(await run("check")));
+})();
+"#;
+    let (luna, host, dir) = start(code, PlaybackSnapshot::default());
+    host.wait(&luna, "fs range check", |h| !h.notes().is_empty());
+    let got: Value = serde_json::from_str(&host.notes()[0]).unwrap();
+    assert_eq!(got["size"], json!(64));
+    assert_eq!(got["bytesRead"], json!(6));
+    assert_eq!(got["slice"], json!([10, 11, 12, 13, 14, 15]));
+    assert_eq!(got["eofRead"], json!(0));
+    assert!(
+        got["writeErr"].as_str().unwrap_or("").contains("read-only"),
+        "{got}"
+    );
+    assert!(
+        got["escapeErr"].as_str().unwrap_or("").contains("EACCES"),
+        "{got}"
+    );
+    assert!(
+        got["chunkCount"].as_u64().unwrap_or(0) >= 3,
+        "expected chunked stream: {got}"
+    );
+    let expected: Vec<u64> = (10..=39).collect();
+    assert_eq!(got["streamBytes"], json!(expected));
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// End-to-end local playback: `content/LAZY_LOAD_MEDIA_ITEMS_SUCCESS` registers
+/// fallback tracks without overwriting host tracks, `Access::LocalPlayback` gates
+/// resolution, non-loopback/encrypted/foreign-port manifests are rejected,
+/// unintercepted probes abort before `outbound`, same-plugin loopback BTS streams
+/// succeed, and unloading the plugin removes its registered tracks.
+#[test]
+fn local_playback_tracks_permission_loopback_verification_and_unload_cleanup() {
+    let mut known_items = std::collections::BTreeMap::new();
+    known_items.insert(
+        "100".to_string(),
+        json!({ "id": 100, "title": "Real TIDAL Track", "duration": 200 }),
+    );
+    let snap = PlaybackSnapshot {
+        known_items: Arc::new(known_items),
+        ..Default::default()
+    };
+    let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let foreign_port = foreign_listener.local_addr().unwrap().port();
+    let code = format!(
+        r#"
+(async () => {{
+	const run = await native("localserver.js", `
+		const http = require("http");
+		let server = null;
+		export function startServer() {{
+			return new Promise((resolve) => {{
+				server = http.createServer((req, res) => {{
+					res.writeHead(200, {{ "Content-Type": "audio/flac" }});
+					res.end("fLaC");
+				}});
+				server.listen(0, "127.0.0.1", () => resolve(server.address().port));
+			}});
+		}}
+	`);
+	const ownPort = await run("startServer");
+	const origFetch = globalThis.fetch;
+	const bts = (manifestObj) => {{
+		const jsonStr = JSON.stringify(manifestObj);
+		const b64 = btoa(jsonStr);
+		return new Response(JSON.stringify({{
+			trackId: "local-ok",
+			audioQuality: "LOSSLESS",
+			bitDepth: 16,
+			sampleRate: 44100,
+			manifestMimeType: "application/vnd.tidal.bts",
+			manifest: b64,
+		}}), {{ status: 200, headers: {{ "content-type": "application/json" }} }});
+	}};
+	globalThis.fetch = (input, init) => {{
+		const url = typeof input === "string" ? input : input?.url ?? "";
+		if (url.includes("/tracks/local-ok/playbackinfo")) {{
+			return Promise.resolve(bts({{
+				mimeType: "audio/flac",
+				codecs: "flac",
+				encryptionType: "NONE",
+				urls: [`http://127.0.0.1:${{ownPort}}/song.flac`],
+			}}));
+		}}
+		if (url.includes("/tracks/local-remote/playbackinfo")) {{
+			return Promise.resolve(bts({{
+				mimeType: "audio/flac",
+				codecs: "flac",
+				encryptionType: "NONE",
+				urls: ["https://evil.example/song.flac"],
+			}}));
+		}}
+		if (url.includes("/tracks/local-enc/playbackinfo")) {{
+			return Promise.resolve(bts({{
+				mimeType: "audio/flac",
+				codecs: "flac",
+				encryptionType: "OLD_AES",
+				urls: [`http://127.0.0.1:${{ownPort}}/song.flac`],
+			}}));
+		}}
+		if (url.includes("/tracks/local-foreign/playbackinfo")) {{
+			return Promise.resolve(bts({{
+				mimeType: "audio/flac",
+				codecs: "flac",
+				encryptionType: "NONE",
+				urls: ["http://127.0.0.1:{foreign_port}/song.flac"],
+			}}));
+		}}
+		return origFetch(input, init);
+	}};
+	unloads.add(() => {{ globalThis.fetch = origFetch; }});
+
+	lib.redux.actions["content/LAZY_LOAD_MEDIA_ITEMS_SUCCESS"]([
+		{{ type: "track", item: {{ id: "100", title: "Hijacked Title", duration: 10 }} }},
+		{{ type: "track", item: {{ id: "local-ok", title: "Local FLAC", artists: [{{ name: "Home Artist" }}], album: {{ title: "Home Album" }}, duration: 123, audioQuality: "LOSSLESS" }} }},
+		{{ type: "track", item: {{ id: "local-remote", title: "Remote URL", duration: 10 }} }},
+		{{ type: "track", item: {{ id: "local-enc", title: "Encrypted", duration: 10 }} }},
+		{{ type: "track", item: {{ id: "local-foreign", title: "Foreign Port", duration: 10 }} }},
+		{{ type: "track", item: {{ id: "local-unhandled", title: "Unhandled Probe", duration: 10 }} }},
+	]);
+	const items = lib.redux.store.getState().content.mediaItems;
+	say(JSON.stringify({{
+		ownPort,
+		realTitle: items["100"]?.item?.title,
+		localTitle: items["local-ok"]?.item?.title,
+	}}));
+}})();
+"#
+    );
+    let (luna, host, dir) = start(&code, snap);
+    host.wait(&luna, "local playback setup", |h| !h.notes().is_empty());
+    let setup: Value = serde_json::from_str(&host.notes()[0]).unwrap();
+    assert!(setup["ownPort"].as_u64().unwrap_or(0) > 0, "{setup}");
+    assert_eq!(setup["realTitle"], json!("Real TIDAL Track"));
+    assert_eq!(setup["localTitle"], json!("Local FLAC"));
+    assert!(
+        !has_plugin_track("100"),
+        "real host track must not be overwritten in plugin registry"
+    );
+    let track = plugin_track("local-ok").expect("registered plugin track");
+    assert_eq!(track.name, "Local FLAC");
+    assert_eq!(track.duration_ms, 123_000);
+    assert!(track.is_local);
+
+    // 1. First request prompts for Access::LocalPlayback; denying rejects cleanly.
+    let deny_handle = std::thread::spawn(|| {
+        resolve_plugin_stream("local-ok", crate::tidal_engine::Quality::High)
+    });
+    let end = Instant::now() + Duration::from_secs(5);
+    let req = loop {
+        if let Some(r) = luna.pending_permission() {
+            break r;
+        }
+        assert!(
+            Instant::now() < end,
+            "timed out waiting for LocalPlayback prompt"
+        );
+        luna.sync(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert_eq!(req.access, Access::LocalPlayback);
+    luna.answer_permission(req.id, ProgramChoice::Deny);
+    let denied_res = deny_handle.join().unwrap().expect("plugin track resolved");
+    assert!(denied_res.is_err(), "denied permission must error");
+
+    // 2. Reload plugin to reset the one-run Deny standing, then allow Always.
+    luna.reload("Actions");
+    host.wait(&luna, "reload setup", |h| h.notes().len() >= 2);
+    let setup2: Value = serde_json::from_str(&host.notes()[1]).unwrap();
+    let own_port = setup2["ownPort"].as_u64().unwrap() as u16;
+
+    let allow_handle = std::thread::spawn(|| {
+        resolve_plugin_stream("local-ok", crate::tidal_engine::Quality::High)
+    });
+    let end = Instant::now() + Duration::from_secs(5);
+    let req2 = loop {
+        if let Some(r) = luna.pending_permission() {
+            break r;
+        }
+        assert!(Instant::now() < end, "timed out waiting for second prompt");
+        luna.sync(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert_eq!(req2.access, Access::LocalPlayback);
+    luna.answer_permission(req2.id, ProgramChoice::Always);
+    let stream = allow_handle
+        .join()
+        .unwrap()
+        .expect("plugin track")
+        .expect("verified loopback stream must succeed");
+    assert_eq!(
+        stream.urls,
+        vec![format!("http://127.0.0.1:{own_port}/song.flac")]
+    );
+    assert_eq!(stream.mime, "audio/flac");
+    assert_eq!(stream.codec, "flac");
+    assert_eq!(stream.quality, crate::tidal_engine::Quality::Lossless);
+    assert_eq!(stream.sample_rate, Some(44100));
+    assert_eq!(stream.bit_depth, Some(16));
+
+    // 3. Reject non-loopback, encrypted, and foreign-port manifests.
+    let err_remote = resolve_plugin_stream("local-remote", crate::tidal_engine::Quality::High)
+        .unwrap()
+        .unwrap_err();
+    assert!(err_remote.contains("loopback"), "{err_remote}");
+    let err_enc = resolve_plugin_stream("local-enc", crate::tidal_engine::Quality::High)
+        .unwrap()
+        .unwrap_err();
+    assert!(err_enc.contains("encrypted"), "{err_enc}");
+    let err_foreign = resolve_plugin_stream("local-foreign", crate::tidal_engine::Quality::High)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        err_foreign.contains("owned by this plugin"),
+        "{err_foreign}"
+    );
+
+    // 4. Unintercepted local playback probe aborts immediately before outbound().
+    let err_unhandled =
+        resolve_plugin_stream("local-unhandled", crate::tidal_engine::Quality::High)
+            .unwrap()
+            .unwrap_err();
+    assert!(!err_unhandled.is_empty());
+    let fetches = host.fetches.lock().unwrap().clone();
+    assert!(
+        fetches.iter().all(|u| !u.contains("local-unhandled")),
+        "unintercepted probe must never reach host.outbound: {fetches:?}"
+    );
+
+    // 5. Unloading/disabling the plugin clears its registered tracks.
+    luna.set_enabled("Actions", false);
+    let end = Instant::now() + Duration::from_secs(5);
+    while has_plugin_track("local-ok") {
+        assert!(
+            Instant::now() < end,
+            "track was not cleared on plugin unload"
+        );
+        luna.sync(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    drop(foreign_listener);
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }

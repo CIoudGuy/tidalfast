@@ -56,6 +56,10 @@ const MAX_OVERLAY_BYTES: usize = 16 << 20;
 /// The largest message one side sends the other (serialised).
 pub const MAX_MESSAGE: usize = 64 << 20;
 
+fn default_opacity() -> f32 {
+    1.0
+}
+
 /// A window as the plugin asked for it (Electron's constructor options and
 /// what it changed since). Lengths are in points.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,6 +81,9 @@ pub struct WindowSpec {
     /// With the system's title bar and borders.
     pub frame: bool,
     pub always_on_top: bool,
+    /// Electron `setAlwaysOnTop(true, level)` z-order level (e.g. `"screen-saver"`).
+    #[serde(default)]
+    pub always_on_top_level: Option<String>,
     pub resizable: bool,
     pub movable: bool,
     /// Shown (`show`, `show()`, `hide()`).
@@ -84,6 +91,12 @@ pub struct WindowSpec {
     /// Takes the keyboard focus when shown or clicked.
     pub focusable: bool,
     pub skip_taskbar: bool,
+    /// Click-through window (`setIgnoreMouseEvents`).
+    #[serde(default)]
+    pub mouse_passthrough: bool,
+    /// Window opacity in `[0.0, 1.0]` (`setOpacity`).
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
     /// The window's own colour behind the page (white when not
     /// transparent, as in Electron).
     pub background_color: Option<String>,
@@ -114,11 +127,14 @@ impl Default for WindowSpec {
             transparent: false,
             frame: true,
             always_on_top: false,
+            always_on_top_level: None,
             resizable: true,
             movable: true,
             visible: true,
             focusable: true,
             skip_taskbar: false,
+            mouse_passthrough: false,
+            opacity: 1.0,
             background_color: None,
             placed: 0,
             raised: 0,
@@ -133,6 +149,10 @@ pub enum ToPage {
     Ipc { channel: String, args: String },
     /// `webContents.executeJavaScript(code)` on a live plugin window.
     Eval { id: f64, code: String },
+    /// `webContents.insertCSS(css)`: inserts `<style data-luna-css="id">`.
+    InsertCss { id: String, css: String },
+    /// `webContents.removeInsertedCSS(key)`: removes that `<style>`.
+    RemoveCss { id: String },
     /// User input on the window.
     Event(DomEvent),
     /// A new tree from the UI is in the window's `TreeCell`.
@@ -486,6 +506,14 @@ impl PageHub {
             }
         }
         let mut next: WindowSpec = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        next.opacity = if next.opacity.is_finite() {
+            next.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if !next.always_on_top {
+            next.always_on_top_level = None;
+        }
         let moved = ["x", "y", "width", "height"]
             .iter()
             .any(|k| patch.get(*k).is_some());
@@ -523,6 +551,29 @@ impl PageHub {
         }
         self.owned(plugin, id)?
             .to_page(ToPage::Eval { id: op, code });
+        Ok(())
+    }
+
+    /// `webContents.insertCSS(css)` on a live plugin window.
+    pub fn insert_css(
+        &self,
+        plugin: &str,
+        id: u32,
+        css_id: String,
+        css: String,
+    ) -> Result<(), String> {
+        if css.len() > MAX_MESSAGE {
+            return Err("the stylesheet is too large".into());
+        }
+        self.owned(plugin, id)?
+            .to_page(ToPage::InsertCss { id: css_id, css });
+        Ok(())
+    }
+
+    /// `webContents.removeInsertedCSS(key)` on a live plugin window.
+    pub fn remove_css(&self, plugin: &str, id: u32, css_id: String) -> Result<(), String> {
+        self.owned(plugin, id)?
+            .to_page(ToPage::RemoveCss { id: css_id });
         Ok(())
     }
 
@@ -634,9 +685,11 @@ const ENTRIES: &[&str] = &[
     "__page_load",
     "__page_ipc",
     "__page_eval",
+    "__page_insert_css",
+    "__page_remove_css",
 ];
 
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fs_bytes", "__lunaInternal", "__luna_tick", "__luna_resolve", "__luna_dom", "__page_load", "__page_ipc", "__page_eval"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fs_bytes", "__lunaInternal", "__luna_tick", "__luna_resolve", "__luna_dom", "__page_load", "__page_ipc", "__page_eval", "__page_insert_css", "__page_remove_css"]) delete globalThis[k];"#;
 
 /// The shims a page runs, in order: the browser-ish globals, the document
 /// and the cascade (in page mode, set in between), then `page.js`.
@@ -1247,6 +1300,12 @@ fn drive(
                         }));
                     }
                     r
+                }
+                ToPage::InsertCss { id, css } => {
+                    entries.call(s, ctx, "__page_insert_css", vec![Arg::S(id), Arg::S(css)])
+                }
+                ToPage::RemoveCss { id } => {
+                    entries.call(s, ctx, "__page_remove_css", vec![Arg::S(id)])
                 }
                 ToPage::Event(ev) => match serde_json::to_string(&ev) {
                     Ok(json) => entries.call(

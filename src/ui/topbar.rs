@@ -650,12 +650,8 @@ pub fn show_tab(
         .show(&ctx, |ui| {
             ui.set_clip_rect(visible);
             ui.set_min_size(rect.size());
-            let painter = ui.painter();
             let key = keys::HEADER;
-            let fill = super::plugin_dom::surface(key, egui::Color32::TRANSPARENT);
-            super::plugin_dom::claim_fill_of(key);
-            painter.rect_filled(rect, tab.radius, fill);
-            super::plugin_dom::paint_host_layers(ui, key, rect);
+            super::plugin_dom::paint_part(ui, key, rect, tab.radius, egui::Color32::TRANSPARENT);
             super::plugin_dom::float_host(key, visible);
             let inner = tab.content(rect);
             let inner = egui::Rect::from_min_max(
@@ -796,11 +792,13 @@ fn nav_arrows(
                 fill,
             );
         } else if hover > 0.0 {
-            ui.painter().circle_filled(
-                button.center(),
-                16.0,
-                egui::Color32::from_white_alpha(20).gamma_multiply(hover),
-            );
+            let wash = if palette.dark {
+                egui::Color32::from_white_alpha(20)
+            } else {
+                egui::Color32::from_black_alpha(14)
+            };
+            ui.painter()
+                .circle_filled(button.center(), 16.0, wash.gamma_multiply(hover));
         }
         let color = match themed.and_then(|s| s.color) {
             Some(ink) => ink,
@@ -882,10 +880,15 @@ fn account_button(app: &mut App, ui: &mut egui::Ui) {
             crate::motion::tidal::HOVER,
         );
         if hover > 0.0 {
+            let wash = if palette.dark {
+                egui::Color32::from_white_alpha(25)
+            } else {
+                egui::Color32::from_black_alpha(20)
+            };
             ui.painter().circle_filled(
                 rect.center(),
                 AVATAR_SIZE / 2.0,
-                egui::Color32::from_white_alpha(25).gamma_multiply(hover),
+                wash.gamma_multiply(hover),
             );
         }
     }
@@ -985,6 +988,7 @@ fn account_menu(app: &mut App, ui: &mut egui::Ui) {
     {
         app.actions.push(Action::Open(Page::Plugins));
     }
+    super::menus::plugin_entries(ui, app, Some(crate::luna::ContextTarget::UserProfile));
 }
 
 #[cfg(test)]
@@ -1107,5 +1111,276 @@ mod topbar_fit_tests {
             assert!(fit.search <= SEARCH_MAX);
             room += 1.0;
         }
+    }
+
+    fn test_app(name: &str) -> App {
+        let root = crate::paths::unique_test_dir(&format!("topbar-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app
+    }
+
+    #[test]
+    fn light_mode_nav_and_avatar_hover_use_dark_alpha() {
+        let mut app = test_app("light-hover");
+        app.palette = theme::Palette::light();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        crate::motion::apply(&ctx, true);
+
+        let mut nav_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(300.0, 100.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    let start = ui.cursor().min;
+                    nav_arrows(ui, &app.palette, true, true, "Back", "Forward");
+                    nav_rect = egui::Rect::from_min_size(
+                        start + egui::vec2(2.0, 2.0),
+                        egui::vec2(32.0, 32.0),
+                    );
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let hover_pos = nav_rect.center();
+        let mut hovered_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(300.0, 100.0),
+                )),
+                events: vec![egui::Event::PointerMoved(hover_pos)],
+                ..Default::default()
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    nav_arrows(ui, &app.palette, true, true, "Back", "Forward");
+                });
+            },
+        );
+        hovered_out.textures_delta.clear();
+        let hover_circle = hovered_out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if (c.radius - 16.0).abs() < 0.5 && c.fill.a() > 0 => {
+                    Some(c.fill)
+                }
+                _ => None,
+            })
+            .expect("hovered Light-mode nav arrow must paint a hover circle");
+        assert_eq!(
+            (hover_circle.r(), hover_circle.g(), hover_circle.b()),
+            (0, 0, 0),
+            "Light-mode nav hover circle must use dark alpha, got {hover_circle:?}"
+        );
+
+        // Avatar hover in Light mode also uses dark alpha.
+        let mut avatar_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(300.0, 100.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let start = ui.cursor().min;
+                account_button(&mut app, ui);
+                avatar_rect = egui::Rect::from_min_size(start, Vec2::splat(AVATAR_SIZE));
+            },
+        );
+        out.textures_delta.clear();
+        let mut avatar_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(300.0, 100.0),
+                )),
+                events: vec![egui::Event::PointerMoved(avatar_rect.center())],
+                ..Default::default()
+            },
+            |ui| {
+                account_button(&mut app, ui);
+            },
+        );
+        avatar_out.textures_delta.clear();
+        let avatar_wash = avatar_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c)
+                    if (c.radius - AVATAR_SIZE / 2.0).abs() < 0.5
+                        && c.fill != app.palette.surface_active
+                        && c.fill.a() > 0 =>
+                {
+                    Some(c.fill)
+                }
+                _ => None,
+            })
+            .next_back()
+            .expect("hovered Light-mode avatar must paint a hover wash");
+        assert_eq!(
+            (avatar_wash.r(), avatar_wash.g(), avatar_wash.b()),
+            (0, 0, 0),
+            "Light-mode avatar hover wash must use dark alpha, got {avatar_wash:?}"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn account_menu_emits_user_profile_context_menu_and_dom_slot() {
+        use crate::luna::dom::{DomOverlay, Injected, Position, VNode};
+        let mut app = test_app("account-luna");
+        app.settings.plugins.luna_enabled = true;
+        app.plugins.start_luna(app.dirs.config.clone());
+        crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: keys::CONTEXT_MENU.into(),
+                position: Position::Append,
+                nodes: vec![VNode {
+                    id: 1,
+                    tag: "button".into(),
+                    children: vec![VNode {
+                        id: 2,
+                        tag: "#text".into(),
+                        text: Some("Profile Plugin Entry".into()),
+                        ..VNode::default()
+                    }],
+                    ..VNode::default()
+                }],
+            }],
+            ..DomOverlay::default()
+        }));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(400.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                crate::ui::widgets::menu_frame(&app.palette).show(ui, |ui| {
+                    account_menu(&mut app, ui);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        crate::ui::plugin_dom::test_overlay(None);
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::OpenLunaMenu(crate::luna::ContextTarget::UserProfile)
+            )),
+            "account_menu must request ContextTarget::UserProfile, got {:?}",
+            app.actions
+        );
+        let has_injected = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == "Profile Plugin Entry",
+            _ => false,
+        });
+        assert!(
+            has_injected,
+            "account_menu must render plugin entries appended to [data-test=contextmenu]"
+        );
+        app.plugins.stop_luna();
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn show_tab_paints_header_borders_via_paint_part() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        let mut app = test_app("show-tab");
+        let mut o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            keys::HEADER.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgba(20, 30, 40, 0.6)".into()),
+                    border: Some("2px solid rgb(12, 200, 180)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        crate::ui::plugin_dom::test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        crate::motion::apply(&ctx, true);
+        let tab = crate::ui::theme_layout::HeaderTab {
+            width: 480.0,
+            left_fraction: 0.5,
+            left: 0.0,
+            shift_fraction: -0.5,
+            shift: 0.0,
+            margin_top: 0.0,
+            radius: CornerRadius::same(12),
+            padding: [0.0; 4],
+            fixed: false,
+        };
+        let page = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(page),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(400.0, 10.0))],
+                    ..Default::default()
+                },
+                |ui| {
+                    show_tab(&mut app, ui, tab, page);
+                },
+            );
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        crate::ui::plugin_dom::test_overlay(None);
+        let teal = egui::Color32::from_rgb(12, 200, 180);
+        fn has_color(shape: &egui::Shape, target: egui::Color32) -> bool {
+            match shape {
+                egui::Shape::LineSegment { stroke, .. } => stroke.color == target,
+                egui::Shape::Rect(r) => r.stroke.color == target || r.fill == target,
+                egui::Shape::Path(p) => {
+                    p.stroke.color == egui::epaint::ColorMode::Solid(target) || p.fill == target
+                }
+                egui::Shape::Vec(v) => v.iter().any(|s| has_color(s, target)),
+                _ => false,
+            }
+        }
+        let has_border = shapes.iter().any(|s| has_color(&s.shape, teal));
+        assert!(
+            has_border,
+            "show_tab must paint themed header borders through paint_part"
+        );
+        app.backend.shutdown();
     }
 }

@@ -1430,8 +1430,57 @@
 			};
 		}
 		promises.access = async (p) => sync.accessSync(p);
-		promises.open = async () => {
-			throw new Error("fs.open is not available to plugins");
+		const isReadOnlyFlag = (flags) =>
+			flags === undefined || flags === null || flags === "r" || flags === "rs" || flags === "sr" || flags === 0;
+		promises.open = async (p, flags = "r") => {
+			if (!isReadOnlyFlag(flags)) {
+				throw fsErr(new Error("EACCES: fs.promises.open only supports read-only flags ('r')"), "open", p);
+			}
+			const st = sync.statSync(p);
+			if (st.isDirectory()) {
+				throw fsErr(new Error(`EISDIR: illegal operation on a directory, open '${p}'`), "open", p);
+			}
+			let pos = 0;
+			let closed = false;
+			const ensureOpen = () => {
+				if (closed) throw Object.assign(new Error("EBADF: file handle is closed"), { code: "EBADF", syscall: "read" });
+			};
+			return {
+				fd: 1,
+				async read(buffer, offset = 0, length, position) {
+					ensureOpen();
+					if (buffer && typeof buffer === "object" && !ArrayBuffer.isView(buffer) && !(buffer instanceof ArrayBuffer)) {
+						const opts = buffer;
+						buffer = opts.buffer ?? Buffer.alloc(16384);
+						offset = opts.offset ?? 0;
+						length = opts.length ?? buffer.byteLength - offset;
+						position = opts.position;
+					}
+					if (!buffer) buffer = Buffer.alloc(16384);
+					const view = ArrayBuffer.isView(buffer)
+						? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+						: new Uint8Array(buffer);
+					const off = Math.max(0, Math.trunc(Number(offset) || 0));
+					const avail = Math.max(0, view.byteLength - off);
+					const want = length === undefined || length === null ? avail : Math.max(0, Math.min(avail, Math.trunc(Number(length) || 0)));
+					const at = position === undefined || position === null ? pos : Math.max(0, Math.trunc(Number(position) || 0));
+					if (want === 0) return { bytesRead: 0, buffer };
+					const chunk = new Uint8Array(bytesOp("read", p, { offset: at, length: want }));
+					view.set(chunk, off);
+					if (position === undefined || position === null) pos = at + chunk.byteLength;
+					return { bytesRead: chunk.byteLength, buffer };
+				},
+				async stat() {
+					ensureOpen();
+					return sync.statSync(p);
+				},
+				async close() {
+					closed = true;
+				},
+				async [Symbol.asyncDispose]() {
+					closed = true;
+				},
+			};
 		};
 		const fs = {
 			...sync,
@@ -1439,15 +1488,82 @@
 			promises,
 			constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 64 },
 			createReadStream: (p, o) => {
-				const r = new Readable();
-				queueMicrotask(() => {
-					try {
-						r.push(sync.readFileSync(p));
-						r.push(null);
-					} catch (e) {
-						r.destroy(e);
-					}
-				});
+				const opts = typeof o === "string" ? { encoding: o } : (o ?? {});
+				const start = typeof opts.start === "number" && Number.isFinite(opts.start) && opts.start >= 0 ? Math.trunc(opts.start) : 0;
+				const end = typeof opts.end === "number" && Number.isFinite(opts.end) && opts.end >= 0 ? Math.trunc(opts.end) : Infinity;
+				const chunkSize = Math.max(1, Math.min(4 * 1024 * 1024, Math.trunc(Number(opts.highWaterMark) || 65536)));
+				const r = new Readable({ encoding: opts.encoding });
+				let cur = start;
+				let started = false;
+				let done = false;
+				let scheduled = false;
+				const schedule = () => {
+					if (scheduled || done || r.destroyed) return;
+					scheduled = true;
+					const tick = () => {
+						scheduled = false;
+						if (done || r.destroyed) return;
+						if (r._flowing === false || r._buf.length >= 4) return;
+						try {
+							if (!started) {
+								started = true;
+								const st = sync.statSync(p);
+								if (st.isDirectory()) throw fsErr(new Error(`EISDIR: illegal operation on a directory, open '${p}'`), "open", p);
+								r.emit("open", 1);
+								r.emit("ready");
+							}
+							if (cur > end) {
+								done = true;
+								r.push(null);
+								return;
+							}
+							const remaining = end === Infinity ? chunkSize : Math.min(chunkSize, end - cur + 1);
+							if (remaining <= 0) {
+								done = true;
+								r.push(null);
+								return;
+							}
+							const bytes = Buffer.from(bytesOp("read", p, { offset: cur, length: remaining }));
+							if (bytes.length === 0) {
+								done = true;
+								r.push(null);
+								return;
+							}
+							cur += bytes.length;
+							r.push(bytes);
+							if (cur > end) {
+								done = true;
+								r.push(null);
+							} else {
+								schedule();
+							}
+						} catch (e) {
+							done = true;
+							r.destroy(e);
+						}
+					};
+					if (!started) queueMicrotask(tick);
+					else L.internalTimeout(tick, 0);
+				};
+				const origResume = r.resume.bind(r);
+				r.resume = function () {
+					const out = origResume();
+					schedule();
+					return out;
+				};
+				const origRead = r.read.bind(r);
+				r.read = function () {
+					const out = origRead();
+					if (!done && r._buf.length < 4) schedule();
+					return out;
+				};
+				const origOn = r.on.bind(r);
+				r.on = function (n, f) {
+					const out = origOn(n, f);
+					if (n === "data" || n === "readable") schedule();
+					return out;
+				};
+				schedule();
 				return r;
 			},
 			createWriteStream: (p, o) => {
@@ -3190,10 +3306,20 @@
 		postMessage(channel, message) {
 			this.send(channel, message);
 		}
-		insertCSS() {
+		insertCSS(css) {
+			const win = windows.get(this.id);
+			if (win?._live && !win._destroyed) {
+				const id = `css-${(this._cssSeq = (this._cssSeq ?? 0) + 1)}`;
+				win._call("window.insert_css", { cssId: id, css: String(css ?? "") });
+				return Promise.resolve(id);
+			}
 			return Promise.resolve("");
 		}
-		removeInsertedCSS() {
+		removeInsertedCSS(key) {
+			const win = windows.get(this.id);
+			if (win?._live && !win._destroyed && key) {
+				win._call("window.remove_css", { cssId: String(key) });
+			}
 			return Promise.resolve();
 		}
 		setWindowOpenHandler() {}
@@ -3361,11 +3487,14 @@
 			transparent: o.transparent === undefined ? undefined : !!o.transparent,
 			frame: o.frame === undefined ? undefined : !!o.frame,
 			alwaysOnTop: o.alwaysOnTop === undefined ? undefined : !!o.alwaysOnTop,
+			alwaysOnTopLevel: typeof o.alwaysOnTopLevel === "string" ? o.alwaysOnTopLevel : undefined,
 			resizable: o.resizable === undefined ? undefined : !!o.resizable,
 			movable: o.movable === undefined ? undefined : !!o.movable,
 			visible: o.show === undefined ? undefined : !!o.show,
 			focusable: o.focusable === undefined ? undefined : !!o.focusable,
 			skipTaskbar: o.skipTaskbar === undefined ? undefined : !!o.skipTaskbar,
+			mousePassthrough: o.mousePassthrough === undefined ? undefined : !!o.mousePassthrough,
+			opacity: typeof o.opacity === "number" && Number.isFinite(o.opacity) ? Math.max(0, Math.min(1, o.opacity)) : undefined,
 			backgroundColor: typeof o.backgroundColor === "string" ? o.backgroundColor : undefined,
 		};
 		for (const k of Object.keys(s)) if (s[k] === undefined) delete s[k];
@@ -3542,9 +3671,12 @@
 			this._bounds = { x: opts.x ?? 0, y: opts.y ?? 0, width: opts.width ?? 800, height: opts.height ?? 600 };
 			this._visible = opts.show !== false;
 			this._top = !!opts.alwaysOnTop;
+			this._topLevel = typeof opts.alwaysOnTopLevel === "string" ? opts.alwaysOnTopLevel : null;
 			this._resizable = opts.resizable !== false;
 			this._movable = opts.movable !== false;
 			this._focusable = opts.focusable !== false;
+			this._opacity = typeof opts.opacity === "number" && Number.isFinite(opts.opacity) ? Math.max(0, Math.min(1, opts.opacity)) : 1;
+			this._ignoreMouse = !!opts.mousePassthrough;
 			this.title = opts.title ?? "";
 			this.webContents = new WebContents(this.id);
 			this._destroyed = false;
@@ -3572,15 +3704,17 @@
 				console.warn(`[Luna] window ${this.id}: ${err?.message ?? err}`);
 			}
 		}
-		// Only what changes goes out (a plugin that keeps its window on top
-		// by setting it again every 200 ms costs nothing); bounds always go,
-		// as the user may have moved the window since.
+		// Only what changes goes out; one-shot actions (`raise`, `retop`) and
+		// bounds always go so repeated z-order assertions and moves are never
+		// swallowed after the first call.
 		_set(spec) {
 			if (!this._live || this._destroyed) return;
 			const changed = {};
 			for (const [k, v] of Object.entries(spec)) {
 				if (k === "raise") {
 					if (v) changed.raise = true;
+				} else if (k === "retop") {
+					if (v) changed.retop = true;
 				} else if (k === "x" || k === "y" || k === "width" || k === "height" || this._spec[k] !== v) {
 					changed[k] = v;
 					this._spec[k] = v;
@@ -3696,6 +3830,7 @@
 			return this._visible;
 		}
 		focus() {
+			if (this._main) return callOp("window.control", { op: "focus" });
 			this._set({ raise: true });
 		}
 		// Electron raises the window without focusing it; the UI re-asserts
@@ -3781,7 +3916,12 @@
 		setPosition(x, y) {
 			this.setBounds({ x, y });
 		}
-		center() {}
+		center() {
+			const wa = electronScreen.getPrimaryDisplay().workArea;
+			const x = Math.round(wa.x + (wa.width - this._bounds.width) / 2);
+			const y = Math.round(wa.y + (wa.height - this._bounds.height) / 2);
+			this.setBounds({ x, y });
+		}
 		setTitle(t) {
 			this.title = String(t);
 			this._set({ title: this.title });
@@ -3789,16 +3929,23 @@
 		getTitle() {
 			return this.title;
 		}
-		setAlwaysOnTop(v, _level) {
+		setAlwaysOnTop(v, level) {
 			this._top = !!v;
-			this._set(this._top ? { alwaysOnTop: true, retop: true } : { alwaysOnTop: false });
+			const lvl = this._top && level ? String(level) : null;
+			this._topLevel = lvl;
+			this._set(this._top ? { alwaysOnTop: true, alwaysOnTopLevel: lvl, retop: true } : { alwaysOnTop: false, alwaysOnTopLevel: null });
 		}
 		isAlwaysOnTop() {
 			return !!this._top;
 		}
-		setOpacity() {}
+		setOpacity(v) {
+			const n = Number(v);
+			if (!Number.isFinite(n)) return;
+			this._opacity = Math.max(0, Math.min(1, n));
+			this._set({ opacity: this._opacity });
+		}
 		getOpacity() {
-			return 1;
+			return this._opacity ?? 1;
 		}
 		setResizable(v) {
 			this._resizable = !!v;
@@ -3850,7 +3997,10 @@
 		setSkipTaskbar(v) {
 			this._set({ skipTaskbar: !!v });
 		}
-		setIgnoreMouseEvents() {}
+		setIgnoreMouseEvents(ignore) {
+			this._ignoreMouse = !!ignore;
+			this._set({ mousePassthrough: this._ignoreMouse });
+		}
 		setVisibleOnAllWorkspaces() {}
 		setBackgroundColor(c) {
 			if (typeof c === "string") this._set({ backgroundColor: c });
@@ -3963,7 +4113,9 @@
 		quit: () => electronWarn("app.quit"),
 		exit: () => electronWarn("app.exit"),
 		relaunch: () => electronWarn("app.relaunch"),
-		focus() {},
+		focus() {
+			callOp("window.control", { op: "focus" });
+		},
 		hide() {},
 		show() {},
 		requestSingleInstanceLock: () => true,

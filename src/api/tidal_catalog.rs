@@ -245,7 +245,11 @@ impl TidalCatalog {
                 .await?
             }
             Some("track") => {
-                deliver(vec![client.track(id).await?]);
+                let track = match client.track(id).await {
+                    Ok(track) => track,
+                    Err(error) => crate::luna::plugin_track(id).ok_or(error)?,
+                };
+                deliver(vec![track]);
             }
             Some("station") => {
                 deliver(
@@ -318,11 +322,11 @@ pub async fn radio_tracks(
     let (kind, id) = match kind {
         Some("album") => (
             "track",
-            first_track_id(client.album_tracks(&id, 0, 1).await?)?,
+            first_track_id(client.album_tracks(&id, 0, 50).await?)?,
         ),
         Some("playlist") => (
             "track",
-            first_track_id(client.playlist_tracks(&id, 0, 1).await?)?,
+            first_track_id(client.playlist_tracks(&id, 0, 50).await?)?,
         ),
         Some(kind @ ("track" | "artist")) => (kind, id),
         _ => bail!("TIDAL has no radio for {seed}"),
@@ -535,8 +539,15 @@ impl Catalog for TidalCatalog {
                 set.spawn(async move {
                     let found = if video {
                         client.video(&id).await.map(local_video)
+                    } else if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                        match client.track(&id).await {
+                            Ok(track) => Ok(local_track(track)),
+                            Err(error) => crate::luna::plugin_local_track(&id).ok_or(error),
+                        }
                     } else {
-                        client.track(&id).await.map(local_track)
+                        crate::luna::plugin_local_track(&id).ok_or_else(|| {
+                            super::ApiError::Network(format!("unknown track id {id}"))
+                        })
                     };
                     (index, found)
                 });
@@ -559,6 +570,9 @@ impl Catalog for TidalCatalog {
     }
 
     fn stream(&self, track_id: &str, quality: Quality) -> anyhow::Result<StreamInfo> {
+        if let Some(res) = crate::luna::resolve_plugin_stream(track_id, quality) {
+            return res.map_err(|e| anyhow!("{e}"));
+        }
         self.block(self.client.playback_info(track_id, quality))?
             .map_err(engine_error)
     }
@@ -800,5 +814,129 @@ mod tests {
         );
         // Downloads read the whole list.
         assert_eq!(playable(tracks()).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn playlist_radio_skips_leading_videos_and_uses_first_track() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        let replies = vec![
+            // Playlist starts with a video followed by an audio track.
+            (
+                "200 OK",
+                r#"{"limit":50,"offset":0,"totalNumberOfItems":2,"items":[
+                    {"type":"video","item":{"id":900,"title":"Intro Video","duration":180}},
+                    {"type":"track","item":{"id":42,"title":"First Song","duration":200}}
+                ]}"#,
+            ),
+            // No mix for track 42 -> fall back to track radio.
+            ("404 Not Found", r#"{"status":404}"#),
+            // Track radio for track 42.
+            (
+                "200 OK",
+                r#"{"limit":10,"offset":0,"totalNumberOfItems":1,"items":[{"id":77,"title":"Radio Song","duration":190}]}"#,
+            ),
+        ];
+        tokio::spawn(async move {
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = req.lines().next().unwrap_or_default().to_string();
+                log.lock().unwrap().push(line);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = TidalClient::with_bases(
+            http,
+            Arc::new(crate::api::NetActivity::default()),
+            &base,
+            &base,
+            &base,
+        );
+        let far = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let refresher = Arc::new(crate::auth::tidal::tests::FakeRefresher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail: false,
+        });
+        client.set_tokens(Some(crate::auth::tidal::TidalTokens::new(
+            crate::auth::tidal::tests::grant("token", far),
+            refresher,
+            None,
+        )));
+
+        let tracks = radio_tracks(&client, "tidal:playlist:p-vid", 10)
+            .await
+            .unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].uri, "tidal:track:77");
+        let requests = seen.lock().unwrap();
+        assert!(
+            requests[0].contains("/playlists/p-vid/items") && requests[0].contains("limit=50"),
+            "expected limit=50 on playlist items read, got {}",
+            requests[0]
+        );
+        assert!(
+            requests[1].contains("/tracks/42/mix"),
+            "expected mix lookup for first audio track 42, got {}",
+            requests[1]
+        );
+        assert!(
+            requests[2].contains("/tracks/42/radio"),
+            "expected radio lookup for first audio track 42, got {}",
+            requests[2]
+        );
+    }
+
+    #[test]
+    fn plugin_registered_tracks_resolve_through_catalog_fallback() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (catalog, runtime) = catalog_at(&base);
+        let rt_id = crate::luna::RuntimeId::unique();
+        crate::luna::register_plugin_tracks(
+            rt_id,
+            "LocalFilesTest",
+            &[crate::luna::PluginTrack {
+                id: "local-track-42".into(),
+                plugin: "LocalFilesTest".into(),
+                title: "My Local FLAC".into(),
+                artists: vec!["Local Artist".into()],
+                album: "Local Album".into(),
+                duration_ms: 185_000,
+                cover_url: None,
+                track_number: 3,
+                disc_number: 1,
+                explicit: false,
+                audio_quality: Some("LOSSLESS".into()),
+            }],
+        );
+        let tracks = catalog
+            .tracks(&["tidal:track:local-track-42".to_string()])
+            .expect("catalog.tracks fallback");
+        crate::luna::unregister_runtime_local_playback(rt_id);
+        drop(catalog);
+        runtime.shutdown_background();
+        drop(listener);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].uri, "tidal:track:local-track-42");
+        assert_eq!(tracks[0].title, "My Local FLAC");
+        assert_eq!(tracks[0].album, "Local Album");
+        assert_eq!(tracks[0].duration_ms, 185_000);
+        assert_eq!(tracks[0].artists[0].name, "Local Artist");
     }
 }

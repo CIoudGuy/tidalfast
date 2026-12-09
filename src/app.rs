@@ -8487,6 +8487,10 @@ impl App {
             ApiResponse::FeedUnseen { serial, result } => self.handle_feed_unseen(serial, result),
             ApiResponse::FeedSeen { serial, result } => self.handle_feed_seen(serial, result),
             ApiResponse::Profile { id, result } => {
+                let linked_artist = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|profile| profile.artist_id.clone());
                 let loaded = match result {
                     Ok(profile) => Loadable::Loaded(profile),
                     Err(error) => match self.profiles.get(&id) {
@@ -8496,6 +8500,12 @@ impl App {
                     },
                 };
                 self.profiles.insert(id.clone(), loaded);
+                if self.user_id() != Some(id.as_str())
+                    && let Some(artist_id) = linked_artist
+                    && !artist_id.is_empty()
+                {
+                    self.request_contains(vec![format!("tidal:artist:{artist_id}")]);
+                }
                 // The account's own profile turned out to be an artist's:
                 // the page shown becomes that artist's, in its place.
                 let profile = Page::Profile(id);
@@ -10353,15 +10363,27 @@ impl App {
         );
     }
 
-    /// Replays the manually queued songs on the local engine in their
-    /// current order. the engine can only append to or clear a live queue,
-    /// so a move or positional insert clears it and re-adds every song.
+    /// Whether `uri` is a single playable item (track or music video) that
+    /// the local player queues directly.
+    fn is_local_queueable_uri(uri: &str) -> bool {
+        uri.starts_with("tidal:track:") || crate::tidal_engine::video::is_video_uri(uri)
+    }
+
+    fn local_resync_uris(&self) -> Vec<String> {
+        self.manual_queue
+            .iter()
+            .filter(|uri| Self::is_local_queueable_uri(uri))
+            .cloned()
+            .collect()
+    }
+
+    /// Replays the manually queued songs and music videos on the local engine
+    /// in their current order. The engine can only append to or clear a live
+    /// queue, so a move or positional insert clears it and re-adds every item.
     fn resync_local_queue(&mut self) {
         self.backend.player(PlayerCommand::ClearQueue);
-        for uri in self.manual_queue.clone() {
-            if uri.starts_with("tidal:track:") {
-                self.backend.player(PlayerCommand::AddToQueue(uri));
-            }
+        for uri in self.local_resync_uris() {
+            self.backend.player(PlayerCommand::AddToQueue(uri));
         }
         // Drop any queue fetch already in flight: it was asked for before
         // the move and would otherwise land with the pre-move order. Each
@@ -10384,9 +10406,9 @@ impl App {
             // Translators: {name} is a song, album, or playlist name.
             self.toast(gettext(self.locale, "{name} added to queue").replace("{name}", &label));
         }
-        // Queue tracks directly on the active local engine.
+        // Queue tracks and music videos directly on the active local engine.
         // Other targets and item types use the Web API.
-        let track_like = uri.starts_with("tidal:track:");
+        let track_like = Self::is_local_queueable_uri(&uri);
         if track_like && self.local.is_active() && matches!(self.target(), Target::Local) {
             self.backend.player(PlayerCommand::AddToQueue(uri));
             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
@@ -30254,6 +30276,137 @@ mod equalizer_tests {
                 "expected zero heap allocations on steady frame helpers"
             );
         }
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn local_queue_add_and_resync_keep_video_uris() {
+        let ctx = egui::Context::default();
+        let mut app = app("video-local-queue");
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "tidal:track:playing".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.queue = Loadable::Loaded(crate::api::models::Queue {
+            currently_playing: Some(PlayableItem::Track(Track {
+                uri: "tidal:track:playing".into(),
+                name: "Playing".into(),
+                ..Default::default()
+            })),
+            queue: vec![],
+        });
+
+        // Queueing a video locally must route to the local player (no remote
+        // write batch) and stay present across positional insert resyncs.
+        app.apply(
+            Action::AddToQueue {
+                uri: "tidal:video:441699021".into(),
+                label: "Around the World".into(),
+            },
+            &ctx,
+        );
+        assert!(
+            app.pending_queue_batches.is_empty(),
+            "video queued on active local player must not fall back to remote batch write"
+        );
+        assert!(app.queue_recheck_at.is_some());
+        assert_eq!(app.manual_queue, vec!["tidal:video:441699021"]);
+
+        app.apply(
+            Action::InsertInQueue {
+                items: vec![PlayableItem::Track(Track {
+                    uri: "tidal:track:next1".into(),
+                    name: "Next Song".into(),
+                    ..Default::default()
+                })],
+                position: 0,
+            },
+            &ctx,
+        );
+        assert_eq!(
+            app.local_resync_uris(),
+            vec!["tidal:track:next1", "tidal:video:441699021"],
+            "resync_local_queue must keep queued videos alongside tracks"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn playing_video_from_search_records_recent_search() {
+        let ctx = egui::Context::default();
+        let mut app = app("search-video-recent");
+        let video = crate::api::models::Video {
+            id: "441699021".into(),
+            name: "Around the World".into(),
+            artist: "Daft Punk".into(),
+            duration: 240,
+            ..Default::default()
+        };
+        app.history = vec![Page::Search];
+        app.history_index = 0;
+        app.search.results =
+            Loadable::Loaded(std::sync::Arc::new(crate::api::models::SearchResults {
+                top_hits: vec![crate::api::models::TopHit::Video(video.clone())],
+                videos: Some(crate::api::models::Page {
+                    items: vec![video.clone()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+        app.actions.push(Action::CacheVideos(vec![video.clone()]));
+        app.actions.push(Action::PlayUris {
+            uris: vec![video.uri()],
+            index: 0,
+        });
+        app.apply_actions(&ctx);
+        assert_eq!(app.settings.recent_items.len(), 1);
+        assert_eq!(
+            app.settings.recent_items[0].kind,
+            crate::recent_searches::RecentKind::Video
+        );
+        assert_eq!(app.settings.recent_items[0].id, "441699021");
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn profile_response_checks_follow_state_for_other_linked_artists() {
+        let mut app = app("profile-artist-contains");
+        app.user = Some(crate::api::models::User {
+            id: "self-user".into(),
+            ..Default::default()
+        });
+
+        // Another user's profile with a linked artist checks saved state.
+        app.handle_api(ApiResponse::Profile {
+            id: "other-user".into(),
+            result: Ok(crate::api::models::Profile {
+                id: "other-user".into(),
+                name: "Artist Profile".into(),
+                artist_id: Some("98765".into()),
+                ..Default::default()
+            }),
+        });
+        assert!(
+            app.saved_pending.contains("tidal:artist:98765"),
+            "other profile with linked artist must request follow status"
+        );
+
+        // The signed-in user's own profile does not request follow status.
+        app.handle_api(ApiResponse::Profile {
+            id: "self-user".into(),
+            result: Ok(crate::api::models::Profile {
+                id: "self-user".into(),
+                name: "My Profile".into(),
+                artist_id: Some("11111".into()),
+                ..Default::default()
+            }),
+        });
+        assert!(
+            !app.saved_pending.contains("tidal:artist:11111"),
+            "own profile must not request follow status"
+        );
         app.backend.shutdown();
     }
 }

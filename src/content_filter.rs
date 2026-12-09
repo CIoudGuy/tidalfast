@@ -41,6 +41,9 @@ impl ContentFilter {
 
     /// Whether the account lets this track play.
     pub fn allows(self, track: &Track) -> bool {
+        if crate::tidal_engine::video::is_video_uri(&track.uri) {
+            return true;
+        }
         (self.explicit || !track.explicit) && (self.ai || !track.ai)
     }
 
@@ -98,5 +101,25 @@ mod tests {
         assert!(!filter.allows(&track(false, true)));
         assert!(!filter.allows(&track(true, true)));
         assert!(filter.allows(&track(true, false)));
+    }
+
+    #[test]
+    fn explicit_filter_exempts_videos_while_blocking_explicit_tracks() {
+        let filter = ContentFilter {
+            explicit: false,
+            ai: true,
+        };
+        let explicit_track = Track {
+            uri: "tidal:track:10".into(),
+            explicit: true,
+            ..Track::default()
+        };
+        let explicit_video = Track {
+            uri: "tidal:video:20".into(),
+            explicit: true,
+            ..Track::default()
+        };
+        assert!(!filter.allows(&explicit_track));
+        assert!(filter.allows(&explicit_video));
     }
 }

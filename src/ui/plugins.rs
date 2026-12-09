@@ -1347,6 +1347,12 @@ fn grant_text(locale: Locale, access: &crate::luna::Access) -> (String, String) 
             t("Uses TIDAL's official API as you"),
             t("Ask again before this plugin uses TIDAL's official API as you"),
         ),
+        Access::LocalPlayback => (
+            t("Plays local audio files through Tidalfast"),
+            t(
+                "Ask again before this plugin plays local or plugin-supplied audio through Tidalfast",
+            ),
+        ),
     }
 }
 

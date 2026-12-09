@@ -48,12 +48,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.show_update = false;
         return;
     };
-    let palette = app.palette;
+    let fill = app.palette.overlay;
+    let palette = super::dialogs::overlay_palette(&app.palette, fill);
     let locale = app.locale;
     let title = gettext(locale, "Update Tidalfast");
     let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     let frame = Frame::new()
-        .fill(palette.overlay)
+        .fill(fill)
         .stroke(Stroke::new(1.0, palette.outline))
         .corner_radius(CornerRadius::same(theme::RADIUS + 4))
         .inner_margin(Margin::same(24))
@@ -72,6 +73,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .default_width(560.0)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
+            theme::apply_local(ui, &palette);
             super::cursor::keep_arrow_around(ui);
             super::cursor::keep_arrow(ctx, egui::Id::new("tidalfast-update").with("move"));
             ui.set_width(560.0_f32.min((ctx.content_rect().width() - 64.0).max(240.0)));
@@ -283,5 +285,79 @@ mod tests {
         assert_eq!(shown[0].version, "7.13.0");
         assert_eq!(shown[0].date, None);
         assert!(entries_for("7.13.0", "", &[], "7.10.5").is_empty());
+    }
+
+    #[test]
+    fn update_dialog_recomputes_ink_on_mismatched_overlay() {
+        let root = crate::paths::unique_test_dir("update-overlay-contrast");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        let mut mixed = crate::theme::Palette::light();
+        mixed.themed = true;
+        mixed.overlay = crate::theme::Palette::TIDAL_MENU;
+        mixed.text = egui::Color32::BLACK;
+        app.palette = mixed;
+        app.show_update = true;
+        app.update = Some(crate::updates::Release {
+            version: "9.9.9".into(),
+            url: "https://example.invalid/release".into(),
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    super::show(&mut app, ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        fn find_text_color(
+            shapes: &[egui::epaint::ClippedShape],
+            needle: &str,
+        ) -> Option<egui::Color32> {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Color32> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.galley.job.sections[0].format.color)
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| walk(&c.shape, needle))
+        }
+        let title_ink = find_text_color(&shapes, "Update Tidalfast").expect("update dialog title");
+        assert!(
+            super::super::plugin_dom::contrast(title_ink, mixed.overlay) >= 4.5,
+            "update dialog title {title_ink:?} must contrast against dark overlay {:?}",
+            mixed.overlay
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -551,7 +551,7 @@ pub fn scale_shapes(
 pub fn box_transform(ctx: &egui::Context, key: &str, r: Rect) -> Option<egui::emath::TSTransform> {
     use egui::emath::TSTransform;
     let found = super::with(|s| {
-        let h = s.overlay.hosts.get(key)?;
+        let h = s.host(key)?;
         if !super::on() || h.hidden() {
             return None;
         }
@@ -634,7 +634,10 @@ pub fn box_transform(ctx: &egui::Context, key: &str, r: Rect) -> Option<egui::em
     // artist profile backdrop, Tidal TUI's `#progressBar`): Tidalfast draws
     // the box centred without applying `left: 50%`, so cancel the matching
     // `-50%` X shift rather than sliding the box half a width off-screen left.
-    if left_half && r.width() > 0.0 && m.translation.x <= -0.45 * r.width() {
+    // Placed `::before`/`::after` boxes already had `left: 50%` applied in
+    // `underlay::pseudo_rect`, so keep their `-50%` centering shift intact.
+    let is_pseudo = key.ends_with("::before") || key.ends_with("::after");
+    if left_half && !is_pseudo && r.width() > 0.0 && m.translation.x <= -0.45 * r.width() {
         m.translation.x += 0.5 * r.width();
     }
     if !m.scaling.is_finite() || !m.translation.is_finite() {
@@ -804,6 +807,7 @@ pub(super) fn paint_look_split_granular(
     look: &AnchorLook,
     r: Rect,
     native: CornerRadius,
+    opacity: f32,
     skip_fill: bool,
     skip_border: bool,
     skip_layers: bool,
@@ -813,6 +817,7 @@ pub(super) fn paint_look_split_granular(
     let ctx = ui.ctx();
     let layer = ui.layer_id();
     let corner = look.corners_or(native);
+    let backdrop_opacity = (ui.opacity() * opacity).clamp(0.0, 1.0);
     let scratch = egui::LayerId::new(layer.order, egui::Id::new(("anchor-look-scratch", layer)));
     let need_under_layers = look.layers && !skip_layers;
     let has_under = need_under_layers
@@ -828,8 +833,12 @@ pub(super) fn paint_look_split_granular(
                 egui::UiBuilder::new().layer_id(scratch).max_rect(r),
             );
             let painter = scratch_ui.painter();
-            if !skip_backdrop && let Some(backdrop) = &look.backdrop {
-                super::super::backdrop::paint(painter, r, corner, backdrop);
+            if !skip_backdrop
+                && let Some(backdrop) = &look.backdrop
+                && let Some(shape) =
+                    super::super::backdrop::shape(r, corner, backdrop, backdrop_opacity)
+            {
+                painter.add(shape);
             }
             if !skip_shadow && let Some(shadow) = look.shadow {
                 super::paint_outer_shadow(painter, r, corner, shadow);
@@ -856,7 +865,8 @@ pub(super) fn paint_look_split_granular(
             let mut shapes = Vec::new();
             if !skip_backdrop
                 && let Some(backdrop) = &look.backdrop
-                && let Some(shape) = super::super::backdrop::shape(r, corner, backdrop, 1.0)
+                && let Some(shape) =
+                    super::super::backdrop::shape(r, corner, backdrop, backdrop_opacity)
             {
                 shapes.push(shape);
             }

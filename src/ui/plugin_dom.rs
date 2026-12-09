@@ -811,19 +811,27 @@ fn diff_host_keys<'a>(
 /// Parses a `row:<list>:<index>` or `row:<list>:<index>:<cell...>` host key
 /// into `(<list>, <index>)` for selective row-cache eviction.
 fn parse_row_host_key(key: &str) -> Option<(&str, usize)> {
-    let rest = key.strip_prefix("row:")?;
-    let mut it = rest.split(':');
-    let first = it.next()?;
-    // List ids can themselves contain a colon (`album:abc`, `playlist:pl0`).
-    // Find the first numeric segment after the list id.
-    let mut split_at = first.len();
-    for seg in it {
-        if let Ok(index) = seg.parse::<usize>() {
-            return Some((&rest[..split_at], index));
+    let mut rest = key.strip_prefix("row:")?;
+    // List ids can contain numeric segments (`album:251380836`), so scan from
+    // the right, skipping trailing non-numeric cell segments and indexed
+    // sub-cells (`:artist:<digits>`, `:title-artist:<digits>`).
+    loop {
+        let (head, tail) = rest.rsplit_once(':')?;
+        if let Ok(index) = tail.parse::<usize>() {
+            if let Some(before_sub) = head
+                .strip_suffix(":artist")
+                .or_else(|| head.strip_suffix(":title-artist"))
+            {
+                rest = before_sub;
+                continue;
+            }
+            if head.is_empty() {
+                return None;
+            }
+            return Some((head, index));
         }
-        split_at += 1 + seg.len();
+        rest = head;
     }
-    None
 }
 
 /// A new overlay is taken: what was resolved from the theme for the overlay
@@ -1006,7 +1014,6 @@ fn carry_looks_with_diff(
         boxes.looks.retain(|k, _| unchanged_base(k));
         boxes.looks_by_hash.retain(|_, (k, _)| unchanged_base(k));
         boxes.border_images.retain(|k, _| unchanged_base(k));
-        let mut row_cover_dirty = false;
         let mut badge_dirty = false;
         let mut panel_dirty = false;
         let mut grid_dirty = false;
@@ -1014,6 +1021,9 @@ fn carry_looks_with_diff(
         for &k in changed_keys {
             if let Some((list, idx)) = parse_row_host_key(k) {
                 if let Some(rows) = boxes.row_text.get_mut(list) {
+                    rows.remove(&idx);
+                }
+                if let Some(rows) = boxes.row_cover.get_mut(list) {
                     rows.remove(&idx);
                 }
                 if let Some(rows) = boxes.row_wrapper_borders.get_mut(list) {
@@ -1028,9 +1038,6 @@ fn carry_looks_with_diff(
                 if let Some(rows) = boxes.row_decor.get_mut(list) {
                     rows.remove(&idx);
                 }
-                if k.ends_with(":image") || k.ends_with(":image-img") {
-                    row_cover_dirty = true;
-                }
             } else {
                 if k == dom_anchors::keys::QUALITY_BADGE || k.starts_with("quality-") {
                     badge_dirty = true;
@@ -1042,10 +1049,18 @@ fn carry_looks_with_diff(
                     grid_dirty = true;
                     covers_dirty = true;
                 }
+                if k.starts_with("card-cover")
+                    || k.starts_with("hero-cover")
+                    || k.starts_with("profile-pic")
+                    || k == dom_anchors::keys::COVER
+                    || k.starts_with("cover:")
+                    || k.starts_with("cover-img")
+                    || k.starts_with("now-playing-artwork")
+                    || k.starts_with("page-small-header-cover")
+                {
+                    covers_dirty = true;
+                }
             }
-        }
-        if row_cover_dirty {
-            boxes.row_cover = None;
         }
         if badge_dirty {
             boxes.badge.clear();
@@ -1178,7 +1193,7 @@ pub fn end_frame(ctx: &egui::Context) {
         s.click_hover = s.click_hover_now.take();
         paint_host_outlines(ctx, s);
         paint_host_labels(ctx, s);
-        s.modal_open = s.frame.modal.is_some();
+        s.modal_open = s.frame.modal.as_ref().is_some_and(|m| !m.is_dialog);
         s.next_playlist = None;
         s.menu_layer = None;
         s.menu_subject = None;
@@ -4090,14 +4105,19 @@ pub fn row_image(list: &str, index: usize, r: Rect) -> Option<CoverStyle> {
             row.image_rect = rect(r);
         }
     });
-    if let Some(hit) = theme_boxes(|b| b.row_cover.clone()) {
+    if let Some(hit) = theme_boxes(|b| b.row_cover.get(list).and_then(|r| r.get(&index)).cloned()) {
         return hit;
     }
     let made = cover_style_uncached(&[
         dom_anchors::keys::row_cell(list, index, "image"),
         dom_anchors::keys::row_cell(list, index, "image-img"),
     ]);
-    theme_boxes(|b| b.row_cover = Some(made.clone()));
+    theme_boxes(|b| {
+        b.row_cover
+            .entry(list.to_string())
+            .or_default()
+            .insert(index, made.clone());
+    });
     made
 }
 
@@ -5317,9 +5337,9 @@ struct ThemeBoxes {
     badge: std::collections::HashMap<&'static str, Option<ThemedBadge>>,
     grid: std::collections::HashMap<String, Option<GridCardStyle>>,
     covers: std::collections::HashMap<usize, Option<CoverStyle>>,
-    /// What the theme makes of a track row's thumbnail (the same for every
-    /// row).
-    row_cover: Option<Option<CoverStyle>>,
+    /// What the theme makes of each track row's thumbnail, by list and row.
+    row_cover:
+        std::collections::HashMap<String, std::collections::HashMap<usize, Option<CoverStyle>>>,
     /// The text colours rules give a track row's cells, by list and row:
     /// a theme colours every row alike, but a plugin may colour one
     /// (scroll-to-playing's playing row).
@@ -7331,14 +7351,20 @@ pub fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool, response: &egui:
     let key = dom_anchors::keys::menu_item(index);
     host_clicks(ui, &key, response);
     host_clicks(ui, &format!("{key}:a"), response);
-    // Plugin marks on the row (playlist-indicator's "already in" tick).
-    super::plugin_slots::at(
-        ui,
-        &format!("{key}:a"),
-        Position::Append,
-        r.right_center() - egui::vec2(10.0, 0.0),
-        egui::Align2::RIGHT_CENTER,
-    );
+    // Plugin marks appended to either the row link (`:a`) or its label (`:label`).
+    let mut trailing = r.right_center() - egui::vec2(10.0, 0.0);
+    for suffix in ["a", "label"] {
+        if let Some(used) = super::plugin_slots::at(
+            ui,
+            &format!("{key}:{suffix}"),
+            Position::Append,
+            trailing,
+            egui::Align2::RIGHT_CENTER,
+        ) && used.width() > 0.0
+        {
+            trailing.x -= used.width() + 6.0;
+        }
+    }
 }
 
 /// A confirm dialog is on screen: `modal/SHOW_CONFIRM` goes to the plugins
@@ -10092,6 +10118,10 @@ fn painted_container(o: &DomOverlay) -> Option<Color32> {
             Some(average(&stops, 1.0))
         }
         PageLayer::Radial { stops, .. } => Some(average(stops, 0.5)),
+        PageLayer::Conic(c) => {
+            let stops: Vec<Color32> = c.stops.iter().map(|(_, col)| *col).collect();
+            Some(average(&stops, 1.0))
+        }
         // Dots leave the colour under them as it is.
         PageLayer::Url(_) | PageLayer::Dot { .. } => None,
     };
@@ -10099,6 +10129,7 @@ fn painted_container(o: &DomOverlay) -> Option<Color32> {
         PageLayer::Color(c) => c.a() == 255,
         PageLayer::Linear { stops, .. } => stops.iter().all(|c| c.a() == 255),
         PageLayer::Angled(g) => g.stops.iter().all(|(_, c)| c.a() == 255),
+        PageLayer::Conic(c) => c.stops.iter().all(|(_, col)| col.a() == 255),
         PageLayer::Radial { .. } | PageLayer::Url(_) | PageLayer::Dot { .. } => false,
     };
     let top = layers.iter().position(covers)?;
@@ -10705,7 +10736,10 @@ impl TileLen {
 fn tile_of(layer: &PageLayer, size: Option<&str>, index: usize) -> Option<[TileLen; 2]> {
     if !matches!(
         layer,
-        PageLayer::Linear { .. } | PageLayer::Angled(_) | PageLayer::Radial { .. }
+        PageLayer::Linear { .. }
+            | PageLayer::Angled(_)
+            | PageLayer::Radial { .. }
+            | PageLayer::Conic(_)
     ) {
         return None;
     }
@@ -11112,7 +11146,7 @@ fn paint_own_layers_filtered(
             BoxLayer::Paint(PageLayer::Angled(g)) => {
                 let angle = with(|s| {
                     let name = g.spin.as_deref()?;
-                    let host = s.overlay.hosts.get(key)?;
+                    let host = s.host(key)?;
                     super::theme_motion::angle_at(
                         ui.ctx(),
                         key,
@@ -11126,6 +11160,25 @@ fn paint_own_layers_filtered(
                 .unwrap_or(g.angle);
                 let position = drift.map_or(g.position, |(x, y)| [x, y]);
                 super::theme_gradient::paint(ui.painter(), rect, corners, g, angle, position);
+            }
+            BoxLayer::Paint(PageLayer::Conic(c)) => {
+                let from_deg = with(|s| {
+                    let name = c.spin.as_deref()?;
+                    let host = s.host(key)?;
+                    super::theme_motion::angle_at(
+                        ui.ctx(),
+                        key,
+                        &host.style,
+                        &s.overlay.keyframes,
+                        name,
+                        c.from_deg,
+                        host.anim_gen,
+                    )
+                })
+                .unwrap_or(c.from_deg);
+                if let Some(mesh) = conic_box_mesh(c, from_deg, rect, corners, None) {
+                    ui.painter().add(mesh);
+                }
             }
             BoxLayer::Paint(PageLayer::Linear { stops, horizontal }) if corners.is_some() => {
                 paint_linear_rounded(
@@ -11294,8 +11347,13 @@ pub fn box_layers(
         && out.iter().any(|l| {
             matches!(
                 l,
-                BoxLayer::Paint(PageLayer::Linear { .. } | PageLayer::Angled(_))
-                    | BoxLayer::Window { .. }
+                BoxLayer::Paint(
+                    PageLayer::Linear { .. }
+                        | PageLayer::Angled(_)
+                        | PageLayer::Radial { .. }
+                        | PageLayer::Conic(_)
+                ) | BoxLayer::Window { .. }
+                    | BoxLayer::Backdrop(_)
             )
         })
     {
@@ -11343,6 +11401,11 @@ fn filter_page_layer(
                 }
             }
         }
+        PageLayer::Conic(c) => {
+            for (_, col) in &mut c.stops {
+                *col = apply_color_filter(*col, filter, opacity);
+            }
+        }
         PageLayer::Dot { color, .. } => *color = apply_color_filter(*color, filter, opacity),
         PageLayer::Url(_) => {}
     }
@@ -11357,6 +11420,7 @@ fn filter_box_layer(
         BoxLayer::Fill(c, _) => *c = apply_color_filter(*c, filter, opacity),
         BoxLayer::Paint(p) => filter_page_layer(p, filter, opacity),
         BoxLayer::Tiled(t) => filter_page_layer(&mut t.layer, filter, opacity),
+        BoxLayer::Window { layer, .. } => filter_page_layer(layer, filter, opacity),
         _ => {}
     }
 }
@@ -11523,7 +11587,7 @@ fn frost(ui: &egui::Ui, rect: Rect, radius: f32) {
         }
         s.page_layers.as_ref().and_then(|(_, l)| {
             l.1.iter().find_map(|l| match l {
-                PageLayer::Url(u) => Some(u.clone()),
+                PageLayer::Url(u) => Some(u.url.clone()),
                 _ => None,
             })
         })
@@ -11722,15 +11786,85 @@ fn paint_page_image(ui: &egui::Ui, o: &DomOverlay, container: bool) {
                 let position = position.map_or(g.position, |(x, y)| [x, y]);
                 super::theme_gradient::paint(ui.painter(), r, None, g, angle, position);
             }
+            PageLayer::Conic(c) => {
+                let from_deg = c
+                    .spin
+                    .as_deref()
+                    .and_then(|name| {
+                        super::theme_motion::angle(
+                            ui.ctx(),
+                            "page",
+                            &o.page,
+                            &o.keyframes,
+                            name,
+                            c.from_deg,
+                        )
+                    })
+                    .unwrap_or(c.from_deg);
+                if let Some(mesh) = conic_box_mesh(c, from_deg, r, None, None) {
+                    ui.painter().add(mesh);
+                }
+            }
             other => paint_layer(ui, r, other),
         }
+    }
+}
+
+/// A `url(...)` page background layer with its CSS sizing, positioning, and
+/// repeat properties (deserializes both legacy plain URL strings and objects).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct PageUrl {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for PageUrl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Bare(String),
+            Full {
+                url: String,
+                #[serde(default)]
+                size: Option<String>,
+                #[serde(default)]
+                position: Option<String>,
+                #[serde(default)]
+                repeat: Option<String>,
+            },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Bare(url) => Self {
+                url,
+                size: None,
+                position: None,
+                repeat: None,
+            },
+            Wire::Full {
+                url,
+                size,
+                position,
+                repeat,
+            } => Self {
+                url,
+                size,
+                position,
+                repeat,
+            },
+        })
     }
 }
 
 /// One `background-image` layer of the page, parsed.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum PageLayer {
-    Url(String),
+    Url(PageUrl),
     Color(Color32),
     Linear {
         stops: Vec<Color32>,
@@ -11739,6 +11873,8 @@ pub enum PageLayer {
     /// A linear gradient at an angle, with stop positions, longer than its
     /// box, or turning with an animation (see [`super::theme_gradient`]).
     Angled(super::theme_gradient::Angled),
+    /// A `conic-gradient(...)` / `repeating-conic-gradient(...)`.
+    Conic(ConicGradient),
     /// Centre as fractions of the page (0 left/top, 1 right/bottom).
     Radial {
         center: [f32; 2],
@@ -12200,8 +12336,8 @@ pub(crate) fn radial_box_mesh_masked(
 }
 
 /// A parsed CSS `conic-gradient(...)` / `repeating-conic-gradient(...)`.
-#[derive(Clone, Debug)]
-pub(crate) struct ConicGradient {
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConicGradient {
     /// Starting angle in CSS degrees (`0deg` = top / 12 o'clock, clockwise).
     pub from_deg: f32,
     /// Optional custom property animated via `@keyframes` (`__spin(--spin)`).
@@ -12649,17 +12785,46 @@ pub(crate) fn page_layers(o: &DomOverlay, vars: &BTreeMap<String, String>) -> Pa
         return (fill, Vec::new());
     };
     let value = css::resolve_vars(&super::theme_gradient::keep_spin(image, vars), vars);
+    let size_resolved = o
+        .page
+        .background_size
+        .as_deref()
+        .map(|v| resolve_vars_cow(v, vars));
+    let pos_resolved = o
+        .page
+        .background_position
+        .as_deref()
+        .map(|v| resolve_vars_cow(v, vars));
+    let rep_resolved = o
+        .page
+        .background_repeat
+        .as_deref()
+        .map(|v| resolve_vars_cow(v, vars));
+    let entry_at = |prop: Option<&str>, idx: usize| -> Option<String> {
+        let list = css::split_top(prop?, ',');
+        let item = list.get(idx % list.len().max(1))?.trim();
+        (!item.is_empty()).then(|| item.to_string())
+    };
     let layers = css::split_top(&value, ',')
         .iter()
         .enumerate()
         .filter_map(|(index, layer)| Some((index, page_layer(layer.trim())?)))
         .map(|(index, layer)| {
-            sized(
+            let layer = sized(
                 layer,
                 index,
-                o.page.background_size.as_deref(),
-                o.page.background_position.as_deref(),
-            )
+                size_resolved.as_deref(),
+                pos_resolved.as_deref(),
+            );
+            match layer {
+                PageLayer::Url(mut u) => {
+                    u.size = entry_at(size_resolved.as_deref(), index);
+                    u.position = entry_at(pos_resolved.as_deref(), index);
+                    u.repeat = entry_at(rep_resolved.as_deref(), index);
+                    PageLayer::Url(u)
+                }
+                other => other,
+            }
         })
         .collect();
     (fill, layers)
@@ -12674,10 +12839,20 @@ fn page_layer(layer: &str) -> Option<PageLayer> {
             .unwrap_or("")
             .trim()
             .trim_matches(|c| c == '"' || c == '\'');
-        return css::safe_uri(url).then(|| PageLayer::Url(url.to_string()));
+        return css::safe_uri(url).then(|| {
+            PageLayer::Url(PageUrl {
+                url: url.to_string(),
+                size: None,
+                position: None,
+                repeat: None,
+            })
+        });
     }
     if let Some(g) = super::theme_gradient::parse(layer) {
         return Some(PageLayer::Angled(g));
+    }
+    if let Some(c) = parse_conic(layer) {
+        return Some(PageLayer::Conic(c));
     }
     if let Some(dot) = radial_dot(layer) {
         return Some(dot);
@@ -12701,11 +12876,16 @@ fn page_layer(layer: &str) -> Option<PageLayer> {
 /// Paint one parsed background layer over the page.
 pub(crate) fn paint_layer(ui: &egui::Ui, r: Rect, layer: &PageLayer) {
     match layer {
-        PageLayer::Url(url) => {
-            egui::Image::new(url.clone())
-                .fit_to_exact_size(r.size())
-                .maintain_aspect_ratio(false)
-                .paint_at(ui, r);
+        PageLayer::Url(u) => {
+            super::plugin_slots::paint_url_background(
+                ui,
+                r,
+                &u.url,
+                u.size.as_deref(),
+                u.position.as_deref(),
+                u.repeat.as_deref(),
+                egui::CornerRadius::ZERO,
+            );
         }
         other => paint_layer_on(ui.painter(), r, other),
     }
@@ -12721,6 +12901,11 @@ fn paint_layer_on(painter: &egui::Painter, r: Rect, layer: &PageLayer) {
         PageLayer::Linear { stops, horizontal } => paint_linear(painter, r, stops, *horizontal),
         PageLayer::Angled(g) => {
             super::theme_gradient::paint(painter, r, None, g, g.angle, g.position);
+        }
+        PageLayer::Conic(c) => {
+            if let Some(mesh) = conic_box_mesh(c, c.from_deg, r, None, None) {
+                painter.add(mesh);
+            }
         }
         PageLayer::Radial {
             center,
@@ -13097,12 +13282,12 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
                 && edges.iter().all(|&(a, b)| side(v.pos, a, b) >= 0.0)
         })
         .collect();
-    let mut out = egui::Mesh::default();
+    let mut out = egui::Mesh::with_texture(mesh.texture_id);
     let mut kept: Vec<Option<u32>> = vec![None; mesh.vertices.len()];
     // Reuse polygon clip buffers across every triangle and edge instead of
     // allocating a new `Vec` per `(triangle, outline_edge)` pair.
-    let mut poly: Vec<(egui::Pos2, Color32)> = Vec::with_capacity(16);
-    let mut cut: Vec<(egui::Pos2, Color32)> = Vec::with_capacity(16);
+    let mut poly: Vec<(egui::Pos2, egui::Pos2, Color32)> = Vec::with_capacity(16);
+    let mut cut: Vec<(egui::Pos2, egui::Pos2, Color32)> = Vec::with_capacity(16);
     for tri in mesh.indices.as_chunks::<3>().0 {
         let ids = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         if ids.iter().all(|&i| inside[i]) {
@@ -13126,13 +13311,13 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
             continue;
         }
         poly.clear();
-        poly.push((v0.pos, v0.color));
-        poly.push((v1.pos, v1.color));
-        poly.push((v2.pos, v2.color));
+        poly.push((v0.pos, v0.uv, v0.color));
+        poly.push((v1.pos, v1.uv, v1.color));
+        poly.push((v2.pos, v2.uv, v2.color));
         for &(a, b) in &edges {
             let mut all_in = true;
             let mut any_in = false;
-            for &(p, _) in &poly {
+            for &(p, _, _) in &poly {
                 if side(p, a, b) >= 0.0 {
                     any_in = true;
                 } else {
@@ -13149,15 +13334,19 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
             cut.clear();
             let n = poly.len();
             for i in 0..n {
-                let (p, pc) = poly[i];
-                let (q, qc) = poly[(i + 1) % n];
+                let (p, puv, pc) = poly[i];
+                let (q, quv, qc) = poly[(i + 1) % n];
                 let (ps, qs) = (side(p, a, b), side(q, a, b));
                 if ps >= 0.0 {
-                    cut.push((p, pc));
+                    cut.push((p, puv, pc));
                 }
                 if (ps >= 0.0) != (qs >= 0.0) {
                     let t = ps / (ps - qs);
-                    cut.push((p + (q - p) * t, pc.lerp_to_gamma(qc, t)));
+                    cut.push((
+                        p + (q - p) * t,
+                        puv + (quv - puv) * t,
+                        pc.lerp_to_gamma(qc, t),
+                    ));
                 }
             }
             std::mem::swap(&mut poly, &mut cut);
@@ -13169,8 +13358,8 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
             continue;
         }
         let first = out.vertices.len() as u32;
-        for &(p, c) in &poly {
-            out.colored_vertex(p, c);
+        for &(pos, uv, color) in &poly {
+            out.vertices.push(egui::epaint::Vertex { pos, uv, color });
         }
         for i in 1..poly.len() as u32 - 1 {
             out.add_triangle(first, first + i, first + i + 1);
@@ -19844,5 +20033,384 @@ mod tests {
             "queue_column_fill must return None in unthemed Light mode instead of painting black"
         );
         test_overlay(None);
+    }
+
+    #[test]
+    fn parse_row_host_key_handles_numeric_list_ids_and_indexed_subcells() {
+        assert_eq!(
+            parse_row_host_key("row:album:251380836:0"),
+            Some(("album:251380836", 0))
+        );
+        assert_eq!(
+            parse_row_host_key("row:album:251380836:0:title"),
+            Some(("album:251380836", 0))
+        );
+        assert_eq!(
+            parse_row_host_key("row:album:251380836:4:artist:2"),
+            Some(("album:251380836", 4))
+        );
+        assert_eq!(
+            parse_row_host_key("row:album:251380836:7:title-artist:1"),
+            Some(("album:251380836", 7))
+        );
+        assert_eq!(
+            parse_row_host_key("row:artist:999:3:artist:0"),
+            Some(("artist:999", 3))
+        );
+        assert_eq!(parse_row_host_key("row:tracks:5"), Some(("tracks", 5)));
+        assert_eq!(
+            parse_row_host_key("row:collection:tracks:42:image-img"),
+            Some(("collection:tracks", 42))
+        );
+        assert_eq!(parse_row_host_key("row:0"), None);
+        assert_eq!(parse_row_host_key("row::0"), None);
+    }
+
+    #[test]
+    fn diff_cache_evicts_album_rows_per_row_covers_and_cover_hover_keys() {
+        let mut o1 = DomOverlay {
+            version: 1,
+            theme_version: 1,
+            root_theme_version: 1,
+            ..DomOverlay::default()
+        };
+        o1.hosts.insert(
+            "row:album:251380836:0:image".into(),
+            HostOverride {
+                style: Style {
+                    border_radius: Some("4px".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o1.hosts.insert(
+            "row:album:251380836:1:image".into(),
+            HostOverride {
+                style: Style {
+                    border_radius: Some("10px".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o1.clone()));
+        let r = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(40.0, 40.0));
+        // Distinct per-row thumbnail caching: row 0 and row 1 keep independent styles.
+        let s0 = row_image("album:251380836", 0, r).expect("row 0 cover");
+        let s1 = row_image("album:251380836", 1, r).expect("row 1 cover");
+        assert_eq!(s0.radius, Some(4.0));
+        assert_eq!(s1.radius, Some(10.0));
+
+        // Mutate row 0 only (e.g. :hover), then run differential carry_looks.
+        let mut o2 = o1.clone();
+        o2.version = 2;
+        o2.theme_version = 2;
+        o2.hosts.insert(
+            "row:album:251380836:0:image".into(),
+            HostOverride {
+                style: Style {
+                    border_radius: Some("14px".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        with(|s| {
+            carry_looks(s, &o2);
+            s.overlay = Arc::new(o2.clone());
+        });
+        // Row 0 was evicted and re-reads 14px, while row 1 remained cached at 10px.
+        let s0_after = row_image("album:251380836", 0, r).expect("row 0 updated");
+        let s1_after = row_image("album:251380836", 1, r).expect("row 1 intact");
+        assert_eq!(s0_after.radius, Some(14.0));
+        assert_eq!(s1_after.radius, Some(10.0));
+
+        // Verify covers_dirty evicts boxes.covers for every cover anchor prefix.
+        for (i, cover_key) in [
+            "card-cover:0",
+            "hero-cover",
+            "profile-pic",
+            "cover",
+            "cover-img",
+            "now-playing-artwork",
+            "page-small-header-cover",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            theme_boxes(|b| {
+                b.covers.insert(1234, Some(CoverStyle::plain()));
+            });
+            let mut next = with(|s| (*s.overlay).clone());
+            next.version += 1;
+            next.theme_version += 1;
+            next.hosts.insert(
+                cover_key.into(),
+                HostOverride {
+                    style: Style {
+                        opacity: Some(format!("0.{}", (i % 8) + 1)),
+                        ..Style::default()
+                    },
+                    ..HostOverride::default()
+                },
+            );
+            with(|s| {
+                carry_looks(s, &next);
+                s.overlay = Arc::new(next);
+            });
+            let still_cached = theme_boxes(|b| b.covers.contains_key(&1234));
+            assert!(
+                !still_cached,
+                "changing host key {cover_key} must evict boxes.covers"
+            );
+        }
+        test_overlay(None);
+    }
+
+    #[test]
+    fn menu_item_paints_append_slots_on_both_a_and_label() {
+        let mut o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        o.injected.push(crate::luna::dom::Injected {
+            anchor: "contextmenu:0:a".into(),
+            position: Position::Append,
+            nodes: vec![crate::luna::dom::VNode {
+                id: 1,
+                tag: "span".into(),
+                text: Some("A_MARK".into()),
+                ..Default::default()
+            }],
+        });
+        o.injected.push(crate::luna::dom::Injected {
+            anchor: "contextmenu:0:label".into(),
+            position: Position::Append,
+            nodes: vec![crate::luna::dom::VNode {
+                id: 2,
+                tag: "span".into(),
+                text: Some("L_MARK".into()),
+                ..Default::default()
+            }],
+        });
+        test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        // Run two passes (resetting frame.context_menu each pass) so slot
+        // measurement settles on pass 1 and paints on pass 2.
+        for _ in 0..2 {
+            with(|s| s.frame.context_menu = None);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(240.0, 28.0), egui::Sense::click());
+                menu_item(ui, "My Playlist", true, &resp);
+                let _ = rect;
+            });
+            out.textures_delta.clear();
+            texts.clear();
+            fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| collect_text(s, out)),
+                    _ => {}
+                }
+            }
+            for s in &out.shapes {
+                collect_text(&s.shape, &mut texts);
+            }
+        }
+        test_overlay(None);
+        assert!(
+            texts.iter().any(|t| t.contains("A_MARK")),
+            "expected :a append slot to paint: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("L_MARK")),
+            "expected :label append slot to paint: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn dialog_modal_does_not_mark_confirm_modal_open_at_end_frame() {
+        let o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        let mut out1 = ctx.run_ui(Default::default(), |ui| {
+            dialog_modal(Rect::from_min_size(
+                egui::pos2(10.0, 10.0),
+                egui::vec2(300.0, 200.0),
+            ));
+            end_frame(ui.ctx());
+        });
+        out1.textures_delta.clear();
+        assert!(
+            !with(|s| s.modal_open),
+            "general dialog must leave modal_open=false so a follow-up confirm_modal emits modal/SHOW_CONFIRM"
+        );
+        let mut out2 = ctx.run_ui(Default::default(), |ui| {
+            confirm_modal(
+                Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(300.0, 200.0)),
+                "Duplicate",
+                "Already in playlist",
+                serde_json::json!({}),
+                &[],
+            );
+            end_frame(ui.ctx());
+        });
+        out2.textures_delta.clear();
+        assert!(
+            with(|s| s.modal_open),
+            "confirm modal must set modal_open=true"
+        );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn box_layers_corners_cover_radial_conic_and_backdrop_and_filter_window() {
+        let _guard = crate::ui::backdrop::force(true);
+        let vars = BTreeMap::new();
+        let vp = [1400.0, 900.0];
+
+        let radial_host = HostOverride {
+            style: Style {
+                border_radius: Some("12px".into()),
+                background_image: Some("radial-gradient(circle, #ff0000, #0000ff)".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let layers = box_layers(&radial_host, &vars, vp);
+        assert!(
+            layers.iter().any(|l| matches!(l, BoxLayer::Corners(_))),
+            "radial-gradient box with border-radius must emit BoxLayer::Corners: {layers:?}"
+        );
+
+        let conic_host = HostOverride {
+            style: Style {
+                border_radius: Some("12px".into()),
+                background_image: Some("conic-gradient(from 0deg, #ff0000, #0000ff)".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let layers = box_layers(&conic_host, &vars, vp);
+        assert!(
+            layers
+                .iter()
+                .any(|l| matches!(l, BoxLayer::Paint(PageLayer::Conic(_)))),
+            "conic-gradient must parse as PageLayer::Conic: {layers:?}"
+        );
+        assert!(
+            layers.iter().any(|l| matches!(l, BoxLayer::Corners(_))),
+            "conic-gradient box with border-radius must emit BoxLayer::Corners: {layers:?}"
+        );
+
+        let backdrop_host = HostOverride {
+            style: Style {
+                border_radius: Some("16px".into()),
+                backdrop_filter: Some("blur(10px)".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let layers = box_layers(&backdrop_host, &vars, vp);
+        assert!(
+            layers.iter().any(|l| matches!(l, BoxLayer::Backdrop(_)))
+                && layers.iter().any(|l| matches!(l, BoxLayer::Corners(_))),
+            "backdrop box with border-radius must emit BoxLayer::Corners: {layers:?}"
+        );
+
+        // `filter_box_layer` must modulate `BoxLayer::Window` gradient stops.
+        let mut win = BoxLayer::Window {
+            layer: PageLayer::Linear {
+                stops: vec![Color32::from_rgb(200, 100, 50), Color32::WHITE],
+                horizontal: true,
+            },
+            scale: 4.0,
+            start: 0.0,
+        };
+        filter_box_layer(&mut win, None, 0.5);
+        let BoxLayer::Window {
+            layer: PageLayer::Linear { stops, .. },
+            ..
+        } = win
+        else {
+            panic!("expected BoxLayer::Window");
+        };
+        assert!(
+            stops[0].a() <= 130 && stops[1].a() <= 130,
+            "BoxLayer::Window must honor opacity filter: {stops:?}"
+        );
+    }
+
+    #[test]
+    fn page_layer_parses_conic_and_url_preserves_sizing_position_repeat_and_legacy_serde() {
+        let conic = page_layer("conic-gradient(from 45deg, #ff0000, #0000ff)");
+        assert!(
+            matches!(conic, Some(PageLayer::Conic(ref c)) if (c.from_deg - 45.0).abs() < 1e-3),
+            "conic-gradient must parse via parse_conic, not Linear: {conic:?}"
+        );
+
+        let o = DomOverlay {
+            page: Style {
+                background_image: Some("url(https://example.com/bg.jpg)".into()),
+                background_size: Some("cover".into()),
+                background_position: Some("center".into()),
+                background_repeat: Some("no-repeat".into()),
+                ..Style::default()
+            },
+            ..DomOverlay::default()
+        };
+        let (_, layers) = page_layers(&o, &BTreeMap::new());
+        assert_eq!(
+            layers,
+            vec![PageLayer::Url(PageUrl {
+                url: "https://example.com/bg.jpg".into(),
+                size: Some("cover".into()),
+                position: Some("center".into()),
+                repeat: Some("no-repeat".into()),
+            })]
+        );
+
+        // Legacy saved theme preview JSON `{"Url":"https://..."}` still deserializes cleanly.
+        let legacy: PageLayer = serde_json::from_str(r#"{"Url":"https://example.com/legacy.png"}"#)
+            .expect("legacy PageLayer::Url must deserialize");
+        assert_eq!(
+            legacy,
+            PageLayer::Url(PageUrl {
+                url: "https://example.com/legacy.png".into(),
+                size: None,
+                position: None,
+                repeat: None,
+            })
+        );
+    }
+
+    #[test]
+    fn clip_mesh_rounded_preserves_texture_id_and_interpolates_uvs() {
+        let tex_id = egui::TextureId::Managed(42);
+        let r = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0));
+        let mut mesh = egui::Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(
+            r,
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let clipped = clip_mesh_rounded(&mesh, r, egui::CornerRadius::same(20));
+        assert_eq!(clipped.texture_id, tex_id);
+        assert!(
+            clipped.vertices.len() > 4,
+            "rounded clip should produce corner arcs"
+        );
+        for v in &clipped.vertices {
+            assert!(
+                (v.uv.x - v.pos.x / 100.0).abs() < 1e-3 && (v.uv.y - v.pos.y / 100.0).abs() < 1e-3,
+                "clipped vertex UV must match interpolated position: {v:?}"
+            );
+        }
     }
 }

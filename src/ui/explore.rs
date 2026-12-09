@@ -278,9 +278,31 @@ fn data_page(app: &mut App, ui: &mut egui::Ui, path: &str, shelves: &[Shelf], ti
             .items
             .iter()
             .all(|item| matches!(item, ShelfItem::Track(_)));
+        let videos = shelf
+            .items
+            .iter()
+            .all(|item| matches!(item, ShelfItem::Video(_)));
         ui.push_id(("explore-data", path, index), |ui| {
             if songs {
                 track_table(app, ui, &shelf.items, None);
+            } else if videos {
+                let list: Vec<_> = shelf
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ShelfItem::Video(video) => Some(video.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let from = crate::model::PlayingFrom {
+                    name: if shelf.title.is_empty() {
+                        title.to_string()
+                    } else {
+                        shelf.title.clone()
+                    },
+                    page: Some(Page::Shelf(path.to_string())),
+                };
+                super::videos::grid(app, ui, &list, Some(&from));
             } else {
                 widgets::grid(ui, |ui| {
                     for item in &shelf.items {
@@ -400,13 +422,16 @@ fn paint_horizontal_gradient(ui: &egui::Ui, rect: Rect, left: Color32, right: Co
     ui.painter().add(mesh);
 }
 
-/// One of Explore's grey pills: 16-point semibold, 20 in from each side.
+/// One of Explore's grey pills: 15-point semibold, 20 in from each side.
 fn pill(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        theme::semibold(15.0),
-        Color32::from_gray(234),
-    );
+    let default_ink = if palette.dark {
+        Color32::from_gray(234)
+    } else {
+        palette.text
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::semibold(15.0), default_ink);
     let size = vec2(galley.size().x + 2.0 * PILL_PADDING, PILL_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
@@ -414,13 +439,21 @@ fn pill(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Response {
     let themed = super::plugin_dom::cloud_pill(rect, palette);
     if ui.is_rect_visible(rect) {
         let (rest, hover) = match themed.and_then(|s| s.fill) {
-            // TIDAL's hover lightens the pill by about a twentieth of white.
+            // Lighten dark themed fills with white; darken light themed fills with black.
             Some(fill) => {
-                let white = egui::Rgba::from(Color32::from_white_alpha(13));
-                let over = white + egui::Rgba::from(fill) * (1.0 - white.a());
+                let luma = 0.2126 * f32::from(fill.r())
+                    + 0.7152 * f32::from(fill.g())
+                    + 0.0722 * f32::from(fill.b());
+                let wash = if luma > 160.0 {
+                    egui::Rgba::from(Color32::from_black_alpha(15))
+                } else {
+                    egui::Rgba::from(Color32::from_white_alpha(13))
+                };
+                let over = wash + egui::Rgba::from(fill) * (1.0 - wash.a());
                 (fill, Color32::from(over))
             }
-            None => (Color32::from_gray(50), Color32::from_gray(64)),
+            None if palette.dark => (Color32::from_gray(50), Color32::from_gray(64)),
+            None => (palette.surface, palette.surface_hover),
         };
         let fill = crate::motion::color(
             ui.ctx(),
@@ -443,7 +476,7 @@ fn pill(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Response {
             Some(ink) => ui
                 .painter()
                 .galley_with_override_text_color(at, galley, ink),
-            None => ui.painter().galley(at, galley, Color32::from_gray(234)),
+            None => ui.painter().galley(at, galley, default_ink),
         }
         theme::focus_ring(ui, &response);
     }
@@ -921,5 +954,107 @@ mod tests {
                 keys::cloud_module(0).as_str()
             ]
         );
+    }
+
+    #[test]
+    fn light_mode_pills_use_light_surface_and_dark_text() {
+        let light = Palette::light();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                pill(ui, &light, "Electronic");
+            },
+        );
+        out.textures_delta.clear();
+        let fill = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if (r.rect.height() - PILL_HEIGHT).abs() < 0.5 => Some(r.fill),
+                _ => None,
+            })
+            .expect("pill rect");
+        assert_eq!(fill, light.surface);
+        let text_color = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Electronic" => Some(
+                    t.galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.color)
+                        .unwrap_or(t.fallback_color),
+                ),
+                _ => None,
+            })
+            .expect("pill text");
+        assert_eq!(text_color, light.text);
+    }
+
+    #[test]
+    fn video_data_page_renders_with_video_grid() {
+        let root = crate::paths::unique_test_dir("explore-video-data");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        let shelf = Shelf {
+            title: "New Music Videos".into(),
+            items: vec![ShelfItem::Video(crate::api::models::Video {
+                id: "441699021".into(),
+                name: "Video Hit".into(),
+                artist: "Daft Punk".into(),
+                duration: 215,
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
+        let shelves = [shelf];
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                data_page(
+                    &mut app,
+                    ui,
+                    "pages/data/vids",
+                    &shelves,
+                    "New Music Videos",
+                )
+            },
+        );
+        out.textures_delta.clear();
+        // videos::grid draws the duration badge "3:35" on the video card thumbnail.
+        let has_duration = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) => t.galley.text() == "3:35",
+            _ => false,
+        });
+        assert!(
+            has_duration,
+            "expected videos::grid card with duration badge"
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

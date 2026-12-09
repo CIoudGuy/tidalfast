@@ -2571,16 +2571,16 @@ fn a_store_card_shows_the_compat_pill_only_for_the_listed_plugin() {
         let (update, _) = page_frame_with(&ctx, &palette, &snapshot, &index, &mut page, vec![]);
         let all = texts(&update);
         let said = |label: &str| all.iter().filter(|t| t.starts_with(label)).count();
-        // discord-utils (needs a permission) and lyrics-everywhere (partly):
-        // one pill each, with its reason. The same name from another store,
-        // and a plugin that works, have none.
+        // discord-utils (needs a permission) and Themer from Inrixia (partly):
+        // one pill each, with its reason. Avatar from another store, and
+        // plugins that work (including lyrics-everywhere), have none.
         assert_eq!(said("Needs your permission: "), 1, "{all:?}");
         assert_eq!(said("Not supported: "), 0, "{all:?}");
         assert_eq!(said("Partly supported: "), 1, "{all:?}");
-        assert!(has_text(&update, "the lyrics window work"));
+        assert!(has_text(&update, "Monaco editor window"));
         assert!(has_text(&update, "sends your TIDAL sign-in"));
-        assert!(has_text(&update, "@jxnxsdev/miniplayer"));
-        assert!(!all.iter().any(|t| t.contains("mini player is a separate")));
+        assert!(has_text(&update, "Avatar"));
+        assert!(!all.iter().any(|t| t.contains("Gravatar")));
     }
 }
 

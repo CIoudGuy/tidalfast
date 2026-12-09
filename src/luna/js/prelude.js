@@ -1258,8 +1258,12 @@
 		} catch {
 			return false;
 		}
-		// Home's feed is on TIDAL's own API, behind the same permission.
-		const homeFeed = u.protocol === "https:" && /^(desktop|api|listen)\.tidal\.com$/.test(u.hostname) && /^\/v2\/home\/feed\/[^/]+$/.test(u.pathname);
+		// Home's feed and home page view-all sections are on TIDAL's own API, behind the same permission.
+		const homeFeed =
+			u.protocol === "https:" &&
+			/^(desktop|api|listen)\.tidal\.com$/.test(u.hostname) &&
+			(/^\/v2\/home\/feed\/[^/]+$/.test(u.pathname) ||
+				(/^\/v2\/home\/pages\/[^/]+\/view-all$/.test(u.pathname) && !/(?:\.\.|%2e|%2f|%5c|;)/i.test(u.pathname)));
 		if (!homeFeed && (u.protocol !== "https:" || u.host !== "openapi.tidal.com" || !u.pathname.startsWith("/v2/"))) return false;
 		return Object.entries(headers).some(([k, v]) => k.toLowerCase() === "authorization" && v === "Bearer tidalfast-account");
 	};
@@ -1277,6 +1281,14 @@
 		if (lunaInternal.captureFetch) {
 			lunaInternal.captureFetch.push({ url, method: req.method });
 			throw Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
+		}
+		// Local playback probes must never fall through to the real network or
+		// TIDAL API unintercepted: abort immediately if native fetch is reached.
+		if (
+			lunaInternal.localPlaybackProbes?.has(url) ||
+			Object.entries(headers).some(([k, v]) => k.toLowerCase() === "x-tidal-streamingsessionid" && v === "tidalfast-local")
+		) {
+			throw Object.assign(new Error("Unintercepted local playback probe aborted"), { name: "AbortError" });
 		}
 		// If `fetchAs` routed a plugin's call through another plugin's passive
 		// `window.fetch` wrapper that forwarded the exact same URL, method, and

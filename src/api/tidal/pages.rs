@@ -533,6 +533,11 @@ pub(crate) fn shelves(page: &Value) -> Vec<Shelf> {
                         "TRACK"
                     } else if value.get("mixType").is_some() || value.get("mixImages").is_some() {
                         "MIX"
+                    } else if value.get("imageId").is_some()
+                        && value.get("duration").is_some()
+                        && value.get("id").is_some()
+                    {
+                        "VIDEO"
                     } else if value.get("picture").is_some() {
                         "ARTIST"
                     } else {
@@ -1227,5 +1232,44 @@ mod tests {
             .map(|entry| entry.artist_id.as_deref())
             .collect();
         assert_eq!(by, [Some("15390768"), Some("3652822")]);
+    }
+
+    #[test]
+    fn data_page_parses_bare_videos_without_dropping_them() {
+        let page = serde_json::json!({
+            "title": "New Music Videos",
+            "limit": 50,
+            "offset": 0,
+            "totalNumberOfItems": 2,
+            "items": [
+                {
+                    "id": 441699021,
+                    "title": "Video One",
+                    "duration": 215,
+                    "imageId": "11111111-2222-3333-4444-555555555555",
+                    "explicit": true,
+                    "artists": [{"id": 1, "name": "Daft Punk"}]
+                },
+                {
+                    "id": 441699022,
+                    "title": "Video Two",
+                    "duration": 180,
+                    "imageId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    "artist": {"id": 2, "name": "Justice"}
+                }
+            ]
+        });
+        let found = shelves(&page);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "New Music Videos");
+        assert_eq!(found[0].items.len(), 2);
+        let ShelfItem::Video(first) = &found[0].items[0] else {
+            panic!("expected bare video to parse as ShelfItem::Video");
+        };
+        assert_eq!(first.id, "441699021");
+        assert_eq!(first.name, "Video One");
+        assert_eq!(first.duration, 215);
+        assert!(first.explicit);
+        assert_eq!(first.artists[0].name, "Daft Punk");
     }
 }

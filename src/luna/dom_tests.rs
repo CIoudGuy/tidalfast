@@ -8478,3 +8478,169 @@ R.ready = true;
     );
     finish(luna, dir);
 }
+
+#[test]
+fn css_cascade_fixes_bg_inherit_radius_longhands_shorthand_resets_color_scheme_and_pseudo_kf() {
+    let (luna, _host, dir) = start(
+        r#"
+const s = document.createElement("style");
+s.textContent = `
+@keyframes hostPseudoPulse {
+  from { opacity: 0.2; }
+  to { opacity: 1; }
+}
+[data-test="header-anchor"]::before {
+  content: "";
+  animation: hostPseudoPulse 2s linear infinite;
+}
+.gradient-preset {
+  background: linear-gradient(90deg, #ff0000, #0000ff);
+  background-size: 200% 200%;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+.gradient-preset::before {
+  content: "";
+  background: inherit;
+}
+.bg-cleared {
+  background-image: linear-gradient(#111, #222);
+  background: unset;
+}
+.corner-long {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 8px;
+}
+.corner-reset {
+  border-top-left-radius: 12px;
+  border-radius: 4px;
+}
+.border-reset {
+  border-left: 3px solid #ff0000;
+  border-top-color: #00ff00;
+  border: none;
+}
+.trans-reset {
+  transition-property: opacity;
+  transition-duration: 500ms;
+  transition: none;
+}
+.dark-reset {
+  all: initial;
+  color-scheme: dark;
+}
+`;
+document.head.appendChild(s);
+for (const cls of ["gradient-preset", "bg-cleared", "corner-long", "corner-reset", "border-reset", "trans-reset", "dark-reset"]) {
+  const el = document.createElement("div");
+  el.className = cls;
+  document.body.appendChild(el);
+}
+R.ready = true;
+"#,
+    );
+    // Provide a host tree containing the header anchor so host ::before matches.
+    let mut tree = HostTree::default();
+    tree.nodes.push(dom::HostNode {
+        key: "header-anchor".into(),
+        parent: None,
+        tag: "div".into(),
+        attrs: vec![("data-test".into(), "header-anchor".into())],
+        text: None,
+        rect: Some([0.0, 0.0, 200.0, 40.0]),
+        scroll: None,
+        value: None,
+    });
+    luna.sync_dom(tree);
+    let _ = results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
+    let o = overlay_until(&luna, 10, |o| o.keyframes.contains_key("hostPseudoPulse"));
+
+    let find_cls = |cls: &str| -> &dom::VNode {
+        fn walk<'a>(n: &'a dom::VNode, cls: &str) -> Option<&'a dom::VNode> {
+            if n.attrs.iter().any(|(k, v)| k == "class" && v == cls) {
+                return Some(n);
+            }
+            for c in &n.children {
+                if let Some(hit) = walk(c, cls) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        o.injected
+            .iter()
+            .flat_map(|g| g.nodes.iter())
+            .find_map(|n| walk(n, cls))
+            .unwrap_or_else(|| panic!("missing element .{cls}"))
+    };
+
+    // 1. Host ::before @keyframes stays in overlay.keyframes.
+    assert!(
+        o.keyframes.contains_key("hostPseudoPulse"),
+        "host ::before keyframe must be exported in overlay.keyframes"
+    );
+
+    // 2. `.gradient-preset::before { background: inherit; }` inherits ALL background longhands.
+    let preset = find_cls("gradient-preset");
+    let before = preset.children.first().expect("::before child");
+    assert!(
+        before
+            .style
+            .background_image
+            .as_deref()
+            .is_some_and(|v| v.contains("linear-gradient")),
+        "::before must inherit background-image: {:?}",
+        before.style
+    );
+    assert_eq!(before.style.background_size.as_deref(), Some("200% 200%"));
+    assert_eq!(before.style.background_position.as_deref(), Some("center"));
+    assert_eq!(before.style.background_repeat.as_deref(), Some("no-repeat"));
+
+    // 3. `background: unset` clears prior background-image too.
+    let cleared = find_cls("bg-cleared");
+    assert_eq!(
+        cleared.style.background_color.as_deref(),
+        Some("transparent")
+    );
+    assert_eq!(cleared.style.background_image.as_deref(), Some("none"));
+
+    // 4. `border-*-radius` longhands fold into `border-radius`, and shorthand resets them.
+    assert_eq!(
+        find_cls("corner-long").style.border_radius.as_deref(),
+        Some("12px 8px 0px 0px")
+    );
+    assert_eq!(
+        find_cls("corner-reset").style.border_radius.as_deref(),
+        Some("4px")
+    );
+
+    // 5. `border: none` clears prior `border-left` / `border-top-color` longhands.
+    let border_reset = find_cls("border-reset");
+    assert_eq!(border_reset.style.border.as_deref(), Some("none"));
+    assert_eq!(
+        border_reset.style.border_color, None,
+        "border shorthand must clear prior border-side colors: {:?}",
+        border_reset.style
+    );
+    assert_eq!(
+        border_reset.style.border_width, None,
+        "border shorthand must clear prior border-side widths: {:?}",
+        border_reset.style
+    );
+
+    // 6. `transition: none` clears prior `transition-*` longhands.
+    assert_eq!(
+        find_cls("trans-reset").style.transition,
+        None,
+        "transition shorthand must clear prior transition-* longhands"
+    );
+
+    // 7. `color-scheme: dark; all: initial;` sets white text color.
+    assert_eq!(
+        find_cls("dark-reset").style.color.as_deref(),
+        Some("#ffffff"),
+        "color-scheme: dark with all: initial must detect dark scheme"
+    );
+
+    finish(luna, dir);
+}

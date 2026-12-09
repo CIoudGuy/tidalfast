@@ -571,5 +571,70 @@ fn set_retop_and_always_on_top_bump_retop_without_raising_focus() {
         .set("Probe", 2, &json!({ "alwaysOnTop": false }))
         .unwrap();
     assert!(!w.spec().always_on_top);
+    assert_eq!(w.spec().always_on_top_level, None);
     assert_eq!(w.spec().retopped, 2);
+}
+
+#[test]
+fn window_spec_tracks_level_passthrough_opacity_and_webcontents_insert_remove_css() {
+    let mut page = open(
+        r#"<html><head></head><body><div id="box">Hi</div></body></html>"#,
+        "data:text/html,x",
+        None,
+    );
+    page.next(|m| matches!(m, FromPage::Loaded { .. }).then_some(()));
+    let w = page.window();
+    assert_eq!(w.spec().opacity, 1.0);
+    assert!(!w.spec().mouse_passthrough);
+
+    page.hub
+        .set(
+            "Probe",
+            2,
+            &json!({
+                "alwaysOnTop": true,
+                "alwaysOnTopLevel": "screen-saver",
+                "mousePassthrough": true,
+                "opacity": 0.65,
+                "retop": true,
+            }),
+        )
+        .unwrap();
+    let spec = w.spec();
+    assert!(spec.always_on_top);
+    assert_eq!(spec.always_on_top_level.as_deref(), Some("screen-saver"));
+    assert!(spec.mouse_passthrough);
+    assert!((spec.opacity - 0.65).abs() < 1e-5);
+    assert_eq!(spec.retopped, 1);
+
+    // insertCSS injects `<style data-luna-css="css-1">` and updates computed styles;
+    // removeInsertedCSS removes it cleanly.
+    page.hub
+        .insert_css(
+            "Probe",
+            2,
+            "css-1".into(),
+            "#box { color: rgb(11, 22, 33); }".into(),
+        )
+        .unwrap();
+    let styled = page.overlay_until(|r| {
+        find(r, &id_is("box")).is_some_and(|b| b.style.color.as_deref() == Some("rgb(11, 22, 33)"))
+    });
+    assert_eq!(
+        find(&styled, &id_is("box")).unwrap().style.color.as_deref(),
+        Some("rgb(11, 22, 33)")
+    );
+
+    page.hub.remove_css("Probe", 2, "css-1".into()).unwrap();
+    let unstyled = page.overlay_until(|r| {
+        find(r, &id_is("box")).is_some_and(|b| b.style.color.as_deref() != Some("rgb(11, 22, 33)"))
+    });
+    assert_ne!(
+        find(&unstyled, &id_is("box"))
+            .unwrap()
+            .style
+            .color
+            .as_deref(),
+        Some("rgb(11, 22, 33)")
+    );
 }

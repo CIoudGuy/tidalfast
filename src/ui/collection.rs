@@ -229,6 +229,7 @@ pub(super) fn hero_with_spatial(
     // The rows a wrapped title adds under its first.
     let title_row = title.size().y / title.rows.len().max(1) as f32;
     let title_extra = title.size().y - title_row;
+    let description_ink = description_color(&palette);
     let description = hero
         .description
         .as_deref()
@@ -238,7 +239,7 @@ pub(super) fn hero_with_spatial(
                 ui,
                 description,
                 theme::medium(14.0),
-                DESCRIPTION,
+                description_ink,
                 width.min(680.0),
                 2,
             )
@@ -356,7 +357,8 @@ pub(super) fn hero_with_spatial(
     if let Some(description) = description {
         let height = description.size().y;
         content_right = content_right.max(left + description.size().x);
-        ui.painter().galley(pos2(left, y), description, DESCRIPTION);
+        ui.painter()
+            .galley(pos2(left, y), description, description_ink);
         y += height + 12.0;
     }
     let mut meta_top = y;
@@ -404,7 +406,7 @@ pub(super) fn hero_with_spatial(
                 // Its place, for the anchor; nothing painted.
                 Rect::from_min_size(pos2(at.x, at.y - 11.0), vec2(0.0, 22.0))
             } else {
-                quality_badge(ui, at, badge, &words)
+                quality_badge(ui, &palette, at, badge, &words)
             };
             content_right = content_right.max(rect.right());
             badge_drawn = Some((rect, badge.tier()));
@@ -770,12 +772,20 @@ fn stacked_hero_with_spatial(
         .map(|line| super::plugin_dom::title_galley(ui, kind, line, font.clone(), title_color))
         .collect();
     let title_row = titles.first().map_or(0.0, |galley| galley.size().y);
+    let description_ink = description_color(&palette);
     let description = hero
         .description
         .as_deref()
         .filter(|description| !description.is_empty())
         .map(|description| {
-            widgets::ellipsized(ui, description, theme::medium(14.0), DESCRIPTION, width, 2)
+            widgets::ellipsized(
+                ui,
+                description,
+                theme::medium(14.0),
+                description_ink,
+                width,
+                2,
+            )
         });
     let (meta_color, meta_weight) = meta_style(&palette);
     let metas: Vec<_> = hero
@@ -866,7 +876,7 @@ fn stacked_hero_with_spatial(
     if let Some(description) = description {
         let size = description.size();
         ui.painter()
-            .galley(pos2(center - size.x / 2.0, y), description, DESCRIPTION);
+            .galley(pos2(center - size.x / 2.0, y), description, description_ink);
         y += size.y + 12.0;
     }
     let data_top = cover.bottom() + 20.0;
@@ -900,7 +910,7 @@ fn stacked_hero_with_spatial(
             let rect = if *gone {
                 Rect::from_min_size(pos2(at.x, at.y - 11.0), vec2(0.0, 22.0))
             } else {
-                quality_badge(ui, at, *badge, words)
+                quality_badge(ui, &palette, at, *badge, words)
             };
             badge_drawn = Some((rect, badge.tier()));
         }
@@ -916,7 +926,7 @@ fn stacked_hero_with_spatial(
         let rect = if *gone {
             Rect::from_min_size(pos2(at.x, at.y - 11.0), vec2(0.0, 22.0))
         } else {
-            quality_badge(ui, at, *badge, words)
+            quality_badge(ui, &palette, at, *badge, words)
         };
         badge_drawn = Some((rect, badge.tier()));
         y += 22.0 + 10.0;
@@ -953,8 +963,16 @@ fn stacked_hero_with_spatial(
     }
 }
 
-/// The colour of a header's description (TIDAL #afafb6).
+/// The colour of a header's description on dark surfaces (TIDAL #afafb6).
 const DESCRIPTION: egui::Color32 = egui::Color32::from_rgb(0xaf, 0xaf, 0xb6);
+
+fn description_color(palette: &theme::Palette) -> egui::Color32 {
+    if palette.dark {
+        DESCRIPTION
+    } else {
+        palette.secondary
+    }
+}
 
 /// TIDAL's meta line: 10-point semibold capitals with 1.2 points of
 /// tracking.
@@ -1072,21 +1090,48 @@ impl QualityBadge {
     }
 }
 
+pub(super) fn quality_badge_colors(
+    palette: &theme::Palette,
+    badge: QualityBadge,
+) -> (egui::Color32, egui::Color32) {
+    if palette.dark {
+        let ink = match badge {
+            QualityBadge::Max => egui::Color32::from_rgb(0xff, 0xd4, 0x32),
+            QualityBadge::High => egui::Color32::from_rgb(0x33, 0xff, 0xee),
+            QualityBadge::Low => egui::Color32::from_gray(0xb3),
+        };
+        (ink.gamma_multiply(0.1), ink)
+    } else {
+        match badge {
+            QualityBadge::Max => (
+                egui::Color32::from_rgba_unmultiplied(0x9a, 0x62, 0x00, 32),
+                egui::Color32::from_rgb(0x8a, 0x56, 0x00),
+            ),
+            QualityBadge::High => (
+                egui::Color32::from_rgba_unmultiplied(0x00, 0x72, 0x72, 28),
+                egui::Color32::from_rgb(0x00, 0x67, 0x67),
+            ),
+            QualityBadge::Low => (
+                egui::Color32::from_black_alpha(18),
+                egui::Color32::from_gray(0x4a),
+            ),
+        }
+    }
+}
+
 /// TIDAL's quality badge: 22 high, radius 8, 8 either side of 8-point bold
-/// capitals tracked 0.96, the label's colour at 10 % behind it. `left_mid`
-/// is its left edge at its vertical centre.
+/// capitals tracked 0.96, the label's colour at 10 % behind it on dark themes
+/// and high-contrast dark ink over a soft tinted pill on light themes.
+/// `left_mid` is its left edge at its vertical centre.
 /// `label` is its words (TIDAL's, or a plugin's); returns its box.
 pub(super) fn quality_badge(
     ui: &egui::Ui,
+    palette: &theme::Palette,
     left_mid: egui::Pos2,
     badge: QualityBadge,
     label: &str,
 ) -> Rect {
-    let color = match badge {
-        QualityBadge::Max => egui::Color32::from_rgb(0xff, 0xd4, 0x32),
-        QualityBadge::High => egui::Color32::from_rgb(0x33, 0xff, 0xee),
-        QualityBadge::Low => egui::Color32::from_gray(0xb3),
-    };
+    let (fill, color) = quality_badge_colors(palette, badge);
     let mut job = egui::text::LayoutJob::default();
     job.append(
         label,
@@ -1104,7 +1149,7 @@ pub(super) fn quality_badge(
         vec2(galley.size().x + 16.0, 22.0),
     );
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(8), color.gamma_multiply(0.1));
+        .rect_filled(rect, egui::CornerRadius::same(8), fill);
     ui.painter().galley(
         pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
         galley,
@@ -1397,21 +1442,25 @@ fn compact_actions_id() -> egui::Id {
 }
 
 /// The filter field's outline: TIDAL's token (see [`filter_field`]), white on
-/// dark surfaces, or neutral dark ink on Tidalfast's unstyled Light theme.
+/// dark surfaces, or neutral dark ink on light surfaces (both unstyled Light
+/// mode and light community themes).
 pub(crate) fn filter_outline(palette: &theme::Palette, focused: bool) -> egui::Color32 {
-    if !palette.dark && !palette.themed {
-        return if focused {
-            egui::Color32::from_black_alpha(77)
-        } else {
-            egui::Color32::from_black_alpha(38)
-        };
-    }
     if focused {
-        return egui::Color32::from_white_alpha(77);
+        return if palette.dark {
+            egui::Color32::from_white_alpha(77)
+        } else {
+            egui::Color32::from_black_alpha(77)
+        };
     }
     super::plugin_dom::root_token("--wave-color-opacity-contrast-fill-ultra-thin")
         .filter(|_| palette.themed)
-        .unwrap_or(egui::Color32::from_white_alpha(26))
+        .unwrap_or_else(|| {
+            if palette.dark {
+                egui::Color32::from_white_alpha(26)
+            } else {
+                egui::Color32::from_black_alpha(38)
+            }
+        })
 }
 
 /// TIDAL's playlist filter: 42 high across the column, radius 12, a 1-point
@@ -8692,5 +8741,40 @@ mod tests {
             }
         }
         shapes.iter().find_map(|c| walk(&c.shape, needle))
+    }
+
+    #[test]
+    fn quality_badge_description_and_themed_light_filter_outline_keep_contrast() {
+        let light = Palette::light();
+        for badge in [QualityBadge::Max, QualityBadge::High, QualityBadge::Low] {
+            let (fill, ink) = quality_badge_colors(&light, badge);
+            let surface = super::super::plugin_dom::opaque_over(fill, light.window);
+            let ratio = super::super::plugin_dom::contrast(ink, surface);
+            assert!(
+                ratio >= 4.5,
+                "Light-mode {badge:?} quality badge ink {ink:?} on {surface:?} has low contrast ({ratio:.2})"
+            );
+        }
+
+        // Header descriptions use readable secondary ink in Light mode, not pale #afafb6.
+        assert_eq!(description_color(&light), light.secondary);
+        assert_eq!(description_color(&Palette::dark()), DESCRIPTION);
+
+        // Light community themes without a contrast token still get dark-alpha filter outlines.
+        let mut light_themed = Palette::light();
+        light_themed.themed = true;
+        let idle = filter_outline(&light_themed, false);
+        let focused = filter_outline(&light_themed, true);
+        assert_eq!(
+            (idle.r(), idle.g(), idle.b()),
+            (0, 0, 0),
+            "light community theme idle filter outline must use dark alpha"
+        );
+        assert_eq!(
+            (focused.r(), focused.g(), focused.b()),
+            (0, 0, 0),
+            "light community theme focused filter outline must use dark alpha"
+        );
+        assert!(focused.a() > idle.a());
     }
 }

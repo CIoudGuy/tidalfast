@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
@@ -219,9 +219,38 @@ struct Blit {
 const BLIT_VS: &str = "in vec4 a_pos;\nin vec2 a_uv;\nout vec2 v_uv;\nvoid main() {\n  v_uv = a_uv;\n  gl_Position = a_pos;\n}\n";
 const BLIT_FS: &str = "precision mediump float;\nuniform sampler2D u_tex;\nuniform float u_alpha;\nin vec2 v_uv;\nout vec4 o_color;\nvoid main() {\n  o_color = texture(u_tex, v_uv) * u_alpha;\n}\n";
 
+/// Per-context cache keyed by `Weak<C>` so destroyed secondary viewports are
+/// pruned and freed addresses can never alias newly allocated contexts.
+struct ContextCache<C, V> {
+    entries: Vec<(Weak<C>, V)>,
+}
+
+impl<C, V> ContextCache<C, V> {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn prune(&mut self) {
+        self.entries.retain(|(w, _)| w.upgrade().is_some());
+    }
+
+    fn get_or_insert_with(&mut self, ctx: &Arc<C>, init: impl FnOnce() -> V) -> &mut V {
+        self.prune();
+        let weak = Arc::downgrade(ctx);
+        if let Some(pos) = self.entries.iter().position(|(w, _)| w.ptr_eq(&weak)) {
+            return &mut self.entries[pos].1;
+        }
+        self.entries.push((weak, init()));
+        &mut self.entries.last_mut().expect("pushed entry").1
+    }
+}
+
 thread_local! {
     /// Per GL context (the compact window has its own).
-    static GL: RefCell<HashMap<usize, GlCache>> = RefCell::default();
+    static GL: RefCell<ContextCache<glow::Context, GlCache>> =
+        const { RefCell::new(ContextCache::new()) };
 }
 
 /// `src` for this context: `#version 300 es` (or WebGL1's `100`) becomes
@@ -345,11 +374,35 @@ unsafe fn compile(gl: &glow::Context, p: &lc::GlProgram) -> Result<glow::Program
     }
 }
 
+fn with_i32_slice<R>(v: &[f32], f: impl FnOnce(&[i32]) -> R) -> R {
+    if v.len() <= 16 {
+        let mut buf = [0i32; 16];
+        for (dst, &src) in buf.iter_mut().zip(v) {
+            *dst = src as i32;
+        }
+        f(&buf[..v.len()])
+    } else {
+        let buf: Vec<i32> = v.iter().map(|&x| x as i32).collect();
+        f(&buf)
+    }
+}
+
+fn with_u32_slice<R>(v: &[f32], f: impl FnOnce(&[u32]) -> R) -> R {
+    if v.len() <= 16 {
+        let mut buf = [0u32; 16];
+        for (dst, &src) in buf.iter_mut().zip(v) {
+            *dst = src as u32;
+        }
+        f(&buf[..v.len()])
+    } else {
+        let buf: Vec<u32> = v.iter().map(|&x| x as u32).collect();
+        f(&buf)
+    }
+}
+
 unsafe fn set_uniform(gl: &glow::Context, loc: &glow::UniformLocation, kind: &str, v: &[f32]) {
     let l = Some(loc);
     let f = |i: usize| v.get(i).copied().unwrap_or(0.0);
-    let ints: Vec<i32> = v.iter().map(|x| *x as i32).collect();
-    let uints: Vec<u32> = v.iter().map(|x| *x as u32).collect();
     unsafe {
         match kind {
             "1f" => gl.uniform_1_f32(l, f(0)),
@@ -365,11 +418,11 @@ unsafe fn set_uniform(gl: &glow::Context, loc: &glow::UniformLocation, kind: &st
             "2fv" => gl.uniform_2_f32_slice(l, v),
             "3fv" => gl.uniform_3_f32_slice(l, v),
             "4fv" => gl.uniform_4_f32_slice(l, v),
-            "1iv" => gl.uniform_1_i32_slice(l, &ints),
-            "2iv" => gl.uniform_2_i32_slice(l, &ints),
-            "3iv" => gl.uniform_3_i32_slice(l, &ints),
-            "4iv" => gl.uniform_4_i32_slice(l, &ints),
-            "1uiv" => gl.uniform_1_u32_slice(l, &uints),
+            "1iv" => with_i32_slice(v, |ints| gl.uniform_1_i32_slice(l, ints)),
+            "2iv" => with_i32_slice(v, |ints| gl.uniform_2_i32_slice(l, ints)),
+            "3iv" => with_i32_slice(v, |ints| gl.uniform_3_i32_slice(l, ints)),
+            "4iv" => with_i32_slice(v, |ints| gl.uniform_4_i32_slice(l, ints)),
+            "1uiv" => with_u32_slice(v, |uints| gl.uniform_1_u32_slice(l, uints)),
             "m2" => gl.uniform_matrix_2_f32_slice(l, false, v),
             "m3" => gl.uniform_matrix_3_f32_slice(l, false, v),
             "m4" => gl.uniform_matrix_4_f32_slice(l, false, v),
@@ -380,7 +433,6 @@ unsafe fn set_uniform(gl: &glow::Context, loc: &glow::UniformLocation, kind: &st
 
 fn replay(id: u64, frame: &GlFrame, info: &egui::PaintCallbackInfo, painter: &egui_glow::Painter) {
     let gl = painter.gl();
-    let ctx_key = Arc::as_ptr(gl) as usize;
     let vp = info.viewport_in_pixels();
     let clip = info.clip_rect_in_pixels();
     if vp.width_px <= 0 || vp.height_px <= 0 {
@@ -394,7 +446,7 @@ fn replay(id: u64, frame: &GlFrame, info: &egui::PaintCallbackInfo, painter: &eg
     ];
     GL.with(|all| {
         let mut all = all.borrow_mut();
-        let cache = all.entry(ctx_key).or_default();
+        let cache = all.get_or_insert_with(gl, GlCache::default);
         // SAFETY: called by egui_glow while its context is current.
         unsafe {
             if !cache.prepare(gl) {
@@ -437,7 +489,6 @@ fn replay_quad(
     opacity: f32,
 ) {
     let gl = painter.gl();
-    let ctx_key = Arc::as_ptr(gl) as usize;
     let vp = info.viewport_in_pixels();
     let clip = info.clip_rect_in_pixels();
     if vp.width_px <= 0 || vp.height_px <= 0 {
@@ -446,7 +497,7 @@ fn replay_quad(
     let (w, h) = (frame.w as i32, frame.h as i32);
     GL.with(|all| {
         let mut all = all.borrow_mut();
-        let cache = all.entry(ctx_key).or_default();
+        let cache = all.get_or_insert_with(gl, GlCache::default);
         // SAFETY: called by egui_glow while its context is current.
         unsafe {
             if !cache.prepare(gl) {
@@ -1157,5 +1208,29 @@ mod tests {
             !tf.contains("gl_FragColor") && !tf.contains("texture2D"),
             "{tf}"
         );
+    }
+
+    #[test]
+    fn context_cache_prunes_dead_contexts_and_uniform_slice_helpers_convert() {
+        let mut cache: ContextCache<u32, u64> = ContextCache::new();
+        let ctx1 = Arc::new(1u32);
+        let ctx2 = Arc::new(2u32);
+        assert_eq!(*cache.get_or_insert_with(&ctx1, || 100), 100);
+        assert_eq!(*cache.get_or_insert_with(&ctx2, || 200), 200);
+        assert_eq!(cache.entries.len(), 2);
+        drop(ctx1);
+        assert_eq!(*cache.get_or_insert_with(&ctx2, || 999), 200);
+        assert_eq!(cache.entries.len(), 1);
+
+        let small = [1.0f32, -2.0, 3.5, 4.0];
+        let got_i = with_i32_slice(&small, |s| s.to_vec());
+        assert_eq!(got_i, vec![1, -2, 3, 4]);
+        let got_u = with_u32_slice(&[1.0, 2.0, 3.0], |s| s.to_vec());
+        assert_eq!(got_u, vec![1u32, 2, 3]);
+        let big: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        let got_big_i = with_i32_slice(&big, |s| s.to_vec());
+        assert_eq!(got_big_i, (0..20).collect::<Vec<i32>>());
+        let got_big_u = with_u32_slice(&big, |s| s.to_vec());
+        assert_eq!(got_big_u, (0..20).collect::<Vec<u32>>());
     }
 }

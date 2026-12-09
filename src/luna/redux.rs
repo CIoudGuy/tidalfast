@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::host::{HostCommand, LunaEvent, NotifyLevel, PlaybackSnapshot, QueueSource, RepeatMode};
+use super::host::{
+    HostCommand, LunaEvent, NotifyLevel, PlaybackSnapshot, PluginTrack, QueueSource, RepeatMode,
+};
 
 /// Every action type Tidalfast itself dispatches (from [`LunaEvent`]s and
 /// context menus). Plugins intercepting anything else wait for an action
@@ -545,6 +547,14 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
                 _ => bookkeeping(kind).map_or(Unknown, Bookkeeping),
             }
         }
+        "content/LAZY_LOAD_MEDIA_ITEMS_SUCCESS" => {
+            let tracks = payload_plugin_tracks(payload);
+            if tracks.is_empty() {
+                Ignored
+            } else {
+                one(C::RegisterPluginTracks(tracks))
+            }
+        }
         "content/ADD_MEDIA_ITEMS_TO_PLAYLIST" => {
             match payload.get("playlistUUID").and_then(Value::as_str) {
                 Some(p) => one(C::AddToPlaylist {
@@ -571,6 +581,29 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
         "view/ENTER_NATIVE_FULLSCREEN" => one(C::SetFullscreen(true)),
         "view/LEAVE_NATIVE_FULLSCREEN" => one(C::SetFullscreen(false)),
         "view/MINIMIZE" => one(C::Minimize),
+        "modal/CLOSE" => one(C::CloseModal),
+        "contextMenu/OPEN_MEDIA_ITEM" => {
+            let id = ids(&json!([payload["id"]]))
+                .pop()
+                .or_else(|| ids(&json!([payload["mediaItemId"]])).pop());
+            match id {
+                Some(id) if !id.is_empty() => {
+                    let (x, y) = match payload.get("position") {
+                        Some(Value::Array(pos)) => (
+                            pos.first().and_then(num).unwrap_or(0.0) as f32,
+                            pos.get(1).and_then(num).unwrap_or(0.0) as f32,
+                        ),
+                        Some(Value::Object(pos)) => (
+                            pos.get("x").and_then(num).unwrap_or(0.0) as f32,
+                            pos.get("y").and_then(num).unwrap_or(0.0) as f32,
+                        ),
+                        _ => (0.0, 0.0),
+                    };
+                    one(C::OpenMediaItemMenu { id, x, y })
+                }
+                _ => Ignored,
+            }
+        }
         // Play a song by id.
         "content/FETCH_AND_PLAY_MEDIA_ITEM" => {
             let list = ids(&json!([payload["mediaItemId"]]));
@@ -731,6 +764,127 @@ fn payload_titles(payload: &Value) -> Vec<(String, String)> {
         && let Some(value) = hit.get("value")
     {
         track(value, &mut out);
+    }
+    out
+}
+
+/// Virtual/local track entries carried by `content/LAZY_LOAD_MEDIA_ITEMS_SUCCESS`.
+fn payload_plugin_tracks(payload: &Value) -> Vec<PluginTrack> {
+    fn parse_one(raw: &Value, out: &mut Vec<PluginTrack>) {
+        if raw
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("video"))
+        {
+            return;
+        }
+        let v = match raw.get("item") {
+            Some(inner) if inner.is_object() => inner,
+            _ => raw,
+        };
+        let id = match v.get("id") {
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => return,
+        };
+        let title = v
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let mut artists: Vec<String> = v
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if artists.is_empty()
+            && let Some(name) = v.pointer("/artist/name").and_then(Value::as_str)
+            && !name.is_empty()
+        {
+            artists.push(name.to_string());
+        }
+        let album_obj = v.get("album");
+        let album = album_obj
+            .and_then(|a| a.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let cover_url = album_obj.and_then(|a| {
+            a.get("_coverUrl")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    let c = a.get("cover").and_then(Value::as_str)?;
+                    if c.starts_with("http://")
+                        || c.starts_with("https://")
+                        || c.starts_with("data:")
+                    {
+                        Some(c.to_string())
+                    } else if c.len() == 36 && c.contains('-') {
+                        Some(format!(
+                            "https://resources.tidal.com/images/{}/640x640.jpg",
+                            c.replace('-', "/")
+                        ))
+                    } else {
+                        None
+                    }
+                })
+        });
+        let duration_ms = v
+            .get("durationMs")
+            .and_then(num)
+            .map(|ms| ms.max(0.0) as u32)
+            .or_else(|| {
+                v.get("duration")
+                    .and_then(num)
+                    .map(|secs| (secs.max(0.0) * 1000.0).round() as u32)
+            })
+            .unwrap_or(0);
+        out.push(PluginTrack {
+            id,
+            plugin: String::new(),
+            title,
+            artists,
+            album,
+            duration_ms,
+            cover_url,
+            track_number: v
+                .get("trackNumber")
+                .and_then(num)
+                .map(|n| n.max(0.0) as u32)
+                .unwrap_or(0),
+            disc_number: v
+                .get("volumeNumber")
+                .and_then(num)
+                .map(|n| n.max(0.0) as u32)
+                .unwrap_or(0),
+            explicit: v.get("explicit").and_then(Value::as_bool).unwrap_or(false),
+            audio_quality: v
+                .get("audioQuality")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        });
+    }
+    let mut out = Vec::new();
+    match payload {
+        Value::Array(arr) => arr.iter().for_each(|v| parse_one(v, &mut out)),
+        Value::Object(_) => {
+            for list in [payload.get("mediaItems"), payload.get("items")]
+                .into_iter()
+                .flatten()
+            {
+                match list {
+                    Value::Array(arr) => arr.iter().for_each(|v| parse_one(v, &mut out)),
+                    Value::Object(map) => map.values().for_each(|v| parse_one(v, &mut out)),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
     }
     out
 }

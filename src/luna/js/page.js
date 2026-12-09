@@ -271,6 +271,31 @@
 				(err) => done(false, JSON.stringify(`${err?.name ?? "Error"}: ${err?.message ?? err}`)),
 			);
 	};
+	const insertCss = (id, css) => {
+		const key = String(id ?? "");
+		if (!key) return "";
+		let el = [...head.childNodes].find((n) => n instanceof g.Element && n.localName === "style" && n.getAttribute("data-luna-css") === key);
+		if (!el) {
+			el = doc.createElement("style");
+			el.setAttribute("data-luna-css", key);
+			head.appendChild(el);
+		}
+		el.textContent = String(css ?? "");
+		D.markDirty();
+		return key;
+	};
+	const removeCss = (id) => {
+		const key = String(id ?? "");
+		if (!key) return;
+		for (const n of [...head.childNodes]) {
+			if (n instanceof g.Element && n.localName === "style" && n.getAttribute("data-luna-css") === key) {
+				n.remove();
+				D.markDirty();
+			}
+		}
+	};
+	g.__page_insert_css = (id, css) => void insertCss(id, css);
+	g.__page_remove_css = (id) => void removeCss(id);
 	// `contextBridge` hands the page a copy of what the preload exposes, as
 	// Electron does: values are copied, functions stay callable.
 	const bridgeCopy = (x, seen = new Map()) => {
@@ -303,12 +328,11 @@
 		getZoomLevel: () => 0,
 		setVisualZoomLevelLimits() {},
 		insertCSS(css) {
-			const s = doc.createElement("style");
-			s.textContent = String(css ?? "");
-			head.appendChild(s);
-			return `css-${Math.random().toString(36).slice(2)}`;
+			return insertCss(`css-${Math.random().toString(36).slice(2)}`, css);
 		},
-		removeInsertedCSS() {},
+		removeInsertedCSS(key) {
+			removeCss(key);
+		},
 		executeJavaScript: async (code) => (0, eval)(String(code)),
 		routingId: 1,
 	};

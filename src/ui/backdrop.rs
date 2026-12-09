@@ -24,7 +24,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
@@ -292,9 +292,37 @@ struct Gpu {
     scratch: Option<Target>,
 }
 
+/// Per-context cache keyed by `Weak<C>` so destroyed viewports are pruned
+/// automatically and freed context addresses can never alias new contexts.
+struct ContextCache<C, V> {
+    entries: Vec<(Weak<C>, V)>,
+}
+
+impl<C, V> ContextCache<C, V> {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn prune(&mut self) {
+        self.entries.retain(|(w, _)| w.upgrade().is_some());
+    }
+
+    fn get_or_insert_with(&mut self, ctx: &Arc<C>, init: impl FnOnce() -> V) -> &mut V {
+        self.prune();
+        let weak = Arc::downgrade(ctx);
+        if let Some(pos) = self.entries.iter().position(|(w, _)| w.ptr_eq(&weak)) {
+            return &mut self.entries[pos].1;
+        }
+        self.entries.push((weak, init()));
+        &mut self.entries.last_mut().expect("pushed entry").1
+    }
+}
+
 /// The GPU objects per GL context (the main window's and any other
 /// window's), made on first use; `None` where they could not be made.
-static GPU: Mutex<Vec<(usize, Option<Gpu>)>> = Mutex::new(Vec::new());
+static GPU: Mutex<ContextCache<glow::Context, Option<Gpu>>> = Mutex::new(ContextCache::new());
 
 unsafe fn program(gl: &glow::Context, header: &str, fs: &str) -> Option<glow::Program> {
     unsafe {
@@ -512,6 +540,53 @@ fn plan(sigma: f32, size: [i32; 2]) -> (u32, f32) {
     (halvings, left)
 }
 
+/// Intersects `region` with `clip` expanded by blur margin and clamped to the
+/// screen framebuffer `[0, screen_w] x [0, screen_h]`, so tall scrolled
+/// containers never allocate oversized FBOs or blit out-of-bounds pixels.
+fn crop_region(
+    region: [i32; 4],
+    clip: [i32; 4],
+    screen: [i32; 2],
+    blur_px: f32,
+) -> Option<[i32; 4]> {
+    if region[2] <= 0
+        || region[3] <= 0
+        || clip[2] <= 0
+        || clip[3] <= 0
+        || screen[0] <= 0
+        || screen[1] <= 0
+    {
+        return None;
+    }
+    let rx0 = region[0];
+    let ry0 = region[1];
+    let rx1 = rx0.saturating_add(region[2]);
+    let ry1 = ry0.saturating_add(region[3]);
+    let cx0 = clip[0];
+    let cy0 = clip[1];
+    let cx1 = cx0.saturating_add(clip[2]);
+    let cy1 = cy0.saturating_add(clip[3]);
+    let vis_x0 = rx0.max(cx0).clamp(0, screen[0]);
+    let vis_y0 = ry0.max(cy0).clamp(0, screen[1]);
+    let vis_x1 = rx1.min(cx1).clamp(0, screen[0]);
+    let vis_y1 = ry1.min(cy1).clamp(0, screen[1]);
+    if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
+        return None;
+    }
+    let margin = if blur_px >= 0.5 && blur_px.is_finite() {
+        (blur_px * 3.0).ceil() as i32
+    } else {
+        0
+    };
+    let x0 = rx0.max(cx0.saturating_sub(margin)).clamp(0, screen[0]);
+    let y0 = ry0.max(cy0.saturating_sub(margin)).clamp(0, screen[1]);
+    let x1 = rx1.min(cx1.saturating_add(margin)).clamp(0, screen[0]);
+    let y1 = ry1.min(cy1.saturating_add(margin)).clamp(0, screen[1]);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    (w > 0 && h > 0).then_some([x0, y0, w, h])
+}
+
 /// The callback's work: copy, halve, blur, recolour, lay back.
 unsafe fn draw(
     info: &egui::PaintCallbackInfo,
@@ -520,18 +595,12 @@ unsafe fn draw(
     corners: CornerRadius,
     opacity: f32,
 ) {
-    let context = Arc::as_ptr(gl) as usize;
     let Ok(mut all) = GPU.lock() else {
         return;
     };
-    if !all.iter().any(|(c, _)| *c == context) {
-        let made = unsafe { Gpu::new(gl) };
-        all.push((context, made));
-    }
     let Some(gpu) = all
-        .iter_mut()
-        .find(|(c, _)| *c == context)
-        .and_then(|(_, g)| g.as_mut())
+        .get_or_insert_with(gl, || unsafe { Gpu::new(gl) })
+        .as_mut()
     else {
         return;
     };
@@ -548,12 +617,28 @@ unsafe fn draw(
     ];
     let region = info.viewport_in_pixels();
     let clip = info.clip_rect_in_pixels();
-    let size = [region.width_px, region.height_px];
-    if size[0] <= 0 || size[1] <= 0 || clip.width_px <= 0 || clip.height_px <= 0 {
+    let blur_px = backdrop.blur * ppp;
+    let Some([copy_x, copy_y, copy_w, copy_h]) = crop_region(
+        [
+            region.left_px,
+            region.from_bottom_px,
+            region.width_px,
+            region.height_px,
+        ],
+        [
+            clip.left_px,
+            clip.from_bottom_px,
+            clip.width_px,
+            clip.height_px,
+        ],
+        [screen_w, screen_h],
+        blur_px,
+    ) else {
         return;
-    }
-    let (halvings, sigma) = if backdrop.blur * ppp >= 0.5 {
-        plan(backdrop.blur * ppp, size)
+    };
+    let size = [copy_w, copy_h];
+    let (halvings, sigma) = if blur_px >= 0.5 {
+        plan(blur_px, size)
     } else {
         (0, 0.0)
     };
@@ -562,17 +647,17 @@ unsafe fn draw(
         gl.disable(glow::BLEND);
         gl.bind_vertex_array(Some(gpu.vao));
         gl.active_texture(glow::TEXTURE0);
-        // The window's pixels under the box.
+        // The window's pixels under the visible cropped box.
         let Some(src) = gpu.level(gl, 0, size) else {
             return restore(gl);
         };
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(src.fbo));
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
         gl.blit_framebuffer(
-            region.left_px,
-            region.from_bottom_px,
-            region.left_px + size[0],
-            region.from_bottom_px + size[1],
+            copy_x,
+            copy_y,
+            copy_x + size[0],
+            copy_y + size[1],
             0,
             0,
             size[0],
@@ -626,19 +711,16 @@ unsafe fn draw(
                 y / screen_h as f32 * 2.0 - 1.0,
             ]
         };
-        let lo = ndc(region.left_px as f32, region.from_bottom_px as f32);
-        let hi = ndc(
-            (region.left_px + size[0]) as f32,
-            (region.from_bottom_px + size[1]) as f32,
-        );
+        let lo = ndc(copy_x as f32, copy_y as f32);
+        let hi = ndc((copy_x + size[0]) as f32, (copy_y + size[1]) as f32);
         gl.uniform_4_f32(c.quad.as_ref(), lo[0], lo[1], hi[0], hi[1]);
         gl.uniform_1_i32(c.tex.as_ref(), 0);
         gl.uniform_2_f32(c.tex_size.as_ref(), tex.size[0] as f32, tex.size[1] as f32);
         gl.uniform_2_f32(c.src_size.as_ref(), at[0] as f32, at[1] as f32);
         gl.uniform_4_f32(
             c.region.as_ref(),
-            region.left_px as f32,
-            region.from_bottom_px as f32,
+            copy_x as f32,
+            copy_y as f32,
             size[0] as f32,
             size[1] as f32,
         );
@@ -728,5 +810,57 @@ mod tests {
                 "expected zero heap allocs on backdrop fast paths"
             );
         }
+    }
+
+    #[test]
+    fn crop_region_clamps_tall_scrolled_boxes_to_clip_plus_blur_margin_and_screen() {
+        // Tall 5000px box scrolled vertically inside a 600px viewport clip on a 1200x800 screen.
+        let cropped = crop_region(
+            [100, -2000, 400, 5000],
+            [100, 100, 400, 600],
+            [1200, 800],
+            10.0,
+        )
+        .expect("visible intersection");
+        // Margin is ceil(10 * 3) = 30px -> clip y [100, 700] expands to [70, 730].
+        assert_eq!(cropped, [100, 70, 400, 660]);
+        assert!(cropped[0] >= 0 && cropped[1] >= 0);
+        assert!(cropped[0] + cropped[2] <= 1200 && cropped[1] + cropped[3] <= 800);
+
+        // Clamps strictly to screen bounds even when clip + blur margin exceeds screen.
+        let edge = crop_region([0, 0, 1400, 1000], [0, 0, 1200, 800], [1200, 800], 20.0)
+            .expect("screen clamped");
+        assert_eq!(edge, [0, 0, 1200, 800]);
+
+        // Returns None when completely outside clip.
+        assert_eq!(
+            crop_region(
+                [100, 750, 400, 200],
+                [100, 100, 400, 500],
+                [1200, 800],
+                10.0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn context_cache_prunes_dropped_contexts_and_matches_by_weak_ptr() {
+        let mut cache: ContextCache<u32, usize> = ContextCache::new();
+        let a = Arc::new(1u32);
+        let b = Arc::new(2u32);
+        *cache.get_or_insert_with(&a, || 10) += 1;
+        assert_eq!(*cache.get_or_insert_with(&a, || 99), 11);
+        assert_eq!(*cache.get_or_insert_with(&b, || 20), 20);
+        assert_eq!(cache.entries.len(), 2);
+
+        drop(a);
+        // Next lookup prunes the dead Weak entry for `a`.
+        assert_eq!(*cache.get_or_insert_with(&b, || 99), 20);
+        assert_eq!(cache.entries.len(), 1);
+
+        let c = Arc::new(3u32);
+        assert_eq!(*cache.get_or_insert_with(&c, || 30), 30);
+        assert_eq!(cache.entries.len(), 2);
     }
 }

@@ -998,6 +998,21 @@ fn local_section(app: &mut App, ui: &mut egui::Ui, width: f32) {
             subtitle,
             palette.secondary,
         );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                if track.subtitle.is_empty() {
+                    track.name.clone()
+                } else {
+                    format!("{}, {}", track.name, track.subtitle)
+                },
+            )
+        });
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        theme::focus_ring(ui, &response);
         if response.clicked() && !track.uri.is_empty() {
             app.actions.push(Action::OpenUri(track.uri.clone()));
         }
@@ -1229,13 +1244,21 @@ fn capturing(app: &App) -> bool {
 /// TIDAL's Share pill. Hidden while the picture is taken.
 fn share_pill(app: &mut App, ui: &mut egui::Ui, centre: Pos2) -> Rect {
     let palette = app.palette;
-    let label = caps(ui, &gettext(app.locale, "Share"), 13.0, palette.text);
+    let share_label = gettext(app.locale, "Share");
+    let label = caps(ui, &share_label, 13.0, palette.text);
     let size = vec2(label.size().x + 72.0, 48.0);
     let rect = Rect::from_center_size(centre, size);
     if capturing(app) {
         return rect;
     }
     let response = ui.interact(rect, ui.id().with("activity-share"), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            share_label.as_ref(),
+        )
+    });
     let hover = crate::motion::progress(
         ui.ctx(),
         response.id.with("hover"),
@@ -1532,17 +1555,20 @@ fn ranked_row(app: &mut App, ui: &mut egui::Ui, rank: usize, artist: &RankedArti
         1,
         Some('…'),
     );
-    let count = caps(
-        ui,
-        &streams(locale, artist.streams),
-        12.0,
-        palette.secondary,
-    );
+    let stream_text = streams(locale, artist.streams);
+    let count = caps(ui, &stream_text, 12.0, palette.secondary);
     let name_height = name.size().y;
     ui.painter()
         .galley(pos2(left, y - name_height - 1.0), name, palette.text);
     ui.painter()
         .galley(pos2(left, y + 5.0), count, palette.secondary);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            format!("{rank}. {}, {stream_text}", artist.name),
+        )
+    });
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1608,5 +1634,89 @@ mod tests {
     fn a_name_with_a_placeholder_is_not_substituted_twice() {
         let text = current_sentence(Locale::English, &[artist("{second}", 2), artist("B", 1)]);
         assert!(text.starts_with("{second} and B"), "{text}");
+    }
+
+    #[test]
+    fn activity_controls_expose_accessible_labels_and_local_row_cursor() {
+        let root = crate::paths::unique_test_dir("activity-a11y");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        let ranked = RankedArtist {
+            id: "1".into(),
+            name: "Daft Punk".into(),
+            streams: 42,
+            ..RankedArtist::default()
+        };
+        app.activity.local = Loadable::Loaded(crate::play_stats::StatsReport {
+            totals: crate::play_stats::Totals {
+                listens: 9,
+                streams: 9,
+                listened_ms: 300_000,
+                ..Default::default()
+            },
+            top_tracks_by_plays: vec![crate::play_stats::TopEntry {
+                uri: "tidal:track:10".into(),
+                name: "One More Time".into(),
+                subtitle: "Daft Punk".into(),
+                plays: 9,
+                listened_ms: 300_000,
+            }],
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                share_pill(&mut app, ui, pos2(120.0, 40.0));
+                ui.add_space(60.0);
+                ranked_row(&mut app, ui, 1, &ranked, 600.0);
+                local_section(&mut app, ui, 600.0);
+            },
+        );
+        out.textures_delta.clear();
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("accesskit update");
+        let labels: Vec<String> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_string))
+            .collect();
+        assert!(
+            labels.iter().any(|l| l == "Share"),
+            "share_pill must expose accessible Share label: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("Daft Punk") && l.contains("42")),
+            "ranked_row must expose accessible artist label: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "One More Time, Daft Punk"),
+            "local_section row must expose accessible track label: {labels:?}"
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

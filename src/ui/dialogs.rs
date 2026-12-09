@@ -37,6 +37,7 @@ pub(crate) fn overlay_palette(palette: &theme::Palette, fill: egui::Color32) -> 
 #[derive(Clone, Copy)]
 struct DialogOpenGuard {
     tag: std::mem::Discriminant<Dialog>,
+    upload_tag: Option<std::mem::Discriminant<crate::uploads::UploadDialog>>,
     opened_frame: u64,
     last_frame: u64,
     opened_at: f64,
@@ -44,6 +45,65 @@ struct DialogOpenGuard {
 }
 
 const POPUP_OPEN_BEFORE_UI_KEY: &str = "dialog-popup-open-before-ui";
+const INITIAL_FOCUS_PENDING_KEY: &str = "dialog-initial-focus-pending";
+const DIALOG_CLOSE_BUTTON_KEY: &str = "dialog-close-button-id";
+
+/// Returns true once when a newly opened dialog should claim keyboard focus on
+/// its first interactive control, even if a background widget held focus.
+pub(super) fn take_initial_focus(ui: &egui::Ui) -> bool {
+    let id = egui::Id::new(INITIAL_FOCUS_PENDING_KEY);
+    ui.ctx().data_mut(|d| {
+        if d.get_temp::<bool>(id).unwrap_or(false) {
+            d.insert_temp(id, false);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn is_tidal_card(dialog: &Dialog) -> bool {
+    matches!(
+        dialog,
+        Dialog::CreatePlaylist { .. }
+            | Dialog::EditPlaylist { .. }
+            | Dialog::FolderName { .. }
+            | Dialog::ConfirmDeletePlaylist { .. }
+            | Dialog::ConfirmSignOut
+            | Dialog::TrackCredits { .. }
+            | Dialog::Collaborators { .. }
+            | Dialog::Upload(_)
+    )
+}
+
+fn modal_width(dialog: &Dialog, viewport_width: f32) -> f32 {
+    let max_width = (viewport_width - 80.0).max(280.0);
+    let target = if let Dialog::Upload(upload) = dialog {
+        super::uploads::dialog_width(upload, viewport_width)
+    } else if matches!(dialog, Dialog::ArtistBio { .. } | Dialog::Blocked) || is_tidal_card(dialog)
+    {
+        570.0
+    } else if matches!(dialog, Dialog::WhatsNew { .. }) {
+        540.0
+    } else if matches!(dialog, Dialog::Shortcuts) {
+        // TIDAL's card is 1020 wide, 24 inside.
+        972.0_f32.min((viewport_width - 128.0).max(280.0))
+    } else {
+        420.0
+    };
+    target.min(max_width)
+}
+
+fn modal_media_item_ids(items: &[crate::api::models::PlayableItem]) -> Vec<serde_json::Value> {
+    items
+        .iter()
+        .map(|item| {
+            let id = super::plugin_dom::uri_id(item.uri());
+            id.parse::<u64>()
+                .map_or_else(|_| serde_json::json!(id), |n| serde_json::json!(n))
+        })
+        .collect()
+}
 
 pub(crate) fn note_popup_open_before_ui(ctx: &egui::Context) {
     let frame_nr = ctx.cumulative_frame_nr();
@@ -107,30 +167,51 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         if dim > 0.0 && uses_foreground && !egui::Popup::is_any_open(ctx) {
             ctx.move_to_top(backdrop_layer);
         }
-        ctx.data_mut(|d| d.remove::<DialogOpenGuard>(guard_id));
+        ctx.data_mut(|d| {
+            d.remove::<DialogOpenGuard>(guard_id);
+            d.remove::<bool>(egui::Id::new(INITIAL_FOCUS_PENDING_KEY));
+            d.remove::<egui::Id>(egui::Id::new(DIALOG_CLOSE_BUTTON_KEY));
+        });
         return;
     };
     let popup_open = popup_open_before_ui(ctx) || egui::Popup::is_any_open(ctx);
     let frame_nr = ctx.cumulative_frame_nr();
     let (now, latest_pos) = ctx.input(|i| (i.time, i.pointer.latest_pos()));
     let tag = std::mem::discriminant(&dialog);
-    let guard = ctx.data_mut(|d| {
-        let next = match d.get_temp::<DialogOpenGuard>(guard_id) {
-            Some(mut prev) if prev.tag == tag && frame_nr <= prev.last_frame.saturating_add(1) => {
+    let upload_tag = match &dialog {
+        Dialog::Upload(upload) => Some(std::mem::discriminant(upload.as_ref())),
+        _ => None,
+    };
+    let (guard, newly_opened) = ctx.data_mut(|d| {
+        let (next, fresh) = match d.get_temp::<DialogOpenGuard>(guard_id) {
+            Some(mut prev)
+                if prev.tag == tag
+                    && prev.upload_tag == upload_tag
+                    && frame_nr <= prev.last_frame.saturating_add(1) =>
+            {
                 prev.last_frame = frame_nr;
-                prev
+                (prev, false)
             }
-            _ => DialogOpenGuard {
-                tag,
-                opened_frame: frame_nr,
-                last_frame: frame_nr,
-                opened_at: now,
-                opened_pos: latest_pos,
-            },
+            _ => (
+                DialogOpenGuard {
+                    tag,
+                    upload_tag,
+                    opened_frame: frame_nr,
+                    last_frame: frame_nr,
+                    opened_at: now,
+                    opened_pos: latest_pos,
+                },
+                true,
+            ),
         };
         d.insert_temp(guard_id, next);
-        next
+        if fresh {
+            d.insert_temp(egui::Id::new(INITIAL_FOCUS_PENDING_KEY), true);
+        }
+        d.remove::<egui::Id>(egui::Id::new(DIALOG_CLOSE_BUTTON_KEY));
+        (next, fresh)
     });
+    let _ = newly_opened;
     // The dialog fades in and grows from .95 (`.2s cubic-bezier(.65, 0,
     // .35, 1)`).
     let shown = crate::motion::appear(
@@ -150,17 +231,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let locale = app.locale;
     // TIDAL's playlist and folder dialogs: 620 wide, 25 inside, 12 round,
     // no outline.
-    let tidal_card = matches!(
-        dialog,
-        Dialog::CreatePlaylist { .. }
-            | Dialog::EditPlaylist { .. }
-            | Dialog::FolderName { .. }
-            | Dialog::ConfirmDeletePlaylist { .. }
-            | Dialog::ConfirmSignOut
-            | Dialog::TrackCredits { .. }
-            | Dialog::Collaborators { .. }
-            | Dialog::Upload(_)
-    );
+    let tidal_card = is_tidal_card(&dialog);
     // TIDAL desktop's keyboard shortcuts card: #18181b, 16 round, no outline.
     let shortcuts = matches!(dialog, Dialog::Shortcuts);
     let fill = if shortcuts && palette.tidal_dark() {
@@ -205,26 +276,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if shown < 1.0 {
                 ui.multiply_opacity(shown);
             }
-            // The Biography dialog is TIDAL's 620 wide card, 570 inside.
-            ui.set_width(
-                if let Dialog::Upload(upload) = &dialog {
-                    super::uploads::dialog_width(upload, ctx.content_rect().width())
-                } else if matches!(
-                    dialog,
-                    Dialog::ArtistBio { .. }
-                        | Dialog::Blocked
-                ) || tidal_card
-                {
-                    570.0
-                } else if matches!(dialog, Dialog::WhatsNew { .. }) {
-                    540.0_f32.min((ctx.content_rect().width() - 80.0).max(280.0))
-                } else if shortcuts {
-                    // TIDAL's card is 1020 wide, 24 inside.
-                    972.0_f32.min((ctx.content_rect().width() - 128.0).max(280.0))
-                } else {
-                    420.0
-                },
-            );
+            // The Biography dialog is TIDAL's 620 wide card, 570 inside,
+            // clamped so narrow viewports never clip any modal.
+            ui.set_width(modal_width(&dialog, ctx.content_rect().width()));
             if tidal_card {
                 // The cards place their parts by TIDAL's own gaps.
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -280,8 +334,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         if confirm_pill(ui, &palette, &label, danger).clicked() {
                             app.actions.push(Action::DeletePlaylist(id.clone()));
                         }
-                        if confirm_pill(ui, &palette, &gettext(locale, "Cancel"), false).clicked()
-                        {
+                        let cancel =
+                            confirm_pill(ui, &palette, &gettext(locale, "Cancel"), false);
+                        if take_initial_focus(ui) || ui.ctx().memory(|m| m.focused().is_none()) {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
                             app.actions.push(Action::CloseDialog);
                         }
                     });
@@ -310,7 +368,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         let cancel =
                             confirm_pill(ui, &palette, &gettext(locale, "Cancel"), false);
-                        if ui.ctx().memory(|m| m.focused().is_none()) {
+                        if take_initial_focus(ui) || ui.ctx().memory(|m| m.focused().is_none()) {
                             cancel.request_focus();
                         }
                         if cancel.clicked() {
@@ -374,6 +432,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         let cancel =
                             theme::pill_button(ui, &palette, &gettext(locale, "Cancel"), false);
+                        if take_initial_focus(ui) || ui.ctx().memory(|m| m.focused().is_none()) {
+                            cancel.request_focus();
+                        }
                         super::plugin_dom::host_clicks(
                             ui,
                             &crate::luna::dom_anchors::keys::modal_button(0),
@@ -385,10 +446,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                     });
                     if super::plugin_dom::on() {
-                        let ids: Vec<String> = items
-                            .iter()
-                            .map(|item| super::plugin_dom::uri_id(item.uri()))
-                            .collect();
+                        let ids = modal_media_item_ids(&items);
                         super::plugin_dom::confirm_modal(
                             ui.min_rect().expand(24.0),
                             &gettext(locale, "Track already in this playlist"),
@@ -431,14 +489,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     );
                     ui.add_space(16.0);
                     buttons(ui, |ui| {
-                        if theme::pill_button(ui, &palette, &gettext(locale, "Done"), true)
-                            .clicked()
-                        {
+                        let done =
+                            theme::pill_button(ui, &palette, &gettext(locale, "Done"), true);
+                        if take_initial_focus(ui) {
+                            done.request_focus();
+                        }
+                        if done.clicked() {
                             app.actions.push(Action::CloseDialog);
                         }
                     });
                 }
                 Dialog::Shortcuts => shortcuts_card(app, ui),
+            }
+            if take_initial_focus(ui)
+                && let Some(close_id) =
+                    ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::new(DIALOG_CLOSE_BUTTON_KEY)))
+            {
+                ui.ctx().memory_mut(|m| m.request_focus(close_id));
             }
             });
             super::plugin_dom::paint_card_into(
@@ -638,6 +705,10 @@ pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
             );
             ui.add_space(20.0);
             buttons(ui, |ui| {
+                let fresh_id = egui::Id::new("luna-program-prompt-focused");
+                let needs_focus = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<u64>(fresh_id) != Some(request.id));
                 if theme::pill_button(ui, &palette, &t("Allow once"), true).clicked() {
                     choice = Some(crate::luna::ProgramChoice::Once);
                 }
@@ -646,7 +717,12 @@ pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
                 {
                     choice = Some(crate::luna::ProgramChoice::Always);
                 }
-                if theme::pill_button(ui, &palette, &t("Deny"), false).clicked() {
+                let deny = theme::pill_button(ui, &palette, &t("Deny"), false);
+                if needs_focus {
+                    deny.request_focus();
+                    ui.ctx().data_mut(|d| d.insert_temp(fresh_id, request.id));
+                }
+                if deny.clicked() {
                     choice = Some(crate::luna::ProgramChoice::Deny);
                 }
             });
@@ -702,6 +778,12 @@ pub(crate) fn permission_text(
             t("{plugin} wants to use TIDAL's official API as you"),
             t(
                 "It can read your account, your email address included, and change your playlists, collection and profile. It never gets your sign-in, and this ends as soon as you take the permission back. Allow it only if you trust this plugin.",
+            ),
+        ),
+        Access::LocalPlayback => (
+            t("{plugin} wants to play local audio files through Tidalfast"),
+            t(
+                "The plugin can supply audio from its local loopback server to Tidalfast's player. Protected TIDAL streams are never accessed, and you can take this permission back at any time.",
             ),
         ),
     }
@@ -795,10 +877,15 @@ pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
             );
             ui.add_space(20.0);
             buttons(ui, |ui| {
+                let fresh_id = egui::Id::new("luna-permission-prompt-focused");
+                let needs_focus = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<u64>(fresh_id) != Some(request.id));
                 let deny = theme::pill_button(ui, &palette, &t("Deny"), true);
                 // Deny has the focus: Enter or Space refuses.
-                if ui.ctx().memory(|m| m.focused().is_none()) {
+                if needs_focus || ui.ctx().memory(|m| m.focused().is_none()) {
                     deny.request_focus();
+                    ui.ctx().data_mut(|d| d.insert_temp(fresh_id, request.id));
                 }
                 if deny.clicked() {
                     choice = Some(crate::luna::ProgramChoice::Deny);
@@ -1187,6 +1274,8 @@ pub(super) fn card_header(
         egui::vec2(side, side),
     );
     let response = ui.interact(button, ui.id().with("card-close"), egui::Sense::click());
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(DIALOG_CLOSE_BUTTON_KEY), response.id));
     let name = gettext(locale, "Close");
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name.as_ref())
@@ -1211,9 +1300,14 @@ pub(super) fn confirm_pill(
     label: &str,
     danger: bool,
 ) -> egui::Response {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_string(), theme::semibold(14.0), palette.text);
+    let ink = if danger {
+        egui::Color32::WHITE
+    } else {
+        palette.text
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::semibold(14.0), ink);
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(galley.size().x + 32.0, 40.0),
         egui::Sense::click(),
@@ -1231,11 +1325,6 @@ pub(super) fn confirm_pill(
         fill
     };
     ui.painter().rect_filled(rect, 20.0, fill);
-    let ink = if danger {
-        egui::Color32::WHITE
-    } else {
-        palette.text
-    };
     ui.painter().galley(
         egui::pos2(
             rect.center().x - galley.size().x / 2.0,
@@ -1366,7 +1455,7 @@ pub(super) fn titled_field(
             .frame(egui::Frame::NONE)
             .desired_width(input.width()),
     );
-    if ui.memory(|memory| memory.focused().is_none()) {
+    if take_initial_focus(ui) {
         response.request_focus();
     }
     response
@@ -1875,7 +1964,7 @@ fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
     } else {
         (existing_image, gettext(locale, "Current playlist cover"))
     };
-    form_body(
+    let title = form_body(
         ui,
         &palette,
         locale,
@@ -1893,6 +1982,7 @@ fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
         *public = Some(shown);
     }
     ui.add_space(20.0);
+    let submit = title.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     let id = id.clone();
     let busy = busy || cover.uploading.is_some() || cover.request.is_some();
     let name_value = name.trim().to_string();
@@ -1914,7 +2004,7 @@ fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
     if close {
         app.actions.push(Action::CloseDialog);
     }
-    if save {
+    if (save || submit) && !name_value.is_empty() && !busy {
         app.actions.push(Action::UpdatePlaylist {
             id,
             name: name_value,
@@ -2390,5 +2480,169 @@ mod tests {
             "scroll room must be a whole row multiple: {room}"
         );
         assert_eq!(room, 550.0);
+    }
+
+    fn test_app(name: &str) -> crate::app::App {
+        let root = crate::paths::unique_test_dir(&format!("dialogs-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app
+    }
+
+    #[test]
+    fn confirm_pill_danger_paints_white_text_in_light_mode() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let light = crate::theme::Palette::light();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = super::confirm_pill(ui, &light, "Delete", true);
+        });
+        out.textures_delta.clear();
+        let ink = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Delete" => {
+                    Some(t.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .expect("Delete button text");
+        assert_eq!(
+            ink,
+            egui::Color32::WHITE,
+            "danger confirm_pill in Light mode must lay out white ink on crimson"
+        );
+    }
+
+    #[test]
+    fn modal_width_clamps_every_dialog_on_narrow_viewport() {
+        let narrow: f32 = 420.0;
+        let cap = (narrow - 80.0).max(280.0);
+        for dialog in [
+            crate::model::Dialog::ConfirmSignOut,
+            crate::model::Dialog::ArtistBio { id: "1".into() },
+            crate::model::Dialog::Blocked,
+            crate::model::Dialog::WhatsNew { since: None },
+            crate::model::Dialog::Shortcuts,
+            crate::model::Dialog::FolderName {
+                id: None,
+                name: String::new(),
+                move_playlist: None,
+            },
+        ] {
+            let w = super::modal_width(&dialog, narrow);
+            assert!(
+                w <= cap,
+                "dialog {dialog:?} width {w} exceeded narrow viewport cap {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_media_item_ids_serializes_numeric_ids_as_json_numbers() {
+        let items = vec![
+            song("tidal:track:123456789", "Numeric"),
+            song("tidal:video:987654", "Video"),
+            song("tidal:track:abc-uuid", "Opaque"),
+        ];
+        let ids = super::modal_media_item_ids(&items);
+        assert_eq!(
+            ids,
+            vec![
+                serde_json::json!(123456789u64),
+                serde_json::json!(987654u64),
+                serde_json::json!("abc-uuid"),
+            ]
+        );
+    }
+
+    #[test]
+    fn opening_dialog_claims_focus_and_edit_playlist_submits_on_enter() {
+        let mut app = test_app("focus-enter");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let bg_id = egui::Id::new("background-widget");
+        ctx.memory_mut(|m| m.request_focus(bg_id));
+        app.dialog = Some(crate::model::Dialog::EditPlaylist {
+            cover: Default::default(),
+            id: "pl-1".into(),
+            name: "Renamed Mix".into(),
+            description: "Notes".into(),
+            public: Some(true),
+        });
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 700.0));
+        // Frame 1: dialog opens and steals focus from background widget onto edit-name.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                super::show(&mut app, ui.ctx());
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new("edit-name"))),
+            "newly opened EditPlaylist must unconditionally focus its title field"
+        );
+
+        // Frame 2: pressing Enter inside the title field submits UpdatePlaylist.
+        app.actions.clear();
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                super::show(&mut app, ui.ctx());
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                crate::model::Action::UpdatePlaylist { id, name, .. }
+                    if id == "pl-1" && name == "Renamed Mix"
+            )),
+            "Enter in EditPlaylist title must submit UpdatePlaylist, got {:?}",
+            app.actions
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn local_playback_permission_text_explains_loopback_audio() {
+        let req = crate::luna::PermissionRequest {
+            id: 1,
+            plugin: "LocalPlayer".into(),
+            access: crate::luna::Access::LocalPlayback,
+            detail: Vec::new(),
+        };
+        let (title, body) = super::permission_text(Locale::English, &req);
+        assert!(title.contains("LocalPlayer"));
+        assert!(body.contains("loopback"));
     }
 }

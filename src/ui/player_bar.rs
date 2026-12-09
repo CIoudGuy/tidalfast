@@ -1566,7 +1566,11 @@ fn transport(
                     ui.painter().circle_filled(
                         shuffle_slot.center(),
                         16.0,
-                        Color32::from_white_alpha(26),
+                        if palette.dark {
+                            Color32::from_white_alpha(26)
+                        } else {
+                            Color32::from_black_alpha(18)
+                        },
                     );
                 }
             }
@@ -1740,7 +1744,11 @@ fn transport(
                     ui.painter().circle_filled(
                         repeat_slot.center(),
                         16.0,
-                        Color32::from_white_alpha(26),
+                        if palette.dark {
+                            Color32::from_white_alpha(26)
+                        } else {
+                            Color32::from_black_alpha(18)
+                        },
                     );
                 }
             }
@@ -4578,5 +4586,68 @@ mod narrow_tests {
             );
         }
         plugin_dom::test_overlay(None);
+    }
+
+    #[test]
+    fn light_mode_active_shuffle_and_repeat_pills_use_dark_alpha() {
+        let root = crate::paths::unique_test_dir("player-bar-light-pills");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app.palette = crate::theme::Palette::light();
+        app.local_ready = true;
+        app.local.playback = crate::player::Playback::Playing;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "tidal:track:1".into(),
+            title: "Track".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        });
+        app.local.shuffle = true;
+        app.local.repeat = RepeatMode::Context;
+
+        let ctx = egui::Context::default();
+        app.apply(Action::SetShuffle(true), &ctx);
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0))),
+                ..Default::default()
+            },
+            |ui| {
+                super::show(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+        let dark_alpha_pills = out
+            .shapes
+            .iter()
+            .filter(|s| {
+                matches!(
+                    &s.shape,
+                    egui::Shape::Circle(c)
+                        if (c.radius - 16.0).abs() < 0.5 && c.fill == Color32::from_black_alpha(18)
+                )
+            })
+            .count();
+        assert!(
+            dark_alpha_pills >= 2,
+            "expected active Shuffle and Repeat pills in Light mode to use dark alpha, found {dark_alpha_pills}"
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

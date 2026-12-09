@@ -439,7 +439,7 @@
 			let type = opts?.type ?? "image";
 			if (type === "video" && !album.videoCover && opts?.fallback !== false) type = "image";
 			const uuid = type === "image" ? album.cover : album.videoCover;
-			if (uuid) return formatCoverUrl(uuid, { ...opts, type });
+			if (uuid) return ContentBase.formatCoverUrl(uuid, { ...opts, type });
 			// Art from outside TIDAL's image server (local files, demo data).
 			if (type === "image" && typeof album._coverUrl === "string") return album._coverUrl;
 		}
@@ -469,7 +469,7 @@
 			});
 		}
 		coverUrl(res) {
-			return formatCoverUrl(this.tidalArtist.picture, { res });
+			return ContentBase.formatCoverUrl(this.tidalArtist.picture, { res });
 		}
 		get name() {
 			return this.tidalArtist.name;
@@ -783,7 +783,7 @@
 			return this.tidalPlaylist.title;
 		}
 		coverUrl(opts) {
-			return formatCoverUrl(this.imageIds[0], opts);
+			return ContentBase.formatCoverUrl(this.imageIds[0], opts);
 		}
 	}
 	class MediaItems {
@@ -1725,18 +1725,22 @@
 			});
 		});
 	}
-	// arg: { kind: "track" | "tracks" | "album" | "playlist", ids: [...] }
+	// arg: { kind: "track" | "tracks" | "album" | "playlist" | "artist" | "mix" | "add_to" | "user_profile", ids: [...] }
 	L.contextMenuOpen = ({ kind, ids }) => {
 		shown = [];
 		ContextMenu._current = fakeMenu();
 		callOp("context_menu.items", { items: shown });
+		const coerceId = (v) => (v !== undefined && v !== null && /^\d+$/.test(String(v)) ? Number(v) : v);
 		const id = ids?.[0];
+		const numId = coerceId(id);
 		if (kind === "playlist") L.hostDispatch("contextMenu/OPEN", JSON.stringify({ type: "PLAYLIST", id, position: [0, 0] }));
-		else if (kind === "album") L.hostDispatch("contextMenu/OPEN", JSON.stringify({ type: "ALBUM", id, position: [0, 0] }));
-		else if (kind === "artist") L.hostDispatch("contextMenu/OPEN", JSON.stringify({ type: "ARTIST", id, position: [0, 0] }));
+		else if (kind === "album") L.hostDispatch("contextMenu/OPEN", JSON.stringify({ type: "ALBUM", id: numId, position: [0, 0] }));
+		else if (kind === "artist") L.hostDispatch("contextMenu/OPEN", JSON.stringify({ type: "ARTIST", id: numId, position: [0, 0] }));
 		else if (kind === "mix") L.hostDispatch("contextMenu/OPEN", JSON.stringify({ type: "MIX", id, position: [0, 0] }));
-		else if ((ids?.length ?? 0) > 1) L.hostDispatch("contextMenu/OPEN_MULTI_MEDIA_ITEM", JSON.stringify({ type: "MULTI_MEDIA_ITEM", ids, position: [0, 0], sourceContext: { type: "UNKNOWN" } }));
-		else L.hostDispatch("contextMenu/OPEN_MEDIA_ITEM", JSON.stringify({ type: "MEDIA_ITEM", id, position: [0, 0], canBlock: false, contextMenuLocation: "trackList", sourceContext: { type: "UNKNOWN" } }));
+		else if (kind === "add_to") L.hostDispatch("contextMenu/OPEN", JSON.stringify({ type: "ADD_TO", id: numId, position: [0, 0] }));
+		else if (kind === "user_profile") L.hostDispatch("contextMenu/OPEN", JSON.stringify({ type: "USER_PROFILE", position: [0, 0] }));
+		else if ((ids?.length ?? 0) > 1) L.hostDispatch("contextMenu/OPEN_MULTI_MEDIA_ITEM", JSON.stringify({ type: "MULTI_MEDIA_ITEM", ids: ids.map(coerceId), position: [0, 0], sourceContext: { type: "UNKNOWN" } }));
+		else L.hostDispatch("contextMenu/OPEN_MEDIA_ITEM", JSON.stringify({ type: "MEDIA_ITEM", id: numId, position: [0, 0], canBlock: false, contextMenuLocation: "trackList", sourceContext: { type: "UNKNOWN" } }));
 	};
 	L.contextMenuClick = ({ id }) => {
 		const b = menuButtons.get(id);

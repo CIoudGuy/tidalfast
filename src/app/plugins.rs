@@ -327,6 +327,7 @@ impl App {
                                 "mediaItemIdsToAdd": items
                                     .iter()
                                     .filter_map(|i| tidal_id(i.uri(), "track"))
+                                    .map(|id| id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n)))
                                     .collect::<Vec<_>>(),
                             }),
                         });
@@ -836,6 +837,7 @@ impl App {
         for request in self.plugins.host.take_requests() {
             self.handle_host_request(request, ctx);
         }
+        self.draw_plugin_media_menu(ctx);
 
         let now = self.now_playing();
 
@@ -1405,6 +1407,10 @@ impl App {
                     self.recheck_playlist(uuid);
                     return;
                 }
+                if let HostCommand::OpenMediaItemMenu { id, x, y } = command {
+                    self.open_plugin_media_menu(ctx, &id, x, y);
+                    return;
+                }
                 for action in self.host_command_actions(command) {
                     self.apply_cleared(action, ctx);
                 }
@@ -1525,6 +1531,24 @@ impl App {
             HostCommand::SetMinSize(limit) => crate::ui::set_plugin_min_size(ctx, *limit),
             HostCommand::Minimize => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            HostCommand::FocusWindow => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            HostCommand::CloseModal => {
+                // Close only non-security app modals; never dismiss plugin
+                // program/permission/message prompts or destructive confirms.
+                if self.plugins.pending_program().is_none()
+                    && self.plugins.pending_permission().is_none()
+                    && self.plugins.pending_message_box().is_none()
+                    && !matches!(
+                        self.dialog,
+                        Some(Dialog::ConfirmSignOut | Dialog::ConfirmDeletePlaylist { .. })
+                    )
+                {
+                    self.apply_cleared(Action::CloseDialog, ctx);
+                }
             }
             HostCommand::CloseWindow => self.apply_cleared(Action::CloseWindow, ctx),
             HostCommand::OpenEditor {
@@ -1693,6 +1717,7 @@ impl App {
             })
             .find(is)
             .cloned()
+            .or_else(|| crate::luna::plugin_track(id))
     }
 
     /// The row a plugin's song takes (queued, or added to a playlist):
@@ -1763,6 +1788,7 @@ impl App {
             HostCommand::PlayNowFrom { .. } => Vec::new(),
             HostCommand::Search(phrase) => vec![Action::Search(phrase)],
             HostCommand::RetitleTracks(_)
+            | HostCommand::RegisterPluginTracks(_)
             | HostCommand::StoreLyrics { .. }
             | HostCommand::SetNowPlayingView(_) => Vec::new(),
             // Luna's `Page.open()`: TIDAL's not-found route with the page's
@@ -1790,6 +1816,9 @@ impl App {
             | HostCommand::SetMaximized(_)
             | HostCommand::SetMinSize(_)
             | HostCommand::Minimize
+            | HostCommand::FocusWindow
+            | HostCommand::CloseModal
+            | HostCommand::OpenMediaItemMenu { .. }
             | HostCommand::CloseWindow
             | HostCommand::OpenEditor { .. }
             | HostCommand::CloseEditor(_)
@@ -1870,6 +1899,57 @@ impl App {
             }
         }
     }
+
+    /// Opens a floating native track menu triggered by a plugin's
+    /// `contextMenu/OPEN_MEDIA_ITEM` dispatch.
+    fn open_plugin_media_menu(&mut self, ctx: &egui::Context, id: &str, x: f32, y: f32) {
+        let item = self.queue_item(id);
+        let pos = if x.is_finite() && y.is_finite() && (x > 0.0 || y > 0.0) {
+            egui::pos2(x, y)
+        } else {
+            ctx.pointer_latest_pos()
+                .unwrap_or_else(|| egui::pos2(200.0, 200.0))
+        };
+        let popup_id = egui::Id::new("luna-plugin-media-menu");
+        ctx.data_mut(|d| d.insert_temp(popup_id, Some(PluginMediaMenu { item, pos })));
+        egui::Popup::open_id(ctx, popup_id);
+        ctx.request_repaint();
+    }
+
+    /// Draws any active plugin-triggered native track menu popup.
+    fn draw_plugin_media_menu(&mut self, ctx: &egui::Context) {
+        let popup_id = egui::Id::new("luna-plugin-media-menu");
+        let Some(menu) = ctx
+            .data(|d| d.get_temp::<Option<PluginMediaMenu>>(popup_id))
+            .flatten()
+        else {
+            return;
+        };
+        if !egui::Popup::is_id_open(ctx, popup_id) {
+            ctx.data_mut(|d| d.remove_temp::<Option<PluginMediaMenu>>(popup_id));
+            return;
+        }
+        let frame = crate::ui::widgets::menu_frame(&self.palette);
+        egui::Popup::new(
+            popup_id,
+            ctx.clone(),
+            egui::PopupAnchor::Position(menu.pos),
+            egui::LayerId::background(),
+        )
+        .frame(frame)
+        .show(|ui| {
+            crate::ui::menus::item_menu(ui, self, &menu.item, None, None);
+        });
+        if !egui::Popup::is_id_open(ctx, popup_id) {
+            ctx.data_mut(|d| d.remove_temp::<Option<PluginMediaMenu>>(popup_id));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PluginMediaMenu {
+    item: PlayableItem,
+    pos: egui::Pos2,
 }
 
 /// The route's parameters as TIDAL 2.47.0's router gives them
@@ -3520,5 +3600,37 @@ for (const t of ["playbackControls/SET_PLAYBACK_STATE", "playbackControls/SEEK",
         );
         app.backend.shutdown();
         let _ = app.plugins.luna.take().map(|l| l.shutdown());
+    }
+
+    #[test]
+    fn close_modal_closes_regular_dialog_but_protects_confirm_dialogs() {
+        let mut app = app("close-modal-guard");
+        let ctx = egui::Context::default();
+
+        // A normal non-security dialog is closed by HostCommand::CloseModal.
+        app.dialog = Some(Dialog::Shortcuts);
+        assert!(app.window_command(&HostCommand::CloseModal, &ctx));
+        assert!(app.dialog.is_none(), "regular modal should close");
+
+        // Destructive confirm dialogs are never closed by a plugin modal/CLOSE.
+        app.dialog = Some(Dialog::ConfirmSignOut);
+        assert!(app.window_command(&HostCommand::CloseModal, &ctx));
+        assert!(
+            matches!(app.dialog, Some(Dialog::ConfirmSignOut)),
+            "ConfirmSignOut must not be closed by plugins"
+        );
+
+        app.dialog = Some(Dialog::ConfirmDeletePlaylist {
+            id: "pl-1".into(),
+            name: "Favorites".into(),
+            owned: true,
+        });
+        assert!(app.window_command(&HostCommand::CloseModal, &ctx));
+        assert!(
+            matches!(app.dialog, Some(Dialog::ConfirmDeletePlaylist { .. })),
+            "ConfirmDeletePlaylist must not be closed by plugins"
+        );
+
+        app.backend.shutdown();
     }
 }

@@ -807,6 +807,27 @@ fn pseudo_style(
         return None;
     };
     let mut all = serde_json::to_value(own).ok()?;
+    if let Some(map) = all.as_object_mut()
+        && !map.contains_key("border-radius")
+    {
+        const CORNERS: [&str; 4] = [
+            "border-top-left-radius",
+            "border-top-right-radius",
+            "border-bottom-right-radius",
+            "border-bottom-left-radius",
+        ];
+        if CORNERS.iter().any(|k| map.contains_key(*k)) {
+            let folded = CORNERS
+                .map(|k| {
+                    map.get(k)
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.split_whitespace().next())
+                        .unwrap_or("0px")
+                })
+                .join(" ");
+            map.insert("border-radius".into(), serde_json::Value::String(folded));
+        }
+    }
     let theme = serde_json::to_value(st).ok()?;
     for (k, v) in theme.as_object()? {
         if !v.is_null() {
@@ -1925,10 +1946,15 @@ pub(super) fn flush(ctx: &egui::Context) {
                 let mut seen_stamp = vec![0usize; orig_bounds.len()];
                 let mut stamp = 0usize;
                 for (node, around, t, boxed) in layer_movers {
-                    if node >= drawn.real {
-                        continue;
-                    }
-                    let in_main = main_node.is_some_and(|m| node != m && drawn.within(node, m));
+                    let is_pseudo = node >= drawn.real;
+                    let real_node = if is_pseudo {
+                        drawn.up.get(node).copied().flatten().unwrap_or(node)
+                    } else {
+                        node
+                    };
+                    let in_main = main_node.is_some_and(|m| {
+                        real_node < drawn.real && real_node != m && drawn.within(real_node, m)
+                    });
                     stamp += 1;
                     let mut whole: Vec<usize> = Vec::new();
                     type Parts = Vec<(usize, Vec<(usize, TSTransform)>, bool)>;
@@ -1944,14 +1970,14 @@ pub(super) fn flush(ctx: &egui::Context) {
                         let p = &placed[pi];
                         let i = p.idx;
                         let mut moves = Vec::new();
-                        let own = own_b.is_some_and(|sb| mine(i, sb));
+                        let own = !is_pseudo && own_b.is_some_and(|sb| mine(i, sb));
                         if own {
                             moves.push((p.own, t));
                         }
                         for (of, range) in &p.boxes {
                             let by = if *of == node {
                                 boxed
-                            } else if drawn.within(*of, node) {
+                            } else if !is_pseudo && drawn.within(*of, node) {
                                 t
                             } else {
                                 continue;
@@ -1962,22 +1988,25 @@ pub(super) fn flush(ctx: &egui::Context) {
                             parts.push((i, moves, own));
                         }
                     }
-                    if max_b.saturating_sub(min_b) > 16 || sbands.bands.is_empty() {
-                        for (i, &b) in orig_bounds.iter().enumerate() {
-                            if !placed_map.contains_key(&(layer, i)) && mine(i, b) {
-                                whole.push(i);
-                            }
-                        }
-                    } else {
-                        for b_idx in min_b..=max_b {
-                            for &i in &sbands.bands[b_idx] {
-                                if seen_stamp[i] == stamp {
-                                    continue;
-                                }
-                                seen_stamp[i] = stamp;
-                                if !placed_map.contains_key(&(layer, i)) && mine(i, orig_bounds[i])
-                                {
+                    if !is_pseudo {
+                        if max_b.saturating_sub(min_b) > 16 || sbands.bands.is_empty() {
+                            for (i, &b) in orig_bounds.iter().enumerate() {
+                                if !placed_map.contains_key(&(layer, i)) && mine(i, b) {
                                     whole.push(i);
+                                }
+                            }
+                        } else {
+                            for b_idx in min_b..=max_b {
+                                for &i in &sbands.bands[b_idx] {
+                                    if seen_stamp[i] == stamp {
+                                        continue;
+                                    }
+                                    seen_stamp[i] = stamp;
+                                    if !placed_map.contains_key(&(layer, i))
+                                        && mine(i, orig_bounds[i])
+                                    {
+                                        whole.push(i);
+                                    }
                                 }
                             }
                         }
@@ -2004,6 +2033,10 @@ pub(super) fn flush(ctx: &egui::Context) {
                                     if let Some(shape) = all.get_mut(k) {
                                         shape.transform(by);
                                     }
+                                }
+                            } else {
+                                for (_, by) in moves {
+                                    c.shape.transform(by);
                                 }
                             }
                             if own && around.expand(2.0).contains_rect(orig_clips[i]) {
@@ -2163,6 +2196,7 @@ fn paint_boxes(
                     &look,
                     r,
                     native_corner,
+                    opacity,
                     skip_fill,
                     skip_border,
                     skip_layers,
@@ -2388,7 +2422,17 @@ fn paint_boxes(
                     {
                         after_under.entry(i).or_default().push((node, under));
                     } else if fallback_clip.is_positive() {
+                        let start = list.next_idx().0;
+                        let len = under.len();
                         list.extend(fallback_clip, under);
+                        for idx in start..start + len {
+                            placed.push(Placed {
+                                layer,
+                                idx,
+                                boxes: vec![(node, 0..1)],
+                                own: usize::MAX,
+                            });
+                        }
                     }
                 }
                 if !border.is_empty() {
@@ -2423,7 +2467,17 @@ fn paint_boxes(
                     {
                         after_border.entry(i).or_default().push((node, border));
                     } else if fallback_clip.is_positive() {
+                        let start = list.next_idx().0;
+                        let len = border.len();
                         list.extend(fallback_clip, border);
+                        for idx in start..start + len {
+                            placed.push(Placed {
+                                layer,
+                                idx,
+                                boxes: vec![(node, 0..1)],
+                                own: usize::MAX,
+                            });
+                        }
                     }
                 }
             }
@@ -2695,5 +2749,186 @@ mod theme_underlay_tests {
             Some(egui::Color32::WHITE),
             "empty sibling overlay filter must not tint the sibling cover image mesh: {tinted:?}"
         );
+    }
+
+    #[test]
+    fn pseudo_style_folds_border_corner_radius_longhands() {
+        // Pick a real TIDAL node class from tidal_pseudo.json that has border-*-radius,
+        // or test directly against a node with a pseudo box if present; also verify
+        // theme border-radius overrides cleanly.
+        let mut found_node = None;
+        for (cls, tag) in [
+            ("_dataContainer_77e9f1b", "div"),
+            ("_coverArt_79d862c", "div"),
+            ("_artwork_941d1cf", "figure"),
+        ] {
+            let n = HostNode {
+                key: "probe".into(),
+                parent: None,
+                tag: tag.into(),
+                attrs: vec![("class".into(), cls.into())],
+                text: None,
+                rect: None,
+                scroll: None,
+                value: None,
+            };
+            if let Some(crate::luna::tidal_pseudo::TidalPseudo::Box(own)) =
+                crate::luna::tidal_pseudo::of(&n, false)
+                && own.contains_key("border-top-left-radius")
+            {
+                found_node = Some(n);
+                break;
+            }
+        }
+        if let Some(node) = found_node {
+            let merged = pseudo_style(&node, false, &Style::default()).expect("pseudo style");
+            assert!(
+                merged.border_radius.is_some(),
+                "corner longhands from tidal_pseudo must fold into border_radius: {merged:?}"
+            );
+            let overridden = pseudo_style(
+                &node,
+                false,
+                &Style {
+                    border_radius: Some("16px".into()),
+                    ..Style::default()
+                },
+            )
+            .expect("overridden pseudo style");
+            assert_eq!(overridden.border_radius.as_deref(), Some("16px"));
+        }
+    }
+
+    #[test]
+    fn placed_pseudo_mover_transforms_its_own_box_shapes() {
+        use std::sync::Arc;
+        let tree = Arc::new(HostTree {
+            nodes: vec![HostNode {
+                key: "header-box".into(),
+                parent: None,
+                tag: "div".into(),
+                attrs: vec![],
+                text: None,
+                rect: Some([100.0, 50.0, 200.0, 40.0]),
+                scroll: None,
+                value: None,
+            }],
+            ..HostTree::default()
+        });
+        let mut o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "header-box".into(),
+            HostOverride {
+                before: Some(Style {
+                    content: Some(" ".into()),
+                    position: Some("absolute".into()),
+                    left: Some("50%".into()),
+                    top: Some("0px".into()),
+                    width: Some("40px".into()),
+                    height: Some("4px".into()),
+                    transform: Some("translateX(-50%)".into()),
+                    background_color: Some("#ff0000".into()),
+                    ..Style::default()
+                }),
+                ..HostOverride::default()
+            },
+        );
+        super::super::test_clear_underlay();
+        super::super::test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(pos2(100.0, 50.0), vec2(200.0, 40.0)),
+                    0.0,
+                    egui::Color32::from_rgb(20, 20, 20),
+                );
+                super::super::test_underlay_flush(ui.ctx(), tree.clone());
+            },
+        );
+        out.textures_delta.clear();
+        super::super::test_overlay(None);
+        super::super::test_clear_underlay();
+
+        fn find_red_rect(shape: &egui::Shape) -> Option<Rect> {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == egui::Color32::from_rgb(255, 0, 0) => {
+                    Some(r.rect)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(find_red_rect),
+                _ => None,
+            }
+        }
+        let red = out
+            .shapes
+            .iter()
+            .find_map(|s| find_red_rect(&s.shape))
+            .expect("placed ::before red bar must be painted");
+        // Host is x=[100, 300], left:50% places at x=200..240, translateX(-50%) shifts -20 -> x=180..220.
+        assert!(
+            (red.min.x - 180.0).abs() < 1.0 && (red.max.x - 220.0).abs() < 1.0,
+            "placed ::before must be centred at [180, 220], got {red:?}"
+        );
+    }
+
+    #[test]
+    fn underlay_forwards_opacity_to_backdrop_shape() {
+        let _guard = super::super::super::backdrop::force(true);
+        let backdrop = super::super::super::backdrop::Backdrop::parse_cached("blur(8px)")
+            .expect("parsed backdrop");
+        let look = super::super::AnchorLook {
+            backdrop: Some(backdrop),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 50.0));
+        let mut zero_count = 0;
+        let mut half_count = 0;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let (u0, _) = super::super::anchor_look::paint_look_split_granular(
+                ui,
+                "test-glass",
+                &look,
+                rect,
+                CornerRadius::ZERO,
+                0.0,
+                true,
+                true,
+                true,
+                true,
+                false,
+            );
+            zero_count = u0
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::Callback(_)))
+                .count();
+            let (u5, _) = super::super::anchor_look::paint_look_split_granular(
+                ui,
+                "test-glass",
+                &look,
+                rect,
+                CornerRadius::ZERO,
+                0.5,
+                true,
+                true,
+                true,
+                true,
+                false,
+            );
+            half_count = u5
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::Callback(_)))
+                .count();
+        });
+        out.textures_delta.clear();
+        assert_eq!(zero_count, 0, "opacity 0 must suppress backdrop callback");
+        assert_eq!(half_count, 1, "opacity 0.5 must emit backdrop callback");
     }
 }

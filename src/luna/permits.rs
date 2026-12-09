@@ -47,6 +47,9 @@ pub enum Access {
     /// account (the headers of `TidalApi.getAuthHeaders()`): the app makes
     /// the call with its own session, so the plugin never gets the token.
     OpenApi,
+    /// Playing local or plugin-supplied audio through Tidalfast's engine
+    /// from the plugin's own loopback server.
+    LocalPlayback,
 }
 
 /// The op an [`Access`] question carries when no plugin call waits for the
@@ -63,6 +66,7 @@ impl Access {
             Access::SaveAudio => super::Permission::SaveAudio,
             Access::ExclusiveOutput => super::Permission::ExclusiveOutput,
             Access::OpenApi => super::Permission::TidalOpenApi,
+            Access::LocalPlayback => super::Permission::LocalPlayback,
         }
     }
 
@@ -75,6 +79,7 @@ impl Access {
             Access::SaveAudio => "save TIDAL songs as files".into(),
             Access::ExclusiveOutput => "switch the output to exclusive (bit-perfect) mode".into(),
             Access::OpenApi => "use TIDAL's official API as your account".into(),
+            Access::LocalPlayback => "play local or plugin-supplied audio through Tidalfast".into(),
         }
     }
 }
@@ -356,6 +361,7 @@ mod tests {
             Access::SaveAudio,
             Access::ExclusiveOutput,
             Access::OpenApi,
+            Access::LocalPlayback,
             Access::Pipe { path: "x".into() },
         ] {
             assert_eq!(p.standing("a", &access), Standing::Ask);

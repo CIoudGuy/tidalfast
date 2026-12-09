@@ -59,6 +59,9 @@ pub enum PageSort {
 }
 
 impl PageSort {
+    /// Sort options offered on My Collection > Videos.
+    pub const VIDEO_CHOICES: &'static [PageSort] = &[Self::Added, Self::Name, Self::Artist];
+
     /// What the page's menu offers, in TIDAL's order.
     pub fn choices(shelf: LibraryShelf) -> &'static [PageSort] {
         match shelf {
@@ -71,6 +74,10 @@ impl PageSort {
 
     pub fn supports(self, shelf: LibraryShelf) -> bool {
         Self::choices(shelf).contains(&self)
+    }
+
+    pub fn supports_videos(self) -> bool {
+        Self::VIDEO_CHOICES.contains(&self)
     }
 }
 
@@ -479,6 +486,9 @@ pub struct Settings {
     /// The order each My Collection page lists its cards in (the "..." beside
     /// the page title). Missing pages keep TIDAL's own order.
     pub page_sort: std::collections::BTreeMap<LibraryShelf, PageSort>,
+    /// The order My Collection > Videos lists its cards in.
+    #[serde(default)]
+    pub videos_page_sort: PageSort,
     /// Show only playlists owned by the signed-in account in the playlist shelf.
     pub library_by_you: bool,
     /// Interface zoom, egui's zoom factor; Ctrl+plus/minus changes it.
@@ -646,6 +656,7 @@ impl Default for Settings {
             collapsed_folders: Vec::new(),
             library_sort: std::collections::BTreeMap::new(),
             page_sort: std::collections::BTreeMap::new(),
+            videos_page_sort: PageSort::Added,
             library_by_you: false,
             zoom: 1.0,
             custom_titlebar: false,

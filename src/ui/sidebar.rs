@@ -369,6 +369,28 @@ fn playlist_entry_id(entry: &Entry) -> Option<&str> {
     }
 }
 
+fn subtree_playlist_ids<'a>(
+    folders: &'a [crate::api::models::PlaylistFolder],
+    root: &'a str,
+    seen: &mut std::collections::HashSet<&'a str>,
+    out: &mut std::collections::HashSet<&'a str>,
+) {
+    if !seen.insert(root) {
+        return;
+    }
+    if let Some(folder) = folders.iter().find(|folder| folder.id == root) {
+        for id in &folder.playlist_ids {
+            out.insert(id.as_str());
+        }
+    }
+    for child in folders
+        .iter()
+        .filter(|folder| folder.parent_id.as_deref() == Some(root))
+    {
+        subtree_playlist_ids(folders, &child.id, seen, out);
+    }
+}
+
 /// Lays TIDAL's folders into the unpinned part of the playlist list: each
 /// folder is a row, followed by its playlists while it is open. Playlists
 /// in no folder keep their place after the folders. A list hidden by a
@@ -394,7 +416,15 @@ fn group_folders(app: &App, entries: &mut Vec<Entry>, pinned_rows: usize) {
             .filter(|folder| folder.parent_id.as_deref() == parent)
         {
             let collapsed = app.settings.collapsed_folders.contains(&folder.id);
-            let count = folder.playlist_ids.len();
+            let mut subtree_ids = std::collections::HashSet::new();
+            let mut seen_folders = std::collections::HashSet::new();
+            subtree_playlist_ids(
+                &app.library.folders,
+                &folder.id,
+                &mut seen_folders,
+                &mut subtree_ids,
+            );
+            let count = subtree_ids.len();
             out.push(Entry {
                 image: None,
                 grid_image: None,
@@ -420,11 +450,10 @@ fn group_folders(app: &App, entries: &mut Vec<Entry>, pinned_rows: usize) {
                 added_at: None,
             });
             if collapsed {
-                // Playlists inside stay out of the list, but out of the
-                // top level too.
+                // Playlists inside this folder and any descendant subfolder
+                // stay out of the list and out of the top level too.
                 rest.retain(|entry| {
-                    playlist_entry_id(entry)
-                        .is_none_or(|id| !folder.playlist_ids.iter().any(|held| held == id))
+                    playlist_entry_id(entry).is_none_or(|id| !subtree_ids.contains(id))
                 });
                 continue;
             }
@@ -663,9 +692,9 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
         &palette,
         "sidebar-music",
         Icon::Music,
+        gettext(locale, "Music").as_ref(),
         page == Page::Home,
     )
-    .on_hover_text(gettext(locale, "Music").as_ref())
     .clicked()
     {
         app.actions.push(Action::Open(Page::Home));
@@ -675,9 +704,9 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
         &palette,
         "sidebar-explore",
         Icon::Globe,
+        gettext(locale, "Explore").as_ref(),
         super::explore::is_explore(&page),
     )
-    .on_hover_text(gettext(locale, "Explore").as_ref())
     .clicked()
     {
         app.actions.push(Action::Open(super::explore::page()));
@@ -689,6 +718,7 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
         &palette,
         "sidebar-collection-menu",
         Icon::Collection,
+        gettext(locale, "Collection").as_ref(),
         collection_active(&page),
     );
     // TIDAL's collapsed sidebar keeps its rows and the Collection submenu
@@ -1320,23 +1350,19 @@ fn reserve_expanded_art(ui: &mut egui::Ui, rect: Rect) {
 
 /// In grid mode content continues behind the shared fixed artwork.
 fn paint_grid_art_mask(app: &App, ui: &egui::Ui, rect: Rect) {
+    let fill = panel_fill(ui.ctx(), &app.palette);
     let bottom_fade_rect = Rect::from_min_max(
         pos2(ui.max_rect().left(), rect.bottom() - 64.0),
         pos2(ui.max_rect().right(), rect.bottom()),
     );
-    super::widgets::paint_vertical_gradient(
-        ui,
-        bottom_fade_rect,
-        egui::Color32::TRANSPARENT,
-        app.palette.panel,
-    );
+    super::widgets::paint_vertical_gradient(ui, bottom_fade_rect, egui::Color32::TRANSPARENT, fill);
     ui.painter().rect_filled(
         Rect::from_min_max(
             pos2(ui.max_rect().left(), rect.bottom()),
             ui.max_rect().right_bottom(),
         ),
         0.0,
-        app.palette.panel,
+        fill,
     );
 }
 
@@ -1552,8 +1578,14 @@ fn nav_label<'a>(test: &str, native: std::borrow::Cow<'a, str>) -> std::borrow::
 fn feed_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette, page: &Page, rail: bool) {
     let label = gettext(app.locale, "Feed");
     let response = if rail {
-        rail_button(ui, palette, "sidebar-feed", Icon::Bell, *page == Page::Feed)
-            .on_hover_text(label.as_ref())
+        rail_button(
+            ui,
+            palette,
+            "sidebar-feed",
+            Icon::Bell,
+            label.as_ref(),
+            *page == Page::Feed,
+        )
     } else {
         let shown = nav_label("sidebar-feed", label);
         nav_row(
@@ -1662,8 +1694,14 @@ fn upload_row(
     let label = gettext(app.locale, "Upload");
     let active = *page == Page::Uploads;
     let response = if rail {
-        rail_button(ui, palette, "sidebar-uploads", Icon::ArrowUp, active)
-            .on_hover_text(label.as_ref())
+        rail_button(
+            ui,
+            palette,
+            "sidebar-uploads",
+            Icon::ArrowUp,
+            label.as_ref(),
+            active,
+        )
     } else {
         let shown = nav_label("sidebar-uploads", label);
         nav_row(
@@ -1861,6 +1899,7 @@ fn rail_button(
     palette: &Palette,
     test: &str,
     icon: Icon,
+    label: &str,
     active: bool,
 ) -> egui::Response {
     let key = crate::luna::dom_anchors::keys::sidebar_item(test);
@@ -1903,10 +1942,10 @@ fn rail_button(
             .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(18.0)));
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, "")
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label)
     });
     theme::focus_ring(ui, &response);
-    response
+    response.on_hover_text(label)
 }
 
 /// TIDAL's navigation rows (`div#sidebar-content` in TIDAL 2.46.0's `Dqe`)
@@ -2123,8 +2162,20 @@ fn collection_flyout(
     let id = egui::Id::new("collection-flyout");
     let open_id = id.with("open");
     let rect_id = id.with("rect");
+    let dismissed_id = id.with("dismissed");
+    let restore_id = id.with("restore-focus");
+    let child_focus_id = id.with("child-focused");
+    let items = collection_items(locale);
+    let item_id = |index: usize| id.with(("item", index));
     let was_open = ui
         .data(|data| data.get_temp::<bool>(open_id))
+        .unwrap_or(false);
+    let mut dismissed = ui
+        .data(|data| data.get_temp::<bool>(dismissed_id))
+        .unwrap_or(false);
+    let mut restore_focus = ui.data(|data| data.get_temp::<u8>(restore_id)).unwrap_or(0);
+    let was_child_focused = ui
+        .data(|data| data.get_temp::<bool>(child_focus_id))
         .unwrap_or(false);
     let last_rect = ui.data(|data| data.get_temp::<Rect>(rect_id));
     let pointer = ui.ctx().pointer_hover_pos();
@@ -2132,29 +2183,60 @@ fn collection_flyout(
         && pointer
             .zip(last_rect)
             .is_some_and(|(pos, rect)| rect.expand(4.0).contains(pos));
-    let open = row.hovered() || row.has_focus() || over_flyout;
+    let child_focused =
+        was_open && (0..items.len()).any(|index| ui.ctx().memory(|m| m.has_focus(item_id(index))));
+    let escape = was_open && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    if escape {
+        dismissed = true;
+        if child_focused || was_child_focused {
+            // egui clears focus on Escape; restore focus to the Collection row
+            // on the next frame while keeping the flyout dismissed.
+            restore_focus = 2;
+            ui.ctx().request_repaint();
+        }
+    } else if restore_focus == 2 {
+        ui.ctx().memory_mut(|m| m.request_focus(row.id));
+        restore_focus = 1;
+        dismissed = true;
+    } else if restore_focus == 1 {
+        restore_focus = 0;
+        dismissed = true;
+    } else if row.gained_focus()
+        || (!row.hovered() && !row.has_focus() && !over_flyout && !child_focused)
+    {
+        dismissed = false;
+    }
+    let open = !dismissed && (row.hovered() || row.has_focus() || over_flyout || child_focused);
     if row.clicked() {
         app.actions.push(Action::Open(Page::LikedSongs));
     }
-    ui.data_mut(|data| data.insert_temp(open_id, open));
+    ui.data_mut(|data| {
+        data.insert_temp(open_id, open);
+        data.insert_temp(dismissed_id, dismissed);
+        data.insert_temp(restore_id, restore_focus);
+        data.insert_temp(child_focus_id, open && child_focused);
+    });
     if !open {
         if in_page {
             note_submenu(app, &[], None);
         }
         return;
     }
-    let items = collection_items(locale);
     let current = app.page().clone();
     let mut drawn = Vec::with_capacity(items.len());
+    let hover_fill = super::widgets::action_hover(&palette);
+    let menu_text = super::widgets::menu_text_color(&palette);
+    let menu_secondary = super::widgets::menu_secondary_color(&palette);
+    let mut activated = false;
     let area = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(pos2(anchor_x, row.rect.top()))
         .show(ui.ctx(), |ui| {
             super::widgets::menu_frame(&palette).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                for (icon, label, page) in items {
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(190.0, 40.0), Sense::click());
+                for (index, (icon, label, page)) in items.into_iter().enumerate() {
+                    let (rect, _) = ui.allocate_exact_size(vec2(190.0, 40.0), Sense::hover());
+                    let response = ui.interact(rect, item_id(index), Sense::click());
                     drawn.push(rect);
                     let active = current == page;
                     // The page's name as plugins wrote it in TIDAL's
@@ -2178,13 +2260,13 @@ fn collection_flyout(
                         ui.painter().rect_filled(
                             rect,
                             CornerRadius::same(12),
-                            egui::Color32::from_white_alpha(26).gamma_multiply(hover),
+                            hover_fill.gamma_multiply(hover),
                         );
                     }
                     let color = if active {
-                        palette.text
+                        menu_text
                     } else {
-                        crate::motion::blend(palette.secondary, palette.text, hover)
+                        crate::motion::blend(menu_secondary, menu_text, hover)
                     };
                     icon.image(color, 16.0).paint_at(
                         ui,
@@ -2208,12 +2290,20 @@ fn collection_flyout(
                             label.as_str(),
                         )
                     });
+                    theme::focus_ring(ui, &response);
                     if response.clicked() {
                         app.actions.push(Action::Open(page));
+                        activated = true;
                     }
                 }
             });
         });
+    if activated {
+        ui.data_mut(|data| {
+            data.insert_temp(open_id, false);
+            data.insert_temp(dismissed_id, true);
+        });
+    }
     ui.data_mut(|data| data.insert_temp(rect_id, area.response.rect));
     if in_page {
         note_submenu(app, &drawn, Some(area.response.rect));
@@ -4997,6 +5087,247 @@ mod feed_counter_tests {
         assert!(counter_pill(&shapes).is_none(), "hidden");
         assert!(text(&shapes, "2").is_none());
         super::super::plugin_dom::test_overlay(None);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn collapsing_parent_folder_hides_nested_subfolder_playlists_and_counts_recursively() {
+        let mut app = app("nested-folders", 0);
+        app.library.playlists = crate::model::Loadable::Loaded(vec![
+            crate::api::models::Playlist {
+                id: "p1".into(),
+                name: "Direct".into(),
+                ..Default::default()
+            },
+            crate::api::models::Playlist {
+                id: "p2".into(),
+                name: "Nested".into(),
+                ..Default::default()
+            },
+            crate::api::models::Playlist {
+                id: "p3".into(),
+                name: "TopLevel".into(),
+                ..Default::default()
+            },
+        ]);
+        app.library.folders = vec![
+            crate::api::models::PlaylistFolder {
+                id: "parent".into(),
+                name: "Parent".into(),
+                parent_id: None,
+                playlist_ids: vec!["p1".into()],
+            },
+            crate::api::models::PlaylistFolder {
+                id: "child".into(),
+                name: "Child".into(),
+                parent_id: Some("parent".into()),
+                playlist_ids: vec!["p2".into()],
+            },
+        ];
+
+        // Expanded: parent counts both direct and nested playlists.
+        let mut entries = Vec::new();
+        playlist_rows(&app, LibrarySort::Library, "", &mut entries);
+        entries.retain(|entry| !entry.liked);
+        group_folders(&app, &mut entries, 0);
+        let parent_entry = entries
+            .iter()
+            .find(|entry| entry.name == "Parent")
+            .expect("parent folder");
+        assert_eq!(parent_entry.subtitle, "2 items");
+        assert_eq!(parent_entry.folder, Some(("parent".into(), false, 2)));
+
+        // Collapsed: neither direct nor nested subfolder playlists leak to top level.
+        app.settings.collapsed_folders = vec!["parent".into()];
+        let mut collapsed = Vec::new();
+        playlist_rows(&app, LibrarySort::Library, "", &mut collapsed);
+        collapsed.retain(|entry| !entry.liked);
+        group_folders(&app, &mut collapsed, 0);
+        let names: Vec<(&str, u8)> = collapsed
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.depth))
+            .collect();
+        assert_eq!(
+            names,
+            vec![("Parent", 0), ("TopLevel", 0)],
+            "collapsing a parent folder must hide nested subfolder playlists"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn collection_flyout_supports_keyboard_focus_escape_and_light_colors() {
+        let mut app = app("flyout-a11y", 0);
+        app.palette = Palette::light();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        crate::motion::apply(&ctx, true);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 500.0));
+        let row_id = egui::Id::new("test-collection-row");
+        let flyout_item0 = egui::Id::new("collection-flyout").with(("item", 0usize));
+
+        let run_step = |app: &mut App, focus_target: Option<egui::Id>, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let rect = Rect::from_min_size(pos2(8.0, 40.0), vec2(200.0, 40.0));
+                    let row = ui.interact(rect, row_id, Sense::click());
+                    collection_flyout(app, ui, &row, rect.right() + 4.0, false);
+                    if let Some(target) = focus_target {
+                        ui.ctx().memory_mut(|m| m.request_focus(target));
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        // Frame 0: register the Collection row widget and request keyboard focus inside the pass.
+        let _ = run_step(&mut app, Some(row_id), vec![]);
+        // Frame 1: Collection row has focus -> opens flyout; Frame 2 lays out auto-sized Area.
+        let _ = run_step(&mut app, None, vec![]);
+        let shapes = run_step(&mut app, None, vec![]);
+        fn find_text_color(
+            shapes: &[egui::epaint::ClippedShape],
+            needle: &str,
+        ) -> Option<egui::Color32> {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Color32> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.galley.job.sections[0].format.color)
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| walk(&c.shape, needle))
+        }
+        let tracks_color = find_text_color(&shapes, "Tracks")
+            .expect("flyout must open when Collection row has focus");
+        let light_menu_bg = super::super::widgets::effective_menu_bg(&app.palette);
+        assert!(
+            super::super::plugin_dom::contrast(tracks_color, light_menu_bg) >= 4.5,
+            "Light-mode flyout label {tracks_color:?} must contrast on {light_menu_bg:?}"
+        );
+
+        // Move keyboard focus to a flyout child: row loses focus, flyout stays open.
+        let _ = run_step(&mut app, Some(flyout_item0), vec![]);
+        let shapes = run_step(&mut app, None, vec![]);
+        assert!(
+            find_text_color(&shapes, "Tracks").is_some(),
+            "flyout must stay open while a child row has keyboard focus"
+        );
+
+        // Pressing Escape closes the flyout and restores focus to the Collection row.
+        let shapes = run_step(
+            &mut app,
+            None,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            find_text_color(&shapes, "Tracks").is_none(),
+            "Escape must close the collection flyout"
+        );
+        // Next frame requests focus back on the Collection row; following frame confirms it
+        // landed on the row while keeping the flyout dismissed.
+        let shapes_after1 = run_step(&mut app, None, vec![]);
+        assert!(find_text_color(&shapes_after1, "Tracks").is_none());
+        let shapes_after2 = run_step(&mut app, None, vec![]);
+        assert!(
+            find_text_color(&shapes_after2, "Tracks").is_none(),
+            "restoring focus to the Collection row must not immediately reopen the flyout"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(row_id)),
+            "Escape from a focused flyout item must restore focus to the Collection row"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn rail_button_exposes_label_and_grid_mask_uses_panel_fill() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        let mut app = app("rail-and-mask", 0);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                rail_button(
+                    ui,
+                    &app.palette,
+                    "sidebar-explore",
+                    Icon::Globe,
+                    "Explore",
+                    false,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("accesskit update");
+        let has_explore = update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Explore"));
+        assert!(
+            has_explore,
+            "rail_button must expose its localized label to accessibility"
+        );
+
+        // paint_grid_art_mask must use panel_fill rather than palette.panel.
+        let themed_sidebar = egui::Color32::from_rgb(0x22, 0x33, 0x44);
+        let mut o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            crate::luna::dom_anchors::keys::SIDEBAR.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(34, 51, 68)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        super::super::plugin_dom::test_overlay(Some(o));
+        let mut mask_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let art_rect = Rect::from_min_size(pos2(0.0, 200.0), vec2(180.0, 180.0));
+                paint_grid_art_mask(&app, ui, art_rect);
+            },
+        );
+        mask_out.textures_delta.clear();
+        super::super::plugin_dom::test_overlay(None);
+        let uses_panel_fill = mask_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.fill == themed_sidebar,
+            _ => false,
+        });
+        assert!(
+            uses_panel_fill,
+            "paint_grid_art_mask must use panel_fill so themed sidebars have no corner seam"
+        );
         app.backend.shutdown();
     }
 }

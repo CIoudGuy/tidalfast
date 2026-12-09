@@ -393,12 +393,13 @@ pub(super) fn sample(now: i64) -> (LunaSnapshot, Index) {
 
 /// jxnxsdev's store, with a plugin that is not supported
 /// (`@jxnxsdev/discord-utils`), one that is partly supported
-/// (`@jxnxsdev/lyrics-everywhere`), one that works, and a copy of
-/// `@jxnxsdev/miniplayer` published from some other repository, which is
-/// not labelled. Added to a sample for the labels' tests and shots
+/// (`Themer` from `Inrixia/luna-plugins`), ones that work, and a copy of
+/// `Avatar` published from some other repository, which is not labelled.
+/// Added to a sample for the labels' tests and shots
 /// (`TIDALFAST_DEMO_LUNA_COMPAT=1`).
 pub(super) fn add_compat_stores(snapshot: &mut LunaSnapshot) {
     let jx = "https://github.com/jxnxsdev/luna-plugins/releases/download/latest";
+    let inrixia = "https://github.com/Inrixia/luna-plugins/releases/download/dev";
     let other = "https://github.com/someone-else/luna-plugins/releases/download/latest";
     snapshot.stores.push(store(
         jx,
@@ -432,12 +433,25 @@ pub(super) fn add_compat_stores(snapshot: &mut LunaSnapshot) {
         ],
     ));
     snapshot.stores.push(store(
+        inrixia,
+        "Inrixia's Luna plugins",
+        "Inrixia",
+        vec![plugin(
+            inrixia,
+            "Themer",
+            "Inrixia",
+            "1.0.0",
+            "Edit live CSS for TIDAL.",
+            false,
+        )],
+    ));
+    snapshot.stores.push(store(
         other,
         "Someone else's plugins",
         "someone-else",
         vec![plugin(
             other,
-            "@jxnxsdev/miniplayer",
+            "Avatar",
             "someone-else",
             "1.0.0",
             "A different plugin that happens to share a name.",

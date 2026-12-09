@@ -909,9 +909,35 @@
 	// Which songs TIDAL has lyrics for, as the app announced them (the
 	// playing song's lyrics load when it starts); kept for the last few.
 	const lyricsKnown = new Map();
-	const localReducer = (type, p) => {
+	// Real host-fetched track ids in `content.mediaItems` (never overwritten by
+	// plugin-injected `LAZY_LOAD_MEDIA_ITEMS_SUCCESS` entries) and virtual tracks
+	// registered by active plugins (cleaned up when that plugin unloads).
+	const hostMediaItems = new Set();
+	const pluginMediaItems = new Map();
+	const localReducer = (type, p, who) => {
 		const set = (slice, patch) => (local[slice] = { ...local[slice], ...patch });
 		switch (type) {
+			case "content/LAZY_LOAD_MEDIA_ITEMS_SUCCESS": {
+				const rawList = Array.isArray(p)
+					? p
+					: Array.isArray(p?.mediaItems)
+						? p.mediaItems
+						: p?.mediaItems && typeof p.mediaItems === "object"
+							? Object.values(p.mediaItems)
+							: Array.isArray(p?.items)
+								? p.items
+								: [];
+				for (const raw of rawList) {
+					if (!raw || typeof raw !== "object") continue;
+					const inner = raw.item && typeof raw.item === "object" ? raw.item : raw;
+					const id = inner.id !== undefined && inner.id !== null ? String(inner.id) : "";
+					if (!id || hostMediaItems.has(id)) continue;
+					const entry = raw.item && typeof raw.item === "object" ? { type: raw.type ?? "track", ...raw, item: inner } : { type: "track", item: inner };
+					content.mediaItems[id] = entry;
+					if (who) pluginMediaItems.set(id, { plugin: who, entry });
+				}
+				return;
+			}
 			case "content/LOAD_ITEM_LYRICS":
 			case "content/LOAD_ITEM_LYRICS_SUCCESS":
 			case "content/LOAD_ITEM_LYRICS_FAIL": {
@@ -1071,10 +1097,16 @@
 				const old = content[k] ?? {};
 				let merged = null;
 				for (const id of Object.keys(c[k] ?? {})) {
+					if (k === "mediaItems") hostMediaItems.add(id);
 					const kept = stabilize(old[id], c[k][id]);
 					if (kept !== old[id]) (merged ??= { ...old })[id] = kept;
 				}
 				content[k] = merged ?? old;
+			}
+			for (const [id, rec] of pluginMediaItems) {
+				if (!hostMediaItems.has(id) && !(id in content.mediaItems)) {
+					content.mediaItems[id] = rec.entry;
+				}
 			}
 			for (const k of CONTENT_MAPS) content[k] ??= {};
 			s.content = content;
@@ -1148,7 +1180,7 @@
 			editQueue(action.type, action.payload);
 		} catch {}
 		try {
-			localReducer(action.type, action.payload);
+			localReducer(action.type, action.payload, who);
 		} catch {}
 		try {
 			const reply = callOp("redux.dispatch", { type: action.type, payload: action.payload === undefined ? null : action.payload, plugin: who });
@@ -2553,6 +2585,16 @@
 		L.node?.dropShortcuts?.(name);
 		L.clearTidalFetches?.(name);
 		L.domFlagReset(name);
+		let droppedTracks = false;
+		for (const [id, rec] of [...pluginMediaItems.entries()]) {
+			if (rec.plugin !== name) continue;
+			pluginMediaItems.delete(id);
+			if (!hostMediaItems.has(id)) {
+				delete content.mediaItems[id];
+				droppedTracks = true;
+			}
+		}
+		if (droppedTracks) invalidate();
 	};
 	const themeTags = {};
 	g.__luna_host = (kind, json) => {
@@ -2562,6 +2604,28 @@
 				return void loadPlugin(arg);
 			case "clear_tidal_fetches":
 				return void L.clearTidalFetches?.(arg.plugin);
+			case "resolve_local_playback": {
+				const reqId = Number(arg?.id);
+				const trackId = String(arg?.trackId ?? "");
+				const done = (ok, data) => callOp("local_playback.reply", { id: reqId, ok, data });
+				if (!trackId || g.fetch === L.nativeFetch) {
+					done(false, "no plugin intercepted playbackinfo for this track");
+					return;
+				}
+				const probeUrl = `https://desktop.tidal.com/v1/tracks/${encodeURIComponent(trackId)}/playbackinfo?audioquality=HIGH&playbackmode=STREAM&assetpresentation=FULL`;
+				const probes = (L.localPlaybackProbes ??= new Set());
+				probes.add(probeUrl);
+				Promise.resolve()
+					.then(() => g.fetch(probeUrl, { headers: { "x-tidal-streamingsessionid": "tidalfast-local" } }))
+					.then(async (res) => {
+						if (!res || !res.ok) throw new Error(`HTTP ${res?.status ?? 0}`);
+						const body = await res.json();
+						done(true, body);
+					})
+					.catch((err) => done(false, String(err?.message ?? err)))
+					.finally(() => probes.delete(probeUrl));
+				return;
+			}
 			case "unload":
 				// A load still in flight is cancelled with it.
 				delete loadTokens[arg.name];

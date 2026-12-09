@@ -136,7 +136,8 @@ fn playlists_know_their_owner_and_art() {
     );
     assert_eq!(playlist.name, "My Friday");
     assert!(playlist.owned_by("12345678"));
-    assert_eq!(playlist.track_total(), 3);
+    // Fixture has numberOfTracks: 3 and numberOfVideos: 1.
+    assert_eq!(playlist.track_total(), 4);
     assert_eq!(playlist.public, Some(false));
     assert_eq!(playlist.images[0].width, Some(1080), "square art preferred");
     assert_eq!(playlist.images[0].height, Some(1080));

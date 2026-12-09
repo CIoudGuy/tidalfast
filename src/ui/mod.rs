@@ -1418,40 +1418,63 @@ pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette, locale: crat
                     };
                     let icon_ink = plugin_dom::look_text(btn_key, btn_look.as_deref(), default_ink);
                     #[cfg(target_os = "linux")]
-                    let image = if let Some(bytes) = crate::window::LINUX_ICONS
-                        .get()
-                        .and_then(|icons| icons[_linux_icon.0].as_deref())
-                    {
-                        egui::Image::from_bytes(_linux_icon.1, bytes)
-                            .fit_to_exact_size(vec2(16.0, 16.0))
-                            .tint(icon_ink)
-                    } else {
-                        icon.image(icon_ink, 16.0)
-                    }
-                    .alt_text(tooltip.as_ref());
+                    let response = {
+                        let image = if let Some(bytes) = crate::window::LINUX_ICONS
+                            .get()
+                            .and_then(|icons| icons[_linux_icon.0].as_deref())
+                        {
+                            egui::Image::from_bytes(_linux_icon.1, bytes)
+                                .fit_to_exact_size(vec2(16.0, 16.0))
+                                .tint(icon_ink)
+                        } else {
+                            icon.image(icon_ink, 16.0)
+                        }
+                        .alt_text(tooltip.as_ref());
+                        let button = egui::Button::image(image).frame_when_inactive(false);
+                        ui.add_sized(
+                            egui::Vec2::splat(28.0),
+                            button
+                                .frame_when_inactive(true)
+                                .fill(palette.surface_hover)
+                                .corner_radius(egui::CornerRadius::same(14)),
+                        )
+                    };
                     #[cfg(not(target_os = "linux"))]
-                    let image = icon.image(icon_ink, 12.0).alt_text(tooltip.as_ref());
-                    #[cfg(not(target_os = "linux"))]
-                    let close = matches!(button, WindowButton::Close);
-                    let button = egui::Button::image(image).frame_when_inactive(false);
-                    #[cfg(target_os = "linux")]
-                    let response = ui.add_sized(
-                        egui::Vec2::splat(28.0),
-                        button
-                            .frame_when_inactive(true)
-                            .fill(palette.surface_hover)
-                            .corner_radius(egui::CornerRadius::same(14)),
-                    );
-                    #[cfg(not(target_os = "linux"))]
-                    let response = ui
-                        .scope(|ui| {
-                            caption_feedback(ui, close);
-                            ui.add_sized(
-                                vec2(CAPTION_BUTTON_WIDTH, titlebar::HEIGHT),
-                                button.corner_radius(egui::CornerRadius::ZERO),
+                    let response = {
+                        let close = matches!(button, WindowButton::Close);
+                        let (rect, response) = ui.allocate_exact_size(
+                            vec2(CAPTION_BUTTON_WIDTH, titlebar::HEIGHT),
+                            egui::Sense::click(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                ui.is_enabled(),
+                                tooltip.as_ref(),
                             )
-                        })
-                        .inner;
+                        });
+                        if ui.is_rect_visible(rect) {
+                            let (hover_fill, pressed_fill) = caption_fills(palette, close);
+                            let bg = if response.is_pointer_button_down_on() {
+                                Some(pressed_fill)
+                            } else if response.hovered() {
+                                Some(hover_fill)
+                            } else {
+                                None
+                            };
+                            if let Some(bg) = bg {
+                                ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, bg);
+                            }
+                            let glyph_ink = caption_glyph_ink(icon_ink, close, bg.is_some());
+                            let glyph_rect = egui::Rect::from_center_size(
+                                rect.center(),
+                                egui::Vec2::splat(12.0),
+                            );
+                            icon.image(glyph_ink, 12.0).paint_at(ui, glyph_rect);
+                        }
+                        theme::focus_ring(ui, &response);
+                        response
+                    };
                     // TIDAL's window button, the glyph its `svg`.
                     let glyph = egui::Rect::from_center_size(
                         response.rect.center(),
@@ -1477,28 +1500,40 @@ pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette, locale: crat
     }
 }
 
-/// Windows' caption feedback: a light wash over Minimize and Maximize while
-/// hovered, red under Close, each dimmer while pressed.
+/// Windows' caption feedback: a subtle wash over Minimize and Maximize while
+/// hovered (light wash on dark surfaces, dark wash on light surfaces), crimson
+/// under Close, and a white glyph on hovered/pressed Close.
 #[cfg(not(target_os = "linux"))]
-fn caption_feedback(ui: &mut egui::Ui, close: bool) {
-    let (hover, pressed) = if close {
+fn caption_fills(palette: &theme::Palette, close: bool) -> (egui::Color32, egui::Color32) {
+    if close {
         (
             egui::Color32::from_rgb(232, 17, 35),
             egui::Color32::from_rgb(174, 13, 26),
         )
-    } else {
+    } else if palette.dark {
         (
             egui::Color32::from_white_alpha(55),
             egui::Color32::from_white_alpha(32),
         )
-    };
-    let visuals = &mut ui.style_mut().visuals.widgets;
-    visuals.hovered.bg_fill = hover;
-    visuals.hovered.weak_bg_fill = hover;
-    visuals.hovered.bg_stroke = egui::Stroke::NONE;
-    visuals.active.bg_fill = pressed;
-    visuals.active.weak_bg_fill = pressed;
-    visuals.active.bg_stroke = egui::Stroke::NONE;
+    } else {
+        (
+            egui::Color32::from_black_alpha(20),
+            egui::Color32::from_black_alpha(36),
+        )
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn caption_glyph_ink(
+    icon_ink: egui::Color32,
+    close: bool,
+    hovered_or_pressed: bool,
+) -> egui::Color32 {
+    if close && hovered_or_pressed {
+        egui::Color32::WHITE
+    } else {
+        icon_ink
+    }
 }
 
 fn window_resize(ui: &mut egui::Ui) {
@@ -1644,7 +1679,8 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
     if app.toasts.is_empty() {
         return;
     }
-    let palette = app.palette;
+    let fill = app.palette.overlay;
+    let palette = dialogs::overlay_palette(&app.palette, fill);
     let pointer = ctx.input(|input| input.pointer.hover_pos());
     let reduced = crate::motion::reduced(ctx);
     let measure = ctx.layer_painter(egui::LayerId::new(
@@ -2045,5 +2081,101 @@ mod tests {
             assert!(top.color.a() > 0);
             assert_eq!((top.color.r(), top.color.g(), top.color.b()), (0, 0, 0));
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn windows_caption_fills_and_close_glyph_keep_contrast_in_light_mode() {
+        let light = theme::Palette::light();
+        let (min_hover, min_pressed) = caption_fills(&light, false);
+        assert_eq!((min_hover.r(), min_hover.g(), min_hover.b()), (0, 0, 0));
+        assert_eq!(
+            (min_pressed.r(), min_pressed.g(), min_pressed.b()),
+            (0, 0, 0)
+        );
+        assert!(min_hover.a() > 0 && min_pressed.a() > min_hover.a());
+
+        let (close_hover, _) = caption_fills(&light, true);
+        assert_eq!(close_hover, egui::Color32::from_rgb(232, 17, 35));
+        assert_eq!(
+            caption_glyph_ink(light.secondary, true, true),
+            egui::Color32::WHITE,
+            "hovered/pressed Close glyph must be white over crimson"
+        );
+        assert_eq!(
+            caption_glyph_ink(light.secondary, true, false),
+            light.secondary
+        );
+    }
+
+    #[test]
+    fn toasts_use_overlay_palette_on_dark_overlay_with_light_palette() {
+        let root = crate::paths::unique_test_dir("toast-overlay-contrast");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        let mut mixed = theme::Palette::light();
+        mixed.themed = true;
+        mixed.overlay = theme::Palette::TIDAL_MENU;
+        mixed.text = egui::Color32::BLACK;
+        app.palette = mixed;
+        app.toast("Saved to playlist");
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        crate::motion::apply(&ctx, true);
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    toasts(&mut app, ui.ctx(), 96.0);
+                },
+            );
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        fn find_text_color(
+            shapes: &[egui::epaint::ClippedShape],
+            needle: &str,
+        ) -> Option<egui::Color32> {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Color32> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.galley.job.sections[0].format.color)
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| walk(&c.shape, needle))
+        }
+        let toast_ink = find_text_color(&shapes, "Saved to playlist").expect("toast message text");
+        assert!(
+            plugin_dom::contrast(toast_ink, mixed.overlay) >= 4.5,
+            "toast ink {toast_ink:?} must contrast against dark overlay {:?}",
+            mixed.overlay
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

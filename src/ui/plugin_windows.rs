@@ -57,9 +57,22 @@ struct Win {
     retopped: u64,
     /// Dynamic window properties already applied to the native viewport.
     always_on_top: Option<bool>,
+    always_on_top_level: Option<String>,
     visible: Option<bool>,
     resizable: Option<bool>,
+    mouse_passthrough: Option<bool>,
+    focusable: Option<bool>,
+    opacity: Option<f32>,
     title: Option<String>,
+    /// Native Win32 HWND cached for this deferred viewport (UI thread only).
+    #[cfg(target_os = "windows")]
+    hwnd: Option<isize>,
+    /// Last `WS_EX_NOACTIVATE` bit applied directly to `hwnd`.
+    #[cfg(target_os = "windows")]
+    applied_noactivate: Option<bool>,
+    /// Last opacity applied via `WS_EX_LAYERED` + `SetLayeredWindowAttributes`.
+    #[cfg(target_os = "windows")]
+    applied_opacity: Option<f32>,
 }
 
 thread_local! {
@@ -82,6 +95,9 @@ pub fn viewport_id(window: u32) -> ViewportId {
 
 /// Show the plugins' open windows; call once per pass of the app's window.
 pub fn show(ctx: &egui::Context, luna: Option<&Luna>) {
+    #[cfg(target_os = "windows")]
+    win32::capture_root_hwnd(ctx);
+
     let windows = luna.map(Luna::plugin_windows).unwrap_or_default();
     if windows.is_empty() {
         plugin_dom::keep_pages(&[]);
@@ -94,6 +110,8 @@ pub fn show(ctx: &egui::Context, luna: Option<&Luna>) {
                 w.clear();
             }
         });
+        #[cfg(target_os = "windows")]
+        win32::sync_taskbar_hook();
         return;
     }
     TRANSPARENT_OPEN.store(
@@ -110,20 +128,67 @@ pub fn show(ctx: &egui::Context, luna: Option<&Luna>) {
         let id = viewport_id(w.id);
         if !w.has_waker() {
             let c = ctx.clone();
-            w.set_waker(Arc::new(move || c.request_repaint_of(id)));
+            let weak = Arc::downgrade(&w);
+            let last_visible = Arc::new(AtomicBool::new(spec.visible));
+            w.set_waker(Arc::new(move || {
+                c.request_repaint_of(id);
+                if let Some(page) = weak.upgrade() {
+                    let now_visible = page.spec().visible;
+                    let prev_visible = last_visible.swap(now_visible, Ordering::AcqRel);
+                    if prev_visible != now_visible {
+                        c.request_repaint_of(ViewportId::ROOT);
+                    }
+                }
+            }));
         }
         let builder = WINDOWS.with(|m| {
             let mut m = m.borrow_mut();
             let win = m.entry(w.id).or_default();
-            let (opened, cmds) = sync_window_commands(win, &spec, dev_place().is_some());
-            for cmd in cmds {
+            #[cfg(target_os = "windows")]
+            let native_hwnd = win32::valid_hwnd(win.hwnd);
+            #[cfg(not(target_os = "windows"))]
+            let native_hwnd: Option<isize> = None;
+            let sync =
+                sync_window_commands(win, &spec, dev_place().is_some(), native_hwnd.is_some());
+            for cmd in sync.cmds {
                 ctx.send_viewport_cmd_to(id, cmd);
             }
-            builder(&spec, opened)
+            #[cfg(target_os = "windows")]
+            if let Some(hwnd) = native_hwnd {
+                win32::apply_native_state(win, hwnd, &spec, sync.retop);
+            }
+            builder(&spec, sync.opened)
         });
         let page = w.clone();
         ctx.show_viewport_deferred(id, builder, move |ui, _| draw(ui, &page));
     }
+    #[cfg(target_os = "windows")]
+    win32::sync_taskbar_hook();
+}
+
+/// Output of [`sync_window_commands`].
+struct SyncResult {
+    opened: OpenedBounds,
+    cmds: Vec<ViewportCommand>,
+    /// True when the caller should re-assert z-order directly via native HWND
+    /// ops (`SetWindowPos`) instead of toggling `ViewportCommand::WindowLevel`.
+    retop: bool,
+}
+
+/// Whether `always_on_top_level` requests an elevated z-order band (above
+/// normal topmost windows such as the taskbar).
+fn is_elevated_topmost_level(level: Option<&str>) -> bool {
+    matches!(
+        level,
+        Some("screen-saver" | "pop-up-menu" | "status" | "main-menu")
+    )
+}
+
+/// Whether an open plugin window needs the foreground taskbar z-order hook.
+fn should_watch_taskbar(spec: &WindowSpec, intersects_tray: bool) -> bool {
+    spec.visible
+        && spec.always_on_top
+        && (is_elevated_topmost_level(spec.always_on_top_level.as_deref()) || intersects_tray)
 }
 
 /// Synchronizes post-open [`WindowSpec`] updates into [`ViewportCommand`]s for
@@ -133,9 +198,11 @@ fn sync_window_commands(
     win: &mut Win,
     spec: &WindowSpec,
     dev_placed: bool,
-) -> (OpenedBounds, Vec<ViewportCommand>) {
+    native_retop: bool,
+) -> SyncResult {
     if let Some(opened) = win.opened {
         let mut cmds = Vec::new();
+        let mut retop = false;
         // What the plugin asked for after opening it. A development place
         // (`TIDALFAST_PLUGIN_WINDOW_POS`) keeps the window there.
         if spec.placed != win.placed {
@@ -162,6 +229,19 @@ fn sync_window_commands(
             win.resizable = Some(spec.resizable);
             cmds.push(ViewportCommand::Resizable(spec.resizable));
         }
+        if win.mouse_passthrough != Some(spec.mouse_passthrough) {
+            win.mouse_passthrough = Some(spec.mouse_passthrough);
+            cmds.push(ViewportCommand::MousePassthrough(spec.mouse_passthrough));
+        }
+        if win.focusable != Some(spec.focusable) {
+            win.focusable = Some(spec.focusable);
+        }
+        if win.opacity != Some(spec.opacity) {
+            win.opacity = Some(spec.opacity);
+        }
+        if win.always_on_top_level != spec.always_on_top_level {
+            win.always_on_top_level = spec.always_on_top_level.clone();
+        }
         if win.title.as_deref() != Some(spec.title.as_str()) {
             win.title = Some(spec.title.clone());
             let title = if spec.title.is_empty() {
@@ -179,21 +259,29 @@ fn sync_window_commands(
             } else {
                 WindowLevel::Normal
             }));
+            if native_retop && spec.always_on_top {
+                retop = true;
+            }
         } else if spec.retopped != win.retopped {
             win.retopped = spec.retopped;
-            if spec.always_on_top {
-                // Toggling Normal -> AlwaysOnTop re-asserts topmost z-order
-                // (e.g. over the Windows taskbar) without stealing focus.
+            if native_retop {
+                retop = true;
+            } else if spec.always_on_top {
+                // Non-Windows fallback: toggling Normal -> AlwaysOnTop re-asserts
+                // topmost z-order without stealing focus.
                 cmds.push(ViewportCommand::WindowLevel(WindowLevel::Normal));
                 cmds.push(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             } else {
-                // Raising a normal window to the top of the normal z-order
-                // without activating/stealing keyboard focus (`moveTop`).
+                // Non-Windows fallback: raising a normal window without focus.
                 cmds.push(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
                 cmds.push(ViewportCommand::WindowLevel(WindowLevel::Normal));
             }
         }
-        return (opened, cmds);
+        return SyncResult {
+            opened,
+            cmds,
+            retop,
+        };
     }
     let opened = (
         [spec.width, spec.height],
@@ -204,10 +292,18 @@ fn sync_window_commands(
     win.raised = spec.raised;
     win.retopped = spec.retopped;
     win.always_on_top = Some(spec.always_on_top);
+    win.always_on_top_level = spec.always_on_top_level.clone();
     win.visible = Some(spec.visible);
     win.resizable = Some(spec.resizable);
+    win.mouse_passthrough = Some(spec.mouse_passthrough);
+    win.focusable = Some(spec.focusable);
+    win.opacity = Some(spec.opacity);
     win.title = Some(spec.title.clone());
-    (opened, Vec::new())
+    SyncResult {
+        opened,
+        cmds: Vec::new(),
+        retop: false,
+    }
 }
 
 /// The native window for `spec`, opened at `opened` (size, place).
@@ -226,6 +322,7 @@ fn builder(spec: &WindowSpec, opened: OpenedBounds) -> ViewportBuilder {
         .with_taskbar(!spec.skip_taskbar)
         .with_visible(spec.visible)
         .with_active(spec.focusable)
+        .with_mouse_passthrough(spec.mouse_passthrough)
         .with_window_level(if spec.always_on_top {
             WindowLevel::AlwaysOnTop
         } else {
@@ -420,6 +517,65 @@ fn draw(ui: &mut egui::Ui, w: &PageWindow) {
 fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
     let ctx = ui.ctx().clone();
     let spec = w.spec();
+    let viewport = ctx.input(|i| {
+        let v = i.viewport();
+        (
+            v.close_requested(),
+            v.outer_rect.or(v.inner_rect),
+            v.focused,
+            v.native_pixels_per_point.unwrap_or(i.pixels_per_point),
+        )
+    });
+    // Apply pending spec updates here as well as in `show()` so changes
+    // (retop, bounds, opacity, hide) take effect immediately even while the
+    // main window is idle or minimized.
+    #[cfg(target_os = "windows")]
+    let mut hook_dirty = false;
+    WINDOWS.with(|m| {
+        let mut m = m.borrow_mut();
+        #[cfg(target_os = "windows")]
+        let taken: Vec<isize> = m
+            .iter()
+            .filter(|(id, _)| **id != w.id)
+            .filter_map(|(_, other)| other.hwnd)
+            .collect();
+        let win = m.entry(w.id).or_default();
+        #[cfg(target_os = "windows")]
+        let native_hwnd = {
+            let prev = win.hwnd;
+            let resolved = win32::resolve_child_hwnd(win, &spec, viewport.1, viewport.3, &taken);
+            if prev != resolved {
+                hook_dirty = true;
+            }
+            resolved
+        };
+        #[cfg(not(target_os = "windows"))]
+        let native_hwnd: Option<isize> = None;
+        #[cfg(target_os = "windows")]
+        let prev_watch = (
+            win.always_on_top,
+            win.visible,
+            win.always_on_top_level.clone(),
+        );
+        let sync = sync_window_commands(win, &spec, dev_place().is_some(), native_hwnd.is_some());
+        #[cfg(target_os = "windows")]
+        if prev_watch
+            != (
+                win.always_on_top,
+                win.visible,
+                win.always_on_top_level.clone(),
+            )
+        {
+            hook_dirty = true;
+        }
+        for cmd in sync.cmds {
+            ctx.send_viewport_cmd(cmd);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = native_hwnd {
+            win32::apply_native_state(win, hwnd, &spec, sync.retop);
+        }
+    });
     let rect = ui.max_rect();
     if !spec.transparent {
         let back = spec
@@ -492,15 +648,6 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
         node_rects: scope.node_rects,
         ..HostTree::default()
     };
-    let viewport = ctx.input(|i| {
-        let v = i.viewport();
-        (
-            v.close_requested(),
-            v.outer_rect.or(v.inner_rect),
-            v.focused,
-            v.native_pixels_per_point.unwrap_or(i.pixels_per_point),
-        )
-    });
     WINDOWS.with(|m| {
         let mut m = m.borrow_mut();
         let win = m.entry(w.id).or_default();
@@ -536,6 +683,10 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
             let b = [r.min.x, r.min.y, r.width(), r.height()];
             if win.bounds != Some(b) {
                 win.bounds = Some(b);
+                #[cfg(target_os = "windows")]
+                {
+                    hook_dirty = true;
+                }
                 w.user_bounds(b);
                 // The monitors are in physical pixels.
                 let middle = r.center();
@@ -553,6 +704,487 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
             w.user_focus(f);
         }
     });
+    #[cfg(target_os = "windows")]
+    if hook_dirty {
+        win32::sync_taskbar_hook();
+    }
+}
+
+/// Win32 HWND z-order, non-activating style, opacity, and zero-idle-CPU
+/// foreground taskbar z-order watch for plugin windows. All calls run on the
+/// UI thread.
+#[cfg(target_os = "windows")]
+mod win32 {
+    use std::cell::{Cell, RefCell};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EVENT_SYSTEM_FOREGROUND, EnumThreadWindows, FindWindowExW, FindWindowW, GA_ROOT,
+        GW_HWNDPREV, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetParent, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_TOP, HWND_TOPMOST, IsWindow,
+        IsWindowVisible, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
+        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINEVENT_OUTOFCONTEXT,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    };
+    use windows_sys::core::BOOL;
+
+    use super::{WINDOWS, Win, should_watch_taskbar};
+    use crate::luna::page::WindowSpec;
+
+    const MAX_Z_WALK: usize = 4096;
+
+    thread_local! {
+        static ROOT_HWND: Cell<isize> = const { Cell::new(0) };
+        static TASKBAR_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(std::ptr::null_mut()) };
+        static WATCHED_HWNDS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn valid_hwnd(raw: Option<isize>) -> Option<isize> {
+        let h = raw.filter(|&v| v != 0)?;
+        // SAFETY: `IsWindow` safely validates any HWND value on Windows.
+        (unsafe { IsWindow(h as HWND) } != 0).then_some(h)
+    }
+
+    fn utf16_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        // SAFETY: `buf` is valid writable memory of length 128.
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn window_title(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        // SAFETY: `buf` is valid writable memory of length 256.
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn window_rect(hwnd: HWND) -> Option<RECT> {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `rect` is a valid out pointer.
+        (unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
+    }
+
+    fn is_system_helper_class(class: &str) -> bool {
+        matches!(
+            class,
+            "IME"
+                | "MSCTFIME UI"
+                | "CicMarshalWndClass"
+                | "OleMainThreadWndClass"
+                | "GDI+ Hook Window Class"
+                | "tooltips_class32"
+                | "MS_WebcheckMonitor"
+                | "DummyDWMListenerWindow"
+        )
+    }
+
+    fn is_tray_class(class: &str) -> bool {
+        class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"
+    }
+
+    fn enum_thread_top_level() -> Vec<HWND> {
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to the local `Vec<HWND>` below for the
+            // synchronous duration of `EnumThreadWindows`.
+            let list = unsafe { &mut *(lparam as *mut Vec<HWND>) };
+            if unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd && unsafe { GetParent(hwnd) }.is_null()
+            {
+                list.push(hwnd);
+            }
+            1
+        }
+        let mut list = Vec::new();
+        // SAFETY: enumerating windows of the current UI thread with a valid
+        // callback and stack pointer.
+        unsafe {
+            EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(cb),
+                &mut list as *mut Vec<HWND> as LPARAM,
+            );
+        }
+        list
+    }
+
+    fn rect_distance(r: RECT, target: [i32; 4]) -> i64 {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        i64::from((r.left - target[0]).abs())
+            + i64::from((r.top - target[1]).abs())
+            + i64::from((w - target[2]).abs())
+            + i64::from((h - target[3]).abs())
+    }
+
+    /// Captures and caches the main application viewport's HWND on the UI thread.
+    pub(super) fn capture_root_hwnd(ctx: &egui::Context) {
+        if valid_hwnd(Some(ROOT_HWND.get())).is_some() {
+            return;
+        }
+        let (outer, scale) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                v.outer_rect.or(v.inner_rect),
+                v.native_pixels_per_point.unwrap_or(i.pixels_per_point),
+            )
+        });
+        let target = outer.map(|r| {
+            [
+                (r.min.x * scale).round() as i32,
+                (r.min.y * scale).round() as i32,
+                (r.width() * scale).round() as i32,
+                (r.height() * scale).round() as i32,
+            ]
+        });
+        let taken: Vec<isize> =
+            WINDOWS.with(|m| m.borrow().values().filter_map(|win| win.hwnd).collect());
+        let mut best: Option<(i64, HWND)> = None;
+        for hwnd in enum_thread_top_level() {
+            let raw = hwnd as isize;
+            if taken.contains(&raw) {
+                continue;
+            }
+            let cls = class_name(hwnd);
+            if is_system_helper_class(&cls) {
+                continue;
+            }
+            let Some(r) = window_rect(hwnd) else {
+                continue;
+            };
+            if r.right - r.left <= 0 || r.bottom - r.top <= 0 {
+                continue;
+            }
+            let mut score = if cls == "Window Class" { 0 } else { 2000 };
+            if let Some(t) = target {
+                score += rect_distance(r, t);
+            }
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, hwnd));
+            }
+        }
+        if let Some((_, hwnd)) = best {
+            ROOT_HWND.set(hwnd as isize);
+        }
+    }
+
+    /// Locates and caches the native Win32 HWND of a deferred plugin viewport.
+    pub(super) fn resolve_child_hwnd(
+        win: &mut Win,
+        spec: &WindowSpec,
+        outer: Option<egui::Rect>,
+        scale: f32,
+        taken: &[isize],
+    ) -> Option<isize> {
+        let root = ROOT_HWND.get();
+        if let Some(existing) = valid_hwnd(win.hwnd).filter(|&h| h != root) {
+            return Some(existing);
+        }
+        win.hwnd = None;
+        win.applied_noactivate = None;
+        win.applied_opacity = None;
+
+        let expected_title = if spec.title.is_empty() {
+            "Tidalfast"
+        } else {
+            spec.title.as_str()
+        };
+        let target = outer.map(|r| {
+            [
+                (r.min.x * scale).round() as i32,
+                (r.min.y * scale).round() as i32,
+                (r.width() * scale).round() as i32,
+                (r.height() * scale).round() as i32,
+            ]
+        });
+        let expected_size = [
+            (spec.width * scale).round() as i32,
+            (spec.height * scale).round() as i32,
+        ];
+        let mut best: Option<(i64, HWND)> = None;
+        for hwnd in enum_thread_top_level() {
+            let raw = hwnd as isize;
+            if raw == root || taken.contains(&raw) {
+                continue;
+            }
+            let cls = class_name(hwnd);
+            if is_system_helper_class(&cls) {
+                continue;
+            }
+            let Some(r) = window_rect(hwnd) else {
+                continue;
+            };
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let mut score = if cls == "Window Class" { 0 } else { 4000 };
+            if let Some(t) = target {
+                let d = rect_distance(r, t);
+                if d > 256 {
+                    continue;
+                }
+                score += d;
+            } else {
+                let d = i64::from((w - expected_size[0]).abs())
+                    + i64::from((h - expected_size[1]).abs());
+                if d > 256 {
+                    continue;
+                }
+                score += d;
+            }
+            if window_title(hwnd) == expected_title {
+                score -= 200;
+            }
+            // SAFETY: query on a valid window handle from this thread.
+            let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+            if visible == spec.visible {
+                score -= 50;
+            }
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, hwnd));
+            }
+        }
+        if let Some((_, hwnd)) = best {
+            let raw = hwnd as isize;
+            win.hwnd = Some(raw);
+            return Some(raw);
+        }
+        None
+    }
+
+    /// Applies `WS_EX_NOACTIVATE`, opacity (`WS_EX_LAYERED` +
+    /// `SetLayeredWindowAttributes`), and direct `SetWindowPos` z-order
+    /// re-assertion to a plugin window HWND without activating or flickering it.
+    pub(super) fn apply_native_state(
+        win: &mut Win,
+        hwnd_raw: isize,
+        spec: &WindowSpec,
+        retop: bool,
+    ) {
+        let hwnd = hwnd_raw as HWND;
+        let want_noactivate = !spec.focusable;
+        if win.applied_noactivate != Some(want_noactivate) {
+            // SAFETY: `hwnd` belongs to this UI thread and was validated by `IsWindow`.
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let next = if want_noactivate {
+                    ex | (WS_EX_NOACTIVATE as isize)
+                } else {
+                    ex & !(WS_EX_NOACTIVATE as isize)
+                };
+                if next != ex {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+                }
+            }
+            win.applied_noactivate = Some(want_noactivate);
+        }
+
+        // Only enable `WS_EX_LAYERED` + `SetLayeredWindowAttributes` when
+        // opacity < 0.999 so per-pixel transparent DWM compositing is never
+        // clobbered on normal `transparent: true, opacity: 1.0` windows.
+        let opacity = spec.opacity.clamp(0.0, 1.0);
+        if opacity < 0.999 {
+            let prev_alpha = win
+                .applied_opacity
+                .map(|p| (p.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let alpha = (opacity * 255.0).round() as u8;
+            if prev_alpha != Some(alpha) {
+                // SAFETY: `hwnd` belongs to this UI thread and was validated by `IsWindow`.
+                unsafe {
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    if (ex as u32) & WS_EX_LAYERED == 0 {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
+                    }
+                    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                }
+                win.applied_opacity = Some(opacity);
+            }
+        } else if win.applied_opacity.is_some_and(|p| p < 0.999) {
+            // Restore full opacity and clear `WS_EX_LAYERED` that we added.
+            // SAFETY: `hwnd` belongs to this UI thread and was validated by `IsWindow`.
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if (ex as u32) & WS_EX_LAYERED != 0 {
+                    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+                }
+            }
+            win.applied_opacity = Some(1.0);
+        }
+
+        if retop {
+            let after = if spec.always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_TOP
+            };
+            // SAFETY: `hwnd` belongs to this UI thread and was validated by `IsWindow`.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                );
+            }
+        }
+    }
+
+    fn rects_overlap(a: RECT, b: RECT) -> bool {
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+    }
+
+    fn intersects_tray(hwnd: HWND) -> bool {
+        let Some(r) = window_rect(hwnd) else {
+            return false;
+        };
+        let primary_cls = utf16_z("Shell_TrayWnd");
+        // SAFETY: valid NUL-terminated UTF-16 class name.
+        let primary = unsafe { FindWindowW(primary_cls.as_ptr(), std::ptr::null()) };
+        if !primary.is_null() && window_rect(primary).is_some_and(|tray| rects_overlap(r, tray)) {
+            return true;
+        }
+        let sec_cls = utf16_z("Shell_SecondaryTrayWnd");
+        let mut prev: HWND = std::ptr::null_mut();
+        for _ in 0..32 {
+            // SAFETY: valid NUL-terminated UTF-16 class name.
+            let next = unsafe {
+                FindWindowExW(
+                    std::ptr::null_mut(),
+                    prev,
+                    sec_cls.as_ptr(),
+                    std::ptr::null(),
+                )
+            };
+            if next.is_null() {
+                break;
+            }
+            if window_rect(next).is_some_and(|tray| rects_overlap(r, tray)) {
+                return true;
+            }
+            prev = next;
+        }
+        false
+    }
+
+    /// Installs or removes the UI-thread `EVENT_SYSTEM_FOREGROUND` hook so it
+    /// runs ONLY while at least one visible topmost plugin window sits at an
+    /// elevated z-order level or overlaps a Windows taskbar.
+    pub(super) fn sync_taskbar_hook() {
+        let watched: Vec<isize> = WINDOWS.with(|m| {
+            m.borrow()
+                .values()
+                .filter_map(|win| {
+                    let hwnd = valid_hwnd(win.hwnd)?;
+                    let spec = WindowSpec {
+                        visible: win.visible.unwrap_or(false),
+                        always_on_top: win.always_on_top.unwrap_or(false),
+                        always_on_top_level: win.always_on_top_level.clone(),
+                        ..WindowSpec::default()
+                    };
+                    should_watch_taskbar(&spec, intersects_tray(hwnd as HWND)).then_some(hwnd)
+                })
+                .collect()
+        });
+        WATCHED_HWNDS.with(|list| *list.borrow_mut() = watched.clone());
+        let current = TASKBAR_HOOK.get();
+        if watched.is_empty() {
+            if !current.is_null() {
+                // SAFETY: handle returned by `SetWinEventHook` on this thread.
+                unsafe { UnhookWinEvent(current) };
+                TASKBAR_HOOK.set(std::ptr::null_mut());
+            }
+            return;
+        }
+        if current.is_null() {
+            // SAFETY: out-of-context hook with a plain `extern "system"` callback
+            // on the UI thread; unhooked as soon as no qualifying windows remain.
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    std::ptr::null_mut(),
+                    Some(on_foreground_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if !hook.is_null() {
+                TASKBAR_HOOK.set(hook);
+            }
+        }
+    }
+
+    /// On foreground changes, walks windows above each watched topmost widget
+    /// and re-asserts `HWND_TOPMOST` ONLY if a Windows taskbar sits above it.
+    unsafe extern "system" fn on_foreground_event(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        _hwnd: HWND,
+        _id_object: i32,
+        _id_child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        let targets = WATCHED_HWNDS.with(|list| list.borrow().clone());
+        for raw in targets {
+            let hwnd = raw as HWND;
+            // SAFETY: validating and querying window state on the UI thread.
+            if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 } {
+                continue;
+            }
+            let mut tray_above = false;
+            // SAFETY: `GetWindow(GW_HWNDPREV)` walks z-order upward safely.
+            let mut cur = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+            for _ in 0..MAX_Z_WALK {
+                if cur.is_null() || cur == hwnd {
+                    break;
+                }
+                if is_tray_class(&class_name(cur)) {
+                    tray_above = true;
+                    break;
+                }
+                cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
+            }
+            if tray_above {
+                // SAFETY: `hwnd` was validated above; `SWP_NOACTIVATE` keeps
+                // keyboard focus undisturbed.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -904,47 +1536,98 @@ mod tests {
             width: 300.0,
             height: 40.0,
             always_on_top: true,
+            always_on_top_level: Some("screen-saver".into()),
             visible: true,
             resizable: false,
+            focusable: false,
+            mouse_passthrough: false,
+            opacity: 1.0,
             ..WindowSpec::default()
         };
         // Initial open records baseline without redundant commands.
-        let (_, init_cmds) = sync_window_commands(&mut win, &spec, false);
-        assert!(init_cmds.is_empty(), "{init_cmds:?}");
+        let init = sync_window_commands(&mut win, &spec, false, false);
+        assert!(init.cmds.is_empty(), "{:?}", init.cmds);
+        assert!(!init.retop);
 
-        // setAlwaysOnTop(true, "screen-saver") or moveTop() on an already-topmost
-        // window bumps `retopped`: must re-assert Normal -> AlwaysOnTop without Focus.
+        // Non-Windows fallback (`native_retop = false`): setAlwaysOnTop(true, "screen-saver")
+        // or moveTop() on an already-topmost window bumps `retopped` and re-asserts
+        // Normal -> AlwaysOnTop without Focus.
         spec.retopped += 1;
-        let (_, retop_cmds) = sync_window_commands(&mut win, &spec, false);
+        let fallback = sync_window_commands(&mut win, &spec, false, false);
         assert_eq!(
-            retop_cmds,
+            fallback.cmds,
             vec![
                 ViewportCommand::WindowLevel(WindowLevel::Normal),
                 ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop),
             ]
         );
+        assert!(!fallback.retop);
 
-        // Dynamic toggles of always_on_top, visible, resizable, and title propagate.
+        // Native Win32 path (`native_retop = true`): repeated retops signal
+        // direct `SetWindowPos` without emitting flickering WindowLevel toggles.
+        spec.retopped += 1;
+        let native = sync_window_commands(&mut win, &spec, false, true);
+        assert!(native.cmds.is_empty(), "{:?}", native.cmds);
+        assert!(native.retop);
+
+        // Dynamic toggles of always_on_top, visible, resizable, mouse_passthrough,
+        // opacity, and title propagate.
         spec.always_on_top = false;
+        spec.always_on_top_level = None;
         spec.visible = false;
         spec.resizable = true;
+        spec.mouse_passthrough = true;
+        spec.opacity = 0.5;
         spec.title = "Mini".into();
-        let (_, prop_cmds) = sync_window_commands(&mut win, &spec, false);
-        assert!(prop_cmds.contains(&ViewportCommand::Visible(false)));
-        assert!(prop_cmds.contains(&ViewportCommand::Resizable(true)));
-        assert!(prop_cmds.contains(&ViewportCommand::Title("Mini".into())));
-        assert!(prop_cmds.contains(&ViewportCommand::WindowLevel(WindowLevel::Normal)));
+        let props = sync_window_commands(&mut win, &spec, false, false);
+        assert!(props.cmds.contains(&ViewportCommand::Visible(false)));
+        assert!(props.cmds.contains(&ViewportCommand::Resizable(true)));
+        assert!(
+            props
+                .cmds
+                .contains(&ViewportCommand::MousePassthrough(true))
+        );
+        assert!(props.cmds.contains(&ViewportCommand::Title("Mini".into())));
+        assert!(
+            props
+                .cmds
+                .contains(&ViewportCommand::WindowLevel(WindowLevel::Normal))
+        );
+        assert_eq!(win.opacity, Some(0.5));
 
         // moveTop() on a non-topmost window raises z-order via AlwaysOnTop -> Normal
-        // without stealing focus.
+        // without stealing focus on non-Windows.
         spec.retopped += 1;
-        let (_, raise_cmds) = sync_window_commands(&mut win, &spec, false);
+        let raise = sync_window_commands(&mut win, &spec, false, false);
         assert_eq!(
-            raise_cmds,
+            raise.cmds,
             vec![
                 ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop),
                 ViewportCommand::WindowLevel(WindowLevel::Normal),
             ]
         );
+    }
+
+    #[test]
+    fn taskbar_watch_predicate_matches_elevated_levels_and_tray_overlap() {
+        let mut spec = WindowSpec {
+            always_on_top: true,
+            visible: true,
+            ..WindowSpec::default()
+        };
+        assert!(!should_watch_taskbar(&spec, false));
+        assert!(should_watch_taskbar(&spec, true));
+        for level in ["screen-saver", "pop-up-menu", "status", "main-menu"] {
+            spec.always_on_top_level = Some(level.into());
+            assert!(should_watch_taskbar(&spec, false), "{level}");
+        }
+        spec.always_on_top_level = Some("floating".into());
+        assert!(!should_watch_taskbar(&spec, false));
+        spec.always_on_top_level = Some("screen-saver".into());
+        spec.visible = false;
+        assert!(!should_watch_taskbar(&spec, true));
+        spec.visible = true;
+        spec.always_on_top = false;
+        assert!(!should_watch_taskbar(&spec, true));
     }
 }

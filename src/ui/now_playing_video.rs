@@ -49,8 +49,12 @@ pub(crate) struct Layout2 {
     pub column: Option<Rect>,
 }
 
+/// Beside a tab, a video narrower than this is collapsed so the tab gets full width.
+const NO_VIDEO_BELOW: f32 = 160.0;
+
 /// Alone the picture fills the area; with a tab it takes the left half,
-/// where the cover sits for a song, and the tab the right.
+/// where the cover sits for a song, and the tab the right. When the view is
+/// too narrow for both, the video collapses so the tab keeps readable width.
 pub(crate) fn place(area: Rect, top: f32, tab: bool) -> Layout2 {
     let below = Rect::from_min_max(pos2(area.left(), top), area.max);
     if !tab {
@@ -63,11 +67,25 @@ pub(crate) fn place(area: Rect, top: f32, tab: bool) -> Layout2 {
     let content_left = area.left() + width * 0.508;
     let gap = width * 0.0455;
     let margin = width * 0.06;
+    let pic_left = area.left() + margin;
+    let pic_right = content_left - gap;
+    if pic_right - pic_left < NO_VIDEO_BELOW {
+        let inset = (width * 0.08).clamp(24.0, 58.0);
+        let col_left = area.left() + inset;
+        let col_right = (area.right() - inset).min(col_left + 900.0).max(col_left);
+        return Layout2 {
+            picture: Rect::from_min_size(pos2(area.left(), top + HEADER_HEIGHT), egui::Vec2::ZERO),
+            column: Some(Rect::from_min_max(
+                pos2(col_left, top + HEADER_HEIGHT + 44.0),
+                pos2(col_right, area.bottom()),
+            )),
+        };
+    }
     let content_right = (area.right() - width * 0.1215).min(content_left + 900.0);
     Layout2 {
         picture: Rect::from_min_max(
-            pos2(area.left() + margin, top + HEADER_HEIGHT),
-            pos2(content_left - gap, area.bottom() - 24.0),
+            pos2(pic_left, top + HEADER_HEIGHT),
+            pos2(pic_right, area.bottom() - 24.0),
         ),
         column: Some(Rect::from_min_max(
             pos2(content_left, top + HEADER_HEIGHT + 44.0),
@@ -111,7 +129,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let area = Rect::from_min_max(rect.min, pos2(right, rect.bottom()));
     let tab = tab(app);
     let layout = place(area, rect.top() + chrome, tab.is_some());
-    picture(app, ui, &now, layout.picture);
+    if layout.picture.is_positive() {
+        picture(app, ui, &now, layout.picture);
+    }
     header(app, ui, rect, chrome, tab);
     let Some(column) = layout.column else {
         return;
@@ -549,16 +569,44 @@ fn pip_controls(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying, rect: Rect) 
         pos2(rect.right() - 12.0, rect.bottom() - 18.0),
     );
     let position = app.lyrics_position_ms(now);
-    let fraction = if now.duration_ms > 0 {
-        (position as f32 / now.duration_ms as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
     let response = ui.interact(
         bar.expand(4.0),
         egui::Id::new("pip-seek"),
         Sense::click_and_drag(),
     );
+    let pointer = response
+        .interact_pointer_pos()
+        .map(|pos| ((pos.x - bar.left()) / bar.width()).clamp(0.0, 1.0));
+    let mut fraction = if now.duration_ms > 0 {
+        (position as f32 / now.duration_ms as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if let Some(value) = app.seek_preview {
+        fraction = value;
+    }
+    if (response.dragged() || response.is_pointer_button_down_on())
+        && let Some(value) = pointer
+    {
+        app.seek_preview = Some(value);
+        fraction = value;
+    }
+    if (response.clicked() || response.drag_stopped())
+        && let Some(value) = pointer.or(app.seek_preview)
+    {
+        app.seek_preview = None;
+        if now.duration_ms > 0 {
+            app.actions
+                .push(Action::Seek((value * now.duration_ms as f32) as u32));
+        }
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::slider(
+            ui.is_enabled(),
+            f64::from(fraction) * 100.0,
+            gettext(locale, "Playback position (%)"),
+        )
+    });
     let line = Rect::from_center_size(bar.center(), vec2(bar.width(), 3.0));
     ui.painter()
         .rect_filled(line, CornerRadius::same(2), Color32::from_white_alpha(70));
@@ -570,17 +618,14 @@ fn pip_controls(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying, rect: Rect) 
         CornerRadius::same(2),
         Color32::WHITE,
     );
-    if (response.clicked() || response.drag_stopped())
-        && let Some(pointer) = response.interact_pointer_pos()
-        && now.duration_ms > 0
-    {
-        let at = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
-        app.actions
-            .push(Action::Seek((at * now.duration_ms as f32) as u32));
-    }
+    let shown_position = if app.seek_preview.is_some() && now.duration_ms > 0 {
+        (fraction * now.duration_ms as f32).round() as u32
+    } else {
+        position
+    };
     let times = format!(
         "{} / {}",
-        crate::util::format_duration_ms(position),
+        crate::util::format_duration_ms(shown_position),
         crate::util::format_duration_ms(now.duration_ms)
     );
     ui.painter().text(
@@ -613,5 +658,139 @@ mod tests {
         assert!(column.right() <= 2000.0);
         // The picture's half is wide enough for a 16:9 picture.
         assert!(with_tab.picture.width() > with_tab.picture.height() * 0.5);
+    }
+
+    #[test]
+    fn narrow_view_with_tab_collapses_video_so_tab_keeps_full_width() {
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 700.0));
+        let layout = place(narrow, 28.0, true);
+        assert!(!layout.picture.is_positive(), "video pane should collapse");
+        let column = layout.column.expect("tab column present");
+        assert!(
+            column.width() >= 280.0,
+            "collapsed layout should give tab readable width, got {}",
+            column.width()
+        );
+    }
+
+    #[test]
+    fn pip_seekbar_tracks_drag_preview_and_commits_on_release() {
+        let root = crate::paths::unique_test_dir("pip-seekbar");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        let now = NowPlaying {
+            local: true,
+            device_name: None,
+            device_kind: None,
+            uri: "tidal:video:441699021".into(),
+            id: Some("441699021".into()),
+            title: "Clip".into(),
+            artists: Vec::new(),
+            subtitle: String::new(),
+            album_name: String::new(),
+            album_id: None,
+            art_url: None,
+            art_small: None,
+            duration_ms: 200_000,
+            position_ms: 20_000,
+            playing: false,
+            loading: false,
+            shuffle: false,
+            repeat: crate::tidal_engine::RepeatMode::Off,
+            volume_percent: 100,
+            can_control: true,
+            can_set_volume: true,
+            resuming: false,
+        };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 225.0));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        // Bar runs x: 12..388, y: 199..207; midpoint x = 200 -> fraction 0.5 (100_000 ms).
+        let mid = pos2(200.0, 203.0);
+        // Warm-up frame registers the seekbar widget rect for hit-testing.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![egui::Event::PointerMoved(mid)],
+                ..Default::default()
+            },
+            |ui| {
+                pip_controls(&mut app, ui, &now, rect);
+            },
+        );
+        out.textures_delta.clear();
+        let press = egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(mid),
+                egui::Event::PointerButton {
+                    pos: mid,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press, |ui| {
+            pip_controls(&mut app, ui, &now, rect);
+        });
+        out.textures_delta.clear();
+        assert!(
+            app.seek_preview.is_some_and(|v| (v - 0.5).abs() < 0.02),
+            "expected drag preview near 0.5, got {:?}",
+            app.seek_preview
+        );
+        assert!(
+            out.shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Text(t) => t.galley.text() == "1:40 / 3:20",
+                _ => false,
+            }),
+            "expected live preview timestamp 1:40 / 3:20 while dragging"
+        );
+        assert!(
+            !app.actions.iter().any(|a| matches!(a, Action::Seek(_))),
+            "seek should not fire while still dragging"
+        );
+        // Release commits Action::Seek near 100_000 ms and clears seek_preview.
+        let release = egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(mid),
+                egui::Event::PointerButton {
+                    pos: mid,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(release, |ui| {
+            pip_controls(&mut app, ui, &now, rect);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.seek_preview, None);
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, Action::Seek(ms) if (*ms as i64 - 100_000).abs() < 4_000)),
+            "expected Seek near 100_000 ms on release, got {:?}",
+            app.actions
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

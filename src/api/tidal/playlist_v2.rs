@@ -157,6 +157,56 @@ impl TidalClient {
         self.get(Call::new(Method::GET, self.v1(&format!("videos/{id}"))))
             .await
     }
+
+    /// Removes playlist entries at `indices` through the openapi v2
+    /// relationship (`DELETE /playlists/{id}/relationships/items`), using the
+    /// `itemId`s returned by a v2 read.
+    pub(super) async fn remove_playlist_indices_via_v2(
+        &self,
+        id: &str,
+        indices: &[u32],
+    ) -> Result<()> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let entries = self.read_playlist_v2(id).await?;
+        let mut targets: Vec<Value> = Vec::new();
+        for &index in indices {
+            let Some(entry) = entries.get(index as usize) else {
+                continue;
+            };
+            let Some(item_id) = entry["itemId"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(resource_id) = text_id(&entry["item"]["id"]) else {
+                continue;
+            };
+            let kind = match entry["type"].as_str() {
+                Some("video") => "videos",
+                _ => "tracks",
+            };
+            targets.push(json!({
+                "id": resource_id,
+                "type": kind,
+                "meta": { "itemId": item_id },
+            }));
+        }
+        if targets.is_empty() {
+            return Err(ApiError::Decode(
+                "TIDAL gave no item ids to remove from the playlist".into(),
+            ));
+        }
+        let url = format!("{}/playlists/{id}/relationships/items", self.openapi_base);
+        for chunk in targets.chunks(super::REMOVE_CHUNK) {
+            let body = json!({ "data": chunk });
+            self.send(Call::new(Method::DELETE, url.clone()).json_api(&body))
+                .await?;
+        }
+        let mut state = V2Playlists::lock(self);
+        state.broken.insert(id.to_string(), Instant::now());
+        state.entries.remove(id);
+        Ok(())
+    }
 }
 
 /// `{ limit, offset, totalNumberOfItems, items }` for the slice asked for.
@@ -208,6 +258,7 @@ pub(crate) fn entries_of(document: &Value) -> Vec<Value> {
                 "explicit": attribute("explicit"),
             });
             let created = link["meta"]["addedAt"].clone();
+            let item_id = link["meta"]["itemId"].clone();
             let entry_type = match kind {
                 "tracks" => {
                     if let Some(resource) = resource {
@@ -244,7 +295,7 @@ pub(crate) fn entries_of(document: &Value) -> Vec<Value> {
                 }
                 _ => return None,
             };
-            Some(json!({ "item": item, "type": entry_type, "created": created }))
+            Some(json!({ "item": item, "type": entry_type, "created": created, "itemId": item_id }))
         })
         .collect()
 }

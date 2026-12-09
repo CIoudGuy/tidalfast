@@ -2,7 +2,9 @@
 //! thumbnails. A card plays its video, and the ones after it, like songs;
 //! its menu queues it or opens it on TIDAL's website.
 
-use egui::{Align2, Color32, CornerRadius, Rect, Sense, Ui, pos2, vec2};
+use egui::{
+    Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2,
+};
 
 use crate::api::models::{Video, pick_image};
 use crate::app::App;
@@ -10,6 +12,7 @@ use crate::i18n::gettext;
 use crate::model::{Action, Page, PlayingFrom};
 use crate::theme::{self, Icon};
 
+use super::page_options;
 use super::widgets;
 
 /// The narrowest a video card gets before the grid drops a column.
@@ -38,21 +41,61 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     ui.add_space(super::collection::HERO_TOP);
     let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-    ui.painter().text(
-        heading.left_center(),
-        Align2::LEFT_CENTER,
-        gettext(locale, "Videos").as_ref(),
-        theme::bold(27.0),
-        palette.text,
+    let title = gettext(locale, "Videos");
+    let title_galley =
+        ui.painter()
+            .layout_no_wrap(title.to_string(), theme::bold(27.0), palette.text);
+    let title_rect = Align2::LEFT_CENTER.anchor_size(heading.left_center(), title_galley.size());
+    ui.painter()
+        .galley(title_rect.min, title_galley, palette.text);
+    page_options::options_button(app, ui, &Page::Videos, heading, title_rect);
+    let sort = page_options::selected_videos(app);
+    ui.add_space(32.0);
+    let filter_id = egui::Id::new(("collection-grid-filter", Page::Videos.encode()));
+    let mut filter = ui
+        .data(|data| data.get_temp::<String>(filter_id))
+        .unwrap_or_default();
+    super::collection::filter_field(
+        app,
+        ui,
+        &Page::Videos.encode(),
+        &mut filter,
+        &gettext(locale, "Filter videos"),
     );
-    ui.add_space(24.0);
-
-    let videos = app.library.videos.items.clone();
+    ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+    ui.add_space(36.0);
+    let needle = filter.trim().to_lowercase();
+    let order_id = egui::Id::new(("collection-order", Page::Videos.encode()));
+    let list = &app.library.videos.items;
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (
+            sort,
+            &needle,
+            list.len(),
+            list.first().map(|v| v.id.as_str()),
+            list.last().map(|v| v.id.as_str()),
+        )
+            .hash(&mut hasher);
+        hasher.finish()
+    };
+    let visible = page_options::cached(ui, order_id, key, || {
+        page_options::video_view(list, &needle, sort).into()
+    });
+    let videos: Vec<Video> = visible
+        .iter()
+        .map(|&index| app.library.videos.items[index].clone())
+        .collect();
     let from = PlayingFrom {
-        name: gettext(locale, "Videos").into_owned(),
+        name: title.into_owned(),
         page: Some(Page::Videos),
     };
-    grid(app, ui, &videos, Some(&from));
+    if !needle.is_empty() && videos.is_empty() && !app.library.videos.items.is_empty() {
+        theme::subtle(ui, &palette, &gettext(locale, "No matching videos"));
+    } else {
+        grid(app, ui, &videos, Some(&from));
+    }
     let list = &app.library.videos;
     let (loading, error, can_load, empty) = (
         list.loading,
@@ -60,6 +103,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         list.can_load_more(),
         list.items.is_empty() && list.loaded_once,
     );
+    if page_options::needs_whole_list(sort) && can_load && !loading {
+        app.actions.push(Action::LoadMore(Page::Videos));
+    }
     super::library::footer(
         app,
         ui,
@@ -89,11 +135,16 @@ fn empty(app: &mut App, ui: &mut Ui) {
         locale,
         "You haven't added any videos yet. Tap the heart icon on any video to add it to your collection.",
     );
+    let subtitle_ink = if palette.dark {
+        palette.text.gamma_multiply(0.55)
+    } else {
+        palette.secondary
+    };
     let galley = crate::bidi::layout(
         ui.painter(),
         &text,
         theme::regular(14.0),
-        palette.text.gamma_multiply(0.55),
+        subtitle_ink,
         (width - 32.0).max(120.0),
         2,
         Some(crate::bidi::ELLIPSIS),
@@ -104,7 +155,7 @@ fn empty(app: &mut App, ui: &mut Ui) {
     );
     ui.allocate_rect(line, Sense::hover());
     ui.painter()
-        .galley(crate::bidi::galley_pos(line, &galley), galley, palette.text);
+        .galley(crate::bidi::galley_pos(line, &galley), galley, subtitle_ink);
     let label = gettext(locale, "View TIDAL's top videos");
     let label_galley =
         ui.painter()
@@ -114,11 +165,13 @@ fn empty(app: &mut App, ui: &mut Ui) {
         vec2(label_galley.size().x + 48.0, 48.0),
     );
     let response = ui.interact(button, ui.id().with("top-videos"), Sense::click());
-    ui.painter().rect_filled(
-        button,
-        CornerRadius::same(12),
-        Color32::from_white_alpha(if response.hovered() { 51 } else { 33 }),
-    );
+    let cta_fill = if palette.dark {
+        Color32::from_white_alpha(if response.hovered() { 51 } else { 33 })
+    } else {
+        Color32::from_black_alpha(if response.hovered() { 28 } else { 16 })
+    };
+    ui.painter()
+        .rect_filled(button, CornerRadius::same(12), cta_fill);
     ui.painter().galley(
         pos2(
             button.center().x - label_galley.size().x / 2.0,
@@ -207,6 +260,10 @@ fn card(
     (width, thumb_height, art): (f32, f32, u32),
 ) {
     let palette = app.palette;
+    let locale = app.locale;
+    let uri = video.uri();
+    let more_id = widgets::menu_id(ui, "video-card-more", &video.id);
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), more_id);
     let (rect, response) = ui.allocate_exact_size(
         vec2(width, thumb_height + TEXT_HEIGHT),
         Sense::click_and_drag(),
@@ -219,6 +276,10 @@ fn card(
         )
     });
     let thumb = Rect::from_min_size(rect.min, vec2(width, thumb_height));
+    let mut heart_clicked = false;
+    let mut more_clicked = false;
+    let mut more_response = None;
+    let mut artist_clicked = false;
     if !ui.is_rect_visible(rect) {
         super::plugin_dom::unseen_card(rect, thumb, false, &video.name, &video.artist);
     }
@@ -250,21 +311,78 @@ fn card(
             Icon::CirclePlay,
             Some(app.backend.art()),
         );
+        let card_hovered = response.hovered() || ui.rect_contains_pointer(rect) || menu_open;
         let hover = crate::motion::progress(
             ui.ctx(),
             response.id.with("hover"),
-            response.hovered(),
+            card_hovered,
             crate::motion::tidal::HOVER,
         );
-        if hover > 0.0 {
+        if hover > 0.0 || menu_open {
+            let alpha = if menu_open { hover.max(1.0) } else { hover };
             ui.painter().rect_filled(
                 thumb,
                 CornerRadius::same(6),
-                Color32::from_black_alpha(90).gamma_multiply(hover),
+                Color32::from_black_alpha(90).gamma_multiply(alpha),
             );
             Icon::CirclePlay
-                .image(Color32::WHITE.gamma_multiply(hover), 40.0)
+                .image(Color32::WHITE.gamma_multiply(alpha), 40.0)
                 .paint_at(ui, play_rect(thumb));
+            let side = 28.0;
+            let inset = 8.0;
+            let gap = 4.0;
+            let more_rect = Rect::from_min_size(
+                pos2(thumb.right() - inset - side, thumb.top() + inset),
+                Vec2::splat(side),
+            );
+            let heart_rect = Rect::from_min_size(
+                pos2(more_rect.left() - gap - side, thumb.top() + inset),
+                Vec2::splat(side),
+            );
+            let is_saved = app.is_saved(&uri) == Some(true);
+            let (heart_icon, heart_color, heart_tip) = if is_saved {
+                (
+                    Icon::HeartFilled,
+                    Color32::from_rgb(0x33, 0xff, 0xee),
+                    gettext(locale, "Remove from My Collection"),
+                )
+            } else {
+                (
+                    Icon::Heart,
+                    Color32::WHITE,
+                    gettext(locale, "Add to My Collection"),
+                )
+            };
+            let (clicked, _) = overlay_button(
+                ui,
+                &response,
+                heart_rect,
+                response.id.with("heart"),
+                heart_icon,
+                side,
+                heart_color,
+                heart_tip.as_ref(),
+                false,
+                alpha,
+            );
+            heart_clicked = clicked;
+            let (clicked, resp) = overlay_button(
+                ui,
+                &response,
+                more_rect,
+                response.id.with("more"),
+                Icon::Ellipsis,
+                side,
+                Color32::WHITE,
+                gettext(locale, "More").as_ref(),
+                menu_open,
+                alpha,
+            );
+            if clicked {
+                egui::Popup::toggle_id(ui.ctx(), more_id);
+            }
+            more_clicked = clicked;
+            more_response = Some(resp);
         }
         if video.duration > 0 {
             let galley = ui.painter().layout_no_wrap(
@@ -287,18 +405,54 @@ fn card(
                 Color32::WHITE,
             );
         }
+        let t_rect = title_rect(rect, thumb);
+        let max_title_width = if video.explicit {
+            (width - 22.0).max(20.0)
+        } else {
+            width
+        };
         let title = widgets::ellipsized(
             ui,
             &video.name,
             theme::semibold(14.0),
             palette.text,
-            width,
+            max_title_width,
             1,
         );
-        ui.painter()
-            .galley(title_rect(rect, thumb).min, title, palette.text);
-        if !video.artist.is_empty() {
-            let secondary = Color32::from_rgb(0xaf, 0xaf, 0xb6);
+        if video.explicit {
+            let mut title_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(t_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            title_ui.set_clip_rect(t_rect.intersect(ui.clip_rect()));
+            title_ui.spacing_mut().item_spacing.x = 6.0;
+            title_ui.add(egui::Label::new(title).selectable(false));
+            widgets::explicit_badge(&mut title_ui, &palette);
+        } else {
+            ui.painter().galley(t_rect.min, title, palette.text);
+        }
+        let secondary = if palette.dark {
+            Color32::from_rgb(0xaf, 0xaf, 0xb6)
+        } else {
+            palette.secondary
+        };
+        let a_rect = artist_rect(rect, thumb);
+        if !video.artists.is_empty() {
+            let mut artist_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(a_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            artist_ui.set_clip_rect(a_rect.intersect(ui.clip_rect()));
+            artist_clicked = widgets::artist_links_clipped(
+                &mut artist_ui,
+                app,
+                &video.artists,
+                theme::semibold(14.0),
+                secondary,
+            );
+        } else if !video.artist.is_empty() {
             let artist = widgets::ellipsized(
                 ui,
                 &video.artist,
@@ -307,13 +461,15 @@ fn card(
                 width,
                 1,
             );
-            ui.painter()
-                .galley(artist_rect(rect, thumb).min, artist, secondary);
+            ui.painter().galley(a_rect.min, artist, secondary);
         }
     }
     theme::focus_ring(ui, &response);
     crate::autoscroll::row(ui, &response);
-    if response.clicked() {
+    if heart_clicked {
+        app.actions.push(Action::ToggleSaved(uri));
+    }
+    if response.clicked() && !heart_clicked && !more_clicked && !artist_clicked {
         play_from(app, video, list, from);
     }
     // Dragged like a song: onto the queue, or into a playlist.
@@ -330,9 +486,69 @@ fn card(
             },
         );
     }
+    if let Some(more) = &more_response {
+        widgets::menu_popup(more)
+            .id(more_id)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| menu(ui, app, video, list));
+    }
     egui::Popup::context_menu(&response)
         .frame(widgets::menu_frame(&palette))
         .show(|ui| menu(ui, app, video, list));
+}
+
+#[expect(clippy::too_many_arguments)]
+fn overlay_button(
+    ui: &mut Ui,
+    parent: &egui::Response,
+    rect: Rect,
+    button_id: egui::Id,
+    icon: Icon,
+    side: f32,
+    icon_color: Color32,
+    tooltip: &str,
+    active: bool,
+    opacity: f32,
+) -> (bool, egui::Response) {
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    child.multiply_opacity(opacity);
+    let (slot, _) = child.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    let response = child.interact(slot, button_id, Sense::focusable_noninteractive());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, child.is_enabled(), tooltip)
+    });
+    let over = child.rect_contains_pointer(slot);
+    let clicked = parent.clicked()
+        && parent
+            .interact_pointer_pos()
+            .is_some_and(|pos| slot.contains(pos));
+    let keyed = response.has_focus()
+        && child.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    if child.is_rect_visible(slot) {
+        let fill = if over || active {
+            Color32::from_black_alpha(190)
+        } else {
+            Color32::from_black_alpha(140)
+        };
+        child
+            .painter()
+            .circle_filled(slot.center(), side / 2.0, fill);
+        let icon_size = (side * 0.5).round();
+        let icon_rect = Rect::from_center_size(slot.center(), Vec2::splat(icon_size));
+        icon.image(icon_color, icon_size)
+            .paint_at(&child, icon_rect);
+    }
+    theme::focus_ring(&child, &response);
+    if over && !tooltip.is_empty() {
+        response.clone().on_hover_text(tooltip);
+    }
+    (clicked || keyed, response)
 }
 
 /// Where a card's play button goes (the one drawn under the pointer).
@@ -466,5 +682,171 @@ mod tests {
     #[test]
     fn the_videos_page_round_trips_through_its_saved_form() {
         assert_eq!(Page::decode(&Page::Videos.encode()), Some(Page::Videos));
+    }
+
+    #[test]
+    fn light_mode_empty_state_uses_dark_alpha_cta_and_secondary_ink() {
+        let root = crate::paths::unique_test_dir("videos-empty-light");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.palette = theme::Palette::light();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| empty(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        let cta = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if (r.rect.height() - 48.0).abs() < 0.5 => Some(r.fill),
+                _ => None,
+            })
+            .expect("empty state CTA button fill");
+        assert_eq!(cta, Color32::from_black_alpha(16));
+        let sub_color = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("haven't added") => Some(
+                    t.galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.color)
+                        .unwrap_or(t.fallback_color),
+                ),
+                _ => None,
+            })
+            .expect("empty state subtitle");
+        assert_eq!(sub_color, theme::Palette::light().secondary);
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_card_hover_heart_does_not_bleed_play_and_artist_opens_artist_page() {
+        let root = crate::paths::unique_test_dir("videos-card-actions");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.palette = theme::Palette::light();
+        let video = Video {
+            id: "441699021".into(),
+            name: "Around the World".into(),
+            artist: "Daft Punk".into(),
+            artists: vec![crate::api::models::ArtistRef {
+                id: Some("1".into()),
+                name: "Daft Punk".into(),
+                uri: Some("tidal:artist:1".into()),
+                picture: None,
+            }],
+            duration: 240,
+            explicit: true,
+            ..Default::default()
+        };
+        let list = vec![video.clone()];
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let width = 300.0;
+        let thumb_height = 169.0;
+        // Heart sits left of More at top-right of the thumbnail: x in [228, 256], y in [8, 36].
+        let heart_center = pos2(width - 8.0 - 28.0 - 4.0 - 14.0, 8.0 + 14.0);
+        // Hover first so the overlay buttons appear.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                events: vec![egui::Event::PointerMoved(heart_center)],
+                ..Default::default()
+            },
+            |ui| {
+                card(
+                    &mut app,
+                    ui,
+                    &video,
+                    &list,
+                    None,
+                    (width, thumb_height, 320),
+                )
+            },
+        );
+        out.textures_delta.clear();
+        // Click the heart button.
+        app.actions.clear();
+        let click_heart = |pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(heart_center),
+                egui::Event::PointerButton {
+                    pos: heart_center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                    events: click_heart(pressed),
+                    ..Default::default()
+                },
+                |ui| {
+                    card(
+                        &mut app,
+                        ui,
+                        &video,
+                        &list,
+                        None,
+                        (width, thumb_height, 320),
+                    )
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, Action::ToggleSaved(u) if u == "tidal:video:441699021")),
+            "clicking heart should toggle saved, got {:?}",
+            app.actions
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, Action::PlayUris { .. })),
+            "clicking heart must not bleed play action, got {:?}",
+            app.actions
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

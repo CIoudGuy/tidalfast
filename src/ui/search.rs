@@ -487,8 +487,8 @@ struct ResultRow<'a> {
 enum RowAction {
     Open(Page),
     Play(Vec<String>, u32),
-    /// A video, on TIDAL's web player.
-    Url(String),
+    /// A music video played natively.
+    PlayVideo(Box<crate::api::models::Video>),
 }
 
 enum RowMenu<'a> {
@@ -496,7 +496,7 @@ enum RowMenu<'a> {
     Artist(&'a crate::api::models::Artist),
     Playlist(&'a crate::api::models::Playlist),
     Track(&'a crate::api::models::Track),
-    None,
+    Video(&'a crate::api::models::Video),
 }
 
 /// TIDAL's "Top results": one list mixing the best match with tracks,
@@ -576,6 +576,9 @@ fn all(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
                 playlist.uri.clone(),
                 ResultRowOwned::Playlist(Box::new(playlist.clone())),
             ));
+        }
+        Some(TopHit::Video(video)) => {
+            rows.push((video.uri(), ResultRowOwned::Video(Box::new(video.clone()))));
         }
         _ => {
             if let Some(artist) = artists.first() {
@@ -726,16 +729,28 @@ fn all(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
                 image: pick_image(&video.images, art).map(str::to_string),
                 round: false,
                 title: &video.name,
-                explicit: false,
+                explicit: video.explicit,
                 ai: false,
                 blocked: false,
                 upload: false,
                 kind: Some(video_kind.clone()),
-                names: vec![(video.artist.clone(), None)],
+                names: if video.artists.is_empty() {
+                    if !video.artist.is_empty() {
+                        vec![(video.artist.clone(), None)]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    video
+                        .artists
+                        .iter()
+                        .map(|artist| (artist.name.clone(), artist.id.clone().map(Page::Artist)))
+                        .collect()
+                },
                 meta: (video.duration > 0)
                     .then(|| crate::util::format_duration_ms(video.duration.saturating_mul(1000))),
-                action: RowAction::Url(super::videos::web_url(&video.id)),
-                menu: RowMenu::None,
+                action: RowAction::PlayVideo(Box::new((**video).clone())),
+                menu: RowMenu::Video(video),
             },
         };
         result_row(app, ui, index, spec);
@@ -975,7 +990,14 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
             RowAction::Open(page) => app.actions.push(Action::Open(page)),
             RowAction::Play(..) if row.blocked => {}
             RowAction::Play(uris, index) => app.actions.push(Action::PlayUris { uris, index }),
-            RowAction::Url(url) => app.actions.push(Action::OpenUrl(url)),
+            RowAction::PlayVideo(video) => {
+                let uri = video.uri();
+                app.actions.push(Action::CacheVideos(vec![*video]));
+                app.actions.push(Action::PlayUris {
+                    uris: vec![uri],
+                    index: 0,
+                });
+            }
         }
     }
     egui::Popup::context_menu(&response)
@@ -990,7 +1012,9 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
             RowMenu::Track(track) => {
                 widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
             }
-            RowMenu::None => ui.close(),
+            RowMenu::Video(video) => {
+                super::videos::menu(ui, app, video, std::slice::from_ref(video));
+            }
         });
     theme::focus_ring(ui, &response);
 }
@@ -1588,6 +1612,7 @@ fn recent_of_hit(app: &App, hit: &TopHit) -> crate::recent_searches::RecentSearc
 /// The hover fill shared by the dropdown's rows.
 fn dropdown_hover(
     ui: &egui::Ui,
+    palette: &theme::Palette,
     rect: Rect,
     response: &egui::Response,
     state: RowState,
@@ -1597,7 +1622,7 @@ fn dropdown_hover(
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(8),
-            if ui.visuals().dark_mode {
+            if palette.dark {
                 egui::Color32::from_white_alpha(20)
             } else {
                 egui::Color32::from_black_alpha(14)
@@ -1677,7 +1702,7 @@ fn take_recent(app: &mut App, entry: &crate::recent_searches::RecentSearch) {
     use crate::recent_searches::RecentKind;
     app.actions.push(Action::RememberOpened(entry.clone()));
     app.search.dropdown = false;
-    app.actions.push(match entry.kind {
+    let action = match entry.kind {
         RecentKind::Artist => Action::Open(Page::Artist(entry.id.clone())),
         RecentKind::Album => Action::Open(Page::Album(entry.id.clone())),
         RecentKind::Playlist => Action::Open(Page::Playlist(entry.id.clone())),
@@ -1685,8 +1710,28 @@ fn take_recent(app: &mut App, entry: &crate::recent_searches::RecentSearch) {
             uris: vec![entry.id.clone()],
             index: 0,
         },
-        RecentKind::Video => Action::OpenUrl(super::videos::web_url(&entry.id)),
-    });
+        RecentKind::Video => {
+            let id = entry
+                .id
+                .strip_prefix("tidal:video:")
+                .unwrap_or(&entry.id)
+                .to_string();
+            let video = crate::api::models::Video {
+                id,
+                name: entry.title.clone(),
+                artist: entry.names.clone(),
+                images: entry.images.clone(),
+                ..Default::default()
+            };
+            let uri = video.uri();
+            app.actions.push(Action::CacheVideos(vec![video]));
+            Action::PlayUris {
+                uris: vec![uri],
+                index: 0,
+            }
+        }
+    };
+    app.actions.push(action);
 }
 
 /// An opened item: the 48-point thumbnail (round for an artist), the title
@@ -1704,7 +1749,7 @@ fn recent_item_row(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    dropdown_hover(ui, rect, &response, state, false);
+    dropdown_hover(ui, &palette, rect, &response, state, false);
     let cover = Rect::from_min_size(
         pos2(rect.left() + 12.0, rect.top() + 12.0),
         Vec2::splat(48.0),
@@ -1770,7 +1815,7 @@ fn suggestion_row(
     let palette = app.palette;
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), TEXT_ROW), Sense::click());
-    dropdown_hover(ui, rect, &response, state, false);
+    dropdown_hover(ui, &palette, rect, &response, state, false);
     let circle = pos2(rect.left() + 28.0, rect.center().y);
     ui.painter().circle_filled(
         circle,
@@ -1894,16 +1939,17 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
             pick_image(&video.images, art).map(str::to_string),
             false,
             video.name.clone(),
-            false,
+            video.explicit,
             false,
             Some(gettext(locale, "Video")),
             video.artist.clone(),
-            RowAction::Url(super::videos::web_url(&video.id)),
+            RowAction::PlayVideo(Box::new(video.clone())),
         ),
     };
     let artists: &[crate::api::models::ArtistRef] = match hit {
         TopHit::Album(album) => &album.artists,
         TopHit::Track(track) | TopHit::Upload(track) => &track.artists,
+        TopHit::Video(video) => &video.artists,
         _ => &[],
     };
     let (ai, blocked) = match hit {
@@ -1923,7 +1969,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
             pos2(rect.left() + 76.0, rect.top() + 38.0),
             vec2((rect.right() - 52.0 - rect.left() - 76.0).max(0.0), 20.0),
         ));
-    dropdown_hover(ui, rect, &response, state, over_link);
+    dropdown_hover(ui, &palette, rect, &response, state, over_link);
     let cover = Rect::from_min_size(
         pos2(rect.left() + 12.0, rect.top() + 12.0),
         Vec2::splat(48.0),
@@ -2040,8 +2086,9 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
         TopHit::Playlist(playlist) => {
             widgets::playlist_menu(ui, app, playlist);
         }
-        // A video only opens on TIDAL's website: nothing to offer.
-        TopHit::Video(_) => ui.close(),
+        TopHit::Video(video) => {
+            super::videos::menu(ui, app, video, std::slice::from_ref(video));
+        }
     };
     // Queueing a hit from its menu records it, as playing it does (the
     // dropdown also shows on pages that hold no results to look it up in).
@@ -2080,7 +2127,14 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
             RowAction::Open(page) => app.actions.push(Action::Open(page)),
             RowAction::Play(..) if blocked => {}
             RowAction::Play(uris, index) => app.actions.push(Action::PlayUris { uris, index }),
-            RowAction::Url(url) => app.actions.push(Action::OpenUrl(url)),
+            RowAction::PlayVideo(video) => {
+                let uri = video.uri();
+                app.actions.push(Action::CacheVideos(vec![*video]));
+                app.actions.push(Action::PlayUris {
+                    uris: vec![uri],
+                    index: 0,
+                });
+            }
         }
     }
 }
@@ -2265,7 +2319,7 @@ mod dropdown_tests {
                             names: vec![("ArtistOne".into(), None)],
                             meta: Some("2024".into()),
                             action: RowAction::Open(Page::Album("alb1".into())),
-                            menu: RowMenu::None,
+                            menu: RowMenu::Track(&track),
                         },
                     );
                     row_pos = pos2(100.0, row_top + 40.0);
@@ -2389,6 +2443,148 @@ mod dropdown_tests {
         assert!(
             contrast(hit_sub_col, light.overlay) >= 4.5,
             "hit_row secondary text contrast too low on light overlay: {hit_sub_col:?}"
+        );
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_videos_play_natively_and_dropdown_hover_follows_palette_dark() {
+        let root = crate::paths::unique_test_dir("search-video-native");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+
+        let video = crate::api::models::Video {
+            id: "441699021".into(),
+            name: "Around the World".into(),
+            artist: "Daft Punk".into(),
+            artists: vec![crate::api::models::ArtistRef {
+                id: Some("1".into()),
+                name: "Daft Punk".into(),
+                uri: Some("tidal:artist:1".into()),
+                picture: None,
+            }],
+            duration: 240,
+            explicit: true,
+            ..Default::default()
+        };
+
+        // 1. RecentSearch video activates native playback (CacheVideos + PlayUris), not OpenUrl.
+        let recent = crate::recent_searches::RecentSearch::from_video(&video);
+        app.actions.clear();
+        take_recent(&mut app, &recent);
+        assert!(
+            app.actions.iter().any(
+                |a| matches!(a, Action::CacheVideos(v) if v.len() == 1 && v[0].id == "441699021")
+            ),
+            "expected CacheVideos, got {:?}",
+            app.actions
+        );
+        assert!(
+            app.actions.iter().any(|a| matches!(
+                a,
+                Action::PlayUris { uris, index: 0 } if uris == &["tidal:video:441699021"]
+            )),
+            "expected native PlayUris, got {:?}",
+            app.actions
+        );
+        assert!(
+            !app.actions.iter().any(|a| matches!(a, Action::OpenUrl(_))),
+            "video must not open external URL"
+        );
+
+        // 2. Dropdown TopHit::Video activates native playback when taken.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let hit = TopHit::Video(video.clone());
+        app.actions.clear();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                hit_row(
+                    &mut app,
+                    ui,
+                    0,
+                    &hit,
+                    RowState {
+                        selected: true,
+                        activate: true,
+                    },
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            app.actions.iter().any(|a| matches!(
+                a,
+                Action::PlayUris { uris, index: 0 } if uris == &["tidal:video:441699021"]
+            )),
+            "dropdown video hit must emit PlayUris, got {:?}",
+            app.actions
+        );
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, Action::CacheVideos(v) if v[0].id == "441699021"))
+        );
+        assert!(!app.actions.iter().any(|a| matches!(a, Action::OpenUrl(_))));
+
+        // 3. dropdown_hover branches on palette.dark rather than ui.visuals().dark_mode.
+        ctx.set_visuals(egui::Visuals::dark());
+        app.palette = theme::Palette::light();
+        let suggestion = crate::api::models::SearchSuggestion {
+            query: "daft".into(),
+            highlights: vec![],
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                suggestion_row(
+                    &mut app,
+                    ui,
+                    &suggestion,
+                    RowState {
+                        selected: true,
+                        activate: false,
+                    },
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let mut rects = Vec::new();
+        let mut circles = Vec::new();
+        let mut texts = Vec::new();
+        for s in &out.shapes {
+            collect_shapes(&s.shape, &mut rects, &mut circles, &mut texts);
+        }
+        let hover_rect = rects
+            .iter()
+            .find(|r| (r.rect.height() - TEXT_ROW).abs() < 0.5)
+            .expect("selected dropdown row hover fill");
+        assert_eq!(
+            hover_rect.fill,
+            egui::Color32::from_black_alpha(14),
+            "light palette over dark visuals must use dark-alpha hover wash"
         );
 
         app.backend.shutdown();

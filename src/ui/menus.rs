@@ -539,6 +539,11 @@ pub fn add_to_playlist_menu(ui: &mut Ui, app: &mut App, items: &[PlayableItem]) 
     let all_id = ui.make_persistent_id("add-to-playlist-all");
     let query_id = ui.make_persistent_id("add-to-playlist-query");
     add_to_playlist_content(ui, app, items, all_id, query_id);
+    let target = match items {
+        [item] => util::uri_id(item.uri()).map(|id| ContextTarget::AddTo(id.to_string())),
+        _ => None,
+    };
+    plugin_entries(ui, app, target);
 }
 
 fn add_to_playlist_content(
@@ -802,7 +807,7 @@ fn track_download(ui: &mut Ui, app: &mut App, uri: &str) {
 /// Remix's "treat as a remix", a downloader's "Download N tracks"), then
 /// the elements plugins appended to the menu's DOM (element-hider's divider
 /// and buttons), which TIDAL shows under every context menu.
-fn plugin_entries(ui: &mut Ui, app: &mut App, target: Option<ContextTarget>) {
+pub(crate) fn plugin_entries(ui: &mut Ui, app: &mut App, target: Option<ContextTarget>) {
     luna_entries(ui, app, target);
     menu_dom_end(ui);
 }
@@ -890,7 +895,8 @@ fn luna_entries(ui: &mut Ui, app: &mut App, target: Option<ContextTarget>) {
 fn plugin_entry_tint(color: Option<&str>, palette: &Palette) -> Option<egui::Color32> {
     let [r, g, b] = crate::plugins::store_index::parse_color(color?)?;
     let tint = egui::Color32::from_rgb(r, g, b);
-    super::plugin_dom::readable_text(tint, palette.menu_bg(), palette.menu_bg())
+    let bg = widgets::effective_menu_bg(palette);
+    super::plugin_dom::readable_text(tint, bg, bg)
 }
 
 #[cfg(test)]
@@ -910,6 +916,33 @@ mod plugin_entry_tests {
         assert_eq!(plugin_entry_tint(cyan, &light), None);
         assert_eq!(plugin_entry_tint(Some("not a colour"), &dark), None);
         assert_eq!(plugin_entry_tint(None, &dark), None);
+    }
+
+    #[test]
+    fn plugin_entry_tint_checks_effective_menu_bg() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        let mut o = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            crate::luna::dom_anchors::keys::THEME_MENU.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(245, 245, 247)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        crate::ui::plugin_dom::test_overlay(Some(o));
+        // Dark palette with a light themed menu surface must drop pale cyan tint.
+        assert_eq!(plugin_entry_tint(Some("#31d8ff"), &Palette::dark()), None);
+        assert_eq!(
+            plugin_entry_tint(Some("#1d4ed8"), &Palette::dark()),
+            Some(egui::Color32::from_rgb(0x1d, 0x4e, 0xd8))
+        );
+        crate::ui::plugin_dom::test_overlay(None);
     }
 }
 
@@ -1135,6 +1168,38 @@ pub fn playing_menu(ui: &mut Ui, app: &mut App, item: &PlayableItem, context: Op
     track_menu(ui, app, item, context, None, None, false);
 }
 
+fn video_from_track(app: &App, track: &Track) -> Video {
+    let id = util::uri_id(&track.uri)
+        .map(str::to_string)
+        .or_else(|| track.id.clone())
+        .unwrap_or_default();
+    if let Some(video) = app.library.videos.items.iter().find(|video| video.id == id) {
+        return video.clone();
+    }
+    let images = track
+        .album
+        .as_ref()
+        .map(|album| album.images.clone())
+        .filter(|images| !images.is_empty())
+        .or_else(|| {
+            app.cached_item(&track.uri)
+                .and_then(|cached| cached.album.as_ref())
+                .map(|album| album.images.clone())
+        })
+        .unwrap_or_default();
+    let artist = join_names(track.artists.iter().map(|artist| artist.name.as_str()));
+    Video {
+        id,
+        name: track.name.clone(),
+        artist,
+        artists: track.artists.clone(),
+        duration: track.duration_ms / 1000,
+        explicit: track.explicit,
+        images,
+        ..Default::default()
+    }
+}
+
 fn track_menu(
     ui: &mut Ui,
     app: &mut App,
@@ -1149,6 +1214,7 @@ fn track_menu(
     super::plugin_dom::menu_subject("track");
     fixed_width(ui, MENU_WIDTH);
     let uri = item.uri().to_string();
+    let is_video = crate::tidal_engine::video::is_video_uri(&uri);
     let PlayableItem::Track(track) = item;
     let subtitle = join_names(track.artists.iter().map(|artist| artist.name.as_str()));
     head(
@@ -1157,7 +1223,11 @@ fn track_menu(
         item.image(app.art_px(38.0)),
         item.name(),
         &subtitle,
-        Icon::Music,
+        if is_video {
+            Icon::ListVideo
+        } else {
+            Icon::Music
+        },
         false,
     );
     // A song the explicit or AI setting refuses cannot be queued.
@@ -1214,14 +1284,22 @@ fn track_menu(
             });
         }
     }
-    collection_toggle(ui, app, &uri);
+    let video = is_video.then(|| video_from_track(app, track));
+    if let Some(video) = video.as_ref() {
+        video_collection_toggle(ui, app, video);
+    } else {
+        collection_toggle(ui, app, &uri);
+    }
     save_later_toggle(
         ui,
         app,
         &uri,
-        Some(crate::save_later::Saved::Track(track.clone())),
+        Some(match video {
+            Some(video) => crate::save_later::Saved::Video(video),
+            None => crate::save_later::Saved::Track(track.clone()),
+        }),
     );
-    if menu_item(ui, &palette, None, &gettext(locale, "Go to track radio")) {
+    if !is_video && menu_item(ui, &palette, None, &gettext(locale, "Go to track radio")) {
         app.actions.push(Action::OpenSongRadio {
             uri: uri.clone(),
             track: Box::new(track.clone()),
@@ -1233,7 +1311,8 @@ fn track_menu(
         Some(RowContext::View { context_uri, .. }) => Some(context_uri.as_str()),
         _ => None,
     };
-    if let Some(album) = &track.album
+    if !is_video
+        && let Some(album) = &track.album
         && !album.id.is_empty()
         && context_uri != Some(album.uri.as_str())
         && context_uri != Some(format!("tidal:album:{}", album.id).as_str())
@@ -1244,7 +1323,9 @@ fn track_menu(
     }
     let is_playing = app.now_playing().is_some_and(|playing| playing.uri == uri);
     let numeric_id = App::tidal_numeric_track_id(track).is_some();
-    if (is_playing || numeric_id) && menu_item(ui, &palette, None, &gettext(locale, "Credits")) {
+    if (is_playing || (!is_video && numeric_id))
+        && menu_item(ui, &palette, None, &gettext(locale, "Credits"))
+    {
         if is_playing {
             app.actions
                 .push(Action::SetNowPlayingTab(Some(NowPlayingTab::Credits)));
@@ -1263,7 +1344,9 @@ fn track_menu(
     let opts = ShareOpts::for_uri(&uri, false).named(&track.name, &artist_names, track.duration_ms);
     share_submenu(ui, app, &uri, opts);
     // Tidalfast's own items follow TIDAL's, in this order.
-    track_download(ui, app, &uri);
+    if !is_video {
+        track_download(ui, app, &uri);
+    }
     plugin_entries(ui, app, track_target(&uri));
 }
 
@@ -1309,10 +1392,22 @@ pub(crate) fn picked_menu_at(
         galley,
         words,
     );
-    if menu_item(ui, &palette, None, &gettext(locale, "Play next")) {
+    let queueable: Vec<&PlayableItem> = songs
+        .iter()
+        .filter(|item| widgets::row_allowed(item, app.content_filter()))
+        .collect();
+    if !queueable.is_empty() && menu_item(ui, &palette, None, &gettext(locale, "Play next")) {
         app.actions.push(Action::InsertInQueue {
-            items: songs.to_vec(),
+            items: queueable.iter().copied().cloned().collect(),
             position: 0,
+        });
+    }
+    if !queueable.is_empty() && menu_item(ui, &palette, None, &gettext(locale, "Add to queue")) {
+        app.actions.push(Action::QueueMany {
+            songs: queueable
+                .iter()
+                .map(|item| (item.uri().to_string(), item.name().to_string()))
+                .collect(),
         });
     }
     add_to_playlist(ui, app, songs);
@@ -1347,18 +1442,25 @@ pub(crate) fn picked_menu_at(
             saved: !all_saved,
         });
     }
-    let all_kept = uris
+    let downloadable: Vec<String> = uris
         .iter()
-        .all(|uri| app.downloads.is_kept(uri) || app.downloads.pending.contains_key(uri));
-    if all_kept {
-        if menu_item(ui, &palette, None, &gettext(locale, "Remove download")) {
-            app.actions.push(Action::RemoveOffline(uris.clone()));
+        .filter(|uri| !crate::tidal_engine::video::is_video_uri(uri))
+        .cloned()
+        .collect();
+    if !downloadable.is_empty() {
+        let all_kept = downloadable
+            .iter()
+            .all(|uri| app.downloads.is_kept(uri) || app.downloads.pending.contains_key(uri));
+        if all_kept {
+            if menu_item(ui, &palette, None, &gettext(locale, "Remove download")) {
+                app.actions.push(Action::RemoveOffline(downloadable));
+            }
+        } else if menu_item(ui, &palette, None, &gettext(locale, "Download")) {
+            app.actions.push(Action::DownloadOffline {
+                uris: downloadable,
+                context: None,
+            });
         }
-    } else if menu_item(ui, &palette, None, &gettext(locale, "Download")) {
-        app.actions.push(Action::DownloadOffline {
-            uris: uris.clone(),
-            context: None,
-        });
     }
     let ids: Vec<String> = uris
         .iter()
@@ -1896,5 +1998,276 @@ mod share_tests {
                 .invite_playlist
                 .is_none()
         );
+    }
+
+    fn test_app(name: &str) -> App {
+        let root = crate::paths::unique_test_dir(&format!("menus-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app
+    }
+
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Rect> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| walk(&c.shape, needle))
+    }
+
+    #[test]
+    fn picked_menu_adds_queue_many_and_excludes_videos_from_downloads() {
+        let mut app = test_app("picked");
+        app.settings.allow_explicit = false;
+        let clean = PlayableItem::Track(Track {
+            id: Some("10".into()),
+            uri: "tidal:track:10".into(),
+            name: "Clean Track".into(),
+            ..Default::default()
+        });
+        let explicit = PlayableItem::Track(Track {
+            id: Some("11".into()),
+            uri: "tidal:track:11".into(),
+            name: "Explicit Track".into(),
+            explicit: true,
+            ..Default::default()
+        });
+        let video = PlayableItem::Track(Track {
+            id: Some("99".into()),
+            uri: "tidal:video:99".into(),
+            name: "Music Video".into(),
+            ..Default::default()
+        });
+        let songs = vec![clean, explicit, video.clone()];
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| picked_menu(ui, &mut app, &songs, None),
+        );
+        out.textures_delta.clear();
+        let queue_pos = text_rect(&out.shapes, "Add to queue")
+            .expect("picked menu must render Add to queue")
+            .center();
+        let download_pos = text_rect(&out.shapes, "Download")
+            .expect("mixed selection must render Download")
+            .center();
+
+        // Click "Add to queue" -> QueueMany with only allowed items.
+        app.actions.clear();
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(queue_pos),
+                        egui::Event::PointerButton {
+                            pos: queue_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| picked_menu(ui, &mut app, &songs, None),
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::QueueMany { songs }
+                    if songs.len() == 2
+                        && songs[0].0 == "tidal:track:10"
+                        && songs[1].0 == "tidal:video:99"
+            )),
+            "Add to queue must queue only allowed picked items, got {:?}",
+            app.actions
+        );
+
+        // Click "Download" -> DownloadOffline excludes video URI.
+        app.actions.clear();
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(download_pos),
+                        egui::Event::PointerButton {
+                            pos: download_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| picked_menu(ui, &mut app, &songs, None),
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::DownloadOffline { uris, .. }
+                    if uris == &["tidal:track:10", "tidal:track:11"]
+            )),
+            "Download must exclude video URIs, got {:?}",
+            app.actions
+        );
+
+        // Video-only selection omits Download altogether.
+        let mut only_video_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| picked_menu(ui, &mut app, std::slice::from_ref(&video), None),
+        );
+        only_video_out.textures_delta.clear();
+        assert!(
+            text_rect(&only_video_out.shapes, "Download").is_none(),
+            "video-only picked menu must omit Download"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn track_menu_video_branch_omits_radio_and_download_and_saves_video() {
+        let mut app = test_app("video-track-menu");
+        let video_item = PlayableItem::Track(Track {
+            id: Some("441699021".into()),
+            uri: "tidal:video:441699021".into(),
+            name: "Around the World".into(),
+            artists: vec![ArtistRef {
+                id: Some("1".into()),
+                name: "Daft Punk".into(),
+                ..Default::default()
+            }],
+            duration_ms: 240_000,
+            ..Default::default()
+        });
+        let row_ctx = RowContext::Context {
+            uri: "tidal:playlist:p1".into(),
+            editable_playlist: Some(("p1".into(), None)),
+        };
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| item_menu(ui, &mut app, &video_item, Some(&row_ctx), None),
+        );
+        out.textures_delta.clear();
+        assert!(
+            text_rect(&out.shapes, "Remove from playlist").is_some(),
+            "playlist video menu must keep Remove from playlist"
+        );
+        assert!(
+            text_rect(&out.shapes, "Go to track radio").is_none(),
+            "video menu must omit Go to track radio"
+        );
+        assert!(
+            text_rect(&out.shapes, "Download").is_none(),
+            "video menu must omit audio Download"
+        );
+        assert!(
+            app.saved_pending.contains("tidal:video:441699021"),
+            "unknown video saved state must trigger request_contains"
+        );
+
+        let save_later_pos = text_rect(&out.shapes, "Save for Later")
+            .expect("Save for Later entry")
+            .center();
+        app.actions.clear();
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 700.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(save_later_pos),
+                        egui::Event::PointerButton {
+                            pos: save_later_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| item_menu(ui, &mut app, &video_item, Some(&row_ctx), None),
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::ToggleSaveLater { uri, entry: Some(saved) }
+                    if uri == "tidal:video:441699021"
+                        && matches!(saved.as_ref(), crate::save_later::Saved::Video(v) if v.id == "441699021")
+            )),
+            "Save for Later on video must pass Saved::Video, got {:?}",
+            app.actions
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn add_to_playlist_menu_emits_add_to_luna_context_menu() {
+        let mut app = test_app("add-to-luna");
+        app.settings.plugins.luna_enabled = true;
+        app.plugins.start_luna(app.dirs.config.clone());
+        let item = PlayableItem::Track(Track {
+            id: Some("777".into()),
+            uri: "tidal:track:777".into(),
+            name: "Track".into(),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 500.0))),
+                ..Default::default()
+            },
+            |ui| add_to_playlist_menu(ui, &mut app, std::slice::from_ref(&item)),
+        );
+        out.textures_delta.clear();
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::OpenLunaMenu(ContextTarget::AddTo(id)) if id == "777"
+            )),
+            "standalone Add to playlist menu must open ContextTarget::AddTo, got {:?}",
+            app.actions
+        );
+        app.plugins.stop_luna();
+        app.backend.shutdown();
     }
 }

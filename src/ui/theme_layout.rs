@@ -449,13 +449,13 @@ fn translate_y(style: &Style, vars: &BTreeMap<String, String>, viewport: [f32; 2
     let mut rest = t.as_str();
     while let Some(open) = rest.find('(') {
         let name = rest[..open].trim().rsplit(' ').next().unwrap_or("");
-        let Some(close) = rest[open..].find(')') else {
+        let Some(close) = css::matching_paren(rest, open) else {
             break;
         };
-        let args = &rest[open + 1..open + close];
+        let args = &rest[open + 1..close];
         let y = match name {
             "translatey" => Some(args),
-            "translate" | "translate3d" => args.split(',').nth(1),
+            "translate" | "translate3d" => css::split_top_iter(args, ',').nth(1),
             _ => None,
         };
         if let Some(y) = y.and_then(|y| css::length(y.trim(), EM, f32::NAN, viewport))
@@ -463,7 +463,7 @@ fn translate_y(style: &Style, vars: &BTreeMap<String, String>, viewport: [f32; 2
         {
             total += y;
         }
-        rest = &rest[open + close + 1..];
+        rest = &rest[close + 1..];
     }
     total
 }
@@ -739,9 +739,45 @@ fn split_len(
             .filter(|n| n.is_finite())
             .map(|n| (n / 100.0, 0.0));
     }
-    css::length(v, EM, 0.0, viewport)
-        .filter(|n| n.is_finite())
-        .map(|n| (0.0, n))
+    let at0 = css::length(v, EM, 0.0, viewport).filter(|n| n.is_finite())?;
+    let at100 = css::length(v, EM, 100.0, viewport).filter(|n| n.is_finite())?;
+    Some(((at100 - at0) / 100.0, at0))
+}
+
+fn translate_x_split(
+    transform: &str,
+    vars: &BTreeMap<String, String>,
+    viewport: [f32; 2],
+) -> Option<(f32, f32)> {
+    let lower = transform.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    let mut frac = 0.0;
+    let mut px = 0.0;
+    let mut found = false;
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open]
+            .trim()
+            .rsplit([' ', ')'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Some(close) = css::matching_paren(rest, open) else {
+            break;
+        };
+        let inner = &rest[open + 1..close];
+        let x_arg = match name {
+            "translatex" => Some(inner.trim()),
+            "translate" | "translate3d" => css::split_top_iter(inner, ',').next().map(str::trim),
+            _ => None,
+        };
+        if let Some((f, p)) = x_arg.and_then(|arg| split_len(Some(arg), vars, viewport)) {
+            frac += f;
+            px += p;
+            found = true;
+        }
+        rest = &rest[close + 1..];
+    }
+    found.then_some((frac, px))
 }
 
 /// The tab a negative `margin-top` and a `width` under the window's make of
@@ -770,11 +806,7 @@ fn header_tab(
         .transform
         .as_deref()
         .map(|t| css::resolve_vars(t, vars))
-        .and_then(|t| {
-            let at = t.to_ascii_lowercase().find("translatex(")? + "translatex(".len();
-            let end = t[at..].find(')')? + at;
-            split_len(Some(&t[at..end]), vars, viewport)
-        })
+        .and_then(|t| translate_x_split(&t, vars, viewport))
         .unwrap_or_default();
     let side = |v: Option<&String>| {
         v.and_then(|v| css::length(&css::resolve_vars(v, vars), EM, 0.0, viewport))
@@ -1398,5 +1430,51 @@ mod tests {
         assert_eq!(inset(&[reach[0], reach[1], ("padding", "0 0 0 2vw")]), 28.0);
         assert_eq!(inset(&reach), 0.0, "the plain build");
         assert_eq!(inset(&[("padding", "16px")]), 0.0, "no reach");
+    }
+
+    #[test]
+    fn translate_y_and_header_tab_handle_nested_calc_and_translate_2d() {
+        let vars = BTreeMap::new();
+        let s_calc_y = Style {
+            transform: Some("translateY(calc(10px + 6px))".into()),
+            ..Style::default()
+        };
+        assert!((translate_y(&s_calc_y, &vars, VIEW) - 16.0).abs() < 1e-3);
+
+        let s_2d = Style {
+            transform: Some("translate(calc(5px + 5px), calc(20px - 4px))".into()),
+            ..Style::default()
+        };
+        assert!((translate_y(&s_2d, &vars, VIEW) - 16.0).abs() < 1e-3);
+
+        let tab_2d = header_tab(
+            &Style {
+                margin_top: Some("-40px".into()),
+                width: Some("500px".into()),
+                left: Some("50%".into()),
+                transform: Some("translate(-50%, 0)".into()),
+                ..Style::default()
+            },
+            &vars,
+            VIEW,
+        )
+        .expect("header tab with 2d translate");
+        assert!((tab_2d.shift_fraction - (-0.5)).abs() < 1e-4);
+        assert!(tab_2d.shift.abs() < 1e-4);
+
+        let tab_calc = header_tab(
+            &Style {
+                margin_top: Some("-40px".into()),
+                width: Some("500px".into()),
+                left: Some("50%".into()),
+                transform: Some("translateX(calc(-50% + 12px))".into()),
+                ..Style::default()
+            },
+            &vars,
+            VIEW,
+        )
+        .expect("header tab with calc translateX");
+        assert!((tab_calc.shift_fraction - (-0.5)).abs() < 1e-4);
+        assert!((tab_calc.shift - 12.0).abs() < 1e-3);
     }
 }

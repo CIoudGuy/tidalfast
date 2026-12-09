@@ -96,6 +96,8 @@ pub(crate) struct Wrapped<T> {
     #[serde(rename = "type")]
     pub kind: Option<String>,
     pub created: Option<String>,
+    #[serde(rename = "itemId")]
+    pub item_id: Option<String>,
 }
 
 impl<T> Default for Wrapped<T> {
@@ -104,6 +106,7 @@ impl<T> Default for Wrapped<T> {
             item: None,
             kind: None,
             created: None,
+            item_id: None,
         }
     }
 }
@@ -144,6 +147,8 @@ pub(crate) struct RawAlbum {
     pub cover: Option<String>,
     pub release_date: Option<String>,
     pub number_of_tracks: Option<u32>,
+    #[serde(default)]
+    pub number_of_videos: Option<u32>,
     #[serde(rename = "type")]
     pub kind: Option<String>,
     pub artist: Option<RawArtist>,
@@ -636,11 +641,17 @@ fn album_type(kind: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn album(raw: RawAlbum) -> Album {
+    let total_tracks =
+        (raw.number_of_tracks.is_some() || raw.number_of_videos.is_some()).then(|| {
+            raw.number_of_tracks
+                .unwrap_or(0)
+                .saturating_add(raw.number_of_videos.unwrap_or(0))
+        });
     Album {
         uri: uri("album", &raw.id),
         album_type: album_type(raw.kind.as_deref()),
         album_group: None,
-        total_tracks: raw.number_of_tracks,
+        total_tracks,
         images: album_images(raw.cover.as_deref()),
         artists: album_artist_refs(raw.artist.as_ref(), &raw.artists),
         release_date: raw.release_date,
@@ -731,7 +742,13 @@ pub(crate) fn playlist(raw: RawPlaylist) -> Playlist {
             .or_else(|| editorial.then(|| "TIDAL".to_string())),
         uri: (!editorial).then(|| uri("user", &creator.id)),
     };
-    let count = raw.number_of_tracks.map(|total| TrackCount { total });
+    let count =
+        (raw.number_of_tracks.is_some() || raw.number_of_videos.is_some()).then(|| TrackCount {
+            total: raw
+                .number_of_tracks
+                .unwrap_or(0)
+                .saturating_add(raw.number_of_videos.unwrap_or(0)),
+        });
     Playlist {
         uri: uri("playlist", &raw.uuid),
         description: raw.description.filter(|text| !text.is_empty()),
@@ -827,5 +844,30 @@ mod tests {
             "Song (Live)"
         );
         assert_eq!(titled("Song".into(), Some(" ".into())), "Song");
+    }
+
+    #[test]
+    fn playlist_and_album_totals_include_videos() {
+        let video_only: RawPlaylist = serde_json::from_str(
+            r#"{"uuid":"p-v","title":"Videos","numberOfTracks":0,"numberOfVideos":7}"#,
+        )
+        .unwrap();
+        assert_eq!(playlist(video_only).track_total(), 7);
+
+        let mixed: RawPlaylist = serde_json::from_str(
+            r#"{"uuid":"p-m","title":"Mixed","numberOfTracks":4,"numberOfVideos":3}"#,
+        )
+        .unwrap();
+        assert_eq!(playlist(mixed).track_total(), 7);
+
+        let only_video_field: RawPlaylist =
+            serde_json::from_str(r#"{"uuid":"p-vo","title":"V","numberOfVideos":5}"#).unwrap();
+        assert_eq!(playlist(only_video_field).track_total(), 5);
+
+        let visual_album: RawAlbum = serde_json::from_str(
+            r#"{"id":10,"title":"Deluxe","numberOfTracks":12,"numberOfVideos":2}"#,
+        )
+        .unwrap();
+        assert_eq!(album(visual_album).total_tracks, Some(14));
     }
 }

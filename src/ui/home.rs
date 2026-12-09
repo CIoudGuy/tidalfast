@@ -75,8 +75,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         feed(app, ui);
         if card.is_some() {
+            let previous = ui.ctx().data(|d| d.get_temp::<f32>(height_id));
             let height = ui.min_rect().bottom() - top;
             ui.ctx().data_mut(|d| d.insert_temp(height_id, height));
+            if previous.is_none_or(|prev| (prev - height).abs() > 0.5) {
+                ui.ctx().request_repaint();
+            }
         }
     });
 }
@@ -321,12 +325,17 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                     let hovered = ui.rect_contains_pointer(rect);
                     // TIDAL: `background-color .2s`; the play button fades
                     // like a card's.
+                    let tile_hover = if palette.tidal_dark() {
+                        egui::Color32::from_rgb(0x1c, 0x1c, 0x1c)
+                    } else {
+                        palette.surface_hover
+                    };
                     let fill = crate::motion::color(
                         ui.ctx(),
                         response.id.with("fill"),
                         hovered,
                         palette.nav_hover(),
-                        egui::Color32::from_rgb(0x1c, 0x1c, 0x1c),
+                        tile_hover,
                         crate::motion::tidal::HOVER,
                     );
                     let overlay = widgets::card_overlay(ui, &response, hovered);
@@ -1017,6 +1026,10 @@ fn compact_item<'a>(
             explicit: mark.explicit || track.explicit,
             ..mark
         },
+        ShelfItem::Video(video) => crate::api::models::CardMark {
+            explicit: mark.explicit || video.explicit,
+            ..mark
+        },
         _ => mark,
     };
     let cover = Rect::from_min_size(rect.min, Vec2::splat(COMPACT_COVER));
@@ -1556,5 +1569,95 @@ mod tests {
         assert_eq!(compact_columns(580.0), 2);
         assert_eq!(compact_columns(300.0), 1);
         assert_eq!(compact_columns(10.0), 1);
+    }
+
+    #[test]
+    fn light_mode_quick_access_tile_hover_and_video_explicit_badge() {
+        let root = crate::paths::unique_test_dir("home-light-video");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app.palette = crate::theme::Palette::light();
+        let feed = serde_json::json!({"items": [
+            {"type": "SHORTCUT_LIST", "moduleId": "shortcuts", "title": "", "items": [
+                {"type": "PLAYLIST", "data": {"uuid": "p1", "title": "My Daily Discovery"}}
+            ]}
+        ]});
+        app.home.shelves =
+            Loadable::Loaded(Arc::new(crate::api::tidal::pages::feed_shelves(&feed)));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        crate::motion::apply(&ctx, true);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 300.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(pos2(40.0, 28.0))],
+                ..Default::default()
+            },
+            |ui| {
+                quick_access(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+        let dark_tile = egui::Color32::from_rgb(0x1c, 0x1c, 0x1c);
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == dark_tile)),
+            "Light-mode quick-access tile hover must not paint dark #1c1c1c"
+        );
+        assert!(
+            out.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == app.palette.surface_hover)
+            ),
+            "Light-mode quick-access tile hover must use palette.surface_hover"
+        );
+
+        // Explicit video in compact_item draws the Explicit badge ("E").
+        let video = ShelfItem::Video(crate::api::models::Video {
+            id: "v1".into(),
+            name: "Explicit Video".into(),
+            artist: "Artist".into(),
+            explicit: true,
+            ..Default::default()
+        });
+        let mut video_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                compact_item(
+                    &mut app,
+                    ui,
+                    ("compact-video", 0),
+                    Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 56.0)),
+                    &video,
+                    crate::api::models::CardMark::default(),
+                );
+            },
+        );
+        video_out.textures_delta.clear();
+        let has_e = video_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == "E",
+            _ => false,
+        });
+        assert!(has_e, "explicit video in compact_row must render E badge");
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

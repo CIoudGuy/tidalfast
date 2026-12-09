@@ -240,6 +240,11 @@ const STORE_INDEX: &[(&str, &str, &str)] = &[
         "solomag.lunatic-appearance.mjs",
         "@solomag/lunatic-appearance",
     ),
+    (
+        "Drousis3/Tidaluna-nice-to-have-plugins",
+        "imp.local-files.mjs",
+        "@imp/local-files",
+    ),
 ];
 
 /// The install URL a store entry has (spaces in a file name become dots).
@@ -261,7 +266,7 @@ fn labels_match_their_store_entries_and_nothing_else() {
     got.sort_unstable();
     want.sort_unstable();
     assert_eq!(got, want);
-    assert_eq!(got.len(), 22);
+    assert_eq!(got.len(), 20);
     // Every row targets an entry of the index, in the repository it names.
     for row in COMPAT {
         assert!(
@@ -278,37 +283,35 @@ fn labels_match_their_store_entries_and_nothing_else() {
 #[test]
 fn labels_are_keyed_by_store_and_package_name() {
     let jx =
-        "https://github.com/jxnxsdev/luna-plugins/releases/download/latest/jxnxsdev.miniplayer";
-    let note = compat_note(jx, Some("@jxnxsdev/miniplayer")).unwrap();
-    assert_eq!(note.level, Compat::PartlySupported);
+        "https://github.com/jxnxsdev/luna-plugins/releases/download/latest/jxnxsdev.discord-utils";
+    let note = compat_note(jx, Some("@jxnxsdev/discord-utils")).unwrap();
+    assert_eq!(note.level, Compat::NeedsPermission);
     // Any case in the address, and the dev channel of the same repository.
     assert!(
         compat_note(
             "https://GitHub.com/JXNXSDEV/luna-plugins/releases/download/dev/x",
-            Some("@jxnxsdev/miniplayer")
+            Some("@jxnxsdev/discord-utils")
         )
         .is_some()
     );
     // The same package name from another store, another package from the
     // same store, or no name: nothing.
-    let other = "https://github.com/someone/luna-plugins/releases/download/latest/miniplayer";
-    assert!(compat_note(other, Some("@jxnxsdev/miniplayer")).is_none());
+    let other = "https://github.com/someone/luna-plugins/releases/download/latest/discord-utils";
+    assert!(compat_note(other, Some("@jxnxsdev/discord-utils")).is_none());
     assert!(compat_note(jx, Some("@jxnxsdev/spinny-cover")).is_none());
     assert!(compat_note(jx, None).is_none());
     // A development copy on this computer is never labelled.
     assert!(
         compat_note(
-            "http://127.0.0.1:3000/miniplayer",
-            Some("@jxnxsdev/miniplayer")
+            "http://127.0.0.1:3000/discord-utils",
+            Some("@jxnxsdev/discord-utils")
         )
         .is_none()
     );
-    // Partly supported: miniplayer and lyrics-everywhere (their windows
-    // open and work; the widget can slip under the taskbar and the lyrics
-    // window's settings panel differs a little), Avatar (no email for Gravatar) and
-    // Themer (no Monaco window), true-taste (TIDAL's openapi and Home feed
-    // need the permission, no full run checked). 3d-cover's Base model and its fade and
-    // spinner work, so it carries no label.
+    // Partly supported: Avatar (no email for Gravatar), Themer (no Monaco
+    // window), lunatic-appearance, dj, and optimizer. miniplayer,
+    // lyrics-everywhere, and playlist-indicator are fully supported and
+    // carry no label; true-taste and local-files are NeedsPermission.
     let partly: Vec<&str> = COMPAT
         .iter()
         .filter(|r| r.note.level == Compat::PartlySupported)
@@ -317,42 +320,51 @@ fn labels_are_keyed_by_store_and_package_name() {
     assert_eq!(
         partly,
         [
-            "@jxnxsdev/miniplayer",
-            "@jxnxsdev/lyrics-everywhere",
             "Avatar",
-            "@visiuun/true-taste",
             "Themer",
             "@solomag/lunatic-appearance",
             "@visiuun/dj",
             "@visiuun/optimizer"
         ]
     );
-    // 3d-cover's Base model and its fade and spinner work, and
-    // immersive-bloom works end-to-end (CMAF DASH synthesis, AudioDecoder
-    // Worker, popover canvas edge glow), so neither carries a label.
-    // @jxnxsdev/total-play-time targets ._moreContainer_f6162c8 (removed in
-    // TIDAL 2.46+), matching TIDAL Desktop, so it also carries no label.
-    assert!(
-        compat_note(
-            &store_url("visiuun/tidaluna-plugins", "visiuun.3d-cover.mjs"),
-            Some("@visiuun/3d-cover")
-        )
-        .is_none()
-    );
-    assert!(
-        compat_note(
-            &store_url("visiuun/tidaluna-plugins", "visiuun.immersive-bloom.mjs"),
-            Some("@visiuun/immersive-bloom")
-        )
-        .is_none()
-    );
-    assert!(
-        compat_note(
-            &store_url("jxnxsdev/luna-plugins", "jxnxsdev.total-play-time.mjs"),
-            Some("@jxnxsdev/total-play-time")
-        )
-        .is_none()
-    );
+    // Fully supported plugins carry no label.
+    for (repo, file, name) in [
+        (
+            "visiuun/tidaluna-plugins",
+            "visiuun.3d-cover.mjs",
+            "@visiuun/3d-cover",
+        ),
+        (
+            "visiuun/tidaluna-plugins",
+            "visiuun.immersive-bloom.mjs",
+            "@visiuun/immersive-bloom",
+        ),
+        (
+            "jxnxsdev/luna-plugins",
+            "jxnxsdev.total-play-time.mjs",
+            "@jxnxsdev/total-play-time",
+        ),
+        (
+            "jxnxsdev/luna-plugins",
+            "jxnxsdev.miniplayer.mjs",
+            "@jxnxsdev/miniplayer",
+        ),
+        (
+            "jxnxsdev/luna-plugins",
+            "jxnxsdev.lyrics-everywhere.mjs",
+            "@jxnxsdev/lyrics-everywhere",
+        ),
+        (
+            "squadgazzz/luna-plugins",
+            "squadgazzz.playlist-indicator.mjs",
+            "@squadgazzz/playlist-indicator",
+        ),
+    ] {
+        assert!(
+            compat_note(&store_url(repo, file), Some(name)).is_none(),
+            "{name} should carry no label"
+        );
+    }
 }
 
 /// Every reason is one plain sentence with no dash used as punctuation, and
@@ -444,9 +456,8 @@ const NEW_REASONS: &[&str] = &[
     "@vmohammad/mpv",
     "TidalEQ",
     "@jxnxsdev/audiovisualiser",
-    "@jxnxsdev/miniplayer",
-    "@jxnxsdev/lyrics-everywhere",
     "@visiuun/true-taste",
+    "@imp/local-files",
     "@solomag/lunatic-ui",
     "@solomag/lunatic-appearance",
     "@visiuun/dj",
@@ -466,6 +477,8 @@ fn plugins_behind_a_permission_say_so() {
         "@vmohammad/mpv",
         "DownloadManager",
         "@jxnxsdev/audiovisualiser",
+        "@visiuun/true-taste",
+        "@imp/local-files",
     ] {
         assert_eq!(level(name), Some(Compat::NeedsPermission), "{name}");
     }
@@ -473,18 +486,13 @@ fn plugins_behind_a_permission_say_so() {
         "DesktopConnect",
         "TidalMediaControls",
         "ScrobbleFix",
-        "@squadgazzz/playlist-indicator",
         // Its equalizer plays TIDAL's stream address in mpv; plugins get
         // the stream's format, never its address (plugin round 64).
         "TidalEQ",
     ] {
         assert_eq!(level(name), Some(Compat::NotSupported), "{name}");
     }
-    // Its window opens since plugin windows came (round 1), without its
-    // icons yet.
-    assert_eq!(level("@jxnxsdev/miniplayer"), Some(Compat::PartlySupported));
-    // Its playlist goes through TIDAL's openapi behind a permission (plugin
-    // round 28), its read of TIDAL's Home feed too (plugin round 29); the
-    // unmodified plugin has not made a full run on a real account with both.
-    assert_eq!(level("@visiuun/true-taste"), Some(Compat::PartlySupported));
+    assert_eq!(level("@squadgazzz/playlist-indicator"), None);
+    assert_eq!(level("@jxnxsdev/miniplayer"), None);
+    assert_eq!(level("@jxnxsdev/lyrics-everywhere"), None);
 }

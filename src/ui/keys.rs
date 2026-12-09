@@ -166,6 +166,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             // mode ends so too, and plugins see it end.
             super::plugin_dom::emulate_fullscreen(false);
             ctx.request_repaint();
+        } else if app.show_queue_panel {
+            app.actions.push(Action::ToggleQueuePanel);
         } else if app.now_playing_view {
             app.actions.push(Action::CloseNowPlaying);
         }
@@ -732,6 +734,60 @@ mod tests {
             entry.0.contains(expected),
             "shortcuts dialog must list {expected}, got {:?}",
             entry.0
+        );
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn escape_closes_queue_panel_before_now_playing() {
+        let root = crate::paths::unique_test_dir("escape-queue-panel");
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.now_playing_view = true;
+        app.show_queue_panel = true;
+        let ctx = egui::Context::default();
+        let escape = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        let mut out = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(
+            matches!(app.actions.as_slice(), [Action::ToggleQueuePanel]),
+            "first Escape should close queue panel, got {:?}",
+            app.actions
+        );
+
+        app.show_queue_panel = false;
+        app.actions.clear();
+        let mut out = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(
+            matches!(app.actions.as_slice(), [Action::CloseNowPlaying]),
+            "second Escape should close Now Playing, got {:?}",
+            app.actions
         );
 
         app.backend.shutdown();
