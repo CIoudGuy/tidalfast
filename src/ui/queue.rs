@@ -940,9 +940,14 @@ fn floating_fill(palette: &theme::Palette, over_now_playing: bool) -> egui::Colo
     }
 }
 
-/// The panel's 1-point border: #2e2e2e on TIDAL's black.
+/// The panel's 1-point border: #2e2e2e on TIDAL's black, palette outline in
+/// Light mode / light themes, and translucent white over Now Playing or dark themes.
 fn floating_border(palette: &theme::Palette, over_now_playing: bool) -> egui::Color32 {
-    if over_now_playing || !palette.tidal_dark() {
+    if over_now_playing {
+        egui::Color32::from_white_alpha(26)
+    } else if !palette.dark {
+        palette.outline
+    } else if !palette.tidal_dark() {
         egui::Color32::from_white_alpha(26)
     } else {
         egui::Color32::from_gray(46)
@@ -2464,6 +2469,21 @@ mod beside_page_tests {
         assert!(
             circular_blue,
             "themed queue header button must paint its circular fill natively on top of the panel"
+        );
+    }
+
+    #[test]
+    fn floating_border_uses_palette_outline_in_light_mode() {
+        let light = crate::theme::Palette::light();
+        assert_eq!(super::floating_border(&light, false), light.outline);
+        assert_eq!(
+            super::floating_border(&light, true),
+            egui::Color32::from_white_alpha(26)
+        );
+        let dark = crate::theme::Palette::dark();
+        assert_eq!(
+            super::floating_border(&dark, false),
+            egui::Color32::from_gray(46)
         );
     }
 }

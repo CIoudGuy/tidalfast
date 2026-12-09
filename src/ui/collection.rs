@@ -1927,11 +1927,18 @@ pub(super) fn progress_ring(
     palette: &Palette,
 ) {
     let painter = ui.painter();
-    painter.circle_stroke(
-        center,
-        radius,
-        egui::Stroke::new(2.0, egui::Color32::from_white_alpha(38)),
-    );
+    let dark_bg = if palette.themed {
+        let [r, g, b, _] = palette.window.to_srgba_unmultiplied();
+        (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) < 128_000
+    } else {
+        palette.dark
+    };
+    let track_stroke = if dark_bg {
+        egui::Color32::from_white_alpha(38)
+    } else {
+        egui::Color32::from_black_alpha(38)
+    };
+    painter.circle_stroke(center, radius, egui::Stroke::new(2.0, track_stroke));
     let sweep = progress.clamp(0.0, 1.0) * std::f32::consts::TAU;
     if sweep > 0.0 {
         let steps = ((sweep / std::f32::consts::TAU) * 48.0).ceil().max(2.0) as usize;
@@ -3300,6 +3307,56 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         .filter(|(item, _, _)| !item.uri().is_empty())
         .map(|(item, _, _)| item.clone())
         .collect();
+    let is_playlist_context = matches!(
+        &table.context,
+        RowContext::Context {
+            editable_playlist: Some(_),
+            ..
+        } | RowContext::View {
+            editable_playlist: Some(_),
+            ..
+        }
+    );
+    let mut uri_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    if is_playlist_context {
+        for (item, _, _) in table.items {
+            let uri = item.uri();
+            if !uri.is_empty() {
+                *uri_counts.entry(uri).or_insert(0) += 1;
+            }
+        }
+    }
+    let partial_playlist = is_playlist_context
+        && (table
+            .pagination
+            .is_some_and(|p| table.row_offset > 0 || (p.total as usize) > p.loaded_count)
+            || table.can_load_more);
+    let mut picked_indices: Vec<u32> = Vec::new();
+    let mut picked_has_duplicate = false;
+    if is_playlist_context {
+        for row in &picked {
+            if let Some(index) = item_index(*row)
+                && let Some((item, _, _)) = table.items.get(index)
+                && !item.uri().is_empty()
+            {
+                let local_index = table
+                    .pagination
+                    .and_then(|page| page.positions)
+                    .map_or(index, |positions| positions[index]);
+                let actual_index = absolute_row_index(table.row_offset, local_index);
+                if let Ok(idx) = u32::try_from(actual_index) {
+                    picked_indices.push(idx);
+                }
+                if uri_counts.get(item.uri()).copied().unwrap_or(0) > 1 {
+                    picked_has_duplicate = true;
+                }
+            }
+        }
+    }
+    let picked_playlist_indices = (is_playlist_context
+        && (partial_playlist || picked_has_duplicate)
+        && picked_indices.len() == picked_songs.len())
+    .then_some(picked_indices.as_slice());
     let mut pick = None;
     let mut row_responses = Vec::new();
     let mut missing = None;
@@ -3370,7 +3427,11 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
                 row_border_seen = row_border_seen.max(sides[0] + sides[2]);
             }
         }
-        let (response, asked) = widgets::track_row_response(
+        let row_playlist_index = (is_playlist_context
+            && (partial_playlist || uri_counts.get(item.uri()).copied().unwrap_or(0) > 1))
+            .then(|| u32::try_from(actual_index).ok())
+            .flatten();
+        let (response, asked) = widgets::track_row_response_in_playlist(
             ui,
             app,
             TrackRow {
@@ -3400,6 +3461,8 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
                 picked: picked.contains(&row),
                 picked_songs: &picked_songs,
             },
+            row_playlist_index,
+            picked_playlist_indices,
         );
         row_responses.push((row, response));
         if let Some(asked) = asked {
@@ -3469,7 +3532,18 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
     if let Some((row, asked)) = pick {
         app.pick_row(&table.page, &view, row, asked, rows);
     }
-    list_shortcuts(ui, app, &table, &view, rows, &item_index, picked_songs);
+    list_shortcuts(
+        ui,
+        app,
+        &table,
+        &view,
+        rows,
+        &item_index,
+        picked_songs,
+        &uri_counts,
+        partial_playlist,
+        picked_playlist_indices,
+    );
     // Escape clears the current selection.
     if !picked.is_empty() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
         app.clear_picked_rows();
@@ -3551,6 +3625,7 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
 /// songs and removes them from a playlist the account can edit. A focused
 /// text field keeps these keys for its own text, and an open dialog keeps
 /// them from the list behind it.
+#[expect(clippy::too_many_arguments)]
 fn list_shortcuts(
     ui: &egui::Ui,
     app: &mut App,
@@ -3559,6 +3634,9 @@ fn list_shortcuts(
     rows: usize,
     item_index: &dyn Fn(usize) -> Option<usize>,
     picked_songs: Vec<PlayableItem>,
+    uri_counts: &std::collections::HashMap<&str, usize>,
+    partial_playlist: bool,
+    picked_playlist_indices: Option<&[u32]>,
 ) {
     if ui.ctx().text_edit_focused() || app.dialog.is_some() {
         return;
@@ -3618,19 +3696,39 @@ fn list_shortcuts(
         app.pick_rows(&table.page, view, all);
     }
     if delete && let Some(playlist_id) = &editable {
-        let uris = app
-            .picked_rows(&table.page)
-            .into_iter()
-            .flatten()
-            .filter_map(|row| item_index(*row))
-            .filter_map(|index| table.items.get(index))
-            .filter(|(item, _, _)| !item.uri().is_empty())
-            .map(|(item, _, _)| item.uri().to_string())
-            .collect();
-        app.actions.push(Action::RemoveFromPlaylist {
-            playlist_id: playlist_id.clone(),
-            uris,
-        });
+        let mut uris = Vec::new();
+        let mut indices = Vec::new();
+        let mut has_duplicate = false;
+        for row in app.picked_rows(&table.page).into_iter().flatten() {
+            if let Some(index) = item_index(*row)
+                && let Some((item, _, _)) = table.items.get(index)
+                && !item.uri().is_empty()
+            {
+                uris.push(item.uri().to_string());
+                let local_index = table
+                    .pagination
+                    .and_then(|page| page.positions)
+                    .map_or(index, |positions| positions[index]);
+                let actual_index = absolute_row_index(table.row_offset, local_index);
+                if let Ok(idx) = u32::try_from(actual_index) {
+                    indices.push(idx);
+                }
+                if uri_counts.get(item.uri()).copied().unwrap_or(0) > 1 {
+                    has_duplicate = true;
+                }
+            }
+        }
+        if (partial_playlist || has_duplicate) && indices.len() == uris.len() {
+            app.actions.push(Action::RemovePlaylistIndices {
+                playlist_id: playlist_id.clone(),
+                indices,
+            });
+        } else {
+            app.actions.push(Action::RemoveFromPlaylist {
+                playlist_id: playlist_id.clone(),
+                uris,
+            });
+        }
     }
     if let (true, Some(playlist_id)) = (cut, &editable) {
         let uris = picked_songs
@@ -3638,10 +3736,17 @@ fn list_shortcuts(
             .map(|song| song.uri().to_string())
             .collect();
         app.actions.push(Action::CopySongs(picked_songs));
-        app.actions.push(Action::RemoveFromPlaylist {
-            playlist_id: playlist_id.clone(),
-            uris,
-        });
+        if let Some(indices) = picked_playlist_indices {
+            app.actions.push(Action::RemovePlaylistIndices {
+                playlist_id: playlist_id.clone(),
+                indices: indices.to_vec(),
+            });
+        } else {
+            app.actions.push(Action::RemoveFromPlaylist {
+                playlist_id: playlist_id.clone(),
+                uris,
+            });
+        }
     } else if copy {
         app.actions.push(Action::CopySongs(picked_songs));
     }
@@ -4065,6 +4170,7 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                         "Tidalfast will reconnect automatically when your connection returns.",
                     ),
                 );
+                app.playlist_pages.insert(id.to_string(), page);
                 return;
             }
             let count = page
@@ -4318,6 +4424,7 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                         "Tidalfast will reconnect automatically when your connection returns.",
                     ),
                 );
+                app.album_pages.insert(id.to_string(), page);
                 return;
             }
             album_hero(app, ui, album, &page.tracks, preview.as_deref(), false);
@@ -8109,5 +8216,481 @@ mod tests {
         );
         assert!(shuf_fill.a() > 0);
         assert_eq!(shuf_ink, light.text);
+    }
+
+    #[test]
+    fn offline_empty_playlist_and_album_retain_loaded_page_state() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = test_app();
+        app.backend.set_offline(true);
+        app.network_reachable = false;
+
+        let mut pl_items = PagedList::default();
+        pl_items.restore_cached(Vec::new(), 0, None);
+        app.playlist_pages.insert(
+            "pl-empty".into(),
+            PlaylistPage {
+                playlist: Loadable::Loaded(Playlist {
+                    id: "pl-empty".into(),
+                    uri: "tidal:playlist:pl-empty".into(),
+                    name: "Empty".into(),
+                    ..Default::default()
+                }),
+                items: pl_items,
+                filter: "keep-me".into(),
+                ..Default::default()
+            },
+        );
+
+        let mut al_tracks = PagedList::default();
+        al_tracks.restore_cached(Vec::new(), 0, None);
+        app.album_pages.insert(
+            "al-empty".into(),
+            crate::model::AlbumPage {
+                album: Loadable::Loaded(Album {
+                    id: "al-empty".into(),
+                    uri: "tidal:album:al-empty".into(),
+                    name: "Empty Album".into(),
+                    ..Default::default()
+                }),
+                tracks: al_tracks,
+                ..Default::default()
+            },
+        );
+
+        let mut out_pl = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                playlist(&mut app, ui, "pl-empty");
+            },
+        );
+        out_pl.textures_delta.clear();
+
+        let mut out_al = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                album(&mut app, ui, "al-empty");
+            },
+        );
+        out_al.textures_delta.clear();
+
+        fn has_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+            fn walk(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.text().contains(needle),
+                    egui::Shape::Vec(v) => v.iter().any(|s| walk(s, needle)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|c| walk(&c.shape, needle))
+        }
+        assert!(has_text(&out_pl.shapes, "You're offline"));
+        assert!(has_text(&out_al.shapes, "You're offline"));
+        assert!(
+            app.playlist_pages.contains_key("pl-empty"),
+            "offline empty playlist must retain cached PlaylistPage"
+        );
+        assert_eq!(app.playlist_pages["pl-empty"].filter, "keep-me");
+        assert!(
+            app.album_pages.contains_key("al-empty"),
+            "offline empty album must retain cached AlbumPage"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn progress_ring_track_contrasts_with_light_background() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let light = Palette::light();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0))),
+                ..Default::default()
+            },
+            |ui| {
+                progress_ring(ui, pos2(32.0, 32.0), 12.0, 0.25, &light);
+            },
+        );
+        out.textures_delta.clear();
+        let mut ring_strokes = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Circle(c) => out.push(c.stroke.color),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            collect(&c.shape, &mut ring_strokes);
+        }
+        assert!(!ring_strokes.is_empty(), "expected ring circle stroke");
+        for color in ring_strokes {
+            assert_ne!(
+                color,
+                egui::Color32::from_white_alpha(38),
+                "light mode progress_ring track must not paint white alpha"
+            );
+            assert!(
+                color.r() < 200 && color.a() > 0,
+                "light mode progress_ring track must use dark stroke contrasting with light window: {color:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_playlist_rows_emit_index_targeted_removals_in_sorted_views() {
+        let mut table_view = KeyboardTable::new();
+        table_view.editable = true;
+        // [t_0 ("Alpha"), t_1 ("Beta"), t_0 ("Alpha")] with positions [0, 2, 3] (simulating a null slot at 1).
+        let mut t0 = Track {
+            id: Some("0".into()),
+            uri: "tidal:track:t_0".into(),
+            name: "Alpha".into(),
+            duration_ms: 120_000,
+            artists: vec![ArtistRef {
+                id: Some("a0".into()),
+                name: "Artist A".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut t1 = Track {
+            id: Some("1".into()),
+            uri: "tidal:track:t_1".into(),
+            name: "Beta".into(),
+            duration_ms: 150_000,
+            artists: vec![ArtistRef {
+                id: Some("a1".into()),
+                name: "Artist B".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        t0.album = None;
+        t1.album = None;
+        table_view.items = vec![
+            (PlayableItem::Track(t0.clone()), None, None),
+            (PlayableItem::Track(t1), None, None),
+            (PlayableItem::Track(t0), None, None),
+        ];
+        // Sort by Title descending so visible rows are: [t_1 ("Beta"), t_0 (item 0), t_0 (item 2)].
+        let page = Page::Playlist("test".into());
+        table_view.app.table_sorts.insert(
+            page.clone(),
+            TableSort {
+                column: SortColumn::Title,
+                ascending: false,
+            },
+        );
+        let positions = [0usize, 2, 3];
+        let run_frame = |tv: &mut KeyboardTable, events: Vec<egui::Event>| {
+            let mut output = tv.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::ScrollArea::vertical().animated(false).show(ui, |ui| {
+                        table(
+                            &mut tv.app,
+                            ui,
+                            Table {
+                                items: &tv.items,
+                                row_offset: 10,
+                                pagination: Some(TablePagination {
+                                    total: 14,
+                                    loaded_count: 4,
+                                    positions: Some(&positions),
+                                }),
+                                context: RowContext::Context {
+                                    uri: "tidal:playlist:test".into(),
+                                    editable_playlist: Some(("test".to_string(), None)),
+                                },
+                                show_album: true,
+                                show_cover: true,
+                                numbered: true,
+                                show_added: false,
+                                show_added_by: false,
+                                page: page.clone(),
+                                loading: false,
+                                error: None,
+                                can_load_more: false,
+                                filter: "",
+                                items_revision: 1,
+                                volumes: &[],
+                            },
+                        );
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+
+        // Wait a frame so table renders and populates AccessKit tree.
+        let out = run_frame(&mut table_view, vec![]);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let mut alpha_nodes: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label().is_some_and(|l| l.starts_with("Play Alpha,")))
+            .map(|(id, n)| (*id, n.bounds().unwrap()))
+            .collect();
+        alpha_nodes.sort_by(|a, b| a.1.y0.total_cmp(&b.1.y0));
+        assert_eq!(alpha_nodes.len(), 2);
+        let second_alpha = alpha_nodes[1];
+
+        // 1. Focus first Alpha row and press ArrowDown to select the second Alpha row (item index 2, position 3, row_offset 10 => actual_index 13), then press Delete.
+        let first_alpha = alpha_nodes[0];
+        run_frame(
+            &mut table_view,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: first_alpha.0,
+                    data: None,
+                },
+            )],
+        );
+        run_frame(
+            &mut table_view,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        table_view.app.actions.clear();
+        run_frame(
+            &mut table_view,
+            vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            matches!(
+                table_view.app.actions.as_slice(),
+                [Action::RemovePlaylistIndices { playlist_id, indices }]
+                    if playlist_id == "test" && indices == &[13]
+            ),
+            "expected Delete on duplicate row to emit RemovePlaylistIndices([13]), got {:?}",
+            table_view.app.actions
+        );
+
+        // 2. Right-click single-row context menu on the second Alpha row -> "Remove from playlist".
+        let row_pos = pos2(
+            second_alpha.1.x0 as f32 + 120.0,
+            second_alpha.1.y0 as f32 + 12.0,
+        );
+        for pressed in [true, false] {
+            run_frame(
+                &mut table_view,
+                vec![
+                    egui::Event::PointerMoved(row_pos),
+                    egui::Event::PointerButton {
+                        pos: row_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let menu_out = run_frame(&mut table_view, vec![]);
+        let remove_rect = find_text_rect(&menu_out.shapes, "Remove from playlist")
+            .expect("single-row context menu must show Remove from playlist");
+        let remove_pos = remove_rect.center();
+        table_view.app.actions.clear();
+        for pressed in [true, false] {
+            run_frame(
+                &mut table_view,
+                vec![
+                    egui::Event::PointerMoved(remove_pos),
+                    egui::Event::PointerButton {
+                        pos: remove_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(
+            matches!(
+                table_view.app.actions.as_slice(),
+                [Action::RemovePlaylistIndices { playlist_id, indices }]
+                    if playlist_id == "test" && indices == &[13]
+            ),
+            "expected single-row context menu to emit RemovePlaylistIndices([13]), got {:?}",
+            table_view.app.actions
+        );
+
+        // 3. Multi-select row 0 (Beta, actual_index 12) and row 1 (first Alpha, actual_index 10) via Shift+ArrowDown and right-click picked_menu_at.
+        let beta_bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l.starts_with("Play Beta,")))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let beta_pos = pos2(beta_bounds.x0 as f32 + 120.0, beta_bounds.y0 as f32 + 12.0);
+        for pressed in [true, false] {
+            run_frame(
+                &mut table_view,
+                vec![
+                    egui::Event::PointerMoved(beta_pos),
+                    egui::Event::PointerButton {
+                        pos: beta_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        run_frame(
+            &mut table_view,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+        );
+        for pressed in [true, false] {
+            run_frame(
+                &mut table_view,
+                vec![
+                    egui::Event::PointerMoved(beta_pos),
+                    egui::Event::PointerButton {
+                        pos: beta_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let picked_out = run_frame(&mut table_view, vec![]);
+        let picked_remove = find_text_rect(&picked_out.shapes, "Remove from playlist")
+            .expect("picked context menu must show Remove from playlist")
+            .center();
+        table_view.app.actions.clear();
+        for pressed in [true, false] {
+            run_frame(
+                &mut table_view,
+                vec![
+                    egui::Event::PointerMoved(picked_remove),
+                    egui::Event::PointerButton {
+                        pos: picked_remove,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(
+            matches!(
+                table_view.app.actions.as_slice(),
+                [Action::RemovePlaylistIndices { playlist_id, indices }]
+                    if playlist_id == "test" && indices == &[12, 10]
+            ),
+            "expected picked_menu_at to emit RemovePlaylistIndices([12, 10]), got {:?}",
+            table_view.app.actions
+        );
+
+        // 4. Single-row "..." button menu on the second Alpha row -> "Remove from playlist".
+        table_view.app.clear_picked_rows();
+        let more_bounds = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some("More"))
+            .map(|(_, n)| n.bounds().unwrap())
+            .max_by(|a, b| a.y0.total_cmp(&b.y0))
+            .expect("More button on last row");
+        let more_pos = pos2(
+            (more_bounds.x0 + more_bounds.x1) as f32 * 0.5,
+            (more_bounds.y0 + more_bounds.y1) as f32 * 0.5,
+        );
+        for pressed in [true, false] {
+            run_frame(
+                &mut table_view,
+                vec![
+                    egui::Event::PointerMoved(more_pos),
+                    egui::Event::PointerButton {
+                        pos: more_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let more_out = run_frame(&mut table_view, vec![]);
+        let more_remove = find_text_rect(&more_out.shapes, "Remove from playlist")
+            .expect("More button menu must show Remove from playlist")
+            .center();
+        table_view.app.actions.clear();
+        for pressed in [true, false] {
+            run_frame(
+                &mut table_view,
+                vec![
+                    egui::Event::PointerMoved(more_remove),
+                    egui::Event::PointerButton {
+                        pos: more_remove,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(
+            matches!(
+                table_view.app.actions.as_slice(),
+                [Action::RemovePlaylistIndices { playlist_id, indices }]
+                    if playlist_id == "test" && indices == &[13]
+            ),
+            "expected More button menu to emit RemovePlaylistIndices([13]), got {:?}",
+            table_view.app.actions
+        );
+
+        table_view.app.backend.shutdown();
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Rect> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| walk(&c.shape, needle))
     }
 }

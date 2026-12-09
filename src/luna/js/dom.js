@@ -2476,6 +2476,12 @@
 		set disabled(v) {
 			this.toggleAttribute("disabled", !!v);
 		}
+		get readOnly() {
+			return this._attrs.has("readonly");
+		}
+		set readOnly(v) {
+			this.toggleAttribute("readonly", !!v);
+		}
 		get hidden() {
 			return this._attrs.has("hidden");
 		}
@@ -4079,7 +4085,8 @@
 			Object.defineProperty(ev, "isTrusted", { value: true });
 			cancelled = send(ev);
 		}
-		if (!cancelled && d.inputType) {
+		const isReadOnly = (el.localName === "input" || el.localName === "textarea") && el.hasAttribute("readonly");
+		if (!cancelled && d.inputType && !isReadOnly) {
 			const data = /^insert(Text|FromPaste|ReplacementText)$/.test(d.inputType) ? text : null;
 			cancelled = send(eventFor("beforeinput", { inputType: d.inputType, data }));
 			if (!cancelled && d.inputType === "insertText" && text !== null && D.textEvent) cancelled = send(D.textEvent(text));
@@ -5301,7 +5308,8 @@
 		if ((type === "input" || type === "change") && d.value !== undefined) {
 			const was = [el.checked, el.value];
 			if (d.checked !== undefined) el._checked = !!d.checked;
-			el._value = String(d.value);
+			if (el.localName === "select") el.value = String(d.value);
+			else el._value = String(d.value);
 			if (el._hostKey !== undefined) el._hostValue = String(d.value);
 			else bumpInjVer(el);
 			// What the UI shows of a box, a field or a choice is the

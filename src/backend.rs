@@ -226,6 +226,11 @@ pub enum ApiRequest {
         uris: Vec<String>,
         snapshot_id: Option<String>,
     },
+    RemovePlaylistIndices {
+        playlist_id: String,
+        indices: Vec<u32>,
+        snapshot_id: Option<String>,
+    },
     ReorderPlaylist {
         playlist_id: String,
         range_start: u32,
@@ -1444,6 +1449,7 @@ impl Backend {
             | ApiRequest::DeleteFolder { .. }
             | ApiRequest::MoveToFolder { .. }
             | ApiRequest::CheckPlaylistDuplicates { .. }
+            | ApiRequest::RemovePlaylistIndices { .. }
             | ApiRequest::UpdatePlaylist { .. } => {
                 record(&self.playlist_add_requests, request.clone())
             }
@@ -3768,6 +3774,15 @@ async fn handle(api: &ApiGateway, request: ApiRequest) -> ApiResponse {
                 &uris,
                 snapshot_id.as_deref()
             )),
+            id: playlist_id,
+            message: "Removed from playlist".to_string(),
+        },
+        ApiRequest::RemovePlaylistIndices {
+            playlist_id,
+            indices,
+            snapshot_id: _,
+        } => ApiResponse::PlaylistItemsChanged {
+            result: call!(remove_playlist_indices(&playlist_id, &indices)),
             id: playlist_id,
             message: "Removed from playlist".to_string(),
         },

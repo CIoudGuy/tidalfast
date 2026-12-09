@@ -408,6 +408,27 @@ pub(super) fn sound_output(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
 fn popover(app: &mut App, ui: &mut egui::Ui, rect: Rect, devices: &super::settings::DeviceList) {
     let _ = ui.allocate_rect(rect, Sense::hover());
     let palette = app.palette;
+    let unstyled_dark = palette.unstyled_dark_menu();
+    let primary_ink = if unstyled_dark {
+        Color32::WHITE
+    } else {
+        super::widgets::menu_text_color(&palette)
+    };
+    let secondary_ink = if unstyled_dark {
+        Color32::from_white_alpha(140)
+    } else {
+        super::widgets::menu_secondary_color(&palette)
+    };
+    let divider_ink = if unstyled_dark {
+        Color32::from_white_alpha(20)
+    } else {
+        palette.menu_separator()
+    };
+    let skeleton_fill = if unstyled_dark {
+        Color32::from_white_alpha(20)
+    } else {
+        palette.surface
+    };
     let painter = ui.painter().clone();
     painter.add(
         egui::epaint::Shadow {
@@ -432,7 +453,7 @@ fn popover(app: &mut App, ui: &mut egui::Ui, rect: Rect, devices: &super::settin
         egui::Align2::LEFT_CENTER,
         gettext(app.locale, "Sound output"),
         theme::semibold(14.0),
-        Color32::from_white_alpha(140),
+        secondary_ink,
     );
     y += 36.0;
     let current = app.settings.audio_device.clone();
@@ -461,6 +482,7 @@ fn popover(app: &mut App, ui: &mut egui::Ui, rect: Rect, devices: &super::settin
             selected,
             held,
             &output,
+            &palette,
             app.locale,
         ) && !selected
         {
@@ -469,8 +491,7 @@ fn popover(app: &mut App, ui: &mut egui::Ui, rect: Rect, devices: &super::settin
     }
     if loading {
         let row = Rect::from_min_size(pos2(inner.left() + 12.0, y + 14.0), vec2(140.0, 14.0));
-        ui.painter()
-            .rect_filled(row, 4.0, Color32::from_white_alpha(20));
+        ui.painter().rect_filled(row, 4.0, skeleton_fill);
         y += ROW_HEIGHT;
     }
     // The bit-perfect switch, as in Settings → Playback.
@@ -478,7 +499,7 @@ fn popover(app: &mut App, ui: &mut egui::Ui, rect: Rect, devices: &super::settin
     ui.painter().hline(
         inner.x_range().shrink(8.0),
         y,
-        Stroke::new(1.0, Color32::from_white_alpha(20)),
+        Stroke::new(1.0, divider_ink),
     );
     y += 5.0;
     let row = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 56.0));
@@ -513,29 +534,32 @@ fn popover(app: &mut App, ui: &mut egui::Ui, rect: Rect, devices: &super::settin
     let galley = ui.painter().layout(
         label.to_string(),
         theme::semibold(14.0),
-        Color32::WHITE,
+        primary_ink,
         text_rect.width(),
     );
     ui.painter().galley(
         pos2(text_rect.left(), label_y - galley.size().y / 2.0),
         galley,
-        Color32::WHITE,
+        primary_ink,
     );
     if let Some(status) = status {
-        let galley = ui.painter().layout_no_wrap(
-            status,
-            theme::regular(12.0),
-            if output.bit_perfect {
+        let status_color = if output.bit_perfect {
+            if unstyled_dark {
                 super::quality_pill::TEAL
             } else {
-                Color32::from_white_alpha(140)
-            },
-        );
+                palette.accent
+            }
+        } else {
+            secondary_ink
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(status, theme::regular(12.0), status_color);
         let clip = ui.painter().with_clip_rect(text_rect);
         clip.galley(
             pos2(text_rect.left(), row.center().y + 3.0),
             galley,
-            Color32::WHITE,
+            status_color,
         );
     }
     if let Some(device) = choice {
@@ -554,8 +578,20 @@ fn device_row(
     selected: bool,
     held: bool,
     output: &crate::tidal_engine::OutputStatus,
+    palette: &theme::Palette,
     locale: crate::i18n::Locale,
 ) -> bool {
+    let unstyled_dark = palette.unstyled_dark_menu();
+    let primary_ink = if unstyled_dark {
+        Color32::WHITE
+    } else {
+        super::widgets::menu_text_color(palette)
+    };
+    let secondary_ink = if unstyled_dark {
+        Color32::from_white_alpha(140)
+    } else {
+        super::widgets::menu_secondary_color(palette)
+    };
     let response = ui.interact(row, id, Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, name)
@@ -567,13 +603,17 @@ fn device_row(
         crate::motion::tidal::HOVER,
     );
     if hover > 0.0 {
-        ui.painter()
-            .rect_filled(row, 12.0, Color32::from_white_alpha((20.0 * hover) as u8));
+        let hover_fill = if unstyled_dark {
+            Color32::from_white_alpha((20.0 * hover) as u8)
+        } else {
+            super::widgets::action_hover(palette).gamma_multiply(hover)
+        };
+        ui.painter().rect_filled(row, 12.0, hover_fill);
     }
     let text_color = if selected || response.hovered() {
-        Color32::WHITE
+        primary_ink
     } else {
-        Color32::from_white_alpha(140)
+        secondary_ink
     };
     let text_rect = Rect::from_min_max(
         row.min + vec2(12.0, 0.0),
@@ -616,7 +656,7 @@ fn device_row(
             egui::Align2::LEFT_CENTER,
             detail,
             theme::regular(12.0),
-            Color32::from_white_alpha(140),
+            secondary_ink,
         );
     }
     if selected {
@@ -625,7 +665,7 @@ fn device_row(
             Icon::Check,
             Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), Vec2::splat(16.0)),
             16.0,
-            Color32::WHITE,
+            primary_ink,
         );
     }
     response.clicked()
@@ -641,5 +681,128 @@ mod tests {
         assert_eq!(volume_icon(49), Icon::PlayerVolumeMid);
         assert_eq!(volume_icon(50), Icon::PlayerVolume);
         assert_eq!(volume_icon(100), Icon::PlayerVolume);
+    }
+
+    fn collect_text_colors(shape: &egui::Shape, out: &mut Vec<(String, Color32)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let color = text
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|s| s.format.color)
+                    .filter(|&c| c != Color32::PLACEHOLDER)
+                    .unwrap_or(text.fallback_color);
+                out.push((text.galley.text().to_string(), color));
+            }
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .for_each(|inner| collect_text_colors(inner, out)),
+            _ => {}
+        }
+    }
+
+    fn render_popover_texts(palette: theme::Palette) -> Vec<(String, Color32)> {
+        let root = crate::paths::unique_test_dir("sound-output-popover-test");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.palette = palette;
+        app.local.output.bit_perfect = true;
+        let devices = super::super::settings::DeviceList::default();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::apply(&ctx, &palette);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(MENU_WIDTH, 220.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                popover(&mut app, ui, rect, &devices);
+            },
+        );
+        out.textures_delta.clear();
+        let _ = std::fs::remove_dir_all(&root);
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_text_colors(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn sound_output_popover_contrasts_in_light_mode_and_preserves_unstyled_dark_menus() {
+        // Light mode: labels must have >= 4.5:1 contrast against white menu_bg,
+        // and Bit-perfect status must use palette.accent rather than TEAL.
+        let light = theme::Palette::light();
+        let light_bg = light.menu_bg();
+        let light_texts = render_popover_texts(light);
+        let color_of = |texts: &[(String, Color32)], needle: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text == needle)
+                .map(|(_, c)| *c)
+                .unwrap_or_else(|| panic!("{needle:?} not painted in {texts:?}"))
+        };
+        for label in [
+            "Sound output",
+            "System default",
+            "Bit-perfect (exclusive mode)",
+        ] {
+            let color = color_of(&light_texts, label);
+            let ratio = super::super::plugin_dom::contrast(
+                super::super::plugin_dom::opaque_over(color, light_bg),
+                light_bg,
+            );
+            assert!(
+                ratio >= 4.5,
+                "{label:?} color {color:?} has low contrast ({ratio:.2}) on light menu_bg {light_bg:?}"
+            );
+        }
+        assert_eq!(
+            color_of(&light_texts, "Bit-perfect"),
+            light.accent,
+            "Bit-perfect status in light mode must use palette.accent"
+        );
+
+        // Dark mode and light-page themes with unstyled #2d2d2d menus keep
+        // TIDAL's white / white_alpha(140) / TEAL colors.
+        let unstyled_light = theme::Palette {
+            themed: true,
+            own_menu: false,
+            overlay: theme::Palette::TIDAL_MENU,
+            ..theme::Palette::light()
+        };
+        assert!(unstyled_light.unstyled_dark_menu());
+        for palette in [theme::Palette::dark(), unstyled_light] {
+            let texts = render_popover_texts(palette);
+            assert_eq!(
+                color_of(&texts, "Sound output"),
+                Color32::from_white_alpha(140)
+            );
+            assert_eq!(color_of(&texts, "System default"), Color32::WHITE);
+            assert_eq!(
+                color_of(&texts, "Bit-perfect (exclusive mode)"),
+                Color32::WHITE
+            );
+            assert_eq!(
+                color_of(&texts, "Bit-perfect"),
+                crate::ui::quality_pill::TEAL
+            );
+        }
     }
 }

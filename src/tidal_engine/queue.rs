@@ -149,6 +149,7 @@ impl Queue {
     /// is passed over when its turn comes, so lifting a block plays it again.
     pub fn set_blocked(&mut self, blocked: BlockedSet) {
         self.blocked = blocked;
+        self.prepare_round();
     }
 
     pub fn blocked(&self) -> &BlockedSet {
@@ -462,12 +463,14 @@ impl Queue {
     }
 
     /// Makes the next round of a shuffled repeat-all as soon as its last
-    /// song is reached, and drops it when it no longer applies.
+    /// playable song is reached, and drops it when it no longer applies.
     fn prepare_round(&mut self) {
         let at_end = self.shuffle
             && self.repeat == RepeatMode::Context
             && self.order.len() > 1
-            && self.pos == Some(self.order.len() - 1);
+            && self
+                .pos
+                .is_some_and(|pos| !(pos + 1..self.order.len()).any(|at| !self.is_blocked(at)));
         if !at_end {
             self.next_round = None;
         } else if self.next_round.is_none() {
@@ -1930,6 +1933,123 @@ mod tests {
         assert_eq!(uri(queue.advance(false)), "tidal:track:9");
         queue.set_blocked(blocking(&[], &["x"]));
         assert_eq!(queue.previous().unwrap().uri, "tidal:track:1");
+    }
+
+    /// Under Shuffle + Repeat all, when trailing tracks of the current round
+    /// are blocked (either already blocked or blocked mid-round via
+    /// `set_blocked`), `peek()` and `view().next_up` must pre-generate and
+    /// match the exact `next_round` order that `advance(true)` plays.
+    #[test]
+    fn shuffle_repeat_all_with_trailing_blocked_tracks_matches_peek_view_and_advance() {
+        // Case 1: trailing track is already blocked before reaching `order.len() - 2`.
+        for seed in 1..=12_u64 {
+            let mut queue = Queue::seeded(seed);
+            let songs = vec![by(1, &["a"]), by(2, &["b"]), by(3, &["c"]), by(4, &["d"])];
+            queue.load(
+                Some("tidal:playlist:p".into()),
+                songs.clone(),
+                Start::Beginning,
+                true,
+            );
+            queue.set_repeat(RepeatMode::Context);
+            let last_idx = *queue.order.last().unwrap();
+            let last_artist = queue.context[last_idx].artists[0]
+                .id
+                .clone()
+                .expect("artist id");
+            queue.set_blocked(blocking(&[], &[&last_artist]));
+
+            // Advance to `order.len() - 2` (since only the last track is blocked,
+            // advancing `order.len() - 2` times lands on `order.len() - 2`).
+            for _ in 0..(queue.order.len() - 2) {
+                assert!(matches!(queue.advance(true), Advance::Track(_)));
+            }
+            assert_eq!(queue.pos, Some(queue.order.len() - 2));
+
+            let view_uris: Vec<String> =
+                queue.view(10).next_up.into_iter().map(|t| t.uri).collect();
+            assert_eq!(
+                view_uris.len(),
+                3,
+                "seed {seed}: 3 unblocked tracks in next round"
+            );
+            let peeked = uri(queue.peek());
+            assert_eq!(peeked, view_uris[0], "seed {seed}: peek must match view[0]");
+            let played: Vec<String> = (0..3).map(|_| uri(queue.advance(true))).collect();
+            assert_eq!(
+                played, view_uris,
+                "seed {seed}: advance(true) must match pre-prepared next_up"
+            );
+        }
+
+        // Case 2: trailing track is blocked mid-round while positioned at `order.len() - 2`.
+        for seed in 1..=12_u64 {
+            let mut queue = Queue::seeded(seed);
+            let songs = vec![by(1, &["a"]), by(2, &["b"]), by(3, &["c"]), by(4, &["d"])];
+            queue.load(
+                Some("tidal:playlist:p".into()),
+                songs,
+                Start::Beginning,
+                true,
+            );
+            queue.set_repeat(RepeatMode::Context);
+            for _ in 0..(queue.order.len() - 2) {
+                assert!(matches!(queue.advance(true), Advance::Track(_)));
+            }
+            assert_eq!(queue.pos, Some(queue.order.len() - 2));
+
+            let last_idx = *queue.order.last().unwrap();
+            let last_uri_num = queue.context[last_idx]
+                .uri
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .to_string();
+            queue.set_blocked(blocking(&[&last_uri_num], &[]));
+
+            let view_uris: Vec<String> =
+                queue.view(10).next_up.into_iter().map(|t| t.uri).collect();
+            assert_eq!(
+                view_uris.len(),
+                3,
+                "seed {seed}: 3 unblocked tracks after mid-round block"
+            );
+            assert_eq!(
+                uri(queue.peek()),
+                view_uris[0],
+                "seed {seed}: peek after mid-round block"
+            );
+            let played: Vec<String> = (0..3).map(|_| uri(queue.advance(true))).collect();
+            assert_eq!(
+                played, view_uris,
+                "seed {seed}: advance after mid-round block must match view"
+            );
+
+            // Unblocking mid-round must drop the premature next_round when at `order.len() - 2`.
+            let mut q2 = Queue::seeded(seed);
+            q2.load(
+                Some("tidal:playlist:p".into()),
+                vec![by(1, &["a"]), by(2, &["b"]), by(3, &["c"]), by(4, &["d"])],
+                Start::Beginning,
+                true,
+            );
+            q2.set_repeat(RepeatMode::Context);
+            for _ in 0..(q2.order.len() - 2) {
+                q2.advance(true);
+            }
+            let last_idx = *q2.order.last().unwrap();
+            let last_num = q2.context[last_idx]
+                .uri
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .to_string();
+            q2.set_blocked(blocking(&[&last_num], &[]));
+            assert!(q2.next_round.is_some());
+            q2.set_blocked(BlockedSet::default());
+            assert!(q2.next_round.is_none());
+            assert_eq!(uri(q2.peek()), q2.context[last_idx].uri);
+        }
     }
 
     /// 2,000 songs: a shuffle of the first 1,000 and 20 pages of 50.

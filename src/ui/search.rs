@@ -48,8 +48,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // for its scrollbar), the results 8 below it.
     ui.add_space(24.0 - PILLS_ROOM);
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter()
-        .rect_filled(line, 0.0, egui::Color32::from_white_alpha(20));
+    ui.painter().rect_filled(
+        line,
+        0.0,
+        if palette.dark {
+            egui::Color32::from_white_alpha(20)
+        } else {
+            palette.outline
+        },
+    );
     ui.add_space(8.0);
     // Plugins put their own results first (KoreanSearch's overlay).
     if super::plugin_dom::on() {
@@ -353,10 +360,16 @@ fn genre_card(app: &mut App, ui: &mut egui::Ui, genre: &crate::api::models::Sear
     let width = measure(&genre.title).max(measure(&go)) + 28.0;
     ui.add_space(8.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, 66.0), Sense::click());
-    let fill = if response.hovered() {
-        egui::Color32::from_white_alpha(36)
+    let fill = if palette.dark {
+        if response.hovered() {
+            egui::Color32::from_white_alpha(36)
+        } else {
+            egui::Color32::from_white_alpha(22)
+        }
+    } else if response.hovered() {
+        palette.surface_hover
     } else {
-        egui::Color32::from_white_alpha(22)
+        palette.surface
     };
     ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
     let left = rect.left() + 14.0;
@@ -372,7 +385,11 @@ fn genre_card(app: &mut App, ui: &mut egui::Ui, genre: &crate::api::models::Sear
         egui::Align2::LEFT_CENTER,
         go.as_ref(),
         font,
-        egui::Color32::from_rgb(0xaf, 0xaf, 0xb6),
+        if palette.dark {
+            egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
+        } else {
+            palette.secondary
+        },
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -753,7 +770,11 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         return;
     }
     let palette = app.palette;
-    let secondary = egui::Color32::from_rgb(0xaf, 0xaf, 0xb6);
+    let secondary = if palette.dark {
+        egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
+    } else {
+        palette.secondary
+    };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, row.title));
     ui.add_space(4.0);
@@ -765,7 +786,11 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(8),
-            egui::Color32::from_white_alpha(26),
+            if palette.dark {
+                egui::Color32::from_white_alpha(26)
+            } else {
+                palette.surface_hover
+            },
         );
     }
     let image = Rect::from_min_size(rect.min + vec2(8.0, 8.0), Vec2::splat(64.0));
@@ -1747,8 +1772,15 @@ fn suggestion_row(
         ui.allocate_exact_size(vec2(ui.available_width(), TEXT_ROW), Sense::click());
     dropdown_hover(ui, rect, &response, state, false);
     let circle = pos2(rect.left() + 28.0, rect.center().y);
-    ui.painter()
-        .circle_filled(circle, 14.0, egui::Color32::from_white_alpha(24));
+    ui.painter().circle_filled(
+        circle,
+        14.0,
+        if palette.dark {
+            egui::Color32::from_white_alpha(24)
+        } else {
+            egui::Color32::from_black_alpha(16)
+        },
+    );
     theme::paint_icon(
         ui,
         Icon::Search,
@@ -1812,7 +1844,11 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
     let palette = app.palette;
     let locale = app.locale;
     let art = app.art_px(48.0);
-    let secondary = egui::Color32::from_rgb(0xaf, 0xaf, 0xb6);
+    let secondary = if palette.dark {
+        egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
+    } else {
+        palette.secondary
+    };
     let (image, round, title, explicit, upload, kind, names, open) = match hit {
         TopHit::Artist(artist) => (
             pick_image(&artist.images, art).map(str::to_string),
@@ -2084,5 +2120,278 @@ mod dropdown_tests {
         assert_eq!(rect.left(), field.left());
         assert_eq!(rect.width(), field.width());
         assert_eq!(rect.top(), field.bottom() + DROPDOWN_GAP);
+    }
+
+    fn srgb_lin(c: u8) -> f32 {
+        let v = f32::from(c) / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let lum = |c: egui::Color32| {
+            0.2126 * srgb_lin(c.r()) + 0.7152 * srgb_lin(c.g()) + 0.0722 * srgb_lin(c.b())
+        };
+        let (l1, l2) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
+        (l1 + 0.05) / (l2 + 0.05)
+    }
+
+    fn collect_shapes(
+        shape: &egui::Shape,
+        out_rects: &mut Vec<egui::epaint::RectShape>,
+        out_circles: &mut Vec<egui::epaint::CircleShape>,
+        out_texts: &mut Vec<(String, egui::Color32)>,
+    ) {
+        match shape {
+            egui::Shape::Rect(r) => out_rects.push(r.clone()),
+            egui::Shape::Circle(c) => out_circles.push(*c),
+            egui::Shape::Text(t) => {
+                let mut col = t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|s| s.format.color)
+                    .unwrap_or(t.fallback_color);
+                if col == egui::Color32::PLACEHOLDER {
+                    col = t.fallback_color;
+                }
+                out_texts.push((t.galley.text().to_string(), col));
+            }
+            egui::Shape::Vec(v) => {
+                for child in v {
+                    collect_shapes(child, out_rects, out_circles, out_texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn light_mode_search_contrast_and_hairlines() {
+        let root = crate::paths::unique_test_dir("search-light");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        crate::demo::populate(&mut app);
+        app.backend.set_offline(true);
+        let light = theme::Palette::light();
+        app.palette = light;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+
+        // 1. Search results page: pill hairline, genre_card, and hovered result_row.
+        app.search.committed = "demo".into();
+        let genre = crate::api::models::SearchGenre {
+            title: "Electronic".into(),
+            api_path: "pages/genre_electronic".into(),
+        };
+        let track = crate::api::models::Track {
+            id: Some("t1".into()),
+            uri: "tidal:track:t1".into(),
+            name: "Daylight".into(),
+            artists: vec![crate::api::models::ArtistRef {
+                id: Some("a1".into()),
+                name: "ArtistOne".into(),
+                ..Default::default()
+            }],
+            album: Some(crate::api::models::Album {
+                id: "alb1".into(),
+                name: "AlbumOne".into(),
+                release_date: Some("2024-01-01".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.search.results = Loadable::Loaded(Arc::new(SearchResults {
+            tracks: Some(crate::api::models::Page {
+                items: vec![track.clone()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+
+        let mut rects = Vec::new();
+        let mut circles = Vec::new();
+        let mut texts = Vec::new();
+        let mut row_pos = pos2(100.0, 220.0);
+        for pass in 0..2 {
+            let events = if pass == 1 {
+                vec![egui::Event::PointerMoved(row_pos)]
+            } else {
+                Vec::new()
+            };
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    show(&mut app, ui);
+                    genre_card(&mut app, ui, &genre);
+                    let row_top = ui.cursor().top();
+                    result_row(
+                        &mut app,
+                        ui,
+                        0,
+                        ResultRow {
+                            id: "t1".into(),
+                            kind_id: "track",
+                            quality: None,
+                            image: None,
+                            round: false,
+                            title: &track.name,
+                            explicit: false,
+                            ai: false,
+                            blocked: false,
+                            upload: false,
+                            kind: Some("Track".into()),
+                            names: vec![("ArtistOne".into(), None)],
+                            meta: Some("2024".into()),
+                            action: RowAction::Open(Page::Album("alb1".into())),
+                            menu: RowMenu::None,
+                        },
+                    );
+                    row_pos = pos2(100.0, row_top + 40.0);
+                },
+            );
+            out.textures_delta.clear();
+            rects.clear();
+            circles.clear();
+            texts.clear();
+            for s in &out.shapes {
+                collect_shapes(&s.shape, &mut rects, &mut circles, &mut texts);
+            }
+        }
+
+        let hairline = rects
+            .iter()
+            .find(|r| (r.rect.height() - 1.0).abs() < 0.1 && r.rect.width() > 200.0)
+            .expect("filter-pills hairline rect");
+        assert!(
+            hairline.fill != egui::Color32::from_white_alpha(20) && hairline.fill.r() < 245,
+            "pill hairline must be visible on light window, got {:?}",
+            hairline.fill
+        );
+
+        let go_genre_col = texts
+            .iter()
+            .find(|(t, _)| t == "Go to genre")
+            .map(|(_, c)| *c)
+            .expect("Go to genre text");
+        assert!(
+            contrast(go_genre_col, light.window) >= 4.5,
+            "Go to genre contrast too low on light window: {go_genre_col:?}"
+        );
+
+        let genre_fill = rects
+            .iter()
+            .find(|r| (r.rect.height() - 66.0).abs() < 0.5)
+            .map(|r| r.fill)
+            .expect("genre_card rect");
+        assert!(
+            genre_fill.r() < 245 && genre_fill != egui::Color32::from_white_alpha(22),
+            "genre_card fill must not be white-alpha on light window, got {genre_fill:?}"
+        );
+
+        let row_hover = rects
+            .iter()
+            .find(|r| (r.rect.height() - 80.0).abs() < 0.5)
+            .map(|r| r.fill)
+            .expect("hovered result_row fill");
+        assert!(
+            row_hover.r() < 245 && row_hover != egui::Color32::from_white_alpha(26),
+            "result_row hover fill must not be white-alpha on light window, got {row_hover:?}"
+        );
+
+        let track_sub_col = texts
+            .iter()
+            .find(|(t, _)| t == "Track")
+            .map(|(_, c)| *c)
+            .expect("result_row secondary text");
+        assert!(
+            contrast(track_sub_col, light.window) >= 4.5,
+            "result_row secondary text contrast too low on light window: {track_sub_col:?}"
+        );
+
+        // 2. Dropdown suggestion_row icon circle and hit_row secondary text over #ffffff overlay.
+        let suggestion = crate::api::models::SearchSuggestion {
+            query: "daylight".into(),
+            highlights: vec![(0, 3)],
+        };
+        let hit = TopHit::Track(track);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                suggestion_row(
+                    &mut app,
+                    ui,
+                    &suggestion,
+                    RowState {
+                        selected: false,
+                        activate: false,
+                    },
+                );
+                hit_row(
+                    &mut app,
+                    ui,
+                    0,
+                    &hit,
+                    RowState {
+                        selected: false,
+                        activate: false,
+                    },
+                );
+            },
+        );
+        out.textures_delta.clear();
+        rects.clear();
+        circles.clear();
+        texts.clear();
+        for s in &out.shapes {
+            collect_shapes(&s.shape, &mut rects, &mut circles, &mut texts);
+        }
+
+        let sug_circle = circles
+            .iter()
+            .find(|c| (c.radius - 14.0).abs() < 0.5)
+            .map(|c| c.fill)
+            .expect("suggestion_row circle");
+        assert!(
+            sug_circle.r() < 245 && sug_circle != egui::Color32::from_white_alpha(24),
+            "suggestion_row icon circle must not be white-alpha on light overlay, got {sug_circle:?}"
+        );
+
+        let hit_sub_col = texts
+            .iter()
+            .find(|(t, _)| t.contains("Track"))
+            .map(|(_, c)| *c)
+            .expect("hit_row secondary text");
+        assert!(
+            contrast(hit_sub_col, light.overlay) >= 4.5,
+            "hit_row secondary text contrast too low on light overlay: {hit_sub_col:?}"
+        );
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -956,17 +956,9 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
     if let Some(label) = &credits.label {
         groups.push((gettext(app.locale, "Label").into_owned(), plain(label)));
     }
-    if groups.is_empty() {
-        theme::text(
-            ui,
-            gettext(app.locale, "No credits for this track."),
-            theme::regular(14.0),
-            GREY,
-        );
-        return;
-    }
     // Luna: TIDAL's credits box is in the page; a plugin that hides it
-    // (TidalEQ's tabs) shows what it put after it in its place.
+    // (TidalEQ's tabs) shows what it put after it in its place. Keep the
+    // anchor and plugin slots active even when a track has no credits.
     if super::plugin_dom::on() {
         use crate::luna::dom::Position;
         use crate::luna::dom_anchors::keys::{NP_CREDITS, NP_PANEL_CONTENT};
@@ -977,11 +969,27 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         if !super::plugin_dom::hidden(NP_CREDITS) {
-            credits_list(app, ui, &groups);
+            if groups.is_empty() {
+                theme::text(
+                    ui,
+                    gettext(app.locale, "No credits for this track."),
+                    theme::regular(14.0),
+                    GREY,
+                );
+            } else {
+                credits_list(app, ui, &groups);
+            }
         }
         // After the box, which is the panel's last child: an append to it.
         super::plugin_slots::column(ui, NP_CREDITS, Position::After);
         super::plugin_slots::column(ui, NP_PANEL_CONTENT, Position::Append);
+    } else if groups.is_empty() {
+        theme::text(
+            ui,
+            gettext(app.locale, "No credits for this track."),
+            theme::regular(14.0),
+            GREY,
+        );
     } else {
         credits_list(app, ui, &groups);
     }
@@ -1433,5 +1441,166 @@ mod tests {
         let alone = place(narrow, 30.0, 1095.0, false);
         assert_eq!(alone.cover.width(), 440.0);
         assert_eq!(alone.cover.left(), 105.0);
+    }
+
+    fn test_app() -> (crate::app::App, std::path::PathBuf) {
+        let root = crate::paths::unique_test_dir("now-playing-credits-test");
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.credits = crate::model::Loadable::Loaded(crate::model::TrackCredits::default());
+        (app, root)
+    }
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_texts(s, out)),
+            _ => {}
+        }
+    }
+
+    fn run_empty_credits_with_overlay(
+        overlay: crate::luna::dom::DomOverlay,
+    ) -> (Vec<String>, Option<[f32; 4]>) {
+        let (mut app, root) = test_app();
+        crate::ui::plugin_dom::test_overlay(Some(overlay));
+        let _ = crate::ui::plugin_dom::test_frame_reset(None);
+        crate::ui::plugin_dom::note(|f| {
+            f.now_playing = Some(crate::luna::dom_anchors::NowPlaying::default());
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                super::credits(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+        let frame = crate::ui::plugin_dom::test_frame_reset(None);
+        crate::ui::plugin_dom::test_overlay(None);
+        let _ = std::fs::remove_dir_all(&root);
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        let credits_rect = frame.now_playing.and_then(|np| np.credits_rect);
+        (texts, credits_rect)
+    }
+
+    #[test]
+    fn empty_credits_panel_registers_anchor_and_renders_plugin_slots() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Injected, Position, Style, VNode};
+        use crate::luna::dom_anchors::keys;
+
+        let text_node = |id: u64, label: &str| VNode {
+            id,
+            tag: "div".into(),
+            children: vec![VNode {
+                id: id + 100,
+                tag: "#text".into(),
+                text: Some(label.into()),
+                ..VNode::default()
+            }],
+            ..VNode::default()
+        };
+
+        // 1. NP_CREDITS visible: empty-state text, both plugin slots, and credits_rect are present.
+        let visible_overlay = DomOverlay {
+            version: 1,
+            injected: vec![
+                Injected {
+                    anchor: keys::NP_CREDITS.into(),
+                    position: Position::After,
+                    nodes: vec![text_node(1, "AFTER-CREDITS-SLOT")],
+                },
+                Injected {
+                    anchor: keys::NP_PANEL_CONTENT.into(),
+                    position: Position::Append,
+                    nodes: vec![text_node(2, "APPEND-PANEL-SLOT")],
+                },
+            ],
+            ..DomOverlay::default()
+        };
+        let (texts, credits_rect) = run_empty_credits_with_overlay(visible_overlay);
+        assert!(
+            credits_rect.is_some(),
+            "NP_CREDITS rect must be recorded when credits are empty"
+        );
+        assert!(
+            texts.iter().any(|t| t == "No credits for this track."),
+            "empty credits message must still render: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "AFTER-CREDITS-SLOT"),
+            "NP_CREDITS After slot must render: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "APPEND-PANEL-SLOT"),
+            "NP_PANEL_CONTENT Append slot must render: {texts:?}"
+        );
+
+        // 2. NP_CREDITS hidden via display: none: empty-state text is hidden, slots still run.
+        let mut hidden_overlay = DomOverlay {
+            version: 2,
+            injected: vec![
+                Injected {
+                    anchor: keys::NP_CREDITS.into(),
+                    position: Position::After,
+                    nodes: vec![text_node(3, "AFTER-CREDITS-SLOT")],
+                },
+                Injected {
+                    anchor: keys::NP_PANEL_CONTENT.into(),
+                    position: Position::Append,
+                    nodes: vec![text_node(4, "APPEND-PANEL-SLOT")],
+                },
+            ],
+            ..DomOverlay::default()
+        };
+        hidden_overlay.hosts.insert(
+            keys::NP_CREDITS.into(),
+            HostOverride {
+                style: Style {
+                    display: Some("none".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        let (texts, credits_rect) = run_empty_credits_with_overlay(hidden_overlay);
+        assert!(
+            credits_rect.is_some(),
+            "NP_CREDITS rect must still be recorded when hidden"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "No credits for this track."),
+            "hidden NP_CREDITS must suppress empty credits message: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "AFTER-CREDITS-SLOT"),
+            "NP_CREDITS After slot must render even when NP_CREDITS is hidden: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "APPEND-PANEL-SLOT"),
+            "NP_PANEL_CONTENT Append slot must render even when NP_CREDITS is hidden: {texts:?}"
+        );
     }
 }

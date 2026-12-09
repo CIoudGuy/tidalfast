@@ -2012,7 +2012,14 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
         .rect_filled(bar, 0.0, palette.window.gamma_multiply(0.62));
     ui.painter().line_segment(
         [bar.left_bottom(), bar.right_bottom()],
-        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(18)),
+        egui::Stroke::new(
+            1.0,
+            if palette.dark {
+                egui::Color32::from_white_alpha(18)
+            } else {
+                palette.outline
+            },
+        ),
     );
     let inner = bar.shrink2(vec2(widgets::PAGE_PADDING, 0.0));
     // Play, Shuffle, Follow, Artist radio, Share and More as icon-over-label
@@ -3184,5 +3191,50 @@ mod tests {
             egui::Color32::from_rgb(0x02, 0x00, 0x0e)
         );
         crate::ui::plugin_dom::test_overlay(None);
+    }
+
+    #[test]
+    fn light_mode_sticky_header_hairline_is_visible() {
+        let mut fixture = Fixture::new();
+        fixture.app.palette = crate::theme::Palette::light();
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let mut output = fixture.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(area),
+                ..Default::default()
+            },
+            |ui| sticky_header(&mut fixture.app, ui, area, "art0", STICKY_AFTER + 60.0),
+        );
+        output.textures_delta.clear();
+
+        fn find_line_stroke(shape: &egui::Shape, out: &mut Vec<egui::Stroke>) {
+            match shape {
+                egui::Shape::LineSegment { stroke, .. } => out.push(*stroke),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        find_line_stroke(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut strokes = Vec::new();
+        for s in &output.shapes {
+            find_line_stroke(&s.shape, &mut strokes);
+        }
+        let bottom = strokes
+            .iter()
+            .find(|s| s.width > 0.5)
+            .expect("sticky_header bottom hairline stroke");
+        assert_ne!(
+            bottom.color,
+            egui::Color32::from_white_alpha(18),
+            "sticky_header bottom hairline must not use white-alpha in light mode"
+        );
+        assert_eq!(
+            bottom.color,
+            crate::theme::Palette::light().outline,
+            "sticky_header bottom hairline must use palette.outline in light mode"
+        );
     }
 }

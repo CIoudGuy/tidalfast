@@ -10009,12 +10009,16 @@ impl App {
     /// TIDAL refuses them for some remote devices, so the controls are
     /// disabled for those rather than failing when used.
     pub fn can_set_volume(&self) -> bool {
+        if self.target() == Target::Local && self.local.output.volume_locked {
+            return false;
+        }
         self.now_playing().is_none_or(|now| now.can_set_volume)
     }
 
     fn set_volume(&mut self, percent: u8, settle: bool) {
         let percent = percent.min(100);
         match self.target() {
+            Target::Local if self.local.output.volume_locked => {}
             Target::Local => {
                 let volume = percent_to_volume(percent);
                 self.local.volume = volume;
@@ -11361,11 +11365,22 @@ impl App {
                 }
             }
             Action::SetVolume(percent) => {
+                if !self.can_set_volume() {
+                    return;
+                }
                 self.volume_before_mute = None;
                 self.set_volume(percent, true);
             }
-            Action::PreviewVolume(percent) => self.set_volume(percent, false),
+            Action::PreviewVolume(percent) => {
+                if !self.can_set_volume() {
+                    return;
+                }
+                self.set_volume(percent, false);
+            }
             Action::VolumeBy(delta) => {
+                if !self.can_set_volume() {
+                    return;
+                }
                 if let Some(now) = self.now_playing() {
                     let next =
                         (i16::from(now.volume_percent) + i16::from(delta)).clamp(0, 100) as u8;
@@ -11661,6 +11676,132 @@ impl App {
                 self.backend.api(ApiRequest::RemoveFromPlaylist {
                     playlist_id,
                     uris,
+                    snapshot_id,
+                });
+            }
+            Action::RemovePlaylistIndices {
+                playlist_id,
+                indices,
+            } => {
+                let mut indices = indices;
+                indices.sort_unstable_by(|a, b| b.cmp(a));
+                indices.dedup();
+                if indices.is_empty() {
+                    return;
+                }
+                let snapshot_id = self
+                    .playlist_pages
+                    .get(&playlist_id)
+                    .and_then(|page| page.playlist.get())
+                    .and_then(|playlist| playlist.snapshot_id.clone());
+                let mut valid_indices = Vec::with_capacity(indices.len());
+                let (total_delta, removed_ms, has_page) =
+                    if let Some(page) = self.playlist_pages.get(&playlist_id) {
+                        let end = page
+                            .items
+                            .base_offset
+                            .saturating_add(page.items.items.len() as u32);
+                        for &idx in &indices {
+                            if page.items.total.is_some_and(|total| idx >= total)
+                                || (page.items.total.is_none()
+                                    && page.items.is_complete()
+                                    && idx >= end)
+                            {
+                                continue;
+                            }
+                            valid_indices.push(idx);
+                        }
+                        if valid_indices.is_empty() {
+                            return;
+                        }
+                        self.prepare_playlist_mutation(&playlist_id);
+                        let page = self
+                            .playlist_pages
+                            .get_mut(&playlist_id)
+                            .expect("checked above");
+                        let mut removed_before = 0_u32;
+                        let mut removed_in_window = 0_u32;
+                        let mut removed_after = 0_u32;
+                        let mut removed_ms = 0_u64;
+                        let mut removed_uris: Vec<String> = Vec::new();
+                        for &idx in &valid_indices {
+                            if idx >= end {
+                                removed_after = removed_after.saturating_add(1);
+                            } else if idx >= page.items.base_offset {
+                                let local = (idx - page.items.base_offset) as usize;
+                                let removed_item = page.items.items.remove(local);
+                                if let Some(playable) = removed_item.playable() {
+                                    removed_ms = removed_ms
+                                        .saturating_add(u64::from(playable.duration_ms()));
+                                    removed_uris.push(playable.uri().to_string());
+                                }
+                                removed_in_window = removed_in_window.saturating_add(1);
+                            } else {
+                                page.items.base_offset = page.items.base_offset.saturating_sub(1);
+                                removed_before = removed_before.saturating_add(1);
+                            }
+                        }
+                        for uri in removed_uris {
+                            let still_present = page
+                                .items
+                                .items
+                                .iter()
+                                .any(|item| item.playable().is_some_and(|p| p.uri() == uri));
+                            if !still_present {
+                                page.local_additions.remove(&uri);
+                            }
+                        }
+                        let total_delta = removed_before
+                            .saturating_add(removed_in_window)
+                            .saturating_add(removed_after);
+                        let window_shift = removed_before.saturating_add(removed_in_window);
+                        page.items.total = page
+                            .items
+                            .total
+                            .map(|total| total.saturating_sub(total_delta));
+                        page.items.next_offset = page
+                            .items
+                            .next_offset
+                            .map(|offset| offset.saturating_sub(window_shift))
+                            .filter(|offset| page.items.total.is_none_or(|total| *offset < total));
+                        if total_delta > 0 {
+                            page.items.revision = page.items.revision.wrapping_add(1);
+                        }
+                        let removed_secs = i64::try_from(removed_ms / 1000).unwrap_or(i64::MAX);
+                        if let Loadable::Loaded(playlist) = &mut page.playlist {
+                            decrease_playlist_total(playlist, total_delta);
+                            adjust_playlist_duration(playlist, -removed_secs);
+                        }
+                        (total_delta, removed_secs, true)
+                    } else {
+                        valid_indices = indices;
+                        (
+                            u32::try_from(valid_indices.len()).unwrap_or(u32::MAX),
+                            0,
+                            false,
+                        )
+                    };
+                if !has_page {
+                    self.prepare_playlist_mutation(&playlist_id);
+                }
+                self.confirm(
+                    format!("playlist:{playlist_id}"),
+                    gettext(self.locale, "Removed from playlist").into_owned(),
+                    None,
+                );
+                if let Some(playlists) = self.library.playlists.get_mut() {
+                    for playlist in playlists
+                        .iter_mut()
+                        .filter(|playlist| playlist.id == playlist_id)
+                    {
+                        decrease_playlist_total(playlist, total_delta);
+                        adjust_playlist_duration(playlist, -removed_ms);
+                    }
+                }
+                self.playlist_write_sent();
+                self.backend.api(ApiRequest::RemovePlaylistIndices {
+                    playlist_id,
+                    indices: valid_indices,
                     snapshot_id,
                 });
             }
@@ -26974,6 +27115,158 @@ mod tests {
     }
 
     #[test]
+    fn removing_playlist_indices_removes_only_targeted_duplicate_and_handles_window_offsets() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+
+        let make_row = |uri: &str, duration_ms: u32| {
+            let mut row = cached_playlist_row(uri);
+            if let Some(PlayableItem::Track(t)) = &mut row.item {
+                t.duration_ms = duration_ms;
+            }
+            row
+        };
+
+        let mut items = PagedList::default();
+        items.restore_cached(
+            vec![
+                make_row("tidal:track:a", 120_000),
+                make_row("tidal:track:b", 180_000),
+                make_row("tidal:track:a", 120_000),
+            ],
+            3,
+            None,
+        );
+        let rev_before = items.revision;
+        let mut local_additions = std::collections::BTreeSet::new();
+        local_additions.insert("tidal:track:a".to_string());
+        app.playlist_pages.insert(
+            "dup".into(),
+            PlaylistPage {
+                items,
+                playlist: Loadable::Loaded(Playlist {
+                    id: "dup".into(),
+                    uri: "tidal:playlist:dup".into(),
+                    items_count: Some(TrackCount { total: 3 }),
+                    tracks: Some(TrackCount { total: 3 }),
+                    duration_secs: Some(420),
+                    ..Default::default()
+                }),
+                local_additions,
+                ..Default::default()
+            },
+        );
+        app.library.playlists = Loadable::Loaded(vec![Playlist {
+            id: "dup".into(),
+            uri: "tidal:playlist:dup".into(),
+            items_count: Some(TrackCount { total: 3 }),
+            tracks: Some(TrackCount { total: 3 }),
+            duration_secs: Some(420),
+            ..Default::default()
+        }]);
+
+        app.apply(
+            Action::RemovePlaylistIndices {
+                playlist_id: "dup".into(),
+                indices: vec![2],
+            },
+            &ctx,
+        );
+
+        let page = &app.playlist_pages["dup"];
+        assert_eq!(page.items.items.len(), 2);
+        assert_eq!(
+            page.items
+                .items
+                .iter()
+                .map(|r| r.playable().unwrap().uri())
+                .collect::<Vec<_>>(),
+            vec!["tidal:track:a", "tidal:track:b"]
+        );
+        assert_eq!(page.items.total, Some(2));
+        assert_eq!(page.items.revision, rev_before.wrapping_add(1));
+        assert_eq!(page.playlist.get().unwrap().duration_secs, Some(300));
+        assert_eq!(page.playlist.get().unwrap().track_total(), 2);
+        assert!(
+            page.local_additions.contains("tidal:track:a"),
+            "copy at index 0 remains, so local_additions must keep track_a"
+        );
+        let listed = &app.library.playlists.get().unwrap()[0];
+        assert_eq!(listed.track_total(), 2);
+        assert_eq!(listed.duration_secs, Some(300));
+        assert!(matches!(
+            app.backend.take_playlist_add_requests().as_slice(),
+            [ApiRequest::RemovePlaylistIndices { playlist_id, indices, .. }]
+                if playlist_id == "dup" && indices == &[2]
+        ));
+
+        // Removing the last remaining copy at index 0 drops it from local_additions.
+        app.apply(
+            Action::RemovePlaylistIndices {
+                playlist_id: "dup".into(),
+                indices: vec![0],
+            },
+            &ctx,
+        );
+        assert!(
+            !app.playlist_pages["dup"]
+                .local_additions
+                .contains("tidal:track:a")
+        );
+
+        // Partial window with base_offset > 0, before-window, in-window, after-window, and out-of-bounds indices.
+        let _ = app.backend.take_playlist_add_requests();
+        let partial = PagedList {
+            base_offset: 2,
+            loaded_once: true,
+            items: vec![
+                make_row("tidal:track:a", 100_000),
+                make_row("tidal:track:b", 200_000),
+            ],
+            total: Some(6),
+            next_offset: Some(4),
+            ..Default::default()
+        };
+        let partial_rev = partial.revision;
+        app.playlist_pages.insert(
+            "win".into(),
+            PlaylistPage {
+                items: partial,
+                playlist: Loadable::Loaded(Playlist {
+                    id: "win".into(),
+                    uri: "tidal:playlist:win".into(),
+                    items_count: Some(TrackCount { total: 6 }),
+                    tracks: Some(TrackCount { total: 6 }),
+                    duration_secs: Some(900),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        app.apply(
+            Action::RemovePlaylistIndices {
+                playlist_id: "win".into(),
+                indices: vec![0, 3, 5, 99, 3],
+            },
+            &ctx,
+        );
+        let win = &app.playlist_pages["win"];
+        assert_eq!(win.items.base_offset, 1);
+        assert_eq!(win.items.items.len(), 1);
+        assert_eq!(
+            win.items.items[0].playable().unwrap().uri(),
+            "tidal:track:a"
+        );
+        assert_eq!(win.items.total, Some(3));
+        assert_eq!(win.items.next_offset, Some(2));
+        assert_eq!(win.items.revision, partial_rev.wrapping_add(1));
+        assert_eq!(win.playlist.get().unwrap().track_total(), 3);
+        assert_eq!(win.playlist.get().unwrap().duration_secs, Some(700));
+        app.backend.shutdown();
+    }
+
+    #[test]
     fn an_overlapping_window_can_extend_a_restored_partial_prefix() {
         let mut app = headless_app();
         app.backend.set_offline(true);
@@ -29567,6 +29860,67 @@ mod tests {
         let server_err =
             widgets::sanitize_error_message("500 Internal Server Error", Locale::English);
         assert_eq!(server_err.as_ref(), "500 Internal Server Error");
+    }
+
+    #[test]
+    fn bit_perfect_volume_lock_blocks_keyboard_media_and_volume_actions() {
+        use crate::tidal_engine::LocalTrack;
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        app.local_ready = true;
+        app.local.output.volume_locked = true;
+        app.local.volume = u16::MAX;
+        app.settings.volume = u16::MAX;
+        app.settings_dirty = false;
+        app.volume_before_mute = Some(75);
+
+        // Idle local target.
+        assert!(matches!(app.target(), Target::Local));
+        assert!(!app.can_set_volume());
+        for action in [
+            Action::SetVolume(25),
+            Action::PreviewVolume(40),
+            Action::VolumeBy(-20),
+            Action::ToggleMute,
+        ] {
+            app.apply(action, &ctx);
+            assert_eq!(app.local.volume, u16::MAX);
+            assert_eq!(app.settings.volume, u16::MAX);
+            assert!(!app.settings_dirty);
+            assert!(app.pending_local_volume.is_none());
+            assert_eq!(app.volume_before_mute, Some(75));
+        }
+
+        // Locally playing target.
+        app.local.track = Some(LocalTrack {
+            uri: "tidal:track:1".into(),
+            title: "Song".into(),
+            duration_ms: 1_000,
+            ..LocalTrack::default()
+        });
+        app.local.track_sequence = 1;
+        app.local.playback = Playback::Playing;
+        app.refresh_frame_now();
+        assert!(app.now_playing().is_some_and(|now| now.local));
+        assert!(!app.can_set_volume());
+        for action in [
+            Action::SetVolume(25),
+            Action::PreviewVolume(40),
+            Action::VolumeBy(-20),
+            Action::ToggleMute,
+        ] {
+            app.apply(action, &ctx);
+            assert_eq!(app.local.volume, u16::MAX);
+            assert_eq!(app.settings.volume, u16::MAX);
+            assert!(!app.settings_dirty);
+            assert!(app.pending_local_volume.is_none());
+            assert_eq!(app.volume_before_mute, Some(75));
+        }
+        app.backend.shutdown();
     }
 }
 

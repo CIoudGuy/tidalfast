@@ -1860,6 +1860,17 @@ pub(crate) fn track_row_response(
     app: &mut App,
     row: TrackRow<'_>,
 ) -> (egui::Response, Option<RowPick>) {
+    track_row_response_in_playlist(ui, app, row, None, None)
+}
+
+/// Also exposes playlist-index removal targets when drawn inside a playlist table.
+pub(crate) fn track_row_response_in_playlist(
+    ui: &mut Ui,
+    app: &mut App,
+    row: TrackRow<'_>,
+    playlist_index: Option<u32>,
+    picked_indices: Option<&[u32]>,
+) -> (egui::Response, Option<RowPick>) {
     // Virtual lists reuse the visible slots as they scroll. Keep focus and
     // accessibility actions attached to the song and its occurrence instead.
     // Now playing and Next up can both contain the same song at index zero.
@@ -1875,7 +1886,7 @@ pub(crate) fn track_row_response(
             .unwrap_or(row.index),
     ));
     ui.scope_builder(UiBuilder::new().id(id), |ui| {
-        track_row_contents(ui, app, row)
+        track_row_contents(ui, app, row, playlist_index, picked_indices)
     })
     .inner
 }
@@ -1897,6 +1908,8 @@ fn track_row_contents(
     ui: &mut Ui,
     app: &mut App,
     row: TrackRow<'_>,
+    playlist_index: Option<u32>,
+    picked_indices: Option<&[u32]>,
 ) -> (egui::Response, Option<RowPick>) {
     let palette = app.palette;
     // TIDAL's track tables use 48-point rows; the queue keeps its compact
@@ -2112,6 +2125,7 @@ fn track_row_contents(
                 playing,
                 unavailable,
                 row_list_ref,
+                playlist_index,
             ))
         } else {
             classic_row_cells(
@@ -2124,6 +2138,7 @@ fn track_row_contents(
                 is_current,
                 playing,
                 unavailable,
+                playlist_index,
             )
         }
     };
@@ -2197,9 +2212,16 @@ fn track_row_contents(
                     } => Some(playlist),
                     _ => None,
                 };
-                picked_menu(ui, app, row.picked_songs, editable);
+                super::menus::picked_menu_at(ui, app, row.picked_songs, editable, picked_indices);
             } else {
-                item_menu(ui, app, row.item, Some(row.context), Some(row.index));
+                super::menus::item_menu_at(
+                    ui,
+                    app,
+                    row.item,
+                    Some(row.context),
+                    Some(row.index),
+                    playlist_index,
+                );
             }
         });
     crate::autoscroll::row(ui, &response);
@@ -2219,6 +2241,7 @@ fn classic_row_cells(
     is_current: bool,
     playing: bool,
     unavailable: bool,
+    playlist_index: Option<u32>,
 ) -> Option<Rect> {
     let palette = app.palette;
     let width = rect.width();
@@ -2578,7 +2601,16 @@ fn classic_row_cells(
         crate::ui::widgets::menu_popup(&more)
             .id(menu_id)
             .frame(menu_frame(&palette))
-            .show(|ui| item_menu(ui, app, row.item, Some(row.context), Some(row.index)));
+            .show(|ui| {
+                super::menus::item_menu_at(
+                    ui,
+                    app,
+                    row.item,
+                    Some(row.context),
+                    Some(row.index),
+                    playlist_index,
+                );
+            });
     }
 
     // The cell that holds the play control: the number column when there
@@ -3777,6 +3809,7 @@ fn tidal_row_cells(
     playing: bool,
     unavailable: bool,
     list: Option<&str>,
+    playlist_index: Option<u32>,
 ) -> Rect {
     let palette = app.palette;
     let painter = ui.painter().clone();
@@ -4439,7 +4472,16 @@ fn tidal_row_cells(
         crate::ui::widgets::menu_popup(&more)
             .id(menu_id)
             .frame(menu_frame(&palette))
-            .show(|ui| item_menu(ui, app, row.item, Some(row.context), Some(row.index)));
+            .show(|ui| {
+                super::menus::item_menu_at(
+                    ui,
+                    app,
+                    row.item,
+                    Some(row.context),
+                    Some(row.index),
+                    playlist_index,
+                );
+            });
     }
     if !cols.buttons {
         return number;

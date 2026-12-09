@@ -1669,6 +1669,10 @@ pub enum Action {
         playlist_id: String,
         uris: Vec<String>,
     },
+    RemovePlaylistIndices {
+        playlist_id: String,
+        indices: Vec<u32>,
+    },
     MoveInPlaylist {
         playlist_id: String,
         from: u32,

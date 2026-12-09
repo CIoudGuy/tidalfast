@@ -1115,13 +1115,24 @@ pub fn item_menu(
     context: Option<&RowContext>,
     index: Option<usize>,
 ) {
-    track_menu(ui, app, item, context, index, true);
+    track_menu(ui, app, item, context, index, None, true);
+}
+
+pub(crate) fn item_menu_at(
+    ui: &mut Ui,
+    app: &mut App,
+    item: &PlayableItem,
+    context: Option<&RowContext>,
+    index: Option<usize>,
+    playlist_index: Option<u32>,
+) {
+    track_menu(ui, app, item, context, index, playlist_index, true);
 }
 
 /// The menu of the song playing, from the player bar or the now-playing
 /// view. TIDAL's has no Play next.
 pub fn playing_menu(ui: &mut Ui, app: &mut App, item: &PlayableItem, context: Option<&RowContext>) {
-    track_menu(ui, app, item, context, None, false);
+    track_menu(ui, app, item, context, None, None, false);
 }
 
 fn track_menu(
@@ -1130,6 +1141,7 @@ fn track_menu(
     item: &PlayableItem,
     context: Option<&RowContext>,
     index: Option<usize>,
+    playlist_index: Option<u32>,
     play_next: bool,
 ) {
     let palette = app.palette;
@@ -1190,10 +1202,17 @@ fn track_menu(
     if let Some(playlist_id) = editable
         && menu_item(ui, &palette, None, &gettext(locale, "Remove from playlist"))
     {
-        app.actions.push(Action::RemoveFromPlaylist {
-            playlist_id: playlist_id.clone(),
-            uris: vec![uri.clone()],
-        });
+        if let Some(actual_index) = playlist_index {
+            app.actions.push(Action::RemovePlaylistIndices {
+                playlist_id: playlist_id.clone(),
+                indices: vec![actual_index],
+            });
+        } else {
+            app.actions.push(Action::RemoveFromPlaylist {
+                playlist_id: playlist_id.clone(),
+                uris: vec![uri.clone()],
+            });
+        }
     }
     collection_toggle(ui, app, &uri);
     save_later_toggle(
@@ -1257,6 +1276,16 @@ pub fn picked_menu(
     songs: &[PlayableItem],
     editable_playlist: Option<&(String, Option<String>)>,
 ) {
+    picked_menu_at(ui, app, songs, editable_playlist, None);
+}
+
+pub(crate) fn picked_menu_at(
+    ui: &mut Ui,
+    app: &mut App,
+    songs: &[PlayableItem],
+    editable_playlist: Option<&(String, Option<String>)>,
+    playlist_indices: Option<&[u32]>,
+) {
     let palette = app.palette;
     let locale = app.locale;
     fixed_width(ui, MENU_WIDTH);
@@ -1293,10 +1322,17 @@ pub fn picked_menu(
     if let Some((playlist_id, _)) = editable_playlist
         && menu_item(ui, &palette, None, &gettext(locale, "Remove from playlist"))
     {
-        app.actions.push(Action::RemoveFromPlaylist {
-            playlist_id: playlist_id.clone(),
-            uris: uris.clone(),
-        });
+        if let Some(indices) = playlist_indices {
+            app.actions.push(Action::RemovePlaylistIndices {
+                playlist_id: playlist_id.clone(),
+                indices: indices.to_vec(),
+            });
+        } else {
+            app.actions.push(Action::RemoveFromPlaylist {
+                playlist_id: playlist_id.clone(),
+                uris: uris.clone(),
+            });
+        }
     }
     // One explicit saved state for the whole selection.
     let all_saved = uris.iter().all(|uri| app.is_saved(uri).unwrap_or(false));

@@ -6213,7 +6213,9 @@ fn draw_box(
         .pointer_events
         .as_deref()
         .is_some_and(|p| p.trim() == "none");
+    let disabled_control = is_disabled_control(node);
     let clickable = !inert
+        && !disabled_control
         && (is_button
             || is_link
             || listens("click")
@@ -6648,6 +6650,7 @@ fn draw_box(
     // Whether this box sits inside another plugin box (not a slot's own
     // element): its children are nested.
     let nested = NESTED.with(|n| n.replace(true));
+    let mut leaf_response: Option<egui::Response> = None;
     let inner = ui.scope(|ui| {
         if let Some(o) = opacity {
             ui.multiply_opacity(o);
@@ -6961,7 +6964,11 @@ fn draw_box(
                         let mut natural_more = 0.0f32;
                         let mut natural_row: Option<f32> = None;
                         let mut shared_tallest: Option<f32> = None;
-                        drawn |= leaf(ui, node, inherit, width, height, rot, cx);
+                        let (leaf_drawn, resp) = leaf(ui, node, inherit, width, height, rot, cx);
+                        drawn |= leaf_drawn;
+                        if resp.is_some() {
+                            leaf_response = resp;
+                        }
                         if let Some(text) = node.text.as_deref().filter(|t| !t.is_empty())
                             && !matches!(
                                 node.tag.as_str(),
@@ -7823,12 +7830,13 @@ fn draw_box(
     }
     // `pointer-events: none` (radiant-lyrics' full-window background canvas)
     // lets the pointer through to what is under it.
-    if !inert && ui.rect_contains_pointer(rect) {
+    let hit_rect = leaf_response.as_ref().map_or(rect, |r| r.rect);
+    if !inert && (ui.rect_contains_pointer(rect) || ui.rect_contains_pointer(hit_rect)) {
         let moves = node
             .listens
             .iter()
             .any(|l| l == "mousemove" || l == "pointermove");
-        plugin_dom::pointer_over_node(node.id, rect, moves);
+        plugin_dom::pointer_over_node(node.id, hit_rect, moves);
     }
     drawn |= fill.is_some() || width.is_some() || height.is_some() || has_url;
     if !drawn {
@@ -7838,13 +7846,19 @@ fn draw_box(
     if inert {
         return true;
     }
-    let sense = if clickable {
-        Sense::click()
-    } else {
-        Sense::hover()
+    let response = match leaf_response {
+        Some(r) => r,
+        None => {
+            let sense = if clickable {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            ui.interact(rect, egui::Id::new(("luna-node", node.id)), sense)
+        }
     };
-    let response = ui.interact(rect, egui::Id::new(("luna-node", node.id)), sense);
-    let pointer = style.cursor.as_deref() == Some("pointer") || is_button || is_link;
+    let pointer =
+        !disabled_control && (style.cursor.as_deref() == Some("pointer") || is_button || is_link);
     let response = if pointer {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -7860,9 +7874,21 @@ fn draw_box(
     true
 }
 
+fn is_disabled_control(node: &VNode) -> bool {
+    attr(node, "disabled").is_some()
+        && matches!(
+            node.tag.as_str(),
+            "button" | "input" | "select" | "textarea"
+        )
+}
+
 /// Send the listened-for events of an element's response.
 fn events(ui: &egui::Ui, node: &VNode, response: &egui::Response) {
     let listens = |kind: &str| node.listens.iter().any(|l| l == kind);
+    let disabled = is_disabled_control(node);
+    let is_check_or_radio = node.tag == "input"
+        && attr(node, "type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"));
     // egui gives a press to the last widget laid over the pointer, which is
     // the outermost element (its box is known only after its children
     // drew). A browser aims clicks at the deepest element under the pointer
@@ -7887,14 +7913,22 @@ fn events(ui: &egui::Ui, node: &VNode, response: &egui::Response) {
             "rect": [r.min.x, r.min.y, r.width(), r.height()],
         })
     };
-    if response.clicked() && (listens("click") || node.tag == "button" || node.tag == "a") {
+    if !disabled
+        && !is_check_or_radio
+        && response.clicked()
+        && (listens("click") || node.tag == "button" || node.tag == "a")
+    {
         plugin_dom::send(target.clone(), "click", data(ui));
     }
-    if response.double_clicked() && listens("dblclick") {
+    if !disabled && response.double_clicked() && listens("dblclick") {
         plugin_dom::send(target.clone(), "dblclick", data(ui));
     }
     // Unless it went with the press (`plugin_dom::filter_raw_input`).
-    if response.secondary_clicked() && listens("contextmenu") && !plugin_dom::contextmenu_sent() {
+    if !disabled
+        && response.secondary_clicked()
+        && listens("contextmenu")
+        && !plugin_dom::contextmenu_sent()
+    {
         let mut d = data(ui);
         d["button"] = json!(2);
         plugin_dom::send(target.clone(), "contextmenu", d);
@@ -8097,7 +8131,8 @@ fn rich(ctx: &egui::Context, text: &str, inherit: Inherit, style: &Style) -> Ric
     text
 }
 
-/// Replaced elements: images, SVG, form controls. `true` when drawn.
+/// Replaced elements: images, SVG, form controls. `true` when drawn, plus any
+/// interactive widget response so `draw_box` avoids layering a competing hit rect.
 fn leaf(
     ui: &mut egui::Ui,
     node: &VNode,
@@ -8106,12 +8141,12 @@ fn leaf(
     height: Option<f32>,
     rot: f32,
     cx: &Cx,
-) -> bool {
+) -> (bool, Option<egui::Response>) {
     let attr_len =
         |name: &str| attr(node, name).and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
     match node.tag.as_str() {
-        "canvas" => super::luna_canvas::show(ui, node, width, height),
-        "video" => super::luna_video::show(ui, node, width, height),
+        "canvas" => (super::luna_canvas::show(ui, node, width, height), None),
+        "video" => (super::luna_video::show(ui, node, width, height), None),
         "svg" | "img" => {
             let (w, h) = (width.or(attr_len("width")), height.or(attr_len("height")));
             // An image CSS gives no size keeps its natural one (and its
@@ -8139,7 +8174,7 @@ fn leaf(
             ) else {
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 let _ = rect;
-                return true;
+                return (true, None);
             };
             let image = match source {
                 ImageSource::Uri(uri) => egui::Image::new(uri),
@@ -8161,12 +8196,12 @@ fn leaf(
                 image = image.corner_radius(CornerRadius::same(r));
             }
             ui.add(image);
-            true
+            (true, None)
         }
         "input" => input(ui, node, inherit, width, height, cx),
         "textarea" => text_input(ui, node, inherit, width, true),
         "select" => select(ui, node, width),
-        _ => false,
+        _ => (false, None),
     }
 }
 
@@ -8840,7 +8875,8 @@ fn input(
     width: Option<f32>,
     height: Option<f32>,
     cx: &Cx,
-) -> bool {
+) -> (bool, Option<egui::Response>) {
+    let disabled = attr(node, "disabled").is_some();
     let kind = attr(node, "type").unwrap_or("text").to_ascii_lowercase();
     match kind.as_str() {
         "range" => {
@@ -8856,46 +8892,57 @@ fn input(
                 .as_deref()
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(min);
-            let mut value = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(shown);
+            let mut value = if disabled {
+                shown
+            } else {
+                ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(shown)
+            };
             let response = if node.track.is_some() || node.thumb.is_some() {
                 let size = vec2(width.unwrap_or(129.0), height.unwrap_or(16.0));
-                styled_range(
-                    ui,
-                    node,
-                    size,
-                    cx,
-                    inherit.back,
-                    [min, max, step],
-                    &mut value,
-                )
+                ui.add_enabled_ui(!disabled, |ui| {
+                    styled_range(
+                        ui,
+                        node,
+                        size,
+                        cx,
+                        inherit.back,
+                        [min, max, step],
+                        &mut value,
+                    )
+                })
+                .inner
             } else {
                 ui.spacing_mut().slider_width = width.unwrap_or(86.0);
-                ui.add(
+                ui.add_enabled(
+                    !disabled,
                     egui::Slider::new(&mut value, min..=max)
                         .step_by(step.max(1e-6))
                         .show_value(false),
                 )
             };
-            if response.changed() {
-                ui.data_mut(|d| d.insert_temp(id, value));
-                plugin_dom::send(
-                    DomTarget::Node(node.id),
-                    "input",
-                    json!({ "value": value.to_string() }),
-                );
-            }
-            if response.drag_stopped() || (response.changed() && !response.dragged()) {
-                plugin_dom::send(
-                    DomTarget::Node(node.id),
-                    "change",
-                    json!({ "value": value.to_string() }),
-                );
-            }
-            if !response.dragged() {
+            if !disabled {
+                if response.changed() {
+                    ui.data_mut(|d| d.insert_temp(id, value));
+                    plugin_dom::send(
+                        DomTarget::Node(node.id),
+                        "input",
+                        json!({ "value": value.to_string() }),
+                    );
+                }
+                if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                    plugin_dom::send(
+                        DomTarget::Node(node.id),
+                        "change",
+                        json!({ "value": value.to_string() }),
+                    );
+                }
+                if !response.dragged() {
+                    ui.data_mut(|d| d.remove::<f64>(id));
+                }
+            } else {
                 ui.data_mut(|d| d.remove::<f64>(id));
             }
-            events(ui, node, &response);
-            true
+            (true, Some(response))
         }
         "checkbox" | "radio" => {
             let shown = node
@@ -8906,14 +8953,19 @@ fn input(
             // plugins' document reports it (or a second goes by).
             let id = egui::Id::new(("luna-check", node.id));
             let now = ui.input(|i| i.time);
-            let pending: Option<(bool, f64)> = ui.data(|d| d.get_temp(id));
-            let mut checked = match pending {
-                Some((want, at)) if want != shown && now - at < 1.0 => want,
-                Some(_) => {
-                    ui.data_mut(|d| d.remove::<(bool, f64)>(id));
-                    shown
+            let mut checked = if disabled {
+                ui.data_mut(|d| d.remove::<(bool, f64)>(id));
+                shown
+            } else {
+                let pending: Option<(bool, f64)> = ui.data(|d| d.get_temp(id));
+                match pending {
+                    Some((want, at)) if want != shown && now - at < 1.0 => want,
+                    Some(_) => {
+                        ui.data_mut(|d| d.remove::<(bool, f64)>(id));
+                        shown
+                    }
+                    None => shown,
                 }
-                None => shown,
             };
             let label = attr(node, "aria-label").unwrap_or("");
             // Chromium's form controls on a dark page: a grey box with a
@@ -8934,20 +8986,39 @@ fn input(
                         s.fg_stroke.color = Color32::WHITE;
                         s.corner_radius = corner;
                     }
-                    ui.checkbox(&mut checked, label)
+                    if kind == "radio" {
+                        ui.add_enabled(!disabled, egui::RadioButton::new(checked, label))
+                    } else {
+                        ui.add_enabled(!disabled, egui::Checkbox::new(&mut checked, label))
+                    }
                 })
                 .inner;
-            if response.changed() {
-                // The document toggles it on the click, as a browser does,
-                // and reports `input` and `change` to the plugin.
-                ui.data_mut(|d| d.insert_temp(id, (checked, now)));
-                plugin_dom::send(DomTarget::Node(node.id), "click", json!({}));
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(1100));
+            if !disabled {
+                let activated = if kind == "radio" {
+                    response.clicked()
+                } else {
+                    response.changed()
+                };
+                if activated {
+                    // The document toggles it on the click, as a browser does,
+                    // and reports `input` and `change` to the plugin.
+                    if kind == "radio" {
+                        if !checked {
+                            ui.data_mut(|d| d.insert_temp(id, (true, now)));
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(1100));
+                        }
+                    } else {
+                        ui.data_mut(|d| d.insert_temp(id, (checked, now)));
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(1100));
+                    }
+                    plugin_dom::send(DomTarget::Node(node.id), "click", json!({}));
+                }
             }
-            true
+            (true, Some(response))
         }
-        "hidden" => false,
+        "hidden" => (false, None),
         _ => text_input(ui, node, inherit, width, false),
     }
 }
@@ -8968,7 +9039,13 @@ fn styled_range(
     [min, max, step]: [f64; 3],
     value: &mut f64,
 ) -> egui::Response {
-    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(size, sense);
     let font = 14.0;
     let empty = Style::default();
     let track = node.track.as_ref().unwrap_or(&empty);
@@ -8983,7 +9060,8 @@ fn styled_range(
     };
     let track_rect = Rect::from_center_size(rect.center(), vec2(rect.width(), track_h));
     let span = (max - min).max(1e-9);
-    if let Some(pos) = response.interact_pointer_pos()
+    if enabled
+        && let Some(pos) = response.interact_pointer_pos()
         && (response.is_pointer_button_down_on() || response.clicked())
     {
         let room = (rect.width() - thumb_w).max(1.0);
@@ -9103,6 +9181,7 @@ fn field_keys(
     ui: &egui::Ui,
     node: &VNode,
     multiline: bool,
+    readonly: bool,
 ) -> (
     Option<(&'static str, Option<String>)>,
     Vec<serde_json::Value>,
@@ -9193,20 +9272,27 @@ fn field_keys(
                     Some(Event::Text(t)) => Some(t.clone()),
                     _ => None,
                 };
-                let input_type = match key {
-                    Key::Backspace if modifiers.ctrl => Some("deleteWordBackward"),
-                    Key::Backspace => Some("deleteContentBackward"),
-                    Key::Delete if modifiers.ctrl => Some("deleteWordForward"),
-                    Key::Delete => Some("deleteContentForward"),
-                    Key::Enter => Some("insertLineBreak"),
-                    Key::Z if modifiers.command && modifiers.shift => Some("historyRedo"),
-                    Key::Z | Key::Y if modifiers.command => Some(if *key == Key::Z {
-                        "historyUndo"
-                    } else {
-                        "historyRedo"
-                    }),
-                    _ if text.is_some() => Some("insertText"),
-                    _ => None,
+                let editing_key = matches!(key, Key::Backspace | Key::Delete | Key::Enter)
+                    || (modifiers.command && matches!(key, Key::Z | Key::Y))
+                    || text.is_some();
+                let input_type = if readonly {
+                    None
+                } else {
+                    match key {
+                        Key::Backspace if modifiers.ctrl => Some("deleteWordBackward"),
+                        Key::Backspace => Some("deleteContentBackward"),
+                        Key::Delete if modifiers.ctrl => Some("deleteWordForward"),
+                        Key::Delete => Some("deleteContentForward"),
+                        Key::Enter => Some("insertLineBreak"),
+                        Key::Z if modifiers.command && modifiers.shift => Some("historyRedo"),
+                        Key::Z | Key::Y if modifiers.command => Some(if *key == Key::Z {
+                            "historyUndo"
+                        } else {
+                            "historyRedo"
+                        }),
+                        _ if text.is_some() => Some("insertText"),
+                        _ => None,
+                    }
                 };
                 let (dom, code) = plugin_dom::dom_key(*key, modifiers.shift);
                 // A character key's `key` is the character it types.
@@ -9220,18 +9306,24 @@ fn field_keys(
                 }
                 let cancelled = stroke(data);
                 if !cancelled {
-                    // Enter leaves a one-line field focused, as in Chromium
-                    // (egui's would give the focus up).
-                    if multiline || *key != Key::Enter {
-                        keep.push(event.clone());
-                    }
-                    if let Some(t) = &text {
-                        keep.push(Event::Text(t.clone()));
-                    }
-                    if let Some(t) = input_type {
-                        edited = Some((t, text.clone()));
-                    } else if search && *key == Key::Escape && !modifiers.any() {
-                        edited = Some(("", None));
+                    if readonly {
+                        if !editing_key {
+                            keep.push(event.clone());
+                        }
+                    } else {
+                        // Enter leaves a one-line field focused, as in Chromium
+                        // (egui's would give the focus up).
+                        if multiline || *key != Key::Enter {
+                            keep.push(event.clone());
+                        }
+                        if let Some(t) = &text {
+                            keep.push(Event::Text(t.clone()));
+                        }
+                        if let Some(t) = input_type {
+                            edited = Some((t, text.clone()));
+                        } else if search && *key == Key::Escape && !modifiers.any() {
+                            edited = Some(("", None));
+                        }
                     }
                 }
                 i += if text.is_some() { 2 } else { 1 };
@@ -9249,16 +9341,22 @@ fn field_keys(
             }
             Event::Text(t) => {
                 // Text without a key (an input method's): no key events.
-                if !stroke(json!({ "text": t, "inputType": "insertText" })) {
+                if !readonly && !stroke(json!({ "text": t, "inputType": "insertText" })) {
                     keep.push(event.clone());
                     edited = Some(("insertText", Some(t.clone())));
                 }
                 i += 1;
             }
             Event::Paste(_) | Event::Cut | Event::Copy => {
+                let is_copy = matches!(event, Event::Copy);
                 let (key, clipboard, input_type, text) = match event {
-                    Event::Paste(t) => ("v", "paste", Some("insertFromPaste"), Some(t.clone())),
-                    Event::Cut => ("x", "cut", Some("deleteByCut"), None),
+                    Event::Paste(t) => (
+                        "v",
+                        "paste",
+                        (!readonly).then_some("insertFromPaste"),
+                        Some(t.clone()),
+                    ),
+                    Event::Cut => ("x", "cut", (!readonly).then_some("deleteByCut"), None),
                     _ => ("c", "copy", None, None),
                 };
                 let m = ui.input(|i| i.modifiers);
@@ -9271,7 +9369,7 @@ fn field_keys(
                 if let Some(t) = input_type {
                     data["inputType"] = json!(t);
                 }
-                if !stroke(data) {
+                if !stroke(data) && (!readonly || is_copy) {
                     keep.push(event.clone());
                     if let Some(t) = input_type {
                         edited = Some((t, text));
@@ -9305,9 +9403,11 @@ fn text_input(
     inherit: Inherit,
     width: Option<f32>,
     multiline: bool,
-) -> bool {
+) -> (bool, Option<egui::Response>) {
     let id = egui::Id::new(("luna-text", node.id));
     let field = egui::Id::new(("luna-field", node.id));
+    let disabled = attr(node, "disabled").is_some();
+    let readonly = !disabled && attr(node, "readonly").is_some();
     // A script's `focus()` gives the field the keyboard and its `blur()`
     // takes it away (the overlay marks the page's focused element).
     let marked = egui::Id::new(("luna-focused", node.id));
@@ -9321,37 +9421,53 @@ fn text_input(
     // not the user's.
     let by_script = egui::Id::new(("luna-script-focus", node.id));
     let now = ui.input(|i| i.time);
-    let stale = ui
-        .data(|d| d.get_temp::<(f64, bool)>(by_user))
-        .is_some_and(|(at, told)| now - at < USER_FOCUS_GRACE && told != node.focused);
-    if !stale && ui.data(|d| d.get_temp::<bool>(marked)).unwrap_or(false) != node.focused {
-        ui.data_mut(|d| d.insert_temp(marked, node.focused));
-        let has = ui.memory(|m| m.has_focus(field));
-        if node.focused {
-            if !has {
-                ui.data_mut(|d| d.insert_temp(by_script, true));
-            }
-            ui.memory_mut(|m| m.request_focus(field));
-        } else if has {
-            ui.data_mut(|d| d.insert_temp(by_script, false));
+    let told = egui::Id::new(("luna-told-focus", node.id));
+    if disabled {
+        if ui.memory(|m| m.has_focus(field)) {
             ui.memory_mut(|m| m.surrender_focus(field));
+        }
+        ui.data_mut(|d| {
+            d.remove::<bool>(marked);
+            d.remove::<bool>(told);
+            d.remove::<String>(id);
+        });
+    } else {
+        let stale = ui
+            .data(|d| d.get_temp::<(f64, bool)>(by_user))
+            .is_some_and(|(at, told)| now - at < USER_FOCUS_GRACE && told != node.focused);
+        if !stale && ui.data(|d| d.get_temp::<bool>(marked)).unwrap_or(false) != node.focused {
+            ui.data_mut(|d| d.insert_temp(marked, node.focused));
+            let has = ui.memory(|m| m.has_focus(field));
+            if node.focused {
+                if !has {
+                    ui.data_mut(|d| d.insert_temp(by_script, true));
+                }
+                ui.memory_mut(|m| m.request_focus(field));
+            } else if has {
+                ui.data_mut(|d| d.insert_temp(by_script, false));
+                ui.memory_mut(|m| m.surrender_focus(field));
+            }
         }
     }
     // A focused field hears its keys before it acts on them.
-    let (edited, ups) = if ui.memory(|m| m.has_focus(field)) {
-        field_keys(ui, node, multiline)
+    let (edited, ups) = if !disabled && ui.memory(|m| m.has_focus(field)) {
+        field_keys(ui, node, multiline, readonly)
     } else {
         (None, Vec::new())
     };
-    let mut text = ui
-        .data(|d| d.get_temp::<String>(id))
-        .unwrap_or_else(|| node.value.clone().unwrap_or_default());
+    let mut text = if disabled {
+        node.value.clone().unwrap_or_default()
+    } else {
+        ui.data(|d| d.get_temp::<String>(id))
+            .unwrap_or_else(|| node.value.clone().unwrap_or_default())
+    };
     // Escape in a search field with text clears it (Chromium sends `input`
     // and `search`).
-    let cleared = matches!(edited, Some(("", _))) && !text.is_empty();
+    let cleared = !disabled && !readonly && matches!(edited, Some(("", _))) && !text.is_empty();
     if cleared {
         text.clear();
     }
+    let original_text = text.clone();
     let mut edit = if multiline {
         // Tab leaves a text area, as in Chromium.
         egui::TextEdit::multiline(&mut text).lock_focus(false)
@@ -9405,60 +9521,67 @@ fn text_input(
         Some("right" | "end") => edit = edit.horizontal_align(Align::Max),
         _ => {}
     }
-    let response = ui.add(edit.desired_width(width.unwrap_or(120.0)));
+    let response = ui.add_enabled(!disabled, edit.desired_width(width.unwrap_or(120.0)));
+    if readonly && text != original_text {
+        text = original_text;
+    }
     let target = DomTarget::Node(node.id);
     // Chromium's order: `focus` and `focusin` as the field takes the focus,
     // each edit's `input` with the new value, the keys' `keyup`s, and as it
     // gives the focus up `blur` and `focusout` (after its `change`, which
     // the document sends when the user edited the value).
     // Once each way: egui can report the loss again on the next frame.
-    let told = egui::Id::new(("luna-told-focus", node.id));
-    if response.gained_focus() {
-        ui.data_mut(|d| {
-            d.insert_temp(told, true);
-            if d.remove_temp::<bool>(by_script) != Some(true) {
-                d.insert_temp(by_user, (now, true));
-            }
-        });
-        plugin_dom::send(target.clone(), "focus", json!({}));
+    if !disabled {
+        if response.gained_focus() {
+            ui.data_mut(|d| {
+                d.insert_temp(told, true);
+                if d.remove_temp::<bool>(by_script) != Some(true) {
+                    d.insert_temp(by_user, (now, true));
+                }
+            });
+            plugin_dom::send(target.clone(), "focus", json!({}));
+        }
+        if !readonly && cleared {
+            plugin_dom::send(
+                target.clone(),
+                "input",
+                json!({ "value": "", "inputType": "", "data": null }),
+            );
+            plugin_dom::send(target.clone(), "search", json!({}));
+        } else if !readonly && response.changed() {
+            let (input_type, data) = edited.unwrap_or(("insertText", None));
+            plugin_dom::send(
+                target.clone(),
+                "input",
+                json!({ "value": text, "inputType": input_type, "data": data }),
+            );
+        }
+        for up in ups {
+            plugin_dom::send(target.clone(), "keyup", up);
+        }
+        if response.lost_focus() && ui.data_mut(|d| d.remove_temp::<bool>(told)) == Some(true) {
+            ui.data_mut(|d| {
+                if d.remove_temp::<bool>(by_script) != Some(false) {
+                    d.insert_temp(by_user, (now, false));
+                }
+            });
+            plugin_dom::send(target, "blur", json!({}));
+            ui.data_mut(|d| {
+                d.remove::<egui::Modifiers>(egui::Id::new(("luna-keys-mods", node.id)))
+            });
+        }
+        if response.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, text));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(id));
+        }
     }
-    if cleared {
-        plugin_dom::send(
-            target.clone(),
-            "input",
-            json!({ "value": "", "inputType": "", "data": null }),
-        );
-        plugin_dom::send(target.clone(), "search", json!({}));
-    } else if response.changed() {
-        let (input_type, data) = edited.unwrap_or(("insertText", None));
-        plugin_dom::send(
-            target.clone(),
-            "input",
-            json!({ "value": text, "inputType": input_type, "data": data }),
-        );
-    }
-    for up in ups {
-        plugin_dom::send(target.clone(), "keyup", up);
-    }
-    if response.lost_focus() && ui.data_mut(|d| d.remove_temp::<bool>(told)) == Some(true) {
-        ui.data_mut(|d| {
-            if d.remove_temp::<bool>(by_script) != Some(false) {
-                d.insert_temp(by_user, (now, false));
-            }
-        });
-        plugin_dom::send(target, "blur", json!({}));
-        ui.data_mut(|d| d.remove::<egui::Modifiers>(egui::Id::new(("luna-keys-mods", node.id))));
-    }
-    if response.has_focus() {
-        ui.data_mut(|d| d.insert_temp(id, text));
-    } else {
-        ui.data_mut(|d| d.remove::<String>(id));
-    }
-    true
+    (true, Some(response))
 }
 
-fn select(ui: &mut egui::Ui, node: &VNode, width: Option<f32>) -> bool {
-    let options: Vec<(String, String)> = node
+fn select(ui: &mut egui::Ui, node: &VNode, width: Option<f32>) -> (bool, Option<egui::Response>) {
+    let disabled = attr(node, "disabled").is_some();
+    let options: Vec<(String, String, bool)> = node
         .children
         .iter()
         .filter(|c| c.tag == "option")
@@ -9471,28 +9594,38 @@ fn select(ui: &mut egui::Ui, node: &VNode, width: Option<f32>) -> bool {
             let value = attr(c, "value")
                 .map(str::to_string)
                 .unwrap_or_else(|| label.clone());
-            (value, label)
+            let opt_disabled = attr(c, "disabled").is_some();
+            (value, label, opt_disabled)
         })
         .collect();
     let current = node.value.clone().unwrap_or_default();
     let shown = options
         .iter()
-        .find(|(v, _)| *v == current)
-        .map(|(_, l)| l.clone())
+        .find(|(v, _, _)| *v == current)
+        .map(|(_, l, _)| l.clone())
         .unwrap_or(current.clone());
-    egui::ComboBox::from_id_salt(("luna-select", node.id))
-        .width(width.unwrap_or(120.0))
-        .selected_text(shown)
-        .show_ui(ui, |ui| {
-            for (value, label) in &options {
-                if ui.selectable_label(*value == current, label).clicked() && *value != current {
-                    let data = json!({ "value": value });
-                    plugin_dom::send(DomTarget::Node(node.id), "input", data.clone());
-                    plugin_dom::send(DomTarget::Node(node.id), "change", data);
-                }
-            }
-        });
-    true
+    let combo = ui
+        .add_enabled_ui(!disabled, |ui| {
+            egui::ComboBox::from_id_salt(("luna-select", node.id))
+                .width(width.unwrap_or(120.0))
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for (value, label, opt_disabled) in &options {
+                        let resp = ui
+                            .add_enabled_ui(!*opt_disabled, |ui| {
+                                ui.selectable_label(*value == current, label)
+                            })
+                            .inner;
+                        if !*opt_disabled && resp.clicked() && *value != current {
+                            let data = json!({ "value": value });
+                            plugin_dom::send(DomTarget::Node(node.id), "input", data.clone());
+                            plugin_dom::send(DomTarget::Node(node.id), "change", data);
+                        }
+                    }
+                })
+        })
+        .inner;
+    (true, Some(combo.response))
 }
 
 #[cfg(test)]
@@ -16201,6 +16334,845 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s.shape, egui::Shape::Callback(_))),
             "WebGL canvas callback must be emitted in shapes"
+        );
+    }
+
+    #[test]
+    fn m4_1_dom_js_readonly_property_reflects_to_readonly_attribute() {
+        use crate::luna::dom::HostTree;
+        use crate::luna::host::{HostCommand, LunaHost, PlaybackSnapshot};
+        use crate::luna::{Luna, LunaConfig, PluginStatus};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct DummyHost;
+        impl LunaHost for DummyHost {
+            fn playback(&self) -> PlaybackSnapshot {
+                PlaybackSnapshot::default()
+            }
+            fn command(&self, _command: HostCommand) {}
+        }
+
+        let dir = crate::paths::unique_test_dir("dom-readonly");
+        let plugin_dir = dir.join("dev-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let mjs_path = plugin_dir.join("ReadOnlyTest.mjs");
+        std::fs::write(
+            plugin_dir.join("ReadOnlyTest.json"),
+            r#"{"name":"ReadOnlyTest","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &mjs_path,
+            r#"
+export const unloads = new Set();
+const input = document.createElement("input");
+input.type = "text";
+input.readOnly = true;
+input.addEventListener("click", () => {
+    input.readOnly = false;
+});
+document.body.appendChild(input);
+unloads.add(() => input.remove());
+"#,
+        )
+        .unwrap();
+
+        let luna = Luna::start(LunaConfig::new(dir.join("data")), Arc::new(DummyHost)).unwrap();
+        luna.install_dev(mjs_path.to_str().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if luna
+                .snapshot()
+                .plugins
+                .iter()
+                .any(|p| p.name == "ReadOnlyTest" && p.status == PluginStatus::Running)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        luna.sync_dom(HostTree::default());
+
+        let find_input = |o: &DomOverlay| -> Option<VNode> {
+            o.injected
+                .iter()
+                .flat_map(|g| g.nodes.iter())
+                .find(|n| n.tag == "input")
+                .cloned()
+        };
+
+        let mut ro_node = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            luna.sync(Duration::from_secs(5));
+            let o = luna.dom_overlay();
+            if let Some(node) = find_input(&o)
+                && node.attrs.iter().any(|(k, _)| k == "readonly")
+            {
+                ro_node = Some(node);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ro_node =
+            ro_node.expect("input.readOnly = true must reflect to readonly attribute in overlay");
+
+        luna.dom_event(crate::luna::dom::DomEvent {
+            target: DomTarget::Node(ro_node.id),
+            kind: "click".into(),
+            data: json!({}),
+        });
+
+        let mut cleared = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            luna.sync(Duration::from_secs(5));
+            let o = luna.dom_overlay();
+            if let Some(node) = find_input(&o)
+                && !node.attrs.iter().any(|(k, _)| k == "readonly")
+            {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        luna.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            cleared,
+            "input.readOnly = false must remove readonly attribute from overlay"
+        );
+    }
+
+    #[test]
+    fn m4_1_disabled_controls_and_readonly_text_input_ignore_mutations_and_events() {
+        let disabled_btn = VNode {
+            id: 101,
+            tag: "button".into(),
+            attrs: vec![("disabled".into(), String::new())],
+            listens: vec!["click".into()],
+            style: Style {
+                width: Some("100px".into()),
+                height: Some("28px".into()),
+                ..Style::default()
+            },
+            children: vec![text(1010, "DisabledBtn")],
+            ..VNode::default()
+        };
+        let disabled_cb = VNode {
+            id: 102,
+            tag: "input".into(),
+            attrs: vec![
+                ("type".into(), "checkbox".into()),
+                ("disabled".into(), String::new()),
+            ],
+            value: Some("false".into()),
+            listens: vec!["click".into(), "change".into()],
+            ..VNode::default()
+        };
+        let disabled_range = VNode {
+            id: 103,
+            tag: "input".into(),
+            attrs: vec![
+                ("type".into(), "range".into()),
+                ("min".into(), "0".into()),
+                ("max".into(), "100".into()),
+                ("disabled".into(), String::new()),
+            ],
+            value: Some("25".into()),
+            listens: vec!["input".into(), "change".into()],
+            style: Style {
+                width: Some("120px".into()),
+                height: Some("20px".into()),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let disabled_text = VNode {
+            id: 104,
+            tag: "input".into(),
+            attrs: vec![
+                ("type".into(), "text".into()),
+                ("disabled".into(), String::new()),
+            ],
+            value: Some("locked".into()),
+            listens: vec!["input".into()],
+            style: Style {
+                width: Some("120px".into()),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let readonly_text = VNode {
+            id: 105,
+            tag: "input".into(),
+            attrs: vec![
+                ("type".into(), "text".into()),
+                ("readonly".into(), String::new()),
+            ],
+            value: Some("copyme".into()),
+            listens: vec![
+                "keydown".into(),
+                "beforeinput".into(),
+                "input".into(),
+                "copy".into(),
+            ],
+            style: Style {
+                width: Some("120px".into()),
+                ..Style::default()
+            },
+            ..VNode::default()
+        };
+        let disabled_select = VNode {
+            id: 106,
+            tag: "select".into(),
+            attrs: vec![("disabled".into(), String::new())],
+            value: Some("a".into()),
+            listens: vec!["input".into(), "change".into()],
+            children: vec![
+                VNode {
+                    id: 1061,
+                    tag: "option".into(),
+                    attrs: vec![("value".into(), "a".into())],
+                    text: Some("OptA".into()),
+                    ..VNode::default()
+                },
+                VNode {
+                    id: 1062,
+                    tag: "option".into(),
+                    attrs: vec![("value".into(), "b".into())],
+                    text: Some("OptB".into()),
+                    ..VNode::default()
+                },
+            ],
+            ..VNode::default()
+        };
+        let partial_select = VNode {
+            id: 107,
+            tag: "select".into(),
+            value: Some("a".into()),
+            listens: vec!["input".into(), "change".into()],
+            children: vec![
+                VNode {
+                    id: 1071,
+                    tag: "option".into(),
+                    attrs: vec![("value".into(), "a".into())],
+                    text: Some("Opt1".into()),
+                    ..VNode::default()
+                },
+                VNode {
+                    id: 1072,
+                    tag: "option".into(),
+                    attrs: vec![
+                        ("value".into(), "b".into()),
+                        ("disabled".into(), String::new()),
+                    ],
+                    text: Some("OptDisabled".into()),
+                    ..VNode::default()
+                },
+                VNode {
+                    id: 1073,
+                    tag: "option".into(),
+                    attrs: vec![("value".into(), "c".into())],
+                    text: Some("Opt3".into()),
+                    ..VNode::default()
+                },
+            ],
+            ..VNode::default()
+        };
+
+        let container = VNode {
+            id: 100,
+            tag: "div".into(),
+            style: Style {
+                display: Some("flex".into()),
+                flex_direction: Some("column".into()),
+                gap: Some("8px".into()),
+                ..Style::default()
+            },
+            children: vec![
+                disabled_btn,
+                disabled_cb,
+                disabled_range,
+                disabled_text,
+                readonly_text,
+                disabled_select,
+                partial_select,
+            ],
+            ..VNode::default()
+        };
+
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: "x".into(),
+                position: Position::Append,
+                nodes: vec![container],
+            }],
+            ..DomOverlay::default()
+        }));
+
+        let ctx = app_fonts_ctx();
+        let mut last_out = None;
+        let run_frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0))),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                inline(ui, "x", Position::Append);
+                plugin_dom::end_frame(ui.ctx());
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        for _ in 0..3 {
+            last_out = Some(run_frame(Vec::new()));
+        }
+        let shapes = last_out.as_ref().unwrap().shapes.clone();
+
+        let text_rect = |needle: &str, s_list: &[egui::epaint::ClippedShape]| -> Rect {
+            s_list
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text {needle}"))
+        };
+
+        let btn_center = text_rect("DisabledBtn", &shapes).center();
+        let cb_rect = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.width() < 24.0 && r.rect.height() < 24.0 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .next()
+            .expect("checkbox rect");
+        let range_center = ctx
+            .read_response(egui::Id::new(("luna-node", 103u64)))
+            .map(|r| r.rect.center())
+            .unwrap_or_else(|| egui::pos2(60.0, cb_rect.bottom() + 18.0));
+        let disabled_text_pos = ctx
+            .read_response(egui::Id::new(("luna-field", 104u64)))
+            .expect("disabled text field")
+            .rect
+            .center();
+        let readonly_text_pos = ctx
+            .read_response(egui::Id::new(("luna-field", 105u64)))
+            .expect("readonly text field")
+            .rect
+            .center();
+        let disabled_select_pos = text_rect("OptA", &shapes).center();
+        let partial_select_pos = text_rect("Opt1", &shapes).center();
+
+        let click_at = |pos: Pos2| {
+            let btn = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = run_frame(vec![egui::Event::PointerMoved(pos)]);
+            let _ = run_frame(vec![btn(true)]);
+            run_frame(vec![btn(false)])
+        };
+
+        plugin_dom::take_test_events();
+
+        // 1. Disabled button: no PointingHand cursor and no "click" event.
+        let hover_out = run_frame(vec![egui::Event::PointerMoved(btn_center)]);
+        assert_ne!(
+            hover_out.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand,
+            "disabled button must not show PointingHand cursor"
+        );
+        click_at(btn_center);
+
+        // 2. Disabled checkbox: no "click" event and no pending luna-check state.
+        click_at(cb_rect.center());
+        assert!(
+            ctx.data(|d| d.get_temp::<(bool, f64)>(egui::Id::new(("luna-check", 102u64))))
+                .is_none(),
+            "disabled checkbox must not store optimistic luna-check toggle state"
+        );
+
+        // 3. Disabled range: no "input" or "change" event.
+        click_at(range_center + vec2(20.0, 0.0));
+
+        // 4. Disabled text input: does not gain focus or emit input.
+        click_at(disabled_text_pos);
+        assert!(
+            !ctx.memory(|m| m.has_focus(egui::Id::new(("luna-field", 104u64)))),
+            "disabled text input must not gain focus"
+        );
+
+        // 5. Readonly text input: focusable & selectable for Ctrl+C, blocks edits and beforeinput/input.
+        click_at(readonly_text_pos);
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new(("luna-field", 105u64)))),
+            "readonly text input must remain focusable"
+        );
+        let key = |k, pressed, modifiers| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let _ = run_frame(vec![
+            key(egui::Key::A, true, egui::Modifiers::NONE),
+            egui::Event::Text("x".into()),
+        ]);
+        let _ = run_frame(vec![key(egui::Key::Backspace, true, egui::Modifiers::NONE)]);
+        // Select all & copy.
+        let _ = run_frame(vec![key(
+            egui::Key::A,
+            true,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        )]);
+        let copy_out = run_frame(vec![egui::Event::Copy]);
+        assert!(
+            copy_out
+                .platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText("copyme".into())),
+            "readonly text input must allow selecting and copying text, got: {:?}",
+            copy_out.platform_output.commands
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<String>(egui::Id::new(("luna-text", 105u64))))
+                .as_deref(),
+            Some("copyme"),
+            "readonly text input buffer must remain unchanged"
+        );
+
+        // 6. Disabled select: clicking must not open popup or show OptB.
+        let _ = click_at(disabled_select_pos);
+        let sel_out = run_frame(Vec::new());
+        let opt_b_shown = sel_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("OptB"),
+            _ => false,
+        });
+        assert!(!opt_b_shown, "disabled select must not open its popup");
+
+        // 7. Enabled select with disabled option: clicking OptDisabled emits no input/change.
+        let click_out = click_at(partial_select_pos);
+        let next_out = run_frame(Vec::new());
+        let popup_shapes = if click_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("OptDisabled"),
+            _ => false,
+        }) {
+            &click_out.shapes
+        } else {
+            &next_out.shapes
+        };
+        let disabled_opt_pos = text_rect("OptDisabled", popup_shapes).center();
+        let _ = click_at(disabled_opt_pos);
+
+        let events = plugin_dom::take_test_events();
+        plugin_dom::test_overlay(None);
+
+        let forbidden: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                matches!(e.target, DomTarget::Node(101 | 102 | 103 | 104 | 106 | 107))
+                    && matches!(
+                        e.kind.as_str(),
+                        "click" | "input" | "change" | "beforeinput"
+                    )
+                    && !(e.target == DomTarget::Node(107) && e.kind == "click")
+            })
+            .collect();
+        assert!(
+            forbidden.is_empty(),
+            "disabled controls / disabled option must not emit click/input/change: {forbidden:?}"
+        );
+        let ro_bad: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.target == DomTarget::Node(105)
+                    && (matches!(e.kind.as_str(), "beforeinput" | "input" | "search")
+                        || (e.kind == "keystroke" && e.data.get("inputType").is_some()))
+            })
+            .collect();
+        assert!(
+            ro_bad.is_empty(),
+            "readonly input must not emit beforeinput/input/search or keystroke inputType: {ro_bad:?}"
+        );
+    }
+
+    #[test]
+    fn m4_2_checkbox_radio_select_dispatch_events_once_and_radio_distinct() {
+        let cb_both = VNode {
+            id: 201,
+            tag: "input".into(),
+            attrs: vec![
+                ("type".into(), "checkbox".into()),
+                ("aria-label".into(), "BothBox".into()),
+            ],
+            value: Some("false".into()),
+            listens: vec![
+                "click".into(),
+                "change".into(),
+                "contextmenu".into(),
+                "mouseenter".into(),
+            ],
+            ..VNode::default()
+        };
+        let cb_change_only = VNode {
+            id: 202,
+            tag: "input".into(),
+            attrs: vec![
+                ("type".into(), "checkbox".into()),
+                ("aria-label".into(), "ChangeBox".into()),
+            ],
+            value: Some("false".into()),
+            listens: vec!["change".into()],
+            ..VNode::default()
+        };
+        let select_node = VNode {
+            id: 203,
+            tag: "select".into(),
+            value: Some("a".into()),
+            listens: vec!["contextmenu".into(), "mouseenter".into()],
+            children: vec![
+                VNode {
+                    id: 2031,
+                    tag: "option".into(),
+                    attrs: vec![("value".into(), "a".into())],
+                    text: Some("SelOptA".into()),
+                    ..VNode::default()
+                },
+                VNode {
+                    id: 2032,
+                    tag: "option".into(),
+                    attrs: vec![("value".into(), "b".into())],
+                    text: Some("SelOptB".into()),
+                    ..VNode::default()
+                },
+            ],
+            ..VNode::default()
+        };
+        let radio_node = VNode {
+            id: 204,
+            tag: "input".into(),
+            attrs: vec![
+                ("type".into(), "radio".into()),
+                ("aria-label".into(), "RadioChoice".into()),
+            ],
+            value: Some("true".into()),
+            listens: vec!["click".into(), "change".into()],
+            ..VNode::default()
+        };
+        let container = VNode {
+            id: 200,
+            tag: "div".into(),
+            style: Style {
+                display: Some("flex".into()),
+                flex_direction: Some("column".into()),
+                gap: Some("8px".into()),
+                ..Style::default()
+            },
+            children: vec![cb_both, cb_change_only, select_node, radio_node],
+            ..VNode::default()
+        };
+
+        plugin_dom::test_overlay(Some(DomOverlay {
+            version: 1,
+            injected: vec![Injected {
+                anchor: "x".into(),
+                position: Position::Append,
+                nodes: vec![container],
+            }],
+            ..DomOverlay::default()
+        }));
+
+        let ctx = app_fonts_ctx();
+        let run_frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                inline(ui, "x", Position::Append);
+                plugin_dom::end_frame(ui.ctx());
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let mut last_out = None;
+        for _ in 0..3 {
+            last_out = Some(run_frame(Vec::new()));
+        }
+        let shapes = last_out.unwrap().shapes;
+
+        let text_rect = |needle: &str| -> Rect {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text {needle}"))
+        };
+        let cb1_pos = text_rect("BothBox").center();
+        let cb2_pos = text_rect("ChangeBox").center();
+        let sel_pos = text_rect("SelOptA").center();
+        let radio_rect = text_rect("RadioChoice");
+
+        // Radio indicator must render circles (outer ring + inner dot) distinct from checkbox squares.
+        let has_radio_circle = shapes.iter().any(|s| {
+            let check = |sh: &egui::Shape| match sh {
+                egui::Shape::Circle(c) => (c.center.y - radio_rect.center().y).abs() < 16.0,
+                _ => false,
+            };
+            match &s.shape {
+                egui::Shape::Vec(v) => v.iter().any(check),
+                other => check(other),
+            }
+        });
+        assert!(
+            has_radio_circle,
+            "radio input must render circular radio indicator"
+        );
+
+        let click_btn = |pos: Pos2, button: egui::PointerButton| {
+            let ev = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = run_frame(vec![egui::Event::PointerMoved(pos)]);
+            let _ = run_frame(vec![ev(true)]);
+            let _ = run_frame(vec![ev(false)]);
+        };
+
+        plugin_dom::take_test_events();
+        click_btn(cb1_pos, egui::PointerButton::Primary);
+        click_btn(cb1_pos, egui::PointerButton::Secondary);
+        click_btn(cb2_pos, egui::PointerButton::Primary);
+        click_btn(sel_pos, egui::PointerButton::Secondary);
+
+        let events = plugin_dom::take_test_events();
+        plugin_dom::test_overlay(None);
+
+        let cb1_clicks = events
+            .iter()
+            .filter(|e| e.target == DomTarget::Node(201) && e.kind == "click")
+            .count();
+        assert_eq!(
+            cb1_clicks, 1,
+            "checkbox with click+change listeners must emit click exactly once, got {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.target == DomTarget::Node(201) && e.kind == "mouseenter"),
+            "checkbox must emit mouseenter: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.target == DomTarget::Node(201) && e.kind == "contextmenu"),
+            "checkbox must emit contextmenu: {events:?}"
+        );
+
+        let cb2_clicks = events
+            .iter()
+            .filter(|e| e.target == DomTarget::Node(202) && e.kind == "click")
+            .count();
+        assert_eq!(
+            cb2_clicks, 1,
+            "change-only checkbox must emit one click event to drive dom.js clickWith: {events:?}"
+        );
+
+        assert!(
+            events
+                .iter()
+                .any(|e| e.target == DomTarget::Node(203) && e.kind == "mouseenter"),
+            "select must emit mouseenter: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.target == DomTarget::Node(203) && e.kind == "contextmenu"),
+            "select must emit contextmenu: {events:?}"
+        );
+    }
+
+    #[test]
+    fn m4_3_injected_select_updates_value_and_selected_state_on_input_and_change() {
+        use crate::luna::dom::HostTree;
+        use crate::luna::host::{HostCommand, LunaHost, PlaybackSnapshot};
+        use crate::luna::{Luna, LunaConfig, PluginStatus};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct DummyHost;
+        impl LunaHost for DummyHost {
+            fn playback(&self) -> PlaybackSnapshot {
+                PlaybackSnapshot::default()
+            }
+            fn command(&self, _command: HostCommand) {}
+        }
+
+        let dir = crate::paths::unique_test_dir("dom-select-m4-3");
+        let plugin_dir = dir.join("dev-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let mjs_path = plugin_dir.join("SelectTest.mjs");
+        std::fs::write(
+            plugin_dir.join("SelectTest.json"),
+            r#"{"name":"SelectTest","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &mjs_path,
+            r#"
+export const unloads = new Set();
+const sel = document.createElement("select");
+const optA = document.createElement("option");
+optA.value = "a";
+optA.textContent = "A";
+const optB = document.createElement("option");
+optB.value = "b";
+optB.textContent = "B";
+sel.appendChild(optA);
+sel.appendChild(optB);
+
+const out = document.createElement("div");
+out.id = "m4_3_out";
+const log = [];
+for (const kind of ["input", "change"]) {
+    sel.addEventListener(kind, (e) => {
+        log.push({
+            kind,
+            targetValue: e.target.value,
+            value: sel.value,
+            selectedIndex: sel.selectedIndex,
+            selectedOptions: [...sel.selectedOptions].map((o) => o.value),
+            opt1Selected: sel.options[1].selected,
+        });
+        out.textContent = JSON.stringify(log);
+    });
+}
+document.body.appendChild(sel);
+document.body.appendChild(out);
+unloads.add(() => {
+    sel.remove();
+    out.remove();
+});
+"#,
+        )
+        .unwrap();
+
+        let luna = Luna::start(LunaConfig::new(dir.join("data")), Arc::new(DummyHost)).unwrap();
+        luna.install_dev(mjs_path.to_str().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if luna
+                .snapshot()
+                .plugins
+                .iter()
+                .any(|p| p.name == "SelectTest" && p.status == PluginStatus::Running)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        luna.sync_dom(HostTree::default());
+
+        let find_select = |o: &DomOverlay| -> Option<VNode> {
+            o.injected
+                .iter()
+                .flat_map(|g| g.nodes.iter())
+                .find(|n| n.tag == "select")
+                .cloned()
+        };
+        let find_out_text = |o: &DomOverlay| -> Option<String> {
+            o.injected
+                .iter()
+                .flat_map(|g| g.nodes.iter())
+                .find(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "m4_3_out"))
+                .and_then(|n| {
+                    n.text
+                        .clone()
+                        .or_else(|| n.children.iter().find_map(|c| c.text.clone()))
+                })
+        };
+
+        let mut sel_node = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            luna.sync(Duration::from_secs(5));
+            let o = luna.dom_overlay();
+            if let Some(node) = find_select(&o) {
+                sel_node = Some(node);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sel_node = sel_node.expect("injected select must appear in overlay");
+        assert_eq!(sel_node.value.as_deref(), Some("a"));
+
+        // Send input and change events exactly as plugin_slots::select does.
+        luna.dom_event(crate::luna::dom::DomEvent {
+            target: DomTarget::Node(sel_node.id),
+            kind: "input".into(),
+            data: json!({ "value": "b" }),
+        });
+        luna.dom_event(crate::luna::dom::DomEvent {
+            target: DomTarget::Node(sel_node.id),
+            kind: "change".into(),
+            data: json!({ "value": "b" }),
+        });
+
+        let mut records: Option<Vec<serde_json::Value>> = None;
+        let mut updated_value: Option<String> = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            luna.sync(Duration::from_secs(5));
+            let o = luna.dom_overlay();
+            if let Some(node) = find_select(&o) {
+                updated_value = node.value.clone();
+            }
+            if let Some(txt) = find_out_text(&o)
+                && let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&txt)
+                && parsed.len() == 2
+            {
+                records = Some(parsed);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        luna.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let records = records.expect("both input and change listeners must fire");
+        for rec in &records {
+            assert_eq!(rec["targetValue"], json!("b"), "{records:?}");
+            assert_eq!(rec["value"], json!("b"), "{records:?}");
+            assert_eq!(rec["selectedIndex"], json!(1), "{records:?}");
+            assert_eq!(rec["selectedOptions"], json!(["b"]), "{records:?}");
+            assert_eq!(rec["opt1Selected"], json!(true), "{records:?}");
+        }
+        assert_eq!(
+            updated_value.as_deref(),
+            Some("b"),
+            "overlay select node value must update to b"
         );
     }
 }

@@ -325,8 +325,15 @@ fn collection_progress(app: &mut App, ui: &mut Ui) {
             });
         });
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
-        ui.painter()
-            .rect_filled(bar, CornerRadius::same(2), Color32::from_white_alpha(38));
+        ui.painter().rect_filled(
+            bar,
+            CornerRadius::same(2),
+            if palette.dark {
+                Color32::from_white_alpha(38)
+            } else {
+                Color32::from_black_alpha(26)
+            },
+        );
         let mut done = bar;
         done.set_width(bar.width() * kept as f32 / total.max(1) as f32);
         ui.painter()
@@ -442,8 +449,15 @@ fn queue_row(app: &mut App, ui: &mut Ui, queued: &crate::model::QueuedDownload) 
             pos2(status.left(), status.center().y + 8.0),
             vec2(status.width(), 4.0),
         );
-        ui.painter()
-            .rect_filled(bar, CornerRadius::same(2), Color32::from_white_alpha(38));
+        ui.painter().rect_filled(
+            bar,
+            CornerRadius::same(2),
+            if palette.dark {
+                Color32::from_white_alpha(38)
+            } else {
+                Color32::from_black_alpha(26)
+            },
+        );
         let mut done = bar;
         done.set_width(bar.width() * fraction);
         ui.painter()
@@ -587,5 +601,105 @@ pub fn kept_shelves(app: &mut App, ui: &mut Ui) {
                     });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CollectionHead, KeptCollection, QueuedDownload};
+
+    #[test]
+    fn light_mode_progress_tracks_contrast_with_window() {
+        let root = crate::paths::unique_test_dir("downloads-light");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.palette = theme::Palette::light();
+        app.downloads.collections.push(KeptCollection {
+            head: CollectionHead {
+                uri: "tidal:album:a1".into(),
+                name: "Test Album".into(),
+                subtitle: "Artist".into(),
+                image: None,
+            },
+            tracks: vec!["tidal:track:t1".into(), "tidal:track:t2".into()],
+            skipped: 0,
+            unavailable: Vec::new(),
+        });
+        let queued = QueuedDownload {
+            uri: "tidal:track:t1".into(),
+            title: "Song One".into(),
+            subtitle: "Artist".into(),
+            image: None,
+            context: None,
+            state: DownloadState::Active(50, Some(100)),
+            attempts: 0,
+        };
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                collection_progress(&mut app, ui);
+                queue_row(&mut app, ui, &queued);
+            },
+        );
+        out.textures_delta.clear();
+
+        fn collect_rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_rects(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for s in &out.shapes {
+            collect_rects(&s.shape, &mut rects);
+        }
+        let tracks: Vec<_> = rects
+            .iter()
+            .filter(|r| (r.rect.height() - 4.0).abs() < 0.1 && r.fill != app.palette.accent)
+            .collect();
+        assert_eq!(
+            tracks.len(),
+            2,
+            "expected 2 unfilled progress bar tracks: {tracks:?}"
+        );
+        for track in tracks {
+            assert_ne!(
+                track.fill,
+                Color32::from_white_alpha(38),
+                "unfilled progress track must not use white-alpha in light mode"
+            );
+            assert!(
+                track.fill.r() < 245,
+                "unfilled progress track must contrast with light window: {:?}",
+                track.fill
+            );
+        }
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
