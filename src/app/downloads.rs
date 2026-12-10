@@ -457,9 +457,12 @@ impl App {
 
     /// Cancels running downloads. Each job answers once (Done, Failed or
     /// Cancelled); that answer is the stopped job's, not news about a song
-    /// queued again since.
+    /// queued again since. Rapid pause/resume cycles can leave multiple
+    /// cancelled jobs in flight for the same URI, so we count them.
     fn stop_downloads(&mut self, uris: Vec<String>) {
-        self.downloads.stopped.extend(uris.iter().cloned());
+        for uri in &uris {
+            record_stopped(&mut self.downloads.stopped, uri);
+        }
         self.backend.send(Command::OfflineCancel(uris));
     }
 
@@ -673,7 +676,7 @@ impl App {
                 }
             }
             OfflineEvent::Done { uri } => {
-                let stopped = self.downloads.stopped.remove(&uri);
+                let stopped = take_stopped(&mut self.downloads.stopped, &uri);
                 let Some(position) = self.downloads.queue.iter().position(|q| q.uri == uri) else {
                     if stopped {
                         // Finished as it was cancelled or removed: whether
@@ -718,12 +721,12 @@ impl App {
             }
             OfflineEvent::Failed { uri, error } => {
                 // A stopped job's failure says nothing of the queue now.
-                if !self.downloads.stopped.remove(&uri) {
+                if !take_stopped(&mut self.downloads.stopped, &uri) {
                     self.download_failed(uri, error);
                 }
                 self.pump_downloads();
             }
-            OfflineEvent::Cancelled { uri } if self.downloads.stopped.remove(&uri) => {
+            OfflineEvent::Cancelled { uri } if take_stopped(&mut self.downloads.stopped, &uri) => {
                 // Paused, cancelled or the whole queue paused: the queue
                 // already says so, even if the song was queued again since.
                 self.pump_downloads();
@@ -1108,6 +1111,43 @@ fn download_failure_reason(error: &str) -> String {
     } else {
         cause.to_string()
     }
+}
+
+/// Counts in-flight cancelled downloads per URI inside `Downloads::stopped`
+/// (`HashSet<String>`): count 1 is stored as `uri`, and count `n >= 2` is
+/// stored as `"{uri}\0{n}"`.
+fn record_stopped(stopped: &mut HashSet<String>, uri: &str) {
+    if let Some((existing, count)) = find_stopped_entry(stopped, uri) {
+        stopped.remove(&existing);
+        stopped.insert(format!("{uri}\0{}", count.saturating_add(1)));
+    } else {
+        stopped.insert(uri.to_string());
+    }
+}
+
+fn take_stopped(stopped: &mut HashSet<String>, uri: &str) -> bool {
+    let Some((existing, count)) = find_stopped_entry(stopped, uri) else {
+        return false;
+    };
+    stopped.remove(&existing);
+    if count > 2 {
+        stopped.insert(format!("{uri}\0{}", count - 1));
+    } else if count == 2 {
+        stopped.insert(uri.to_string());
+    }
+    true
+}
+
+fn find_stopped_entry(stopped: &HashSet<String>, uri: &str) -> Option<(String, u32)> {
+    if stopped.contains(uri) {
+        return Some((uri.to_string(), 1));
+    }
+    let prefix = format!("{uri}\0");
+    stopped.iter().find_map(|entry| {
+        let rest = entry.strip_prefix(&prefix)?;
+        let count = rest.parse::<u32>().ok()?;
+        (count >= 2).then(|| (entry.clone(), count))
+    })
 }
 
 #[cfg(test)]
@@ -1743,6 +1783,48 @@ mod tests {
             app.backend.take_offline_commands(),
             ["download tidal:track:3"]
         );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn rapid_pause_resume_toggles_do_not_spawn_duplicate_downloads() {
+        let mut app = app("rapid-pause-resume");
+        app.settings.download_concurrency = 1;
+        app.download_songs(vec![uri(7)], None);
+        app.backend.take_offline_commands();
+
+        // Two rapid Pause/Resume cycles leave two cancelled jobs in flight
+        // while the third job is active.
+        app.apply_download_queue(Action::PauseDownload(uri(7)));
+        app.apply_download_queue(Action::ResumeDownload(uri(7)));
+        app.apply_download_queue(Action::PauseDownload(uri(7)));
+        app.apply_download_queue(Action::ResumeDownload(uri(7)));
+        assert_eq!(
+            app.backend.take_offline_commands(),
+            [
+                "cancel tidal:track:7",
+                "download tidal:track:7",
+                "cancel tidal:track:7",
+                "download tidal:track:7",
+            ]
+        );
+
+        // Both stale Cancelled events must be absorbed without restarting the
+        // active third download.
+        app.receive_offline(OfflineEvent::Cancelled { uri: uri(7) });
+        assert!(matches!(states(&app)[0].1, DownloadState::Active(..)));
+        assert!(app.backend.take_offline_commands().is_empty());
+
+        app.receive_offline(OfflineEvent::Cancelled { uri: uri(7) });
+        assert!(matches!(states(&app)[0].1, DownloadState::Active(..)));
+        assert!(
+            app.backend.take_offline_commands().is_empty(),
+            "second stale Cancelled must not spawn a duplicate download"
+        );
+
+        app.receive_offline(OfflineEvent::Done { uri: uri(7) });
+        assert!(app.downloads.is_kept(&uri(7)));
+        assert!(app.downloads.stopped.is_empty());
         app.backend.shutdown();
     }
 }

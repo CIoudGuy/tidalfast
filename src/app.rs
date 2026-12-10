@@ -858,7 +858,21 @@ pub struct App {
     pub pixels_per_point: f32,
     /// Native plugin ports and the Luna plugin runtime.
     pub plugins: crate::plugins::Plugins,
+    /// Track to highlight and scroll to once its album page loads from a track deep link.
+    pub highlight_track: Option<(String, String)>,
+    /// Playlist or mix URIs requested via `ContextQueueSongs` to append to the
+    /// manual queue instead of inserting at the front.
+    pending_context_queue_append: HashSet<String>,
+    /// Background reply slot for paginated search requests.
+    search_page_reply: SearchPageReplySlot,
+    /// Whether Windows taskbar thumbnail tooltips need a refresh after a language change.
+    thumbbar_refresh: bool,
 }
+
+/// Background reply slot for paginated search results.
+type SearchPageReplySlot = std::sync::Arc<
+    std::sync::Mutex<Option<(u64, SearchFilter, Option<crate::api::models::SearchResults>)>>,
+>;
 
 /// How many plays the Home shelf asks for: it shows sixteen cards.
 const HOME_RECENTS: u32 = 50;
@@ -921,13 +935,13 @@ impl fastframe_shell::Resident for App {
 }
 
 /// The tray menu's Play or Pause entry, for what is playing.
-fn play_pause_label(playing: bool) -> &'static str {
-    if playing { "Pause" } else { "Play" }
+fn play_pause_label(playing: bool, locale: Locale) -> Cow<'static, str> {
+    gettext(locale, if playing { "Pause" } else { "Play" })
 }
 
 /// The tray item: Tidalfast's icon, and a menu that shows or hides the
 /// window, controls playback and quits.
-fn tray_config() -> fastframe_tray::Config {
+fn tray_config(locale: Locale) -> fastframe_tray::Config {
     use fastframe_tray::MenuItem;
     fastframe_tray::Config {
         id: "tidalfast",
@@ -937,13 +951,19 @@ fn tray_config() -> fastframe_tray::Config {
         themed_icon: true,
         menu_on_click: false,
         menu: vec![
-            MenuItem::action(TRAY_SHOW, "Show or hide Tidalfast"),
+            MenuItem::action(
+                TRAY_SHOW,
+                gettext(locale, "Show or hide Tidalfast").into_owned(),
+            ),
             MenuItem::Separator,
-            MenuItem::action(TRAY_PLAY_PAUSE, play_pause_label(false)),
-            MenuItem::action(TRAY_NEXT, "Next"),
-            MenuItem::action(TRAY_PREVIOUS, "Previous"),
+            MenuItem::action(
+                TRAY_PLAY_PAUSE,
+                play_pause_label(false, locale).into_owned(),
+            ),
+            MenuItem::action(TRAY_NEXT, gettext(locale, "Next").into_owned()),
+            MenuItem::action(TRAY_PREVIOUS, gettext(locale, "Previous").into_owned()),
             MenuItem::Separator,
-            MenuItem::action(TRAY_QUIT, "Quit"),
+            MenuItem::action(TRAY_QUIT, gettext(locale, "Quit").into_owned()),
         ],
     }
 }
@@ -1052,6 +1072,9 @@ impl App {
         #[cfg(feature = "demo")]
         crate::api_probe::start(backend.tidal_access());
         let locale = settings.language.resolve();
+        crate::thumbbar::set_locale(locale);
+        #[cfg(target_os = "macos")]
+        crate::mac_menu::set_locale(locale);
         let applied_proxy = if options.restore_sign_in {
             crate::settings::ProxyConfig::Invalid(
                 gettext(locale, "Restoring proxy settings").into_owned(),
@@ -1087,7 +1110,7 @@ impl App {
         let wake = waker.clone();
         let tray = options
             .tray
-            .then(|| fastframe_tray::Tray::spawn(tray_config(), move || wake.wake()))
+            .then(|| fastframe_tray::Tray::spawn(tray_config(locale), move || wake.wake()))
             .flatten();
         let power = if options.media_controls {
             let wake = waker.clone();
@@ -1393,6 +1416,10 @@ impl App {
             eq_ui: crate::ui::equalizer::EqUi::default(),
             pixels_per_point: 1.0,
             plugins,
+            highlight_track: None,
+            pending_context_queue_append: HashSet::new(),
+            search_page_reply: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            thumbbar_refresh: false,
         };
         app.local.volume = app.settings.volume;
         // What was played here is on disk and needs nothing from the
@@ -3029,8 +3056,10 @@ impl App {
         self.local_transfer_sequence = None;
         self.queue_start_pending = None;
         self.pending_album_queues.clear();
+        self.pending_context_queue_append.clear();
         self.pending_queue_batches.clear();
         self.last_album_queue = None;
+        self.highlight_track = None;
         // Pages still on their way belong to the signed-out account's load.
         self.library = Library {
             playlists_generation: self.library.playlists_generation,
@@ -3083,6 +3112,11 @@ impl App {
         self.search.serial += 1;
         self.search.catalogue_pending = false;
         self.search.playlists_pending = false;
+        self.search.loading_more = false;
+        *self
+            .search_page_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.search.error = None;
         self.table_rows.clear();
         self.page_used.clear();
@@ -4698,7 +4732,10 @@ impl App {
             && self.tray_playing != playing
         {
             self.tray_playing = playing;
-            tray.set_label(TRAY_PLAY_PAUSE, play_pause_label(playing));
+            tray.set_label(
+                TRAY_PLAY_PAUSE,
+                play_pause_label(playing, self.locale).into_owned(),
+            );
         }
         #[cfg(target_os = "macos")]
         crate::mac_menu::set_playing(playing);
@@ -5240,6 +5277,9 @@ impl App {
                 self.sync_kept_collections();
             }
             Page::Shelf(path) => {
+                if crate::ui::library::folder_page_id(&path).is_some() {
+                    return;
+                }
                 let page = self.shelf_pages.entry(path.clone()).or_default();
                 if self.network_reachable && page.needs_load() {
                     *page = Loadable::Loading;
@@ -6754,6 +6794,11 @@ impl App {
         self.search.serial += 1;
         self.search.committed = query.clone();
         self.search.playlists = None;
+        self.search.loading_more = false;
+        *self
+            .search_page_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.search.error = None;
         if self.settings.offline_mode {
             // Nothing is asked of TIDAL: the page says so.
@@ -7963,27 +8008,34 @@ impl App {
                 ),
             },
             ApiResponse::ContextQueueSongs {
-                context_uri: _,
+                context_uri,
                 label,
                 result,
-            } => match result {
-                Ok(tracks) => {
-                    for track in &tracks {
-                        if let Some(id) = util::uri_id(&track.uri) {
-                            self.remember_track_recording(track);
-                            self.track_cache.insert(id.to_string(), track.clone());
+            } => {
+                let append = self.pending_context_queue_append.remove(&context_uri);
+                match result {
+                    Ok(tracks) => {
+                        if append {
+                            self.queue_context_tracks(tracks, label, false);
+                        } else {
+                            for track in &tracks {
+                                if let Some(id) = util::uri_id(&track.uri) {
+                                    self.remember_track_recording(track);
+                                    self.track_cache.insert(id.to_string(), track.clone());
+                                }
+                            }
+                            let items = tracks.into_iter().map(PlayableItem::Track).collect();
+                            self.play_songs_next(items);
                         }
                     }
-                    let items = tracks.into_iter().map(PlayableItem::Track).collect();
-                    self.play_songs_next(items);
+                    Err(error) => self.toast_error(
+                        // Translators: {name} is an album name and {error} is an error message.
+                        gettext(self.locale, "Couldn't add {name} to queue: {error}")
+                            .replace("{name}", &label)
+                            .replace("{error}", &error.to_string()),
+                    ),
                 }
-                Err(error) => self.toast_error(
-                    // Translators: {name} is an album name and {error} is an error message.
-                    gettext(self.locale, "Couldn't add {name} to queue: {error}")
-                        .replace("{name}", &label)
-                        .replace("{error}", &error.to_string()),
-                ),
-            },
+            }
             ApiResponse::PlaylistFolders(result) => {
                 self.library.folder_reads = self.library.folder_reads.saturating_sub(1);
                 match result {
@@ -8539,6 +8591,7 @@ impl App {
                     return;
                 }
                 self.search.catalogue_pending = false;
+                self.search.loading_more = false;
                 match result {
                     Ok(results) => {
                         let uris = results
@@ -9095,7 +9148,15 @@ impl App {
                         .map(|album| album.id.clone())
                         .filter(|id| !id.is_empty());
                     match album {
-                        Some(album) => self.open(Page::Album(album)),
+                        Some(album) => {
+                            let track_uri = if track.uri.is_empty() {
+                                format!("tidal:track:{id}")
+                            } else {
+                                track.uri.clone()
+                            };
+                            self.highlight_track = Some((album.clone(), track_uri));
+                            self.open(Page::Album(album));
+                        }
                         None => self.toast_error(gettext(
                             self.locale,
                             "This track's album is not on TIDAL",
@@ -10459,14 +10520,67 @@ impl App {
 
     /// Adds a row to Next up immediately, before the context's upcoming rows.
     fn add_to_queue(&mut self, uri: String, label: String) {
-        if util::uri_kind(&uri) == Some("album") {
-            self.queue_album(uri, label);
-            return;
+        match util::uri_kind(&uri) {
+            Some("album") => {
+                self.queue_album(uri, label);
+                return;
+            }
+            Some("playlist") | Some("mix") => {
+                self.queue_context(uri, label);
+                return;
+            }
+            _ => {}
         }
         if self.queued_moments_ago(&uri) {
             return;
         }
         self.queue_one(uri, label, true);
+    }
+
+    fn queue_context(&mut self, uri: String, label: String) {
+        if self
+            .last_album_queue
+            .as_ref()
+            .is_some_and(|(previous, at)| previous == &uri && at.elapsed() < QUEUE_ADD_DEBOUNCE)
+        {
+            return;
+        }
+        let Some(id) = util::uri_id(&uri).map(str::to_string) else {
+            return;
+        };
+        self.last_album_queue = Some((uri.clone(), Instant::now()));
+        let tracks: Option<Vec<Track>> = match util::uri_kind(&uri) {
+            Some("playlist") => self
+                .playlist_pages
+                .get(&id)
+                .filter(|page| page.items.is_complete())
+                .map(|page| {
+                    page.items
+                        .items
+                        .iter()
+                        .filter_map(|item| match item.item.as_ref()? {
+                            PlayableItem::Track(track) => Some(track.clone()),
+                        })
+                        .collect()
+                }),
+            Some("mix") => self
+                .mix_pages
+                .get(&id)
+                .filter(|page| page.tracks.is_complete())
+                .map(|page| page.tracks.items.clone()),
+            _ => return,
+        };
+        if let Some(tracks) = tracks {
+            self.queue_context_tracks(tracks, label, false);
+            return;
+        }
+        self.pending_context_queue_append.insert(uri.clone());
+        self.backend.api(ApiRequest::ContextQueueSongs {
+            context_uri: uri,
+            label: label.clone(),
+        });
+        // Translators: {name} is an album, playlist, or mix name.
+        self.toast(gettext(self.locale, "Loading {name} to queue…").replace("{name}", &label));
     }
 
     /// Whether `uri` was queued so recently that asking again is the same
@@ -10586,13 +10700,17 @@ impl App {
     }
 
     fn queue_album_tracks(&mut self, tracks: Vec<Track>, label: String) {
+        self.queue_context_tracks(tracks, label, true);
+    }
+
+    fn queue_context_tracks(&mut self, tracks: Vec<Track>, label: String, is_album: bool) {
         let pending_start = self.pending_queue_adds.len();
         let mut uris = Vec::new();
         for track in tracks {
             if track.is_local
                 || track.is_playable == Some(false)
                 || !self.content_filter().allows(&track)
-                || util::uri_kind(&track.uri) != Some("track")
+                || !Self::is_local_queueable_uri(&track.uri)
             {
                 continue;
             }
@@ -10606,10 +10724,12 @@ impl App {
             uris.push(uri);
         }
         if uris.is_empty() {
-            self.toast_error(gettext(
-                self.locale,
-                "This album has no playable tracks to queue",
-            ));
+            let message = if is_album {
+                gettext(self.locale, "This album has no playable tracks to queue")
+            } else {
+                gettext(self.locale, "No playable tracks to queue")
+            };
+            self.toast_error(message);
             return;
         }
         let count = uris.len();
@@ -11335,6 +11455,7 @@ impl App {
     fn apply_actions(&mut self, ctx: &egui::Context) {
         self.request_wanted_user_names();
         self.poll_uploads(ctx);
+        self.poll_search_page();
         if self.actions.is_empty() {
             return;
         }
@@ -11869,6 +11990,7 @@ impl App {
             Action::ToggleSaveLater { uri, entry } => self.toggle_save_later(uri, entry),
             Action::LoadSaveLater => self.ensure_save_later(),
             Action::Upload(action) => self.handle_upload_action(action, ctx),
+            Action::CheckUploadArtist => self.check_upload_artist(),
             Action::OpenUploads => {
                 self.home_tab = Some("uploads");
                 self.actions.push(Action::Open(Page::Home));
@@ -12442,7 +12564,14 @@ impl App {
             Action::EndSearchRun => self.search.edit_run += 1,
             Action::RememberOpened(entry) => self.remember_opened(entry),
             Action::ClearRecentSearches => self.clear_recent_searches(),
+            Action::RemoveRecentSearch { kind, id } => {
+                self.settings
+                    .recent_items
+                    .retain(|item| !(item.kind == kind && item.id == id));
+                self.mark_settings_dirty();
+            }
             Action::SetSearchFilter(filter) => self.search.filter = filter,
+            Action::LoadMoreSearch => self.load_more_search(ctx),
             // The field takes focus and its dropdown shows the recent
             // searches over the page, as TIDAL's.
             Action::FocusSearch => self.search.focus_requested = true,
@@ -12575,9 +12704,9 @@ impl App {
                         }
                     }
                     self.lyrics_fullscreen_seen = false;
-                    self.now_playing_tab = Some(crate::model::NowPlayingTab::Lyrics);
-                    // From the side panel; the view keeps its own place.
+                    // From the side panel; the view keeps its own tab and place.
                     if !self.now_playing_view {
+                        self.now_playing_tab = Some(crate::model::NowPlayingTab::Lyrics);
                         self.show_lyrics_panel = true;
                     }
                     self.show_queue_panel = false;
@@ -12755,6 +12884,11 @@ impl App {
             Action::SetLanguage(choice) => {
                 self.settings.language = choice;
                 self.locale = choice.resolve();
+                self.sync_tray_labels();
+                crate::thumbbar::set_locale(self.locale);
+                self.thumbbar_refresh = true;
+                #[cfg(target_os = "macos")]
+                crate::mac_menu::set_locale(self.locale);
                 self.mark_settings_dirty();
                 ctx.request_repaint();
             }
@@ -13239,7 +13373,10 @@ impl App {
         match page {
             Page::TopSongs => self.home.top_songs.get().is_none(),
             Page::Feed => self.feed.get().is_none(),
-            Page::Shelf(path) => self.shelf_pages.get(path).is_none_or(|p| p.get().is_none()),
+            Page::Shelf(path) => {
+                crate::ui::library::folder_page_id(path).is_none()
+                    && self.shelf_pages.get(path).is_none_or(|p| p.get().is_none())
+            }
             Page::Profile(id) => self.profiles.get(id).is_none_or(|p| p.get().is_none()),
             Page::Playlist(id) => self
                 .playlist_pages
@@ -13363,6 +13500,236 @@ impl App {
             .filter(|(owner, _, _)| owner == page)
             .map(|(_, _, selection)| &selection.rows)
             .filter(|rows| !rows.is_empty())
+    }
+
+    /// Selected row indices for `page` when the selection belongs to `view`.
+    pub fn picked_rows_in(
+        &self,
+        page: &Page,
+        view: &str,
+    ) -> Option<&std::collections::BTreeSet<usize>> {
+        self.selection
+            .as_ref()
+            .filter(|(owner, seen, _)| owner == page && seen == view)
+            .map(|(_, _, selection)| &selection.rows)
+            .filter(|rows| !rows.is_empty())
+    }
+
+    /// Consumes the pending taskbar thumbnail tooltip refresh flag set when
+    /// the UI language changes.
+    pub fn take_thumbbar_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.thumbbar_refresh)
+    }
+
+    fn sync_tray_labels(&mut self) {
+        if let Some(tray) = &mut self.tray {
+            let locale = self.locale;
+            tray.set_label(
+                TRAY_SHOW,
+                gettext(locale, "Show or hide Tidalfast").into_owned(),
+            );
+            tray.set_label(
+                TRAY_PLAY_PAUSE,
+                play_pause_label(self.tray_playing, locale).into_owned(),
+            );
+            tray.set_label(TRAY_NEXT, gettext(locale, "Next").into_owned());
+            tray.set_label(TRAY_PREVIOUS, gettext(locale, "Previous").into_owned());
+            tray.set_label(TRAY_QUIT, gettext(locale, "Quit").into_owned());
+        }
+    }
+
+    fn load_more_search(&mut self, ctx: &egui::Context) {
+        if !self.network_reachable
+            || self.search.loading_more
+            || self.search.committed.is_empty()
+            || self.search.catalogue_pending
+        {
+            return;
+        }
+        let Some(results) = self.search.results.get() else {
+            return;
+        };
+        let filter = self.search.filter;
+        let Some(offset) = crate::ui::search::search_next_offset(results, filter) else {
+            return;
+        };
+        let types: &'static [&'static str] = match filter {
+            SearchFilter::Songs => &["track"],
+            SearchFilter::Artists => &["artist"],
+            SearchFilter::Albums => &["album"],
+            SearchFilter::Playlists => &["playlist"],
+            SearchFilter::Videos => &["video"],
+            SearchFilter::Uploads | SearchFilter::All => {
+                &["track", "artist", "album", "playlist", "video"]
+            }
+        };
+        self.search.loading_more = true;
+        let query = self.search.committed.clone();
+        let serial = self.search.serial;
+        let access = self.backend.tidal_access();
+        let slot = std::sync::Arc::clone(&self.search_page_reply);
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("search-page".into())
+            .spawn(move || {
+                let page = access.block_on(|client| async move {
+                    client.search_page(&query, types, offset).await
+                });
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((serial, filter, page));
+                ctx.request_repaint();
+            });
+    }
+
+    fn poll_search_page(&mut self) {
+        let reply = self
+            .search_page_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some((serial, filter, incoming)) = reply else {
+            return;
+        };
+        if serial != self.search.serial {
+            return;
+        }
+        self.search.loading_more = false;
+        let uris = {
+            let Some(results_arc) = self.search.results.get_mut() else {
+                return;
+            };
+            let results = std::sync::Arc::make_mut(results_arc);
+            match incoming {
+                Some(page) => {
+                    let mut uris = Vec::new();
+                    if let Some(tracks) = &page.tracks {
+                        uris.extend(tracks.items.iter().map(|t| t.uri.clone()));
+                    }
+                    if let Some(uploads) = &page.uploads {
+                        uris.extend(uploads.items.iter().map(|t| t.uri.clone()));
+                    }
+                    Self::merge_search_page(results, filter, page);
+                    uris
+                }
+                None => {
+                    Self::stop_search_page(results, filter);
+                    Vec::new()
+                }
+            }
+        };
+        if !uris.is_empty() {
+            self.request_contains(uris);
+        }
+    }
+
+    pub(crate) fn merge_search_page(
+        base: &mut crate::api::models::SearchResults,
+        filter: SearchFilter,
+        incoming: crate::api::models::SearchResults,
+    ) {
+        fn merge_page<T>(
+            dst: &mut Option<crate::api::models::Page<T>>,
+            src: Option<crate::api::models::Page<T>>,
+            key: impl Fn(&T) -> &str,
+        ) {
+            let Some(next) = src else {
+                if let Some(existing) = dst.as_mut() {
+                    existing.next = None;
+                }
+                return;
+            };
+            let Some(existing) = dst.as_mut() else {
+                *dst = Some(next);
+                return;
+            };
+            let mut seen: HashSet<String> = existing
+                .items
+                .iter()
+                .map(&key)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let mut added = 0;
+            for item in next.items {
+                let id = key(&item);
+                if id.is_empty() || seen.insert(id.to_owned()) {
+                    existing.items.push(item);
+                    added += 1;
+                }
+            }
+            let page_consumed = next.limit.max(added as u32);
+            let end_offset = next.offset.saturating_add(page_consumed);
+            existing.limit = existing
+                .limit
+                .max(end_offset.saturating_sub(existing.offset))
+                .max(existing.items.len() as u32);
+            existing.total = next.total.max(existing.items.len() as u32);
+            existing.next = if added == 0 { None } else { next.next };
+        }
+
+        match filter {
+            SearchFilter::Songs => {
+                merge_page(&mut base.tracks, incoming.tracks, |t| t.uri.as_str())
+            }
+            SearchFilter::Uploads => {
+                merge_page(&mut base.uploads, incoming.uploads, |t| t.uri.as_str())
+            }
+            SearchFilter::Artists => {
+                merge_page(&mut base.artists, incoming.artists, |a| a.id.as_str())
+            }
+            SearchFilter::Albums => {
+                merge_page(&mut base.albums, incoming.albums, |a| a.id.as_str())
+            }
+            SearchFilter::Playlists => {
+                merge_page(&mut base.playlists, incoming.playlists, |p| p.id.as_str())
+            }
+            SearchFilter::Videos => {
+                merge_page(&mut base.videos, incoming.videos, |v| v.id.as_str())
+            }
+            SearchFilter::All => {
+                if base.tracks.as_ref().is_none_or(|p| p.next.is_some()) {
+                    merge_page(&mut base.tracks, incoming.tracks, |t| t.uri.as_str());
+                }
+                if base.albums.as_ref().is_none_or(|p| p.next.is_some()) {
+                    merge_page(&mut base.albums, incoming.albums, |a| a.id.as_str());
+                }
+                if base.artists.as_ref().is_none_or(|p| p.next.is_some()) {
+                    merge_page(&mut base.artists, incoming.artists, |a| a.id.as_str());
+                }
+                if base.playlists.as_ref().is_none_or(|p| p.next.is_some()) {
+                    merge_page(&mut base.playlists, incoming.playlists, |p| p.id.as_str());
+                }
+                if base.videos.as_ref().is_none_or(|p| p.next.is_some()) {
+                    merge_page(&mut base.videos, incoming.videos, |v| v.id.as_str());
+                }
+                if base.uploads.as_ref().is_none_or(|p| p.next.is_some()) {
+                    merge_page(&mut base.uploads, incoming.uploads, |t| t.uri.as_str());
+                }
+            }
+        }
+    }
+
+    fn stop_search_page(base: &mut crate::api::models::SearchResults, filter: SearchFilter) {
+        fn clear_next<T>(page: &mut Option<crate::api::models::Page<T>>) {
+            if let Some(p) = page.as_mut() {
+                p.next = None;
+            }
+        }
+        match filter {
+            SearchFilter::Songs => clear_next(&mut base.tracks),
+            SearchFilter::Uploads => clear_next(&mut base.uploads),
+            SearchFilter::Artists => clear_next(&mut base.artists),
+            SearchFilter::Albums => clear_next(&mut base.albums),
+            SearchFilter::Playlists => clear_next(&mut base.playlists),
+            SearchFilter::Videos => clear_next(&mut base.videos),
+            SearchFilter::All => {
+                clear_next(&mut base.tracks);
+                clear_next(&mut base.albums);
+                clear_next(&mut base.artists);
+                clear_next(&mut base.playlists);
+                clear_next(&mut base.videos);
+                clear_next(&mut base.uploads);
+            }
+        }
     }
 
     /// Whether `row` is selected on `page` without cloning the selection set.
@@ -13652,6 +14019,7 @@ impl App {
             _ => return,
         };
         let Some(tracks) = tracks else {
+            self.pending_context_queue_append.remove(&uri);
             self.backend.api(ApiRequest::ContextQueueSongs {
                 context_uri: uri,
                 label: label.clone(),
@@ -29043,7 +29411,7 @@ mod tests {
 
         // #when
         app.actions
-            .push(Action::OpenLink("tidal:station:track:t1".into()));
+            .push(Action::OpenLink("tidal:concert:c1".into()));
         app.apply_actions(&ctx);
 
         // #then
@@ -30866,6 +31234,197 @@ mod equalizer_tests {
                 assert_eq!(app.track_recordings.get(uri), Some(key));
             }
         }
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn add_to_queue_for_playlist_and_mix_appends_to_queue() {
+        let mut app = app("queue-playlist-mix");
+        let ctx = egui::Context::default();
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "tidal:track:0".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.local_ready = true;
+        let track = |id: &str| Track {
+            id: Some(id.into()),
+            uri: format!("tidal:track:{id}"),
+            name: format!("Track {id}"),
+            ..Track::default()
+        };
+        app.add_to_queue("tidal:playlist:pl1".into(), "Roadtrip".into());
+        assert!(
+            app.pending_context_queue_append
+                .contains("tidal:playlist:pl1")
+        );
+        app.handle_api(ApiResponse::ContextQueueSongs {
+            context_uri: "tidal:playlist:pl1".into(),
+            label: "Roadtrip".into(),
+            result: Ok(vec![track("101"), track("102")]),
+        });
+        assert!(
+            !app.pending_context_queue_append
+                .contains("tidal:playlist:pl1")
+        );
+        assert_eq!(app.manual_queue, ["tidal:track:101", "tidal:track:102"]);
+
+        let mut mix_page = MixPage::default();
+        mix_page.tracks.loaded_once = true;
+        mix_page.tracks.next_offset = None;
+        mix_page.tracks.items = vec![track("201")];
+        app.mix_pages.insert("m1".into(), mix_page);
+        app.last_album_queue = None;
+        app.apply(
+            Action::AddToQueue {
+                uri: "tidal:mix:m1".into(),
+                label: "My Mix 1".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(
+            app.manual_queue,
+            ["tidal:track:101", "tidal:track:102", "tidal:track:201"]
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn merge_search_page_appends_unique_items_and_stops_when_empty() {
+        use crate::api::models::{Page as ApiPage, SearchResults};
+        let mk_track = |id: &str| Track {
+            id: Some(id.into()),
+            uri: format!("tidal:track:{id}"),
+            name: format!("Song {id}"),
+            ..Track::default()
+        };
+        let mut base = SearchResults {
+            tracks: Some(ApiPage {
+                items: vec![mk_track("1"), mk_track("2")],
+                total: 5,
+                limit: 2,
+                offset: 0,
+                next: Some("more".into()),
+            }),
+            ..SearchResults::default()
+        };
+        assert_eq!(
+            crate::ui::search::search_next_offset(&base, SearchFilter::Songs),
+            Some(2)
+        );
+        let page2 = SearchResults {
+            tracks: Some(ApiPage {
+                items: vec![mk_track("2"), mk_track("3")],
+                total: 5,
+                limit: 2,
+                offset: 2,
+                next: Some("more".into()),
+            }),
+            ..SearchResults::default()
+        };
+        App::merge_search_page(&mut base, SearchFilter::Songs, page2);
+        let tracks = base.tracks.as_ref().unwrap();
+        assert_eq!(tracks.items.len(), 3);
+        assert_eq!(tracks.next_offset(), Some(4));
+
+        // Duplicate-only page terminates pagination so scroll-near-bottom cannot loop.
+        let dup_page = SearchResults {
+            tracks: Some(ApiPage {
+                items: vec![mk_track("3")],
+                total: 5,
+                limit: 2,
+                offset: 4,
+                next: Some("more".into()),
+            }),
+            ..SearchResults::default()
+        };
+        App::merge_search_page(&mut base, SearchFilter::Songs, dup_page);
+        assert_eq!(
+            crate::ui::search::search_next_offset(&base, SearchFilter::Songs),
+            None
+        );
+    }
+
+    #[test]
+    fn remove_recent_search_deletes_single_entry() {
+        use crate::recent_searches::{RecentKind, RecentSearch};
+        let mut app = app("remove-recent");
+        let ctx = egui::Context::default();
+        app.settings.recent_items = vec![
+            RecentSearch {
+                kind: RecentKind::Album,
+                id: "a1".into(),
+                title: "First".into(),
+                names: String::new(),
+                images: Vec::new(),
+            },
+            RecentSearch {
+                kind: RecentKind::Artist,
+                id: "ar2".into(),
+                title: "Second".into(),
+                names: String::new(),
+                images: Vec::new(),
+            },
+        ];
+        app.apply(
+            Action::RemoveRecentSearch {
+                kind: RecentKind::Album,
+                id: "a1".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(app.settings.recent_items.len(), 1);
+        assert_eq!(app.settings.recent_items[0].id, "ar2");
+        assert!(app.settings_dirty);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn track_deep_link_sets_highlight_track_for_opened_album() {
+        let mut app = app("track-link-highlight");
+        app.user = Some(User {
+            id: "u1".into(),
+            ..User::default()
+        });
+        app.track_cache.insert(
+            "77646170".into(),
+            Track {
+                id: Some("77646170".into()),
+                uri: "tidal:track:77646170".into(),
+                album: Some(Album {
+                    id: "77646168".into(),
+                    ..Album::default()
+                }),
+                ..Track::default()
+            },
+        );
+        app.pending_link = Some("tidal:track:77646170".into());
+        app.open_pending_link();
+        assert_eq!(*app.page(), Page::Album("77646168".into()));
+        assert_eq!(
+            app.highlight_track,
+            Some(("77646168".into(), "tidal:track:77646170".into()))
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn set_language_marks_thumbbar_for_refresh_and_localizes_tray_config() {
+        let mut app = app("set-language-native");
+        let ctx = egui::Context::default();
+        assert!(!app.take_thumbbar_refresh());
+        app.apply(
+            Action::SetLanguage(crate::settings::LanguageChoice::Locale(Locale::German)),
+            &ctx,
+        );
+        assert!(app.take_thumbbar_refresh());
+        assert!(!app.take_thumbbar_refresh());
+        let config = tray_config(Locale::German);
+        assert_eq!(
+            play_pause_label(false, Locale::German),
+            gettext(Locale::German, "Play")
+        );
+        assert_eq!(config.menu.len(), 7);
         app.backend.shutdown();
     }
 }

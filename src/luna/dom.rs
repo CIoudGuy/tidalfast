@@ -247,6 +247,10 @@ pub struct Style {
     /// `backdrop-filter` (`blur(12px)`): frosted glass over what is painted
     /// behind the box.
     pub backdrop_filter: Option<String>,
+    /// `mix-blend-mode` (`screen`, `multiply`, `lighten`, `plus-lighter`):
+    /// how the element composites over what lies behind it.
+    #[serde(default, rename = "mix-blend-mode")]
+    pub mix_blend_mode: Option<String>,
     /// `border-image` (`linear-gradient(...) 1`): the picture that paints
     /// the box's border in place of its colour.
     pub border_image: Option<String>,
@@ -838,4 +842,21 @@ pub struct DomEvent {
     pub kind: String,
     #[serde(default)]
     pub data: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn style_deserializes_mix_blend_mode_kebab_case() {
+        let style: Style = serde_json::from_str(r#"{"mix-blend-mode":"screen"}"#).unwrap();
+        assert_eq!(style.mix_blend_mode.as_deref(), Some("screen"));
+        assert!(!style.is_empty());
+        let json = serde_json::to_string(&style).unwrap();
+        assert!(json.contains(r#""mix-blend-mode":"screen""#), "{json}");
+        let empty: Style = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.mix_blend_mode, None);
+        assert!(empty.is_empty());
+    }
 }

@@ -1719,6 +1719,15 @@ struct Worker {
     /// Offline downloads under way; dropped once finished.
     /// Running downloads by their first song.
     offline_jobs: HashMap<String, crate::tidal_engine::OfflineJob>,
+    /// Shared blocking HTTP client reused across offline downloads; rebuilt
+    /// only when `engine_config.proxy` changes.
+    offline_client: Option<(ProxyConfig, reqwest::blocking::Client)>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.clear_offline_client();
+    }
 }
 
 impl Worker {
@@ -1745,6 +1754,7 @@ impl Worker {
             plays,
             activity_dumped: false,
             offline_jobs: HashMap::new(),
+            offline_client: None,
             #[cfg(not(test))]
             credentials: CredentialStore::new(dirs.clone()),
             #[cfg(test)]
@@ -1783,6 +1793,16 @@ impl Worker {
         self.waker.wake();
     }
 
+    /// Drops the cached blocking download client on a plain OS thread so
+    /// tearing down its internal Tokio runtime never panics on an async thread.
+    fn clear_offline_client(&mut self) {
+        if let Some((_, client)) = self.offline_client.take() {
+            let _ = std::thread::Builder::new()
+                .name("drop-download-client".into())
+                .spawn(move || drop(client));
+        }
+    }
+
     /// Build before replacing the transport. A rejected change leaves the
     /// existing connection in place and is reported to the UI.
     fn apply_proxy(&mut self, proxy: ProxyConfig) -> Result<bool, String> {
@@ -1790,6 +1810,9 @@ impl Worker {
         let restart = self.engine_config.proxy != proxy;
         self.http.replace(client);
         self.engine_config.proxy = proxy;
+        if restart {
+            self.clear_offline_client();
+        }
         Ok(restart)
     }
 
@@ -1891,6 +1914,7 @@ impl Worker {
                 self.http.block(error.clone());
                 config = ProxyConfig::Invalid(error.clone());
                 self.engine_config.proxy = config.clone();
+                self.clear_offline_client();
                 self.emit(Event::Error(format!(
                     "Network configuration failed: {error}"
                 )));
@@ -2148,7 +2172,7 @@ impl Worker {
                     context,
                     first,
                     quality,
-                } => self.offline_download(uris, context, first, quality),
+                } => self.offline_download(uris, context, first, quality).await,
                 Command::OfflineCancel(uris) => self.offline_cancel(&uris),
                 Command::OfflineRemove(uris) => self.offline_remove(&uris),
                 Command::OfflineRelease { uris, context } => self.offline_release(&uris, &context),
@@ -2265,6 +2289,10 @@ impl Worker {
                 Command::Radio { seed, generation } => self.radio(seed, generation),
             }
         }
+        for (_, job) in self.offline_jobs.drain() {
+            job.cancel();
+        }
+        self.clear_offline_client();
         if let Some(engine) = self.engine.take() {
             engine.shutdown();
         }
@@ -2668,7 +2696,39 @@ impl Worker {
         self.engine.as_ref().and_then(|engine| engine.offline())
     }
 
-    fn offline_download(
+    async fn download_client(&mut self) -> Result<reqwest::blocking::Client, String> {
+        let proxy = self.engine_config.proxy.clone();
+        if let Some((cached_proxy, client)) = &self.offline_client
+            && *cached_proxy == proxy
+        {
+            return Ok(client.clone());
+        }
+        self.clear_offline_client();
+        let proxy_for_build = proxy.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            crate::http::blocking_download_client(
+                &proxy_for_build,
+                Duration::from_secs(10),
+                Duration::from_secs(120),
+            )
+        })
+        .await
+        .map_err(|_| "the download client task failed".to_string())??;
+        self.offline_client = Some((proxy, client.clone()));
+        Ok(client)
+    }
+
+    fn fail_offline(&self, uris: &[String], error: &str) {
+        for uri in uris {
+            self.emit(Event::Offline(crate::tidal_engine::OfflineEvent::Failed {
+                uri: uri.clone(),
+                error: error.to_string(),
+            }));
+        }
+        self.emit(Event::Offline(crate::tidal_engine::OfflineEvent::Finished));
+    }
+
+    async fn offline_download(
         &mut self,
         uris: Vec<String>,
         context: Option<String>,
@@ -2679,19 +2739,17 @@ impl Worker {
             return;
         };
         let Some(store) = self.offline_store() else {
-            self.emit(Event::Error(
-                "Downloads need playback on this computer".into(),
-            ));
+            let error = "Downloads need playback on this computer".to_string();
+            self.fail_offline(&uris, &error);
+            self.emit(Event::Error(error));
             return;
         };
-        let client = match crate::http::blocking_download_client(
-            &self.engine_config.proxy,
-            Duration::from_secs(10),
-            Duration::from_secs(120),
-        ) {
+        let client = match self.download_client().await {
             Ok(client) => client,
             Err(error) => {
-                self.emit(Event::Error(format!("Download failed: {error}")));
+                let message = format!("Download failed: {error}");
+                self.fail_offline(&uris, &message);
+                self.emit(Event::Error(message));
                 return;
             }
         };
@@ -2784,10 +2842,18 @@ impl Worker {
     }
 
     fn offline_list(&self) {
-        if let Some(store) = self.offline_store() {
-            self.emit(Event::OfflineList(offline_items(&store)));
-            self.emit(Event::OfflineLossy(store.lossy()));
-        }
+        let Some(store) = self.offline_store() else {
+            return;
+        };
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::task::spawn_blocking(move || {
+            let (tracks, lossy) = store.list_with_lossy();
+            let items = offline_items_from(&tracks);
+            let _ = events.send(Event::OfflineList(items));
+            let _ = events.send(Event::OfflineLossy(lossy));
+            waker.wake();
+        });
     }
 
     // ---- listening statistics and My Activity --------------------------------
@@ -3540,9 +3606,8 @@ fn playable(track: &LocalTrack) -> PlayableItem {
 }
 
 /// The songs kept offline, as rows, with their sizes.
-fn offline_items(store: &crate::tidal_engine::OfflineStore) -> Vec<(PlayableItem, u64)> {
-    store
-        .list()
+fn offline_items_from(tracks: &[crate::tidal_engine::OfflineTrack]) -> Vec<(PlayableItem, u64)> {
+    tracks
         .iter()
         .map(|kept| (playable(&kept.track), kept.size))
         .collect()
@@ -5399,6 +5464,138 @@ mod backend_regression_tests {
             cancelled,
             vec!["tidal:track:1".to_string(), "tidal:track:2".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_download_early_errors_emit_failed_per_uri_and_shutdown_cancels_jobs() {
+        let root = crate::paths::unique_test_dir("backend-offline-hardening-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let config = crate::app::engine_config(
+            &dirs,
+            &crate::settings::Settings::default(),
+            ProxyConfig::Off,
+            Arc::default(),
+        );
+        let store = Arc::new(OfflineStore::open(root.join("offline")));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let catalog: Arc<dyn Catalog> = Arc::new(BlockingCatalog {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let (offline_tx, offline_rx) = std::sync::mpsc::channel();
+        let blocking_http = reqwest::blocking::Client::new();
+        let job = store.download(
+            Arc::clone(&catalog),
+            blocking_http,
+            Quality::Lossless,
+            vec!["tidal:track:10".into()],
+            None,
+            move |event| {
+                let _ = offline_tx.send(event);
+            },
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("offline job started");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine =
+            Arc::new(Engine::new(config.clone(), catalog, Arc::new(|_| {})).expect("engine"));
+
+        runtime.block_on(async {
+            let gate = RuntimeGate::new(tokio::runtime::Handle::current());
+            let http = Http::default();
+            let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+            let activity = Arc::new(NetActivity::default());
+            let (event_tx, event_rx) = std::sync::mpsc::channel();
+            let (command_tx, command_rx) = mpsc::unbounded_channel();
+            let mut worker = Worker::new(
+                gate,
+                dirs.clone(),
+                config,
+                http,
+                art,
+                activity,
+                event_tx,
+                command_tx.clone(),
+                Waker::default(),
+            );
+
+            // 1. Early error without engine emits OfflineEvent::Failed for every URI.
+            worker
+                .offline_download(
+                    vec!["tidal:track:a".into(), "tidal:track:b".into()],
+                    None,
+                    0,
+                    None,
+                )
+                .await;
+            let mut failed = Vec::new();
+            while let Ok(event) = event_rx.try_recv() {
+                if let Event::Offline(OfflineEvent::Failed { uri, .. }) = event {
+                    failed.push(uri);
+                }
+            }
+            assert_eq!(
+                failed,
+                vec!["tidal:track:a".to_string(), "tidal:track:b".to_string()]
+            );
+
+            // 2. Download client caches per proxy and clears on proxy change.
+            assert!(worker.offline_client.is_none());
+            let _ = worker.download_client().await.expect("cached client");
+            assert!(worker.offline_client.is_some());
+            worker.apply_proxy(ProxyConfig::System).unwrap();
+            assert!(worker.offline_client.is_none());
+
+            // 3. offline_list runs off the worker loop and emits both list and lossy events.
+            worker.engine = Some(engine);
+            worker.offline_list();
+            let mut got_list = false;
+            let mut got_lossy = false;
+            let list_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !(got_list && got_lossy) && std::time::Instant::now() < list_deadline {
+                match event_rx.try_recv() {
+                    Ok(Event::OfflineList(_)) => got_list = true,
+                    Ok(Event::OfflineLossy(_)) => got_lossy = true,
+                    Ok(_) => {}
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+            assert!(got_list && got_lossy);
+
+            // 4. Command::Shutdown cancels and drains active offline_jobs.
+            worker.offline_jobs.insert("tidal:track:10".into(), job);
+            let _ = command_tx.send(Command::Shutdown);
+            worker.run(command_rx).await;
+            assert!(worker.offline_jobs.is_empty());
+        });
+        drop(runtime);
+
+        let _ = release_tx.send(());
+        let mut saw_cancelled = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match offline_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(OfflineEvent::Cancelled { uri }) if uri == "tidal:track:10" => {
+                    saw_cancelled = true;
+                }
+                Ok(OfflineEvent::Finished) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_cancelled, "Shutdown must cancel active offline jobs");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

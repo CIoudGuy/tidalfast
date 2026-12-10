@@ -95,11 +95,22 @@ struct HubState {
 
 /// Where the engine's video streams leave their segments for the picture.
 /// Shared by the engine and the interface.
-#[derive(Default)]
 pub struct VideoHub {
     state: Mutex<HubState>,
     /// The window's height in pixels, for Auto quality; 0 when unknown.
     fit_height: AtomicU32,
+    /// Whether playback is currently active (true by default for standalone tests).
+    playing: AtomicBool,
+}
+
+impl Default for VideoHub {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            fit_height: AtomicU32::new(0),
+            playing: AtomicBool::new(true),
+        }
+    }
 }
 
 /// What the picture needs to know of the video playing.
@@ -121,6 +132,14 @@ impl VideoHub {
 
     pub fn fit_height(&self) -> u32 {
         self.fit_height.load(Ordering::Relaxed)
+    }
+
+    pub fn set_playing(&self, playing: bool) {
+        self.playing.store(playing, Ordering::Relaxed);
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Relaxed)
     }
 
     /// A stream for `uri`, removed when the handle drops.
@@ -619,13 +638,25 @@ impl HlsMedia {
                 .unwrap_or(0),
             ms: start_ms,
         });
+        let mut base_ms = self.reached_ms;
+        let mut samples: u64 = 0;
+        let mut timing_rate: u32 = 0;
         for pes in &demuxed.audio {
-            let mut at_ms = pes.pts.map_or(self.reached_ms, |pts| anchor.ms(pts));
+            if let Some(pts) = pes.pts {
+                base_ms = anchor.ms(pts);
+                samples = 0;
+                timing_rate = 0;
+            }
             for frame in ts::adts_frames(&pes.data) {
-                let rate = frame.sample_rate().unwrap_or(44_100);
-                let frame_ms = AAC_FRAME * 1000 / rate.max(1);
-                let packet_start = at_ms;
-                at_ms += frame_ms;
+                let rate = frame.sample_rate().unwrap_or(44_100).max(1);
+                if timing_rate != 0 && timing_rate != rate {
+                    base_ms = adts_time_ms(base_ms, samples, timing_rate);
+                    samples = 0;
+                }
+                timing_rate = rate;
+                let packet_start = adts_time_ms(base_ms, samples, rate);
+                samples += u64::from(AAC_FRAME);
+                let at_ms = adts_time_ms(base_ms, samples, rate);
                 self.reached_ms = self.reached_ms.max(at_ms);
                 let config = frame.audio_specific_config();
                 if self
@@ -685,6 +716,11 @@ impl HlsMedia {
         }
         Ok(())
     }
+}
+
+/// Timestamp in milliseconds for `samples` elapsed after `base_ms` at `rate` Hz.
+fn adts_time_ms(base_ms: u32, samples: u64, rate: u32) -> u32 {
+    base_ms.saturating_add((samples * 1000 / u64::from(rate.max(1))) as u32)
 }
 
 fn urls(playlist: &MediaPlaylist) -> Vec<String> {
@@ -953,5 +989,23 @@ mod tests {
             assert_eq!(refreshed.load(Ordering::SeqCst), 1);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn adts_frame_timestamps_use_cumulative_samples_without_truncation_drift() {
+        // 100 frames of 1024 samples at 44.1 kHz = 2321.995 ms (truncated per-frame
+        // integer addition of 23 ms would drift down to 2300 ms).
+        let samples_100 = 100 * u64::from(AAC_FRAME);
+        assert_eq!(adts_time_ms(0, samples_100, 44_100), 2_321);
+        // 100 frames at 48 kHz = 2133.333 ms (per-frame 21 ms would drift to 2100 ms).
+        assert_eq!(adts_time_ms(1_000, samples_100, 48_000), 3_133);
+
+        // VideoHub defaults to playing and tracks state updates cleanly.
+        let hub = VideoHub::default();
+        assert!(hub.is_playing());
+        hub.set_playing(false);
+        assert!(!hub.is_playing());
+        hub.set_playing(true);
+        assert!(hub.is_playing());
     }
 }

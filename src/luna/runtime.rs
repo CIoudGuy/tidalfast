@@ -136,6 +136,102 @@ pub(crate) enum Fetched {
     },
 }
 
+fn deserialize_vec_lossy<'de, D, T>(de: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let Some(items) = Option::<Vec<Value>>::deserialize(de)? else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<T>(v).ok())
+        .collect())
+}
+
+/// Deserialize `plugins.json` entry-by-entry so a single malformed record
+/// never wipes every other installed plugin.
+fn load_plugin_records(path: &std::path::Path) -> (Vec<PluginRecord>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let Some(raw) = storage::read_json(path) else {
+        return (Vec::new(), warnings);
+    };
+    let Some(arr) = raw.as_array() else {
+        warnings.push("plugins.json did not contain a JSON array; ignoring malformed file".into());
+        return (Vec::new(), warnings);
+    };
+    let mut records = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        match serde_json::from_value::<PluginRecord>(item.clone()) {
+            Ok(r) => records.push(r),
+            Err(e) => {
+                let label = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unnamed>");
+                let msg = format!("Skipped malformed plugins.json entry #{idx} ({label}): {e}");
+                log::warn!(target: "luna", "{msg}");
+                warnings.push(msg);
+            }
+        }
+    }
+    (records, warnings)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisableKind {
+    /// Persist `r.enabled = false` in `plugins.json` (unsupported/reserved
+    /// plugin, missing code file, or fatal non-transient load failure).
+    Permanent,
+    /// Stop and unload for this session only, keeping `r.enabled = true` in
+    /// `plugins.json` so transient watchdog/OOM/network failures do not
+    /// permanently disable the plugin across restarts.
+    Session,
+}
+
+fn is_transient_load_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("out of memory")
+        || lower.contains("interrupted")
+        || lower.contains("eaddrinuse")
+        || lower.contains("fetch failed")
+        || lower.contains("econnrefused")
+        || lower.contains("etimedout")
+        || lower.contains("enotfound")
+        || lower.contains("networkerror")
+        || lower.contains("network error")
+}
+
+fn missing_enabled_plugin_dep(
+    err: &str,
+    self_name: &str,
+    records: &[PluginRecord],
+    rts: &HashMap<String, PluginRt>,
+) -> Option<String> {
+    let lower = err.to_ascii_lowercase();
+    let looks_missing_module = lower.contains("cannot find module")
+        || lower.contains("does not exist in core.modules")
+        || lower.contains("luna.core.modules")
+        || lower.contains("not loaded")
+        || lower.contains("missing dependency");
+    if !looks_missing_module {
+        return None;
+    }
+    records
+        .iter()
+        .find(|r| {
+            r.enabled
+                && r.name != self_name
+                && err.contains(&r.name)
+                && !matches!(
+                    rts.get(&r.name).and_then(|rt| rt.status.as_ref()),
+                    Some(PluginStatus::Running)
+                )
+        })
+        .map(|r| r.name.clone())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PluginRecord {
     name: String,
@@ -163,16 +259,28 @@ struct PluginRecord {
     /// What else the user allowed this plugin with Always (the TIDAL
     /// sign-in, system-wide shortcuts, a program's pipe, saving TIDAL
     /// audio). Never exported and never imported.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_vec_lossy",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     grants: Vec<super::Access>,
     /// Files and folders the user picked for this plugin in a file dialog,
     /// which its `fs` may use (see `fsops`); kept so a folder it saved in
     /// its settings works in the next session too. Never exported.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_vec_lossy",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     picks: Vec<super::fsops::Picked>,
     /// What the plugin has done (network, files, IPC, a server, native
     /// code), recorded by the ops that did it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_vec_lossy",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     used: Vec<Permission>,
     /// What the plugin keeps in Luna's stores, so removing it can delete
     /// that and nothing else (see [`StoredClaims`]). Never exported.
@@ -183,6 +291,11 @@ struct PluginRecord {
 #[derive(Default)]
 struct PluginRt {
     status: Option<PluginStatus>,
+    /// Stopped for the current session due to a transient failure (watchdog,
+    /// OOM, network error) while keeping `r.enabled = true` in `plugins.json`.
+    stopped_for_session: bool,
+    /// Monotonic load sequence bumped whenever this plugin reaches Running.
+    loaded_seq: u64,
     message: Option<String>,
     /// Shown instead of the plugin's own message ([`NATIVE_ADDON_NOTE`]):
     /// the plugin's error is then only a symptom of it.
@@ -255,7 +368,15 @@ struct Inner {
     /// For plugin `fetch`: follows no redirects (see [`fetch`]).
     plugin_http: Option<reqwest::blocking::Client>,
     /// Plugins that failed inside a JS call; disabled once it returns.
-    to_disable: Vec<(String, String)>,
+    to_disable: Vec<(String, String, DisableKind)>,
+    /// Monotonic counter bumped each time a plugin finishes loading.
+    load_seq: u64,
+    /// True while the initial startup plugin wave is loading.
+    startup_wave: bool,
+    /// Dependant plugin -> enabled dependency plugin it is waiting on.
+    waiting_for_dep: HashMap<String, String>,
+    /// Plugins already deferred once during startup so retries never loop.
+    startup_retried: HashSet<String>,
     /// Stopped plugins whose servers, sockets, processes and streams end
     /// once their unloads finished (TIDAL's runtime leaves those to the
     /// plugin), or at the deadline.
@@ -557,7 +678,11 @@ impl Inner {
         self.fail_local_playback(Some(name), "ECANCELED: the plugin stopped");
         self.net.close_plugin(name);
         self.ws.close_plugin(name);
-        self.children.close_plugin(name);
+        if self.sync_program_asks.contains(name) {
+            self.children.close_plugin_keep_later(name);
+        } else {
+            self.children.close_plugin(name);
+        }
         self.forks.close_plugin(name);
         if !self.pages.close_plugin(name).is_empty() {
             self.host.changed();
@@ -762,6 +887,7 @@ impl Inner {
     }
 
     fn snapshot(&self) -> LunaSnapshot {
+        let denied_permissions = self.permits.all_denied();
         let plugins = self
             .records
             .iter()
@@ -781,10 +907,18 @@ impl Inner {
                         permissions.push(g.permission());
                     }
                 }
+                if let Some(denied) = denied_permissions.get(&r.name) {
+                    for d in denied {
+                        if !permissions.contains(&d.permission()) {
+                            permissions.push(d.permission());
+                        }
+                    }
+                }
                 let uses_dom = r.uses_dom || rt.is_some_and(|x| x.uses_dom);
                 if uses_dom && !permissions.contains(&Permission::Dom) {
                     permissions.push(Permission::Dom);
                 }
+                let effective_enabled = r.enabled && !rt.is_some_and(|x| x.stopped_for_session);
                 PluginInfo {
                     name: r.name.clone(),
                     url: r.url.clone(),
@@ -802,7 +936,7 @@ impl Inner {
                         .is_some_and(|l| Some(l.as_str()) != p["hash"].as_str()),
                     latest_hash: self.latest.get(&r.name).cloned(),
                     tags: tags_of(p),
-                    enabled: r.enabled,
+                    enabled: effective_enabled,
                     status: rt.and_then(|x| x.status.clone()).unwrap_or(if r.enabled {
                         PluginStatus::Loading
                     } else {
@@ -882,6 +1016,13 @@ impl Inner {
             program_requests: self.children.requests(),
             permission_requests: self.permits.requests(),
             message_boxes: self.boxes.clone(),
+            denied_permissions,
+            loaded_seqs: self
+                .rts
+                .iter()
+                .filter(|(_, rt)| rt.loaded_seq > 0 && rt.status == Some(PluginStatus::Running))
+                .map(|(name, rt)| (name.clone(), rt.loaded_seq))
+                .collect(),
         }
     }
 
@@ -2310,26 +2451,82 @@ It is installed and switched on; what it may do is asked when it does it, and it
                 // have been turned off while it loaded).
                 "loaded" if i.record(&name).is_some_and(|r| r.enabled) => {
                     let has = a.get("hasSettings").and_then(Value::as_bool) == Some(true);
+                    i.load_seq = i.load_seq.saturating_add(1);
+                    let seq = i.load_seq;
                     let rt = i.rt(&name);
                     rt.status = Some(PluginStatus::Running);
+                    rt.stopped_for_session = false;
+                    rt.loaded_seq = seq;
                     rt.has_settings = has;
                     // A build without Settings leaves no box behind.
                     if !has {
                         rt.settings = None;
                     }
+                    i.waiting_for_dep.remove(&name);
+                    if !i.startup_wave {
+                        let ready_deps: Vec<String> = i
+                            .waiting_for_dep
+                            .iter()
+                            .filter(|(_, dep)| dep.as_str() == name.as_str())
+                            .map(|(dependant, _)| dependant.clone())
+                            .collect();
+                        for dep_name in ready_deps {
+                            i.waiting_for_dep.remove(&dep_name);
+                            let _ = i.tx.send(Msg::Reload(dep_name));
+                        }
+                    }
                     i.log(Some(&name), LogLevel::Info, "Loaded".into());
                 }
                 "loaded" => {}
+                "reloading" => {
+                    // Quiet reload/update finished running unloads and sweepPlugin:
+                    // release all host IO (sockets, listeners, children, forks, pages,
+                    // audio handles) before the new generation is imported.
+                    i.closing.remove(&name);
+                    i.close_plugin_io(&name);
+                }
                 "error" => {
                     let err = str_of(a, "error").to_string();
-                    if let Some(stack) = a.get("stack").and_then(Value::as_str) {
+                    if i.startup_wave
+                        && !i.startup_retried.contains(&name)
+                        && let Some(dep) =
+                            missing_enabled_plugin_dep(&err, &name, &i.records, &i.rts)
+                    {
+                        i.startup_retried.insert(name.clone());
+                        i.waiting_for_dep.insert(name.clone(), dep.clone());
+                        i.rt(&name).status = Some(PluginStatus::Loading);
                         i.log(
                             Some(&name),
-                            LogLevel::Error,
-                            format!("Failed to load: {err}\n{stack}"),
+                            LogLevel::Info,
+                            format!("Waiting for {dep} to load before retrying"),
                         );
+                    } else {
+                        if let Some(stack) = a.get("stack").and_then(Value::as_str) {
+                            i.log(
+                                Some(&name),
+                                LogLevel::Error,
+                                format!("Failed to load: {err}\n{stack}"),
+                            );
+                        }
+                        if !i.startup_wave {
+                            let stuck_deps: Vec<String> = i
+                                .waiting_for_dep
+                                .iter()
+                                .filter(|(_, dep)| dep.as_str() == name.as_str())
+                                .map(|(dependant, _)| dependant.clone())
+                                .collect();
+                            for dep_name in stuck_deps {
+                                i.waiting_for_dep.remove(&dep_name);
+                                let _ = i.tx.send(Msg::Reload(dep_name));
+                            }
+                        }
+                        let kind = if is_transient_load_error(&err) {
+                            DisableKind::Session
+                        } else {
+                            DisableKind::Permanent
+                        };
+                        i.to_disable.push((name, err, kind));
                     }
-                    i.to_disable.push((name, err));
                 }
                 "unloaded" => {
                     // Its unloads are done: the runtime closes what they left.
@@ -4100,6 +4297,18 @@ fn wall_backstop(budget: Duration) -> Duration {
     budget.saturating_mul(6).max(Duration::from_secs(60))
 }
 
+/// Verdict of one QuickJS interrupt-handler poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogVerdict {
+    Continue,
+    /// The active plugin frame (`Some(p)`) exceeded its own CPU budget or wall
+    /// backstop.
+    PluginExceeded,
+    /// Unattributed host/shim code (`None`) exceeded its CPU budget or wall
+    /// backstop; must never blame or disable an innocent plugin.
+    HostExceeded,
+}
+
 /// Per-plugin CPU-time watchdog accounting for the current JS turn (`call` or
 /// `pump`), with wall-clock backstop and wasm credit synchronization.
 struct WatchdogTracker {
@@ -4162,6 +4371,10 @@ impl WatchdogTracker {
         deadline.set(Some(wall_deadline));
     }
 
+    fn reset_host_spent(&mut self) {
+        self.spent.remove(&None);
+    }
+
     fn stop(&mut self, deadline: &Cell<Option<Instant>>) {
         self.active = false;
         self.spent.clear();
@@ -4169,13 +4382,17 @@ impl WatchdogTracker {
         deadline.set(None);
     }
 
-    fn poll(&mut self, deadline: &Cell<Option<Instant>>) -> bool {
+    fn poll(&mut self, deadline: &Cell<Option<Instant>>) -> WatchdogVerdict {
         let Some(wall_deadline) = deadline.get() else {
-            return false;
+            return WatchdogVerdict::Continue;
         };
         let now = Instant::now();
         if !self.active {
-            return now > wall_deadline;
+            return if now > wall_deadline {
+                WatchdogVerdict::HostExceeded
+            } else {
+                WatchdogVerdict::Continue
+            };
         }
         let cur_cpu = thread_cpu_time();
         // `wasm::Wasm::credit` advances `deadline` by wasm execution time; do
@@ -4185,7 +4402,7 @@ impl WatchdogTracker {
             self.last_wall_deadline = wall_deadline;
             self.last_cpu = cur_cpu;
             self.last_wall = now;
-            return false;
+            return WatchdogVerdict::Continue;
         }
         let dt = match (self.last_cpu, cur_cpu) {
             (Some(prev), Some(cur)) => cur.saturating_sub(prev),
@@ -4197,10 +4414,13 @@ impl WatchdogTracker {
             // SAFETY: `ctx_raw` is the live Luna context on this thread, set
             // right after creation and cleared in `Engine::drop`.
             let ctx = unsafe { Ctx::from_raw(raw) };
-            super::caller::caller(&ctx).plugin().map(str::to_string)
+            // Use `caller::blamed` so `Caller::Unknown` (`eval`/`new Function`)
+            // is charged to the nearest enclosing plugin frame rather than host.
+            super::caller::blamed(&ctx).plugin().map(str::to_string)
         });
-        // Switching to a different plugin refreshes the wall-clock backstop so
-        // earlier plugins cannot starve a later plugin's safety margin.
+        // Switching to a different plugin refreshes the wall-clock backstop
+        // and clears prior host spend so earlier host work can never stick
+        // and falsely blame the next plugin.
         if let Some(ref plugin) = active_plugin
             && self.last_plugin.as_deref() != Some(plugin.as_str())
         {
@@ -4209,12 +4429,27 @@ impl WatchdogTracker {
             self.turn_wall_deadline = fresh_wall;
             self.last_wall_deadline = fresh_wall;
             deadline.set(Some(fresh_wall));
+            self.spent.remove(&None);
         }
-        let entry = self.spent.entry(active_plugin).or_default();
+        let entry = self.spent.entry(active_plugin.clone()).or_default();
         *entry = entry.saturating_add(dt);
-        let plugin_spent = *entry;
-        let host_spent = self.spent.get(&None).copied().unwrap_or_default();
-        now > self.turn_wall_deadline || plugin_spent > self.budget || host_spent > self.budget
+        let current_spent = *entry;
+        match active_plugin {
+            Some(_) => {
+                if now > self.turn_wall_deadline || current_spent > self.budget {
+                    WatchdogVerdict::PluginExceeded
+                } else {
+                    WatchdogVerdict::Continue
+                }
+            }
+            None => {
+                if now > self.turn_wall_deadline || current_spent > self.budget {
+                    WatchdogVerdict::HostExceeded
+                } else {
+                    WatchdogVerdict::Continue
+                }
+            }
+        }
     }
 }
 
@@ -4305,6 +4540,9 @@ impl Engine {
             }
         });
         self.watchdog_tracker.borrow_mut().stop(&self.deadline);
+        if r.is_ok() {
+            let _ = super::caller::take_blame();
+        }
         r
     }
 
@@ -4319,10 +4557,12 @@ impl Engine {
         super::caller::new_turn();
         let mut ran = false;
         let mut interrupted = false;
+        let mut jobs: u32 = 0;
         loop {
             match self.rt.execute_pending_job() {
                 Ok(true) => {
                     ran = true;
+                    jobs = jobs.saturating_add(1);
                     // QuickJS can turn a watchdog interrupt inside a promise
                     // reaction job into a rejected promise (`Ok(true)`) instead
                     // of returning `Err(ex)`. Drain `caller::take_blame()` here
@@ -4333,13 +4573,16 @@ impl Engine {
                         self.blame_interrupted(blamed);
                         break;
                     }
+                    // Clear unattributed host spend between promise jobs so
+                    // shim overhead never accumulates across jobs.
+                    self.watchdog_tracker.borrow_mut().reset_host_spent();
                     // If the watchdog deferred because the poll landed on an
-                    // empty stack between jobs, run one trivial JS frame to
-                    // shift QuickJS's `interrupt_counter` by 1 and break
-                    // phase-locks on tight microtask loops whose period divides
-                    // `JS_INTERRUPT_COUNTER_INIT` (10000).
-                    if super::caller::take_deferred() {
+                    // empty stack between jobs (or a long microtask chain is
+                    // running), run one trivial JS frame to shift QuickJS's
+                    // `interrupt_counter` and break even-divisor phase locks.
+                    if super::caller::take_deferred() || jobs.is_multiple_of(61) {
                         let _ = self.ctx.with(|ctx| ctx.eval::<(), _>("0"));
+                        self.watchdog_tracker.borrow_mut().reset_host_spent();
                     }
                     continue;
                 }
@@ -4603,6 +4846,18 @@ impl Engine {
         }
     }
 
+    /// Trigger a QuickJS garbage collection cycle at a safe Rust boundary.
+    fn run_gc(&self) {
+        self.ctx.with(|c| {
+            // SAFETY: `c` is the live Luna context on this thread and we are
+            // outside JS execution.
+            unsafe {
+                let rt = rquickjs::qjs::JS_GetRuntime(c.as_raw().as_ptr());
+                rquickjs::qjs::JS_RunGC(rt);
+            }
+        });
+    }
+
     fn on_failure(&self, f: JsFailure) {
         // A call cut short may have left a host tree unread: the next one
         // goes whole ([`super::dom::HostTree::wire`]).
@@ -4612,6 +4867,10 @@ impl Engine {
         // "interrupted" error from plugin code blames nobody.
         let blamed = super::caller::take_blame();
         let oom = f.message.contains("out of memory");
+        if oom {
+            self.run_gc();
+        }
+        let host_interrupted = f.interrupted && !oom && blamed == Some(Caller::Host);
         let culprit = if f.interrupted && !oom {
             blamed.as_ref().and_then(|c| c.plugin()).map(str::to_string)
         } else if oom && self.heap_nearly_full() {
@@ -4620,6 +4879,17 @@ impl Engine {
             None
         };
         let mut i = self.inner.borrow_mut();
+        if host_interrupted {
+            let secs = i.cfg.watchdog.as_secs_f32();
+            i.log(
+                None,
+                LogLevel::Warn,
+                format!(
+                    "Host turn interrupted (ran for more than {secs:.0}s without yielding); no plugin was disabled"
+                ),
+            );
+            return;
+        }
         let text = match &f.stack {
             Some(s) if !s.is_empty() => format!("{}\n{s}", f.message),
             _ => f.message.clone(),
@@ -4636,21 +4906,35 @@ impl Engine {
             } else {
                 format!("ran for more than {secs:.0}s without yielding")
             };
-            i.to_disable.push((p, format!("Stopped: the plugin {why}")));
+            i.to_disable.push((
+                p,
+                format!("Stopped: the plugin {why}"),
+                DisableKind::Session,
+            ));
         }
     }
 
     fn blame_interrupted(&self, blamed: super::caller::Caller) {
         self.inner.borrow_mut().sent_tree = None;
-        let Some(p) = blamed.plugin() else {
-            return;
-        };
         let mut i = self.inner.borrow_mut();
         let secs = i.cfg.watchdog.as_secs_f32();
+        let Some(p) = blamed.plugin() else {
+            i.log(
+                None,
+                LogLevel::Warn,
+                format!(
+                    "Host turn interrupted (ran for more than {secs:.0}s without yielding); no plugin was disabled"
+                ),
+            );
+            return;
+        };
         let why = format!("ran for more than {secs:.0}s without yielding");
         i.log(Some(p), LogLevel::Error, format!("interrupted ({why})"));
-        i.to_disable
-            .push((p.to_string(), format!("Stopped: the plugin {why}")));
+        i.to_disable.push((
+            p.to_string(),
+            format!("Stopped: the plugin {why}"),
+            DisableKind::Session,
+        ));
     }
 
     /// The JS heap is at least 90% of its limit (a real out-of-memory, not
@@ -4665,26 +4949,52 @@ impl Engine {
     fn apply_disables(&self) {
         loop {
             let next = self.inner.borrow_mut().to_disable.pop();
-            let Some((name, err)) = next else { break };
-            {
+            let Some((name, err, kind)) = next else { break };
+            let waiting_sync_program = {
                 let mut i = self.inner.borrow_mut();
-                if let Some(r) = i.record_mut(&name) {
-                    r.enabled = false;
+                let waiting_sync = i.sync_program_asks.contains(&name);
+                if waiting_sync {
+                    // Keep `r.enabled = true` and preserve `children.waiting`
+                    // sync prompts so the user can approve immediately and the
+                    // plugin reloads automatically.
+                    let rt = i.rt(&name);
+                    rt.status = Some(PluginStatus::Failed(format!(
+                        "Waiting for permission to run a program: {err}"
+                    )));
+                    rt.stopped_for_session = false;
+                    rt.settings = None;
+                    rt.has_settings = false;
+                    i.log(
+                        Some(&name),
+                        LogLevel::Info,
+                        format!("Waiting for program permission before reloading: {err}"),
+                    );
+                    i.close_plugin_io(&name);
+                } else {
+                    if kind == DisableKind::Permanent {
+                        if let Some(r) = i.record_mut(&name) {
+                            r.enabled = false;
+                        }
+                        i.save_records();
+                    }
+                    let rt = i.rt(&name);
+                    rt.status = Some(PluginStatus::Failed(err.clone()));
+                    rt.stopped_for_session = true;
+                    rt.settings = None;
+                    rt.has_settings = false;
+                    i.log(Some(&name), LogLevel::Error, format!("Disabled: {err}"));
+                    i.close_plugin_io(&name);
                 }
-                i.save_records();
-                let rt = i.rt(&name);
-                rt.status = Some(PluginStatus::Failed(err.clone()));
-                rt.settings = None;
-                rt.has_settings = false;
-                i.log(Some(&name), LogLevel::Error, format!("Disabled: {err}"));
-                i.close_plugin_io(&name);
+                waiting_sync
+            };
+            if !waiting_sync_program {
+                let host = self.inner.borrow().host.clone();
+                host.notify(
+                    Some(&name),
+                    NotifyLevel::Error,
+                    &format!("{name} was disabled: {err}"),
+                );
             }
-            let host = self.inner.borrow().host.clone();
-            host.notify(
-                Some(&name),
-                NotifyLevel::Error,
-                &format!("{name} was disabled: {err}"),
-            );
             // Its observers hear nothing more, before its unloads run.
             let _ = self
                 .call(
@@ -4707,6 +5017,9 @@ impl Engine {
             // Its WebAssembly memory too (a plugin stopped for using too much
             // would otherwise keep it until Luna stops).
             self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, &name));
+            // Reclaim freed JS heap before the next plugin runs so one heavy
+            // plugin never triggers domino OOM disables.
+            self.run_gc();
             // Release any pending permission ops or run-scoped state created
             // before or during unload.
             let mut i = self.inner.borrow_mut();
@@ -4923,10 +5236,11 @@ impl Engine {
         let reserved = is_reserved_name(name)
             .then_some("Named like one of the runtime's own modules; it would replace that module for every plugin");
         if let Some(why) = super::unsupported(name).or(reserved) {
-            self.inner
-                .borrow_mut()
-                .to_disable
-                .push((name.to_string(), why.to_string()));
+            self.inner.borrow_mut().to_disable.push((
+                name.to_string(),
+                why.to_string(),
+                DisableKind::Permanent,
+            ));
             self.apply_disables();
             return;
         }
@@ -4954,6 +5268,7 @@ impl Engine {
                 self.inner.borrow_mut().to_disable.push((
                     name.to_string(),
                     format!("Plugin code is missing ({e}); reinstall it"),
+                    DisableKind::Permanent,
                 ));
                 self.apply_disables();
                 return;
@@ -4967,6 +5282,7 @@ impl Engine {
             set_generation(&mut i.codes, name, &spec, code);
             let rt = i.rt(name);
             rt.status = Some(PluginStatus::Loading);
+            rt.stopped_for_session = false;
             rt.message = None;
             rt.note = note;
             i.dirty = true;
@@ -4975,6 +5291,7 @@ impl Engine {
         // The running generation's WebAssembly memory goes before the new
         // one starts: it counts against the same per-plugin cap.
         self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, name));
+        self.run_gc();
         self.host_call(
             "load",
             json!({ "name": name, "spec": spec, "url": url, "pkg": pkg }),
@@ -4992,6 +5309,7 @@ impl Engine {
         }
         self.host_call("unload", json!({ "name": name }));
         self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, name));
+        self.run_gc();
         let mut i = self.inner.borrow_mut();
         i.boxes.retain(|b| b.plugin != name);
         i.dirty = true;
@@ -5005,7 +5323,10 @@ impl Engine {
             let Some(r) = i.record_mut(name) else { return };
             r.enabled = enabled;
             i.save_records();
+            i.rt(name).stopped_for_session = false;
             if !enabled {
+                i.sync_program_asks.remove(name);
+                i.waiting_for_dep.remove(name);
                 i.rt(name).status = Some(PluginStatus::Disabled);
             }
         }
@@ -5326,6 +5647,9 @@ impl Engine {
         }
         i.permits.forget(name);
         i.writes.revoke(name);
+        i.sync_program_asks.remove(name);
+        i.waiting_for_dep.remove(name);
+        i.startup_retried.remove(name);
         i.children.forget_plugin(name);
         i.rts.remove(name);
         i.live.remove(name);
@@ -5721,11 +6045,31 @@ impl Engine {
         match msg {
             Msg::Event(ev) => self.handle_event(ev),
             Msg::Install(url) => self.install(&url, false),
+            Msg::Update(url) => self.install(&url, true),
             Msg::Uninstall(name) => self.remove_plugin(&name),
             Msg::SetEnabled(name, on) => self.set_enabled(&name, on),
             Msg::ResetPlugin(name) => self.reset_plugin(&name),
             Msg::Reload(name) => {
-                if self.inner.borrow().record(&name).is_some_and(|r| r.enabled) {
+                let should_load = {
+                    let mut i = self.inner.borrow_mut();
+                    if i.record(&name).is_some_and(|r| r.enabled) {
+                        i.rt(&name).stopped_for_session = false;
+                        true
+                    } else if matches!(
+                        i.rts.get(&name).and_then(|rt| rt.status.as_ref()),
+                        Some(PluginStatus::Failed(_))
+                    ) {
+                        if let Some(r) = i.record_mut(&name) {
+                            r.enabled = true;
+                        }
+                        i.save_records();
+                        i.rt(&name).stopped_for_session = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_load {
                     self.load_plugin(&name);
                 }
             }
@@ -5968,12 +6312,22 @@ impl Engine {
                     }
                     let should_reload = req_plugin.filter(|p| {
                         let had_sync_ask = i.sync_program_asks.remove(p);
-                        let failed = i.rts.get(p).is_some_and(|rt| {
-                            matches!(rt.status, Some(PluginStatus::Failed(_)))
-                                || rt.message.is_some()
-                        });
+                        let still_loading = i
+                            .rts
+                            .get(p)
+                            .is_some_and(|rt| matches!(rt.status, Some(PluginStatus::Loading)));
+                        if had_sync_ask
+                            && choice == super::ProgramChoice::Deny
+                            && i.rts.get(p).is_some_and(|rt| {
+                                matches!(rt.status, Some(PluginStatus::Failed(_)))
+                            })
+                        {
+                            i.rt(p).status = Some(PluginStatus::Failed(
+                                "Permission to run the program was denied".into(),
+                            ));
+                        }
                         had_sync_ask
-                            && failed
+                            && !still_loading
                             && matches!(
                                 choice,
                                 super::ProgramChoice::Once | super::ProgramChoice::Always
@@ -6124,6 +6478,49 @@ impl Engine {
                 drop(i);
                 if clear_fetches {
                     self.host_call("clear_tidal_fetches", json!({ "plugin": plugin }));
+                }
+            }
+            Msg::ClearDenied { plugin } => {
+                let (cleared, should_reload) = {
+                    let mut i = self.inner.borrow_mut();
+                    let cleared = i.permits.clear_denied(&plugin);
+                    i.children.clear_denied(&plugin);
+                    if !cleared.is_empty() {
+                        i.log(
+                            Some(&plugin),
+                            LogLevel::Info,
+                            "Cleared denied permissions; the plugin will ask again".into(),
+                        );
+                    }
+                    let should_reload = i.record(&plugin).is_some_and(|r| r.enabled);
+                    i.dirty = true;
+                    i.publish();
+                    (cleared, should_reload)
+                };
+                if cleared
+                    .iter()
+                    .any(|a| matches!(a, super::Access::SaveAudio | super::Access::OpenApi))
+                {
+                    self.host_call("clear_tidal_fetches", json!({ "plugin": plugin }));
+                }
+                if should_reload {
+                    self.load_plugin(&plugin);
+                }
+            }
+            Msg::DeliverToPlugin { plugin, events } => {
+                let host = self.inner.borrow().host.clone();
+                let snap = host.playback();
+                let mut actions = Vec::new();
+                for ev in events {
+                    if let Some((kind, payload)) = event_action(&ev, &snap) {
+                        actions.push(json!({ "type": kind, "payload": payload }));
+                    }
+                }
+                if !actions.is_empty() {
+                    self.host_call(
+                        "deliver_to_plugin",
+                        json!({ "plugin": plugin, "actions": actions }),
+                    );
                 }
             }
             Msg::Hotkey {
@@ -6822,9 +7219,7 @@ fn setup_with(
     shims: &[(&str, &str)],
 ) -> anyhow::Result<Engine> {
     std::fs::create_dir_all(&cfg.data_dir)?;
-    let mut records: Vec<PluginRecord> = storage::read_json(&cfg.data_dir.join("plugins.json"))
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    let (mut records, record_warnings) = load_plugin_records(&cfg.data_dir.join("plugins.json"));
     let records_deduped = dedupe_records(&mut records, &cfg.data_dir);
     let saved: Option<Vec<String>> = storage::read_json(&cfg.data_dir.join("stores.json"))
         .and_then(|v| serde_json::from_value(v).ok());
@@ -6859,11 +7254,21 @@ fn setup_with(
         let gc = gc.clone();
         rt.set_interrupt_handler(Some(Box::new(move || {
             gc.check();
-            let exceeded = match w.try_borrow_mut() {
+            let verdict = match w.try_borrow_mut() {
                 Ok(mut tracker) => tracker.poll(&d),
-                Err(_) => d.get().is_some_and(|t| Instant::now() > t),
+                Err(_) => {
+                    if d.get().is_some_and(|t| Instant::now() > t) {
+                        WatchdogVerdict::HostExceeded
+                    } else {
+                        WatchdogVerdict::Continue
+                    }
+                }
             };
-            exceeded && super::caller::interrupt_now()
+            match verdict {
+                WatchdogVerdict::Continue => false,
+                WatchdogVerdict::PluginExceeded => super::caller::interrupt_now(),
+                WatchdogVerdict::HostExceeded => super::caller::interrupt_host(),
+            }
         })));
     }
     let writes = Arc::new(super::writes::Grants::default());
@@ -6936,6 +7341,10 @@ fn setup_with(
         http: None,
         plugin_http: None,
         to_disable: Vec::new(),
+        load_seq: 0,
+        startup_wave: false,
+        waiting_for_dep: HashMap::new(),
+        startup_retried: HashSet::new(),
         closing: HashMap::new(),
         load_after: HashSet::new(),
         latest: HashMap::new(),
@@ -6979,6 +7388,9 @@ fn setup_with(
         sync_program_asks: HashSet::new(),
     }));
     super::register_local_playback_runtime(id, inner.borrow().tx.clone());
+    for warning in record_warnings {
+        inner.borrow_mut().log(None, LogLevel::Warn, warning);
+    }
     ext::load_saved(&inner);
     inner.borrow_mut().load_source_maps();
     if pinned_added || stores_moved || defaults_added {
@@ -7251,6 +7663,7 @@ fn run(
             Err(_) => break,
         }
     }
+    engine.inner.borrow_mut().startup_wave = true;
     let enabled: Vec<String> = engine
         .inner
         .borrow()
@@ -7260,6 +7673,58 @@ fn run(
         .map(|r| r.name.clone())
         .collect();
     for name in enabled {
+        engine.load_plugin(&name);
+    }
+    // Two-pass / multi-pass startup: retry plugins deferred because an enabled
+    // dependency plugin had not loaded yet during the first pass.
+    for _ in 0..8 {
+        let ready: Vec<String> = {
+            let mut i = engine.inner.borrow_mut();
+            let ready: Vec<String> = i
+                .waiting_for_dep
+                .iter()
+                .filter(|(_, dep)| {
+                    matches!(
+                        i.rts.get(dep.as_str()).and_then(|rt| rt.status.as_ref()),
+                        Some(PluginStatus::Running)
+                    )
+                })
+                .map(|(dependant, _)| dependant.clone())
+                .collect();
+            for name in &ready {
+                i.waiting_for_dep.remove(name);
+            }
+            ready
+        };
+        if ready.is_empty() {
+            break;
+        }
+        for name in ready {
+            engine.load_plugin(&name);
+        }
+    }
+    engine.inner.borrow_mut().startup_wave = false;
+    // Any deferred plugin whose dependency is not still loading asynchronously
+    // retries once now so its real failure surfaces instead of staying Loading.
+    let stalled: Vec<String> = {
+        let mut i = engine.inner.borrow_mut();
+        let stalled: Vec<String> = i
+            .waiting_for_dep
+            .iter()
+            .filter(|(_, dep)| {
+                !matches!(
+                    i.rts.get(dep.as_str()).and_then(|rt| rt.status.as_ref()),
+                    Some(PluginStatus::Loading)
+                )
+            })
+            .map(|(dependant, _)| dependant.clone())
+            .collect();
+        for name in &stalled {
+            i.waiting_for_dep.remove(name);
+        }
+        stalled
+    };
+    for name in stalled {
         engine.load_plugin(&name);
     }
     engine.start_extras();
@@ -7671,7 +8136,7 @@ mod setup_tests {
         let initial_wall = deadline.get().expect("wall deadline armed");
         // Simulate wasm::Wasm::credit shifting deadline forward.
         deadline.set(Some(initial_wall + Duration::from_secs(5)));
-        assert!(!tracker.poll(&deadline));
+        assert_eq!(tracker.poll(&deadline), WatchdogVerdict::Continue);
         assert!(tracker.last_wall_deadline >= initial_wall + Duration::from_secs(5));
         // Simulating unattributed host spend then switching plugins clears None spend.
         tracker.spent.insert(None, Duration::from_secs(10));
@@ -7686,5 +8151,128 @@ mod setup_tests {
         );
         tracker.stop(&deadline);
         assert!(deadline.get().is_none());
+    }
+
+    #[test]
+    fn watchdog_host_spend_returns_host_exceeded_not_plugin_exceeded() {
+        let deadline = Cell::new(None);
+        let mut tracker = WatchdogTracker::new();
+        tracker.start(Duration::from_secs(5), &deadline);
+        tracker.spent.insert(None, Duration::from_secs(6));
+        assert_eq!(tracker.poll(&deadline), WatchdogVerdict::HostExceeded);
+        tracker.reset_host_spent();
+        assert_eq!(tracker.poll(&deadline), WatchdogVerdict::Continue);
+        tracker.stop(&deadline);
+    }
+
+    #[test]
+    fn load_plugin_records_skips_malformed_entries_and_unknown_enum_variants() {
+        let dir = std::env::temp_dir().join(format!(
+            "luna-resilient-records-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("plugins.json");
+        let raw = json!([
+            {
+                "name": "GoodOne",
+                "url": "https://example.com/GoodOne",
+                "enabled": true,
+                "grants": [{ "kind": "open_api" }, { "kind": "future_unknown_grant" }],
+                "used": ["Network", "FutureUnknownPerm"]
+            },
+            {
+                "name": "CorruptEntry",
+                "enabled": "not-a-bool"
+            },
+            {
+                "name": "GoodTwo",
+                "url": "https://example.com/GoodTwo",
+                "enabled": false
+            }
+        ]);
+        storage::write_json(&path, &raw).unwrap();
+        let (records, warnings) = load_plugin_records(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].name, "GoodOne");
+        assert_eq!(records[0].grants, vec![super::super::Access::OpenApi]);
+        assert_eq!(records[0].used, vec![Permission::Network]);
+        assert_eq!(records[1].name, "GoodTwo");
+        assert!(!records[1].enabled);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("CorruptEntry"), "{warnings:?}");
+    }
+
+    #[test]
+    fn missing_enabled_plugin_dep_detects_unloaded_enabled_dependency() {
+        let records = vec![
+            PluginRecord {
+                name: "Dependant".into(),
+                url: "https://example.com/Dependant".into(),
+                enabled: true,
+                package: Value::Null,
+                uses_dom: false,
+                dev: None,
+                hide_settings: false,
+                programs: Vec::new(),
+                account_writes: false,
+                grants: Vec::new(),
+                picks: Vec::new(),
+                used: Vec::new(),
+                stored: StoredClaims::default(),
+            },
+            PluginRecord {
+                name: "@scope/BaseLib".into(),
+                url: "https://example.com/BaseLib".into(),
+                enabled: true,
+                package: Value::Null,
+                uses_dom: false,
+                dev: None,
+                hide_settings: false,
+                programs: Vec::new(),
+                account_writes: false,
+                grants: Vec::new(),
+                picks: Vec::new(),
+                used: Vec::new(),
+                stored: StoredClaims::default(),
+            },
+        ];
+        let mut rts = HashMap::new();
+        assert_eq!(
+            missing_enabled_plugin_dep(
+                "Dynamic require called for '@scope/BaseLib' does not exist in core.modules!",
+                "Dependant",
+                &records,
+                &rts,
+            )
+            .as_deref(),
+            Some("@scope/BaseLib")
+        );
+        // Once the dependency is Running, no longer treated as a startup ordering issue.
+        rts.insert(
+            "@scope/BaseLib".into(),
+            PluginRt {
+                status: Some(PluginStatus::Running),
+                ..PluginRt::default()
+            },
+        );
+        assert_eq!(
+            missing_enabled_plugin_dep(
+                "Dynamic require called for '@scope/BaseLib' does not exist in core.modules!",
+                "Dependant",
+                &records,
+                &rts,
+            ),
+            None
+        );
+        // Unrelated load errors never defer.
+        assert_eq!(
+            missing_enabled_plugin_dep("boom on load", "Dependant", &records, &HashMap::new()),
+            None
+        );
     }
 }

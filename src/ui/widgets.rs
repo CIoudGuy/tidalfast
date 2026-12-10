@@ -311,7 +311,7 @@ pub(super) fn paint_cover_with_thumbnail(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let corner = CornerRadius::same(radius.min(127.0) as u8);
+    let corner = CornerRadius::same(radius.clamp(0.0, 255.0).round() as u8);
     // A blur is in points in the theme and in the copy's pixels in its
     // name: the same copy serves every cover blurred alike at this scale.
     let scaled = sources
@@ -498,7 +498,8 @@ pub fn playing_cover(
     if let Some(style) = style {
         let corner = CornerRadius::same(radius.clamp(0.0, 255.0).round() as u8);
         for shadow in &style.shadows {
-            ui.painter().add(shadow.as_shape(rect, corner));
+            ui.painter()
+                .add(super::plugin_dom::outer_shadow_shape(rect, corner, *shadow));
         }
     }
     let child;
@@ -725,6 +726,16 @@ pub(super) fn multiply_painted(
 }
 
 pub fn paint_vertical_gradient(ui: &Ui, rect: Rect, top: Color32, bottom: Color32) {
+    paint_vertical_gradient_rounded(ui, rect, CornerRadius::ZERO, top, bottom);
+}
+
+pub fn paint_vertical_gradient_rounded(
+    ui: &Ui,
+    rect: Rect,
+    corner: CornerRadius,
+    top: Color32,
+    bottom: Color32,
+) {
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(rect.left_top(), top);
     mesh.colored_vertex(rect.right_top(), top);
@@ -732,6 +743,11 @@ pub fn paint_vertical_gradient(ui: &Ui, rect: Rect, top: Color32, bottom: Color3
     mesh.colored_vertex(rect.left_bottom(), bottom);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
+    let mesh = if corner == CornerRadius::ZERO {
+        mesh
+    } else {
+        super::plugin_dom::clip_mesh_rounded(&mesh, rect, corner)
+    };
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
@@ -2118,8 +2134,9 @@ fn track_row_contents(
             super::plugin_dom::row_wrapper_borders_cached(&list, row.index)
         };
         let decor = super::plugin_dom::row_decor_cached(&list, row.index, app.palette.accent);
+        let row_corners = super::plugin_dom::row_fill_corners_cached(&list, row.index);
         if let Some(fill) = decor.fill {
-            ui.painter().rect_filled(rect, 4.0, fill);
+            ui.painter().rect_filled(rect, row_corners, fill);
         }
         // An inset edge (scroll-to-playing's bar down the playing row).
         if let Some((width, color)) = decor.inset_edge {
@@ -2127,8 +2144,8 @@ fn track_row_contents(
                 (
                     Rect::from_min_size(rect.min, vec2(width, rect.height())),
                     CornerRadius {
-                        nw: 4,
-                        sw: 4,
+                        nw: row_corners.nw,
+                        sw: row_corners.sw,
                         ne: 0,
                         se: 0,
                     },
@@ -2137,8 +2154,8 @@ fn track_row_contents(
                 (
                     Rect::from_min_max(pos2(rect.right() + width, rect.top()), rect.max),
                     CornerRadius {
-                        ne: 4,
-                        se: 4,
+                        ne: row_corners.ne,
+                        se: row_corners.se,
                         nw: 0,
                         sw: 0,
                     },
@@ -2149,9 +2166,16 @@ fn track_row_contents(
         if let Some((sides, color)) = decor.outline {
             // A `border-image` paints the border's sides in its picture
             // instead of the colour (corners take no rounding then).
+            let radius = f32::from(
+                row_corners
+                    .nw
+                    .max(row_corners.ne)
+                    .max(row_corners.sw)
+                    .max(row_corners.se),
+            );
             match decor.border_image.as_deref() {
                 Some(g) => paint_border_image(ui.painter(), rect, sides, g),
-                None => paint_border(ui.painter(), rect, sides, color, 4.0),
+                None => paint_border(ui.painter(), rect, sides, color, radius),
             }
         }
         let row_hidden = decor.hidden;
@@ -2804,6 +2828,28 @@ pub fn context_drag_source(
                 uri: uri.to_string(),
                 title: title.to_string(),
                 image: image.map(str::to_string),
+            },
+        );
+    }
+}
+
+/// Makes a track or video row a drag source, carrying its `PlayableItem`
+/// payload to the sidebar's playlists, collection, and queue.
+pub fn track_drag_source(
+    ui: &Ui,
+    response: &egui::Response,
+    item: &PlayableItem,
+    image: Option<&str>,
+) {
+    if ui.is_enabled() && response.drag_started_by(egui::PointerButton::Primary) {
+        egui::DragAndDrop::set_payload(
+            ui.ctx(),
+            DragTrack {
+                title: item.name().to_string(),
+                image: image.map(str::to_string),
+                items: vec![item.clone()],
+                from: None,
+                source_playlist: None,
             },
         );
     }
@@ -3849,26 +3895,31 @@ pub(crate) fn paint_border(
         }
         return;
     }
+    let v_top = (rect.top() + top).min(rect.bottom());
+    let v_bottom = (rect.bottom() - bottom).max(v_top);
     let edges = [
-        (
-            top,
-            Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + top)),
-        ),
+        (top, Rect::from_min_max(rect.min, pos2(rect.right(), v_top))),
         (
             right,
-            Rect::from_min_max(pos2(rect.right() - right, rect.top()), rect.max),
+            Rect::from_min_max(
+                pos2((rect.right() - right).max(rect.left()), v_top),
+                pos2(rect.right(), v_bottom),
+            ),
         ),
         (
             bottom,
-            Rect::from_min_max(pos2(rect.left(), rect.bottom() - bottom), rect.max),
+            Rect::from_min_max(pos2(rect.left(), v_bottom), rect.max),
         ),
         (
             left,
-            Rect::from_min_max(rect.min, pos2(rect.left() + left, rect.bottom())),
+            Rect::from_min_max(
+                pos2(rect.left(), v_top),
+                pos2((rect.left() + left).min(rect.right()), v_bottom),
+            ),
         ),
     ];
     for (width, edge) in edges {
-        if width > 0.0 {
+        if width > 0.0 && edge.width() > 0.0 && edge.height() > 0.0 {
             painter.rect_filled(edge, 0.0, color);
         }
     }
@@ -5098,9 +5149,16 @@ pub fn card(
                     Color32::from_black_alpha(70).gamma_multiply(overlay),
                 );
             } else {
-                paint_vertical_gradient(
+                let foot_radius = drawn_radius.clamp(0.0, 255.0).round() as u8;
+                paint_vertical_gradient_rounded(
                     ui,
                     foot,
+                    CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: foot_radius,
+                        se: foot_radius,
+                    },
                     Color32::TRANSPARENT,
                     Color32::from_black_alpha(178).gamma_multiply(overlay),
                 );
@@ -5304,6 +5362,7 @@ fn themed_card(ui: &Ui, rect: Rect, width: f32, artist: bool) -> (Rect, f32, Opt
     };
     let radius = CornerRadius::same(style.radius.clamp(0.0, 255.0).round() as u8);
     if let Some(fill) = style.fill {
+        super::plugin_dom::claim_fill_of(&key);
         ui.painter().rect_filled(rect, radius, fill);
     }
     super::plugin_dom::paint_host_layers(ui, &key, rect);
@@ -5963,6 +6022,34 @@ fn card_play_circle_button(
     locale: Locale,
     play_id_key: egui::Id,
 ) -> bool {
+    let base_key = card_key
+        .and_then(|k| k.strip_prefix("card:")?.parse::<usize>().ok())
+        .map(crate::luna::dom_anchors::keys::card_play);
+    themed_play_circle_button(
+        ui,
+        parent,
+        button_rect,
+        diameter,
+        base_key,
+        playing,
+        overlay,
+        locale,
+        Some(play_id_key),
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn themed_play_circle_button(
+    ui: &mut Ui,
+    parent: &egui::Response,
+    button_rect: Rect,
+    diameter: f32,
+    base_key: Option<String>,
+    playing: bool,
+    overlay: f32,
+    locale: Locale,
+    play_id_key: Option<egui::Id>,
+) -> bool {
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt("overlay-play")
@@ -5970,7 +6057,9 @@ fn card_play_circle_button(
             .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
     );
     let actual_play_id = child.next_auto_id();
-    ui.data_mut(|d| d.insert_temp(play_id_key, actual_play_id));
+    if let Some(play_id_key) = play_id_key {
+        ui.data_mut(|d| d.insert_temp(play_id_key, actual_play_id));
+    }
     child.multiply_opacity(overlay);
     let icon = if playing {
         Icon::PauseFilled
@@ -5978,16 +6067,12 @@ fn card_play_circle_button(
         Icon::PlayFilled
     };
     let tooltip = gettext(locale, if playing { "Pause" } else { "Play" });
-    let card_index = card_key.and_then(|k| k.strip_prefix("card:")?.parse::<usize>().ok());
-    let (fx_key, play_key, icon_key) = match card_index {
-        Some(i) if super::plugin_dom::on() => {
-            let base = crate::luna::dom_anchors::keys::card_play(i);
-            (
-                Some(format!("{base}:fx")),
-                Some(base.clone()),
-                Some(format!("{base}:icon")),
-            )
-        }
+    let (fx_key, play_key, icon_key) = match base_key {
+        Some(base) if super::plugin_dom::on() => (
+            Some(format!("{base}:fx")),
+            Some(base.clone()),
+            Some(format!("{base}:icon")),
+        ),
         _ => (None, None, None),
     };
     let fx_look = fx_key.as_deref().and_then(super::plugin_dom::anchor_look);
@@ -6601,6 +6686,38 @@ pub fn shelf_sized_arrows(
     arrows: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) -> bool {
+    let mut unit = ();
+    shelf_sized_with_header(
+        ui,
+        id,
+        sizing,
+        arrows,
+        &mut unit,
+        |_, ui, arrow_state| {
+            section_header_parts(
+                ui,
+                palette,
+                title,
+                arrow_state,
+                more,
+                super::plugin_dom::next_shelf_index(),
+            )
+        },
+        |_, ui| add_contents(ui),
+    )
+}
+
+/// [`shelf_sized_arrows`] with a caller-supplied header callback (e.g. feed
+/// shelves with info tooltips and subtitles).
+pub fn shelf_sized_with_header<T>(
+    ui: &mut Ui,
+    id: &str,
+    sizing: CardSizing,
+    arrows: bool,
+    state: &mut T,
+    render_header: impl FnOnce(&mut T, &mut Ui, Option<(bool, bool)>) -> (i8, bool),
+    add_contents: impl FnOnce(&mut T, &mut Ui),
+) -> bool {
     // A theme's spacing for the row (`column-gap`, `padding-top`,
     // `margin-bottom` of the cotton candy family's `._cardContainer_`).
     let themed = super::plugin_dom::shelf_spacing();
@@ -6639,13 +6756,10 @@ pub fn shelf_sized_arrows(
         (from + (to - from) * SHELF_SLIDE.ease.at(t), to, t < 1.0)
     });
     let resting = sliding.map_or(offset, |(_, to, _)| to);
-    let (pressed, more_clicked) = section_header_parts(
+    let (pressed, more_clicked) = render_header(
+        state,
         ui,
-        palette,
-        title,
         arrows.then_some((resting > 0.5, resting < max_offset - 0.5)),
-        more,
-        super::plugin_dom::next_shelf_index(),
     );
     ui.add_space(16.0 + above);
     set_card_width(ui, card);
@@ -6678,7 +6792,7 @@ pub fn shelf_sized_arrows(
             ui.spacing_mut().item_spacing.x = sizing.gap;
             ui.ctx()
                 .data_mut(|data| data.insert_temp(shelf_portrait_id(), true));
-            add_contents(ui);
+            add_contents(state, ui);
             ui.ctx()
                 .data_mut(|data| data.remove::<bool>(shelf_portrait_id()));
         });

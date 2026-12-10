@@ -83,7 +83,7 @@ fn an_undefined_variable_unsets_headings_pills_and_menus() {
 [class*="medium"] { border-radius: var(--border-radius); }
 [role="menu"] { background-color: var(--tui-main); border-radius: var(--border-radius); }
 [class*="Menu"] { box-shadow: none !important; }
-[class*="subheadline"] { background-color: var(--market-core-fill-black-color); }
+[class*="subheadline"] { background-color: var(--market-core-undefined-token); }
 "#;
     let tree = dom_anchors::build(&frame_with_pills());
     let (luna, o) = overlay_with(

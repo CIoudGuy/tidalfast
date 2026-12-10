@@ -1236,7 +1236,7 @@ fn theme_rules_reach_the_filter_pill_list_panel_row_thumbnails_and_tall_artist_c
 [class="_container_080b5dc _filter_f2e5a33"] { background-color: #ff00ff; border-radius: 20px; }
 .is-intersecting._occlusion_de6b9d3._defaultStyles_a1b9da9.TRACK_LIST.tidal-ui__occlusion { background-color: #00ff00; border-radius: 1.1em; }
 [data-test-page-name="mix"] { ._defaultStyles_a1b9da9 > div { background-color: #0000ff; border-radius: 9px; } }
-._rowContainer_ebb4cfc > ._imageColumn_b092fce > ._imageContainer_c364a1f { border-radius: 8px; }
+._tableRow_299a426 > ._imageColumn_b092fce > ._imageContainer_c364a1f { border-radius: 8px; }
 [data-test="horizontal-list--YOUR_FAVORITE_ARTISTS-scroll"] [class*="_imageContainer_"] { height: 300px; }
 "#;
     let files: Files = Arc::default();

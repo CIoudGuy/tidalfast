@@ -249,19 +249,45 @@ impl Page {
 
     /// Opens whatever a TIDAL URI points at.
     pub fn from_uri(uri: &str) -> Option<Self> {
-        let mut parts = uri.split(':');
-        let _ = parts.next()?;
-        let kind = parts.next()?;
-        let id = parts.next()?.to_string();
-        if id.is_empty() {
+        let rest = uri.strip_prefix("tidal:")?;
+        let (kind, tail) = rest.split_once(':')?;
+        if tail.is_empty() {
             return None;
         }
         Some(match kind {
-            "playlist" => Page::Playlist(id),
-            "album" => Page::Album(id),
-            "artist" => Page::Artist(id),
-            "mix" => Page::Mix(id),
-            "user" => Page::Profile(id),
+            "playlist" => Page::Playlist(tail.to_string()),
+            "album" => Page::Album(tail.to_string()),
+            "albumcredits" => Page::AlbumCredits(tail.to_string()),
+            "artist" => Page::Artist(tail.to_string()),
+            "mix" => Page::Mix(tail.to_string()),
+            "user" => Page::Profile(tail.to_string()),
+            "toptracks" => Page::ArtistTopTracks(tail.to_string()),
+            "artistsection" => {
+                let (id, section) = tail.rsplit_once(':')?;
+                if id.is_empty() {
+                    return None;
+                }
+                Page::ArtistSection(id.to_string(), ArtistSection::from_key(section)?)
+            }
+            "station" => Page::Radio(crate::util::station_seed(uri)?),
+            "page" => match tail {
+                "explore" => Page::Shelf("pages/explore".into()),
+                "feed" => Page::Feed,
+                _ => return None,
+            },
+            "collection" => match tail {
+                "tracks" => Page::LikedSongs,
+                "albums" => Page::Albums,
+                "artists" => Page::Artists,
+                "playlists" => Page::Playlists,
+                "mixes" => Page::Mixes,
+                "videos" => Page::Videos,
+                "downloaded" => Page::Downloaded,
+                "save-for-later" => Page::SaveForLater,
+                "purchases" => Page::Purchases,
+                _ => return None,
+            },
+            "shelf" => Page::Shelf(tail.to_string()),
             _ => return None,
         })
     }
@@ -953,6 +979,8 @@ pub struct SearchState {
     pub highlight: Option<usize>,
     /// Enter took a dropdown row this frame: the field does not search.
     pub enter_taken: bool,
+    /// A paginated search_page request is in flight for the current filter.
+    pub loading_more: bool,
 }
 
 /// How many Recommended songs a playlist page shows at once.
@@ -1415,6 +1443,13 @@ pub enum Dialog {
     Blocked,
     /// TIDAL Upload's dialogs (`ui::uploads`).
     Upload(Box<crate::uploads::UploadDialog>),
+    /// Guided onboarding when the account has no TIDAL Upload artist profile yet.
+    UploadArtistOnboarding {
+        name: String,
+        pending_files: Vec<std::path::PathBuf>,
+        pending_album: Option<String>,
+        checking: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1484,6 +1519,8 @@ pub enum Action {
     Open(Page),
     /// TIDAL Upload (`app::uploads`).
     Upload(crate::uploads::UploadAction),
+    /// Re-checks whether the account's TIDAL Upload artist profile is ready.
+    CheckUploadArtist,
     /// Shows a month on My Activity's Top Artists page; `None` is This Month.
     SelectActivityMonth(Option<crate::activity::MonthKey>),
     /// Copies My Activity's hero as a picture, as TIDAL's Share does.
@@ -1767,10 +1804,17 @@ pub enum Action {
     EndSearchRun,
     /// The cross beside "Recent Searches": empties the list.
     ClearRecentSearches,
+    /// Removes one entry from Recent Searches.
+    RemoveRecentSearch {
+        kind: crate::recent_searches::RecentKind,
+        id: String,
+    },
     /// Puts an item opened from a search (a result or a direct hit) at the
     /// top of Recent Searches.
     RememberOpened(crate::recent_searches::RecentSearch),
     SetSearchFilter(SearchFilter),
+    /// Loads the next page of search results for the active search filter.
+    LoadMoreSearch,
     FocusSearch,
     LoadMore(Page),
     LoadWindow {
@@ -2278,7 +2322,7 @@ impl Downloads {
 
 #[cfg(test)]
 mod page_uri_tests {
-    use super::Page;
+    use super::{ArtistSection, Page};
 
     #[test]
     fn user_uri_opens_profile_page() {
@@ -2287,6 +2331,44 @@ mod page_uri_tests {
             Some(Page::Profile("12345".into()))
         );
         assert_eq!(Page::from_uri("tidal:user:"), None);
+    }
+
+    #[test]
+    fn extended_deep_link_uris_resolve_to_pages() {
+        assert_eq!(
+            Page::from_uri("tidal:station:track:12345"),
+            Some(Page::Radio("tidal:track:12345".into()))
+        );
+        assert_eq!(Page::from_uri("tidal:station:bad:12345"), None);
+        assert_eq!(
+            Page::from_uri("tidal:albumcredits:9876"),
+            Some(Page::AlbumCredits("9876".into()))
+        );
+        assert_eq!(
+            Page::from_uri("tidal:page:explore"),
+            Some(Page::Shelf("pages/explore".into()))
+        );
+        assert_eq!(Page::from_uri("tidal:page:feed"), Some(Page::Feed));
+        assert_eq!(
+            Page::from_uri("tidal:collection:tracks"),
+            Some(Page::LikedSongs)
+        );
+        assert_eq!(
+            Page::from_uri("tidal:collection:save-for-later"),
+            Some(Page::SaveForLater)
+        );
+        assert_eq!(
+            Page::from_uri("tidal:shelf:pages/genre_pop"),
+            Some(Page::Shelf("pages/genre_pop".into()))
+        );
+        assert_eq!(
+            Page::from_uri("tidal:toptracks:3346"),
+            Some(Page::ArtistTopTracks("3346".into()))
+        );
+        assert_eq!(
+            Page::from_uri("tidal:artistsection:3346:credits"),
+            Some(Page::ArtistSection("3346".into(), ArtistSection::Credits))
+        );
     }
 }
 

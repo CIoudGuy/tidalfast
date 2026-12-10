@@ -230,6 +230,17 @@ pub(crate) fn contents(app: &mut App, ui: &mut egui::Ui, rect: Rect, window: boo
         .map(str::to_owned);
     if lyrics {
         blurred_cover(app, ui, rect);
+    } else if super::now_playing_video::playing(app)
+        && let Some(now) = &now
+    {
+        let height = (rect.height() * ctx.pixels_per_point()).round() as u32;
+        crate::tidal_engine::video::app_hub().set_fit_height(height);
+        let clock = app.lyrics_position_ms(now);
+        if !crate::video_player::paint(ui, Some(app.backend.art()), &now.uri, rect, clock)
+            && let Some(url) = &art
+        {
+            super::widgets::paint_backdrop_image(ui, url, rect, Some(app.backend.art()));
+        }
     } else if let Some(url) = &art {
         super::widgets::paint_backdrop_image(ui, url, rect, Some(app.backend.art()));
     }

@@ -16,9 +16,8 @@ pub(super) const SIDEBAR_SHORTCUT: &str = platform_shortcut("Ctrl+B", "Cmd+B");
 pub(super) const QUIT_SHORTCUT: &str = platform_shortcut("Ctrl+Q", "Cmd+Q");
 
 pub fn handle(app: &mut App, ctx: &egui::Context) {
-    let typing = ctx.memory(|memory| memory.focused().is_some());
-    // A focused song row still takes Ctrl+arrow to change songs; a text
-    // field uses those keys to move its caret.
+    // A focused song row still takes shortcuts; only an active text field
+    // claims single keys and arrow-based edits.
     let editing_text = ctx.text_edit_focused();
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
@@ -40,6 +39,14 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             Key::B,
             Action::OpenUri("album".into()),
         );
+        key(
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Key::M,
+            Action::ToggleCompactMode,
+        );
+        if !cfg!(target_os = "macos") {
+            key(Modifiers::NONE, Key::F11, Action::ToggleWindowFullscreen);
+        }
         // Cmd+Shift+Q is Log Out, taken by the window server.
         if cfg!(target_os = "macos") {
             key(Modifiers::COMMAND, Key::U, Action::ToggleQueuePanel);
@@ -91,7 +98,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             key(Modifiers::COMMAND, Key::ArrowUp, Action::VolumeBy(5));
             key(Modifiers::COMMAND, Key::ArrowDown, Action::VolumeBy(-5));
         }
-        if !typing {
+        if !editing_text {
             key(
                 Modifiers::NONE,
                 Key::Questionmark,
@@ -112,7 +119,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             key(Modifiers::NONE, Key::Slash, Action::FocusSearch);
         }
     });
-    if !typing
+    if !editing_text
         && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::B))
         && let Some(now) = app.now_playing()
     {
@@ -156,8 +163,43 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         if egui::Popup::is_any_open(ctx) {
             return;
         }
+        if app.plugins.pending_program().is_some()
+            || app.plugins.pending_permission().is_some()
+            || app.plugins.pending_message_box().is_some()
+        {
+            return;
+        }
         if app.dialog.is_some() {
             app.actions.push(Action::CloseDialog);
+        } else if app.search.dropdown {
+            app.search.dropdown = false;
+            app.search.highlight = None;
+            ctx.data_mut(|data| {
+                data.insert_temp::<Option<usize>>(
+                    egui::Id::new("search-dropdown-last-highlight"),
+                    None,
+                );
+            });
+            ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::new("global-search")));
+            ctx.request_repaint();
+        } else if ctx
+            .data(|data| data.get_temp::<bool>(egui::Id::new("sound-output-open")))
+            .unwrap_or(false)
+        {
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new("sound-output-open"), false));
+            ctx.request_repaint();
+        } else if ctx
+            .data(|data| data.get_temp::<bool>(egui::Id::new("quality-popover-open")))
+            .unwrap_or(false)
+        {
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new("quality-popover-open"), false));
+            ctx.request_repaint();
+        } else if egui::DragAndDrop::has_any_payload(ctx) {
+            egui::DragAndDrop::clear_payload(ctx);
+            ctx.request_repaint();
+        } else if app.picked_rows(app.page()).is_some() {
+            app.clear_picked_rows();
+            ctx.request_repaint();
         } else if app.lyrics_fullscreen.is_some() {
             app.actions.push(Action::SetLyricsFullscreen(false));
         } else if super::plugin_dom::fullscreen_emulated() {
@@ -166,10 +208,14 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             // mode ends so too, and plugins see it end.
             super::plugin_dom::emulate_fullscreen(false);
             ctx.request_repaint();
+        } else if app.show_lyrics_panel {
+            app.actions.push(Action::ToggleLyricsPanel);
         } else if app.show_queue_panel {
             app.actions.push(Action::ToggleQueuePanel);
         } else if app.now_playing_view {
             app.actions.push(Action::CloseNowPlaying);
+        } else if ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
+            app.actions.push(Action::ToggleWindowFullscreen);
         }
     }
 }
@@ -179,7 +225,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
 /// every description, are translated.
 pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> {
     let keys = |text: &'static str| Cow::Borrowed(text);
-    vec![
+    let mut rows = vec![
         (
             pgettext(locale, "key", "Space"),
             gettext(locale, "Play or pause"),
@@ -280,11 +326,20 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
             gettext(locale, "Keyboard shortcuts"),
         ),
         (
+            keys(platform_shortcut("Ctrl+Shift+M", "Cmd+Shift+M")),
+            gettext(locale, "Compact mode"),
+        ),
+        (
             keys(platform_shortcut("Ctrl+W", "Cmd+W")),
             gettext(locale, "Close the window"),
         ),
         (keys(QUIT_SHORTCUT), gettext(locale, "Quit")),
-    ]
+    ];
+    if !cfg!(target_os = "macos") {
+        let insert_at = rows.len().saturating_sub(2);
+        rows.insert(insert_at, (keys("F11"), gettext(locale, "Full screen")));
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -789,6 +844,263 @@ mod tests {
             "second Escape should close Now Playing, got {:?}",
             app.actions
         );
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn focused_non_text_row_keeps_single_key_and_shift_arrow_shortcuts() {
+        let root = crate::paths::unique_test_dir("keys-row-single-key");
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        crate::demo::populate(&mut app);
+        let ctx = egui::Context::default();
+        let row = egui::Id::new("keys-single-key-row");
+        let mut run_key = |key: Key, modifiers: Modifiers| {
+            app.actions.clear();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    handle(&mut app, ui.ctx());
+                    let _ = ui.interact(
+                        egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(200.0, 28.0)),
+                        row,
+                        egui::Sense::click(),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            format!("{:?}", app.actions)
+        };
+        let mut init_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = ui.interact(
+                egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(200.0, 28.0)),
+                row,
+                egui::Sense::click(),
+            );
+        });
+        init_out.textures_delta.clear();
+        ctx.memory_mut(|m| m.request_focus(row));
+        assert_eq!(
+            run_key(Key::M, Modifiers::NONE),
+            format!("{:?}", [Action::ToggleMute])
+        );
+        assert_eq!(
+            run_key(Key::ArrowRight, Modifiers::SHIFT),
+            format!("{:?}", [Action::SeekBy(10_000)])
+        );
+        assert_eq!(
+            run_key(Key::B, Modifiers::NONE),
+            format!("{:?}", [Action::ToggleSaved("tidal:track:trk0".into())])
+        );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn escape_precedence_dismisses_overlays_selection_panels_then_fullscreen() {
+        let root = crate::paths::unique_test_dir("keys-escape-precedence");
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        let ctx = egui::Context::default();
+        app.search.dropdown = true;
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("global-search")));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("sound-output-open"), true));
+        let page = app.page().clone();
+        app.pick_row(&page, "v", 0, crate::model::RowPick::Only, 3);
+        app.show_lyrics_panel = true;
+        app.show_queue_panel = true;
+        app.now_playing_view = true;
+
+        let escape = |fullscreen: bool| {
+            let mut input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .fullscreen = Some(fullscreen);
+            input
+        };
+
+        // 1. Search dropdown closes and surrenders focus.
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(!app.search.dropdown);
+        assert!(!ctx.memory(|m| m.has_focus(egui::Id::new("global-search"))));
+        assert!(app.actions.is_empty());
+
+        // 2. Sound output popover closes.
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(!ctx.data(|d| {
+            d.get_temp::<bool>(egui::Id::new("sound-output-open"))
+                .unwrap_or(false)
+        }));
+        assert!(app.actions.is_empty());
+
+        // 3. Active drag clears (egui's DragAndDrop plugin also aborts on Escape).
+        egui::DragAndDrop::set_payload(&ctx, 1u8);
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+        assert!(app.actions.is_empty());
+
+        // 4. Picked rows clear.
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(app.picked_rows(app.page()).is_none());
+        assert!(app.actions.is_empty());
+
+        // 5. Lyrics panel closes.
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(matches!(
+            app.actions.as_slice(),
+            [Action::ToggleLyricsPanel]
+        ));
+        app.show_lyrics_panel = false;
+        app.actions.clear();
+
+        // 6. Queue panel closes.
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(matches!(app.actions.as_slice(), [Action::ToggleQueuePanel]));
+        app.show_queue_panel = false;
+        app.actions.clear();
+
+        // 7. Now Playing closes.
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(matches!(app.actions.as_slice(), [Action::CloseNowPlaying]));
+        app.now_playing_view = false;
+        app.actions.clear();
+
+        // 8. Window fullscreen exits.
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        out.textures_delta.clear();
+        assert!(matches!(
+            app.actions.as_slice(),
+            [Action::ToggleWindowFullscreen]
+        ));
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compact_mode_and_f11_shortcuts_bind_and_document() {
+        let root = crate::paths::unique_test_dir("keys-compact-f11");
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        let ctx = egui::Context::default();
+        let command = if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::M,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: command | Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |_| handle(&mut app, &ctx),
+        );
+        out.textures_delta.clear();
+        assert!(matches!(
+            app.actions.as_slice(),
+            [Action::ToggleCompactMode]
+        ));
+
+        let list = shortcuts(Locale::English);
+        assert!(list.iter().any(
+            |(k, d)| k == platform_shortcut("Ctrl+Shift+M", "Cmd+Shift+M") && d == "Compact mode"
+        ));
+        if !cfg!(target_os = "macos") {
+            app.actions.clear();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: Key::F11,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |_| handle(&mut app, &ctx),
+            );
+            out.textures_delta.clear();
+            assert!(matches!(
+                app.actions.as_slice(),
+                [Action::ToggleWindowFullscreen]
+            ));
+            assert!(list.iter().any(|(k, d)| k == "F11" && d == "Full screen"));
+        }
 
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);

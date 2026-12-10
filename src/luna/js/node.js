@@ -1130,7 +1130,7 @@
 	class Socket extends Duplex {
 		constructor(opts = {}) {
 			super(opts);
-			setOwner(this, L.pluginFromStack());
+			setOwner(this, L.pluginFromStack() ?? L.running ?? null);
 			this.readyState = "closed";
 			this.connecting = false;
 			this.handle = undefined;
@@ -2292,7 +2292,7 @@
 	L.node.childEvent = (handle, kind, data) => children.get(handle)?._event(kind, data);
 	g.__luna_child = (handle, kind, data) => L.node.childEvent(handle, kind, data);
 	const startChild = ({ file, args, command, opts }) => {
-		const plugin = L.pluginFromStack();
+		const plugin = L.pluginFromStack() ?? L.running ?? null;
 		const pipes = pipesOf(opts.stdio);
 		const child = new ChildProcess(plugin, command ?? file, args, pipes);
 		try {
@@ -2401,7 +2401,7 @@
 	// user already allowed for good can run (there is nobody to ask meanwhile);
 	// otherwise the host asks and the call fails, to be retried.
 	const runSync = ({ file, args, command, opts }) => {
-		const plugin = L.pluginFromStack();
+		const plugin = L.pluginFromStack() ?? L.running ?? null;
 		const pipes = pipesOf(opts.stdio);
 		const empty = { pid: 0, output: null, stdout: null, stderr: null, status: null, signal: null };
 		let r;
@@ -4525,7 +4525,7 @@
 		register: (acc, cb) => {
 			if (typeof acc !== "string" || typeof cb !== "function") return false;
 			if (shortcuts.has(acc)) return false;
-			const plugin = L.pluginFromStack();
+			const plugin = L.pluginFromStack() ?? L.running ?? null;
 			shortcuts.set(acc, { want: parseAccel(acc), cb, plugin });
 			hookShortcuts();
 			takeGlobally(acc, plugin);
@@ -4818,7 +4818,7 @@
 			if (literal !== 0) list = [{ address: hostname, family: literal }];
 			else {
 				try {
-					list = await L.callOpAsync("dns", { plugin: L.pluginFromStack(), host: hostname });
+					list = await L.callOpAsync("dns", { plugin: L.pluginFromStack() ?? L.running ?? null, host: hostname });
 				} catch (e) {
 					const m = /^([A-Z]+): ([\s\S]*)$/.exec(String(e?.message ?? e));
 					if (m && m[1] !== "ENOTFOUND") throw Object.assign(new Error(`${syscall} ${m[1]} ${hostname}: ${m[2]}`), { code: m[1], syscall, hostname });
@@ -4851,7 +4851,7 @@
 			const ask = async (hostname, type, syscall, about) => {
 				if (typeof hostname !== "string") throw badArg("name", "of type string", hostname);
 				try {
-					return await L.callOpAsync("dns.query", { plugin: L.pluginFromStack(), name: hostname, host: about, type, servers: st.servers });
+					return await L.callOpAsync("dns.query", { plugin: L.pluginFromStack() ?? L.running ?? null, name: hostname, host: about, type, servers: st.servers });
 				} catch (e) {
 					const m = /^([A-Z]+): ([\s\S]*)$/.exec(String(e?.message ?? e));
 					if (m && m[1] === "EACCES") throw Object.assign(new Error(`${syscall} EACCES ${hostname}: ${m[2]}`), { code: "EACCES", syscall, hostname });
@@ -4925,7 +4925,7 @@
 				reverse: async (ip) => {
 					if (net.isIP(ip) === 0) throw Object.assign(new TypeError(`The argument 'ip' is invalid. Received '${ip}'`), { code: "ERR_INVALID_ARG_VALUE" });
 					try {
-						return ofType(await L.callOpAsync("dns.query", { plugin: L.pluginFromStack(), name: ip, host: ip, reverse: true, type: "PTR", servers: st.servers }), "PTR").map((r) => r.data.value);
+						return ofType(await L.callOpAsync("dns.query", { plugin: L.pluginFromStack() ?? L.running ?? null, name: ip, host: ip, reverse: true, type: "PTR", servers: st.servers }), "PTR").map((r) => r.data.value);
 					} catch (e) {
 						const m = /^([A-Z]+): /.exec(String(e?.message ?? e));
 						throw fail(m ? m[1] : "ESERVFAIL", "getHostByAddr", ip);

@@ -102,7 +102,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, feed: &'static str) {
             let more = if !shelf.promos.is_empty() {
                 featured(app, ui, &id, shelf, FeaturedRow::Feed)
             } else if shelf.layout == ShelfLayout::Compact {
-                songs(app, ui, &id, shelf)
+                let all_tracks = shelf
+                    .items
+                    .iter()
+                    .all(|item| matches!(item, ShelfItem::Track(_)));
+                if all_tracks {
+                    songs(app, ui, &id, shelf)
+                } else {
+                    super::home::compact_shelf(app, ui, &id, shelf)
+                }
             } else {
                 cards(app, ui, &id, shelf)
             };
@@ -180,15 +188,14 @@ fn heading(
 
 /// A row of cards, as For you draws them, with the uploads' badges.
 fn cards(app: &mut App, ui: &mut egui::Ui, id: &str, shelf: &Shelf) -> bool {
-    let palette = app.palette;
-    let view_all = gettext(app.locale, "View all");
-    widgets::shelf_more(
+    widgets::shelf_sized_with_header(
         ui,
-        &palette,
         id,
-        &shelf.title,
-        shelf.more.as_ref().map(|_| view_all.as_ref()),
-        |ui| {
+        widgets::CardSizing::FEED,
+        true,
+        app,
+        |app, ui, arrows| heading(app, ui, shelf, arrows),
+        |app, ui| {
             for (index, item) in shelf.items.iter().enumerate() {
                 let mark = shelf.marks.get(index).copied().unwrap_or_default();
                 super::home::tidal_card_marked(app, ui, item, false, mark);
@@ -254,7 +261,11 @@ fn song(
     position: usize,
 ) {
     let palette = app.palette;
-    let response = ui.interact(rect, ui.id().with(("home-song", id)), Sense::click());
+    let response = ui.interact(
+        rect,
+        ui.id().with(("home-song", id)),
+        Sense::click_and_drag(),
+    );
     let menu_rect = Rect::from_center_size(
         pos2(rect.right() - 24.0, rect.center().y),
         Vec2::splat(32.0),
@@ -266,16 +277,29 @@ fn song(
     );
     let hovered = response.hovered() || menu.hovered();
     let current = app.current_track_uri().as_deref() == Some(track.uri.as_str());
+    let playing = current && app.believed_playing();
+    let image = track
+        .album
+        .as_ref()
+        .and_then(|album| pick_image(&album.images, app.art_px(SONG_COVER)))
+        .map(str::to_string);
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        let shelf_item = ShelfItem::Track(track.clone());
+        super::home::shelf_item_drag_source(
+            ui,
+            app,
+            &response,
+            &shelf_item,
+            &track.uri,
+            &track.name,
+            image.as_deref(),
+        );
+    }
     if ui.is_rect_visible(rect) {
         let cover = Rect::from_min_size(
             pos2(rect.left(), rect.center().y - SONG_COVER / 2.0),
             Vec2::splat(SONG_COVER),
         );
-        let image = track
-            .album
-            .as_ref()
-            .and_then(|album| pick_image(&album.images, app.art_px(SONG_COVER)))
-            .map(str::to_string);
         widgets::paint_cover(
             ui,
             &palette,
@@ -291,7 +315,12 @@ fn song(
                 CornerRadius::same(2),
                 egui::Color32::from_black_alpha(140),
             );
-            Icon::PlayFilled.image(palette.text, 18.0).paint_at(
+            let glyph = if playing {
+                Icon::PauseFilled
+            } else {
+                Icon::PlayFilled
+            };
+            glyph.image(egui::Color32::WHITE, 18.0).paint_at(
                 ui,
                 Rect::from_center_size(cover.center(), Vec2::splat(18.0)),
             );
@@ -359,10 +388,14 @@ fn song(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, track.name.clone())
     });
     if response.clicked() {
-        app.actions.push(Action::PlayUris {
-            uris: uris.to_vec(),
-            index: position as u32,
-        });
+        if current {
+            app.actions.push(Action::TogglePlay);
+        } else {
+            app.actions.push(Action::PlayUris {
+                uris: uris.to_vec(),
+                index: position as u32,
+            });
+        }
     }
     crate::ui::widgets::menu_popup(&menu)
         .id(ui.make_persistent_id(("home-song-popup", id, &track.uri)))
@@ -453,23 +486,20 @@ pub(super) fn featured(
     shelf: &Shelf,
     row: FeaturedRow,
 ) -> bool {
-    let palette = app.palette;
-    let view_all = gettext(app.locale, "View all");
     let width = ui.available_width();
     // A hair under the card's width, so the shelf counts the same columns.
     let sizing = widgets::CardSizing {
         min_width: (row.card_width(width) - 0.01).max(0.5),
         gap: row.gap(),
     };
-    widgets::shelf_sized_arrows(
+    widgets::shelf_sized_with_header(
         ui,
-        &palette,
         id,
-        &shelf.title,
-        shelf.more.as_ref().map(|_| view_all.as_ref()),
         sizing,
         row.arrows(width, shelf.promos.len()),
-        |ui| {
+        app,
+        |app, ui, arrows| heading(app, ui, shelf, arrows),
+        |app, ui| {
             for promo in &shelf.promos {
                 promo_card(app, ui, promo);
             }
@@ -556,23 +586,39 @@ fn promo_card(app: &mut App, ui: &mut egui::Ui, promo: &Promo) {
         let mut lines: [Option<dom_anchors::PromoLine>; 3] = Default::default();
         if !promo.kicker.is_empty() {
             let kicker = promo.kicker.to_uppercase();
-            let mut x = rect.left();
-            // 1.2 points of letter spacing, as TIDAL's capital label has.
-            for letter in kicker.chars() {
-                let galley = ui.painter().layout_no_wrap(
-                    letter.to_string(),
-                    theme::semibold(10.0),
-                    palette.accent,
-                );
-                let advance = galley.size().x + 1.2;
-                ui.painter().galley(
-                    pos2(x, y + (12.0 - galley.size().y) / 2.0),
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &kicker,
+                0.0,
+                egui::TextFormat {
+                    font_id: theme::semibold(10.0),
+                    color: palette.accent,
+                    extra_letter_spacing: if crate::bidi::is_rtl(&kicker) {
+                        0.0
+                    } else {
+                        1.2
+                    },
+                    ..Default::default()
+                },
+            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: width.max(1.0),
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('\u{2026}'),
+            };
+            let mut galley = ui.painter().layout_job(job);
+            crate::bidi::reorder(&mut galley);
+            let kicker_w = galley.size().x;
+            let kicker_rect = Rect::from_min_size(pos2(rect.left(), y), vec2(width, 12.0));
+            ui.painter()
+                .with_clip_rect(kicker_rect.intersect(ui.clip_rect()))
+                .galley(
+                    pos2(rect.left(), y + (12.0 - galley.size().y) / 2.0),
                     galley,
                     palette.accent,
                 );
-                x += advance;
-            }
-            lines[0] = line(&kicker, y, 12.0, x - 1.2 - rect.left());
+            lines[0] = line(&kicker, y, 12.0, kicker_w);
         }
         y += 12.0 + 8.0;
         let title_block = 24.0 * title_lines as f32;
@@ -613,6 +659,12 @@ fn promo_card(app: &mut App, ui: &mut egui::Ui, promo: &Promo) {
     });
     if response.clicked() {
         open_promo(app, promo);
+    }
+    if let Some(item) = &promo.item {
+        egui::Popup::context_menu(&response)
+            .id(widgets::menu_id(ui, "promo-item-menu", &promo.title))
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| super::home::shelf_item_menu(ui, app, item));
     }
 }
 

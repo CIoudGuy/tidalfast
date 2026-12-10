@@ -116,6 +116,7 @@ type Shared = Arc<Mutex<PageState>>;
 #[derive(Clone, Debug, PartialEq)]
 enum Do {
     Install(String),
+    Update(String),
     InstallDev(String),
     Uninstall(String),
     SetEnabled(String, bool),
@@ -149,6 +150,8 @@ enum Do {
     /// Take back a permission given with Always (the TIDAL sign-in,
     /// system-wide shortcuts, a program's pipe, saving TIDAL audio).
     RevokePermission(String, crate::luna::Access),
+    /// Clear session-denied permissions for a plugin so it asks again.
+    ClearDenied(String),
 }
 
 const SUCCESS: Color32 = Color32::from_rgb(0x4c, 0xaf, 0x50);
@@ -317,8 +320,9 @@ fn page(app: &mut App, ui: &mut Ui) {
     if page.tab == Tab::Plugins {
         app.plugins.settings_drawn = true;
     }
+    let pending_install = page.install.pending.as_ref().map(|(url, _)| url.clone());
     drop(page);
-    apply(app, &runtime, out);
+    apply(app, &runtime, &snapshot, pending_install.as_deref(), out);
 }
 
 /// The whole page below the title; returns what the user did.
@@ -355,7 +359,32 @@ fn draw(
     out
 }
 
-fn apply(app: &mut App, runtime: &Luna, out: Vec<Do>) {
+/// True when a `Do::Install(url)` click targets a plugin that is already
+/// installed (e.g. a Store card's Update button) rather than a fresh install
+/// or explicit URL-field install, so updating preserves `enabled: false`.
+fn should_update_instead_of_install(
+    snapshot: &LunaSnapshot,
+    pending_install_url: Option<&str>,
+    url: &str,
+) -> bool {
+    let norm = crate::luna::normalize_plugin_url(url);
+    if pending_install_url == Some(norm.as_str()) {
+        return false;
+    }
+    let id = crate::luna::plugin_identity(&norm);
+    snapshot
+        .plugins
+        .iter()
+        .any(|p| p.url == norm || crate::luna::plugin_identity(&p.url) == id)
+}
+
+fn apply(
+    app: &mut App,
+    runtime: &Luna,
+    snapshot: &LunaSnapshot,
+    pending_install_url: Option<&str>,
+    out: Vec<Do>,
+) {
     for d in out {
         // A plugin that goes away takes the titles it wrote with it.
         if matches!(
@@ -365,7 +394,14 @@ fn apply(app: &mut App, runtime: &Luna, out: Vec<Do>) {
             app.plugins.retitles.clear();
         }
         match d {
-            Do::Install(url) => runtime.install(&url),
+            Do::Install(url) => {
+                if should_update_instead_of_install(snapshot, pending_install_url, &url) {
+                    runtime.update(&url);
+                } else {
+                    runtime.install(&url);
+                }
+            }
+            Do::Update(url) => runtime.update(&url),
             Do::InstallDev(source) => runtime.install_dev(&source),
             Do::Uninstall(name) => runtime.uninstall(&name),
             Do::SetEnabled(name, on) => runtime.set_enabled(&name, on),
@@ -376,6 +412,7 @@ fn apply(app: &mut App, runtime: &Luna, out: Vec<Do>) {
             Do::RevokeProgram(plugin, program) => runtime.revoke_program(&plugin, &program),
             Do::RevokeAccountWrites(plugin) => runtime.revoke_account_writes(&plugin),
             Do::RevokePermission(plugin, access) => runtime.revoke_permission(&plugin, &access),
+            Do::ClearDenied(plugin) => runtime.clear_denied(&plugin),
             Do::AddStore(url) => runtime.add_store(&url),
             Do::RemoveStore(url) => runtime.remove_store(&url),
             Do::InstallTheme(url) => runtime.install_theme(&url),
@@ -392,7 +429,7 @@ fn apply(app: &mut App, runtime: &Luna, out: Vec<Do>) {
             }
             Do::UpdateAll(urls) => {
                 for url in urls {
-                    runtime.install(&url);
+                    runtime.update(&url);
                 }
             }
             Do::SetThemeEnabled(url, on) => runtime.set_theme_enabled(&url, on),
@@ -991,12 +1028,14 @@ fn plugins_tab(
     store::updates_bar(ui, palette, locale, snapshot, out);
     for info in &snapshot.plugins {
         let updated = index.dates(&info.url).updated;
+        let denied = snapshot.denied_for(&info.name);
         let (top, done) = (ui.cursor().top(), out.len());
         plugin_card(
             ui,
             palette,
             locale,
             info,
+            denied,
             updated.map(|then| (now, then)),
             confirm,
             out,
@@ -1025,11 +1064,13 @@ fn load_error(info: &PluginInfo) -> Option<&str> {
 }
 
 /// Luna's `LunaPluginSettings` card.
+#[allow(clippy::too_many_arguments)]
 fn plugin_card(
     ui: &mut Ui,
     palette: &Palette,
     locale: Locale,
     info: &PluginInfo,
+    denied: &[crate::luna::Access],
     updated: Option<(i64, i64)>,
     confirm: &mut Option<Confirm>,
     out: &mut Vec<Do>,
@@ -1078,7 +1119,9 @@ fn plugin_card(
                 out.push(Do::SetEnabled(info.name.clone(), on));
             }
             let disabled = !info.enabled || loading;
-            if spinning_btn(ui, palette, &t("Reload plugin"), loading, !disabled) {
+            let can_reload =
+                (info.enabled || matches!(info.status, PluginStatus::Failed(_))) && !loading;
+            if spinning_btn(ui, palette, &t("Reload plugin"), loading, can_reload) {
                 out.push(Do::Reload(info.name.clone()));
             }
             let (icon, tip, color) = if info.live_reload {
@@ -1126,7 +1169,7 @@ fn plugin_card(
         if let Some((now, then)) = updated {
             caption(ui, &store::age_label(locale, now, then), palette.dim);
         }
-        extras(ui, palette, locale, info, out);
+        extras_with_denied(ui, palette, locale, info, denied, out);
         if let Some(tree) = &info.settings
             && !info.hide_settings
         {
@@ -1211,7 +1254,19 @@ fn download_line(locale: Locale, d: &crate::luna::downloads::Progress) -> String
 }
 
 /// Tidalfast's additions, kept small: update, permissions, logs.
+#[cfg_attr(not(test), allow(dead_code))]
 fn extras(ui: &mut Ui, palette: &Palette, locale: Locale, info: &PluginInfo, out: &mut Vec<Do>) {
+    extras_with_denied(ui, palette, locale, info, &[], out);
+}
+
+fn extras_with_denied(
+    ui: &mut Ui,
+    palette: &Palette,
+    locale: Locale,
+    info: &PluginInfo,
+    denied: &[crate::luna::Access],
+    out: &mut Vec<Do>,
+) {
     let t = |s: &'static str| gettext(locale, s).into_owned();
     if info.update_available && info.dev.is_none() {
         store::update_row(ui, palette, locale, info, out);
@@ -1226,11 +1281,11 @@ fn extras(ui: &mut Ui, palette: &Palette, locale: Locale, info: &PluginInfo, out
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(250));
     }
-    if info.permissions.is_empty() && info.logs.is_empty() {
+    if info.permissions.is_empty() && denied.is_empty() && info.logs.is_empty() {
         return;
     }
     ui.horizontal_wrapped(|ui| {
-        if !info.permissions.is_empty() {
+        if !info.permissions.is_empty() || !denied.is_empty() {
             egui::CollapsingHeader::new(
                 RichText::new(t("Permissions"))
                     .font(theme::regular(12.0))
@@ -1260,6 +1315,35 @@ fn extras(ui: &mut Ui, palette: &Palette, locale: Locale, info: &PluginInfo, out
                             .clicked()
                         {
                             out.push(Do::RevokePermission(info.name.clone(), access.clone()));
+                        }
+                    });
+                }
+                // Permissions denied during this session, resettable without restarting.
+                if !denied.is_empty() {
+                    for access in denied {
+                        let (what, _) = grant_text(locale, access);
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0);
+                            let font = match access {
+                                crate::luna::Access::Pipe { .. } => egui::FontId::monospace(11.5),
+                                _ => theme::regular(11.5),
+                            };
+                            ui.label(
+                                RichText::new(format!("{what} ({})", t("Denied")))
+                                    .font(font)
+                                    .color(palette.dim),
+                            );
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        if theme::soft_button(ui, palette, None, &t("Ask again"), false)
+                            .on_hover_text(t(
+                                "Reset denied permissions for this session and ask again",
+                            ))
+                            .clicked()
+                        {
+                            out.push(Do::ClearDenied(info.name.clone()));
                         }
                     });
                 }
@@ -2642,5 +2726,67 @@ pub fn editor_window(app: &mut App, ctx: &egui::Context) {
     }
     if !open {
         plugins.editor = None;
+    }
+}
+
+#[cfg(test)]
+mod update_and_denied_tests {
+    use super::*;
+
+    fn sample_plugin(name: &str, url: &str) -> PluginInfo {
+        PluginInfo {
+            name: name.into(),
+            url: url.into(),
+            version: Some("1.0.0".into()),
+            description: None,
+            author: None,
+            author_url: None,
+            author_avatar: None,
+            homepage: None,
+            hash: None,
+            dev: None,
+            update_available: true,
+            latest_hash: None,
+            tags: vec![],
+            enabled: false,
+            status: PluginStatus::Disabled,
+            message: None,
+            uses_dom: false,
+            permissions: vec![],
+            programs: vec![],
+            account_writes: false,
+            grants: vec![],
+            has_settings: false,
+            settings: None,
+            logs: vec![],
+            live_reload: false,
+            hide_settings: false,
+            has_stored: false,
+        }
+    }
+
+    #[test]
+    fn installed_store_update_routes_to_update_preserving_disabled_state() {
+        let snap = LunaSnapshot {
+            plugins: vec![sample_plugin("DiscordRPC", "https://store-a/DiscordRPC")],
+            ..LunaSnapshot::default()
+        };
+        assert!(should_update_instead_of_install(
+            &snap,
+            None,
+            "https://store-a/DiscordRPC"
+        ));
+        // Fresh URL-field install stays an explicit install so outcomes resolve.
+        assert!(!should_update_instead_of_install(
+            &snap,
+            Some("https://store-a/DiscordRPC"),
+            "https://store-a/DiscordRPC.mjs"
+        ));
+        // Uninstalled plugins always route to install.
+        assert!(!should_update_instead_of_install(
+            &snap,
+            None,
+            "https://store-a/BrandNew"
+        ));
     }
 }

@@ -152,7 +152,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     tab_empty_state(app, ui, SearchFilter::Songs);
                 }
             } else {
-                songs(app, ui, results.tracks.as_ref(), usize::MAX);
+                let heading = gettext(app.locale, "Tracks");
+                songs(app, ui, &heading, results.tracks.as_ref(), usize::MAX);
             }
         }
         SearchFilter::Uploads => {
@@ -163,7 +164,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     tab_empty_state(app, ui, SearchFilter::Uploads);
                 }
             } else {
-                songs(app, ui, results.uploads.as_ref(), usize::MAX);
+                let heading = gettext(app.locale, "Uploads");
+                songs(app, ui, &heading, results.uploads.as_ref(), usize::MAX);
             }
         }
         SearchFilter::Artists => {
@@ -226,6 +228,51 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .show(ui, |ui| super::videos::grid(app, ui, &videos, Some(&from)));
             }
         }
+    }
+    if app.network_reachable
+        && !pending
+        && search_next_offset(&results, app.search.filter).is_some()
+    {
+        ui.add_space(16.0);
+        if app.search.loading_more {
+            ui.vertical_centered(|ui| {
+                theme::spinner(ui, 18.0, palette.secondary);
+            });
+        } else {
+            let mut ask_more = false;
+            let footer = ui.vertical_centered(|ui| {
+                if theme::pill_button(ui, &palette, &gettext(app.locale, "Load more"), false)
+                    .clicked()
+                {
+                    ask_more = true;
+                }
+            });
+            let near_end = footer.response.rect.top() <= ui.clip_rect().bottom() + 400.0;
+            if ask_more || near_end {
+                app.actions.push(Action::LoadMoreSearch);
+            }
+        }
+        ui.add_space(16.0);
+    }
+}
+
+/// Returns the next server offset for the active search filter tab, if more
+/// pages remain.
+pub(crate) fn search_next_offset(results: &SearchResults, filter: SearchFilter) -> Option<u32> {
+    match filter {
+        SearchFilter::Songs => results.tracks.as_ref().and_then(|p| p.next_offset()),
+        SearchFilter::Uploads => results.uploads.as_ref().and_then(|p| p.next_offset()),
+        SearchFilter::Artists => results.artists.as_ref().and_then(|p| p.next_offset()),
+        SearchFilter::Albums => results.albums.as_ref().and_then(|p| p.next_offset()),
+        SearchFilter::Playlists => results.playlists.as_ref().and_then(|p| p.next_offset()),
+        SearchFilter::Videos => results.videos.as_ref().and_then(|p| p.next_offset()),
+        SearchFilter::All => results
+            .tracks
+            .as_ref()
+            .and_then(|p| p.next_offset())
+            .or_else(|| results.albums.as_ref().and_then(|p| p.next_offset()))
+            .or_else(|| results.artists.as_ref().and_then(|p| p.next_offset()))
+            .or_else(|| results.playlists.as_ref().and_then(|p| p.next_offset())),
     }
 }
 
@@ -897,12 +944,26 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
     } else {
         palette.secondary
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, row.title));
     ui.add_space(4.0);
     if !ui.is_rect_visible(rect) {
         return;
     }
+    let active = match row.menu {
+        RowMenu::Track(track) => app
+            .now_playing_shared()
+            .is_some_and(|now| now.uri == track.uri),
+        RowMenu::Video(video) => {
+            let uri = video.uri();
+            app.now_playing_shared().is_some_and(|now| now.uri == uri)
+        }
+        RowMenu::Album(album) => app.playing_context_is(&album.uri),
+        RowMenu::Artist(artist) => app.playing_context_is(&artist.uri),
+        RowMenu::Playlist(playlist) => app.playing_context_is(&playlist.uri),
+    };
+    let playing = active && app.believed_playing();
     let hovered = ui.rect_contains_pointer(rect);
     if hovered {
         ui.painter().rect_filled(
@@ -926,7 +987,7 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         if row.round { Icon::User } else { Icon::Music },
         Some(app.backend.art()),
     );
-    if hovered {
+    if hovered || playing {
         if row.round {
             ui.painter()
                 .circle_filled(image.center(), 32.0, egui::Color32::from_black_alpha(100));
@@ -937,7 +998,12 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
                 egui::Color32::from_black_alpha(100),
             );
         }
-        theme::paint_icon(ui, Icon::PlayFilled, image, 16.0, egui::Color32::WHITE);
+        let icon = if playing {
+            Icon::PauseFilled
+        } else {
+            Icon::PlayFilled
+        };
+        theme::paint_icon(ui, icon, image, 16.0, egui::Color32::WHITE);
     }
     let lines = 1 + usize::from(row.kind.is_some()) + usize::from(row.meta.is_some());
     let mut y = image.top()
@@ -1092,18 +1158,98 @@ fn result_row(app: &mut App, ui: &mut egui::Ui, index: usize, row: ResultRow<'_>
         hit.name_rects = name_rects.into_iter().map(words).collect();
         super::plugin_dom::search_hit(hit);
     }
+    match row.menu {
+        RowMenu::Track(track) => {
+            let item = PlayableItem::Track(track.clone());
+            widgets::track_drag_source(ui, &response, &item, track.image(64));
+        }
+        RowMenu::Video(video) => {
+            let item = PlayableItem::Track(video.as_track());
+            widgets::track_drag_source(ui, &response, &item, pick_image(&video.images, 64));
+        }
+        RowMenu::Album(album) => {
+            widgets::context_drag_source(
+                ui,
+                &response,
+                &album.uri,
+                &album.name,
+                pick_image(&album.images, 64),
+            );
+        }
+        RowMenu::Artist(artist) => {
+            widgets::context_drag_source(
+                ui,
+                &response,
+                &artist.uri,
+                &artist.name,
+                pick_image(&artist.images, 64),
+            );
+        }
+        RowMenu::Playlist(playlist) => {
+            widgets::context_drag_source(
+                ui,
+                &response,
+                &playlist.uri,
+                &playlist.name,
+                pick_image(&playlist.images, 64),
+            );
+        }
+    }
     if response.clicked() {
-        match row.action {
-            RowAction::Open(page) => app.actions.push(Action::Open(page)),
-            RowAction::Play(..) if row.blocked => {}
-            RowAction::Play(uris, index) => app.actions.push(Action::PlayUris { uris, index }),
-            RowAction::PlayVideo(video) => {
-                let uri = video.uri();
-                app.actions.push(Action::CacheVideos(vec![*video]));
-                app.actions.push(Action::PlayUris {
-                    uris: vec![uri],
-                    index: 0,
-                });
+        let on_cover = ui
+            .ctx()
+            .pointer_interact_pos()
+            .is_some_and(|pos| image.contains(pos));
+        if on_cover {
+            if active {
+                app.actions.push(Action::TogglePlay);
+            } else {
+                match row.menu {
+                    RowMenu::Album(album) => app.actions.push(Action::PlayContext {
+                        uri: album.uri.clone(),
+                        offset_uri: None,
+                        offset_index: None,
+                    }),
+                    RowMenu::Artist(artist) => app.actions.push(Action::PlayContext {
+                        uri: artist.uri.clone(),
+                        offset_uri: None,
+                        offset_index: None,
+                    }),
+                    RowMenu::Playlist(playlist) => app.actions.push(Action::PlayContext {
+                        uri: playlist.uri.clone(),
+                        offset_uri: None,
+                        offset_index: None,
+                    }),
+                    RowMenu::Track(_) | RowMenu::Video(_) => match row.action {
+                        RowAction::Play(..) if row.blocked => {}
+                        RowAction::Play(uris, index) => {
+                            app.actions.push(Action::PlayUris { uris, index });
+                        }
+                        RowAction::PlayVideo(video) => {
+                            let uri = video.uri();
+                            app.actions.push(Action::CacheVideos(vec![*video]));
+                            app.actions.push(Action::PlayUris {
+                                uris: vec![uri],
+                                index: 0,
+                            });
+                        }
+                        RowAction::Open(page) => app.actions.push(Action::Open(page)),
+                    },
+                }
+            }
+        } else {
+            match row.action {
+                RowAction::Open(page) => app.actions.push(Action::Open(page)),
+                RowAction::Play(..) if row.blocked => {}
+                RowAction::Play(uris, index) => app.actions.push(Action::PlayUris { uris, index }),
+                RowAction::PlayVideo(video) => {
+                    let uri = video.uri();
+                    app.actions.push(Action::CacheVideos(vec![*video]));
+                    app.actions.push(Action::PlayUris {
+                        uris: vec![uri],
+                        index: 0,
+                    });
+                }
             }
         }
     }
@@ -1173,6 +1319,7 @@ fn hit_of(
 fn songs(
     app: &mut App,
     ui: &mut egui::Ui,
+    heading: &str,
     page: Option<&crate::api::models::Page<crate::api::models::Track>>,
     limit: usize,
 ) {
@@ -1183,7 +1330,7 @@ fn songs(
     if page.items.is_empty() {
         return;
     }
-    theme::section_title(ui, &palette, &gettext(app.locale, "Tracks"));
+    theme::section_title(ui, &palette, heading);
     ui.add_space(4.0);
     let uris: Arc<[String]> = page
         .items
@@ -1275,6 +1422,7 @@ fn artists_grid(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
 }
 
 fn album_card(app: &mut App, ui: &mut egui::Ui, album: &crate::api::models::Album) {
+    let palette = app.palette;
     let subtitle = format!(
         "{} • {}",
         album.year().unwrap_or(""),
@@ -1283,6 +1431,7 @@ fn album_card(app: &mut App, ui: &mut egui::Ui, album: &crate::api::models::Albu
     let context_here = app.playing_context_is(album.uri.as_str());
     let playing_here = context_here && app.believed_playing();
     let card_art = app.art_px(widgets::CARD_ART);
+    let more_id = widgets::menu_id(ui, "search-album-more", &album.uri);
     let card = widgets::card(
         ui,
         app,
@@ -1291,9 +1440,14 @@ fn album_card(app: &mut App, ui: &mut egui::Ui, album: &crate::api::models::Albu
         subtitle.trim_start_matches(" • "),
         widgets::CardCover {
             mark: crate::api::models::CardMark::of_album(album),
+            heart: Some(app.is_saved(&album.uri)),
+            more_menu: Some(more_id),
             ..widgets::CardCover::square(playing_here)
         },
     );
+    if card.heart {
+        app.actions.push(Action::ToggleSaved(album.uri.clone()));
+    }
     if card.play {
         if context_here {
             app.actions.push(Action::TogglePlay);
@@ -1316,9 +1470,15 @@ fn album_card(app: &mut App, ui: &mut egui::Ui, album: &crate::api::models::Albu
         &album.name,
         pick_image(&album.images, 64),
     );
+    if let Some(more) = &card.more {
+        widgets::menu_popup(more)
+            .id(more_id)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| widgets::album_menu(ui, app, album));
+    }
     egui::Popup::context_menu(&card.response)
         .id(widgets::menu_id(ui, "search-album-menu", &album.uri))
-        .frame(widgets::menu_frame(&app.palette))
+        .frame(widgets::menu_frame(&palette))
         .show(|ui| {
             widgets::album_menu(ui, app, album);
         });
@@ -1334,9 +1494,12 @@ fn albums_grid(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
 }
 
 fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models::Playlist) {
+    let palette = app.palette;
     let context_here = app.playing_context_is(playlist.uri.as_str());
     let playing_here = context_here && app.believed_playing();
     let card_art = app.art_px(widgets::CARD_ART);
+    let owned = app.user_id().is_some_and(|id| playlist.owned_by(id));
+    let more_id = widgets::menu_id(ui, "search-playlist-more", &playlist.uri);
     let card = widgets::card(
         ui,
         app,
@@ -1351,8 +1514,15 @@ fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models
             crate::user_names::Creator::Pending => String::new(),
             crate::user_names::Creator::Unavailable => gettext(app.locale, "Playlist").into_owned(),
         },
-        widgets::CardCover::square(playing_here),
+        widgets::CardCover {
+            heart: (!owned).then(|| app.is_saved(&playlist.uri)),
+            more_menu: Some(more_id),
+            ..widgets::CardCover::square(playing_here)
+        },
     );
+    if card.heart {
+        app.actions.push(Action::ToggleSaved(playlist.uri.clone()));
+    }
     if card.play {
         if context_here {
             app.actions.push(Action::TogglePlay);
@@ -1375,9 +1545,15 @@ fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models
         &playlist.name,
         pick_image(&playlist.images, 64),
     );
+    if let Some(more) = &card.more {
+        widgets::menu_popup(more)
+            .id(more_id)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| widgets::playlist_menu(ui, app, playlist));
+    }
     egui::Popup::context_menu(&card.response)
         .id(widgets::menu_id(ui, "search-playlist-menu", &playlist.uri))
-        .frame(widgets::menu_frame(&app.palette))
+        .frame(widgets::menu_frame(&palette))
         .show(|ui| {
             widgets::playlist_menu(ui, app, playlist);
         });
@@ -1409,12 +1585,15 @@ struct DropdownRows {
     header: bool,
     suggestions: Vec<crate::api::models::SearchSuggestion>,
     hits: Vec<TopHit>,
+    /// "View all results" footer row when a non-empty query is typed.
+    footer: bool,
 }
 
 /// Direct hits the dropdown lists (TIDAL's shows a dozen or more).
 const HIT_ROWS: usize = 16;
 const TEXT_ROW: f32 = 56.0;
 const HIT_ROW: f32 = 72.0;
+const FOOTER_ROW: f32 = 48.0;
 /// An opened item: the 48-point thumbnail with 12 around it (TIDAL
 /// desktop's rows are 72 apart).
 const RECENT_ROW: f32 = 72.0;
@@ -1448,6 +1627,7 @@ fn rows_height(rows: &DropdownRows) -> f32 {
         + if rows.header { RECENT_HEADER } else { 0.0 }
         + rows.suggestions.len() as f32 * TEXT_ROW
         + rows.hits.len() as f32 * HIT_ROW
+        + if rows.footer { FOOTER_ROW } else { 0.0 }
         + 18.0
 }
 
@@ -1462,7 +1642,7 @@ const DROPDOWN_GAP: f32 = 17.0;
 
 impl DropdownRows {
     fn len(&self) -> usize {
-        self.recent.len() + self.suggestions.len() + self.hits.len()
+        self.recent.len() + self.suggestions.len() + self.hits.len() + usize::from(self.footer)
     }
 }
 
@@ -1555,6 +1735,7 @@ fn dropdown_rows(app: &App) -> DropdownRows {
         header,
         suggestions,
         hits,
+        footer: !typed.is_empty(),
     }
 }
 
@@ -1663,6 +1844,9 @@ pub fn dropdown(app: &mut App, ui: &egui::Ui, field: &egui::Response) {
                             for (n, hit) in rows.hits.iter().enumerate() {
                                 hit_row(app, ui, n, hit, state(index));
                                 index += 1;
+                            }
+                            if rows.footer {
+                                view_all_row(app, ui, state(index));
                             }
                         });
                 });
@@ -1874,7 +2058,21 @@ fn recent_item_row(
         }
         return;
     }
-    dropdown_hover(ui, &palette, rect, &response, state, false);
+    let remove_rect = Rect::from_center_size(
+        pos2(rect.right() - 22.0, rect.center().y),
+        Vec2::splat(24.0),
+    );
+    let remove = ui.interact(
+        remove_rect,
+        ui.id()
+            .with(("remove-recent-search", entry.kind as u8, &entry.id)),
+        Sense::click(),
+    );
+    let remove_label = gettext(app.locale, "Remove from recent searches");
+    remove.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, remove_label.as_ref())
+    });
+    dropdown_hover(ui, &palette, rect, &response, state, remove.hovered());
     let cover = Rect::from_min_size(
         pos2(rect.left() + 12.0, rect.top() + 12.0),
         Vec2::splat(48.0),
@@ -1891,7 +2089,7 @@ fn recent_item_row(
         Some(app.backend.art()),
     );
     let left = cover.right() + 16.0;
-    let width = (rect.right() - 12.0 - left).max(0.0);
+    let width = (remove_rect.left() - 8.0 - left).max(0.0);
     let secondary = if palette.dark {
         egui::Color32::from_rgb(0xaf, 0xaf, 0xb6)
     } else {
@@ -1934,12 +2132,80 @@ fn recent_item_row(
             Rect::from_min_size(pos2(left, rect.top() + 37.0), vec2(width, galley.size().y));
         clip.galley(crate::bidi::galley_pos(sub_box, &galley), galley, secondary);
     }
+    let show_remove =
+        response.hovered() || remove.hovered() || remove.has_focus() || state.selected;
+    if show_remove {
+        let lit = remove.hovered() || remove.has_focus();
+        ui.painter().circle_filled(
+            remove_rect.center(),
+            12.0,
+            if palette.dark {
+                egui::Color32::from_white_alpha(if lit { 36 } else { 18 })
+            } else {
+                egui::Color32::from_black_alpha(if lit { 28 } else { 12 })
+            },
+        );
+        theme::paint_icon(
+            ui,
+            Icon::X,
+            Rect::from_center_size(remove_rect.center(), Vec2::splat(14.0)),
+            12.0,
+            if lit { palette.text } else { palette.secondary },
+        );
+    }
+    theme::focus_ring(ui, &remove);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, entry.title.as_str())
     });
     theme::focus_ring(ui, &response);
-    if response.clicked() || state.activate {
+    if remove.clicked() {
+        app.actions.push(Action::RemoveRecentSearch {
+            kind: entry.kind,
+            id: entry.id.clone(),
+        });
+    } else if response.clicked() || state.activate {
         take_recent(app, entry);
+    }
+}
+
+/// Footer row at the bottom of the search dropdown to view all results for the typed query.
+fn view_all_row(app: &mut App, ui: &mut egui::Ui, state: RowState) {
+    let palette = app.palette;
+    let query = app.search.query.trim().to_string();
+    let label = gettext(app.locale, "View all results");
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), FOOTER_ROW), Sense::click());
+    if state.scroll_to {
+        response.scroll_to_me(None);
+    }
+    if ui.is_rect_visible(rect) {
+        ui.painter().hline(
+            rect.x_range(),
+            rect.top(),
+            egui::Stroke::new(
+                1.0,
+                if palette.dark {
+                    egui::Color32::from_white_alpha(20)
+                } else {
+                    palette.outline
+                },
+            ),
+        );
+        dropdown_hover(ui, &palette, rect, &response, state, false);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label.as_ref(),
+            theme::semibold(14.0),
+            palette.text,
+        );
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref()));
+    theme::focus_ring(ui, &response);
+    if (response.clicked() || state.activate) && !query.is_empty() {
+        app.search.dropdown = false;
+        app.actions.push(Action::Search(query));
     }
 }
 

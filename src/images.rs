@@ -1,10 +1,11 @@
 //! Album art: fetched once, kept on disk, and drawn from a copy scaled to
 //! the pixels each cover covers.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::load::{
     Bytes, BytesLoadResult, BytesLoader, BytesPoll, ImageLoadResult, ImageLoader, ImagePoll,
@@ -40,6 +41,104 @@ const HELD_BYTES: usize = 32 * 1024 * 1024;
 /// never let go of.
 const ON_SCREEN: Duration = Duration::from_secs(2);
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum artwork bytes retained in the on-disk cache before oldest files are
+/// evicted (LRU by file modification time).
+const DISK_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Minimum interval between periodic background disk-cache sweeps.
+const DISK_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// Age threshold before a periodic sweep removes leftover `.part` temp files.
+const STALE_PART_AGE: Duration = Duration::from_secs(60);
+/// Maximum failed or retry-tracked entries kept by [`SoftenedCovers`].
+const MAX_SOFTENED_TRACKED: usize = 256;
+
+static ART_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_part_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(
+        ".{}-{}.part",
+        std::process::id(),
+        ART_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
+fn parse_part_pid_seq(path: &Path) -> Option<(u32, u64)> {
+    let stem = path.file_stem()?.to_str()?;
+    let suffix = stem.rsplit('.').next()?;
+    let (pid, seq) = suffix.split_once('-')?;
+    Some((pid.parse().ok()?, seq.parse().ok()?))
+}
+
+#[derive(Clone, Copy)]
+enum PartSweepPolicy {
+    /// Startup sweep: remove legacy `.part` files, files from another PID, or
+    /// files from this PID created before `min_seq`.
+    Startup { min_seq: u64 },
+    /// Periodic sweep: remove `.part` files older than `min_age`.
+    OlderThan(Duration),
+}
+
+fn sweep_disk_cache(dir: &Path, max_bytes: u64, policy: PartSweepPolicy) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let current_pid = std::process::id();
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in read.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if path.extension().is_some_and(|ext| ext == "part") {
+            let stale = match policy {
+                PartSweepPolicy::Startup { min_seq } => match parse_part_pid_seq(&path) {
+                    Some((pid, seq)) => pid != current_pid || seq < min_seq,
+                    None => true,
+                },
+                PartSweepPolicy::OlderThan(min_age) => {
+                    now.duration_since(modified).is_ok_and(|age| age >= min_age)
+                }
+            };
+            if stale {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        let size = meta.len();
+        total = total.saturating_add(size);
+        files.push((path, size, modified));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, size, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+struct SweepGuard(Arc<AtomicBool>);
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// How long another copy of the same artwork goes on being painted without
 /// a copy of a cover before that copy is let go: a panel being resized leaves
@@ -167,6 +266,8 @@ struct PaintedCopy {
     painted: Instant,
 }
 
+type InFlightResult = Option<Result<Arc<[u8]>, String>>;
+
 struct Inner {
     entries: Mutex<HashMap<String, Entry>>,
     /// The scaled copies of each artwork on the GPU, by artwork URL and
@@ -174,15 +275,53 @@ struct Inner {
     /// to reload its bytes, so a texture is never forgotten while it is
     /// still held.
     textures: Mutex<HashMap<String, HashMap<String, PaintedCopy>>>,
+    /// Singleflight deduplication for concurrent [`Inner::fetch`] callers on
+    /// the same URL.
+    in_flight: Mutex<HashMap<String, tokio::sync::watch::Receiver<InFlightResult>>>,
     http: Http,
     /// The backend's runtime: fetches run on it, and threads outside it
     /// block on it through the gate, which ends them when the app closes.
     runtime: RuntimeGate,
     cache_dir: PathBuf,
+    last_disk_sweep: Mutex<Option<Instant>>,
+    disk_sweeping: Arc<AtomicBool>,
     /// Every artwork URL painting asked for, for tests (the network is
     /// closed to them, so nothing else tells what a frame went to fetch).
     #[cfg(test)]
     asked: Mutex<std::collections::HashSet<String>>,
+}
+
+struct InFlightGuard {
+    inner: Arc<Inner>,
+    url: String,
+    tx: Option<tokio::sync::watch::Sender<InFlightResult>>,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, result: Result<Arc<[u8]>, String>) -> Result<Arc<[u8]>, String> {
+        self.inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.url);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result.clone()));
+        }
+        result
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.url);
+            drop(tx);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -193,17 +332,21 @@ pub struct ArtLoader {
 impl ArtLoader {
     pub fn new(http: impl Into<Http>, runtime: impl Into<RuntimeGate>, cache_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&cache_dir);
-        Self {
-            inner: Arc::new(Inner {
-                entries: Mutex::new(HashMap::new()),
-                textures: Mutex::new(HashMap::new()),
-                http: http.into(),
-                runtime: runtime.into(),
-                cache_dir,
-                #[cfg(test)]
-                asked: Mutex::default(),
-            }),
-        }
+        let min_seq = ART_TEMP_SEQ.load(Ordering::Relaxed);
+        let inner = Arc::new(Inner {
+            entries: Mutex::new(HashMap::new()),
+            textures: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            http: http.into(),
+            runtime: runtime.into(),
+            cache_dir,
+            last_disk_sweep: Mutex::new(Some(Instant::now())),
+            disk_sweeping: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            asked: Mutex::default(),
+        });
+        inner.spawn_disk_sweep(PartSweepPolicy::Startup { min_seq });
+        Self { inner }
     }
 
     /// Whether painting asked for `url`'s artwork.
@@ -546,21 +689,104 @@ impl Inner {
         self.cache_dir.join(name)
     }
 
-    async fn fetch(self: &Arc<Self>, url: &str) -> Result<Arc<[u8]>, String> {
-        if let Some(Entry::Ready {
-            bytes: Some(bytes), ..
-        }) = self
-            .entries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(url)
+    fn spawn_disk_sweep(&self, policy: PartSweepPolicy) {
+        if self
+            .disk_sweeping
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            return Ok(Arc::clone(bytes));
+            return;
         }
+        let dir = self.cache_dir.clone();
+        let flag = Arc::clone(&self.disk_sweeping);
+        self.runtime.handle().spawn_blocking(move || {
+            let _guard = SweepGuard(flag);
+            sweep_disk_cache(&dir, DISK_CACHE_MAX_BYTES, policy);
+        });
+    }
+
+    fn maybe_sweep_disk_cache(&self) {
+        let should_sweep = {
+            let mut last = self
+                .last_disk_sweep
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let due = last.is_none_or(|at| at.elapsed() >= DISK_SWEEP_INTERVAL);
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        };
+        if should_sweep {
+            self.spawn_disk_sweep(PartSweepPolicy::OlderThan(STALE_PART_AGE));
+        }
+    }
+
+    async fn fetch(self: &Arc<Self>, url: &str) -> Result<Arc<[u8]>, String> {
+        enum Role {
+            Leader(InFlightGuard),
+            Follower(tokio::sync::watch::Receiver<InFlightResult>),
+        }
+        loop {
+            if let Some(Entry::Ready {
+                bytes: Some(bytes), ..
+            }) = self
+                .entries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(url)
+            {
+                return Ok(Arc::clone(bytes));
+            }
+            let role = {
+                let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(rx) = in_flight.get(url) {
+                    Role::Follower(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    in_flight.insert(url.to_string(), rx);
+                    Role::Leader(InFlightGuard {
+                        inner: Arc::clone(self),
+                        url: url.to_string(),
+                        tx: Some(tx),
+                    })
+                }
+            };
+            match role {
+                Role::Leader(guard) => {
+                    let result = self.fetch_uncached(url).await;
+                    return guard.finish(result);
+                }
+                Role::Follower(mut rx) => {
+                    if let Some(result) = rx.borrow().clone() {
+                        return result;
+                    }
+                    while rx.changed().await.is_ok() {
+                        if let Some(result) = rx.borrow().clone() {
+                            return result;
+                        }
+                    }
+                    if let Some(result) = rx.borrow().clone() {
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn fetch_uncached(self: &Arc<Self>, url: &str) -> Result<Arc<[u8]>, String> {
         let path = self.cache_path(url);
         let cached = tokio::task::spawn_blocking({
             let path = path.clone();
-            move || std::fs::read(path).ok()
+            move || {
+                let bytes = std::fs::read(&path).ok()?;
+                if !bytes.is_empty()
+                    && let Ok(file) = std::fs::File::options().append(true).open(&path)
+                {
+                    let _ = file.set_modified(SystemTime::now());
+                }
+                Some(bytes)
+            }
         })
         .await
         .ok()
@@ -586,10 +812,15 @@ impl Inner {
                 let bytes: Arc<[u8]> = Arc::from(bytes.as_ref());
                 let write_path = path.clone();
                 let payload = Arc::clone(&bytes);
+                let inner_for_sweep = Arc::clone(self);
                 self.runtime.handle().spawn_blocking(move || {
-                    let temporary = write_path.with_extension("part");
-                    if std::fs::write(&temporary, &payload).is_ok() {
-                        let _ = std::fs::rename(&temporary, &write_path);
+                    let temporary = unique_part_path(&write_path);
+                    let wrote = std::fs::write(&temporary, &payload)
+                        .and_then(|()| std::fs::rename(&temporary, &write_path));
+                    if wrote.is_err() {
+                        let _ = std::fs::remove_file(&temporary);
+                    } else {
+                        inner_for_sweep.maybe_sweep_disk_cache();
                     }
                 });
                 bytes
@@ -890,6 +1121,7 @@ pub struct SoftenedCovers {
     textures: HashMap<String, SoftenedCover>,
     pending: HashSet<String>,
     failed: HashSet<String>,
+    failed_order: VecDeque<String>,
     /// Artwork that could not be read, and when to ask for it again.
     retry_at: HashMap<String, Instant>,
     ready_tx: std::sync::mpsc::Sender<SoftenedResult>,
@@ -903,6 +1135,7 @@ impl Default for SoftenedCovers {
             textures: HashMap::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
+            failed_order: VecDeque::new(),
             retry_at: HashMap::new(),
             ready_tx,
             ready_rx,
@@ -911,6 +1144,36 @@ impl Default for SoftenedCovers {
 }
 
 impl SoftenedCovers {
+    fn record_failed(&mut self, uri: String) {
+        if !self.failed.insert(uri.clone()) {
+            return;
+        }
+        self.failed_order.push_back(uri);
+        while self.failed.len() > MAX_SOFTENED_TRACKED {
+            let Some(oldest) = self.failed_order.pop_front() else {
+                break;
+            };
+            self.failed.remove(&oldest);
+        }
+    }
+
+    fn record_retry(&mut self, uri: String, now: Instant) {
+        self.retry_at.retain(|_, at| now < *at);
+        if !self.retry_at.contains_key(&uri) {
+            while self.retry_at.len() >= MAX_SOFTENED_TRACKED {
+                let Some(earliest) = self
+                    .retry_at
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                self.retry_at.remove(&earliest);
+            }
+        }
+        self.retry_at.insert(uri, now + BACKDROP_RETRY);
+    }
     /// How many blurred covers are held as textures.
     pub fn held(&self) -> usize {
         self.textures.len()
@@ -947,7 +1210,9 @@ impl SoftenedCovers {
             .collect();
         for key in &keys {
             self.pending.remove(key);
-            self.failed.remove(key);
+            if self.failed.remove(key) {
+                self.failed_order.retain(|item| item != key);
+            }
             self.retry_at.remove(key);
             let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
             let texture = ctx.load_texture("softened-cover", image, egui::TextureOptions::LINEAR);
@@ -988,8 +1253,7 @@ impl SoftenedCovers {
             let image = match result {
                 Ok(image) => image,
                 Err(_) => {
-                    self.retry_at
-                        .insert(ready_uri, Instant::now() + BACKDROP_RETRY);
+                    self.record_retry(ready_uri, Instant::now());
                     ctx.request_repaint_after(BACKDROP_RETRY);
                     continue;
                 }
@@ -1014,7 +1278,7 @@ impl SoftenedCovers {
                     },
                 );
             } else {
-                self.failed.insert(ready_uri);
+                self.record_failed(ready_uri);
             }
         }
     }
@@ -1090,7 +1354,7 @@ impl SoftenedCovers {
             .unwrap_or(uri)
             .to_string();
         if !is_http(&source) {
-            self.failed.insert(uri.to_string());
+            self.record_failed(uri.to_string());
             return None;
         }
         // Read from the disk cache, or the network, rather than from egui's
@@ -1532,7 +1796,6 @@ mod tests {
                 .await
                 .expect("display does not depend on caching");
             server.await.unwrap();
-            wait_for_artwork_file(&path.with_extension("part"), b"complete artwork").await;
             (bytes, path)
         });
         drop(loader);
@@ -1541,6 +1804,13 @@ mod tests {
         assert!(
             path.is_dir(),
             "the failed replacement preserves the old path"
+        );
+        assert!(
+            !std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "part")),
+            "failed cache writes must clean up their temporary .part files"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2847,5 +3117,138 @@ mod tests {
         loader.forget_all();
         assert!(loader.inner.entries.lock().expect("lock").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_cache_sweep_evicts_oldest_files_above_cap_and_cleans_stale_parts() {
+        let dir = std::env::temp_dir().join(format!(
+            "tidalfast-art-disk-sweep-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old_file = dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let new_file = dir.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let stale_part = dir.join("cccccccccccccccccccccccccccccccccccccccc.part");
+        std::fs::write(&old_file, vec![1u8; 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(&new_file, vec![2u8; 100]).unwrap();
+        std::fs::write(&stale_part, b"partial").unwrap();
+
+        let min_seq = ART_TEMP_SEQ.load(Ordering::Relaxed);
+        sweep_disk_cache(&dir, 150, PartSweepPolicy::Startup { min_seq });
+
+        assert!(
+            !stale_part.exists(),
+            "startup sweep removes legacy .part files"
+        );
+        assert!(
+            !old_file.exists(),
+            "oldest cached file is evicted above cap"
+        );
+        assert!(new_file.exists(), "newest cached file stays within cap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_fetches_for_same_url_are_deduplicated_via_singleflight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tidalfast-art-singleflight-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = artwork_test_runtime();
+        let loader = artwork_test_loader(&runtime, dir.clone());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/singleflight", listener.local_addr().unwrap());
+            let hits_server = Arc::clone(&hits);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    hits_server.fetch_add(1, Ordering::SeqCst);
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let Ok(byte) = socket.read_u8().await else {
+                            return;
+                        };
+                        req.push(byte);
+                    }
+                    // Brief pause so concurrent callers overlap in flight.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let body = b"singleflight-artwork";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                }
+            });
+
+            let (r1, r2, r3, r4) = tokio::join!(
+                loader.fetch(&url),
+                loader.fetch(&url),
+                loader.fetch(&url),
+                loader.fetch(&url),
+            );
+            for res in [r1, r2, r3, r4] {
+                assert_eq!(&*res.unwrap(), b"singleflight-artwork");
+            }
+            server.abort();
+        });
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "concurrent fetches for the same URL must issue only 1 HTTP request"
+        );
+        drop(loader);
+        runtime.shutdown_timeout(Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn softened_covers_caps_failed_and_prunes_expired_retries() {
+        let mut covers = SoftenedCovers::default();
+        let base = Instant::now();
+
+        for i in 0..(MAX_SOFTENED_TRACKED + 20) {
+            covers.record_failed(format!("broken-{i}"));
+        }
+        assert_eq!(covers.failed.len(), MAX_SOFTENED_TRACKED);
+        assert!(!covers.failed.contains("broken-0"));
+        assert!(
+            covers
+                .failed
+                .contains(&format!("broken-{}", MAX_SOFTENED_TRACKED + 19))
+        );
+
+        for i in 0..(MAX_SOFTENED_TRACKED + 10) {
+            covers.record_retry(format!("retry-{i}"), base + Duration::from_millis(i as u64));
+        }
+        assert_eq!(covers.retry_at.len(), MAX_SOFTENED_TRACKED);
+        assert!(!covers.retry_at.contains_key("retry-0"));
+
+        // Expired retry timestamps are pruned on the next insert.
+        let later = base + BACKDROP_RETRY + Duration::from_secs(5);
+        covers.record_retry("fresh-retry".into(), later);
+        assert_eq!(covers.retry_at.len(), 1);
+        assert!(covers.retry_at.contains_key("fresh-retry"));
     }
 }

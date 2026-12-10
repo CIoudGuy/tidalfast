@@ -66,6 +66,42 @@ pub fn inset_shape(
     inset_cpu_shape(rect, corners, layer, opacity)
 }
 
+/// Paint all outer `box-shadow` layers (in CSS back-to-front order) around
+/// `rect` with `corners` at `opacity`.
+pub fn paint_outer_shadows(
+    painter: &egui::Painter,
+    rect: Rect,
+    corners: CornerRadius,
+    layers: &[BoxShadowLayer],
+    opacity: f32,
+) {
+    for layer in layers.iter().rev() {
+        if !layer.inset
+            && let Some(shape) = outer_shape(rect, corners, layer, opacity)
+        {
+            painter.add(shape);
+        }
+    }
+}
+
+/// Paint all inset `box-shadow` layers (in CSS back-to-front order) inside
+/// `rect` with `corners` at `opacity`.
+pub fn paint_inset_shadows(
+    painter: &egui::Painter,
+    rect: Rect,
+    corners: CornerRadius,
+    layers: &[BoxShadowLayer],
+    opacity: f32,
+) {
+    for layer in layers.iter().rev() {
+        if layer.inset
+            && let Some(shape) = inset_shape(rect, corners, layer, opacity)
+        {
+            painter.add(shape);
+        }
+    }
+}
+
 /// Paint an outer `box-shadow` layer around `rect` with `corners` at `opacity`.
 /// Uses the single-quad analytical GPU shader when GL3/GLES3 is available and
 /// falls back to a smooth continuous per-vertex-alpha `Mesh` otherwise.
@@ -916,7 +952,8 @@ fn outer_cpu_shape(
     // the shadow reach so outer shadows never bleed inside transparent boxes.
     let base_reach = (layer.blur * 1.5).max(1.0) + layer.spread.max(0.0);
     const RINGS: usize = 16;
-    const ARC_SEGS: usize = 6;
+    let max_r = f32::from(corners.nw.max(corners.ne).max(corners.se).max(corners.sw)) + base_reach;
+    let arc_segs = ((max_r * 0.75).ceil() as usize).clamp(12, 32);
     let ring_outline = |r: Rect, cr: CornerRadius| -> Vec<Pos2> {
         let hx = r.width() * 0.5;
         let hy = r.height() * 0.5;
@@ -930,7 +967,7 @@ fn outer_cpu_shape(
             hx,
             hy,
         );
-        let mut pts = Vec::with_capacity((ARC_SEGS + 1) * 4);
+        let mut pts = Vec::with_capacity((arc_segs + 1) * 4);
         let corners_spec = [
             (
                 pos2(r.min.x + rad[0], r.min.y + rad[0]),
@@ -959,12 +996,12 @@ fn outer_cpu_shape(
         ];
         for (center, rad, a0, a1) in corners_spec {
             if rad <= 0.01 {
-                for _ in 0..=ARC_SEGS {
+                for _ in 0..=arc_segs {
                     pts.push(center);
                 }
             } else {
-                for s in 0..=ARC_SEGS {
-                    let a = a0 + (a1 - a0) * (s as f32 / ARC_SEGS as f32);
+                for s in 0..=arc_segs {
+                    let a = a0 + (a1 - a0) * (s as f32 / arc_segs as f32);
                     pts.push(pos2(center.x + rad * a.cos(), center.y + rad * a.sin()));
                 }
             }

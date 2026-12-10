@@ -80,6 +80,11 @@ pub(crate) struct Seen {
     /// Whether plugins were last told the Plugins tab is open
     /// ([`crate::luna::Luna::set_settings_open`]).
     pub settings_open: Option<bool>,
+    /// Last [`LunaSnapshot::version`] inspected for newly loaded plugins.
+    pub snapshot_version: u64,
+    /// Running plugins already delivered the current playback, track, and
+    /// route state: plugin name -> `loaded_seq`.
+    pub hydrated_plugins: std::collections::HashMap<String, u64>,
 }
 
 /// The plugins' running state, held by the app.

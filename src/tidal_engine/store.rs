@@ -17,7 +17,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -156,10 +156,28 @@ fn key(parts: &[&str]) -> String {
         .collect()
 }
 
-/// Writes `bytes` to `path` through a temporary file, so a reader never
-/// sees half of it.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a unique sibling staging path `<path>.<pid>-<seq>.part` so
+/// concurrent atomic writes to the same target never collide. Its extension is
+/// always [`PART`] so [`Shelf::sweep`] cleans up leftovers after a crash.
+pub(super) fn unique_part_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(
+        ".{}-{}.{PART}",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
+/// Writes `bytes` to `path` through a unique temporary file, so a reader never
+/// sees half of it and concurrent writers never clobber each other's temp file.
 pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension(PART);
+    let temporary = unique_part_path(path);
     fs::write(&temporary, bytes)
         .and_then(|()| fs::rename(&temporary, path))
         .inspect_err(|_| {
@@ -222,19 +240,31 @@ impl Shelf {
         write_atomically(&self.meta(key), &meta)
     }
 
-    /// Removes what an interrupted write or download left behind: such a
-    /// file was never kept and is not worth the disk.
+    /// Removes what an interrupted write or download left behind: temp `.part`
+    /// and `.spill` files, plus orphan `.bin` files whose `.json` metadata is
+    /// missing, corrupt, or disagrees on size.
     fn sweep(&self) {
         let Ok(read) = fs::read_dir(&self.dir) else {
             return;
         };
         for item in read.filter_map(Result::ok) {
-            if item
-                .path()
-                .extension()
-                .is_some_and(|ext| ext == PART || ext == SPILL)
-            {
-                let _ = fs::remove_file(item.path());
+            let path = item.path();
+            let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+                continue;
+            };
+            if ext == PART || ext == SPILL {
+                let _ = fs::remove_file(&path);
+            } else if ext == AUDIO {
+                let Some(key) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                let valid = self.entry(key).is_some_and(|entry| {
+                    fs::metadata(&path).is_ok_and(|audio| audio.len() == entry.size)
+                });
+                if !valid {
+                    let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(self.meta(key));
+                }
             }
         }
     }
@@ -286,6 +316,7 @@ impl ContentCache {
     pub fn new(dir: PathBuf, limit: Option<u64>) -> Self {
         let cache = Self::unswept(dir, limit);
         cache.shelf.sweep();
+        cache.evict(None);
         cache
     }
 
@@ -504,6 +535,10 @@ impl OfflineJob {
 #[derive(Debug)]
 pub struct OfflineStore {
     shelf: Shelf,
+    /// Serialises metadata read-modify-write and removals across concurrent
+    /// offline jobs and releases (lock order when combined with `Stop::commit`:
+    /// always `Stop::commit` first, then `meta_lock`).
+    meta_lock: Arc<Mutex<()>>,
     /// Tests pause a download at a named step ("commit": the song is whole
     /// and about to be kept; "kept": it is on the shelf), to cancel there.
     #[cfg(test)]
@@ -531,11 +566,36 @@ impl OfflineStore {
     pub fn open(dir: PathBuf) -> Self {
         let store = Self {
             shelf: Shelf { dir },
+            meta_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             hook: None,
         };
         store.shelf.sweep();
         store
+    }
+
+    /// Every kept track (oldest first) together with the URIs of any lossy
+    /// copies, read in a single pass over the store directory.
+    pub fn list_with_lossy(&self) -> (Vec<OfflineTrack>, Vec<String>) {
+        let mut entries = self.shelf.entries();
+        entries.sort_by_key(|(_, _, _, kept)| *kept);
+        let mut tracks = Vec::with_capacity(entries.len());
+        let mut lossy = Vec::new();
+        for (_, entry, size, _) in entries {
+            if entry.lossy() {
+                lossy.push(entry.uri.clone());
+            }
+            tracks.push(OfflineTrack {
+                uri: entry.uri.clone(),
+                track: entry.track.clone().unwrap_or_else(|| LocalTrack {
+                    uri: entry.uri.clone(),
+                    ..LocalTrack::default()
+                }),
+                format: entry.format(AudioOrigin::Offline),
+                size,
+            });
+        }
+        (tracks, lossy)
     }
 
     /// The kept tracks that are lossy copies.
@@ -599,6 +659,10 @@ impl OfflineStore {
     }
 
     pub fn remove(&self, uri: &str) -> io::Result<()> {
+        let _meta = self
+            .meta_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.shelf.remove(&Self::key(uri));
         Ok(())
     }
@@ -607,6 +671,10 @@ impl OfflineStore {
     /// it. The track is removed when nothing else keeps it, neither another
     /// context nor a download of its own. Returns whether it was removed.
     pub fn release(&self, uri: &str, context: &str) -> io::Result<bool> {
+        let _meta = self
+            .meta_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let key = Self::key(uri);
         let Some(mut entry) = self.shelf.entry(&key) else {
             return Ok(false);
@@ -628,6 +696,10 @@ impl OfflineStore {
 
     /// Removes every kept track.
     pub fn remove_all(&self) -> io::Result<()> {
+        let _meta = self
+            .meta_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for (key, _, _, _) in self.shelf.entries() {
             self.shelf.remove(&key);
         }
@@ -730,32 +802,38 @@ impl OfflineStore {
         // A copy from before the quality was held to its tier is replaced,
         // keeping what it was kept for.
         let mut replaced: Option<Entry> = None;
-        if self.shelf.has(&key)
-            && let Some(mut entry) = self.shelf.entry(&key)
         {
-            if quality >= Quality::Lossless && entry.lossy() {
-                replaced = Some(entry);
-            } else {
-                // Kept already; note the context it is now kept for too, or
-                // that it is now kept on its own.
-                let changed = match context {
-                    Some((context, index)) => {
-                        let new = !entry.contexts.iter().any(|(uri, _)| uri == context);
-                        if new {
-                            // An entry kept alone before contexts were noted
-                            // stays kept alone.
-                            entry.single = entry.kept_alone();
-                            entry.contexts.push((context.to_string(), index));
+            let _meta = self
+                .meta_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.shelf.has(&key)
+                && let Some(mut entry) = self.shelf.entry(&key)
+            {
+                if quality >= Quality::Lossless && entry.lossy() {
+                    replaced = Some(entry);
+                } else {
+                    // Kept already; note the context it is now kept for too, or
+                    // that it is now kept on its own.
+                    let changed = match context {
+                        Some((context, index)) => {
+                            let new = !entry.contexts.iter().any(|(uri, _)| uri == context);
+                            if new {
+                                // An entry kept alone before contexts were noted
+                                // stays kept alone.
+                                entry.single = entry.kept_alone();
+                                entry.contexts.push((context.to_string(), index));
+                            }
+                            new
                         }
-                        new
+                        None => !std::mem::replace(&mut entry.single, true),
+                    };
+                    if changed {
+                        let meta = serde_json::to_vec(&entry)?;
+                        write_atomically(&self.shelf.meta(&key), &meta).map_err(storage_error)?;
                     }
-                    None => !std::mem::replace(&mut entry.single, true),
-                };
-                if changed {
-                    let meta = serde_json::to_vec(&entry)?;
-                    write_atomically(&self.shelf.meta(&key), &meta).map_err(storage_error)?;
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
         let id = crate::util::uri_id(uri).ok_or_else(|| anyhow::anyhow!("not a track: {uri}"))?;
@@ -794,6 +872,7 @@ impl OfflineStore {
         let finished = Arc::clone(&done);
         let shelf = self.shelf.clone();
         let shelf_key = key.clone();
+        let meta_lock = Arc::clone(&self.meta_lock);
         let refresh = refresher(Arc::clone(catalog), id.to_string(), quality, None);
         let committing = Arc::clone(stop);
         #[cfg(test)]
@@ -806,8 +885,9 @@ impl OfflineStore {
                     (hook.0)("commit");
                 }
                 entry.ends = ends.to_vec();
-                // Under the cancel's lock: a cancel that came first keeps
-                // the song off the shelf, one that comes later waits for it.
+                // Under the cancel's lock (then meta_lock): a cancel that came
+                // first keeps the song off the shelf, one that comes later
+                // waits for it.
                 let commit = committing
                     .commit
                     .lock()
@@ -815,6 +895,19 @@ impl OfflineStore {
                 let result = if committing.is_set() {
                     Err(io::Error::other("cancelled"))
                 } else {
+                    let _meta = meta_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Merge any contexts or standalone flag recorded by a
+                    // concurrent download that finished while this one ran.
+                    if let Some(existing) = shelf.entry(&shelf_key) {
+                        if existing.kept_alone() {
+                            entry.single = true;
+                        }
+                        for (ctx_uri, idx) in existing.contexts {
+                            if !entry.contexts.iter().any(|(uri, _)| uri == &ctx_uri) {
+                                entry.contexts.push((ctx_uri, idx));
+                            }
+                        }
+                    }
                     shelf.put(&shelf_key, entry, stream)
                 };
                 drop(commit);
@@ -853,7 +946,13 @@ impl OfflineStore {
             thread::sleep(Duration::from_millis(5));
         };
         if let Err(error) = written {
-            self.shelf.remove_unless_whole(&key, replaced.is_some());
+            {
+                let _meta = self
+                    .meta_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.shelf.remove_unless_whole(&key, replaced.is_some());
+            }
             if stop.is_set() {
                 anyhow::bail!("cancelled");
             }
@@ -867,6 +966,10 @@ impl OfflineStore {
         // lossy copy just replaced stays: it was kept before.)
         let _commit = stop.commit.lock().unwrap_or_else(PoisonError::into_inner);
         if stop.is_set() && replaced.is_none() {
+            let _meta = self
+                .meta_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             self.shelf.remove(&key);
             anyhow::bail!("cancelled");
         }
@@ -1157,6 +1260,106 @@ mod tests {
             "error should explain videos are unsupported: {err}"
         );
         assert!(store.list().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn content_cache_new_evicts_oversized_existing_entries_and_sweeps_orphan_bins() {
+        let dir = scratch("evict-orphan");
+        let cache = ContentCache::new(dir.clone(), None);
+        let pause = || thread::sleep(Duration::from_millis(25));
+        cache.put(
+            Quality::Lossless,
+            entry("tidal:track:old"),
+            &finished(&[1; 120]),
+        );
+        pause();
+        cache.put(
+            Quality::Lossless,
+            entry("tidal:track:new"),
+            &finished(&[2; 120]),
+        );
+        // Leave an orphan .bin without a .json, and a corrupt .json paired with a .bin.
+        let orphan_bin = dir.join("orphan-no-meta.bin");
+        fs::write(&orphan_bin, [9; 64]).unwrap();
+        let corrupt_bin = dir.join("corrupt-meta.bin");
+        let corrupt_json = dir.join("corrupt-meta.json");
+        fs::write(&corrupt_bin, [8; 64]).unwrap();
+        fs::write(&corrupt_json, b"not valid json").unwrap();
+
+        // Reopen with a tighter 150-byte cap: startup must sweep orphans AND
+        // evict the oldest track immediately.
+        let reopened = ContentCache::new(dir.clone(), Some(150));
+        assert!(!orphan_bin.exists(), "orphan .bin must be swept");
+        assert!(!corrupt_bin.exists(), "corrupt .bin must be swept");
+        assert!(!corrupt_json.exists(), "corrupt .json must be swept");
+        assert!(!reopened.contains("tidal:track:old", Quality::Lossless));
+        assert!(reopened.contains("tidal:track:new", Quality::Lossless));
+        assert_eq!(reopened.size(), 120);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn list_with_lossy_matches_list_and_lossy_in_single_pass_and_concurrent_releases_are_safe() {
+        let dir = scratch("single-pass-rmw");
+        let store = Arc::new(OfflineStore::open(dir.clone()));
+
+        let mut aac = entry("tidal:track:lossy");
+        aac.quality = Some(Quality::High);
+        aac.codec = "mp4a.40.2".into();
+        store
+            .shelf
+            .put(
+                &OfflineStore::key("tidal:track:lossy"),
+                aac,
+                &finished(b"aa"),
+            )
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        let mut flac = entry("tidal:track:lossless");
+        flac.quality = Some(Quality::Lossless);
+        flac.contexts = (0..8)
+            .map(|i| (format!("tidal:playlist:p{i}"), i))
+            .collect();
+        flac.single = true;
+        store
+            .shelf
+            .put(
+                &OfflineStore::key("tidal:track:lossless"),
+                flac,
+                &finished(b"ffff"),
+            )
+            .unwrap();
+
+        let (tracks, lossy) = store.list_with_lossy();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].uri, "tidal:track:lossy");
+        assert_eq!(tracks[1].uri, "tidal:track:lossless");
+        assert_eq!(lossy, vec!["tidal:track:lossy"]);
+        assert_eq!(tracks, store.list());
+        assert_eq!(lossy, store.lossy());
+
+        // Release 8 different contexts concurrently across threads; mutex +
+        // unique temp filenames must preserve consistency without errors.
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let s = Arc::clone(&store);
+                thread::spawn(move || {
+                    s.release("tidal:track:lossless", &format!("tidal:playlist:p{i}"))
+                        .unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(!h.join().unwrap(), "single=true keeps track on disk");
+        }
+        let final_entry = store
+            .shelf
+            .entry(&OfflineStore::key("tidal:track:lossless"))
+            .unwrap();
+        assert!(final_entry.contexts.is_empty());
+        assert!(final_entry.single);
         let _ = fs::remove_dir_all(dir);
     }
 }

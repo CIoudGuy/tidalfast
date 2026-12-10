@@ -289,11 +289,21 @@ fn shortcut_tile(app: &App, item: &ShelfItem, tile_art: u32, user_id: &str) -> O
     })
 }
 
+fn quick_access_columns(width: f32) -> usize {
+    if width >= 720.0 {
+        3
+    } else if width >= 440.0 {
+        2
+    } else {
+        1
+    }
+}
+
 fn quick_access(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let tiles = quick_access_tiles(app);
     let available = ui.available_width();
-    let columns = 3;
+    let columns = quick_access_columns(available);
     let gap = 8.0;
     let tile_width = (available - gap * (columns as f32 - 1.0)) / columns as f32;
     let rows = tiles.len().div_ceil(columns);
@@ -360,19 +370,16 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                     let themed_style = themed
                         .as_deref()
                         .and_then(super::plugin_dom::grid_card_style);
+                    let tile_corners = themed
+                        .as_deref()
+                        .and_then(super::plugin_dom::corners)
+                        .unwrap_or(CornerRadius::same(6));
                     if let Some(style) = themed_style {
-                        // Corners the theme left alone stay TIDAL's 6.
-                        let radius = if style.radius > 0.0 {
-                            style.radius
-                        } else {
-                            6.0
-                        };
-                        let radius = CornerRadius::same(radius.clamp(0.0, 255.0).round() as u8);
                         if let Some(fill) = style.fill {
                             if let Some(key) = &themed {
                                 super::plugin_dom::claim_fill_of(key);
                             }
-                            ui.painter().rect_filled(rect, radius, fill);
+                            ui.painter().rect_filled(rect, tile_corners, fill);
                         }
                     } else if !themed
                         .as_deref()
@@ -381,14 +388,14 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                         if let Some(key) = &themed {
                             super::plugin_dom::claim_fill_of(key);
                         }
-                        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+                        ui.painter().rect_filled(rect, tile_corners, fill);
                     }
                     if let Some(key) = &themed {
                         super::plugin_dom::paint_host_layers_rounded(
                             ui,
                             key,
                             rect,
-                            Some(CornerRadius::same(6)),
+                            Some(tile_corners),
                         );
                     }
                     // A picture a plugin put in the tile's `img` is the
@@ -506,25 +513,16 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                     {
                         let context_here = app.playing_context_is(uri.as_str());
                         let playing_here = context_here && app.believed_playing();
-                        let button = play_rect;
-                        let mut child =
-                            ui.new_child(egui::UiBuilder::new().max_rect(button).layout(
-                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                            ));
-                        child.multiply_opacity(overlay);
-                        played = theme::circle_button(
-                            &mut child,
+                        played = widgets::themed_play_circle_button(
+                            ui,
                             &response,
-                            if playing_here {
-                                Icon::PauseFilled
-                            } else {
-                                Icon::PlayFilled
-                            },
+                            play_rect,
                             32.0,
-                            egui::Color32::WHITE,
-                            egui::Color32::from_gray(0xdd),
-                            egui::Color32::BLACK,
-                            &gettext(app.locale, if playing_here { "Pause" } else { "Play" }),
+                            tile_index.map(crate::luna::dom_anchors::keys::tile_play),
+                            playing_here,
+                            overlay,
+                            app.locale,
+                            None,
                         );
                         if played {
                             if context_here {
@@ -594,11 +592,29 @@ fn tidal_shelves(app: &mut App, ui: &mut egui::Ui) {
         if shelf.layout == ShelfLayout::Shortcuts {
             continue;
         }
-        if shelf.items.is_empty() {
+        if shelf.items.is_empty() && shelf.promos.is_empty() {
             // A shelf whose cards are still on their way holds its place.
             if shelf.pending {
                 skeleton::loading(ui, &id);
                 skeleton::shelf(ui, &palette, Some(&shelf.title), false);
+            }
+            continue;
+        }
+        if !shelf.promos.is_empty() {
+            let more = ui
+                .scope(|ui| {
+                    skeleton::fade_in(ui, &id);
+                    super::home_feeds::featured(
+                        app,
+                        ui,
+                        &id,
+                        shelf,
+                        super::home_feeds::FeaturedRow::Feed,
+                    )
+                })
+                .inner;
+            if more && let Some(path) = &shelf.more {
+                super::explore::open(app, path, &shelf.title);
             }
             continue;
         }
@@ -626,8 +642,9 @@ fn tidal_shelves(app: &mut App, ui: &mut egui::Ui) {
                     &shelf.title,
                     shelf.more.as_ref().map(|_| view_all.as_ref()),
                     |ui| {
-                        for item in &shelf.items {
-                            shelf_card(app, ui, item);
+                        for (item_index, item) in shelf.items.iter().enumerate() {
+                            let mark = shelf.marks.get(item_index).copied().unwrap_or_default();
+                            tidal_card_marked(app, ui, item, false, mark);
                         }
                     },
                 )
@@ -637,11 +654,6 @@ fn tidal_shelves(app: &mut App, ui: &mut egui::Ui) {
             super::explore::open(app, path, &shelf.title);
         }
     }
-}
-
-/// One card of a TIDAL shelf: what it opens and what it plays.
-fn shelf_card(app: &mut App, ui: &mut egui::Ui, item: &ShelfItem) {
-    tidal_card(app, ui, item, false);
 }
 
 /// The text a [`tidal_card`] in the detailed style adds under the subtitle:
@@ -840,7 +852,20 @@ pub(super) fn tidal_card_marked<'a>(
         app.actions.push(Action::Open(page));
     }
     shelf_item_drag_source(ui, app, &card.response, item, uri, title, image);
-    let show_menu = |ui: &mut egui::Ui, app: &mut App| match item {
+    if let Some(more) = &card.more {
+        widgets::menu_popup(more)
+            .id(more_id)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| shelf_item_menu(ui, app, item));
+    }
+    egui::Popup::context_menu(&card.response)
+        .id(widgets::menu_id(ui, "home-tidal-menu", uri))
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| shelf_item_menu(ui, app, item));
+}
+
+pub(super) fn shelf_item_menu(ui: &mut egui::Ui, app: &mut App, item: &ShelfItem) {
+    match item {
         ShelfItem::Album(album) => widgets::album_menu(ui, app, album),
         ShelfItem::Playlist(playlist) => widgets::playlist_menu(ui, app, playlist),
         ShelfItem::Track(track) => {
@@ -851,20 +876,10 @@ pub(super) fn tidal_card_marked<'a>(
         ShelfItem::Video(video) => {
             super::videos::menu(ui, app, video, std::slice::from_ref(video));
         }
-    };
-    if let Some(more) = &card.more {
-        widgets::menu_popup(more)
-            .id(more_id)
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| show_menu(ui, app));
     }
-    egui::Popup::context_menu(&card.response)
-        .id(widgets::menu_id(ui, "home-tidal-menu", uri))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| show_menu(ui, app));
 }
 
-fn shelf_item_drag_source(
+pub(super) fn shelf_item_drag_source(
     ui: &egui::Ui,
     app: &mut App,
     response: &egui::Response,
@@ -920,7 +935,7 @@ fn compact_columns(width: f32) -> usize {
         .clamp(1, COMPACT_COLUMNS)
 }
 
-fn compact_shelf(
+pub(super) fn compact_shelf(
     app: &mut App,
     ui: &mut egui::Ui,
     id: &str,

@@ -70,6 +70,13 @@ pub struct Limiter {
     gain: f64,
     attack: f64,
     release: f64,
+    /// Look-ahead window length in frames.
+    lookahead: usize,
+    /// Monotonic frame counter for sliding peak-hold expiry.
+    step: u64,
+    /// Monotonic deque of `(frame_index, target_gain)` holding the minimum
+    /// required gain across the entire look-ahead window in O(1) amortized time.
+    window: std::collections::VecDeque<(u64, f64)>,
     /// Delayed frames, oldest first. Initial silence preserves block lengths.
     held: std::collections::VecDeque<[f64; 2]>,
 }
@@ -81,6 +88,9 @@ impl Limiter {
             gain: 1.0,
             attack: coefficient(ATTACK_MS, sample_rate),
             release: coefficient(RELEASE_MS, sample_rate),
+            lookahead,
+            step: 0,
+            window: std::collections::VecDeque::new(),
             held: std::collections::VecDeque::from(vec![[0.0; 2]; lookahead]),
         }
     }
@@ -107,9 +117,11 @@ impl Limiter {
         }
         let threshold_db = to_db(full_scale) + threshold_db;
         let ceiling = full_scale;
+        let window_len = self.lookahead as u64;
         for frame in frames.chunks_mut(2) {
-            // Calculate gain from the incoming frame and apply it to the
-            // delayed frame. Use the louder channel for both channels.
+            // Calculate gain from the incoming frame and hold the lowest target
+            // across the full look-ahead window before smoothing, so even a
+            // one-sample transient is attenuated before it leaves the delay line.
             let peak = frame
                 .iter()
                 .fold(0.0f64, |loudest, sample| loudest.max(sample.abs()));
@@ -119,14 +131,36 @@ impl Limiter {
             } else {
                 1.0
             };
+
+            while let Some(&(index, _)) = self.window.front() {
+                if index.saturating_add(window_len) >= self.step {
+                    break;
+                }
+                self.window.pop_front();
+            }
+            if target < 1.0 {
+                while let Some(&(_, back_target)) = self.window.back() {
+                    if back_target < target {
+                        break;
+                    }
+                    self.window.pop_back();
+                }
+                self.window.push_back((self.step, target));
+            }
+            let held_target = self
+                .window
+                .front()
+                .map_or(1.0, |&(_, min_target)| min_target);
+            self.step = self.step.saturating_add(1);
+
             // Reduce gain quickly and restore it slowly.
-            let coefficient = if target < self.gain {
+            let coefficient = if held_target < self.gain {
                 self.attack
             } else {
                 self.release
             };
-            self.gain += (target - self.gain) * coefficient;
-            if target == 1.0 && 1.0 - self.gain < 1e-4 {
+            self.gain += (held_target - self.gain) * coefficient;
+            if held_target == 1.0 && 1.0 - self.gain < 1e-4 {
                 // Smoothing only approaches unity: arrive, so the samples
                 // pass exactly again. The last step is under 0.001 dB,
                 // and comes about 0.8 s after a full-scale over.
@@ -155,6 +189,7 @@ impl Limiter {
             .flat_map(|frame| frame.map(|sample| sample * gain))
             .collect();
         self.held.extend(std::iter::repeat_n([0.0; 2], length));
+        self.window.clear();
         out
     }
 }
@@ -335,5 +370,29 @@ mod tests {
             limiter.process(&mut samples, 1.0);
             assert_eq!(samples.len(), before, "a block of {frames} frames");
         }
+    }
+
+    /// A one-sample impulse well above full scale must be held down across the
+    /// whole look-ahead window so it exits cleanly below the ceiling without
+    /// hard clipping.
+    #[test]
+    fn a_single_sample_impulse_exits_below_ceiling_without_hard_clipping() {
+        let mut limiter = Limiter::new(RATE);
+        let mut samples = tone(0.0, DELAY);
+        samples.extend([4.0, 4.0]);
+        samples.extend(tone(0.0, DELAY * 2));
+        limiter.process(&mut samples, 1.0);
+        // The impulse entered at frame `DELAY` and leaves `DELAY` frames later.
+        let impulse_out = samples[DELAY * 4];
+        assert!(
+            impulse_out < 0.95,
+            "impulse must exit cleanly below ceiling without hard-clipping: {impulse_out}"
+        );
+        assert!(
+            impulse_out > from_db(THRESHOLD_DB),
+            "impulse should remain near the limiting threshold, not be muted: {impulse_out}"
+        );
+        assert_eq!(samples[DELAY * 4], samples[DELAY * 4 + 1]);
+        assert!(peak(&samples) < 0.95);
     }
 }

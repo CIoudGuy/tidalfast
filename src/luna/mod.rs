@@ -1120,6 +1120,22 @@ pub struct LunaSnapshot {
     /// Message boxes plugins are waiting on (`confirm`, `showMessageBox`),
     /// oldest first.
     pub message_boxes: Vec<MessageBox>,
+    /// Permissions denied for each plugin during this run (cleared by
+    /// [`Luna::clear_denied`]).
+    pub denied_permissions: std::collections::BTreeMap<String, Vec<Access>>,
+    /// Monotonic load sequence for each currently running plugin, used to
+    /// detect mid-session plugin loads and deliver initial state.
+    pub loaded_seqs: std::collections::BTreeMap<String, u64>,
+}
+
+impl LunaSnapshot {
+    /// Session-denied permissions for `plugin`.
+    pub fn denied_for(&self, plugin: &str) -> &[Access] {
+        self.denied_permissions
+            .get(plugin)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
 }
 
 /// A plugin's question to the user with a few buttons: Luna's `confirm` and
@@ -1145,6 +1161,7 @@ pub struct MessageBox {
 pub(crate) enum Msg {
     Event(LunaEvent),
     Install(String),
+    Update(String),
     Uninstall(String),
     SetEnabled(String, bool),
     ResetPlugin(String),
@@ -1222,6 +1239,15 @@ pub(crate) enum Msg {
     RevokePermission {
         plugin: String,
         access: Access,
+    },
+    /// Clear session-denied permissions for `plugin` so it can ask again.
+    ClearDenied {
+        plugin: String,
+    },
+    /// Deliver current state events only to a newly loaded plugin.
+    DeliverToPlugin {
+        plugin: String,
+        events: Vec<LunaEvent>,
     },
     /// A plugin's system-wide shortcut was pressed.
     Hotkey {
@@ -1470,6 +1496,26 @@ impl Luna {
         });
     }
 
+    /// Clear session-denied permissions for `plugin` so it can ask again,
+    /// reloading the plugin if it is enabled.
+    pub fn clear_denied(&self, plugin: &str) {
+        let _ = self.tx.send(Msg::ClearDenied {
+            plugin: plugin.to_string(),
+        });
+    }
+
+    /// Deliver initial state events to a single newly loaded plugin without
+    /// re-notifying already-running plugins.
+    pub fn deliver_events_to_plugin(&self, plugin: &str, events: Vec<LunaEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(Msg::DeliverToPlugin {
+            plugin: plugin.to_string(),
+            events,
+        });
+    }
+
     pub fn snapshot(&self) -> LunaSnapshot {
         self.shared.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -1508,6 +1554,12 @@ impl Luna {
     /// are stripped) or a store entry's [`StorePlugin::url`].
     pub fn install(&self, url: &str) {
         let _ = self.tx.send(Msg::Install(url.to_string()));
+    }
+
+    /// Update an already-installed plugin from its release URL while preserving
+    /// its current enabled/disabled state.
+    pub fn update(&self, url: &str) {
+        let _ = self.tx.send(Msg::Update(url.to_string()));
     }
 
     /// Remove a plugin and everything it left: its code, its data folder
@@ -1897,27 +1949,31 @@ pub fn resolve_plugin_stream(
     }
 }
 
-// Thread-local flag set synchronously around `LunaHost::changed()` when the
-// publishing runtime holds an unanswered prompt (program, permission, or
-// message box). `AppHost::changed()` reads this flag and updates its own
-// per-host atomic so prompts wake the UI immediately without global cross-host
-// state.
+// Thread-local override set synchronously around `LunaHost::changed()` when the
+// publishing runtime updates snapshot prompt state (program, permission, or
+// message box). `None` means a non-prompt change (canvas, overlay, page) that
+// must not overwrite `AppHost::urgent_prompts` back to `false`.
 thread_local! {
-    static URGENT_CHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static URGENT_CHANGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
 pub(crate) fn is_urgent_change() -> bool {
+    URGENT_CHANGE.with(|c| c.get() == Some(true))
+}
+
+pub(crate) fn urgent_change_override() -> Option<bool> {
     URGENT_CHANGE.with(std::cell::Cell::get)
 }
 
 pub(crate) fn with_urgent_change<R>(urgent: bool, f: impl FnOnce() -> R) -> R {
-    struct Reset(bool);
+    struct Reset(Option<bool>);
     impl Drop for Reset {
         fn drop(&mut self) {
             URGENT_CHANGE.with(|c| c.set(self.0));
         }
     }
-    let prev = URGENT_CHANGE.with(|c| c.replace(urgent));
+    let prev = URGENT_CHANGE.with(|c| c.replace(Some(urgent)));
     let _reset = Reset(prev);
     f()
 }
@@ -1935,13 +1991,18 @@ mod config_and_prompt_tests {
     #[test]
     fn urgent_change_flag_is_scoped_to_callback() {
         assert!(!is_urgent_change());
+        assert_eq!(urgent_change_override(), None);
         with_urgent_change(true, || {
             assert!(is_urgent_change());
+            assert_eq!(urgent_change_override(), Some(true));
             with_urgent_change(false, || {
                 assert!(!is_urgent_change());
+                assert_eq!(urgent_change_override(), Some(false));
             });
             assert!(is_urgent_change());
+            assert_eq!(urgent_change_override(), Some(true));
         });
         assert!(!is_urgent_change());
+        assert_eq!(urgent_change_override(), None);
     }
 }

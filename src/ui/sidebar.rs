@@ -759,9 +759,10 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
     }
 
     let sort = selected_sort(app, Filter::Playlists);
-    let (entries, _) = cached_entries(app, Filter::Playlists, sort, "", false, true);
+    let (entries, pinned_rows) = cached_entries(app, Filter::Playlists, sort, "", false, true);
     let playing_context = app.playing_context_uri();
     let context_playing = app.believed_playing();
+    let custom_order = sort == LibrarySort::Local;
     egui::ScrollArea::vertical()
         .id_salt("sidebar-rail-list")
         .auto_shrink([false, false])
@@ -770,6 +771,24 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
             if app.library.playlists.is_loading() && entries.is_empty() {
                 super::skeleton::list_rows(ui, &palette, 8, 52.0, 36.0, false);
             }
+            let list_top = ui.cursor().top();
+            let pointer = ui
+                .input(|input| input.pointer.interact_pos())
+                .filter(|pos| ui.clip_rect().contains(*pos));
+            let dragging_song = dragging_item(ui.ctx());
+            let dragged_context = egui::DragAndDrop::payload::<DragContext>(ui.ctx());
+            let drop_target = dragging_song
+                .then_some(pointer)
+                .flatten()
+                .map(|pos| ((pos.y - list_top) / DEFAULT_ROW_HEIGHT).floor())
+                .filter(|row| *row >= 0.0 && *row < entries.len() as f32)
+                .map(|row| row as usize)
+                .filter(|row| accepts_drop(&entries[*row], dragged_context.as_deref()));
+            let reordering = egui::DragAndDrop::has_payload_of_type::<DragEntry>(ui.ctx());
+            let reorder_slot = reordering.then_some(pointer).flatten().map(|pos| {
+                (((pos.y - list_top) / DEFAULT_ROW_HEIGHT).round().max(0.0) as usize)
+                    .min(entries.len())
+            });
             super::widgets::virtual_rows(ui, entries.len(), DEFAULT_ROW_HEIGHT, |ui, index| {
                 let entry = &entries[index];
                 let (_, row) = ui.allocate_space(vec2(ui.available_width(), DEFAULT_ROW_HEIGHT));
@@ -785,6 +804,7 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                         entry.name.clone(),
                     )
                 });
+                let drop_hover = drop_target == Some(index);
                 if ui.is_rect_visible(rect) {
                     let hover = crate::motion::progress(
                         ui.ctx(),
@@ -792,7 +812,19 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                         response.hovered(),
                         crate::motion::tidal::HOVER,
                     );
-                    if entry.page == page {
+                    if drop_hover {
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(12),
+                            palette.accent.gamma_multiply(0.18),
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(12),
+                            egui::Stroke::new(1.5, palette.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if entry.page == page {
                         ui.painter().rect_filled(
                             rect,
                             CornerRadius::same(12),
@@ -829,8 +861,21 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                         );
                     }
                 }
-                finish_entry_interaction(app, ui, &response, entry, false, false, true);
+                finish_entry_interaction(app, ui, &response, entry, false, custom_order, true);
             });
+            if let Some(slot) = reorder_slot {
+                let y = list_top + slot as f32 * DEFAULT_ROW_HEIGHT;
+                ui.painter().hline(
+                    ui.max_rect().x_range().shrink(6.0),
+                    y,
+                    egui::Stroke::new(2.0, palette.accent),
+                );
+                if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+                    && let Some(drag) = egui::DragAndDrop::take_payload::<DragEntry>(ui.ctx())
+                {
+                    drop_playlist_row(app, &entries, pinned_rows, slot, &drag.uri);
+                }
+            }
         });
 }
 
@@ -865,10 +910,6 @@ fn collapsing(app: &mut App, ui: &mut egui::Ui, collapse: f32) -> Placed {
         top,
         bottom: 8,
     };
-    let over = over_page(ui.ctx());
-    let behind = floating
-        .filter(|_| !over)
-        .map(|_| ui.painter().add(egui::Shape::Noop));
     let shadow = floating.map(|_| ui.painter().add(egui::Shape::Noop));
     let glass_slot = glass(ui.ctx()).map(|_| ui.painter().add(egui::Shape::Noop));
     let response = egui::Panel::left("sidebar-rail")
@@ -886,7 +927,7 @@ fn collapsing(app: &mut App, ui: &mut egui::Ui, collapse: f32) -> Placed {
             floating.as_ref(),
         ))
         .show(ui, |ui| {
-            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+            ui.set_clip_rect((ui.max_rect() + margin).intersect(ui.clip_rect()));
             slid(ui, shift, &palette, floating.as_ref(), margin, |ui| {
                 if collapse >= 0.5 {
                     rail(app, ui);
@@ -905,7 +946,7 @@ fn collapsing(app: &mut App, ui: &mut egui::Ui, collapse: f32) -> Placed {
     });
     card_shadow(ui, shadow, edge, floating.as_ref(), shift);
     glass_backdrop(ui, glass_slot, edge, floating.as_ref(), shift);
-    edge_line(ui, &palette, edge, behind, floating.is_some(), shift);
+    edge_line(ui, &palette, edge, floating.is_some(), shift);
     Placed {
         slot: edge.width(),
         visible: shown(edge, shift),
@@ -1026,32 +1067,38 @@ fn slid(
     // Under drawn glass the filter's stand-ins are left out.
     let layers = |ui: &egui::Ui, rect: Rect| {
         if glass(ui.ctx()).is_some() {
-            super::plugin_dom::paint_layers_over_backdrop(ui, key, rect, None);
+            super::plugin_dom::paint_layers_over_backdrop(ui, key, rect, Some(corner));
         } else {
             super::plugin_dom::paint_host_layers(ui, key, rect);
         }
     };
+    let full = ui.max_rect() + margin;
     let Some(shift) = shift else {
-        layers(ui, ui.max_rect());
+        layers(ui, full);
         // The card's inset `box-shadow` over its fill, under what it holds
         // (the cotton candy family's white glow round its sidebar).
-        super::plugin_dom::paint_glow(ui, key, ui.max_rect() + margin, corner);
+        super::plugin_dom::paint_glow(ui, key, full, corner);
         add(ui);
         return;
     };
     let rect = ui.max_rect().translate(egui::vec2(-shift, 0.0));
+    let full_moved = full.translate(egui::vec2(-shift, 0.0));
+    let full_clip = ui
+        .clip_rect()
+        .union(full)
+        .intersect(ui.ctx().content_rect())
+        .intersect(shown(full, Some(shift)));
     let clip = ui.clip_rect().intersect(shown(ui.max_rect(), Some(shift)));
+    let mut bg = ui.new_child(egui::UiBuilder::new().max_rect(full_moved));
+    bg.set_clip_rect(full_clip);
+    // The panel's own fill stays behind; the full card (including top and
+    // bottom margin strips) moves with its contents.
+    let fill = panel_fill(ui.ctx(), palette);
+    bg.painter().rect_filled(full_moved, corner, fill);
+    layers(&bg, full_moved);
+    super::plugin_dom::paint_glow(&bg, key, full_moved, corner);
     let mut moved = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
     moved.set_clip_rect(clip);
-    // The panel's own fill stays behind; the box moves with its contents.
-    let fill = panel_fill(ui.ctx(), palette);
-    moved.painter().rect_filled(
-        rect,
-        floating.map_or(egui::CornerRadius::ZERO, |f| f.radius),
-        fill,
-    );
-    layers(&moved, rect);
-    super::plugin_dom::paint_glow(&moved, key, rect + margin, corner);
     let opacity = [
         crate::luna::dom_anchors::keys::SIDEBAR_NAV,
         crate::luna::dom_anchors::keys::SIDEBAR_CONTENT,
@@ -1110,30 +1157,12 @@ fn card_shadow(
     );
 }
 
-/// TIDAL's 1-point divider along the sidebar's right edge; round a card a
-/// theme floats, the page's colour in the gaps instead (`behind` is a
-/// shape reserved under the panel).
-fn edge_line(
-    ui: &egui::Ui,
-    palette: &theme::Palette,
-    edge: Rect,
-    behind: Option<egui::layers::ShapeIdx>,
-    card: bool,
-    shift: Option<f32>,
-) {
-    if let Some(behind) = behind {
-        ui.painter().set(
-            behind,
-            egui::Shape::rect_filled(
-                edge,
-                0.0,
-                super::plugin_dom::surface(crate::luna::dom_anchors::keys::MAIN, palette.window),
-            ),
-        );
-        return;
-    }
+/// TIDAL's 1-point divider along the sidebar's right edge. Floating sidebar
+/// cards sit over the page background/gradient without opaque gap fills and
+/// without a vertical divider.
+fn edge_line(ui: &egui::Ui, palette: &theme::Palette, edge: Rect, card: bool, shift: Option<f32>) {
     if card {
-        // A card over the page has no gaps to fill and no divider.
+        // A floating card over the page has no opaque gap fill and no divider.
         return;
     }
     let edge = shown(edge, shift);
@@ -1145,12 +1174,15 @@ fn edge_line(
     // "main-layout-sidebar-wrapper"] { border-right: 1px solid }`, the
     // box keeping its 240) narrows the navigation by its width, so TIDAL
     // draws its divider that much further left, beside the border.
-    let border = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR)
+    let sidebar_look = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR);
+    let border = sidebar_look
+        .as_ref()
         .and_then(|l| l.sides)
         .map_or(0.0, |(widths, _)| widths[1].max(0.0));
     // The navigation's own right border (the Catppuccin flavours'
-    // `[aria-label="Navigation sidebar"] { border-right: 1px solid }`) lies
-    // under the divider, which TIDAL lays over the wrapper's inside edge.
+    // `[aria-label="Navigation sidebar"] { border-right: 1px solid }`) paints
+    // natively and replaces the default 1 px divider.
+    let mut nav_border_painted = false;
     if let Some(look) = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR_NAV)
         && let Some((widths, color)) = look.sides
         && look.glow.is_none()
@@ -1166,12 +1198,28 @@ fn edge_line(
             0.0,
             color,
         );
+        nav_border_painted = true;
     }
-    ui.painter().vline(
-        edge.right() - border - 0.5,
-        edge.y_range(),
-        egui::Stroke::new(1.0, divider(palette)),
-    );
+    let themed_border_override = nav_border_painted
+        || (super::plugin_dom::on()
+            && (super::plugin_dom::has_border_layer(crate::luna::dom_anchors::keys::SIDEBAR_NAV)
+                || super::plugin_dom::border_image(crate::luna::dom_anchors::keys::SIDEBAR_NAV)
+                    .is_some()
+                || super::plugin_dom::border_image(crate::luna::dom_anchors::keys::SIDEBAR)
+                    .is_some()
+                || sidebar_look.as_ref().is_some_and(|l| match l.sides {
+                    Some((w, _)) => w[0] > 0.0 || w[2] > 0.0 || w[3] > 0.0,
+                    None => {
+                        super::plugin_dom::has_border_layer(crate::luna::dom_anchors::keys::SIDEBAR)
+                    }
+                })));
+    if !themed_border_override {
+        ui.painter().vline(
+            edge.right() - border - 0.5,
+            edge.y_range(),
+            egui::Stroke::new(1.0, divider(palette)),
+        );
+    }
 }
 
 /// The divider's colour: under a theme TIDAL's own
@@ -1266,10 +1314,6 @@ fn place_panel(app: &mut App, ui: &mut egui::Ui) -> Placed {
         ui.ctx(),
         app.settings.sidebar_width.max(super::SIDEBAR_MIN_WIDTH),
     );
-    let over = over_page(ui.ctx());
-    let behind = floating
-        .filter(|_| !over)
-        .map(|_| ui.painter().add(egui::Shape::Noop));
     let shadow = floating.map(|_| ui.painter().add(egui::Shape::Noop));
     let glass_slot = glass(ui.ctx()).map(|_| ui.painter().add(egui::Shape::Noop));
     let panel = egui::Panel::left("sidebar")
@@ -1313,7 +1357,7 @@ fn place_panel(app: &mut App, ui: &mut egui::Ui) -> Placed {
     });
     card_shadow(ui, shadow, edge, floating.as_ref(), shift);
     glass_backdrop(ui, glass_slot, edge, floating.as_ref(), shift);
-    edge_line(ui, &palette, edge, behind, floating.is_some(), shift);
+    edge_line(ui, &palette, edge, floating.is_some(), shift);
     let width = edge.width();
     if (width - app.settings.sidebar_width).abs() > 1.0
         && super::panel_width_chosen(ui.ctx(), "sidebar", &fit)
@@ -1439,11 +1483,12 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             app.actions.push(Action::SettingsChanged);
         }
     }
-    if art.clicked()
-        && !over_chevron
-        && let Some(id) = album_id
-    {
-        app.actions.push(Action::Open(Page::Album(id)));
+    if art.clicked() && !over_chevron {
+        if let Some(id) = album_id {
+            app.actions.push(Action::Open(Page::Album(id)));
+        } else {
+            app.actions.push(Action::ToggleNowPlaying);
+        }
     }
 }
 
@@ -2832,10 +2877,9 @@ fn list_header(app: &mut App, ui: &mut egui::Ui, filter: Filter, sort: LibrarySo
         let noted = super::plugin_dom::rect(line);
         super::plugin_dom::note(|f| f.sidebar.heading = noted);
     }
-    let create = Rect::from_center_size(
-        pos2(header.left() + 192.0, header.top() + 35.0),
-        Vec2::splat(24.0),
-    );
+    let sort_x = (header.right() - 20.0).max(header.left() + 20.0);
+    let create_x = (header.right() - 48.0).max(header.left() + 20.0);
+    let create = Rect::from_center_size(pos2(create_x, header.top() + 35.0), Vec2::splat(24.0));
     // A button a plugin hides keeps its room and draws nothing.
     let hidden = |key: &str| super::plugin_dom::on() && super::plugin_dom::hidden(key);
     use crate::luna::dom_anchors::keys::{LIB_CREATE, LIB_SORT};
@@ -2886,10 +2930,7 @@ fn list_header(app: &mut App, ui: &mut egui::Ui, filter: Filter, sort: LibrarySo
                 }));
             }
         });
-    let sort_rect = Rect::from_center_size(
-        pos2(header.left() + 220.0, header.top() + 35.0),
-        Vec2::splat(24.0),
-    );
+    let sort_rect = Rect::from_center_size(pos2(sort_x, header.top() + 35.0), Vec2::splat(24.0));
     // The buttons' boxes as TIDAL's: their 16-point icons.
     let icon_box =
         |r: Rect| super::plugin_dom::rect(Rect::from_center_size(r.center(), Vec2::splat(16.0)));

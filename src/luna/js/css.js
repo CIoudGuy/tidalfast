@@ -233,10 +233,76 @@
 			return 12;
 		}
 		get active() {
-			return !/^\s*not\b/i.test(this.conditionText);
+			return g.CSS.supports(this.conditionText);
 		}
 		get cssText() {
 			return `@supports ${this.conditionText} { ${this.cssRules.map((r) => r.cssText).join(" ")} }`;
+		}
+	}
+	const parseContainerPrelude = (cond) => {
+		const raw = String(cond ?? "").trim();
+		const m = /^([a-zA-Z_-][\w-]*)\s+([\s\S]+)$/.exec(raw);
+		if (m && !/^(not|and|or)$/i.test(m[1])) {
+			return { name: m[1], query: m[2].trim() };
+		}
+		return { name: "", query: raw };
+	};
+	const evalStyleQuery = (inner, vars) => {
+		const trimmed = String(inner ?? "").trim();
+		if (!trimmed) return false;
+		if (/^not\b/i.test(trimmed) || trimmed.startsWith("(") || /\s+(and|or)\s+/i.test(trimmed)) {
+			return D.evalCondExpr(trimmed, (tok) => {
+				if (tok.kind === "paren") return evalStyleQuery(tok.inner, vars);
+				return false;
+			});
+		}
+		const colon = trimmed.indexOf(":");
+		if (colon < 0) {
+			const prop = trimmed;
+			if (!prop.startsWith("--")) return false;
+			const cur = vars?.get(prop);
+			return cur !== undefined && String(cur).trim() !== "";
+		}
+		const prop = trimmed.slice(0, colon).trim();
+		const want = trimmed.slice(colon + 1).trim();
+		if (!prop.startsWith("--")) return false;
+		const cur = vars?.get(prop);
+		if (cur === undefined) return false;
+		const norm = (s) => fastResolve(String(s), vars).trim().replace(/\s+/g, " ").toLowerCase();
+		return norm(cur) === norm(want);
+	};
+	const evalContainerQuery = (query, ctx) => {
+		const q = String(query ?? "").trim();
+		if (!q) return false;
+		return D.evalCondExpr(q, (tok) => {
+			if (tok.kind === "fn") {
+				const sm = /^style\(\s*([\s\S]+?)\s*\)$/i.exec(tok.raw);
+				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? NO_VARS);
+				return false;
+			}
+			if (tok.kind === "paren") {
+				const sm = /^style\(\s*([\s\S]+?)\s*\)$/i.exec(tok.inner);
+				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? NO_VARS);
+				return D.evalFeatureExpr(tok.inner, ctx);
+			}
+			return false;
+		});
+	};
+	class CSSContainerRule extends CSSGroupingRule {
+		constructor(cond, body, sheet, parent) {
+			super(cond, body, sheet, parent);
+			const parsed = parseContainerPrelude(cond);
+			this.containerName = parsed.name;
+			this.containerQuery = parsed.query;
+		}
+		get type() {
+			return 0;
+		}
+		get active() {
+			return evalContainerQuery(this.containerQuery, { width: g.innerWidth, height: g.innerHeight, vars: rootVarsForContainer() });
+		}
+		get cssText() {
+			return `@container ${this.conditionText} { ${this.cssRules.map((r) => r.cssText).join(" ")} }`;
 		}
 	}
 	class CSSLayerBlockRule extends CSSGroupingRule {
@@ -306,6 +372,44 @@
 		}
 		out.push(new CSSStyleRule(sel, decls, sheet, parent));
 		const parents = splitTopComma(sel);
+		const isSimpleCompound = (s) => !/[\s>+~,]/.test(s.replace(/\[[^\]]*\]|\([^)]*\)/g, ""));
+		const hasTopAmp = (p) => {
+			let q = null;
+			for (let idx = 0; idx < p.length; idx++) {
+				const ch = p[idx];
+				if (q) {
+					if (ch === "\\") idx++;
+					else if (ch === q) q = null;
+				} else if (ch === '"' || ch === "'") q = ch;
+				else if (ch === "&") return true;
+			}
+			return false;
+		};
+		const replaceAmp = (p, par) => {
+			const complex = !isSimpleCompound(par);
+			const startsTag = /^[a-zA-Z_-]/.test(par);
+			let res = "",
+				q = null;
+			for (let idx = 0; idx < p.length; idx++) {
+				const ch = p[idx];
+				if (q) {
+					res += ch;
+					if (ch === "\\") res += p[++idx] ?? "";
+					else if (ch === q) q = null;
+				} else if (ch === '"' || ch === "'") {
+					q = ch;
+					res += ch;
+				} else if (ch === "&") {
+					const prev = p[idx - 1] ?? "";
+					const next = p[idx + 1] ?? "";
+					const gluedBefore = prev !== "" && !/[\s>+~,(]/.test(prev);
+					const gluedAfterTag = /[a-zA-Z_-]/.test(next);
+					const needWrap = (complex && (gluedBefore || idx > 0)) || (gluedBefore && startsTag) || gluedAfterTag;
+					res += needWrap ? `:is(${par})` : par;
+				} else res += ch;
+			}
+			return res;
+		};
 		for (const [pre, inner] of nested) {
 			if (pre.startsWith("@")) {
 				const rs = parseRules(`${pre} { ${sel} { ${inner} } }`, sheet, parent);
@@ -313,7 +417,7 @@
 				continue;
 			}
 			const full = splitTopComma(pre)
-				.flatMap((p) => parents.map((par) => (p.includes("&") ? p.replace(/&/g, par) : `${par} ${p}`)))
+				.flatMap((p) => parents.map((par) => (hasTopAmp(p) ? replaceAmp(p, par) : `${par} ${p}`)))
 				.join(", ");
 			styleRule(full, inner, sheet, parent, out);
 		}
@@ -361,6 +465,7 @@
 				const cond = m[2];
 				if (name === "media") out.push(new CSSMediaRule(cond, body, sheet, parent));
 				else if (name === "supports") out.push(new CSSSupportsRule(cond, body, sheet, parent));
+				else if (name === "container") out.push(new CSSContainerRule(cond, body, sheet, parent));
 				else if (name === "layer" || name === "scope" || name === "document" || name === "-moz-document") out.push(new CSSLayerBlockRule(cond, body, sheet, parent));
 				else if (name === "font-face") out.push(new CSSFontFaceRule(body, sheet, parent));
 				else out.push(new CSSOtherRule(name, cond, body, sheet, parent));
@@ -434,7 +539,7 @@
 			}
 		}
 	}
-	Object.assign(g, { CSSRule, CSSStyleRule, CSSMediaRule, CSSSupportsRule, CSSFontFaceRule, CSSGroupingRule, CSSStyleSheet, StyleSheet });
+	Object.assign(g, { CSSRule, CSSStyleRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSFontFaceRule, CSSGroupingRule, CSSStyleSheet, StyleSheet });
 
 	// A <style> element's sheet: reparsed when its text changes, unless the
 	// plugin edited the sheet through the CSSOM since.
@@ -701,6 +806,9 @@
 					// title text: `em` in a theme's lengths for it is 32
 					// (the cotton candy family's `translateY(-.4em)` is 12.8).
 					":where(.wave-text-title-bold) { font-size: 32px; }\n" +
+					// TIDAL 2.47.0's player scrubber timestamps are 12px so `em`
+					// rules (such as 1.05em -> 12.6px) resolve against 12px.
+					':where(p._paragraph10_1lyag_156[class*="_scrubberTime_"], ._scrubberTime_f2b9e3c, ._text_518b2d4, time[class*="_scrubberTimeText_"]) { font-size: 12px; }\n' +
 					// The search pill has no shadow of its own (TIDAL 2.47.0's
 					// rule, three classes deep): a theme's lighter rule for the
 					// pill's `._container_` class (the cotton candy family's
@@ -728,7 +836,7 @@
 					// translateX(-50%)`; recording `left: 50%` lets box_transform
 					// cancel a theme's matching `-50%` centering translate.
 					"._profileBackground_87495fe { left: 50%; }\n" +
-					`._container_b3e8f28 { background: ${PANEL_GLASS}; border: ${PANEL_BORDER}; }`,
+					`._container_b3e8f28 { background-image: ${PANEL_GLASS}; border: ${PANEL_BORDER}; }`,
 			);
 		}
 		return tidalAuthor;
@@ -876,7 +984,7 @@
 				for (const p of c.pseudos) for (const x of [...(p.list ?? []), ...(p.nth?.of ?? [])]) siblingSubjectsOf(x.steps, bare(c));
 			}
 		};
-		const walk = (listRules) => {
+		const walk = (listRules, containers = null) => {
 			for (const r of listRules) {
 				if (r instanceof CSSStyleRule) {
 					const list = r.selectors;
@@ -937,13 +1045,13 @@
 						if (last.peName === "slotted" || last.peName === "part") {
 							if (last.peName === "slotted" && !tree) continue;
 							const at = [...steps.slice(0, -1), { ...steps.at(-1), c: { ...last, pe: false, peName: undefined, slotted: undefined, parts: undefined } }];
-							const entry = { steps: at, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, slotted: last.slotted, parts: last.parts };
+							const entry = { steps: at, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, slotted: last.slotted, parts: last.parts, containers };
 							author = true;
 							rules.push({ sig, kind: last.peName, targetKey: null, entry });
 							continue;
 						}
 						if (tree && last.pseudos.some((p) => p.name === "host" || p.name === "host-context")) {
-							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree };
+							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, containers };
 							author = true;
 							rules.push({ sig, kind: "host", targetKey: null, entry });
 							continue;
@@ -951,22 +1059,26 @@
 						if (last.pe) {
 							if (!last.peName || !PSEUDO_KINDS.has(last.peName)) continue;
 							steps = [...steps.slice(0, -1), { ...steps.at(-1), c: { ...last, pe: false, peName: undefined } }];
-							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree };
+							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree, containers };
 							const pkey = keyOf(last);
 							const targetKey = [last.peName, pkey];
 							rules.push({ sig, kind: "pseudo", targetKey, scope: pkey ? null : scopeOf(steps, last), entry });
 							pseudoSigs.push(`${last.peName}:${sig}`);
 							continue;
 						}
-						const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree };
+						const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree, containers };
 						if (!own) author = true;
 						ownReads(steps.at(-1).c);
 						const tkey = keyOf(last);
 						rules.push({ sig, kind: "reg", targetKey: tkey, scope: tkey ? null : scopeOf(steps, last), entry });
 					}
+				} else if (r instanceof CSSContainerRule) {
+					hasMedia = true;
+					const nextContainers = containers ? [...containers, { name: r.containerName, query: r.containerQuery }] : [{ name: r.containerName, query: r.containerQuery }];
+					walk(r.cssRules, nextContainers);
 				} else if (r instanceof CSSGroupingRule) {
 					if (r instanceof CSSMediaRule) hasMedia = true;
-					if (r.active) walk(r.cssRules);
+					if (r.active) walk(r.cssRules, containers);
 				} else if (r instanceof CSSFontFaceRule) {
 					const fam = r._decl.getPropertyValue("font-family").replace(/^["']|["']$/g, "").trim();
 					const src = r._decl.getPropertyValue("src");
@@ -1038,9 +1150,10 @@
 	};
 	const buildIndex = () => {
 		const at = indexAt;
-		if (index && at[0] === D.domGen() && at[1] === g.innerWidth && at[2] === g.innerHeight && at[3] === D.colorScheme && at[4] === !!D.reducedMotion && at[5] === D.cssVersion()) return index;
-		indexAt = [D.domGen(), g.innerWidth, g.innerHeight, D.colorScheme, !!D.reducedMotion, D.cssVersion()];
-		const size = `${g.innerWidth}x${g.innerHeight}|${D.colorScheme}|${D.reducedMotion ? "reduce" : ""}`;
+		const dpr = Number(g.devicePixelRatio) || 1;
+		if (index && at[0] === D.domGen() && at[1] === g.innerWidth && at[2] === g.innerHeight && at[3] === D.colorScheme && at[4] === !!D.reducedMotion && at[5] === D.cssVersion() && at[6] === dpr) return index;
+		indexAt = [D.domGen(), g.innerWidth, g.innerHeight, D.colorScheme, !!D.reducedMotion, D.cssVersion(), dpr];
+		const size = `${g.innerWidth}x${g.innerHeight}|${D.colorScheme}|${D.reducedMotion ? "reduce" : ""}|${dpr}`;
 		const els = styleElements();
 		// A plugin window's page has only its own sheets: TIDAL's are the
 		// app page's.
@@ -1477,6 +1590,7 @@
 	const BG_LONG = ["background-color", "background-image", "background-position", "background-size", "background-repeat"];
 	const RADIUS_LONG = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
 	const TRANS_LONG = ["transition-property", "transition-duration", "transition-delay", "transition-timing-function", "transition-behavior"];
+	const OUTLINE_LONG = ["outline-width", "outline-style", "outline-color"];
 	const BORDER_LONG = [
 		"border-width",
 		"border-style",
@@ -1514,6 +1628,8 @@
 			for (const k of BG_LONG) m.delete(k);
 		} else if (name === "border") {
 			for (const k of BORDER_LONG) m.delete(k);
+		} else if (name === "outline") {
+			for (const k of OUTLINE_LONG) m.delete(k);
 		} else if (name === "border-top" || name === "border-right" || name === "border-bottom" || name === "border-left") {
 			m.delete(`${name}-width`);
 			m.delete(`${name}-style`);
@@ -1841,8 +1957,8 @@
 		const wins = f.imp ? d.important && ahead : d.important || ahead;
 		if (wins) return null;
 		if (d.name === "background") {
-			const v = String(d.value);
-			return { put: true, imp: d.important, name: "background-image", value: isImage(v) ? v : "none" };
+			const bg = parseBackground(String(d.value));
+			return { put: true, imp: d.important, name: "background-image", value: bg.image };
 		}
 		return f.inherit ? { put: true, imp: f.imp, name: d.name, value: "inherit" } : { put: false };
 	};
@@ -2177,6 +2293,84 @@
 		}
 		return out;
 	};
+	const containerPropsOf = (el) => {
+		let cType = el._style?.getPropertyValue("container-type") || "";
+		let cName = el._style?.getPropertyValue("container-name") || "";
+		const short = el._style?.getPropertyValue("container") || "";
+		const decls = el._cc?.decls;
+		if (decls) {
+			if (!cType) cType = decls.get("container-type") ?? "";
+			if (!cName) cName = decls.get("container-name") ?? "";
+			const ds = decls.get("container");
+			if (ds && (!cType || !cName)) {
+				const [n, t] = String(ds).split("/");
+				if (!cName && n) cName = n.trim();
+				if (!cType && t) cType = t.trim();
+			}
+		}
+		if (short) {
+			const [n, t] = String(short).split("/");
+			if (!cName && n) cName = n.trim();
+			if (!cType && t) cType = t.trim();
+		}
+		return { type: String(cType).trim().toLowerCase(), names: String(cName).trim().split(/\s+/).filter((x) => x && x !== "none") };
+	};
+	const containerDimPx = (el, prop, fallback) => {
+		const raw = el._style?.getPropertyValue(prop) || el._cc?.decls?.get(prop) || "";
+		const m = /^(\d*\.?\d+)(px|em|rem)?$/i.exec(String(raw).trim());
+		if (m) {
+			const n = parseFloat(m[1]);
+			return m[2]?.toLowerCase() === "em" || m[2]?.toLowerCase() === "rem" ? n * 16 : n;
+		}
+		return fallback;
+	};
+	const rootVarsForContainer = () => {
+		const out = new Map(NO_VARS);
+		const root = g.document?.documentElement;
+		if (root?._cc?.myVars) for (const [k, v] of root._cc.myVars) out.set(k, v);
+		if (root?._style?._m) for (const [k, d] of root._style._m) if (k.startsWith("--")) out.set(k, d.value);
+		return out;
+	};
+	const varsAtContainer = (el) => {
+		const out = rootVarsForContainer();
+		const chain = [];
+		for (let p = el; p instanceof g.Element; p = p.parentElement) chain.push(p);
+		for (let i = chain.length - 1; i >= 0; i--) {
+			const p = chain[i];
+			if (p._cc?.myVars) for (const [k, v] of p._cc.myVars) out.set(k, v);
+			if (p._style?._m) for (const [k, d] of p._style._m) if (k.startsWith("--")) out.set(k, d.value);
+		}
+		return out;
+	};
+	const matchesContainers = (el, containers) => {
+		for (const cq of containers) {
+			const needStyleOnly = /\bstyle\s*\(/i.test(cq.query) && !/\b(width|height|inline-size|block-size|aspect-ratio|orientation)\b/i.test(cq.query);
+			let target = null;
+			for (let p = el.parentElement; p instanceof g.Element; p = p.parentElement) {
+				const cp = containerPropsOf(p);
+				const hasSizeType = cp.type && cp.type !== "normal";
+				if (cq.name) {
+					if (cp.names.includes(cq.name) && (needStyleOnly || hasSizeType || p._rect)) {
+						target = p;
+						break;
+					}
+				} else if (needStyleOnly) {
+					target = p;
+					break;
+				} else if (hasSizeType) {
+					target = p;
+					break;
+				}
+			}
+			if (cq.name && !target) return false;
+			const rect = target?._rect;
+			const w = rect ? rect[2] : target ? containerDimPx(target, "width", g.innerWidth) : g.innerWidth;
+			const h = rect ? rect[3] : target ? containerDimPx(target, "height", g.innerHeight) : g.innerHeight;
+			const vars = varsAtContainer(target ?? el.parentElement);
+			if (!evalContainerQuery(cq.query, { width: w, height: h, vars })) return false;
+		}
+		return true;
+	};
 	const cascadeNow = (ix, el) => {
 		// Counted for the tests that check what a change keeps.
 		D.cascadeRuns = (D.cascadeRuns ?? 0) + 1;
@@ -2187,7 +2381,7 @@
 		// Only the rules of the element's own tree (the document's, or its
 		// shadow tree's).
 		const tree = ix.shadow ? D.treeOf(el) : null;
-		const matched = tried.filter((r) => r.tree === tree && !(r.pluginOnly && el._hostKey !== undefined) && (!live || D.sel.ancestorsMayMatch(el, r.steps)) && D.sel.matchSteps(el, r.steps, null, live));
+		const matched = tried.filter((r) => r.tree === tree && !(r.pluginOnly && el._hostKey !== undefined) && (!r.containers || matchesContainers(el, r.containers)) && (!live || D.sel.ancestorsMayMatch(el, r.steps)) && D.sel.matchSteps(el, r.steps, null, live));
 		const inline = el._style?._m;
 		if (ix.shadow) {
 			const reach = reachingRules(ix, el, tree);
@@ -2286,7 +2480,7 @@
 	// inline style: that is the element's own).
 	const pseudoCascade = (px, el) => {
 		const tree = buildIndex().shadow ? D.treeOf(el) : null;
-		const matched = candidates(px, el).filter((r) => r.tree === tree && D.sel.matchSteps(el, r.steps, null, true));
+		const matched = candidates(px, el).filter((r) => r.tree === tree && (!r.containers || matchesContainers(el, r.containers)) && D.sel.matchSteps(el, r.steps, null, true));
 		if (!matched.length) return null;
 		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
 		const normal = new Map();
@@ -2367,7 +2561,7 @@
 	// the playing playlist's name the other names' colour, not the accent).
 	const UNSET_INHERITED = { "font-size": "14px", "font-weight": "500", "line-height": "20px", color: "inherit" };
 	const UNSET_INITIAL = { "background-color": "transparent", "background-image": "none", "border-radius": "0px", "box-shadow": "none" };
-	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "background-clip", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "overflow-y", "list-style-type", "scrollbar-width", "border-image", "mask-image", "box-sizing"]);
+	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "background-clip", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "overflow-y", "list-style-type", "scrollbar-width", "border-image", "mask-image", "box-sizing", "mix-blend-mode"]);
 	const ANIM_LONG = ["animation-name", "animation-duration", "animation-delay", "animation-iteration-count", "animation-direction", "animation-timing-function", "animation-play-state", "animation-fill-mode"];
 	const seconds = (t) => (/ms$/i.test(t) ? parseFloat(t) / 1000 : parseFloat(t));
 	// A timing function as one word for the lists below: lower case, no spaces
@@ -2486,25 +2680,170 @@
 	// for `all: initial`; `color` is CanvasText of the element's scheme.
 	const ALL_INITIAL = { display: "inline", "font-family": "Times New Roman", "font-size": "16px", "font-weight": "400", "font-style": "normal", "line-height": "normal", "letter-spacing": "normal", "text-align": "start", "text-transform": "none", "white-space": "normal", cursor: "auto", visibility: "visible" };
 	const INHERITED = new Set(["color", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "text-shadow", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type"]);
-	const isImage = (v) => /url\(|gradient\(|image-set\(/i.test(v);
-	// The colour in a `background` shorthand without an image (`0 0`,
-	// `red`, `center / cover #111`): transparent when it names none.
+	const isImage = (v) => /(?:^|[\s,])(?:(?:-webkit-)?(?:repeating-)?(?:linear|radial|conic)-gradient|url|(?:-webkit-)?image-set|cross-fade)\(/i.test(String(v));
 	const BG_WORDS = /^(top|bottom|left|right|center|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|cover|contain|auto|none|border-box|padding-box|content-box|text|\/)$/i;
-	const bgColor = (v) => {
-		const words = [];
-		let depth = 0;
-		let cur = "";
-		for (const ch of v.trim()) {
-			if (ch === "(") depth++;
-			if (ch === ")") depth--;
-			if (/\s/.test(ch) && depth === 0) {
-				if (cur) words.push(cur);
-				cur = "";
-			} else cur += ch;
+	const BG_REPEAT = /^(repeat-x|repeat-y|repeat|space|round|no-repeat)$/i;
+	const BG_ATTACH = /^(scroll|fixed|local)$/i;
+	const BG_BOX = /^(border-box|padding-box|content-box|text)$/i;
+	const BG_POS_WORD = /^(left|center|right|top|bottom)$/i;
+	const BG_SIZE_WORD = /^(cover|contain|auto)$/i;
+	const BG_LEN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|%|em|rem|vh|vw|vmin|vmax|ch|ex|pt|cm|mm|in)?$|^(?:calc|min|max|clamp)\(/i;
+	const bgTokens = (layer) => {
+		const toks = [];
+		let depth = 0,
+			q = null,
+			cur = "";
+		for (let i = 0; i < layer.length; i++) {
+			const ch = layer[i];
+			if (q) {
+				cur += ch;
+				if (ch === "\\") cur += layer[++i] ?? "";
+				else if (ch === q) q = null;
+			} else if (ch === '"' || ch === "'") {
+				q = ch;
+				cur += ch;
+			} else if (ch === "(") {
+				depth++;
+				cur += ch;
+			} else if (ch === ")") {
+				depth = Math.max(0, depth - 1);
+				cur += ch;
+			} else if (depth === 0 && /\s/.test(ch)) {
+				if (cur) {
+					toks.push(cur);
+					cur = "";
+				}
+			} else if (depth === 0 && ch === "/") {
+				if (cur) {
+					toks.push(cur);
+					cur = "";
+				}
+				toks.push("/");
+			} else {
+				cur += ch;
+			}
 		}
-		if (cur) words.push(cur);
-		const c = words.find((w) => !BG_WORDS.test(w) && !/^-?[\d.]+(px|%|em|rem|vh|vw)?$/i.test(w) && !w.includes("/"));
-		return c ?? "transparent";
+		if (cur) toks.push(cur);
+		return toks;
+	};
+	// CSS Backgrounds 3 shorthand decomposition (single- and multi-layer).
+	const parseBackground = (raw) => {
+		const layers = splitTop(String(raw ?? ""));
+		if (!layers.length) return { color: "transparent", image: "none", position: "0% 0%", size: "auto", repeat: "repeat" };
+		const images = [],
+			positions = [],
+			sizes = [],
+			repeats = [];
+		let color = "transparent";
+		for (let li = 0; li < layers.length; li++) {
+			const toks = bgTokens(layers[li]);
+			let img = "none";
+			const pos = [],
+				size = [],
+				rep = [];
+			let inSize = false;
+			for (const tok of toks) {
+				if (tok === "/") {
+					inSize = true;
+					continue;
+				}
+				if (inSize) {
+					if (size.length < 2 && (BG_SIZE_WORD.test(tok) || BG_LEN.test(tok))) {
+						size.push(tok);
+						continue;
+					}
+					inSize = false;
+				}
+				if (isImage(tok)) {
+					img = tok;
+				} else if (/^none$/i.test(tok)) {
+					img = "none";
+				} else if (BG_REPEAT.test(tok)) {
+					rep.push(tok.toLowerCase());
+				} else if (BG_ATTACH.test(tok) || BG_BOX.test(tok)) {
+					// Consumed by shorthand; not part of image/color/position.
+				} else if (BG_POS_WORD.test(tok) || BG_LEN.test(tok)) {
+					pos.push(tok);
+				} else if (li === layers.length - 1 && !BG_WORDS.test(tok)) {
+					color = tok;
+				}
+			}
+			images.push(img);
+			positions.push(pos.length ? pos.join(" ") : "0% 0%");
+			sizes.push(size.length ? size.join(" ") : "auto");
+			repeats.push(rep.length ? rep.join(" ") : "repeat");
+		}
+		return {
+			color,
+			image: images.join(", "),
+			position: positions.join(", "),
+			size: sizes.join(", "),
+			repeat: repeats.join(", "),
+		};
+	};
+	const bgColor = (v) => parseBackground(v).color;
+	const EMPTY_FILTER_DEFAULTS = {
+		brightness: "1",
+		contrast: "1",
+		saturate: "1",
+		opacity: "1",
+		sepia: "1",
+		grayscale: "1",
+		invert: "1",
+		blur: "0px",
+		"hue-rotate": "0deg",
+	};
+	const normalizeFilter = (v) => String(v).replace(/(?<![\w-])(brightness|contrast|saturate|opacity|sepia|grayscale|invert|blur|hue-rotate)\(\s*\)/gi, (_, fn) => `${fn.toLowerCase()}(${EMPTY_FILTER_DEFAULTS[fn.toLowerCase()]})`);
+	const INHERIT_INITIAL = {
+		"background-color": "transparent",
+		"background-image": "none",
+		"background-position": "0% 0%",
+		"background-size": "auto",
+		"background-repeat": "repeat",
+		"background-clip": "border-box",
+		border: "0px none",
+		"border-color": "currentcolor",
+		"border-radius": "0px",
+		"border-image": "none",
+		outline: "0px none",
+		"outline-offset": "0px",
+		padding: "0px",
+		"padding-top": "0px",
+		"padding-right": "0px",
+		"padding-bottom": "0px",
+		"padding-left": "0px",
+		margin: "0px",
+		"margin-top": "0px",
+		"margin-right": "0px",
+		"margin-bottom": "0px",
+		"margin-left": "0px",
+		"box-shadow": "none",
+		opacity: "1",
+		transform: "none",
+		filter: "none",
+		"backdrop-filter": "none",
+		"mask-image": "none",
+		"mix-blend-mode": "normal",
+		width: "auto",
+		height: "auto",
+		"min-width": "auto",
+		"min-height": "auto",
+		"max-width": "none",
+		"max-height": "none",
+		top: "auto",
+		right: "auto",
+		bottom: "auto",
+		left: "auto",
+		"z-index": "auto",
+		gap: "normal",
+		"row-gap": "normal",
+		"column-gap": "normal",
+		"text-decoration": "none",
+		overflow: "visible",
+		"overflow-y": "visible",
+		"text-overflow": "clip",
+		"box-sizing": "content-box",
+		"object-fit": "fill",
 	};
 	const FONT_KEYS = new Set(["font-family", "font-size", "font-weight", "font-style"]);
 	const BOX_SIDES = ["top", "right", "bottom", "left"];
@@ -2547,6 +2886,8 @@
 		return none ? "0px" : w;
 	};
 	const cssLined = (v) => /(^|\s)(solid|dashed|dotted|double|groove|ridge|inset|outset)(\s|$)/i.test(v);
+	const cssLineStyle = (v) => /(^|\s)(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset)(\s|$)/i.test(v);
+	const cssOutlineStyle = (v) => /(^|\s)(none|hidden|auto|solid|dashed|dotted|double|groove|ridge|inset|outset)(\s|$)/i.test(v);
 	// Winning declarations -> the overlay's Style (only what the renderer knows).
 	const toStyle = (decls, vars, parentStyle) => {
 		const st = {};
@@ -2558,8 +2899,12 @@
 				// Said outright, for the UI: a button's font is not the
 				// page's unless asked for (`font: inherit`, a reset).
 				else if (FONT_KEYS.has(k)) st[k] = "inherit";
+				// Non-inherited properties fall back to their CSS initial value
+				// when the parent carries no explicit declaration.
+				else if (k in INHERIT_INITIAL) st[k] = INHERIT_INITIAL[k];
 				return;
 			}
+			if (k === "filter" || k === "backdrop-filter") v = normalizeFilter(v);
 			st[k] = v;
 		};
 		let textFill;
@@ -2611,6 +2956,9 @@
 					else if (name === "background") {
 						st["background-color"] = "transparent";
 						st["background-image"] = "none";
+						st["background-position"] = "0% 0%";
+						st["background-size"] = "auto";
+						st["background-repeat"] = "repeat";
 					}
 				}
 				continue;
@@ -2622,6 +2970,16 @@
 				if (/^(initial|unset|revert|revert-layer|currentcolor)$/i.test(t)) textFill = null;
 				else if (/^inherit$/i.test(t)) textFill = parentStyle?.["-webkit-text-fill-color"] ?? null;
 				else if (t) textFill = t;
+			} else if (name === "border") {
+				const t = v.trim();
+				if (/^(initial|unset|revert|revert-layer|inherit)$/i.test(t)) set("border", t);
+				else if (!cssLineStyle(t)) set("border", "0px none");
+				else set("border", t);
+			} else if (name === "outline") {
+				const t = v.trim();
+				if (/^(initial|unset|revert|revert-layer|inherit)$/i.test(t)) set("outline", t);
+				else if (!cssOutlineStyle(t)) set("outline", "0px none");
+				else set("outline", t);
 			} else if (STYLE_FIELDS.has(name)) set(name, v);
 			else if (name === "background") {
 				const t = v.trim();
@@ -2629,14 +2987,22 @@
 					for (const k of BG_LONG) delete st[k];
 					st["background-color"] = "transparent";
 					st["background-image"] = "none";
+					st["background-position"] = "0% 0%";
+					st["background-size"] = "auto";
+					st["background-repeat"] = "repeat";
 				} else if (/^(inherit|revert|revert-layer)$/i.test(t)) {
 					for (const k of BG_LONG) {
 						delete st[k];
 						set(k, t);
 					}
-				} else if (isImage(v)) set("background-image", v);
-				else if (/^none$/i.test(t)) set("background-image", "none");
-				else set("background-color", bgColor(v));
+				} else {
+					const bg = parseBackground(t);
+					st["background-color"] = bg.color;
+					st["background-image"] = bg.image;
+					st["background-position"] = bg.position;
+					st["background-size"] = bg.size;
+					st["background-repeat"] = bg.repeat;
+				}
 			} else if (name === "font") {
 				// The shorthand: `inherit`, or [style] [weight] size[/line] family.
 				const t = v.trim();
@@ -2731,48 +3097,93 @@
 				idx++;
 			}
 			const [t, r = t, b = t, l = r] = (st.margin ?? "0").trim().split(/\s+/);
-			const takeSide = (k, pos, cur) => {
+			const takeSide = (k, pos, cur, sideIdx) => {
 				if (pos < 0 || pos < short) return cur;
 				const v = fastResolve(decls.get(k), vars).trim();
-				return v && !/^(initial|unset|revert|revert-layer|inherit)$/i.test(v) ? v : cur;
+				if (!v || /^(initial|unset|revert|revert-layer)$/i.test(v)) return cur;
+				if (/^inherit$/i.test(v)) {
+					if (parentStyle?.[k] !== undefined) return parentStyle[k];
+					if (parentStyle?.margin !== undefined) {
+						const [pt, pr = pt, pb = pt, pl = pr] = String(parentStyle.margin).trim().split(/\s+/);
+						return [pt, pr, pb, pl][sideIdx] ?? "0px";
+					}
+					return "0px";
+				}
+				return v;
 			};
-			st.margin = `${takeSide("margin-top", iTop, t)} ${takeSide("margin-right", iRight, r)} ${takeSide("margin-bottom", iBottom, b)} ${takeSide("margin-left", iLeft, l)}`;
+			st.margin = `${takeSide("margin-top", iTop, t, 0)} ${takeSide("margin-right", iRight, r, 1)} ${takeSide("margin-bottom", iBottom, b, 2)} ${takeSide("margin-left", iLeft, l, 3)}`;
 		}
-		// `outline-style` / `-width` / `-color` written apart (the cotton candy
-		// family's thumbnails) make one `outline` value; the width defaults
-		// to `medium` (3px) and the colour to `currentcolor`.
-		if (decls.has("outline-style") && !decls.has("outline")) {
-			const get = (k) => (decls.has(k) ? fastResolve(decls.get(k), vars).trim() : "");
-			const style = get("outline-style");
-			if (style && !/^(none|hidden)$/i.test(style)) set("outline", `${get("outline-width") || "3px"} ${style} ${get("outline-color") || "currentcolor"}`);
+		// `outline` shorthand and `outline-style` / `-width` / `-color`
+		// longhands resolved in declaration order so later overrides win.
+		if (decls.has("outline-style") || decls.has("outline-width") || decls.has("outline-color")) {
+			let idx = 0,
+				iOutline = -1,
+				iStyle = -1,
+				iWidth = -1,
+				iColor = -1;
+			for (const k of decls.keys()) {
+				if (k === "outline") iOutline = idx;
+				else if (k === "outline-style") iStyle = idx;
+				else if (k === "outline-width") iWidth = idx;
+				else if (k === "outline-color") iColor = idx;
+				idx++;
+			}
+			const getO = (k) => {
+				if (!decls.has(k)) return "";
+				const rv = fastResolve(decls.get(k), vars).trim();
+				return !rv || undefinedVar(rv) ? "" : rv;
+			};
+			const rawShort = st.outline !== undefined && decls.has("outline") ? getO("outline") : "";
+			const shortWords = rawShort ? cssWords(rawShort) : [];
+			const baseStyle = st.outline !== undefined ? (shortWords.find((w) => /^(none|hidden|auto|solid|dashed|dotted|double|groove|ridge|inset|outset)$/i.test(w)) ?? "none") : "";
+			const baseWidth = st.outline !== undefined ? (cssWidthOf(rawShort) ?? "") : "";
+			const baseColor = st.outline !== undefined ? (shortWords.find(isCssColour) ?? "") : "";
+			const overStyle = iStyle > iOutline ? getO("outline-style") : "";
+			const overWidth = iWidth > iOutline ? getO("outline-width") : "";
+			const overColor = iColor > iOutline ? getO("outline-color") : "";
+			const effStyle = overStyle || baseStyle;
+			if (overStyle && /^(none|hidden)$/i.test(overStyle)) {
+				st.outline = "0px none";
+			} else if (effStyle && !/^(none|hidden)$/i.test(effStyle)) {
+				if (overStyle || (st.outline !== undefined && (overWidth || overColor))) {
+					const width = overWidth || baseWidth || "3px";
+					const colour = overColor || baseColor || st.color || parentStyle?.color || "currentcolor";
+					set("outline", `${width} ${effStyle} ${colour}`);
+				}
+			}
 		}
 		// `border-style` / `-width` / `-color` written apart (the cotton candy
 		// family's track list and queue panels: `border-style: solid;
 		// border-width: 2px; border-color: ...`) make one `border` value, as
 		// later than a `border` shorthand written before them; the width
 		// defaults to `medium` (3px) and the colour to the element's `color`.
-		if (decls.has("border-style")) {
-			let idx = 0,
-				iBorder = -1,
-				iStyle = -1;
+		let iBorderPos = -1,
+			iBorderStylePos = -1;
+		if (decls.has("border-style") || decls.has("border")) {
+			let idx = 0;
 			for (const k of decls.keys()) {
-				if (k === "border") iBorder = idx;
-				else if (k === "border-style") iStyle = idx;
+				if (k === "border") iBorderPos = idx;
+				else if (k === "border-style") iBorderStylePos = idx;
 				idx++;
 			}
+		}
+		if (decls.has("border-style")) {
 			const get = (k) => (decls.has(k) ? fastResolve(decls.get(k), vars).trim() : "");
 			const style = get("border-style");
-			if (style && iStyle > iBorder && !undefinedVar(style)) {
+			if (style && iBorderStylePos > iBorderPos && !undefinedVar(style)) {
 				// One to four sides' styles, top right bottom left.
 				const [t, r = t, b = t, l = r] = style.split(/\s+/);
 				const sides = [t, r, b, l].map((s) => !/^(none|hidden)$/i.test(s));
-				if (!sides.some(Boolean)) delete st.border;
-				else {
+				if (!sides.some(Boolean)) {
+					st.border = "0px none";
+					st["border-width"] = "0px";
+				} else {
 					let width = get("border-width");
 					let colour = get("border-color");
 					if (undefinedVar(width)) width = "";
 					if (undefinedVar(colour)) colour = "";
-					const short = st.border ? String(st.border).trim().split(/\s+/) : [];
+					const rawBorderShort = decls.has("border") ? get("border") : "";
+					const short = rawBorderShort && !undefinedVar(rawBorderShort) ? cssWords(rawBorderShort) : st.border ? cssWords(st.border) : [];
 					width ||= short.find((w) => /^[\d.]+[a-z%]*$/i.test(w) || /^(thin|medium|thick)$/i.test(w)) ?? "3px";
 					// A `border-image` gradient paints the line (the family's
 					// row separators fade in from both ends): its first stop
@@ -2783,7 +3194,7 @@
 						const solid = stops.find((x) => !/^(to\s|[\d.-]+(deg|turn|rad)\b)/i.test(x) && !/^(transparent|#0000(0000)?)\b/i.test(x) && !/^#[0-9a-f]{3}0\b/i.test(x) && !/^rgba\([^)]*,\s*0\)/i.test(x));
 						if (solid && !undefinedVar(solid)) colour = solid.replace(/\s+[\d.]+%(\s+[\d.]+%)?$/, "");
 					}
-					colour ||= st.color ?? parentStyle?.color ?? "currentcolor";
+					colour ||= short.find(isCssColour) ?? st.color ?? parentStyle?.color ?? "currentcolor";
 					set("border", `${width} ${[t, r, b, l][sides.indexOf(true)]} ${colour}`);
 					// Sides with no style draw nothing (the family's track rows:
 					// `border-style: solid none none none`, a line on top).
@@ -2873,10 +3284,20 @@
 		// 1px solid ...` alone, or after `border: none`) is the box's border,
 		// on that side: its width, style and colour, the other sides none.
 		const noBox = !st.border || cssWidthOf(st.border) === "0px";
+		const borderAnchor = Math.max(iBorderPos, iBorderStylePos);
+		const sidePos = (name) => {
+			let idx = 0;
+			for (const k of decls.keys()) {
+				if (k === name) return idx;
+				idx++;
+			}
+			return -1;
+		};
 		const lineSide =
 			noBox &&
 			BOX_SIDES.find((s) => {
-				const v = decls.has(`border-${s}`) ? fastResolve(decls.get(`border-${s}`), vars) : "";
+				if (!decls.has(`border-${s}`) || sidePos(`border-${s}`) < borderAnchor) return false;
+				const v = fastResolve(decls.get(`border-${s}`), vars);
 				return cssLined(v) && cssWidthOf(v) !== "0px";
 			});
 		if (lineSide) {
@@ -2885,7 +3306,7 @@
 			st.border = `${cssWidthOf(v) ?? "3px"} solid ${colour}`;
 		}
 		let hasBw = false;
-		if (st.border) {
+		if (st.border && cssLined(st.border)) {
 			if (decls.has("border-width")) hasBw = true;
 			else
 				for (const k of decls.keys())
@@ -2946,8 +3367,10 @@
 						const pParts = cssWords(String(parentStyle["border-radius"]).split("/")[0].trim());
 						const [ptl, ptr = ptl, pbr = ptl, pbl = ptr] = pParts.length ? pParts : ["0px"];
 						four[i] = [ptl, ptr, pbr, pbl][i];
-						any = true;
+					} else {
+						four[i] = "0px";
 					}
+					any = true;
 					continue;
 				}
 				const first = cssWords(resolved)[0];
@@ -3187,6 +3610,25 @@
 		["--market-core-radius-circle", "1000px"],
 		["--market-core-radius-forms", "var(--market-core-radius-100)"],
 		["--market-core-radius-modals", "var(--market-core-radius-200)"],
+		["--market-core-fill-black-color", "#000000"],
+		["--market-core-fill-white-color", "#ffffff"],
+		["--market-core-fill-10-color", "#ffffff0d"],
+		["--market-core-fill-20-color", "#ffffff1a"],
+		["--market-core-fill-30-color", "#ffffff26"],
+		["--market-core-surface-10-color", "#141414"],
+		["--market-core-surface-20-color", "#1c1c1c"],
+		["--market-core-surface-30-color", "#282828"],
+		["--market-core-divider-10-dark-mode-color", "#ffffff0d"],
+		["--market-core-divider-20-dark-mode-color", "#ffffff14"],
+		["--market-core-text-10-color", "#ffffff"],
+		["--market-core-text-20-color", "#ffffff8c"],
+		["--market-core-text-30-color", "#ffffff4d"],
+		["--market-core-teal-text-color", "#16d8a7"],
+		["--market-core-yellow-text-color", "#ffd432"],
+		["--market-core-type-regular-weight", "400"],
+		["--market-core-type-medium-weight", "500"],
+		["--market-core-type-semibold-weight", "600"],
+		["--market-core-type-bold-weight", "700"],
 	];
 	const NO_VARS = new Map(TIDAL_VARS);
 	let rootMemo = null;
@@ -3510,7 +3952,11 @@
 			const isRoot = isRootEl(el);
 			if (st) {
 				if (el._hostKey === undefined && !isRoot) injStyles.set(el, st);
-				else hostStyles.set(el, st);
+				else if (el._hostKey === "main-container" && st["background-image"] === "none") {
+					const copy = { ...st };
+					delete copy["background-image"];
+					hostStyles.set(el, copy);
+				} else hostStyles.set(el, st);
 			}
 			if (decls && el._hostKey !== undefined && /^none$/i.test(String(decls.get("--img") ?? "").trim())) imgNone.push(el);
 			if (ownPseudo && el._hostKey === undefined && !isRoot) {
@@ -3527,6 +3973,7 @@
 			if (isRoot) {
 				if (decls) for (const [k, v] of decls) if (k.startsWith("--")) rootVars.set(k, v);
 				if (st) Object.assign(page, st);
+				if (page["background-image"] === "none") delete page["background-image"];
 				if (el === D.wimp) wimpFill = st?.["background-color"];
 			}
 			for (const c of D.flatKids(el)) if (c instanceof g.Element && c.localName !== "head" && c.localName !== "style" && c.localName !== "script") walk(c, myVars, inh);
@@ -3817,8 +4264,9 @@
 		_profilePicture_1786ea0: { display: "flex" },
 		_repeatButton_: { display: "flex", color: "rgba(255, 255, 255, 0.55)" },
 		_scrollableContent_4035207: { display: "flex" },
-		_scrubberTime_: { color: "rgba(255, 255, 255, 0.35)" },
-		_scrubberTimeText_: { color: "rgba(255, 255, 255, 0.35)" },
+		_scrubberTime_: { color: "rgba(255, 255, 255, 0.35)", "font-size": "12px" },
+		_scrubberTimeText_: { color: "rgba(255, 255, 255, 0.35)", "font-size": "12px" },
+		_text_518b2d4: { "font-size": "12px" },
 		_searchField_d9ef617: { color: "rgb(255, 255, 255)" },
 		_searchFieldFilter_0f926aa: { color: "rgb(255, 255, 255)" },
 		_sectionHeader_ca54638: { display: "flex" },
@@ -4248,6 +4696,10 @@
 			["opacity", "1"],
 			["color", "rgb(255, 255, 255)"],
 			["background-color", "rgba(0, 0, 0, 0)"],
+			["background-image", "none"],
+			["background-position", "0% 0%"],
+			["background-size", "auto"],
+			["background-repeat", "repeat"],
 			["font-weight", BASE_WEIGHT],
 			["font-family", BASE_FAMILY],
 			["position", "static"],
@@ -4272,7 +4724,29 @@
 		m.set("height", { get value() { return `${box().height}px`; }, important: false });
 		m.set("line-height", v("normal"));
 		m.set("transform", v("none"));
-		for (const [k, x] of props) m.set(k, v(/radius$/.test(k) ? radiusPx(x, fontSizeOf(el)) : x));
+		for (const [k, x] of props) {
+			if (k === "background") {
+				const t = String(x).trim();
+				if (/^(inherit|initial|unset|revert|revert-layer)$/i.test(t)) {
+					m.set("background-color", v(t));
+					m.set("background-image", v("none"));
+					m.set("background-position", v("0% 0%"));
+					m.set("background-size", v("auto"));
+					m.set("background-repeat", v("repeat"));
+				} else {
+					const bg = parseBackground(t);
+					m.set("background-color", v(bg.color));
+					m.set("background-image", v(bg.image));
+					m.set("background-position", v(bg.position));
+					m.set("background-size", v(bg.size));
+					m.set("background-repeat", v(bg.repeat));
+				}
+			} else if (k === "filter" || k === "backdrop-filter") {
+				m.set(k, v(normalizeFilter(x)));
+			} else {
+				m.set(k, v(/radius$/.test(k) ? radiusPx(x, fontSizeOf(el)) : x));
+			}
+		}
 		m.set("display", v(displayOf(el)));
 		// Computed values as a browser reports them: the font size in pixels,
 		// a weight as its number, a z-index within a 32-bit integer (oneko's
@@ -4313,7 +4787,7 @@
 			important: false,
 			synth: !props.has("inset"),
 		});
-		const image = props.get("background-image");
+		const image = m.get("background-image")?.value;
 		if (image !== undefined) m.set("background-image", v(String(image).replace(/url\(\s*([^"')\s][^)]*?)\s*\)/g, 'url("$1")')));
 		// A transform resolves to the matrix a browser reports.
 		if (props.has("transform") && L.parseTransform) {
@@ -4330,13 +4804,6 @@
 				},
 				important: false,
 			});
-		}
-		// The shorthand without an image sets the colour it names, else
-		// none (`background: 0 0` reads `rgba(0, 0, 0, 0)`, not `0 0`).
-		if (props.has("background")) {
-			const bg = props.get("background");
-			if (isImage(bg)) m.set("background-image", v(bg));
-			else m.set("background-color", v(/^(inherit|initial|unset|revert|revert-layer)$/i.test(String(bg).trim()) ? bg : bgColor(String(bg))));
 		}
 		// Colours as Chromium computes them, `rgb()` or `rgba()`. One whose
 		// variable nobody defines is invalid at computed-value time: `color`

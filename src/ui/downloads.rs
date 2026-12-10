@@ -553,6 +553,8 @@ pub fn kept_shelves(app: &mut App, ui: &mut Ui) {
                 } else {
                     head.subtitle.clone()
                 };
+                let context_here = app.playing_context_is(head.uri.as_str());
+                let playing_here = context_here && app.believed_playing();
                 let card = widgets::card(
                     ui,
                     app,
@@ -562,16 +564,20 @@ pub fn kept_shelves(app: &mut App, ui: &mut Ui) {
                     widgets::CardCover {
                         circular: kind == "artist",
                         playable: kind != "artist",
-                        playing: false,
+                        playing: playing_here,
                         ..Default::default()
                     },
                 );
                 if card.play {
-                    app.actions.push(Action::PlayContext {
-                        uri: head.uri.clone(),
-                        offset_uri: None,
-                        offset_index: None,
-                    });
+                    if context_here {
+                        app.actions.push(Action::TogglePlay);
+                    } else {
+                        app.actions.push(Action::PlayContext {
+                            uri: head.uri.clone(),
+                            offset_uri: None,
+                            offset_index: None,
+                        });
+                    }
                 } else if card.clicked
                     && let Some(page) = page_of(&head.uri)
                 {

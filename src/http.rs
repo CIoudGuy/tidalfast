@@ -125,6 +125,12 @@ pub fn build_blocking(
 /// blocking client panics when it is built where an async runtime is
 /// running (the backend's thread is one), which took the whole backend down
 /// at the first Download; it is built on a thread of its own instead.
+///
+/// Note: `reqwest::blocking::ClientBuilder` (0.12) does not expose a separate
+/// `read_timeout`; its `.timeout(timeout)` sets the per-read / per-send idle
+/// deadline in `reqwest::blocking::Response::read`, not a whole-transfer cap,
+/// so long Hi-Res FLAC downloads finish cleanly while bytes keep arriving and
+/// fail promptly on a stalled connection.
 pub fn blocking_download_client(
     proxy: &ProxyConfig,
     connect_timeout: Duration,
@@ -497,5 +503,83 @@ mod tests {
         assert_eq!(guard().unwrap_err(), OFFLINE_MODE_ERROR);
         set_offline_mode(false);
         assert!(http.client().is_ok() && guard().is_ok());
+    }
+
+    #[test]
+    fn blocking_download_client_allows_slow_streaming_past_per_read_timeout_and_fails_on_stall() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        // 5 chunks spaced 90 ms apart (~450 ms total) succeed with a 250 ms
+        // per-read timeout because each individual read arrives within 250 ms.
+        let trickle = TcpListener::bind("127.0.0.1:0").unwrap();
+        let trickle_addr = trickle.local_addr().unwrap();
+        let trickle_thread = thread::spawn(move || {
+            let (mut stream, _) = trickle.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 80\r\nConnection: close\r\n\r\n");
+            for i in 0u8..5 {
+                thread::sleep(Duration::from_millis(90));
+                if stream.write_all(&[i; 16]).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let client = blocking_download_client(
+            &ProxyConfig::Off,
+            Duration::from_secs(2),
+            Duration::from_millis(250),
+        )
+        .unwrap();
+        let mut resp = client
+            .get(format!("http://{trickle_addr}/stream"))
+            .send()
+            .unwrap();
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 32];
+        loop {
+            let n = resp.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(received.len(), 80);
+        trickle_thread.join().unwrap();
+
+        // A stalled body pauses longer than 250 ms and must fail the read.
+        let stall = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stall_addr = stall.local_addr().unwrap();
+        let stall_thread = thread::spawn(move || {
+            let (mut stream, _) = stall.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&[1u8; 8]);
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(450));
+        });
+
+        let mut stalled_resp = client
+            .get(format!("http://{stall_addr}/stall"))
+            .send()
+            .unwrap();
+        let mut first = [0u8; 8];
+        stalled_resp.read_exact(&mut first).unwrap();
+        let mut rest = [0u8; 24];
+        let err = stalled_resp.read(&mut rest).unwrap_err();
+        let is_timeout = err.kind() == std::io::ErrorKind::TimedOut
+            || err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+                .is_some_and(reqwest::Error::is_timeout);
+        assert!(is_timeout, "expected per-read timeout error, got {err:?}");
+        stall_thread.join().unwrap();
     }
 }

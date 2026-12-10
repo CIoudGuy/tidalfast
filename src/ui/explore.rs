@@ -247,8 +247,9 @@ fn modules(app: &mut App, ui: &mut egui::Ui, path: &str, shelves: &[Shelf]) {
                 more,
                 widgets::CardSizing::MODULE,
                 |ui| {
-                    for item in &shelf.items {
-                        super::home::tidal_card(app, ui, item, true);
+                    for (item_index, item) in shelf.items.iter().enumerate() {
+                        let mark = shelf.marks.get(item_index).copied().unwrap_or_default();
+                        super::home::tidal_card_marked(app, ui, item, true, mark);
                     }
                 },
             )
@@ -259,11 +260,41 @@ fn modules(app: &mut App, ui: &mut egui::Ui, path: &str, shelves: &[Shelf]) {
     }
 }
 
-/// A View all page: its songs as a table, anything else as a grid.
+/// A View all page: its songs as a table, promos/links as their modules,
+/// anything else as a grid.
 fn data_page(app: &mut App, ui: &mut egui::Ui, path: &str, shelves: &[Shelf], title: &str) {
     let palette = app.palette;
     for (index, shelf) in shelves.iter().enumerate() {
-        if shelf.items.is_empty() {
+        if shelf.items.is_empty() && shelf.promos.is_empty() && shelf.links.is_empty() {
+            continue;
+        }
+        let id = format!("explore-data-{path}-{index}");
+        if !shelf.links.is_empty() {
+            if !shelf.title.is_empty() && shelf.title != title {
+                widgets::section_header_link(ui, &palette, &shelf.title, None);
+                ui.add_space(16.0);
+            }
+            ui.push_id(&id, |ui| {
+                if shelf.cloud {
+                    pill_row(app, ui, &shelf.links);
+                } else {
+                    link_grid(app, ui, &shelf.links);
+                }
+            });
+            ui.add_space(40.0);
+            continue;
+        }
+        if !shelf.promos.is_empty() {
+            let more = super::home_feeds::featured(
+                app,
+                ui,
+                &id,
+                shelf,
+                super::home_feeds::FeaturedRow::Module,
+            );
+            if more && let Some(more_path) = &shelf.more {
+                open(app, more_path, &shelf.title);
+            }
             continue;
         }
         // The page's own name is already the heading.
@@ -310,8 +341,9 @@ fn data_page(app: &mut App, ui: &mut egui::Ui, path: &str, shelves: &[Shelf], ti
                 super::videos::grid(app, ui, &list, Some(&from));
             } else {
                 widgets::grid(ui, |ui| {
-                    for item in &shelf.items {
-                        super::home::tidal_card(app, ui, item, true);
+                    for (item_index, item) in shelf.items.iter().enumerate() {
+                        let mark = shelf.marks.get(item_index).copied().unwrap_or_default();
+                        super::home::tidal_card_marked(app, ui, item, true, mark);
                     }
                 });
             }
@@ -515,29 +547,42 @@ fn link_icon(link: &PageLink) -> Icon {
     }
 }
 
-/// Explore's icon links (New, Top, Videos, HiRes, Clean Content): three
-/// columns, each an icon and a 14-point semibold name.
+fn link_grid_columns(width: f32) -> usize {
+    ((width / 180.0).floor() as usize).clamp(1, LINK_COLUMNS)
+}
+
+/// Explore's icon links (New, Top, Videos, HiRes, Clean Content): up to three
+/// responsive columns, each an icon and a clipped/ellipsized 14-point semibold name.
 fn link_grid(app: &mut App, ui: &mut egui::Ui, links: &[PageLink]) {
     let width = ui.available_width();
-    let column = (width / LINK_COLUMNS as f32).min(303.0);
-    let rows = links.len().div_ceil(LINK_COLUMNS);
+    let columns = link_grid_columns(width);
+    let column = (width / columns as f32).min(303.0);
+    let rows = links.len().div_ceil(columns);
     let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * LINK_ROW), Sense::hover());
     for (index, link) in links.iter().enumerate() {
         let cell = Rect::from_min_size(
             pos2(
-                area.left() + (index % LINK_COLUMNS) as f32 * column,
-                area.top() + (index / LINK_COLUMNS) as f32 * LINK_ROW,
+                area.left() + (index % columns) as f32 * column,
+                area.top() + (index / columns) as f32 * LINK_ROW,
             ),
             vec2(column, LINK_ROW),
         );
-        let galley = ui.painter().layout_no_wrap(
-            link.title.clone(),
+        let text_max = (column - 55.0).max(20.0);
+        let galley = crate::bidi::layout(
+            ui.painter(),
+            &link.title,
             theme::semibold(14.0),
             app.palette.text,
+            text_max,
+            1,
+            Some('\u{2026}'),
         );
         let hit = Rect::from_min_size(
             pos2(cell.left() + 8.0, cell.center().y - 18.0),
-            vec2((47.0 + galley.size().x + 8.0).min(column - 8.0), 36.0),
+            vec2(
+                (47.0 + galley.size().x + 8.0).min((column - 8.0).max(40.0)),
+                36.0,
+            ),
         );
         let response = ui
             .interact(hit, ui.id().with(("link", index)), Sense::click())
@@ -555,7 +600,7 @@ fn link_grid(app: &mut App, ui: &mut egui::Ui, links: &[PageLink]) {
             Rect::from_center_size(pos2(cell.left() + 26.0, cell.center().y), Vec2::splat(20.0));
         let words = Rect::from_min_size(
             pos2(cell.left() + 47.0, cell.center().y - galley.size().y / 2.0),
-            galley.size(),
+            vec2(galley.size().x.min(text_max), galley.size().y),
         );
         // A theme's rules for the link (`a._item_8056dae[data-test^=page-link-]
         // { background; color }` and its `:hover`).
@@ -572,6 +617,7 @@ fn link_grid(app: &mut App, ui: &mut egui::Ui, links: &[PageLink]) {
         super::plugin_dom::paint_page_link(ui, hit, CornerRadius::same(corner), fill);
         theme::paint_icon(ui, link_icon(link), icon, 20.0, ink);
         ui.painter()
+            .with_clip_rect(hit.intersect(ui.clip_rect()))
             .galley_with_override_text_color(words.min, galley, ink);
         theme::focus_ring(ui, &response);
         if response.clicked() {

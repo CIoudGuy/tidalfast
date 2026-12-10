@@ -213,33 +213,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                                 .any(|item| app.downloads.is_kept(item.uri()));
                             // TIDAL's BPM and KEY columns show where it has analysed the tracks.
                             let dj = tracks.iter().any(|track| track.audio_analysis.is_some());
+                            let artist_page = Page::Artist(id.to_string());
                             let render_top = |ui: &mut egui::Ui, app: &mut App| {
-                                // TIDAL's Top Tracks rows are 54 high.
-                                widgets::with_row_height(ui, 54.0, |ui| {
-                                    for (index, item) in items.iter().take(limit).enumerate() {
-                                        widgets::track_row(
-                                            ui,
-                                            app,
-                                            TrackRow {
-                                                index,
-                                                number: Some(index + 1),
-                                                item,
-                                                context: &context,
-                                                show_cover: true,
-                                                numbered: false,
-                                                show_album: true,
-                                                added_at: None,
-                                                show_added: false,
-                                                added_by: None,
-                                                show_added_by: false,
-                                                compact: false,
-                                                shift: 0.0,
-                                                picked: false,
-                                                picked_songs: &[],
-                                            },
-                                        );
-                                    }
-                                });
+                                render_selectable_rows(
+                                    app,
+                                    ui,
+                                    &artist_page,
+                                    "top",
+                                    &items,
+                                    limit,
+                                    &context,
+                                );
                             };
                             let draw_table = |ui: &mut egui::Ui, app: &mut App| {
                                 // TIDAL's Top Tracks have no # column; the cover plays.
@@ -488,7 +472,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                             }
                         }
                         ui.add_space(16.0);
-                        track_table(app, ui, &credits, 5);
+                        track_table(
+                            app,
+                            ui,
+                            &Page::Artist(id.to_string()),
+                            "credits",
+                            &credits,
+                            5,
+                        );
                         ui.add_space(40.0);
                     }
                 });
@@ -1815,6 +1806,13 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                     playlist.uri.clone(),
                     Page::Playlist(playlist.id.clone()),
                 );
+                widgets::context_drag_source(
+                    ui,
+                    &card.response,
+                    &playlist.uri,
+                    &playlist.name,
+                    pick_image(&playlist.images, 64),
+                );
                 if let Some(more) = &card.more {
                     widgets::menu_popup(more)
                         .id(more_id)
@@ -1830,7 +1828,7 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
         ArtistSection::Credits => {
             let credits = page.credits_all.get().cloned().unwrap_or_default();
             let count = credits.len();
-            track_table(app, ui, &credits, count);
+            track_table(app, ui, &key, "credits", &credits, count);
         }
         ArtistSection::Related => {
             let related = page.related.get().cloned().unwrap_or_default();
@@ -2313,6 +2311,13 @@ fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models
         app.actions
             .push(Action::Open(Page::Playlist(playlist.id.clone())));
     }
+    widgets::context_drag_source(
+        ui,
+        &card.response,
+        &playlist.uri,
+        &playlist.name,
+        pick_image(&playlist.images, 64),
+    );
     if let Some(more) = &card.more {
         widgets::menu_popup(more)
             .id(more_id)
@@ -2325,11 +2330,76 @@ fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models
         .show(|ui| widgets::playlist_menu(ui, app, playlist));
 }
 
+/// Renders up to `limit` artist track rows with Shift/Ctrl/Cmd multi-select.
+fn render_selectable_rows(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    page: &Page,
+    view: &str,
+    items: &[PlayableItem],
+    limit: usize,
+    context: &RowContext,
+) {
+    let shown_len = items.len().min(limit);
+    let picked_songs: Vec<PlayableItem> = app
+        .picked_rows_in(page, view)
+        .map(|rows| {
+            rows.iter()
+                .filter(|&&row| row < shown_len)
+                .map(|&row| items[row].clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut pick = None;
+    widgets::with_row_height(ui, 54.0, |ui| {
+        for (index, item) in items.iter().take(limit).enumerate() {
+            let row_picked = app
+                .picked_rows_in(page, view)
+                .is_some_and(|rows| rows.contains(&index));
+            if let Some(asked) = widgets::track_row(
+                ui,
+                app,
+                TrackRow {
+                    index,
+                    number: Some(index + 1),
+                    item,
+                    context,
+                    show_cover: true,
+                    numbered: false,
+                    show_album: true,
+                    added_at: None,
+                    show_added: false,
+                    added_by: None,
+                    show_added_by: false,
+                    compact: false,
+                    shift: 0.0,
+                    picked: row_picked,
+                    picked_songs: &picked_songs,
+                },
+            ) {
+                pick = Some((index, asked));
+            }
+        }
+    });
+    if let Some((row, asked)) = pick {
+        app.pick_row(page, view, row, asked, shown_len);
+    }
+    if !picked_songs.is_empty()
+        && !ui.ctx().egui_wants_keyboard_input()
+        && app.dialog.is_none()
+        && ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::C))
+    {
+        app.actions.push(Action::CopySongs(picked_songs));
+    }
+}
+
 /// A table of tracks as the artist page shows them: cover, title, album,
 /// time, and BPM and key where TIDAL has them. The first `limit` rows.
 fn track_table(
     app: &mut App,
     ui: &mut egui::Ui,
+    page: &Page,
+    view: &str,
     tracks: &[crate::api::models::Track],
     limit: usize,
 ) {
@@ -2348,31 +2418,7 @@ fn track_table(
         .any(|item| app.downloads.is_kept(item.uri()));
     let dj = tracks.iter().any(|track| track.audio_analysis.is_some());
     let render = |ui: &mut egui::Ui, app: &mut App| {
-        widgets::with_row_height(ui, 54.0, |ui| {
-            for (index, item) in items.iter().take(limit).enumerate() {
-                widgets::track_row(
-                    ui,
-                    app,
-                    TrackRow {
-                        index,
-                        number: Some(index + 1),
-                        item,
-                        context: &context,
-                        show_cover: true,
-                        numbered: false,
-                        show_album: true,
-                        added_at: None,
-                        show_added: false,
-                        added_by: None,
-                        show_added_by: false,
-                        compact: false,
-                        shift: 0.0,
-                        picked: false,
-                        picked_songs: &[],
-                    },
-                );
-            }
-        });
+        render_selectable_rows(app, ui, page, view, &items, limit, &context);
     };
     let draw = |ui: &mut egui::Ui, app: &mut App| {
         widgets::table_header(
@@ -2747,7 +2793,14 @@ fn own_profile(app: &mut App, ui: &mut egui::Ui, id: &str, content: &OwnProfile)
                 .push(Action::Open(Page::ArtistTopTracks(id.to_string())));
         }
         ui.add_space(16.0);
-        track_table(app, ui, &content.tracks, 5);
+        track_table(
+            app,
+            ui,
+            &Page::Artist(id.to_string()),
+            "own-tracks",
+            &content.tracks,
+            5,
+        );
         ui.add_space(40.0);
     }
     if !content.playlists.is_empty() {

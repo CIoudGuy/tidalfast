@@ -191,15 +191,38 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// The artist uploads go under, or a message why there is none.
+    /// Opens guided artist-name onboarding instead of a dead-end toast when
+    /// the account has no TIDAL Upload artist profile yet.
+    fn open_upload_artist_onboarding(&mut self, files: Vec<PathBuf>, album_id: Option<String>) {
+        let default_name = self
+            .user
+            .as_ref()
+            .and_then(|user| user.safe_name().map(str::to_string))
+            .unwrap_or_default();
+        self.dialog = Some(Dialog::UploadArtistOnboarding {
+            name: default_name,
+            pending_files: files,
+            pending_album: album_id,
+            checking: false,
+        });
+    }
+
+    pub(super) fn check_upload_artist(&mut self) {
+        if let Some(Dialog::UploadArtistOnboarding { checking, .. }) = &mut self.dialog {
+            *checking = true;
+        }
+        self.uploads.artist_loading = true;
+        self.backend.api(ApiRequest::Upload(UploadRequest::Artist));
+    }
+
+    /// The artist uploads go under, or onboarding / a retry hint when none exists.
     fn upload_artist_id(&mut self) -> Option<String> {
         match &self.uploads.artist {
             Some(Some(artist)) => Some(artist.id.clone()),
             Some(None) => {
-                self.toast_error(gettext(
-                    self.locale,
-                    "Before uploading, let us know what name to release your music under.",
-                ));
+                if !matches!(self.dialog, Some(Dialog::UploadArtistOnboarding { .. })) {
+                    self.open_upload_artist_onboarding(Vec::new(), None);
+                }
                 None
             }
             None => {
@@ -223,7 +246,14 @@ impl App {
         if !refused.is_empty() {
             self.toast_error(gettext(self.locale, "This file format isn't supported."));
         }
-        if files.is_empty() || self.upload_artist_id().is_none() {
+        if files.is_empty() {
+            return;
+        }
+        if matches!(self.uploads.artist, Some(None)) {
+            self.open_upload_artist_onboarding(files, None);
+            return;
+        }
+        if self.upload_artist_id().is_none() {
             return;
         }
         if files.len() == 1 && self.uploads.loaded && self.uploads.existing().is_empty() {
@@ -291,6 +321,10 @@ impl App {
     /// "Add to an existing album" > Add, and "Add tracks": the files go into
     /// that release; its dialog opens with them listed as Preparing.
     fn add_upload_files(&mut self, files: Vec<PathBuf>, album_id: String) {
+        if matches!(self.uploads.artist, Some(None)) {
+            self.open_upload_artist_onboarding(files, Some(album_id));
+            return;
+        }
         let Some(artist_id) = self.upload_artist_id() else {
             return;
         };
@@ -344,7 +378,9 @@ impl App {
     pub(super) fn handle_upload_action(&mut self, action: UploadAction, ctx: &egui::Context) {
         match action {
             UploadAction::Pick => {
-                if !self.uploads.picking {
+                if matches!(self.uploads.artist, Some(None)) {
+                    self.open_upload_artist_onboarding(Vec::new(), None);
+                } else if !self.uploads.picking {
                     self.uploads.picking = true;
                     pick_on_thread(ctx.clone(), self.uploads.picked.clone(), None, None);
                 }
@@ -610,8 +646,67 @@ impl App {
             UploadResponse::Artist(result) => {
                 self.uploads.artist_loading = false;
                 match result {
-                    Ok(artist) => self.uploads.artist = Some(artist),
-                    Err(error) => log::debug!("TIDAL Upload artist unavailable: {error}"),
+                    Ok(mut artist) => {
+                        let onboarding =
+                            matches!(self.dialog, Some(Dialog::UploadArtistOnboarding { .. }));
+                        if onboarding {
+                            if let Some(found) = artist.as_mut() {
+                                let Some(Dialog::UploadArtistOnboarding {
+                                    name,
+                                    pending_files,
+                                    pending_album,
+                                    ..
+                                }) = self.dialog.take()
+                                else {
+                                    unreachable!();
+                                };
+                                let wanted = name.trim().to_string();
+                                if !wanted.is_empty() && found.name != wanted {
+                                    found.name.clone_from(&wanted);
+                                    self.write_upload(UploadRequest::RenameArtist {
+                                        artist_id: found.id.clone(),
+                                        name: wanted,
+                                    });
+                                }
+                                self.uploads.artist = Some(artist);
+                                if !pending_files.is_empty() {
+                                    match pending_album {
+                                        Some(album_id) => {
+                                            self.add_upload_files(pending_files, album_id);
+                                        }
+                                        None => self.choose_upload_files(pending_files),
+                                    }
+                                }
+                            } else {
+                                self.uploads.artist = Some(None);
+                                if let Some(Dialog::UploadArtistOnboarding { checking, .. }) =
+                                    &mut self.dialog
+                                    && *checking
+                                {
+                                    *checking = false;
+                                    self.toast_error(gettext(
+                                        self.locale,
+                                        "No TIDAL artist profile found yet. Finish setup on TIDAL, then continue.",
+                                    ));
+                                }
+                            }
+                        } else {
+                            self.uploads.artist = Some(artist);
+                        }
+                    }
+                    Err(error) => {
+                        log::debug!("TIDAL Upload artist unavailable: {error}");
+                        if let Some(Dialog::UploadArtistOnboarding { checking, .. }) =
+                            &mut self.dialog
+                            && *checking
+                        {
+                            *checking = false;
+                            self.toast_error(gettext(
+                                self.locale,
+                                "Couldn't check your TIDAL artist profile. Try again.",
+                            ));
+                        }
+                    }
                 }
             }
             UploadResponse::Tracks { album_id, result } => {
@@ -1222,6 +1317,35 @@ mod tests {
             1
         );
         assert!(requests.contains(&UploadRequest::Artist));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn missing_artist_opens_onboarding_dialog_and_resumes_upload_when_ready() {
+        let mut app = app("onboarding");
+        app.uploads.artist = Some(None);
+        let ctx = egui::Context::default();
+        app.handle_upload_action(UploadAction::Chosen(file()), &ctx);
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::UploadArtistOnboarding { pending_files, .. }) if pending_files.len() == 1
+        ));
+        app.check_upload_artist();
+        assert!(
+            app.backend
+                .take_upload_requests()
+                .contains(&UploadRequest::Artist)
+        );
+        app.handle_api(ApiResponse::Upload(UploadResponse::Artist(Ok(Some(
+            UploadArtist {
+                id: "88".into(),
+                name: "Me".into(),
+            },
+        )))));
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::Upload(dialog)) if matches!(**dialog, UploadDialog::Organize { .. })
+        ));
         app.backend.shutdown();
     }
 }

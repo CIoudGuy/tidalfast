@@ -946,12 +946,17 @@ fn local_section(app: &mut App, ui: &mut egui::Ui, width: f32) {
         x += column;
     }
     ui.add_space(16.0);
-    for (index, track) in report
+    let shown_tracks: Vec<&crate::play_stats::TopEntry> = report
         .top_tracks_by_plays
         .iter()
         .take(crate::activity::LOCAL_TOP_TRACKS)
-        .enumerate()
-    {
+        .collect();
+    let play_uris: Vec<String> = shown_tracks
+        .iter()
+        .filter(|track| !track.uri.is_empty())
+        .map(|track| track.uri.clone())
+        .collect();
+    for (index, track) in shown_tracks.into_iter().enumerate() {
         let (rect, response) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
         if response.hovered() {
             ui.painter()
@@ -1013,8 +1018,14 @@ fn local_section(app: &mut App, ui: &mut egui::Ui, width: f32) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         theme::focus_ring(ui, &response);
-        if response.clicked() && !track.uri.is_empty() {
-            app.actions.push(Action::OpenUri(track.uri.clone()));
+        if response.clicked()
+            && !track.uri.is_empty()
+            && let Some(play_index) = play_uris.iter().position(|uri| uri == &track.uri)
+        {
+            app.actions.push(Action::PlayUris {
+                uris: play_uris.clone(),
+                index: play_index as u32,
+            });
         }
     }
 }

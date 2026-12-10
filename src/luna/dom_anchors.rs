@@ -4045,6 +4045,7 @@ pub fn theme_roles(out: &mut Vec<HostNode>) {
     out.push(
         el(THEME_MENU, Some(THEME_MENU_BOX), "div")
             .modules(&["contextMenu"])
+            .test("contextmenu")
             .attr("role", "menu"),
     );
     out.push(el(THEME_MENU_HEADER, Some(THEME_MENU), "div").class("_header_2f58a49"));
@@ -4062,6 +4063,7 @@ pub fn theme_roles(out: &mut Vec<HostNode>) {
     out.push(
         el(THEME_SUBMENU_ROW, Some(THEME_SUBMENU_ITEM), "div")
             .modules(&["actionItem"])
+            .attr("data-type", "contextmenu-item__submenu")
             .attr("role", "menuitem"),
     );
     out.push(
@@ -4137,6 +4139,7 @@ pub fn theme_roles(out: &mut Vec<HostNode>) {
         el(THEME_MENU_HOVER_ROW, Some(THEME_MENU_HOVER_ITEM), "div")
             .modules(&["actionItem"])
             .class("_actionItemHover_b281718")
+            .attr("data-type", "contextmenu-item")
             .attr("role", "menuitem"),
     );
     out.push(
@@ -7748,12 +7751,9 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
                 .at(whole),
         );
     } else {
-        let mut media = el(table.clone(), Some(parent), "div")
+        let media = el(table.clone(), Some(parent), "div")
             .attr("data-type", "media-table")
             .test("media-table");
-        if !joined {
-            media = media.attr("role", "table").attr("aria-label", "Tracklist");
-        }
         out.push(media.modules(&["table"]).at(list.rect));
     }
     // An album's heading row shares the first row's box (TIDAL 2.47.0,
@@ -7811,7 +7811,17 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
         out.push(slot.at(rect));
         first
     } else {
-        table.clone()
+        let whole = match (list.header_rect, list.rect) {
+            (Some(h), Some(r)) => Some(union(h, r)),
+            (h, r) => h.or(r),
+        };
+        out.push(
+            el(body.clone(), Some(&table), "div")
+                .attr("role", "table")
+                .attr("aria-label", "Tracklist")
+                .at(whole),
+        );
+        body.clone()
     };
     out.push(
         el(header.clone(), Some(&header_parent), "div")
@@ -7975,9 +7985,6 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
     // `div[style] > div[draggable] > div._tableRow_`. The cotton candy
     // family's `div:nth-child(1) > div > div { border-style: none }` takes
     // the line off the first rendered row only, as in TIDAL.
-    if !joined {
-        out.push(el(body.clone(), Some(&table), "div").at(list.rect));
-    }
     for row in &list.rows {
         let key = keys::row(&list.id, row.index);
         let slot = format!("{key}:slot");
@@ -8321,7 +8328,6 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
     let cell = |name: &str| keys::row_cell(list, row.index, name);
     let mut node = el(key.clone(), Some(parent), "div")
         .modules(&["tableRow"])
-        .class("_rowContainer_ebb4cfc")
         .test("tracklist-row")
         .attr("role", "row")
         .attr("tabindex", "0")
@@ -8980,11 +8986,11 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
     out.push(
         el(ARTIST, Some(ARTIST_ROW), "span")
             .test("footer-artist-name")
-            .modules(&["artistName"])
-            .class("_artist_20c7124")
             .class("_marketText_1lyag_1")
             .class("_paragraph10_1lyag_156")
             .class("_text20_1lyag_291")
+            .class("_artist_20c7124")
+            .modules(&["artistName"])
             .at(p.rect(P::Artist)),
     );
     // Each artist's link as TIDAL 2.47.0's (captured).
@@ -9058,12 +9064,11 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .attr("aria-pressed", p.favorite.to_string())
             .attr("type", "button")
             .attr("data-status", "closed")
-            .modules(&["favoriteButton"])
             .class("_favoriteButton_27f1fac")
-            // TIDAL 2.43.2's heart: `._favoriteButton_499c518._button_c372e89`,
-            // `._favorite_e54272d` once liked, else `._gray_c82f8e6`, with its
-            // sprite in `svg._icon_77f3f89 > use` (the cotton candy family
-            // fills them).
+            // TIDAL 2.47.0's footer heart uses `_favoriteButton_27f1fac`
+            // (not track rows' `_favoriteButton_499c518`), `_favorite_e54272d`
+            // once liked, else `_gray_c82f8e6`, with its sprite in
+            // `svg._icon_77f3f89 > use`.
             .class(if p.favorite {
                 "_favorite_e54272d"
             } else {
@@ -12856,5 +12861,62 @@ mod tests {
         assert_eq!(stack_level(keys::COLLECTION_SUBMENU), Some(5));
         assert_eq!(stack_level(keys::NP_FULLSCREEN), Some(3));
         assert_eq!(stack_level(keys::NP_FULLSCREEN_VIEW), Some(3));
+    }
+
+    #[test]
+    fn tidal_247_anchor_parity_attributes_class_order_and_nesting() {
+        let mut frame = sample_frame();
+        frame.lists.push(TrackList {
+            id: "mix:1".into(),
+            rect: Some([288.0, 400.0, 1000.0, 200.0]),
+            header_rect: Some([288.0, 364.0, 1000.0, 36.0]),
+            rows: vec![TrackRow {
+                index: 0,
+                track_id: "t1".into(),
+                title: "Song".into(),
+                rect: Some([288.0, 400.0, 1000.0, 56.0]),
+                ..TrackRow::default()
+            }],
+            ..TrackList::default()
+        });
+        let tree = build(&frame);
+        assert_eq!(
+            attr(find(&tree, keys::THEME_MENU), "data-test"),
+            Some("contextmenu")
+        );
+        assert_eq!(
+            attr(find(&tree, keys::THEME_MENU_HOVER_ROW), "data-type"),
+            Some("contextmenu-item")
+        );
+        assert_eq!(
+            attr(find(&tree, keys::THEME_SUBMENU_ROW), "data-type"),
+            Some("contextmenu-item__submenu")
+        );
+        let artist_cls = attr(find(&tree, keys::ARTIST), "class").unwrap_or("");
+        assert!(
+            artist_cls.starts_with("_marketText_1lyag_1 "),
+            "footer-artist-name classes should start with _marketText_1lyag_1: {artist_cls}"
+        );
+        let row_cls = attr(find(&tree, &keys::row("album:55", 0)), "class").unwrap_or("");
+        assert!(
+            !row_cls.contains("_rowContainer_ebb4cfc"),
+            "tracklist-row must not carry stale _rowContainer_ebb4cfc: {row_cls}"
+        );
+        let fav_cls = attr(find(&tree, keys::FAVORITE), "class").unwrap_or("");
+        assert!(
+            fav_cls.contains("_favoriteButton_27f1fac")
+                && !fav_cls.contains("_favoriteButton_499c518"),
+            "footer-favorite-button must carry 2.47 _favoriteButton_27f1fac only: {fav_cls}"
+        );
+        let mix_table = find(&tree, &keys::list("mix:1"));
+        assert_eq!(attr(mix_table, "data-test"), Some("media-table"));
+        assert_eq!(attr(mix_table, "role"), None);
+        let mix_rows = find(&tree, &format!("{}:rows", keys::list("mix:1")));
+        assert_eq!(
+            mix_rows.parent.as_deref(),
+            Some(keys::list("mix:1").as_str())
+        );
+        assert_eq!(attr(mix_rows, "role"), Some("table"));
+        assert_eq!(attr(mix_rows, "aria-label"), Some("Tracklist"));
     }
 }

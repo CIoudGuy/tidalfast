@@ -1118,19 +1118,36 @@ impl ChildHub {
     /// A plugin was unloaded, disabled or removed: its programs stop and its
     /// questions go away.
     pub fn close_plugin(&mut self, plugin: &str) {
+        self.close_plugin_inner(plugin, false);
+    }
+
+    /// Like [`Self::close_plugin`], but keeps pending synchronous-call
+    /// questions (`later: true`) alive so the user still sees and can answer
+    /// the prompt after a synchronous `execSync`/`spawnSync` threw `EACCES`.
+    pub fn close_plugin_keep_later(&mut self, plugin: &str) {
+        self.close_plugin_inner(plugin, true);
+    }
+
+    fn close_plugin_inner(&mut self, plugin: &str, keep_later: bool) {
         for r in self.running.values().filter(|r| r.plugin == plugin) {
             let _ = r.ctl.send(Ctl::Kill("SIGTERM".into()));
         }
         let gone: Vec<u32> = self
             .waiting
             .iter()
-            .filter(|w| w.request.plugin == plugin)
+            .filter(|w| w.request.plugin == plugin && !(keep_later && w.later))
             .flat_map(|w| w.items.iter().map(|(h, _)| *h))
             .collect();
         for h in gone {
             self.queued.remove(&h);
         }
-        self.waiting.retain(|w| w.request.plugin != plugin);
+        self.waiting
+            .retain(|w| w.request.plugin != plugin || (keep_later && w.later));
+    }
+
+    /// Clears any recent Deny cooldowns for `plugin` so it can ask again.
+    pub fn clear_denied(&mut self, plugin: &str) {
+        self.denied.retain(|(p, _), _| p != plugin);
     }
 
     /// A plugin was removed: the answers kept for it (a recent No, an Allow
@@ -1205,3 +1222,63 @@ fn fail(notify: &Notifier, handle: u32, message: &str) {
 #[cfg(test)]
 #[path = "child_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod sync_ask_tests {
+    use super::*;
+
+    fn sample_prepared(name: &str) -> Prepared {
+        Prepared {
+            spec: Spec {
+                exe: PathBuf::from(name),
+                args: vec!["--version".into()],
+                raw_tail: None,
+                cwd: None,
+                env: None,
+                pipes: [true, true, true],
+            },
+            program: format!("/usr/bin/{name}"),
+            name: name.into(),
+            command: format!("{name} --version"),
+            shell: false,
+            remember: true,
+        }
+    }
+
+    #[test]
+    fn close_plugin_keep_later_preserves_sync_prompts_and_clears_async_ones() {
+        let mut hub = ChildHub::default();
+        let notify: Notifier = Arc::new(|_| {});
+        let sync_prog = sample_prepared("mpv");
+        let async_prog = sample_prepared("ffmpeg");
+        hub.ask_for_later("P1", &sync_prog);
+        let (_, _) = hub.submit("P1", async_prog, false, &notify);
+        assert_eq!(hub.requests().len(), 2);
+
+        hub.close_plugin_keep_later("P1");
+        let remaining = hub.requests();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "mpv");
+
+        hub.close_plugin("P1");
+        assert!(hub.requests().is_empty());
+    }
+
+    #[test]
+    fn clear_denied_lifts_sync_program_cooldown() {
+        let mut hub = ChildHub::default();
+        let notify: Notifier = Arc::new(|_| {});
+        let prog = sample_prepared("mpv");
+        hub.ask_for_later("P1", &prog);
+        let id = hub.requests()[0].id;
+        assert!(hub.answer(id, ProgramChoice::Deny, &notify).is_none());
+
+        // Still under cooldown: ask_for_later is suppressed.
+        hub.ask_for_later("P1", &prog);
+        assert!(hub.requests().is_empty());
+
+        hub.clear_denied("P1");
+        hub.ask_for_later("P1", &prog);
+        assert_eq!(hub.requests().len(), 1);
+    }
+}

@@ -258,6 +258,13 @@ pub(crate) fn card_meta(locale: crate::i18n::Locale, card: &Card) -> (Option<Ico
 fn card(app: &mut App, ui: &mut egui::Ui, card: &Card) {
     let palette = app.palette;
     let width = widgets::card_width(ui);
+    let album_id = app.uploads.album_id(&card.key);
+    let album_uri = album_id.as_ref().map(|id| format!("tidal:album:{id}"));
+    let playable = !card.uploading && card.tracks > 0 && album_uri.is_some();
+    let context_here = album_uri
+        .as_deref()
+        .is_some_and(|uri| app.playing_context_is(uri));
+    let playing_here = context_here && app.believed_playing();
     let (rect, response) =
         ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click());
     response.widget_info(|| {
@@ -267,20 +274,40 @@ fn card(app: &mut App, ui: &mut egui::Ui, card: &Card) {
             format!("{}, {}", card.title, card.artist_name),
         )
     });
+    let mut play_clicked = false;
     if ui.is_rect_visible(rect) {
         let cover = Rect::from_min_size(rect.min, vec2(width, width));
+        let play_rect = Rect::from_min_size(
+            egui::pos2(cover.right() - 40.0 - 8.0, cover.bottom() - 40.0 - 8.0),
+            vec2(40.0, 40.0),
+        );
         paint_card_cover(app, ui, card, cover);
         if card.uploading {
             ui.painter()
                 .rect_filled(cover, 3.0, Color32::from_black_alpha(60));
         }
-        let hover = widgets::card_overlay(ui, &response, response.hovered());
+        let card_hovered = response.hovered() || (playable && ui.rect_contains_pointer(play_rect));
+        let hover = widgets::card_overlay(ui, &response, card_hovered);
         if hover > 0.0 {
             widgets::paint_vertical_gradient(
                 ui,
                 cover,
                 Color32::TRANSPARENT,
                 Color32::from_black_alpha(166).gamma_multiply(hover),
+            );
+        }
+        if playable && (hover > 0.0 || playing_here) {
+            let play_id_key = ui.id().with(("upload-card-play", &card.key));
+            play_clicked = widgets::themed_play_circle_button(
+                ui,
+                &response,
+                play_rect,
+                40.0,
+                None,
+                playing_here,
+                if playing_here { 1.0 } else { hover },
+                app.locale,
+                Some(play_id_key),
             );
         }
         let secondary = Color32::from_rgb(0xaf, 0xaf, 0xb6);
@@ -342,23 +369,62 @@ fn card(app: &mut App, ui: &mut egui::Ui, card: &Card) {
         );
     }
     theme::focus_ring(ui, &response);
-    if response.clicked() {
+    if play_clicked {
+        if context_here {
+            app.actions.push(Action::TogglePlay);
+        } else if let Some(uri) = album_uri {
+            app.actions.push(Action::PlayContext {
+                uri,
+                offset_uri: None,
+                offset_index: None,
+            });
+        }
+    } else if response.clicked() {
         push(app, UploadAction::OpenAlbum(card.key.clone()));
     }
     card_menu(app, &response, card);
 }
 
-/// Right-click on a card, as TIDAL's: Edit album, Share (Copy link) and
-/// Delete album in red.
+/// Right-click on a card: Play, Open album, Edit album, Share (Copy link)
+/// and Delete album in red.
 fn card_menu(app: &mut App, response: &egui::Response, card: &Card) {
     let palette = app.palette;
     let locale = app.locale;
-    let has_link = app.uploads.album_id(&card.key).is_some();
+    let album_id = app.uploads.album_id(&card.key);
+    let has_link = album_id.is_some();
     let mut next = None;
+    let mut action = None;
     egui::Popup::context_menu(response)
         .id(egui::Id::new(("upload-card-menu", &card.key)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| {
+            if let Some(id) = album_id.as_deref()
+                && !card.uploading
+            {
+                if card.tracks > 0 {
+                    let uri = format!("tidal:album:{id}");
+                    let active = app.playing_context_is(&uri) && app.believed_playing();
+                    let label = if active {
+                        gettext(locale, "Pause")
+                    } else {
+                        gettext(locale, "Play")
+                    };
+                    if widgets::menu_item(ui, &palette, None, &label) {
+                        action = Some(if active {
+                            Action::TogglePlay
+                        } else {
+                            Action::PlayContext {
+                                uri,
+                                offset_uri: None,
+                                offset_index: None,
+                            }
+                        });
+                    }
+                }
+                if widgets::menu_item(ui, &palette, None, &gettext(locale, "Open album")) {
+                    action = Some(Action::Open(Page::Album(id.to_string())));
+                }
+            }
             if widgets::menu_item(ui, &palette, None, &gettext(locale, "Edit album")) {
                 next = Some(UploadAction::OpenAlbum(card.key.clone()));
             }
@@ -389,6 +455,9 @@ fn card_menu(app: &mut App, response: &egui::Response, card: &Card) {
                 next = Some(UploadAction::ConfirmDeleteAlbum(card.key.clone()));
             }
         });
+    if let Some(action) = action {
+        app.actions.push(action);
+    }
     if let Some(action) = next {
         push(app, action);
     }
@@ -1120,6 +1189,7 @@ fn edit(app: &mut App, ui: &mut egui::Ui, mut draft: EditDraft) {
     let rows = app.uploads.rows(&draft.album);
     let mut next: Option<UploadAction> = None;
     let mut sub: Option<UploadDialog> = None;
+    let mut play_action: Option<Action> = None;
     let room = (ui.ctx().content_rect().height() - 220.0).max(160.0);
     let scroll_id = egui::Id::new(("upload-edit-scrolls", app.uploads.dialog_serial));
     let bar = ui
@@ -1464,7 +1534,15 @@ fn edit(app: &mut App, ui: &mut egui::Ui, mut draft: EditDraft) {
             }
             let drag_id = egui::Id::new("upload-track-drag");
             let dragging: Option<usize> = ui.data(|data| data.get_temp(drag_id));
+            let current_uri = app.now_playing_shared().map(|now| now.uri.clone());
+            let believed_playing = app.believed_playing();
+            let playable_uris: Vec<String> = rows
+                .iter()
+                .filter(|row| row.state == RowState::Ready)
+                .filter_map(|row| row.track_id.as_ref().map(|id| format!("tidal:track:{id}")))
+                .collect();
             let mut row_rects = Vec::with_capacity(rows.len());
+            let mut stopped_drag: Option<(usize, String, egui::Pos2)> = None;
             for (index, row) in rows.iter().enumerate() {
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -1477,21 +1555,91 @@ fn edit(app: &mut App, ui: &mut egui::Ui, mut draft: EditDraft) {
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
-                if response.hovered() || dragging == Some(index) {
+                let ready_uri = (row.state == RowState::Ready)
+                    .then(|| row.track_id.as_ref().map(|id| format!("tidal:track:{id}")))
+                    .flatten();
+                let is_current = ready_uri
+                    .as_deref()
+                    .is_some_and(|uri| current_uri.as_deref() == Some(uri));
+                let is_playing = is_current && believed_playing;
+                let play_rect = Rect::from_center_size(
+                    egui::pos2(rect.left() + 20.0, rect.center().y),
+                    vec2(28.0, 28.0),
+                );
+                let play_btn = ready_uri.as_ref().map(|uri| {
+                    ui.interact(
+                        play_rect,
+                        egui::Id::new(("upload-track-play", uri)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                });
+                let row_hovered = response.hovered()
+                    || play_btn.as_ref().is_some_and(|btn| btn.hovered());
+                if row_hovered || dragging == Some(index) {
                     ui.painter().rect_filled(rect, 8.0, palette.surface_hover);
                 }
-                let painter = ui.painter();
-                painter.text(
-                    egui::pos2(rect.left() + 20.0, rect.center().y),
-                    Align2::CENTER_CENTER,
-                    (index + 1).to_string(),
-                    theme::regular(13.0),
-                    palette.secondary,
-                );
+                if let Some(btn) = &play_btn {
+                    let show_play = row_hovered || is_current;
+                    if show_play {
+                        let icon = if is_playing {
+                            Icon::PauseFilled
+                        } else {
+                            Icon::PlayFilled
+                        };
+                        let icon_color = if is_current {
+                            palette.accent
+                        } else {
+                            palette.text
+                        };
+                        theme::paint_icon(ui, icon, play_rect, 14.0, icon_color);
+                    } else {
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 20.0, rect.center().y),
+                            Align2::CENTER_CENTER,
+                            (index + 1).to_string(),
+                            theme::regular(13.0),
+                            palette.secondary,
+                        );
+                    }
+                    if btn.clicked() {
+                        if is_current {
+                            play_action = Some(Action::TogglePlay);
+                        } else if let Some(uri) = ready_uri.as_deref()
+                            && let Some(pos) = playable_uris.iter().position(|u| u == uri)
+                        {
+                            play_action = Some(Action::PlayUris {
+                                uris: playable_uris.clone(),
+                                index: pos as u32,
+                            });
+                        }
+                    }
+                } else {
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 20.0, rect.center().y),
+                        Align2::CENTER_CENTER,
+                        (index + 1).to_string(),
+                        theme::regular(13.0),
+                        palette.secondary,
+                    );
+                }
                 let left = rect.left() + 44.0;
                 let room = rect.right() - 90.0 - left;
-                let title = widgets::ellipsized(ui, &row.title, theme::semibold(14.0), palette.text, room, 1);
-                ui.painter().galley(egui::pos2(left, rect.top() + 8.0), title, palette.text);
+                let title_color = if is_current {
+                    palette.accent
+                } else {
+                    palette.text
+                };
+                let title = widgets::ellipsized(
+                    ui,
+                    &row.title,
+                    theme::semibold(14.0),
+                    title_color,
+                    room,
+                    1,
+                );
+                ui.painter()
+                    .galley(egui::pos2(left, rect.top() + 8.0), title, title_color);
                 let (icon, line) = match row.state {
                     RowState::Ready => (
                         Some(if row.access == Access::Public { Icon::Globe } else { Icon::Lock }),
@@ -1607,22 +1755,23 @@ fn edit(app: &mut App, ui: &mut egui::Ui, mut draft: EditDraft) {
                 }
                 if handle.drag_stopped() {
                     ui.data_mut(|data| data.remove::<usize>(drag_id));
-                    if let (Some(pointer), Some(album_id)) =
-                        (ui.ctx().pointer_interact_pos(), album_id.clone())
-                    {
-                        let target = row_rects
-                            .iter()
-                            .position(|r| pointer.y < r.bottom())
-                            .unwrap_or(rows.len().saturating_sub(1))
-                            .min(rows.len().saturating_sub(1));
-                        if target != index {
-                            next = Some(UploadAction::Reorder {
-                                album_id,
-                                track_id: track_id.clone(),
-                                position: target as u32 + 1,
-                            });
-                        }
+                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+                        stopped_drag = Some((index, track_id.clone(), pointer));
                     }
+                }
+            }
+            // Resolve drop targets only after every row rect is laid out so
+            // dragging downward can hit rows below the source index.
+            if let (Some((from, track_id, pointer)), Some(album_id)) =
+                (stopped_drag, album_id.clone())
+            {
+                let target = drop_target_index(&row_rects, pointer.y);
+                if target != from {
+                    next = Some(UploadAction::Reorder {
+                        album_id,
+                        track_id,
+                        position: target as u32 + 1,
+                    });
                 }
             }
             // Rows below the one being dragged are laid out after it, so the
@@ -1658,6 +1807,9 @@ fn edit(app: &mut App, ui: &mut egui::Ui, mut draft: EditDraft) {
     if demo_used.get() {
         app.uploads.demo_popup = None;
     }
+    if let Some(action) = play_action {
+        app.actions.push(action);
+    }
     if let Some(dialog) = sub {
         set_dialog(app, dialog);
     } else if let Some(action) = next {
@@ -1673,6 +1825,108 @@ fn edit(app: &mut App, ui: &mut egui::Ui, mut draft: EditDraft) {
         push(app, UploadAction::Save(Box::new(draft)));
     } else if changed(&draft, &before) {
         set_dialog(app, UploadDialog::Edit(Box::new(draft)));
+    }
+}
+
+/// Resolves the target track index for a vertical drag drop against every laid-out row.
+pub(crate) fn drop_target_index(row_rects: &[Rect], pointer_y: f32) -> usize {
+    row_rects
+        .iter()
+        .position(|r| pointer_y < r.bottom())
+        .unwrap_or(row_rects.len().saturating_sub(1))
+        .min(row_rects.len().saturating_sub(1))
+}
+
+/// Onboarding dialog shown when the user tries to upload before setting up a
+/// TIDAL Upload artist name.
+pub fn artist_onboarding_dialog(app: &mut App, ui: &mut egui::Ui) {
+    let Some(Dialog::UploadArtistOnboarding {
+        mut name,
+        pending_files,
+        pending_album,
+        checking,
+    }) = app.dialog.clone()
+    else {
+        return;
+    };
+    let palette = app.palette;
+    let locale = app.locale;
+    let close = super::dialogs::card_header(
+        ui,
+        &palette,
+        locale,
+        &gettext(locale, "Create artist name"),
+        false,
+        true,
+    );
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(gettext(
+                locale,
+                "Before uploading, set up the artist name to release your music under on TIDAL.",
+            ))
+            .font(theme::regular(13.0))
+            .color(palette.secondary),
+        )
+        .wrap(),
+    );
+    ui.add_space(16.0);
+    let before = name.clone();
+    let width = ui.available_width();
+    let _field = super::dialogs::titled_field(
+        ui,
+        &palette,
+        locale,
+        width,
+        8,
+        "upload-onboarding-artist-name",
+        &gettext(locale, "Artist name"),
+        &mut name,
+        "",
+    );
+    if name.chars().count() > 255 {
+        name = name.chars().take(255).collect();
+    }
+    ui.add_space(20.0);
+    let mut open_tidal = false;
+    let mut check_again = false;
+    let mut cancel = false;
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 34.0),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            let check_label = if checking {
+                gettext(locale, "Checking...")
+            } else {
+                gettext(locale, "Continue")
+            };
+            check_again = super::dialogs::save_button(ui, &palette, &check_label, !checking);
+            ui.add_space(8.0);
+            open_tidal =
+                grey_pill(ui, &palette, &gettext(locale, "Set up on TIDAL"), None).clicked();
+            ui.add_space(8.0);
+            cancel = grey_pill(ui, &palette, &gettext(locale, "Cancel"), None).clicked();
+        },
+    );
+    if name != before {
+        app.dialog = Some(Dialog::UploadArtistOnboarding {
+            name: name.clone(),
+            pending_files,
+            pending_album,
+            checking,
+        });
+    }
+    if open_tidal {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            ui.ctx().copy_text(trimmed.to_string());
+        }
+        app.actions
+            .push(Action::OpenUrl("https://upload.tidal.com".into()));
+    } else if check_again && !checking {
+        app.actions.push(Action::CheckUploadArtist);
+    } else if cancel || close {
+        app.actions.push(Action::CloseDialog);
     }
 }
 
@@ -2091,5 +2345,19 @@ mod tests {
             app.actions
         );
         app.backend.shutdown();
+    }
+
+    #[test]
+    fn downward_track_drag_resolves_target_after_full_row_layout() {
+        let rects = vec![
+            Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, 52.0)),
+            Rect::from_min_size(egui::pos2(0.0, 52.0), vec2(400.0, 52.0)),
+            Rect::from_min_size(egui::pos2(0.0, 104.0), vec2(400.0, 52.0)),
+            Rect::from_min_size(egui::pos2(0.0, 156.0), vec2(400.0, 52.0)),
+        ];
+        assert_eq!(drop_target_index(&rects, 70.0), 1);
+        assert_eq!(drop_target_index(&rects, 130.0), 2);
+        assert_eq!(drop_target_index(&rects, 250.0), 3);
+        assert_eq!(drop_target_index(&rects, 10.0), 0);
     }
 }

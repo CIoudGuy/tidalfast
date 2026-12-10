@@ -207,14 +207,20 @@ fn recommended_row(
 ) {
     let palette = app.palette;
     let locale = app.locale;
+    let is_current = app
+        .now_playing_shared()
+        .is_some_and(|now| now.uri == song.uri);
+    let is_playing = is_current && app.believed_playing();
     let width = ui.available_width();
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(width, theme::COMPACT_ROW_HEIGHT), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, theme::COMPACT_ROW_HEIGHT),
+        Sense::click_and_drag(),
+    );
     if !ui.is_rect_visible(rect) {
         return;
     }
     let hovered = response.hovered();
-    if hovered {
+    if hovered || is_current {
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(5),
@@ -224,8 +230,18 @@ fn recommended_row(
     let font = theme::semibold(14.0);
     let mut x = rect.left();
     let number = Rect::from_min_size(pos2(x, rect.top()), vec2(cols.number, rect.height()));
-    if hovered {
-        theme::paint_icon(ui, Icon::PlayFilled, number, 16.0, palette.text);
+    if hovered || is_current {
+        let icon = if is_playing {
+            Icon::PauseFilled
+        } else {
+            Icon::PlayFilled
+        };
+        let icon_color = if is_current {
+            palette.accent
+        } else {
+            palette.text
+        };
+        theme::paint_icon(ui, icon, number, 16.0, icon_color);
     }
     x += cols.number;
     let cover = Rect::from_min_size(pos2(x, rect.center().y - 21.0), vec2(42.0, 42.0));
@@ -259,7 +275,12 @@ fn recommended_row(
     };
     let mut title = cell_ui(ui, cell(x, cols.title));
     title.spacing_mut().item_spacing = vec2(4.0, 0.0);
-    theme::text(&mut title, &song.name, font.clone(), palette.text);
+    let title_color = if is_current {
+        palette.accent
+    } else {
+        palette.text
+    };
+    theme::text(&mut title, &song.name, font.clone(), title_color);
     if song.explicit {
         widgets::explicit_badge(&mut title, &palette);
     }
@@ -324,6 +345,7 @@ fn recommended_row(
         });
     }
     let item = PlayableItem::Track(song.clone());
+    widgets::track_drag_source(ui, &response, &item, song.image(64));
     egui::Popup::context_menu(&response)
         .id(ui.make_persistent_id(("recommended-song-menu", index)))
         .frame(widgets::menu_frame(&palette))
@@ -331,10 +353,14 @@ fn recommended_row(
     let on_play_control =
         response.clicked() && (ui.rect_contains_pointer(cover) || ui.rect_contains_pointer(number));
     if response.double_clicked() || on_play_control {
-        app.actions.push(Action::PlayUris {
-            uris: uris.to_vec(),
-            index: index as u32,
-        });
+        if is_current {
+            app.actions.push(Action::TogglePlay);
+        } else {
+            app.actions.push(Action::PlayUris {
+                uris: uris.to_vec(),
+                index: index as u32,
+            });
+        }
     }
 }
 

@@ -65,8 +65,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
         Icon::User,
         Some(app.backend.art()),
     );
-    // The name and the counts beside the picture, centred on it.
+    // The name and the counts beside the picture, centred on it, wrapped and
+    // clipped so narrow viewports never overflow past the right edge.
     let left = picture.right() + 32.0;
+    let text_right = row.right().max(left + 1.0);
+    let text_width = (text_right - left).max(1.0);
     let counts = [
         (
             profile.followers,
@@ -81,39 +84,68 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
         .iter()
         .filter_map(|(count, label)| count.map(|count| (count, label)))
         .collect();
-    let block = 40.0 + if shown.is_empty() { 0.0 } else { 30.0 };
-    let mut y = row.center().y - block / 2.0;
+    let pairs: Vec<_> = shown
+        .into_iter()
+        .map(|(count, label)| {
+            let number =
+                ui.painter()
+                    .layout_no_wrap(count.to_string(), theme::bold(14.0), palette.text);
+            let text = ui.painter().layout_no_wrap(
+                label.to_string(),
+                theme::semibold(14.0),
+                palette.secondary,
+            );
+            let pair_w = number.size().x + 6.0 + text.size().x;
+            (number, text, pair_w)
+        })
+        .collect();
+    let mut stat_rows = if pairs.is_empty() { 0usize } else { 1usize };
+    let mut probe_x = left;
+    for (_, _, pair_w) in &pairs {
+        if probe_x > left && probe_x + pair_w > text_right {
+            stat_rows += 1;
+            probe_x = left;
+        }
+        probe_x += pair_w + 20.0;
+    }
+    let stats_height = stat_rows as f32 * 22.0;
+    let block = 40.0
+        + if stat_rows > 0 {
+            10.0 + stats_height
+        } else {
+            0.0
+        };
+    let mut y = (row.center().y - block / 2.0).max(row.top());
+    let text_clip = Rect::from_min_max(pos2(left, row.top()), pos2(text_right, row.bottom()))
+        .intersect(ui.clip_rect());
+    let clipped = ui.painter().with_clip_rect(text_clip);
     let name = crate::bidi::layout(
         ui.painter(),
         &profile.name,
         theme::bold(32.0),
         palette.text,
-        (row.right() - left).max(1.0),
+        text_width,
         1,
-        None,
+        Some(crate::bidi::ELLIPSIS),
     );
-    ui.painter().galley(
+    clipped.galley(
         pos2(left, y + 20.0 - name.size().y / 2.0),
         name,
         palette.text,
     );
     y += 50.0;
     let mut x = left;
-    for (count, label) in shown {
-        let number =
-            ui.painter()
-                .layout_no_wrap(count.to_string(), theme::bold(14.0), palette.text);
-        let width = number.size().x;
-        ui.painter().galley(pos2(x, y), number, palette.text);
-        x += width + 6.0;
-        let text = ui.painter().layout_no_wrap(
-            label.to_string(),
-            theme::semibold(14.0),
-            palette.secondary,
-        );
-        let width = text.size().x;
-        ui.painter().galley(pos2(x, y), text, palette.secondary);
-        x += width + 20.0;
+    for (number, text, pair_w) in pairs {
+        if x > left && x + pair_w > text_right {
+            x = left;
+            y += 22.0;
+        }
+        let num_w = number.size().x;
+        clipped.galley(pos2(x, y), number, palette.text);
+        x += num_w + 6.0;
+        let label_w = text.size().x;
+        clipped.galley(pos2(x, y), text, palette.secondary);
+        x += label_w + 20.0;
     }
 
     // My Activity: TIDAL's monthly top artists. Only for the signed-in

@@ -73,8 +73,14 @@ pub type OutputResult<T> = Result<T, OutputError>;
 pub trait AudioSink {
     /// Sound is about to flow: open the device, or have it play again.
     fn start(&mut self) -> OutputResult<()>;
-    /// Sound stops: play out what is queued and let the device rest.
+    /// Sound stops immediately (pause or abort): fade down quickly, discard
+    /// unplayed queued audio, and let the device rest.
     fn stop(&mut self) -> OutputResult<()>;
+    /// Natural end of audio (end of queue or non-gapless boundary): play out
+    /// what is queued without fading it away, then let the device rest.
+    fn drain(&mut self) -> OutputResult<()> {
+        self.stop()
+    }
     /// Queues a packet, blocking while the queue is full.
     fn write(&mut self, packet: Packet) -> OutputResult<()>;
     /// The rate the next packets come at, said before `start`, so an output
@@ -113,8 +119,8 @@ pub const NO_DEVICE: &str =
     "No audio output device was found. Connect or enable one, then press play again.";
 
 /// Opens the output: the device by name, else the default, asking for a
-/// sample rate.
-type Opener = fn(Option<&str>, u32, u32, &AudioControl) -> Result<Output, OpenError>;
+/// sample rate and starting the volume ramp at `initial_volume`.
+type Opener = fn(Option<&str>, u32, u32, f32, &AudioControl) -> Result<Output, OpenError>;
 
 /// Maximum queued rodio chunks before `write` blocks, about 200 ms of audio.
 const QUEUE_LIMIT: usize = 12;
@@ -129,7 +135,7 @@ const REFILL: Duration = Duration::from_millis(20);
 /// stream that has failed or stopped playing finishes no chunk to wake it.
 const QUEUE_WAIT: Duration = Duration::from_millis(50);
 
-/// Maximum time `stop` waits for the queue to drain.
+/// Maximum time `drain` waits for the queue to play out.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// The longest the music queued before a change of rate is given to play out
 /// before the stream moves to the new rate.
@@ -179,6 +185,7 @@ pub struct AudioControl {
     waiting_for_track: AtomicBool,
     reset_output: AtomicBool,
     reset_processing: AtomicBool,
+    drain_on_stop: AtomicBool,
     buffer_ms: u32,
     /// How long ago the sample being handed over now will be heard, in
     /// microseconds: what the output has queued plus the device's latency.
@@ -199,9 +206,30 @@ impl AudioControl {
             waiting_for_track: AtomicBool::new(false),
             reset_output: AtomicBool::new(false),
             reset_processing: AtomicBool::new(false),
+            drain_on_stop: AtomicBool::new(false),
             output_delay_us: AtomicU64::new(0),
             buffer_ms: buffer_ms.clamp(*BUFFER_MS_RANGE.start(), *BUFFER_MS_RANGE.end()),
         })
+    }
+
+    /// Marks the next `stop` as a natural drain so wrappers that delegate
+    /// `drain` through `stop` still let the underlying sink play out its queue.
+    pub(crate) fn mark_drain(&self) {
+        self.drain_on_stop.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn clear_drain(&self) {
+        self.drain_on_stop.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_drain(&self) -> bool {
+        self.drain_on_stop.swap(false, Ordering::SeqCst)
+    }
+
+    /// Requests the EQ and limiter stage to reset its filter and look-ahead
+    /// state on the next packet without replacing the output sink envelope.
+    pub(crate) fn reset_processing(&self) {
+        self.reset_processing.store(true, Ordering::SeqCst);
     }
 
     /// The sinks say how long a sample they were just given waits before the
@@ -233,6 +261,7 @@ impl AudioControl {
                 if let Some(sink) = sink {
                     sink.stop();
                 }
+                self.clear_drain();
                 self.reset_output.store(true, Ordering::SeqCst);
                 self.reset_processing.store(true, Ordering::SeqCst);
                 self.set_output_delay(Duration::ZERO);
@@ -274,6 +303,7 @@ impl AudioControl {
             // The replacement gets a fresh rodio sink on its first write.
             sink.stop();
         }
+        self.clear_drain();
         self.reset_output.store(true, Ordering::SeqCst);
         self.reset_processing.store(true, Ordering::SeqCst);
         self.set_output_delay(Duration::ZERO);
@@ -756,11 +786,26 @@ struct VolumeRamp {
 }
 
 impl VolumeRamp {
+    /// Starts already settled at `gain` so opening or reopening a stream does
+    /// not square a 0-to-volume ramp on top of the transport fade-in envelope.
+    fn at(gain: f32) -> Self {
+        Self {
+            current: gain,
+            target: gain,
+            remaining: 0,
+            sample_rate: 0,
+        }
+    }
+
     fn next_gain(&mut self, target: f32, sample_rate: u32) -> f32 {
         if target != self.target || sample_rate != self.sample_rate {
             self.target = target;
             self.sample_rate = sample_rate;
-            self.remaining = fade_frames(sample_rate, VOLUME_RAMP);
+            self.remaining = if target == self.current {
+                0
+            } else {
+                fade_frames(sample_rate, VOLUME_RAMP)
+            };
         }
         let gain = self.current;
         if self.remaining > 0 {
@@ -876,8 +921,14 @@ impl RodioSink {
             }
             None => {
                 let asked = rate_to_ask(crate::resample::system(), self.rate);
-                let output =
-                    (self.open)(self.device.as_deref(), self.buffer_ms, asked, &self.control)?;
+                let initial_volume = self.volume.gain() as f32;
+                let output = (self.open)(
+                    self.device.as_deref(),
+                    self.buffer_ms,
+                    asked,
+                    initial_volume,
+                    &self.control,
+                )?;
                 if let Some(rate) = refused_rate(asked, output.sample_rate)
                     && !self.refused.contains(&rate)
                 {
@@ -887,7 +938,7 @@ impl RodioSink {
                     self.refused.push(rate);
                 }
                 self.output = Some(output);
-                self.applied_volume = -1.0;
+                self.applied_volume = initial_volume;
             }
         }
         Ok(())
@@ -998,22 +1049,71 @@ impl AudioSink for RodioSink {
 
     /// Never fails: the engine exits the process when a sink cannot stop.
     fn stop(&mut self) -> OutputResult<()> {
+        if self.control.take_drain() {
+            return self.drain();
+        }
         // Nothing waits to be heard once this is done: Play starts from an
         // empty queue, so the lyrics must not wait for the old one.
         self.control.set_output_delay(Duration::ZERO);
         if let Some(output) = &mut self.output {
-            // The drain below plays the queue out, so the ramp is cut to
-            // what is in it. During steady playback that is the whole
-            // 50 ms; just after a seek or a track change it is whatever has
-            // been decoded since.
-            output.transport.fade_out_over(output.queued.frames());
+            // Pause or abort: wait only for the short 50 ms fade-out instead
+            // of playing silence through the remaining queued packets, then
+            // discard unplayed audio cleanly.
+            if !output.sink.empty() && !output.failed() && !output.device.is_paused() {
+                output.transport.fade_out_over(output.queued.frames());
+                let wait = Duration::from_millis(u64::from(self.buffer_ms))
+                    .saturating_add(TRANSPORT_FADE * 2);
+                let deadline = Instant::now() + wait;
+                while !output.transport.silent()
+                    && !output.sink.empty()
+                    && !output.failed()
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            // Permanently silence the old transport envelope so discarded
+            // sources on the old sink can never sound on resume.
+            output.transport.close();
+            output.sink.stop();
+            // With the queue silenced, the device can stop asking for sound
+            // until Play: a paused app costs no audio work (#636).
+            output.device.pause();
+            let sink = Arc::new(rodio::Sink::connect_new(&output.mixer));
+            let envelope = Envelope::open(output.sample_rate, INTERRUPT_FADE);
+            self.control.register(&sink, Arc::clone(&envelope));
+            output.sink = sink;
+            output.envelope = envelope;
+            output.transport = Envelope::closed(output.sample_rate, TRANSPORT_FADE);
+            output.queued = Queued::new();
+            output.resampler = None;
+            output.fed = false;
+            output.last_write = None;
+        }
+        Ok(())
+    }
+
+    /// Plays out queued audio without fading it away, then pauses the device.
+    fn drain(&mut self) -> OutputResult<()> {
+        let _ = self.control.take_drain();
+        self.control.set_output_delay(Duration::ZERO);
+        if let Some(output) = &mut self.output {
             let deadline = Instant::now() + DRAIN_TIMEOUT;
-            while !output.sink.empty() && !output.failed() && Instant::now() < deadline {
+            while !output.sink.empty()
+                && !output.sink.is_paused()
+                && !output.failed()
+                && Instant::now() < deadline
+            {
                 thread::sleep(Duration::from_millis(10));
             }
+            if output.fed && !output.failed() && !output.device.is_paused() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let latency = output.device.clock().latency().min(remaining);
+                if !latency.is_zero() {
+                    thread::sleep(latency);
+                }
+            }
             output.sink.pause();
-            // With the queue played out, the device can stop asking for
-            // sound until Play: a paused app costs no audio work (#636).
             output.device.pause();
             output.transport.close();
             output.fed = false;
@@ -1335,13 +1435,14 @@ fn open_output(
     preferred: Option<&str>,
     buffer_ms: u32,
     rate: u32,
+    initial_volume: f32,
     control: &AudioControl,
 ) -> Result<Output, OpenError> {
     let made = MixerSlot::default();
-    let volume = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+    let volume = Arc::new(AtomicU32::new(initial_volume.to_bits()));
     let render = MixerRender {
         volume: Arc::clone(&volume),
-        ramp: VolumeRamp::default(),
+        ramp: VolumeRamp::at(initial_volume),
         source: None,
         format: (0, 0),
         made: Arc::clone(&made),
@@ -1655,7 +1756,13 @@ mod tests {
         assert!(sink.stop().is_ok());
     }
 
-    fn no_device(_: Option<&str>, _: u32, _: u32, _: &AudioControl) -> Result<Output, OpenError> {
+    fn no_device(
+        _: Option<&str>,
+        _: u32,
+        _: u32,
+        _: f32,
+        _: &AudioControl,
+    ) -> Result<Output, OpenError> {
         Err(OpenError::NoDevice)
     }
 
@@ -2067,5 +2174,40 @@ mod tests {
         control.clear_exclusive();
         control.interrupt();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn volume_ramp_initialized_at_gain_does_not_fade_in_from_zero() {
+        let mut ramp = VolumeRamp::at(0.75);
+        for _ in 0..256 {
+            assert_eq!(ramp.next_gain(0.75, 96_000), 0.75);
+            assert_eq!(ramp.remaining, 0);
+        }
+        // Subsequent slider changes still ramp smoothly over 30 ms.
+        assert_eq!(ramp.next_gain(0.25, 96_000), 0.75);
+        assert!(ramp.remaining > 0);
+    }
+
+    #[test]
+    fn audio_control_drain_flag_and_processing_reset() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        assert!(!control.take_drain());
+        control.mark_drain();
+        assert!(control.take_drain());
+        assert!(!control.take_drain());
+
+        control.mark_drain();
+        control.handle_event(OutputEvent::Seeked);
+        assert!(!control.take_drain(), "seek clears pending drain");
+
+        control.mark_drain();
+        control.interrupt();
+        assert!(!control.take_drain(), "interrupt clears pending drain");
+        control.track_changed();
+        let _ = control.take_processing_reset();
+
+        control.reset_processing();
+        assert!(control.take_processing_reset());
+        assert!(!control.take_processing_reset());
     }
 }

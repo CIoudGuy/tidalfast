@@ -218,6 +218,10 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 .album
                 .as_ref()
                 .and_then(|album| pick_image(&album.images, art));
+            let track_here = app
+                .now_playing_shared()
+                .is_some_and(|now| now.uri == track.uri);
+            let playing = track_here && app.believed_playing();
             let card = widgets::collection_card(
                 ui,
                 app,
@@ -226,13 +230,17 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 &subtitle,
                 1,
                 "",
-                widgets::CardCover::square(false),
+                widgets::CardCover::square(playing),
             );
             if card.play || card.clicked {
-                app.actions.push(Action::PlayUris {
-                    uris: vec![track.uri.clone()],
-                    index: 0,
-                });
+                if track_here {
+                    app.actions.push(Action::TogglePlay);
+                } else {
+                    app.actions.push(Action::PlayUris {
+                        uris: vec![track.uri.clone()],
+                        index: 0,
+                    });
+                }
             }
             let item = PlayableItem::Track(track.clone());
             egui::Popup::context_menu(&card.response)
@@ -241,6 +249,8 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 .show(|ui| widgets::item_menu(ui, app, &item, None, None));
         }
         Saved::Artist(artist) => {
+            let context_here = app.playing_context_is(artist.uri.as_str());
+            let playing = context_here && app.believed_playing();
             let card = widgets::collection_card(
                 ui,
                 app,
@@ -249,12 +259,12 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 "",
                 1,
                 "",
-                widgets::CardCover::portrait(false),
+                widgets::CardCover::portrait(playing),
             );
             super::library::play_or_open(
                 app,
                 &card,
-                false,
+                context_here,
                 artist.uri.clone(),
                 Page::Artist(artist.id.clone()),
             );
@@ -289,6 +299,11 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 .show(|ui| widgets::playlist_menu(ui, app, playlist));
         }
         Saved::Video(video) => {
+            let video_uri = video.uri();
+            let video_here = app
+                .now_playing_shared()
+                .is_some_and(|now| now.uri == video_uri);
+            let playing = video_here && app.believed_playing();
             let card = widgets::collection_card(
                 ui,
                 app,
@@ -297,13 +312,17 @@ pub(super) fn card(app: &mut App, ui: &mut egui::Ui, row: &Saved) {
                 &video.artist,
                 1,
                 "",
-                widgets::CardCover::square(false),
+                widgets::CardCover::square(playing),
             );
             if card.play || card.clicked {
-                super::videos::play(app, video, std::slice::from_ref(video));
+                if video_here {
+                    app.actions.push(Action::TogglePlay);
+                } else {
+                    super::videos::play(app, video, std::slice::from_ref(video));
+                }
             }
             egui::Popup::context_menu(&card.response)
-                .id(widgets::menu_id(ui, "save-later-video", &video.uri()))
+                .id(widgets::menu_id(ui, "save-later-video", &video_uri))
                 .frame(widgets::menu_frame(&palette))
                 .show(|ui| super::videos::menu(ui, app, video, std::slice::from_ref(video)));
         }

@@ -975,7 +975,8 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 locale,
                 "Use the current cover's colour in the notch player.",
             ),
-        ),
+        )
+        .when(cfg!(target_os = "macos")),
         RowText::new(
             gettext(locale, "Interface zoom"),
             super::keys::platform_shortcut(

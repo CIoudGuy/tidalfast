@@ -55,8 +55,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !visible(ui.ctx()) || super::plugin_dom::hidden(crate::luna::dom_anchors::keys::BAR) {
         return;
     }
-    let palette = app.palette;
     let bar_open = !super::now_playing::open(app);
+    // Now Playing paints over a dark backdrop even in Light mode, so keep
+    // the title bar text and menu icon on the dark palette while it is open.
+    let bar_palette = if !bar_open {
+        Palette::dark()
+    } else {
+        app.palette
+    };
+    let menu_palette = app.palette;
     let backdrop = bar_open
         .then(|| super::plugin_dom::backdrop_fill(crate::luna::dom_anchors::keys::BAR))
         .flatten()
@@ -67,7 +74,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let bar_fill = if backdrop.is_some() || !bar_open {
         egui::Color32::TRANSPARENT
     } else {
-        super::plugin_dom::surface(crate::luna::dom_anchors::keys::BAR, palette.window)
+        super::plugin_dom::surface(crate::luna::dom_anchors::keys::BAR, bar_palette.window)
     };
     egui::Panel::top("title-bar")
         .exact_size(HEIGHT)
@@ -111,14 +118,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.add_space(6.0);
-                    menu_button(app, ui, &palette);
+                    menu_button(app, ui, &bar_palette, &menu_palette);
                     // The app's name is TIDAL's `._title_a453dad`: custom-fonts
                     // rewrites it ("TIDALuna") and appends its Comic Sans tag.
                     let key = crate::luna::dom_anchors::keys::BAR_TITLE;
                     let shown = super::plugin_dom::text(key, "Tidalfast");
                     let title_look = super::plugin_dom::anchor_look(key);
-                    let color =
-                        super::plugin_dom::look_text(key, title_look.as_deref(), palette.secondary);
+                    let color = super::plugin_dom::look_text(
+                        key,
+                        title_look.as_deref(),
+                        bar_palette.secondary,
+                    );
                     let name = theme::text(ui, shown.as_ref(), theme::semibold(12.0), color);
                     super::plugin_dom::note(|f| {
                         f.shell.bar_title = super::plugin_dom::rect(name.rect)
@@ -144,7 +154,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
-fn menu_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
+fn menu_button(app: &mut App, ui: &mut egui::Ui, bar_palette: &Palette, menu_palette: &Palette) {
     let locale = app.locale;
     let label = gettext(locale, "Menu");
     let (rect, response) = ui.allocate_exact_size(vec2(MENU_BUTTON, MENU_BUTTON), Sense::click());
@@ -159,14 +169,14 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     if ui.is_rect_visible(rect) {
         if response.hovered() || open {
             ui.painter()
-                .rect_filled(rect.shrink(2.0), 4.0, palette.surface_hover);
+                .rect_filled(rect.shrink(2.0), 4.0, bar_palette.surface_hover);
         }
         let menu_key = crate::luna::dom_anchors::keys::BAR_MENU;
         let menu_look = super::plugin_dom::anchor_look(menu_key);
         let base_color = if response.hovered() || open {
-            palette.text
+            bar_palette.text
         } else {
-            palette.secondary
+            bar_palette.secondary
         };
         let color = super::plugin_dom::look_text(menu_key, menu_look.as_deref(), base_color);
         let center = rect.center();
@@ -185,18 +195,19 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     });
     let response = response.on_hover_text(label.as_ref());
     crate::ui::widgets::menu_popup(&response)
-        .frame(widgets::menu_frame(palette))
+        .frame(widgets::menu_frame(menu_palette))
         .align(egui::RectAlign::BOTTOM_START)
         .show(|ui| {
             ui.set_width(232.0);
-            menu_contents(app, ui, palette);
+            menu_contents(app, ui, menu_palette);
         });
 }
 
 /// TIDAL's menu (File, View, Playback, Help) and Tidalfast's own windows
-/// and pages after it.
+/// and pages after it. Signed-in commands stay hidden until signed in.
 fn menu_contents(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     let locale = app.locale;
+    let signed_in = app.user.is_some();
     let mut pick = |ui: &mut egui::Ui, label: &str, action: Action| {
         if widgets::menu_item(ui, palette, None, label) {
             app.actions.push(action);
@@ -204,63 +215,132 @@ fn menu_contents(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     };
     widgets::menu_submenu(ui, palette, None, &gettext(locale, "File"), |ui| {
         ui.set_width(220.0);
-        pick(
-            ui,
-            &gettext(locale, "New playlist"),
-            Action::ShowDialog(Dialog::CreatePlaylist {
-                name: String::new(),
-                public: false,
-                add_uris: Vec::new(),
-                description: String::new(),
-            }),
-        );
-        pick(
-            ui,
-            &gettext(locale, "Settings"),
-            Action::Open(Page::Settings),
-        );
-        pick(ui, &gettext(locale, "Sign out"), Action::SignOut);
+        if signed_in {
+            pick(
+                ui,
+                &gettext(locale, "New playlist"),
+                Action::ShowDialog(Dialog::CreatePlaylist {
+                    name: String::new(),
+                    public: false,
+                    add_uris: Vec::new(),
+                    description: String::new(),
+                }),
+            );
+            pick(
+                ui,
+                &gettext(locale, "Settings"),
+                Action::Open(Page::Settings),
+            );
+            pick(
+                ui,
+                &gettext(locale, "Sign out"),
+                Action::ShowDialog(Dialog::ConfirmSignOut),
+            );
+        }
         pick(ui, &gettext(locale, "Quit"), Action::Quit);
     });
     widgets::menu_submenu(ui, palette, None, &gettext(locale, "View"), |ui| {
         ui.set_width(220.0);
-        pick(ui, &gettext(locale, "Home"), Action::Open(Page::Home));
-        pick(ui, &gettext(locale, "Search"), Action::FocusSearch);
-        pick(ui, &gettext(locale, "Play queue"), Action::ToggleQueuePanel);
-        pick(
-            ui,
-            &gettext(locale, "Toggle sidebar"),
-            Action::ToggleSidebar,
-        );
+        if signed_in {
+            pick(ui, &gettext(locale, "Home"), Action::Open(Page::Home));
+            pick(ui, &gettext(locale, "Search"), Action::FocusSearch);
+            pick(ui, &gettext(locale, "Play queue"), Action::ToggleQueuePanel);
+            pick(
+                ui,
+                &gettext(locale, "Toggle sidebar"),
+                Action::ToggleSidebar,
+            );
+        }
         pick(
             ui,
             &gettext(locale, "Full screen"),
             Action::ToggleWindowFullscreen,
         );
     });
-    widgets::menu_submenu(ui, palette, None, &gettext(locale, "Playback"), |ui| {
-        ui.set_width(220.0);
-        pick(ui, &gettext(locale, "Play/Pause"), Action::TogglePlay);
-        pick(ui, &gettext(locale, "Next"), Action::Next);
-        pick(ui, &gettext(locale, "Previous"), Action::Previous);
-        pick(ui, &gettext(locale, "Shuffle"), Action::ToggleShuffle);
-        pick(ui, &gettext(locale, "Repeat"), Action::CycleRepeat);
-    });
+    if signed_in {
+        widgets::menu_submenu(ui, palette, None, &gettext(locale, "Playback"), |ui| {
+            ui.set_width(220.0);
+            pick(ui, &gettext(locale, "Play/Pause"), Action::TogglePlay);
+            pick(ui, &gettext(locale, "Next"), Action::Next);
+            pick(ui, &gettext(locale, "Previous"), Action::Previous);
+            pick(ui, &gettext(locale, "Shuffle"), Action::ToggleShuffle);
+            pick(ui, &gettext(locale, "Repeat"), Action::CycleRepeat);
+        });
+    }
     widgets::menu_submenu(ui, palette, None, &gettext(locale, "Help"), |ui| {
         ui.set_width(220.0);
-        pick(
-            ui,
-            &gettext(locale, "Keyboard shortcuts"),
-            Action::ShowDialog(Dialog::Shortcuts),
-        );
+        if signed_in {
+            pick(
+                ui,
+                &gettext(locale, "Keyboard shortcuts"),
+                Action::ShowDialog(Dialog::Shortcuts),
+            );
+        }
         pick(
             ui,
             &gettext(locale, "Check for updates"),
             Action::CheckForUpdates,
         );
     });
-    widgets::menu_separator(ui, palette);
-    if app.settings.plugins.luna_enabled {
+    if signed_in && app.settings.plugins.luna_enabled {
+        widgets::menu_separator(ui, palette);
         pick(ui, &gettext(locale, "Plugins"), Action::Open(Page::Plugins));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(name: &str) -> App {
+        let root = crate::paths::unique_test_dir(&format!("titlebar-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app
+    }
+
+    #[test]
+    fn signed_out_titlebar_menu_hides_playback_and_signed_in_items() {
+        let mut app = test_app("signed-out");
+        app.user = None;
+        let palette = Palette::dark();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(400.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| menu_contents(&mut app, ui, &palette),
+        );
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(!texts.iter().any(|t| t == "Playback"), "got {texts:?}");
+        assert!(texts.iter().any(|t| t == "File"), "got {texts:?}");
+        app.backend.shutdown();
     }
 }

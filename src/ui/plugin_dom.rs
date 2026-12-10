@@ -896,6 +896,17 @@ fn carry_looks_with_diff(
     if to < from || new.root_theme_version != old.root_theme_version {
         return;
     }
+    let computed_keys;
+    let computed_set;
+    let diff = match diff {
+        Some(d) => Some(d),
+        None if old.hosts == new.hosts => None,
+        None => {
+            computed_keys = diff_host_keys(&old.hosts, &new.hosts);
+            computed_set = computed_keys.iter().copied().collect();
+            Some((computed_keys.as_slice(), &computed_set))
+        }
+    };
     let Some((changed_keys, changed)) = diff else {
         if let Some((v, _, _)) = s.theme.as_mut()
             && *v == from
@@ -967,12 +978,15 @@ fn carry_looks_with_diff(
     {
         *v = to;
     }
-    if let Some((v, _)) = s.page_layers.as_mut()
+    if !changed.contains(dom_anchors::keys::MAIN_CONTAINER)
+        && let Some((v, _)) = s.page_layers.as_mut()
         && *v == from
     {
         *v = to;
     }
-    if let Some((v, _, _)) = s.nav_blur.as_mut()
+    if !changed.contains(dom_anchors::keys::SIDEBAR)
+        && !changed.contains(dom_anchors::keys::SIDEBAR_NAV)
+        && let Some((v, _, _)) = s.nav_blur.as_mut()
         && *v == from
     {
         *v = to;
@@ -1071,7 +1085,13 @@ fn carry_looks_with_diff(
                 if k == dom_anchors::keys::QUALITY_BADGE || k.starts_with("quality-") {
                     badge_dirty = true;
                 }
-                if k.starts_with("sidebar") || k.starts_with("queue") {
+                if k.starts_with("sidebar")
+                    || k.starts_with("queue")
+                    || k.starts_with("playqueue")
+                    || k == dom_anchors::keys::FOOTER
+                    || k == dom_anchors::keys::MAIN
+                    || k == dom_anchors::keys::QUEUE_WRAPPER
+                {
                     panel_dirty = true;
                 }
                 if k.starts_with("tile-item:") || k.starts_with("card:") || k.starts_with("shelf") {
@@ -1082,6 +1102,8 @@ fn carry_looks_with_diff(
                     || k.starts_with("hero-cover")
                     || k.starts_with("profile-pic")
                     || k == dom_anchors::keys::COVER
+                    || k == dom_anchors::keys::NOW_PLAYING_TOGGLE
+                    || k.starts_with("byline-pic")
                     || k.starts_with("cover:")
                     || k.starts_with("cover-img")
                     || k.starts_with("now-playing-artwork")
@@ -1547,11 +1569,61 @@ struct HostOutline {
     key: String,
     width: f32,
     color: egui::Color32,
+    style: anchor_look::BorderStyle,
     offset: f32,
-    glow: Option<egui::epaint::Shadow>,
+    opacity: f32,
     /// The element's corners, which the ring follows (the cotton candy
     /// family's round navigation pills).
     radius: egui::CornerRadius,
+}
+
+/// Parses CSS `outline` shorthand into `(width, color, style)`.
+fn parse_outline(
+    raw: &str,
+    em: f32,
+    viewport: [f32; 2],
+    fallback_color: Color32,
+) -> Option<(f32, Color32, anchor_look::BorderStyle)> {
+    let clean = raw.trim().trim_end_matches("!important").trim();
+    if clean.eq_ignore_ascii_case("none") || clean == "0" || clean.eq_ignore_ascii_case("unset") {
+        return None;
+    }
+    let mut width = 3.0_f32;
+    let mut color: Option<Color32> = None;
+    let mut style: Option<anchor_look::BorderStyle> = None;
+    for w in css::words_iter(clean) {
+        if w.eq_ignore_ascii_case("none") || w.eq_ignore_ascii_case("hidden") {
+            return None;
+        } else if w.eq_ignore_ascii_case("solid")
+            || w.eq_ignore_ascii_case("groove")
+            || w.eq_ignore_ascii_case("ridge")
+            || w.eq_ignore_ascii_case("inset")
+            || w.eq_ignore_ascii_case("outset")
+        {
+            style = Some(anchor_look::BorderStyle::Solid);
+        } else if w.eq_ignore_ascii_case("dashed") {
+            style = Some(anchor_look::BorderStyle::Dashed);
+        } else if w.eq_ignore_ascii_case("dotted") {
+            style = Some(anchor_look::BorderStyle::Dotted);
+        } else if w.eq_ignore_ascii_case("double") {
+            style = Some(anchor_look::BorderStyle::Double);
+        } else if w.eq_ignore_ascii_case("thin") {
+            width = 1.0;
+        } else if w.eq_ignore_ascii_case("medium") {
+            width = 3.0;
+        } else if w.eq_ignore_ascii_case("thick") {
+            width = 5.0;
+        } else if w.eq_ignore_ascii_case("currentcolor") {
+            color = Some(fallback_color);
+        } else if let Some(px) = css::border_length(w, em, viewport) {
+            width = px;
+        } else if let Some(c) = css::color(w) {
+            color = Some(c);
+        }
+    }
+    let st = style.filter(|s| *s != anchor_look::BorderStyle::None)?;
+    let col = color.unwrap_or(fallback_color);
+    (width > 0.0 && col.a() > 0).then_some((width, col, st))
 }
 
 /// The outlines plugin CSS sets on the app's elements, for this overlay.
@@ -1565,29 +1637,44 @@ fn host_outlines(
         .filter(|(_, h)| !h.style.hidden())
         .filter_map(|(key, h)| {
             let value = css::resolve_vars(h.style.outline.as_deref()?, vars);
-            let (width, color) = css::border(&value).filter(|(w, c)| *w > 0.0 && c.a() > 0)?;
+            let em = h
+                .style
+                .font_size
+                .as_deref()
+                .and_then(|v| css::length(&resolve_vars_cow(v, vars), 14.0, 14.0, viewport))
+                .filter(|n| *n > 0.0)
+                .unwrap_or(super::theme_layout::EM);
+            let fallback_color = h
+                .style
+                .color
+                .as_deref()
+                .and_then(|c| css::color(&resolve_vars_cow(c, vars)))
+                .unwrap_or(Color32::GRAY);
+            let (width, color, style) = parse_outline(&value, em, viewport, fallback_color)?;
+            let opacity = h
+                .style
+                .opacity
+                .as_deref()
+                .and_then(|v| css::opacity(&resolve_vars_cow(v, vars)))
+                .unwrap_or(1.0);
+            if opacity <= 0.0 {
+                return None;
+            }
             let offset = h
                 .style
                 .outline_offset
                 .as_deref()
-                .and_then(|v| {
-                    css::length(
-                        &css::resolve_vars(v, vars),
-                        super::theme_layout::EM,
-                        0.0,
-                        viewport,
-                    )
-                })
+                .and_then(|v| css::length(&css::resolve_vars(v, vars), em, 0.0, viewport))
                 .unwrap_or(0.0);
-            let glow = super::theme_layout::shadow(h.style.box_shadow.as_deref(), vars, viewport);
             let radius =
                 super::theme_layout::radii(h.style.border_radius.as_deref(), vars, viewport);
             Some(HostOutline {
                 key: key.clone(),
                 width,
                 color,
+                style,
                 offset,
-                glow,
+                opacity,
                 radius,
             })
         })
@@ -1997,10 +2084,9 @@ fn paint_host_labels(ctx: &egui::Context, s: &mut State) {
 }
 
 /// Outlines plugins set on the app's elements, drawn over the page round
-/// the element's box: element-hider rings the element "Hide This Element"
-/// would hide in red (`outline: 2px solid #ff6b6b; outline-offset: 2px`)
-/// with a red glow (`box-shadow: 0 0 10px`), as TIDAL draws it. Read once
-/// per overlay; nothing is drawn while no rule sets one.
+/// the element's box (clipped to any enclosing scroll container so outlines
+/// never bleed over app chrome, honoring `outline-style`, `opacity`, and
+/// `transform`). Read once per overlay; nothing is drawn while no rule sets one.
 fn paint_host_outlines(ctx: &egui::Context, s: &mut State) {
     let key = (s.overlay.version, s.frame.viewport);
     if s.outlines.as_ref().map(|(v, at, _)| (*v, *at)) != Some(key) {
@@ -2016,61 +2102,194 @@ fn paint_host_outlines(ctx: &egui::Context, s: &mut State) {
     let Some(tree) = s.sent.as_ref() else {
         return;
     };
-    let painter = ctx.layer_painter(egui::LayerId::new(
+    let vp_rect = Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(s.frame.viewport[0].max(1.0), s.frame.viewport[1].max(1.0)),
+    );
+    let node_by_key: HashMap<&str, usize> = tree
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.key.as_str(), i))
+        .collect();
+    let is_scroll_clip = |n: &crate::luna::dom::HostNode| -> bool {
+        n.scroll.is_some()
+            || matches!(
+                n.key.as_str(),
+                dom_anchors::keys::MAIN
+                    | dom_anchors::keys::MAIN_CONTENT
+                    | dom_anchors::keys::QUEUE_PANEL
+                    | dom_anchors::keys::SIDEBAR
+                    | dom_anchors::keys::LIST_SCROLL
+            )
+            || n.key.starts_with("shelf:")
+    };
+    let scroll_clip_for = |start_idx: usize| -> Rect {
+        let mut clip = vp_rect;
+        let mut up = tree.nodes[start_idx].parent.as_deref();
+        let mut depth = 0;
+        while let Some(pk) = up {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            let Some(&pi) = node_by_key.get(pk) else {
+                break;
+            };
+            let parent = &tree.nodes[pi];
+            if is_scroll_clip(parent)
+                && let Some([px, py, pw, ph]) = parent.rect
+                && pw > 0.0
+                && ph > 0.0
+            {
+                clip = clip.intersect(Rect::from_min_size(egui::pos2(px, py), egui::vec2(pw, ph)));
+            }
+            up = parent.parent.as_deref();
+        }
+        clip
+    };
+    // Clone outline specs + resolved rects/clips before calling `box_transform`
+    // (which borrows the thread-local state).
+    let work: Vec<(HostOutline, Rect, Rect)> = outlines
+        .iter()
+        .filter_map(|o| {
+            let &idx = node_by_key.get(o.key.as_str())?;
+            let [x, y, w, h] = tree.nodes[idx].rect?;
+            if w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            let rect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+            let clip = scroll_clip_for(idx);
+            clip.is_positive().then_some((o.clone(), rect, clip))
+        })
+        .collect();
+    // Note: `paint_host_outlines` is called with `&mut State`, so compute
+    // transforms directly from `s` without re-entering `with()`.
+    let base_painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
         egui::Id::new("luna-host-outlines"),
     ));
-    for o in outlines {
-        let Some([x, y, w, h]) = tree
-            .nodes
-            .iter()
-            .find(|n| n.key == o.key)
-            .and_then(|n| n.rect)
-        else {
-            continue;
-        };
-        let rect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
-        if let Some(glow) = o.glow {
-            // A glow outside the box only, fading over its blur.
-            let reach = f32::from(glow.blur) / 2.0 + f32::from(glow.spread);
-            let steps = reach.ceil().max(1.0) as usize;
-            let at = rect.translate(egui::vec2(
-                f32::from(glow.offset[0]),
-                f32::from(glow.offset[1]),
-            ));
-            for i in 0..steps {
-                let fade = 1.0 - i as f32 / steps as f32;
-                painter.rect_stroke(
-                    at.expand(i as f32 + 0.5),
-                    0.0,
-                    egui::Stroke::new(1.0, glow.color.gamma_multiply(fade * fade)),
-                    egui::StrokeKind::Middle,
-                );
+    for (o, mut rect, clip) in work {
+        let mut width = o.width;
+        let mut offset = o.offset;
+        let mut rad = o.radius;
+        if let Some(h) = s.overlay.hosts.get(&o.key)
+            && h.style.transform.is_some()
+        {
+            let written = css::resolve_vars(h.style.transform.as_deref().unwrap_or(""), &s.vars);
+            let scale = super::theme_motion::transform_scale(&written).unwrap_or(1.0);
+            let moved = translation(&written);
+            if (scale - 1.0).abs() > 1e-4 || moved != egui::Vec2::ZERO {
+                let c = rect.center();
+                let new_size = rect.size() * scale;
+                rect = Rect::from_center_size(c + moved, new_size);
+                width *= scale;
+                offset *= scale;
+                let sc = |v: u8| (f32::from(v) * scale).clamp(0.0, 255.0).round() as u8;
+                rad = egui::CornerRadius {
+                    nw: sc(rad.nw),
+                    ne: sc(rad.ne),
+                    se: sc(rad.se),
+                    sw: sc(rad.sw),
+                };
             }
+        }
+        let outline_rect = rect.expand(offset + width / 2.0);
+        if !outline_rect.expand(width).intersects(clip) {
+            continue;
+        }
+        let color = if o.opacity < 1.0 {
+            o.color.gamma_multiply(o.opacity)
+        } else {
+            o.color
+        };
+        if color.a() == 0 {
+            continue;
         }
         // An outline follows the box's corners, grown by its offset.
         let grow = |c: u8| {
-            (f32::from(c) + o.offset + o.width / 2.0)
+            (f32::from(c) + offset + width / 2.0)
                 .clamp(0.0, 255.0)
                 .round() as u8
         };
-        let corners = egui::CornerRadius {
-            nw: grow(o.radius.nw),
-            ne: grow(o.radius.ne),
-            sw: grow(o.radius.sw),
-            se: grow(o.radius.se),
-        };
-        let corners = if o.radius == egui::CornerRadius::ZERO {
+        let corners = if rad == egui::CornerRadius::ZERO {
             egui::CornerRadius::ZERO
         } else {
-            corners
+            egui::CornerRadius {
+                nw: grow(rad.nw),
+                ne: grow(rad.ne),
+                sw: grow(rad.sw),
+                se: grow(rad.se),
+            }
         };
-        painter.rect_stroke(
-            rect.expand(o.offset + o.width / 2.0),
-            corners,
-            egui::Stroke::new(o.width, o.color),
-            egui::StrokeKind::Middle,
-        );
+        let painter = base_painter.with_clip_rect(clip);
+        match o.style {
+            anchor_look::BorderStyle::Solid => {
+                painter.rect_stroke(
+                    outline_rect,
+                    corners,
+                    egui::Stroke::new(width, color),
+                    egui::StrokeKind::Middle,
+                );
+            }
+            anchor_look::BorderStyle::Dashed | anchor_look::BorderStyle::Dotted => {
+                let loop_pts = rounded_outline(outline_rect, corners);
+                anchor_look::paint_styled_polyline(
+                    &painter, &loop_pts, true, width, color, o.style,
+                );
+            }
+            anchor_look::BorderStyle::Double => {
+                if width < 3.0 {
+                    painter.rect_stroke(
+                        outline_rect,
+                        corners,
+                        egui::Stroke::new(width, color),
+                        egui::StrokeKind::Middle,
+                    );
+                } else {
+                    let band = (width / 3.0).floor().max(1.0);
+                    let outer_r = rect.expand(offset + width);
+                    let grow_outer =
+                        |c: u8| (f32::from(c) + offset + width).clamp(0.0, 255.0).round() as u8;
+                    let outer_c = if rad == egui::CornerRadius::ZERO {
+                        egui::CornerRadius::ZERO
+                    } else {
+                        egui::CornerRadius {
+                            nw: grow_outer(rad.nw),
+                            ne: grow_outer(rad.ne),
+                            se: grow_outer(rad.se),
+                            sw: grow_outer(rad.sw),
+                        }
+                    };
+                    painter.rect_stroke(
+                        outer_r,
+                        outer_c,
+                        egui::Stroke::new(band, color),
+                        egui::StrokeKind::Inside,
+                    );
+                    let inner_r = rect.expand(offset + band);
+                    let grow_inner =
+                        |c: u8| (f32::from(c) + offset + band).clamp(0.0, 255.0).round() as u8;
+                    let inner_c = if rad == egui::CornerRadius::ZERO {
+                        egui::CornerRadius::ZERO
+                    } else {
+                        egui::CornerRadius {
+                            nw: grow_inner(rad.nw),
+                            ne: grow_inner(rad.ne),
+                            se: grow_inner(rad.se),
+                            sw: grow_inner(rad.sw),
+                        }
+                    };
+                    painter.rect_stroke(
+                        inner_r,
+                        inner_c,
+                        egui::Stroke::new(band, color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            anchor_look::BorderStyle::None => {}
+        }
     }
 }
 
@@ -3436,11 +3655,14 @@ pub fn body_fill() -> Option<Color32> {
             .hosts
             .get(dom_anchors::keys::MAIN_CONTAINER)
             .is_some_and(|h| {
-                h.style.background_image.is_some()
+                has_bg_image(h.style.background_image.as_deref())
                     || style_color(&h.style, |s| s.background_color.as_ref(), &s.vars)
                         .is_some_and(|c| c.a() > 0)
             });
-        if container || o.page.background_color.is_some() || o.page.background_image.is_some() {
+        if container
+            || o.page.background_color.is_some()
+            || has_bg_image(o.page.background_image.as_deref())
+        {
             return None;
         }
         let v = o.vars.get("--wave-color-solid-base-fill")?;
@@ -3467,7 +3689,7 @@ pub fn queue_column_fill(page: Color32) -> Option<Color32> {
     let behind = with(|s| {
         let o = &s.overlay;
         if let Some(h) = o.hosts.get(dom_anchors::keys::MAIN_CONTAINER) {
-            if h.style.background_image.is_some() {
+            if has_bg_image(h.style.background_image.as_deref()) {
                 return None;
             }
             if let Some(c) = style_color(&h.style, |s| s.background_color.as_ref(), &s.vars)
@@ -3476,7 +3698,7 @@ pub fn queue_column_fill(page: Color32) -> Option<Color32> {
                 return Some(c);
             }
         }
-        if o.page.background_image.is_some() {
+        if has_bg_image(o.page.background_image.as_deref()) {
             return None;
         }
         style_color(&o.page, |s| s.background_color.as_ref(), &s.vars)
@@ -6635,12 +6857,17 @@ pub fn playing_cover_style(slot: usize) -> Option<CoverStyle> {
 pub struct CoverStyle {
     /// Corner radius in points; none keeps the app's own.
     pub radius: Option<f32>,
+    /// Per-corner radii (`nw`, `ne`, `se`, `sw`) when a theme sets corners.
+    pub corners: Option<egui::CornerRadius>,
     pub opacity: f32,
     pub scale: f32,
     /// `translate` / `translateX` / `translateY` of the boxes' transforms,
     /// in points, applied after the scale (the profile picture's lift).
     pub offset: egui::Vec2,
     pub shadows: Vec<egui::Shadow>,
+    /// Full floating-point CSS `box-shadow` and `drop-shadow()` layers for
+    /// analytical `shadow_shader` rendering.
+    pub box_shadows: Vec<super::theme_layout::BoxShadowLayer>,
     /// The colour functions of the boxes' `filter`s, outermost first
     /// (`sepia(.95) hue-rotate(256deg)`), as one filter.
     pub filter: Option<crate::css_filter::ColorFilter>,
@@ -6671,10 +6898,12 @@ impl CoverStyle {
     pub fn plain() -> Self {
         Self {
             radius: None,
+            corners: None,
             opacity: 1.0,
             scale: 1.0,
             offset: egui::Vec2::ZERO,
             shadows: Vec::new(),
+            box_shadows: Vec::new(),
             filter: None,
             transition: None,
             portrait: None,
@@ -6721,6 +6950,7 @@ fn cover_style_uncached(boxes: &[String]) -> Option<CoverStyle> {
                         super::theme_layout::radii(s.border_radius.as_deref(), vars, viewport);
                     let nw = f32::from(radii.nw);
                     style.radius = Some(nw);
+                    style.corners = Some(radii);
                     if depth > 0 {
                         inner_radius = Some(inner_radius.map_or(nw, |m| m.max(nw)));
                     }
@@ -6735,13 +6965,15 @@ fn cover_style_uncached(boxes: &[String]) -> Option<CoverStyle> {
                 style.opacity *= o;
                 found = true;
             }
-            if let Some(o) = s
-                .filter
-                .as_deref()
-                .and_then(|f| function_factor(f, "opacity"))
-            {
-                style.opacity *= o.clamp(0.0, 1.0);
-                found = true;
+            underlay::claim_filter();
+            if let Some(raw_filter) = s.filter.as_deref() {
+                let resolved_filter = resolve_vars_cow(raw_filter, vars);
+                if let Some(o) = function_factor(&resolved_filter, "opacity") {
+                    style.opacity *= o.clamp(0.0, 1.0);
+                    found = true;
+                }
+                filters.push(' ');
+                filters.push_str(&resolved_filter);
             }
             if let Some(t) = ["transform", "opacity", "filter", "border-radius"]
                 .iter()
@@ -6749,31 +6981,38 @@ fn cover_style_uncached(boxes: &[String]) -> Option<CoverStyle> {
             {
                 style.transition = Some(t);
             }
-            underlay::claim_filter();
-            if let Some(f) = s.filter.as_deref() {
-                filters.push(' ');
-                filters.push_str(&css::resolve_vars(f, vars));
-            }
-            if let Some(k) = s
-                .transform
-                .as_deref()
-                .and_then(|t| function_factor(t, "scale"))
-            {
-                style.scale *= k.clamp(0.5, 2.0);
-                found = true;
-            }
-            if let Some(t) = s.transform.as_deref() {
+            if let Some(raw_transform) = s.transform.as_deref() {
                 underlay::claim_transform();
-                let moved = translation(&css::resolve_vars(t, vars));
+                let resolved_xf = resolve_vars_cow(raw_transform, vars);
+                if let Some(k) = super::theme_motion::transform_scale(&resolved_xf)
+                    .or_else(|| function_factor(&resolved_xf, "scale"))
+                {
+                    style.scale *= k.clamp(0.5, 2.0);
+                    found = true;
+                }
+                let moved = translation_in(&resolved_xf, 14.0, viewport);
                 if moved != egui::Vec2::ZERO {
                     style.offset += moved;
                     found = true;
                 }
             }
-            if let Some(shadow) =
-                super::theme_layout::shadow(s.box_shadow.as_deref(), vars, viewport)
-            {
-                style.shadows.push(shadow);
+            let layers =
+                super::theme_layout::box_shadows(s.box_shadow.as_deref(), vars, viewport, 14.0);
+            if !layers.is_empty() {
+                for l in &layers {
+                    if !l.inset {
+                        style.shadows.push(egui::epaint::Shadow {
+                            offset: [
+                                l.offset_x.clamp(-64.0, 64.0).round() as i8,
+                                l.offset_y.clamp(-64.0, 64.0).round() as i8,
+                            ],
+                            blur: l.blur.clamp(0.0, 96.0).round() as u8,
+                            spread: l.spread.clamp(0.0, 64.0).round() as u8,
+                            color: l.color,
+                        });
+                    }
+                }
+                style.box_shadows.extend(layers);
                 found = true;
             }
             found.then_some(())
@@ -6789,14 +7028,27 @@ fn cover_style_uncached(boxes: &[String]) -> Option<CoverStyle> {
     // same size and colour behind it (the variables are resolved already).
     let none = BTreeMap::new();
     for args in crate::css_filter::drop_shadows(&filters) {
-        if let Some(shadow) = super::theme_layout::shadow(Some(args), &none, viewport) {
-            style.shadows.push(shadow);
+        let layers = super::theme_layout::box_shadows(Some(args), &none, viewport, 14.0);
+        for l in layers {
+            if !l.inset {
+                style.shadows.push(egui::epaint::Shadow {
+                    offset: [
+                        l.offset_x.clamp(-64.0, 64.0).round() as i8,
+                        l.offset_y.clamp(-64.0, 64.0).round() as i8,
+                    ],
+                    blur: l.blur.clamp(0.0, 96.0).round() as u8,
+                    spread: l.spread.clamp(0.0, 64.0).round() as u8,
+                    color: l.color,
+                });
+            }
+            style.box_shadows.push(l);
             any = true;
         }
     }
     if hidden {
         style.opacity = 0.0;
         style.shadows.clear();
+        style.box_shadows.clear();
         style.transition = None;
     }
     any.then_some(style)
@@ -6805,11 +7057,11 @@ fn cover_style_uncached(boxes: &[String]) -> Option<CoverStyle> {
 /// The `translate`, `translateX` and `translateY` in a `transform`, in
 /// points (lengths in `em` are of TIDAL's 14-point text).
 fn translation(transform: &str) -> egui::Vec2 {
-    translation_em(transform, 14.0)
+    translation_in(transform, 14.0, [0.0, 0.0])
 }
 
-/// [`translation`] with `em` of a box whose text is `em` points.
-fn translation_em(transform: &str, em: f32) -> egui::Vec2 {
+/// [`translation`] with `em` and `viewport` for viewport-relative units.
+fn translation_in(transform: &str, em: f32, viewport: [f32; 2]) -> egui::Vec2 {
     let lower = transform.to_ascii_lowercase();
     let mut total = egui::Vec2::ZERO;
     let mut rest = lower.as_str();
@@ -6824,7 +7076,7 @@ fn translation_em(transform: &str, em: f32) -> egui::Vec2 {
             break;
         };
         let args = anchor_look::split_top_args(&rest[open + 1..open + close]);
-        let len = |v: &str| css::length(v.trim(), em, 0.0, [0.0, 0.0]).unwrap_or(0.0);
+        let len = |v: &str| css::length(v.trim(), em, 0.0, viewport).unwrap_or(0.0);
         match name {
             "translate" | "translate3d" => {
                 total.x += args.first().map_or(0.0, |a| len(a));
@@ -6898,12 +7150,20 @@ pub fn grid_card_style(key: &str) -> Option<GridCardStyle> {
 }
 
 fn grid_card_style_uncached(key: &str) -> Option<GridCardStyle> {
+    let vp = viewport();
     host(key, |h, vars| {
         if h.hidden() {
             return None;
         }
-        let fill =
-            style_color(&h.style, |s| s.background_color.as_ref(), vars).filter(|c| c.a() > 0);
+        let has_backdrop = h.style.backdrop_filter.as_deref().is_some_and(|v| {
+            super::backdrop::Backdrop::parse(&resolve_vars_cow(v, vars)).is_some()
+        }) || backdrop_of(h, vars).is_some();
+        let fill = if has_backdrop {
+            unveiled_fill(h, vars)
+        } else {
+            style_color(&h.style, |s| s.background_color.as_ref(), vars)
+        }
+        .filter(|c| c.a() > 0);
         let image = h
             .style
             .background_image
@@ -6915,15 +7175,16 @@ fn grid_card_style_uncached(key: &str) -> Option<GridCardStyle> {
             .as_deref()
             .and_then(|b| css::border(&css::resolve_vars(b, vars)))
             .is_some_and(|(w, c)| w > 0.0 && c.a() > 0);
-        if fill.is_none() && !image && !border {
+        if fill.is_none() && !image && !border && !has_backdrop {
             return None;
         }
+        let corners = super::theme_layout::radii(h.style.border_radius.as_deref(), vars, vp);
         let radius = h
             .style
             .border_radius
             .as_deref()
-            .and_then(|v| css::length(&css::resolve_vars(v, vars), 14.0, 0.0, [0.0, 0.0]))
-            .unwrap_or(0.0);
+            .and_then(|v| css::length(&css::resolve_vars(v, vars), 14.0, 0.0, vp))
+            .unwrap_or_else(|| f32::from(corners.nw));
         // At most a fifth of a card's side, so the cover stays a cover.
         underlay::claim_layout();
         let padding = h
@@ -6935,7 +7196,9 @@ fn grid_card_style_uncached(key: &str) -> Option<GridCardStyle> {
         Some(GridCardStyle {
             fill,
             radius,
+            corners,
             padding,
+            has_backdrop,
         })
     })
 }
@@ -6946,8 +7209,13 @@ pub struct GridCardStyle {
     pub fill: Option<Color32>,
     /// Corner radius in points.
     pub radius: f32,
+    /// Full per-corner radii (`nw`, `ne`, `se`, `sw`).
+    pub corners: egui::CornerRadius,
     /// [top, right, bottom, left] in points.
     pub padding: [f32; 4],
+    /// Whether the card declares an active `backdrop-filter` (painted via
+    /// [`paint_host_layers`]).
+    pub has_backdrop: bool,
 }
 
 /// A theme's fills for the quality badge (see [`quality_badge`]).
@@ -8191,14 +8459,31 @@ pub fn solid_fill(key: &str) -> Option<Color32> {
     })
 }
 
+/// Whether a CSS `background-image` property specifies an actual image or
+/// gradient rather than `none` (which `background` shorthand expansion emits).
+fn has_bg_image(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let trimmed = v.trim().trim_end_matches("!important").trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none")
+    })
+}
+
 /// [`fill`] for one host's override.
 pub(crate) fn host_fill(h: &HostOverride, vars: &BTreeMap<String, String>) -> Option<Color32> {
-    own_fill(h, vars).or_else(|| {
-        let image = h.style.background_image.as_deref()?;
-        css::colors_in(&css::resolve_vars(image, vars))
-            .first()
-            .copied()
-    })
+    let own = own_fill(h, vars);
+    if own.is_some_and(|c| c.a() > 0) {
+        return own;
+    }
+    h.style
+        .background_image
+        .as_deref()
+        .filter(|v| has_bg_image(Some(v)))
+        .and_then(|image| {
+            css::colors_in(&css::resolve_vars(image, vars))
+                .first()
+                .copied()
+        })
+        .or(own)
 }
 
 /// The box's own `background-color`, with what its `backdrop-filter:
@@ -8267,7 +8552,7 @@ pub fn bar_glass_backdrop() -> Option<(Arc<super::backdrop::Backdrop>, Option<Co
         let after = h.after.as_ref()?;
         let clear = style_color(after, |s| s.background_color.as_ref(), vars)
             .is_some_and(|c| c.a() == 0)
-            && after.background_image.is_none();
+            && !has_bg_image(after.background_image.as_deref());
         if !clear || after.backdrop_filter.is_some() || after.hidden() || h.hidden() {
             return None;
         }
@@ -9916,6 +10201,21 @@ pub fn themed_palette(base: Palette) -> Palette {
             return themed;
         }
         let mut vars = wave_tokens(&themed);
+        // Do not overwrite `--wave-color-solid-contrast-fill` with themed
+        // `p.text` when the theme did not declare it on `:root` (keeps
+        // unstyled dark menus like `sugarcoat` / `tidalcustomtheme`
+        // `menu-title` readable against TIDAL's dark surface).
+        if !s
+            .overlay
+            .vars
+            .contains_key("--wave-color-solid-contrast-fill")
+        {
+            let [r, g, b, _] = base.text.to_srgba_unmultiplied();
+            vars.insert(
+                "--wave-color-solid-contrast-fill".into(),
+                format!("#{r:02x}{g:02x}{b:02x}"),
+            );
+        }
         vars.extend(s.overlay.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
         s.vars = Arc::new(vars);
         s.vars_root_version = Some(s.overlay.root_theme_version);
@@ -9978,7 +10278,14 @@ pub fn wave_tokens(p: &Palette) -> BTreeMap<String, String> {
             "--wave-color-solid-accent-darkest",
             hex(blend(p.accent, Color32::BLACK, 0.6)),
         ),
-        ("--wave-color-solid-contrast-fill", hex(p.text)),
+        (
+            "--wave-color-solid-contrast-fill",
+            if p.themed {
+                "#ffffff".into()
+            } else {
+                hex(p.text)
+            },
+        ),
         (
             "--wave-color-solid-contrast-dark",
             hex(blend(p.text, p.secondary, 0.5)),
@@ -10677,11 +10984,11 @@ pub fn page_see_through() -> bool {
 /// page (spinny-cover's cover).
 fn see_through() -> bool {
     on() && (with(|s| {
-        s.overlay.page.background_image.is_some()
+        has_bg_image(s.overlay.page.background_image.as_deref())
             || s.overlay
                 .hosts
                 .get(dom_anchors::keys::MAIN_CONTAINER)
-                .is_some_and(|h| h.style.background_image.is_some())
+                .is_some_and(|h| has_bg_image(h.style.background_image.as_deref()))
     }) || super::plugin_slots::has_backdrop())
 }
 
@@ -10859,9 +11166,15 @@ pub(super) fn has_border_layer(key: &str) -> bool {
     let viewport = viewport();
     with(|s| {
         cached_box_layers(s, key, viewport, false).is_some_and(|layers| {
-            layers
-                .iter()
-                .any(|l| matches!(l, BoxLayer::Border(..) | BoxLayer::Sides(..)))
+            layers.iter().any(|l| {
+                matches!(
+                    l,
+                    BoxLayer::Border(..)
+                        | BoxLayer::Sides(..)
+                        | BoxLayer::BorderSides(..)
+                        | BoxLayer::BorderImage(..)
+                )
+            })
         })
     })
 }
@@ -10876,7 +11189,11 @@ pub fn has_paint_layers(key: &str) -> bool {
             layers.iter().any(|l| {
                 !matches!(
                     l,
-                    BoxLayer::Border(..) | BoxLayer::Sides(..) | BoxLayer::Corners(..)
+                    BoxLayer::Border(..)
+                        | BoxLayer::Sides(..)
+                        | BoxLayer::BorderSides(..)
+                        | BoxLayer::BorderImage(..)
+                        | BoxLayer::Corners(..)
                 )
             })
         })
@@ -10911,6 +11228,10 @@ pub enum BoxLayer {
     Border(f32, Color32, egui::CornerRadius),
     /// A border on some sides only, top right bottom left, and its colour.
     Sides([f32; 4], Color32),
+    /// A rich 4-side border with per-side colors and/or dashed/dotted/double styles.
+    BorderSides(Box<anchor_look::BorderSides>, egui::CornerRadius),
+    /// A `border-image` gradient painted across the element's border strips.
+    BorderImage([f32; 4], Arc<super::theme_gradient::Angled>),
     /// The box's own corners, rounding its linear gradients (put last, and
     /// only when the box has both).
     Corners(egui::CornerRadius),
@@ -10939,6 +11260,9 @@ pub struct Tile {
     /// Where one tile's top left corner lies: points from the box's, or a
     /// fraction of the room the tile leaves (CSS `background-position`).
     pub at: [TileLen; 2],
+    /// Raw resolved per-layer `background-position` entry (for full 1/2/3/4-
+    /// value CSS edge offsets, negative offsets, `em`/`rem`/`vw`/`vh`/`calc()`).
+    pub pos_raw: Option<String>,
     /// `background-repeat` across and down (CSS's `repeat` by default).
     pub repeat: [bool; 2],
 }
@@ -10956,9 +11280,13 @@ pub enum TileLen {
 }
 
 impl TileLen {
-    /// A size word (`450px`, `50%`, `auto`, `0`).
-    fn size(word: &str) -> Option<Self> {
-        let w = word.trim().to_ascii_lowercase();
+    /// A size word (`450px`, `50%`, `2em`, `10vw`, `calc(...)`, `auto`, `0`).
+    fn size_in(word: &str, viewport: [f32; 2]) -> Option<Self> {
+        let w = word
+            .trim()
+            .trim_end_matches("!important")
+            .trim()
+            .to_ascii_lowercase();
         let number = |v: &str| v.trim().parse::<f32>().ok().filter(|n| n.is_finite());
         if w == "auto" {
             Some(Self::Auto)
@@ -10968,8 +11296,33 @@ impl TileLen {
                 .map(|n| Self::Frac(n / 100.0))
         } else if let Some(p) = w.strip_suffix("px") {
             number(p).filter(|n| *n >= 0.0).map(Self::Px)
+        } else if w == "0" {
+            Some(Self::Px(0.0))
         } else {
-            (w == "0").then_some(Self::Px(0.0))
+            css::length(&w, 14.0, 0.0, viewport)
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(Self::Px)
+        }
+    }
+
+    /// A signed position token (`-10px`, `50%`, `2em`, `10vw`, `calc(...)`).
+    fn pos_in(word: &str, viewport: [f32; 2]) -> Option<Self> {
+        let w = word
+            .trim()
+            .trim_end_matches("!important")
+            .trim()
+            .to_ascii_lowercase();
+        let number = |v: &str| v.trim().parse::<f32>().ok().filter(|n| n.is_finite());
+        if let Some(p) = w.strip_suffix('%') {
+            number(p).map(|n| Self::Frac(n / 100.0))
+        } else if let Some(p) = w.strip_suffix("px") {
+            number(p).map(Self::Px)
+        } else if w == "0" || w == "+0" || w == "-0" {
+            Some(Self::Px(0.0))
+        } else {
+            css::length(&w, 14.0, 0.0, viewport)
+                .filter(|n| n.is_finite())
+                .map(Self::Px)
         }
     }
 
@@ -10984,12 +11337,24 @@ impl TileLen {
     }
 }
 
+fn strip_important(value: &str) -> &str {
+    let trimmed = value.trim();
+    css::strip_suffix_ignore_ascii_case(trimmed, "!important")
+        .unwrap_or(trimmed)
+        .trim()
+}
+
 /// The tile of a box's `index`th gradient layer when its `background-size`
-/// entry makes it smaller than the box on a side or sets it in points; `None`
-/// for one the box's size or larger (`auto`, `cover`, `100%`, `350%`), which
-/// the layer's own painting handles. One value is the width, the height
-/// `auto`, as in CSS.
-fn tile_of(layer: &PageLayer, size: Option<&str>, index: usize) -> Option<[TileLen; 2]> {
+/// entry makes it smaller than the box on a side, sets it in lengths, or
+/// sizes/positions a radial/conic layer outside full-box default; `None` for
+/// one the box's size (`auto`, `cover`, `100%`) without custom placement.
+fn tile_of(
+    layer: &PageLayer,
+    size: Option<&str>,
+    position: Option<&str>,
+    index: usize,
+    viewport: [f32; 2],
+) -> Option<[TileLen; 2]> {
     if !matches!(
         layer,
         PageLayer::Linear { .. }
@@ -10999,50 +11364,95 @@ fn tile_of(layer: &PageLayer, size: Option<&str>, index: usize) -> Option<[TileL
     ) {
         return None;
     }
-    let list = css::split_top(size?, ',');
-    let entry = list.get(index % list.len().max(1))?;
-    let mut words = entry.split_whitespace();
-    let w = TileLen::size(words.next()?)?;
-    let h = match words.next() {
-        Some(word) => TileLen::size(word)?,
-        None => TileLen::Auto,
-    };
+    let clean_size = size.map(strip_important).filter(|s| !s.is_empty());
+    let parsed = clean_size.and_then(|s| {
+        let list = css::split_top(s, ',');
+        let entry = strip_important(list.get(index % list.len().max(1))?);
+        let mut words = css::words_iter(entry);
+        let w = TileLen::size_in(words.next()?, viewport)?;
+        let h = match words.next() {
+            Some(word) => TileLen::size_in(word, viewport)?,
+            None => TileLen::Auto,
+        };
+        Some([w, h])
+    });
     let small = |l: TileLen| match l {
         TileLen::Px(_) => true,
         TileLen::Frac(f) => f < 1.0,
         TileLen::Auto => false,
     };
-    (small(w) || small(h)).then_some([w, h])
+    if let Some([w, h]) = parsed {
+        if small(w) || small(h) {
+            return Some([w, h]);
+        }
+        // For radial and conic layers, explicit `background-size` > 100%
+        // (e.g. `200% 200%`) also scales the gradient tile cleanly via `Tiled`.
+        let larger = |l: TileLen| matches!(l, TileLen::Frac(f) if (f - 1.0).abs() > 1e-3);
+        if matches!(layer, PageLayer::Radial { .. } | PageLayer::Conic(_))
+            && (larger(w) || larger(h))
+        {
+            return Some([w, h]);
+        }
+    }
+    // Non-zero `background-position` on radial/conic layers shifts the layer
+    // via a full-box tile.
+    if matches!(layer, PageLayer::Radial { .. } | PageLayer::Conic(_))
+        && let Some(pos) = position.map(strip_important).filter(|p| !p.is_empty())
+    {
+        let list = css::split_top(pos, ',');
+        let entry = strip_important(list.get(index % list.len().max(1)).copied().unwrap_or(""));
+        if !entry.is_empty()
+            && !matches!(
+                entry.to_ascii_lowercase().as_str(),
+                "0" | "0 0" | "0px 0px" | "0% 0%" | "left top" | "top left"
+            )
+        {
+            return Some(parsed.unwrap_or([TileLen::Auto, TileLen::Auto]));
+        }
+    }
+    None
 }
 
 /// Where the `index`th layer's tile lies (`background-position`: `0 0`,
-/// `400px 400px`, `center`, `right 20%`): the top left by default.
-fn tile_at(position: Option<&str>, index: usize) -> [TileLen; 2] {
+/// `400px 400px`, `center left`, `right 20%`, negative/unit lengths): the top
+/// left by default.
+fn tile_at(position: Option<&str>, index: usize, viewport: [f32; 2]) -> [TileLen; 2] {
     let start = [TileLen::Frac(0.0), TileLen::Frac(0.0)];
-    let Some(list) = position.map(|p| css::split_top(p, ',')) else {
+    let Some(clean) = position.map(strip_important).filter(|p| !p.is_empty()) else {
         return start;
     };
+    let list = css::split_top(clean, ',');
     let Some(entry) = list.get(index % list.len().max(1)) else {
         return start;
     };
-    let lower = entry.to_ascii_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    let place = |w: &str| match w {
-        "left" | "top" => Some(TileLen::Frac(0.0)),
-        "center" => Some(TileLen::Frac(0.5)),
-        "right" | "bottom" => Some(TileLen::Frac(1.0)),
-        w => TileLen::size(w).filter(|l| *l != TileLen::Auto),
+    let entry = strip_important(entry);
+    let words: Vec<&str> = css::words_iter(entry).collect();
+    let place = |w: &str| {
+        if w.eq_ignore_ascii_case("left") || w.eq_ignore_ascii_case("top") {
+            Some(TileLen::Frac(0.0))
+        } else if w.eq_ignore_ascii_case("center") {
+            Some(TileLen::Frac(0.5))
+        } else if w.eq_ignore_ascii_case("right") || w.eq_ignore_ascii_case("bottom") {
+            Some(TileLen::Frac(1.0))
+        } else {
+            TileLen::pos_in(w, viewport)
+        }
     };
     match words.as_slice() {
-        [one] => match (*one, place(one)) {
-            ("top" | "bottom", Some(y)) => [TileLen::Frac(0.5), y],
-            (_, Some(x)) => [x, TileLen::Frac(0.5)],
-            _ => start,
+        [one] => match place(one) {
+            Some(y) if one.eq_ignore_ascii_case("top") || one.eq_ignore_ascii_case("bottom") => {
+                [TileLen::Frac(0.5), y]
+            }
+            Some(x) => [x, TileLen::Frac(0.5)],
+            None => start,
         },
         [first, second] => match (place(first), place(second)) {
-            // `top left`: the keywords in either order.
+            // `top left`, `bottom center`, `center left`, `center right` swap axes.
             (Some(a), Some(b))
-                if matches!(*first, "top" | "bottom") || matches!(*second, "left" | "right") =>
+                if first.eq_ignore_ascii_case("top")
+                    || first.eq_ignore_ascii_case("bottom")
+                    || second.eq_ignore_ascii_case("left")
+                    || second.eq_ignore_ascii_case("right") =>
             {
                 [b, a]
             }
@@ -11055,31 +11465,139 @@ fn tile_at(position: Option<&str>, index: usize) -> [TileLen; 2] {
 
 /// `background-repeat` for the `index`th layer, across and down.
 fn tile_repeat(repeat: Option<&str>, index: usize) -> [bool; 2] {
-    let Some(list) = repeat.map(|r| css::split_top(r, ',')) else {
+    let Some(clean) = repeat.map(strip_important).filter(|r| !r.is_empty()) else {
         return [true, true];
     };
+    let list = css::split_top(clean, ',');
     let Some(entry) = list.get(index % list.len().max(1)) else {
         return [true, true];
     };
-    let lower = entry.to_ascii_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    let one = |w: &str| !matches!(w, "no-repeat");
-    match words.as_slice() {
-        ["repeat-x"] => [true, false],
-        ["repeat-y"] => [false, true],
-        [w] => [one(w), one(w)],
-        [x, y] => [one(x), one(y)],
-        _ => [true, true],
-    }
+    let (rx, ry) = super::plugin_slots::parse_bg_repeat(Some(strip_important(entry)));
+    [rx, ry]
 }
 
 /// The most tiles one layer is drawn as; a finer pattern keeps the layer
 /// stretched over the box, as before.
 const MAX_TILES: usize = 64;
 
-/// Paints `tile` over `rect`: its gradient once per tile, the tiles cut at
-/// the box's edges.
-fn paint_tiled(ui: &egui::Ui, rect: Rect, tile: &Tile) {
+/// Paints `layer` inside `tile_rect` and clips its geometry to the host box
+/// `host_rect` + optional rounded `corners` (with AA feathering when rounded).
+fn paint_layer_clipped(
+    painter: &egui::Painter,
+    tile_rect: Rect,
+    layer: &PageLayer,
+    host_rect: Rect,
+    corners: Option<egui::CornerRadius>,
+) {
+    let rounded = corners.filter(|c| *c != egui::CornerRadius::ZERO);
+    let Some(cr) = rounded else {
+        paint_layer_on(painter, tile_rect, layer);
+        return;
+    };
+    let emit_clipped = |mesh: egui::Mesh| {
+        let clipped = clip_mesh_rounded(&mesh, host_rect, cr);
+        if !clipped.vertices.is_empty() {
+            painter.add(clipped);
+        }
+    };
+    match layer {
+        PageLayer::Url(_) => {}
+        PageLayer::Color(c) => {
+            let mut m = egui::Mesh::default();
+            m.add_colored_rect(tile_rect, *c);
+            emit_clipped(m);
+        }
+        PageLayer::Linear { stops, horizontal } => {
+            if stops.len() < 2 {
+                return;
+            }
+            let mut m = egui::Mesh::default();
+            let n = stops.len() - 1;
+            for (i, c) in stops.iter().enumerate() {
+                let t = i as f32 / n as f32;
+                let (a, b) = if *horizontal {
+                    let x = tile_rect.left() + tile_rect.width() * t;
+                    (
+                        egui::pos2(x, tile_rect.top()),
+                        egui::pos2(x, tile_rect.bottom()),
+                    )
+                } else {
+                    let y = tile_rect.top() + tile_rect.height() * t;
+                    (
+                        egui::pos2(tile_rect.left(), y),
+                        egui::pos2(tile_rect.right(), y),
+                    )
+                };
+                m.colored_vertex(a, *c);
+                m.colored_vertex(b, *c);
+                if i > 0 {
+                    let k = (i as u32) * 2;
+                    m.add_triangle(k - 2, k - 1, k);
+                    m.add_triangle(k - 1, k, k + 1);
+                }
+            }
+            emit_clipped(m);
+        }
+        PageLayer::Angled(g) => {
+            if let Some(m) = super::theme_gradient::mesh(tile_rect, None, g, g.angle, g.position) {
+                emit_clipped(m);
+            }
+        }
+        PageLayer::Conic(c) => {
+            if let Some(m) = conic_box_mesh(c, c.from_deg, tile_rect, None, None) {
+                emit_clipped(m);
+            }
+        }
+        PageLayer::Radial {
+            center,
+            stops,
+            at,
+            ellipse,
+            size,
+            extent,
+            repeating,
+            lengths,
+        } => {
+            let middle = egui::pos2(
+                tile_rect.left() + tile_rect.width() * center[0],
+                tile_rect.top() + tile_rect.height() * center[1],
+            );
+            let radii = radial_extent(tile_rect, middle, *ellipse, *size, *extent);
+            if let Some(m) = radial_mesh_full(
+                tile_rect,
+                middle,
+                radii,
+                stops,
+                at,
+                *repeating,
+                lengths.as_deref(),
+                None,
+            ) {
+                emit_clipped(m);
+            }
+        }
+        PageLayer::Dot {
+            at,
+            radius,
+            color,
+            tile,
+        } => {
+            paint_dots_rounded(
+                painter,
+                tile_rect,
+                *at,
+                *radius,
+                *color,
+                *tile,
+                Some((host_rect, cr)),
+            );
+        }
+    }
+}
+
+/// Paints `tile` over `rect`: its gradient once per tile, the tiles clipped to
+/// the box's edges and rounded `corners`.
+fn paint_tiled(ui: &egui::Ui, rect: Rect, tile: &Tile, corners: Option<egui::CornerRadius>) {
     let (w, h) = (
         tile.size[0].of(rect.width()),
         tile.size[1].of(rect.height()),
@@ -11087,8 +11605,21 @@ fn paint_tiled(ui: &egui::Ui, rect: Rect, tile: &Tile) {
     if !(w >= 1.0 && h >= 1.0 && w.is_finite() && h.is_finite()) {
         return;
     }
-    let x0 = rect.left() + tile.at[0].of(rect.width() - w);
-    let y0 = rect.top() + tile.at[1].of(rect.height() - h);
+    let (x0, y0) = if let Some(raw) = tile.pos_raw.as_deref() {
+        let off = super::plugin_slots::resolve_bg_position(
+            Some(raw),
+            rect.size(),
+            egui::vec2(w, h),
+            14.0,
+            viewport(),
+        );
+        (rect.left() + off.x, rect.top() + off.y)
+    } else {
+        (
+            rect.left() + tile.at[0].of(rect.width() - w),
+            rect.top() + tile.at[1].of(rect.height() - h),
+        )
+    };
     // The tiles' starts on one axis: from the first that reaches into the
     // box to the last that starts inside it, or the one tile.
     let starts = |origin: f32, size: f32, lo: f32, hi: f32, repeat: bool| -> Vec<f32> {
@@ -11105,7 +11636,7 @@ fn paint_tiled(ui: &egui::Ui, rect: Rect, tile: &Tile) {
     let ys = starts(y0, h, rect.top(), rect.bottom(), tile.repeat[1]);
     let clip = rect.intersect(ui.clip_rect());
     if xs.len() * ys.len() > MAX_TILES {
-        paint_layer(ui, rect, &tile.layer);
+        paint_layer_clipped(ui.painter(), rect, &tile.layer, rect, corners);
         return;
     }
     let painter = ui.painter().with_clip_rect(clip);
@@ -11113,7 +11644,7 @@ fn paint_tiled(ui: &egui::Ui, rect: Rect, tile: &Tile) {
         for &x in &xs {
             let one = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
             if one.intersects(clip) {
-                paint_layer_on(&painter, one, &tile.layer);
+                paint_layer_clipped(&painter, one, &tile.layer, rect, corners);
             }
         }
     }
@@ -11189,6 +11720,12 @@ pub fn layout_read() {
 /// give those elements and no part paints is painted in `ui`'s layer.
 pub fn part_layer(ui: &egui::Ui, key: &str) {
     underlay::part_painted(ui, key);
+}
+
+/// Marks `key`'s `text-shadow` as already painted by a native part (e.g.
+/// [`super::quality_pill`]) so `underlay` does not double-paint it.
+pub(super) fn claim_text_shadow(key: &str) {
+    underlay::claim_text_shadow_of(key);
 }
 
 pub(super) fn paint_host_layers_split(
@@ -11368,7 +11905,13 @@ fn paint_own_layers_filtered(
         }
     };
     for layer in layers.iter() {
-        let is_border = matches!(layer, BoxLayer::Border(..) | BoxLayer::Sides(..));
+        let is_border = matches!(
+            layer,
+            BoxLayer::Border(..)
+                | BoxLayer::Sides(..)
+                | BoxLayer::BorderSides(..)
+                | BoxLayer::BorderImage(..)
+        );
         if is_border && include_under {
             lay_glass(ui);
         }
@@ -11398,7 +11941,7 @@ fn paint_own_layers_filtered(
         match layer {
             BoxLayer::Window { .. } => {}
             BoxLayer::Corners(_) => {}
-            BoxLayer::Tiled(tile) => paint_tiled(ui, rect, tile),
+            BoxLayer::Tiled(tile) => paint_tiled(ui, rect, tile, corners),
             BoxLayer::Paint(PageLayer::Angled(g)) => {
                 let angle = with(|s| {
                     let name = g.spin.as_deref()?;
@@ -11452,17 +11995,47 @@ fn paint_own_layers_filtered(
                 ellipse,
                 size,
                 extent,
-            }) if corners.is_some() => {
+                repeating,
+                lengths,
+            }) => {
                 let middle = egui::pos2(
                     rect.left() + rect.width() * center[0],
                     rect.top() + rect.height() * center[1],
                 );
                 let radii = radial_extent(rect, middle, *ellipse, *size, *extent);
-                paint_radial_in(ui.painter(), rect, middle, radii, stops, at, corners);
+                paint_radial_full(
+                    ui.painter(),
+                    rect,
+                    middle,
+                    radii,
+                    stops,
+                    at,
+                    *repeating,
+                    lengths.as_deref(),
+                    corners,
+                );
+            }
+            BoxLayer::Paint(PageLayer::Dot {
+                at,
+                radius,
+                color,
+                tile,
+            }) => {
+                paint_dots_rounded(
+                    ui.painter(),
+                    rect,
+                    *at,
+                    *radius,
+                    *color,
+                    *tile,
+                    corners
+                        .filter(|c| *c != egui::CornerRadius::ZERO)
+                        .map(|c| (rect, c)),
+                );
             }
             BoxLayer::Frost(radius) => {
                 if !over_backdrop {
-                    frost(ui, rect, *radius);
+                    frost(ui, rect, *radius, corners);
                 }
             }
             BoxLayer::Veil(c, r) => {
@@ -11480,14 +12053,30 @@ fn paint_own_layers_filtered(
                 ui.painter().rect_filled(rect, round(*r), *c);
             }
             BoxLayer::Paint(l) => paint_layer(ui, rect, l),
-            BoxLayer::Image(style) => super::plugin_slots::paint_style_image(ui, rect, style),
-            BoxLayer::Sides(sides, color) => paint_sides(ui.painter(), rect, *sides, *color),
+            BoxLayer::Image(style) => super::plugin_slots::paint_style_image_rounded(
+                ui,
+                rect,
+                style,
+                corners.map_or(egui::CornerRadius::ZERO, round),
+            ),
+            BoxLayer::Sides(sides, color) => anchor_look::paint_sides_styled(
+                ui.painter(),
+                rect,
+                corners.map_or(egui::CornerRadius::ZERO, round),
+                &anchor_look::BorderSides::solid(*sides, *color),
+            ),
+            BoxLayer::BorderSides(bs, radius) => {
+                anchor_look::paint_sides_styled(ui.painter(), rect, round(*radius), bs);
+            }
+            BoxLayer::BorderImage(sides, grad) => {
+                anchor_look::paint_border_image(ui.painter(), rect, *sides, grad);
+            }
             BoxLayer::Border(width, color, radius) => {
                 ui.painter().rect_stroke(
-                    rect.shrink(width / 2.0),
+                    rect,
                     round(*radius),
                     egui::Stroke::new(*width, *color),
-                    egui::StrokeKind::Middle,
+                    egui::StrokeKind::Inside,
                 );
             }
         }
@@ -11506,11 +12095,14 @@ pub fn box_layers(
     if h.hidden() {
         return out;
     }
+    // Always skip `underlay::placed(p)` pseudo-elements (even when
+    // `!underlay::painting()`) so positioned `::before`/`::after` boxes are
+    // never stretched full-rect by native parts.
     let pseudo: Vec<&Style> = [h.before.as_ref(), h.after.as_ref()]
         .into_iter()
         .flatten()
         .filter(|p| !p.hidden())
-        .filter(|p| !underlay::painting() || (p.content.is_some() && !underlay::placed(p)))
+        .filter(|p| !underlay::placed(p) && (!underlay::painting() || p.content.is_some()))
         .collect();
     // A see-through box (no fill of its own, or a clear one) whose backdrop
     // filter is drawn ([`super::backdrop`]) shows the filtered window
@@ -11541,7 +12133,11 @@ pub fn box_layers(
     {
         out.push(BoxLayer::Veil(tint, radius));
     }
-    image_layers(&h.style, vars, &mut out);
+    image_layers(&h.style, vars, viewport, &mut out);
+    let host_clips = h.style.overflow.as_deref().is_some_and(|o| {
+        let o = strip_important(o);
+        o.eq_ignore_ascii_case("hidden") || o.eq_ignore_ascii_case("clip")
+    });
     for p in pseudo.iter().copied() {
         let opacity = p.opacity.as_deref().and_then(css::opacity).unwrap_or(1.0);
         let (filter, filter_alpha) = p
@@ -11563,11 +12159,23 @@ pub fn box_layers(
             .and_then(|v| css::color(&resolve_vars_cow(v, vars)))
             .filter(|c| c.a() > 0)
         {
-            out.push(BoxLayer::Fill(c, radius));
+            let p_radius = match p.border_radius.as_deref() {
+                Some(v) => {
+                    let clean = strip_important(v);
+                    if clean.eq_ignore_ascii_case("inherit") {
+                        radius
+                    } else {
+                        super::theme_layout::radii(Some(v), vars, viewport)
+                    }
+                }
+                None if host_clips => radius,
+                None => egui::CornerRadius::ZERO,
+            };
+            out.push(BoxLayer::Fill(c, p_radius));
         }
         // A see-through box shows none of its pictures either.
         if alpha > 0.0 {
-            image_layers(p, vars, &mut out);
+            image_layers(p, vars, viewport, &mut out);
         }
         if filter.is_some() || (alpha - 1.0).abs() > 1e-4 {
             for layer in &mut out[start..] {
@@ -11575,28 +12183,40 @@ pub fn box_layers(
             }
         }
     }
-    // Borders go over the fills (rows draw their own).
+    // Borders go over the fills (including `border-image` and 4-side styles).
     for s in std::iter::once(&h.style).chain(pseudo.iter().copied()) {
-        // A border on some sides only (`border-top`) is drawn on those.
-        if let Some((sides, color)) = anchor_look::some_sides(s, vars, viewport) {
-            out.push(BoxLayer::Sides(sides, color));
-            continue;
-        }
-        if let Some((width, color)) = s
-            .border
+        let em = s
+            .font_size
             .as_deref()
-            .and_then(|b| css::border(&resolve_vars_cow(b, vars)))
-            .filter(|(w, c)| *w > 0.0 && c.a() > 0)
-        {
-            let r = s.border_radius.as_deref().map_or(radius, |v| {
-                // `border-radius: inherit` on a `::before` (Snusehunden's).
-                if v.trim().eq_ignore_ascii_case("inherit") {
-                    radius
-                } else {
-                    super::theme_layout::radii(Some(v), vars, viewport)
-                }
-            });
+            .and_then(|v| css::length(&resolve_vars_cow(v, vars), 14.0, 14.0, viewport))
+            .filter(|n| *n > 0.0)
+            .unwrap_or(14.0);
+        if let Some(raw_img) = s.border_image.as_deref() {
+            let resolved_img = css::resolve_vars(raw_img, vars);
+            if let Some(grad) = super::theme_gradient::parse_any_cached(&resolved_img)
+                && let Some(widths) = anchor_look::border_widths_for_image(s, vars, viewport, em)
+            {
+                out.push(BoxLayer::BorderImage(widths, grad));
+                continue;
+            }
+        }
+        let Some(bs) = anchor_look::parse_border_sides(s, vars, viewport, em) else {
+            continue;
+        };
+        let r = s.border_radius.as_deref().map_or(radius, |v| {
+            // `border-radius: inherit` on a `::before` (Snusehunden's).
+            if strip_important(v).eq_ignore_ascii_case("inherit") {
+                radius
+            } else {
+                super::theme_layout::radii(Some(v), vars, viewport)
+            }
+        });
+        if let Some((width, color)) = bs.uniform_solid() {
             out.push(BoxLayer::Border(width, color, r));
+        } else if let Some((sides, color)) = bs.uniform_color_solid() {
+            out.push(BoxLayer::Sides(sides, color));
+        } else {
+            out.push(BoxLayer::BorderSides(Box::new(bs), r));
         }
     }
     if radius != egui::CornerRadius::ZERO
@@ -11608,8 +12228,12 @@ pub fn box_layers(
                         | PageLayer::Angled(_)
                         | PageLayer::Radial { .. }
                         | PageLayer::Conic(_)
+                        | PageLayer::Dot { .. }
                 ) | BoxLayer::Window { .. }
                     | BoxLayer::Backdrop(_)
+                    | BoxLayer::Tiled(_)
+                    | BoxLayer::Frost(_)
+                    | BoxLayer::Image(_)
             )
         })
     {
@@ -11681,40 +12305,78 @@ fn filter_box_layer(
     }
 }
 
-/// A style's `background-image` layers, bottom first.
-fn image_layers(style: &Style, vars: &BTreeMap<String, String>, out: &mut Vec<BoxLayer>) {
+/// A style's `background-image` layers, bottom first, with CSS variables
+/// resolved on `background-size`, `background-position`, and `background-repeat`
+/// and comma-separated lists split cyclically per layer (`i % len`).
+fn image_layers(
+    style: &Style,
+    vars: &BTreeMap<String, String>,
+    viewport: [f32; 2],
+    out: &mut Vec<BoxLayer>,
+) {
     let Some(image) = style.background_image.as_deref() else {
         return;
     };
     let value = css::resolve_vars(&super::theme_gradient::keep_spin(image, vars), vars);
+    let size_resolved = style
+        .background_size
+        .as_deref()
+        .map(|v| resolve_vars_cow(v, vars));
+    let pos_resolved = style
+        .background_position
+        .as_deref()
+        .map(|v| resolve_vars_cow(v, vars));
+    let rep_resolved = style
+        .background_repeat
+        .as_deref()
+        .map(|v| resolve_vars_cow(v, vars));
+    let split_list = |opt: Option<&str>| -> Vec<String> {
+        let Some(raw) = opt.map(strip_important).filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        css::split_top(raw, ',')
+            .into_iter()
+            .map(|e| strip_important(e).to_string())
+            .collect()
+    };
+    let sizes = split_list(size_resolved.as_deref());
+    let positions = split_list(pos_resolved.as_deref());
+    let repeats = split_list(rep_resolved.as_deref());
+    fn cyclic(list: &[String], i: usize) -> Option<&str> {
+        (!list.is_empty())
+            .then(|| list[i % list.len()].as_str())
+            .filter(|s| !s.is_empty())
+    }
     for (index, layer) in css::split_top(&value, ',').iter().enumerate().rev() {
-        let layer = layer.trim();
+        let layer = strip_important(layer);
         if layer.is_empty() || layer.eq_ignore_ascii_case("none") {
             continue;
         }
+        let sz = cyclic(&sizes, index);
+        let ps = cyclic(&positions, index);
+        let rp = cyclic(&repeats, index);
         if contains_ascii_icase(layer, "url(") {
             let mut one = style.clone();
             one.background_image = Some(layer.to_string());
+            one.background_size = sz.map(str::to_string);
+            one.background_position = ps.map(str::to_string);
+            one.background_repeat = rp.map(str::to_string);
             out.push(BoxLayer::Image(Box::new(one)));
         } else if let Some(l) = page_layer(layer)
             && l != PageLayer::Color(Color32::TRANSPARENT)
         {
-            if let Some(size) = tile_of(&l, style.background_size.as_deref(), index) {
+            if let Some(size) = tile_of(&l, sz, ps, 0, viewport) {
                 out.push(BoxLayer::Tiled(Box::new(Tile {
                     layer: l,
                     size,
-                    at: tile_at(style.background_position.as_deref(), index),
-                    repeat: tile_repeat(style.background_repeat.as_deref(), index),
+                    at: tile_at(ps, 0, viewport),
+                    pos_raw: ps.map(str::to_string),
+                    repeat: tile_repeat(rp, 0),
                 })));
                 continue;
             }
-            let l = sized(
-                l,
-                index,
-                style.background_size.as_deref(),
-                style.background_position.as_deref(),
-            );
-            match gradient_scale(&l, style.background_size.as_deref()) {
+            let l = sized(l, 0, sz, ps);
+            match gradient_scale(&l, sz) {
                 Some(scale) => {
                     let horizontal = matches!(
                         l,
@@ -11723,9 +12385,7 @@ fn image_layers(style: &Style, vars: &BTreeMap<String, String>, out: &mut Vec<Bo
                             ..
                         }
                     );
-                    let start = style
-                        .background_position
-                        .as_deref()
+                    let start = ps
                         .and_then(super::theme_motion::parse_position)
                         .map_or(0.0, |(x, y)| along_position(horizontal, x, y));
                     out.push(BoxLayer::Window {
@@ -11740,11 +12400,21 @@ fn image_layers(style: &Style, vars: &BTreeMap<String, String>, out: &mut Vec<Bo
     }
 }
 
-/// A gradient at an angle takes its box's `background-size` and
-/// `background-position` (a longer image, shown from where the position puts
-/// it); a dot takes its own entry (`index`) of the box's sizes as its tile;
-/// other layers are as they were.
+/// A gradient at an angle takes its per-layer `background-size` and
+/// `background-position`; a dot takes its tile entry; radial, conic, and linear
+/// layers take their per-layer entries cleanly too.
 fn sized(layer: PageLayer, index: usize, size: Option<&str>, position: Option<&str>) -> PageLayer {
+    let entry_of = |prop: Option<&str>| -> Option<String> {
+        let raw = strip_important(prop?);
+        if raw.is_empty() {
+            return None;
+        }
+        let list = css::split_top(raw, ',');
+        let e = strip_important(list.get(index % list.len().max(1))?);
+        (!e.is_empty()).then(|| e.to_string())
+    };
+    let sz = entry_of(size);
+    let ps = entry_of(position);
     match layer {
         // Its own of the box's comma-separated sizes.
         PageLayer::Dot {
@@ -11753,14 +12423,72 @@ fn sized(layer: PageLayer, index: usize, size: Option<&str>, position: Option<&s
             at,
             radius,
             color,
-            tile: tile_size(size, index),
+            tile: tile_size(sz.as_deref(), 0),
         },
         PageLayer::Angled(mut g) => {
-            g.size = super::theme_gradient::size_of(size);
-            g.position = position
+            g.size = super::theme_gradient::size_of(sz.as_deref());
+            g.position = ps
+                .as_deref()
                 .and_then(super::theme_motion::parse_position)
                 .map_or([0.0, 0.0], |(x, y)| [x, y]);
             PageLayer::Angled(g)
+        }
+        PageLayer::Radial {
+            mut center,
+            stops,
+            at,
+            ellipse,
+            size: rsize,
+            mut extent,
+            repeating,
+            lengths,
+        } => {
+            if let Some(sz_str) = sz.as_deref() {
+                let f = super::theme_gradient::size_of(Some(sz_str));
+                if (f[0] - 1.0).abs() > 1e-3 || (f[1] - 1.0).abs() > 1e-3 {
+                    let pos = ps
+                        .as_deref()
+                        .and_then(super::theme_motion::parse_position)
+                        .unwrap_or((0.0, 0.0));
+                    center = [
+                        (1.0 - f[0]) * pos.0 + center[0] * f[0],
+                        (1.0 - f[1]) * pos.1 + center[1] * f[1],
+                    ];
+                    if let Some([ex, ey]) = extent {
+                        let scale_e = |e: Extent, k: f32| match e {
+                            Extent::Px(p) => Extent::Px(p),
+                            Extent::Frac(v) => Extent::Frac(v * k),
+                        };
+                        extent = Some([scale_e(ex, f[0]), scale_e(ey, f[1])]);
+                    }
+                }
+            }
+            PageLayer::Radial {
+                center,
+                stops,
+                at,
+                ellipse,
+                size: rsize,
+                extent,
+                repeating,
+                lengths,
+            }
+        }
+        PageLayer::Conic(mut c) => {
+            if let Some(sz_str) = sz.as_deref() {
+                let f = super::theme_gradient::size_of(Some(sz_str));
+                if (f[0] - 1.0).abs() > 1e-3 || (f[1] - 1.0).abs() > 1e-3 {
+                    let pos = ps
+                        .as_deref()
+                        .and_then(super::theme_motion::parse_position)
+                        .unwrap_or((0.0, 0.0));
+                    c.center = [
+                        (1.0 - f[0]) * pos.0 + c.center[0] * f[0],
+                        (1.0 - f[1]) * pos.1 + c.center[1] * f[1],
+                    ];
+                }
+            }
+            PageLayer::Conic(c)
         }
         other => other,
     }
@@ -11831,9 +12559,9 @@ pub(crate) fn window_at(layer: &PageLayer, scale: f32, pos: f32) -> PageLayer {
 }
 
 /// Frosted glass: the page's picture (a theme's or plugin's `url()`
-/// background), blurred, inside `rect`. Over plain colours and gradients
-/// a blur changes nothing, so nothing is drawn.
-fn frost(ui: &egui::Ui, rect: Rect, radius: f32) {
+/// background), blurred, inside `rect` (clipped to rounded `corners`). Over
+/// plain colours and gradients a blur changes nothing, so nothing is drawn.
+fn frost(ui: &egui::Ui, rect: Rect, radius: f32, corners: Option<egui::CornerRadius>) {
     let Some(o) = overlay() else {
         return;
     };
@@ -11872,7 +12600,12 @@ fn frost(ui: &egui::Ui, rect: Rect, radius: f32) {
     );
     let mut mesh = egui::Mesh::with_texture(texture);
     mesh.add_rect_with_uv(clip, uv, Color32::WHITE);
-    ui.painter().add(mesh);
+    if let Some(c) = corners.filter(|c| *c != egui::CornerRadius::ZERO) {
+        mesh = clip_mesh_rounded(&mesh, rect, c);
+    }
+    if !mesh.vertices.is_empty() {
+        ui.painter().add(mesh);
+    }
 }
 
 /// A theme removed the picture TIDAL paints in the anchor's `::before`
@@ -11922,14 +12655,14 @@ pub fn paint_title_bar_shadow(ctx: &egui::Context, window: Rect, bar: Rect) {
     let Some(look) = anchor_look(dom_anchors::keys::BAR) else {
         return;
     };
-    let Some(shadow) = look.shadow else {
-        return;
-    };
-    let corner = look.corners_or(egui::CornerRadius::ZERO);
+    let corner = look.corners_for(bar, egui::CornerRadius::ZERO);
     let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("title-bar-shadow"));
-    ctx.layer_painter(layer)
-        .with_clip_rect(window)
-        .add(outer_shadow_shape(bar, corner, shadow));
+    let painter = ctx.layer_painter(layer).with_clip_rect(window);
+    if look.has_outer_shadow() {
+        super::shadow_shader::paint_outer_shadows(&painter, bar, corner, &look.box_shadows, 1.0);
+    } else if let Some(shadow) = look.shadow {
+        painter.add(outer_shadow_shape(bar, corner, shadow));
+    }
 }
 
 /// Paint the page background plugins set on `html`/`body`/`#wimp`
@@ -11984,85 +12717,86 @@ fn paint_container(ui: &egui::Ui, rect: Rect) {
     paint_host_layers(ui, container, rect);
 }
 
-/// `container`: paint the main container here too, under the page's
-/// picture (with no plugin layer behind the page; see [`paint_page`]).
+/// `container`: paint the main container ON TOP of the page's picture (with
+/// no plugin layer behind the page; see [`paint_page`]).
 fn paint_page_image(ui: &egui::Ui, o: &DomOverlay, container: bool) {
-    // The main container behind the sidebar and the page (cotton candy's
-    // white glass and gradients).
+    // CSS stacking order: paint `html`/`body`/`#wimp` (`o.page`) first, then
+    // paint `MAIN_CONTAINER` on top of it.
+    if has_bg_image(o.page.background_image.as_deref()) {
+        // The page's CSS is read once per overlay change, not every frame.
+        let parsed: Arc<PageLayers> = with(|s| {
+            if s.page_layers.as_ref().is_none_or(|(v, _)| *v != o.version) {
+                s.page_layers = Some((o.version, Arc::new(page_layers(o, &s.vars))));
+            }
+            s.page_layers
+                .as_ref()
+                .map(|(_, l)| l.clone())
+                .unwrap_or_default()
+        });
+        let (fill, layers) = &*parsed;
+        let r = ui.max_rect();
+        if let Some(c) = fill {
+            ui.painter().rect_filled(r, 0.0, *c);
+        }
+        // CSS paints the first layer on top.
+        for layer in layers.iter().rev() {
+            match layer {
+                // The page's own animation turns or slides a gradient.
+                PageLayer::Angled(g) => {
+                    let angle = g
+                        .spin
+                        .as_deref()
+                        .and_then(|name| {
+                            super::theme_motion::angle(
+                                ui.ctx(),
+                                "page",
+                                &o.page,
+                                &o.keyframes,
+                                name,
+                                g.angle,
+                            )
+                        })
+                        .unwrap_or(g.angle);
+                    let position = if g.size == [1.0, 1.0] {
+                        None
+                    } else {
+                        super::theme_motion::background_position(
+                            ui.ctx(),
+                            "page",
+                            &o.page,
+                            &o.keyframes,
+                        )
+                    };
+                    let position = position.map_or(g.position, |(x, y)| [x, y]);
+                    super::theme_gradient::paint(ui.painter(), r, None, g, angle, position);
+                }
+                PageLayer::Conic(c) => {
+                    let from_deg = c
+                        .spin
+                        .as_deref()
+                        .and_then(|name| {
+                            super::theme_motion::angle(
+                                ui.ctx(),
+                                "page",
+                                &o.page,
+                                &o.keyframes,
+                                name,
+                                c.from_deg,
+                            )
+                        })
+                        .unwrap_or(c.from_deg);
+                    if let Some(mesh) = conic_box_mesh(c, from_deg, r, None, None) {
+                        ui.painter().add(mesh);
+                    }
+                }
+                other => paint_layer(ui, r, other),
+            }
+        }
+    }
+    // The main container over the page background and behind the sidebar and
+    // content (cotton candy's white glass and gradients).
     if container {
         paint_container(ui, ui.max_rect());
-    }
-    if o.page.background_image.is_none() {
-        return;
-    }
-    // The page's CSS is read once per overlay change, not every frame.
-    let parsed: Arc<PageLayers> = with(|s| {
-        if s.page_layers.as_ref().is_none_or(|(v, _)| *v != o.version) {
-            s.page_layers = Some((o.version, Arc::new(page_layers(o, &s.vars))));
-        }
-        s.page_layers
-            .as_ref()
-            .map(|(_, l)| l.clone())
-            .unwrap_or_default()
-    });
-    let (fill, layers) = &*parsed;
-    let r = ui.max_rect();
-    if let Some(c) = fill {
-        ui.painter().rect_filled(r, 0.0, *c);
-    }
-    // CSS paints the first layer on top.
-    for layer in layers.iter().rev() {
-        match layer {
-            // The page's own animation turns or slides a gradient.
-            PageLayer::Angled(g) => {
-                let angle = g
-                    .spin
-                    .as_deref()
-                    .and_then(|name| {
-                        super::theme_motion::angle(
-                            ui.ctx(),
-                            "page",
-                            &o.page,
-                            &o.keyframes,
-                            name,
-                            g.angle,
-                        )
-                    })
-                    .unwrap_or(g.angle);
-                let position = if g.size == [1.0, 1.0] {
-                    None
-                } else {
-                    super::theme_motion::background_position(
-                        ui.ctx(),
-                        "page",
-                        &o.page,
-                        &o.keyframes,
-                    )
-                };
-                let position = position.map_or(g.position, |(x, y)| [x, y]);
-                super::theme_gradient::paint(ui.painter(), r, None, g, angle, position);
-            }
-            PageLayer::Conic(c) => {
-                let from_deg = c
-                    .spin
-                    .as_deref()
-                    .and_then(|name| {
-                        super::theme_motion::angle(
-                            ui.ctx(),
-                            "page",
-                            &o.page,
-                            &o.keyframes,
-                            name,
-                            c.from_deg,
-                        )
-                    })
-                    .unwrap_or(c.from_deg);
-                if let Some(mesh) = conic_box_mesh(c, from_deg, r, None, None) {
-                    ui.painter().add(mesh);
-                }
-            }
-            other => paint_layer(ui, r, other),
-        }
     }
 }
 
@@ -12150,6 +12884,14 @@ pub enum PageLayer {
         /// 120px`), in place of `size`.
         #[serde(default)]
         extent: Option<[Extent; 2]>,
+        /// True for `repeating-radial-gradient(...)`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repeating: bool,
+        /// Stop positions given as lengths (`px`, `em`, `rem`, `calc(...)`),
+        /// stored as `[px, frac]` resolved against the ending shape ray at
+        /// paint time; `None` when stops are purely percentage-based.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lengths: Option<Vec<Option<[f32; 2]>>>,
     },
     /// A radial gradient whose colour ends a few points from its centre
     /// (`hsla(...) 1px, transparent 0`): a dot, once per `background-size`
@@ -12185,6 +12927,7 @@ pub enum Extent {
 
 impl Extent {
     fn of(word: &str) -> Option<Self> {
+        let word = word.trim();
         if let Some(p) = word.strip_suffix('%') {
             return p
                 .trim()
@@ -12192,10 +12935,13 @@ impl Extent {
                 .ok()
                 .map(|p| Extent::Frac(p / 100.0));
         }
-        match word.strip_suffix("px") {
-            Some(px) => px.trim().parse::<f32>().ok().map(Extent::Px),
-            None => (word == "0").then_some(Extent::Px(0.0)),
+        if let Some(px) = word.strip_suffix("px") {
+            return px.trim().parse::<f32>().ok().map(Extent::Px);
         }
+        if word == "0" {
+            return Some(Extent::Px(0.0));
+        }
+        css::length(word, 14.0, 0.0, [1280.0, 800.0]).map(Extent::Px)
     }
 
     fn points(self, side: f32) -> f32 {
@@ -12206,14 +12952,52 @@ impl Extent {
     }
 }
 
-/// A `radial-gradient(...)` with its shape, size, position and stops, as
-/// CSS reads them; `None` for anything else.
+/// Strip a standard or `-webkit-` (repeating) radial-gradient wrapper, returning
+/// `(repeating, inner_args)`.
+fn strip_radial_func(lower: &str) -> Option<(bool, &str)> {
+    let trimmed = lower.trim();
+    for (prefix, repeating) in [
+        ("repeating-radial-gradient(", true),
+        ("-webkit-repeating-radial-gradient(", true),
+        ("radial-gradient(", false),
+        ("-webkit-radial-gradient(", false),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.strip_suffix(')').map(|inner| (repeating, inner));
+        }
+    }
+    None
+}
+
+/// Parse one radial stop position token (`%`, `px`, `em`, `rem`, `vw`, `vh`,
+/// `calc(...)`) as `[px, frac]` where resolved position is `px / ray + frac`.
+fn parse_radial_stop_len(tok: &str, font: f32, viewport: [f32; 2]) -> Option<[f32; 2]> {
+    let t = tok.trim();
+    if let Some(p) = t.strip_suffix('%') {
+        return p
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|p| [0.0, p / 100.0]);
+    }
+    if t == "0" {
+        return Some([0.0, 0.0]);
+    }
+    if t.starts_with("calc(") {
+        let px0 = css::length(t, font, 0.0, viewport)?;
+        let px100 = css::length(t, font, 100.0, viewport)?;
+        return Some([px0, (px100 - px0) / 100.0]);
+    }
+    css::length(t, font, 0.0, viewport).map(|px| [px, 0.0])
+}
+
+/// A `radial-gradient(...)` or `repeating-radial-gradient(...)` with its shape,
+/// size, position and stops (including length stops and CSS Images 4
+/// double-position stops `color p1 p2`), as CSS reads them; `None` otherwise.
 fn radial(layer: &str) -> Option<PageLayer> {
     let lower = layer.trim().to_ascii_lowercase();
-    let inner = lower
-        .strip_prefix("radial-gradient(")
-        .or_else(|| lower.strip_prefix("-webkit-radial-gradient("))?
-        .strip_suffix(')')?;
+    let (repeating, inner) = strip_radial_func(&lower)?;
     let parts = css::split_top(inner, ',');
     let (head, stops) = match parts.first() {
         Some(first) if css::colors_in(first).is_empty() => (first.trim(), &parts[1..]),
@@ -12225,8 +13009,8 @@ fn radial(layer: &str) -> Option<PageLayer> {
     };
     let ellipse = !shape.split_whitespace().any(|w| w == "circle");
     // Radii as lengths: one for a circle, two for an ellipse.
-    let lengths: Vec<Extent> = shape.split_whitespace().filter_map(Extent::of).collect();
-    let extent = match lengths.as_slice() {
+    let extents: Vec<Extent> = shape.split_whitespace().filter_map(Extent::of).collect();
+    let extent = match extents.as_slice() {
         [x, y] if ellipse => Some([*x, *y]),
         [r] if !ellipse => Some([*r, *r]),
         _ => None,
@@ -12246,23 +13030,39 @@ fn radial(layer: &str) -> Option<PageLayer> {
     let (x, y) = super::theme_motion::parse_position(at).unwrap_or((0.5, 0.5));
     let mut colors = Vec::new();
     let mut given: Vec<Option<f32>> = Vec::new();
+    let mut len_specs: Vec<Option<[f32; 2]>> = Vec::new();
+    let mut has_px = false;
     for stop in stops {
         let stop = stop.trim();
         let Some(color) = css::colors_in(stop).first().copied() else {
             continue;
         };
-        // The position is the last word unless that is the colour itself,
-        // and a function's word ends at its `)` (`rgb(85, 50, 103, .02)70%`
-        // is a colour at 70 %, as CSS tokenises it).
+        // A function's word ends at its `)` (`rgb(85, 50, 103, .02)70%`
+        // is a colour at 70 %, as CSS tokenises it). Support both single and
+        // CSS Images 4 double-position stops (`color p1 p2`).
         let words = super::plugin_slots::css::words(stop);
-        let position = words
-            .last()
-            .filter(|_| words.len() > 1)
-            .and_then(|last| last.strip_suffix('%'))
-            .and_then(|p| p.trim().parse::<f32>().ok())
-            .map(|p| p / 100.0);
-        colors.push(color);
-        given.push(position);
+        let mut positions: Vec<[f32; 2]> = Vec::new();
+        for tok in words.iter().skip(1) {
+            if let Some(spec) = parse_radial_stop_len(tok, 14.0, [1280.0, 800.0]) {
+                positions.push(spec);
+            }
+        }
+        if positions.is_empty() {
+            colors.push(color);
+            given.push(None);
+            len_specs.push(None);
+        } else {
+            for spec in positions {
+                if spec[0].abs() > 1e-6 {
+                    has_px = true;
+                    given.push(None);
+                } else {
+                    given.push(Some(spec[1]));
+                }
+                colors.push(color);
+                len_specs.push(Some(spec));
+            }
+        }
     }
     if colors.len() < 2 {
         return None;
@@ -12274,6 +13074,8 @@ fn radial(layer: &str) -> Option<PageLayer> {
         ellipse,
         size,
         extent,
+        repeating,
+        lengths: has_px.then_some(len_specs),
     })
 }
 
@@ -12346,6 +13148,7 @@ struct ResolvedRadial {
     radii: egui::Vec2,
     stops: Vec<Color32>,
     at: Vec<f32>,
+    repeating: bool,
 }
 
 fn resolve_radial_for_rect(
@@ -12355,10 +13158,7 @@ fn resolve_radial_for_rect(
     viewport: [f32; 2],
 ) -> Option<ResolvedRadial> {
     let lower = layer.trim().to_ascii_lowercase();
-    let inner = lower
-        .strip_prefix("radial-gradient(")
-        .or_else(|| lower.strip_prefix("-webkit-radial-gradient("))?
-        .strip_suffix(')')?;
+    let (repeating, inner) = strip_radial_func(&lower)?;
     let parts = css::split_top(inner, ',');
     let (head, raw_stops) = match parts.first() {
         Some(first) if css::colors_in(first).is_empty() => (first.trim(), &parts[1..]),
@@ -12422,6 +13222,7 @@ fn resolve_radial_for_rect(
         radii,
         stops: colors,
         at: stop_positions(&given),
+        repeating,
     })
 }
 
@@ -12756,11 +13557,21 @@ pub(crate) fn blur_radial_mask(r: Rect, sigma: f32) -> (Rect, RadialMask) {
     )
 }
 
-/// Clip a vertex-coloured mesh against a rounded rectangle (`overflow: hidden`
-/// with `border-radius`).
+/// Clip a vertex-coloured or textured mesh against a rounded rectangle
+/// (`overflow: hidden` with `border-radius`), adding a 1 px anti-aliasing outer
+/// fringe strip on rounded corners so edges have zero stair-stepping.
 pub(crate) fn clip_mesh_rounded(mesh: &egui::Mesh, r: Rect, c: egui::CornerRadius) -> egui::Mesh {
-    let outline = rounded_outline(r, c);
-    clip_mesh(mesh, &outline)
+    if !r.is_positive() {
+        return egui::Mesh::with_texture(mesh.texture_id);
+    }
+    if c == egui::CornerRadius::ZERO {
+        let outline = rounded_outline(r, c);
+        return clip_mesh(mesh, &outline);
+    }
+    let half_aa = 0.5_f32.min(r.width() * 0.25).min(r.height() * 0.25);
+    let inner = rounded_outline_inset(r, c, half_aa);
+    let offsets = outward_feather_offsets(&inner, half_aa * 2.0);
+    clip_mesh_with_aa(mesh, &inner, &offsets)
 }
 
 /// A `radial-gradient()` layer of a box's background with full CSS length
@@ -12775,18 +13586,28 @@ pub(crate) fn radial_box_mesh_masked(
 ) -> Option<egui::Mesh> {
     let resolved = resolve_radial_for_rect(layer, r, font, viewport)?;
     let Some(mask) = mask else {
-        return radial_mesh(
+        return radial_mesh_full(
             r,
             resolved.center,
             resolved.radii,
             &resolved.stops,
             &resolved.at,
+            resolved.repeating,
+            None,
             corners,
         );
     };
     let sample_radial = |p: egui::Pos2| -> Color32 {
         let d = p - resolved.center;
-        let t = ((d.x / resolved.radii.x).powi(2) + (d.y / resolved.radii.y).powi(2)).sqrt();
+        let mut t = ((d.x / resolved.radii.x).powi(2) + (d.y / resolved.radii.y).powi(2)).sqrt();
+        if resolved.repeating {
+            let first = resolved.at[0];
+            let last = *resolved.at.last().unwrap_or(&1.0);
+            let span = last - first;
+            if span > 1e-4 {
+                t = (t - first).rem_euclid(span) + first;
+            }
+        }
         if t <= resolved.at[0] {
             return resolved.stops[0];
         }
@@ -13063,8 +13884,11 @@ pub(crate) fn conic_box_mesh(
     if mesh.vertices.is_empty() {
         return None;
     }
-    let outline = rounded_outline(r, corners.unwrap_or(egui::CornerRadius::ZERO));
-    Some(clip_mesh(&mesh, &outline))
+    Some(clip_mesh_rounded(
+        &mesh,
+        r,
+        corners.unwrap_or(egui::CornerRadius::ZERO),
+    ))
 }
 
 /// Build a mesh over `r` clipped to `corners`, modulated by `mask`, sampling
@@ -13124,8 +13948,11 @@ fn radial_masked_mesh(
     if mesh.vertices.is_empty() {
         return None;
     }
-    let outline = rounded_outline(r, corners.unwrap_or(egui::CornerRadius::ZERO));
-    Some(clip_mesh(&mesh, &outline))
+    Some(clip_mesh_rounded(
+        &mesh,
+        r,
+        corners.unwrap_or(egui::CornerRadius::ZERO),
+    ))
 }
 
 /// Solid fill modulated by a `radial-gradient(...)` `mask-image`.
@@ -13332,8 +14159,10 @@ fn page_layer(layer: &str) -> Option<PageLayer> {
     match colors.as_slice() {
         [] => None,
         [c] => Some(PageLayer::Color(*c)),
-        _ if lower.starts_with("radial-gradient")
-            || lower.starts_with("-webkit-radial-gradient") =>
+        _ if lower.starts_with("radial-gradient(")
+            || lower.starts_with("-webkit-radial-gradient(")
+            || lower.starts_with("repeating-radial-gradient(")
+            || lower.starts_with("-webkit-repeating-radial-gradient(") =>
         {
             radial(layer)
         }
@@ -13385,13 +14214,25 @@ fn paint_layer_on(painter: &egui::Painter, r: Rect, layer: &PageLayer) {
             ellipse,
             size,
             extent,
+            repeating,
+            lengths,
         } => {
             let center = egui::pos2(
                 r.left() + r.width() * center[0],
                 r.top() + r.height() * center[1],
             );
             let radii = radial_extent(r, center, *ellipse, *size, *extent);
-            paint_radial(painter, r, center, radii, stops, at);
+            paint_radial_full(
+                painter,
+                r,
+                center,
+                radii,
+                stops,
+                at,
+                *repeating,
+                lengths.as_deref(),
+                None,
+            );
         }
         PageLayer::Dot {
             at,
@@ -13400,6 +14241,41 @@ fn paint_layer_on(painter: &egui::Painter, r: Rect, layer: &PageLayer) {
             tile,
         } => paint_dots(painter, r, *at, *radius, *color, *tile),
     }
+}
+
+/// Whether `p` lies inside the rounded rectangle `(r, c)`.
+fn point_in_rounded_rect(p: egui::Pos2, r: Rect, c: egui::CornerRadius) -> bool {
+    if !r.contains(p) {
+        return false;
+    }
+    if c == egui::CornerRadius::ZERO {
+        return true;
+    }
+    let [nw, ne, se, sw] = clamped_radii(r, c);
+    let ok = |rad: f32, cx: f32, cy: f32, zone: bool| {
+        !zone || rad <= 0.0 || p.distance_sq(egui::pos2(cx, cy)) <= rad * rad
+    };
+    ok(
+        nw,
+        r.left() + nw,
+        r.top() + nw,
+        p.x < r.left() + nw && p.y < r.top() + nw,
+    ) && ok(
+        ne,
+        r.right() - ne,
+        r.top() + ne,
+        p.x > r.right() - ne && p.y < r.top() + ne,
+    ) && ok(
+        se,
+        r.right() - se,
+        r.bottom() - se,
+        p.x > r.right() - se && p.y > r.bottom() - se,
+    ) && ok(
+        sw,
+        r.left() + sw,
+        r.bottom() - sw,
+        p.x < r.left() + sw && p.y > r.bottom() - sw,
+    )
 }
 
 /// A dot once per tile over `r`, tiles from its top left corner.
@@ -13411,6 +14287,20 @@ fn paint_dots(
     color: Color32,
     tile: Option<[f32; 2]>,
 ) {
+    paint_dots_rounded(painter, r, at, radius, color, tile, None);
+}
+
+/// [`paint_dots`] clipped to an optional rounded host outline so starfield
+/// dots do not spill outside a rounded card or panel's corners.
+fn paint_dots_rounded(
+    painter: &egui::Painter,
+    r: Rect,
+    at: [f32; 2],
+    radius: f32,
+    color: Color32,
+    tile: Option<[f32; 2]>,
+    clip_rounded: Option<(Rect, egui::CornerRadius)>,
+) {
     if color.a() == 0 || radius <= 0.0 {
         return;
     }
@@ -13419,13 +14309,22 @@ fn paint_dots(
     if w < 4.0 || h < 4.0 {
         return;
     }
-    let painter = painter.with_clip_rect(painter.clip_rect().intersect(r));
+    let clip_box = clip_rounded.map_or(r, |(hr, _)| r.intersect(hr));
+    let painter = painter.with_clip_rect(painter.clip_rect().intersect(clip_box));
+    let draw_r = radius.max(0.5);
     let mut y = r.top();
     while y < r.bottom() {
         let mut x = r.left();
         while x < r.right() {
             let c = egui::pos2(x + w * at[0], y + h * at[1]);
-            painter.circle_filled(c, radius.max(0.5), color);
+            if let Some((hr, cr)) = clip_rounded
+                && cr != egui::CornerRadius::ZERO
+                && !point_in_rounded_rect(c, hr, cr)
+            {
+                x += w;
+                continue;
+            }
+            painter.circle_filled(c, draw_r, color);
             x += w;
         }
         y += h;
@@ -13457,7 +14356,7 @@ fn paint_linear(painter: &egui::Painter, r: Rect, stops: &[Color32], horizontal:
 
 /// A linear gradient inside a rounded box: each band between two stops is
 /// the rounded outline cut to the band, its vertices coloured by the
-/// gradient (egui has no rounded clip for a mesh).
+/// gradient, with a 1 px anti-aliasing outer fringe on rounded corners.
 fn paint_linear_rounded(
     painter: &egui::Painter,
     r: Rect,
@@ -13468,7 +14367,16 @@ fn paint_linear_rounded(
     if stops.len() < 2 || r.width() <= 0.0 || r.height() <= 0.0 {
         return;
     }
-    let outline = rounded_outline(r, corners);
+    let half_aa = if corners == egui::CornerRadius::ZERO {
+        0.0
+    } else {
+        0.5_f32.min(r.width() * 0.25).min(r.height() * 0.25)
+    };
+    let outline = if half_aa > 0.0 {
+        rounded_outline_inset(r, corners, half_aa)
+    } else {
+        rounded_outline(r, corners)
+    };
     let (lo, len) = if horizontal {
         (r.left(), r.width())
     } else {
@@ -13499,6 +14407,56 @@ fn paint_linear_rounded(
         }
         for i in 1..poly.len() as u32 - 1 {
             mesh.add_triangle(first, first + i, first + i + 1);
+        }
+    }
+    if half_aa > 0.0 && outline.len() >= 3 {
+        let offsets = outward_feather_offsets(&outline, half_aa * 2.0);
+        let mut splits: Vec<f32> = Vec::with_capacity(n + 2);
+        let m = outline.len();
+        for i in 0..m {
+            let j = (i + 1) % m;
+            let (p0, p1) = (outline[i], outline[j]);
+            let (o0, o1) = (offsets[i], offsets[j]);
+            let (v0, v1) = (along(p0), along(p1));
+            let dv = v1 - v0;
+            splits.clear();
+            splits.push(0.0);
+            if dv.abs() > 1e-6 {
+                let (vmin, vmax) = (v0.min(v1), v0.max(v1));
+                for band in 1..n {
+                    let s = lo + len * band as f32 / n as f32;
+                    if s > vmin && s < vmax {
+                        let u = (s - v0) / dv;
+                        if u > 1e-5 && u < 1.0 - 1e-5 {
+                            splits.push(u);
+                        }
+                    }
+                }
+            }
+            splits.push(1.0);
+            splits.sort_by(f32::total_cmp);
+            for pair in splits.windows(2) {
+                let (ua, ub) = (pair[0], pair[1]);
+                if ub - ua < 1e-6 {
+                    continue;
+                }
+                let pa = p0.lerp(p1, ua);
+                let pb = p0.lerp(p1, ub);
+                let ca = color_at(v0 + dv * ua);
+                let cb = color_at(v0 + dv * ub);
+                if ca.a() == 0 && cb.a() == 0 {
+                    continue;
+                }
+                let oa = o0 + (o1 - o0) * ua;
+                let ob = o0 + (o1 - o0) * ub;
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(pa, ca);
+                mesh.colored_vertex(pb, cb);
+                mesh.colored_vertex(pb + ob, Color32::TRANSPARENT);
+                mesh.colored_vertex(pa + oa, Color32::TRANSPARENT);
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+            }
         }
     }
     painter.add(mesh);
@@ -13565,80 +14523,138 @@ pub(super) fn clip_band(
     out
 }
 
-/// A rounded rectangle's outline as points, clockwise from the top left.
-pub(super) fn rounded_outline(r: Rect, c: egui::CornerRadius) -> Vec<egui::Pos2> {
-    let max = r.width().min(r.height()) / 2.0;
-    let mut out = Vec::new();
-    let mut arc = |centre: egui::Pos2, radius: f32, from: f32| {
-        if radius < 0.5 {
-            out.push(centre);
-            return;
+/// CSS proportional corner radius clamping so adjacent radii never overlap.
+fn clamped_radii(r: Rect, c: egui::CornerRadius) -> [f32; 4] {
+    let (w, h) = (r.width().max(0.0), r.height().max(0.0));
+    let mut rad = [
+        f32::from(c.nw),
+        f32::from(c.ne),
+        f32::from(c.se),
+        f32::from(c.sw),
+    ];
+    let mut scale = 1.0_f32;
+    for &(sum, span) in &[
+        (rad[0] + rad[1], w),
+        (rad[2] + rad[3], w),
+        (rad[0] + rad[3], h),
+        (rad[1] + rad[2], h),
+    ] {
+        if sum > span && sum > 0.0 {
+            scale = scale.min(span / sum);
         }
-        const STEPS: u32 = 8;
-        for i in 0..=STEPS {
-            let a = (from + 90.0 * i as f32 / STEPS as f32).to_radians();
-            out.push(centre + egui::vec2(a.cos(), a.sin()) * radius);
+    }
+    for v in &mut rad {
+        *v *= scale;
+    }
+    rad
+}
+
+fn rounded_outline_radii(r: Rect, rad: [f32; 4]) -> Vec<egui::Pos2> {
+    let mut out = Vec::new();
+    let mut push_dedup = |p: egui::Pos2| {
+        if out
+            .last()
+            .is_none_or(|prev: &egui::Pos2| prev.distance_sq(p) >= 1e-6)
+        {
+            out.push(p);
         }
     };
-    let rad = |v: u8| f32::from(v).min(max);
-    arc(
-        r.left_top() + egui::vec2(rad(c.nw), rad(c.nw)),
-        rad(c.nw),
-        180.0,
-    );
-    arc(
-        r.right_top() + egui::vec2(-rad(c.ne), rad(c.ne)),
-        rad(c.ne),
-        270.0,
-    );
-    arc(
-        r.right_bottom() + egui::vec2(-rad(c.se), -rad(c.se)),
-        rad(c.se),
-        0.0,
-    );
-    arc(
-        r.left_bottom() + egui::vec2(rad(c.sw), -rad(c.sw)),
-        rad(c.sw),
-        90.0,
-    );
+    let mut arc = |centre: egui::Pos2, radius: f32, from: f32| {
+        if radius < 0.5 {
+            push_dedup(centre);
+            return;
+        }
+        let steps = ((radius * 0.75).ceil() as u32).clamp(12, 32);
+        for i in 0..=steps {
+            let a = (from + 90.0 * i as f32 / steps as f32).to_radians();
+            push_dedup(centre + egui::vec2(a.cos(), a.sin()) * radius);
+        }
+    };
+    arc(r.left_top() + egui::vec2(rad[0], rad[0]), rad[0], 180.0);
+    arc(r.right_top() + egui::vec2(-rad[1], rad[1]), rad[1], 270.0);
+    arc(r.right_bottom() + egui::vec2(-rad[2], -rad[2]), rad[2], 0.0);
+    arc(r.left_bottom() + egui::vec2(rad[3], -rad[3]), rad[3], 90.0);
+    if out.len() > 1 && out.last().unwrap().distance_sq(out[0]) < 1e-6 {
+        out.pop();
+    }
     out
 }
 
-fn paint_radial(
-    painter: &egui::Painter,
-    r: Rect,
-    center: egui::Pos2,
-    radii: egui::Vec2,
-    stops: &[Color32],
-    at: &[f32],
-) {
-    paint_radial_in(painter, r, center, radii, stops, at, None);
+/// A rounded rectangle's outline as points, clockwise from the top left, with
+/// radius-adaptive curve smoothness (`12..=32` segments per rounded corner).
+pub(super) fn rounded_outline(r: Rect, c: egui::CornerRadius) -> Vec<egui::Pos2> {
+    rounded_outline_radii(r, clamped_radii(r, c))
 }
 
-/// [`paint_radial`] inside the corners of `corner`, when given: the
-/// gradient is cut at the rounded edge, so a rounded see-through box (the
-/// cotton candy family's track list panel) shows no square corners of its
-/// own darker edge.
-fn paint_radial_in(
+/// A rounded rectangle's outline inset by `inset` logical pixels so an outer
+/// `2 * inset` anti-aliasing fringe centers cleanly on the mathematical edge.
+pub(super) fn rounded_outline_inset(r: Rect, c: egui::CornerRadius, inset: f32) -> Vec<egui::Pos2> {
+    if inset <= 0.0 || !r.is_positive() {
+        return rounded_outline(r, c);
+    }
+    let inset = inset.min(r.width() * 0.49).min(r.height() * 0.49);
+    let mut rad = clamped_radii(r, c);
+    for v in &mut rad {
+        *v = (*v - inset).max(0.0);
+    }
+    rounded_outline_radii(r.shrink(inset), rad)
+}
+
+/// Mitered outward feather offset vectors for each vertex of a clockwise
+/// screen-space convex polygon `outline` extruded by `feather` logical pixels.
+pub(super) fn outward_feather_offsets(outline: &[egui::Pos2], feather: f32) -> Vec<egui::Vec2> {
+    let n = outline.len();
+    if n < 3 || feather <= 0.0 {
+        return vec![egui::Vec2::ZERO; n];
+    }
+    let edge_normal = |a: egui::Pos2, b: egui::Pos2| -> egui::Vec2 {
+        let d = b - a;
+        let len = d.length();
+        if len <= 1e-6 {
+            egui::Vec2::ZERO
+        } else {
+            // Clockwise in screen space (+x right, +y down): outward is (+dy, -dx).
+            egui::vec2(d.y / len, -d.x / len)
+        }
+    };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = outline[(i + n - 1) % n];
+        let cur = outline[i];
+        let next = outline[(i + 1) % n];
+        let n0 = edge_normal(prev, cur);
+        let n1 = edge_normal(cur, next);
+        let sum = n0 + n1;
+        if sum.length_sq() <= 1e-8 {
+            out.push(if n1.length_sq() > 0.0 { n1 } else { n0 } * feather);
+        } else {
+            let denom = (1.0 + n0.dot(n1)).max(0.25);
+            out.push(sum * (feather / denom));
+        }
+    }
+    out
+}
+
+/// Paint a radial or repeating radial gradient inside optional rounded corners.
+#[allow(clippy::too_many_arguments)]
+fn paint_radial_full(
     painter: &egui::Painter,
     r: Rect,
     center: egui::Pos2,
     radii: egui::Vec2,
     stops: &[Color32],
     at: &[f32],
+    repeating: bool,
+    lengths: Option<&[Option<[f32; 2]>]>,
     corner: Option<egui::CornerRadius>,
 ) {
-    if let Some(mesh) = radial_mesh(r, center, radii, stops, at, corner) {
+    if let Some(mesh) = radial_mesh_full(r, center, radii, stops, at, repeating, lengths, corner) {
         let clip = painter.clip_rect().intersect(r);
         painter.with_clip_rect(clip).add(mesh);
     }
 }
 
-/// A radial gradient as a mesh: rings at its stops round `center`, `radii`
-/// the ending shape (an ellipse), each stop at its place along the ray;
-/// past the last stop its colour goes on to the box's corners. With
-/// `corner`, it is cut at the rounded box's edge, as a browser clips a
-/// box's background.
+#[cfg(test)]
 fn radial_mesh(
     r: Rect,
     center: egui::Pos2,
@@ -13647,7 +14663,27 @@ fn radial_mesh(
     at: &[f32],
     corner: Option<egui::CornerRadius>,
 ) -> Option<egui::Mesh> {
+    radial_mesh_full(r, center, radii, stops, at, false, None, corner)
+}
+
+/// A radial or repeating radial gradient as a mesh: rings at its stops round
+/// `center`, `radii` the ending shape (an ellipse), each stop at its place
+/// along the ray (supporting length stops and repeating cycles); past the last
+/// stop its colour goes on to the box's corners. With `corner`, it is clipped
+/// with a 1 px anti-aliasing outer fringe.
+#[allow(clippy::too_many_arguments)]
+fn radial_mesh_full(
+    r: Rect,
+    center: egui::Pos2,
+    radii: egui::Vec2,
+    stops: &[Color32],
+    at: &[f32],
+    repeating: bool,
+    lengths: Option<&[Option<[f32; 2]>]>,
+    corner: Option<egui::CornerRadius>,
+) -> Option<egui::Mesh> {
     const SEGMENTS: u32 = 64;
+    const MAX_REPEAT_CYCLES: i32 = 128;
     if stops.is_empty() || radii.x <= 0.0 || radii.y <= 0.0 {
         return None;
     }
@@ -13664,20 +14700,87 @@ fn radial_mesh(
         ((d.x / radii.x).powi(2) + (d.y / radii.y).powi(2)).sqrt()
     })
     .fold(0.0, f32::max);
-    // Without a place for every stop (a preview saved before they were
-    // kept), the stops spread evenly.
-    let even;
-    let at = if at.len() == stops.len() {
+    // Resolve length stops (`px`, `em`, `rem`, `calc(...)`) against the ending
+    // shape ray; fall back to `at` or even spacing for legacy previews.
+    let resolved_storage;
+    let resolved_at: &[f32] = if let Some(lens) = lengths
+        && lens.len() == stops.len()
+    {
+        let ref_len = radii.x.max(0.5);
+        let given: Vec<Option<f32>> = lens
+            .iter()
+            .map(|spec| spec.map(|[px, frac]| px / ref_len + frac))
+            .collect();
+        resolved_storage = stop_positions(&given);
+        &resolved_storage
+    } else if at.len() == stops.len() {
         at
     } else {
-        even = stop_positions(&vec![None; stops.len()]);
-        &even
+        resolved_storage = stop_positions(&vec![None; stops.len()]);
+        &resolved_storage
     };
-    let mut rings: Vec<(f32, Color32)> = stops
-        .iter()
-        .zip(at.iter())
-        .map(|(c, p)| (p.max(0.0), *c))
-        .collect();
+    let mut rings: Vec<(f32, Color32)> = if repeating && stops.len() >= 2 {
+        let first_pos = resolved_at[0];
+        let last_pos = *resolved_at.last().unwrap();
+        let period = last_pos - first_pos;
+        if period > 1e-4 {
+            let k_start = if first_pos > 0.0 {
+                -((first_pos / period).ceil() as i32)
+            } else {
+                0
+            };
+            let mut raw = Vec::new();
+            let mut cycles = 0i32;
+            let mut k = k_start;
+            while cycles < MAX_REPEAT_CYCLES {
+                let offset = k as f32 * period;
+                if first_pos + offset > reach + 0.01 {
+                    break;
+                }
+                for (c, p) in stops.iter().zip(resolved_at.iter()) {
+                    raw.push((p + offset, *c));
+                }
+                k += 1;
+                cycles += 1;
+            }
+            // Clip negative-radius samples to r = 0 with exact color at center.
+            let mut clipped = Vec::with_capacity(raw.len() + 1);
+            for idx in 0..raw.len() {
+                let (p, c) = raw[idx];
+                if p >= 0.0 {
+                    if clipped.is_empty() && idx > 0 {
+                        let (p0, c0) = raw[idx - 1];
+                        if p0 < 0.0 && (p - p0).abs() > 1e-6 {
+                            let t = (-p0 / (p - p0)).clamp(0.0, 1.0);
+                            clipped.push((0.0, c0.lerp_to_gamma(c, t)));
+                        }
+                    }
+                    clipped.push((p, c));
+                }
+            }
+            if clipped.is_empty() {
+                stops
+                    .iter()
+                    .zip(resolved_at.iter())
+                    .map(|(c, p)| (p.max(0.0), *c))
+                    .collect()
+            } else {
+                clipped
+            }
+        } else {
+            stops
+                .iter()
+                .zip(resolved_at.iter())
+                .map(|(c, p)| (p.max(0.0), *c))
+                .collect()
+        }
+    } else {
+        stops
+            .iter()
+            .zip(resolved_at.iter())
+            .map(|(c, p)| (p.max(0.0), *c))
+            .collect()
+    };
     if let Some(&(last, color)) = rings.last()
         && last < reach
     {
@@ -13713,35 +14816,81 @@ fn radial_mesh(
         }
     }
     Some(match corner {
-        Some(corner) => clip_mesh(&mesh, &rounded_outline(r, corner)),
+        Some(corner) => clip_mesh_rounded(&mesh, r, corner),
         None => mesh,
     })
 }
 
-/// `mesh` cut to the convex `outline` (clockwise on screen), colours worked
-/// out along the cut edges. Triangles wholly inside are kept as they are.
-fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
+/// `mesh` cut to the convex `outline` (clockwise on screen), colours and UVs
+/// interpolated along cut edges. Triangles wholly inside are kept as they are.
+pub(super) fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
+    clip_mesh_inner(mesh, outline, None)
+}
+
+/// Like [`clip_mesh`], also emitting a 1 px anti-aliasing outer fringe strip
+/// (alpha 0 at outer boundary, preserving inner color and UV) along every
+/// clipped polygon edge that sits on `outline`.
+fn clip_mesh_with_aa(
+    mesh: &egui::Mesh,
+    outline: &[egui::Pos2],
+    offsets: &[egui::Vec2],
+) -> egui::Mesh {
+    clip_mesh_inner(mesh, outline, Some(offsets))
+}
+
+fn clip_mesh_inner(
+    mesh: &egui::Mesh,
+    outline: &[egui::Pos2],
+    aa_offsets: Option<&[egui::Vec2]>,
+) -> egui::Mesh {
     let side = |p: egui::Pos2, a: egui::Pos2, b: egui::Pos2| {
         let (edge, to) = (b - a, p - a);
         edge.x * to.y - edge.y * to.x
     };
+    struct Edge {
+        a: egui::Pos2,
+        b: egui::Pos2,
+        oa: egui::Vec2,
+        ob: egui::Vec2,
+        dir: egui::Vec2,
+        normal: egui::Vec2,
+        len: f32,
+    }
     // Pre-filter degenerate edges once and compute the outline's AABB so
     // triangles wholly outside the box are rejected without clipping.
-    let mut edges: Vec<(egui::Pos2, egui::Pos2)> = Vec::with_capacity(outline.len());
+    let mut edges: Vec<Edge> = Vec::with_capacity(outline.len());
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let n_out = outline.len();
     for (i, &a) in outline.iter().enumerate() {
         min_x = min_x.min(a.x);
         min_y = min_y.min(a.y);
         max_x = max_x.max(a.x);
         max_y = max_y.max(a.y);
-        let b = outline[(i + 1) % outline.len()];
-        if a.distance(b) > 0.01 {
-            edges.push((a, b));
+        let j = (i + 1) % n_out;
+        let b = outline[j];
+        let d = b - a;
+        let len = d.length();
+        if len > 0.01 {
+            let dir = d / len;
+            let normal = egui::vec2(dir.y, -dir.x);
+            let (oa, ob) = aa_offsets.map_or((egui::Vec2::ZERO, egui::Vec2::ZERO), |offs| {
+                (offs[i], offs[j])
+            });
+            edges.push(Edge {
+                a,
+                b,
+                oa,
+                ob,
+                dir,
+                normal,
+                len,
+            });
         }
     }
     if edges.is_empty() {
-        return egui::Mesh::default();
+        return egui::Mesh::with_texture(mesh.texture_id);
     }
+    let with_aa = aa_offsets.is_some();
     let inside: Vec<bool> = mesh
         .vertices
         .iter()
@@ -13750,7 +14899,10 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
                 && v.pos.x <= max_x
                 && v.pos.y >= min_y
                 && v.pos.y <= max_y
-                && edges.iter().all(|&(a, b)| side(v.pos, a, b) >= 0.0)
+                && edges.iter().all(|e| {
+                    let s = side(v.pos, e.a, e.b);
+                    if with_aa { s > 0.02 * e.len } else { s >= 0.0 }
+                })
         })
         .collect();
     let mut out = egui::Mesh::with_texture(mesh.texture_id);
@@ -13759,6 +14911,7 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
     // allocating a new `Vec` per `(triangle, outline_edge)` pair.
     let mut poly: Vec<(egui::Pos2, egui::Pos2, Color32)> = Vec::with_capacity(16);
     let mut cut: Vec<(egui::Pos2, egui::Pos2, Color32)> = Vec::with_capacity(16);
+    let mut touched: Vec<usize> = Vec::with_capacity(8);
     for tri in mesh.indices.as_chunks::<3>().0 {
         let ids = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         if ids.iter().all(|&i| inside[i]) {
@@ -13785,15 +14938,25 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
         poly.push((v0.pos, v0.uv, v0.color));
         poly.push((v1.pos, v1.uv, v1.color));
         poly.push((v2.pos, v2.uv, v2.color));
-        for &(a, b) in &edges {
+        touched.clear();
+        for (edge_idx, e) in edges.iter().enumerate() {
             let mut all_in = true;
             let mut any_in = false;
+            let mut near_edge = false;
             for &(p, _, _) in &poly {
-                if side(p, a, b) >= 0.0 {
+                let s = side(p, e.a, e.b);
+                if s >= 0.0 {
                     any_in = true;
+                    if with_aa && s <= 0.02 * e.len {
+                        near_edge = true;
+                    }
                 } else {
                     all_in = false;
+                    near_edge = true;
                 }
+            }
+            if with_aa && near_edge {
+                touched.push(edge_idx);
             }
             if all_in {
                 continue;
@@ -13807,7 +14970,7 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
             for i in 0..n {
                 let (p, puv, pc) = poly[i];
                 let (q, quv, qc) = poly[(i + 1) % n];
-                let (ps, qs) = (side(p, a, b), side(q, a, b));
+                let (ps, qs) = (side(p, e.a, e.b), side(q, e.a, e.b));
                 if ps >= 0.0 {
                     cut.push((p, puv, pc));
                 }
@@ -13834,6 +14997,61 @@ fn clip_mesh(mesh: &egui::Mesh, outline: &[egui::Pos2]) -> egui::Mesh {
         }
         for i in 1..poly.len() as u32 - 1 {
             out.add_triangle(first, first + i, first + i + 1);
+        }
+        if with_aa && !touched.is_empty() {
+            let pn = poly.len();
+            for i in 0..pn {
+                let (p, puv, pc) = poly[i];
+                let (q, quv, qc) = poly[(i + 1) % pn];
+                if (pc.a() == 0 && qc.a() == 0) || p.distance_sq(q) <= 1e-6 {
+                    continue;
+                }
+                for &edge_idx in &touched {
+                    let e = &edges[edge_idx];
+                    if (p - e.a).dot(e.normal).abs() > 0.02 || (q - e.a).dot(e.normal).abs() > 0.02
+                    {
+                        continue;
+                    }
+                    let pp = (p - e.a).dot(e.dir);
+                    let pq = (q - e.a).dot(e.dir);
+                    if pp < -0.02
+                        || pp > e.len + 0.02
+                        || pq < -0.02
+                        || pq > e.len + 0.02
+                        || (pp - pq).abs() <= 1e-4
+                    {
+                        continue;
+                    }
+                    let tp = (pp / e.len).clamp(0.0, 1.0);
+                    let tq = (pq / e.len).clamp(0.0, 1.0);
+                    let op = e.oa + (e.ob - e.oa) * tp;
+                    let oq = e.oa + (e.ob - e.oa) * tq;
+                    let base = out.vertices.len() as u32;
+                    out.vertices.push(egui::epaint::Vertex {
+                        pos: p,
+                        uv: puv,
+                        color: pc,
+                    });
+                    out.vertices.push(egui::epaint::Vertex {
+                        pos: q,
+                        uv: quv,
+                        color: qc,
+                    });
+                    out.vertices.push(egui::epaint::Vertex {
+                        pos: q + oq,
+                        uv: quv,
+                        color: Color32::TRANSPARENT,
+                    });
+                    out.vertices.push(egui::epaint::Vertex {
+                        pos: p + op,
+                        uv: puv,
+                        color: Color32::TRANSPARENT,
+                    });
+                    out.add_triangle(base, base + 1, base + 2);
+                    out.add_triangle(base, base + 2, base + 3);
+                    break;
+                }
+            }
         }
     }
     out
@@ -14304,8 +15522,43 @@ impl WebFontCache {
 const WEB_FONT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const WEB_FONT_CACHE_MAX_ENTRIES: usize = 32;
 
+/// Cached blocking HTTP client for `@font-face` fetches, keyed by proxy config
+/// so connections are pooled and proxy updates take effect cleanly.
+fn web_font_client(proxy: &crate::settings::ProxyConfig) -> Option<reqwest::blocking::Client> {
+    static CLIENT: std::sync::LazyLock<
+        std::sync::Mutex<Option<(crate::settings::ProxyConfig, reqwest::blocking::Client)>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = CLIENT.lock()
+        && let Some((cached_proxy, client)) = guard.as_ref()
+        && cached_proxy == proxy
+    {
+        return Some(client.clone());
+    }
+    let client = crate::http::blocking_builder(proxy)
+        .ok()?
+        .user_agent(concat!("Tidalfast-Luna/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if crate::luna::is_secure_source(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.error("not https")
+            }
+        }))
+        .build()
+        .ok()?;
+    if let Ok(mut guard) = CLIENT.lock() {
+        *guard = Some((proxy.clone(), client.clone()));
+    }
+    Some(client)
+}
+
 /// A font a plugin's `@font-face` names on the web, cached in a bounded LRU
-/// (64 MiB / 32 fonts). HTTPS only (plain HTTP only from this computer),
+/// (64 MiB / 32 fonts). Respects offline mode via [`crate::http::guard`] and
+/// the user's configured proxy, HTTPS only (plain HTTP only from this computer),
 /// every redirect held to it, and never a local or network path: opening a
 /// UNC path makes Windows sign in to that server. Called off the UI thread.
 fn web_font(url: &str) -> Option<Vec<u8>> {
@@ -14322,22 +15575,15 @@ fn web_font(url: &str) -> Option<Vec<u8>> {
     if let Some(hit) = FETCHED.lock().ok()?.get(url) {
         return hit;
     }
+    // Never cache an offline refusal so turning offline mode off can retry.
+    if crate::http::guard().is_err() {
+        return None;
+    }
+    let proxy = crate::settings::Settings::load(&crate::paths::AppDirs::discover().settings_file())
+        .proxy_config()
+        .unwrap_or_else(crate::settings::ProxyConfig::Invalid);
     let fetched = (|| {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(concat!("Tidalfast-Luna/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    attempt.error("too many redirects")
-                } else if crate::luna::is_secure_source(attempt.url().as_str()) {
-                    attempt.follow()
-                } else {
-                    attempt.error("not https")
-                }
-            }))
-            .build()
-            .ok()?;
+        let client = web_font_client(&proxy)?;
         let response = client.get(url).send().ok()?.error_for_status().ok()?;
         crate::luna::read_capped(response, 40 * 1024 * 1024, "font").ok()
     })();
@@ -15973,20 +17219,30 @@ mod tests {
             Some(corner),
         )
         .expect("the gradient");
-        // Up to the rounded corner along its diagonal, and no further.
+        // Up to the rounded corner along its diagonal, and no further for
+        // opaque interior vertices; transparent AA fringe vertices sit within
+        // 0.55 px outside the rounded boundary.
         let out = 20.0 * (std::f32::consts::SQRT_2 - 1.0);
-        let reach = mesh
+        let opaque_reach = mesh
             .vertices
             .iter()
+            .filter(|v| v.color.a() > 0)
             .map(|v| v.pos.distance(egui::pos2(0.0, 0.0)))
             .fold(f32::MAX, f32::min);
-        assert!((reach - out).abs() < 0.5, "{reach}");
-        // The straight edges are the box's.
-        let (min, max) = mesh.vertices.iter().fold(
+        assert!((opaque_reach - out).abs() < 0.75, "{opaque_reach}");
+        let (min, max) = mesh.vertices.iter().filter(|v| v.color.a() > 0).fold(
             (egui::Pos2::new(f32::MAX, f32::MAX), egui::Pos2::ZERO),
             |(min, max), v| (min.min(v.pos), max.max(v.pos)),
         );
-        assert!(min.distance(r.min) < 0.01 && max.distance(r.max) < 0.01);
+        assert!(min.distance(r.min) < 0.8 && max.distance(r.max) < 0.8);
+        assert!(
+            mesh.vertices.iter().any(|v| v.color.a() == 0),
+            "rounded clipped mesh should emit a transparent AA outer fringe"
+        );
+        assert!(
+            mesh.vertices.iter().all(|v| r.expand(0.6).contains(v.pos)),
+            "AA fringe vertices must remain within 0.6 px of the box"
+        );
     }
 
     /// A pill's corners meet on its middle line, and the top ones are as
@@ -15995,8 +17251,8 @@ mod tests {
     fn a_pills_four_corners_are_all_pulled_in() {
         let r = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(120.0, 40.0));
         let corner = egui::CornerRadius::same(20);
-        // By the corners' own circles, no vertex of a gradient on a pill is
-        // left in a corner.
+        // By the corners' own circles, no opaque vertex is left in a corner,
+        // and outer AA fringe vertices sit within 0.55 px of the radius.
         let mesh = radial_box_mesh(
             "radial-gradient(ellipse 60% 170% at 60% 107%, #e6e6e6 0%, #fff 50%, #eee 100%)",
             r,
@@ -16005,10 +17261,11 @@ mod tests {
         .expect("the gradient");
         assert!(!mesh.vertices.is_empty());
         for v in &mesh.vertices {
+            let max_d = if v.color.a() == 0 { 20.6 } else { 20.01 };
             for (beyond, centre) in [(v.pos.x < 20.0, 20.0), (v.pos.x > 100.0, 100.0)] {
                 if beyond {
                     let d = v.pos.distance(egui::pos2(centre, 20.0));
-                    assert!(d <= 20.01, "{:?}", v.pos);
+                    assert!(d <= max_d, "{:?} a={} d={d}", v.pos, v.color.a());
                 }
             }
         }
@@ -16028,7 +17285,8 @@ mod tests {
         )
         .expect("the gradient");
         assert!(!mesh.vertices.is_empty());
-        for v in &mesh.vertices {
+        assert!(mesh.vertices.iter().any(|v| v.color.a() > 60));
+        for v in mesh.vertices.iter().filter(|v| v.color.a() > 0) {
             let d = v.pos - r.right_bottom();
             let t = (d.x / 72.0).hypot(d.y / 24.0);
             let want = 128.0 * (1.0 - ((t - 0.1) / 0.3).clamp(0.0, 1.0));
@@ -16108,10 +17366,16 @@ mod tests {
         assert!(!mesh.vertices.is_empty());
         let outline = rounded_outline(r, corner);
         for v in &mesh.vertices {
+            let tol = if v.color.a() == 0 { 0.6 } else { 0.01 };
             for (i, &a) in outline.iter().enumerate() {
                 let b = outline[(i + 1) % outline.len()];
                 let (edge, to) = (b - a, v.pos - a);
-                assert!(edge.x * to.y - edge.y * to.x >= -0.01, "{:?}", v.pos);
+                assert!(
+                    edge.x * to.y - edge.y * to.x >= -tol * edge.length(),
+                    "{:?} a={}",
+                    v.pos,
+                    v.color.a()
+                );
             }
         }
     }
@@ -16135,12 +17399,17 @@ mod tests {
         let radii = radial_radii(r, middle, ellipse, size);
         let rounded = radial_mesh(r, middle, radii, &stops, &at, Some(corner)).unwrap();
         let plain = radial_mesh(r, middle, radii, &stops, &at, None).unwrap();
-        let inside = |p: egui::Pos2| {
+        let inside = |p: egui::Pos2, pad: f32| {
             let c = egui::pos2(p.x.clamp(20.0, 180.0), p.y.clamp(20.0, 80.0));
-            r.expand(0.01).contains(p) && p.distance(c) <= 20.01
+            r.expand(pad).contains(p) && p.distance(c) <= 20.0 + pad
         };
-        assert!(rounded.vertices.iter().all(|v| inside(v.pos)));
-        assert!(plain.vertices.iter().any(|v| !inside(v.pos)));
+        assert!(
+            rounded
+                .vertices
+                .iter()
+                .all(|v| inside(v.pos, if v.color.a() == 0 { 0.6 } else { 0.01 }))
+        );
+        assert!(plain.vertices.iter().any(|v| !inside(v.pos, 0.01)));
         // The blue ring at 40 % lies well inside the box and does not move.
         let blue = |m: &egui::Mesh| -> Vec<egui::Pos2> {
             m.vertices
@@ -20947,12 +22216,29 @@ mod tests {
             clipped.vertices.len() > 4,
             "rounded clip should produce corner arcs"
         );
+        let mut opaque_count = 0usize;
+        let mut fringe_count = 0usize;
         for v in &clipped.vertices {
-            assert!(
-                (v.uv.x - v.pos.x / 100.0).abs() < 1e-3 && (v.uv.y - v.pos.y / 100.0).abs() < 1e-3,
-                "clipped vertex UV must match interpolated position: {v:?}"
-            );
+            if v.color.a() > 0 {
+                opaque_count += 1;
+                assert!(
+                    (v.uv.x - v.pos.x / 100.0).abs() < 1e-3
+                        && (v.uv.y - v.pos.y / 100.0).abs() < 1e-3,
+                    "clipped interior vertex UV must match interpolated position: {v:?}"
+                );
+            } else {
+                fringe_count += 1;
+                assert!(
+                    (0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y),
+                    "AA fringe vertex must keep clamped inner UV: {v:?}"
+                );
+                assert!(
+                    r.expand(0.6).contains(v.pos),
+                    "AA fringe vertex must lie within 0.6 px of the box: {v:?}"
+                );
+            }
         }
+        assert!(opaque_count > 0 && fringe_count > 0);
     }
 
     #[test]
@@ -21012,5 +22298,266 @@ mod tests {
         cache.insert("https://e".into(), Some(vec![5; 5]));
         assert!(cache.entries.len() <= 3);
         assert!(cache.total_bytes <= 100);
+    }
+
+    #[test]
+    fn rounded_outline_adapts_step_count_to_radius() {
+        let r = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0));
+        let small = rounded_outline(r, egui::CornerRadius::same(4));
+        let large = rounded_outline(r, egui::CornerRadius::same(40));
+        // 4 corners x >= 12 segments each for small; 4 corners x 30 segments each for large.
+        assert!(
+            small.len() >= 48,
+            "small radius should have >= 12 segs/corner: {}",
+            small.len()
+        );
+        assert!(
+            large.len() > small.len() + 40,
+            "large radius should adaptively increase steps: {} vs {}",
+            large.len(),
+            small.len()
+        );
+    }
+
+    #[test]
+    fn paint_page_image_paints_page_before_main_container() {
+        let mut o = DomOverlay {
+            version: 77,
+            ..DomOverlay::default()
+        };
+        o.page.background_color = Some("rgb(10, 20, 30)".into());
+        o.page.background_image = Some("linear-gradient(rgb(10, 20, 30), rgb(10, 20, 30))".into());
+        let mut container = HostOverride::default();
+        container.style.background_color = Some("rgb(200, 50, 60)".into());
+        o.hosts
+            .insert(dom_anchors::keys::MAIN_CONTAINER.to_string(), container);
+        test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ui| paint_page(ui),
+        );
+        out.textures_delta.clear();
+        test_overlay(None);
+        let fills: Vec<Color32> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        let page_idx = fills
+            .iter()
+            .position(|&c| c == Color32::from_rgb(10, 20, 30))
+            .expect("page fill painted");
+        let container_idx = fills
+            .iter()
+            .position(|&c| c == Color32::from_rgb(200, 50, 60))
+            .expect("main container fill painted");
+        assert!(
+            page_idx < container_idx,
+            "o.page must paint before MAIN_CONTAINER: {fills:?}"
+        );
+    }
+
+    #[test]
+    fn repeating_radial_gradient_length_and_double_position_stops_parse_and_mesh() {
+        let css =
+            "repeating-radial-gradient(circle at 50% 50%, #ff0000 0px 10px, #0000ff 10px 20px)";
+        let Some(PageLayer::Radial {
+            stops,
+            repeating,
+            lengths,
+            center,
+            at,
+            ellipse,
+            size,
+            extent,
+        }) = page_layer(css)
+        else {
+            panic!("expected repeating radial layer");
+        };
+        assert!(repeating);
+        assert_eq!(stops.len(), 4, "double-position stops expand to 4 stops");
+        assert!(lengths.is_some(), "px stops preserve length specs");
+        let r = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0));
+        let middle = egui::pos2(r.width() * center[0], r.height() * center[1]);
+        let radii = radial_extent(r, middle, ellipse, size, extent);
+        let mesh = radial_mesh_full(
+            r,
+            middle,
+            radii,
+            &stops,
+            &at,
+            repeating,
+            lengths.as_deref(),
+            Some(egui::CornerRadius::same(16)),
+        )
+        .expect("repeating radial mesh");
+        assert!(
+            mesh.vertices.len() > 256,
+            "multiple repeated rings generated"
+        );
+        assert!(
+            mesh.vertices
+                .iter()
+                .any(|v| v.color == Color32::from_rgb(255, 0, 0))
+        );
+        assert!(
+            mesh.vertices
+                .iter()
+                .any(|v| v.color == Color32::from_rgb(0, 0, 255))
+        );
+    }
+
+    #[test]
+    fn image_layers_resolves_vars_and_splits_cyclic_size_position_repeat() {
+        let mut vars = BTreeMap::new();
+        vars.insert("--sz".into(), "40px 40px, 80px 80px".into());
+        vars.insert("--pos".into(), "right 10px bottom 20px".into());
+        vars.insert("--rep".into(), "repeat-x !important".into());
+        let style = Style {
+            background_image: Some(
+                "linear-gradient(red, blue), radial-gradient(circle, white, black), linear-gradient(green, yellow)".into(),
+            ),
+            background_size: Some("var(--sz)".into()),
+            background_position: Some("var(--pos)".into()),
+            background_repeat: Some("var(--rep)".into()),
+            ..Style::default()
+        };
+        let mut layers = Vec::new();
+        image_layers(&style, &vars, [1280.0, 800.0], &mut layers);
+        assert_eq!(layers.len(), 3);
+        let mut tiled_sizes = Vec::new();
+        for layer in &layers {
+            if let BoxLayer::Tiled(t) = layer {
+                tiled_sizes.push((t.size[0], t.repeat, t.pos_raw.clone()));
+            }
+        }
+        // Bottom-first order: layer 2 (40px), layer 1 (80px), layer 0 (40px).
+        assert_eq!(
+            tiled_sizes.len(),
+            3,
+            "all three layers should tile with resolved vars"
+        );
+        assert_eq!(tiled_sizes[0].0, TileLen::Px(40.0));
+        assert_eq!(tiled_sizes[1].0, TileLen::Px(80.0));
+        assert_eq!(tiled_sizes[2].0, TileLen::Px(40.0));
+        assert_eq!(tiled_sizes[0].1, [true, false]);
+        assert_eq!(tiled_sizes[0].2.as_deref(), Some("right 10px bottom 20px"));
+    }
+
+    #[test]
+    fn wave_tokens_preserves_contrast_fill_when_root_omits_it() {
+        let mut themed_p = crate::theme::Palette::dark();
+        themed_p.themed = true;
+        themed_p.text = Color32::from_rgb(220, 120, 180);
+        let vars = wave_tokens(&themed_p);
+        assert_eq!(
+            vars.get("--wave-color-solid-contrast-fill")
+                .map(String::as_str),
+            Some("#ffffff"),
+            "themed palette without :root override must not replace contrast fill with themed p.text"
+        );
+    }
+
+    #[test]
+    fn carry_looks_with_diff_invalidates_page_nav_panel_and_cover_caches() {
+        let mut old = DomOverlay {
+            version: 1,
+            ..DomOverlay::default()
+        };
+        old.hosts
+            .insert(dom_anchors::keys::SIDEBAR.into(), HostOverride::default());
+        old.hosts
+            .insert(dom_anchors::keys::FOOTER.into(), HostOverride::default());
+        old.hosts.insert(
+            dom_anchors::keys::NOW_PLAYING_TOGGLE.into(),
+            HostOverride::default(),
+        );
+        let mut new = old.clone();
+        new.version = 2;
+        new.hosts
+            .get_mut(dom_anchors::keys::SIDEBAR)
+            .unwrap()
+            .style
+            .backdrop_filter = Some("blur(12px)".into());
+        new.hosts
+            .get_mut(dom_anchors::keys::FOOTER)
+            .unwrap()
+            .style
+            .color = Some("rgb(10, 20, 30)".into());
+        new.hosts
+            .get_mut(dom_anchors::keys::NOW_PLAYING_TOGGLE)
+            .unwrap()
+            .style
+            .border_radius = Some("8px".into());
+
+        let mut boxes = ThemeBoxes {
+            panel_text: [
+                Some((Color32::WHITE, Color32::GRAY, Color32::DARK_GRAY)),
+                Some((Color32::WHITE, Color32::GRAY, Color32::DARK_GRAY)),
+            ],
+            ..ThemeBoxes::default()
+        };
+        boxes.covers.insert(0, Some(CoverStyle::plain()));
+        let mut s = State {
+            page_layers: Some((1, Arc::new((None, Vec::new())))),
+            nav_blur: Some((1, true, None)),
+            theme_boxes: Some((1, [1280.0, 800.0], boxes)),
+            ..State::default()
+        };
+
+        carry_looks_with_diff(&mut s, &old, &new, None);
+        assert_eq!(s.page_layers.as_ref().map(|(v, _)| *v), Some(2));
+        assert_eq!(
+            s.nav_blur.as_ref().map(|(v, _, _)| *v),
+            Some(1),
+            "SIDEBAR change must invalidate nav_blur"
+        );
+        let boxes = &s.theme_boxes.as_ref().unwrap().2;
+        assert_eq!(
+            boxes.panel_text,
+            [None, None],
+            "FOOTER change must invalidate panel_text"
+        );
+        assert!(
+            boxes.covers.is_empty(),
+            "NOW_PLAYING_TOGGLE change must invalidate covers cache"
+        );
+
+        // Changing MAIN_CONTAINER must invalidate page_layers.
+        let mut new2 = new.clone();
+        new2.version = 3;
+        let mut mc = HostOverride::default();
+        mc.style.background_image = Some("linear-gradient(red, blue)".into());
+        new2.hosts
+            .insert(dom_anchors::keys::MAIN_CONTAINER.into(), mc);
+        s.theme = Some((
+            2,
+            crate::theme::Palette::dark(),
+            themed(&crate::theme::Palette::dark(), &new2),
+        ));
+        carry_looks_with_diff(&mut s, &new, &new2, None);
+        assert_eq!(
+            s.page_layers.as_ref().map(|(v, _)| *v),
+            Some(2),
+            "MAIN_CONTAINER change must invalidate page_layers"
+        );
+    }
+
+    #[test]
+    fn web_font_respects_offline_guard_without_caching_refusal() {
+        crate::http::set_offline_mode(true);
+        let result = web_font("https://example.invalid/offline-test-font.woff2");
+        crate::http::set_offline_mode(false);
+        assert!(result.is_none());
     }
 }

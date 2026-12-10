@@ -79,7 +79,7 @@ pub(super) fn caller(ctx: &Ctx<'_>) -> Caller {
 
 /// Whom a runaway is blamed on: the innermost plugin on the stack, also
 /// through code of its own `eval` (it ran that code).
-fn blamed(ctx: &Ctx<'_>) -> Caller {
+pub(super) fn blamed(ctx: &Ctx<'_>) -> Caller {
     for level in 0..MAX_LEVELS {
         let Some(name) = ctx
             .script_or_module_name(level)
@@ -161,10 +161,43 @@ pub(super) fn interrupt_now() -> bool {
     true
 }
 
+/// The interrupt handler found host-only (`Caller::Host`) code past the
+/// budget: never blame a plugin that entered meanwhile; defer briefly in case
+/// a promise reaction is entering a plugin frame, then abort the turn as
+/// `Caller::Host` (logging without disabling any plugin).
+pub(super) fn interrupt_host() -> bool {
+    let Some(raw) = CONTEXT.with(Cell::get) else {
+        return true;
+    };
+    // SAFETY: the pointer is the live Luna context of this thread (set
+    // after it was created, cleared before it goes); the handler runs on
+    // this thread while that context executes JavaScript.
+    let ctx = unsafe { Ctx::from_raw(raw) };
+    let who = blamed(&ctx);
+    if who != Caller::Host {
+        DEFERRALS.with(|d| d.set(0));
+        return false;
+    }
+    let n = DEFERRALS.with(|d| {
+        let n = d.get() + 1;
+        d.set(n);
+        n
+    });
+    if n <= MAX_DEFERRALS {
+        DEFERRED_SHIFT.with(|f| f.set(true));
+        return false;
+    }
+    note(Caller::Host);
+    true
+}
+
 /// A new watchdog budget starts.
 pub(super) fn new_turn() {
     DEFERRALS.with(|d| d.set(0));
     DEFERRED_SHIFT.with(|f| f.set(false));
+    BLAME.with(|b| {
+        b.borrow_mut().take();
+    });
 }
 
 /// Returns whether [`interrupt_now`] deferred a `Caller::Host` poll since the
@@ -223,5 +256,16 @@ mod tests {
         let s = "    at f (luna:prelude.js:10:3)\n    at plugin:B@1 (plugin:A@2:5:7)\n";
         assert_eq!(plugin_from_stack(s).as_deref(), Some("A"));
         assert_eq!(plugin_from_stack("    at x (native)\n"), None);
+    }
+
+    #[test]
+    fn new_turn_clears_stale_blame_and_deferrals() {
+        note(Caller::Plugin("OldPlugin".into()));
+        DEFERRED_SHIFT.with(|f| f.set(true));
+        DEFERRALS.with(|d| d.set(7));
+        new_turn();
+        assert_eq!(take_blame(), None);
+        assert!(!take_deferred());
+        assert_eq!(DEFERRALS.with(Cell::get), 0);
     }
 }

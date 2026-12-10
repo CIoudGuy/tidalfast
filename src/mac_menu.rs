@@ -1,6 +1,17 @@
 //! Native macOS application menu bar (File, Edit, View, Playback, Window, Help)
 //! and the Dock menu's playback items.
 
+use std::borrow::Cow;
+use std::sync::Mutex;
+
+use crate::i18n::{Locale, gettext};
+
+static LOCALE: Mutex<Locale> = Mutex::new(Locale::English);
+
+fn active_locale() -> Locale {
+    *LOCALE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuCommand {
     PlayPause,
@@ -33,6 +44,11 @@ pub enum MenuCommand {
 /// The Dock menu's first item, which names what a click will do.
 pub fn dock_play_pause_label(playing: bool) -> &'static str {
     if playing { "Pause" } else { "Play" }
+}
+
+/// Localized Dock menu Play/Pause label routed through `crate::i18n::gettext`.
+pub fn dock_play_pause_label_for(playing: bool, locale: Locale) -> Cow<'static, str> {
+    gettext(locale, dock_play_pause_label(playing))
 }
 
 /// Key equivalent for a menu bar command when safe to register globally on
@@ -90,6 +106,11 @@ pub fn drain_dock_commands() -> Vec<MenuCommand> {
 #[cfg(not(target_os = "macos"))]
 pub fn set_playing(_playing: bool) {}
 
+#[cfg(not(target_os = "macos"))]
+pub fn set_locale(locale: Locale) {
+    *LOCALE.lock().unwrap_or_else(|e| e.into_inner()) = locale;
+}
+
 #[cfg(target_os = "macos")]
 pub use mac_impl::*;
 
@@ -100,11 +121,15 @@ mod mac_impl {
     use objc2::{MainThreadOnly, define_class, sel};
     use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
     use objc2_foundation::{MainThreadMarker, NSObject, NSString, ns_string};
-    use std::cell::OnceCell;
+    use std::cell::{OnceCell, RefCell};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{MenuCommand, dock_play_pause_label, menu_key_equivalent};
+    use crate::i18n::{Locale, gettext};
+
+    use super::{
+        LOCALE, MenuCommand, active_locale, dock_play_pause_label_for, menu_key_equivalent,
+    };
 
     static COMMANDS: Mutex<Vec<MenuCommand>> = Mutex::new(Vec::new());
     static WAKER: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
@@ -118,6 +143,32 @@ mod mac_impl {
     thread_local! {
         /// The object the menu items call. Only the main thread touches it.
         static HANDLER: OnceCell<Retained<TidalfastMenuHandler>> = const { OnceCell::new() };
+        /// Retained menu items paired with their gettext source keys so
+        /// `set_locale` refreshes native macOS menu labels live.
+        static LOCALIZED_ITEMS: RefCell<Vec<(Retained<NSMenuItem>, &'static str)>> =
+            const { RefCell::new(Vec::new()) };
+        /// Retained submenus paired with their gettext source keys.
+        static LOCALIZED_MENUS: RefCell<Vec<(Retained<NSMenu>, &'static str)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn set_locale(locale: Locale) {
+        *LOCALE.lock().unwrap_or_else(|e| e.into_inner()) = locale;
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        LOCALIZED_ITEMS.with(|items| {
+            for (item, key) in items.borrow().iter() {
+                let text = gettext(locale, key);
+                item.setTitle(&NSString::from_str(&text));
+            }
+        });
+        LOCALIZED_MENUS.with(|menus| {
+            for (menu, key) in menus.borrow().iter() {
+                let text = gettext(locale, key);
+                menu.setTitle(&NSString::from_str(&text));
+            }
+        });
     }
 
     pub fn set_waker(wake: impl Fn() + Send + Sync + 'static) {
@@ -335,9 +386,10 @@ mod mac_impl {
         let menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!(""));
         menu.setAutoenablesItems(false);
         let playing = PLAYING.load(Ordering::Relaxed);
+        let locale = active_locale();
         menu.addItem(&create_item(
             mtm,
-            &NSString::from_str(dock_play_pause_label(playing)),
+            &NSString::from_str(&dock_play_pause_label_for(playing, locale)),
             Some(sel!(dockPlayPause:)),
             ns_string!(""),
             None,
@@ -345,7 +397,7 @@ mod mac_impl {
         ));
         menu.addItem(&create_item(
             mtm,
-            ns_string!("Next"),
+            &NSString::from_str(&gettext(locale, "Next")),
             Some(sel!(dockNextTrack:)),
             ns_string!(""),
             None,
@@ -353,7 +405,7 @@ mod mac_impl {
         ));
         menu.addItem(&create_item(
             mtm,
-            ns_string!("Previous"),
+            &NSString::from_str(&gettext(locale, "Previous")),
             Some(sel!(dockPreviousTrack:)),
             ns_string!(""),
             None,
@@ -430,16 +482,46 @@ mod mac_impl {
         item
     }
 
+    fn create_localized_item(
+        mtm: MainThreadMarker,
+        key: &'static str,
+        action: Option<Sel>,
+        key_eq: &NSString,
+        masks: Option<NSEventModifierFlags>,
+        target: Option<&NSObject>,
+    ) -> Retained<NSMenuItem> {
+        let title = gettext(active_locale(), key);
+        let item = create_item(
+            mtm,
+            &NSString::from_str(&title),
+            action,
+            key_eq,
+            masks,
+            target,
+        );
+        LOCALIZED_ITEMS.with(|items| items.borrow_mut().push((item.clone(), key)));
+        item
+    }
+
     fn create_menu(
         mtm: MainThreadMarker,
-        title: &NSString,
+        key: &'static str,
     ) -> (Retained<NSMenuItem>, Retained<NSMenu>) {
+        let title = gettext(active_locale(), key);
+        let title_ns = NSString::from_str(&title);
         let container_item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, None, ns_string!(""))
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &title_ns,
+                None,
+                ns_string!(""),
+            )
         };
-        let menu = NSMenu::initWithTitle(mtm.alloc(), title);
+        let menu = NSMenu::initWithTitle(mtm.alloc(), &title_ns);
         menu.setAutoenablesItems(false);
         container_item.setSubmenu(Some(&menu));
+        LOCALIZED_ITEMS.with(|items| items.borrow_mut().push((container_item.clone(), key)));
+        LOCALIZED_MENUS.with(|menus| menus.borrow_mut().push((menu.clone(), key)));
         (container_item, menu)
     }
 
@@ -466,17 +548,17 @@ mod mac_impl {
         if let Some(app_menu_item) = menubar.itemAtIndex(0)
             && let Some(app_menu) = app_menu_item.submenu()
         {
-            let update_item = create_item(
+            let update_item = create_localized_item(
                 mtm,
-                ns_string!("Check for Updates…"),
+                "Check for Updates…",
                 Some(sel!(checkForUpdates:)),
                 ns_string!(""),
                 None,
                 Some(target),
             );
-            let settings_item = create_item(
+            let settings_item = create_localized_item(
                 mtm,
-                ns_string!("Settings…"),
+                "Settings…",
                 Some(sel!(openSettings:)),
                 ns_string!(","),
                 None,
@@ -489,10 +571,10 @@ mod mac_impl {
         }
 
         // 2. File menu
-        let (file_item, file_menu) = create_menu(mtm, ns_string!("File"));
-        file_menu.addItem(&create_item(
+        let (file_item, file_menu) = create_menu(mtm, "File");
+        file_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Close Window"),
+            "Close Window",
             Some(sel!(performClose:)),
             ns_string!("w"),
             None,
@@ -503,34 +585,34 @@ mod mac_impl {
         // 3. Edit menu. No Undo and Redo: egui's text fields handle Cmd+Z
         // themselves, and a menu item holding that chord would take it
         // from them.
-        let (edit_item, edit_menu) = create_menu(mtm, ns_string!("Edit"));
-        edit_menu.addItem(&create_item(
+        let (edit_item, edit_menu) = create_menu(mtm, "Edit");
+        edit_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Cut"),
+            "Cut",
             Some(sel!(editCut:)),
             ns_string!("x"),
             None,
             Some(target),
         ));
-        edit_menu.addItem(&create_item(
+        edit_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Copy"),
+            "Copy",
             Some(sel!(editCopy:)),
             ns_string!("c"),
             None,
             Some(target),
         ));
-        edit_menu.addItem(&create_item(
+        edit_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Paste"),
+            "Paste",
             Some(sel!(editPaste:)),
             ns_string!("v"),
             None,
             Some(target),
         ));
-        edit_menu.addItem(&create_item(
+        edit_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Select All"),
+            "Select All",
             Some(sel!(editSelectAll:)),
             ns_string!("a"),
             None,
@@ -544,85 +626,85 @@ mod mac_impl {
         // them would steal line/document caret movement and selection from
         // text fields. `ui/keys.rs` handles those chords when `!editing_text`.
         let key_for = |cmd: MenuCommand| NSString::from_str(menu_key_equivalent(cmd).unwrap_or(""));
-        let (playback_item, playback_menu) = create_menu(mtm, ns_string!("Playback"));
-        playback_menu.addItem(&create_item(
+        let (playback_item, playback_menu) = create_menu(mtm, "Playback");
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Play / Pause"),
+            "Play / Pause",
             Some(sel!(playPause:)),
             &key_for(MenuCommand::PlayPause),
             None,
             Some(target),
         ));
-        playback_menu.addItem(&create_item(
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Next Track"),
+            "Next Track",
             Some(sel!(nextTrack:)),
             &key_for(MenuCommand::Next),
             None,
             Some(target),
         ));
-        playback_menu.addItem(&create_item(
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Previous Track"),
+            "Previous Track",
             Some(sel!(previousTrack:)),
             &key_for(MenuCommand::Previous),
             None,
             Some(target),
         ));
         playback_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        playback_menu.addItem(&create_item(
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Seek Forward (10s)"),
+            "Seek Forward (10s)",
             Some(sel!(seekForward:)),
             &key_for(MenuCommand::SeekForward),
             None,
             Some(target),
         ));
-        playback_menu.addItem(&create_item(
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Seek Backward (10s)"),
+            "Seek Backward (10s)",
             Some(sel!(seekBackward:)),
             &key_for(MenuCommand::SeekBackward),
             None,
             Some(target),
         ));
         playback_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        playback_menu.addItem(&create_item(
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Shuffle"),
+            "Shuffle",
             Some(sel!(toggleShuffle:)),
             &key_for(MenuCommand::ToggleShuffle),
             None,
             Some(target),
         ));
-        playback_menu.addItem(&create_item(
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Repeat"),
+            "Repeat",
             Some(sel!(cycleRepeat:)),
             &key_for(MenuCommand::CycleRepeat),
             None,
             Some(target),
         ));
         playback_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        playback_menu.addItem(&create_item(
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Increase Volume"),
+            "Increase Volume",
             Some(sel!(volumeUp:)),
             &key_for(MenuCommand::VolumeUp),
             None,
             Some(target),
         ));
-        playback_menu.addItem(&create_item(
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Decrease Volume"),
+            "Decrease Volume",
             Some(sel!(volumeDown:)),
             &key_for(MenuCommand::VolumeDown),
             None,
             Some(target),
         ));
-        playback_menu.addItem(&create_item(
+        playback_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Mute"),
+            "Mute",
             Some(sel!(toggleMute:)),
             &key_for(MenuCommand::ToggleMute),
             None,
@@ -631,68 +713,68 @@ mod mac_impl {
         menubar.addItem(&playback_item);
 
         // 5. View menu
-        let (view_item, view_menu) = create_menu(mtm, ns_string!("View"));
-        view_menu.addItem(&create_item(
+        let (view_item, view_menu) = create_menu(mtm, "View");
+        view_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Back"),
+            "Back",
             Some(sel!(goBack:)),
             ns_string!("["),
             Some(NSEventModifierFlags::Command),
             Some(target),
         ));
-        view_menu.addItem(&create_item(
+        view_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Forward"),
+            "Forward",
             Some(sel!(goForward:)),
             ns_string!("]"),
             Some(NSEventModifierFlags::Command),
             Some(target),
         ));
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        view_menu.addItem(&create_item(
+        view_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Home"),
+            "Home",
             Some(sel!(openHome:)),
             ns_string!("H"),
             Some(NSEventModifierFlags::Command | NSEventModifierFlags::Shift),
             Some(target),
         ));
-        view_menu.addItem(&create_item(
+        view_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Search"),
+            "Search",
             Some(sel!(focusSearch:)),
             ns_string!("f"),
             Some(NSEventModifierFlags::Command),
             Some(target),
         ));
-        view_menu.addItem(&create_item(
+        view_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Tracks"),
+            "Tracks",
             Some(sel!(openLikedSongs:)),
             ns_string!("l"),
             Some(NSEventModifierFlags::Command),
             Some(target),
         ));
-        view_menu.addItem(&create_item(
+        view_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Toggle Sidebar"),
+            "Toggle Sidebar",
             Some(sel!(toggleSidebar:)),
             ns_string!("b"),
             Some(NSEventModifierFlags::Command),
             Some(target),
         ));
-        view_menu.addItem(&create_item(
+        view_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Queue"),
+            "Queue",
             Some(sel!(toggleQueue:)),
             ns_string!("u"),
             Some(NSEventModifierFlags::Command),
             Some(target),
         ));
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        view_menu.addItem(&create_item(
+        view_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Toggle Full Screen"),
+            "Toggle Full Screen",
             Some(sel!(toggleFullScreen:)),
             ns_string!("f"),
             Some(NSEventModifierFlags::Control | NSEventModifierFlags::Command),
@@ -701,27 +783,27 @@ mod mac_impl {
         menubar.addItem(&view_item);
 
         // 6. Window menu
-        let (window_item, window_menu) = create_menu(mtm, ns_string!("Window"));
-        window_menu.addItem(&create_item(
+        let (window_item, window_menu) = create_menu(mtm, "Window");
+        window_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Minimize"),
+            "Minimize",
             Some(sel!(performMiniaturize:)),
             ns_string!("m"),
             Some(NSEventModifierFlags::Command),
             None,
         ));
-        window_menu.addItem(&create_item(
+        window_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Zoom"),
+            "Zoom",
             Some(sel!(performZoom:)),
             ns_string!(""),
             None,
             None,
         ));
         window_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        window_menu.addItem(&create_item(
+        window_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Bring All to Front"),
+            "Bring All to Front",
             Some(sel!(arrangeInFront:)),
             ns_string!(""),
             None,
@@ -730,18 +812,18 @@ mod mac_impl {
         menubar.addItem(&window_item);
 
         // 7. Help menu
-        let (help_item, help_menu) = create_menu(mtm, ns_string!("Help"));
-        help_menu.addItem(&create_item(
+        let (help_item, help_menu) = create_menu(mtm, "Help");
+        help_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Keyboard Shortcuts"),
+            "Keyboard Shortcuts",
             Some(sel!(showShortcuts:)),
             ns_string!("/"),
             Some(NSEventModifierFlags::Command),
             Some(target),
         ));
-        help_menu.addItem(&create_item(
+        help_menu.addItem(&create_localized_item(
             mtm,
-            ns_string!("Tidalfast on GitHub"),
+            "Tidalfast on GitHub",
             Some(sel!(openRepo:)),
             ns_string!(""),
             None,
@@ -767,6 +849,14 @@ mod tests {
     fn the_dock_menu_offers_what_a_click_will_do() {
         assert_eq!(dock_play_pause_label(true), "Pause");
         assert_eq!(dock_play_pause_label(false), "Play");
+        assert_eq!(
+            dock_play_pause_label_for(false, Locale::German),
+            gettext(Locale::German, "Play")
+        );
+        assert_eq!(
+            dock_play_pause_label_for(true, Locale::German),
+            gettext(Locale::German, "Pause")
+        );
     }
 
     #[test]

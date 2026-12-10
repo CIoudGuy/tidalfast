@@ -35,9 +35,10 @@
 	let emitterSetup = 0;
 	const registerEmitter = (setup) => {
 		const listeners = new Set();
+		const owners = new WeakMap();
 		let started = false;
 		return (unloadsSet, cb) => {
-			const plugin = L.pluginFromStack();
+			const plugin = L.pluginFromStack() ?? L.running;
 			if (!started) {
 				started = true;
 				emitterSetup++;
@@ -45,10 +46,11 @@
 					// As @inrixia/helpers: every listener is called at once and
 					// the emit waits for all of them, so a slow listener does
 					// not hold back the next plugin's.
-					setup(async (value, onErr) => {
+					setup(async (value, onErr, onlyPlugin) => {
 						const fail = (err) => (onErr ? onErr(err) : L.reportError(err));
 						const pending = [];
 						for (const l of listeners) {
+							if (onlyPlugin !== undefined && owners.get(l) !== onlyPlugin) continue;
 							try {
 								const r = l(value);
 								if (r instanceof Promise) pending.push(r.catch(fail));
@@ -63,6 +65,7 @@
 				}
 			}
 			listeners.add(cb);
+			if (plugin !== undefined) owners.set(cb, plugin);
 			const unload = () => {
 				listeners.delete(cb);
 				unloadsSet?.delete?.(unload);
@@ -226,16 +229,26 @@
 	// ---------------------------------------------------------------- redux
 	const RepeatMode = { Off: 0, All: 1, One: 2, 0: "Off", 1: "All", 2: "One" };
 	const interceptedLogged = {};
+	let markDeliverable = false;
+	const interceptDeliverable = (actionTypes, unloadsSet, cb) => {
+		markDeliverable = true;
+		try {
+			return intercept(actionTypes, unloadsSet, cb);
+		} finally {
+			markDeliverable = false;
+		}
+	};
 	function intercept(actionTypes, unloadsSet, cb, once) {
 		const types = Array.isArray(actionTypes) ? actionTypes : [actionTypes];
 		const plugin = emitterSetup > 0 ? undefined : L.pluginFromStack();
 		const wrapped = once
-			? (payload, type) => {
+			? (payload, type, onlyPlugin) => {
 					unIntercept();
-					return cb(payload, type);
+					return cb(payload, type, onlyPlugin);
 				}
-			: (payload, type) => cb(payload, type);
+			: (payload, type, onlyPlugin) => cb(payload, type, onlyPlugin);
 		wrapped.__lunaPlugin = plugin;
+		if (markDeliverable && emitterSetup > 0) wrapped.__lunaDeliverable = true;
 		const unIntercept = () => {
 			for (const t of types) {
 				interceptors[t]?.delete(wrapped);
@@ -1121,14 +1134,16 @@
 			}),
 		);
 		static onMediaTransition = registerEmitter((emit) =>
-			intercept("playbackControls/MEDIA_PRODUCT_TRANSITION", unloads, async ({ playbackContext }) => {
+			interceptDeliverable("playbackControls/MEDIA_PRODUCT_TRANSITION", unloads, async ({ playbackContext }, _type, onlyPlugin) => {
 				const m = await MediaItem.fromPlaybackContext(playbackContext);
 				if (m === undefined) return;
-				// Whether the output plays spatial audio, learned from a
-				// spatial track that played (Tidalfast's engine is stereo).
-				if (m.tidalItem.audioModes?.includes("DOLBY_ATMOS") || m.tidalItem.audioModes?.includes("SONY_360RA")) MediaItem._supportsSpatialAudio = playbackContext?.actualAudioMode !== "STEREO";
-				lastTransitionId = m.id;
-				await emit(m, m.trace.err.withContext("mediaProductTransition.runListeners"));
+				if (onlyPlugin === undefined) {
+					// Whether the output plays spatial audio, learned from a
+					// spatial track that played (Tidalfast's engine is stereo).
+					if (m.tidalItem.audioModes?.includes("DOLBY_ATMOS") || m.tidalItem.audioModes?.includes("SONY_360RA")) MediaItem._supportsSpatialAudio = playbackContext?.actualAudioMode !== "STEREO";
+					lastTransitionId = m.id;
+				}
+				await emit(m, m.trace.err.withContext("mediaProductTransition.runListeners"), onlyPlugin);
 			}),
 		);
 		static onPreMediaTransition = registerEmitter((emit) =>
@@ -1636,7 +1651,9 @@
 				if (s === "IDLE" && current !== undefined) check(current);
 			});
 		});
-		static onState = registerEmitter((emit) => intercept("playbackControls/SET_PLAYBACK_STATE", unloads, (s) => emit(s, PlayState.trace.err.withContext("onState"))));
+		static onState = registerEmitter((emit) =>
+			interceptDeliverable("playbackControls/SET_PLAYBACK_STATE", unloads, (s, _type, onlyPlugin) => emit(s, PlayState.trace.err.withContext("onState"), onlyPlugin)),
+		);
 	}
 	intercept("playbackControls/SET_PLAYBACK_STATE", unloads, (state) => {
 		if (state === "PLAYING") PlayState.lastPlayStart ??= Date.now();

@@ -21,7 +21,7 @@ use crate::api::models::*;
 use crate::app::App;
 use crate::i18n::{gettext, ngettext, pgettext};
 use crate::luna::ContextTarget;
-use crate::model::{Action, Dialog, NowPlayingTab, Page, RowContext};
+use crate::model::{Action, ArtistSection, Dialog, NowPlayingTab, Page, RowContext};
 use crate::theme::{self, Icon, Palette};
 use crate::util;
 
@@ -620,7 +620,7 @@ fn add_to_playlist_content(
 
 /// TIDAL's Move to folder: "Create folder", "Playlists" (out of its folder),
 /// "Show all folders" and the folders under "Recent". Showing all of them
-/// swaps in every folder.
+/// keeps "Create folder" and "Playlists" visible and scrolls all folders.
 fn move_to_folder(ui: &mut Ui, app: &mut App, playlist_id: &str) {
     let all_id = ui.make_persistent_id("move-to-folder-all");
     let palette = app.palette;
@@ -635,62 +635,88 @@ fn move_to_folder(ui: &mut Ui, app: &mut App, playlist_id: &str) {
             let showing_all = ui
                 .data(|data| data.get_temp::<u64>(all_id))
                 .is_some_and(|last| frame.saturating_sub(last) <= 1);
+            let current_folder: Option<String> = app
+                .library
+                .folders
+                .iter()
+                .find(|folder| folder.playlist_ids.iter().any(|id| id == playlist_id))
+                .map(|folder| folder.id.clone());
             let folders: Vec<(String, String)> = app
                 .library
                 .folders
                 .iter()
                 .map(|folder| (folder.id.clone(), folder.name.clone()))
                 .collect();
+            if icon_row(
+                ui,
+                &palette,
+                Icon::Plus,
+                &gettext(app.locale, "Create folder"),
+                true,
+            ) {
+                app.actions.push(Action::ShowDialog(Dialog::FolderName {
+                    id: None,
+                    name: String::new(),
+                    move_playlist: Some(playlist_id.to_string()),
+                }));
+            }
+            if widgets::menu_choice(
+                ui,
+                &palette,
+                &gettext(app.locale, "Playlists"),
+                current_folder.is_none(),
+            ) {
+                app.actions.push(Action::MoveToFolder {
+                    playlist_id: playlist_id.to_string(),
+                    folder_id: None,
+                });
+            }
             let shown = if showing_all {
                 ui.data_mut(|data| data.insert_temp(all_id, frame));
+                if !folders.is_empty() {
+                    overline(ui, &palette, &gettext(app.locale, "Folders"));
+                }
                 folders.len()
             } else {
-                if icon_row(
-                    ui,
-                    &palette,
-                    Icon::Plus,
-                    &gettext(app.locale, "Create folder"),
-                    true,
-                ) {
-                    app.actions.push(Action::ShowDialog(Dialog::FolderName {
-                        id: None,
-                        name: String::new(),
-                        move_playlist: Some(playlist_id.to_string()),
-                    }));
-                }
-                if menu_item(ui, &palette, None, &gettext(app.locale, "Playlists")) {
-                    app.actions.push(Action::MoveToFolder {
-                        playlist_id: playlist_id.to_string(),
-                        folder_id: None,
-                    });
-                }
-                let (_, show_all) = menu_row(
-                    ui,
-                    &palette,
-                    None,
-                    &gettext(app.locale, "Show all folders"),
-                    true,
-                    false,
-                    false,
-                );
-                if show_all {
-                    ui.data_mut(|data| data.insert_temp(all_id, frame));
-                    ui.ctx().request_repaint();
+                if folders.len() > RECENT_PLAYLISTS {
+                    let (_, show_all) = menu_row(
+                        ui,
+                        &palette,
+                        None,
+                        &gettext(app.locale, "Show all folders"),
+                        true,
+                        false,
+                        false,
+                    );
+                    if show_all {
+                        ui.data_mut(|data| data.insert_temp(all_id, frame));
+                        ui.ctx().request_repaint();
+                    }
                 }
                 if !folders.is_empty() {
                     overline(ui, &palette, &gettext(app.locale, "Recent"));
                 }
                 folders.len().min(RECENT_PLAYLISTS)
             };
-            for (id, name) in folders.into_iter().take(shown) {
-                ui.push_id(&id, |ui| {
-                    if menu_item(ui, &palette, None, &name) {
-                        app.actions.push(Action::MoveToFolder {
-                            playlist_id: playlist_id.to_string(),
-                            folder_id: Some(id.clone()),
-                        });
-                    }
-                });
+            if shown > 0 {
+                egui::ScrollArea::vertical()
+                    .id_salt(("move-to-folder-scroll", playlist_id))
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        fixed_width(ui, SUBMENU_WIDTH);
+                        for (id, name) in folders.into_iter().take(shown) {
+                            let selected = current_folder.as_deref() == Some(id.as_str());
+                            ui.push_id(&id, |ui| {
+                                if widgets::menu_choice(ui, &palette, &name, selected) {
+                                    app.actions.push(Action::MoveToFolder {
+                                        playlist_id: playlist_id.to_string(),
+                                        folder_id: Some(id.clone()),
+                                    });
+                                }
+                            });
+                        }
+                    });
             }
         },
     );
@@ -1792,6 +1818,12 @@ pub fn context_menu_with_head(
                 app.actions.push(Action::ShufflePlay(uri.to_string()));
             }
             play_next(ui, app);
+            if menu_item(ui, &palette, None, &gettext(locale, "Add to queue")) {
+                app.actions.push(Action::AddToQueue {
+                    uri: uri.to_string(),
+                    label: name.to_string(),
+                });
+            }
             if let Some(tracks) = &tracks {
                 add_to_playlist(ui, app, tracks);
             } else if let Some(id) = util::uri_id(uri)
@@ -1912,11 +1944,14 @@ pub fn context_menu_with_head(
                     });
                 }
             }
-            // The artist page lists the songs they are credited on.
+            // Open the artist's Credits section directly.
             if let Some(id) = artist_id
                 && menu_item(ui, &palette, None, &gettext(locale, "Credits"))
             {
-                app.actions.push(Action::Open(Page::Artist(id.to_string())));
+                app.actions.push(Action::Open(Page::ArtistSection(
+                    id.to_string(),
+                    ArtistSection::Credits,
+                )));
             }
             let saved = app.is_saved(uri).unwrap_or(false);
             let text = if saved {
@@ -1938,7 +1973,14 @@ pub fn context_menu_with_head(
             );
         }
         "mix" => {
+            play_now(ui, app);
             play_next(ui, app);
+            if menu_item(ui, &palette, None, &gettext(locale, "Add to queue")) {
+                app.actions.push(Action::AddToQueue {
+                    uri: uri.to_string(),
+                    label: name.to_string(),
+                });
+            }
             if let Some(tracks) = &tracks {
                 add_to_playlist(ui, app, tracks);
             } else if let Some(id) = util::uri_id(uri)
@@ -2268,6 +2310,65 @@ mod share_tests {
             app.actions
         );
         app.plugins.stop_luna();
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn artist_credits_menu_opens_artist_credits_section() {
+        let mut app = test_app("artist-credits-menu");
+        let artist = Artist {
+            id: "42".into(),
+            uri: "tidal:artist:42".into(),
+            name: "Artist".into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 600.0));
+        let mut credits_pos = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| artist_menu(ui, &mut app, &artist),
+        );
+        out.textures_delta.clear();
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape
+                && text.galley.text() == "Credits"
+            {
+                credits_pos = Some(clipped.shape.visual_bounding_rect().center());
+            }
+        }
+        let pos = credits_pos.expect("Credits menu item must render");
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| artist_menu(ui, &mut app, &artist),
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::Open(Page::ArtistSection(id, ArtistSection::Credits)) if id == "42"
+            )),
+            "Artist Credits menu item must open ArtistSection::Credits, got {:?}",
+            app.actions
+        );
         app.backend.shutdown();
     }
 }

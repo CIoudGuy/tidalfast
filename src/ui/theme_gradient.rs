@@ -23,6 +23,15 @@ use super::plugin_slots::css;
 /// painter: `__spin(--rotate)`.
 const SPIN: &str = "__spin(";
 
+/// Leading marker stored in [`Angled::lengths`] for `repeating-linear-gradient`
+/// and `-webkit-repeating-linear-gradient` so `Angled` keeps its exact struct
+/// layout while preserving repeating stop semantics across line lengths.
+const REPEAT_MARKER: (Option<[f32; 2]>, Color32) = (None, Color32::PLACEHOLDER);
+
+/// Maximum number of repeated cycles expanded into bands for a single
+/// `repeating-linear-gradient` paint.
+const MAX_REPEAT_CYCLES: i32 = 256;
+
 /// A linear gradient with an angle, stop positions, a length of its own, or
 /// a turning angle.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -171,17 +180,47 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+/// Extracts `(inner_args, repeating, webkit)` from a linear gradient function.
+fn strip_linear_func(layer: &str) -> Option<(&str, bool, bool)> {
+    let trimmed = layer.trim();
+    if let Some(inner) = css::func_ci(trimmed, "linear-gradient") {
+        Some((inner, false, false))
+    } else if let Some(inner) = css::func_ci(trimmed, "repeating-linear-gradient") {
+        Some((inner, true, false))
+    } else if let Some(inner) = css::func_ci(trimmed, "-webkit-linear-gradient") {
+        Some((inner, false, true))
+    } else if let Some(inner) = css::func_ci(trimmed, "-webkit-repeating-linear-gradient") {
+        Some((inner, true, true))
+    } else {
+        None
+    }
+}
+
+/// Finds the start index of the earliest linear-gradient function (including
+/// `repeating-` and `-webkit-` prefixes) in `value`.
+fn find_linear_gradient(value: &str) -> Option<usize> {
+    [
+        "-webkit-repeating-linear-gradient(",
+        "repeating-linear-gradient(",
+        "-webkit-linear-gradient(",
+        "linear-gradient(",
+    ]
+    .into_iter()
+    .filter_map(|prefix| css::find_ignore_ascii_case(value, prefix))
+    .min()
+}
+
 /// Cached [`parse`], returning a shared `Arc<Angled>` on hit without
 /// re-parsing or cloning stops.
 pub fn parse_cached(layer: &str) -> Option<Arc<Angled>> {
     let trimmed = layer.trim();
-    css::func_ci(trimmed, "linear-gradient")?;
+    strip_linear_func(trimmed)?;
     PARSE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some((_, entry)) = cache.iter().find(|(k, _)| k.as_str() == trimmed) {
             return entry.clone();
         }
-        let parsed = parse_uncached(trimmed).map(Arc::new);
+        let parsed = parse_linear_internal(trimmed, false).map(Arc::new);
         if cache.len() >= GRADIENT_CACHE_CAP {
             cache.drain(..GRADIENT_CACHE_CAP / 2);
         }
@@ -196,8 +235,8 @@ pub fn parse(layer: &str) -> Option<Angled> {
     parse_cached(layer).map(|g| (*g).clone())
 }
 
-fn parse_uncached(layer: &str) -> Option<Angled> {
-    let inner = css::func_ci(layer.trim(), "linear-gradient")?;
+fn parse_linear_internal(layer: &str, allow_plain: bool) -> Option<Angled> {
+    let (inner, repeating, webkit) = strip_linear_func(layer)?;
     let mut parts = css::split_top_iter(inner, ',');
     let first = parts.next()?;
     let mut angle_val = 180.0;
@@ -211,17 +250,38 @@ fn parse_uncached(layer: &str) -> Option<Angled> {
         let first_word = words.next()?;
         let color = css::color(first_word)?;
         oklab |= modern_color(first_word);
-        let mut last_word = None;
+        // CSS Images 4 double-position color stops: `color p1 p2` emits two
+        // stops with the same colour at `p1` and `p2`.
+        let mut positions: [Option<[f32; 2]>; 2] = [None, None];
+        let mut pos_count = 0usize;
         for w in words {
-            last_word = Some(w);
+            if let Some(pos) = stop_position(w) {
+                if pos_count < 2 {
+                    positions[pos_count] = Some(pos);
+                    pos_count += 1;
+                } else {
+                    positions[1] = Some(pos);
+                }
+            }
         }
-        let at = last_word.and_then(stop_position);
-        picked.push((at.map(|[fraction, _]| fraction), color));
-        written.push((at, color));
+        if pos_count == 0 {
+            picked.push((None, color));
+            written.push((None, color));
+        } else {
+            for at in positions.into_iter().take(pos_count) {
+                picked.push((at.map(|[fraction, _]| fraction), color));
+                written.push((at, color));
+            }
+        }
         Some(())
     };
 
-    match direction(first) {
+    let dir = if webkit {
+        webkit_direction(first)
+    } else {
+        direction(first)
+    };
+    match dir {
         Some((a, s)) => {
             angle_val = a;
             spin = s;
@@ -236,21 +296,49 @@ fn parse_uncached(layer: &str) -> Option<Angled> {
     if picked.len() < 2 {
         return None;
     }
-    let lengths = written
+    let has_lengths = written
         .iter()
-        .any(|(at, _)| at.is_some_and(|[_, points]| points != 0.0))
-        .then_some(written);
+        .any(|(at, _)| at.is_some_and(|[_, points]| points != 0.0));
+    if repeating {
+        let base_picked: Vec<(Option<f32>, Color32)> = if has_lengths {
+            // Fallback preview stops over a 100-point reference line until
+            // `for_line` resolves against the actual box gradient line.
+            written
+                .iter()
+                .map(|(at, c)| (at.map(|[f, pts]| f + pts / 100.0), *c))
+                .collect()
+        } else {
+            picked
+        };
+        let placed = place(&base_picked);
+        let stops = tile_repeating(&placed, 0.0, 1.0, oklab);
+        let mut marked = Vec::with_capacity(written.len() + 1);
+        marked.push(REPEAT_MARKER);
+        marked.extend(written);
+        return Some(Angled {
+            stops,
+            angle: angle_val,
+            spin,
+            size: [1.0, 1.0],
+            position: [0.0, 0.0],
+            lengths: Some(marked),
+            oklab,
+        });
+    }
+    let lengths = has_lengths.then_some(written);
     let stops = place(&picked);
-    // Positions that spread the stops evenly (`0%` ... `100%` or none) are
-    // the plain ramp's own.
-    let last = (stops.len() - 1) as f32;
-    let even = stops
-        .iter()
-        .enumerate()
-        .all(|(i, (at, _))| (at - i as f32 / last).abs() < 1e-3);
-    let plain_angle = [90.0, 180.0].iter().any(|a| (angle_val - a).abs() < 0.01);
-    if spin.is_none() && plain_angle && even && lengths.is_none() && !oklab {
-        return None;
+    if !allow_plain && !webkit {
+        // Positions that spread the stops evenly (`0%` ... `100%` or none) are
+        // the plain ramp's own.
+        let last = (stops.len() - 1) as f32;
+        let even = stops
+            .iter()
+            .enumerate()
+            .all(|(i, (at, _))| (at - i as f32 / last).abs() < 1e-3);
+        let plain_angle = [90.0, 180.0].iter().any(|a| (angle_val - a).abs() < 0.01);
+        if spin.is_none() && plain_angle && even && lengths.is_none() && !oklab {
+            return None;
+        }
     }
     Some(Angled {
         stops: if oklab { in_oklab(&stops) } else { stops },
@@ -263,24 +351,68 @@ fn parse_uncached(layer: &str) -> Option<Angled> {
     })
 }
 
+/// Tiles one placed cycle of a repeating linear gradient across `[lo, hi]`.
+fn tile_repeating(placed: &[(f32, Color32)], lo: f32, hi: f32, oklab: bool) -> Vec<(f32, Color32)> {
+    let base: Vec<(f32, Color32)> = if oklab {
+        in_oklab(placed)
+    } else {
+        placed.to_vec()
+    };
+    let (Some(first), Some(last)) = (base.first(), base.last()) else {
+        return base;
+    };
+    let period = last.0 - first.0;
+    if !period.is_finite() || period <= 1e-5 {
+        return vec![(lo, first.1), (hi, last.1)];
+    }
+    let k_start = ((lo - first.0) / period).floor() as i32;
+    let raw_end = ((hi - first.0) / period).ceil() as i32;
+    let k_end = raw_end.max(k_start + 1).min(k_start + MAX_REPEAT_CYCLES);
+    let mut out = Vec::with_capacity(((k_end - k_start) as usize) * base.len());
+    for k in k_start..k_end {
+        let shift = k as f32 * period;
+        for &(at, col) in &base {
+            out.push((at + shift, col));
+        }
+    }
+    out
+}
+
 /// A colour stop's position: a percentage, a length (`112px`, `1em` of
 /// TIDAL's 14-point words) or both in `calc()`, as [fraction of the
 /// gradient line, points].
 fn stop_position(word: &str) -> Option<[f32; 2]> {
+    let w = word.trim();
+    if w == "0" || w == "+0" || w == "-0" {
+        return Some([0.0, 0.0]);
+    }
     // `%` against two references gives the fraction and the points apart.
-    let at = |reference: f32| css::length(word, 14.0, reference, [0.0, 0.0]);
+    let at = |reference: f32| css::length(w, 14.0, reference, [0.0, 0.0]);
     let points = at(0.0)?;
     let fraction = (at(100.0)? - points) / 100.0;
     (points.is_finite() && fraction.is_finite()).then_some([fraction, points])
 }
 
 /// `g` with its stops at their places along a gradient line `line` points
-/// long (a stop at a length among them); `g` itself otherwise.
+/// long (a stop at a length among them, or a repeating gradient); `g` itself
+/// otherwise.
 pub fn for_line(g: &Angled, line: f32) -> std::borrow::Cow<'_, Angled> {
+    for_line_range(g, line, 0.0, 1.0)
+}
+
+fn for_line_range(g: &Angled, line: f32, lo: f32, hi: f32) -> std::borrow::Cow<'_, Angled> {
     let Some(written) = g.lengths.as_ref().filter(|_| line > 0.0) else {
         return std::borrow::Cow::Borrowed(g);
     };
-    let picked: Vec<(Option<f32>, Color32)> = written
+    let (repeating, entries) = if written.first() == Some(&REPEAT_MARKER) {
+        (true, &written[1..])
+    } else {
+        (false, written.as_slice())
+    };
+    if entries.len() < 2 {
+        return std::borrow::Cow::Borrowed(g);
+    }
+    let picked: Vec<(Option<f32>, Color32)> = entries
         .iter()
         .map(|(at, color)| {
             (
@@ -289,9 +421,16 @@ pub fn for_line(g: &Angled, line: f32) -> std::borrow::Cow<'_, Angled> {
             )
         })
         .collect();
-    let stops = place(&picked);
+    let placed = place(&picked);
+    let stops = if repeating {
+        tile_repeating(&placed, lo, hi, g.oklab)
+    } else if g.oklab {
+        in_oklab(&placed)
+    } else {
+        placed
+    };
     std::borrow::Cow::Owned(Angled {
-        stops: if g.oklab { in_oklab(&stops) } else { stops },
+        stops,
         lengths: None,
         ..g.clone()
     })
@@ -307,7 +446,7 @@ pub fn line_length(g: &Angled, size: egui::Vec2) -> f32 {
 /// Cached [`parse_any`], returning a shared `Arc<Angled>` on hit.
 pub fn parse_any_cached(value: &str) -> Option<Arc<Angled>> {
     let trimmed = value.trim();
-    css::find_ignore_ascii_case(trimmed, "linear-gradient(")?;
+    find_linear_gradient(trimmed)?;
     PARSE_ANY_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some((_, entry)) = cache.iter().find(|(k, _)| k.as_str() == trimmed) {
@@ -322,7 +461,8 @@ pub fn parse_any_cached(value: &str) -> Option<Arc<Angled>> {
     })
 }
 
-/// Any `linear-gradient(...)` in `value` as an angled gradient, the plain
+/// Any `linear-gradient(...)` (including `repeating-linear-gradient` and
+/// `-webkit-linear-gradient`) in `value` as an angled gradient, the plain
 /// ramps too (a border image's: the cotton candy family's row lines, `to
 /// right` fading in and out).
 pub fn parse_any(value: &str) -> Option<Angled> {
@@ -331,7 +471,7 @@ pub fn parse_any(value: &str) -> Option<Angled> {
 
 fn parse_any_uncached(value: &str) -> Option<Angled> {
     let trimmed = value.trim();
-    let at = css::find_ignore_ascii_case(trimmed, "linear-gradient(")?;
+    let at = find_linear_gradient(trimmed)?;
     let rest = &trimmed[at..];
     let mut depth = 0;
     let end = rest.char_indices().find_map(|(i, c)| {
@@ -347,45 +487,7 @@ fn parse_any_uncached(value: &str) -> Option<Angled> {
         }
         None
     })?;
-    let layer = &rest[..=end];
-    if let Some(g) = parse_uncached(layer) {
-        return Some(g);
-    }
-    let inner = css::func_ci(layer, "linear-gradient")?;
-    let mut parts = css::split_top_iter(inner, ',');
-    let first = parts.next()?;
-    let mut angle_val = 180.0;
-    let mut colors = Vec::new();
-    match direction(first) {
-        Some((a, _)) => angle_val = a,
-        None => {
-            if let Some(c) = css::words_iter(first.trim()).next().and_then(css::color) {
-                colors.push(c);
-            }
-        }
-    }
-    for s in parts {
-        if let Some(c) = css::words_iter(s.trim()).next().and_then(css::color) {
-            colors.push(c);
-        }
-    }
-    if colors.len() < 2 {
-        return None;
-    }
-    let last = (colors.len() - 1) as f32;
-    Some(Angled {
-        lengths: None,
-        stops: colors
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (i as f32 / last, *c))
-            .collect(),
-        angle: angle_val,
-        spin: None,
-        size: [1.0, 1.0],
-        position: [0.0, 0.0],
-        oklab: false,
-    })
+    parse_linear_internal(&rest[..=end], true)
 }
 
 /// The colour `g` has at `t` along its line (0 start, 1 end).
@@ -485,6 +587,56 @@ fn direction(head: &str) -> Option<(f32, Option<String>)> {
     angle(head).map(|a| (a, None))
 }
 
+/// Legacy `-webkit-linear-gradient` direction argument: converts polar angles
+/// (`0deg` = right, counter-clockwise) via `90deg - angle` into standard CSS
+/// compass angles, and maps legacy starting-edge keywords (`left`, `top left`)
+/// to their opposing target directions.
+fn webkit_direction(head: &str) -> Option<(f32, Option<String>)> {
+    let head = head.trim();
+    if let Some(name) =
+        css::strip_prefix_ignore_ascii_case(head, SPIN).and_then(|r| r.strip_suffix(')'))
+    {
+        return Some((0.0, Some(name.trim().to_string())));
+    }
+    if css::starts_with_ignore_ascii_case(head, "to ") {
+        return direction(head);
+    }
+    if let Some(a) = angle(head) {
+        return Some(((90.0 - a).rem_euclid(360.0), None));
+    }
+    let (mut x, mut y) = (0, 0);
+    let mut any = false;
+    for word in head.split_whitespace() {
+        any = true;
+        if word.eq_ignore_ascii_case("top") {
+            y = 1;
+        } else if word.eq_ignore_ascii_case("bottom") {
+            y = -1;
+        } else if word.eq_ignore_ascii_case("left") {
+            x = 1;
+        } else if word.eq_ignore_ascii_case("right") {
+            x = -1;
+        } else {
+            return None;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let css_angle = match (x, y) {
+        (0, -1) => 0.0,
+        (1, -1) => 45.0,
+        (1, 0) => 90.0,
+        (1, 1) => 135.0,
+        (0, 1) => 180.0,
+        (-1, 1) => 225.0,
+        (-1, 0) => 270.0,
+        (-1, -1) => 315.0,
+        _ => return None,
+    };
+    Some((css_angle, None))
+}
+
 /// A CSS angle (`120deg`, `.5turn`, `1.5rad`, `100grad`) in degrees.
 pub fn angle(value: &str) -> Option<f32> {
     let v = value.trim();
@@ -556,13 +708,18 @@ pub fn mesh(
     if line < 1e-3 {
         return None;
     }
-    let g = &*for_line(g, line);
     let along = |p: Pos2| (p - image.center()).dot(dir) / line + 0.5;
+    let rounded = corners.filter(|c| *c != CornerRadius::ZERO);
+    let half_aa = if rounded.is_some() {
+        0.5_f32.min(rect.width() * 0.25).min(rect.height() * 0.25)
+    } else {
+        0.0
+    };
     let quad;
     let poly_outline;
-    let outline: &[Pos2] = match corners {
+    let outline: &[Pos2] = match rounded {
         Some(c) => {
-            poly_outline = super::plugin_dom::rounded_outline(rect, c);
+            poly_outline = super::plugin_dom::rounded_outline_inset(rect, c, half_aa);
             &poly_outline
         }
         None => {
@@ -577,6 +734,7 @@ pub fn mesh(
     };
     let ts = outline.iter().map(|p| along(*p));
     let (lo, hi) = ts.fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
+    let g = &*for_line_range(g, line, lo, hi);
     // The colour at `t` inside the band whose middle is `mid`: the band
     // lies between two stops, and its edges take that stretch's colours, so
     // two stops at one place (a hard stop: HorizontalVolumeSlider's fill
@@ -625,6 +783,55 @@ pub fn mesh(
         }
     }
     emit_band(prev, hi);
+    if half_aa > 0.0 && outline.len() >= 3 {
+        let offsets = super::plugin_dom::outward_feather_offsets(outline, half_aa * 2.0);
+        let mut splits: Vec<f32> = Vec::with_capacity(8);
+        let n = outline.len();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (p0, p1) = (outline[i], outline[j]);
+            let (o0, o1) = (offsets[i], offsets[j]);
+            let (t0, t1) = (along(p0), along(p1));
+            let dt = t1 - t0;
+            splits.clear();
+            splits.push(0.0);
+            if dt.abs() > 1e-6 {
+                let (tmin, tmax) = (t0.min(t1), t0.max(t1));
+                for &(at, _) in &g.stops {
+                    if at > tmin && at < tmax {
+                        let u = (at - t0) / dt;
+                        if u > 1e-5 && u < 1.0 - 1e-5 {
+                            splits.push(u);
+                        }
+                    }
+                }
+            }
+            splits.push(1.0);
+            splits.sort_by(f32::total_cmp);
+            for pair in splits.windows(2) {
+                let (ua, ub) = (pair[0], pair[1]);
+                if ub - ua < 1e-6 {
+                    continue;
+                }
+                let pa = p0.lerp(p1, ua);
+                let pb = p0.lerp(p1, ub);
+                let oa = o0 + (o1 - o0) * ua;
+                let ob = o0 + (o1 - o0) * ub;
+                let ta = t0 + dt * ua;
+                let tb = t0 + dt * ub;
+                let mid = 0.5 * (ta + tb);
+                let ca = colour(ta, mid);
+                let cb = colour(tb, mid);
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(pa, ca);
+                mesh.colored_vertex(pb, cb);
+                mesh.colored_vertex(pb + ob, Color32::TRANSPARENT);
+                mesh.colored_vertex(pa + oa, Color32::TRANSPARENT);
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+            }
+        }
+    }
     Some(mesh)
 }
 
@@ -881,6 +1088,74 @@ mod tests {
         assert_eq!(
             keep_spin_cow(css, &with_prop),
             "conic-gradient(from __spin(--spin), #33ffee 0%, #ff4499 50%, #33ffee 100%)"
+        );
+    }
+
+    #[test]
+    fn double_position_stops_webkit_angles_and_repeating_linear_gradients_work() {
+        // CSS Images 4 double-position color stops.
+        let dbl = parse("linear-gradient(to right, #ff0000 0% 25%, #0000ff 25% 100%)").unwrap();
+        assert_eq!(dbl.stops.len(), 4);
+        assert_eq!(dbl.stops[0], (0.0, RED));
+        assert_eq!(dbl.stops[1], (0.25, RED));
+        assert_eq!(dbl.stops[2], (0.25, BLUE));
+        assert_eq!(dbl.stops[3], (1.0, BLUE));
+
+        // Legacy -webkit-linear-gradient angle conversion: 90deg - angle.
+        let wk0 = parse("-webkit-linear-gradient(0deg, #ff0000 0%, #0000ff 50%)").unwrap();
+        assert!((wk0.angle - 90.0).abs() < 1e-3, "{}", wk0.angle);
+        let wk90 = parse("-webkit-linear-gradient(90deg, #ff0000, #0000ff)").unwrap();
+        assert!((wk90.angle - 0.0).abs() < 1e-3, "{}", wk90.angle);
+        let wk180 = parse("-webkit-linear-gradient(180deg, #ff0000, #0000ff)").unwrap();
+        assert!((wk180.angle - 270.0).abs() < 1e-3, "{}", wk180.angle);
+        let wk_left = parse_any("-webkit-linear-gradient(left, #ff0000, #0000ff)").unwrap();
+        assert!((wk_left.angle - 90.0).abs() < 1e-3, "{}", wk_left.angle);
+        let wk_top_left = parse("-webkit-linear-gradient(top left, #ff0000, #0000ff)").unwrap();
+        assert!(
+            (wk_top_left.angle - 135.0).abs() < 1e-3,
+            "{}",
+            wk_top_left.angle
+        );
+
+        // Repeating linear gradient with double-position length stops tiles across the box.
+        let rep = parse("repeating-linear-gradient(to right, #ff0000 0px 10px, #0000ff 10px 20px)")
+            .expect("repeating linear gradient");
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 10.0));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint(ui.painter(), rect, None, &rep, rep.angle, rep.position);
+        });
+        out.textures_delta.clear();
+        let at = |x: f32| {
+            crate::ui::plugin_dom::test_colour_at(&out.shapes, pos2(x, 5.0), Color32::BLACK)
+        };
+        assert_eq!(at(5.0), RED);
+        assert_eq!(at(15.0), BLUE);
+        assert_eq!(at(25.0), RED);
+        assert_eq!(at(35.0), BLUE);
+        assert_eq!(at(85.0), RED);
+        assert_eq!(at(95.0), BLUE);
+    }
+
+    #[test]
+    fn rounded_angled_gradient_emits_smooth_aa_outer_fringe() {
+        let g = parse("linear-gradient(135deg, #ff0000, #0000ff)").unwrap();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 60.0));
+        let m = mesh(rect, Some(CornerRadius::same(24)), &g, g.angle, g.position)
+            .expect("rounded gradient mesh");
+        let transparent_verts = m
+            .vertices
+            .iter()
+            .filter(|v| v.color == Color32::TRANSPARENT)
+            .count();
+        let opaque_verts = m.vertices.iter().filter(|v| v.color.a() == 255).count();
+        assert!(
+            transparent_verts >= 48,
+            "expected AA fringe vertices, got {transparent_verts}"
+        );
+        assert!(
+            opaque_verts >= 48,
+            "expected smooth rounded interior, got {opaque_verts}"
         );
     }
 }

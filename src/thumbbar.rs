@@ -20,11 +20,27 @@
 //! Windows' own surface, so a Tidalfast set to Light on a dark desktop
 //! still needs light icons there.
 
+use std::borrow::Cow;
+use std::sync::Mutex;
+
+use crate::i18n::{Locale, gettext};
+
 #[cfg(windows)]
 mod win;
 
 #[cfg(windows)]
 pub use win::ThumbBar;
+
+static LOCALE: Mutex<Locale> = Mutex::new(Locale::English);
+
+/// Updates the locale used for Windows taskbar thumbnail tooltips.
+pub fn set_locale(locale: Locale) {
+    *LOCALE.lock().unwrap_or_else(|e| e.into_inner()) = locale;
+}
+
+fn active_locale() -> Locale {
+    *LOCALE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The button identifiers, as Windows reports them back in `WM_COMMAND`.
 pub const ID_PREVIOUS: u32 = 2;
@@ -77,25 +93,30 @@ pub struct ThumbState {
 }
 
 /// One button, as the toolbar should show it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Button {
     pub id: u32,
     pub icon: Icon,
-    pub tip: &'static str,
+    pub tip: Cow<'static, str>,
     pub enabled: bool,
 }
 
-/// The three transport buttons for a state.
+/// The three transport buttons for a state, localized for the active language.
 ///
 /// Always three, always in this order, always these identifiers. Windows took
 /// them at the window's first frame and will not take a different set.
 pub fn buttons(state: &ThumbState) -> [Button; COUNT] {
+    buttons_for(state, active_locale())
+}
+
+/// The three transport buttons for `state` localized for `locale`.
+pub fn buttons_for(state: &ThumbState, locale: Locale) -> [Button; COUNT] {
     let transport = state.has_track && state.can_control;
     [
         Button {
             id: ID_PREVIOUS,
             icon: Icon::Previous,
-            tip: "Previous",
+            tip: gettext(locale, "Previous"),
             enabled: transport,
         },
         Button {
@@ -105,13 +126,13 @@ pub fn buttons(state: &ThumbState) -> [Button; COUNT] {
             } else {
                 Icon::Play
             },
-            tip: if state.playing { "Pause" } else { "Play" },
+            tip: gettext(locale, if state.playing { "Pause" } else { "Play" }),
             enabled: transport,
         },
         Button {
             id: ID_NEXT,
             icon: Icon::Next,
-            tip: "Next",
+            tip: gettext(locale, "Next"),
             enabled: transport,
         },
     ]
@@ -213,10 +234,10 @@ mod tests {
             playing: true,
             ..paused
         };
-        assert_eq!(buttons(&paused)[1].icon, Icon::Play);
-        assert_eq!(buttons(&paused)[1].tip, "Play");
-        assert_eq!(buttons(&playing)[1].icon, Icon::Pause);
-        assert_eq!(buttons(&playing)[1].tip, "Pause");
+        assert_eq!(buttons_for(&paused, Locale::English)[1].icon, Icon::Play);
+        assert_eq!(buttons_for(&paused, Locale::English)[1].tip, "Play");
+        assert_eq!(buttons_for(&playing, Locale::English)[1].icon, Icon::Pause);
+        assert_eq!(buttons_for(&playing, Locale::English)[1].tip, "Pause");
     }
 
     #[test]
@@ -326,5 +347,23 @@ mod tests {
                 .unwrap_or(0)
         };
         assert!(brightest(&dark) > brightest(&light));
+    }
+
+    #[test]
+    fn thumbbar_buttons_localize_tooltips_through_gettext() {
+        let state = ThumbState {
+            has_track: true,
+            playing: false,
+            can_control: true,
+            dark: true,
+        };
+        let english = buttons_for(&state, Locale::English);
+        assert_eq!(english[0].tip, "Previous");
+        assert_eq!(english[1].tip, "Play");
+        assert_eq!(english[2].tip, "Next");
+        let german = buttons_for(&state, Locale::German);
+        assert_eq!(german[0].tip, gettext(Locale::German, "Previous"));
+        assert_eq!(german[1].tip, gettext(Locale::German, "Play"));
+        assert_eq!(german[2].tip, gettext(Locale::German, "Next"));
     }
 }

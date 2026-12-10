@@ -503,21 +503,73 @@ fn amount(arg: &str) -> Option<f32> {
     n.is_finite().then_some(n)
 }
 
+/// Normalizes empty CSS filter function calls to their CSS Filter Effects
+/// Level 1 default arguments (`brightness()` -> `brightness(1)`,
+/// `blur()` -> `blur(0px)`, `hue-rotate()` -> `hue-rotate(0deg)`, etc.).
+pub fn normalize_empty_functions(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(open) = rest.find('(') {
+        let Some(close) = matching_paren(&rest[open..]) else {
+            out.push_str(rest);
+            return out;
+        };
+        let prefix = &rest[..open];
+        let arg = &rest[open + 1..open + close];
+        let tail = &rest[open + close + 1..];
+        let name_start = prefix
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .map_or(0, |i| i + 1);
+        let name = &prefix[name_start..];
+        if arg.trim().is_empty() {
+            let default_arg = match name.to_ascii_lowercase().as_str() {
+                "brightness" | "contrast" | "saturate" | "opacity" | "sepia" | "grayscale"
+                | "invert" => Some("1"),
+                "blur" => Some("0px"),
+                "hue-rotate" => Some("0deg"),
+                _ => None,
+            };
+            if let Some(def) = default_arg {
+                out.push_str(&prefix[..name_start]);
+                out.push_str(&name.to_ascii_lowercase());
+                out.push('(');
+                out.push_str(def);
+                out.push(')');
+                rest = tail;
+                continue;
+            }
+        }
+        out.push_str(&rest[..open + close + 1]);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A blur radius in points: `4px`, `.2em` and `1rem` (TIDAL's text and
 /// its root font are both 14 points, measured in TIDAL 2.46.0), or a bare
-/// `0`.
+/// `0`. Per CSS Filter Effects Level 1, an empty argument defaults to `0px`.
 fn blur_length(arg: &str) -> Option<f32> {
-    let number = |suffix: &str| arg.strip_suffix(suffix)?.trim().parse::<f32>().ok();
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Some(0.0);
+    }
+    let number = |suffix: &str| trimmed.strip_suffix(suffix)?.trim().parse::<f32>().ok();
     let r = number("px")
         .or_else(|| number("rem").map(|v| v * 14.0))
         .or_else(|| number("em").map(|v| v * 14.0))
-        .or_else(|| arg.parse::<f32>().ok().filter(|v| *v == 0.0))?;
+        .or_else(|| trimmed.parse::<f32>().ok().filter(|v| *v == 0.0))?;
     (r.is_finite() && r >= 0.0).then_some(r)
 }
 
 /// An angle in radians (`256deg`, `.5turn`, `1rad`, `100grad`; a bare `0`).
+/// Per CSS Filter Effects Level 1, an empty argument defaults to `0deg`.
 fn angle(arg: &str) -> Option<f32> {
-    let number = |suffix: &str| arg.strip_suffix(suffix)?.trim().parse::<f32>().ok();
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Some(0.0);
+    }
+    let number = |suffix: &str| trimmed.strip_suffix(suffix)?.trim().parse::<f32>().ok();
     let r = if let Some(v) = number("deg") {
         v.to_radians()
     } else if let Some(v) = number("grad") {
@@ -527,7 +579,7 @@ fn angle(arg: &str) -> Option<f32> {
     } else if let Some(v) = number("turn") {
         v * std::f32::consts::TAU
     } else {
-        arg.parse::<f32>().ok().filter(|v| *v == 0.0)?
+        trimmed.parse::<f32>().ok().filter(|v| *v == 0.0)?
     };
     r.is_finite().then_some(r)
 }
@@ -705,6 +757,51 @@ mod tests {
         assert_eq!(
             unit_chain.apply_color([100, 150, 200]),
             run("brightness(0.8) grayscale(0.5) invert(1)", [100, 150, 200])
+        );
+    }
+
+    #[test]
+    fn empty_filter_functions_normalize_and_parse_to_spec_defaults() {
+        assert_eq!(
+            normalize_empty_functions(
+                "brightness() contrast( ) saturate() opacity() sepia() grayscale() invert() blur() hue-rotate()"
+            ),
+            "brightness(1) contrast(1) saturate(1) opacity(1) sepia(1) grayscale(1) invert(1) blur(0px) hue-rotate(0deg)"
+        );
+        // Existing non-empty args and drop-shadow are left intact.
+        assert_eq!(
+            normalize_empty_functions("blur(4px) BRIGHTNESS() drop-shadow(0 0 2px rgb(0, 0, 0))"),
+            "blur(4px) brightness(1) drop-shadow(0 0 2px rgb(0, 0, 0))"
+        );
+        // Identity empty functions parse to None.
+        for css in [
+            "brightness()",
+            "contrast()",
+            "saturate()",
+            "opacity()",
+            "blur()",
+            "hue-rotate()",
+            "blur( ) hue-rotate( )",
+        ] {
+            assert_eq!(ColorFilter::parse(css), None, "{css}");
+        }
+        // Non-identity empty functions default to 1.0.
+        assert_eq!(
+            ColorFilter::parse("sepia()"),
+            ColorFilter::parse("sepia(1)")
+        );
+        assert_eq!(
+            ColorFilter::parse("grayscale()"),
+            ColorFilter::parse("grayscale(1)")
+        );
+        assert_eq!(
+            ColorFilter::parse("invert()"),
+            ColorFilter::parse("invert(1)")
+        );
+        // Empty blur() and hue-rotate() parse cleanly in a chain without breaking later steps.
+        assert_eq!(
+            ColorFilter::parse("blur() hue-rotate() contrast(0.5)"),
+            ColorFilter::parse("contrast(0.5)")
         );
     }
 }

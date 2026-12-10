@@ -96,6 +96,10 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui, seed: &str) {
     match state {
         Ok(Some(_)) => {}
         Ok(None) => {
+            if !app.network_reachable {
+                super::downloads::offline_blank(app, ui);
+                return;
+            }
             ui.add_enabled_ui(false, |ui| {
                 actions_row(
                     app,
@@ -140,10 +144,18 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui, seed: &str) {
         .map(|(item, _, _)| item.uri().to_string())
         .collect::<Vec<_>>()
         .into();
+    let sort = app.table_sorts.get(&key).copied();
+    let table_view =
+        super::collection::prepare_table_view(ui, app, &key, &items, "", sort, generation);
+    let view_uris = table_view
+        .view_uris
+        .as_ref()
+        .map(Arc::clone)
+        .unwrap_or_else(|| Arc::clone(&uris));
     actions_row(
         app,
         ui,
-        radio_actions(seed, &station, &name, Some(Arc::clone(&uris)), !refreshing),
+        radio_actions(seed, &station, &name, Some(view_uris), !refreshing),
         None,
     );
     // TIDAL's mix table starts 64 under the controls, 16 lower than an
@@ -186,6 +198,7 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
     let Some(page) = app.mix_pages.get(id) else {
         return;
     };
+    let palette = app.palette;
     let locale = app.locale;
     let uri = format!("tidal:mix:{id}");
     let (name, subtitle, images, title_color) = match page.mix.get() {
@@ -193,7 +206,7 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
             mix.name.clone(),
             mix.subtitle.clone(),
             mix.images.clone(),
-            mix_title_color(mix.title_color.as_deref()),
+            mix_title_color_for(mix.title_color.as_deref(), &palette),
         ),
         None => (gettext(locale, "Mix").into_owned(), None, Vec::new(), None),
     };
@@ -205,6 +218,10 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
         Loadable::Failed(error) => Some(error.clone()),
         _ => None,
     });
+    if songs.is_empty() && !app.network_reachable {
+        super::downloads::offline_blank(app, ui);
+        return;
+    }
     // TIDAL's mix header has no track count or length, only the title in
     // the mix's colour and its artists.
     hero(
@@ -244,25 +261,40 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
         .map(|(item, _, _)| item.uri().to_string())
         .collect::<Vec<_>>()
         .into();
-    actions_row(
-        app,
-        ui,
-        Actions {
-            play_uri: Some(uri.clone()),
-            view: (!uris.is_empty()).then(|| Arc::clone(&uris)),
-            saved: Some((uri.clone(), saved)),
-            saved_icons: (Icon::Heart, Icon::HeartFilled),
-            saved_tooltips: (
-                gettext(locale, "Add to My Collection"),
-                gettext(locale, "Remove from My Collection"),
-            ),
-            owned_playlist: None,
-            reload: Some((key.clone(), loading)),
-            name: &name,
-            save_radio: None,
-        },
-        None,
-    );
+    let sort = app.table_sorts.get(&key).copied();
+    let table_view =
+        super::collection::prepare_table_view(ui, app, &key, &items, "", sort, revision);
+    let offline_view = (!app.network_reachable)
+        .then(|| super::collection::offline_kept_uris(app, Some(&uri), &items, &table_view.visible))
+        .flatten();
+    let mix_view = if !app.network_reachable {
+        offline_view.clone()
+    } else {
+        table_view
+            .view_uris
+            .as_ref()
+            .map(Arc::clone)
+            .or_else(|| (!uris.is_empty()).then(|| Arc::clone(&uris)))
+    };
+    let actions = Actions {
+        play_uri: Some(uri.clone()),
+        view: mix_view,
+        saved: Some((uri.clone(), saved)),
+        saved_icons: (Icon::Heart, Icon::HeartFilled),
+        saved_tooltips: (
+            gettext(locale, "Add to My Collection"),
+            gettext(locale, "Remove from My Collection"),
+        ),
+        owned_playlist: None,
+        reload: Some((key.clone(), loading)),
+        name: &name,
+        save_radio: None,
+    };
+    if !app.network_reachable && offline_view.is_none() {
+        super::collection::disabled_actions_row(app, ui, actions, None);
+    } else {
+        actions_row(app, ui, actions, None);
+    }
     let can_load_more = app
         .mix_pages
         .get(id)
@@ -306,6 +338,14 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
 /// anchor carries.
 pub(crate) fn mix_title_color(own: Option<&str>) -> Option<egui::Color32> {
     own.and_then(hex_color)
+}
+
+/// Mix title colour adjusted for WCAG AA contrast on Light surfaces.
+pub(crate) fn mix_title_color_for(
+    own: Option<&str>,
+    palette: &crate::theme::Palette,
+) -> Option<egui::Color32> {
+    mix_title_color(own).map(|color| super::collection::contrast_title_color(color, palette))
 }
 
 fn hex_color(text: &str) -> Option<egui::Color32> {
@@ -497,5 +537,18 @@ mod tests {
 
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn light_mode_mix_title_color_meets_wcag_aa_contrast() {
+        let light = crate::theme::Palette::light();
+        let adjusted = super::mix_title_color_for(Some("#f4e87c"), &light)
+            .expect("valid hex should yield an adjusted color");
+        // Yellow #f4e87c on white #ffffff has poor contrast (~1.25:1); after
+        // contrast adjustment it must be substantially darkened for Light mode.
+        assert!(
+            adjusted.r() < 150 && adjusted.g() < 150,
+            "expected darkened Light-mode mix title color, got {adjusted:?}"
+        );
     }
 }

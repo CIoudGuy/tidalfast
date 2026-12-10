@@ -376,9 +376,13 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                 theme::semibold(14.0),
                 palette.text,
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                clear_button(app, ui);
-            });
+            // Compact floating queue already shows Clear in "Playing from" when
+            // a current track is rendered, so avoid showing a second Clear button.
+            if !(compact && current.is_some()) {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    clear_button(app, ui);
+                });
+            }
         });
         ui.add_space(4.0);
         if reorderable && egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx()) {

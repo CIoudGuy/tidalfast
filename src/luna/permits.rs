@@ -257,6 +257,52 @@ impl Permits {
             .remove(&(plugin.to_string(), access.clone()));
     }
 
+    /// Permissions denied for `plugin` during this session, sorted.
+    #[cfg(test)]
+    pub fn denied_for(&self, plugin: &str) -> Vec<Access> {
+        let mut out: Vec<Access> = self
+            .lock()
+            .states
+            .iter()
+            .filter(|((p, _), s)| p == plugin && **s == State::Denied)
+            .map(|((_, access), _)| access.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Every plugin's session-denied permissions, sorted.
+    pub fn all_denied(&self) -> std::collections::BTreeMap<String, Vec<Access>> {
+        let mut out: std::collections::BTreeMap<String, Vec<Access>> =
+            std::collections::BTreeMap::new();
+        for ((plugin, access), state) in &self.lock().states {
+            if *state == State::Denied {
+                out.entry(plugin.clone()).or_default().push(access.clone());
+            }
+        }
+        for list in out.values_mut() {
+            list.sort();
+        }
+        out
+    }
+
+    /// Clears session-denied permissions for `plugin` so it can ask again,
+    /// leaving `Always` and `Allow once` grants intact.
+    pub fn clear_denied(&self, plugin: &str) -> Vec<Access> {
+        let mut i = self.lock();
+        let mut cleared = Vec::new();
+        i.states.retain(|(p, access), state| {
+            if p == plugin && *state == State::Denied {
+                cleared.push(access.clone());
+                false
+            } else {
+                true
+            }
+        });
+        cleared.sort();
+        cleared
+    }
+
     /// The plugin was uninstalled: everything about it goes.
     pub fn forget(&self, plugin: &str) {
         self.close_plugin(plugin);
@@ -502,5 +548,31 @@ mod tests {
             "got [TIDAL sign-in hidden] ok"
         );
         assert_eq!(redact("nothing here"), "nothing here");
+    }
+
+    #[test]
+    fn session_denied_permissions_are_listed_and_cleared_without_dropping_grants() {
+        let p = Permits::default();
+        p.ask("a", Access::OpenApi, None, 1.0);
+        p.answer(p.requests()[0].id, ProgramChoice::Deny);
+        p.ask("a", Access::SaveAudio, None, 2.0);
+        p.answer(p.requests()[0].id, ProgramChoice::Always);
+        p.ask("a", Access::Credentials, None, 3.0);
+        p.answer(p.requests()[0].id, ProgramChoice::Once);
+        p.ask("b", Access::LocalPlayback, None, 4.0);
+        p.answer(p.requests()[0].id, ProgramChoice::Deny);
+
+        assert_eq!(p.denied_for("a"), vec![Access::OpenApi]);
+        let all = p.all_denied();
+        assert_eq!(all.get("a"), Some(&vec![Access::OpenApi]));
+        assert_eq!(all.get("b"), Some(&vec![Access::LocalPlayback]));
+
+        let cleared = p.clear_denied("a");
+        assert_eq!(cleared, vec![Access::OpenApi]);
+        assert!(p.denied_for("a").is_empty());
+        assert_eq!(p.standing("a", &Access::OpenApi), Standing::Ask);
+        assert!(p.allowed("a", &Access::SaveAudio));
+        assert!(p.allowed("a", &Access::Credentials));
+        assert_eq!(p.standing("b", &Access::LocalPlayback), Standing::Denied);
     }
 }

@@ -29,7 +29,6 @@ const HIDDEN_AFTER: Duration = Duration::from_millis(400);
 /// A decoder this far behind the sound starts again where the sound is.
 const BEHIND_MS: u32 = 1_500;
 
-#[derive(Default)]
 struct Shared {
     /// The sound's position, which the picture follows.
     clock: AtomicU32,
@@ -37,9 +36,25 @@ struct Shared {
     painted: AtomicU64,
     /// The width painted in pixels, which frames are scaled to.
     target: AtomicU32,
+    /// Whether playback is currently advancing.
+    playing: AtomicBool,
     stop: AtomicBool,
     frames: Mutex<VecDeque<(u32, Frame)>>,
     room: Condvar,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            clock: AtomicU32::new(0),
+            painted: AtomicU64::new(0),
+            target: AtomicU32::new(0),
+            playing: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            frames: Mutex::default(),
+            room: Condvar::new(),
+        }
+    }
 }
 
 fn epoch() -> Instant {
@@ -100,6 +115,18 @@ pub fn due(times: impl IntoIterator<Item = u32>, clock_ms: u32) -> usize {
         .count()
 }
 
+/// Updates whether the active music video is currently playing so idle
+/// repainting stops while paused without changing [`paint`]'s signature.
+pub fn set_playing(playing: bool) {
+    crate::tidal_engine::video::app_hub().set_playing(playing);
+    if let Ok(slot) = player().lock()
+        && let Some(active) = slot.as_ref()
+    {
+        active.shared.playing.store(playing, Ordering::Relaxed);
+        active.shared.room.notify_all();
+    }
+}
+
 /// Paints the picture of the video `uri` at the sound's `clock_ms` into
 /// `rect`, fitted and centred. False while there is no frame yet (the
 /// caller shows the thumbnail). `ppp` is the screen's pixels per point.
@@ -151,14 +178,19 @@ fn paint_from(
         return false;
     };
     let shared = &player.shared;
+    let unseen = crate::theme::unseen(ui.ctx());
+    let playing = hub.is_playing();
+    shared.playing.store(playing, Ordering::Relaxed);
     shared.clock.store(clock_ms, Ordering::Relaxed);
-    shared.painted.store(now_ms(), Ordering::Relaxed);
+    if !unseen {
+        shared.painted.store(now_ms(), Ordering::Relaxed);
+    }
     let pixels = (rect.width() * ui.ctx().pixels_per_point()).round() as u32;
     shared.target.store(pixels.max(16), Ordering::Relaxed);
-    // A seek back: what is showing is in the future now.
+    // A seek away from what is showing: let the new frame stand in.
     if player
         .shown_ms
-        .is_some_and(|shown| shown > clock_ms + BEHIND_MS)
+        .is_some_and(|shown| shown.abs_diff(clock_ms) > BEHIND_MS)
     {
         player.shown_ms = None;
     }
@@ -193,12 +225,19 @@ fn paint_from(
         }
         frames.front().map(|(time, _)| *time)
     };
-    if let Some(time) = next_due {
-        ui.ctx().request_repaint_after(Duration::from_millis(
-            u64::from(time.saturating_sub(clock_ms)).clamp(1, 100),
-        ));
-    } else {
-        ui.ctx().request_repaint_after(Duration::from_millis(30));
+    if !unseen {
+        if playing {
+            if let Some(time) = next_due {
+                ui.ctx().request_repaint_after(Duration::from_millis(
+                    u64::from(time.saturating_sub(clock_ms)).clamp(1, 100),
+                ));
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
+            }
+        } else if player.texture.is_none() || player.shown_ms.is_none() {
+            // Waiting for the first frame or a post-seek frame while paused.
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
     }
     let Some(texture) = &player.texture else {
         return false;
@@ -248,6 +287,8 @@ struct Open {
     decoder: Option<crate::video_cover::Decoder>,
     path: PathBuf,
     next: u64,
+    /// Latest skipped late frame while catching up to `clock`.
+    late: Option<(u32, Frame)>,
 }
 
 impl Drop for Open {
@@ -282,12 +323,57 @@ fn open(
             decoder: Some(decoder),
             path,
             next: 0,
+            late: None,
         }),
         Err(error) => {
             let _ = std::fs::remove_file(&path);
             Err(error)
         }
     }
+}
+
+fn is_stale(clock: u32, first_frame_ms: u32, end_ms: u32) -> bool {
+    clock > end_ms.saturating_add(BEHIND_MS) || clock.saturating_add(BEHIND_MS) < first_frame_ms
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_frame(
+    ctx: &egui::Context,
+    hub: &VideoHub,
+    uri: &str,
+    key: Option<(u64, u64)>,
+    segment: &VideoSegment,
+    shared: &Shared,
+    at: u32,
+    frame: Frame,
+) -> bool {
+    let valid = || {
+        !shared.stop.load(Ordering::SeqCst)
+            && !shared.hidden()
+            && hub.info(uri).map(|info| info.key) == key
+            && !is_stale(
+                shared.clock.load(Ordering::Relaxed),
+                segment.first_frame_ms,
+                segment.end_ms,
+            )
+    };
+    let mut frames = shared.frames();
+    while frames.len() >= AHEAD && valid() {
+        frames = shared
+            .room
+            .wait_timeout(frames, Duration::from_millis(50))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+    // Re-check after waiting so a seek, track switch, stop, or hide never
+    // pushes a stale pre-seek frame into the fresh queue.
+    if !valid() {
+        return false;
+    }
+    frames.push_back((at, frame));
+    drop(frames);
+    ctx.request_repaint();
+    true
 }
 
 fn run(
@@ -318,10 +404,9 @@ fn run(
             shared.frames().clear();
         }
         let clock = shared.clock.load(Ordering::Relaxed);
-        let stale = current.as_ref().is_some_and(|open| {
-            clock > open.segment.end_ms + BEHIND_MS
-                || clock + BEHIND_MS < open.segment.first_frame_ms
-        });
+        let stale = current
+            .as_ref()
+            .is_some_and(|open| is_stale(clock, open.segment.first_frame_ms, open.segment.end_ms));
         if stale {
             current = None;
             shared.frames().clear();
@@ -365,25 +450,16 @@ fn run(
                     segment.first_frame_ms + (open_now.next as f64 * 1000.0 / segment.fps) as u32;
                 open_now.next += 1;
                 let frame_ms = (1000.0 / segment.fps) as u32;
-                if at + frame_ms < clock && !shared.frames().is_empty() {
-                    // Late: the sound is past it.
+                let clock = shared.clock.load(Ordering::Relaxed);
+                if at + frame_ms < clock {
+                    // Late pre-seek or catch-up frame: skip even when the queue
+                    // is empty, retaining only the latest frame in case this
+                    // segment ends before catching up.
+                    open_now.late = Some((at, frame));
                     continue;
                 }
-                let mut frames = shared.frames();
-                while frames.len() >= AHEAD
-                    && !shared.stop.load(Ordering::SeqCst)
-                    && !shared.hidden()
-                    && hub.info(uri).map(|info| info.key) == key
-                {
-                    frames = shared
-                        .room
-                        .wait_timeout(frames, Duration::from_millis(50))
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
-                }
-                frames.push_back((at, frame));
-                drop(frames);
-                ctx.request_repaint();
+                open_now.late = None;
+                push_frame(ctx, hub, uri, key, segment, shared, at, frame);
             }
             Ok(None) => {
                 let index = open_now.segment.index;
@@ -395,7 +471,13 @@ fn run(
                             Err(error) => log::warn!("music video {uri}: {error}"),
                         }
                     }
-                    None => idle(),
+                    None => {
+                        if let Some((at, frame)) = open_now.late.take() {
+                            let segment = &open_now.segment;
+                            push_frame(ctx, hub, uri, key, segment, shared, at, frame);
+                        }
+                        idle();
+                    }
                 }
             }
             Err(error) => {
@@ -473,10 +555,15 @@ mod tests {
             grey(&frames[10])
         );
     }
+    static PLAYER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// The player takes the segment the sound is in from the hub, decodes
     /// it, and shows the frame due at the sound's position.
     #[test]
     fn the_picture_follows_the_sound_from_the_hub() {
+        let _guard = PLAYER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         use crate::tidal_engine::video::{VideoHub, VideoSegment};
         let hub = Arc::new(VideoHub::default());
         let handle = hub.open("tidal:video:42");
@@ -517,5 +604,160 @@ mod tests {
         assert!(shown, "no frame shown");
         // The frame due at 500 ms: 480 ms, the 13th at 25 fps.
         assert_eq!(shown_ms, Some(480));
+    }
+
+    #[test]
+    fn push_frame_rejects_stale_or_invalidated_frames_after_wait() {
+        let ctx = egui::Context::default();
+        let hub = Arc::new(VideoHub::default());
+        let handle = hub.open("tidal:video:99");
+        let segment = VideoSegment {
+            index: 0,
+            first_frame_ms: 0,
+            end_ms: 4_000,
+            fps: 25.0,
+            bytes: Arc::new(Vec::new()),
+        };
+        let key = hub.info("tidal:video:99").map(|info| info.key);
+        let shared = Arc::new(Shared::default());
+        shared.painted.store(now_ms(), Ordering::Relaxed);
+        shared.clock.store(1_000, Ordering::Relaxed);
+
+        let dummy = || Frame::filled([2, 2], Color32::WHITE);
+
+        // Fill queue to AHEAD, then wait on a helper thread while a seek
+        // restarts the hub key and wakes the waiter.
+        {
+            let mut frames = shared.frames();
+            for i in 0..AHEAD {
+                frames.push_back((1_000 + i as u32 * 40, dummy()));
+            }
+        }
+        let ctx_w = ctx.clone();
+        let hub_w = Arc::clone(&hub);
+        let shared_w = Arc::clone(&shared);
+        let seg_w = VideoSegment {
+            index: 0,
+            first_frame_ms: 0,
+            end_ms: 4_000,
+            fps: 25.0,
+            bytes: Arc::new(Vec::new()),
+        };
+        let waiter = std::thread::spawn(move || {
+            push_frame(
+                &ctx_w,
+                &hub_w,
+                "tidal:video:99",
+                key,
+                &seg_w,
+                &shared_w,
+                1_120,
+                Frame::filled([2, 2], Color32::RED),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        handle.restart();
+        shared.frames().clear();
+        shared.room.notify_all();
+        assert!(
+            !waiter.join().unwrap(),
+            "stale pre-seek frame must not be pushed after key changed"
+        );
+        assert!(shared.frames().is_empty());
+
+        // Stopped and stale-clock checks also reject pushing.
+        let new_key = hub.info("tidal:video:99").map(|info| info.key);
+        shared.clock.store(20_000, Ordering::Relaxed);
+        assert!(!push_frame(
+            &ctx,
+            &hub,
+            "tidal:video:99",
+            new_key,
+            &segment,
+            &shared,
+            100,
+            dummy()
+        ));
+        shared.clock.store(1_000, Ordering::Relaxed);
+        shared.stop.store(true, Ordering::SeqCst);
+        assert!(!push_frame(
+            &ctx,
+            &hub,
+            "tidal:video:99",
+            new_key,
+            &segment,
+            &shared,
+            1_000,
+            dummy()
+        ));
+        assert!(shared.frames().is_empty());
+    }
+
+    #[test]
+    fn paused_or_occluded_paint_does_not_schedule_idle_repaints() {
+        let _guard = PLAYER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let hub = Arc::new(VideoHub::default());
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(64.0, 64.0));
+        let shared = Arc::new(Shared::default());
+        shared.stop.store(true, Ordering::SeqCst);
+        let texture = ctx.load_texture(
+            "music-video",
+            Frame::filled([2, 2], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        *player().lock().unwrap() = Some(Player {
+            uri: "tidal:video:idle".into(),
+            shared,
+            texture: Some(texture),
+            shown_ms: Some(1_000),
+        });
+
+        // Paused with a frame already shown: no short idle repaints after
+        // egui settles its initial layout pass.
+        hub.set_playing(false);
+        let mut paused_delay = Duration::ZERO;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(paint_from(ui, &hub, None, "tidal:video:idle", rect, 1_000));
+            });
+            output.textures_delta.clear();
+            paused_delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(
+            paused_delay > Duration::from_secs(1),
+            "paused video with shown frame must not schedule idle repaints: {paused_delay:?}"
+        );
+
+        // Playing while window is occluded (Budget::Background): no short repaints.
+        hub.set_playing(true);
+        crate::theme::set_budget(&ctx, crate::power::Budget::Background);
+        let mut occluded_delay = Duration::ZERO;
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(paint_from(ui, &hub, None, "tidal:video:idle", rect, 1_000));
+            });
+            output.textures_delta.clear();
+            occluded_delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(
+            occluded_delay > Duration::from_secs(1),
+            "occluded video must not schedule repaints: {occluded_delay:?}"
+        );
+
+        // Playing and visible: schedules a short repaint.
+        crate::theme::set_budget(&ctx, crate::power::Budget::Normal);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(paint_from(ui, &hub, None, "tidal:video:idle", rect, 1_000));
+        });
+        output.textures_delta.clear();
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= Duration::from_millis(100),
+            "playing visible video must schedule repaint"
+        );
+        stop();
     }
 }

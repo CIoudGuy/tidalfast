@@ -93,18 +93,33 @@ pub(crate) fn backdrop_layers(
         let host = crate::luna::dom_anchors::now_playing_host(
             super::plugin_dom::window_fullscreen(ui.ctx()),
         );
-        let fill = super::plugin_dom::fill(host)
-            .or((!super::plugin_slots::has_backdrop()).then_some(Color32::BLACK));
-        if let Some(fill) = fill {
-            ui.painter()
-                .with_clip_rect(clip)
-                .rect_filled(rect, 0.0, fill);
+        let corners = super::plugin_dom::corners(host).unwrap_or(CornerRadius::ZERO);
+        let backdrop = super::plugin_dom::backdrop_fill(host);
+        if let Some((filter, own)) = &backdrop {
+            let painter = ui.painter().with_clip_rect(clip);
+            super::backdrop::paint(&painter, rect, corners, filter);
+            if let Some(fill) = own.filter(|c| c.a() > 0) {
+                painter.rect_filled(rect, corners, fill);
+            }
+        } else {
+            let fill = super::plugin_dom::fill(host)
+                .or((!super::plugin_slots::has_backdrop()).then_some(Color32::BLACK));
+            if let Some(fill) = fill {
+                ui.painter()
+                    .with_clip_rect(clip)
+                    .rect_filled(rect, corners, fill);
+            }
         }
         // The view's own gradients over it (StarryNight's sky, black at the
         // top to its blue at the foot, where the fill alone is the black).
         let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         layer.set_clip_rect(clip);
-        super::plugin_dom::paint_host_layers(&layer, host, rect);
+        if backdrop.is_some() {
+            super::plugin_dom::paint_layers_over_backdrop(&layer, host, rect, Some(corners));
+        } else {
+            super::plugin_dom::paint_host_layers(&layer, host, rect);
+        }
+        paint_host_shadows(&layer.painter().with_clip_rect(clip), host, rect, corners);
         beside_backdrop(ui, rect, clip, crate::luna::dom::Position::Before);
         beside_backdrop(ui, rect, clip, crate::luna::dom::Position::After);
         return;
@@ -113,7 +128,7 @@ pub(crate) fn backdrop_layers(
     // the cover, which is opaque: claim them so the underlay pass does not
     // repaint them on top of the blurred cover (TidalCustomTheme's pink
     // `[class^="_nowPlayingContainer_"]` and `#nowPlaying > div[class^="_background"]`).
-    if super::plugin_dom::on() {
+    let host = super::plugin_dom::on().then(|| {
         let host = crate::luna::dom_anchors::now_playing_host(
             super::plugin_dom::window_fullscreen(ui.ctx()),
         );
@@ -122,10 +137,44 @@ pub(crate) fn backdrop_layers(
         super::plugin_dom::claim_fill_of(crate::luna::dom_anchors::keys::NP_BACKGROUND);
         super::plugin_dom::claim_layers_of(crate::luna::dom_anchors::keys::NP_BACKGROUND);
         beside_backdrop(ui, rect, clip, crate::luna::dom::Position::Before);
-    }
+        host
+    });
     cover(ui);
-    if super::plugin_dom::on() {
+    if let Some(host) = host {
+        let corners = super::plugin_dom::corners(host).unwrap_or(CornerRadius::ZERO);
+        let painter = ui.painter().with_clip_rect(clip);
+        if let Some((filter, _)) = super::plugin_dom::backdrop_fill(host) {
+            super::backdrop::paint(&painter, rect, corners, &filter);
+        }
+        paint_host_shadows(&painter, host, rect, corners);
         beside_backdrop(ui, rect, clip, crate::luna::dom::Position::After);
+    }
+}
+
+/// Paints `#nowPlaying`'s theme `box-shadow` layers (such as Sugarcoat's
+/// full-window inset vignette) on top of the backdrop and beneath content.
+fn paint_host_shadows(painter: &egui::Painter, host: &str, rect: Rect, corners: CornerRadius) {
+    let Some(look) = super::plugin_dom::anchor_look(host) else {
+        return;
+    };
+    if look.box_shadows.is_empty() && look.glow.is_none() {
+        return;
+    }
+    super::plugin_dom::claim_border_of(host);
+    let opacity = painter.opacity();
+    let mut painted_inset = false;
+    for layer in look.box_shadows.iter().rev() {
+        if layer.inset {
+            painted_inset = true;
+            super::plugin_dom::paint_inset_shadow_layer(painter, rect, corners, layer, opacity);
+        } else {
+            super::plugin_dom::paint_outer_shadow_layer(painter, rect, corners, layer, opacity);
+        }
+    }
+    if !painted_inset && let Some((color, blur, spread)) = look.glow {
+        super::plugin_dom::paint_inset_glow_at(
+            painter, rect, corners, color, blur, spread, opacity,
+        );
     }
 }
 
@@ -1023,31 +1072,54 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// The credits' roles and names, in the middle of the column.
+/// The credits' roles and full wrapped clickable contributor lists.
 fn credits_list(app: &mut App, ui: &mut egui::Ui, groups: &[(String, Vec<ArtistRef>)]) {
-    // A role, its names and the 22 before the next: 64 apart in TIDAL.
-    let pitch = 64.0;
-    let block = groups.len() as f32 * pitch - 22.0;
-    let column = ui.max_rect();
-    let below_header = 0.0;
-    let room = column.height() - below_header;
     egui::ScrollArea::vertical()
         .id_salt("now-playing-credits")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(((room - block) / 2.0 - 40.0).max(0.0));
+            ui.add_space(12.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.spacing_mut().interact_size.y = 18.0;
             for (role, people) in groups {
                 theme::text(ui, role, theme::bold(14.0), Color32::WHITE);
                 ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    names(app, ui, people, theme::medium(14.0));
-                });
+                wrapped_names(app, ui, people, theme::medium(14.0));
                 ui.add_space(25.0);
             }
         });
+}
+
+/// Full wrapped contributor names separated by commas, without single-line
+/// truncation. Followed TIDAL artists render in cyan; others in grey.
+pub(super) fn wrapped_names(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    people: &[ArtistRef],
+    font: egui::FontId,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let prev_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        for (index, person) in people.iter().enumerate() {
+            if index > 0 {
+                theme::text(ui, ", ", font.clone(), GREY);
+            }
+            match &person.id {
+                Some(id) => {
+                    let followed = app.is_saved(&format!("tidal:artist:{id}")).unwrap_or(false);
+                    let color = if followed { CYAN } else { GREY };
+                    if theme::link(ui, &person.name, font.clone(), color).clicked() {
+                        app.actions.push(Action::Open(Page::Artist(id.clone())));
+                    }
+                }
+                None => {
+                    theme::text(ui, &person.name, font.clone(), GREY);
+                }
+            }
+        }
+        ui.spacing_mut().item_spacing = prev_spacing;
+    });
 }
 
 /// Names separated by commas; TIDAL artists are links, cyan for the ones
@@ -1358,12 +1430,23 @@ fn radio_card(app: &mut App, ui: &mut egui::Ui, card: RadioCard<'_>) {
 /// artists; add to queue and "…" at the right. 60 apart.
 fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, uris: &[String]) {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 60.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 60.0), Sense::click_and_drag());
+    let now = app.now_playing();
+    let is_active = now.as_ref().is_some_and(|n| n.uri == song.uri);
+    let is_playing = is_active && now.as_ref().is_some_and(|n| n.playing);
+    let item = PlayableItem::Track(song.clone());
+    widgets::track_drag_source(ui, &response, &item, song.image(80));
     if response.hovered() {
         ui.painter().rect_filled(
             rect.expand2(vec2(6.0, 0.0)),
             CornerRadius::same(4),
             Color32::from_white_alpha(14),
+        );
+    } else if is_active {
+        ui.painter().rect_filled(
+            rect.expand2(vec2(6.0, 0.0)),
+            CornerRadius::same(4),
+            Color32::from_white_alpha(8),
         );
     }
     let cover = Rect::from_min_size(pos2(rect.left(), rect.top() + 4.0), vec2(52.0, 52.0));
@@ -1379,7 +1462,12 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
     if response.hovered() {
         ui.painter()
             .rect_filled(cover, CornerRadius::same(2), Color32::from_black_alpha(140));
-        Icon::PlayFilled
+        let glyph = if is_playing {
+            Icon::PauseFilled
+        } else {
+            Icon::PlayFilled
+        };
+        glyph
             .image(Color32::WHITE, 16.0)
             .paint_at(ui, Rect::from_center_size(cover.center(), vec2(16.0, 16.0)));
     }
@@ -1402,11 +1490,12 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
             .layout(Layout::left_to_right(Align::Center)),
     );
     title_ui.spacing_mut().item_spacing.x = 8.0;
+    let title_color = if is_active { CYAN } else { Color32::WHITE };
     let galley = widgets::ellipsized(
         &title_ui,
         &song.name,
         theme::semibold(14.0),
-        Color32::WHITE,
+        title_color,
         (text.width() - 30.0).max(20.0),
         1,
     );
@@ -1437,7 +1526,6 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
         Color32::WHITE,
         &gettext(app.locale, "More"),
     );
-    let item = PlayableItem::Track(song.clone());
     crate::ui::widgets::menu_popup(&more)
         .frame(widgets::menu_frame(&app.palette))
         .show(|ui| widgets::item_menu(ui, app, &item, None, None));
@@ -1461,10 +1549,14 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
         .frame(widgets::menu_frame(&app.palette))
         .show(|ui| widgets::item_menu(ui, app, &item, None, None));
     if response.double_clicked() || (response.clicked() && ui.rect_contains_pointer(cover)) {
-        app.actions.push(Action::PlayUris {
-            uris: uris.to_vec(),
-            index: index as u32,
-        });
+        if is_active {
+            app.actions.push(Action::TogglePlay);
+        } else {
+            app.actions.push(Action::PlayUris {
+                uris: uris.to_vec(),
+                index: index as u32,
+            });
+        }
     }
 }
 
@@ -1787,6 +1879,54 @@ mod tests {
             "music video must not render a Track Radio card, got {texts:?}"
         );
 
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn credits_wrap_all_contributors_without_truncating() {
+        let (mut app, root) = test_app();
+        let people: Vec<crate::api::models::ArtistRef> = (1..=8)
+            .map(|i| crate::api::models::ArtistRef {
+                id: Some(format!("art-{i}")),
+                name: format!("Contributor Name {i}"),
+                ..Default::default()
+            })
+            .collect();
+        app.credits = crate::model::Loadable::Loaded(crate::model::TrackCredits {
+            roles: vec![crate::model::Credit {
+                role: "Producer".into(),
+                contributors: people.clone(),
+            }],
+            released: None,
+            label: None,
+        });
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 500.0))),
+                ..Default::default()
+            },
+            |ui| credits(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        for person in &people {
+            assert!(
+                texts.iter().any(|t| t == &person.name),
+                "every wrapped contributor must render without ellipsis truncation: missing {:?} in {:?}",
+                person.name,
+                texts
+            );
+        }
+        assert!(
+            !texts.iter().any(|t| t.contains('\u{2026}')),
+            "credits must not truncate contributor names with ellipsis: {texts:?}"
+        );
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

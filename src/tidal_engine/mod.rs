@@ -643,6 +643,7 @@ impl Core {
         lock(&self.queue).flush_recent();
         self.current = None;
         self.next = None;
+        self.config.video.hub.set_playing(false);
         let mut state = lock(&self.state);
         state.playback = Playback::Stopped;
         state.position_at = None;
@@ -690,6 +691,10 @@ impl Core {
             state.output_delay_ms = delay;
             state.clone()
         };
+        self.config
+            .video
+            .hub
+            .set_playing(snapshot.playback == Playback::Playing);
         (self.notify)(EngineEvent::State(snapshot));
     }
 
@@ -1091,7 +1096,7 @@ impl Core {
                 // The music that ended stays ended; there is nothing wrong
                 // to tell the listener about.
                 log::warn!("autoplay has nothing to follow with: {error:#}");
-                self.stop();
+                self.stop_draining();
                 return;
             }
             Err(error) => {
@@ -1146,7 +1151,7 @@ impl Core {
         let Some(first) = first else {
             if spec.autoplay {
                 log::info!("autoplay has nothing to follow with");
-                self.stop();
+                self.stop_draining();
             } else {
                 self.load_failed("There is nothing to play here".into());
             }
@@ -1165,7 +1170,7 @@ impl Core {
             None => {
                 self.playing = self.load_play.take().unwrap_or(spec.play);
                 self.update(|state| set(&mut state.shuffle, shuffle));
-                self.context_ended();
+                self.context_ended(false);
             }
         }
     }
@@ -1264,7 +1269,7 @@ impl Core {
                 let play = self.playing;
                 self.start_track(track, 0, play, false);
             }
-            None => self.context_ended(),
+            None => self.context_ended(false),
         }
     }
 
@@ -1272,7 +1277,7 @@ impl Core {
     /// song there yet while the context of a song that started early is
     /// still being read: the move waits for the context, in silence.
     /// `false` when nothing is read.
-    fn wait_for_context(&mut self, step: i32) -> bool {
+    fn wait_for_context(&mut self, step: i32, natural: bool) -> bool {
         let Some(placing) = &mut self.placing else {
             return false;
         };
@@ -1282,7 +1287,11 @@ impl Core {
         self.current = None;
         self.drop_next();
         self.outgoing = None;
-        self.stop_sink();
+        if natural {
+            self.drain_sink();
+        } else {
+            self.stop_sink();
+        }
         self.update(|state| set(&mut state.loading, true));
         true
     }
@@ -1325,7 +1334,7 @@ impl Core {
             self.outgoing = None;
         }
         if natural && !self.config.gapless && self.outgoing.is_none() {
-            self.stop_sink();
+            self.drain_sink();
         }
         log::info!(
             "next song {} at {position_ms} ms ({}{})",
@@ -1644,6 +1653,7 @@ impl Core {
     }
 
     fn stop_sink(&mut self) {
+        self.audio.clear_drain();
         if self.sink_running
             && let Some(sink) = &mut self.sink
         {
@@ -1652,10 +1662,39 @@ impl Core {
         self.sink_running = false;
     }
 
+    fn drain_sink(&mut self) {
+        if self.sink_running
+            && let Some(sink) = &mut self.sink
+        {
+            self.audio.mark_drain();
+            let _ = sink.drain();
+        }
+        self.audio.clear_drain();
+        self.sink_running = false;
+    }
+
     fn pause(&mut self) {
         self.playing = false;
         self.outgoing = None;
+        let delay_ms = if self.sink_running {
+            u32::try_from(self.audio.output_delay().as_millis()).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
         self.stop_sink();
+        // Rewind the stream back to what was actually heard before the queued
+        // output buffer was discarded, so Resume never skips forward.
+        if delay_ms > 0
+            && self.retry_at.is_none()
+            && let Some(stream) = &mut self.current
+        {
+            let raw_ms = stream.position_ms();
+            let heard_ms = raw_ms.saturating_sub(delay_ms);
+            if heard_ms < raw_ms {
+                stream.seek(heard_ms);
+                self.audio.reset_processing();
+            }
+        }
         let position_ms = self.current.as_ref().map_or(0, TrackStream::position_ms);
         let announced = self.announced;
         let stalled = std::mem::take(&mut self.stalled);
@@ -1806,8 +1845,8 @@ impl Core {
                 self.start_track(track, 0, play, false);
             }
             Advance::NeedAutoplay => {
-                if !self.wait_for_context(1) {
-                    self.context_ended();
+                if !self.wait_for_context(1, false) {
+                    self.context_ended(false);
                 }
             }
         }
@@ -1845,7 +1884,7 @@ impl Core {
             }
             // The song above it is not known yet: Previous goes there once
             // its context is in.
-            None if self.wait_for_context(-1) => {}
+            None if self.wait_for_context(-1, false) => {}
             None => self.seek(0),
         }
     }
@@ -2012,6 +2051,7 @@ impl Core {
                     .is_some_and(|(uri, _)| *uri == stream.track.uri)
             {
                 // A song of the plugin's own: its player decides what is next.
+                self.drain_sink();
                 self.pause();
                 self.update(|state| {
                     state.replace_ended = state.replace_ended.wrapping_add(1);
@@ -2024,8 +2064,8 @@ impl Core {
         match advance {
             Advance::Track(track) => self.start_track(track, 0, true, true),
             Advance::NeedAutoplay => {
-                if !self.wait_for_context(1) {
-                    self.context_ended();
+                if !self.wait_for_context(1, true) {
+                    self.context_ended(true);
                 }
             }
         }
@@ -2073,9 +2113,9 @@ impl Core {
                     self.start_track(track, 0, play, false);
                     true
                 }
-                Advance::NeedAutoplay if self.wait_for_context(1) => true,
+                Advance::NeedAutoplay if self.wait_for_context(1, false) => true,
                 Advance::NeedAutoplay if self.playing && self.sounded => {
-                    self.context_ended();
+                    self.context_ended(false);
                     self.autoplay_waiting
                 }
                 Advance::NeedAutoplay => {
@@ -2132,10 +2172,10 @@ impl Core {
     }
 
     /// The context has no more songs: autoplay continues it, if allowed.
-    fn context_ended(&mut self) {
+    fn context_ended(&mut self, natural: bool) {
         if !self.config.autoplay {
             log::info!("the end of the songs, and autoplay is off; stopping");
-            return self.stop();
+            return self.finish_stop(natural);
         }
         log::info!("the end of the songs; continuing with autoplay");
         self.autoplay_waiting = true;
@@ -2156,7 +2196,7 @@ impl Core {
         let Some((chosen, seed)) = found else {
             if self.autoplay_waiting {
                 log::info!("autoplay has no song to start from");
-                self.stop();
+                self.stop_draining();
             }
             return;
         };
@@ -2219,7 +2259,7 @@ impl Core {
                     self.ask_autoplay(back);
                 } else if self.autoplay_waiting {
                     self.autoplay_waiting = false;
-                    self.stop();
+                    self.stop_draining();
                 }
                 return;
             }
@@ -2232,8 +2272,17 @@ impl Core {
         }
     }
 
-    /// Nothing more to play.
+    /// Nothing more to play (immediate stop, discarding queued audio).
     fn stop(&mut self) {
+        self.finish_stop(false);
+    }
+
+    /// Nothing more to play after a natural end (draining queued audio first).
+    fn stop_draining(&mut self) {
+        self.finish_stop(true);
+    }
+
+    fn finish_stop(&mut self, drain: bool) {
         log::info!("playback stopped");
         self.load_play = None;
         self.load_steps = 0;
@@ -2248,7 +2297,11 @@ impl Core {
         self.end_network_wait();
         self.waiting_since = None;
         self.stalled = false;
-        self.stop_sink();
+        if drain {
+            self.drain_sink();
+        } else {
+            self.stop_sink();
+        }
         self.audio.stopped();
         self.audio.handle_event(OutputEvent::Stopped);
         self.update(|state| {
@@ -2444,8 +2497,11 @@ fn skipped_message(track: Option<&LocalTrack>, error: &str, went_on: bool) -> St
     }
 }
 
-/// The client streams are fetched with: a read that waits longer than
-/// [`READ_TIMEOUT`] for bytes fails, and the download reconnects.
+/// The client streams are fetched with: in `reqwest::blocking` 0.12,
+/// `ClientBuilder::timeout` sets the header-wait and per-`Response::read()`
+/// idle timeout (not a total transfer timeout), so progressive Hi-Res FLAC
+/// transfers longer than [`READ_TIMEOUT`] continue while bytes arrive and
+/// reconnect only if a read stalls past [`READ_TIMEOUT`].
 fn stream_client(
     proxy: &crate::settings::ProxyConfig,
 ) -> std::result::Result<reqwest::blocking::Client, String> {
@@ -3193,5 +3249,147 @@ mod video_safety_tests {
         });
         assert_eq!(replayed.track.unwrap().uri, "tidal:track:9");
         engine2.shutdown();
+    }
+
+    #[test]
+    fn pause_rewinds_by_output_delay_and_natural_end_drains_sink() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TrackingSink {
+            audio: Arc<std::sync::OnceLock<Arc<AudioControl>>>,
+            delay: Duration,
+            fast: Arc<AtomicBool>,
+            writes: Arc<AtomicUsize>,
+            stops: Arc<AtomicUsize>,
+            drains: Arc<AtomicUsize>,
+        }
+
+        impl AudioSink for TrackingSink {
+            fn start(&mut self) -> crate::sink::OutputResult<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> crate::sink::OutputResult<()> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                if let Some(audio) = self.audio.get() {
+                    audio.set_output_delay(Duration::ZERO);
+                }
+                Ok(())
+            }
+            fn drain(&mut self) -> crate::sink::OutputResult<()> {
+                self.drains.fetch_add(1, Ordering::SeqCst);
+                if let Some(audio) = self.audio.get() {
+                    audio.set_output_delay(Duration::ZERO);
+                }
+                Ok(())
+            }
+            fn write(&mut self, packet: Packet) -> crate::sink::OutputResult<()> {
+                if let Some(audio) = self.audio.get() {
+                    audio.set_output_delay(self.delay);
+                }
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                if !self.fast.load(Ordering::SeqCst) {
+                    let frames = packet.samples.len() / 2;
+                    let rate = packet.rate.max(1);
+                    thread::sleep(Duration::from_secs_f64(frames as f64 / f64::from(rate)));
+                }
+                Ok(())
+            }
+        }
+
+        let song = tests::serve(wav(decode::RATE, 4.0), None);
+        let catalog = Arc::new(MixedAutoplayCatalog {
+            song_url: song.url.clone(),
+            playlist_url: String::new(),
+            autoplay_seeds: Mutex::new(Vec::new()),
+        });
+        let (sender, states) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let notify: Notify = Arc::new(move |event| {
+            if let EngineEvent::State(state) = event {
+                let _ = lock(&sender).send(state);
+            }
+        });
+        let audio_slot = Arc::new(std::sync::OnceLock::new());
+        let fast = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let drains = Arc::new(AtomicUsize::new(0));
+        let config = EngineConfig {
+            device_name: "Tidalfast".into(),
+            quality: Quality::Lossless,
+            adaptive: false,
+            normalisation: true,
+            autoplay: false,
+            gapless: true,
+            audio_device: None,
+            initial_volume: u16::MAX / 2,
+            volume_dir: std::path::PathBuf::new(),
+            audio_cache_dir: None,
+            audio_cache_limit: None,
+            crossfade_ms: 0,
+            offline_dir: None,
+            buffer_ms: crate::sink::DEFAULT_BUFFER_MS,
+            eq: crate::eq::shared(),
+            proxy: crate::settings::ProxyConfig::Off,
+            bit_perfect: false,
+            release_device_when_paused: true,
+            video: Default::default(),
+        };
+        let sink_audio = Arc::clone(&audio_slot);
+        let sink_fast = Arc::clone(&fast);
+        let sink_writes = Arc::clone(&writes);
+        let sink_stops = Arc::clone(&stops);
+        let sink_drains = Arc::clone(&drains);
+        let engine = Engine::with_outputs(
+            config,
+            catalog,
+            notify,
+            exclusive::platform_opener(),
+            Some(Arc::new(move || {
+                Box::new(TrackingSink {
+                    audio: Arc::clone(&sink_audio),
+                    delay: Duration::from_millis(1_500),
+                    fast: Arc::clone(&sink_fast),
+                    writes: Arc::clone(&sink_writes),
+                    stops: Arc::clone(&sink_stops),
+                    drains: Arc::clone(&sink_drains),
+                }) as Box<dyn AudioSink>
+            })),
+        )
+        .unwrap();
+        let _ = audio_slot.set(Arc::clone(&engine.audio));
+        wait_state(&states, |s| s.connected);
+
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:track:1".into()],
+                position_ms: 2_000,
+                play: true,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        wait_state(&states, |s| s.playback == Playback::Playing && !s.loading);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while writes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(writes.load(Ordering::SeqCst) >= 1);
+
+        engine.command(PlayerCommand::Pause).unwrap();
+        let paused = wait_state(&states, |s| s.playback == Playback::Paused);
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "pause calls stop");
+        assert_eq!(drains.load(Ordering::SeqCst), 0, "pause does not drain");
+        assert!(
+            paused.position_ms < 1_500,
+            "pause must rewind by 1500 ms output delay from ~2000 ms, got {} ms",
+            paused.position_ms
+        );
+
+        // Resume at full speed and play to the natural end of the track.
+        fast.store(true, Ordering::SeqCst);
+        engine.command(PlayerCommand::Play).unwrap();
+        wait_state(&states, |s| s.playback == Playback::Stopped && !s.loading);
+        assert_eq!(drains.load(Ordering::SeqCst), 1, "natural end drains sink");
+        engine.shutdown();
     }
 }

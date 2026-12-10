@@ -500,20 +500,34 @@ fn buttons(app: &mut App, ui: &mut egui::Ui, note: &ActionsNote, fit: &Fit, loca
             .show(|ui| collection::share_menu(ui, app, uri, &actions));
     }
     // TIDAL's bar lists Credits between Add and Share.
-    if let Some(id) = &note.credits
-        && collection::captioned_button(ui, &palette, Icon::Info, &gettext(locale, "Credits"))
+    if let Some(id) = &note.credits {
+        let credits_ready = app.network_reachable
+            || app
+                .album_pages
+                .get(id)
+                .is_some_and(|p| p.credits.get().is_some() || p.review.get().is_some());
+        if ui
+            .add_enabled_ui(credits_ready, |ui| {
+                collection::captioned_button(ui, &palette, Icon::Info, &gettext(locale, "Credits"))
+            })
+            .inner
             .clicked()
-    {
-        app.actions.push(Action::ShowAlbumCredits(id.clone()));
+        {
+            app.actions.push(Action::ShowAlbumCredits(id.clone()));
+        }
     }
     if let Some(seed) = &note.save_radio
-        && collection::captioned_button(
-            ui,
-            &palette,
-            Icon::CirclePlus,
-            &gettext(locale, "Save as playlist"),
-        )
-        .clicked()
+        && ui
+            .add_enabled_ui(app.network_reachable, |ui| {
+                collection::captioned_button(
+                    ui,
+                    &palette,
+                    Icon::CirclePlus,
+                    &gettext(locale, "Save as playlist"),
+                )
+            })
+            .inner
+            .clicked()
     {
         app.actions.push(Action::SaveRadio(seed.clone()));
     }
@@ -524,14 +538,24 @@ fn buttons(app: &mut App, ui: &mut egui::Ui, note: &ActionsNote, fit: &Fit, loca
             } else {
                 (Icon::Lock, gettext(locale, "Private"))
             };
-            if collection::captioned_button(ui, &palette, icon, &caption).clicked() {
+            if ui
+                .add_enabled_ui(app.network_reachable, |ui| {
+                    collection::captioned_button(ui, &palette, icon, &caption)
+                })
+                .inner
+                .clicked()
+            {
                 app.actions.push(Action::SetPlaylistPublic {
                     id: playlist.id.clone(),
                     public: !public,
                 });
             }
         }
-        if collection::captioned_button(ui, &palette, Icon::Pencil, &gettext(locale, "Edit"))
+        if ui
+            .add_enabled_ui(app.network_reachable, |ui| {
+                collection::captioned_button(ui, &palette, Icon::Pencil, &gettext(locale, "Edit"))
+            })
+            .inner
             .clicked()
         {
             collection::playlist_dialog(app, playlist);
@@ -551,14 +575,19 @@ fn buttons(app: &mut App, ui: &mut egui::Ui, note: &ActionsNote, fit: &Fit, loca
                 &note.saved_tooltips.0,
             )
         };
-        if collection::captioned_button_tinted(ui, icon, &caption, palette.text)
-            .on_hover_text(tooltip.as_str())
+        if ui
+            .add_enabled_ui(app.network_reachable, |ui| {
+                collection::captioned_button_tinted(ui, icon, &caption, palette.text)
+                    .on_hover_text(tooltip.as_str())
+            })
+            .inner
             .clicked()
         {
             app.actions.push(Action::ToggleSaved(saved_uri.clone()));
         }
     }
-    let can_start = note.view.as_ref().is_none_or(|uris| !uris.is_empty());
+    let can_start = note.view.as_ref().is_none_or(|uris| !uris.is_empty())
+        && (app.network_reachable || note.view.is_some());
     if ui
         .add_enabled_ui(can_start, |ui| {
             collection::captioned_button(ui, &palette, Icon::Shuffle, &gettext(locale, "Shuffle"))

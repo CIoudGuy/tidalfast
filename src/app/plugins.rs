@@ -1237,6 +1237,20 @@ impl App {
         let seek_sequence = self.local.seek_sequence;
         let engine_position_ms = self.local.position_ms;
         let engine_uri = self.local.track.as_ref().map(|t| t.uri.clone());
+        let current_state = snap.state;
+        let current_track_id: Option<String> = now
+            .and_then(|n| media_id_kind(&n.uri))
+            .map(|(id, _)| id.to_string());
+        let route_payload = json!({
+            "pathname": page,
+            "path": page,
+            "params": route_params(&page),
+            "search": search,
+            "hash": ""
+        });
+        let mut emitted_track = false;
+        let mut emitted_state = false;
+        let mut emitted_route = false;
         let mut events = Vec::new();
         let host = &self.plugins.host;
         let seen = &mut self.plugins.seen;
@@ -1279,6 +1293,7 @@ impl App {
                 if !opening {
                     if let Some((id, _)) = media_id_kind(&now.uri) {
                         events.push(LunaEvent::TrackChanged { id: id.to_string() });
+                        emitted_track = true;
                     }
                     seen.position_s = None;
                 }
@@ -1314,6 +1329,7 @@ impl App {
         if seen.state != Some(snap.state) {
             seen.state = Some(snap.state);
             events.push(LunaEvent::PlaybackState(snap.state));
+            emitted_state = true;
         }
         let volume = snap.volume.round() as u8;
         if seen.volume != Some(volume) {
@@ -1355,13 +1371,14 @@ impl App {
         if seen.page.as_deref() != Some(route.as_str()) {
             events.push(LunaEvent::Action {
                 kind: "router/NAVIGATED".into(),
-                payload: json!({ "pathname": page, "path": page, "params": route_params(&page), "search": search, "hash": "" }),
+                payload: route_payload.clone(),
             });
             events.push(LunaEvent::Action {
                 kind: "page/SET_PAGE_ID".into(),
                 payload: json!({ "pageId": page.trim_start_matches('/').replace('/', ".") }),
             });
             seen.page = Some(route);
+            emitted_route = true;
         }
         if seen.now_playing_view != Some(now_playing_view) {
             if seen.now_playing_view.is_some() || now_playing_view {
@@ -1425,6 +1442,37 @@ impl App {
         if let Some(luna) = &self.plugins.luna {
             for event in events {
                 luna.event(event);
+            }
+            let version = luna.snapshot_version();
+            if version != self.plugins.seen.snapshot_version {
+                let luna_snap = luna.snapshot();
+                self.plugins.seen.snapshot_version = luna_snap.version;
+                self.plugins.seen.hydrated_plugins.retain(|name, _| {
+                    luna_snap
+                        .plugins
+                        .iter()
+                        .any(|p| p.name == *name && p.enabled)
+                });
+                for (plugin_name, seq) in &luna_snap.loaded_seqs {
+                    let already_hydrated = self
+                        .plugins
+                        .seen
+                        .hydrated_plugins
+                        .insert(plugin_name.clone(), *seq)
+                        .is_some();
+                    if already_hydrated {
+                        continue;
+                    }
+                    let missed = mid_session_initial_events(
+                        current_track_id.as_deref(),
+                        current_state,
+                        &route_payload,
+                        emitted_track,
+                        emitted_state,
+                        emitted_route,
+                    );
+                    luna.deliver_events_to_plugin(plugin_name, missed);
+                }
             }
         }
     }
@@ -2102,6 +2150,32 @@ fn demo_off_thread(job: impl FnOnce() + Send + 'static) {
         }
         None => job(),
     }
+}
+
+/// Build the missed state events (playback state, active track, current route)
+/// to deliver exclusively to a plugin that finished loading mid-session.
+fn mid_session_initial_events(
+    track_id: Option<&str>,
+    state: LunaState,
+    route_payload: &Value,
+    emitted_track: bool,
+    emitted_state: bool,
+    emitted_route: bool,
+) -> Vec<LunaEvent> {
+    let mut out = Vec::new();
+    if !emitted_state {
+        out.push(LunaEvent::PlaybackState(state));
+    }
+    if !emitted_track && let Some(id) = track_id {
+        out.push(LunaEvent::TrackChanged { id: id.to_string() });
+    }
+    if !emitted_route {
+        out.push(LunaEvent::Action {
+            kind: "router/NAVIGATED".into(),
+            payload: route_payload.clone(),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3735,5 +3809,50 @@ for (const t of ["playbackControls/SET_PLAYBACK_STATE", "playbackControls/SEEK",
         let state = crate::luna::redux::redux_state(&snap);
         assert_eq!(state["favorites"]["videos"], json!([888]));
         app.backend.shutdown();
+    }
+
+    #[test]
+    fn mid_session_initial_events_only_includes_events_not_already_broadcast() {
+        let route = json!({
+            "pathname": "/home",
+            "path": "/home",
+            "params": {},
+            "search": "",
+            "hash": ""
+        });
+        let all = mid_session_initial_events(
+            Some("12345"),
+            LunaState::Playing,
+            &route,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(all.len(), 3);
+        assert!(matches!(
+            all[0],
+            LunaEvent::PlaybackState(LunaState::Playing)
+        ));
+        assert!(matches!(&all[1], LunaEvent::TrackChanged { id } if id == "12345"));
+        assert!(matches!(
+            &all[2],
+            LunaEvent::Action { kind, payload } if kind == "router/NAVIGATED" && payload["pathname"] == "/home"
+        ));
+
+        let none_when_already_sent =
+            mid_session_initial_events(Some("12345"), LunaState::Playing, &route, true, true, true);
+        assert!(none_when_already_sent.is_empty());
+
+        let without_track =
+            mid_session_initial_events(None, LunaState::Idle, &route, false, false, false);
+        assert_eq!(without_track.len(), 2);
+        assert!(matches!(
+            without_track[0],
+            LunaEvent::PlaybackState(LunaState::Idle)
+        ));
+        assert!(matches!(
+            &without_track[1],
+            LunaEvent::Action { kind, .. } if kind == "router/NAVIGATED"
+        ));
     }
 }

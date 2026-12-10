@@ -2980,7 +2980,32 @@
 	// :focus, ...) and pseudo-elements never match.
 	const unesc = (s) => s.replace(/\\([0-9a-fA-F]{1,6}\s?|[\s\S])/g, (_, e) => (/^[0-9a-fA-F]/.test(e) ? String.fromCodePoint(parseInt(e, 16)) : e));
 	class SelErr extends Error {}
-	const parseSelectors = (src, relative) => {
+	const splitSelList = (src) => {
+		const out = [];
+		let depth = 0,
+			sq = 0,
+			q = null,
+			st = 0;
+		for (let i = 0; i < src.length; i++) {
+			const ch = src[i];
+			if (q) {
+				if (ch === "\\") i++;
+				else if (ch === q) q = null;
+			} else if (ch === '"' || ch === "'") q = ch;
+			else if (ch === "\\") i++;
+			else if (ch === "(") depth++;
+			else if (ch === ")") depth = Math.max(0, depth - 1);
+			else if (ch === "[") sq++;
+			else if (ch === "]") sq = Math.max(0, sq - 1);
+			else if (ch === "," && depth === 0 && sq === 0) {
+				out.push(src.slice(st, i));
+				st = i + 1;
+			}
+		}
+		out.push(src.slice(st));
+		return out;
+	};
+	const parseSelectors = (src, relative, parentSel = null) => {
 		const s = String(src);
 		let i = 0;
 		const ws = () => {
@@ -3010,12 +3035,26 @@
 			i++;
 			return body;
 		};
+		const parseForgiving = (txt) => {
+			const out = [];
+			for (const part of splitSelList(String(txt ?? ""))) {
+				const t = part.trim();
+				if (!t) continue;
+				try {
+					const parsed = parseSelectors(t, false, parentSel);
+					if (parsed.length === 1) out.push(parsed[0]);
+				} catch (err) {
+					if (!(err instanceof SelErr)) throw err;
+				}
+			}
+			return out;
+		};
 		const parseNth = (txt) => {
 			let t = txt.trim();
 			let of = null;
 			const om = /\s+of\s+/i.exec(t);
 			if (om) {
-				of = parseSelectors(t.slice(om.index + om[0].length));
+				of = parseSelectors(t.slice(om.index + om[0].length), false, parentSel);
 				t = t.slice(0, om.index).trim();
 			}
 			t = t.toLowerCase().replace(/\s+/g, "");
@@ -3030,7 +3069,7 @@
 			throw new SelErr(`bad nth ${txt}`);
 		};
 		const compound = () => {
-			const c = { tag: null, ids: [], classes: [], attrs: [], pseudos: [], pe: false, scope: false };
+			const c = { tag: null, ids: [], classes: [], attrs: [], pseudos: [], pe: false, scope: false, nest: false };
 			let any = false;
 			for (;;) {
 				const ch = s[i];
@@ -3102,7 +3141,7 @@
 						arg = balanced();
 					}
 					if (pe || ["before", "after", "first-line", "first-letter", "selection", "placeholder", "marker", "backdrop"].includes(name) || name.startsWith("-webkit-") || name.startsWith("-moz-")) {
-						if (name === "-webkit-any" && !pe) c.pseudos.push({ name: "is", list: parseSelectors(arg ?? "") });
+						if (name === "-webkit-any" && !pe) c.pseudos.push({ name: "is", list: parseForgiving(arg ?? "") });
 						else {
 							c.pe = true;
 							// ::before / ::after: the stylesheet index keeps
@@ -3117,7 +3156,7 @@
 							// shadow tree names as its parts.
 							else if (name === "slotted") {
 								c.peName = "slotted";
-								c.slotted = parseSelectors(arg ?? "");
+								c.slotted = parseSelectors(arg ?? "", false, parentSel);
 								if (c.slotted.some((x) => x.steps.length !== 1)) throw new SelErr(`::slotted takes a compound in ${s}`);
 							} else if (name === "part") {
 								c.peName = "part";
@@ -3125,18 +3164,20 @@
 								if (!c.parts.length) throw new SelErr(`::part needs a name in ${s}`);
 							}
 						}
-					} else if (name === "not" || name === "is" || name === "where" || name === "matches" || name === "any") c.pseudos.push({ name: name === "not" ? "not" : name === "where" ? "where" : "is", list: parseSelectors(arg ?? "") });
+					} else if (name === "not" || name === "is" || name === "where" || name === "matches" || name === "any")
+						c.pseudos.push({ name: name === "not" ? "not" : name === "where" ? "where" : "is", list: name === "not" ? parseSelectors(arg ?? "", false, parentSel) : parseForgiving(arg ?? "") });
 					// `key`: the argument as written; the same one gives the same answer.
-					else if (name === "has") c.pseudos.push({ name, list: parseSelectors(arg ?? "", true), key: `:has(${arg ?? ""})` });
+					else if (name === "has") c.pseudos.push({ name, list: parseSelectors(arg ?? "", true, parentSel), key: `:has(${arg ?? ""})` });
 					else if (name.startsWith("nth-")) c.pseudos.push({ name, nth: parseNth(arg ?? "") });
 					else if (name === "scope") c.scope = true;
 					// `:host(...)` and `:host-context(...)` take a compound.
-					else if ((name === "host" || name === "host-context") && arg !== null) c.pseudos.push({ name, arg, list: parseSelectors(arg) });
+					else if ((name === "host" || name === "host-context") && arg !== null) c.pseudos.push({ name, arg, list: parseSelectors(arg, false, parentSel) });
 					else c.pseudos.push({ name, arg });
 					any = true;
 				} else if (ch === "&") {
 					i++;
-					c.scope = true;
+					if (parentSel) c.pseudos.push({ name: "is", list: parentSel });
+					else c.nest = true;
 					any = true;
 				} else if (/[\w\-\\ -￿]/.test(ch ?? "")) {
 					if (any) throw new SelErr(`unexpected ${ch} in ${s}`);
@@ -3557,9 +3598,9 @@
 				// Remembered until the document changes: a rule such as
 				// scroll-to-playing's `[aria-rowindex]:has(a[href*=...]) span`
 				// asks it of a row once for every element inside the row.
-				if (hasGens[0] !== domGen || hasGens[1] !== structGen || hasGens[2] !== styleGen || hasGens[3] !== hovered || hasGens[4] !== focused) {
+				if (hasGens[0] !== domGen || hasGens[1] !== structGen || hasGens[2] !== styleGen || hasGens[3] !== hovered || hasGens[4] !== focused || hasGens[5] !== pressed) {
 					hasMemo = new WeakMap();
-					hasGens = [domGen, structGen, styleGen, hovered, focused];
+					hasGens = [domGen, structGen, styleGen, hovered, focused, pressed];
 				}
 				// (Only in the document: a detached tree changes silently.)
 				let m = e.isConnected ? hasMemo.get(e) : new Map();
@@ -3677,6 +3718,7 @@
 		if (!(e instanceof Element)) return false;
 		if (c.pe) return false;
 		if (c.scope && e !== (scope ?? g.document.documentElement)) return false;
+		if (c.nest && (!scope || e !== scope)) return false;
 		if (c.tag && c.tag !== "*") {
 			// Lower-cased only when the lengths agree (no string is made for
 			// the tags a type selector rules out).
@@ -3721,9 +3763,9 @@
 		// The element itself first: most rules tried on it fail there, before
 		// anything below is set up.
 		if (!(crossed ? hostOnly(e, steps[steps.length - 1].c) : compoundTest(e, steps[steps.length - 1].c, scope))) return false;
-		if (memo && (ancGens[0] !== domGen || ancGens[1] !== structGen || ancGens[2] !== styleGen || ancGens[3] !== hovered || ancGens[4] !== focused)) {
+		if (memo && (ancGens[0] !== domGen || ancGens[1] !== structGen || ancGens[2] !== styleGen || ancGens[3] !== hovered || ancGens[4] !== focused || ancGens[5] !== pressed)) {
 			ancMemo = new WeakMap();
-			ancGens = [domGen, structGen, styleGen, hovered, focused];
+			ancGens = [domGen, structGen, styleGen, hovered, focused, pressed];
 		}
 		// Some ancestor of `el` matches steps[0..=i].
 		const anc = (el, i) => {
@@ -3774,8 +3816,16 @@
 		return compoundTest(e, own, null);
 	};
 	const selCache = new Map();
-	const compileList = (sel) => {
+	const compileList = (sel, parentSel = null) => {
 		sel = String(sel);
+		if (parentSel) {
+			try {
+				return parseSelectors(sel, false, parentSel);
+			} catch (err) {
+				if (!(err instanceof SelErr)) throw err;
+				throw new g.DOMException(`'${sel}' is not a valid selector`, "SyntaxError");
+			}
+		}
 		let l = selCache.get(sel);
 		if (l === undefined) {
 			try {
@@ -3839,7 +3889,7 @@
 	// from a root in the document (a detached tree changes silently).
 	let qsaMemo = new Map();
 	let qsaMemoVer = -1;
-	const plainList = (list) => (list._plain ??= list.every((x) => x.steps.every((st) => !st.c.pseudos.length && !st.c.scope && !st.c.pe)));
+	const plainList = (list) => (list._plain ??= list.every((x) => x.steps.every((st) => !st.c.pseudos.length && !st.c.scope && !st.c.nest && !st.c.pe)));
 	const qsa = (root, sel, first) => {
 		touch();
 		const list = compileList(sel);
@@ -3975,7 +4025,7 @@
 		const cs = list.map((x) => x.steps[0].c);
 		const K = cs.length;
 		// `*` alone: every element.
-		const all = cs.some((c) => !c.pe && !c.scope && (!c.tag || c.tag === "*") && !c.ids.length && !c.classes.length && !c.attrs.length && !c.pseudos.length);
+		const all = cs.some((c) => !c.pe && !c.scope && !c.nest && (!c.tag || c.tag === "*") && !c.ids.length && !c.classes.length && !c.attrs.length && !c.pseudos.length);
 		const out = [];
 		const stack = [];
 		const push = (n) => {
@@ -6296,75 +6346,434 @@
 		}
 	};
 
-	// ---------------------------------------------------------------- media queries
-	const evalMedia = (q) => {
-		const s = String(q ?? "").trim().toLowerCase();
-		if (!s || s === "all" || s === "screen") return true;
-		return s.split(",").some((part) => {
-			let p = part.trim();
-			let neg = false;
-			if (p.startsWith("not ")) {
-				neg = true;
-				p = p.slice(4);
-			}
-			p = p.replace(/^only\s+/, "");
-			const ok = p.split(/\s+and\s+/).every((c) => {
-				c = c.trim();
-				if (c === "screen" || c === "all") return true;
-				if (c === "print" || c === "speech") return false;
-				const m = /^\(\s*([\w-]+)\s*(?::\s*([^)]*))?\)$/.exec(c);
-				if (!m) return false;
-				const [, f, v0] = m;
-				const v = (v0 ?? "").trim();
-				const px = (x) => (x.endsWith("em") ? parseFloat(x) * 16 : parseFloat(x));
-				switch (f) {
-					case "prefers-color-scheme":
-						return v === D.colorScheme;
-					// The desktop's wish for less motion, as the app follows it.
-					case "prefers-reduced-motion":
-						return v === "" ? !!D.reducedMotion : v === (D.reducedMotion ? "reduce" : "no-preference");
-					case "prefers-contrast":
-					case "forced-colors":
-						return v === "no-preference" || v === "none";
-					case "min-width":
-						return g.innerWidth >= px(v);
-					case "max-width":
-						return g.innerWidth <= px(v);
-					case "min-height":
-						return g.innerHeight >= px(v);
-					case "max-height":
-						return g.innerHeight <= px(v);
-					case "width":
-						return g.innerWidth === px(v);
-					case "orientation":
-						return v === (g.innerWidth >= g.innerHeight ? "landscape" : "portrait");
-					case "hover":
-					case "any-hover":
-						return v === "" || v === "hover";
-					case "pointer":
-					case "any-pointer":
-						return v === "" || v === "fine";
-					case "display-mode":
-						return v === "browser";
-					case "min-resolution":
-					case "-webkit-min-device-pixel-ratio":
-						return parseFloat(v) <= 1;
-					default:
-						return false;
+	// ---------------------------------------------------------------- media queries & CSS.supports
+	const stripOuterParens = (s) => {
+		let t = s.trim();
+		while (t.startsWith("(") && t.endsWith(")")) {
+			let depth = 0,
+				q = null,
+				wraps = true;
+			for (let i = 0; i < t.length; i++) {
+				const ch = t[i];
+				if (q) {
+					if (ch === "\\") i++;
+					else if (ch === q) q = null;
+				} else if (ch === '"' || ch === "'") q = ch;
+				else if (ch === "(") depth++;
+				else if (ch === ")") {
+					depth--;
+					if (depth === 0 && i < t.length - 1) {
+						wraps = false;
+						break;
+					}
 				}
+			}
+			if (!wraps || depth !== 0) break;
+			t = t.slice(1, -1).trim();
+		}
+		return t;
+	};
+	const tokenizeCond = (src) => {
+		const toks = [];
+		const s = String(src ?? "").trim();
+		let i = 0;
+		while (i < s.length) {
+			while (i < s.length && /\s/.test(s[i])) i++;
+			if (i >= s.length) break;
+			if (s[i] === "(") {
+				const st = i;
+				let depth = 1,
+					q = null;
+				i++;
+				while (i < s.length && depth > 0) {
+					const ch = s[i];
+					if (q) {
+						if (ch === "\\") i++;
+						else if (ch === q) q = null;
+					} else if (ch === '"' || ch === "'") q = ch;
+					else if (ch === "(") depth++;
+					else if (ch === ")") depth--;
+					i++;
+				}
+				if (depth !== 0) return null;
+				toks.push({ kind: "paren", raw: s.slice(st, i), inner: s.slice(st + 1, i - 1).trim() });
+			} else {
+				const st = i;
+				while (i < s.length && !/[\s(]/.test(s[i])) i++;
+				if (s[i] === "(") {
+					let depth = 1,
+						q = null;
+					i++;
+					while (i < s.length && depth > 0) {
+						const ch = s[i];
+						if (q) {
+							if (ch === "\\") i++;
+							else if (ch === q) q = null;
+						} else if (ch === '"' || ch === "'") q = ch;
+						else if (ch === "(") depth++;
+						else if (ch === ")") depth--;
+						i++;
+					}
+					if (depth !== 0) return null;
+					toks.push({ kind: "fn", raw: s.slice(st, i) });
+				} else {
+					toks.push({ kind: "word", raw: s.slice(st, i) });
+				}
+			}
+		}
+		return toks;
+	};
+	const evalCondExpr = (expr, leafEval) => {
+		const toks = tokenizeCond(expr);
+		if (!toks || !toks.length) return false;
+		const evalAtom = (tok) => {
+			if (tok.kind === "paren") {
+				const sub = tokenizeCond(tok.inner);
+				if (
+					sub &&
+					sub.length > 0 &&
+					(sub[0].kind === "paren" ||
+						(sub[0].kind === "word" && sub[0].raw.toLowerCase() === "not") ||
+						sub.some((t) => t.kind === "word" && (t.raw.toLowerCase() === "and" || t.raw.toLowerCase() === "or")))
+				) {
+					return evalCondExpr(tok.inner, leafEval);
+				}
+				return leafEval(tok);
+			}
+			return leafEval(tok);
+		};
+		if (toks[0].kind === "word" && toks[0].raw.toLowerCase() === "not") {
+			if (toks.length === 2) return !evalAtom(toks[1]);
+			return !evalCondExpr(toks.slice(1).map((t) => t.raw).join(" "), leafEval);
+		}
+		let op = null;
+		const items = [];
+		for (let idx = 0; idx < toks.length; idx++) {
+			const t = toks[idx];
+			if (idx % 2 === 1) {
+				const w = t.kind === "word" ? t.raw.toLowerCase() : "";
+				if (w !== "and" && w !== "or") return false;
+				if (op && op !== w) return false;
+				op = w;
+			} else {
+				items.push(t);
+			}
+		}
+		if (toks.length % 2 === 0) return false;
+		if (op === "or") return items.some(evalAtom);
+		return items.every(evalAtom);
+	};
+	const parseMqLength = (raw, ctx) => {
+		const s = String(raw ?? "").trim().toLowerCase();
+		const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|em|rem|pt|vw|vh|cm|mm|in)?$/.exec(s);
+		if (!m) return NaN;
+		const n = parseFloat(m[1]);
+		const u = m[2] ?? "";
+		if (!u) return n === 0 ? 0 : NaN;
+		if (u === "px") return n;
+		if (u === "em" || u === "rem") return n * 16;
+		if (u === "pt") return (n * 4) / 3;
+		if (u === "vw") return (n * (ctx?.width ?? g.innerWidth)) / 100;
+		if (u === "vh") return (n * (ctx?.height ?? g.innerHeight)) / 100;
+		if (u === "in") return n * 96;
+		if (u === "cm") return (n * 96) / 2.54;
+		if (u === "mm") return (n * 96) / 25.4;
+		return NaN;
+	};
+	const parseMqRatio = (raw) => {
+		const s = String(raw ?? "").trim();
+		const m = /^(\d*\.?\d+)\s*\/\s*(\d*\.?\d+)$/.exec(s);
+		if (m) {
+			const den = parseFloat(m[2]);
+			return den > 0 ? parseFloat(m[1]) / den : NaN;
+		}
+		const n = parseFloat(s);
+		return Number.isFinite(n) && n >= 0 ? n : NaN;
+	};
+	const parseMqResolution = (raw) => {
+		const s = String(raw ?? "").trim().toLowerCase();
+		const m = /^(\d*\.?\d+)(dppx|x|dpi|dpcm)?$/.exec(s);
+		if (!m) return NaN;
+		const n = parseFloat(m[1]);
+		const u = m[2] ?? "dppx";
+		if (u === "dppx" || u === "x") return n;
+		if (u === "dpi") return n / 96;
+		if (u === "dpcm") return (n * 2.54) / 96;
+		return NaN;
+	};
+	const cmpMq = (a, op, b) => {
+		if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+		if (op === "<") return a < b;
+		if (op === "<=") return a <= b;
+		if (op === ">") return a > b;
+		if (op === ">=") return a >= b;
+		if (op === "=") return Math.abs(a - b) < 1e-6;
+		return false;
+	};
+	const evalFeatureExpr = (raw, ctx = null) => {
+		const inner = stripOuterParens(String(raw ?? "")).trim();
+		if (!inner) return false;
+		const width = ctx?.width ?? g.innerWidth;
+		const height = ctx?.height ?? g.innerHeight;
+		const dpr = Number(ctx?.dpr ?? g.devicePixelRatio) || 1;
+		const metric = (name) => {
+			switch (name) {
+				case "width":
+				case "inline-size":
+					return { val: width, parse: (x) => parseMqLength(x, ctx) };
+				case "height":
+				case "block-size":
+					return { val: height, parse: (x) => parseMqLength(x, ctx) };
+				case "aspect-ratio":
+					return { val: height > 0 ? width / height : 0, parse: parseMqRatio };
+				case "resolution":
+				case "-webkit-device-pixel-ratio":
+					return { val: dpr, parse: parseMqResolution };
+				case "color":
+					return { val: 8, parse: (x) => parseFloat(x) };
+				case "monochrome":
+					return { val: 0, parse: (x) => parseFloat(x) };
+				default:
+					return null;
+			}
+		};
+		// MQ4 range syntax: `400px <= width <= 1200px`, `width >= 768px`, `768px <= width`.
+		const range2 = /^(.+?)\s*(<=|>=|<|>|=)\s*([a-z-]+)\s*(<=|>=|<|>|=)\s*(.+)$/i.exec(inner);
+		if (range2) {
+			const [, left, op1, feat, op2, right] = range2;
+			const m = metric(feat.toLowerCase());
+			if (!m) return false;
+			if ((op1.includes("<") && op2.includes(">")) || (op1.includes(">") && op2.includes("<"))) return false;
+			return cmpMq(m.parse(left), op1, m.val) && cmpMq(m.val, op2, m.parse(right));
+		}
+		const range1 = /^(.+?)\s*(<=|>=|<|>|=)\s*(.+)$/.exec(inner);
+		if (range1 && !inner.includes(":")) {
+			const [, lhs, op, rhs] = range1;
+			const ml = metric(lhs.trim().toLowerCase());
+			if (ml) return cmpMq(ml.val, op, ml.parse(rhs));
+			const mr = metric(rhs.trim().toLowerCase());
+			if (mr) return cmpMq(mr.parse(lhs), op, mr.val);
+			return false;
+		}
+		const m = /^([\w-]+)\s*(?::\s*([\s\S]*))?$/.exec(inner);
+		if (!m) return false;
+		const f = m[1].toLowerCase();
+		const v = (m[2] ?? "").trim().toLowerCase();
+		switch (f) {
+			case "prefers-color-scheme":
+				return v === "" ? true : v === D.colorScheme;
+			case "prefers-reduced-motion":
+				return v === "" ? !!D.reducedMotion : v === (D.reducedMotion ? "reduce" : "no-preference");
+			case "prefers-contrast":
+			case "forced-colors":
+				return v === "" ? false : v === "no-preference" || v === "none";
+			case "min-width":
+			case "min-inline-size":
+				return cmpMq(width, ">=", parseMqLength(v, ctx));
+			case "max-width":
+			case "max-inline-size":
+				return cmpMq(width, "<=", parseMqLength(v, ctx));
+			case "width":
+			case "inline-size":
+				return v === "" ? width > 0 : cmpMq(width, "=", parseMqLength(v, ctx));
+			case "min-height":
+			case "min-block-size":
+				return cmpMq(height, ">=", parseMqLength(v, ctx));
+			case "max-height":
+			case "max-block-size":
+				return cmpMq(height, "<=", parseMqLength(v, ctx));
+			case "height":
+			case "block-size":
+				return v === "" ? height > 0 : cmpMq(height, "=", parseMqLength(v, ctx));
+			case "min-aspect-ratio":
+				return cmpMq(height > 0 ? width / height : 0, ">=", parseMqRatio(v));
+			case "max-aspect-ratio":
+				return cmpMq(height > 0 ? width / height : 0, "<=", parseMqRatio(v));
+			case "aspect-ratio":
+				return v === "" ? width > 0 && height > 0 : cmpMq(height > 0 ? width / height : 0, "=", parseMqRatio(v));
+			case "orientation":
+				return v === "" ? true : v === (width >= height ? "landscape" : "portrait");
+			case "hover":
+			case "any-hover":
+				return v === "" || v === "hover";
+			case "pointer":
+			case "any-pointer":
+				return v === "" || v === "fine";
+			case "display-mode":
+				return v === "browser";
+			case "min-resolution":
+			case "-webkit-min-device-pixel-ratio":
+				return cmpMq(dpr, ">=", parseMqResolution(v));
+			case "max-resolution":
+			case "-webkit-max-device-pixel-ratio":
+				return cmpMq(dpr, "<=", parseMqResolution(v));
+			case "resolution":
+			case "-webkit-device-pixel-ratio":
+				return v === "" ? dpr > 0 : cmpMq(dpr, "=", parseMqResolution(v));
+			case "color":
+				return v === "" ? true : cmpMq(8, "=", parseFloat(v));
+			case "min-color":
+				return cmpMq(8, ">=", parseFloat(v));
+			case "max-color":
+				return cmpMq(8, "<=", parseFloat(v));
+			case "monochrome":
+				return v === "" ? false : cmpMq(0, "=", parseFloat(v));
+			default:
+				return false;
+		}
+	};
+	const evalMedia = (q) => {
+		const s = String(q ?? "").trim();
+		if (!s) return true;
+		const low = s.toLowerCase();
+		if (low === "all" || low === "screen") return true;
+		return splitSelList(s).some((part) => {
+			let p = part.trim();
+			if (!p) return false;
+			let neg = false;
+			// Leading `not` before a media type (`not print`, `not screen and (...)`)
+			// negates the whole media query; `not (...)` is handled by evalCondExpr.
+			const leadNot = /^not\s+(?!\()([\s\S]+)$/i.exec(p);
+			if (leadNot) {
+				neg = true;
+				p = leadNot[1].trim();
+			}
+			p = p.replace(/^only\s+/i, "");
+			const ok = evalCondExpr(p, (tok) => {
+				if (tok.kind === "word") {
+					const w = tok.raw.toLowerCase();
+					if (w === "screen" || w === "all") return true;
+					if (w === "print" || w === "speech") return false;
+					return false;
+				}
+				if (tok.kind === "paren") return evalFeatureExpr(tok.inner);
+				return false;
 			});
 			return neg ? !ok : ok;
 		});
 	};
 	D.evalMedia = evalMedia;
+	D.evalFeatureExpr = evalFeatureExpr;
+	D.evalCondExpr = evalCondExpr;
 	D.colorScheme = "dark";
 	D.reducedMotion = false;
 	g.matchMedia = (q) => {
 		const t = new Target();
 		return Object.assign(t, { media: String(q), get matches() { return evalMedia(q); }, onchange: null, addListener() {}, removeListener() {} });
 	};
+	const SUPPORTED_PROPS = new Set([
+		...INITIAL.keys(),
+		"all", "animation", "appearance", "-webkit-appearance", "background", "background-color",
+		"border", "border-bottom", "border-bottom-color", "border-bottom-style", "border-bottom-width",
+		"border-collapse", "border-color", "border-image", "border-left", "border-left-color",
+		"border-left-style", "border-left-width", "border-radius", "border-right", "border-right-color",
+		"border-right-style", "border-right-width", "border-spacing", "border-style", "border-top",
+		"border-top-color", "border-top-style", "border-top-width", "border-width", "bottom",
+		"box-sizing", "caret-color", "color", "color-scheme", "column-rule", "column-rule-color",
+		"columns", "container", "cursor", "direction", "display", "empty-cells", "fill", "fill-opacity",
+		"fill-rule", "flex", "flex-flow", "font", "font-family", "font-feature-settings", "font-kerning",
+		"font-optical-sizing", "font-size", "font-stretch", "font-style", "font-synthesis",
+		"font-variant", "font-variation-settings", "font-weight", "gap", "grid", "grid-area",
+		"grid-column", "grid-row", "grid-template", "height", "hyphens", "image-rendering", "inset",
+		"inset-block", "inset-inline", "left", "letter-spacing", "line-height", "list-style",
+		"list-style-image", "list-style-position", "list-style-type", "margin", "margin-block",
+		"margin-bottom", "margin-inline", "margin-top", "mask", "opacity", "outline", "outline-color",
+		"overflow", "overflow-wrap", "overflow-x", "overflow-y", "overscroll-behavior", "padding",
+		"padding-block", "padding-block-end", "padding-block-start", "padding-bottom", "padding-inline",
+		"padding-inline-end", "padding-inline-start", "padding-left", "padding-right", "padding-top",
+		"paint-order", "place-content", "place-items", "place-self", "pointer-events", "position",
+		"quotes", "right", "scroll-margin", "scroll-padding", "stroke", "stroke-dasharray",
+		"stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity",
+		"stroke-width", "tab-size", "text-align", "text-align-last", "text-decoration",
+		"text-decoration-color", "text-decoration-line", "text-fill-color", "text-indent",
+		"text-rendering", "text-shadow", "text-transform", "text-underline-offset", "text-wrap", "top",
+		"transform", "transform-origin", "transition", "unicode-bidi", "visibility", "white-space",
+		"width", "word-break", "word-spacing", "word-wrap", "writing-mode", "z-index",
+		"-webkit-app-region", "-webkit-backdrop-filter", "-webkit-background-clip", "-webkit-filter",
+		"-webkit-mask", "-webkit-mask-image", "-webkit-text-fill-color", "-webkit-user-select",
+	]);
+	const balancedCssValue = (val) => {
+		let paren = 0,
+			sq = 0,
+			q = null;
+		for (let i = 0; i < val.length; i++) {
+			const ch = val[i];
+			if (q) {
+				if (ch === "\\") i++;
+				else if (ch === q) q = null;
+			} else if (ch === '"' || ch === "'") q = ch;
+			else if (ch === "(") paren++;
+			else if (ch === ")") {
+				if (--paren < 0) return false;
+			} else if (ch === "[") sq++;
+			else if (ch === "]") {
+				if (--sq < 0) return false;
+			} else if ((ch === ";" || ch === "{" || ch === "}") && paren === 0 && sq === 0) return false;
+		}
+		return q === null && paren === 0 && sq === 0;
+	};
+	const SUPPORTS_ENUMS = {
+		display: /^(block|inline|inline-block|flex|inline-flex|grid|inline-grid|contents|none|table|inline-table|table-row|table-cell|table-column|table-caption|table-row-group|table-header-group|table-footer-group|table-column-group|list-item|flow-root|ruby|subgrid|revert|revert-layer|initial|inherit|unset)$/i,
+		position: /^(static|relative|absolute|fixed|sticky|revert|revert-layer|initial|inherit|unset)$/i,
+		"mix-blend-mode": /^(normal|multiply|screen|overlay|darken|lighten|color-dodge|color-burn|hard-light|soft-light|difference|exclusion|hue|saturation|color|luminosity|plus-darker|plus-lighter|revert|revert-layer|initial|inherit|unset)$/i,
+		"background-blend-mode": /^(normal|multiply|screen|overlay|darken|lighten|color-dodge|color-burn|hard-light|soft-light|difference|exclusion|hue|saturation|color|luminosity|revert|revert-layer|initial|inherit|unset)(\s*,\s*(normal|multiply|screen|overlay|darken|lighten|color-dodge|color-burn|hard-light|soft-light|difference|exclusion|hue|saturation|color|luminosity))*$/i,
+		"container-type": /^(normal|size|inline-size|scroll-state|revert|revert-layer|initial|inherit|unset)(\s+(size|inline-size|scroll-state))*$/i,
+		visibility: /^(visible|hidden|collapse|revert|revert-layer|initial|inherit|unset)$/i,
+		"box-sizing": /^(content-box|border-box|revert|revert-layer|initial|inherit|unset)$/i,
+		"pointer-events": /^(auto|none|visiblepainted|visiblefill|visiblestroke|visible|painted|fill|stroke|all|bounding-box|revert|revert-layer|initial|inherit|unset)$/i,
+	};
+	const supportsDecl = (prop, val) => {
+		const p = String(prop ?? "").trim().toLowerCase();
+		const v = String(val ?? "").replace(/\/\*[\s\S]*?\*\//g, "").trim();
+		if (!p || !v) return false;
+		if (/!\s*important\s*$/i.test(v)) return false;
+		if (!balancedCssValue(v)) return false;
+		if (p.startsWith("--")) return p.length > 2;
+		if (!SUPPORTED_PROPS.has(p)) return false;
+		if (/^(initial|inherit|unset|revert|revert-layer)$/i.test(v) || /\bvar\(/i.test(v)) return true;
+		if (p in SUPPORTS_ENUMS) return SUPPORTS_ENUMS[p].test(v);
+		if (p === "filter" || p === "-webkit-filter" || p === "backdrop-filter" || p === "-webkit-backdrop-filter") {
+			return /^none$/i.test(v) || /(blur|brightness|contrast|drop-shadow|grayscale|hue-rotate|invert|opacity|saturate|sepia|url)\s*\(/i.test(v);
+		}
+		return true;
+	};
+	const supportsCond = (cond) => {
+		const raw = String(cond ?? "").replace(/\/\*[\s\S]*?\*\//g, "").trim();
+		if (!raw) return false;
+		const expr = !raw.startsWith("(") && !/^(not\b|selector\()/i.test(raw) && raw.includes(":") ? `(${raw})` : raw;
+		return evalCondExpr(expr, (tok) => {
+			if (tok.kind === "fn") {
+				const sm = /^selector\(\s*([\s\S]+?)\s*\)$/i.exec(tok.raw);
+				if (!sm) return false;
+				try {
+					compileList(sm[1]);
+					return true;
+				} catch {
+					return false;
+				}
+			}
+			if (tok.kind === "paren") {
+				const inner = tok.inner;
+				const sm = /^selector\(\s*([\s\S]+?)\s*\)$/i.exec(inner);
+				if (sm) {
+					try {
+						compileList(sm[1]);
+						return true;
+					} catch {
+						return false;
+					}
+				}
+				const colon = inner.indexOf(":");
+				if (colon <= 0) return false;
+				const prop = inner.slice(0, colon).trim();
+				const val = inner.slice(colon + 1).trim();
+				return supportsDecl(prop, val);
+			}
+			return false;
+		});
+	};
 	g.CSS = {
-		supports: (a, b) => (b === undefined ? !/^\s*not\b/i.test(String(a)) : true),
+		supports: (a, b) => (b === undefined ? supportsCond(a) : supportsDecl(a, b)),
 		escape: (s) =>
 			String(s).replace(/([\0-\x1f\x7f]|^-?\d)|^-$|[^\w-\u0080-￿]/g, (ch, ctl) => {
 				if (ch === "\0") return "�";

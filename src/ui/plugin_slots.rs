@@ -333,7 +333,7 @@ pub(crate) mod css {
             return modern(&lower);
         }
         if let Some(args) = func_ci(v, "rgba").or_else(|| func_ci(v, "rgb")) {
-            let (n, len) = numbers_4(args);
+            let (n, len) = numbers_4(args, false);
             let ch = |i: usize| -> Option<f32> {
                 if i >= len {
                     return None;
@@ -350,7 +350,7 @@ pub(crate) mod css {
             ));
         }
         if let Some(args) = func_ci(v, "hsla").or_else(|| func_ci(v, "hsl")) {
-            let (n, len) = numbers_4(args);
+            let (n, len) = numbers_4(args, true);
             if len < 3 {
                 return None;
             }
@@ -426,17 +426,67 @@ pub(crate) mod css {
         }
     }
 
+    /// Strict CSS Syntax Level 3 `<number-token>` validator:
+    /// `[+-]? ( [0-9]+ ('.' [0-9]+)? | '.' [0-9]+ ) ( [eE] [+-]? [0-9]+ )?`.
+    /// Rejects trailing dots (`"0."`), `nan`, `inf`, and trailing junk.
+    fn is_valid_css_number(s: &str) -> bool {
+        let b = s.as_bytes();
+        let mut i = 0;
+        if b.get(i).is_some_and(|&c| c == b'+' || c == b'-') {
+            i += 1;
+        }
+        let int_start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        let has_int = i > int_start;
+        let mut has_frac = false;
+        if b.get(i) == Some(&b'.') {
+            i += 1;
+            let frac_start = i;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == frac_start {
+                return false;
+            }
+            has_frac = true;
+        }
+        if !has_int && !has_frac {
+            return false;
+        }
+        if b.get(i).is_some_and(|&c| c == b'e' || c == b'E') {
+            i += 1;
+            if b.get(i).is_some_and(|&c| c == b'+' || c == b'-') {
+                i += 1;
+            }
+            let exp_start = i;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == exp_start {
+                return false;
+            }
+        }
+        i == b.len()
+    }
+
     /// Up to 4 numbers of a colour function, with whether each was a percentage,
-    /// avoiding heap allocations when no `calc(` is present.
-    fn numbers_4(args: &str) -> ([(f32, bool); 4], usize) {
+    /// avoiding heap allocations when no `calc(` is present. Returns length `0`
+    /// if any token violates CSS `<number-token>` grammar.
+    fn numbers_4(args: &str, allow_hue_unit: bool) -> ([(f32, bool); 4], usize) {
         let resolved: Cow<'_, str> = if find_ignore_ascii_case(args, "calc(").is_some() {
             let mut buf = args.to_string();
             while let Some(at) = find_ignore_ascii_case(&buf, "calc(") {
                 let Some(end) = matching_paren(&buf, at + 4) else {
-                    break;
+                    return ([(0.0, false); 4], 0);
                 };
-                let value = length(&buf[at..=end], 14.0, 100.0, [0.0, 0.0])
-                    .map_or_else(String::new, |n| n.to_string());
+                let Some(n) =
+                    length(&buf[at..=end], 14.0, 100.0, [0.0, 0.0]).filter(|v| v.is_finite())
+                else {
+                    return ([(0.0, false); 4], 0);
+                };
+                let value = n.to_string();
                 buf.replace_range(at..=end, &value);
             }
             Cow::Owned(buf)
@@ -445,20 +495,42 @@ pub(crate) mod css {
         };
         let mut out = [(0.0f32, false); 4];
         let mut len = 0;
-        for p in resolved.split(|c: char| c == ',' || c == '/' || c.is_whitespace()) {
-            if p.is_empty() {
+        for raw in resolved.split(|c: char| c == ',' || c == '/' || c.is_whitespace()) {
+            if raw.is_empty() {
                 continue;
             }
-            let pct = p.ends_with('%');
-            let p = p.strip_suffix('%').unwrap_or(p);
-            let p = strip_suffix_ignore_ascii_case(p, "deg").unwrap_or(p);
-            if let Ok(x) = p.parse::<f32>() {
-                out[len] = (x, pct);
-                len += 1;
-                if len == 4 {
-                    break;
-                }
+            if len == 4 {
+                return ([(0.0, false); 4], 0);
             }
+            let pct = raw.ends_with('%');
+            let (num_str, scale) = if pct {
+                (&raw[..raw.len() - 1], 1.0_f32)
+            } else if allow_hue_unit && len == 0 {
+                if let Some(n) = strip_suffix_ignore_ascii_case(raw, "deg") {
+                    (n, 1.0_f32)
+                } else if let Some(n) = strip_suffix_ignore_ascii_case(raw, "grad") {
+                    (n, 0.9_f32)
+                } else if let Some(n) = strip_suffix_ignore_ascii_case(raw, "rad") {
+                    (n, 180.0 / std::f32::consts::PI)
+                } else if let Some(n) = strip_suffix_ignore_ascii_case(raw, "turn") {
+                    (n, 360.0_f32)
+                } else {
+                    (raw, 1.0_f32)
+                }
+            } else {
+                (raw, 1.0_f32)
+            };
+            if !is_valid_css_number(num_str) {
+                return ([(0.0, false); 4], 0);
+            }
+            let Ok(x) = num_str.parse::<f32>() else {
+                return ([(0.0, false); 4], 0);
+            };
+            if !x.is_finite() {
+                return ([(0.0, false); 4], 0);
+            }
+            out[len] = (x * scale, pct);
+            len += 1;
         }
         (out, len)
     }
@@ -3445,12 +3517,12 @@ fn rounded_points(q: Rect, radii: [f32; 4]) -> Vec<Pos2> {
         (q.right_bottom(), vec2(-r[2], -r[2]), 0.0, r[2]),
         (q.left_bottom(), vec2(r[3], -r[3]), FRAC_PI_2, r[3]),
     ];
-    let steps = 8;
-    let mut points = Vec::with_capacity(4 * (steps + 1));
+    let mut points = Vec::with_capacity(64);
     for (pt, off, begin, rad) in corners {
         if rad <= 0.01 {
             points.push(pt);
         } else {
+            let steps = ((rad * 0.75).ceil() as usize).clamp(12, 32);
             let c = pt + off;
             for i in 0..=steps {
                 let a = begin + FRAC_PI_2 * i as f32 / steps as f32;
@@ -3691,11 +3763,13 @@ fn cached_bg_source(url: &str, text_color: Color32) -> Option<CachedBgSource> {
 }
 
 /// Parse CSS `background-repeat` into `(repeat_x, repeat_y)`.
-fn parse_bg_repeat(value: Option<&str>) -> (bool, bool) {
+pub(crate) fn parse_bg_repeat(value: Option<&str>) -> (bool, bool) {
     let Some(raw) = value else {
         return (true, true);
     };
-    let first = css::split_top_iter(raw, ',').next().unwrap_or("").trim();
+    let clean = raw.trim().trim_end_matches("!important").trim();
+    let first = css::split_top_iter(clean, ',').next().unwrap_or("").trim();
+    let first = first.trim_end_matches("!important").trim();
     let mut words = css::words_iter(first);
     let Some(w0) = words.next() else {
         return (true, true);
@@ -3712,6 +3786,130 @@ fn parse_bg_repeat(value: Option<&str>) -> (bool, bool) {
         (false, true)
     } else {
         (true, true)
+    }
+}
+
+/// Resolves full CSS 1/2/3/4-value `background-position` (stripping
+/// `!important`, supporting `center left`/`center right`, `right 10px bottom
+/// 20px`, negative offsets, `%`, `em`/`rem`/`vw`/`vh`, and `calc()`) into an
+/// `(x, y)` offset in points inside `box_size` for a layer of `img_size`.
+pub(crate) fn resolve_bg_position(
+    pos_prop: Option<&str>,
+    box_size: Vec2,
+    img_size: Vec2,
+    font: f32,
+    viewport: [f32; 2],
+) -> Vec2 {
+    let free_x = box_size.x - img_size.x;
+    let free_y = box_size.y - img_size.y;
+    let Some(raw) = pos_prop else {
+        return Vec2::ZERO;
+    };
+    let clean = raw.trim().trim_end_matches("!important").trim();
+    if clean.is_empty() {
+        return Vec2::ZERO;
+    }
+    let toks: Vec<&str> = css::words_iter(clean).collect();
+    if toks.is_empty() {
+        return Vec2::ZERO;
+    }
+    let is_h = |s: &str| s.eq_ignore_ascii_case("left") || s.eq_ignore_ascii_case("right");
+    let is_v = |s: &str| s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("bottom");
+    let is_c = |s: &str| s.eq_ignore_ascii_case("center");
+    let is_kw = |s: &str| is_h(s) || is_v(s) || is_c(s);
+    let eval_len = |s: &str, free: f32| -> f32 {
+        css::length(s, font, free, viewport)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    };
+    let eval_axis_simple = |s: &str, free: f32| -> f32 {
+        if s.eq_ignore_ascii_case("left") || s.eq_ignore_ascii_case("top") {
+            0.0
+        } else if s.eq_ignore_ascii_case("center") {
+            free * 0.5
+        } else if s.eq_ignore_ascii_case("right") || s.eq_ignore_ascii_case("bottom") {
+            free
+        } else {
+            eval_len(s, free)
+        }
+    };
+
+    match toks.as_slice() {
+        [a] => {
+            if is_v(a) {
+                vec2(free_x * 0.5, eval_axis_simple(a, free_y))
+            } else {
+                vec2(eval_axis_simple(a, free_x), free_y * 0.5)
+            }
+        }
+        [a, b] => {
+            // `top left`, `bottom center`, `center left`, `center right` swap axes.
+            let (px, py) = if is_v(a) || is_h(b) { (b, a) } else { (a, b) };
+            vec2(eval_axis_simple(px, free_x), eval_axis_simple(py, free_y))
+        }
+        _ => {
+            // 3- or 4-value edge-offset syntax (`right 10px bottom 20px`,
+            // `center bottom 20px`, `right 10px center`, `bottom 20px right 10px`).
+            let mut x: Option<f32> = None;
+            let mut y: Option<f32> = None;
+            let mut i = 0;
+            while i < toks.len() {
+                let tok = toks[i];
+                if tok.eq_ignore_ascii_case("left") {
+                    let off = toks
+                        .get(i + 1)
+                        .filter(|next| !is_kw(next))
+                        .map(|next| {
+                            i += 1;
+                            eval_len(next, free_x)
+                        })
+                        .unwrap_or(0.0);
+                    x = Some(off);
+                } else if tok.eq_ignore_ascii_case("right") {
+                    let off = toks
+                        .get(i + 1)
+                        .filter(|next| !is_kw(next))
+                        .map(|next| {
+                            i += 1;
+                            eval_len(next, free_x)
+                        })
+                        .unwrap_or(0.0);
+                    x = Some(free_x - off);
+                } else if tok.eq_ignore_ascii_case("top") {
+                    let off = toks
+                        .get(i + 1)
+                        .filter(|next| !is_kw(next))
+                        .map(|next| {
+                            i += 1;
+                            eval_len(next, free_y)
+                        })
+                        .unwrap_or(0.0);
+                    y = Some(off);
+                } else if tok.eq_ignore_ascii_case("bottom") {
+                    let off = toks
+                        .get(i + 1)
+                        .filter(|next| !is_kw(next))
+                        .map(|next| {
+                            i += 1;
+                            eval_len(next, free_y)
+                        })
+                        .unwrap_or(0.0);
+                    y = Some(free_y - off);
+                } else if is_c(tok) {
+                    if x.is_none() && (i == 0 || y.is_some()) {
+                        x = Some(free_x * 0.5);
+                    } else if y.is_none() {
+                        y = Some(free_y * 0.5);
+                    }
+                } else if x.is_none() {
+                    x = Some(eval_len(tok, free_x));
+                } else if y.is_none() {
+                    y = Some(eval_len(tok, free_y));
+                }
+                i += 1;
+            }
+            vec2(x.unwrap_or(free_x * 0.5), y.unwrap_or(free_y * 0.5))
+        }
     }
 }
 
@@ -3820,7 +4018,11 @@ fn paint_url_into(
         return;
     }
     let font = 14.0;
-    let size_v = size_prop.unwrap_or("auto").trim();
+    let size_v = size_prop
+        .unwrap_or("auto")
+        .trim()
+        .trim_end_matches("!important")
+        .trim();
     let size = if size_v.eq_ignore_ascii_case("cover") {
         natural * (rect.width() / natural.x).max(rect.height() / natural.y)
     } else if size_v.eq_ignore_ascii_case("contain") {
@@ -3843,42 +4045,8 @@ fn paint_url_into(
     if size.x <= 0.0 || size.y <= 0.0 {
         return;
     }
-    let pos_v = pos_prop.unwrap_or("0 0");
-    let mut pos_iter = css::words_iter(pos_v);
-    let p0 = pos_iter.next().unwrap_or("0");
-    let p1 = pos_iter.next();
-    let is_y_kw = |s: &str| s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("bottom");
-    let (px, py) = match p1 {
-        None => {
-            if is_y_kw(p0) {
-                ("center", p0)
-            } else {
-                (p0, "center")
-            }
-        }
-        Some(p1) => {
-            if is_y_kw(p0) {
-                (p1, p0)
-            } else {
-                (p0, p1)
-            }
-        }
-    };
-    let axis = |v: &str, free: f32, reference: f32| {
-        if v.eq_ignore_ascii_case("left") || v.eq_ignore_ascii_case("top") {
-            0.0
-        } else if v.eq_ignore_ascii_case("center") {
-            free / 2.0
-        } else if v.eq_ignore_ascii_case("right") || v.eq_ignore_ascii_case("bottom") {
-            free
-        } else if let Some(p) = v.strip_suffix('%') {
-            free * p.parse::<f32>().unwrap_or(0.0) / 100.0
-        } else {
-            css::length(v, font, reference, viewport).unwrap_or(0.0)
-        }
-    };
-    let x = axis(px, rect.width() - size.x, rect.width());
-    let y = axis(py, rect.height() - size.y, rect.height());
+    let pos_off = resolve_bg_position(pos_prop, rect.size(), size, font, viewport);
+    let (x, y) = (pos_off.x, pos_off.y);
     let (repeat_x, repeat_y) = parse_bg_repeat(repeat_prop);
     let tint = Color32::WHITE.gamma_multiply(ui.opacity());
     // `filter: blur()`: a copy scaled down to about one texel per blur
@@ -3988,8 +4156,14 @@ pub(crate) fn paint_url_background(
 }
 
 /// Paint the `url()` image of `style`'s background into `rect` (an anchor's
-/// box or `::before` layer), sized and placed as the style says.
-pub(crate) fn paint_style_image(ui: &egui::Ui, rect: Rect, style: &Style) {
+/// box or `::before` layer), sized and placed as the style says, clipped to
+/// `style.border_radius` or `fallback_corners` when unset/inherited.
+pub(crate) fn paint_style_image_rounded(
+    ui: &egui::Ui,
+    rect: Rect,
+    style: &Style,
+    fallback_corners: CornerRadius,
+) {
     let vars = plugin_dom::vars();
     let none = BTreeMap::new();
     let cx = Cx {
@@ -4002,15 +4176,20 @@ pub(crate) fn paint_style_image(ui: &egui::Ui, rect: Rect, style: &Style) {
         .as_deref()
         .map(|r| {
             let resolved = css::resolve_vars_cow(r, cx.vars);
-            corners_u8(parse_corners_f32(
-                &resolved,
-                rect.width(),
-                rect.height(),
-                14.0,
-                cx.viewport,
-            ))
+            let clean = resolved.trim().trim_end_matches("!important").trim();
+            if clean.eq_ignore_ascii_case("inherit") {
+                fallback_corners
+            } else {
+                corners_u8(parse_corners_f32(
+                    clean,
+                    rect.width(),
+                    rect.height(),
+                    14.0,
+                    cx.viewport,
+                ))
+            }
         })
-        .unwrap_or(CornerRadius::ZERO);
+        .unwrap_or(fallback_corners);
     let idx = ui.painter().add(egui::Shape::Noop);
     paint_background(ui, idx, rect, style, 0.0, corners, &cx);
 }
@@ -15509,8 +15688,9 @@ mod tests {
             .expect("a white thumb");
         assert!((thumb.width() - 3.0).abs() < 0.01, "{thumb:?}");
         assert!((thumb.height() - 12.0).abs() < 0.01, "{thumb:?}");
-        // The track: a mesh 4 high, white at its left end, 30 % white at its
-        // right end.
+        // The track: a mesh 4 high (solid interior inset by 0.5 px + 1 px AA
+        // fringe centered on the mathematical edge), white at its left end,
+        // 30 % white at its right end.
         let mesh = shapes
             .iter()
             .find_map(|s| match &s.shape {
@@ -15518,29 +15698,38 @@ mod tests {
                 _ => None,
             })
             .expect("a track");
-        let (top, bottom) = mesh
-            .vertices
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(t, b), v| {
-                (t.min(v.pos.y), b.max(v.pos.y))
-            });
+        let bounds = |pred: &dyn Fn(&egui::epaint::Vertex) -> bool| {
+            mesh.vertices.iter().filter(|v| pred(v)).fold(
+                (f32::MAX, f32::MIN, f32::MAX, f32::MIN),
+                |(l, r, t, b), v| {
+                    (
+                        l.min(v.pos.x),
+                        r.max(v.pos.x),
+                        t.min(v.pos.y),
+                        b.max(v.pos.y),
+                    )
+                },
+            )
+        };
+        let (in_left, in_right, in_top, in_bottom) = bounds(&|v| v.color.a() > 0);
+        let (out_left, out_right, out_top, out_bottom) = bounds(&|_| true);
+        let (left, right, top, bottom) = (
+            0.5 * (in_left + out_left),
+            0.5 * (in_right + out_right),
+            0.5 * (in_top + out_top),
+            0.5 * (in_bottom + out_bottom),
+        );
         assert!((bottom - top - 4.0).abs() < 0.01, "{top} {bottom}");
-        let (left, right) = mesh
-            .vertices
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(l, r), v| {
-                (l.min(v.pos.x), r.max(v.pos.x))
-            });
         assert!((right - left - 86.0).abs() < 0.01, "{left} {right}");
         let at = |x: f32| {
             mesh.vertices
                 .iter()
-                .find(|v| (v.pos.x - x).abs() < 0.01)
+                .find(|v| v.color.a() > 0 && (v.pos.x - x).abs() < 0.01)
                 .map(|v| v.color)
                 .unwrap()
         };
-        assert_eq!(at(left), Color32::WHITE);
-        assert!(at(right).a() < 0x60, "{:?}", at(right));
+        assert_eq!(at(in_left), Color32::WHITE);
+        assert!(at(in_right).a() < 0x60, "{:?}", at(in_right));
         // Centred: the thumb's middle is the track's.
         let track_mid = (top + bottom) / 2.0;
         assert!((thumb.center().y - track_mid).abs() < 0.01);
@@ -18353,6 +18542,89 @@ unloads.add(() => {
         assert!(
             delay_real > std::time::Duration::from_secs(1),
             "broken data: background image must not spin after decode error: repaint_delay={delay_real:?}"
+        );
+    }
+
+    #[test]
+    fn css_color_strictly_validates_css_number_tokens() {
+        // Invalid trailing dot (`0.`), NaN, infinity, and trailing junk must return None.
+        assert_eq!(css::color("rgba(255, 255, 255, 0.)"), None);
+        assert_eq!(css::color("rgba(255., 255, 255, 0.5)"), None);
+        assert_eq!(css::color("rgba(255, 255, 255, nan)"), None);
+        assert_eq!(css::color("rgba(255, 255, 255, inf)"), None);
+        assert_eq!(css::color("rgba(255, 255, 255, -inf)"), None);
+        assert_eq!(css::color("rgba(255, 255, 255, 0.5px)"), None);
+        assert_eq!(css::color("rgb(255, 0, 0, 0.5, 1)"), None);
+        assert_eq!(css::color("rgb(10deg, 0, 0)"), None);
+
+        // Valid CSS <number-token> forms still parse accurately.
+        assert_eq!(
+            css::color("rgba(255, 255, 255, .5)"),
+            Some(Color32::from_rgba_unmultiplied(255, 255, 255, 128))
+        );
+        assert_eq!(
+            css::color("rgb(1e2, 50, 0)"),
+            Some(Color32::from_rgb(100, 50, 0))
+        );
+        assert_eq!(
+            css::color("hsl(120deg, 100%, 50%)"),
+            Some(Color32::from_rgb(0, 255, 0))
+        );
+    }
+
+    #[test]
+    fn resolve_bg_position_parses_1_2_3_4_values_important_and_calc() {
+        let box_sz = vec2(200.0, 100.0);
+        let img_sz = vec2(40.0, 20.0);
+        let vp = [1000.0, 500.0];
+        // free_x = 160, free_y = 80.
+        assert_eq!(
+            resolve_bg_position(Some("center !important"), box_sz, img_sz, 14.0, vp),
+            vec2(80.0, 40.0)
+        );
+        assert_eq!(
+            resolve_bg_position(Some("center left"), box_sz, img_sz, 14.0, vp),
+            vec2(0.0, 40.0)
+        );
+        assert_eq!(
+            resolve_bg_position(Some("center right"), box_sz, img_sz, 14.0, vp),
+            vec2(160.0, 40.0)
+        );
+        assert_eq!(
+            resolve_bg_position(
+                Some("right 10px bottom 20px !important"),
+                box_sz,
+                img_sz,
+                14.0,
+                vp
+            ),
+            vec2(150.0, 60.0)
+        );
+        assert_eq!(
+            resolve_bg_position(Some("right 10px center"), box_sz, img_sz, 14.0, vp),
+            vec2(150.0, 40.0)
+        );
+        assert_eq!(
+            resolve_bg_position(Some("center bottom 20px"), box_sz, img_sz, 14.0, vp),
+            vec2(80.0, 60.0)
+        );
+        assert_eq!(
+            resolve_bg_position(
+                Some("left -5px top calc(50% - 10px)"),
+                box_sz,
+                img_sz,
+                14.0,
+                vp
+            ),
+            vec2(-5.0, 30.0)
+        );
+        assert_eq!(
+            resolve_bg_position(Some("2em 10vh"), box_sz, img_sz, 14.0, vp),
+            vec2(28.0, 50.0)
+        );
+        assert_eq!(
+            parse_bg_repeat(Some("no-repeat !important")),
+            (false, false)
         );
     }
 }

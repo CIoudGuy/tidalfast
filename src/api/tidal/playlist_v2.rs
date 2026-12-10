@@ -31,6 +31,10 @@ use super::{ApiError, Call, Result, TidalClient};
 const LIST_TTL: Duration = Duration::from_secs(30);
 /// How long a playlist is read through v2 without trying v1 first.
 const BROKEN_TTL: Duration = Duration::from_secs(600);
+/// Maximum cached playlist item lists retained in memory.
+const MAX_CACHED_LISTS: usize = 16;
+/// Maximum broken-playlist markers retained in memory.
+const MAX_BROKEN_ENTRIES: usize = 128;
 /// Pages of 20 entries; a playlist is capped at 5000 entries by TIDAL.
 const MAX_PAGES: usize = 300;
 const INCLUDE: &str = "items,items.artists,items.albums,items.albums.coverArt,items.thumbnailArt";
@@ -47,6 +51,44 @@ impl V2Playlists {
             .v2_playlists
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn insert_broken(&mut self, id: String, now: Instant) {
+        self.broken
+            .retain(|_, at| now.saturating_duration_since(*at) < BROKEN_TTL);
+        if !self.broken.contains_key(&id) {
+            while self.broken.len() >= MAX_BROKEN_ENTRIES {
+                let Some(oldest) = self
+                    .broken
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                self.broken.remove(&oldest);
+            }
+        }
+        self.broken.insert(id, now);
+    }
+
+    fn insert_entries(&mut self, id: String, now: Instant, entries: std::sync::Arc<Vec<Value>>) {
+        self.entries
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < LIST_TTL);
+        if !self.entries.contains_key(&id) {
+            while self.entries.len() >= MAX_CACHED_LISTS {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(id, (now, entries));
     }
 }
 
@@ -89,10 +131,9 @@ impl TidalClient {
             None => {
                 let entries = std::sync::Arc::new(self.read_playlist_v2(id).await?);
                 let mut state = V2Playlists::lock(self);
-                state.broken.insert(id.to_string(), Instant::now());
-                state
-                    .entries
-                    .insert(id.to_string(), (Instant::now(), entries.clone()));
+                let now = Instant::now();
+                state.insert_broken(id.to_string(), now);
+                state.insert_entries(id.to_string(), now, entries.clone());
                 entries
             }
         };
@@ -203,7 +244,7 @@ impl TidalClient {
                 .await?;
         }
         let mut state = V2Playlists::lock(self);
-        state.broken.insert(id.to_string(), Instant::now());
+        state.insert_broken(id.to_string(), Instant::now());
         state.entries.remove(id);
         Ok(())
     }
@@ -266,7 +307,7 @@ impl TidalClient {
         self.send(Call::new(Method::PATCH, url).json_api(&body))
             .await?;
         let mut state = V2Playlists::lock(self);
-        state.broken.insert(id.to_string(), Instant::now());
+        state.insert_broken(id.to_string(), Instant::now());
         state.entries.remove(id);
         Ok(())
     }
@@ -486,5 +527,48 @@ mod tests {
         assert_eq!(minimal.is_playable, None);
         assert!(minimal.quality_tags.is_empty());
         assert_eq!(minimal.audio_quality, None);
+    }
+
+    #[test]
+    fn v2_playlists_cache_prunes_expired_entries_and_enforces_caps() {
+        let mut cache = V2Playlists::default();
+        let base = Instant::now();
+        let empty = std::sync::Arc::new(Vec::new());
+
+        // Insert more entries than MAX_CACHED_LISTS; oldest ones are evicted.
+        for i in 0..(MAX_CACHED_LISTS + 5) {
+            cache.insert_entries(
+                format!("list-{i}"),
+                base + Duration::from_millis(i as u64),
+                empty.clone(),
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_LISTS);
+        assert!(!cache.entries.contains_key("list-0"));
+        assert!(
+            cache
+                .entries
+                .contains_key(&format!("list-{}", MAX_CACHED_LISTS + 4))
+        );
+
+        // Expired entries are pruned on subsequent insert.
+        let expired_now = base + LIST_TTL + Duration::from_secs(5);
+        cache.insert_entries("fresh-list".into(), expired_now, empty);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key("fresh-list"));
+
+        // Broken markers obey MAX_BROKEN_ENTRIES and expire after BROKEN_TTL.
+        for i in 0..(MAX_BROKEN_ENTRIES + 10) {
+            cache.insert_broken(
+                format!("broken-{i}"),
+                base + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(cache.broken.len(), MAX_BROKEN_ENTRIES);
+        assert!(!cache.broken.contains_key("broken-0"));
+        let after_broken_ttl = base + BROKEN_TTL + Duration::from_secs(5);
+        cache.insert_broken("fresh-broken".into(), after_broken_ttl);
+        assert_eq!(cache.broken.len(), 1);
+        assert!(cache.broken.contains_key("fresh-broken"));
     }
 }

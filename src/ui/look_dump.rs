@@ -96,7 +96,10 @@ pub fn looks_report(tree: &HostTree) -> Value {
                         o.insert("glass".into(), json!(h.glass));
                     }
                     if let Some(look) = look_of(h, &s.vars, s.frame.viewport) {
-                        o.insert("look".into(), look_json(&look));
+                        let rect = n.rect.map(|[x, y, w, h]| {
+                            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+                        });
+                        o.insert("look".into(), look_json_in(&look, rect));
                     }
                 });
             }
@@ -211,8 +214,10 @@ fn rgba(c: Color32) -> Value {
     json!(c.to_srgba_unmultiplied())
 }
 
-/// The look's set fields, by the CSS property each comes from.
-fn look_json(l: &AnchorLook) -> Value {
+/// The look's set fields, by the CSS property each comes from, with lazy
+/// percentage / `calc()` `border-radius` and `translate` resolved against
+/// `rect` when available.
+fn look_json_in(l: &AnchorLook, rect: Option<egui::Rect>) -> Value {
     let mut o = Map::new();
     if let Some(c) = l.fill {
         o.insert("background-color".into(), rgba(c));
@@ -220,25 +225,77 @@ fn look_json(l: &AnchorLook) -> Value {
     if l.layers {
         o.insert("layers".into(), json!(true));
     }
-    if let Some(c) = l.corners {
+    if let Some(r) = rect.filter(|_| l.corners_spec.is_some()) {
+        let c = l.corners_for(r, egui::CornerRadius::ZERO);
+        o.insert("border-radius".into(), json!([c.nw, c.ne, c.se, c.sw]));
+    } else if let Some(c) = l.corners {
         // CSS order: top-left, top-right, bottom-right, bottom-left.
         o.insert("border-radius".into(), json!([c.nw, c.ne, c.se, c.sw]));
     }
-    if let Some((widths, c)) = l.sides {
+    if let Some(bs) = l.sides_styled {
+        o.insert("border-width".into(), json!(bs.widths));
+        if let Some((_, c)) = bs.uniform_color_solid() {
+            o.insert("border-color".into(), rgba(c));
+        } else {
+            o.insert(
+                "border-color".into(),
+                json!(bs.colors.map(|c| c.to_srgba_unmultiplied())),
+            );
+        }
+    } else if let Some((widths, c)) = l.sides {
         o.insert("border-width".into(), json!(widths));
         o.insert("border-color".into(), rgba(c));
     }
-    if let Some(s) = l.shadow {
+    if l.border_image.is_some() {
+        o.insert("border-image".into(), json!(true));
+    }
+    if let Some(first_outer) = l.box_shadows.iter().find(|s| !s.inset) {
+        o.insert(
+            "box-shadow".into(),
+            json!({
+                "offset": [first_outer.offset_x, first_outer.offset_y],
+                "blur": first_outer.blur,
+                "spread": first_outer.spread,
+                "color": rgba(first_outer.color),
+            }),
+        );
+    } else if let Some(s) = l.shadow {
         o.insert(
             "box-shadow".into(),
             json!({ "offset": s.offset, "blur": s.blur, "spread": s.spread, "color": rgba(s.color) }),
         );
     }
-    if let Some((c, blur, spread)) = l.glow {
+    if let Some(first_inset) = l.box_shadows.iter().find(|s| s.inset) {
         o.insert(
             "box-shadow-inset".into(),
-            json!({ "blur": blur, "spread": spread, "color": rgba(c) }),
+            json!({
+                "offset": [first_inset.offset_x, first_inset.offset_y],
+                "blur": first_inset.blur,
+                "spread": first_inset.spread,
+                "color": rgba(first_inset.color),
+            }),
         );
+    } else if let Some((c, blur, spread)) = l.glow {
+        o.insert(
+            "box-shadow-inset".into(),
+            json!({ "offset": [0.0, 0.0], "blur": blur, "spread": spread, "color": rgba(c) }),
+        );
+    }
+    if !l.box_shadows.is_empty() {
+        let all: Vec<Value> = l
+            .box_shadows
+            .iter()
+            .map(|s| {
+                json!({
+                    "inset": s.inset,
+                    "offset": [s.offset_x, s.offset_y],
+                    "blur": s.blur,
+                    "spread": s.spread,
+                    "color": rgba(s.color),
+                })
+            })
+            .collect();
+        o.insert("box-shadows".into(), Value::Array(all));
     }
     if let Some(v) = l.opacity {
         o.insert("opacity".into(), json!(v));
@@ -267,8 +324,9 @@ fn look_json(l: &AnchorLook) -> Value {
     if let Some(v) = l.scale {
         o.insert("scale".into(), json!(v));
     }
-    if l.translate != egui::Vec2::ZERO {
-        o.insert("translate".into(), json!([l.translate.x, l.translate.y]));
+    let translate = rect.map_or(l.translate, |r| l.translate_for(r));
+    if translate != egui::Vec2::ZERO {
+        o.insert("translate".into(), json!([translate.x, translate.y]));
     }
     Value::Object(o)
 }
@@ -363,5 +421,44 @@ mod tests {
         let ink = run["ink"].as_array().expect("ink");
         assert!(ink[2].as_f64() > Some(41.0) && ink[3].as_f64() > Some(31.0));
         assert_eq!(report["images"], json!([[100.0, 100.0, 148.0, 148.0]]));
+    }
+
+    #[test]
+    fn look_dump_preserves_full_inset_shadows_and_resolves_lazy_percent_fields() {
+        let mut tree = dom_anchors::build(&dom_anchors::sample_frame());
+        if let Some(footer) = tree.nodes.iter_mut().find(|n| n.key == keys::FOOTER) {
+            footer.rect = Some([0.0, 700.0, 200.0, 100.0]);
+        }
+        let mut overlay = DomOverlay::default();
+        overlay.hosts.insert(
+            keys::FOOTER.into(),
+            HostOverride {
+                style: Style {
+                    border_radius: Some("25%".into()),
+                    transform: Some("translate(10%, -20%)".into()),
+                    box_shadow: Some(
+                        "inset 4px -6px 12px 2px #ff0000, inset 0 2px 8px 0 #00ff00".into(),
+                    ),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        super::super::test_overlay(Some(overlay));
+        let report = looks_report(&tree);
+        super::super::test_overlay(None);
+
+        let nodes = report["nodes"].as_array().expect("nodes");
+        let footer = nodes
+            .iter()
+            .find(|n| n["key"] == json!(keys::FOOTER))
+            .expect("footer");
+        let look = &footer["look"];
+        assert_eq!(look["border-radius"], json!([25, 25, 25, 25]));
+        assert_eq!(look["translate"], json!([20.0, -20.0]));
+        assert_eq!(look["box-shadow-inset"]["offset"], json!([4.0, -6.0]));
+        assert_eq!(look["box-shadow-inset"]["blur"], json!(12.0));
+        assert_eq!(look["box-shadow-inset"]["spread"], json!(2.0));
+        assert_eq!(look["box-shadows"].as_array().map(Vec::len), Some(2));
     }
 }

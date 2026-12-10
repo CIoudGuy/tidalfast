@@ -1127,17 +1127,26 @@
 		}
 		return cached;
 	};
-	const runInterceptors = (type, payload, skipPlugin) => {
+	const runInterceptors = (type, payload, skipPlugin, onlyPlugin) => {
 		let dispatch = true;
 		const set = interceptors[type];
 		if (set && set.size > 0) {
+			const fromHost = L.pluginFromStack() === undefined;
+			let prevPlugin = Symbol();
 			for (const cb of [...set]) {
 				// A plugin's own dispatch is not offered back to it: a plugin
 				// that cancels an action and dispatches its replacement
 				// would otherwise cancel that again, forever.
 				if (skipPlugin && cb.__lunaPlugin === skipPlugin) continue;
+				if (onlyPlugin !== undefined && cb.__lunaPlugin !== onlyPlugin && !cb.__lunaDeliverable) continue;
+				if (fromHost && cb.__lunaPlugin !== prevPlugin) {
+					prevPlugin = cb.__lunaPlugin;
+					try {
+						callOp("watchdog.reset", null);
+					} catch {}
+				}
 				try {
-					const r = cb(payload, type);
+					const r = onlyPlugin !== undefined ? cb(payload, type, onlyPlugin) : cb(payload, type);
 					if (r === true) dispatch = false;
 					else if (r instanceof Promise) r.catch(L.reportError);
 				} catch (err) {
@@ -1854,6 +1863,53 @@
 		return r ?? (kind === "save" ? { canceled: true, filePath: "" } : { canceled: true, filePaths: [] });
 	};
 	const nativeExports = {};
+	const pluginNativeExports = new Map();
+	const lookupNative = (fileName, caller) => {
+		if (caller) {
+			const own = pluginNativeExports.get(caller);
+			if (own?.has(fileName)) return own.get(fileName);
+		}
+		if (Object.prototype.hasOwnProperty.call(nativeExports, fileName)) {
+			return nativeExports[fileName];
+		}
+		let match;
+		let count = 0;
+		for (const map of pluginNativeExports.values()) {
+			if (map.has(fileName)) {
+				match = map.get(fileName);
+				count++;
+				if (count > 1) return undefined;
+			}
+		}
+		return count === 1 ? match : undefined;
+	};
+	const nativeViewFor = (plugin) =>
+		new Proxy(nativeExports, {
+			get(target, prop, receiver) {
+				if (typeof prop === "string") {
+					const found = lookupNative(prop, plugin);
+					if (found !== undefined) return found;
+				}
+				return Reflect.get(target, prop, receiver);
+			},
+			has(target, prop) {
+				if (typeof prop === "string" && lookupNative(prop, plugin) !== undefined) return true;
+				return Reflect.has(target, prop);
+			},
+			getOwnPropertyDescriptor(target, prop) {
+				if (typeof prop === "string") {
+					const found = lookupNative(prop, plugin);
+					if (found !== undefined) return { configurable: true, enumerable: true, writable: false, value: found };
+				}
+				return Reflect.getOwnPropertyDescriptor(target, prop);
+			},
+			ownKeys(target) {
+				const keys = new Set(Reflect.ownKeys(target));
+				const own = pluginNativeExports.get(plugin);
+				if (own) for (const k of own.keys()) keys.add(k);
+				return [...keys];
+			},
+		});
 	const libNative = {
 		pkg: async () => ({ name: "luna", version: g.__lunaVersions.luna }),
 		// TidaLuna's native FetchProgress is a class: called over IPC it
@@ -1981,12 +2037,12 @@
 		if (caller) return caller;
 		throw new Error("Native code can only be registered by a plugin's own code");
 	};
-	const nativeOwners = new Map();
 	const registerNative = async (fileName, code) => {
 		const plugin = nativeOwner();
-		const exports = await L.node.loadNative(plugin, fileName, code, nativeExports);
-		nativeExports[fileName] = exports;
-		nativeOwners.set(fileName, plugin);
+		const exports = await L.node.loadNative(plugin, fileName, code, nativeViewFor(plugin));
+		let own = pluginNativeExports.get(plugin);
+		if (!own) pluginNativeExports.set(plugin, (own = new Map()));
+		own.set(fileName, exports);
 		const channel = `__LunaNative.${fileName}`;
 		return channel;
 	};
@@ -1996,8 +2052,9 @@
 			if (channel === "__Luna.registerNative") return registerNative(args[0], args[1]);
 			if (typeof channel === "string" && channel.startsWith("__LunaNative.")) {
 				const fileName = channel.slice("__LunaNative.".length);
+				const caller = L.pluginFromStack() ?? L.running;
 				const [exportName, ...rest] = args;
-				const exp = nativeExports[fileName];
+				const exp = lookupNative(fileName, caller);
 				if (exp === undefined) throw new Error(`Native module ${fileName} is not registered`);
 				const fn = exp[exportName];
 				if (typeof fn !== "function") throw new Error(`[Luna.native] (${fileName}).${exportName} is not a function`);
@@ -2526,7 +2583,7 @@
 		plugin._installWait?.();
 		plugin.loadError._ = undefined;
 		try {
-			await unloadPlugin({ name, quiet: true });
+			await unloadPlugin({ name, quiet: true, reloading: true });
 			while (pendingDiscards[name]) await pendingDiscards[name];
 			if (!current()) return;
 			importing[name] = token;
@@ -2597,7 +2654,7 @@
 			}
 		}
 	};
-	const unloadPlugin = async ({ name, quiet }) => {
+	const unloadPlugin = async ({ name, quiet, reloading }) => {
 		const plugin = LunaPlugin.getByName(name);
 		const ns = modules[name];
 		settingsRoots[name]?.unmount();
@@ -2608,7 +2665,8 @@
 		unloads?.clear();
 		sweepPlugin(name);
 		delete modules[name];
-		if (!quiet) status(name, "unloaded");
+		if (reloading) status(name, "reloading");
+		else if (!quiet) status(name, "unloaded");
 	};
 	// Safety net: anything the plugin left behind.
 	const sweepPlugin = (name) => {
@@ -2623,11 +2681,7 @@
 		L.wsCloseAll?.(name);
 		L.node?.dropShortcuts?.(name);
 		L.node?.dropIpcMain?.(name);
-		for (const [fileName, owner] of [...nativeOwners]) {
-			if (owner !== name) continue;
-			nativeOwners.delete(fileName);
-			delete nativeExports[fileName];
-		}
+		pluginNativeExports.delete(name);
 		L.media?.sweepPlugin?.(name);
 		L.sweepWorkers?.(name);
 		L.sweepBlobs?.(name);
@@ -2651,6 +2705,16 @@
 		switch (kind) {
 			case "load":
 				return void loadPlugin(arg);
+			case "deliver_to_plugin": {
+				const target = arg?.plugin;
+				if (!target || modules[target] === undefined) return;
+				for (const act of arg?.actions ?? []) {
+					if (act && typeof act.type === "string") {
+						runInterceptors(act.type, act.payload, undefined, target);
+					}
+				}
+				return;
+			}
 			case "clear_tidal_fetches":
 				return void L.clearTidalFetches?.(arg.plugin);
 			case "resolve_local_playback": {

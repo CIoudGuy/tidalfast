@@ -1225,10 +1225,10 @@ impl LunaHost for AppHost {
     /// paints it (the frame reads both as it starts), now or, in the
     /// background, with its next pass ([`AppHost::change_delay`]).
     fn changed(&self) {
-        self.urgent_prompts.store(
-            crate::luna::is_urgent_change(),
-            std::sync::atomic::Ordering::Release,
-        );
+        if let Some(urgent) = crate::luna::urgent_change_override() {
+            self.urgent_prompts
+                .store(urgent, std::sync::atomic::Ordering::Release);
+        }
         self.wake_for_change(false);
     }
 
@@ -2726,7 +2726,12 @@ mod tests {
         assert!(host.change_delay(now, false).is_some());
         host.set_urgent_prompts(true);
         assert_eq!(host.change_delay(now, false), None);
-        host.set_urgent_prompts(false);
+        // Plain non-prompt changed() calls (canvas/DOM/page) must not clear urgent_prompts.
+        host.changed();
+        assert_eq!(host.change_delay(now, false), None);
+        // Only an explicit non-urgent publish clears it.
+        crate::luna::with_urgent_change(false, || host.changed());
+        assert!(host.change_delay(now, false).is_some());
     }
 
     #[test]

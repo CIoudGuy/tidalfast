@@ -44,11 +44,78 @@ thread_local! {
     static TEXTURES: RefCell<HashMap<u64, Tex>> = RefCell::default();
 }
 
+/// Supported CSS `mix-blend-mode` values composited via OpenGL blend state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanvasBlend {
+    Screen,
+    Multiply,
+    Lighten,
+    PlusLighter,
+}
+
+impl CanvasBlend {
+    fn parse(value: Option<&str>) -> Option<Self> {
+        let v = value?.trim();
+        let v = v.strip_suffix("!important").unwrap_or(v).trim();
+        if v.eq_ignore_ascii_case("screen") {
+            Some(Self::Screen)
+        } else if v.eq_ignore_ascii_case("multiply") {
+            Some(Self::Multiply)
+        } else if v.eq_ignore_ascii_case("lighten") {
+            Some(Self::Lighten)
+        } else if v.eq_ignore_ascii_case("plus-lighter") {
+            Some(Self::PlusLighter)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(eq_rgb, eq_alpha, src_rgb, dst_rgb, src_alpha, dst_alpha)`
+    /// for premultiplied RGBA source over premultiplied framebuffer.
+    fn gl_state(self) -> (u32, u32, u32, u32, u32, u32) {
+        match self {
+            Self::Screen => (
+                glow::FUNC_ADD,
+                glow::FUNC_ADD,
+                glow::ONE_MINUS_DST_COLOR,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            ),
+            Self::Multiply => (
+                glow::FUNC_ADD,
+                glow::FUNC_ADD,
+                glow::DST_COLOR,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            ),
+            Self::Lighten => (
+                glow::MAX,
+                glow::FUNC_ADD,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            ),
+            Self::PlusLighter => (
+                glow::FUNC_ADD,
+                glow::FUNC_ADD,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE,
+            ),
+        }
+    }
+}
+
 /// Draws the canvas at its CSS size (`width`/`height`), or its pixel size.
 /// `true` when it took room.
 pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<f32>) -> bool {
     let Some(id) = key(node) else { return false };
     let frame = lc::frame(id);
+    let blend = CanvasBlend::parse(node.style.mix_blend_mode.as_deref());
     let attr = |n: &str| {
         node.attrs
             .iter()
@@ -70,6 +137,52 @@ pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<
     }
     match frame {
         Some(Frame::Pixels(p)) if p.w > 0 && p.h > 0 => {
+            if let Some(mode) = blend {
+                let opacity = ui.opacity();
+                let max_side = ui.ctx().input(|i| i.max_texture_side) as u32;
+                let pixels = if p.w > max_side || p.h > max_side {
+                    let img = crate::texture_fit::fit(
+                        ui.ctx(),
+                        egui::ColorImage::from_rgba_premultiplied(
+                            [p.w as usize, p.h as usize],
+                            &p.rgba,
+                        ),
+                    );
+                    let mut rgba = Vec::with_capacity(img.pixels.len() * 4);
+                    for px in img.pixels {
+                        rgba.extend_from_slice(&px.to_array());
+                    }
+                    Arc::new(lc::Pixels {
+                        w: img.size[0] as u32,
+                        h: img.size[1] as u32,
+                        version: p.version,
+                        rgba,
+                    })
+                } else {
+                    p
+                };
+                let (area, corners) = match super::cover_tilt::projected(rect) {
+                    Some(c) => (Rect::from_points(&c.map(|(pt, _)| pt)).expand(1.0), c),
+                    None => (
+                        rect,
+                        [
+                            rect.left_top(),
+                            rect.right_top(),
+                            rect.right_bottom(),
+                            rect.left_bottom(),
+                        ]
+                        .map(|pt| (pt, 1.0)),
+                    ),
+                };
+                let cb = egui_glow::CallbackFn::new(move |info, painter| {
+                    blit_pixels_2d(id, &pixels, &info, painter, corners, opacity, mode);
+                });
+                ui.painter().add(egui::PaintCallback {
+                    rect: area,
+                    callback: Arc::new(cb),
+                });
+                return true;
+            }
             let pass = ui.ctx().cumulative_pass_nr();
             let tex = TEXTURES.with(|t| {
                 let mut t = t.borrow_mut();
@@ -127,12 +240,12 @@ pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<
             );
         }
         Some(Frame::Gl(g)) if g.w > 0 && g.h > 0 && !g.cmds.is_empty() => {
-            // Inside the now-playing cover's tilt, or faded, the canvas is
-            // drawn offscreen and laid on the screen as a (projected) quad:
-            // a paint callback is not something the tilt can warp.
+            // Inside the now-playing cover's tilt, faded, or using a CSS
+            // mix-blend-mode, the canvas is drawn offscreen and laid on the
+            // screen as a (projected) quad.
             let opacity = ui.opacity();
             let corners = super::cover_tilt::projected(rect).or_else(|| {
-                (opacity < 1.0).then(|| {
+                (opacity < 1.0 || blend.is_some()).then(|| {
                     [
                         rect.left_top(),
                         rect.right_top(),
@@ -146,7 +259,7 @@ pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<
                 Some(corners) => {
                     let area = Rect::from_points(&corners.map(|(p, _)| p)).expand(1.0);
                     let cb = egui_glow::CallbackFn::new(move |info, painter| {
-                        replay_quad(id, &g, &info, painter, corners, opacity);
+                        replay_quad(id, &g, &info, painter, corners, opacity, blend);
                     });
                     (area, cb)
                 }
@@ -221,17 +334,24 @@ impl SmallU32s {
 
 /// Packs the four blit-quad vertices (`[x*w, y*w, 0, w, u, t]` x 4) into a
 /// stack byte buffer with zero heap allocation.
+#[cfg(test)]
 fn pack_blit_quad(corners: [(egui::Pos2, f32); 4], viewport: Rect) -> [u8; 96] {
+    pack_blit_quad_uv(corners, viewport, false)
+}
+
+fn pack_blit_quad_uv(corners: [(egui::Pos2, f32); 4], viewport: Rect, top_down: bool) -> [u8; 96] {
     let mut floats = [0.0f32; 24];
     let inv_w = viewport.width().max(1e-3);
     let inv_h = viewport.height().max(1e-3);
-    // A strip: left-top, right-top, left-bottom, right-bottom; the
-    // picture's first row is the canvas's bottom.
+    // A strip: left-top, right-top, left-bottom, right-bottom. WebGL FBOs have
+    // row 0 at the bottom (`top_down == false`), whereas 2D pixel canvases
+    // store row 0 at the top (`top_down == true`).
+    let (t_top, t_bot) = if top_down { (0.0, 1.0) } else { (1.0, 0.0) };
     for (slot, (i, [u, t])) in [
-        (0, [0.0, 1.0]),
-        (1, [1.0, 1.0]),
-        (3, [0.0, 0.0]),
-        (2, [1.0, 0.0]),
+        (0, [0.0, t_top]),
+        (1, [1.0, t_top]),
+        (3, [0.0, t_bot]),
+        (2, [1.0, t_bot]),
     ]
     .into_iter()
     .enumerate()
@@ -269,6 +389,8 @@ struct GlCache {
     uses: u32,
     /// Offscreen pictures of canvases drawn as quads ([`replay_quad`]).
     screens: HashMap<u64, Screen>,
+    /// Uploaded 2D pixel canvases composited with a CSS `mix-blend-mode`.
+    pixels_2d: HashMap<u64, GlTex>,
     /// The program and buffer laying such a picture on the screen.
     blit: Option<Blit>,
 }
@@ -548,6 +670,51 @@ fn replay(id: u64, frame: &GlFrame, info: &egui::PaintCallbackInfo, painter: &eg
     });
 }
 
+/// Uploads a 2D `<canvas>` pixel frame to a GL texture and composites it
+/// directly into egui's framebuffer with the requested CSS `mix-blend-mode`.
+fn blit_pixels_2d(
+    id: u64,
+    pixels: &lc::Pixels,
+    info: &egui::PaintCallbackInfo,
+    painter: &egui_glow::Painter,
+    corners: [(egui::Pos2, f32); 4],
+    opacity: f32,
+    blend: CanvasBlend,
+) {
+    let gl = painter.gl();
+    let vp = info.viewport_in_pixels();
+    let clip = info.clip_rect_in_pixels();
+    if vp.width_px <= 0 || vp.height_px <= 0 || clip.width_px <= 0 || clip.height_px <= 0 {
+        return;
+    }
+    GL.with(|all| {
+        let mut all = all.borrow_mut();
+        let cache = all.get_or_insert_with(gl, GlCache::default);
+        // SAFETY: called by egui_glow while its context is current.
+        unsafe {
+            if !cache.prepare(gl) {
+                return;
+            }
+            let Some(tex) = cache.upload_pixels_2d(gl, id, pixels) else {
+                gl.bind_vertex_array(None);
+                return;
+            };
+            gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(
+                clip.left_px,
+                clip.from_bottom_px,
+                clip.width_px,
+                clip.height_px,
+            );
+            cache.blit_with_blend(gl, tex, info.viewport, corners, opacity, true, Some(blend));
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+        }
+    });
+}
+
 /// Replays the canvas into a picture of its own, then lays that on the
 /// screen at `corners` (points, each with its perspective divisor) at
 /// `opacity`: the now-playing cover's tilt leans it like the cover.
@@ -558,6 +725,7 @@ fn replay_quad(
     painter: &egui_glow::Painter,
     corners: [(egui::Pos2, f32); 4],
     opacity: f32,
+    blend: Option<CanvasBlend>,
 ) {
     let gl = painter.gl();
     let vp = info.viewport_in_pixels();
@@ -599,7 +767,7 @@ fn replay_quad(
             // Back to egui's framebuffer, viewport and clip.
             r.screen = None;
             r.target(cache, None, None);
-            cache.blit(gl, tex, info.viewport, corners, opacity);
+            cache.blit_with_blend(gl, tex, info.viewport, corners, opacity, false, blend);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
             gl.bind_vertex_array(None);
@@ -667,15 +835,98 @@ impl GlCache {
         }
     }
 
+    /// Uploads or updates a 2D pixel canvas texture for blended compositing.
+    unsafe fn upload_pixels_2d(
+        &mut self,
+        gl: &glow::Context,
+        id: u64,
+        pixels: &lc::Pixels,
+    ) -> Option<glow::Texture> {
+        let (w, h) = (pixels.w as i32, pixels.h as i32);
+        let needed = (pixels.w as usize)
+            .checked_mul(pixels.h as usize)?
+            .checked_mul(4)?;
+        if w <= 0 || h <= 0 || pixels.rgba.len() < needed {
+            return None;
+        }
+        unsafe {
+            let fresh = match self.pixels_2d.get(&id) {
+                Some(t) if t.w == w && t.h == h => {
+                    if t.version == pixels.version {
+                        return Some(t.tex);
+                    }
+                    false
+                }
+                _ => true,
+            };
+            let tex = match self.pixels_2d.get(&id) {
+                Some(t) => t.tex,
+                None => gl.create_texture().ok()?,
+            };
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            let slice = &pixels.rgba[..needed];
+            if fresh {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    w,
+                    h,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(slice)),
+                );
+                for (param, value) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                ] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, param, value as i32);
+                }
+            } else {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w,
+                    h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(slice)),
+                );
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            self.pixels_2d.insert(
+                id,
+                GlTex {
+                    tex,
+                    w,
+                    h,
+                    version: pixels.version,
+                    params: None,
+                },
+            );
+            Some(tex)
+        }
+    }
+
     /// Draws texture `tex` as the quad `corners` (premultiplied, faded to
-    /// `opacity`) into the callback's `viewport` (points).
-    unsafe fn blit(
+    /// `opacity`) into the callback's `viewport` (points), optionally applying
+    /// a CSS `mix-blend-mode`.
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn blit_with_blend(
         &mut self,
         gl: &glow::Context,
         tex: glow::Texture,
         viewport: Rect,
         corners: [(egui::Pos2, f32); 4],
         opacity: f32,
+        top_down: bool,
+        blend: Option<CanvasBlend>,
     ) {
         unsafe {
             if self.blit.is_none() {
@@ -692,7 +943,7 @@ impl GlCache {
                 self.blit = Some(Blit { prog, alpha, buf });
             }
             let Some(b) = &self.blit else { return };
-            let bytes = pack_blit_quad(corners, viewport);
+            let bytes = pack_blit_quad_uv(corners, viewport, top_down);
             gl.use_program(Some(b.prog));
             gl.uniform_1_f32(b.alpha.as_ref(), opacity.clamp(0.0, 1.0));
             gl.active_texture(glow::TEXTURE0);
@@ -704,14 +955,32 @@ impl GlCache {
             gl.enable_vertex_attrib_array(1);
             gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 24, 16);
             gl.enable(glow::BLEND);
-            gl.blend_equation(glow::FUNC_ADD);
-            gl.blend_func_separate(
-                glow::ONE,
-                glow::ONE_MINUS_SRC_ALPHA,
-                glow::ONE,
-                glow::ONE_MINUS_SRC_ALPHA,
-            );
+            match blend {
+                Some(mode) => {
+                    let (eq_rgb, eq_a, s_rgb, d_rgb, s_a, d_a) = mode.gl_state();
+                    gl.blend_equation_separate(eq_rgb, eq_a);
+                    gl.blend_func_separate(s_rgb, d_rgb, s_a, d_a);
+                }
+                None => {
+                    gl.blend_equation(glow::FUNC_ADD);
+                    gl.blend_func_separate(
+                        glow::ONE,
+                        glow::ONE_MINUS_SRC_ALPHA,
+                        glow::ONE,
+                        glow::ONE_MINUS_SRC_ALPHA,
+                    );
+                }
+            }
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            if blend.is_some() {
+                gl.blend_equation(glow::FUNC_ADD);
+                gl.blend_func_separate(
+                    glow::ONE,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ONE_MINUS_DST_ALPHA,
+                    glow::ONE,
+                );
+            }
             gl.disable_vertex_attrib_array(0);
             gl.disable_vertex_attrib_array(1);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -761,6 +1030,13 @@ impl GlCache {
                     if !keep {
                         gl.delete_framebuffer(s.fb);
                         gl.delete_texture(s.tex);
+                    }
+                    keep
+                });
+                self.pixels_2d.retain(|id, t| {
+                    let keep = lc::frame(*id).is_some();
+                    if !keep {
+                        gl.delete_texture(t.tex);
                     }
                     keep
                 });
@@ -1340,5 +1616,124 @@ mod tests {
             locs.push(i);
         }
         assert_eq!(locs.iter().collect::<Vec<_>>(), (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mix_blend_mode_parses_supported_modes_and_uses_gl_callback_for_2d_canvas() {
+        assert_eq!(
+            CanvasBlend::parse(Some("screen")),
+            Some(CanvasBlend::Screen)
+        );
+        assert_eq!(
+            CanvasBlend::parse(Some(" Screen !important ")),
+            Some(CanvasBlend::Screen)
+        );
+        assert_eq!(
+            CanvasBlend::parse(Some("multiply")),
+            Some(CanvasBlend::Multiply)
+        );
+        assert_eq!(
+            CanvasBlend::parse(Some("lighten")),
+            Some(CanvasBlend::Lighten)
+        );
+        assert_eq!(
+            CanvasBlend::parse(Some("plus-lighter")),
+            Some(CanvasBlend::PlusLighter)
+        );
+        assert_eq!(CanvasBlend::parse(Some("normal")), None);
+        assert_eq!(CanvasBlend::parse(None), None);
+
+        assert_eq!(
+            CanvasBlend::Screen.gl_state(),
+            (
+                glow::FUNC_ADD,
+                glow::FUNC_ADD,
+                glow::ONE_MINUS_DST_COLOR,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            )
+        );
+        assert_eq!(
+            CanvasBlend::Multiply.gl_state(),
+            (
+                glow::FUNC_ADD,
+                glow::FUNC_ADD,
+                glow::DST_COLOR,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            )
+        );
+        assert_eq!(
+            CanvasBlend::Lighten.gl_state(),
+            (
+                glow::MAX,
+                glow::FUNC_ADD,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            )
+        );
+        assert_eq!(
+            CanvasBlend::PlusLighter.gl_state(),
+            (
+                glow::FUNC_ADD,
+                glow::FUNC_ADD,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE,
+                glow::ONE,
+            )
+        );
+
+        let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+        let corners = [
+            (egui::pos2(0.0, 0.0), 1.0),
+            (egui::pos2(100.0, 0.0), 1.0),
+            (egui::pos2(100.0, 100.0), 1.0),
+            (egui::pos2(0.0, 100.0), 1.0),
+        ];
+        let td = pack_blit_quad_uv(corners, vp, true);
+        let floats: Vec<f32> = td
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
+            .collect();
+        // Top-down UVs map left-top to (0, 0) and right-bottom to (1, 1).
+        assert_eq!(&floats[4..6], &[0.0, 0.0]);
+        assert_eq!(&floats[22..24], &[1.0, 1.0]);
+
+        let id = 9_000_002;
+        lc::test_frame(
+            id,
+            Some(Frame::Pixels(Arc::new(lc::Pixels {
+                w: 8,
+                h: 8,
+                version: 1,
+                rgba: vec![128; 8 * 8 * 4],
+            }))),
+        );
+        let mut node = VNode {
+            markup: Some(format!("canvas:{id}")),
+            ..Default::default()
+        };
+        node.style.mix_blend_mode = Some("screen".into());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            show(ui, &node, Some(64.0), Some(64.0));
+        });
+        output.textures_delta.clear();
+        lc::test_frame(id, None);
+        let has_cb = output
+            .shapes
+            .iter()
+            .any(|s| matches!(s.shape, egui::Shape::Callback(_)));
+        assert!(
+            has_cb,
+            "expected GL paint callback for screen-blended 2D canvas"
+        );
     }
 }

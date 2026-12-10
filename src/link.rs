@@ -6,8 +6,28 @@
 //! is not something the app can open.
 
 /// Resource pages. Search links carry text instead of a resource id.
-const KINDS: [&str; 8] = [
-    "track", "album", "artist", "playlist", "mix", "upload", "video", "user",
+const KINDS: [&str; 9] = [
+    "track",
+    "album",
+    "artist",
+    "playlist",
+    "mix",
+    "upload",
+    "video",
+    "user",
+    "albumcredits",
+];
+
+const COLLECTION_SECTIONS: [&str; 9] = [
+    "tracks",
+    "albums",
+    "artists",
+    "playlists",
+    "mixes",
+    "videos",
+    "downloaded",
+    "save-for-later",
+    "purchases",
 ];
 
 /// The canonical form of a context URI reported as playing. TIDAL contexts
@@ -93,6 +113,9 @@ pub fn parse(text: &str) -> Option<String> {
     if segments.len() >= 4 && segments[2].eq_ignore_ascii_case("track") {
         segments.drain(..2);
     }
+    if let Some(extended) = parse_extended_segments(&segments) {
+        return Some(extended);
+    }
     let [kind, id, ..] = segments.as_slice() else {
         return None;
     };
@@ -101,6 +124,106 @@ pub fn parse(text: &str) -> Option<String> {
         return None;
     }
     Some(format!("tidal:{kind}:{id}"))
+}
+
+/// Parses extended TIDAL routes: stations/radio, album credits, Explore, Feed,
+/// My Collection subpages, `/view/pages/*` shelves, and artist sub-sections.
+fn parse_extended_segments(segments: &[&str]) -> Option<String> {
+    let first = segments.first()?.to_ascii_lowercase();
+    match first.as_str() {
+        "station" | "radio" => {
+            if segments.len() >= 3 {
+                let seed_kind = segments[1].to_ascii_lowercase();
+                let seed_id = segments[2];
+                if matches!(
+                    seed_kind.as_str(),
+                    "track" | "album" | "artist" | "playlist"
+                ) && is_id(seed_id)
+                {
+                    return Some(format!("tidal:station:{seed_kind}:{seed_id}"));
+                }
+            }
+            None
+        }
+        "album" if segments.len() >= 3 && segments[2].eq_ignore_ascii_case("credits") => {
+            let id = segments[1];
+            is_id(id).then(|| format!("tidal:albumcredits:{id}"))
+        }
+        "explore" if segments.len() == 1 => Some("tidal:page:explore".into()),
+        "feed" if segments.len() == 1 => Some("tidal:page:feed".into()),
+        "page" if segments.len() == 2 => {
+            let page = segments[1].to_ascii_lowercase();
+            matches!(page.as_str(), "explore" | "feed").then(|| format!("tidal:page:{page}"))
+        }
+        "my-collection" | "collection" => {
+            let section = segments
+                .get(1)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "tracks".into());
+            COLLECTION_SECTIONS
+                .contains(&section.as_str())
+                .then(|| format!("tidal:collection:{section}"))
+        }
+        "view" if segments.len() >= 3 && segments[1].eq_ignore_ascii_case("pages") => {
+            let rest = &segments[2..];
+            if rest.len() <= 4 && rest.iter().all(|seg| is_path_segment(seg)) {
+                return Some(format!("tidal:shelf:pages/{}", rest.join("/")));
+            }
+            None
+        }
+        "shelf" if segments.len() >= 2 => {
+            let rest = segments[1..].join("/");
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() >= 2
+                && parts.len() <= 5
+                && parts[0].eq_ignore_ascii_case("pages")
+                && parts[1..].iter().all(|seg| is_path_segment(seg))
+            {
+                return Some(format!("tidal:shelf:pages/{}", parts[1..].join("/")));
+            }
+            None
+        }
+        "toptracks" if segments.len() == 2 && is_id(segments[1]) => {
+            Some(format!("tidal:toptracks:{}", segments[1]))
+        }
+        "artistsection" if segments.len() == 3 && is_id(segments[1]) => {
+            let section = normalize_artist_section(segments[2])?;
+            Some(format!("tidal:artistsection:{}:{section}", segments[1]))
+        }
+        "artist" if segments.len() >= 3 && is_id(segments[1]) => {
+            let id = segments[1];
+            let sub = segments[2].to_ascii_lowercase();
+            if matches!(sub.as_str(), "top-tracks" | "toptracks") {
+                return Some(format!("tidal:toptracks:{id}"));
+            }
+            let section = normalize_artist_section(&sub)?;
+            Some(format!("tidal:artistsection:{id}:{section}"))
+        }
+        _ => None,
+    }
+}
+
+fn normalize_artist_section(segment: &str) -> Option<&'static str> {
+    match segment.to_ascii_lowercase().as_str() {
+        "albums" => Some("albums"),
+        "singles" | "eps-singles" | "eps" => Some("singles"),
+        "compilations" => Some("compilations"),
+        "live-albums" | "live" => Some("live-albums"),
+        "appears-on" => Some("appears-on"),
+        "videos" => Some("videos"),
+        "related" | "similar-artists" => Some("related"),
+        "playlists" => Some("playlists"),
+        "credits" => Some("credits"),
+        _ => None,
+    }
+}
+
+fn is_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 64
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// Decodes a search link once: `tidal:search:<encoded>`, or a web search
@@ -350,5 +473,67 @@ mod tests {
         );
         // A multi-byte character across a scheme boundary does not panic.
         assert!(parse("t\u{e9}dal://track/1").is_none());
+    }
+
+    #[test]
+    fn extended_routes_parse_to_canonical_uris() {
+        for (link, uri) in [
+            (
+                "tidal:station:track:77646170",
+                "tidal:station:track:77646170",
+            ),
+            (
+                "https://listen.tidal.com/station/artist/3346",
+                "tidal:station:artist:3346",
+            ),
+            (
+                "https://tidal.com/album/77646168/credits",
+                "tidal:albumcredits:77646168",
+            ),
+            (
+                "https://listen.tidal.com/browse/album/77646168/credits",
+                "tidal:albumcredits:77646168",
+            ),
+            ("https://listen.tidal.com/explore", "tidal:page:explore"),
+            ("tidal://explore", "tidal:page:explore"),
+            ("https://listen.tidal.com/feed", "tidal:page:feed"),
+            (
+                "https://listen.tidal.com/my-collection/albums",
+                "tidal:collection:albums",
+            ),
+            (
+                "https://listen.tidal.com/my-collection/save-for-later",
+                "tidal:collection:save-for-later",
+            ),
+            (
+                "https://listen.tidal.com/my-collection",
+                "tidal:collection:tracks",
+            ),
+            (
+                "https://listen.tidal.com/view/pages/genre_pop",
+                "tidal:shelf:pages/genre_pop",
+            ),
+            (
+                "tidal://view/pages/new_arrivals",
+                "tidal:shelf:pages/new_arrivals",
+            ),
+            (
+                "https://listen.tidal.com/artist/3346/credits",
+                "tidal:artistsection:3346:credits",
+            ),
+            (
+                "https://listen.tidal.com/artist/3346/top-tracks",
+                "tidal:toptracks:3346",
+            ),
+            (
+                "https://tidal.com/artist/3346/live-albums",
+                "tidal:artistsection:3346:live-albums",
+            ),
+        ] {
+            assert_eq!(parse(link).as_deref(), Some(uri), "{link}");
+        }
+        assert!(parse("https://listen.tidal.com/view/pages/../secret").is_none());
+        assert!(parse("https://listen.tidal.com/my-collection/unknown").is_none());
+        assert!(parse("https://listen.tidal.com/station/mix/123").is_none());
     }
 }

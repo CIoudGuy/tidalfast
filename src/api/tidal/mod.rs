@@ -139,12 +139,23 @@ pub(crate) async fn join_all<F: std::future::Future + Unpin>(
     outputs.into_iter().flatten().collect()
 }
 
-/// A TIDAL error body: `{status, subStatus, userMessage}`.
+/// One error entry in a JSON:API error document (`{"errors": [{status, code, detail}]}`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct JsonApiError {
+    status: Option<String>,
+    code: Option<String>,
+    detail: Option<String>,
+}
+
+/// A TIDAL error body: v1 `{status, subStatus, userMessage}` or OpenAPI v2
+/// JSON:API `{errors: [{status, code, detail}]}`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct ErrorBody {
     sub_status: Option<u32>,
     user_message: Option<String>,
+    errors: Vec<JsonApiError>,
 }
 
 impl ErrorBody {
@@ -160,11 +171,23 @@ impl ErrorBody {
                 .user_message
                 .as_deref()
                 .is_some_and(|message| message.starts_with("The token has expired"))
+            || self.errors.iter().any(|error| {
+                error.status.as_deref() == Some("401") && error.code.as_deref() != Some("4005")
+            })
     }
 
     /// The token is not valid at all (revoked, or for another client).
     fn token_invalid(&self) -> bool {
         matches!(self.sub_status, Some(11001 | 11004 | 11005 | 1001))
+    }
+
+    /// Availability 401 (`subStatus == 4005` or JSON:API error `code == "4005"`).
+    fn is_availability_error(&self) -> bool {
+        self.sub_status == Some(4005)
+            || self
+                .errors
+                .iter()
+                .any(|error| error.code.as_deref() == Some("4005"))
     }
 }
 
@@ -190,7 +213,13 @@ fn readable(status: u16, error: &ErrorBody) -> String {
         .user_message
         .as_deref()
         .filter(|text| !text.is_empty())
-    {
+        .or_else(|| {
+            error
+                .errors
+                .first()
+                .and_then(|entry| entry.detail.as_deref())
+                .filter(|text| !text.is_empty())
+        }) {
         Some(message) => format!("TIDAL: {message}"),
         None => format!("TIDAL answered HTTP {status}."),
     }
@@ -876,12 +905,8 @@ impl TidalClient {
                 }
                 401 => {
                     let error = ErrorBody::parse(&body);
-                    if error.token_expired() || error.token_invalid() {
-                        if refreshed {
-                            return Err(ApiError::SignInExpired {
-                                api_source: ApiSource::Shared,
-                            });
-                        }
+                    let token_rejected = error.token_expired() || error.token_invalid();
+                    if !refreshed && (token_rejected || !error.is_availability_error()) {
                         refreshed = true;
                         log::debug!("TIDAL token rejected for {path}; refreshing once");
                         tokens
@@ -889,6 +914,11 @@ impl TidalClient {
                             .await
                             .map_err(auth_error)?;
                         continue;
+                    }
+                    if refreshed && token_rejected {
+                        return Err(ApiError::SignInExpired {
+                            api_source: ApiSource::Shared,
+                        });
                     }
                     if keep_errors {
                         return Ok(Reply {
@@ -2615,7 +2645,9 @@ impl TidalClient {
         limit: u32,
     ) -> Result<Page<Album>> {
         match self.artist_module_releases(id, group, offset, limit).await {
-            Ok(page) if offset > 0 || !page.items.is_empty() => return Ok(page),
+            Ok(page) if (offset > 0 && page.total > 0) || !page.items.is_empty() => {
+                return Ok(page);
+            }
             Ok(_) => {}
             Err(error) => log::debug!("artist {id}'s page lists could not be read: {error}"),
         }
@@ -2635,15 +2667,20 @@ impl TidalClient {
         let limit = limit.clamp(1, MODULE_LIMIT);
         let modules = group.modules();
         if let [(module, kind)] = modules {
-            let (items, more) = self
+            let (items, listed, more) = self
                 .artist_module_page(id, module, *kind, group, offset, limit)
                 .await?;
-            let end = offset + items.len() as u32;
+            let end = offset.saturating_add(listed);
+            let step = if more {
+                listed.max(1)
+            } else {
+                limit.max(listed)
+            };
             return Ok(Page {
                 next: more.then(|| format!("offset={end}")),
-                total: end + u32::from(more),
+                total: end.saturating_add(u32::from(more)),
                 items,
-                limit,
+                limit: step,
                 offset,
             });
         }
@@ -2652,10 +2689,10 @@ impl TidalClient {
             let mut at = 0;
             // A module of more than 500 releases is cut there.
             for _ in 0..10 {
-                let (items, more) = self
+                let (items, listed, more) = self
                     .artist_module_page(id, module, *kind, group, at, MODULE_LIMIT)
                     .await?;
-                at += MODULE_LIMIT;
+                at = at.saturating_add(listed.max(1));
                 all.extend(items);
                 if !more {
                     break;
@@ -2668,7 +2705,7 @@ impl TidalClient {
             .skip(offset as usize)
             .take(limit as usize)
             .collect();
-        let end = offset + items.len() as u32;
+        let end = offset.saturating_add(items.len() as u32);
         Ok(Page {
             next: (end < total).then(|| format!("offset={end}")),
             items,
@@ -2678,8 +2715,38 @@ impl TidalClient {
         })
     }
 
+    /// Measures the real size of a single-module group (falling back to v1 if
+    /// the module is empty) so later groups in a multi-group request do not
+    /// reset their offsets when this group was queried past its end.
+    async fn artist_module_count(&self, id: &str, group: ReleaseGroup) -> Result<u32> {
+        let [(module, kind)] = group.modules() else {
+            return Ok(self
+                .artist_releases(id, group, 0, MODULE_LIMIT)
+                .await?
+                .total);
+        };
+        let mut total = 0u32;
+        for _ in 0..10 {
+            let (_items, listed, more) = self
+                .artist_module_page(id, module, *kind, group, total, MODULE_LIMIT)
+                .await?;
+            total = total.saturating_add(listed);
+            if !more {
+                break;
+            }
+        }
+        if total == 0 {
+            return Ok(self
+                .artist_releases_v1(id, group, 0, MODULE_LIMIT)
+                .await?
+                .total);
+        }
+        Ok(total)
+    }
+
     /// One page of an artist page module's "View all"
-    /// (`v2/artist/<MODULE>/view-all`), and whether more may follow.
+    /// (`v2/artist/<MODULE>/view-all`), its raw listed count, and whether
+    /// more may follow.
     async fn artist_module_page(
         &self,
         id: &str,
@@ -2688,7 +2755,7 @@ impl TidalClient {
         group: ReleaseGroup,
         offset: u32,
         limit: u32,
-    ) -> Result<(Vec<Album>, bool)> {
+    ) -> Result<(Vec<Album>, u32, bool)> {
         let page = self
             .page_value(&format!(
                 "v2/artist/{module}/view-all?artistId={id}&limit={limit}&offset={offset}"
@@ -2697,7 +2764,7 @@ impl TidalClient {
         let listed = page
             .get("items")
             .and_then(Value::as_array)
-            .map_or(0, Vec::len);
+            .map_or(0, Vec::len) as u32;
         let albums = pages::shelf_items(&page)
             .into_iter()
             .filter_map(|item| match item {
@@ -2711,12 +2778,13 @@ impl TidalClient {
                 _ => None,
             })
             .collect();
-        Ok((albums, listed as u32 >= limit))
+        Ok((albums, listed, listed >= limit))
     }
 
     /// One group of an artist's releases from `artists/{id}/albums`, which
     /// lists every version of a release: one of each title is kept, the
-    /// explicit one where there is one.
+    /// explicit one where there is one. Paging advances by the raw page count
+    /// so deduplication never steps the next offset backwards.
     async fn artist_releases_v1(
         &self,
         id: &str,
@@ -2725,7 +2793,7 @@ impl TidalClient {
         limit: u32,
     ) -> Result<Page<Album>> {
         let limit = limit.clamp(1, ITEMS_LIMIT);
-        let page: RawPage<RawAlbum> = self
+        let raw: RawPage<RawAlbum> = self
             .get(
                 Call::new(Method::GET, self.v1(&format!("artists/{id}/albums")))
                     .query("filter", group.filter())
@@ -2733,13 +2801,35 @@ impl TidalClient {
                     .query("offset", offset),
             )
             .await?;
-        let mut page = page.map(limit, |raw| {
-            let mut album = convert::album(raw);
-            album.album_group = Some(group.group().to_string());
-            album
-        });
-        page.items = one_version_each(page.items);
-        Ok(page)
+        let raw_offset = raw.offset.unwrap_or(offset);
+        let raw_count = raw.items.len() as u32;
+        let raw_total = raw
+            .total_number_of_items
+            .unwrap_or(raw_offset.saturating_add(raw_count));
+        let raw_end = raw_offset.saturating_add(raw_count);
+        let has_more = raw_count > 0 && raw_end < raw_total;
+        let step = if has_more {
+            raw_count.max(1)
+        } else {
+            raw.limit.unwrap_or(limit).max(raw_count)
+        };
+        let items = one_version_each(
+            raw.items
+                .into_iter()
+                .map(|raw| {
+                    let mut album = convert::album(raw);
+                    album.album_group = Some(group.group().to_string());
+                    album
+                })
+                .collect(),
+        );
+        Ok(Page {
+            next: has_more.then(|| format!("offset={raw_end}")),
+            total: raw_total,
+            limit: step,
+            offset: raw_offset,
+            items,
+        })
     }
 
     /// An artist's releases for an `include_groups` list, as one
@@ -2753,26 +2843,71 @@ impl TidalClient {
         limit: u32,
     ) -> Result<Page<Album>> {
         let limit = limit.clamp(1, ITEMS_LIMIT);
+        let groups = ReleaseGroup::parse(include_groups);
+        if let [group] = groups.as_slice() {
+            return self.artist_releases(id, *group, offset, limit).await;
+        }
         let mut items = Vec::new();
         let mut before = 0u32;
-        for group in ReleaseGroup::parse(include_groups) {
-            let wanted = limit - items.len() as u32;
+        let mut consumed = 0u32;
+        let mut has_more = false;
+        let total_groups = groups.len();
+        for (index, group) in groups.into_iter().enumerate() {
+            let remaining = limit.saturating_sub(consumed);
             let local_offset = offset.saturating_sub(before);
-            // Once the page is full, each later group is asked only its size.
-            let page = self
-                .artist_releases(id, group, local_offset, wanted.max(1))
-                .await?;
-            if wanted > 0 && offset < before + page.total {
-                items.extend(page.items.into_iter().take(wanted as usize));
+            if remaining == 0 {
+                if has_more {
+                    break;
+                }
+                // Probe at the caller's full page size rather than limit = 1,
+                // which would turn a single-module page's total into 2.
+                let probe = self.artist_releases(id, group, 0, limit).await?;
+                before = before.saturating_add(probe.total);
+                if probe.total > 0 || !probe.items.is_empty() || probe.next.is_some() {
+                    has_more = true;
+                    break;
+                }
+                continue;
             }
-            before += page.total;
+            let page = self
+                .artist_releases(id, group, local_offset, remaining)
+                .await?;
+            let group_has_more = page.next.is_some();
+            if local_offset > 0
+                && page.items.is_empty()
+                && !group_has_more
+                && index + 1 < total_groups
+                && group.modules().len() == 1
+                && page.total == local_offset
+            {
+                let group_total = self.artist_module_count(id, group).await?;
+                before = before.saturating_add(group_total);
+                continue;
+            }
+            let group_total = page.total;
+            if offset.saturating_add(consumed) < before.saturating_add(group_total) {
+                let step = match page.next_offset() {
+                    Some(next_local) => next_local.saturating_sub(local_offset),
+                    None => group_total.saturating_sub(local_offset),
+                };
+                items.extend(page.items);
+                consumed = consumed.saturating_add(step).min(limit);
+                if group_has_more {
+                    has_more = true;
+                    before = before.saturating_add(group_total);
+                    break;
+                }
+            }
+            before = before.saturating_add(group_total);
         }
-        let end = offset + items.len() as u32;
+        let end = offset.saturating_add(consumed);
+        let step = if has_more { consumed.max(1) } else { limit };
+        let total = before.max(end.saturating_add(u32::from(has_more)));
         Ok(Page {
-            next: (end < before && !items.is_empty()).then(|| format!("offset={end}")),
+            next: (has_more && consumed > 0).then(|| format!("offset={end}")),
             items,
-            total: before,
-            limit,
+            total,
+            limit: step,
             offset,
         })
     }
@@ -4632,5 +4767,139 @@ mod video_api_tests {
         let reqs = seen.lock().unwrap();
         assert!(reqs[0].contains("offset=50"), "{}", reqs[0]);
         assert!(reqs[1].contains("offset=25"), "{}", reqs[1]);
+    }
+
+    #[tokio::test]
+    async fn openapi_v2_jsonapi_401_refreshes_token_once_and_retries() {
+        let jsonapi_401 =
+            r#"{"errors":[{"status":"401","code":"EXPIRED_TOKEN","detail":"Token expired"}]}"#;
+        let parsed = ErrorBody::parse(jsonapi_401);
+        assert!(parsed.token_expired());
+        assert!(!parsed.is_availability_error());
+        assert_eq!(readable(401, &parsed), "TIDAL: Token expired");
+
+        let avail = ErrorBody::parse(
+            r#"{"errors":[{"status":"401","code":"4005","detail":"Asset not ready"}]}"#,
+        );
+        assert!(!avail.token_expired());
+        assert!(avail.is_availability_error());
+
+        let (base, seen) = mock_server(vec![
+            ("401 Unauthorized", "", jsonapi_401.into()),
+            ("200 OK", "", r#"{"data":[]}"#.into()),
+        ])
+        .await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = TidalClient::with_bases(
+            http,
+            Arc::new(crate::api::NetActivity::default()),
+            &base,
+            &base,
+            &base,
+        );
+        let far = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let refresher = Arc::new(FakeRefresher {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        client.set_tokens(Some(TidalTokens::new(
+            grant("stale-v2", far),
+            refresher.clone(),
+            None,
+        )));
+
+        let (status, body, _) = client
+            .open_api_call("GET", "playlists", Vec::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"data":[]}"#);
+        assert_eq!(refresher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].contains("Bearer stale-v2"), "{}", reqs[0]);
+        assert!(reqs[1].contains("Bearer fresh-1"), "{}", reqs[1]);
+    }
+
+    #[tokio::test]
+    async fn artist_albums_dedup_does_not_rewind_offset_and_avoids_limit_one_total_corruption() {
+        let make_release = |id: u32, title: &str, explicit: bool| {
+            format!(
+                r#"{{"id":{id},"title":"{title}","type":"ALBUM","explicit":{explicit},"releaseDate":"2025-01-01"}}"#
+            )
+        };
+        let make_module = |releases: &[String]| {
+            let items: Vec<String> = releases
+                .iter()
+                .map(|r| format!(r#"{{"type":"ALBUM","data":{r}}}"#))
+                .collect();
+            format!(r#"{{"items":[{}]}}"#, items.join(","))
+        };
+
+        // Case 1: v1 fallback where 4 raw items deduplicate to 2, with total=6.
+        // Next offset must advance by the raw count (4), never backwards to 2.
+        let v1_first = format!(
+            r#"{{"limit":4,"offset":0,"totalNumberOfItems":6,"items":[{},{},{},{}]}}"#,
+            make_release(1, "Dup A", false),
+            make_release(2, "Dup A", true),
+            make_release(3, "Dup B", false),
+            make_release(4, "Dup B", true),
+        );
+        let (base, _seen) = mock_server(vec![
+            ("200 OK", "", make_module(&[])),
+            ("200 OK", "", make_module(&[])),
+            ("200 OK", "", make_module(&[])),
+            ("200 OK", "", v1_first),
+        ])
+        .await;
+        let client = mock_client(&base);
+        let page = client.artist_albums("77", "album", 0, 4).await.unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.next_offset(), Some(4));
+
+        // Case 2: multi-group request where Albums fills the page exactly (2 of 2)
+        // and Singles has 5 items. Probing Singles must use full limit (never 1)
+        // so Page.total is not corrupted to 2 + 2 = 4.
+        let albums_mod = make_module(&[
+            make_release(10, "Album 1", false),
+            make_release(11, "Album 2", false),
+        ]);
+        let singles_mod = make_module(&[
+            make_release(20, "Single 1", false),
+            make_release(21, "Single 2", false),
+            make_release(22, "Single 3", false),
+            make_release(23, "Single 4", false),
+            make_release(24, "Single 5", false),
+        ]);
+        let (base2, seen2) = mock_server(vec![
+            ("200 OK", "", albums_mod),
+            ("200 OK", "", make_module(&[])),
+            ("200 OK", "", make_module(&[])),
+            ("200 OK", "", singles_mod),
+        ])
+        .await;
+        let client2 = mock_client(&base2);
+        let page2 = client2
+            .artist_albums("88", "album,single", 0, 2)
+            .await
+            .unwrap();
+        assert_eq!(page2.items.len(), 2);
+        assert_eq!(page2.next_offset(), Some(2));
+        assert!(
+            page2.total >= 5,
+            "total should reflect probed singles, got {}",
+            page2.total
+        );
+        let reqs2 = seen2.lock().unwrap();
+        assert!(
+            !reqs2
+                .iter()
+                .any(|r| r.contains("limit=1&") || r.contains("limit=1 ")),
+            "must never probe a module with limit=1: {reqs2:?}"
+        );
     }
 }

@@ -408,6 +408,27 @@ impl Drop for DefaultWatch {
     }
 }
 
+/// Owned Win32 event handle closed on drop.
+///
+/// Placed after `client` and `render` in [`Stream`] so the WASAPI COM
+/// interfaces are always released before the event handle is closed.
+struct EventHandle(HANDLE);
+
+impl EventHandle {
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        // SAFETY: the event handle was created by CreateEventW for this owner alone.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// An exclusive stream, open and not yet playing.
 struct Stream {
     name: String,
@@ -415,12 +436,13 @@ struct Stream {
     period: Duration,
     /// Unregistered before the COM audio interfaces and thread COM exit.
     watch: Option<DefaultWatch>,
-    client: IAudioClient,
-    render: IAudioRenderClient,
-    event: HANDLE,
-    frames: u32,
     /// The endpoint's volume control, when it is in hardware.
     volume: Option<EndpointVolume>,
+    render: IAudioRenderClient,
+    client: IAudioClient,
+    /// Closed only after `render` and `client` have been released.
+    event: EventHandle,
+    frames: u32,
 }
 
 /// An endpoint's own volume control, used only when it is in hardware:
@@ -485,15 +507,6 @@ impl Drop for EndpointVolume {
                 .control
                 .SetMasterVolumeLevel(self.original_db, std::ptr::null());
             let _ = self.control.SetMute(self.original_mute, std::ptr::null());
-        }
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        // SAFETY: the event was made by CreateEventW for this stream alone.
-        unsafe {
-            let _ = CloseHandle(self.event);
         }
     }
 }
@@ -697,16 +710,20 @@ impl Stream {
                 client = activate()?;
                 initialize(&client, period).map_err(|error| refusal(&error, &name, want))?;
             }
-            let event = CreateEventW(None, false, false, None)
-                .map_err(|error| Refusal::Failed(format!("{error}")))?;
+            let event = EventHandle(
+                CreateEventW(None, false, false, None)
+                    .map_err(|error| Refusal::Failed(format!("{error}")))?,
+            );
             let made = (|| -> windows::core::Result<(u32, IAudioRenderClient)> {
-                client.SetEventHandle(event)?;
+                client.SetEventHandle(event.raw())?;
                 Ok((client.GetBufferSize()?, client.GetService()?))
             })();
             let (frames, render) = match made {
                 Ok(made) => made,
                 Err(error) => {
-                    let _ = CloseHandle(event);
+                    // Release the COM audio client before closing the event handle.
+                    drop(client);
+                    drop(event);
                     return Err(refusal(&error, &name, want));
                 }
             };
@@ -716,13 +733,13 @@ impl Stream {
                 None
             };
             Ok(Self {
-                volume: EndpointVolume::open(&device),
                 name,
                 format,
                 period: Duration::from_nanos(period.max(0) as u64 * 100),
                 watch,
-                client,
+                volume: EndpointVolume::open(&device),
                 render,
+                client,
                 event,
                 frames,
             })
@@ -815,7 +832,7 @@ impl Stream {
                     unsafe {
                         let _ = self.client.Stop();
                         let _ = self.client.Reset();
-                        let _ = ResetEvent(self.event);
+                        let _ = ResetEvent(self.event.raw());
                     }
                     started = false;
                     continue;
@@ -831,7 +848,7 @@ impl Stream {
                 started = true;
             }
             // SAFETY: waits on this stream's own event.
-            if unsafe { WaitForSingleObject(self.event, EVENT_TIMEOUT_MS) } != WAIT_OBJECT_0 {
+            if unsafe { WaitForSingleObject(self.event.raw(), EVENT_TIMEOUT_MS) } != WAIT_OBJECT_0 {
                 break StopReason::Error(windows::core::Error::new(
                     AUDCLNT_E_DEVICE_INVALIDATED,
                     "the audio device stopped asking for sound",
@@ -1088,5 +1105,45 @@ mod tests {
                 .unwrap();
             assert!(changed.load(Ordering::Acquire));
         }
+    }
+
+    #[test]
+    fn event_handle_closes_cleanly_after_preceding_fields_drop() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+        struct First(Arc<std::sync::Mutex<Vec<&'static str>>>);
+        impl Drop for First {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("com");
+            }
+        }
+
+        struct Second {
+            order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+            handle: Option<EventHandle>,
+        }
+        impl Drop for Second {
+            fn drop(&mut self) {
+                self.handle.take();
+                self.order.lock().unwrap().push("event");
+            }
+        }
+
+        struct Ordered {
+            _first: First,
+            _second: Second,
+        }
+
+        // SAFETY: CreateEventW returns an owned Win32 event handle wrapped in EventHandle.
+        let raw = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        let ordered = Ordered {
+            _first: First(Arc::clone(&order)),
+            _second: Second {
+                order: Arc::clone(&order),
+                handle: Some(EventHandle(raw)),
+            },
+        };
+        drop(ordered);
+        assert_eq!(*order.lock().unwrap(), ["com", "event"]);
     }
 }

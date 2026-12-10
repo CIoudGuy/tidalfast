@@ -367,20 +367,25 @@ impl TrackStream {
                     return;
                 }
             };
+            // Stream metadata is emitted once on open, so an early seek that
+            // bumped `generation` before open finished must still apply it.
+            if let Chunk::Opened {
+                loudness,
+                duration_ms,
+                format,
+                ..
+            } = chunk
+            {
+                self.loudness = Some(loudness);
+                self.duration_ms = duration_ms;
+                self.format = Some(format);
+                continue;
+            }
             if chunk.generation() != self.generation {
                 continue;
             }
             match chunk {
-                Chunk::Opened {
-                    loudness,
-                    duration_ms,
-                    format,
-                    ..
-                } => {
-                    self.loudness = Some(loudness);
-                    self.duration_ms = duration_ms;
-                    self.format = Some(format);
-                }
+                Chunk::Opened { .. } => unreachable!(),
                 Chunk::Pcm {
                     position_ms,
                     rate,
@@ -1834,5 +1839,92 @@ pub(crate) mod tests {
         // ffmpeg 7.1 decodes this band 15 dB under the low one.
         let db = 10.0 * (high / low).log10();
         assert!(db > -30.0, "the band above 11.5 kHz is {db:.1} dB down");
+    }
+
+    #[test]
+    fn opened_metadata_is_applied_even_after_an_early_seek_bumps_generation() {
+        let (sender, receiver) = sync_channel(4);
+        let mut stream = TrackStream {
+            track: LocalTrack {
+                uri: "tidal:track:1".into(),
+                ..LocalTrack::default()
+            },
+            receiver,
+            seek: Arc::default(),
+            cancel: Arc::default(),
+            generation: 0,
+            held: None,
+            loudness: None,
+            duration_ms: None,
+            format: None,
+            ended: false,
+            failed: None,
+            position_ms: 0,
+            meter: Arc::default(),
+            asked: None,
+            woken: Arc::default(),
+            idle_wakes: Arc::default(),
+        };
+        // Simulate an early seek arriving before Chunk::Opened (generation 0) is pumped.
+        stream.seek(10_000);
+        assert_eq!(stream.generation, 1);
+
+        let expected_loudness = Loudness {
+            track_gain_db: Some(-6.5),
+            track_peak: Some(0.98),
+            album_gain_db: Some(-7.0),
+            album_peak: Some(0.99),
+        };
+        let expected_format = StreamFormat {
+            codec: "flac".into(),
+            sample_rate: 96_000,
+            bit_depth: Some(24),
+            channels: 2,
+            quality: Some(Quality::HiResLossless),
+            origin: AudioOrigin::Stream,
+            video_size: None,
+            bitrate: Some(3_000_000),
+        };
+        sender
+            .send(Chunk::Opened {
+                generation: 0,
+                loudness: expected_loudness,
+                duration_ms: Some(180_000),
+                format: expected_format.clone(),
+            })
+            .unwrap();
+        // Old generation PCM must still be discarded, while generation 1 PCM is kept.
+        sender
+            .send(Chunk::Pcm {
+                generation: 0,
+                position_ms: 0,
+                rate: 96_000,
+                samples: vec![0.1, 0.1],
+            })
+            .unwrap();
+        sender
+            .send(Chunk::Pcm {
+                generation: 1,
+                position_ms: 10_000,
+                rate: 96_000,
+                samples: vec![0.5, 0.5],
+            })
+            .unwrap();
+
+        match stream.poll() {
+            Poll::Pcm {
+                position_ms,
+                rate,
+                samples,
+            } => {
+                assert_eq!(position_ms, 10_000);
+                assert_eq!(rate, 96_000);
+                assert_eq!(samples, vec![0.5, 0.5]);
+            }
+            other => panic!("expected generation 1 PCM, got {other:?}"),
+        }
+        assert_eq!(stream.loudness(), Some(expected_loudness));
+        assert_eq!(stream.duration_ms(), Some(180_000));
+        assert_eq!(stream.format(), Some(&expected_format));
     }
 }

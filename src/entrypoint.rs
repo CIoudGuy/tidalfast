@@ -1450,64 +1450,70 @@ impl eframe::App for Shell {
         tidalfast::luna::screen::poll(ctx, frame);
         let app = &mut *self.app;
         #[cfg(target_os = "macos")]
-        for command in tidalfast::mac_menu::drain_commands() {
-            use tidalfast::mac_menu::MenuCommand;
-            use tidalfast::model::{Action, Dialog, Page};
-            let action = match command {
-                MenuCommand::PlayPause => Action::TogglePlay,
-                MenuCommand::Next => Action::Next,
-                MenuCommand::Previous => Action::Previous,
-                MenuCommand::SeekForward => Action::SeekBy(10_000),
-                MenuCommand::SeekBackward => Action::SeekBy(-10_000),
-                MenuCommand::ToggleShuffle => Action::ToggleShuffle,
-                MenuCommand::CycleRepeat => Action::CycleRepeat,
-                MenuCommand::VolumeUp => Action::VolumeBy(5),
-                MenuCommand::VolumeDown => Action::VolumeBy(-5),
-                MenuCommand::ToggleMute => Action::ToggleMute,
-                MenuCommand::Home => Action::Open(Page::Home),
-                MenuCommand::Search => Action::FocusSearch,
-                MenuCommand::LikedSongs => Action::Open(Page::LikedSongs),
-                MenuCommand::Sidebar => Action::ToggleSidebar,
-                MenuCommand::Queue => Action::ToggleQueuePanel,
-                MenuCommand::Settings => Action::Open(Page::Settings),
-                MenuCommand::CheckForUpdates => Action::CheckForUpdates,
-                MenuCommand::Shortcuts => Action::ShowDialog(Dialog::Shortcuts),
-                MenuCommand::Back => Action::Back,
-                MenuCommand::Forward => Action::Forward,
-                MenuCommand::OpenRepo => {
-                    ctx.open_url(egui::OpenUrl::new_tab(
-                        "https://github.com/CIoudGuy/tidalfast",
-                    ));
+        {
+            let signed_in = app.user.is_some();
+            for command in tidalfast::mac_menu::drain_commands() {
+                use tidalfast::mac_menu::MenuCommand;
+                use tidalfast::model::{Action, Dialog, Page};
+                if !signed_in && mac_menu_requires_sign_in(command) {
                     continue;
                 }
-                // Editing goes through egui, which owns the text field
-                // and the clipboard.
-                MenuCommand::Cut => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestCut);
-                    continue;
-                }
-                MenuCommand::Copy => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy);
-                    continue;
-                }
-                MenuCommand::Paste => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                    continue;
-                }
-                MenuCommand::SelectAll => {
-                    ctx.input_mut(|input| {
-                        input.events.push(egui::Event::Key {
-                            key: egui::Key::A,
-                            physical_key: None,
-                            pressed: true,
-                            repeat: false,
-                            modifiers: egui::Modifiers::COMMAND,
+                let action = match command {
+                    MenuCommand::PlayPause => Action::TogglePlay,
+                    MenuCommand::Next => Action::Next,
+                    MenuCommand::Previous => Action::Previous,
+                    MenuCommand::SeekForward => Action::SeekBy(10_000),
+                    MenuCommand::SeekBackward => Action::SeekBy(-10_000),
+                    MenuCommand::ToggleShuffle => Action::ToggleShuffle,
+                    MenuCommand::CycleRepeat => Action::CycleRepeat,
+                    MenuCommand::VolumeUp => Action::VolumeBy(5),
+                    MenuCommand::VolumeDown => Action::VolumeBy(-5),
+                    MenuCommand::ToggleMute => Action::ToggleMute,
+                    MenuCommand::Home => Action::Open(Page::Home),
+                    MenuCommand::Search => Action::FocusSearch,
+                    MenuCommand::LikedSongs => Action::Open(Page::LikedSongs),
+                    MenuCommand::Sidebar => Action::ToggleSidebar,
+                    MenuCommand::Queue => Action::ToggleQueuePanel,
+                    MenuCommand::Settings => Action::Open(Page::Settings),
+                    MenuCommand::CheckForUpdates => Action::CheckForUpdates,
+                    MenuCommand::Shortcuts => Action::ShowDialog(Dialog::Shortcuts),
+                    MenuCommand::Back => Action::Back,
+                    MenuCommand::Forward => Action::Forward,
+                    MenuCommand::OpenRepo => {
+                        ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://github.com/CIoudGuy/tidalfast",
+                        ));
+                        continue;
+                    }
+                    // Editing goes through egui, which owns the text field
+                    // and the clipboard.
+                    MenuCommand::Cut => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestCut);
+                        continue;
+                    }
+                    MenuCommand::Copy => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy);
+                        continue;
+                    }
+                    MenuCommand::Paste => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        continue;
+                    }
+                    MenuCommand::SelectAll => {
+                        ctx.input_mut(|input| {
+                            input.events.push(egui::Event::Key {
+                                key: egui::Key::A,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers::COMMAND,
+                            });
                         });
-                    });
-                    continue;
-                }
-            };
-            app.actions.push(action);
+                        continue;
+                    }
+                };
+                app.actions.push(action);
+            }
         }
         #[cfg(windows)]
         for command in self.thumbbar.drain_commands() {
@@ -1531,8 +1537,16 @@ impl eframe::App for Shell {
         }
         app.background_frame(ctx);
         #[cfg(windows)]
-        self.thumbbar
-            .sync(app.thumb_state(ctx.system_theme() != Some(egui::Theme::Light)));
+        {
+            let state = app.thumb_state(ctx.system_theme() != Some(egui::Theme::Light));
+            if app.take_thumbbar_refresh() {
+                self.thumbbar.sync(tidalfast::thumbbar::ThumbState {
+                    has_track: !state.has_track,
+                    ..state
+                });
+            }
+            self.thumbbar.sync(state);
+        }
         #[cfg(feature = "demo")]
         self.drive_shot(ctx);
         #[cfg(feature = "demo")]
@@ -1638,6 +1652,41 @@ fn dev_window_placed() -> bool {
     false
 }
 
+/// Whether a macOS menu bar command requires an active signed-in session.
+/// Update checks, the repository link, and standard text editing remain
+/// available on the sign-in screen.
+#[cfg(target_os = "macos")]
+fn mac_menu_requires_sign_in(command: tidalfast::mac_menu::MenuCommand) -> bool {
+    use tidalfast::mac_menu::MenuCommand;
+    match command {
+        MenuCommand::CheckForUpdates
+        | MenuCommand::OpenRepo
+        | MenuCommand::Cut
+        | MenuCommand::Copy
+        | MenuCommand::Paste
+        | MenuCommand::SelectAll => false,
+        MenuCommand::PlayPause
+        | MenuCommand::Next
+        | MenuCommand::Previous
+        | MenuCommand::SeekForward
+        | MenuCommand::SeekBackward
+        | MenuCommand::ToggleShuffle
+        | MenuCommand::CycleRepeat
+        | MenuCommand::VolumeUp
+        | MenuCommand::VolumeDown
+        | MenuCommand::ToggleMute
+        | MenuCommand::Home
+        | MenuCommand::Search
+        | MenuCommand::LikedSongs
+        | MenuCommand::Sidebar
+        | MenuCommand::Queue
+        | MenuCommand::Settings
+        | MenuCommand::Shortcuts
+        | MenuCommand::Back
+        | MenuCommand::Forward => true,
+    }
+}
+
 /// The window icon, from the shared runtime drawing.
 fn app_icon() -> egui::IconData {
     const SIZE: usize = 128;
@@ -1700,5 +1749,50 @@ mod tests {
         let cli = Cli::try_parse_from(["tidalfast", "--minimized"]).expect("the flag parses");
         assert!(cli.minimized);
         assert!(!Cli::try_parse_from(["tidalfast"]).unwrap().minimized);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_menu_commands_require_sign_in_except_edit_updates_and_repo() {
+        use tidalfast::mac_menu::MenuCommand;
+        for allowed in [
+            MenuCommand::CheckForUpdates,
+            MenuCommand::OpenRepo,
+            MenuCommand::Cut,
+            MenuCommand::Copy,
+            MenuCommand::Paste,
+            MenuCommand::SelectAll,
+        ] {
+            assert!(
+                !mac_menu_requires_sign_in(allowed),
+                "{allowed:?} should remain available while signed out"
+            );
+        }
+        for guarded in [
+            MenuCommand::PlayPause,
+            MenuCommand::Next,
+            MenuCommand::Previous,
+            MenuCommand::SeekForward,
+            MenuCommand::SeekBackward,
+            MenuCommand::ToggleShuffle,
+            MenuCommand::CycleRepeat,
+            MenuCommand::VolumeUp,
+            MenuCommand::VolumeDown,
+            MenuCommand::ToggleMute,
+            MenuCommand::Home,
+            MenuCommand::Search,
+            MenuCommand::LikedSongs,
+            MenuCommand::Sidebar,
+            MenuCommand::Queue,
+            MenuCommand::Settings,
+            MenuCommand::Shortcuts,
+            MenuCommand::Back,
+            MenuCommand::Forward,
+        ] {
+            assert!(
+                mac_menu_requires_sign_in(guarded),
+                "{guarded:?} should be ignored while signed out"
+            );
+        }
     }
 }

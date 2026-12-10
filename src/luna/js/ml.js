@@ -346,11 +346,7 @@
 		// cache); else a plain GET made for the plugin that asked.
 		const get = async (plugin, model, file, revision) => {
 			const url = fileUrl(model, file, revision);
-			let res;
-			if (env.fetch === defaultFetch) {
-				const r = await callOpAsync("fetch", { plugin, url, method: "GET", headers: {}, body: null, redirect: "follow" });
-				res = new g.Response(L.b64dec(r.body), { status: r.status, statusText: r.statusText, headers: r.headers, url: r.url });
-			} else res = await env.fetch(url);
+			const res = env.fetch === defaultFetch ? await L.nativeFetchFor(plugin, url) : await env.fetch(url);
 			if (!res?.ok) throw new Error(`Could not locate file: "${url}".`);
 			return res;
 		};

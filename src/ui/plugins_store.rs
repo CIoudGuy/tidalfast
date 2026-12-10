@@ -2064,7 +2064,7 @@ pub(super) fn update_row(
         );
         let name = t("Update {name}").replace("{name}", &info.name);
         if theme::pill_button_named(ui, palette, &t("Update"), &name, true).clicked() {
-            out.push(Do::Install(info.url.clone()));
+            out.push(Do::Update(info.url.clone()));
         }
     });
 }

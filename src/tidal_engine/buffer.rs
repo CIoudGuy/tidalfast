@@ -95,9 +95,9 @@ impl<'a> Finished<'a> {
     }
 }
 
-/// Writes `bytes` to `path` through a temporary file beside it.
+/// Writes `bytes` to `path` through a unique temporary file beside it.
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension("part");
+    let temporary = super::store::unique_part_path(path);
     std::fs::write(&temporary, bytes)
         .and_then(|()| std::fs::rename(&temporary, path))
         .inspect_err(|_| {
@@ -279,10 +279,28 @@ impl Spill {
             return Ok(());
         }
         drop(current);
-        // Another volume, or a file that is not ours to move: a copy.
-        let mut bytes = vec![0; len as usize];
-        self.read_at(0, &mut bytes)?;
-        write_atomically(path, &bytes)
+        // Another volume, or a file that is not ours to move: stream in fixed
+        // chunks into a unique sibling temp file and move atomically.
+        let temporary = super::store::unique_part_path(path);
+        let copied = (|| -> io::Result<()> {
+            use std::io::Write;
+            let mut dest = File::create(&temporary)?;
+            let mut buf = vec![0u8; CHUNK];
+            let mut offset = 0u64;
+            while offset < len {
+                let take = ((len - offset) as usize).min(buf.len());
+                self.read_at(offset, &mut buf[..take])?;
+                dest.write_all(&buf[..take])?;
+                offset += take as u64;
+            }
+            dest.flush()?;
+            drop(dest);
+            std::fs::rename(&temporary, path)
+        })();
+        if copied.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        copied
     }
 }
 
@@ -1522,5 +1540,39 @@ mod tests {
         let never = AtomicBool::new(false);
         assert_eq!(download.end_of(0, &never), Some(256));
         assert_eq!(download.wait(Duration::ZERO), Some(Ok(())));
+    }
+
+    #[test]
+    fn spill_keep_at_streams_large_fallback_copy_without_leaving_part_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tidalfast-spill-copy-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.bin");
+        let target = dir.join("target.bin");
+        // Larger than CHUNK (64 KB) to exercise multiple streaming iterations.
+        let payload: Vec<u8> = (0..(CHUNK * 3 + 1234))
+            .map(|i| ((i * 31) & 0xff) as u8)
+            .collect();
+        std::fs::write(&source, &payload).unwrap();
+
+        // Spill::open sets owned = false, forcing the fallback copy path.
+        let spill = Spill::open(&source, None).unwrap();
+        spill.keep_at(&target, payload.len() as u64).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+        assert!(
+            !std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "part")),
+            "temporary .part file must be renamed or removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

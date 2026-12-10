@@ -186,14 +186,20 @@ pub(crate) fn show(
             .clamp(0.0, rect.height() / 2.0);
         let radius = CornerRadius::same(r.round() as u8);
         let painter = ui.painter();
-        use super::plugin_dom::paint_themed_box;
+        use super::plugin_dom::{anchor_look, paint_look, paint_look_with_fill, paint_themed_box};
+        use crate::luna::dom_anchors::keys;
         if themed.boxed {
-            paint_themed_box(
-                ui,
-                crate::luna::dom_anchors::keys::QUALITY_BADGE,
-                rect,
-                radius,
-            );
+            paint_themed_box(ui, keys::QUALITY_BADGE, rect, radius);
+        } else if let Some(look) = anchor_look(keys::QUALITY_BADGE).filter(|l| l.paints_box()) {
+            // Paint backdrop-filter, outer box-shadows, borders, layers, and
+            // inset glow even when the theme did not set `background-image`.
+            if look.fill.is_none()
+                && let Some(fill) = themed.fill
+            {
+                paint_look_with_fill(ui, keys::QUALITY_BADGE, &look, rect, radius, fill);
+            } else {
+                paint_look(ui, keys::QUALITY_BADGE, &look, rect, radius);
+            }
         } else if let Some(fill) = themed.fill {
             painter.rect_filled(rect, radius, fill);
         }
@@ -202,7 +208,20 @@ pub(crate) fn show(
                 paint_themed_box(ui, gradient, rect, radius);
             }
             None => {
-                if let Some(fill) = themed.layer {
+                let tier_key = match tone {
+                    PillTone::Max => keys::QUALITY_GRADIENT_MAX,
+                    PillTone::Lossless => keys::QUALITY_GRADIENT_HIGH,
+                    PillTone::Lossy => keys::QUALITY_GRADIENT_LOW,
+                };
+                if let Some(look) = anchor_look(tier_key).filter(|l| l.paints_box()) {
+                    if look.fill.is_none()
+                        && let Some(fill) = themed.layer
+                    {
+                        paint_look_with_fill(ui, tier_key, &look, rect, radius, fill);
+                    } else {
+                        paint_look(ui, tier_key, &look, rect, radius);
+                    }
+                } else if let Some(fill) = themed.layer {
                     painter.rect_filled(rect, radius, fill);
                 }
             }
@@ -293,6 +312,30 @@ pub(crate) fn label_rect(ui: &egui::Ui) -> Option<Rect> {
     ui.data(|d| d.get_temp(label_id()))
 }
 
+fn paint_label_with_shadow(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+    text_color: Color32,
+) {
+    use crate::luna::dom_anchors::keys;
+    if super::plugin_dom::on() {
+        let look = [keys::QUALITY_LABEL, keys::QUALITY_TEXT, keys::QUALITY_BADGE]
+            .into_iter()
+            .find_map(|k| super::plugin_dom::anchor_look(k).filter(|l| !l.text_shadow.is_empty()));
+        if let Some(look) = look {
+            super::plugin_dom::claim_text_shadow(keys::QUALITY_LABEL);
+            super::plugin_dom::claim_text_shadow(keys::QUALITY_TEXT);
+            super::plugin_dom::claim_text_shadow(keys::QUALITY_BADGE);
+            let base = egui::epaint::TextShape::new(pos, galley.clone(), text_color);
+            for sh in super::plugin_dom::text_shadow_shapes(&base, &look.text_shadow) {
+                painter.add(sh);
+            }
+        }
+    }
+    painter.galley(pos, galley, text_color);
+}
+
 /// The label centred in the pill; with plugin elements inside, the run of
 /// them, the label and the ones after it, centred together.
 fn label_and_parts(
@@ -313,8 +356,7 @@ fn label_and_parts(
         };
         report_label(ui, Rect::from_center_size(rect.center(), size));
         if !parts.hide_label {
-            ui.painter()
-                .galley(centred(rect, &galley), galley, text_color);
+            paint_label_with_shadow(ui.painter(), centred(rect, &galley), galley, text_color);
         }
         return;
     }
@@ -343,7 +385,7 @@ fn label_and_parts(
     if !parts.hide_label {
         let (label_rect, _) = child.allocate_exact_size(galley.size(), Sense::hover());
         report_label(ui, label_rect);
-        child.painter().galley(label_rect.min, galley, text_color);
+        paint_label_with_shadow(child.painter(), label_rect.min, galley, text_color);
     } else {
         report_label(
             ui,
@@ -592,5 +634,75 @@ mod tests {
     fn erf_is_close() {
         assert!((erf(0.5) - 0.520_499_9).abs() < 1e-5);
         assert!((erf(-1.0) + 0.842_700_8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn unboxed_themed_quality_pill_paints_shadows_borders_backdrop_and_text_shadow() {
+        use crate::luna::dom::{DomOverlay, HostOverride, Style};
+        use crate::luna::dom_anchors::keys;
+
+        let _gpu = super::super::backdrop::force(true);
+        let mut overlay = DomOverlay::default();
+        overlay.hosts.insert(
+            keys::QUALITY_BADGE.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgba(20, 30, 50, 0.7)".into()),
+                    border: Some("2px solid #00ffff".into()),
+                    box_shadow: Some("0 4px 12px #000000, inset 0 0 8px #ff00ff".into()),
+                    backdrop_filter: Some("blur(8px)".into()),
+                    text_shadow: Some("0 1px 0 #112233".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        super::super::plugin_dom::test_overlay(Some(overlay));
+        let themed = super::super::plugin_dom::ThemedBadge {
+            fill: Some(Color32::from_rgba_unmultiplied(20, 30, 50, 179)),
+            layer: None,
+            radius: Some(12.0),
+            boxed: false,
+            gradient: None,
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            show(
+                ui,
+                "MAX",
+                "MAX",
+                "HiRes",
+                PillTone::Max,
+                None,
+                Some(themed),
+                Parts::default(),
+            );
+        });
+        super::super::plugin_dom::test_overlay(None);
+        out.textures_delta.clear();
+
+        let callbacks = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Callback(_)))
+            .count();
+        let strokes = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+            .count();
+        let texts = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Text(_)))
+            .count();
+        // Backdrop + outer shadow + inset shadow callbacks.
+        assert!(
+            callbacks >= 3,
+            "expected backdrop + outer + inset callbacks, got {callbacks}"
+        );
+        assert!(strokes >= 1, "expected border stroke when boxed == false");
+        // Label + text-shadow copy.
+        assert!(texts >= 2, "expected text-shadow + label, got {texts}");
     }
 }

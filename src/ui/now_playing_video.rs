@@ -257,7 +257,20 @@ fn similar(app: &mut App, ui: &mut egui::Ui) {
 
 fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], index: usize) {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 72.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 72.0), Sense::click_and_drag());
+    let now = app.now_playing();
+    let video_uri = video.uri();
+    let is_active = now.as_ref().is_some_and(|n| n.uri == video_uri);
+    let is_playing = is_active && now.as_ref().is_some_and(|n| n.playing);
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        app.actions.push(Action::CacheVideos(vec![video.clone()]));
+    }
+    widgets::track_drag_source(
+        ui,
+        &response,
+        &crate::api::models::PlayableItem::Track(video.as_track()),
+        pick_image(&video.images, 160),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -270,6 +283,12 @@ fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], 
             rect.expand2(vec2(6.0, 0.0)),
             CornerRadius::same(4),
             Color32::from_white_alpha(14),
+        );
+    } else if is_active {
+        ui.painter().rect_filled(
+            rect.expand2(vec2(6.0, 0.0)),
+            CornerRadius::same(4),
+            Color32::from_white_alpha(8),
         );
     }
     let thumb = Rect::from_min_size(pos2(rect.left(), rect.top() + 6.0), vec2(107.0, 60.0));
@@ -285,7 +304,12 @@ fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], 
     if response.hovered() {
         ui.painter()
             .rect_filled(thumb, CornerRadius::same(2), Color32::from_black_alpha(140));
-        Icon::PlayFilled
+        let glyph = if is_playing {
+            Icon::PauseFilled
+        } else {
+            Icon::PlayFilled
+        };
+        glyph
             .image(Color32::WHITE, 16.0)
             .paint_at(ui, Rect::from_center_size(thumb.center(), vec2(16.0, 16.0)));
     }
@@ -301,11 +325,16 @@ fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], 
             .layout(Layout::left_to_right(Align::Center)),
     );
     title_ui.spacing_mut().item_spacing.x = 8.0;
+    let title_color = if is_active {
+        theme::Palette::dark().accent
+    } else {
+        Color32::WHITE
+    };
     let galley = widgets::ellipsized(
         &title_ui,
         &video.name,
         theme::semibold(14.0),
-        Color32::WHITE,
+        title_color,
         (text_width - 30.0).max(20.0),
         1,
     );
@@ -357,11 +386,15 @@ fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], 
         .frame(widgets::menu_frame(&app.palette))
         .show(|ui| super::videos::menu(ui, app, video, list));
     if response.double_clicked() || (response.clicked() && ui.rect_contains_pointer(thumb)) {
-        let from = crate::model::PlayingFrom {
-            name: gettext(app.locale, "Similar videos").into_owned(),
-            page: None,
-        };
-        super::videos::play_from(app, video, list, Some(&from));
+        if is_active {
+            app.actions.push(Action::TogglePlay);
+        } else {
+            let from = crate::model::PlayingFrom {
+                name: gettext(app.locale, "Similar videos").into_owned(),
+                page: None,
+            };
+            super::videos::play_from(app, video, list, Some(&from));
+        }
     }
 }
 
@@ -383,9 +416,7 @@ fn credits(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
     ui.spacing_mut().item_spacing.y = 6.0;
     if !artists.is_empty() {
         heading(ui, &gettext(app.locale, "Performer"));
-        ui.horizontal_wrapped(|ui| {
-            super::now_playing::names(app, ui, &artists, theme::medium(14.0));
-        });
+        super::now_playing::wrapped_names(app, ui, &artists, theme::medium(14.0));
         ui.add_space(18.0);
     }
     if let Some(date) = info
@@ -633,6 +664,25 @@ fn pip_controls(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying, rect: Rect) 
         CornerRadius::same(2),
         Color32::WHITE,
     );
+    if now.duration_ms > 0
+        && (response.hovered() || response.dragged() || app.seek_preview.is_some())
+        && let Some(pos) = ui.ctx().input(|input| input.pointer.hover_pos())
+    {
+        let clamped_x = pos.x.clamp(bar.left(), bar.right());
+        let hover_frac = if bar.width() > 0.0 {
+            ((clamped_x - bar.left()) / bar.width()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let hover_ms = (hover_frac * now.duration_ms as f32).round() as u32;
+        super::player_bar::paint_seek_hover_pill(
+            ui,
+            &theme::Palette::dark(),
+            bar,
+            clamped_x,
+            hover_ms,
+        );
+    }
     let shown_position = if app.seek_preview.is_some() && now.duration_ms > 0 {
         (fraction * now.duration_ms as f32).round() as u32
     } else {

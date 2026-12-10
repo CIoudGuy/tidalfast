@@ -129,7 +129,9 @@ pub(super) fn hero_with_spatial(
         ui,
         super::sticky::HeroNote {
             title: hero.title.to_string(),
-            color: hero.title_color,
+            color: hero
+                .title_color
+                .map(|c| contrast_title_color(c, &app.palette)),
             cover: hero
                 .images
                 .image
@@ -204,7 +206,8 @@ pub(super) fn hero_with_spatial(
     let kind = super::plugin_dom::Title::Header;
     let title_color = hero
         .title_color
-        .unwrap_or(super::plugin_dom::title_color(kind, palette.text));
+        .map(|c| contrast_title_color(c, &palette))
+        .unwrap_or_else(|| super::plugin_dom::title_color(kind, palette.text));
     let title = if narrow {
         let lines = word_lines(
             ui,
@@ -1510,9 +1513,13 @@ pub(super) fn filter_field(
         16.0,
         palette.text,
     );
+    let right_pad = if filter.is_empty() { 12.0 } else { 36.0 };
     let field = Rect::from_min_max(
         pos2(rect.left() + 41.0, rect.top() + 1.0),
-        pos2(rect.right() - 12.0, rect.bottom() - 1.0),
+        pos2(
+            (rect.right() - right_pad).max(rect.left() + 41.0),
+            rect.bottom() - 1.0,
+        ),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -1531,6 +1538,30 @@ pub(super) fn filter_field(
             .desired_width(field.width())
             .vertical_align(Align::Center),
     );
+    if !filter.is_empty() {
+        let clear_rect = Rect::from_center_size(
+            pos2(rect.right() - 20.0, rect.center().y),
+            Vec2::splat(24.0),
+        );
+        let mut clear_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(clear_rect)
+                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        if theme::icon_button(
+            &mut clear_ui,
+            Icon::X,
+            14.0,
+            palette.secondary,
+            palette.text,
+            &gettext(locale, "Clear"),
+        )
+        .clicked()
+        {
+            filter.clear();
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+    }
     super::plugin_dom::page_filter(rect, filter);
 }
 
@@ -2169,7 +2200,17 @@ pub(super) fn header_pill_width(
         .and_then(|_| super::plugin_dom::anchor_look(key))
         .filter(|l| super::plugin_dom::paints_beyond_fill(l));
     if let Some(look) = &look {
-        super::plugin_dom::paint_look_with_fill(ui, key, look, rect, corner, fill);
+        let base_fill = if look.layers {
+            let own = look.fill.unwrap_or(egui::Color32::TRANSPARENT);
+            if ui.is_enabled() {
+                own
+            } else {
+                own.gamma_multiply(0.4)
+            }
+        } else {
+            fill
+        };
+        super::plugin_dom::paint_look_with_fill(ui, key, look, rect, corner, base_fill);
     } else {
         super::plugin_dom::claim_fill_of(key);
         ui.painter().rect_filled(rect, corner, fill);
@@ -2179,10 +2220,10 @@ pub(super) fn header_pill_width(
     {
         super::plugin_dom::claim_border_of(key);
         ui.painter().rect_stroke(
-            rect.shrink(width / 2.0),
+            rect,
             corner,
             egui::Stroke::new(width, color),
-            egui::StrokeKind::Middle,
+            egui::StrokeKind::Inside,
         );
     }
     let galley = ui.painter().layout_no_wrap(
@@ -2268,7 +2309,17 @@ pub(super) fn header_round_pill(
         .and_then(|_| super::plugin_dom::anchor_look(pill_key))
         .filter(|l| super::plugin_dom::paints_beyond_fill(l));
     if let Some(look) = &look {
-        super::plugin_dom::paint_look_with_fill(ui, pill_key, look, round_rect, corner, fill);
+        let base_fill = if look.layers {
+            let own = look.fill.unwrap_or(egui::Color32::TRANSPARENT);
+            if ui.is_enabled() {
+                own
+            } else {
+                own.gamma_multiply(0.4)
+            }
+        } else {
+            fill
+        };
+        super::plugin_dom::paint_look_with_fill(ui, pill_key, look, round_rect, corner, base_fill);
     } else if fill.a() > 0 {
         super::plugin_dom::claim_fill_of(pill_key);
         if corner == egui::CornerRadius::same(24) {
@@ -2283,10 +2334,10 @@ pub(super) fn header_round_pill(
     {
         super::plugin_dom::claim_border_of(pill_key);
         ui.painter().rect_stroke(
-            round_rect.shrink(width / 2.0),
+            round_rect,
             corner,
             egui::Stroke::new(width, color),
-            egui::StrokeKind::Middle,
+            egui::StrokeKind::Inside,
         );
     }
     let icon_ink = super::plugin_dom::pill_icon(primary).unwrap_or(ink);
@@ -3187,7 +3238,7 @@ fn view_context(base: &RowContext, view_uris: Option<&Arc<[String]>>) -> RowCont
 /// Returns `Some(uris)` when at least one visible item is kept offline, or
 /// `Some([])` when the collection itself is kept offline (so filter and Remove
 /// download stay usable even if the filter currently matches 0 rows).
-fn offline_kept_uris(
+pub(super) fn offline_kept_uris(
     app: &App,
     context_uri: Option<&str>,
     items: &[TableItem],
@@ -3244,6 +3295,127 @@ struct DuplicateUriCache {
 
 /// Caches URIs appearing more than once in `items`, keyed by `(page, revision, len)`
 /// so scrolling a large playlist never rebuilds a per-frame URI frequency map.
+#[derive(Clone)]
+struct PickedSongsCache {
+    revision: u64,
+    items_len: usize,
+    row_offset: u32,
+    view: String,
+    rows: Vec<usize>,
+    is_playlist_context: bool,
+    songs: Arc<Vec<PlayableItem>>,
+    indices: Arc<Vec<u32>>,
+    has_duplicate: bool,
+}
+
+fn cached_picked_songs(
+    ui: &egui::Ui,
+    table: &Table<'_>,
+    view: &str,
+    picked: &std::collections::BTreeSet<usize>,
+    item_index: &dyn Fn(usize) -> Option<usize>,
+    is_playlist_context: bool,
+    duplicate_uris: Option<&std::collections::HashSet<String>>,
+) -> (Arc<Vec<PlayableItem>>, Arc<Vec<u32>>, bool) {
+    let key = egui::Id::new(("table-picked-songs", &table.page));
+    if let Some(hit) = ui.data(|data| data.get_temp::<PickedSongsCache>(key))
+        && hit.revision == table.items_revision
+        && hit.items_len == table.items.len()
+        && hit.row_offset == table.row_offset
+        && hit.is_playlist_context == is_playlist_context
+        && hit.view == view
+        && hit.rows.len() == picked.len()
+        && hit.rows.iter().copied().eq(picked.iter().copied())
+    {
+        return (hit.songs, hit.indices, hit.has_duplicate);
+    }
+    let mut songs = Vec::with_capacity(picked.len());
+    let mut indices = Vec::new();
+    let mut has_duplicate = false;
+    for &row in picked {
+        if let Some(index) = item_index(row)
+            && let Some((item, _, _)) = table.items.get(index)
+            && !item.uri().is_empty()
+        {
+            songs.push(item.clone());
+            if is_playlist_context {
+                let local_index = table
+                    .pagination
+                    .and_then(|page| page.positions)
+                    .map_or(index, |positions| positions[index]);
+                let actual_index = absolute_row_index(table.row_offset, local_index);
+                if let Ok(idx) = u32::try_from(actual_index) {
+                    indices.push(idx);
+                }
+                if duplicate_uris.is_some_and(|dups| dups.contains(item.uri())) {
+                    has_duplicate = true;
+                }
+            }
+        }
+    }
+    let songs = Arc::new(songs);
+    let indices = Arc::new(indices);
+    ui.data_mut(|data| {
+        data.insert_temp(
+            key,
+            PickedSongsCache {
+                revision: table.items_revision,
+                items_len: table.items.len(),
+                row_offset: table.row_offset,
+                view: view.to_string(),
+                rows: picked.iter().copied().collect(),
+                is_playlist_context,
+                songs: Arc::clone(&songs),
+                indices: Arc::clone(&indices),
+                has_duplicate,
+            },
+        );
+    });
+    (songs, indices, has_duplicate)
+}
+
+/// Ensures a mix or header title color meets WCAG AA contrast (>= 4.5) in Light
+/// mode by darkening bright pastel colors while preserving hue.
+pub(crate) fn contrast_title_color(color: egui::Color32, palette: &Palette) -> egui::Color32 {
+    if palette.dark {
+        return color;
+    }
+    let bg = palette.window;
+    let rel_lum = |c: egui::Color32| -> f32 {
+        let lin = |u: u8| {
+            let s = f32::from(u) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let contrast = |a: egui::Color32, b: egui::Color32| -> f32 {
+        let la = rel_lum(a);
+        let lb = rel_lum(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    };
+    if contrast(color, bg) >= 4.5 {
+        return color;
+    }
+    let mut factor = 0.85_f32;
+    for _ in 0..16 {
+        let candidate = egui::Color32::from_rgb(
+            (f32::from(color.r()) * factor).round() as u8,
+            (f32::from(color.g()) * factor).round() as u8,
+            (f32::from(color.b()) * factor).round() as u8,
+        );
+        if contrast(candidate, bg) >= 4.5 {
+            return candidate;
+        }
+        factor *= 0.8;
+    }
+    palette.text
+}
+
 fn cached_duplicate_uris(
     ui: &egui::Ui,
     page: &Page,
@@ -3552,6 +3724,31 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             entry.visible.get(row).copied()
         }
     };
+    let mut highlight_scroll_y = None;
+    if let Page::Album(album_id) = &table.page
+        && let Some((target_album, target_uri)) = &app.highlight_track
+        && target_album == album_id
+    {
+        if let Some(target_row) = (0..rows).find(|&row| {
+            item_index(row).is_some_and(|idx| table.items[idx].0.uri() == target_uri.as_str())
+        }) {
+            app.pick_rows(&table.page, view_str(), [target_row].into_iter().collect());
+            highlight_scroll_y = Some(
+                volume_layout
+                    .as_ref()
+                    .and_then(|layout| {
+                        layout.iter().find_map(|part| match part.segment {
+                            Segment::Row { row, .. } if row == target_row => Some(part.top),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or(target_row as f32 * row_height),
+            );
+            app.highlight_track = None;
+        } else if !table.loading && !table.can_load_more && table.error.is_none() && rows > 0 {
+            app.highlight_track = None;
+        }
+    }
     if app.picked_rows(&table.page).is_some() {
         app.keep_picked_rows_for(&table.page, view_str());
     }
@@ -3572,42 +3769,28 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             .pagination
             .is_some_and(|p| table.row_offset > 0 || (p.total as usize) > p.loaded_count)
             || table.can_load_more);
-    // Keep complete rows for immediate optimistic playlist additions without
-    // cloning the selection BTreeSet every frame.
-    let mut picked_songs: Vec<PlayableItem> = Vec::new();
-    let mut picked_indices: Vec<u32> = Vec::new();
-    let mut picked_has_duplicate = false;
-    if let Some(picked) = app.picked_rows(&table.page) {
-        picked_songs.reserve(picked.len());
-        for &row in picked {
-            if let Some(index) = item_index(row)
-                && let Some((item, _, _)) = table.items.get(index)
-                && !item.uri().is_empty()
-            {
-                picked_songs.push(item.clone());
-                if is_playlist_context {
-                    let local_index = table
-                        .pagination
-                        .and_then(|page| page.positions)
-                        .map_or(index, |positions| positions[index]);
-                    let actual_index = absolute_row_index(table.row_offset, local_index);
-                    if let Ok(idx) = u32::try_from(actual_index) {
-                        picked_indices.push(idx);
-                    }
-                    if duplicate_uris
-                        .as_deref()
-                        .is_some_and(|dups| dups.contains(item.uri()))
-                    {
-                        picked_has_duplicate = true;
-                    }
-                }
-            }
-        }
-    }
+    // Cache resolved picked rows across frames so selecting many tracks does
+    // not deep-clone every PlayableItem on every frame.
+    let (picked_songs_arc, picked_indices_arc, picked_has_duplicate) =
+        if let Some(picked) = app.picked_rows(&table.page) {
+            cached_picked_songs(
+                ui,
+                &table,
+                view_str(),
+                picked,
+                &item_index,
+                is_playlist_context,
+                duplicate_uris.as_deref(),
+            )
+        } else {
+            (Arc::new(Vec::new()), Arc::new(Vec::new()), false)
+        };
+    let picked_songs: &[PlayableItem] = picked_songs_arc.as_slice();
+    let picked_indices: &[u32] = picked_indices_arc.as_slice();
     let picked_playlist_indices = (is_playlist_context
         && (partial_playlist || picked_has_duplicate)
         && picked_indices.len() == picked_songs.len())
-    .then_some(picked_indices.as_slice());
+    .then_some(picked_indices);
     let anim_duration = crate::motion::seconds(ui.ctx(), 0.12);
     let move_anim_id = ui.id().with("table-move-anim-until");
     let move_anim_active = if move_slot.is_some() {
@@ -3735,7 +3918,7 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
                 compact: false,
                 shift,
                 picked: row_picked,
-                picked_songs: &picked_songs,
+                picked_songs,
             },
             row_playlist_index,
             picked_playlist_indices,
@@ -3776,6 +3959,13 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         widgets::with_row_height(ui, row_height, &mut draw_rows);
     } else {
         draw_rows(ui);
+    }
+    if let Some(row_top) = highlight_scroll_y {
+        let target_rect = egui::Rect::from_min_size(
+            pos2(ui.min_rect().left(), list_top + row_top),
+            vec2(ui.min_rect().width().max(1.0), row_height),
+        );
+        ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
     }
     if in_flow && row_border_seen != row_border {
         ui.data_mut(|d| d.insert_temp(row_border_id, row_border_seen));
@@ -3890,6 +4080,18 @@ fn table_body(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
     {
         // Filtering a partially loaded list: keep fetching so matches appear.
         app.actions.push(Action::LoadMore(table.page));
+    } else if entry.visible.is_empty()
+        && !needle.is_empty()
+        && !table.loading
+        && table.error.is_none()
+    {
+        widgets::empty_state(
+            ui,
+            &palette,
+            Icon::Search,
+            &gettext(locale, "No matching tracks"),
+            &gettext(locale, "Try a different filter."),
+        );
     } else if finite.is_none() {
         widgets::load_more_when_near_end(
             ui,
@@ -3912,7 +4114,7 @@ fn list_shortcuts<'v>(
     view: &dyn Fn() -> &'v str,
     rows: usize,
     item_index: &dyn Fn(usize) -> Option<usize>,
-    picked_songs: Vec<PlayableItem>,
+    picked_songs: &[PlayableItem],
     duplicate_uris: Option<&std::collections::HashSet<String>>,
     partial_playlist: bool,
     picked_playlist_indices: Option<&[u32]>,
@@ -4014,7 +4216,7 @@ fn list_shortcuts<'v>(
             .iter()
             .map(|song| song.uri().to_string())
             .collect();
-        app.actions.push(Action::CopySongs(picked_songs));
+        app.actions.push(Action::CopySongs(picked_songs.to_vec()));
         if let Some(indices) = picked_playlist_indices {
             app.actions.push(Action::RemovePlaylistIndices {
                 playlist_id: playlist_id.clone(),
@@ -4027,7 +4229,7 @@ fn list_shortcuts<'v>(
             });
         }
     } else if copy {
-        app.actions.push(Action::CopySongs(picked_songs));
+        app.actions.push(Action::CopySongs(picked_songs.to_vec()));
     }
     if let (Some(playlist_id), Some(text)) = (editable, pasted) {
         app.actions.push(Action::PasteSongs { playlist_id, text });
@@ -5083,7 +5285,7 @@ pub(super) fn album_actions<'a>(
     }
 }
 
-fn disabled_actions_row(
+pub(super) fn disabled_actions_row(
     app: &mut App,
     ui: &mut egui::Ui,
     actions: Actions<'_>,

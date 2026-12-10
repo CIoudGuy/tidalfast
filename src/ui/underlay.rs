@@ -137,6 +137,7 @@ const CLAIM_WORDS: u16 = 1 << 6;
 const CLAIM_FILTERED: u16 = 1 << 7;
 const CLAIM_MOVED: u16 = 1 << 8;
 const CLAIM_LAID: u16 = 1 << 9;
+const CLAIM_TEXT_SHADOW: u16 = 1 << 10;
 
 thread_local! {
     /// The anchor whose style a native part is reading ([`super::host`]).
@@ -362,6 +363,16 @@ pub(super) fn claim_words() {
 
 fn words_claimed(key: &str) -> bool {
     has_claim(key, CLAIM_WORDS)
+}
+
+/// A native part already paints `key`'s `text-shadow` itself so underlay will
+/// not double-paint it.
+pub(super) fn claim_text_shadow_of(key: &str) {
+    insert_claim(key, CLAIM_TEXT_SHADOW);
+}
+
+fn text_shadow_claimed(key: &str) -> bool {
+    has_claim(key, CLAIM_TEXT_SHADOW)
 }
 
 /// The words in `shape` take `color`.
@@ -725,17 +736,76 @@ fn pseudo_rect(
     r.is_positive().then_some(r)
 }
 
+fn is_zero_css_val(v: Option<&str>) -> bool {
+    let Some(v) = v else {
+        return false;
+    };
+    let s = v.trim().trim_end_matches("!important").trim();
+    matches!(s, "0" | "0px" | "0%" | "0em" | "0rem" | "0vw" | "0vh")
+        || s.strip_suffix("px")
+            .or_else(|| s.strip_suffix('%'))
+            .or_else(|| s.strip_suffix("em"))
+            .or_else(|| s.strip_suffix("rem"))
+            .unwrap_or(s)
+            .trim()
+            .parse::<f32>()
+            .is_ok_and(|n| n == 0.0)
+}
+
+fn is_full_dim_val(v: Option<&str>) -> bool {
+    let Some(v) = v else {
+        return true;
+    };
+    let s = v.trim().trim_end_matches("!important").trim();
+    s.is_empty() || s.eq_ignore_ascii_case("auto") || s == "100%"
+}
+
+fn has_nonzero_margin(st: &crate::luna::dom::Style) -> bool {
+    [
+        st.margin.as_deref(),
+        st.margin_top.as_deref(),
+        st.margin_right.as_deref(),
+        st.margin_bottom.as_deref(),
+        st.margin_left.as_deref(),
+    ]
+    .into_iter()
+    .any(|m| m.is_some() && !is_zero_css_val(m))
+}
+
 /// A theme's `::before` or `::after` with a place of its own: drawn as a
-/// box there, not as a layer over its whole element.
+/// box there, not as a layer over its whole element. Exact full-box covers
+/// (`position: absolute; inset: 0;` with no explicit sub-box size, margin, or
+/// transform) return `false` so they paint as host box layers.
 pub(super) fn placed(st: &crate::luna::dom::Style) -> bool {
-    st.position.as_deref().is_some_and(|p| {
-        let p = p.trim();
-        p.eq_ignore_ascii_case("absolute") || p.eq_ignore_ascii_case("fixed")
-    }) && [
+    let Some(pos) = st.position.as_deref().map(str::trim) else {
+        return false;
+    };
+    let is_fixed = pos.eq_ignore_ascii_case("fixed");
+    let is_abs = pos.eq_ignore_ascii_case("absolute");
+    if !is_fixed && !is_abs {
+        return false;
+    }
+    let has_geom = [
         &st.left, &st.right, &st.top, &st.bottom, &st.width, &st.height,
     ]
     .iter()
-    .any(|side| side.is_some())
+    .any(|side| side.is_some());
+    if !has_geom {
+        return false;
+    }
+    if is_abs
+        && is_zero_css_val(st.left.as_deref())
+        && is_zero_css_val(st.right.as_deref())
+        && is_zero_css_val(st.top.as_deref())
+        && is_zero_css_val(st.bottom.as_deref())
+        && is_full_dim_val(st.width.as_deref())
+        && is_full_dim_val(st.height.as_deref())
+        && !has_nonzero_margin(st)
+        && st.transform.is_none()
+    {
+        return false;
+    }
+    true
 }
 
 /// The style of an element's `::before` or `::after` as a box of its own:
@@ -962,6 +1032,8 @@ type BorderInfoCache = (
     HashMap<String, Option<BorderInfo>>,
     HashMap<u64, (String, Option<BorderInfo>)>,
 );
+type CachedTextShadow = Option<Arc<[super::super::theme_layout::TextShadowLayer]>>;
+type TextShadowCache = (u64, [f32; 2], HashMap<String, CachedTextShadow>);
 
 #[derive(Default)]
 pub(super) struct Underlay {
@@ -984,6 +1056,8 @@ pub(super) struct Underlay {
     pseudo_hosts: (u64, HashMap<String, crate::luna::dom::HostOverride>),
     /// Memoized parsed [`host_border_info`] per host key for `(overlay.version, viewport)`.
     border_info: BorderInfoCache,
+    /// Memoized parsed `text-shadow` layers per owner key for `(overlay.version, viewport)`.
+    text_shadows: TextShadowCache,
     /// The elements whose boxes were painted here last pass (for the looks
     /// report).
     #[cfg(any(test, feature = "demo"))]
@@ -992,9 +1066,9 @@ pub(super) struct Underlay {
 
 impl Underlay {
     /// Carries overlay-keyed underlay caches (`pseudo`, `pseudo_hosts`,
-    /// `border_info`) across differential overlay updates when root theme
-    /// globals stayed unchanged, retaining only entries whose base host key
-    /// is not in `changed` (`None` means all host overrides are identical).
+    /// `border_info`, `text_shadows`) across differential overlay updates when
+    /// root theme globals stayed unchanged, retaining only entries whose base
+    /// host key is not in `changed` (`None` means all host overrides are identical).
     pub(super) fn carry_overlay(&mut self, from: u64, to: u64, changed: Option<&HashSet<&str>>) {
         let unchanged = |key: &str, changed: &HashSet<&str>| {
             let base = key
@@ -1021,6 +1095,12 @@ impl Underlay {
                 self.border_info.3.retain(|_, (k, _)| unchanged(k, changed));
             }
             self.border_info.0 = to;
+        }
+        if self.text_shadows.0 == from {
+            if let Some(changed) = changed {
+                self.text_shadows.2.retain(|k, _| unchanged(k, changed));
+            }
+            self.text_shadows.0 = to;
         }
     }
     /// Clears per-frame pass tracking at frame start (`begin_frame`), keeping
@@ -1246,6 +1326,11 @@ pub(super) fn flush(ctx: &egui::Context) {
                 HashMap::new(),
             );
         }
+        if s.underlay.text_shadows.0 != s.overlay.version
+            || s.underlay.text_shadows.1 != s.frame.viewport
+        {
+            s.underlay.text_shadows = (s.overlay.version, s.frame.viewport, HashMap::new());
+        }
         let np_covers = pos
             .get(keys::NOW_PLAYING)
             .and_then(|&idx| tree.nodes[idx].rect)
@@ -1268,21 +1353,20 @@ pub(super) fn flush(ctx: &egui::Context) {
         let mut boxes: Layered = Vec::new();
         // The elements a theme transforms, innermost first.
         let mut movers: Vec<(LayerId, String, Rect, usize)> = Vec::new();
-        // The elements a theme filters, with the filter as written.
-        let mut filters: Vec<(LayerId, Rect, String, usize)> = Vec::new();
+        // The elements a theme filters, with the filter as written, host key,
+        // and whether the host has native circular rounding (for `drop-shadow`).
+        let mut filters: Vec<(LayerId, Rect, String, usize, String, bool)> = Vec::new();
         // Every drawn element's box, and whether its words are to colour.
         let mut inked: Vec<(LayerId, Rect, Option<String>)> = Vec::new();
         let mut any_ink = false;
-        // Every drawn element's box and its effective inherited `text-shadow` layers.
-        let mut text_shadows: Vec<(
-            LayerId,
-            Rect,
-            Vec<super::super::theme_layout::TextShadowLayer>,
-        )> = Vec::new();
+        // Every drawn element's box and its effective inherited `text-shadow`
+        // layers, shared via `Arc` and memoized per owner across frames.
+        let mut text_shadows: Vec<(LayerId, Rect, CachedTextShadow)> = Vec::new();
         let mut text_shadow_owner: Vec<Option<usize>> = vec![None; tree.nodes.len()];
+        let mut owner_ts_resolved: Vec<Option<CachedTextShadow>> = vec![None; tree.nodes.len()];
         let mut any_text_shadow = false;
-        // Native anchors carrying `mask-image: linear-gradient(...)`.
-        let mut linear_masks: Vec<(LayerId, Rect, String, usize)> = Vec::new();
+        // Native anchors carrying `mask-image: linear-gradient(...)` or `radial-gradient(...)`.
+        let mut masks: Vec<(LayerId, Rect, String, usize, f32)> = Vec::new();
         // The icons a theme colours and no part reads: the `svg`, and
         // what it holds that the theme fills.
         let mut icons: Vec<(LayerId, Rect, String, String)> = Vec::new();
@@ -1384,37 +1468,55 @@ pub(super) fn flush(ctx: &egui::Context) {
                     }
                     None => parent_idx.and_then(|p| text_shadow_owner[p]),
                 };
-                if let Some(owner_idx) = text_shadow_owner[i]
-                    && let Some(owner_host) = s.overlay.hosts.get(&tree.nodes[owner_idx].key)
-                {
-                    let em = owner_host
-                        .style
-                        .font_size
-                        .as_deref()
-                        .and_then(|v| {
-                            super::css::length(
-                                &super::resolve_vars_cow(v, &s.vars),
-                                14.0,
-                                14.0,
-                                s.frame.viewport,
-                            )
+                if text_shadow_claimed(&node.key) {
+                    text_shadows.push((layer, r, None));
+                } else if let Some(owner_idx) = text_shadow_owner[i] {
+                    let cached = owner_ts_resolved[owner_idx]
+                        .get_or_insert_with(|| {
+                            let owner_key = &tree.nodes[owner_idx].key;
+                            if let Some(hit) = s.underlay.text_shadows.2.get(owner_key.as_str()) {
+                                return hit.clone();
+                            }
+                            let parsed =
+                                s.overlay
+                                    .hosts
+                                    .get(owner_key.as_str())
+                                    .and_then(|owner_host| {
+                                        let em = owner_host
+                                            .style
+                                            .font_size
+                                            .as_deref()
+                                            .and_then(|v| {
+                                                super::css::length(
+                                                    &super::resolve_vars_cow(v, &s.vars),
+                                                    14.0,
+                                                    14.0,
+                                                    s.frame.viewport,
+                                                )
+                                            })
+                                            .filter(|n| *n > 0.0)
+                                            .unwrap_or(14.0);
+                                        let layers = super::super::theme_layout::text_shadows(
+                                            owner_host.style.text_shadow.as_deref(),
+                                            &s.vars,
+                                            s.frame.viewport,
+                                            em,
+                                        );
+                                        (!layers.is_empty()).then(|| Arc::<[_]>::from(layers))
+                                    });
+                            s.underlay
+                                .text_shadows
+                                .2
+                                .insert(owner_key.clone(), parsed.clone());
+                            parsed
                         })
-                        .filter(|n| *n > 0.0)
-                        .unwrap_or(14.0);
-                    let parsed = super::super::theme_layout::text_shadows(
-                        owner_host.style.text_shadow.as_deref(),
-                        &s.vars,
-                        s.frame.viewport,
-                        em,
-                    );
-                    if !parsed.is_empty() {
+                        .clone();
+                    if cached.is_some() {
                         any_text_shadow = true;
-                        text_shadows.push((layer, r, parsed));
-                    } else {
-                        text_shadows.push((layer, r, Vec::new()));
                     }
+                    text_shadows.push((layer, r, cached));
                 } else {
-                    text_shadows.push((layer, r, Vec::new()));
+                    text_shadows.push((layer, r, None));
                 }
                 let free = |key: &str| !claimed(key) && !words_claimed(key);
                 let parent_claimed_same_rect = parent_idx.is_some_and(|p| {
@@ -1529,6 +1631,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             {
                 movers.push((layer, node.key.clone(), r, i));
             }
+            let native_round = node_native_round(node, parent_idx.map(|p| &tree.nodes[p]));
             if let Some(f) = host.style.filter.as_deref()
                 && !filter_claimed(&node.key)
             {
@@ -1537,12 +1640,28 @@ pub(super) fn flush(ctx: &egui::Context) {
                     r,
                     super::resolve_vars_cow(f, &s.vars).into_owned(),
                     i,
+                    node.key.clone(),
+                    native_round,
                 ));
             }
             if let Some(m) = host.style.mask_image.as_deref() {
                 let resolved = super::resolve_vars_cow(m, &s.vars);
-                if super::is_linear_mask(&resolved) {
-                    linear_masks.push((layer, r, resolved.into_owned(), i));
+                if super::is_linear_mask(&resolved) || super::is_radial_mask(&resolved) {
+                    let em = host
+                        .style
+                        .font_size
+                        .as_deref()
+                        .and_then(|v| {
+                            super::css::length(
+                                &super::resolve_vars_cow(v, &s.vars),
+                                14.0,
+                                14.0,
+                                s.frame.viewport,
+                            )
+                        })
+                        .filter(|n| *n > 0.0)
+                        .unwrap_or(14.0);
+                    masks.push((layer, r, resolved.into_owned(), i, em));
                 }
             }
             let skip_fill = fill_claimed(&node.key);
@@ -1550,7 +1669,10 @@ pub(super) fn flush(ctx: &egui::Context) {
             let skip_layers = layers_claimed(&node.key);
             let skip_shadow = shadow_claimed(&node.key);
             let skip_backdrop = backdrop_claimed(&node.key);
-            if skip_fill && skip_border && skip_layers && skip_shadow && skip_backdrop {
+            let skip_host_box =
+                skip_fill && skip_border && skip_layers && skip_shadow && skip_backdrop;
+            let has_pseudos = host.before.is_some() || host.after.is_some();
+            if skip_host_box && !has_pseudos {
                 continue;
             }
             let slot = slot_of(&mut boxes);
@@ -1572,14 +1694,19 @@ pub(super) fn flush(ctx: &egui::Context) {
                     .filter(|next| *next != p);
             }
             let _ = at;
-            // Its `::before` and `::after` with places of their own (unless
-            // `paint_host_layers` already painted this element's layers).
-            if !skip_layers {
+            // Positioned `::before` and `::after` sub-boxes (`placed(style)`)
+            // always paint here at their own `pseudo_rect` (since `box_layers`
+            // skips them even on natively painted hosts), while TIDAL-own
+            // restyled pseudos paint here when `!skip_layers`.
+            if has_pseudos {
                 let pseudo_host_r = eff_content[i].unwrap_or(r);
                 for (after, st) in [(false, host.before.as_ref()), (true, host.after.as_ref())] {
                     let Some(st) = st else {
                         continue;
                     };
+                    if st.content.is_none() && skip_layers {
+                        continue;
+                    }
                     let key = format!("{}::{}", node.key, if after { "after" } else { "before" });
                     if !s.underlay.pseudo.1.contains_key(key.as_str()) {
                         let computed = pseudo_style(node, after, st);
@@ -1595,6 +1722,9 @@ pub(super) fn flush(ctx: &egui::Context) {
                     else {
                         continue;
                     };
+                    if !placed(style) && st.content.is_some() {
+                        continue;
+                    }
                     let Some(at) = pseudo_rect(style, pseudo_host_r, &s.vars, s.frame.viewport)
                     else {
                         continue;
@@ -1627,14 +1757,16 @@ pub(super) fn flush(ctx: &egui::Context) {
                     });
                 }
             }
-            boxes[slot].1.push(Boxed {
-                key: node.key.clone(),
-                node: i,
-                rect: r,
-                match_rect: raw_r,
-                within,
-                native_round: node_native_round(node, parent_idx.map(|p| &tree.nodes[p])),
-            });
+            if !skip_host_box {
+                boxes[slot].1.push(Boxed {
+                    key: node.key.clone(),
+                    node: i,
+                    rect: r,
+                    match_rect: raw_r,
+                    within,
+                    native_round,
+                });
+            }
         }
         movers.reverse();
         if !any_ink {
@@ -1676,7 +1808,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             || !filters.is_empty()
             || !inked.is_empty()
             || !text_shadows.is_empty()
-            || !linear_masks.is_empty()
+            || !masks.is_empty()
             || !icons.is_empty())
         .then_some((
             boxes,
@@ -1684,7 +1816,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             filters,
             inked,
             text_shadows,
-            linear_masks,
+            masks,
             icons,
             drawn,
             over_img,
@@ -1700,7 +1832,7 @@ pub(super) fn flush(ctx: &egui::Context) {
         filters,
         inked,
         text_shadows,
-        linear_masks,
+        masks,
         icons,
         drawn,
         over_img,
@@ -1749,31 +1881,60 @@ pub(super) fn flush(ctx: &egui::Context) {
         main_clip,
         &shelf_clip,
     );
-    // The icons a theme colours and no part reads (preserving explicit
-    // `color: transparent` / `fill: transparent` for glyph-replacement themes).
-    for (layer, r, icon, filled) in icons {
-        let Some(colour) = quiet(|| super::icon_fill(&icon, &filled)) else {
-            continue;
-        };
-        ctx.graphics_mut(|g| {
-            let list = g.entry(layer);
-            let inside: Vec<usize> = list
-                .all_entries()
-                .enumerate()
-                .filter(|(_, c)| {
-                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
-                    b.is_positive() && r.expand(2.0).contains_rect(b)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            for i in inside {
-                list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                    colour_words(&mut c.shape, colour);
-                    ICON.with(|to| to.set(colour));
-                    egui::epaint::shape_transform::adjust_colors(&mut c.shape, icon_color);
-                });
+    // The icons a theme colours and no part reads (batched per `LayerId` with
+    // `YBands` so each layer is scanned once instead of once per icon).
+    if !icons.is_empty() {
+        let mut icon_layers: Vec<LayerId> = Vec::new();
+        for (l, ..) in &icons {
+            if !icon_layers.contains(l) {
+                icon_layers.push(*l);
             }
-        });
+        }
+        for layer in icon_layers {
+            let resolved: Vec<(Rect, egui::Color32)> = icons
+                .iter()
+                .filter(|(l, ..)| *l == layer)
+                .filter_map(|(_, r, icon, filled)| {
+                    let colour = quiet(|| super::icon_fill(icon, filled))?;
+                    Some((*r, colour))
+                })
+                .collect();
+            if resolved.is_empty() {
+                continue;
+            }
+            let icon_bands = YBands::from_y_ranges(
+                resolved.iter().map(|(r, _)| (r.min.y - 2.0, r.max.y + 2.0)),
+                resolved.len(),
+            );
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                let hits: Vec<(usize, egui::Color32)> = list
+                    .all_entries()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                        if !b.is_positive() {
+                            return None;
+                        }
+                        // Last matching icon wins (matches sequential per-icon order).
+                        let colour = icon_bands
+                            .band(b.center().y)
+                            .iter()
+                            .copied()
+                            .rfind(|&ii| resolved[ii].0.expand(2.0).contains_rect(b))
+                            .map(|ii| resolved[ii].1)?;
+                        Some((i, colour))
+                    })
+                    .collect();
+                for (i, colour) in hits {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                        colour_words(&mut c.shape, colour);
+                        ICON.with(|to| to.set(colour));
+                        egui::epaint::shape_transform::adjust_colors(&mut c.shape, icon_color);
+                    });
+                }
+            });
+        }
     }
     // The words of elements a theme colours and no part reads: each run
     // of words belongs to the smallest element whose box holds it.
@@ -1847,16 +2008,16 @@ pub(super) fn flush(ctx: &egui::Context) {
     if !text_shadows.is_empty() {
         let mut ts_layers: Vec<LayerId> = Vec::new();
         for (l, _, ls) in &text_shadows {
-            if !ls.is_empty() && !ts_layers.contains(l) {
+            if ls.is_some() && !ts_layers.contains(l) {
                 ts_layers.push(*l);
             }
         }
         for layer in ts_layers {
-            let boxes_ts: Vec<(Rect, &[super::super::theme_layout::TextShadowLayer])> =
+            let boxes_ts: Vec<(Rect, Option<&[super::super::theme_layout::TextShadowLayer]>)> =
                 text_shadows
                     .iter()
                     .filter(|(l, _, _)| *l == layer)
-                    .map(|(_, r, ls)| (*r, ls.as_slice()))
+                    .map(|(_, r, ls)| (*r, ls.as_deref()))
                     .collect();
             let ts_bands = YBands::from_y_ranges(
                 boxes_ts.iter().map(|(r, _)| (r.min.y - 2.0, r.max.y + 2.0)),
@@ -1886,14 +2047,15 @@ pub(super) fn flush(ctx: &egui::Context) {
                                     .total_cmp(&boxes_ts[bi].0.area())
                                     .then(bi.cmp(&ai))
                             })?;
-                        (!boxes_ts[owner].1.is_empty()).then_some((i, owner))
+                        boxes_ts[owner].1.is_some().then_some((i, owner))
                     })
                     .collect();
                 for (i, owner) in found {
-                    let layers_slice = boxes_ts[owner].1;
-                    list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                        apply_text_shadow(&mut c.shape, layers_slice);
-                    });
+                    if let Some(layers_slice) = boxes_ts[owner].1 {
+                        list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                            apply_text_shadow(&mut c.shape, layers_slice);
+                        });
+                    }
                 }
             });
         }
@@ -1916,11 +2078,12 @@ pub(super) fn flush(ctx: &egui::Context) {
                 opacity: f32,
                 inverts: bool,
                 drop_shadows: Vec<super::super::theme_layout::BoxShadowLayer>,
+                corners: CornerRadius,
             }
             let prepared: Vec<PreparedFilter> = filters
                 .iter()
                 .filter(|(l, ..)| *l == layer)
-                .filter_map(|(_, r, value, node)| {
+                .filter_map(|(_, r, value, node, key, native_round)| {
                     let filter = crate::css_filter::ColorFilter::parse(value);
                     let opacity = filter_opacity(value);
                     let drop_shadows: Vec<super::super::theme_layout::BoxShadowLayer> =
@@ -1940,6 +2103,19 @@ pub(super) fn flush(ctx: &egui::Context) {
                         return None;
                     }
                     let inverts = super::contains_ascii_icase(value, "invert(");
+                    let corners = if drop_shadows.is_empty() {
+                        CornerRadius::ZERO
+                    } else {
+                        let native_corner = if *native_round {
+                            CornerRadius::same(
+                                (r.width().min(r.height()) / 2.0).round().clamp(0.0, 255.0) as u8,
+                            )
+                        } else {
+                            CornerRadius::ZERO
+                        };
+                        quiet(|| super::anchor_look(key))
+                            .map_or(native_corner, |l| l.corners_for(*r, native_corner))
+                    };
                     Some(PreparedFilter {
                         r: *r,
                         node: *node,
@@ -1947,6 +2123,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                         opacity,
                         inverts,
                         drop_shadows,
+                        corners,
                     })
                 })
                 .collect();
@@ -1999,7 +2176,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                         }
                         if !f.drop_shadows.is_empty() {
                             list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                                apply_drop_shadows(&mut c.shape, &f.drop_shadows);
+                                apply_drop_shadows(&mut c.shape, &f.drop_shadows, f.corners);
                             });
                         }
                     }
@@ -2182,55 +2359,126 @@ pub(super) fn flush(ctx: &egui::Context) {
             });
         }
     }
-    // Native anchor `mask-image: linear-gradient(...)`: modulate meshes and
-    // rects smoothly in-place (preserving exact z-order), and fade text/other
-    // shapes with `plugin_slots::mask_bands`.
-    if !linear_masks.is_empty() {
+    // Native anchor `mask-image` (`linear-gradient(...)` and
+    // `radial-gradient(...)`), batched per `LayerId` with `YBands`: modulate
+    // meshes and rects smoothly in-place (preserving exact z-order), and fade
+    // text/other shapes cleanly.
+    if !masks.is_empty() {
+        enum ParsedMask {
+            Linear(super::LinearMask, Option<Vec<(Rect, f32)>>),
+            Radial(super::RadialMask),
+        }
+        struct PreparedMask {
+            r: Rect,
+            node: usize,
+            mask: ParsedMask,
+        }
         let ppp = ctx.pixels_per_point();
-        for (layer, r, value, node) in linear_masks {
-            let Some(mask) = super::parse_linear_mask(&value, r) else {
+        let vp = super::viewport();
+        let mut mask_layers: Vec<LayerId> = Vec::new();
+        for (l, ..) in &masks {
+            if !mask_layers.contains(l) {
+                mask_layers.push(*l);
+            }
+        }
+        for layer in mask_layers {
+            let prepared: Vec<PreparedMask> = masks
+                .iter()
+                .filter(|(l, ..)| *l == layer)
+                .filter_map(|(_, r, value, node, em)| {
+                    let mask = if let Some(lm) = super::parse_linear_mask(value, *r) {
+                        let bands = super::super::plugin_slots::mask_bands(*r, ppp, value);
+                        ParsedMask::Linear(lm, bands)
+                    } else {
+                        let rm = super::parse_radial_mask(value, *r, *em, vp)?;
+                        if rm.stops.iter().all(|&(_, a)| a >= 0.999) {
+                            return None;
+                        }
+                        ParsedMask::Radial(rm)
+                    };
+                    Some(PreparedMask {
+                        r: *r,
+                        node: *node,
+                        mask,
+                    })
+                })
+                .collect();
+            if prepared.is_empty() {
                 continue;
-            };
-            let bands = super::super::plugin_slots::mask_bands(r, ppp, &value);
+            }
+            let mbands = YBands::from_y_ranges(
+                prepared.iter().map(|m| (m.r.min.y - 2.0, m.r.max.y + 2.0)),
+                prepared.len(),
+            );
             ctx.graphics_mut(|g| {
                 let list = g.entry(layer);
                 let end = list.next_idx().0;
-                let mut mesh_hits: Vec<usize> = Vec::new();
-                let mut band_hits: Vec<usize> = Vec::new();
+                let mut in_place_hits: Vec<(usize, Vec<usize>)> = Vec::new();
+                let mut band_hits: Vec<(usize, usize)> = Vec::new();
                 for (i, c) in list.all_entries().take(end).enumerate() {
                     let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
-                    if !b.is_positive()
-                        || !r.expand(2.0).contains_rect(b)
-                        || !drawn.mine(layer, i, b, node)
-                    {
+                    if !b.is_positive() {
                         continue;
                     }
-                    if can_mask_shape_in_place(&c.shape) {
-                        mesh_hits.push(i);
-                    } else if bands.is_some() {
-                        band_hits.push(i);
+                    let in_place = can_mask_shape_in_place(&c.shape);
+                    let mut matched_in_place = Vec::new();
+                    let mut band_owner = None;
+                    for &mi in mbands.band(b.center().y) {
+                        let pm = &prepared[mi];
+                        if !pm.r.expand(2.0).contains_rect(b) || !drawn.mine(layer, i, b, pm.node) {
+                            continue;
+                        }
+                        match &pm.mask {
+                            ParsedMask::Linear(_, bands) => {
+                                if in_place {
+                                    matched_in_place.push(mi);
+                                } else if bands.is_some() {
+                                    band_owner = Some(mi);
+                                }
+                            }
+                            ParsedMask::Radial(_) => {
+                                matched_in_place.push(mi);
+                            }
+                        }
+                    }
+                    if !matched_in_place.is_empty() {
+                        in_place_hits.push((i, matched_in_place));
+                    }
+                    if let Some(mi) = band_owner {
+                        band_hits.push((i, mi));
                     }
                 }
-                for i in mesh_hits {
+                for (i, matched) in in_place_hits {
                     list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                        mask_shape_linear_in_place(&mut c.shape, &mask);
+                        for mi in matched {
+                            match &prepared[mi].mask {
+                                ParsedMask::Linear(lm, _) => {
+                                    mask_shape_linear_in_place(&mut c.shape, lm);
+                                }
+                                ParsedMask::Radial(rm) => {
+                                    mask_shape_radial_in_place(&mut c.shape, rm);
+                                }
+                            }
+                        }
                     });
                 }
-                if let Some(bands) = bands
-                    && !band_hits.is_empty()
-                {
-                    let mut painted = Vec::with_capacity(band_hits.len());
-                    for i in band_hits {
+                if !band_hits.is_empty() {
+                    let mut painted: Vec<(egui::epaint::ClippedShape, usize)> =
+                        Vec::with_capacity(band_hits.len());
+                    for (i, mi) in band_hits {
                         list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
                             if !matches!(c.shape, egui::Shape::Noop) {
-                                painted.push(c.clone());
+                                painted.push((c.clone(), mi));
                                 c.shape = egui::Shape::Noop;
                             }
                         });
                     }
-                    for c in painted {
+                    for (c, mi) in painted {
+                        let ParsedMask::Linear(_, Some(bands)) = &prepared[mi].mask else {
+                            continue;
+                        };
                         let bounds = c.shape.visual_bounding_rect();
-                        for (band, alpha) in &bands {
+                        for (band, alpha) in bands {
                             let clip = c.clip_rect.intersect(*band);
                             if !clip.is_positive()
                                 || (bounds.is_finite() && !bounds.intersects(*band))
@@ -2280,12 +2528,13 @@ fn apply_text_shadow(
 fn apply_drop_shadows(
     shape: &mut egui::Shape,
     layers: &[super::super::theme_layout::BoxShadowLayer],
+    corners: CornerRadius,
 ) {
     match shape {
         egui::Shape::Noop | egui::Shape::Callback(_) => {}
         egui::Shape::Vec(all) => {
             for s in all {
-                apply_drop_shadows(s, layers);
+                apply_drop_shadows(s, layers, corners);
             }
         }
         egui::Shape::Text(_) => {
@@ -2343,9 +2592,7 @@ fn apply_drop_shadows(
             for l in layers.iter().rev() {
                 if is_icon {
                     push_mesh_drop_shadow(&mut out, m, l);
-                } else if let Some(s) =
-                    super::outer_shadow_layer_shape(bounds, CornerRadius::ZERO, l, 1.0)
-                {
+                } else if let Some(s) = super::outer_shadow_layer_shape(bounds, corners, l, 1.0) {
                     out.push(s);
                 }
             }
@@ -2474,6 +2721,120 @@ fn mask_shape_linear_in_place(shape: &mut egui::Shape, mask: &super::LinearMask)
     }
 }
 
+fn radial_mask_alpha(mask: &super::RadialMask, p: egui::Pos2) -> f32 {
+    let d = p - mask.center;
+    let rx = mask.radii.x.max(0.5);
+    let ry = mask.radii.y.max(0.5);
+    let t = ((d.x / rx).powi(2) + (d.y / ry).powi(2)).sqrt();
+    mask.alpha_at_t(t).clamp(0.0, 1.0)
+}
+
+fn mid_vertex(a: egui::epaint::Vertex, b: egui::epaint::Vertex) -> egui::epaint::Vertex {
+    egui::epaint::Vertex {
+        pos: a.pos.lerp(b.pos, 0.5),
+        uv: a.uv.lerp(b.uv, 0.5),
+        color: a.color.lerp_to_gamma(b.color, 0.5),
+    }
+}
+
+fn subdivide_tri_for_radial(
+    tri: [egui::epaint::Vertex; 3],
+    depth: u8,
+    max_edge_sq: f32,
+    out: &mut Vec<[egui::epaint::Vertex; 3]>,
+) {
+    let d01 = tri[0].pos.distance_sq(tri[1].pos);
+    let d12 = tri[1].pos.distance_sq(tri[2].pos);
+    let d20 = tri[2].pos.distance_sq(tri[0].pos);
+    if depth == 0 || (d01 <= max_edge_sq && d12 <= max_edge_sq && d20 <= max_edge_sq) {
+        out.push(tri);
+        return;
+    }
+    let m01 = mid_vertex(tri[0], tri[1]);
+    let m12 = mid_vertex(tri[1], tri[2]);
+    let m20 = mid_vertex(tri[2], tri[0]);
+    subdivide_tri_for_radial([tri[0], m01, m20], depth - 1, max_edge_sq, out);
+    subdivide_tri_for_radial([m01, tri[1], m12], depth - 1, max_edge_sq, out);
+    subdivide_tri_for_radial([m20, m12, tri[2]], depth - 1, max_edge_sq, out);
+    subdivide_tri_for_radial([m01, m12, m20], depth - 1, max_edge_sq, out);
+}
+
+fn mask_mesh_radial(mesh: &egui::Mesh, mask: &super::RadialMask) -> egui::Mesh {
+    const MAX_EDGE_SQ: f32 = 16.0 * 16.0;
+    let mut tris = Vec::with_capacity(mesh.indices.len() / 3);
+    for c in mesh.indices.as_chunks::<3>().0 {
+        let (Some(&a), Some(&b), Some(&d)) = (
+            mesh.vertices.get(c[0] as usize),
+            mesh.vertices.get(c[1] as usize),
+            mesh.vertices.get(c[2] as usize),
+        ) else {
+            continue;
+        };
+        subdivide_tri_for_radial([a, b, d], 3, MAX_EDGE_SQ, &mut tris);
+    }
+    let mut out = egui::Mesh::with_texture(mesh.texture_id);
+    out.vertices.reserve(tris.len() * 3);
+    out.indices.reserve(tris.len() * 3);
+    for tri in tris {
+        let mut a = tri[0];
+        let mut b = tri[1];
+        let mut c = tri[2];
+        let aa = radial_mask_alpha(mask, a.pos);
+        let ab = radial_mask_alpha(mask, b.pos);
+        let ac = radial_mask_alpha(mask, c.pos);
+        if aa <= 0.001 && ab <= 0.001 && ac <= 0.001 {
+            continue;
+        }
+        a.color = a.color.gamma_multiply(aa);
+        b.color = b.color.gamma_multiply(ab);
+        c.color = c.color.gamma_multiply(ac);
+        let base = out.vertices.len() as u32;
+        out.vertices.extend_from_slice(&[a, b, c]);
+        out.add_triangle(base, base + 1, base + 2);
+    }
+    out
+}
+
+fn mask_shape_radial_in_place(shape: &mut egui::Shape, mask: &super::RadialMask) {
+    match shape {
+        egui::Shape::Noop | egui::Shape::Callback(_) => {}
+        egui::Shape::Mesh(m) => {
+            let masked = mask_mesh_radial(m, mask);
+            if masked.vertices.is_empty() {
+                *shape = egui::Shape::Noop;
+            } else {
+                *shape = egui::Shape::mesh(masked);
+            }
+        }
+        egui::Shape::Rect(rs)
+            if rs.fill.a() > 0 && rs.stroke.width <= 0.0 && rs.brush.is_none() =>
+        {
+            let corners = (rs.corner_radius != CornerRadius::ZERO).then_some(rs.corner_radius);
+            if let Some(masked) = super::radial_masked_fill_mesh(rs.rect, corners, rs.fill, mask) {
+                *shape = egui::Shape::mesh(masked);
+            } else {
+                *shape = egui::Shape::Noop;
+            }
+        }
+        egui::Shape::Vec(all) => {
+            for s in all {
+                mask_shape_radial_in_place(s, mask);
+            }
+        }
+        other => {
+            let bounds = other.visual_bounding_rect();
+            if bounds.is_positive() {
+                let a = radial_mask_alpha(mask, bounds.center());
+                if a <= 0.001 {
+                    *other = egui::Shape::Noop;
+                } else if a < 0.999 {
+                    fade_masked_shape(other, a);
+                }
+            }
+        }
+    }
+}
+
 fn fade_masked_shape(shape: &mut egui::Shape, alpha: f32) {
     match shape {
         egui::Shape::Vec(all) => {
@@ -2546,7 +2907,6 @@ fn paint_boxes(
         struct MadeBox {
             rect: Rect,
             match_rect: Rect,
-            opacity: f32,
             under: Vec<egui::Shape>,
             border: Vec<egui::Shape>,
             node: usize,
@@ -2571,12 +2931,16 @@ fn paint_boxes(
             let Some(look) = look else {
                 continue;
             };
-            let has_under = !skip_fill && look.fill.is_some()
+            let has_under = (!skip_fill && look.fill.is_some())
                 || (look.layers && !skip_layers)
                 || (!skip_backdrop && look.backdrop.is_some())
-                || (!skip_shadow && look.shadow.is_some());
-            let has_border =
-                !skip_border && (look.layers || look.sides.is_some() || look.glow.is_some());
+                || (!skip_shadow && look.has_outer_shadow());
+            let has_border = !skip_border
+                && (look.layers
+                    || look.sides.is_some()
+                    || look.sides_styled.is_some()
+                    || look.border_image.is_some()
+                    || look.has_inset_shadow());
             if !has_under && !has_border {
                 continue;
             }
@@ -2642,7 +3006,6 @@ fn paint_boxes(
                 made.push(MadeBox {
                     rect: r,
                     match_rect,
-                    opacity,
                     under,
                     border,
                     node,
@@ -2769,23 +3132,14 @@ fn paint_boxes(
             for MadeBox {
                 rect: r,
                 match_rect: mr,
-                opacity,
-                mut under,
-                mut border,
+                under,
+                border,
                 node,
             } in made
             {
-                let fade = |shapes: &mut Vec<egui::Shape>| {
-                    if opacity < 1.0 {
-                        for shape in shapes.iter_mut() {
-                            egui::epaint::shape_transform::adjust_colors(shape, move |c| {
-                                *c = c.gamma_multiply(opacity);
-                            });
-                        }
-                    }
-                };
-                fade(&mut under);
-                fade(&mut border);
+                // `paint_look_split_granular` already applied `opacity` once to
+                // every returned shape (fills, layers, borders, backdrops, and
+                // GPU/CPU shadows), avoiding opacity^2 double-multiplication.
                 let visible_r = r.intersect(content_rect);
                 let unclipped = |i: usize| {
                     !visible_r.is_positive() || clips[i].expand(2.0).contains_rect(visible_r)
@@ -3417,12 +3771,185 @@ mod theme_underlay_tests {
             color: egui::Color32::WHITE,
             inset: false,
         };
-        apply_drop_shadows(&mut shape, &[shadow]);
+        apply_drop_shadows(&mut shape, &[shadow], CornerRadius::ZERO);
         let egui::Shape::Vec(parts) = shape else {
             panic!("expected Shape::Vec with drop-shadow meshes + original icon");
         };
         // 1 center + 6 halo taps + 1 original icon = 8 meshes.
         assert_eq!(parts.len(), 8);
         assert!(parts.iter().all(|s| matches!(s, egui::Shape::Mesh(_))));
+    }
+
+    #[test]
+    fn drop_shadow_preserves_element_corner_radius_for_large_meshes() {
+        let mut card = egui::Mesh::default();
+        card.add_colored_rect(
+            Rect::from_min_size(pos2(20.0, 20.0), vec2(160.0, 100.0)),
+            egui::Color32::WHITE,
+        );
+        let shadow = super::super::super::theme_layout::BoxShadowLayer {
+            offset_x: 0.0,
+            offset_y: 4.0,
+            blur: 10.0,
+            spread: 0.0,
+            color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+            inset: false,
+        };
+        let mut square_shape = egui::Shape::mesh(card.clone());
+        apply_drop_shadows(&mut square_shape, &[shadow], CornerRadius::ZERO);
+        let mut round_shape = egui::Shape::mesh(card);
+        apply_drop_shadows(&mut round_shape, &[shadow], CornerRadius::same(24));
+        let count_verts = |s: &egui::Shape| -> usize {
+            match s {
+                egui::Shape::Vec(v) => v
+                    .iter()
+                    .filter_map(|p| match p {
+                        egui::Shape::Mesh(m) => Some(m.vertices.len()),
+                        _ => None,
+                    })
+                    .sum(),
+                _ => 0,
+            }
+        };
+        assert!(
+            count_verts(&round_shape) > count_verts(&square_shape),
+            "rounded >48px mesh drop-shadow must tessellate rounded corners instead of forcing CornerRadius::ZERO"
+        );
+    }
+
+    #[test]
+    fn underlay_cpu_shadow_applies_opacity_once_not_squared() {
+        let _guard = super::super::super::backdrop::force(false);
+        let shadow = super::super::super::theme_layout::BoxShadowLayer {
+            offset_x: 0.0,
+            offset_y: 8.0,
+            blur: 0.0,
+            spread: 4.0,
+            color: egui::Color32::from_rgba_unmultiplied(255, 0, 0, 200),
+            inset: false,
+        };
+        let look = super::super::AnchorLook {
+            box_shadows: vec![shadow],
+            opacity: Some(0.5),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(120.0, 60.0));
+        let mut max_alpha = 0u8;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let (under, _) = super::super::anchor_look::paint_look_split_granular(
+                ui,
+                "opacity-box",
+                &look,
+                rect,
+                CornerRadius::ZERO,
+                0.5,
+                true,
+                true,
+                true,
+                false,
+                true,
+            );
+            fn peak_alpha(shape: &egui::Shape) -> u8 {
+                match shape {
+                    egui::Shape::Mesh(m) => {
+                        m.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0)
+                    }
+                    egui::Shape::Vec(v) => v.iter().map(peak_alpha).max().unwrap_or(0),
+                    _ => 0,
+                }
+            }
+            max_alpha = under.iter().map(peak_alpha).max().unwrap_or(0);
+        });
+        out.textures_delta.clear();
+        // 200 * 0.5 = 100 (NOT 200 * 0.25 = 50 from double-multiplication).
+        assert!(
+            (85..=115).contains(&max_alpha),
+            "CPU shadow alpha should reflect 0.5x once (~100), not 0.25x (~50): got {max_alpha}"
+        );
+    }
+
+    #[test]
+    fn radial_mask_modulates_mesh_and_rect_shapes() {
+        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 120.0));
+        let mask = super::super::parse_radial_mask(
+            "radial-gradient(circle at 50% 50%, black 0%, black 40%, transparent 100%)",
+            r,
+            14.0,
+            [1280.0, 800.0],
+        )
+        .expect("radial mask");
+        let mut mesh = egui::Mesh::default();
+        mesh.add_colored_rect(r, egui::Color32::WHITE);
+        let mut shape = egui::Shape::mesh(mesh);
+        mask_shape_radial_in_place(&mut shape, &mask);
+        let egui::Shape::Mesh(masked) = shape else {
+            panic!("expected masked mesh");
+        };
+        assert!(
+            masked.vertices.len() > 12,
+            "large quad should subdivide so center stays opaque under radial mask"
+        );
+        let center_alpha = masked
+            .vertices
+            .iter()
+            .filter(|v| v.pos.distance(r.center()) < 15.0)
+            .map(|v| v.color.a())
+            .max()
+            .unwrap_or(0);
+        let corner_alpha = masked
+            .vertices
+            .iter()
+            .filter(|v| v.pos.distance(r.left_top()) < 2.0)
+            .map(|v| v.color.a())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            center_alpha >= 240,
+            "center should stay opaque: {center_alpha}"
+        );
+        assert!(
+            corner_alpha <= 5,
+            "outer corner should fade transparent: {corner_alpha}"
+        );
+    }
+
+    #[test]
+    fn placed_distinguishes_full_box_inset_zero_from_positioned_sub_boxes() {
+        let full_cover = crate::luna::dom::Style {
+            position: Some("absolute".into()),
+            top: Some("0".into()),
+            right: Some("0".into()),
+            bottom: Some("0".into()),
+            left: Some("0".into()),
+            ..Default::default()
+        };
+        assert!(
+            !placed(&full_cover),
+            "exact inset:0 full cover belongs to box_layers"
+        );
+
+        let sub_bar = crate::luna::dom::Style {
+            position: Some("absolute".into()),
+            left: Some("0".into()),
+            right: Some("0".into()),
+            bottom: Some("0".into()),
+            height: Some("2px".into()),
+            ..Default::default()
+        };
+        assert!(placed(&sub_bar), "positioned sub-box belongs to underlay");
+
+        let fixed_cover = crate::luna::dom::Style {
+            position: Some("fixed".into()),
+            top: Some("0".into()),
+            right: Some("0".into()),
+            bottom: Some("0".into()),
+            left: Some("0".into()),
+            ..Default::default()
+        };
+        assert!(
+            placed(&fixed_cover),
+            "fixed pseudo always belongs to underlay"
+        );
     }
 }

@@ -443,7 +443,7 @@
 		// that follow this tick (they belong to the same timer task), then resets
 		// at the end of that microtask turn.
 		let deepest = 0;
-		let prevPlugin = undefined;
+		let prevPlugin = Symbol();
 		try {
 			for (const [id, t] of due) {
 				if (!timers.has(id)) continue;
@@ -1353,17 +1353,13 @@
 		) {
 			throw Object.assign(new Error("Unintercepted local playback probe aborted"), { name: "AbortError" });
 		}
-		// If `fetchAs` routed a plugin's call through another plugin's passive
-		// `window.fetch` wrapper that forwarded the exact same URL, method, and
-		// headers unchanged, consume the single-use handoff and unwind the
-		// wrapper's stack frame so the runtime attributes the call to the
-		// original caller instead of the wrapper.
-		let delegatedOwner = null;
-		if (activeFetch && url === activeFetch.url && req.method === activeFetch.method && headersEqual(headers, activeFetch.headers)) {
-			delegatedOwner = activeFetch.owner;
-			activeFetch = null;
-		}
-		const plugin = delegatedOwner ?? lunaInternal.pluginFromStack() ?? owner;
+		// If a plugin's `fetch` or `L.fetchAs` call was routed through another
+		// plugin's `window.fetch` wrapper that forwarded the same `(url, method)`
+		// (synchronously or after `await`s), consume the single-use handoff and
+		// unwind the wrapper's stack frame so the runtime attributes prompts and
+		// requests to the original caller instead of the wrapper.
+		const delegatedOwner = owner === undefined ? takeFetchHandoff(url, req.method, isAccountAuthValue(headers)) : null;
+		const plugin = delegatedOwner ?? lunaInternal.pluginFromStack() ?? owner ?? lunaInternal.running ?? null;
 		// Unwind any passive `window.fetch` wrapper frame before permission
 		// checks run so `who.acting()` attributes the prompt to `plugin`.
 		if (delegatedOwner) await Promise.resolve();
@@ -1401,42 +1397,176 @@
 		return new Response(lunaInternal.b64dec(res.body), { status: res.status, statusText: res.statusText, headers: res.headers, url: res.url, [internalResponse]: "basic" });
 	};
 	let fetchHook = null;
-	let activeFetch = null;
-	const headersEqual = (a, b) => {
-		const ak = Object.keys(a);
-		const bk = Object.keys(b);
-		if (ak.length !== bk.length) return false;
-		for (const k of ak) if (a[k] !== b[k]) return false;
-		return true;
+	const FETCH_HANDOFF_TTL_MS = 10000;
+	const fetchHandoffs = new Map();
+	const fetchTrampolines = new WeakSet();
+	const fetchWrapperPlugins = new Set();
+	let activeFetchOwner = null;
+	const isAccountAuthValue = (headersLike) => {
+		if (!headersLike) return false;
+		if (headersLike instanceof Headers) return headersLike.get("authorization") === "Bearer tidalfast-account";
+		if (Array.isArray(headersLike)) return headersLike.some(([k, v]) => String(k).toLowerCase() === "authorization" && String(v) === "Bearer tidalfast-account");
+		if (typeof headersLike === "object") return Object.entries(headersLike).some(([k, v]) => k.toLowerCase() === "authorization" && String(v) === "Bearer tidalfast-account");
+		return false;
+	};
+	const extractFetchMeta = (input, init) => {
+		try {
+			const isReq = input instanceof Request;
+			const rawUrl = isReq ? input.url : String(input);
+			const url = new URL(rawUrl, g.location?.href).href;
+			const m = String(init?.method ?? (isReq ? input.method : "GET"));
+			const method = /^(delete|get|head|options|post|put|patch)$/i.test(m) ? m.toUpperCase() : m;
+			const hdrs = init?.headers !== undefined ? init.headers : isReq ? input.headers : undefined;
+			return { key: `${method}\u0000${url}`, accountAuth: isAccountAuthValue(hdrs) };
+		} catch {
+			return null;
+		}
+	};
+	const pruneFetchHandoffs = (now) => {
+		for (const [k, list] of fetchHandoffs) {
+			let write = 0;
+			for (let i = 0; i < list.length; i++) {
+				const t = list[i];
+				if (!t.consumed && t.expiresAt > now) list[write++] = t;
+			}
+			if (write === 0) fetchHandoffs.delete(k);
+			else list.length = write;
+		}
+	};
+	const peekFetchHandoff = (key) => {
+		const now = Date.now();
+		const list = fetchHandoffs.get(key);
+		if (!list) return undefined;
+		for (let i = 0; i < list.length; i++) {
+			const t = list[i];
+			if (!t.consumed && t.expiresAt > now) return t;
+		}
+		return undefined;
+	};
+	const pushFetchHandoff = (owner, meta) => {
+		if (!owner || !meta) return null;
+		const now = Date.now();
+		if (fetchHandoffs.size > 64) pruneFetchHandoffs(now);
+		const ticket = { key: meta.key, owner, accountAuth: meta.accountAuth, expiresAt: now + FETCH_HANDOFF_TTL_MS, consumed: false };
+		let list = fetchHandoffs.get(meta.key);
+		if (!list) fetchHandoffs.set(meta.key, (list = []));
+		list.push(ticket);
+		return ticket;
+	};
+	const expireFetchHandoff = (ticket) => {
+		if (!ticket || ticket.consumed) return;
+		ticket.consumed = true;
+		const list = fetchHandoffs.get(ticket.key);
+		if (!list) return;
+		const idx = list.indexOf(ticket);
+		if (idx >= 0) list.splice(idx, 1);
+		if (list.length === 0) fetchHandoffs.delete(ticket.key);
+	};
+	const takeFetchHandoff = (url, method, reqHasAccountAuth) => {
+		const key = `${method}\u0000${url}`;
+		const list = fetchHandoffs.get(key);
+		if (!list || list.length === 0) return null;
+		const now = Date.now();
+		for (let i = 0; i < list.length; i++) {
+			const t = list[i];
+			if (t.consumed || t.expiresAt <= now) {
+				list.splice(i--, 1);
+				continue;
+			}
+			// Never allow a wrapper to escalate an unauthenticated request into
+			// an account-authenticated request under the original caller's name.
+			if (!t.accountAuth && reqHasAccountAuth) continue;
+			t.consumed = true;
+			list.splice(i, 1);
+			if (list.length === 0) fetchHandoffs.delete(key);
+			return t.owner;
+		}
+		if (list.length === 0) fetchHandoffs.delete(key);
+		return null;
 	};
 	const baseFetch = (owner, input, init) => (fetchHook ? fetchHook(owner, input, init, (i, o) => fetchFor(owner, i, o)) : fetchFor(owner, input, init));
 	const shimFetch = (input, ...rest) => baseFetch(undefined, input, rest[0]);
-	g.fetch = shimFetch;
+	const makeFetchTrampoline = (fn) => {
+		const trampoline = function (input, ...rest) {
+			const init = rest[0];
+			const caller = activeFetchOwner ?? lunaInternal.pluginFromStack() ?? lunaInternal.running ?? null;
+			const meta = caller ? extractFetchMeta(input, init) : null;
+			const forwarding = !!(caller && meta && fetchWrapperPlugins.has(caller) && peekFetchHandoff(meta.key));
+			const ticket = caller && meta && !forwarding ? pushFetchHandoff(caller, meta) : null;
+			const prevOwner = activeFetchOwner;
+			activeFetchOwner = null;
+			let res;
+			try {
+				res = Reflect.apply(fn, this, [input, ...rest]);
+			} catch (err) {
+				expireFetchHandoff(ticket);
+				throw err;
+			} finally {
+				activeFetchOwner = prevOwner;
+			}
+			if (ticket) {
+				if (res && typeof res.then === "function") {
+					const done = () => expireFetchHandoff(ticket);
+					res.then(done, done);
+				} else {
+					expireFetchHandoff(ticket);
+				}
+			}
+			return res;
+		};
+		fetchTrampolines.add(trampoline);
+		return trampoline;
+	};
+	let currentFetch = shimFetch;
+	Object.defineProperty(g, "fetch", {
+		configurable: true,
+		enumerable: true,
+		get() {
+			return currentFetch;
+		},
+		set(fn) {
+			if (fn === shimFetch || typeof fn !== "function" || fetchTrampolines.has(fn)) {
+				currentFetch = fn;
+				return;
+			}
+			const installer = lunaInternal.pluginFromStack() ?? lunaInternal.running ?? null;
+			if (installer) fetchWrapperPlugins.add(installer);
+			currentFetch = makeFetchTrampoline(fn);
+		},
+	});
 	lunaInternal.nativeFetch = shimFetch;
+	lunaInternal.nativeFetchFor = (owner, input, init) => fetchFor(owner, input, init);
 	lunaInternal.setFetchHook = (fn) => {
 		fetchHook = fn;
 	};
 	// The library's fetch for `owner`, through a `fetch` a plugin put in
 	// place of the global one if there is one (as TidaLuna's library calls
-	// the global), while preserving `owner` when a passive wrapper forwards
-	// the same URL, method, and headers unchanged.
+	// the global), while preserving `owner` across sync and async wrappers.
 	lunaInternal.fetchAs = (owner, input, init) => {
-		if (g.fetch === shimFetch) return baseFetch(owner, input, init);
-		if (!owner) return g.fetch(input, init);
-		let next = null;
+		if (currentFetch === shimFetch) return baseFetch(owner, input, init);
+		if (!owner) return currentFetch(input, init);
+		const prevOwner = activeFetchOwner;
+		activeFetchOwner = owner;
+		const needsDirectTicket = !fetchTrampolines.has(currentFetch);
+		const ticket = needsDirectTicket ? pushFetchHandoff(owner, extractFetchMeta(input, init)) : null;
+		let res;
 		try {
-			const req = new Request(input, init);
-			const headers = {};
-			for (const [k, v] of req.headers) headers[k] = v;
-			next = { owner, url: new URL(req.url).href, method: req.method, headers };
-		} catch {}
-		const prev = activeFetch;
-		activeFetch = next;
-		try {
-			return g.fetch(input, init);
+			res = currentFetch(input, init);
+		} catch (err) {
+			expireFetchHandoff(ticket);
+			throw err;
 		} finally {
-			activeFetch = prev;
+			activeFetchOwner = prevOwner;
 		}
+		if (ticket) {
+			if (res && typeof res.then === "function") {
+				const done = () => expireFetchHandoff(ticket);
+				res.then(done, done);
+			} else {
+				expireFetchHandoff(ticket);
+			}
+		}
+		return res;
 	};
 
 	// ---------------------------------------------------------------- web streams (minimal)

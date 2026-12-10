@@ -73,6 +73,7 @@ fn is_tidal_card(dialog: &Dialog) -> bool {
             | Dialog::TrackCredits { .. }
             | Dialog::Collaborators { .. }
             | Dialog::Upload(_)
+            | Dialog::UploadArtistOnboarding { .. }
     )
 }
 
@@ -292,6 +293,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::FolderName { .. } => folder_name(app, ui),
                 Dialog::Collaborators { playlist_id } => collaborators(app, ui, &playlist_id),
                 Dialog::Upload(_) => super::uploads::dialog(app, ui),
+                Dialog::UploadArtistOnboarding { .. } => {
+                    super::uploads::artist_onboarding_dialog(app, ui);
+                }
                 Dialog::ConfirmDeletePlaylist { id, name, owned } => {
                     // TIDAL's confirmation: a 25-point title with its close
                     // button, the question, and Cancel beside a red Delete.
@@ -623,14 +627,11 @@ struct PromptOpenGuard {
     request_id: u64,
     opened_frame: u64,
     last_frame: u64,
-    opened_at: f64,
-    opened_pos: Option<egui::Pos2>,
 }
 
 fn prompt_open_guard(ctx: &egui::Context, key: &'static str, request_id: u64) -> PromptOpenGuard {
     let guard_id = egui::Id::new(key);
     let frame_nr = ctx.cumulative_frame_nr();
-    let (now, latest_pos) = ctx.input(|i| (i.time, i.pointer.latest_pos()));
     ctx.data_mut(|d| {
         let next = match d.get_temp::<PromptOpenGuard>(guard_id) {
             Some(mut prev)
@@ -644,8 +645,6 @@ fn prompt_open_guard(ctx: &egui::Context, key: &'static str, request_id: u64) ->
                 request_id,
                 opened_frame: frame_nr,
                 last_frame: frame_nr,
-                opened_at: now,
-                opened_pos: latest_pos,
             },
         };
         d.insert_temp(guard_id, next);
@@ -655,23 +654,8 @@ fn prompt_open_guard(ctx: &egui::Context, key: &'static str, request_id: u64) ->
 
 fn prompt_may_dismiss(ctx: &egui::Context, guard: PromptOpenGuard) -> bool {
     let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    if escape_pressed {
-        return true;
-    }
     let frame_nr = ctx.cumulative_frame_nr();
-    let now = ctx.input(|i| i.time);
-    let first_frame = frame_nr == guard.opened_frame;
-    let rapid_reclick = (now - guard.opened_at) < 0.6
-        && ctx.input(|i| {
-            i.pointer
-                .button_double_clicked(egui::PointerButton::Primary)
-                || guard.opened_pos.is_some_and(|op| {
-                    i.pointer
-                        .latest_pos()
-                        .is_some_and(|p| p.distance(op) <= 12.0)
-                })
-        });
-    !first_frame && !rapid_reclick
+    escape_pressed && frame_nr != guard.opened_frame && !egui::Popup::is_any_open(ctx)
 }
 
 /// "<plugin> wants to run <program> on your computer": a Luna plugin asks to
@@ -785,7 +769,8 @@ pub fn program_prompt(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
-    if response.should_close() && prompt_may_dismiss(ctx, guard) {
+    let _ = response;
+    if prompt_may_dismiss(ctx, guard) {
         choice = Some(crate::luna::ProgramChoice::Deny);
     }
     if let Some(choice) = choice {
@@ -850,8 +835,9 @@ pub(crate) fn permission_text(
 /// "<plugin> wants your TIDAL sign-in" and the other permissions a plugin
 /// asks for at first use ([`crate::luna::PermissionRequest`]): it says what
 /// the plugin gets, and Deny is the filled button with the keyboard focus.
-/// Esc and clicking outside deny too. Drawn over everything, like the
-/// program prompt (which goes first when both are waiting).
+/// Only explicit clicks or Esc (after the opening frame) answer; backdrop
+/// clicks never auto-deny. Drawn over everything, like the program prompt
+/// (which goes first when both are waiting).
 pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
     if app.plugins.pending_program().is_some() {
         ctx.data_mut(|d| {
@@ -963,7 +949,8 @@ pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
-    if response.should_close() && prompt_may_dismiss(ctx, guard) {
+    let _ = response;
+    if prompt_may_dismiss(ctx, guard) {
         choice = Some(crate::luna::ProgramChoice::Deny);
     }
     if let Some(choice) = choice {
@@ -972,13 +959,24 @@ pub fn permission_prompt(app: &mut App, ctx: &egui::Context) {
 }
 
 /// A plugin's question with buttons (`confirm`, `showMessageBox`): its title,
-/// text, and one pill per button, the default one filled. Esc answers
-/// "none", which the plugin reads as its cancel button. Like the program
-/// prompt, it is drawn over everything.
+/// text, and one pill per button, the default one filled. Esc (after the
+/// opening frame) answers "none", which the plugin reads as its cancel button;
+/// backdrop clicks never auto-dismiss. Like the program prompt, it is drawn
+/// over everything, and waits while a program or permission prompt is active.
 pub fn plugin_message_box(app: &mut App, ctx: &egui::Context) {
+    if app.plugins.pending_program().is_some() || app.plugins.pending_permission().is_some() {
+        ctx.data_mut(|d| {
+            d.remove::<PromptOpenGuard>(egui::Id::new("luna-message-box-guard"));
+        });
+        return;
+    }
     let Some(request) = app.plugins.pending_message_box() else {
+        ctx.data_mut(|d| {
+            d.remove::<PromptOpenGuard>(egui::Id::new("luna-message-box-guard"));
+        });
         return;
     };
+    let guard = prompt_open_guard(ctx, "luna-message-box-guard", request.id);
     let palette = overlay_palette(&app.palette, app.palette.overlay);
     let frame = Frame::new()
         .fill(palette.overlay)
@@ -993,7 +991,7 @@ pub fn plugin_message_box(app: &mut App, ctx: &egui::Context) {
         });
     let alpha = if palette.dark { 102 } else { 80 };
     let mut answer: Option<Option<usize>> = None;
-    let response = above_plugins(egui::Id::new("luna-message-box"))
+    let response = above_plugins(egui::Id::new(("luna-message-box", request.id)))
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(alpha))
         .show(ctx, |ui| {
@@ -1052,7 +1050,8 @@ pub fn plugin_message_box(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
-    if response.should_close() {
+    let _ = response;
+    if prompt_may_dismiss(ctx, guard) {
         answer = Some(None);
     }
     if let Some(button) = answer {
@@ -2712,10 +2711,10 @@ mod tests {
     }
 
     #[test]
-    fn prompt_open_guard_blocks_first_frame_click_outside_but_allows_later_dismiss() {
+    fn prompt_open_guard_blocks_backdrop_clicks_and_first_frame_escape_but_allows_later_escape() {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 700.0));
-        // Frame 1: prompt opens with a click at (10, 10) -> must NOT dismiss.
+        // Frame 1: prompt opens with a backdrop click and Escape -> must NOT dismiss.
         let mut out1 = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2728,6 +2727,13 @@ mod tests {
                         pressed: true,
                         modifiers: egui::Modifiers::NONE,
                     },
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
                 ],
                 ..Default::default()
             },
@@ -2735,13 +2741,13 @@ mod tests {
                 let guard = super::prompt_open_guard(ui.ctx(), "test-prompt-guard", 7);
                 assert!(
                     !super::prompt_may_dismiss(ui.ctx(), guard),
-                    "first-frame outside click must not auto-deny prompt"
+                    "first-frame click or Escape must not auto-deny prompt"
                 );
             },
         );
         out1.textures_delta.clear();
 
-        // Frame 2: later click elsewhere -> allowed to dismiss.
+        // Frame 2: later backdrop click without Escape -> still must NOT dismiss.
         let mut out2 = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2760,11 +2766,35 @@ mod tests {
             |ui| {
                 let guard = super::prompt_open_guard(ui.ctx(), "test-prompt-guard", 7);
                 assert!(
-                    super::prompt_may_dismiss(ui.ctx(), guard),
-                    "deliberate outside click on a later frame should dismiss"
+                    !super::prompt_may_dismiss(ui.ctx(), guard),
+                    "backdrop click must never auto-deny a security prompt"
                 );
             },
         );
         out2.textures_delta.clear();
+
+        // Frame 3: later Escape press -> allowed to dismiss.
+        let mut out3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(3.0),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let guard = super::prompt_open_guard(ui.ctx(), "test-prompt-guard", 7);
+                assert!(
+                    super::prompt_may_dismiss(ui.ctx(), guard),
+                    "deliberate Escape on a later frame should dismiss"
+                );
+            },
+        );
+        out3.textures_delta.clear();
     }
 }

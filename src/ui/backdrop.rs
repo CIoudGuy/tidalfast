@@ -540,15 +540,9 @@ fn plan(sigma: f32, size: [i32; 2]) -> (u32, f32) {
     (halvings, left)
 }
 
-/// Intersects `region` with `clip` expanded by blur margin and clamped to the
-/// screen framebuffer `[0, screen_w] x [0, screen_h]`, so tall scrolled
-/// containers never allocate oversized FBOs or blit out-of-bounds pixels.
-fn crop_region(
-    region: [i32; 4],
-    clip: [i32; 4],
-    screen: [i32; 2],
-    blur_px: f32,
-) -> Option<[i32; 4]> {
+/// Visible intersection of `region` and `clip`, clamped to the screen
+/// framebuffer `[0, screen_w] x [0, screen_h]`.
+fn visible_region(region: [i32; 4], clip: [i32; 4], screen: [i32; 2]) -> Option<[i32; 4]> {
     if region[2] <= 0
         || region[3] <= 0
         || clip[2] <= 0
@@ -570,18 +564,33 @@ fn crop_region(
     let vis_y0 = ry0.max(cy0).clamp(0, screen[1]);
     let vis_x1 = rx1.min(cx1).clamp(0, screen[0]);
     let vis_y1 = ry1.min(cy1).clamp(0, screen[1]);
-    if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
-        return None;
-    }
+    let w = vis_x1 - vis_x0;
+    let h = vis_y1 - vis_y0;
+    (w > 0 && h > 0).then_some([vis_x0, vis_y0, w, h])
+}
+
+/// Computes the framebuffer copy region for `region` intersected with `clip`,
+/// expanded on all four sides by `ceil(blur_px * 2.0)` pixels (clamped to the
+/// screen framebuffer `[0, screen_w] x [0, screen_h]`) so thin glass bars and
+/// pills blur neighboring screen pixels instead of streaking at their edges.
+fn crop_region(
+    region: [i32; 4],
+    clip: [i32; 4],
+    screen: [i32; 2],
+    blur_px: f32,
+) -> Option<[i32; 4]> {
+    let [vis_x0, vis_y0, vis_w, vis_h] = visible_region(region, clip, screen)?;
+    let vis_x1 = vis_x0.saturating_add(vis_w);
+    let vis_y1 = vis_y0.saturating_add(vis_h);
     let margin = if blur_px >= 0.5 && blur_px.is_finite() {
-        (blur_px * 3.0).ceil() as i32
+        (blur_px * 2.0).ceil() as i32
     } else {
         0
     };
-    let x0 = rx0.max(cx0.saturating_sub(margin)).clamp(0, screen[0]);
-    let y0 = ry0.max(cy0.saturating_sub(margin)).clamp(0, screen[1]);
-    let x1 = rx1.min(cx1.saturating_add(margin)).clamp(0, screen[0]);
-    let y1 = ry1.min(cy1.saturating_add(margin)).clamp(0, screen[1]);
+    let x0 = vis_x0.saturating_sub(margin).clamp(0, screen[0]);
+    let y0 = vis_y0.saturating_sub(margin).clamp(0, screen[1]);
+    let x1 = vis_x1.saturating_add(margin).clamp(0, screen[0]);
+    let y1 = vis_y1.saturating_add(margin).clamp(0, screen[1]);
     let w = x1 - x0;
     let h = y1 - y0;
     (w > 0 && h > 0).then_some([x0, y0, w, h])
@@ -617,23 +626,27 @@ unsafe fn draw(
     ];
     let region = info.viewport_in_pixels();
     let clip = info.clip_rect_in_pixels();
+    let region_px = [
+        region.left_px,
+        region.from_bottom_px,
+        region.width_px,
+        region.height_px,
+    ];
+    let clip_px = [
+        clip.left_px,
+        clip.from_bottom_px,
+        clip.width_px,
+        clip.height_px,
+    ];
     let blur_px = backdrop.blur * ppp;
-    let Some([copy_x, copy_y, copy_w, copy_h]) = crop_region(
-        [
-            region.left_px,
-            region.from_bottom_px,
-            region.width_px,
-            region.height_px,
-        ],
-        [
-            clip.left_px,
-            clip.from_bottom_px,
-            clip.width_px,
-            clip.height_px,
-        ],
-        [screen_w, screen_h],
-        blur_px,
-    ) else {
+    let Some([vis_x, vis_y, vis_w, vis_h]) =
+        visible_region(region_px, clip_px, [screen_w, screen_h])
+    else {
+        return;
+    };
+    let Some([copy_x, copy_y, copy_w, copy_h]) =
+        crop_region(region_px, clip_px, [screen_w, screen_h], blur_px)
+    else {
         return;
     };
     let size = [copy_w, copy_h];
@@ -711,8 +724,21 @@ unsafe fn draw(
                 y / screen_h as f32 * 2.0 - 1.0,
             ]
         };
-        let lo = ndc(copy_x as f32, copy_y as f32);
-        let hi = ndc((copy_x + size[0]) as f32, (copy_y + size[1]) as f32);
+        // Composite only over the visible box (padded by 1 px for rounded-edge
+        // anti-aliasing) while `u_region` maps fragment coords into the
+        // margin-expanded blurred copy.
+        let qx0 = vis_x.saturating_sub(1).clamp(0, screen_w);
+        let qy0 = vis_y.saturating_sub(1).clamp(0, screen_h);
+        let qx1 = vis_x
+            .saturating_add(vis_w)
+            .saturating_add(1)
+            .clamp(0, screen_w);
+        let qy1 = vis_y
+            .saturating_add(vis_h)
+            .saturating_add(1)
+            .clamp(0, screen_h);
+        let lo = ndc(qx0 as f32, qy0 as f32);
+        let hi = ndc(qx1 as f32, qy1 as f32);
         gl.uniform_4_f32(c.quad.as_ref(), lo[0], lo[1], hi[0], hi[1]);
         gl.uniform_1_i32(c.tex.as_ref(), 0);
         gl.uniform_2_f32(c.tex_size.as_ref(), tex.size[0] as f32, tex.size[1] as f32);
@@ -822,15 +848,28 @@ mod tests {
             10.0,
         )
         .expect("visible intersection");
-        // Margin is ceil(10 * 3) = 30px -> clip y [100, 700] expands to [70, 730].
-        assert_eq!(cropped, [100, 70, 400, 660]);
+        // Margin is ceil(10 * 2) = 20px on all four sides -> [100..500, 100..700]
+        // expands to [80..520, 80..720] so edge blur taps sample real neighbors.
+        assert_eq!(cropped, [80, 80, 440, 640]);
         assert!(cropped[0] >= 0 && cropped[1] >= 0);
         assert!(cropped[0] + cropped[2] <= 1200 && cropped[1] + cropped[3] <= 800);
 
-        // Clamps strictly to screen bounds even when clip + blur margin exceeds screen.
+        // Thin 32px glass pill expands beyond its own bounds by ceil(blur * 2.0)
+        // on every edge, preventing edge streaking while clamping to screen.
+        let pill = crop_region([200, 300, 140, 32], [0, 0, 1200, 800], [1200, 800], 12.5)
+            .expect("visible pill");
+        // ceil(12.5 * 2.0) = 25px margin on all four sides.
+        assert_eq!(pill, [175, 275, 190, 82]);
+
+        // Clamps strictly to screen bounds even when visible box + blur margin exceeds screen.
         let edge = crop_region([0, 0, 1400, 1000], [0, 0, 1200, 800], [1200, 800], 20.0)
             .expect("screen clamped");
         assert_eq!(edge, [0, 0, 1200, 800]);
+
+        // Zero blur adds no extra margin beyond the visible intersection.
+        let sharp = crop_region([200, 300, 140, 32], [0, 0, 1200, 800], [1200, 800], 0.0)
+            .expect("sharp backdrop");
+        assert_eq!(sharp, [200, 300, 140, 32]);
 
         // Returns None when completely outside clip.
         assert_eq!(

@@ -294,14 +294,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     title_bar_shadow(ctx);
     plugins::editor_window(app, ctx);
     dialogs::show(app, ctx);
-    dialogs::program_prompt(app, ctx);
-    dialogs::permission_prompt(app, ctx);
-    dialogs::plugin_message_box(app, ctx);
+    if app.plugins.pending_program().is_some() {
+        dialogs::program_prompt(app, ctx);
+    } else if app.plugins.pending_permission().is_some() {
+        dialogs::permission_prompt(app, ctx);
+    } else {
+        dialogs::plugin_message_box(app, ctx);
+    }
     update::show(app, ctx);
     widgets::cancel_drag_on_escape(ctx);
     widgets::drag_ghost(ctx, &app.palette, app.locale);
     toasts(app, ctx, player_bar::reserved_height(ctx) + 16.0);
-    window_controls(ui, &app.palette, app.locale);
+    // Now Playing paints over a dark backdrop even in Light mode, so keep
+    // window caption buttons high-contrast on the dark palette while open.
+    let controls_palette = if view {
+        theme::Palette::dark()
+    } else {
+        app.palette
+    };
+    window_controls(ui, &controls_palette, app.locale);
     window_resize(ui);
     cursor::apply(ctx);
 }
@@ -968,7 +979,16 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                                     widgets::page_column(ui, |ui| profile::show(app, ui, &id));
                                 }
                                 Page::Shelf(path) => {
-                                    widgets::page_column(ui, |ui| explore::show(app, ui, &path));
+                                    if let Some(folder_id) = library::folder_page_id(&path) {
+                                        let folder_id = folder_id.to_string();
+                                        widgets::page_column(ui, |ui| {
+                                            library::show_folder(app, ui, &folder_id);
+                                        });
+                                    } else {
+                                        widgets::page_column(ui, |ui| {
+                                            explore::show(app, ui, &path);
+                                        });
+                                    }
                                 }
                                 Page::Downloaded => {
                                     widgets::page_column(ui, |ui| collection::downloaded(app, ui));

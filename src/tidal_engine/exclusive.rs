@@ -577,6 +577,9 @@ impl AudioSink for ExclusiveSink {
     /// Stops immediately without draining stale queued audio, releasing the
     /// device when configured to or pausing it silent for a quick resume.
     fn stop(&mut self) -> OutputResult<()> {
+        if self.control.take_drain() {
+            return self.drain();
+        }
         self.running = false;
         self.control.set_output_delay(Duration::ZERO);
         if self.release_on_pause {
@@ -587,6 +590,25 @@ impl AudioSink for ExclusiveSink {
         }
         if let Some(fallback) = &mut self.fallback {
             fallback.stop()?;
+        }
+        Ok(())
+    }
+
+    /// Natural end of audio (end of queue or non-gapless boundary): plays out
+    /// queued sound before letting the device rest or releasing it.
+    fn drain(&mut self) -> OutputResult<()> {
+        let _ = self.control.take_drain();
+        self.running = false;
+        self.control.set_output_delay(Duration::ZERO);
+        if self.release_on_pause {
+            self.close_device();
+        } else if let Some(device) = &mut self.device {
+            device.drain(DRAIN_TIMEOUT);
+            device.pause();
+        }
+        if let Some(fallback) = &mut self.fallback {
+            self.control.mark_drain();
+            fallback.drain()?;
         }
         Ok(())
     }
@@ -1631,5 +1653,49 @@ pub(crate) mod tests {
             failing_sink.write(Packet::new(44_100, vec![0.1; 64])),
             Err(OutputError::Write(_))
         ));
+    }
+
+    #[test]
+    fn drain_plays_out_device_queue_instead_of_flushing() {
+        for release_on_pause in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let open: Opener = {
+                let events = Arc::clone(&events);
+                Arc::new(move |_: Option<&str>, want: Want, _: Duration| {
+                    Ok(Box::new(InstrumentedDevice {
+                        format: candidates(want)[0],
+                        events: Arc::clone(&events),
+                        fail_write: false,
+                        has_volume: false,
+                    }) as Box<dyn Device>)
+                })
+            };
+            let control = AudioControl::new(100);
+            let mut sink = ExclusiveSink::new(
+                None,
+                100,
+                open,
+                Box::new(|| Box::new(Discard) as Box<dyn AudioSink>),
+                Arc::clone(&control),
+                Arc::new(|_| {}),
+            );
+            sink.release_when_paused(release_on_pause);
+            sink.track_format(&stream_format(44_100, 16));
+            sink.start().unwrap();
+            sink.write(Packet::new(44_100, vec![0.1; 64])).unwrap();
+            assert!(control.output_delay() > Duration::ZERO);
+
+            events.lock().unwrap().clear();
+            sink.drain().unwrap();
+            assert_eq!(control.output_delay(), Duration::ZERO);
+            let recorded = events.lock().unwrap().clone();
+            if release_on_pause {
+                assert_eq!(recorded, ["drain"]);
+                assert!(sink.device.is_none());
+            } else {
+                assert_eq!(recorded, ["drain", "pause"]);
+                assert!(sink.device.is_some());
+            }
+        }
     }
 }

@@ -19503,7 +19503,9 @@ mod tests {
         assert_eq!(
             labels,
             [
+                "Play now",
                 "Play next",
+                "Add to queue",
                 "Add to playlist",
                 "My Collection",
                 "Share",
