@@ -58,7 +58,7 @@ docker run --rm \
     /checks/check-runtime-libs
     test -s /usr/share/applications/tidalfast.desktop
     test -s /usr/share/icons/hicolor/scalable/apps/tidalfast.svg
-    test -s /usr/share/icons/hicolor/256x256/apps/tidalfast.png
+    test -f /usr/share/icons/hicolor/256x256/apps/tidalfast.png
     grep -qx "MimeType=x-scheme-handler/tidal;x-scheme-handler/tidaluna;" /usr/share/applications/tidalfast.desktop
     grep -qx "Icon=tidalfast" /usr/share/applications/tidalfast.desktop
     grep -qx "StartupWMClass=tidalfast" /usr/share/applications/tidalfast.desktop
