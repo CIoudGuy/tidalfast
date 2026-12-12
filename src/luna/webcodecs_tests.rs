@@ -989,3 +989,240 @@ try {{
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn worker_heavy_compute_does_not_block_sibling_plugin_or_main_thread() {
+    let files: Files = Arc::default();
+    let heavy_body = r#"
+try {
+	const workerSrc = `
+		self.onmessage = ({ data }) => {
+			if (data === "burn") {
+				self.postMessage({ started: true });
+				const until = performance.now() + 900;
+				let acc = 0;
+				while (performance.now() < until) {
+					for (let i = 0; i < 2000; i++) acc += i * 0.5;
+				}
+				self.postMessage({ done: true, acc });
+			}
+		};
+	`;
+	const blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: "text/javascript" }));
+	unloads.add(() => URL.revokeObjectURL(blobUrl));
+	const w = new Worker(blobUrl);
+	unloads.add(() => w.terminate());
+	w.onmessage = ({ data }) => {
+		if (data?.started) R.workerStarted = true;
+		if (data?.done) {
+			R.workerDone = true;
+			w.terminate();
+		}
+	};
+	w.onerror = (ev) => fail("workerErr", ev.message);
+	w.postMessage("burn");
+} catch (e) {
+	fail("heavyFatal", e);
+}
+"#;
+    let sibling_body = r#"
+let ticks = 0;
+let last = performance.now();
+let maxGap = 0;
+const id = setInterval(() => {
+	const now = performance.now();
+	const gap = now - last;
+	last = now;
+	ticks++;
+	if (ticks > 2 && gap > maxGap) {
+		maxGap = gap;
+		R.maxGapMs = Math.round(maxGap);
+	}
+	R.siblingTicks = ticks;
+}, 30);
+unloads.add(() => clearInterval(id));
+"#;
+    files.lock().unwrap().insert(
+        "/HeavyWorker.json".into(),
+        json!({ "name": "HeavyWorker", "version": "1.0.0", "hash": "hw1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/HeavyWorker.mjs".into(),
+        format!("{HEADER}{heavy_body}").into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/SiblingProbe.json".into(),
+        json!({ "name": "SiblingProbe", "version": "1.0.0", "hash": "sp1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/SiblingProbe.mjs".into(),
+        format!("{HEADER}{sibling_body}").into_bytes(),
+    );
+    let base = serve(files);
+    let dir = temp_dir("worker-nonblock");
+    let host = Arc::new(RecordingHost::default());
+    let luna = Luna::start(config(&dir), host).unwrap();
+    luna.install(&format!("{base}/SiblingProbe.mjs"));
+    until(&luna, &dir, 15, |v| {
+        v["siblingTicks"].as_u64().unwrap_or(0) >= 2
+    });
+    luna.install(&format!("{base}/HeavyWorker.mjs"));
+    // Wait until the worker signals it has entered the 900ms compute loop.
+    let at_start = until(&luna, &dir, 15, |v| v["workerStarted"] == json!(true));
+    assert!(at_start.get("heavyFatal").is_none(), "{at_start}");
+    let ticks_before = at_start["siblingTicks"].as_u64().unwrap_or(0);
+    // While the worker is busy for 900ms, the main Luna thread must stay responsive
+    // (sync returns promptly) and the sibling plugin's 30ms timer must keep ticking.
+    std::thread::sleep(Duration::from_millis(350));
+    let t_sync = Instant::now();
+    luna.sync(Duration::from_secs(5));
+    let sync_ms = t_sync.elapsed().as_millis();
+    let mid = read(&dir);
+    let ticks_mid = mid["siblingTicks"].as_u64().unwrap_or(0);
+    assert!(
+        sync_ms < 250,
+        "main Luna thread was blocked during worker compute (sync took {sync_ms}ms)"
+    );
+    assert!(
+        ticks_mid >= ticks_before + 4,
+        "sibling plugin starved during worker compute: before={ticks_before} mid={ticks_mid}"
+    );
+    let out = until(&luna, &dir, 15, |v| v["workerDone"] == json!(true));
+    assert!(out.get("workerErr").is_none(), "{out}");
+    assert!(out.get("heavyFatal").is_none(), "{out}");
+    let max_gap = out["maxGapMs"].as_u64().unwrap_or(9999);
+    assert!(
+        max_gap < 300,
+        "sibling plugin froze during worker compute: maxGapMs={max_gap}ms ({out})"
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn worker_terminate_interrupts_busy_loop_immediately() {
+    let files: Files = Arc::default();
+    let body = r#"
+try {
+	const workerSrc = `
+		self.onmessage = () => {
+			self.postMessage({ started: true });
+			while (true) {}
+		};
+	`;
+	const blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: "text/javascript" }));
+	unloads.add(() => URL.revokeObjectURL(blobUrl));
+	const w = new Worker(blobUrl);
+	unloads.add(() => w.terminate());
+	w.onmessage = ({ data }) => {
+		if (data?.started) {
+			const t0 = performance.now();
+			w.terminate();
+			setTimeout(() => {
+				R.terminateMs = Math.round(performance.now() - t0);
+				R.terminatedCleanly = true;
+			}, 40);
+		}
+	};
+	w.postMessage("spin");
+} catch (e) {
+	fail("fatal", e);
+}
+"#;
+    files.lock().unwrap().insert(
+        "/SpinWorker.json".into(),
+        json!({ "name": "SpinWorker", "version": "1.0.0", "hash": "sw1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/SpinWorker.mjs".into(),
+        format!("{HEADER}{body}").into_bytes(),
+    );
+    let base = serve(files);
+    let dir = temp_dir("worker-term");
+    let mut cfg = config(&dir);
+    cfg.watchdog = Duration::from_secs(3);
+    let luna = Luna::start(cfg, Arc::new(RecordingHost::default())).unwrap();
+    luna.install(&format!("{base}/SpinWorker.mjs"));
+    let out = until(&luna, &dir, 10, |v| v["terminatedCleanly"] == json!(true));
+    assert!(out.get("fatal").is_none(), "{out}");
+    assert!(
+        out["terminateMs"].as_u64().unwrap_or(9999) < 1000,
+        "terminate did not return promptly: {out}"
+    );
+    let status = luna
+        .snapshot()
+        .plugins
+        .into_iter()
+        .find(|p| p.name == "SpinWorker")
+        .map(|p| p.status);
+    assert_eq!(status, Some(PluginStatus::Running));
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn worker_postmessage_is_not_throttled_when_window_is_hidden() {
+    let files: Files = Arc::default();
+    let body = r#"
+try {
+	const workerSrc = `
+		self.onmessage = ({ data }) => {
+			self.postMessage(data + 1);
+		};
+	`;
+	const blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: "text/javascript" }));
+	unloads.add(() => URL.revokeObjectURL(blobUrl));
+	const w = new Worker(blobUrl);
+	unloads.add(() => w.terminate());
+	const t0 = performance.now();
+	let count = 0;
+	w.onmessage = ({ data }) => {
+		count = data;
+		if (count >= 5) {
+			R.elapsedMs = Math.round(performance.now() - t0);
+			R.count = count;
+			R.done = true;
+			w.terminate();
+		} else {
+			w.postMessage(count);
+		}
+	};
+	w.onerror = (ev) => fail("workerErr", ev.message);
+	w.postMessage(0);
+} catch (e) {
+	fail("fatal", e);
+}
+"#;
+    files.lock().unwrap().insert(
+        "/HiddenWorker.json".into(),
+        json!({ "name": "HiddenWorker", "version": "1.0.0", "hash": "hd1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/HiddenWorker.mjs".into(),
+        format!("{HEADER}{body}").into_bytes(),
+    );
+    let base = serve(files);
+    let dir = temp_dir("worker-hidden");
+    let luna = Luna::start(config(&dir), Arc::new(RecordingHost::default())).unwrap();
+    luna.set_hidden(true);
+    luna.sync(Duration::from_secs(5));
+    luna.install(&format!("{base}/HiddenWorker.mjs"));
+    let out = until(&luna, &dir, 15, |v| v["done"] == json!(true));
+    assert!(out.get("fatal").is_none(), "{out}");
+    assert!(out.get("workerErr").is_none(), "{out}");
+    assert_eq!(out["count"], json!(5), "{out}");
+    assert!(
+        out["elapsedMs"].as_u64().unwrap_or(99999) < 2000,
+        "hidden window throttled Worker postMessage round-trips: {out}"
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}

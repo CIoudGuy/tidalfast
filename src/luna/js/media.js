@@ -17,6 +17,9 @@
 	const N = g.__canvas;
 	const WC = g.__webcodecs;
 	const M = (L.media = {});
+	const inWorker = !!g.__lunaWorker;
+	const isHtmlImg = (v) => typeof g.HTMLImageElement === "function" && v instanceof g.HTMLImageElement;
+	const isHtmlCanvas = (v) => typeof g.HTMLCanvasElement === "function" && v instanceof g.HTMLCanvasElement;
 	const TAU = Math.PI * 2;
 	const reg = typeof g.FinalizationRegistry === "function" ? new g.FinalizationRegistry((id) => N.free(id)) : null;
 	const wcReg = typeof g.FinalizationRegistry === "function" && WC ? new g.FinalizationRegistry((id) => WC.close(id)) : null;
@@ -515,8 +518,8 @@
 	// The native surface behind an image source, or null.
 	const surfOf = (src) => {
 		if (!src) return null;
-		if (src instanceof g.HTMLImageElement) return src._surf ?? null;
-		if (src instanceof g.HTMLCanvasElement || src instanceof OffscreenCanvas) {
+		if (isHtmlImg(src)) return src._surf ?? null;
+		if (isHtmlCanvas(src) || src instanceof OffscreenCanvas) {
 			const ctx = src._ctx;
 			return ctx instanceof CanvasRenderingContext2D ? ctx._id : null;
 		}
@@ -524,7 +527,7 @@
 		return null;
 	};
 	const sizeOf = (src) => {
-		if (src instanceof g.HTMLImageElement) return [src._nw ?? 0, src._nh ?? 0];
+		if (isHtmlImg(src)) return [src._nw ?? 0, src._nh ?? 0];
 		return [src?.width ?? 0, src?.height ?? 0];
 	};
 
@@ -626,7 +629,7 @@
 		}
 		_changed() {
 			const el = this.canvas;
-			if (el instanceof g.HTMLCanvasElement) schedule(this);
+			if (isHtmlCanvas(el)) schedule(this);
 		}
 		_present() {
 			N.publish(this._id);
@@ -780,7 +783,7 @@
 			return new CanvasGradient("conic", [+a, +x, +y]);
 		}
 		createPattern(src, rep) {
-			return surfOf(src) == null && !(src instanceof g.HTMLImageElement) ? null : new CanvasPattern(src, rep);
+			return surfOf(src) == null && !isHtmlImg(src) ? null : new CanvasPattern(src, rep);
 		}
 		// paths
 		beginPath() {
@@ -870,7 +873,7 @@
 		}
 		// images
 		drawImage(src, ...a) {
-			if (src instanceof g.HTMLImageElement && src._nw === undefined && !src._broken) return;
+			if (isHtmlImg(src) && src._nw === undefined && !src._broken) return;
 			const id = surfOf(src);
 			const [iw, ih] = sizeOf(src);
 			if (id == null || !iw || !ih) return;
@@ -1088,7 +1091,7 @@
 			schedule(this);
 		}
 		_present() {
-			if (!(this._canvas instanceof g.HTMLCanvasElement)) return void (this._cmds = []);
+			if (!isHtmlCanvas(this._canvas)) return void (this._cmds = []);
 			const cmds = this._cmds;
 			this._cmds = [];
 			// Draws WebGL would refuse (reading past a buffer) are dropped
@@ -1602,7 +1605,7 @@
 			return cur instanceof WebGL2RenderingContext ? cur : null;
 		}
 		canvas._ctx = want2d ? new CanvasRenderingContext2D(canvas, attrs) : type === "webgl2" ? new WebGL2RenderingContext(canvas, attrs, 2) : new g.WebGLRenderingContext(canvas, attrs, 1);
-		if (canvas instanceof g.HTMLCanvasElement) L.dom?.markDirty?.();
+		if (isHtmlCanvas(canvas)) L.dom?.markDirty?.();
 		return canvas._ctx;
 	};
 	const dataUrl = (ctx, w, h) => {
@@ -1628,39 +1631,39 @@
 		if (tmp) N.free(id);
 		return new Blob([new Uint8Array(png)], { type: "image/png" });
 	};
-	const CP = g.HTMLCanvasElement.prototype;
-	Object.assign(CP, {
-		getContext(type, attrs) {
-			return contextFor(this, type, attrs);
-		},
-		toDataURL() {
-			return dataUrl(this._ctx, this.width, this.height);
-		},
-		toBlob(cb) {
-			const b = pngBlob(this._ctx, this.width, this.height);
-			setTimeout(() => cb(b));
-		},
-		captureStream() {
-			return new MediaStream([new MediaStreamTrack("video")]);
-		},
-		transferControlToOffscreen() {
-			const o = new OffscreenCanvas(this.width, this.height);
-			o._el = this;
-			return o;
-		},
-	});
-	for (const k of ["width", "height"])
-		Object.defineProperty(CP, k, {
-			get() {
-				const v = parseInt(this.getAttribute(k) ?? "", 10);
-				return v >= 0 ? v : k === "width" ? 300 : 150;
+	if (g.HTMLCanvasElement) {
+		const CP = g.HTMLCanvasElement.prototype;
+		Object.assign(CP, {
+			getContext(type, attrs) {
+				return contextFor(this, type, attrs);
 			},
-			set(v) {
-				this.setAttribute(k, String(Math.max(0, Math.floor(Number(v)) || 0)));
+			toDataURL() {
+				return dataUrl(this._ctx, this.width, this.height);
 			},
-			configurable: true,
+			toBlob(cb) {
+				const b = pngBlob(this._ctx, this.width, this.height);
+				setTimeout(() => cb(b));
+			},
+			captureStream() {
+				return new MediaStream([new MediaStreamTrack("video")]);
+			},
+			transferControlToOffscreen() {
+				const o = new OffscreenCanvas(this.width, this.height);
+				o._el = this;
+				return o;
+			},
 		});
-	{
+		for (const k of ["width", "height"])
+			Object.defineProperty(CP, k, {
+				get() {
+					const v = parseInt(this.getAttribute(k) ?? "", 10);
+					return v >= 0 ? v : k === "width" ? 300 : 150;
+				},
+				set(v) {
+					this.setAttribute(k, String(Math.max(0, Math.floor(Number(v)) || 0)));
+				},
+				configurable: true,
+			});
 		const base = g.Element.prototype._setAttr;
 		CP._setAttr = function (k, v) {
 			base.call(this, k, v);
@@ -1754,6 +1757,25 @@
 		}
 		return bm;
 	};
+	M.readBitmap = (bm) => {
+		if (!(bm instanceof ImageBitmap) || bm._surf == null || !(bm._w > 0) || !(bm._h > 0)) return null;
+		return { w: bm._w, h: bm._h, rgba: N.getData(bm._surf, 0, 0, bm._w, bm._h) };
+	};
+	M.makeBitmapFromRgba = (w, h, rgbaBuf) => {
+		const bm = new ImageBitmap();
+		bm._w = w;
+		bm._h = h;
+		if (w > 0 && h > 0) {
+			bm._surf = N.create(w, h);
+			reg?.register(bm, bm._surf);
+			if (rgbaBuf && rgbaBuf.byteLength >= w * h * 4) {
+				N.putData(bm._surf, rgbaBuf, [0, 0, w, h, 0, 0, w, h]);
+			}
+		} else {
+			bm._surf = null;
+		}
+		return bm;
+	};
 
 	// ---------------------------------------------------------------- images
 	const fetchBytes = async (src) => {
@@ -1777,59 +1799,59 @@
 		}
 		throw new Error("Unsupported image URL");
 	};
-	const IP = g.HTMLImageElement.prototype;
-	const decoded = (img, out) => {
-		const [id, w, h] = out;
-		const old = img._holder;
-		if (old) {
-			reg?.unregister(old);
-			N.free(old.id);
-		}
-		img._holder = { id };
-		reg?.register(img, id, img._holder);
-		img._surf = id;
-		img._nw = w;
-		img._nh = h;
-	};
-	IP._load = function () {
-		const gen = (this._gen = (this._gen ?? 0) + 1);
-		this._loading = true;
-		this._broken = false;
-		const src = this.getAttribute("src") ? this.src : "";
-		const done = (ok) => {
-			if (gen !== this._gen) return;
-			this._loading = false;
-			this._broken = !ok;
-			// A drawn <img> without a CSS size takes its natural one.
-			if (this.isConnected) L.dom?.loadedDirty?.();
-			if (!ok) {
+	if (g.HTMLImageElement) {
+		const IP = g.HTMLImageElement.prototype;
+		const decoded = (img, out) => {
+			const [id, w, h] = out;
+			const old = img._holder;
+			if (old) {
+				reg?.unregister(old);
+				N.free(old.id);
+			}
+			img._holder = { id };
+			reg?.register(img, id, img._holder);
+			img._surf = id;
+			img._nw = w;
+			img._nh = h;
+		};
+		IP._load = function () {
+			const gen = (this._gen = (this._gen ?? 0) + 1);
+			this._loading = true;
+			this._broken = false;
+			const src = this.getAttribute("src") ? this.src : "";
+			const done = (ok) => {
+				if (gen !== this._gen) return;
+				this._loading = false;
+				this._broken = !ok;
+				// A drawn <img> without a CSS size takes its natural one.
+				if (this.isConnected) L.dom?.loadedDirty?.();
+				if (!ok) {
+					this._nw = this._nh = 0;
+					this._surf = null;
+				}
+				for (const w of this._waiters?.splice(0) ?? []) ok ? w.resolve() : w.reject(domErr("The source image cannot be decoded.", "EncodingError"));
+				this.dispatchEvent(new Event(ok ? "load" : "error"));
+				if (ok) this.dispatchEvent(new Event("loadend"));
+			};
+			if (!src) {
 				this._nw = this._nh = 0;
 				this._surf = null;
+				this._loading = false;
+				return;
 			}
-			for (const w of this._waiters?.splice(0) ?? []) ok ? w.resolve() : w.reject(domErr("The source image cannot be decoded.", "EncodingError"));
-			this.dispatchEvent(new Event(ok ? "load" : "error"));
-			if (ok) this.dispatchEvent(new Event("loadend"));
-		};
-		if (!src) {
-			this._nw = this._nh = 0;
-			this._surf = null;
-			this._loading = false;
-			return;
-		}
-		(async () => {
-			await new Promise((r) => setTimeout(r, 0));
-			if (gen !== this._gen) return;
-			try {
-				const bytes = await fetchBytes(src);
+			(async () => {
+				await new Promise((r) => setTimeout(r, 0));
 				if (gen !== this._gen) return;
-				decoded(this, N.decode(bytes));
-				done(true);
-			} catch (err) {
-				done(false);
-			}
-		})();
-	};
-	{
+				try {
+					const bytes = await fetchBytes(src);
+					if (gen !== this._gen) return;
+					decoded(this, N.decode(bytes));
+					done(true);
+				} catch (err) {
+					done(false);
+				}
+			})();
+		};
 		const base = g.Element.prototype._setAttr;
 		IP._setAttr = function (k, v) {
 			const old = this.getAttribute(k);
@@ -1841,57 +1863,57 @@
 			baseRemove.call(this, k);
 			if (k === "src") this._load();
 		};
+		Object.defineProperties(IP, {
+			complete: {
+				get() {
+					return !this._loading;
+				},
+				configurable: true,
+			},
+			naturalWidth: {
+				get() {
+					return this._nw ?? 0;
+				},
+				configurable: true,
+			},
+			naturalHeight: {
+				get() {
+					return this._nh ?? 0;
+				},
+				configurable: true,
+			},
+			width: {
+				get() {
+					const v = parseInt(this.getAttribute("width") ?? "", 10);
+					return v >= 0 ? v : (this._nw ?? 0);
+				},
+				set(v) {
+					this.setAttribute("width", String(Math.floor(+v) || 0));
+				},
+				configurable: true,
+			},
+			height: {
+				get() {
+					const v = parseInt(this.getAttribute("height") ?? "", 10);
+					return v >= 0 ? v : (this._nh ?? 0);
+				},
+				set(v) {
+					this.setAttribute("height", String(Math.floor(+v) || 0));
+				},
+				configurable: true,
+			},
+			currentSrc: {
+				get() {
+					return this._nw ? this.src : "";
+				},
+				configurable: true,
+			},
+		});
+		IP.decode = function () {
+			if (!this._loading) return this._broken || !this._nw ? Promise.reject(domErr("The source image cannot be decoded.", "EncodingError")) : Promise.resolve();
+			return new Promise((resolve, reject) => (this._waiters ??= []).push({ resolve, reject }));
+		};
 	}
-	Object.defineProperties(IP, {
-		complete: {
-			get() {
-				return !this._loading;
-			},
-			configurable: true,
-		},
-		naturalWidth: {
-			get() {
-				return this._nw ?? 0;
-			},
-			configurable: true,
-		},
-		naturalHeight: {
-			get() {
-				return this._nh ?? 0;
-			},
-			configurable: true,
-		},
-		width: {
-			get() {
-				const v = parseInt(this.getAttribute("width") ?? "", 10);
-				return v >= 0 ? v : (this._nw ?? 0);
-			},
-			set(v) {
-				this.setAttribute("width", String(Math.floor(+v) || 0));
-			},
-			configurable: true,
-		},
-		height: {
-			get() {
-				const v = parseInt(this.getAttribute("height") ?? "", 10);
-				return v >= 0 ? v : (this._nh ?? 0);
-			},
-			set(v) {
-				this.setAttribute("height", String(Math.floor(+v) || 0));
-			},
-			configurable: true,
-		},
-		currentSrc: {
-			get() {
-				return this._nw ? this.src : "";
-			},
-			configurable: true,
-		},
-	});
-	IP.decode = function () {
-		if (!this._loading) return this._broken || !this._nw ? Promise.reject(domErr("The source image cannot be decoded.", "EncodingError")) : Promise.resolve();
-		return new Promise((resolve, reject) => (this._waiters ??= []).push({ resolve, reject }));
-	};
 
 	// A bitmap scaled to `resizeWidth`/`resizeHeight` (one alone keeps the
 	// aspect): "pixelated" picks pixels, "low" blends neighbours, "medium"
@@ -1934,7 +1956,7 @@
 			reg?.register(bm, bm._surf);
 			return bm;
 		}
-		if (src instanceof g.HTMLImageElement) await src.decode();
+		if (isHtmlImg(src)) await src.decode();
 		const bm = bitmapFrom(src);
 		if (rest.length >= 4) {
 			const [sx, sy, sw, sh] = rest;
@@ -2589,6 +2611,8 @@
 	Object.assign(g, { AudioContext, webkitAudioContext: AudioContext, BaseAudioContext, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, GainNode, BiquadFilterNode, OscillatorNode, AudioBuffer, AudioBufferSourceNode, AudioDestinationNode, MediaStreamAudioSourceNode, MediaElementAudioSourceNode });
 
 	// ---------------------------------------------------------------- <video>
+	let player = null;
+	if (!inWorker && g.document && g.HTMLVideoElement && g.HTMLAudioElement && g.__video) {
 	// A plugin's own <video> (CatJam's dancing cat). Given a src, the clip is
 	// fetched and read by __video (src/luna/video.rs); the interface decodes
 	// and draws it (src/ui/luna_video.rs). The clock runs here and there from
@@ -2851,7 +2875,7 @@
 	// Stands in for TIDAL's player element: in <head>, so it is never drawn,
 	// but querySelector("video, audio") finds it and document capture
 	// listeners hear its events.
-	const player = g.document.createElement("video");
+	player = g.document.createElement("video");
 	player.setAttribute("id", "video-one");
 	player.setAttribute("data-test", "video");
 	player._player = true;
@@ -3205,6 +3229,7 @@
 			fire("playing");
 		}
 	}, 0);
+	}
 
 	// ---------------------------------------------------------------- WebCodecs audio
 	// Standard W3C EncodedAudioChunk, AudioData, and AudioDecoder backed by
@@ -3565,10 +3590,12 @@
 			_drain() {
 				this._scheduled = false;
 				if (this._state !== "configured" || this._id === null) return;
-				// Yield after ~6 ms or 16 chunks so heavy plugin DSP callbacks never starve UI frames.
-				const deadline = g.performance.now() + 6;
+				// Yield periodically so UI frames stay smooth on the main thread and
+				// worker cancel/terminate messages are checked promptly off-thread.
+				const deadline = g.performance.now() + (inWorker ? 24 : 6);
+				const maxChunks = inWorker ? 32 : 16;
 				let count = 0;
-				while (this._state === "configured" && this._queue.length > 0 && (count === 0 || (count < 16 && g.performance.now() < deadline))) {
+				while (this._state === "configured" && this._queue.length > 0 && (count === 0 || (count < maxChunks && g.performance.now() < deadline))) {
 					let chunk = this._queue.shift();
 					count++;
 					let decoded;

@@ -74,6 +74,7 @@ pub mod video;
 mod wasm;
 mod webcodecs;
 mod webm;
+mod worker;
 mod writes;
 mod ws;
 
@@ -824,14 +825,11 @@ const COMPAT: &[CompatRow] = &[
             reason: "Its colour editor belongs to Lunatic's settings page, which Tidalfast does not have.",
         },
     },
-    CompatRow {
-        repo: "visiuun/tidaluna-plugins",
-        name: "@visiuun/dj",
-        note: CompatNote {
-            level: Compat::PartlySupported,
-            reason: "Its mixer and online voices need a browser engine inside TIDAL, so it cannot mix or talk here.",
-        },
-    },
+    not_supported(
+        "visiuun/tidaluna-plugins",
+        "@visiuun/dj",
+        "Its mixer needs a browser engine inside TIDAL, so neither DJ mode nor transitions can start here.",
+    ),
     CompatRow {
         repo: "visiuun/tidaluna-plugins",
         name: "@visiuun/optimizer",
@@ -1213,6 +1211,9 @@ pub(crate) enum Msg {
     /// A forked process (`child_process.fork`) did something or asks for
     /// an op.
     Fork(fork::FromChild),
+    /// A dedicated Web Worker (`new Worker(...)`) sent a message or asked for
+    /// a host op.
+    Worker(worker::FromWorker),
     /// The user answered a [`ProgramRequest`].
     ProgramAnswer {
         id: u64,

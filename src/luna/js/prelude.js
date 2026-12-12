@@ -16,7 +16,7 @@
 "use strict";
 (() => {
 	const g = globalThis;
-	g.window = g;
+	if (!g.__lunaWorker) g.window = g;
 	g.self = g;
 	g.global = g;
 	// QuickJS has no Intl: its Number#toLocaleString is toString. TIDAL's
@@ -124,6 +124,8 @@
 		fetchDrop: g.__fetch_drop,
 		fsBytes: g.__fs_bytes,
 		gcMaybe: g.__gc_maybe,
+		blobPut: g.__blob_put,
+		blobDel: g.__blob_del,
 	};
 	const stringify = JSON.stringify;
 	const parse = JSON.parse;
@@ -931,7 +933,9 @@
 				lunaInternal.blobUrls.set(url, blob);
 				blobOwners.set(url, owner);
 				if (blob._bytes instanceof Uint8Array && /^(text|application)\/(x-)?(java|ecma)script\b/i.test(String(blob.type ?? ""))) {
-					lunaInternal.blobModules.set(url, { owner, bytes: blob._bytes.slice() });
+					const copy = blob._bytes.slice();
+					lunaInternal.blobModules.set(url, { owner, bytes: copy });
+					native.blobPut?.(url, copy.buffer, copy.byteOffset, copy.byteLength, owner);
 				}
 			}
 			return url;
@@ -941,6 +945,7 @@
 			blobOwners.delete(k);
 			lunaInternal.blobUrls.delete(k);
 			lunaInternal.blobModules.delete(k);
+			native.blobDel?.(k);
 		}
 		get href() {
 			return this.#c.href;
@@ -1022,6 +1027,7 @@
 			blobOwners.delete(url);
 			lunaInternal.blobUrls.delete(url);
 			lunaInternal.blobModules.delete(url);
+			native.blobDel?.(url);
 		}
 	};
 	g.URL = URL;

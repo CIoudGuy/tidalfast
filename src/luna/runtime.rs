@@ -39,6 +39,7 @@ use super::redux::{
 };
 use super::settings::{SettingValue, SettingsNode};
 use super::storage::{self, LOCAL_STORAGE, PLUGIN_STORAGE, Storage, StoredClaims};
+use super::worker::{BlobRegistry, FromWorker, WorkerHub, WorkerPayload};
 use super::ws::WsHub;
 use super::{
     ContextMenuItem, ContextTarget, LogLevel, LogLine, LunaConfig, LunaSnapshot, Msg, Permission,
@@ -52,6 +53,15 @@ pub(super) fn shims_for_fork() -> impl Iterator<Item = (&'static str, &'static s
         .iter()
         .copied()
         .filter(|(file, _)| matches!(*file, "prelude.js" | "node.js"))
+}
+
+/// The shims a dedicated Web Worker runs ([`super::worker`]): browser worker
+/// globals, WebAssembly, OffscreenCanvas/WebCodecs, and transformers/worker glue.
+pub(super) fn shims_for_worker() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SHIMS
+        .iter()
+        .copied()
+        .filter(|(file, _)| matches!(*file, "prelude.js" | "wasm.js" | "media.js" | "ml.js"))
 }
 
 const SHIMS: &[(&str, &str)] = &[
@@ -325,6 +335,10 @@ struct Inner {
     children: ChildHub,
     /// Plugins' forked processes (`child_process.fork`, see [`super::fork`]).
     forks: super::fork::ForkHub,
+    /// Plugins' dedicated Web Workers (`new Worker(...)`, see [`super::worker`]).
+    workers: WorkerHub,
+    /// Shared JS `blob:` module bytes so worker threads can `import(blobUrl)`.
+    blobs: BlobRegistry,
     /// Plugins' windows (Electron's `BrowserWindow`, see [`super::page`]).
     pages: super::page::PageHub,
     /// Who may change the account (see [`super::writes`]).
@@ -684,6 +698,8 @@ impl Inner {
             self.children.close_plugin(name);
         }
         self.forks.close_plugin(name);
+        self.workers.close_plugin(name);
+        self.blobs.sweep_plugin(name);
         if !self.pages.close_plugin(name).is_empty() {
             self.host.changed();
         }
@@ -4469,6 +4485,7 @@ enum Arg {
     S(String),
     N(f64),
     B(bool),
+    Bufs(Vec<Vec<u8>>),
 }
 
 impl Drop for Engine {
@@ -4523,6 +4540,9 @@ impl Engine {
                         .unwrap_or_else(|_| rquickjs::Value::new_undefined(ctx.clone())),
                     Arg::N(n) => rquickjs::Value::new_float(ctx.clone(), n),
                     Arg::B(b) => rquickjs::Value::new_bool(ctx.clone(), b),
+                    Arg::Bufs(bufs) => super::worker::make_js_buffers(&ctx, bufs)
+                        .map(|a| a.into_value())
+                        .unwrap_or_else(|_| rquickjs::Value::new_undefined(ctx.clone())),
                 })
                 .collect();
             match f.call::<_, rquickjs::Value>((Rest(vals),)).catch(&ctx) {
@@ -4840,6 +4860,108 @@ impl Engine {
                 let who = Who {
                     caller: Caller::Plugin(plugin),
                     claimed,
+                };
+                op_async(&self.inner, who, name, arg, gid);
+            }
+        }
+    }
+
+    fn worker_msg(&self, m: FromWorker) {
+        match m {
+            FromWorker::Message { handle, payload } => {
+                if let Err(f) = self.call(
+                    "__luna_worker",
+                    vec![
+                        Arg::N(handle as f64),
+                        Arg::S("message".into()),
+                        Arg::S(payload.meta),
+                        Arg::Bufs(payload.bufs),
+                    ],
+                ) {
+                    self.on_failure(f);
+                }
+                self.pump();
+            }
+            FromWorker::Error { handle, message } => {
+                if let Err(f) = self.call(
+                    "__luna_worker",
+                    vec![
+                        Arg::N(handle as f64),
+                        Arg::S("error".into()),
+                        Arg::S(message),
+                        Arg::Bufs(Vec::new()),
+                    ],
+                ) {
+                    self.on_failure(f);
+                }
+                self.pump();
+            }
+            FromWorker::Log { handle, level, msg } => {
+                let mut i = self.inner.borrow_mut();
+                let plugin = i.workers.plugin_of(handle).flatten().map(str::to_string);
+                i.log(plugin.as_deref(), level_of(level), msg);
+            }
+            FromWorker::Closed { handle } => {
+                self.inner.borrow_mut().workers.ended(handle);
+                if let Err(f) = self.call(
+                    "__luna_worker",
+                    vec![
+                        Arg::N(handle as f64),
+                        Arg::S("closed".into()),
+                        Arg::S(String::new()),
+                        Arg::Bufs(Vec::new()),
+                    ],
+                ) {
+                    self.on_failure(f);
+                }
+                self.pump();
+            }
+            FromWorker::Op {
+                handle,
+                name,
+                arg,
+                reply,
+            } => {
+                let Some(plugin_opt) = self
+                    .inner
+                    .borrow()
+                    .workers
+                    .plugin_of(handle)
+                    .map(|p| p.map(str::to_string))
+                else {
+                    let gone = json!({ "err": "Worker has ended" }).to_string();
+                    let _ = reply.send(gone);
+                    return;
+                };
+                let who = Who {
+                    caller: match plugin_opt {
+                        Some(p) => Caller::Plugin(p),
+                        None => Caller::Host,
+                    },
+                    claimed: None,
+                };
+                let out = op_sync(&self.inner, who, &name, &arg);
+                let _ = reply.send(out);
+            }
+            FromWorker::OpAsync {
+                handle,
+                name,
+                arg,
+                id,
+            } => {
+                let (plugin_opt, gid) = {
+                    let mut i = self.inner.borrow_mut();
+                    match i.workers.plugin_of(handle).map(|p| p.map(str::to_string)) {
+                        Some(p) => (p, i.workers.op_id(handle, id)),
+                        None => return,
+                    }
+                };
+                let who = Who {
+                    caller: match plugin_opt {
+                        Some(p) => Caller::Plugin(p),
+                        None => Caller::Host,
+                    },
+                    claimed: None,
                 };
                 op_async(&self.inner, who, name, arg, gid);
             }
@@ -6189,8 +6311,10 @@ impl Engine {
             Msg::OpDone { id, ok, json } => {
                 // The op may have been a file dialog.
                 self.inner.borrow_mut().save_picks();
-                // A forked process's op goes back to it.
-                let json = self.inner.borrow_mut().forks.op_done(id, ok, json);
+                // A dedicated worker's or forked process's op goes back to it.
+                // Workers claim ids <= worker::FIRST_OP (-2_000_000), below forks (-1_000_000).
+                let json = self.inner.borrow_mut().workers.op_done(id, ok, json);
+                let json = json.and_then(|j| self.inner.borrow_mut().forks.op_done(id, ok, j));
                 if let Some(json) = json {
                     if let Err(f) =
                         self.call("__luna_resolve", vec![Arg::N(id), Arg::B(ok), Arg::S(json)])
@@ -6280,6 +6404,7 @@ impl Engine {
                 }
             }
             Msg::Fork(m) => self.fork_msg(m),
+            Msg::Worker(m) => self.worker_msg(m),
             Msg::Page(m) => self.page_msg(m),
             Msg::ProgramAnswer { id, choice } => {
                 let notify = notifier(self.inner.borrow().tx.clone());
@@ -6794,6 +6919,7 @@ impl Engine {
         super::depth::stop_runtime(i.id);
         i.children.stop_all();
         i.forks.stop_all();
+        i.workers.stop_all();
         i.pages.stop_all();
         i.hotkeys.stop_all();
         // What the unloads saved is on disk before the thread ends.
@@ -7315,6 +7441,8 @@ fn setup_with(
         ws: WsHub::default(),
         children: ChildHub::default(),
         forks: super::fork::ForkHub::default(),
+        workers: WorkerHub::default(),
+        blobs: BlobRegistry::default(),
         pages: super::page::PageHub::new(pages),
         writes,
         permits,
@@ -7548,6 +7676,104 @@ fn setup_with(
             super::webcodecs::install(&ctx)?;
         }
         {
+            let blobs = inner.borrow().blobs.clone();
+            g.set(
+                "__blob_put",
+                Function::new(
+                    ctx.clone(),
+                    move |c: Ctx<'_>,
+                          url: String,
+                          buf: ArrayBuffer<'_>,
+                          off: f64,
+                          len: f64,
+                          claimed_owner: Option<String>| {
+                        let owner = super::caller::caller(&c)
+                            .plugin()
+                            .map(str::to_string)
+                            .or(claimed_owner);
+                        blobs.put(url, owner, bytes_of(&buf, off, len));
+                    },
+                )?,
+            )?;
+            let blobs = inner.borrow().blobs.clone();
+            g.set(
+                "__blob_del",
+                Function::new(ctx.clone(), move |url: String| {
+                    blobs.remove(&url);
+                })?,
+            )?;
+            let w_obj = rquickjs::Object::new(ctx.clone())?;
+            let i_ref = inner.clone();
+            w_obj.set(
+                "spawn",
+                Function::new(
+                    ctx.clone(),
+                    move |c: Ctx<'_>,
+                          meta: String,
+                          buf: ArrayBuffer<'_>,
+                          off: f64,
+                          len: f64|
+                          -> rquickjs::Result<f64> {
+                        let m: Value = serde_json::from_str(&meta).unwrap_or(Value::Null);
+                        let url = m["url"].as_str().unwrap_or_default().to_string();
+                        let name = m["name"].as_str().unwrap_or_default().to_string();
+                        let is_module = m["isModule"].as_bool().unwrap_or(false);
+                        let claimed_owner = m["owner"].as_str().map(str::to_string);
+                        let caller = super::caller::caller(&c);
+                        let plugin = caller.plugin().map(str::to_string).or(claimed_owner);
+                        let bytes = bytes_of(&buf, off, len);
+                        let mut i = i_ref.borrow_mut();
+                        let spawn = super::worker::Spawn {
+                            plugin,
+                            runtime: i.id,
+                            url,
+                            name,
+                            is_module,
+                            bytes,
+                            memory_limit: i.cfg.memory_limit,
+                            wasm_watchdog: i.cfg.wasm_watchdog,
+                            wasm_memory_limit: i.cfg.wasm_memory_limit,
+                            blobs: i.blobs.clone(),
+                        };
+                        let tx = i.tx.clone();
+                        let handle = i
+                            .workers
+                            .start(spawn, tx)
+                            .map_err(|e| rquickjs::Exception::throw_message(&c, &e))?;
+                        Ok(f64::from(handle))
+                    },
+                )?,
+            )?;
+            let i_ref = inner.clone();
+            w_obj.set(
+                "send",
+                Function::new(
+                    ctx.clone(),
+                    move |c: Ctx<'_>,
+                          handle: f64,
+                          meta: String,
+                          bufs: Vec<ArrayBuffer<'_>>|
+                          -> rquickjs::Result<()> {
+                        let bufs = super::worker::extract_buffers(bufs)
+                            .map_err(|e| rquickjs::Exception::throw_message(&c, &e))?;
+                        i_ref
+                            .borrow()
+                            .workers
+                            .send(handle as u32, WorkerPayload { meta, bufs })
+                            .map_err(|e| rquickjs::Exception::throw_message(&c, &e))
+                    },
+                )?,
+            )?;
+            let i_ref = inner.clone();
+            w_obj.set(
+                "terminate",
+                Function::new(ctx.clone(), move |handle: f64| {
+                    i_ref.borrow_mut().workers.terminate(handle as u32);
+                })?,
+            )?;
+            g.set("__worker", w_obj)?;
+        }
+        {
             let i = inner.borrow();
             super::wasm::install(
                 &ctx,
@@ -7628,11 +7854,12 @@ const ENTRY_POINTS: &[&str] = &[
     "__luna_ipc",
     "__luna_child",
     "__luna_fork",
+    "__luna_worker",
 ];
 
 /// Removes the natives and entry points from the global object once the
 /// shims hold them.
-const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__gc_maybe", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork"]) delete globalThis[k];"#;
+const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__gc_maybe", "__blob_put", "__blob_del", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__worker", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork", "__luna_worker"]) delete globalThis[k];"#;
 
 fn run(
     cfg: LunaConfig,
@@ -7852,6 +8079,7 @@ impl LoopStats {
             Msg::Hidden(_) => "visibility",
             Msg::Net(_) => "net",
             Msg::Child(_) => "child",
+            Msg::Worker(_) => "worker",
             Msg::Fetched(_) => "fetched",
             Msg::Sync(_) => "sync",
             _ => "other",

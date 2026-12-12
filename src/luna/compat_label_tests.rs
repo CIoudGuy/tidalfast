@@ -309,9 +309,11 @@ fn labels_are_keyed_by_store_and_package_name() {
         .is_none()
     );
     // Partly supported: Avatar (no email for Gravatar), Themer (no Monaco
-    // window), lunatic-appearance, dj, and optimizer. miniplayer,
-    // lyrics-everywhere, and playlist-indicator are fully supported and
-    // carry no label; true-taste and local-files are NeedsPermission.
+    // window), lunatic-appearance, and optimizer. @visiuun/dj is NotSupported
+    // because both DJ mode and transitions-only fail immediately on its
+    // WebContentsView mixer. miniplayer, lyrics-everywhere, and
+    // playlist-indicator are fully supported and carry no label; true-taste
+    // and local-files are NeedsPermission.
     let partly: Vec<&str> = COMPAT
         .iter()
         .filter(|r| r.note.level == Compat::PartlySupported)
@@ -323,7 +325,6 @@ fn labels_are_keyed_by_store_and_package_name() {
             "Avatar",
             "Themer",
             "@solomag/lunatic-appearance",
-            "@visiuun/dj",
             "@visiuun/optimizer"
         ]
     );
@@ -489,6 +490,9 @@ fn plugins_behind_a_permission_say_so() {
         // Its equalizer plays TIDAL's stream address in mpv; plugins get
         // the stream's format, never its address (plugin round 64).
         "TidalEQ",
+        // Both DJ mode and transitions-only call mixer.open() (WebContentsView)
+        // as their first step, which needs a browser engine.
+        "@visiuun/dj",
     ] {
         assert_eq!(level(name), Some(Compat::NotSupported), "{name}");
     }
