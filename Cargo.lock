@@ -5461,7 +5461,7 @@ dependencies = [
 
 [[package]]
 name = "tidalfast"
-version = "1.4.1-alpha.5"
+version = "1.4.1-alpha.6"
 dependencies = [
  "alsa",
  "anyhow",
