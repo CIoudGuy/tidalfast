@@ -617,3 +617,393 @@ R.done = true;
     assert_eq!(r["open"], "{\"canceled\":true,\"filePaths\":[]}", "{r}");
     assert_eq!(r["save"], "{\"canceled\":true,\"filePath\":\"\"}", "{r}");
 }
+
+/// Regression: when a queued track lacks `trackNumber` (e.g. from `LocalTrack`),
+/// `MediaItem.brainzItem()` previously defaulted `(null ?? 1) - 1` to index `0`,
+/// silently replacing the playing song's title with Track #1 of the album whenever
+/// the ISRC lookup missed or MusicBrainz rate-limited it (503). Similarly, when an
+/// album release slot at `trackNumber` disagrees with the track's length/title
+/// (different edition or disc split), it must keep TIDAL's title rather than showing
+/// another song.
+#[test]
+fn brainz_album_fallback_never_substitutes_wrong_track() {
+    struct AlbumMismatchHost;
+    impl LunaHost for AlbumMismatchHost {
+        fn playback(&self) -> PlaybackSnapshot {
+            PlaybackSnapshot::default()
+        }
+        fn command(&self, _: HostCommand) {}
+        fn track(&self, id: &str) -> Option<Value> {
+            match id {
+                // Queue row without trackNumber/volumeNumber, ISRC misses on MB.
+                "501" => Some(json!({
+                    "id": 501,
+                    "title": "Fifth Song",
+                    "version": null,
+                    "duration": 215,
+                    "trackNumber": null,
+                    "volumeNumber": null,
+                    "isrc": "MISSING501",
+                    "album": { "id": 50, "title": "Whole Album", "cover": "aaaa-bbbb" },
+                    "artists": [{ "id": 100, "name": "Artist A" }],
+                    "artist": { "id": 100, "name": "Artist A" },
+                })),
+                // Track with trackNumber=2, but MB release's slot 2 is a 45s skit.
+                "502" => Some(json!({
+                    "id": 502,
+                    "title": "Real Track Two",
+                    "version": null,
+                    "duration": 240,
+                    "trackNumber": 2,
+                    "volumeNumber": 1,
+                    "isrc": "MISSING502",
+                    "album": { "id": 50, "title": "Whole Album", "cover": "aaaa-bbbb" },
+                    "artists": [{ "id": 100, "name": "Artist A" }],
+                    "artist": { "id": 100, "name": "Artist A" },
+                })),
+                // Track on disc 2 of a multi-disc recording release.
+                "503" => Some(json!({
+                    "id": 503,
+                    "title": "Disc Two Song",
+                    "version": null,
+                    "duration": 195,
+                    "trackNumber": 1,
+                    "volumeNumber": 2,
+                    "isrc": "DISC2ISRC",
+                    "album": { "id": 50, "title": "Whole Album", "cover": "aaaa-bbbb" },
+                    "artists": [{ "id": 100, "name": "Artist A" }],
+                    "artist": { "id": 100, "name": "Artist A" },
+                })),
+                _ => None,
+            }
+        }
+        fn album(&self, id: &str) -> Option<Value> {
+            (id == "50").then(|| {
+                json!({
+                    "id": 50,
+                    "title": "Whole Album",
+                    "numberOfTracks": 5,
+                    "upc": "555",
+                    "artists": [{ "id": 100, "name": "Artist A" }],
+                    "artist": { "id": 100, "name": "Artist A" },
+                })
+            })
+        }
+        fn outbound(&self, _plugin: Option<&str>, request: &NetRequest) -> NetVerdict {
+            let NetRequest::Fetch { url, .. } = request else {
+                return NetVerdict::Allow;
+            };
+            let body = if url.contains("barcode:555") {
+                json!({ "releases": [{ "id": "rel50", "title": "Whole Album", "track-count": 5, "barcode": "555" }] })
+            } else if url.contains("release/rel50") {
+                json!({
+                    "id": "rel50",
+                    "text-representation": { "language": "eng" },
+                    "media": [{
+                        "position": 1,
+                        "tracks": [
+                            { "title": "Track One Opener", "length": 180000, "recording": { "id": "r1", "title": "Track One Opener", "length": 180000 } },
+                            { "title": "Bonus Skit", "length": 45000, "recording": { "id": "r2", "title": "Bonus Skit", "length": 45000 } },
+                            { "title": "Third Song", "length": 200000, "recording": { "id": "r3", "title": "Third Song", "length": 200000 } },
+                            { "title": "Fourth Song", "length": 210000, "recording": { "id": "r4", "title": "Fourth Song", "length": 210000 } },
+                            { "title": "Fifth Song", "length": 215000, "recording": { "id": "r5", "title": "Fifth Song", "length": 215000 } },
+                        ]
+                    }]
+                })
+            } else if url.contains("isrc/DISC2ISRC") {
+                json!({ "recordings": [{ "id": "rec503", "title": "Disc Two Song", "length": 195000 }] })
+            } else if url.contains("recording/rec503") {
+                json!({
+                    "releases": [{
+                        "text-representation": { "language": "eng" },
+                        "media": [
+                            { "position": 1 },
+                            { "position": 2, "tracks": [{
+                                "title": "Disc Two Song (MB)",
+                                "length": 195000,
+                                "artist-credit": [{ "joinphrase": "" }],
+                                "recording": { "id": "rec503", "isrcs": ["DISC2ISRC"] },
+                            }] }
+                        ]
+                    }]
+                })
+            } else {
+                return NetVerdict::Respond {
+                    status: 503,
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: b"{}".to_vec(),
+                };
+            };
+            NetVerdict::Respond {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: body.to_string().into_bytes(),
+            }
+        }
+    }
+
+    let files: Files = Arc::default();
+    files.lock().unwrap().insert(
+        "/BrainzFallback.json".into(),
+        json!({ "name": "BrainzFallback", "version": "1.0.0", "hash": "bf1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/BrainzFallback.mjs".into(),
+        format!(
+            "{HEADER}{}",
+            r##"
+const { MediaItem } = lib;
+const m501 = await MediaItem.fromId(501);
+const m502 = await MediaItem.fromId(502);
+const m503 = await MediaItem.fromId(503);
+R.t501 = await m501.title();
+R.b501 = (await m501.brainzItem()) ?? null;
+R.t502 = await m502.title();
+R.b502 = (await m502.brainzItem()) ?? null;
+R.t503 = await m503.title();
+R.done = true;
+"##
+        )
+        .into_bytes(),
+    );
+    let base = serve(files);
+    let dir = temp_dir("brainz-fallback");
+    let luna = Luna::start(config(&dir), Arc::new(AlbumMismatchHost)).unwrap();
+    luna.install(&format!("{base}/BrainzFallback.mjs"));
+    wait_until(&luna, 40, |_| results(&dir)["done"] == json!(true));
+    let r = results(&dir);
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r["t501"], json!("Fifth Song"), "{r}");
+    assert_eq!(r["b501"], Value::Null, "{r}");
+    assert_eq!(r["t502"], json!("Real Track Two"), "{r}");
+    assert_eq!(r["b502"], Value::Null, "{r}");
+    assert_eq!(r["t503"], json!("Disc Two Song (MB)"), "{r}");
+}
+
+/// Regression: `MediaItem.onMediaTransition` awaits `MediaItem.fromPlaybackContext()`,
+/// which can hit the network for an uncached track while a newer transition resolves
+/// immediately from the store. Without a sequence guard, the older track emits AFTER
+/// the newer track and overwrites plugins like DiscordRPC with the previous song.
+#[test]
+fn on_media_transition_drops_stale_resolution_after_newer_track() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct RaceHost {
+        snap: Mutex<PlaybackSnapshot>,
+        slow_started: AtomicBool,
+        release_slow: AtomicBool,
+    }
+    impl LunaHost for RaceHost {
+        fn playback(&self) -> PlaybackSnapshot {
+            self.snap.lock().unwrap().clone()
+        }
+        fn command(&self, _: HostCommand) {}
+        fn track(&self, id: &str) -> Option<Value> {
+            if id == "701" {
+                self.slow_started.store(true, Ordering::Release);
+                while !self.release_slow.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return Some(json!({
+                    "id": 701,
+                    "title": "Slow First Song",
+                    "duration": 180,
+                    "artists": [{ "id": 1, "name": "Artist 1" }],
+                }));
+            }
+            if id == "702" {
+                return Some(json!({
+                    "id": 702,
+                    "title": "Fast Second Song",
+                    "duration": 190,
+                    "artists": [{ "id": 2, "name": "Artist 2" }],
+                }));
+            }
+            None
+        }
+    }
+
+    let host = Arc::new(RaceHost {
+        snap: Mutex::new(PlaybackSnapshot::default()),
+        slow_started: AtomicBool::new(false),
+        release_slow: AtomicBool::new(false),
+    });
+    let files: Files = Arc::default();
+    files.lock().unwrap().insert(
+        "/TransitionRace.json".into(),
+        json!({ "name": "TransitionRace", "version": "1.0.0", "hash": "tr1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/TransitionRace.mjs".into(),
+        format!(
+            "{HEADER}{}",
+            r##"
+const { MediaItem } = lib;
+const seen = [];
+MediaItem.onMediaTransition(unloads, (m) => {
+    seen.push(`${m.id}:${m.tidalItem.title}`);
+    R.seen = [...seen];
+});
+R.ready = true;
+"##
+        )
+        .into_bytes(),
+    );
+    let base = serve(files);
+    let dir = temp_dir("transition-race");
+    let luna = Luna::start(config(&dir), host.clone()).unwrap();
+    luna.install(&format!("{base}/TransitionRace.mjs"));
+    wait_for(&luna, &dir, "ready");
+
+    // Track 701 starts (not in known_items -> awaits slow host.track("701")).
+    {
+        let mut s = host.snap.lock().unwrap();
+        s.queue = Arc::new(vec![QueueEntry {
+            id: "701".into(),
+            uid: "701:0".into(),
+            kind: "track".into(),
+        }]);
+        s.current_index = Some(0);
+    }
+    luna.event(LunaEvent::TrackChanged { id: "701".into() });
+    wait_until(&luna, 40, |_| host.slow_started.load(Ordering::Acquire));
+
+    // Before 701's host.track finishes, playback moves to 702 (already in known_items -> resolves immediately).
+    {
+        let mut s = host.snap.lock().unwrap();
+        s.queue = Arc::new(vec![QueueEntry {
+            id: "702".into(),
+            uid: "702:0".into(),
+            kind: "track".into(),
+        }]);
+        s.current_index = Some(0);
+        s.current_item = Some(json!({
+            "id": 702,
+            "title": "Fast Second Song",
+            "duration": 190,
+            "artists": [{ "id": 2, "name": "Artist 2" }],
+        }));
+    }
+    luna.event(LunaEvent::TrackChanged { id: "702".into() });
+    wait_until(&luna, 40, |_| {
+        results(&dir)["seen"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    });
+
+    // Now let slow 701 finish and pump the runtime.
+    host.release_slow.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(200));
+    luna.sync(Duration::from_secs(5));
+    let r = results(&dir);
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r["seen"], json!(["702:Fast Second Song"]), "{r}");
+}
+
+/// Regression: if a `MediaItem` is first created from a stripped queue row
+/// (missing `trackNumber`, `volumeNumber`, `isrc`, `audioQuality`), later richer
+/// metadata arriving in `content.mediaItems` must refresh those missing fields
+/// instead of leaving the cached `MediaItem` permanently stripped.
+#[test]
+fn media_item_from_id_refreshes_missing_fields_from_store() {
+    struct RefreshHost {
+        snap: Mutex<PlaybackSnapshot>,
+    }
+    impl LunaHost for RefreshHost {
+        fn playback(&self) -> PlaybackSnapshot {
+            self.snap.lock().unwrap().clone()
+        }
+        fn command(&self, _: HostCommand) {}
+    }
+
+    let initial_item = json!({
+        "id": 801,
+        "title": "Queued Song",
+        "duration": 200,
+        "trackNumber": null,
+        "volumeNumber": null,
+        "isrc": null,
+        "audioQuality": null,
+        "mediaMetadata": { "tags": [] },
+        "artists": [{ "id": 1, "name": "Artist 1" }],
+    });
+    let host = Arc::new(RefreshHost {
+        snap: Mutex::new(PlaybackSnapshot {
+            queue: Arc::new(vec![QueueEntry {
+                id: "801".into(),
+                uid: "801:0".into(),
+                kind: "track".into(),
+            }]),
+            current_index: Some(0),
+            current_item: Some(initial_item),
+            ..Default::default()
+        }),
+    });
+    let files: Files = Arc::default();
+    files.lock().unwrap().insert(
+        "/RefreshItem.json".into(),
+        json!({ "name": "RefreshItem", "version": "1.0.0", "hash": "ri1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/RefreshItem.mjs".into(),
+        format!(
+            "{HEADER}{}",
+            r##"
+const { MediaItem, redux } = lib;
+const first = await MediaItem.fromId(801);
+R.beforeTrackNum = first.tidalItem.trackNumber ?? null;
+R.beforeIsrc = first.tidalItem.isrc ?? null;
+R.step1 = true;
+redux.intercept("playbackControls/SET_PLAYBACK_STATE", unloads, async () => {
+    const second = await MediaItem.fromId(801);
+    R.sameInstance = second === first;
+    R.afterTrackNum = second.tidalItem.trackNumber ?? null;
+    R.afterVolNum = second.tidalItem.volumeNumber ?? null;
+    R.afterIsrc = second.tidalItem.isrc ?? null;
+    R.afterQuality = second.tidalItem.audioQuality ?? null;
+    R.done = true;
+});
+"##
+        )
+        .into_bytes(),
+    );
+    let base = serve(files);
+    let dir = temp_dir("refresh-item");
+    let luna = Luna::start(config(&dir), host.clone()).unwrap();
+    luna.install(&format!("{base}/RefreshItem.mjs"));
+    wait_for(&luna, &dir, "step1");
+
+    {
+        let mut s = host.snap.lock().unwrap();
+        s.current_item = Some(json!({
+            "id": 801,
+            "title": "Queued Song",
+            "duration": 200,
+            "trackNumber": 4,
+            "volumeNumber": 1,
+            "isrc": "USXYZ2600004",
+            "audioQuality": "HI_RES_LOSSLESS",
+            "mediaMetadata": { "tags": ["LOSSLESS", "HIRES_LOSSLESS"] },
+            "artists": [{ "id": 1, "name": "Artist 1" }],
+        }));
+    }
+    luna.event(LunaEvent::PlaybackState(PlaybackState::Playing));
+    wait_until(&luna, 40, |_| results(&dir)["done"] == json!(true));
+    let r = results(&dir);
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r["beforeTrackNum"], Value::Null, "{r}");
+    assert_eq!(r["beforeIsrc"], Value::Null, "{r}");
+    assert_eq!(r["sameInstance"], json!(true), "{r}");
+    assert_eq!(r["afterTrackNum"], json!(4), "{r}");
+    assert_eq!(r["afterVolNum"], json!(1), "{r}");
+    assert_eq!(r["afterIsrc"], json!("USXYZ2600004"), "{r}");
+    assert_eq!(r["afterQuality"], json!("HI_RES_LOSSLESS"), "{r}");
+}

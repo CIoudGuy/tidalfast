@@ -3746,8 +3746,13 @@ impl App {
         self.resume_track = Some(now.uri.clone());
         self.resume_position_ms = 0;
         if now.local
+            && now.uri.starts_with("tidal:track:")
             && let Some(id) = &now.id
-            && !self.track_cache.contains_key(id)
+            && !self.details_refused.contains(id)
+            && self
+                .track_cache
+                .get(id)
+                .is_none_or(|t| t.audio_quality.is_none() && t.track_number.is_none())
             && self.track_requests.insert(id.clone())
         {
             self.backend.api(ApiRequest::Track { id: id.clone() });

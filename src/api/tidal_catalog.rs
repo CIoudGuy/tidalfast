@@ -389,6 +389,8 @@ pub fn local_track(track: Track) -> LocalTrack {
         art_url,
         art_small_url,
         duration_ms: track.duration_ms,
+        track_number: track.track_number,
+        disc_number: track.disc_number,
     }
 }
 
@@ -404,6 +406,8 @@ pub fn local_video(video: super::models::Video) -> LocalTrack {
         duration_ms: video.duration.saturating_mul(1000),
         album_uri: None,
         isrc: None,
+        track_number: None,
+        disc_number: None,
     }
 }
 

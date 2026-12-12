@@ -1748,6 +1748,8 @@ fn play_here(app: &mut App) {
         duration_ms: now.as_ref().map(|now| now.duration_ms).unwrap_or_default(),
         album_uri: None,
         isrc: None,
+        track_number: None,
+        disc_number: None,
     });
     app.local.volume = app.settings.volume;
     // Where the displayed song was, so the player bar shows the same time.

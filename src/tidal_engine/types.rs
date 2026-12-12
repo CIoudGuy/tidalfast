@@ -206,6 +206,10 @@ pub struct LocalTrack {
     /// The recording's ISRC in upper case, when TIDAL gave one; for telling
     /// one recording from another under different track ids.
     pub isrc: Option<String>,
+    /// Track position within its disc (`trackNumber`), when known.
+    pub track_number: Option<u32>,
+    /// Disc number within its album (`volumeNumber`), when known.
+    pub disc_number: Option<u32>,
 }
 
 impl LocalTrack {

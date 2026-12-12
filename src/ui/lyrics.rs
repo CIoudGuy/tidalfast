@@ -948,6 +948,8 @@ mod tests {
             duration_ms: 180_000,
             album_uri: None,
             isrc: None,
+            track_number: None,
+            disc_number: None,
         });
         app.local.playback = crate::tidal_engine::Playback::Playing;
         let ctx = egui::Context::default();

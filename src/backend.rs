@@ -3592,6 +3592,8 @@ pub fn track_from_local(track: &LocalTrack) -> Track {
         name: track.title.clone(),
         uri: track.uri.clone(),
         duration_ms: track.duration_ms,
+        track_number: track.track_number,
+        disc_number: track.disc_number,
         artists: track.artists.clone(),
         album: Some(album),
         external_ids: crate::api::models::ExternalIds {
@@ -5597,5 +5599,28 @@ mod backend_regression_tests {
         }
         assert!(saw_cancelled, "Shutdown must cancel active offline jobs");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_track_round_trip_preserves_track_and_disc_numbers() {
+        let track = Track {
+            id: Some("501".into()),
+            name: "Fifth Song".into(),
+            uri: "tidal:track:501".into(),
+            duration_ms: 215_000,
+            track_number: Some(5),
+            disc_number: Some(2),
+            external_ids: crate::api::models::ExternalIds {
+                isrc: Some("usabc2600005".into()),
+            },
+            ..Track::default()
+        };
+        let local = crate::api::tidal_catalog::local_track(track);
+        assert_eq!(local.track_number, Some(5));
+        assert_eq!(local.disc_number, Some(2));
+        let back = track_from_local(&local);
+        assert_eq!(back.track_number, Some(5));
+        assert_eq!(back.disc_number, Some(2));
+        assert_eq!(back.external_ids.isrc.as_deref(), Some("USABC2600005"));
     }
 }

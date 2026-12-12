@@ -41,6 +41,7 @@ pub enum Start {
 
 /// What comes after the playing song.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Advance {
     Track(LocalTrack),
     /// The context ran out: ask autoplay for more, if it is on.

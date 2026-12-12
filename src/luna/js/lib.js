@@ -579,6 +579,18 @@
 		}
 		return best;
 	};
+	// Whether a MusicBrainz release track matches this TIDAL track (by duration
+	// within SAME_LENGTH_MS or, without duration on either side, by normalized
+	// base title), so an album edition/disc mismatch never substitutes another song.
+	const matchesBrainzTrack = (tidalItem, candidate) => {
+		if (!candidate) return false;
+		const length = candidate.length ?? candidate.recording?.length;
+		const gap = lengthGap(tidalItem, length);
+		if (gap !== undefined) return gap <= SAME_LENGTH_MS;
+		const title = baseTitle(tidalItem?.title);
+		const candTitle = baseTitle(candidate.title ?? candidate.recording?.title);
+		return title !== "" && candTitle === title;
+	};
 	class Album extends ContentBase {
 		static trace = libTrace.withSource(".Album").trace;
 		constructor(id, tidalAlbum) {
@@ -971,7 +983,7 @@
 				const fromRecording = async (recording) => {
 					const releases = (await brainz(`recording/${recording.id}?inc=releases+media+artist-credits+isrcs`))?.releases;
 					const release = releases?.filter((r) => r["text-representation"]?.language === "eng")[0] ?? releases?.[0];
-					const releaseTrack = release?.media?.[0]?.tracks?.[0];
+					const releaseTrack = release?.media?.find((m) => Array.isArray(m?.tracks) && m.tracks.length > 0)?.tracks?.[0];
 					if (releaseTrack === undefined) return undefined;
 					releaseTrack.recording ??= recording;
 					return releaseTrack;
@@ -983,11 +995,24 @@
 					const recording = matchingRecording(this.tidalItem, recordings);
 					if (recording !== undefined) return fromRecording(recording);
 				}
+				const rawTrackNumber = Number(this.tidalItem.trackNumber);
+				if (!Number.isInteger(rawTrackNumber) || rawTrackNumber < 1) return;
 				const albumRelease = await (await this.album())?.brainzRelease();
 				if (albumRelease === undefined) return;
-				const volumeNumber = (this.tidalItem.volumeNumber ?? 1) - 1;
-				const trackNumber = (this.tidalItem.trackNumber ?? 1) - 1;
-				const brainzItem = albumRelease.media?.[volumeNumber]?.tracks?.[trackNumber];
+				const media = albumRelease.media;
+				if (!Array.isArray(media) || media.length === 0) return;
+				let volumeNumber;
+				if (this.tidalItem.volumeNumber === undefined || this.tidalItem.volumeNumber === null) {
+					if (media.length !== 1) return;
+					volumeNumber = 0;
+				} else {
+					const rawVolumeNumber = Number(this.tidalItem.volumeNumber);
+					if (!Number.isInteger(rawVolumeNumber) || rawVolumeNumber < 1) return;
+					volumeNumber = rawVolumeNumber - 1;
+				}
+				const trackNumber = rawTrackNumber - 1;
+				const brainzItem = media[volumeNumber]?.tracks?.[trackNumber];
+				if (!matchesBrainzTrack(this.tidalItem, brainzItem)) return;
 				if (albumRelease["text-representation"]?.language !== "eng" && brainzItem?.recording !== undefined) return (await fromRecording(brainzItem.recording)) ?? brainzItem;
 				return brainzItem;
 			});
@@ -1090,6 +1115,35 @@
 				L.content.mediaItems[itemId] = { item, type: contentType };
 				return new MediaItem(itemId, { item }, contentType);
 			});
+			// A cached MediaItem originally built from a partial queue row can
+			// gain fuller metadata once the full track arrives in the store.
+			if (mediaItem) {
+				const fresh = reduxStore.getState().content?.mediaItems?.[itemId]?.item;
+				if (fresh && fresh !== mediaItem.tidalItem) {
+					const cur = mediaItem.tidalItem;
+					let identityUpdated = false;
+					for (const key of ["title", "version", "isrc", "trackNumber", "volumeNumber", "duration", "audioQuality", "releaseDate", "streamStartDate", "album", "artist", "artists", "audioModes"]) {
+						const incoming = fresh[key];
+						if (incoming === undefined || incoming === null) continue;
+						const missing = cur[key] === undefined || cur[key] === null || (Array.isArray(cur[key]) && cur[key].length === 0);
+						if (missing) {
+							cur[key] = incoming;
+							if (key === "title" || key === "version" || key === "isrc" || key === "trackNumber" || key === "volumeNumber") identityUpdated = true;
+						}
+					}
+					if ((!cur.mediaMetadata?.tags || cur.mediaMetadata.tags.length === 0) && fresh.mediaMetadata?.tags?.length > 0) {
+						cur.mediaMetadata = fresh.mediaMetadata;
+					}
+					if (identityUpdated) {
+						mediaItem.brainzItem.clear();
+						mediaItem.brainzId.clear();
+						mediaItem.title.clear();
+						mediaItem.isrc.clear();
+						mediaItem.releaseDate.clear();
+						mediaItem.releaseDateStr.clear();
+					}
+				}
+			}
 			// A spatial-only track's real quality comes from its playback info.
 			if (mediaItem && contentType === "track") await mediaItem.fetchBestQuality();
 			return mediaItem;
@@ -1133,10 +1187,12 @@
 				if (m) emit(m, m.trace.err.withContext("preloadItem.runListeners"));
 			}),
 		);
-		static onMediaTransition = registerEmitter((emit) =>
-			interceptDeliverable("playbackControls/MEDIA_PRODUCT_TRANSITION", unloads, async ({ playbackContext }, _type, onlyPlugin) => {
+		static onMediaTransition = registerEmitter((emit) => {
+			let transitionSeq = 0;
+			return interceptDeliverable("playbackControls/MEDIA_PRODUCT_TRANSITION", unloads, async ({ playbackContext }, _type, onlyPlugin) => {
+				const seq = onlyPlugin === undefined ? ++transitionSeq : transitionSeq;
 				const m = await MediaItem.fromPlaybackContext(playbackContext);
-				if (m === undefined) return;
+				if (m === undefined || seq !== transitionSeq) return;
 				if (onlyPlugin === undefined) {
 					// Whether the output plays spatial audio, learned from a
 					// spatial track that played (Tidalfast's engine is stereo).
@@ -1144,14 +1200,16 @@
 					lastTransitionId = m.id;
 				}
 				await emit(m, m.trace.err.withContext("mediaProductTransition.runListeners"), onlyPlugin);
-			}),
-		);
-		static onPreMediaTransition = registerEmitter((emit) =>
-			intercept("playbackControls/PREFILL_MEDIA_PRODUCT_TRANSITION", unloads, async ({ mediaProduct }) => {
+			});
+		});
+		static onPreMediaTransition = registerEmitter((emit) => {
+			let preTransitionSeq = 0;
+			return intercept("playbackControls/PREFILL_MEDIA_PRODUCT_TRANSITION", unloads, async ({ mediaProduct }) => {
+				const seq = ++preTransitionSeq;
 				const m = await MediaItem.fromId(mediaProduct?.productId, mediaProduct?.productType);
-				if (m) await emit(m, m.trace.err.withContext("prefillMPT.runListeners"));
-			}),
-		);
+				if (m && seq === preTransitionSeq) await emit(m, m.trace.err.withContext("prefillMPT.runListeners"));
+			});
+		});
 		play() {
 			return PlayState.play(this.id);
 		}

@@ -2708,6 +2708,7 @@
 			case "deliver_to_plugin": {
 				const target = arg?.plugin;
 				if (!target || modules[target] === undefined) return;
+				invalidate();
 				for (const act of arg?.actions ?? []) {
 					if (act && typeof act.type === "string") {
 						runInterceptors(act.type, act.payload, undefined, target);

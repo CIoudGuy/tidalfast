@@ -2604,6 +2604,8 @@ mod beside_page_tests {
             duration_ms: current.duration_ms,
             album_uri: None,
             isrc: None,
+            track_number: None,
+            disc_number: None,
         });
         app.local.playback = crate::tidal_engine::Playback::Playing;
         app.queue = crate::model::Loadable::Loaded(crate::api::models::Queue {
