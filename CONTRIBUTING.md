@@ -41,33 +41,6 @@ A bug can be closed once its fix is on `main` and the relevant checks pass,
 with the commit and release status stated. Reporter confirmation is welcome
 but is not required for closure. Reopen the issue if it persists after updating.
 
-## Automated triage
-
-[Copilot Triage](https://github.com/crmne/copilot-triage) assesses new and
-reopened issues and new discussions. It uses the report and latest five
-comments plus previous bot replies, adds up to two labels, and may condense a
-long new issue into one concise recap. Follow-up replies must add help: a
-necessary question, supported answer, applicable policy, released fix, or useful
-issue link. Clear duplicates can be closed after comparison; related reports
-stay open. Maintainers handle uncertain decisions and removing obsolete labels.
-
-Human follow-ups can trigger reassessment. The agent decides whether a reply
-would help; repeated updates and thanks usually need none. Use `/triage` to
-request reassessment, `/triage mute` to stop automatic replies, or maintainer-only
-`/triage unmute` to resume them. You can also run **Issue assessment** from Actions
-with the report kind and number. Preview is enabled by default; turn it off to
-apply the result. The agent uses scoped read-only tools to investigate; only
-conversation state and the CLI installation are cached. A party-popper reaction
-marks a completed assessment,
-including one that needed no reply; it does not promise acceptance or a fix.
-Bot comments are skipped; configured error-monitoring bots can open reports.
-Model failures stay in the job summary.
-
-The `COPILOT_ISSUE_ASSESSMENT_ENABLED` repository variable controls the workflow.
-Edit `.github/triage.yml` for labels, replies, source files, and response policy.
-The shared action follows tested `v0` releases in `.github/workflows/issue-assessment.yml`; its
-implementation and regression tests live in the Copilot Triage repository.
-
 ## Design principles
 
 1. **Native and fast.** Startup time, idle work, memory use, and binary size

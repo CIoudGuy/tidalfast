@@ -139,20 +139,12 @@ user just did. Nothing the user did may ever flicker away and come back.
   file, or publish it outside the repository, and link it. Never commit
   captures, comparison pages or recordings:
   `.github/scripts/check-review-evidence.py` fails CI on them.
-- Record approval and requested adjustments by PR number in the triage ledger.
-  Keep visual approval separate from outstanding implementation or test gates.
+- Keep visual approval separate from outstanding implementation or test gates.
   Do not ask again for unchanged approved scope after a rebase. A concrete
   requested adjustment is authorization to make that adjustment and update its
   evidence; ask again only for scope beyond the approval or request.
 
-<!-- github-automation: pull-requests -->
 ## Pull requests
-
-This section is maintained account-wide by
-[crmne/github-automation](https://github.com/crmne/github-automation) and is
-replaced when that policy changes. Do not edit it here. If it does not fit this
-repository, say so in a review or issue, and put repository-specific rules in a
-separate section, which takes precedence.
 
 Review evidence stays out of the repository. Before-and-after screenshots,
 captures, comparison pages, recordings, and anything else made to show
@@ -171,7 +163,6 @@ dependency needs a fix, send it upstream and ask the maintainer to carry it in
 a fork they control until a release includes it.
 
 Reviewers treat either problem in a pull request as a blocker.
-<!-- /github-automation: pull-requests -->
 
 ## Branches
 
