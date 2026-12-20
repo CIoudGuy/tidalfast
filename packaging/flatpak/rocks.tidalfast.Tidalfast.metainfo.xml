@@ -11,8 +11,8 @@
   <description>
     <p>
       A TIDAL client written in Rust with no browser engine. It starts
-      in well under a second, plays music on this computer, and has native
-      ports of popular TidaLuna plugins.
+      in well under a second, plays music on this computer, and runs
+      TidaLuna plugins and themes.
     </p>
     <p>
       Browse your library, search TIDAL, edit playlists, manage the queue,
@@ -47,6 +47,9 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.5.0" date="2026-12-20">
+      <url>https://github.com/CIoudGuy/tidalfast/releases/tag/v1.5.0</url>
+    </release>
     <release version="1.4.1-alpha.6" date="2026-12-13" type="development"/>
     <release version="1.4.1-alpha.5" date="2026-12-12" type="development"/>
     <release version="1.4.1-alpha.4" date="2026-12-10" type="development"/>
