@@ -10,7 +10,7 @@
 
   <meta name="theme-color" content="#0f0f0f">
   <link rel="preload" href="{{ '/assets/fonts/inter-latin.woff2' | relative_url }}" as="font" type="font/woff2" crossorigin>
-  <script src="{{ '/assets/js/devex-theme.js' | relative_url }}"></script>
+  <script src="{{ '/assets/js/devex-theme.js' | relative_url }}?v={{ site.time | date: '%s' }}"></script>
 
   <link rel="stylesheet" href="{{ '/assets/css/vitepress-core.css' | relative_url }}">
   <link rel="stylesheet" href="{{ '/assets/css/vitepress-components.css' | relative_url }}">

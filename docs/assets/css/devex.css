@@ -1279,13 +1279,11 @@ html:not(.dark) .VPSwitch.VPSwitchAppearance .moon {
 }
 
 .VPSearchBar {
-  background-color: var(--input-on-card) !important;
-  border: 1px solid var(--border) !important;
-  border-radius: 10px !important;
-}
-
-.VPSearchBar:focus-within {
-  border-color: var(--accent) !important;
+  background-color: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--border) !important;
+  border-radius: 0 !important;
+  padding: 14px 18px !important;
 }
 
 .VPSearchBar input:focus,
@@ -1294,16 +1292,19 @@ html:not(.dark) .VPSwitch.VPSwitchAppearance .moon {
   box-shadow: none !important;
 }
 
-.VPSearchResults a,
-.VPSearchResults .result {
-  border-radius: 10px !important;
-  border: 1px solid transparent !important;
+.VPSearchResults {
+  padding: 6px !important;
 }
 
-.VPSearchResults .result.selected,
-.VPSearchResults .result:hover {
+.VPSearchResult {
+  border-top: 0 !important;
+  border-radius: 10px !important;
+  padding: 10px 12px !important;
+}
+
+.VPSearchResult:hover,
+.VPSearchResult.active {
   background-color: var(--chip-bg) !important;
-  border-color: var(--border) !important;
 }
 
 .VPLocalNav {
