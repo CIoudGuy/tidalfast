@@ -168,31 +168,32 @@ fn negative_header_shift_stays_unclipped_above_central_panel() {
     let mut top_color = Color32::BLACK;
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
     for _ in 0..4 {
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ui| {
-                // Reserve a 28px top strip so CentralPanel starts at y=28, matching Windows.
-                egui::Panel::top("sim-titlebar")
-                    .exact_size(28.0)
-                    .resizable(false)
-                    .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(Color32::from_gray(12)))
-                    .show(ui, |_| {});
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(Color32::BLACK))
-                    .show(ui, |ui| {
-                        app.refresh_frame_now();
-                        pd::test_viewport([1280.0, 900.0]);
-                        pd::test_page_frame_for(&app.page().clone());
-                        crate::ui::topbar::show(&mut app, ui);
-                        pd::end_frame(ui.ctx());
-                        app.clear_frame_now();
-                    });
-            },
-        );
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        // Keep `titlebar_inset` at 0 on macOS so the simulated 28px titlebar
+        // panel alone supplies the top offset, matching Windows and Linux.
+        raw.viewports.entry(raw.viewport_id).or_default().fullscreen = Some(true);
+        let mut out = ctx.run_ui(raw, |ui| {
+            // Reserve a 28px top strip so CentralPanel starts at y=28, matching Windows.
+            egui::Panel::top("sim-titlebar")
+                .exact_size(28.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(Color32::from_gray(12)))
+                .show(ui, |_| {});
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(Color32::BLACK))
+                .show(ui, |ui| {
+                    app.refresh_frame_now();
+                    pd::test_viewport([1280.0, 900.0]);
+                    pd::test_page_frame_for(&app.page().clone());
+                    crate::ui::topbar::show(&mut app, ui);
+                    pd::end_frame(ui.ctx());
+                    app.clear_frame_now();
+                });
+        });
         pill_shape = out.shapes.iter().find_map(|cs| match &cs.shape {
             egui::Shape::Rect(r) if r.fill == Color32::from_rgb(250, 20, 120) => {
                 Some((cs.clip_rect, r.rect))

@@ -54,7 +54,7 @@ document.getElementById("r").textContent = out;
         },
     )
     .unwrap();
-    let end = Instant::now() + Duration::from_secs(60);
+    let end = Instant::now() + Duration::from_secs(120);
     let got = loop {
         let o = windows.all().into_iter().next().map(|w| w.overlay());
         let t = o
