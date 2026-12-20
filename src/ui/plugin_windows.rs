@@ -172,11 +172,13 @@ struct SyncResult {
     cmds: Vec<ViewportCommand>,
     /// True when the caller should re-assert z-order directly via native HWND
     /// ops (`SetWindowPos`) instead of toggling `ViewportCommand::WindowLevel`.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     retop: bool,
 }
 
 /// Whether `always_on_top_level` requests an elevated z-order band (above
 /// normal topmost windows such as the taskbar).
+#[cfg(any(target_os = "windows", test))]
 fn is_elevated_topmost_level(level: Option<&str>) -> bool {
     matches!(
         level,
@@ -185,6 +187,7 @@ fn is_elevated_topmost_level(level: Option<&str>) -> bool {
 }
 
 /// Whether an open plugin window needs the foreground taskbar z-order hook.
+#[cfg(any(target_os = "windows", test))]
 fn should_watch_taskbar(spec: &WindowSpec, intersects_tray: bool) -> bool {
     spec.visible
         && spec.always_on_top
