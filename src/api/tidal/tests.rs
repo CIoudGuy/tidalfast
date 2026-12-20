@@ -1478,3 +1478,74 @@ async fn the_feed_counters_requests_never_show_as_activity() {
     release_tx.send(()).unwrap();
     seen.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn playback_info_does_not_wait_behind_full_background_limiter() {
+    use base64::Engine;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (bg_arrived_tx, mut bg_arrived) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (bg_release_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+    let bg_release_tx_srv = bg_release_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let bg_arrived_tx = bg_arrived_tx.clone();
+            let mut bg_release = bg_release_tx_srv.subscribe();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.contains("playbackinfopostpaywall") {
+                    let manifest = base64::engine::general_purpose::STANDARD.encode(
+                        r#"{"mimeType":"audio/flac","codecs":"flac","encryptionType":"NONE","urls":["https://cdn.example/1.flac"]}"#,
+                    );
+                    let body = format!(
+                        r#"{{"assetPresentation":"FULL","audioQuality":"HIGH","manifestMimeType":"application/vnd.tidal.bts","manifest":"{manifest}"}}"#
+                    );
+                    let _ = socket
+                        .write_all(reply("200 OK", "", &body).as_bytes())
+                        .await;
+                } else {
+                    let _ = bg_arrived_tx.send(());
+                    let _ = bg_release.recv().await;
+                    let _ = socket
+                        .write_all(reply("200 OK", "", r#"{"id":1,"title":"BG"}"#).as_bytes())
+                        .await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let client = Arc::new(client(&base, refresher()));
+    let mut bg_tasks = Vec::new();
+    for i in 0..MAX_IN_FLIGHT {
+        let c = Arc::clone(&client);
+        bg_tasks.push(tokio::spawn(async move { c.track(&i.to_string()).await }));
+    }
+    for _ in 0..MAX_IN_FLIGHT {
+        tokio::time::timeout(Duration::from_secs(2), bg_arrived.recv())
+            .await
+            .expect("background requests should saturate limiter")
+            .unwrap();
+    }
+
+    let res = tokio::time::timeout(
+        Duration::from_millis(500),
+        client.playback_info("42", Quality::High),
+    )
+    .await;
+    let _ = bg_release_tx.send(());
+    for task in bg_tasks {
+        let _ = task.await;
+    }
+    let stream = res
+        .expect("playback_info must bypass full background limiter")
+        .unwrap();
+    assert_eq!(stream.urls, vec!["https://cdn.example/1.flac"]);
+}

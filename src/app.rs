@@ -2116,7 +2116,21 @@ impl App {
     /// to it first. Only a song the row lets play: one the content settings
     /// refuse, or TIDAL marks unavailable, starts as before.
     fn offset_track(&self, load: &LoadSpec) -> Option<crate::tidal_engine::LocalTrack> {
-        let uri = load.offset_uri.as_deref()?;
+        let uri = load
+            .offset_uri
+            .as_deref()
+            .or_else(|| {
+                load.context_uri
+                    .as_deref()
+                    .filter(|uri| uri.starts_with("tidal:track:"))
+            })
+            .or_else(|| {
+                load.context_uri.is_none().then(|| {
+                    load.uris
+                        .get(load.offset_index.unwrap_or(0) as usize)
+                        .map(String::as_str)
+                })?
+            })?;
         let id = uri.strip_prefix("tidal:track:")?;
         // The song's details from the page the row is on (an album, a
         // playlist, a mix, an artist's top tracks), or from anywhere else
@@ -9760,6 +9774,48 @@ impl App {
         }
     }
 
+    /// First playable track of an already-loaded album, artist, or collection
+    /// page (starting from offset 0), so clicking Play starts track 1 at once
+    /// without waiting for the engine to re-fetch page 0 first.
+    fn context_first_track(&self, context_uri: &str) -> Option<String> {
+        let content = self.content_filter();
+        if let Some(id) = context_uri.strip_prefix("tidal:album:") {
+            let page = self.album_pages.get(id)?;
+            (page.tracks.base_offset == 0).then(|| {
+                page.tracks
+                    .items
+                    .iter()
+                    .find(|t| {
+                        !t.uri.is_empty() && t.is_playable != Some(false) && content.allows(t)
+                    })
+                    .map(|t| t.uri.clone())
+            })?
+        } else if let Some(id) = context_uri.strip_prefix("tidal:artist:") {
+            self.artist_pages
+                .get(id)?
+                .top_tracks
+                .get()?
+                .iter()
+                .find(|t| !t.uri.is_empty() && t.is_playable != Some(false) && content.allows(t))
+                .map(|t| t.uri.clone())
+        } else if context_uri.ends_with(":collection") {
+            (self.library.liked.base_offset == 0).then(|| {
+                self.library
+                    .liked
+                    .items
+                    .iter()
+                    .find(|item| {
+                        !item.track.uri.is_empty()
+                            && item.track.is_playable != Some(false)
+                            && content.allows(&item.track)
+                    })
+                    .map(|item| item.track.uri.clone())
+            })?
+        } else {
+            None
+        }
+    }
+
     /// With `shuffle_first`, shuffle is turned on before playback starts,
     /// in one ordered exchange: two independent requests race, and shuffle
     /// sometimes lost.
@@ -9827,6 +9883,8 @@ impl App {
                 (request.offset_uri, request.offset_position) = self.shuffle_start(context);
             } else if let Some(id) = context.strip_prefix("tidal:playlist:") {
                 (request.offset_uri, request.offset_position) = self.playlist_start(id);
+            } else if let Some(uri) = self.context_first_track(context) {
+                request.offset_uri = Some(uri);
             }
         }
         let mut keys: Vec<String> = Vec::new();
@@ -19264,6 +19322,37 @@ mod tests {
         assert!(
             app.offset_track(&load("tidal:track:e")).is_none(),
             "a song the settings refuse waits for its context, as before"
+        );
+        // Single-track and plain track-list loads also supply offset_track when known.
+        app.settings.allow_explicit = true;
+        let single = local_load(&PlayRequest::tracks(vec!["tidal:track:553".into()]), false);
+        assert_eq!(
+            app.offset_track(&single).map(|t| t.uri),
+            Some("tidal:track:553".into())
+        );
+        let list = local_load(
+            &PlayRequest::tracks(vec!["tidal:track:e".into(), "tidal:track:553".into()])
+                .starting_at_index(1),
+            false,
+        );
+        assert_eq!(
+            app.offset_track(&list).map(|t| t.uri),
+            Some("tidal:track:553".into())
+        );
+        // Loaded album page from offset 0 exposes its first playable track immediately.
+        app.album_pages.insert(
+            "alb1".into(),
+            AlbumPage {
+                tracks: PagedList {
+                    items: vec![song("553", false), song("e", true)],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            app.context_first_track("tidal:album:alb1"),
+            Some("tidal:track:553".into())
         );
         app.backend.shutdown();
     }

@@ -294,6 +294,14 @@ impl TrackStream {
         &self.meter
     }
 
+    /// Whether the track's full stream is already on disk (either played from
+    /// the local cache/offline store or finished downloading).
+    pub fn download_finished(&self) -> bool {
+        self.format.as_ref().is_some_and(|format| {
+            matches!(format.origin, AudioOrigin::Cache | AudioOrigin::Offline)
+        }) || self.meter.finished()
+    }
+
     /// The quality its TIDAL stream was asked at, `None` for other sources.
     pub fn asked(&self) -> Option<Quality> {
         self.asked

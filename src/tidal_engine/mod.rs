@@ -65,6 +65,12 @@ use queue::{Advance, Queue, Start};
 /// How long before a track's end the next one starts loading, at least:
 /// a crossfade starts it earlier still.
 const PRELOAD: Duration = Duration::from_secs(15);
+/// Minimum playback position before an already-downloaded cached track eagerly
+/// preloads the next track for instant manual skips (avoids wasting requests
+/// during rapid skip bursts).
+const EARLY_PRELOAD_AFTER_MS: u32 = 3_000;
+/// Track list chunk size when resolving remaining list items in the background.
+const LIST_RESOLVE_CHUNK: usize = 30;
 /// How long a read on a stream's connection may wait for bytes before the
 /// connection counts as stalled and the download reconnects.
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1056,6 +1062,21 @@ impl Core {
             state.repeat = repeat;
             true
         });
+        // A single-track play whose metadata is already known starts immediately
+        // without a redundant track-lookup round-trip to TIDAL.
+        if !spec.autoplay
+            && spec.fallback.is_empty()
+            && let Some(context) = spec.context_uri.as_deref()
+            && crate::util::uri_kind(context) == Some("track")
+            && let Some(track) = spec
+                .offset_track
+                .as_deref()
+                .filter(|track| track.uri == context)
+                .cloned()
+        {
+            self.context_loaded(spec, Ok(vec![track]), Some(0));
+            return;
+        }
         let catalog = Arc::clone(&self.catalog);
         let offline = self.offline.clone();
         let sender = self.sender.clone();
@@ -1070,6 +1091,19 @@ impl Core {
                     &live,
                     id,
                     spec,
+                    &sender,
+                );
+                return;
+            }
+            if let Some((target_idx, track)) = early_list_track(&spec) {
+                load_list_early(
+                    catalog.as_ref(),
+                    offline.as_deref(),
+                    &live,
+                    id,
+                    spec,
+                    target_idx,
+                    track,
                     &sender,
                 );
                 return;
@@ -2332,7 +2366,17 @@ impl Core {
         let ahead = PRELOAD.max(Duration::from_millis(
             u64::from(self.crossfade_ms()) + 10_000,
         ));
-        if u128::from(remaining) > ahead.as_millis() {
+        let near_end = u128::from(remaining) <= ahead.as_millis();
+        // Once the current song has played past the rapid-skip window and its
+        // full stream is already on disk, eagerly preload the next song into
+        // the disk cache so manual Next skips start immediately without
+        // competing for bandwidth or bloating RAM.
+        let early_track = !near_end
+            && self.cache.is_some()
+            && self.announced
+            && stream.position_ms() >= EARLY_PRELOAD_AFTER_MS
+            && stream.download_finished();
+        if !near_end && !early_track {
             return;
         }
         let peek = lock(&self.queue).peek();
@@ -2347,8 +2391,8 @@ impl Core {
                     true
                 });
             }
-            // Nothing after it yet while its context is read.
-            Advance::NeedAutoplay if self.placing.is_some() => {}
+            // Nothing after it yet while its context is read, or while preloading early.
+            Advance::NeedAutoplay if early_track || self.placing.is_some() => {}
             Advance::NeedAutoplay => {
                 if self.config.autoplay && self.autoplay_id.is_none() && !self.autoplay_asked {
                     self.autoplay_asked = true;
@@ -2657,6 +2701,122 @@ fn early_track(spec: &LoadSpec) -> Option<LocalTrack> {
         .as_deref()
         .filter(|track| track.uri == uri && crate::util::uri_kind(uri) == Some("track"))
         .cloned()
+}
+
+/// For a plain track list (`context_uri.is_none()`, `uris.len() > 1`), returns
+/// the starting index and pre-known track when it can begin immediately while
+/// the rest of the list resolves in the background.
+fn early_list_track(spec: &LoadSpec) -> Option<(usize, LocalTrack)> {
+    if spec.autoplay
+        || spec.context_uri.is_some()
+        || spec.uris.len() <= 1
+        || !spec.fallback.is_empty()
+        || !spec.order.is_empty()
+        || !spec.played.is_empty()
+    {
+        return None;
+    }
+    let track = spec.offset_track.as_deref()?;
+    if crate::util::uri_kind(&track.uri) != Some("track") {
+        return None;
+    }
+    let target_idx = if let Some(index) = spec.offset_index {
+        let idx = index as usize;
+        (spec.uris.get(idx).map(String::as_str) == Some(track.uri.as_str())).then_some(idx)?
+    } else if let Some(uri) = spec.offset_uri.as_deref() {
+        (uri == track.uri)
+            .then(|| spec.uris.iter().position(|entry| entry == uri))
+            .flatten()?
+    } else {
+        (spec.uris.first().map(String::as_str) == Some(track.uri.as_str())).then_some(0)?
+    };
+    Some((target_idx, track.clone()))
+}
+
+/// Starts a plain track list immediately on `track` (`Msg::Early`), then
+/// resolves the list in chunks so `Next`/`Previous` work promptly and a newer
+/// load cancels remaining lookups cleanly.
+#[allow(clippy::too_many_arguments)]
+fn load_list_early(
+    catalog: &dyn Catalog,
+    offline: Option<&OfflineStore>,
+    live: &AtomicU64,
+    id: u64,
+    spec: LoadSpec,
+    target_idx: usize,
+    track: LocalTrack,
+    sender: &Sender<Msg>,
+) {
+    let target_uri = track.uri.clone();
+    if sender
+        .send(Msg::Early {
+            id,
+            spec: spec.clone(),
+            track,
+        })
+        .is_err()
+    {
+        return;
+    }
+    let mut held = Vec::new();
+    let mut placed = false;
+    let mut resolved_at = None;
+    let mut offset = 0usize;
+    while offset < spec.uris.len() {
+        if live.load(Ordering::SeqCst) != id {
+            return;
+        }
+        let end = (offset + LIST_RESOLVE_CHUNK).min(spec.uris.len());
+        let slice = &spec.uris[offset..end];
+        let chunk_tracks = catalog
+            .tracks(slice)
+            .or_else(|error| offline_tracks(offline, slice).ok_or(error))
+            .unwrap_or_default();
+        if live.load(Ordering::SeqCst) != id {
+            return;
+        }
+        if !placed {
+            let chunk_start = held.len();
+            if target_idx >= offset && target_idx < end {
+                let rel = target_idx - offset;
+                if chunk_tracks.get(rel).is_some_and(|t| t.uri == target_uri) {
+                    resolved_at = Some(chunk_start + rel);
+                }
+            }
+            held.extend(chunk_tracks);
+            if end > target_idx || end == spec.uris.len() {
+                placed = true;
+                let tracks = std::mem::take(&mut held);
+                if sender
+                    .send(Msg::Placed {
+                        id,
+                        tracks,
+                        at: resolved_at,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        } else if !chunk_tracks.is_empty()
+            && sender
+                .send(Msg::ContextMore {
+                    id,
+                    tracks: chunk_tracks,
+                })
+                .is_err()
+        {
+            return;
+        }
+        offset = end;
+    }
+    if !placed && live.load(Ordering::SeqCst) == id {
+        let _ = sender.send(Msg::Placed {
+            id,
+            tracks: held,
+            at: resolved_at,
+        });
+    }
 }
 
 /// Reads the context page by page. The load starts as soon as a page holds
@@ -3391,5 +3551,291 @@ mod video_safety_tests {
         wait_state(&states, |s| s.playback == Playback::Stopped && !s.loading);
         assert_eq!(drains.load(Ordering::SeqCst), 1, "natural end drains sink");
         engine.shutdown();
+    }
+
+    #[test]
+    fn single_track_and_list_loads_with_offset_track_start_without_waiting_for_catalog() {
+        use std::sync::Condvar;
+
+        struct BlockingTracksCatalog {
+            song_url: String,
+            release: Mutex<bool>,
+            ready: Condvar,
+        }
+
+        impl Catalog for BlockingTracksCatalog {
+            fn context_tracks(&self, _: &str) -> Result<Vec<LocalTrack>> {
+                Err(anyhow!("unexpected context_tracks"))
+            }
+            fn tracks(&self, uris: &[String]) -> Result<Vec<LocalTrack>> {
+                let mut released = lock(&self.release);
+                while !*released {
+                    released = self
+                        .ready
+                        .wait(released)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Ok(uris.iter().map(|uri| local_track(uri)).collect())
+            }
+            fn stream(&self, _: &str, quality: Quality) -> Result<StreamInfo> {
+                Ok(StreamInfo {
+                    urls: vec![self.song_url.clone()],
+                    mime: "audio/wav".into(),
+                    codec: "pcm".into(),
+                    quality,
+                    ..StreamInfo::default()
+                })
+            }
+            fn autoplay(&self, _: &str) -> Result<Vec<LocalTrack>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let song = tests::serve(wav(decode::RATE, 1.0), None);
+        let catalog = Arc::new(BlockingTracksCatalog {
+            song_url: song.url.clone(),
+            release: Mutex::new(false),
+            ready: Condvar::new(),
+        });
+        let (engine, states) = make_silent_engine(Arc::clone(&catalog) as Arc<dyn Catalog>, false);
+
+        // 1. Single track with offset_track starts immediately without calling catalog.tracks().
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                context_uri: Some("tidal:track:11".into()),
+                offset_track: Some(Box::new(local_track("tidal:track:11"))),
+                play: false,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        let single_deadline = Instant::now() + Duration::from_secs(2);
+        let single = loop {
+            let left = single_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "single track blocked waiting on catalog.tracks"
+            );
+            let state = states.recv_timeout(left).expect("single track timed out");
+            if !state.loading
+                && state.playback == Playback::Paused
+                && state
+                    .track
+                    .as_ref()
+                    .is_some_and(|t| t.uri == "tidal:track:11")
+            {
+                break state;
+            }
+        };
+        assert_eq!(single.track.unwrap().uri, "tidal:track:11");
+
+        // 2. Plain track list with offset_track starts chosen track immediately while catalog.tracks blocks.
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec![
+                    "tidal:track:21".into(),
+                    "tidal:track:22".into(),
+                    "tidal:track:23".into(),
+                ],
+                offset_index: Some(1),
+                offset_track: Some(Box::new(local_track("tidal:track:22"))),
+                play: false,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        let list_deadline = Instant::now() + Duration::from_secs(2);
+        let list = loop {
+            let left = list_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "track list blocked waiting on catalog.tracks"
+            );
+            let state = states.recv_timeout(left).expect("track list timed out");
+            if !state.loading
+                && state.playback == Playback::Paused
+                && state
+                    .track
+                    .as_ref()
+                    .is_some_and(|t| t.uri == "tidal:track:22")
+            {
+                break state;
+            }
+        };
+        assert_eq!(list.track.unwrap().uri, "tidal:track:22");
+
+        // Release background resolution and verify queue places remaining tracks around track 22.
+        *lock(&catalog.release) = true;
+        catalog.ready.notify_all();
+        let place_deadline = Instant::now() + Duration::from_secs(3);
+        while engine.queue(10).next_up.is_empty() && Instant::now() < place_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine.queue(10).next_up.first().map(|t| t.uri.as_str()),
+            Some("tidal:track:23")
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn cached_playing_track_preloads_next_early_after_download_finishes() {
+        struct LongTrackCatalog {
+            song_url: String,
+        }
+        impl Catalog for LongTrackCatalog {
+            fn context_tracks(&self, _: &str) -> Result<Vec<LocalTrack>> {
+                Ok(vec![
+                    LocalTrack {
+                        uri: "tidal:track:101".into(),
+                        title: "One".into(),
+                        duration_ms: 120_000,
+                        ..LocalTrack::default()
+                    },
+                    LocalTrack {
+                        uri: "tidal:track:102".into(),
+                        title: "Two".into(),
+                        duration_ms: 120_000,
+                        ..LocalTrack::default()
+                    },
+                ])
+            }
+            fn tracks(&self, uris: &[String]) -> Result<Vec<LocalTrack>> {
+                Ok(uris.iter().map(|u| local_track(u)).collect())
+            }
+            fn stream(&self, _: &str, quality: Quality) -> Result<StreamInfo> {
+                Ok(StreamInfo {
+                    urls: vec![self.song_url.clone()],
+                    mime: "audio/wav".into(),
+                    codec: "pcm".into(),
+                    quality,
+                    ..StreamInfo::default()
+                })
+            }
+            fn autoplay(&self, _: &str) -> Result<Vec<LocalTrack>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct CappedSink {
+            frames: Arc<AtomicU64>,
+            stop_at_frames: u64,
+            done: Arc<AtomicBool>,
+        }
+        impl AudioSink for CappedSink {
+            fn start(&mut self) -> crate::sink::OutputResult<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> crate::sink::OutputResult<()> {
+                self.done.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn write(&mut self, packet: Packet) -> crate::sink::OutputResult<()> {
+                let total = self
+                    .frames
+                    .fetch_add((packet.samples.len() / 2) as u64, Ordering::SeqCst)
+                    + (packet.samples.len() / 2) as u64;
+                if total >= self.stop_at_frames {
+                    // Hold playback around ~4 s (remaining ~21 s > 15 s PRELOAD)
+                    // until shutdown so only early preload can trigger.
+                    while !self.done.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tidalfast-early-preload-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // 25 seconds of audio; sink holds at ~4 s so remaining is ~21 s (> 15 s PRELOAD).
+        let song = tests::serve(wav(decode::RATE, 25.0), None);
+        let catalog = Arc::new(LongTrackCatalog {
+            song_url: song.url.clone(),
+        });
+        let (sender, states) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let notify: Notify = Arc::new(move |event| {
+            if let EngineEvent::State(state) = event {
+                let _ = lock(&sender).send(state);
+            }
+        });
+        let frames = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let sink_frames = Arc::clone(&frames);
+        let sink_done = Arc::clone(&done);
+        let config = EngineConfig {
+            device_name: "Tidalfast".into(),
+            quality: Quality::Lossless,
+            adaptive: false,
+            normalisation: true,
+            autoplay: false,
+            gapless: true,
+            audio_device: None,
+            initial_volume: u16::MAX / 2,
+            volume_dir: std::path::PathBuf::new(),
+            audio_cache_dir: Some(cache_dir.clone()),
+            audio_cache_limit: Some(64 * 1024 * 1024),
+            crossfade_ms: 0,
+            offline_dir: None,
+            buffer_ms: crate::sink::DEFAULT_BUFFER_MS,
+            eq: crate::eq::shared(),
+            proxy: crate::settings::ProxyConfig::Off,
+            bit_perfect: false,
+            release_device_when_paused: true,
+            video: Default::default(),
+        };
+        let engine = Engine::with_outputs(
+            config,
+            catalog,
+            notify,
+            exclusive::platform_opener(),
+            Some(Arc::new(move || {
+                Box::new(CappedSink {
+                    frames: Arc::clone(&sink_frames),
+                    stop_at_frames: u64::from(decode::RATE) * 4,
+                    done: Arc::clone(&sink_done),
+                }) as Box<dyn AudioSink>
+            })),
+        )
+        .unwrap();
+        wait_state(&states, |s| s.connected);
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                context_uri: Some("tidal:album:99".into()),
+                play: true,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_early_preload = false;
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(state) = states.recv_timeout(left) else {
+                break;
+            };
+            if state.preloading.as_deref() == Some("tidal:track:102")
+                && state
+                    .track
+                    .as_ref()
+                    .is_some_and(|t| t.uri == "tidal:track:101")
+            {
+                saw_early_preload = true;
+                break;
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        assert!(
+            saw_early_preload,
+            "next track should preload early once download completes and track passes 3 s"
+        );
     }
 }

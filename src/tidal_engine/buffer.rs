@@ -35,6 +35,9 @@ use symphonia::core::io::MediaSource;
 
 /// A read this far past the download restarts it at the read.
 const JUMP: u64 = 512 * 1024;
+/// Smaller initial read for the first DASH media segment so the fragment header
+/// (`moof`) and first audio frames reach the decoder immediately.
+const FIRST_CHUNK: usize = 16 * 1024;
 /// Bytes asked of the connection at a time.
 const CHUNK: usize = 64 * 1024;
 /// Failed attempts in a row, with nothing arriving between them, before
@@ -444,6 +447,11 @@ impl Meter {
     /// Whether a download is running now.
     pub fn running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    /// Whether the stream has finished downloading.
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
     }
 
     /// What has been measured so far, the time since the last chunk of a
@@ -1342,21 +1350,102 @@ fn fetch_span(
 }
 
 /// Fetches DASH segments back to back into one stream.
+///
+/// The first media segment (`urls[1]`) starts connecting in parallel with the
+/// small initialisation segment (`urls[0]`) to eliminate an extra CDN round-trip,
+/// and every media segment streams directly into `shared` chunk by chunk so the
+/// decoder starts on the first audio frames instead of waiting for a full
+/// multi-megabyte segment to buffer.
 fn download_segments(
     client: &reqwest::blocking::Client,
     links: &mut Links,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) -> Result<(), String> {
+    let mut prefetched = (links.urls.len() >= 2).then(|| {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<Result<reqwest::blocking::Response, FetchError>>(1);
+        let client = client.clone();
+        let url = links.urls[1].clone();
+        let worker = Arc::clone(shared);
+        let _ = super::workers::run("tidal-prefetch", move || {
+            if worker.cancelled() {
+                return;
+            }
+            if let Err(error) = crate::http::guard() {
+                let _ = tx.send(Err(FetchError::Failed(error)));
+                return;
+            }
+            let res = client
+                .get(&url)
+                .send()
+                .and_then(reqwest::blocking::Response::error_for_status)
+                .map_err(FetchError::from_reqwest);
+            let _ = tx.send(res);
+        });
+        rx
+    });
+
     for index in 0..links.urls.len() {
-        let mut segment = Vec::new();
+        if shared.cancelled() {
+            return Ok(());
+        }
+        if index == 0 {
+            let mut segment = Vec::new();
+            let mut retry = Retry::new(shared);
+            loop {
+                match fetch_segment(client, &links.urls[0], &mut segment, shared) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        retry.again(error, links, shared)?;
+                        if !segment.is_empty() {
+                            log::debug!("segment 0 resumes at byte {}", segment.len());
+                        }
+                    }
+                }
+            }
+            if shared.cancelled() {
+                return Ok(());
+            }
+            let start = shared.lock().data.len();
+            shared
+                .put(start, &segment)
+                .map_err(|error| format!("unable to keep the stream: {error}"))?;
+            let mut state = shared.lock();
+            let end = start + segment.len() as u64;
+            state.arrived.insert(start, end);
+            state.frontier = end;
+            state.ends.push(end);
+            drop(state);
+            shared.changed.notify_all();
+            continue;
+        }
+
+        let mut preopened = if index == 1 && links.refreshes == 0 {
+            prefetched.take().and_then(|rx| rx.recv().ok())
+        } else {
+            prefetched = None;
+            None
+        };
+        let seg_start = shared.lock().data.len();
+        let mut seg_written = 0u64;
+        let reserve_count = (index == 1).then_some(links.urls.len() - 1);
         let mut retry = Retry::new(shared);
         loop {
-            match fetch_segment(client, &links.urls[index], &mut segment, shared) {
+            match stream_segment(
+                client,
+                &links.urls[index],
+                preopened.take(),
+                seg_start,
+                &mut seg_written,
+                index == 1,
+                reserve_count,
+                shared,
+            ) {
                 Ok(()) => break,
                 Err(error) => {
                     retry.again(error, links, shared)?;
-                    if !segment.is_empty() {
-                        log::debug!("segment {index} resumes at byte {}", segment.len());
+                    if seg_written > 0 {
+                        log::debug!("segment {index} resumes at byte {seg_written}");
                     }
                 }
             }
@@ -1364,32 +1453,104 @@ fn download_segments(
         if shared.cancelled() {
             return Ok(());
         }
-        let start = {
-            let mut state = shared.lock();
-            if index == 1 {
-                // Media segments are much alike in size: room for the rest
-                // of them now, rather than doubling (and copying, under the
-                // lock) as they arrive and ending with up to twice the track
-                // held.
-                let rest = segment.len().saturating_mul(links.urls.len() - 1);
-                state.reserve_more(rest);
-            }
-            state.data.len()
-        };
-        shared
-            .put(start, &segment)
-            .map_err(|error| format!("unable to keep the stream: {error}"))?;
         let mut state = shared.lock();
-        let end = start + segment.len() as u64;
-        state.arrived.insert(start, end);
-        state.frontier = end;
-        state.ends.push(end);
+        state.ends.push(seg_start + seg_written);
         drop(state);
         shared.changed.notify_all();
     }
     let mut state = shared.lock();
     state.len = Some(state.data.len());
     Ok(())
+}
+
+/// Streams one media segment directly into `shared` starting at `seg_start`,
+/// resuming from `*seg_written` bytes on reconnect.
+#[allow(clippy::too_many_arguments)]
+fn stream_segment(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    preopened: Option<Result<reqwest::blocking::Response, FetchError>>,
+    seg_start: u64,
+    seg_written: &mut u64,
+    first_media: bool,
+    reserve_count: Option<usize>,
+    shared: &Shared,
+) -> Result<(), FetchError> {
+    let mut response = match preopened {
+        Some(res) if *seg_written == 0 => res?,
+        _ => {
+            if let Err(error) = crate::http::guard() {
+                return Err(FetchError::Failed(error));
+            }
+            let mut request = client.get(url);
+            if *seg_written > 0 {
+                request = request.header(reqwest::header::RANGE, format!("bytes={seg_written}-"));
+            }
+            request
+                .send()
+                .and_then(reqwest::blocking::Response::error_for_status)
+                .map_err(FetchError::from_reqwest)?
+        }
+    };
+    let ranged = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let mut skip = if *seg_written > 0 && !ranged {
+        *seg_written
+    } else {
+        0
+    };
+    let expected = response.content_length().map(|len| {
+        if skip == 0 {
+            len.saturating_add(*seg_written)
+        } else {
+            len
+        }
+    });
+    if *seg_written == 0
+        && let (Some(count), Some(seg_len)) = (reserve_count, expected)
+        && let Ok(seg_len) = usize::try_from(seg_len)
+    {
+        shared.lock().reserve_more(seg_len.saturating_mul(count));
+    }
+    let mut chunk = vec![0u8; CHUNK];
+    let mut use_small = first_media && *seg_written == 0;
+    loop {
+        if shared.cancelled() {
+            return Ok(());
+        }
+        let limit = if use_small { FIRST_CHUNK } else { CHUNK };
+        let read = response
+            .read(&mut chunk[..limit])
+            .map_err(|error| FetchError::Network(format!("segment read failed: {error}")))?;
+        if read == 0 {
+            if expected.is_some_and(|expected| *seg_written < expected) {
+                return Err(FetchError::Network("the segment ended early".into()));
+            }
+            return Ok(());
+        }
+        use_small = false;
+        shared.note_received(read);
+        let slice = if skip > 0 {
+            let drop = usize::try_from(skip).unwrap_or(usize::MAX).min(read);
+            skip -= drop as u64;
+            &chunk[drop..read]
+        } else {
+            &chunk[..read]
+        };
+        if slice.is_empty() {
+            continue;
+        }
+        let at = seg_start + *seg_written;
+        shared
+            .put(at, slice)
+            .map_err(|error| FetchError::Failed(format!("unable to keep the stream: {error}")))?;
+        *seg_written += slice.len() as u64;
+        let end = seg_start + *seg_written;
+        let mut state = shared.lock();
+        state.arrived.insert(at, end);
+        state.frontier = end;
+        drop(state);
+        shared.changed.notify_all();
+    }
 }
 
 /// Fetches one segment into `segment`, carrying on from what it already
@@ -1574,5 +1735,234 @@ mod tests {
             "temporary .part file must be renamed or removed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dash_segments_stream_bytes_before_first_media_segment_finishes() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let init_bytes: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let seg1_head: Vec<u8> = (0..32 * 1024).map(|i| ((i * 3) % 251) as u8).collect();
+        let seg1_tail: Vec<u8> = (0..64 * 1024).map(|i| ((i * 7) % 251) as u8).collect();
+        let seg1_total = seg1_head.len() + seg1_tail.len();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let init_clone = init_bytes.clone();
+        let head_clone = seg1_head.clone();
+        let tail_clone = seg1_tail.clone();
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let init = init_clone.clone();
+                let head = head_clone.clone();
+                let tail = tail_clone.clone();
+                let release_rx = Arc::clone(&release_rx);
+                handlers.push(thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line).unwrap();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    if req_line.contains("/init") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            init.len()
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                        stream.write_all(&init).unwrap();
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            head.len() + tail.len()
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                        stream.write_all(&head).unwrap();
+                        stream.flush().unwrap();
+                        let _ = release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5));
+                        let _ = stream.write_all(&tail);
+                    }
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let download = Download::start(Fetch::new(
+            client,
+            vec![format!("http://{addr}/init"), format!("http://{addr}/seg1")],
+        ));
+
+        let (mut reader, _) = download.reader(false);
+        let (read_tx, read_rx) = mpsc::channel();
+        let want_len = init_bytes.len() + seg1_head.len();
+        thread::spawn(move || {
+            let mut buf = vec![0u8; want_len];
+            let res = reader.read_exact(&mut buf).map(|()| buf);
+            let _ = read_tx.send(res);
+        });
+
+        let got = read_rx
+            .recv_timeout(Duration::from_millis(800))
+            .expect("first 32 KB of DASH segment 1 must stream before segment 1 finishes")
+            .unwrap();
+        assert_eq!(&got[..init_bytes.len()], &init_bytes[..]);
+        assert_eq!(&got[init_bytes.len()..], &seg1_head[..]);
+
+        let _ = release_tx.send(());
+        assert_eq!(download.wait(Duration::from_secs(5)), Some(Ok(())));
+        let never = AtomicBool::new(false);
+        assert_eq!(download.end_of(0, &never), Some(init_bytes.len() as u64));
+        assert_eq!(
+            download.end_of(1, &never),
+            Some((init_bytes.len() + seg1_total) as u64)
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn dash_segment_stream_resumes_cleanly_after_mid_segment_drop() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let init_bytes: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+        let seg1_bytes: Vec<u8> = (0..96 * 1024).map(|i| ((i * 5 + 1) % 251) as u8).collect();
+        let seg2_bytes: Vec<u8> = (0..64 * 1024).map(|i| ((i * 11 + 3) % 251) as u8).collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let init_c = init_bytes.clone();
+        let seg1_c = seg1_bytes.clone();
+        let seg2_c = seg2_bytes.clone();
+        let seg1_hits = Arc::new(AtomicUsize::new(0));
+        let seg2_hits = Arc::new(AtomicUsize::new(0));
+        let seg1_hits_s = Arc::clone(&seg1_hits);
+        let seg2_hits_s = Arc::clone(&seg2_hits);
+        let server = thread::spawn(move || {
+            let mut handles = Vec::new();
+            // Expect: init (1) + seg1 drop (1) + seg1 206 resume (1) + seg2 drop (1) + seg2 200 full-replay resume (1) = 5
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let init = init_c.clone();
+                let seg1 = seg1_c.clone();
+                let seg2 = seg2_c.clone();
+                let s1_hits = Arc::clone(&seg1_hits_s);
+                let s2_hits = Arc::clone(&seg2_hits_s);
+                handles.push(thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line).unwrap();
+                    let mut range_from: Option<usize> = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                            && let Some((start, _)) = rest.trim().split_once('-')
+                        {
+                            range_from = start.parse().ok();
+                        }
+                    }
+                    if req_line.contains("/init") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            init.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&init);
+                    } else if req_line.contains("/seg1") {
+                        if s1_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            // Claim full length, close after first 20 KB.
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                seg1.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&seg1[..20 * 1024]);
+                        } else {
+                            let from = range_from.unwrap_or(0);
+                            let slice = &seg1[from..];
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(slice);
+                        }
+                    } else if s2_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Claim full length, close after first 10 KB.
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            seg2.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&seg2[..10 * 1024]);
+                    } else {
+                        // Ignore Range header and replay full 200 OK body.
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            seg2.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&seg2);
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let download = Download::start(Fetch::new(
+            client,
+            vec![
+                format!("http://{addr}/init"),
+                format!("http://{addr}/seg1"),
+                format!("http://{addr}/seg2"),
+            ],
+        ));
+
+        assert_eq!(download.wait(Duration::from_secs(10)), Some(Ok(())));
+        let (mut reader, _) = download.reader(true);
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&init_bytes);
+        expected.extend_from_slice(&seg1_bytes);
+        expected.extend_from_slice(&seg2_bytes);
+        assert_eq!(got, expected);
+        let never = AtomicBool::new(false);
+        assert_eq!(download.end_of(0, &never), Some(init_bytes.len() as u64));
+        assert_eq!(
+            download.end_of(1, &never),
+            Some((init_bytes.len() + seg1_bytes.len()) as u64)
+        );
+        assert_eq!(download.end_of(2, &never), Some(expected.len() as u64));
+        let _ = server.join();
     }
 }

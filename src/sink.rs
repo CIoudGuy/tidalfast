@@ -142,7 +142,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const FOLLOW_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Length of each side of an interrupted-track fade.
-const INTERRUPT_FADE: Duration = Duration::from_millis(50);
+const INTERRUPT_FADE: Duration = Duration::from_millis(20);
 
 /// How long Play takes to come up, and Pause and Stop to go down.
 const TRANSPORT_FADE: Duration = Duration::from_millis(50);
@@ -186,7 +186,6 @@ pub struct AudioControl {
     reset_output: AtomicBool,
     reset_processing: AtomicBool,
     drain_on_stop: AtomicBool,
-    buffer_ms: u32,
     /// How long ago the sample being handed over now will be heard, in
     /// microseconds: what the output has queued plus the device's latency.
     output_delay_us: AtomicU64,
@@ -200,7 +199,7 @@ struct AudioTarget {
 }
 
 impl AudioControl {
-    pub fn new(buffer_ms: u32) -> Arc<Self> {
+    pub fn new(_buffer_ms: u32) -> Arc<Self> {
         Arc::new(Self {
             target: Mutex::new(AudioTarget::default()),
             waiting_for_track: AtomicBool::new(false),
@@ -208,7 +207,6 @@ impl AudioControl {
             reset_processing: AtomicBool::new(false),
             drain_on_stop: AtomicBool::new(false),
             output_delay_us: AtomicU64::new(0),
-            buffer_ms: buffer_ms.clamp(*BUFFER_MS_RANGE.start(), *BUFFER_MS_RANGE.end()),
         })
     }
 
@@ -274,34 +272,23 @@ impl AudioControl {
         }
     }
 
-    /// Fades and discards the current output before a user-requested track
-    /// change. Repeated skips share the same handoff.
+    /// Starts fading out the current output before a user-requested track
+    /// change without blocking the caller, so the engine begins fetching the
+    /// replacement track immediately while the old signal fades down.
+    /// Repeated skips share the same handoff.
     pub fn interrupt(&self) {
         if self.waiting_for_track.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (sink, envelope, exclusive_interrupt) = {
+        let (envelope, exclusive_interrupt) = {
             let target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
-            (
-                target.sink.upgrade(),
-                target.envelope.clone(),
-                target.exclusive_interrupt.clone(),
-            )
+            (target.envelope.clone(), target.exclusive_interrupt.clone())
         };
         if let Some(flush) = exclusive_interrupt {
             flush();
         }
-        if let (Some(sink), Some(envelope)) = (&sink, &envelope) {
+        if let Some(envelope) = envelope {
             envelope.fade_out();
-            let wait =
-                Duration::from_millis(u64::from(self.buffer_ms)).saturating_add(INTERRUPT_FADE * 2);
-            let deadline = Instant::now() + wait;
-            while !envelope.silent() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(1));
-            }
-            // Unlike `clear`, this does not wait for every queued source.
-            // The replacement gets a fresh rodio sink on its first write.
-            sink.stop();
         }
         self.clear_drain();
         self.reset_output.store(true, Ordering::SeqCst);
@@ -1149,6 +1136,24 @@ impl AudioSink for RodioSink {
         if self.control.take_reset()
             && let Some(output) = &mut self.output
         {
+            if !output.envelope.silent()
+                && !output.sink.empty()
+                && !output.failed()
+                && !output.device.is_paused()
+            {
+                let wait = Duration::from_millis(u64::from(self.buffer_ms))
+                    .saturating_add(INTERRUPT_FADE * 2);
+                let deadline = Instant::now() + wait;
+                while !output.envelope.silent()
+                    && !output.sink.empty()
+                    && !output.failed()
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            output.envelope.close();
+            output.sink.stop();
             let sink = Arc::new(rodio::Sink::connect_new(&output.mixer));
             let envelope = Envelope::rising(output.sample_rate, INTERRUPT_FADE);
             self.control.register(&sink, Arc::clone(&envelope));
@@ -2209,5 +2214,29 @@ mod tests {
         control.reset_processing();
         assert!(control.take_processing_reset());
         assert!(!control.take_processing_reset());
+    }
+
+    #[test]
+    fn interrupt_does_not_block_waiting_for_audio_fade() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let (sink, _output) = rodio::Sink::new();
+        let sink = Arc::new(sink);
+        let (interrupt, transport) = wide_open();
+        control.register(&sink, Arc::clone(&interrupt));
+        sink.append(chunk(500, &interrupt, &transport, &Queued::new()));
+
+        let started = Instant::now();
+        control.interrupt();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(30),
+            "interrupt must not block caller thread waiting for fade-out; took {elapsed:?}"
+        );
+        assert!(control.waiting_for_track());
+        assert_eq!(control.output_delay(), Duration::ZERO);
+        assert!(control.take_reset());
+        // Envelope must already be ramping down toward silence.
+        assert_eq!(interrupt.target.load(Ordering::Relaxed), 0);
     }
 }

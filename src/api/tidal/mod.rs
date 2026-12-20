@@ -277,6 +277,9 @@ struct Call {
     /// The address goes out as written: the account's country is not added
     /// (a plugin's own openapi call, which says where it wants one).
     as_written: bool,
+    /// Playback stream requests bypass the background browse concurrency cap
+    /// so starting or skipping a song never queues behind page/plugin fetches.
+    priority: bool,
 }
 
 impl Call {
@@ -290,7 +293,13 @@ impl Call {
             if_none_match: None,
             headers: Vec::new(),
             as_written: false,
+            priority: false,
         }
+    }
+
+    fn priority(mut self) -> Self {
+        self.priority = true;
+        self
     }
 
     /// Only the demo builds' API probe sends extra headers.
@@ -827,11 +836,16 @@ impl TidalClient {
         let mut attempt = 0;
         loop {
             self.wait_cooldown().await;
-            let permit = self
-                .limiter
-                .acquire()
-                .await
-                .map_err(|_| ApiError::NotSignedIn)?;
+            let permit = if call.priority {
+                None
+            } else {
+                Some(
+                    self.limiter
+                        .acquire()
+                        .await
+                        .map_err(|_| ApiError::NotSignedIn)?,
+                )
+            };
             let token = tokens.access_token(None).await.map_err(auth_error)?;
             let country = tokens.country_code();
             let mut request = http
@@ -3572,6 +3586,7 @@ impl TidalClient {
             Method::GET,
             format!("{}/trackManifests/{track_id}", self.openapi_base),
         )
+        .priority()
         .query("manifestType", "MPEG_DASH")
         .query("uriScheme", "DATA")
         .query("usage", "PLAYBACK")
@@ -3599,6 +3614,7 @@ impl TidalClient {
                     Method::GET,
                     self.v1(&format!("tracks/{track_id}/playbackinfopostpaywall")),
                 )
+                .priority()
                 .query("audioquality", quality.api_name())
                 .query("playbackmode", "STREAM")
                 .query("assetpresentation", "FULL"),
@@ -3624,6 +3640,7 @@ impl TidalClient {
                     Method::GET,
                     self.v1(&format!("videos/{video_id}/playbackinfopostpaywall")),
                 )
+                .priority()
                 .query("videoquality", "HIGH")
                 .query("playbackmode", "STREAM")
                 .query("assetpresentation", "FULL"),
