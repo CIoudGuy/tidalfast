@@ -211,9 +211,10 @@ Press and hold the player bar's volume slider to update volume without
 moving the pointer. The seek slider previews
 on press and seeks on release.
 
-The default local output smooths volume and mute changes over 30 ms. Explicit
-track changes and play/pause/stop use nominal 50 ms fades. Stopping can shorten
-the fade to the queued audio. Natural track transitions remain gapless.
+The default local output smooths volume and mute changes over 30 ms. Play,
+pause and stop use nominal 50 ms fades, and skips fade over 20 ms without
+delaying the next track's load. Stopping can shorten the fade to the queued
+audio. Natural track transitions remain gapless.
 
 Left and right arrows adjust a focused volume slider by five percentage
 points, or the seek slider by one percent of the song. Screen readers can
