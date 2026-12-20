@@ -113,7 +113,7 @@ class LauncherInstallTest(unittest.TestCase):
         destinations = sorted(e["dst"] for e in entries)
         self.assertEqual(destinations, sorted(
             ["/usr/share/applications/", "/usr/share/icons/hicolor/scalable/apps/"]
-            + [f"/usr/share/icons/hicolor/{size}/apps/tidalfast.png" for size in sizes]))
+            + [f"/usr/share/icons/hicolor/{size}/apps/" for size in sizes]))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             payload(root / "tidalfast-v9.8.7-linux-amd64")

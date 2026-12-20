@@ -40,35 +40,35 @@ nfpm:
       mode: 420
   # Raster sizes rendered from the SVG by the icon script into packaging/icons/hicolor.
   - src: "@PAYLOAD@/*-v@VERSION@-@TARGET@/packaging/icons/hicolor/16x16/apps/tidalfast.png"
-    dst: "/usr/share/icons/hicolor/16x16/apps/tidalfast.png"
+    dst: "/usr/share/icons/hicolor/16x16/apps/"
     file_info:
       mode: 420
   - src: "@PAYLOAD@/*-v@VERSION@-@TARGET@/packaging/icons/hicolor/24x24/apps/tidalfast.png"
-    dst: "/usr/share/icons/hicolor/24x24/apps/tidalfast.png"
+    dst: "/usr/share/icons/hicolor/24x24/apps/"
     file_info:
       mode: 420
   - src: "@PAYLOAD@/*-v@VERSION@-@TARGET@/packaging/icons/hicolor/32x32/apps/tidalfast.png"
-    dst: "/usr/share/icons/hicolor/32x32/apps/tidalfast.png"
+    dst: "/usr/share/icons/hicolor/32x32/apps/"
     file_info:
       mode: 420
   - src: "@PAYLOAD@/*-v@VERSION@-@TARGET@/packaging/icons/hicolor/48x48/apps/tidalfast.png"
-    dst: "/usr/share/icons/hicolor/48x48/apps/tidalfast.png"
+    dst: "/usr/share/icons/hicolor/48x48/apps/"
     file_info:
       mode: 420
   - src: "@PAYLOAD@/*-v@VERSION@-@TARGET@/packaging/icons/hicolor/64x64/apps/tidalfast.png"
-    dst: "/usr/share/icons/hicolor/64x64/apps/tidalfast.png"
+    dst: "/usr/share/icons/hicolor/64x64/apps/"
     file_info:
       mode: 420
   - src: "@PAYLOAD@/*-v@VERSION@-@TARGET@/packaging/icons/hicolor/128x128/apps/tidalfast.png"
-    dst: "/usr/share/icons/hicolor/128x128/apps/tidalfast.png"
+    dst: "/usr/share/icons/hicolor/128x128/apps/"
     file_info:
       mode: 420
   - src: "@PAYLOAD@/*-v@VERSION@-@TARGET@/packaging/icons/hicolor/256x256/apps/tidalfast.png"
-    dst: "/usr/share/icons/hicolor/256x256/apps/tidalfast.png"
+    dst: "/usr/share/icons/hicolor/256x256/apps/"
     file_info:
       mode: 420
   - src: "@PAYLOAD@/*-v@VERSION@-@TARGET@/packaging/icons/hicolor/512x512/apps/tidalfast.png"
-    dst: "/usr/share/icons/hicolor/512x512/apps/tidalfast.png"
+    dst: "/usr/share/icons/hicolor/512x512/apps/"
     file_info:
       mode: 420
   overrides:
