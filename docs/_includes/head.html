@@ -1,0 +1,76 @@
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  {% include seo.html %}
+
+  {% assign theme = site.jekyll_vitepress %}
+  {% assign branding = theme.branding %}
+  {% assign logo = branding.logo %}
+  <link rel="icon" href="{{ logo.default | default: logo.light | default: '/assets/images/theme/vitepress-logo-mini.svg' | relative_url }}">
+
+  <meta name="theme-color" content="#0f0f0f">
+  <link rel="preload" href="{{ '/assets/fonts/inter-latin.woff2' | relative_url }}" as="font" type="font/woff2" crossorigin>
+  <script src="{{ '/assets/js/devex-theme.js' | relative_url }}"></script>
+
+  <link rel="stylesheet" href="{{ '/assets/css/vitepress-core.css' | relative_url }}">
+  <link rel="stylesheet" href="{{ '/assets/css/vitepress-components.css' | relative_url }}">
+  <link rel="stylesheet" href="{{ '/assets/css/vp-icons.css' | relative_url }}">
+  <link rel="stylesheet" href="{{ '/assets/css/vitepress-overrides.css' | relative_url }}">
+
+  {% assign typography = theme.typography %}
+  {% assign body_font_family = typography.body_font_family %}
+  {% assign code_font_family = typography.code_font_family %}
+  {% assign token_vars_light = theme.tokens.light %}
+  {% assign token_vars_dark = theme.tokens.dark %}
+  {% assign has_theme_var_overrides = false %}
+  {% if body_font_family or code_font_family %}
+    {% assign has_theme_var_overrides = true %}
+  {% endif %}
+  {% if token_vars_light and token_vars_light.size > 0 %}
+    {% assign has_theme_var_overrides = true %}
+  {% endif %}
+  {% if token_vars_dark and token_vars_dark.size > 0 %}
+    {% assign has_theme_var_overrides = true %}
+  {% endif %}
+  {% if has_theme_var_overrides %}
+    <style id="vp-theme-vars">
+      :root {
+        {% if body_font_family %}--vp-font-family-base: {{ body_font_family }};{% endif %}
+        {% if code_font_family %}--vp-font-family-mono: {{ code_font_family }};{% endif %}
+        {% if token_vars_light %}
+          {% for pair in token_vars_light %}
+            {% assign css_var_name = pair[0] | strip %}
+            {% if css_var_name contains '--' %}
+              {{ css_var_name }}: {{ pair[1] }};
+            {% else %}
+              --{{ css_var_name }}: {{ pair[1] }};
+            {% endif %}
+          {% endfor %}
+        {% endif %}
+      }
+      {% if token_vars_dark and token_vars_dark.size > 0 %}
+        .dark {
+          {% for pair in token_vars_dark %}
+            {% assign css_var_name = pair[0] | strip %}
+            {% if css_var_name contains '--' %}
+              {{ css_var_name }}: {{ pair[1] }};
+            {% else %}
+              --{{ css_var_name }}: {{ pair[1] }};
+            {% endif %}
+          {% endfor %}
+        }
+      {% endif %}
+    </style>
+  {% endif %}
+
+  {% assign rouge_css = theme._generated_rouge_css %}
+  {% if rouge_css and rouge_css != '' %}
+    <style id="vp-rouge-theme">
+{{ rouge_css }}
+    </style>
+  {% endif %}
+
+  {% include jekyll_vitepress/head_end.html %}
+  <script src="{{ '/assets/vendor/turbo.js' | relative_url }}" defer></script>
+  <script src="{{ '/assets/js/vitepress-theme.js' | relative_url }}" defer></script>
+</head>

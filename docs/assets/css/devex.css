@@ -289,12 +289,15 @@ input:focus-visible,
   background-color: transparent !important;
 }
 
+.VPNavBarTitle,
+.VPNavBar .title,
 .VPNavBarTitle .title {
   font-size: 16px;
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--text);
   border-bottom: 0 !important;
+  border-bottom-color: transparent !important;
 }
 
 .VPNavBarTitle .logo {
@@ -329,11 +332,13 @@ input:focus-visible,
   font-family: var(--vp-font-family-base) !important;
 }
 
-/* Topbar Nav Links: neutral rounded pills, NEVER colored bottom underlines */
-.VPNavBarMenu {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+/* Topbar Nav Links: neutral rounded pills on desktop only (let mobile collapse to hamburger) */
+@media (min-width: 768px) {
+  .VPNavBarMenu {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
 }
 
 .VPNavBarMenuLink {
@@ -501,9 +506,19 @@ html:not(.dark) .VPSwitch.VPSwitchAppearance .moon {
   margin-left: 2px !important;
 }
 
-/* Hide redundant icon-only GitHub social link when GitHub Star button is visible */
-.VPNavBar .VPNavBarSocialLinks {
+/* Hide duplicate icon-only GitHub link inside social links, keeping the crisp GitHub Star pill */
+.VPNavBar .VPNavBarSocialLinks > .VPSocialLink {
   display: none !important;
+}
+
+.VPNavBar .VPNavBarSocialLinks {
+  margin-left: 8px !important;
+  margin-right: 0 !important;
+}
+
+.VPNavBar .VPNavBarStar {
+  margin-left: 0 !important;
+  margin-right: 0 !important;
 }
 
 /* Dropdown menus (Version selector, Copy page, Extra) */
@@ -887,6 +902,25 @@ html:not(.dark) .VPSwitch.VPSwitchAppearance .moon {
 .VPSidebar {
   background-color: var(--sidebar-bg) !important;
   border-right: 1px solid var(--border-subtle) !important;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.VPSidebar::-webkit-scrollbar {
+  width: 6px;
+}
+
+.VPSidebar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.VPSidebar::-webkit-scrollbar-thumb {
+  background-color: var(--border);
+  border-radius: 999px;
+}
+
+.VPSidebar::-webkit-scrollbar-thumb:hover {
+  background-color: var(--border-strong);
 }
 
 .VPSidebarItem.level-0 {
@@ -1252,6 +1286,12 @@ html:not(.dark) .VPSwitch.VPSwitchAppearance .moon {
 
 .VPSearchBar:focus-within {
   border-color: var(--accent) !important;
+}
+
+.VPSearchBar input:focus,
+.VPSearchBar input:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
 }
 
 .VPSearchResults a,

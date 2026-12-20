@@ -81,6 +81,9 @@
 
   // Apply synchronously in <head> before first paint so there is zero white flash.
   applyTheme(readPreferredMode(), false, false);
+  if (/Mac|iPhone|iPad|iPod/.test(navigator.platform || "")) {
+    root.classList.add("mac");
+  }
 
   // Intercept toggle clicks in capture phase so VitePress's auto-reset cycle never clears preference.
   document.addEventListener(
