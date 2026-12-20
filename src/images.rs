@@ -238,7 +238,7 @@ fn is_http(uri: &str) -> bool {
 }
 
 enum Entry {
-    Pending,
+    Pending(u64),
     Ready {
         bytes: Option<Arc<[u8]>>,
         last_used: Instant,
@@ -278,6 +278,7 @@ struct Inner {
     /// Singleflight deduplication for concurrent [`Inner::fetch`] callers on
     /// the same URL.
     in_flight: Mutex<HashMap<String, tokio::sync::watch::Receiver<InFlightResult>>>,
+    pending_seq: AtomicU64,
     http: Http,
     /// The backend's runtime: fetches run on it, and threads outside it
     /// block on it through the gate, which ends them when the app closes.
@@ -337,6 +338,7 @@ impl ArtLoader {
             entries: Mutex::new(HashMap::new()),
             textures: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
+            pending_seq: AtomicU64::new(0),
             http: http.into(),
             runtime: runtime.into(),
             cache_dir,
@@ -391,7 +393,7 @@ impl ArtLoader {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .values()
-                .any(|entry| matches!(entry, Entry::Pending))
+                .any(|entry| matches!(entry, Entry::Pending(_)))
         {
             std::thread::yield_now();
         }
@@ -464,7 +466,7 @@ impl ArtLoader {
                     } => {
                         held.push((url.clone(), *last_used, *retained + scaled));
                     }
-                    Entry::Pending => {}
+                    Entry::Pending(_) => {}
                 }
             }
             let on_screen = Instant::now().checked_sub(ON_SCREEN);
@@ -514,9 +516,10 @@ impl ArtLoader {
         if entries.contains_key(url) {
             return false;
         }
-        entries.insert(url.to_string(), Entry::Pending);
+        let token = self.inner.next_pending();
+        entries.insert(url.to_string(), Entry::Pending(token));
         drop(entries);
-        self.inner.start(ctx, url.to_string());
+        self.inner.start(ctx, url.to_string(), token);
         true
     }
 
@@ -829,7 +832,11 @@ impl Inner {
         Ok(bytes)
     }
 
-    fn start(self: &Arc<Self>, ctx: &egui::Context, url: String) {
+    fn next_pending(&self) -> u64 {
+        self.pending_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn start(self: &Arc<Self>, ctx: &egui::Context, url: String, token: u64) {
         let loader = Arc::clone(self);
         let ctx = ctx.clone();
         self.runtime.handle().spawn(async move {
@@ -842,12 +849,12 @@ impl Inner {
                 },
                 Err(error) => Entry::Failed(error, Instant::now()),
             };
-            loader
-                .entries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(url, entry);
-            ctx.request_repaint();
+            let mut entries = loader.entries.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(entries.get(&url), Some(Entry::Pending(current)) if *current == token) {
+                entries.insert(url, entry);
+                drop(entries);
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -903,17 +910,19 @@ impl BytesLoader for ArtLoader {
                 ..
             }) => {
                 *last_used = Instant::now();
-                entries.insert(uri.to_string(), Entry::Pending);
+                let token = self.inner.next_pending();
+                entries.insert(uri.to_string(), Entry::Pending(token));
                 drop(entries);
-                self.inner.start(ctx, uri.to_string());
+                self.inner.start(ctx, uri.to_string(), token);
                 Ok(BytesPoll::Pending { size: None })
             }
-            Some(Entry::Pending) => Ok(BytesPoll::Pending { size: None }),
+            Some(Entry::Pending(_)) => Ok(BytesPoll::Pending { size: None }),
             Some(Entry::Failed(error, _)) => Err(LoadError::Loading(error.clone())),
             None => {
-                entries.insert(uri.to_string(), Entry::Pending);
+                let token = self.inner.next_pending();
+                entries.insert(uri.to_string(), Entry::Pending(token));
                 drop(entries);
-                self.inner.start(ctx, uri.to_string());
+                self.inner.start(ctx, uri.to_string(), token);
                 Ok(BytesPoll::Pending { size: None })
             }
         }
@@ -3250,5 +3259,81 @@ mod tests {
         covers.record_retry("fresh-retry".into(), later);
         assert_eq!(covers.retry_at.len(), 1);
         assert!(covers.retry_at.contains_key("fresh-retry"));
+    }
+
+    #[test]
+    fn forgotten_in_flight_prefetch_does_not_resurrect_entry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "tidalfast-art-forget-race-{:016x}",
+            rand::random::<u64>()
+        ));
+        let loader = ArtLoader::new(
+            Http::new(reqwest::Client::new()),
+            RuntimeGate::new(runtime.handle().clone()),
+            dir.clone(),
+        );
+        let ctx = egui::Context::default();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, mut release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let url = runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = socket.read_u8().await else {
+                        return;
+                    };
+                    req.push(byte);
+                }
+                let _ = arrived_tx.send(());
+                let _ = (&mut release_rx).await;
+                let resp = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp).await;
+            });
+            format!("http://{addr}/cover.jpg")
+        });
+
+        assert!(loader.prefetch(&ctx, &url));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("prefetch must reach the server");
+
+        // Forget everything while the request is still in flight, then let it finish.
+        loader.forget_all();
+        let _ = release_tx.send(());
+        // Wait for the in-flight request to finish and release singleflight.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !loader
+                .inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+
+        assert!(
+            loader.prefetch(&ctx, &url),
+            "in-flight fetch from before forget_all must not resurrect an entry"
+        );
+        drop(loader);
+        runtime.shutdown_timeout(Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
