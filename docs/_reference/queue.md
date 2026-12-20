@@ -166,7 +166,7 @@ Playback started on the replacement engine takes precedence over recovery.
    playlist or album. A song or music video TIDAL cannot be reached for
    (the network is down) is not skipped and nothing leaves the queue: it
    stays the playing item, at its position, and plays once the network is
-   back (see [How It Connects](/how-it-connects/)).
+   back (see [How It Connects]({{ '/how-it-connects/' | relative_url }})).
 
 Since 0.8.0, selecting several playlist rows and choosing
 **Add to queue** preserves repeated occurrences in their selected order.

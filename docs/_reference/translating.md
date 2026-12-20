@@ -40,8 +40,7 @@ Library and collection pages, menus, the player bar, Queue and Lyrics, dialogs,
 keyboard shortcuts, sign-in, Settings and notifications, including tooltips
 and screen-reader names. The partial catalogues translate the earlier pilot:
 navigation, Library controls, the player bar, Queue and Lyrics. Everything they
-do not translate yet appears in English. The tray menu, the macOS menu bar and
-Dock menu, and the Windows taskbar buttons are still English in every language,
+do not translate yet appears in English. The tray menu and the Windows taskbar buttons are still English in every language,
 as are error details reported by TIDAL, the network or the system.
 
 A regional system language uses the closest catalogue: `es-MX` and `es-419`

@@ -151,7 +151,7 @@ TIDAL's desktop app and Safari force it off and hide the switch.
 
 **What Tidalfast does.** Its streams come from `playbackinfo`, one quality
 per answer (`trackManifests` answers the Max sign-in with Widevine DRM, see
-[TIDAL API](tidal-api.md) 3.8), so it changes quality only from one song to
+[TIDAL API](https://github.com/CIoudGuy/tidalfast/blob/main/docs/_reference/tidal-api.md) 3.8), so it changes quality only from one song to
 the next, with TIDAL's thresholds (`src/tidal_engine/adaptive.rs`):
 
 - Each song's download is measured as it arrives (`buffer::Meter`): bytes

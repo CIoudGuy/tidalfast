@@ -1,6 +1,7 @@
 ---
 title: Nix Binary Cache
 description: Status and maintainer setup for publishing Nix builds.
+nav_order: 22
 ---
 
 An official public binary cache is not active yet. Nix installations may still

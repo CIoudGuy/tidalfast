@@ -81,7 +81,7 @@ from the bundled `packaging/` directory if you want it in your launcher and
 handling `tidal:` links.
 The binary needs ALSA, PulseAudio or PipeWire, and Wayland or X11.
 
-Or build from source: see the [build instructions](/getting-started/#build-from-source).
+Or build from source: see the [build instructions]({{ '/getting-started/#build-from-source' | relative_url }}).
 
 ## Nix
 

@@ -156,12 +156,14 @@ For **Max** (24-bit), use **Log in with Max**, then choose *Settings, Playback, 
 | `B` | Add or remove the playing track from My Collection |
 | `S` or `Ctrl+S` / `R` | Toggle shuffle / cycle repeat |
 | `Q` / `L` | Show the queue / the lyrics |
-| `Esc` | Lyrics: leave full screen |
+| `Ctrl+Shift+M` | Toggle Compact mode |
+| `F11` | Toggle full screen |
+| `Esc` | Close popups, panels, full-screen lyrics, now playing, or full screen |
 | `Shift+↑` / `Shift+↓` | Track list: extend or shrink the selection |
 | `Delete` | Remove from this playlist |
 | `Ctrl+A` | Track list: select all |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy, cut or paste track links |
-| `Ctrl+F`, `Ctrl+K` or `/` | Search |
+| `Ctrl+F` or `/` | Search |
 | `Ctrl+B` | Show or hide the sidebar |
 | `Alt+←` / `Alt+→` or `Ctrl+[` / `Ctrl+]` | Back or forward |
 | `Ctrl+H` / `Ctrl+L` | Home / Tracks |

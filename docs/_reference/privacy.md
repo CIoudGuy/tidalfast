@@ -16,9 +16,9 @@ current release.
 
 - **TIDAL sign-in.** The grant TIDAL issues when you sign in (access and
   refresh tokens) is kept in the system credential store: Credential Manager
-  on Windows, Keychain on macOS, and Secret Service on Linux. Your TIDAL
-  password never passes through Tidalfast; you sign in on TIDAL's own pages.
-  A proxy password, if you set one, uses the same store.
+  on Windows and Secret Service on Linux. Your TIDAL password never passes
+  through Tidalfast; you sign in on TIDAL's own pages. A proxy password, if
+  you set one, uses the same store.
 - **Settings and history.** Settings, window positions, recent plays, the
   last session live in the config
   directory. Every song you listen to in Tidalfast is also recorded in a
@@ -30,7 +30,7 @@ current release.
   computer and never contains credentials; share it only if you choose to
   attach it to a bug report.
 
-[Settings & Files](/settings-and-files/) lists every location and what is safe
+[Settings & Files]({{ '/settings-and-files/' | relative_url }}) lists every location and what is safe
 to delete. **Sign out** in Settings removes the stored credentials and the
 cached library metadata: playlists, Home and My Collection tracks.
 
@@ -55,7 +55,7 @@ Tidalfast connects only to the services below.
 - **LRCLIB.** When the lyrics panel is open and TIDAL has no lyrics for the
   song, Tidalfast sends its artist, title, album and length to
   [lrclib.net](https://lrclib.net). Nothing identifying you is included.
-- **Cisco's OpenH264 (Linux and macOS, once).** Animated album covers and
+- **Cisco's OpenH264 (Linux, once).** Animated album covers and
   music videos are H.264 video. When no OpenH264 library is installed (a system package, or
   the Flatpak extension), Tidalfast downloads Cisco's own build once from
   `ciscobinary.openh264.org` into its cache, as Firefox does, and uses it

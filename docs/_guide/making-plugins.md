@@ -91,20 +91,40 @@ It reads the map for dev installs and for plugins served from
 positions in the built file. Function names in a stack are the names in the
 built file, which the template minifies.
 
+## Background workers and runtime limits
+
+Plugins can spawn dedicated Web Workers (`new Worker(...)`, including module
+and blob URLs) that execute on their own background threads with structured
+cloning, `MessageChannel`, `OffscreenCanvas`, `ImageBitmap`, WebAssembly, and
+WebCodecs support. This keeps heavy work such as audio analysis, media
+decoding, or canvas generation off the main plugin and UI threads.
+
+The runtime enforces a CPU-time watchdog rather than wall-clock timeouts, so a
+busy machine or a system sleep does not falsely disable a healthy plugin while
+infinite loops are still caught.
+
 ## Settings and permissions
 
 A `Settings` component that you export is drawn on the plugin's card, the same
 as for a store plugin. The card's **Permissions** list shows what the plugin
-has actually done: network, files, programs and so on. Use it to check that
+has actually done: network, files, programs, and so on. Use it to check that
 your plugin does only what you mean it to.
 
-Some calls ask the user first, and your call waits for the answer:
-`child_process` programs, `getCredentials` (the TIDAL sign-in),
-`MediaItem.download` and `fetchMediaItemStream` (saving TIDAL audio),
-`globalShortcut` across the whole computer (Windows only; elsewhere and when
-denied it fires while the window has focus) and `net.createConnection` to
-another program's pipe or socket. A denied call fails with `EACCES`; plan for
-that answer.
+Sensitive operations prompt the user immediately (with Allow once, Always
+allow, Ask again, and Deny) and wait for the answer:
+
+- **External programs** (`child_process`) and **local pipes or sockets**
+  (`net.createConnection`)
+- **TIDAL sign-in** (`getCredentials`)
+- **TIDAL official API** (`openapi.tidal.com` calls made by Tidalfast with the
+  user's session, without exposing the token)
+- **Saving TIDAL audio** (`MediaItem.download` and `fetchMediaItemStream`)
+- **Exclusive audio output** (switching bit-perfect mode)
+- **Global shortcuts** (`globalShortcut` across the whole computer on Windows;
+  elsewhere and when denied it fires while the window has focus)
+- **Local playback** (playing local audio files from disk)
+
+A denied call fails with `EACCES`; plan for that answer.
 
 ## What is supported
 

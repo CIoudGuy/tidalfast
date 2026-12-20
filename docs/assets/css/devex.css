@@ -1,0 +1,1304 @@
+@font-face {
+  font-family: "Inter";
+  src: url("../fonts/inter-latin.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* ============================================================================
+   DevEx Tonal UI System (Pure Neutral Dark & Light + Calm Royal Blue Accent)
+   ============================================================================ */
+
+:root,
+html.light,
+html[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f5f5f5;
+  --sidebar-bg: #fafafa;
+  --surface: #ffffff;
+  --surface-alt: #f7f7f7;
+  --surface-elevated: #ffffff;
+  --input-bg: #ffffff;
+  --input-on-card: #efefef;
+  --btn-soft-bg: #efefef;
+  --btn-soft-hover: #e5e5e5;
+  --chip-bg: #efefef;
+  --chip-hover: #e6e6e6;
+  --chip-active: #e2e2e2;
+  --border: #e4e4e4;
+  --border-subtle: #ebebeb;
+  --border-strong: #cccccc;
+  --text: #121212;
+  --text-secondary: #525252;
+  --text-muted: #767676;
+
+  --accent: #335fff;
+  --accent-hover: #254fe8;
+  --accent-text: #2751e6;
+  --accent-soft: #eef2ff;
+  --accent-border: #c5d3ff;
+  --on-accent: #ffffff;
+
+  --green-text: #16794b;
+  --green-bg: #e9f5ee;
+  --green-border: #cde6d7;
+  --warn-text: #8c5a14;
+  --warn-bg: #fbf4e7;
+  --warn-border: #ead7b4;
+  --red-text: #b83333;
+  --red-bg: #fcedee;
+  --red-border: #f2cfd1;
+
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.045), 0 8px 24px rgba(0, 0, 0, 0.03);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.05);
+  --backdrop: rgba(0, 0, 0, 0.42);
+
+  /* Map VitePress design tokens onto pure neutral DevEx tokens */
+  --vp-font-family-base: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --vp-font-family-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --vp-nav-height: 68px;
+  --vp-layout-max-width: 1440px;
+
+  --vp-c-bg: var(--bg);
+  --vp-c-bg-alt: var(--sidebar-bg);
+  --vp-c-bg-elv: var(--surface-elevated);
+  --vp-c-bg-soft: var(--surface);
+  --vp-c-mute: var(--chip-bg);
+  --vp-c-border: var(--border);
+  --vp-c-divider: var(--border-subtle);
+  --vp-c-gutter: var(--border-subtle);
+
+  --vp-c-text-1: var(--text);
+  --vp-c-text-2: var(--text-secondary);
+  --vp-c-text-3: var(--text-muted);
+
+  --vp-c-brand-1: var(--accent-text);
+  --vp-c-brand-2: var(--accent-hover);
+  --vp-c-brand-3: var(--accent);
+  --vp-c-brand-soft: var(--accent-soft);
+
+  --vp-c-default-1: var(--text);
+  --vp-c-default-2: var(--text-secondary);
+  --vp-c-default-3: var(--border-strong);
+  --vp-c-default-soft: var(--chip-bg);
+
+  --vp-nav-bg-color: var(--bg);
+  --vp-sidebar-bg-color: var(--sidebar-bg);
+  --vp-local-nav-bg-color: var(--bg);
+  --vp-code-bg: var(--chip-bg);
+  --vp-code-block-bg: var(--surface);
+  --vp-code-color: var(--text);
+  --vp-code-tab-bg: var(--surface-alt);
+  --vp-code-copy-code-bg: var(--chip-bg);
+  --vp-code-copy-code-hover-bg: var(--chip-hover);
+  --vp-code-copy-code-border-color: var(--border);
+  --vp-code-copy-code-hover-border-color: var(--border-strong);
+
+  --vp-button-brand-bg: var(--accent);
+  --vp-button-brand-hover-bg: var(--accent-hover);
+  --vp-button-brand-active-bg: var(--accent-hover);
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-text: var(--on-accent);
+
+  --vp-button-alt-bg: var(--btn-soft-bg);
+  --vp-button-alt-hover-bg: var(--btn-soft-hover);
+  --vp-button-alt-active-bg: var(--btn-soft-hover);
+  --vp-button-alt-border: var(--border);
+  --vp-button-alt-hover-border: var(--border-strong);
+  --vp-button-alt-text: var(--text);
+
+  --vp-home-hero-name-color: var(--text);
+  --vp-home-hero-name-background: none;
+  --vp-home-hero-image-background-image: none;
+  --vp-home-hero-image-filter: none;
+
+  --vp-input-border-color: var(--border);
+  --vp-input-hover-border-color: var(--border-strong);
+  --vp-input-switch-bg-color: var(--surface);
+}
+
+html.dark,
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0f0f0f;
+  --sidebar-bg: #121212;
+  --surface: #161616;
+  --surface-alt: #1b1b1b;
+  --surface-elevated: #1e1e1e;
+  --input-bg: #171717;
+  --input-on-card: #212121;
+  --btn-soft-bg: #222222;
+  --btn-soft-hover: #2c2c2c;
+  --chip-bg: #202020;
+  --chip-hover: #2a2a2a;
+  --chip-active: #282828;
+  --border: #262626;
+  --border-subtle: #1e1e1e;
+  --border-strong: #383838;
+  --text: #f5f5f5;
+  --text-secondary: #a3a3a3;
+  --text-muted: #737373;
+
+  --accent: #335fff;
+  --accent-hover: #476fff;
+  --accent-text: #7a9bff;
+  --accent-soft: #171d33;
+  --accent-border: #283666;
+  --on-accent: #ffffff;
+
+  --green-text: #54ba87;
+  --green-bg: #16231c;
+  --green-border: #22392d;
+  --warn-text: #d2a158;
+  --warn-bg: #231d15;
+  --warn-border: #3a2f1e;
+  --red-text: #dc6e6e;
+  --red-bg: #261818;
+  --red-border: #3f2424;
+
+  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.3), 0 10px 28px rgba(0, 0, 0, 0.2);
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.6), 0 2px 10px rgba(0, 0, 0, 0.36);
+  --backdrop: rgba(0, 0, 0, 0.64);
+
+  --vp-c-bg: var(--bg);
+  --vp-c-bg-alt: var(--sidebar-bg);
+  --vp-c-bg-elv: var(--surface-elevated);
+  --vp-c-bg-soft: var(--surface);
+  --vp-c-mute: var(--chip-bg);
+  --vp-c-border: var(--border);
+  --vp-c-divider: var(--border-subtle);
+  --vp-c-gutter: var(--border-subtle);
+
+  --vp-c-text-1: var(--text);
+  --vp-c-text-2: var(--text-secondary);
+  --vp-c-text-3: var(--text-muted);
+
+  --vp-c-brand-1: var(--accent-text);
+  --vp-c-brand-2: var(--accent-hover);
+  --vp-c-brand-3: var(--accent);
+  --vp-c-brand-soft: var(--accent-soft);
+
+  --vp-c-default-1: var(--text);
+  --vp-c-default-2: var(--text-secondary);
+  --vp-c-default-3: var(--border-strong);
+  --vp-c-default-soft: var(--chip-bg);
+
+  --vp-nav-bg-color: var(--bg);
+  --vp-sidebar-bg-color: var(--sidebar-bg);
+  --vp-local-nav-bg-color: var(--bg);
+  --vp-code-bg: var(--chip-bg);
+  --vp-code-block-bg: var(--surface);
+  --vp-code-color: var(--text);
+  --vp-code-tab-bg: var(--surface-alt);
+  --vp-code-copy-code-bg: var(--chip-bg);
+  --vp-code-copy-code-hover-bg: var(--chip-hover);
+  --vp-code-copy-code-border-color: var(--border);
+  --vp-code-copy-code-hover-border-color: var(--border-strong);
+
+  --vp-button-brand-bg: var(--accent);
+  --vp-button-brand-hover-bg: var(--accent-hover);
+  --vp-button-brand-active-bg: var(--accent-hover);
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-text: var(--on-accent);
+
+  --vp-button-alt-bg: var(--btn-soft-bg);
+  --vp-button-alt-hover-bg: var(--btn-soft-hover);
+  --vp-button-alt-active-bg: var(--btn-soft-hover);
+  --vp-button-alt-border: var(--border);
+  --vp-button-alt-hover-border: var(--border-strong);
+  --vp-button-alt-text: var(--text);
+
+  --vp-home-hero-name-color: var(--text);
+  --vp-home-hero-name-background: none;
+  --vp-home-hero-image-background-image: none;
+  --vp-home-hero-image-filter: none;
+
+  --vp-input-border-color: var(--border);
+  --vp-input-hover-border-color: var(--border-strong);
+  --vp-input-switch-bg-color: var(--surface);
+}
+
+/* ============================================================================
+   Base & Typography
+   ============================================================================ */
+
+html {
+  scrollbar-gutter: stable;
+  background-color: var(--bg);
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--vp-font-family-base);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+.vp-appearance-switching *,
+.vp-appearance-switching *::before,
+.vp-appearance-switching *::after {
+  transition: none !important;
+}
+
+/* Automatic dark/light image swap */
+html.dark .VPImage.light {
+  display: none !important;
+}
+
+html:not(.dark) .VPImage.dark {
+  display: none !important;
+}
+
+/* Focus rings: subtle neutral/accent ring, never bottom underlines */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ============================================================================
+   Top Navigation Bar
+   ============================================================================ */
+
+.VPNavBar {
+  background-color: var(--bg) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+}
+
+.VPNavBar.home.top {
+  background-color: var(--bg) !important;
+  border-bottom-color: var(--border-subtle) !important;
+}
+
+.VPNavBar > .wrapper > .container > .title,
+.VPNavBar > .wrapper > .container > .content > .content-body {
+  background-color: var(--bg) !important;
+}
+
+.VPNavBar.has-sidebar .divider-line,
+.VPNavBar .divider-line {
+  background-color: transparent !important;
+}
+
+.VPNavBarTitle .title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  border-bottom: 0 !important;
+}
+
+.VPNavBarTitle .logo {
+  height: 22px;
+  width: 22px;
+  margin-right: 9px;
+}
+
+/* Recessed DevEx Search Button */
+.VPNavBarSearchButton {
+  height: 36px !important;
+  padding: 0 10px 0 12px !important;
+  border-radius: 10px !important;
+  background-color: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  color: var(--text-secondary) !important;
+  transition: border-color 140ms ease-out, background-color 140ms ease-out, color 140ms ease-out !important;
+}
+
+.VPNavBarSearchButton:hover {
+  border-color: var(--border-strong) !important;
+  background-color: var(--surface-alt) !important;
+  color: var(--text) !important;
+}
+
+.VPNavBarSearchButton .keys kbd {
+  background-color: var(--chip-bg) !important;
+  border: 1px solid var(--border) !important;
+  color: var(--text-muted) !important;
+  border-radius: 5px !important;
+  font-size: 11px !important;
+  font-family: var(--vp-font-family-base) !important;
+}
+
+/* Topbar Nav Links: neutral rounded pills, NEVER colored bottom underlines */
+.VPNavBarMenu {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.VPNavBarMenuLink {
+  display: inline-flex !important;
+  align-items: center !important;
+  height: 36px !important;
+  padding: 0 12px !important;
+  line-height: 1 !important;
+  border-radius: 10px !important;
+  border-bottom: 0 !important;
+  font-size: 14px !important;
+  font-weight: 500 !important;
+  color: var(--text-secondary) !important;
+  transition: background-color 140ms ease-out, color 140ms ease-out !important;
+}
+
+.VPNavBarMenuLink:hover {
+  background-color: var(--chip-bg) !important;
+  color: var(--text) !important;
+}
+
+.VPNavBarMenuLink.active {
+  background-color: var(--chip-active) !important;
+  color: var(--text) !important;
+  font-weight: 600 !important;
+}
+
+.VPNavBarMenuLink::after {
+  display: none !important;
+}
+
+/* Version selector button */
+.VPVersionSelector .button {
+  height: 36px !important;
+  padding: 0 11px !important;
+  border-radius: 10px !important;
+  font-size: 13.5px !important;
+  font-weight: 500 !important;
+  color: var(--text-secondary) !important;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 140ms ease-out, color 140ms ease-out !important;
+}
+
+.VPVersionSelector .button:hover {
+  background-color: var(--chip-bg) !important;
+  color: var(--text) !important;
+}
+
+/* Remove VitePress vertical divider pipes in topbar */
+.VPNavBarAppearance::before,
+.VPNavBarStar::before,
+.VPNavBarSocialLinks::before,
+.VPNavBarExtra::before {
+  display: none !important;
+}
+
+.VPNavBarAppearance,
+.VPNavBarStar {
+  margin-left: 8px !important;
+}
+
+/* Square DevEx Theme Toggle Button (36x36 elevated square, sun in dark / moon in light) */
+.VPSwitch.VPSwitchAppearance {
+  width: 36px !important;
+  height: 36px !important;
+  border-radius: 10px !important;
+  border: 1px solid var(--border) !important;
+  background-color: var(--surface) !important;
+  box-shadow: var(--shadow-card) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 0 !important;
+  cursor: pointer !important;
+  color: var(--text-secondary) !important;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out, transform 110ms ease-out !important;
+}
+
+.VPSwitch.VPSwitchAppearance:hover {
+  background-color: var(--chip-bg) !important;
+  border-color: var(--border-strong) !important;
+  color: var(--text) !important;
+}
+
+.VPSwitch.VPSwitchAppearance:active {
+  transform: scale(0.96);
+}
+
+.VPSwitch.VPSwitchAppearance .check {
+  position: static !important;
+  width: 18px !important;
+  height: 18px !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  transform: none !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+.VPSwitch.VPSwitchAppearance .icon {
+  position: relative !important;
+  width: 18px !important;
+  height: 18px !important;
+  border-radius: 0 !important;
+  overflow: visible !important;
+  color: inherit !important;
+}
+
+.VPSwitch.VPSwitchAppearance .icon [class*="vpi-"] {
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 18px !important;
+  height: 18px !important;
+  color: inherit !important;
+  background-color: currentColor !important;
+  transition: opacity 140ms ease-out !important;
+}
+
+html.dark .VPSwitch.VPSwitchAppearance .sun {
+  opacity: 1 !important;
+}
+
+html.dark .VPSwitch.VPSwitchAppearance .moon {
+  opacity: 0 !important;
+}
+
+html:not(.dark) .VPSwitch.VPSwitchAppearance .sun {
+  opacity: 0 !important;
+}
+
+html:not(.dark) .VPSwitch.VPSwitchAppearance .moon {
+  opacity: 1 !important;
+}
+
+/* GitHub Star Pill Button */
+.VPNavBarStarLink {
+  height: 36px !important;
+  padding: 0 12px !important;
+  border-radius: 10px !important;
+  border: 1px solid var(--border) !important;
+  background-color: var(--surface) !important;
+  color: var(--text) !important;
+  box-shadow: var(--shadow-card) !important;
+  font-size: 13.5px !important;
+  font-weight: 500 !important;
+  gap: 6px !important;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out !important;
+}
+
+.VPNavBarStarLink:hover {
+  background-color: var(--chip-bg) !important;
+  border-color: var(--border-strong) !important;
+  color: var(--text) !important;
+}
+
+.VPNavBarStarCount {
+  color: var(--text-secondary) !important;
+  background: transparent !important;
+  border-left: 1px solid var(--border) !important;
+  padding-left: 8px !important;
+  margin-left: 2px !important;
+}
+
+/* Hide redundant icon-only GitHub social link when GitHub Star button is visible */
+.VPNavBar .VPNavBarSocialLinks {
+  display: none !important;
+}
+
+/* Dropdown menus (Version selector, Copy page, Extra) */
+.VPMenu,
+.copy-md-dropdown {
+  background-color: var(--surface-elevated) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 12px !important;
+  box-shadow: var(--shadow-popover) !important;
+  padding: 6px !important;
+}
+
+.VPMenu .link,
+.copy-md-dropdown-item {
+  border-radius: 8px !important;
+  color: var(--text-secondary) !important;
+  transition: background-color 120ms ease-out, color 120ms ease-out !important;
+}
+
+.VPMenu .link:hover,
+.copy-md-dropdown-item:hover {
+  background-color: var(--chip-bg) !important;
+  color: var(--text) !important;
+}
+
+/* ============================================================================
+   Home Page: Hero
+   ============================================================================ */
+
+.VPHome {
+  padding-bottom: 64px !important;
+}
+
+.VPHero {
+  padding: calc(var(--vp-nav-height) + 48px) 24px 48px !important;
+}
+
+@media (min-width: 640px) {
+  .VPHero {
+    padding: calc(var(--vp-nav-height) + 64px) 48px 56px !important;
+  }
+}
+
+@media (min-width: 960px) {
+  .VPHero {
+    padding: calc(var(--vp-nav-height) + 72px) 64px 64px !important;
+  }
+}
+
+.VPHero .container {
+  max-width: 1200px !important;
+  margin: 0 auto !important;
+}
+
+@media (min-width: 960px) {
+  .VPHero.has-image .container {
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 56px !important;
+  }
+
+  .VPHero.has-image .main {
+    flex: 1 1 44% !important;
+    max-width: 520px !important;
+    text-align: left !important;
+  }
+
+  .VPHero.has-image .image {
+    flex: 1 1 56% !important;
+    margin: 0 !important;
+    min-height: auto !important;
+  }
+}
+
+/* Solid pure-neutral hero title: NO gradient text */
+.VPHero .name,
+.VPHero .name .clip {
+  background: none !important;
+  -webkit-background-clip: border-box !important;
+  background-clip: border-box !important;
+  -webkit-text-fill-color: var(--text) !important;
+  color: var(--text) !important;
+  font-size: clamp(36px, 5vw, 52px) !important;
+  font-weight: 700 !important;
+  line-height: 1.08 !important;
+  letter-spacing: -0.035em !important;
+}
+
+.VPHero .text {
+  color: var(--text-secondary) !important;
+  font-size: clamp(20px, 2.4vw, 26px) !important;
+  font-weight: 500 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.02em !important;
+  margin-top: 8px !important;
+}
+
+.VPHero .tagline {
+  color: var(--text-muted) !important;
+  font-size: 16px !important;
+  font-weight: 400 !important;
+  line-height: 1.6 !important;
+  margin-top: 16px !important;
+  max-width: 480px !important;
+}
+
+@media (max-width: 959px) {
+  .VPHero .tagline {
+    margin-left: auto !important;
+    margin-right: auto !important;
+  }
+}
+
+.VPHero .actions {
+  margin-top: 28px !important;
+  gap: 10px !important;
+}
+
+.VPHero .action {
+  padding: 0 !important;
+}
+
+/* Tactile DevEx Buttons */
+.VPButton {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  height: 42px !important;
+  padding: 0 20px !important;
+  border-radius: 10px !important;
+  font-size: 14.5px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out, transform 110ms ease-out !important;
+}
+
+.VPButton:active {
+  transform: scale(0.985) !important;
+}
+
+.VPButton.brand {
+  background-color: var(--accent) !important;
+  border: 1px solid transparent !important;
+  color: var(--on-accent) !important;
+}
+
+.VPButton.brand:hover {
+  background-color: var(--accent-hover) !important;
+  color: var(--on-accent) !important;
+}
+
+.VPButton.alt {
+  background-color: var(--btn-soft-bg) !important;
+  border: 1px solid var(--border) !important;
+  color: var(--text) !important;
+}
+
+.VPButton.alt:hover {
+  background-color: var(--btn-soft-hover) !important;
+  border-color: var(--border-strong) !important;
+  color: var(--text) !important;
+}
+
+/* Hero Screenshot Card: crisp neutral border + elevation, ZERO radial glow */
+.VPHero .image-bg {
+  display: none !important;
+}
+
+.VPHero .image-container {
+  width: 100% !important;
+  height: auto !important;
+  transform: none !important;
+  background-color: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 16px !important;
+  padding: 10px !important;
+  box-shadow: var(--shadow-card) !important;
+}
+
+.VPHero .image-src {
+  position: relative !important;
+  top: auto !important;
+  left: auto !important;
+  transform: none !important;
+  width: 100% !important;
+  height: auto !important;
+  max-width: 100% !important;
+  max-height: none !important;
+  padding: 0 !important;
+  border-radius: 10px !important;
+  display: block;
+}
+
+@media (max-width: 959px) {
+  .VPHero .image {
+    margin: 28px 0 0 !important;
+    order: 2 !important;
+  }
+
+  .VPHero .main {
+    order: 1 !important;
+  }
+}
+
+/* ============================================================================
+   Home Page: Feature Cards Grid
+   ============================================================================ */
+
+.VPFeatures {
+  padding: 0 24px !important;
+}
+
+@media (min-width: 640px) {
+  .VPFeatures {
+    padding: 0 48px !important;
+  }
+}
+
+@media (min-width: 960px) {
+  .VPFeatures {
+    padding: 0 64px !important;
+  }
+}
+
+.VPFeatures .container {
+  max-width: 1200px !important;
+  margin: 0 auto !important;
+}
+
+.VPFeatures .items {
+  margin: -8px !important;
+}
+
+.VPFeatures .item {
+  padding: 8px !important;
+}
+
+.VPFeature {
+  display: block !important;
+  height: 100% !important;
+  background-color: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 16px !important;
+  box-shadow: var(--shadow-card) !important;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 140ms ease-out !important;
+}
+
+.VPFeature:hover {
+  background-color: var(--surface-alt) !important;
+  border-color: var(--border-strong) !important;
+  transform: translateY(-2px);
+}
+
+.VPFeature .box {
+  padding: 24px !important;
+}
+
+.VPFeature .icon {
+  width: 40px !important;
+  height: 40px !important;
+  margin-bottom: 16px !important;
+  border-radius: 10px !important;
+  background-color: var(--chip-bg) !important;
+  border: 1px solid var(--border) !important;
+  color: var(--text) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+.VPFeature .icon svg {
+  width: 20px;
+  height: 20px;
+  stroke: currentColor;
+}
+
+.VPFeature .title {
+  font-size: 16px !important;
+  font-weight: 600 !important;
+  line-height: 1.35 !important;
+  letter-spacing: -0.015em !important;
+  color: var(--text) !important;
+}
+
+.VPFeature .details {
+  padding-top: 8px !important;
+  font-size: 14px !important;
+  line-height: 1.6 !important;
+  color: var(--text-secondary) !important;
+}
+
+.VPFeature .link-text {
+  padding-top: 12px !important;
+}
+
+.VPFeature .link-text-value {
+  font-size: 13.5px !important;
+  font-weight: 600 !important;
+  color: var(--accent-text) !important;
+}
+
+/* ============================================================================
+   Home Page: Screenshots Gallery Section
+   ============================================================================ */
+
+.VPHomeContent {
+  max-width: 1200px !important;
+  margin: 56px auto 0 !important;
+  padding: 0 24px !important;
+}
+
+@media (min-width: 640px) {
+  .VPHomeContent {
+    padding: 0 48px !important;
+  }
+}
+
+@media (min-width: 960px) {
+  .VPHomeContent {
+    padding: 0 64px !important;
+  }
+}
+
+.VPHomeContent h2 {
+  border-top: 0 !important;
+  padding-top: 0 !important;
+  margin: 0 0 20px !important;
+  font-size: 22px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.025em !important;
+  color: var(--text) !important;
+}
+
+.tf-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 767px) {
+  .tf-gallery {
+    grid-template-columns: 1fr;
+  }
+}
+
+.tf-shot {
+  margin: 0;
+  padding: 10px;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-card);
+  transition: border-color 140ms ease-out, transform 140ms ease-out;
+}
+
+.tf-shot:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-2px);
+}
+
+.tf-shot img {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+}
+
+.tf-shot figcaption {
+  padding: 10px 6px 2px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+/* ============================================================================
+   Docs Left Sidebar: Neutral Pill Active State (No Colored Left Bar)
+   ============================================================================ */
+
+.VPSidebar {
+  background-color: var(--sidebar-bg) !important;
+  border-right: 1px solid var(--border-subtle) !important;
+}
+
+.VPSidebarItem.level-0 {
+  padding-bottom: 18px !important;
+}
+
+.VPSidebarItem.level-0 + .VPSidebarItem.level-0 {
+  border-top: 1px solid var(--border-subtle) !important;
+  padding-top: 18px !important;
+}
+
+.VPSidebarItem.level-0 > .item > .text {
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.06em !important;
+  color: var(--text-muted) !important;
+  padding: 4px 10px 8px !important;
+}
+
+.VPSidebarItem.level-1 > .item {
+  margin: 2px 0 !important;
+}
+
+.VPSidebarItem.level-1 > .item > .link {
+  padding: 7px 12px !important;
+  border-radius: 10px !important;
+  border-left: 0 !important;
+  color: var(--text-secondary) !important;
+  transition: background-color 130ms ease-out, color 130ms ease-out !important;
+}
+
+.VPSidebarItem.level-1 > .item > .link .text {
+  padding: 0 !important;
+  font-size: 14px !important;
+  font-weight: 500 !important;
+  line-height: 1.4 !important;
+  color: inherit !important;
+}
+
+.VPSidebarItem.level-1 > .item > .link:hover {
+  background-color: var(--chip-bg) !important;
+  color: var(--text) !important;
+}
+
+.VPSidebarItem.level-1.is-active > .item > .link {
+  background-color: var(--chip-active) !important;
+  color: var(--text) !important;
+}
+
+.VPSidebarItem.level-1.is-active > .item > .link .text {
+  color: var(--text) !important;
+  font-weight: 600 !important;
+}
+
+/* ============================================================================
+   Docs Content Area (.VPDoc & .vp-doc)
+   ============================================================================ */
+
+.vp-doc {
+  font-size: 15.5px;
+  line-height: 1.72;
+  color: var(--text-secondary);
+}
+
+.vp-doc h1 {
+  font-size: clamp(28px, 3.2vw, 34px) !important;
+  font-weight: 700 !important;
+  line-height: 1.2 !important;
+  letter-spacing: -0.03em !important;
+  color: var(--text) !important;
+}
+
+.vp-doc h2 {
+  margin-top: 40px !important;
+  padding-top: 24px !important;
+  border-top: 1px solid var(--border-subtle) !important;
+  font-size: 21px !important;
+  font-weight: 600 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.02em !important;
+  color: var(--text) !important;
+}
+
+.vp-doc h3 {
+  margin-top: 28px !important;
+  font-size: 17px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.015em !important;
+  color: var(--text) !important;
+}
+
+.vp-doc strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.vp-doc a {
+  color: var(--accent-text);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.vp-doc a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Framed screenshots inside documentation pages */
+.tf-doc-shot {
+  margin: 24px 0;
+  padding: 10px;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-card);
+}
+
+.tf-doc-shot img {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 10px;
+  margin: 0 !important;
+}
+
+.vp-doc img {
+  border-radius: 10px;
+}
+
+/* Copy Page Split Button */
+.copy-md-group {
+  border-radius: 10px !important;
+  border: 1px solid var(--border) !important;
+  background-color: var(--surface) !important;
+  box-shadow: var(--shadow-card) !important;
+  overflow: visible !important;
+}
+
+.copy-md-btn,
+.copy-md-toggle {
+  background-color: transparent !important;
+  border: 0 !important;
+  color: var(--text-secondary) !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  transition: background-color 130ms ease-out, color 130ms ease-out !important;
+}
+
+.copy-md-toggle {
+  border-left: 1px solid var(--border) !important;
+}
+
+.copy-md-btn:hover,
+.copy-md-toggle:hover {
+  background-color: var(--chip-bg) !important;
+  color: var(--text) !important;
+}
+
+/* Clean DevEx Tables (bordered container, hairline rows, tabular numbers, mobile scroll) */
+.vp-doc table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: separate !important;
+  border-spacing: 0 !important;
+  margin: 24px 0 !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 12px !important;
+  background-color: var(--surface) !important;
+  box-shadow: var(--shadow-card);
+  font-variant-numeric: tabular-nums;
+}
+
+.vp-doc tr {
+  background-color: transparent !important;
+  border-top: 0 !important;
+}
+
+.vp-doc tr:nth-child(2n) {
+  background-color: var(--surface-alt) !important;
+}
+
+.vp-doc th,
+.vp-doc td {
+  border: 0 !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+  padding: 11px 14px !important;
+  font-size: 14px !important;
+  line-height: 1.5 !important;
+}
+
+.vp-doc th {
+  background-color: var(--surface-alt) !important;
+  color: var(--text) !important;
+  font-weight: 600 !important;
+  font-size: 13px !important;
+  text-align: left;
+  border-bottom: 1px solid var(--border) !important;
+}
+
+.vp-doc tbody tr:last-child td {
+  border-bottom: 0 !important;
+}
+
+/* Code Blocks & Inline Code */
+.vp-doc :not(pre) > code {
+  background-color: var(--chip-bg) !important;
+  color: var(--text) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 6px !important;
+  padding: 2px 6px !important;
+  font-size: 0.87em !important;
+}
+
+.vp-doc div[class*="language-"],
+.vp-doc .highlighter-rouge {
+  background-color: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 12px !important;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.vp-doc div[class*="language-"] pre,
+.vp-doc .highlighter-rouge pre {
+  background-color: transparent !important;
+}
+
+/* Blockquotes: soft rounded neutral callout, ZERO colored left accent bar */
+.vp-doc blockquote {
+  margin: 20px 0 !important;
+  padding: 14px 18px !important;
+  border-left: 0 !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 12px !important;
+  background-color: var(--surface) !important;
+  color: var(--text-secondary) !important;
+}
+
+/* ============================================================================
+   Right Rail Outline: Neutral Pill Active Item (Zero Colored Left Stripe)
+   ============================================================================ */
+
+.VPDocAsideOutline .content {
+  border-left: 1px solid var(--border-subtle) !important;
+  padding-left: 12px !important;
+}
+
+.VPDocAsideOutline .outline-marker {
+  display: none !important;
+}
+
+.VPDocAsideOutline .outline-title {
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  color: var(--text) !important;
+  margin-bottom: 6px !important;
+  padding-left: 8px;
+}
+
+.VPDocOutlineItem .outline-link {
+  display: block !important;
+  padding: 5px 8px !important;
+  border-radius: 8px !important;
+  font-size: 13px !important;
+  line-height: 1.4 !important;
+  color: var(--text-muted) !important;
+  transition: background-color 120ms ease-out, color 120ms ease-out !important;
+}
+
+.VPDocOutlineItem .outline-link:hover {
+  background-color: var(--chip-bg) !important;
+  color: var(--text) !important;
+}
+
+.VPDocOutlineItem .outline-link.active {
+  background-color: var(--chip-bg) !important;
+  color: var(--text) !important;
+  font-weight: 600 !important;
+}
+
+/* ============================================================================
+   Doc Footer, Prev/Next Pager Cards & Site Footer
+   ============================================================================ */
+
+.VPDocFooter .prev-next {
+  border-top: 1px solid var(--border-subtle) !important;
+  padding-top: 24px !important;
+}
+
+.VPDocFooter .pager-link {
+  background-color: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--shadow-card) !important;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out !important;
+}
+
+.VPDocFooter .pager-link:hover {
+  background-color: var(--surface-alt) !important;
+  border-color: var(--border-strong) !important;
+}
+
+.VPDocFooter .pager-link .desc {
+  color: var(--text-muted) !important;
+}
+
+.VPDocFooter .pager-link .title {
+  color: var(--text) !important;
+  font-weight: 600 !important;
+}
+
+.VPDocFooter .edit-link-button {
+  color: var(--text-secondary) !important;
+  font-weight: 500 !important;
+}
+
+.VPDocFooter .edit-link-button:hover {
+  color: var(--text) !important;
+}
+
+.VPFooter {
+  background-color: var(--bg) !important;
+  border-top: 1px solid var(--border-subtle) !important;
+}
+
+.VPFooter .message,
+.VPFooter .copyright {
+  color: var(--text-muted) !important;
+  font-size: 13.5px !important;
+}
+
+.VPFooter a {
+  color: var(--text-secondary) !important;
+}
+
+.VPFooter a:hover {
+  color: var(--text) !important;
+}
+
+/* ============================================================================
+   Search Modal & Mobile Navigation
+   ============================================================================ */
+
+.VPSearchBackdrop {
+  background-color: var(--backdrop) !important;
+}
+
+.VPSearchDialog {
+  background-color: var(--surface-elevated) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 16px !important;
+  box-shadow: var(--shadow-popover) !important;
+}
+
+.VPSearchBar {
+  background-color: var(--input-on-card) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 10px !important;
+}
+
+.VPSearchBar:focus-within {
+  border-color: var(--accent) !important;
+}
+
+.VPSearchResults a,
+.VPSearchResults .result {
+  border-radius: 10px !important;
+  border: 1px solid transparent !important;
+}
+
+.VPSearchResults .result.selected,
+.VPSearchResults .result:hover {
+  background-color: var(--chip-bg) !important;
+  border-color: var(--border) !important;
+}
+
+.VPLocalNav {
+  background-color: var(--bg) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+}
+
+.VPNavScreen {
+  background-color: var(--bg) !important;
+}
+
+/* Mobile overflow guard */
+@media (max-width: 767px) {
+  .VPContent,
+  .VPDoc,
+  .VPHome {
+    overflow-x: clip;
+  }
+
+  .vp-doc pre {
+    overflow-x: auto;
+  }
+
+  .VPNavBarSearchButton {
+    background-color: transparent !important;
+    border-color: transparent !important;
+  }
+}
+
+/* Respect reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

@@ -44,13 +44,12 @@ lyrics caches stay, since they belong to no account.
 ## Credential storage
 
 The durable TIDAL grant (access and refresh token, plus the sign-in flow that
-minted it) uses **Secret Service on Linux**, **Keychain on macOS**, and
-**Credential Manager on Windows**, under the service name
-`rocks.tidalfast.Tidalfast`. Non-secret settings and session data remain
-readable JSON. Native credential protection reduces exposure from copying
-ordinary application files. It does not protect a usable session from
-arbitrary code running as the same user; Linux protection also depends on the
-desktop keyring's configuration.
+minted it) uses **Secret Service on Linux** and **Credential Manager on
+Windows**, under the service name `rocks.tidalfast.Tidalfast`. Non-secret
+settings and session data remain readable JSON. Native credential protection
+reduces exposure from copying ordinary application files. It does not protect
+a usable session from arbitrary code running as the same user; Linux
+protection also depends on the desktop keyring's configuration.
 
 On Linux, enable and unlock a Secret Service provider such as GNOME Keyring or
 KWallet to remember a new sign-in. Flatpak is allowed to talk to
@@ -72,10 +71,13 @@ password and apply the manual settings to forget it. Settings store the
 confirmed proxy mode, host, port, and username, never an unapplied draft or
 password.
 
-The TIDAL OAuth client id and secret are not part of the app: they come from
+Tidalfast includes the public TIDAL OAuth clients other open-source players
+use so sign-in works out of the box. You can optionally override them in
 `settings.json` (`tidal_client_id`, `tidal_client_secret`,
-`tidal_pkce_client_id`). Keep that file out of issue attachments.
-[How Tidalfast Talks to TIDAL](/how-it-connects/) describes the sign-in flows.
+`tidal_pkce_client_id`); keep that file out of issue attachments if you set a
+custom secret.
+[How Tidalfast Talks to TIDAL]({{ '/how-it-connects/' | relative_url }})
+describes the sign-in flows.
 
 ## Library caches
 
@@ -104,9 +106,8 @@ The session remembers separate position for the main window, and its size and wh
 and positions are in logical pixels, so they do not change with the interface
 zoom. Wayland compositors may ignore saved positions. A window that opens on
 no connected monitor moves to the middle of the primary one on Windows and
-X11; on macOS, a position whose title bar would be on no screen is not used.
-A main window left maximized or full screen reopens that way. The shade modes
-are kept in `settings.json`.
+X11. A main window left maximized or full screen reopens that way. Compact
+window bounds are kept in `settings.json`.
 
 Flatpak also preserves the fallback state directory used when `XDG_STATE_HOME`
 is unset. Session state, history, logs, and credential revocation markers
@@ -114,24 +115,19 @@ survive a full quit and relaunch under
 `~/.var/app/rocks.tidalfast.Tidalfast/.local/state/tidalfast/`. Configuration
 and caches remain under the app's `config/` and `cache/` directories.
 
-
-On macOS, settings, state, and the logs are in
-`~/Library/Application Support/rocks.tidalfast.tidalfast` and the caches in
-`~/Library/Caches/rocks.tidalfast.tidalfast`. On Windows, settings are in
-`%APPDATA%\paolino\tidalfast\config`, state and the logs in
-`%LOCALAPPDATA%\paolino\tidalfast\data`, and the caches in
-`%LOCALAPPDATA%\paolino\tidalfast\cache`.
+On Windows, settings live in `%APPDATA%\tidalfast\tidalfast\config`, state and
+logs in `%LOCALAPPDATA%\tidalfast\tidalfast\data`, and caches in
+`%LOCALAPPDATA%\tidalfast\tidalfast\cache`.
 
 The running copy keeps its single-instance files in a private directory:
 `$XDG_RUNTIME_DIR/tidalfast` on Linux (inside Flatpak, the app's own runtime
-directory), a `tidalfast` folder in your private temporary directory
-(`$TMPDIR`) on macOS, and an `instance` folder in the state directory on
-Windows. `instance.lock` marks the running copy; the system releases it when
-Tidalfast quits or crashes. `instance.sock` (Linux and macOS) is the socket
-a second launch and the `tidalfast` command reach it through, which only your
-user can open. On Windows, `instance.key` holds the loopback port and a
-random token that every request must carry. Tidalfast writes them on each
-start; nothing in them needs keeping.
+directory), and an `instance` folder in the state directory on Windows.
+`instance.lock` marks the running copy; the system releases it when Tidalfast
+quits or crashes. `instance.sock` (Linux) is the socket a second launch and
+the `tidalfast` command reach it through, which only your user can open. On
+Windows, `instance.key` holds the loopback port and a random token that every
+request must carry. Tidalfast writes them on each start; nothing in them needs
+keeping.
 
 ## settings.json
 
@@ -171,7 +167,7 @@ MilkDrop) are ignored.
 | `audio_metadata` | `false` | TIDAL's Audio metadata (Settings, Appearance): BPM and key columns in the album, playlist and mix track tables |
 | `hide_uploads_tab` | `false` | TIDAL's Hide Uploads tab: Home without its Uploads tab, and the sidebar without its Upload row |
 | `collection_in_sidebar` | `false` | TIDAL's Show collection in sidebar: the collection's pages as rows in the sidebar instead of the Collection flyout. TIDAL keeps the navigation fixed; where the window or the cover leaves the playlists under three rows, Tidalfast scrolls the navigation with them so every row stays reachable |
-| `middle_click_autoscroll` | `false` | Linux only: middle-click a list to autoscroll it. Windows always autoscrolls and macOS never does |
+| `middle_click_autoscroll` | `false` | Linux only: middle-click a list to autoscroll it. Windows always autoscrolls |
 | `appimage_integration` | `true` | AppImage only (no setting in the interface): add Tidalfast to the applications menu and open `tidal://` links, by writing `tidalfast.desktop` and an icon under `~/.local/share` |
 | `custom_titlebar` | `false` | Windows and Linux: draw Tidalfast's own title bar and window buttons instead of the desktop's |
 | `eq_on` | `false` | The equalizer shapes local playback |
@@ -190,20 +186,28 @@ MilkDrop) are ignored.
 | `balance` | `0` | Left to right, -1 to 1, for local playback |
 | `mono` | `false` | Play both channels the same |
 | `keep_playing_when_closed` | `false` | Closing the window keeps the music playing in the tray; off, closing quits. The older `keep_playing_in_background` key is ignored |
-| `launch_at_login` | `false` | Start Tidalfast when you log in. Windows: a `Tidalfast` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` that names the running program; Linux: `~/.config/autostart/tidalfast.desktop`. Rewritten at each start while on, so an update or a move of the program does not strand it. The switch is hidden on macOS, in a Flatpak (it cannot write there) and in a `--profile`, which never registers anything |
+| `launch_at_login` | `false` | Start Tidalfast when you log in. Windows: a `Tidalfast` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` that names the running program; Linux: `~/.config/autostart/tidalfast.desktop`. Rewritten at each start while on, so an update or a move of the program does not strand it. Hidden in Flatpak and in a `--profile` |
 | `start_minimized` | `false` | The login entry carries `--minimized`, so a start at login opens the window minimized. A start you make yourself is never minimized. Only used with `launch_at_login` |
 | `offline_mode` | `false` | Offline mode (Settings, Downloads): only downloaded music plays, and Tidalfast makes no requests to TIDAL, its update host, lyrics or artwork servers until it is turned off. It lasts across restarts. Plugins' own network requests are not covered |
-| `mac_notch_widget` | `false` | Show interactive Now Playing widget when hovering over the MacBook notch (macOS only) |
-| `check_for_updates` | `true` | Ask GitHub once a day for a newer release |
-| `tidal_client_id` | none | OAuth client id for the device-code sign-in (never shipped in the app) |
-| `tidal_client_secret` | none | Secret for `tidal_client_id`; kept out of logs |
-| `tidal_pkce_client_id` | none | OAuth client id for the browser (PKCE) sign-in, which is served hi-res FLAC |
+| `video_quality` | `auto` | Music videos' picture quality (`auto` picks the best stream that fits the window, up to 1080p) |
+| `report_plays` | `true` | Send plays to TIDAL (`ec.tidal.com`) so listens count in TIDAL history, My Activity, and recommendations |
+| `zoom` | `1.0` | Interface zoom factor (`Ctrl++` / `Ctrl+-`) |
+| `compact_pos` / `compact_size` | none / default | Saved logical position and inner size of the Compact mode window |
+| `videos_page_sort` | default | Sort order for **My Collection > Videos** |
+| `check_for_updates` | `true` | Check the update host (`files.devalt.cloud`) about once a day for a newer release |
+| `download_updates_automatically` | `false` | Download a found release in the background without asking first |
+| `update_channel` | `stable` | Self-update release channel: `stable`, `beta`, or `dev` |
+| `anonymous_install_id` | `true` | Send the random per-install ID (`X-Install-Id`) on update checks to `files.devalt.cloud` |
+| `tidal_client_id` | none | Optional override OAuth client ID for the device-code sign-in |
+| `tidal_client_secret` | none | Optional override secret for `tidal_client_id`; kept out of logs |
+| `tidal_pkce_client_id` | none | Optional override OAuth client ID for the browser (PKCE) Max sign-in |
 | `tidal_quality` | `LOSSLESS` | `LOW`, `HIGH`, `LOSSLESS` or `HI_RES_LOSSLESS` (Max); TIDAL may give less than asked |
 | `adaptive_streaming` | `true` | Adaptive streaming: while the connection is too slow for `tidal_quality`, the next songs stream a step or more lower, and the quality comes back once it keeps up again (never above `tidal_quality`). Downloads keep their quality. Older files without this field read it as on, as TIDAL's web player defaults |
 | `proxy_mode` | `system` | `off`, `system`, `http`, or `socks`. Older files without this field stay on `system` |
 | `proxy_host` | none | Host of a manual HTTP or SOCKS5 proxy. Ignored when the mode is `off` or `system` |
 | `proxy_port` | none | Port of a manual HTTP or SOCKS5 proxy |
 | `proxy_username` | none | Optional proxy login |
+| `plugins.luna_enabled` | `false` | Master switch for the optional TidaLuna plugin runtime |
 
 ## Command line
 

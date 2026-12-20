@@ -2128,7 +2128,7 @@ allocators were not looked at).
   measures each download with one clock read and a few atomic additions
   per 64 kB chunk, in the download's own thread; it allocates nothing,
   adds no timer or wakeup, and is read once per song when the next one
-  opens ([Audio output](audio-output.md#adaptive-streaming)).
+  opens ([Audio output]({{ '/audio-output/#adaptive-streaming' | relative_url }})).
 - **Fonts**: the fallback faces for other scripts (Chinese, Japanese,
   Korean, Indic and more) are mapped from disk (`fastframe-fonts` maps the
   regular cut, `src/fonts.rs` the bold ones), so only the pages in use are

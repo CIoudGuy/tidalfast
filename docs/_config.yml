@@ -73,6 +73,9 @@ jekyll_vitepress:
     logo:
       default: /assets/images/logo.svg
       alt: Tidalfast
+  typography:
+    google_fonts_url: false
+    body_font_family: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
   syntax:
     light_theme: github
     dark_theme: github.dark
@@ -80,9 +83,9 @@ jekyll_vitepress:
     enabled: true
     show_on_docs: false
     message: >-
-      Free and open source under the MIT licence. Based on the work of Carmine Paolino.
+      Free and open source under the MIT licence.
     copyright: >-
-      <span class="footer-built-with">Docs built with <a href="https://jekyll-vitepress.dev" target="_blank" rel="noreferrer">Jekyll VitePress</a>. Tidalfast is an independent project, not affiliated with or endorsed by TIDAL. TIDAL is a trademark of its owner.</span>
+      <span class="footer-built-with">Tidalfast is an independent project, not affiliated with or endorsed by TIDAL. TIDAL is a trademark of its owner.</span>
   doc_footer:
     enabled: true
     previous_label: Previous page

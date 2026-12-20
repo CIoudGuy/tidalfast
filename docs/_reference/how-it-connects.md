@@ -6,7 +6,7 @@ nav_order: 1
 
 Tidalfast is a native client for TIDAL. It has no server of its own: every
 request goes from your computer to TIDAL (or to the few services listed in
-[Privacy](/privacy/)). Playback is always local; Tidalfast decodes the stream
+[Privacy]({{ '/privacy/' | relative_url }})). Playback is always local; Tidalfast decodes the stream
 itself and plays it through its own output and EQ.
 
 The endpoint-level details, with the source each fact was checked against, are
@@ -125,14 +125,13 @@ depends on your plan and on which sign-in you used.
 ## What is stored
 
 - The TIDAL grant (tokens and the sign-in flow) is kept in the system
-  credential store: Credential Manager on Windows, Keychain on macOS, and
-  Secret Service on Linux. A proxy password, if you set one, is a separate
-  entry in the same store.
+  credential store: Credential Manager on Windows and Secret Service on Linux.
+  A proxy password, if you set one, is a separate entry in the same store.
 - Settings, session and history are readable JSON in the config and state
   directories; metadata caches are in the cache directory and can be deleted
   at any time. Sign out removes the grant and every account's cached library.
 
-[Settings & Files](/settings-and-files/) lists every location.
+[Settings & Files]({{ '/settings-and-files/' | relative_url }}) lists every location.
 
 ## Uploading
 

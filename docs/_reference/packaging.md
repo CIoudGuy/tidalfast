@@ -26,12 +26,10 @@ installation checks require the exact identity expected for that version.
 The application retains its Flatpak manifests, macOS bundle/signing configuration
 and Windows installer sources. nFPM does not replace these platform tools.
 
-Releases after 0.12.0 install on Windows through a per-user Windows Installer
-package (`.msi`, built with the WiX Toolset from `packaging/windows/tidalfast.wxs`)
-that needs no administrator password. The first of them also ships the earlier
-Inno Setup program (`-setup.exe`), which older versions update through. The
-package takes over a copy the setup program installed: the same folder, links
-and Start menu entry, with one entry under installed apps and settings kept.
+Windows releases ship a per-user Inno Setup installer (`-setup.exe`, no
+administrator password required) and a portable `.zip` archive. Linux releases
+ship an `.AppImage`, `.deb` and `.rpm` packages (with standard freedesktop PNG
+and SVG icon paths), and a portable `.tar.gz` archive.
 
 If the installed `tidalfast.exe` is running, uninstalling removes nothing until
 it is closed. The package asks whether to close it (Yes), check again once you
@@ -49,13 +47,13 @@ architecture targets after release assets exist. Each Windows release job select
 its `windows-*` target the same way to build the Windows Installer package from
 the binary it built.
 
-## H.264 for animated covers (Linux and macOS)
+## H.264 for animated covers and music videos (Linux)
 
-TIDAL's animated album covers are short H.264 clips. Windows decodes them
-with Media Foundation, on the GPU where it can. On Linux and macOS the app
-does **not** contain an H.264 decoder: OpenH264 is not compiled in, because
-Cisco pays the H.264 patent royalties only for the binaries Cisco itself
-builds and distributes. The app loads Cisco's library at run time instead
+TIDAL's animated album covers and music videos use H.264 video. Windows decodes
+them with Media Foundation, on the GPU where it can. On Linux the app does
+**not** contain an H.264 decoder: OpenH264 is not compiled in, because Cisco
+pays the H.264 patent royalties only for the binaries Cisco itself builds and
+distributes. The app loads Cisco's library at run time instead
 (`src/video_cover.rs`), trying in order:
 
 1. a system copy: `libopenh264.so.8`/`.7`/`.so` in the usual library

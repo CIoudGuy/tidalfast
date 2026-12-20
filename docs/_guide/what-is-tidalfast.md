@@ -9,51 +9,64 @@ nav_order: 0
 
 **TIDAL, native and fast.** Tidalfast is a lightweight TIDAL client for
 Linux and Windows, written in Rust. It plays your TIDAL music on your
-computer without a browser engine inside, so it starts quickly and stays small.
+computer without a browser engine inside, so it starts in well under a second
+and stays light on memory and CPU.
 
-Your favourites and playlists stay on your TIDAL account.
+Your favourites, playlists, and library stay on your TIDAL account.
 
 **You need a TIDAL subscription.** Tidalfast signs in to your own account and
 plays what that account is allowed to play.
 
-![Tidalfast Home with the playlist library, recommendations, queue, and player visible](/assets/images/readme-home-dark.jpg)
+<div class="tf-doc-shot">
+  <img class="VPImage dark" src="{{ '/assets/images/readme-home-dark.jpg' | relative_url }}" alt="Tidalfast Home in dark mode with the playlist library, recommendations, queue, and player visible" width="1600" height="1000">
+  <img class="VPImage light" src="{{ '/assets/images/readme-home-light.jpg' | relative_url }}" alt="Tidalfast Home in light mode with the playlist library, recommendations, queue, and player visible" width="1600" height="1000">
+</div>
 
 ## What it does
 
-- **Plays music on this computer.** Lossless (16-bit FLAC) by default, with
-  AAC as an option, and Max (hi-res) when you sign in for it and TIDAL has the
-  track. Choose the quality in Settings.
-- **Library.** Browse favourites, playlists, albums, artists, and
-  **Mixes & Radio**. Create, edit, and reorder your playlists.
-- **Search** across songs, artists, albums, and playlists, with artist pages
-  and discographies. **Go to song radio** (and playlist, album and artist
-  radio) opens a page of similar songs.
-- **Plugins.** Optional TidaLuna plugin support, off until you turn on
-  **Enable TidaLuna plugins** in **Settings > Plugins (TidaLuna)**. There are
-  no built-in plugins.
-- **Now playing and equalizer.** Click the player bar for a big cover with
-  similar tracks, credits, and lyrics. The equalizer is in **Settings**.
-- **Background playback.** Closing the window keeps the music playing from
-  the system tray. Use your keyboard's media keys to play, pause, and skip.
-- **Offline.** Download albums, playlists and mixes, and switch on Offline
-  mode to play only your downloads. If the connection drops, the playing
-  song waits and carries on when you are back online.
-- **Upload and My Activity.** Upload your own music and edit your releases,
-  and see your monthly top artists from TIDAL.
-- **Themes and languages.** Choose TIDAL's dark or light look, or follow
-  your system, and add any of 51 plugin themes when plugins are on. The
-  interface is translated into 16 languages and follows TIDAL's narrow layout
-  in a small window.
+- **Fast local playback.** Lossless (16-bit FLAC) by default, with AAC as an
+  option, and Max (24-bit hi-res) when you use **Log in with Max** and TIDAL
+  has the master. Songs start as the first audio arrives, skips do not wait
+  for fades, and the next track preloads early. Switch quality straight from
+  the player bar or Settings.
+- **Bit-perfect output and equalizer.** Optional exclusive mode (WASAPI on
+  Windows, ALSA hardware output on Linux) sends each track to your DAC at its
+  own sample rate and bit depth. Shared output includes ReplayGain volume
+  normalisation, headphone crossfeed, and a graphic and parametric equalizer.
+- **Music videos and Picture-in-Picture.** Play unprotected TIDAL music videos
+  up to 1080p mixed into your queue, inside Compact mode (`Ctrl+Shift+M`), or
+  in a resizable PiP window, with video sorting and filtering in My Collection.
+- **Library and search.** Browse Home, Explore, Feed, favourites, playlists,
+  albums, artists, videos, and **Mixes & Radio**. Create, edit, and reorder
+  your playlists, or open song, album, playlist, and artist radio pages.
+- **Now playing, lyrics, and Compact mode.** Click the player bar for a big
+  cover with similar tracks, credits, and synced or full-screen lyrics (`L`),
+  switch to Compact mode (`Ctrl+Shift+M`), or toggle window fullscreen (`F11`).
+- **Offline downloads.** Download albums, playlists, and mixes, and turn on
+  Offline mode to play only your downloads with zero network requests. When a
+  connection drops, the playing song waits and resumes once you are back online.
+- **TIDAL Upload and My Activity.** Upload your own music, edit your releases,
+  and view your monthly top artists from TIDAL alongside local listening stats.
+- **TidaLuna plugins.** Optional TidaLuna plugin support, off until you turn on
+  **Enable TidaLuna plugins** in **Settings > Plugins (TidaLuna)**. Heavy
+  plugin workers run on background threads, risky actions ask first with
+  per-plugin permission prompts, and there are no built-in plugins.
+- **Background playback, themes, and languages.** Closing the window can keep
+  music playing from the system tray with media key controls. Pick Dark, Light,
+  or Follow system, add any of 51 plugin themes when plugins are on, and use
+  the interface in 16 languages.
 
 ## What it does not do
 
 - It needs a TIDAL subscription. It does not unlock features your plan lacks.
 - It plays only streams TIDAL delivers unencrypted. It never decrypts
-  protected streams. Downloads are offline copies kept inside Tidalfast, not
-  files you can export; a plugin can save songs as files only after you allow it.
+  protected streams such as Dolby Atmos. Downloads are offline copies kept
+  inside Tidalfast, not exported files; a plugin can save songs as files only
+  after you explicitly allow it.
 - It does not control other devices: music plays on the computer running
   Tidalfast.
-- No podcasts or social features. Music videos play, but only those TIDAL serves unprotected.
+- No podcasts or social features. Music videos play only when TIDAL serves
+  them unprotected.
 - Tidalfast is **unofficial**. Changes at TIDAL can temporarily break features
   until Tidalfast is updated.
 
@@ -64,10 +77,9 @@ steps to reproduce the problem. See the
 ## Prior art
 
 Tidalfast is written in Rust, with [egui](https://www.egui.rs) and
-[fastframe](https://fastframe.dev) for its interface. fastframe is the shared
-foundation of a family of native apps, including Tidalfast's sibling
-[ZapFast](https://zapfast.rocks), a native client for WhatsApp. Its plugin
-support follows [TidaLuna](https://github.com/Inrixia/TidaLuna).
+[fastframe](https://fastframe.dev) for its interface, based on
+[Spotifast](https://github.com/crmne/spotifast). Its plugin support follows
+[TidaLuna](https://github.com/Inrixia/TidaLuna).
 
 Tidalfast is an independent project, not affiliated with or endorsed by
 TIDAL. TIDAL is a trademark of its owner.
