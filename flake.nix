@@ -2,7 +2,7 @@
   description = "TIDAL, native and fast";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     # rust-toolchain.toml pins the compiler so local builds and CI agree.
     # This reads that file rather than restating the version here.
     rust-overlay = {
@@ -19,10 +19,9 @@
       ...
     }:
     let
-      # nixpkgs 26.11 dropped x86_64-darwin, so that system cannot evaluate
-      # on nixos-unstable any more. Pinning nixos-26.05 would restore it
-      # until that branch stops receiving fixes (end of 2026); dropping it
-      # here keeps the unstable pin. Revisit when the pin moves.
+      # nixpkgs 26.11 dropped x86_64-darwin, so that system is not listed.
+      # nixos-26.05 still has it but stops receiving fixes at the end of 2026.
+      # Revisit when the pin moves to a release that supports it again.
       systems = [
         "aarch64-darwin"
         "aarch64-linux"
