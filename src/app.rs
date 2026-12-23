@@ -19339,6 +19339,28 @@ mod tests {
             app.offset_track(&list).map(|t| t.uri),
             Some("tidal:track:553".into())
         );
+        // Liked Songs plays as a plain list, and its rows are known too.
+        let liked = PlayRequest::tracks(vec!["tidal:track:e".into(), "tidal:track:liked".into()])
+            .starting_at_index(1);
+        assert!(app.offset_track(&local_load(&liked, false)).is_none());
+        app.liked_songs.absorb(
+            0,
+            crate::api::models::Page {
+                items: vec![SavedTrack {
+                    added_at: None,
+                    track: song("liked", false),
+                }],
+                total: 1,
+                limit: 50,
+                offset: 0,
+                next: None,
+            },
+            0,
+        );
+        assert_eq!(
+            app.offset_track(&local_load(&liked, false)).map(|t| t.uri),
+            Some("tidal:track:liked".into())
+        );
         // Loaded album page from offset 0 exposes its first playable track immediately.
         app.album_pages.insert(
             "alb1".into(),

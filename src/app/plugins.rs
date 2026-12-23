@@ -1852,6 +1852,7 @@ impl App {
                 let PlayableItem::Track(t) = p;
                 t
             })
+            .chain(self.liked_songs.tidal_tracks())
             .find(is)
             .cloned()
             .or_else(|| crate::luna::plugin_track(id))

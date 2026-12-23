@@ -215,6 +215,16 @@ impl LikedSongs {
         self.changes.get(uri).map(|change| change.saved)
     }
 
+    /// The songs as TIDAL listed them. One liked or unliked here since is
+    /// left out: its row may be a copy made here.
+    pub fn tidal_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.server
+            .items
+            .iter()
+            .map(|item| &item.track)
+            .filter(|track| !self.changes.contains_key(&track.uri))
+    }
+
     pub fn update_track(&mut self, track: &Track) -> bool {
         if let Some(change) = self.changes.get_mut(&track.uri) {
             self.synced = None;
