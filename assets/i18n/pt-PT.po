@@ -6,7 +6,7 @@ msgstr ""
 "Project-Id-Version: Tidalfast\n"
 "Report-Msgid-Bugs-To: https://github.com/CIoudGuy/tidalfast/issues/new?"
 "template=translation.yml\n"
-"POT-Creation-Date: 2026-11-04 17:34+0200\n"
+"POT-Creation-Date: 2026-12-23 20:25-0300\n"
 "PO-Revision-Date: 2026-09-23 20:00+0000\n"
 "Last-Translator: Tidalfast contributors\n"
 "Language-Team: European Portuguese\n"
@@ -17,13 +17,13 @@ msgstr ""
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
 #. Translators: The play button on a Library card. {name} is the playlist, album, or artist.
-#: src/ui/sidebar.rs:181
+#: src/ui/sidebar.rs:184
 #, rust-format
 msgid "Pause {name}"
 msgstr "Pausar {name}"
 
 #. Translators: The play button on a Library card. {name} is the playlist, album, or artist.
-#: src/ui/sidebar.rs:184
+#: src/ui/sidebar.rs:187
 #, rust-format
 msgid "Play {name}"
 msgstr "Reproduzir {name}"
@@ -31,181 +31,183 @@ msgstr "Reproduzir {name}"
 #. Translators: Keep {count} exactly as written. A folder's size in the sidebar.
 #. Translators: Keep {count} exactly as written. A playlist's size in the sidebar.
 #. Translators: The label beside the pointer while several items are dragged. {count} is how many.
-#: src/ui/sidebar.rs:405 src/ui/sidebar.rs:1476 src/ui/widgets.rs:2391
+#: src/ui/sidebar.rs:437 src/ui/sidebar.rs:1847 src/ui/widgets.rs:2786
 #, rust-format
 msgid "{count} item"
 msgid_plural "{count} items"
 msgstr[0] "{count} item"
 msgstr[1] "{count} itens"
 
-#: src/ui/sidebar.rs:464 src/ui/sidebar.rs:1425 src/ui/sidebar.rs:2421
-#: src/app.rs:3339 src/app.rs:6639 src/app.rs:21632 src/ui/collection.rs:4005
-#: src/ui/collection.rs:4527 src/ui/home.rs:205 src/ui/search.rs:504
-#: src/ui/search.rs:1153 src/ui/search.rs:1576 src/ui/search.rs:1791
+#: src/ui/sidebar.rs:495 src/ui/sidebar.rs:1526 src/ui/sidebar.rs:2911
+#: src/app.rs:3487 src/app.rs:7118 src/app.rs:22945 src/ui/collection.rs:4754
+#: src/ui/collection.rs:5192 src/ui/collection.rs:5791 src/ui/home.rs:225
+#: src/ui/search.rs:671 src/ui/search.rs:1515 src/ui/search.rs:1991
+#: src/ui/search.rs:2342
 msgid "Playlist"
 msgstr "Playlist"
 
-#: src/ui/sidebar.rs:474 src/ui/sidebar.rs:1995 src/app.rs:3313
-#: src/app.rs:21637 src/model.rs:913 src/ui/collection.rs:4251
-#: src/ui/collection.rs:4415 src/ui/keys.rs:243 src/ui/search.rs:987
-#: src/ui/save_later.rs:22 src/ui/purchases.rs:38 src/ui/uploads.rs:1430
+#: src/ui/sidebar.rs:505 src/ui/sidebar.rs:2400 src/app.rs:3461
+#: src/app.rs:22950 src/model.rs:943 src/ui/collection.rs:5498
+#: src/ui/collection.rs:5679 src/ui/keys.rs:304 src/ui/search.rs:155
+#: src/ui/save_later.rs:22 src/ui/purchases.rs:41 src/ui/uploads.rs:1504
 msgid "Tracks"
 msgstr "Faixas"
 
-#: src/ui/sidebar.rs:509
+#: src/ui/sidebar.rs:540
 msgid "Library order"
 msgstr "Ordem da biblioteca"
 
-#: src/ui/sidebar.rs:512 src/ui/home.rs:766 src/ui/home.rs:776
-#: src/ui/home.rs:797
+#: src/ui/sidebar.rs:543 src/ui/home.rs:1230 src/ui/home.rs:1240
+#: src/ui/home.rs:1259
 msgid "Recently played"
 msgstr "Reproduzidos recentemente"
 
-#: src/ui/sidebar.rs:514 src/ui/uploads.rs:1742
+#: src/ui/sidebar.rs:545 src/ui/uploads.rs:2000
 msgid "Name"
 msgstr "Nome"
 
-#: src/ui/sidebar.rs:517
+#: src/ui/sidebar.rs:548
 msgid "Recently added"
 msgstr "Adicionados recentemente"
 
-#: src/ui/sidebar.rs:519
+#: src/ui/sidebar.rs:550
 msgid "Local custom order"
 msgstr "Ordem personalizada local"
 
-#: src/ui/sidebar.rs:520
+#: src/ui/sidebar.rs:551
 msgid "TIDAL order"
 msgstr "Ordem do TIDAL"
 
-#: src/ui/sidebar.rs:646
+#: src/ui/sidebar.rs:677
 msgid "Show sidebar (Ctrl+B)"
 msgstr "Mostrar barra lateral (Ctrl+B)"
 
-#: src/ui/sidebar.rs:647
+#: src/ui/sidebar.rs:678
 msgid "Show sidebar (Cmd+B)"
 msgstr "Mostrar barra lateral (Cmd+B)"
 
-#: src/ui/sidebar.rs:668 src/ui/sidebar.rs:1875 src/ui/sidebar.rs:2191
+#: src/ui/sidebar.rs:697 src/ui/sidebar.rs:2280 src/ui/sidebar.rs:2653
 msgid "Music"
 msgstr "Música"
 
-#: src/ui/sidebar.rs:680 src/ui/sidebar.rs:1881 src/ui/sidebar.rs:2204
+#: src/ui/sidebar.rs:709 src/ui/sidebar.rs:2286 src/ui/sidebar.rs:2666
 #: src/ui/explore.rs:69
 msgid "Explore"
 msgstr "Explorar"
 
-#: src/ui/sidebar.rs:716 src/ui/sidebar.rs:2409 src/ui/library.rs:44
-msgid "Create a playlist"
-msgstr "Criar playlist"
-
-#: src/ui/sidebar.rs:1522 src/ui/sidebar.rs:1887 src/ui/feed.rs:33
-msgid "Feed"
-msgstr "Feed"
-
-#: src/ui/sidebar.rs:1631 src/ui/sidebar.rs:1893 src/ui/uploads.rs:53
-#: src/ui/uploads.rs:74 src/ui/uploads.rs:118
-msgid "Upload"
-msgstr "Carregar"
-
-#: src/ui/sidebar.rs:1899 src/ui/sidebar.rs:2221 src/ui/sidebar.rs:2293
+#: src/ui/sidebar.rs:723 src/ui/sidebar.rs:2304 src/ui/sidebar.rs:2683
+#: src/ui/sidebar.rs:2755
 msgid "Collection"
 msgstr "Coleção"
 
-#: src/ui/sidebar.rs:1988 src/ui/library.rs:48 src/ui/now_playing.rs:894
-msgid "Mixes & Radio"
-msgstr "Mixes e rádio"
+#: src/ui/sidebar.rs:748 src/ui/sidebar.rs:2897 src/ui/library.rs:57
+msgid "Create a playlist"
+msgstr "Criar playlist"
 
-#: src/ui/sidebar.rs:1991 src/model.rs:916 src/ui/artist.rs:221
-#: src/ui/artist.rs:1416 src/ui/artist.rs:2389 src/ui/library.rs:42
-#: src/ui/library.rs:43 src/ui/profile.rs:129 src/ui/menus.rs:634
-#: src/ui/downloads.rs:509 src/ui/save_later.rs:24
-msgid "Playlists"
-msgstr "Playlists"
-
-#: src/ui/sidebar.rs:1994 src/model.rs:915 src/model.rs:1181
-#: src/ui/artist.rs:1054 src/ui/artist.rs:1409 src/ui/artist.rs:2358
-#: src/ui/library.rs:30 src/ui/downloads.rs:508 src/ui/save_later.rs:21
-#: src/ui/purchases.rs:37
-msgid "Albums"
-msgstr "Álbuns"
-
-#: src/ui/sidebar.rs:1996 src/model.rs:918 src/ui/artist.rs:250
-#: src/ui/artist.rs:1414 src/ui/videos.rs:44 src/ui/videos.rs:52
-#: src/ui/save_later.rs:25
-msgid "Videos"
-msgstr "Vídeos"
-
-#: src/ui/sidebar.rs:1997 src/model.rs:914 src/ui/library.rs:36
-msgid "Profiles"
-msgstr "Perfis"
-
-#: src/ui/sidebar.rs:1998 src/ui/purchases.rs:21
-msgid "Purchases"
-msgstr "Compras"
-
-#: src/ui/sidebar.rs:2001 src/ui/menus.rs:752 src/ui/save_later.rs:75
-msgid "Save for Later"
-msgstr "Guardar para depois"
-
-#: src/ui/sidebar.rs:2006 src/ui/settings.rs:1707 src/ui/collection.rs:1499
-#: src/ui/collection.rs:4357 src/app/downloads.rs:709
-msgid "Downloaded"
-msgstr "Transferidos"
-
-#: src/ui/sidebar.rs:2390
-msgid "All playlists"
-msgstr "Todas as playlists"
-
-#: src/ui/sidebar.rs:2434
-msgid "Folder"
-msgstr "Pasta"
-
-#: src/ui/sidebar.rs:2452
-msgid "Sort playlists"
-msgstr "Ordenar playlists"
-
-#: src/ui/sidebar.rs:2502
-msgid "Hide sidebar (Ctrl+B)"
-msgstr "Ocultar barra lateral (Ctrl+B)"
-
-#: src/ui/sidebar.rs:2503
-msgid "Hide sidebar (Cmd+B)"
-msgstr "Ocultar barra lateral (Cmd+B)"
-
-#: src/ui/sidebar.rs:2621 src/app.rs:3377 src/ui/artist.rs:525
-#: src/ui/home.rs:246 src/ui/home.rs:889 src/ui/search.rs:1036
+#: src/ui/sidebar.rs:1727 src/app.rs:3525 src/ui/artist.rs:626
+#: src/ui/home.rs:266 src/ui/home.rs:1312 src/ui/search.rs:1382
 msgid "Artist"
 msgstr "Artista"
 
-#: src/ui/sidebar.rs:2717
+#: src/ui/sidebar.rs:1893 src/ui/sidebar.rs:2292 src/ui/feed.rs:33
+msgid "Feed"
+msgstr "Feed"
+
+#: src/ui/sidebar.rs:2008 src/ui/sidebar.rs:2298 src/ui/uploads.rs:53
+#: src/ui/uploads.rs:77 src/ui/uploads.rs:121
+msgid "Upload"
+msgstr "Carregar"
+
+#: src/ui/sidebar.rs:2393 src/ui/library.rs:61 src/ui/now_playing.rs:1243
+msgid "Mixes & Radio"
+msgstr "Mixes e rádio"
+
+#: src/ui/sidebar.rs:2396 src/model.rs:946 src/ui/artist.rs:287
+#: src/ui/artist.rs:1690 src/ui/artist.rs:2807 src/ui/library.rs:55
+#: src/ui/library.rs:56 src/ui/library.rs:809 src/ui/profile.rs:185
+#: src/ui/menus.rs:666 src/ui/downloads.rs:523 src/ui/save_later.rs:24
+msgid "Playlists"
+msgstr "Playlists"
+
+#: src/ui/sidebar.rs:2399 src/model.rs:945 src/model.rs:1213
+#: src/ui/artist.rs:1188 src/ui/artist.rs:1683 src/ui/artist.rs:2769
+#: src/ui/library.rs:43 src/ui/downloads.rs:522 src/ui/save_later.rs:21
+#: src/ui/purchases.rs:40
+msgid "Albums"
+msgstr "Álbuns"
+
+#: src/ui/sidebar.rs:2401 src/model.rs:948 src/ui/artist.rs:316
+#: src/ui/artist.rs:1688 src/ui/videos.rs:44 src/ui/save_later.rs:25
+msgid "Videos"
+msgstr "Vídeos"
+
+#: src/ui/sidebar.rs:2402 src/model.rs:944 src/ui/library.rs:49
+msgid "Profiles"
+msgstr "Perfis"
+
+#: src/ui/sidebar.rs:2403 src/ui/purchases.rs:21
+msgid "Purchases"
+msgstr "Compras"
+
+#: src/ui/sidebar.rs:2406 src/ui/menus.rs:805 src/ui/save_later.rs:75
+msgid "Save for Later"
+msgstr "Guardar para depois"
+
+#: src/ui/sidebar.rs:2411 src/ui/settings.rs:1979 src/ui/collection.rs:2031
+#: src/ui/collection.rs:5621 src/app/downloads.rs:716
+msgid "Downloaded"
+msgstr "Transferidos"
+
+#: src/ui/sidebar.rs:2866
+msgid "All playlists"
+msgstr "Todas as playlists"
+
+#: src/ui/sidebar.rs:2924
+msgid "Folder"
+msgstr "Pasta"
+
+#: src/ui/sidebar.rs:2949
+msgid "Sort playlists"
+msgstr "Ordenar playlists"
+
+#: src/ui/sidebar.rs:3010
+msgid "Hide sidebar (Ctrl+B)"
+msgstr "Ocultar barra lateral (Ctrl+B)"
+
+#: src/ui/sidebar.rs:3011
+msgid "Hide sidebar (Cmd+B)"
+msgstr "Ocultar barra lateral (Cmd+B)"
+
+#: src/ui/sidebar.rs:3141
 msgid "Nothing here yet."
 msgstr "Ainda não há nada aqui."
 
-#: src/ui/sidebar.rs:2719
+#: src/ui/sidebar.rs:3143
 msgid "No matches."
 msgstr "Sem resultados."
 
-#: src/ui/sidebar.rs:3412
+#: src/ui/sidebar.rs:3844
 msgid "Sort by recently played"
 msgstr "Ordenar por reproduzidos recentemente"
 
-#: src/ui/sidebar.rs:3431 src/ui/equalizer.rs:693
+#: src/ui/sidebar.rs:3863 src/ui/library.rs:778 src/ui/equalizer.rs:693
 msgid "Rename"
 msgstr "Mudar o nome"
 
-#: src/ui/sidebar.rs:3443
+#: src/ui/sidebar.rs:3875 src/ui/library.rs:789
 msgid "Delete folder"
 msgstr "Eliminar pasta"
 
-#: src/ui/sidebar.rs:3460 src/ui/menus.rs:1561 src/ui/videos.rs:433
+#: src/ui/sidebar.rs:3892 src/ui/collection.rs:1908 src/ui/menus.rs:1751
+#: src/ui/videos.rs:649
 msgid "Play now"
 msgstr "Reproduzir agora"
 
-#: src/ui/sidebar.rs:3478
+#: src/ui/sidebar.rs:3910
 msgid "Unpin"
 msgstr "Desafixar"
 
-#: src/ui/sidebar.rs:3480
+#: src/ui/sidebar.rs:3912
 msgid "Pin to top"
 msgstr "Fixar no topo"
 
@@ -221,9 +223,9 @@ msgstr[1] "Playlist • {count} músicas"
 #. Translators: Keep {count} exactly as written.
 #. Translators: Keep {count} exactly as written. Shown in capitals on page headers.
 #. Translators: Keep {count} exactly as written. It becomes the number of selected tracks.
-#: src/i18n.rs:195 src/ui/collection.rs:4454 src/ui/collection.rs:4483
-#: src/ui/search.rs:699 src/ui/menus.rs:101 src/ui/menus.rs:1244
-#: src/ui/uploads.rs:244 src/ui/uploads.rs:707
+#: src/i18n.rs:195 src/ui/collection.rs:5718 src/ui/collection.rs:5747
+#: src/ui/search.rs:873 src/ui/menus.rs:101 src/ui/menus.rs:1407
+#: src/ui/uploads.rs:247 src/ui/uploads.rs:779
 #, rust-format
 msgid "{count} track"
 msgid_plural "{count} tracks"
@@ -231,7 +233,7 @@ msgstr[0] "{count} música"
 msgstr[1] "{count} músicas"
 
 #. Translators: Keep {count} exactly as written. It becomes a number of playlists.
-#: src/i18n.rs:206
+#: src/i18n.rs:206 src/ui/library.rs:727
 #, rust-format
 msgid "{count} playlist"
 msgid_plural "{count} playlists"
@@ -256,109 +258,112 @@ msgstr "{name}, pasta, fechada"
 msgid "{name}, folder, expanded"
 msgstr "{name}, pasta, aberta"
 
-#: src/i18n.rs:262 src/i18n.rs:265 src/ui/keys.rs:239 src/ui/home_feeds.rs:610
-#: src/ui/titlebar.rs:165
+#: src/i18n.rs:262 src/i18n.rs:265 src/ui/home.rs:1174 src/ui/keys.rs:300
+#: src/ui/home_feeds.rs:694 src/ui/titlebar.rs:245
 msgid "Home"
 msgstr "Início"
 
-#: src/i18n.rs:369 src/ui/menus.rs:1700
+#: src/i18n.rs:369 src/ui/menus.rs:1896
 msgid "Unfollow"
 msgstr "Deixar de seguir"
 
-#: src/i18n.rs:371 src/ui/menus.rs:1759
+#: src/i18n.rs:371 src/ui/menus.rs:1958
 msgctxt "artist"
 msgid "Unfollow"
 msgstr "Deixar de seguir"
 
-#: src/ui/player_bar.rs:710 src/ui/lyrics.rs:172 src/ui/lyrics.rs:375
-#: src/ui/compact.rs:606 src/ui/now_playing.rs:319
+#: src/ui/player_bar.rs:794 src/ui/lyrics.rs:172 src/ui/lyrics.rs:375
+#: src/ui/compact.rs:692 src/ui/now_playing.rs:500
 msgid "Nothing playing"
 msgstr "Nada em reprodução"
 
-#: src/ui/player_bar.rs:716 src/app.rs:9694 src/ui/now_playing.rs:320
+#: src/ui/player_bar.rs:800 src/app.rs:10397 src/ui/now_playing.rs:501
 msgid "Pick a track, album, or playlist"
 msgstr "Escolhe uma música, um álbum ou uma playlist"
 
-#: src/ui/player_bar.rs:1091 src/ui/widgets.rs:2270 src/ui/widgets.rs:3885
-#: src/ui/collection.rs:4070 src/ui/collection.rs:4092 src/ui/dialogs.rs:140
-#: src/ui/radio.rs:256 src/ui/menus.rs:714 src/ui/menus.rs:728
-#: src/ui/menus.rs:1278 src/ui/compact.rs:503
+#: src/ui/player_bar.rs:1223 src/ui/widgets.rs:2656 src/ui/widgets.rs:4680
+#: src/ui/widgets.rs:6232 src/ui/collection.rs:5257 src/ui/collection.rs:5279
+#: src/ui/dialogs.rs:305 src/ui/radio.rs:286 src/ui/menus.rs:767
+#: src/ui/menus.rs:781 src/ui/menus.rs:1461 src/ui/compact.rs:567
+#: src/ui/videos.rs:347
 msgid "Remove from My Collection"
 msgstr "Remover da Minha coleção"
 
-#: src/ui/player_bar.rs:1098 src/ui/widgets.rs:2272 src/ui/widgets.rs:3891
-#: src/ui/collection.rs:4069 src/ui/collection.rs:4091 src/ui/radio.rs:255
-#: src/ui/menus.rs:716 src/ui/menus.rs:730 src/ui/menus.rs:1280
-#: src/ui/compact.rs:505
+#: src/ui/player_bar.rs:1230 src/ui/widgets.rs:2658 src/ui/widgets.rs:4686
+#: src/ui/widgets.rs:6238 src/ui/collection.rs:5256 src/ui/collection.rs:5278
+#: src/ui/radio.rs:285 src/ui/menus.rs:769 src/ui/menus.rs:783
+#: src/ui/menus.rs:1463 src/ui/compact.rs:569 src/ui/videos.rs:353
 msgid "Add to My Collection"
 msgstr "Adicionar à Minha coleção"
 
-#: src/ui/player_bar.rs:1169
+#: src/ui/player_bar.rs:1296
 msgid "Don't play this"
 msgstr "Não reproduzir isto"
 
-#: src/ui/player_bar.rs:1242 src/ui/queue.rs:1329 src/ui/widgets.rs:2316
-#: src/ui/widgets.rs:3841 src/ui/artist.rs:969 src/ui/artist.rs:1676
-#: src/ui/artist.rs:1835 src/ui/artist.rs:2272 src/ui/collection.rs:1210
-#: src/ui/now_playing.rs:1124 src/ui/now_playing_video.rs:312
-#: src/ui/sticky.rs:488 src/ui/album_credits.rs:549 src/ui/uploads.rs:1542
+#: src/ui/player_bar.rs:1377 src/ui/queue.rs:1462 src/ui/widgets.rs:2702
+#: src/ui/widgets.rs:4622 src/ui/artist.rs:1103 src/ui/artist.rs:2006
+#: src/ui/artist.rs:2172 src/ui/artist.rs:2678 src/ui/collection.rs:1664
+#: src/ui/search.rs:2488 src/ui/now_playing.rs:1527
+#: src/ui/now_playing_video.rs:363 src/ui/videos.rs:377 src/ui/sticky.rs:490
+#: src/ui/album_credits.rs:647 src/ui/uploads.rs:1694
 msgid "More"
 msgstr "Mais"
 
-#: src/ui/player_bar.rs:1460 src/ui/player_bar.rs:1467 src/ui/artist.rs:938
-#: src/ui/artist.rs:1672 src/ui/artist.rs:1815 src/ui/artist.rs:1880
-#: src/ui/artist.rs:2218 src/ui/collection.rs:1163 src/ui/menus.rs:1627
-#: src/ui/titlebar.rs:184 src/ui/sticky.rs:562
+#: src/ui/player_bar.rs:1647 src/ui/player_bar.rs:1654 src/ui/artist.rs:1071
+#: src/ui/artist.rs:2002 src/ui/artist.rs:2152 src/ui/artist.rs:2217
+#: src/ui/artist.rs:2624 src/ui/collection.rs:1617 src/ui/collection.rs:1915
+#: src/ui/menus.rs:1817 src/ui/titlebar.rs:266 src/ui/sticky.rs:593
 msgid "Shuffle"
 msgstr "Ordem aleatória"
 
-#: src/ui/player_bar.rs:1493 src/ui/compact.rs:427
-#: src/ui/now_playing_video.rs:498 src/ui/titlebar.rs:183
+#: src/ui/player_bar.rs:1684 src/app.rs:970 src/app.rs:13608
+#: src/ui/compact.rs:483 src/ui/now_playing_video.rs:566 src/ui/titlebar.rs:265
 msgid "Previous"
 msgstr "Anterior"
 
-#: src/ui/player_bar.rs:1540 src/ui/collection.rs:1408 src/ui/compact.rs:434
-#: src/ui/now_playing_video.rs:517
+#: src/ui/player_bar.rs:1731 src/ui/collection.rs:1887 src/ui/compact.rs:490
+#: src/ui/now_playing_video.rs:585 src/ui/uploads.rs:408
 msgid "Pause"
 msgstr "Pausar"
 
-#: src/ui/player_bar.rs:1542 src/ui/artist.rs:919 src/ui/artist.rs:1671
-#: src/ui/artist.rs:1822 src/ui/artist.rs:1890 src/ui/artist.rs:2210
-#: src/ui/collection.rs:1410 src/ui/compact.rs:436
-#: src/ui/now_playing_video.rs:519
+#: src/ui/player_bar.rs:1733 src/app.rs:31528 src/ui/artist.rs:1052
+#: src/ui/artist.rs:2001 src/ui/artist.rs:2159 src/ui/artist.rs:2227
+#: src/ui/artist.rs:2616 src/ui/collection.rs:1889 src/ui/compact.rs:492
+#: src/ui/now_playing_video.rs:587 src/ui/uploads.rs:410
 msgid "Play"
 msgstr "Reproduzir"
 
-#: src/ui/player_bar.rs:1572 src/ui/compact.rs:446
-#: src/ui/now_playing_video.rs:535 src/ui/titlebar.rs:182
+#: src/ui/player_bar.rs:1763 src/app.rs:969 src/app.rs:13607
+#: src/ui/compact.rs:502 src/ui/now_playing_video.rs:603 src/ui/titlebar.rs:264
 msgid "Next"
 msgstr "Seguinte"
 
-#: src/ui/player_bar.rs:1581 src/ui/titlebar.rs:185
+#: src/ui/player_bar.rs:1772 src/ui/titlebar.rs:267
 msgid "Repeat"
 msgstr "Repetir"
 
-#: src/ui/player_bar.rs:1585
+#: src/ui/player_bar.rs:1776
 msgid "Repeat one"
 msgstr "Repetir uma música"
 
-#: src/ui/player_bar.rs:1590
+#: src/ui/player_bar.rs:1781
 msgid "Repeat off"
 msgstr "Desativar repetição"
 
-#: src/ui/player_bar.rs:1721 src/ui/compact.rs:578
+#: src/ui/player_bar.rs:2028 src/ui/compact.rs:648
+#: src/ui/now_playing_video.rs:653
 msgid "Playback position (%)"
 msgstr "Posição de reprodução (%)"
 
-#: src/ui/player_bar.rs:1815 src/ui/player_utility.rs:502
+#: src/ui/player_bar.rs:2186 src/ui/player_utility.rs:623
 msgid "Bit-perfect"
 msgstr "Bit-perfect"
 
-#: src/ui/player_bar.rs:1933
+#: src/ui/player_bar.rs:2322 src/ui/keys.rs:330
 msgid "Compact mode"
 msgstr "Modo compacto"
 
-#: src/ui/player_bar.rs:1997
+#: src/ui/player_bar.rs:2386
 msgid ""
 "Bit-perfect playback: the volume stays at 100%. Turn the volume down on your "
 "device."
@@ -366,103 +371,153 @@ msgstr ""
 "Reprodução bit-perfect: o volume fica nos 100%. Baixe o volume no seu "
 "dispositivo."
 
-#: src/ui/player_bar.rs:2002
+#: src/ui/player_bar.rs:2391
 msgid "This device's volume can't be changed from Tidalfast"
 msgstr "O volume deste dispositivo não pode ser alterado a partir do Tidalfast"
 
-#: src/ui/player_bar.rs:2041 src/ui/queue.rs:24 src/ui/queue.rs:41
+#: src/ui/player_bar.rs:2437 src/ui/queue.rs:25 src/ui/queue.rs:43
 msgid "Queue"
 msgstr "Fila"
 
-#: src/ui/queue.rs:42 src/ui/menus.rs:578 src/ui/menus.rs:654
+#: src/ui/player_bar.rs:2952 src/ui/settings.rs:660
+msgctxt "video quality"
+msgid "Auto"
+msgstr "Automático"
+
+#: src/ui/player_bar.rs:2953 src/ui/settings.rs:661
+msgid "The best that fits the window"
+msgstr "A melhor que cabe na janela"
+
+#: src/ui/player_bar.rs:2979 src/ui/settings.rs:562
+msgctxt "streaming quality"
+msgid "Max"
+msgstr "Máx."
+
+#: src/ui/player_bar.rs:2980 src/ui/settings.rs:563
+msgid "Up to 24-bit, 192 kHz"
+msgstr "Até 24 bits, 192 kHz"
+
+#: src/ui/player_bar.rs:2984 src/ui/settings.rs:557
+msgctxt "streaming quality"
+msgid "Lossless"
+msgstr "Sem perdas"
+
+#: src/ui/player_bar.rs:2985 src/ui/settings.rs:558
+msgid "16-bit, 44.1 kHz"
+msgstr "16 bits, 44,1 kHz"
+
+#: src/ui/player_bar.rs:2989 src/ui/settings.rs:552
+msgctxt "streaming quality"
+msgid "High"
+msgstr "Alta"
+
+#: src/ui/player_bar.rs:2990 src/ui/settings.rs:553
+msgid "AAC 320 kbps"
+msgstr "AAC 320 kbps"
+
+#: src/ui/player_bar.rs:2994 src/ui/settings.rs:547
+msgctxt "streaming quality"
+msgid "Low"
+msgstr "Baixa"
+
+#: src/ui/player_bar.rs:2995
+msgid "AAC 96 kbps"
+msgstr ""
+
+#: src/ui/player_bar.rs:3039
+msgid "Playback settings"
+msgstr ""
+
+#: src/ui/queue.rs:44 src/ui/menus.rs:605 src/ui/menus.rs:697
 msgid "Recent"
 msgstr "Recentes"
 
-#: src/ui/queue.rs:79
+#: src/ui/queue.rs:92
 msgid "Save as a playlist"
 msgstr "Guardar como playlist"
 
-#: src/ui/queue.rs:96 src/ui/queue.rs:1073
+#: src/ui/queue.rs:173 src/ui/queue.rs:1187
 msgid "Clear queue"
 msgstr "Limpar fila"
 
-#: src/ui/queue.rs:199 src/ui/queue.rs:212 src/ui/queue.rs:1030
+#: src/ui/queue.rs:278 src/ui/queue.rs:291 src/ui/queue.rs:1135
 msgid "Playing from"
 msgstr "A reproduzir de"
 
-#: src/ui/queue.rs:232
+#: src/ui/queue.rs:311
 msgid "Now playing"
 msgstr "A reproduzir"
 
-#: src/ui/queue.rs:274
+#: src/ui/queue.rs:353
 msgid "Nothing queued"
 msgstr "Nenhuma música na fila"
 
-#: src/ui/queue.rs:275
+#: src/ui/queue.rs:354
 msgid "Queued tracks appear here."
 msgstr "As músicas na fila aparecem aqui."
 
 #. Translators: Songs added manually, before the current playlist or album continues.
-#: src/ui/queue.rs:295
+#: src/ui/queue.rs:374
 msgid "Playing next"
 msgstr "A seguir"
 
-#: src/ui/queue.rs:402
+#: src/ui/queue.rs:482
 msgid "Next up from"
 msgstr "A seguir de"
 
 #. Translators: Upcoming songs from the current playlist or album, after manually queued songs.
-#: src/ui/queue.rs:403 src/ui/queue.rs:412
+#: src/ui/queue.rs:483 src/ui/queue.rs:492
 msgid "Next up"
 msgstr "Depois"
 
-#: src/ui/queue.rs:458 src/ui/queue.rs:491 src/ui/widgets.rs:5490
-#: src/ui/collection.rs:3211 src/ui/plugins.rs:2270 src/ui/blocked.rs:49
+#: src/ui/queue.rs:538 src/ui/queue.rs:571 src/ui/widgets.rs:6976
+#: src/ui/collection.rs:4305 src/ui/plugins.rs:2360 src/ui/blocked.rs:49
 msgid "Retry"
 msgstr "Tentar novamente"
 
-#: src/ui/queue.rs:473
+#: src/ui/queue.rs:553
 msgid "No recent plays"
 msgstr "Nenhuma reprodução recente"
 
-#: src/ui/queue.rs:474
+#: src/ui/queue.rs:554
 msgid "Played tracks appear here."
 msgstr "As músicas reproduzidas aparecem aqui."
 
-#: src/ui/queue.rs:550
+#: src/ui/queue.rs:630 src/ui/search.rs:244
 msgid "Load more"
 msgstr "Carregar mais"
 
-#: src/ui/queue.rs:874 src/ui/queue.rs:889 src/ui/titlebar.rs:167
+#: src/ui/queue.rs:971 src/ui/queue.rs:986 src/ui/titlebar.rs:247
 msgid "Play queue"
 msgstr "Fila de reprodução"
 
-#: src/ui/queue.rs:901 src/ui/lyrics.rs:133 src/ui/artist.rs:826
-#: src/ui/dialogs.rs:792 src/ui/dialogs.rs:952 src/ui/dialogs.rs:1776
-#: src/ui/mod.rs:1326 src/ui/now_playing.rs:395 src/ui/now_playing_video.rs:152
-#: src/ui/now_playing_video.rs:490 src/ui/blocked.rs:29 src/ui/uploads.rs:492
+#: src/ui/queue.rs:999 src/ui/lyrics.rs:133 src/ui/artist.rs:958
+#: src/ui/dialogs.rs:1181 src/ui/dialogs.rs:1343 src/ui/dialogs.rs:2168
+#: src/ui/mod.rs:1423 src/ui/now_playing.rs:578 src/ui/now_playing_video.rs:173
+#: src/ui/now_playing_video.rs:558 src/ui/blocked.rs:29 src/ui/uploads.rs:564
 msgid "Close"
 msgstr "Fechar"
 
-#: src/ui/queue.rs:998
+#: src/ui/queue.rs:1103
 msgid "History"
 msgstr "Histórico"
 
-#: src/ui/queue.rs:1065 src/ui/widgets.rs:6298
+#: src/ui/queue.rs:1179 src/ui/widgets.rs:7830 src/ui/settings.rs:1030
+#: src/ui/collection.rs:1557
 msgid "Clear"
 msgstr "Limpar"
 
 #. Translators: {title} is a song name, {subtitle} its artists.
-#: src/ui/queue.rs:1154 src/ui/widgets.rs:1729
+#: src/ui/queue.rs:1277 src/ui/widgets.rs:2028
 #, rust-format
 msgid "Play {title}, {subtitle}"
 msgstr "Reproduzir {title}, {subtitle}"
 
-#: src/ui/queue.rs:1314 src/ui/dialogs.rs:171
+#: src/ui/queue.rs:1447 src/ui/dialogs.rs:336
 msgid "Remove"
 msgstr "Remover"
 
-#: src/ui/lyrics.rs:122 src/ui/compact.rs:316 src/ui/now_playing.rs:211
+#: src/ui/lyrics.rs:122 src/ui/compact.rs:372 src/ui/now_playing.rs:296
 msgid "Lyrics"
 msgstr "Letra"
 
@@ -474,186 +529,199 @@ msgstr "Letra em ecrã inteiro"
 msgid "Play a track to see its lyrics."
 msgstr "Reproduz uma música para veres a letra."
 
-#: src/ui/lyrics.rs:184 src/ui/lyrics.rs:201 src/app.rs:12761
-#: src/ui/artist.rs:412 src/ui/artist.rs:446 src/ui/collection.rs:3554
-#: src/ui/collection.rs:3715 src/ui/collection.rs:3748
-#: src/ui/collection.rs:3807 src/ui/collection.rs:3929
-#: src/ui/collection.rs:3962 src/ui/collection.rs:4242 src/ui/library.rs:305
-#: src/ui/library.rs:470 src/ui/downloads.rs:40 src/ui/save_later.rs:154
-#: src/ui/purchases.rs:116
+#: src/ui/lyrics.rs:184 src/ui/lyrics.rs:201 src/ui/lyrics.rs:387
+#: src/ui/lyrics.rs:404 src/app.rs:13993 src/ui/artist.rs:505
+#: src/ui/artist.rs:539 src/ui/collection.rs:4648 src/ui/collection.rs:4893
+#: src/ui/collection.rs:4926 src/ui/collection.rs:4985
+#: src/ui/collection.rs:5116 src/ui/collection.rs:5149
+#: src/ui/collection.rs:5489 src/ui/library.rs:321 src/ui/library.rs:500
+#: src/ui/downloads.rs:40 src/ui/compact.rs:711 src/ui/compact.rs:758
+#: src/ui/now_playing.rs:978 src/ui/now_playing.rs:1007
+#: src/ui/now_playing.rs:1309 src/ui/now_playing.rs:1326
+#: src/ui/save_later.rs:157 src/ui/purchases.rs:119
 msgid "You're offline"
 msgstr "Estás offline"
 
-#: src/ui/lyrics.rs:187 src/ui/lyrics.rs:204 src/ui/artist.rs:415
-#: src/ui/artist.rs:449 src/ui/collection.rs:3557 src/ui/collection.rs:3718
-#: src/ui/collection.rs:3751 src/ui/collection.rs:3810
-#: src/ui/collection.rs:3932 src/ui/collection.rs:3965
-#: src/ui/collection.rs:4245 src/ui/library.rs:308 src/ui/library.rs:473
-#: src/ui/downloads.rs:55 src/ui/save_later.rs:157 src/ui/purchases.rs:119
+#: src/ui/lyrics.rs:187 src/ui/lyrics.rs:204 src/ui/lyrics.rs:390
+#: src/ui/lyrics.rs:407 src/ui/artist.rs:508 src/ui/artist.rs:542
+#: src/ui/collection.rs:4651 src/ui/collection.rs:4896
+#: src/ui/collection.rs:4929 src/ui/collection.rs:4988
+#: src/ui/collection.rs:5119 src/ui/collection.rs:5152
+#: src/ui/collection.rs:5492 src/ui/library.rs:324 src/ui/library.rs:503
+#: src/ui/downloads.rs:55 src/ui/now_playing.rs:981 src/ui/now_playing.rs:1010
+#: src/ui/now_playing.rs:1312 src/ui/now_playing.rs:1329
+#: src/ui/save_later.rs:160 src/ui/purchases.rs:122
 msgid "Tidalfast will reconnect automatically when your connection returns."
 msgstr ""
 "O Tidalfast voltará a ligar-se automaticamente quando a ligação for "
 "restabelecida."
 
-#: src/ui/lyrics.rs:213 src/ui/lyrics.rs:390 src/ui/settings.rs:592
-#: src/ui/downloads.rs:488 src/ui/now_playing.rs:724
-#: src/ui/album_credits.rs:590 src/ui/album_extras.rs:82
+#: src/ui/lyrics.rs:213 src/ui/lyrics.rs:416 src/ui/settings.rs:690
+#: src/ui/dialogs.rs:2336 src/ui/downloads.rs:502 src/ui/compact.rs:747
+#: src/ui/now_playing.rs:992 src/ui/album_credits.rs:820
+#: src/ui/album_extras.rs:82
 msgid "Try again"
 msgstr "Tentar novamente"
 
-#: src/ui/lyrics.rs:224 src/ui/lyrics.rs:401 src/ui/compact.rs:620
+#: src/ui/lyrics.rs:224 src/ui/lyrics.rs:427 src/ui/compact.rs:706
 msgid "No lyrics"
 msgstr "Sem letra"
 
-#: src/ui/lyrics.rs:225 src/ui/lyrics.rs:402
+#: src/ui/lyrics.rs:225 src/ui/lyrics.rs:428
 msgid "No lyrics found for this track."
 msgstr "Não foi encontrada letra para esta música."
 
-#: src/ui/lyrics.rs:234 src/ui/lyrics.rs:411 src/ui/compact.rs:616
+#: src/ui/lyrics.rs:234 src/ui/lyrics.rs:437 src/ui/compact.rs:702
 msgid "Instrumental"
 msgstr "Instrumental"
 
-#: src/ui/lyrics.rs:235 src/ui/lyrics.rs:412
+#: src/ui/lyrics.rs:235 src/ui/lyrics.rs:438
 msgid "No timed lyrics for this track."
 msgstr "Esta música não tem letra sincronizada."
 
-#: src/ui/lyrics.rs:359 src/ui/lyrics.rs:741
+#: src/ui/lyrics.rs:359 src/ui/lyrics.rs:781
 msgid "Sync Lyrics"
 msgstr "Sincronizar letra"
 
-#: src/ui/lyrics.rs:793
+#: src/ui/lyrics.rs:833
 msgid "The lyrics service is busy right now. Try again in a moment."
 msgstr ""
 "O serviço de letras está ocupado neste momento. Tente novamente dentro de "
 "instantes."
 
-#: src/ui/lyrics.rs:799
+#: src/ui/lyrics.rs:839
 msgid "Couldn't reach the lyrics service. Check your connection and try again."
 msgstr ""
 "Não foi possível aceder ao serviço de letras. Verifique a sua ligação e "
 "tente novamente."
 
 #. Translators: Keep {error} unchanged. It is the original failure detail.
-#: src/ui/lyrics.rs:806
+#: src/ui/lyrics.rs:846
 #, rust-format
 msgid "Couldn't fetch the lyrics: {error}"
 msgstr "Não foi possível obter a letra: {error}"
 
-#: src/ui/widgets.rs:1379 src/ui/library.rs:45
+#: src/ui/widgets.rs:1560 src/ui/library.rs:58 src/ui/library.rs:873
 msgid "Filter playlists"
 msgstr "Filtrar playlists"
 
-#: src/ui/widgets.rs:1407
+#: src/ui/widgets.rs:1588
 msgid "No editable playlists"
 msgstr "Não há playlists editáveis"
 
-#: src/ui/widgets.rs:1409 src/ui/library.rs:297
+#: src/ui/widgets.rs:1590 src/ui/library.rs:313 src/ui/library.rs:897
 msgid "No matching playlists"
 msgstr "Nenhuma playlist corresponde"
 
 #. Translators: {column} is a column heading of a song list, such as Title.
-#: src/ui/widgets.rs:2939
+#: src/ui/widgets.rs:3434
 #, rust-format
 msgid "Sort by {column}"
 msgstr "Ordenar por {column}"
 
-#: src/ui/widgets.rs:2944
+#: src/ui/widgets.rs:3439
 msgctxt "column heading"
 msgid "TITLE"
 msgstr "TÍTULO"
 
-#: src/ui/widgets.rs:2951
+#: src/ui/widgets.rs:3446
 msgid "Sort by playlist order"
 msgstr "Ordenar pela ordem da playlist"
 
-#: src/ui/widgets.rs:2977
+#: src/ui/widgets.rs:3472
 msgctxt "column heading"
 msgid "ARTIST"
 msgstr "ARTISTA"
 
-#: src/ui/widgets.rs:2989
+#: src/ui/widgets.rs:3484
 msgctxt "column heading"
 msgid "ALBUM"
 msgstr "ÁLBUM"
 
-#: src/ui/widgets.rs:3001
+#: src/ui/widgets.rs:3496
 msgctxt "column heading"
 msgid "ADDED BY"
 msgstr "ADICIONADO POR"
 
-#: src/ui/widgets.rs:3013
+#: src/ui/widgets.rs:3508
 msgctxt "column heading"
 msgid "DATE ADDED"
 msgstr "DATA DE ADIÇÃO"
 
-#: src/ui/widgets.rs:3041
+#: src/ui/widgets.rs:3536
 msgctxt "column heading"
 msgid "TIME"
 msgstr "DURAÇÃO"
 
-#: src/ui/widgets.rs:3047
+#: src/ui/widgets.rs:3542
 msgid "Sort by duration"
 msgstr "Ordenar por duração"
 
-#: src/ui/widgets.rs:3055
+#: src/ui/widgets.rs:3550
 msgctxt "column heading"
 msgid "BPM"
 msgstr "BPM"
 
-#: src/ui/widgets.rs:3057
+#: src/ui/widgets.rs:3552
 msgctxt "column heading"
 msgid "KEY"
 msgstr "TOM"
 
-#: src/ui/widgets.rs:3863 src/ui/menus.rs:500
+#: src/ui/widgets.rs:4656 src/ui/menus.rs:522
 msgid "Add to playlist"
 msgstr "Adicionar à playlist"
 
-#: src/ui/widgets.rs:5453 src/app.rs:12347
+#: src/ui/widgets.rs:6287
+msgid "More options"
+msgstr ""
+
+#: src/ui/widgets.rs:6939 src/app.rs:13330
 msgid "That needs a connection. Turn off offline mode to use TIDAL."
 msgstr "Isto precisa de ligação. Desativa o modo offline para usar o TIDAL."
 
-#: src/ui/widgets.rs:5461 src/app.rs:13949 src/app.rs:13963
+#: src/ui/widgets.rs:6947 src/app.rs:3904 src/app.rs:15231 src/app.rs:15245
+#: src/ui/dialogs.rs:2314
 msgid "Network connection error. Check your connection."
 msgstr "Erro de ligação à rede. Verifica a ligação."
 
-#: src/ui/widgets.rs:5480 src/ui/downloads.rs:84 src/ui/downloads.rs:109
+#: src/ui/widgets.rs:6966 src/ui/dialogs.rs:2330 src/ui/downloads.rs:84
+#: src/ui/downloads.rs:109
 msgid "Go online"
 msgstr "Ficar online"
 
-#: src/ui/widgets.rs:5988
+#: src/ui/widgets.rs:7518
 msgid "Cut"
 msgstr "Cortar"
 
-#: src/ui/widgets.rs:5993
+#: src/ui/widgets.rs:7523
 msgid "Copy"
 msgstr "Copiar"
 
-#: src/ui/widgets.rs:5998
+#: src/ui/widgets.rs:7528
 msgid "Paste"
 msgstr "Colar"
 
-#: src/ui/widgets.rs:6015
+#: src/ui/widgets.rs:7545
 msgid "Select all"
 msgstr "Selecionar tudo"
 
-#: src/ui/widgets.rs:6597
+#: src/ui/widgets.rs:8234
 msgid "Host"
 msgstr "Host"
 
-#: src/ui/widgets.rs:6614
+#: src/ui/widgets.rs:8251
 msgid "Port"
 msgstr "Porta"
 
-#: src/ui/widgets.rs:6632
+#: src/ui/widgets.rs:8269
 msgid "Username"
 msgstr "Nome de utilizador"
 
-#: src/ui/widgets.rs:6643
+#: src/ui/widgets.rs:8280
 msgid "Password"
 msgstr "Palavra-passe"
 
-#: src/ui/widgets.rs:6661
+#: src/ui/widgets.rs:8298
 msgid ""
 "Proxy login applies to Web requests. Local playback uses this proxy only "
 "without a login."
@@ -661,28 +729,36 @@ msgstr ""
 "As credenciais do proxy aplicam-se aos pedidos Web. A reprodução local só "
 "usa este proxy sem credenciais."
 
-#: src/ui/widgets.rs:6665
+#: src/ui/widgets.rs:8302
 msgid ""
 "TIDAL hostnames are resolved by the proxy. Local playback connects directly."
 msgstr ""
 "Os nomes de anfitrião do TIDAL são resolvidos pelo proxy. A reprodução local "
 "liga-se diretamente."
 
-#: src/app.rs:1001
+#: src/app.rs:962 src/app.rs:13601
+msgid "Show or hide Tidalfast"
+msgstr ""
+
+#: src/app.rs:972 src/app.rs:13609 src/ui/keys.rs:336 src/ui/titlebar.rs:240
+msgid "Quit"
+msgstr "Sair"
+
+#: src/app.rs:1086
 msgid "Restoring proxy settings"
 msgstr "A repor as definições de proxy"
 
-#: src/app.rs:1353
+#: src/app.rs:1450
 #, rust-format
 msgid "Tidalfast updated to v{version}"
 msgstr "O Tidalfast foi atualizado para a v{version}"
 
-#: src/app.rs:1356 src/ui/settings.rs:1835 src/ui/dialogs.rs:271
+#: src/app.rs:1453 src/ui/settings.rs:2107 src/ui/dialogs.rs:473
 msgid "What's new"
 msgstr "Novidades"
 
 #. Translators: {error} is a sentence saying why the proxy password could not be stored.
-#: src/app.rs:2387
+#: src/app.rs:2507
 #, rust-format
 msgid ""
 "{error} The original settings file is kept intact; changed preferences are "
@@ -691,99 +767,99 @@ msgstr ""
 "{error} O ficheiro de definições original foi mantido intacto; as "
 "preferências alteradas ainda não foram guardadas."
 
-#: src/app.rs:2408
+#: src/app.rs:2528
 #, rust-format
 msgid "Couldn't load AutoEQ's headphone list: {error}"
 msgstr "Não foi possível carregar a lista de auscultadores do AutoEQ: {error}"
 
-#: src/app.rs:2424
+#: src/app.rs:2544
 #, rust-format
 msgid "Couldn't load the AutoEQ profile: {error}"
 msgstr "Não foi possível carregar o perfil do AutoEQ: {error}"
 
 #. Translators: {version} is a version number such as 1.4.0.
-#: src/app.rs:2568
+#: src/app.rs:2705
 #, rust-format
 msgid "Tidalfast {version} is available"
 msgstr "O Tidalfast {version} está disponível"
 
-#: src/app.rs:2589
+#: src/app.rs:2726
 msgid "You're up to date"
 msgstr "Está atualizado"
 
-#: src/app.rs:2608
+#: src/app.rs:2745
 msgid "This build can't check for updates"
 msgstr "Esta versão não pode procurar atualizações"
 
-#: src/app.rs:2610
+#: src/app.rs:2747
 msgid "Couldn't reach the update server"
 msgstr "Não foi possível contactar o servidor de atualizações"
 
 #. Translators: {error} is an error message from the playback engine.
-#: src/app.rs:2683
+#: src/app.rs:2820
 #, rust-format
 msgid "Local playback: {error}"
 msgstr "Reprodução local: {error}"
 
-#: src/app.rs:2728
+#: src/app.rs:2865
 msgid "TIDAL hasn't confirmed your playlist changes yet. Try refreshing again."
 msgstr ""
 "O TIDAL ainda não confirmou as alterações à sua playlist. Tente atualizar "
 "novamente."
 
-#: src/app.rs:3222
+#: src/app.rs:3369
 msgid "The song you were playing isn't available anymore"
 msgstr "A música que estava a ouvir já não está disponível"
 
 #. Translators: {name} is a song title.
-#: src/app.rs:3227
+#: src/app.rs:3374
 #, rust-format
 msgid "{name} isn't available anymore"
 msgstr "{name} já não está disponível"
 
-#: src/app.rs:3321 src/app/radio.rs:191 src/ui/radio.rs:37 src/ui/radio.rs:81
+#: src/app.rs:3469 src/app/radio.rs:191 src/ui/radio.rs:37 src/ui/radio.rs:81
 msgid "Radio"
 msgstr "Rádio"
 
-#: src/app.rs:3355 src/api/models.rs:306 src/ui/search.rs:502
-#: src/ui/search.rs:1575 src/ui/search.rs:1771 src/ui/feed.rs:123
-#: src/ui/uploads.rs:1295
+#: src/app.rs:3503 src/api/models.rs:306 src/ui/search.rs:669
+#: src/ui/search.rs:1990 src/ui/search.rs:2322 src/ui/feed.rs:123
+#: src/ui/uploads.rs:1369
 msgid "Album"
 msgstr "Álbum"
 
-#: src/app.rs:3386
+#: src/app.rs:3534
 #, rust-format
 msgid "{artist} top tracks"
 msgstr "Faixas principais de {artist}"
 
-#: src/app.rs:3388
+#: src/app.rs:3536
 msgid "Top tracks"
 msgstr "Músicas mais populares"
 
-#: src/app.rs:3408 src/ui/radio.rs:198 src/ui/radio.rs:215
+#: src/app.rs:3556 src/ui/radio.rs:211 src/ui/radio.rs:233
 msgid "Mix"
 msgstr "Mix"
 
-#: src/app.rs:3952
+#: src/app.rs:4163
 #, rust-format
 msgid "Left out {count} filters this equalizer does not have"
 msgstr "Foram deixados de fora {count} filtros que este equalizador não tem"
 
-#: src/app.rs:3961
+#: src/app.rs:4172
 #, rust-format
 msgid "That is not an Equalizer APO profile: {error}"
 msgstr "Isso não é um perfil do Equalizer APO: {error}"
 
-#: src/app.rs:4107
+#: src/app.rs:4318
 msgid "Proxy applied. Restarting local playback."
 msgstr "Proxy aplicado. A reiniciar a reprodução local."
 
-#: src/app.rs:4109
+#: src/app.rs:4320
 msgid "Proxy settings applied"
 msgstr "Definições de proxy aplicadas"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:4116
+#: src/app.rs:4327
 #, rust-format
 msgid ""
 "Proxy could not be applied: {error}. Previous connection settings are still "
@@ -792,180 +868,185 @@ msgstr ""
 "Não foi possível aplicar o proxy: {error}. As definições de ligação "
 "anteriores continuam em uso."
 
-#: src/app.rs:6027
+#: src/app.rs:6496
 msgid "Removed from queue"
 msgstr "Removido da fila"
 
-#: src/app.rs:6141
+#: src/app.rs:6610
 msgid "Queue cleared"
 msgstr "Fila limpa"
 
 #. Translators: Keep {date} unchanged. It is a date in YYYY-MM-DD form.
-#: src/app.rs:6171 src/app.rs:21622
+#: src/app.rs:6640 src/app.rs:22935
 #, rust-format
 msgid "Queue {date}"
 msgstr "Fila {date}"
 
-#: src/app.rs:6780
+#: src/app.rs:7259
 msgid "Your TIDAL sign-in expired. Please sign in again."
 msgstr "A sua sessão do TIDAL expirou. Inicie sessão novamente."
 
 #. Translators: {error} is an error message.
-#: src/app.rs:6787
+#: src/app.rs:7266
 #, rust-format
 msgid "Couldn't load your profile: {error}"
 msgstr "Não foi possível carregar o teu perfil: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7172
+#: src/app.rs:7651
 #, rust-format
 msgid "Couldn't load more playlists: {error}"
 msgstr "Não foi possível carregar mais playlists: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7480
+#: src/app.rs:7975
 #, rust-format
 msgid "Couldn't create the playlist: {error}"
 msgstr "Não foi possível criar a playlist: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7498 src/app.rs:7516 src/app.rs:7712
+#: src/app.rs:7993 src/app.rs:8011 src/app.rs:8215
 #, rust-format
 msgid "Couldn't update the playlist: {error}"
 msgstr "Não foi possível atualizar a playlist: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7539 src/app.rs:7676
+#: src/app.rs:8034 src/app.rs:8179
 #, rust-format
 msgid "Playlist change failed: {error}"
 msgstr "A alteração da playlist falhou: {error}"
 
 #. Translators: {name} is an album name and {error} is an error message.
-#: src/app.rs:7560 src/app.rs:9978
+#: src/app.rs:8061 src/app.rs:10738
 #, rust-format
 msgid "Couldn't add {name} to queue: {error}"
 msgstr "Não foi possível adicionar {name} à fila: {error}"
 
-#: src/app.rs:7589
+#: src/app.rs:8091
 msgid "Couldn't delete the folder, its playlists couldn't be moved out"
 msgstr ""
 "Não foi possível eliminar a pasta: as listas dela não puderam ser movidas "
 "para fora"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7596
+#: src/app.rs:8098
 #, rust-format
 msgid "Folder change failed: {error}"
 msgstr "Falha ao alterar a pasta: {error}"
 
-#: src/app.rs:7887
+#: src/app.rs:8390
 msgid "We won't play this song again"
 msgstr "Não vamos reproduzir esta música outra vez"
 
-#: src/app.rs:7890
+#: src/app.rs:8393
 msgid "Couldn't block this song"
 msgstr "Não foi possível bloquear esta música"
 
-#: src/app.rs:7919
+#: src/app.rs:8422
 msgid "We'll play this song again"
 msgstr "Vamos voltar a reproduzir esta música"
 
-#: src/app.rs:7930
+#: src/app.rs:8433
 msgid "Couldn't unblock this song"
 msgstr "Não foi possível desbloquear esta música"
 
-#: src/app.rs:7949
+#: src/app.rs:8452
 msgid "We won't play this artist in mixes and radio"
 msgstr "Não vamos reproduzir este artista em mixes e rádios"
 
-#: src/app.rs:7951
+#: src/app.rs:8454
 msgid "We'll play this artist again"
 msgstr "Vamos voltar a reproduzir este artista"
 
-#: src/app.rs:7956
+#: src/app.rs:8459
 msgid "Couldn't block this artist"
 msgstr "Não foi possível bloquear este artista"
 
-#: src/app.rs:7958
+#: src/app.rs:8461
 msgid "Couldn't unblock this artist"
 msgstr "Não foi possível desbloquear este artista"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:8038
+#: src/app.rs:8541
 #, rust-format
 msgid "Couldn't update My Collection: {error}"
 msgstr "Não foi possível atualizar a Minha coleção: {error}"
 
 #. Translators: {query} is the words someone searched for.
-#: src/app.rs:8087
+#: src/app.rs:8590
 #, rust-format
 msgid "Nothing on TIDAL matches “{query}”"
 msgstr "Nada no TIDAL corresponde a «{query}»"
 
 #. Translators: {query} is the words someone searched for; {error} is an error message.
-#: src/app.rs:8095
+#: src/app.rs:8598
 #, rust-format
 msgid "Couldn't search for “{query}”: {error}"
 msgstr "Não foi possível pesquisar «{query}»: {error}"
 
-#: src/app.rs:8133 src/ui/keys.rs:230 src/ui/search.rs:153 src/ui/topbar.rs:429
-#: src/ui/titlebar.rs:166
+#: src/app.rs:8637 src/ui/keys.rs:287 src/ui/search.rs:223 src/ui/topbar.rs:435
+#: src/ui/titlebar.rs:246
 msgid "Search"
 msgstr "Pesquisar"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:8445
+#: src/app.rs:8959 src/app.rs:8993
 #, rust-format
 msgid "Cannot open this track: {error}"
 msgstr "Não é possível abrir esta música: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:8517 src/app.rs:8541
+#: src/app.rs:9044 src/app.rs:9068
 #, rust-format
 msgid "Couldn't add to queue: {error}"
 msgstr "Não foi possível adicionar à fila: {error}"
 
-#: src/app.rs:8644
+#: src/app.rs:9190
 msgid "This track's album is not on TIDAL"
 msgstr "O álbum desta música não está no TIDAL"
 
-#: src/app.rs:8657
+#: src/app.rs:9203
 msgid "Tidalfast cannot open this kind of TIDAL link"
 msgstr "O Tidalfast não consegue abrir este tipo de ligação do TIDAL"
 
-#: src/app.rs:8881
+#: src/app.rs:9540
 msgid "Nothing is playing. Pick something first"
 msgstr "Nada está a tocar. Escolhe algo primeiro"
 
-#: src/app.rs:9289
+#: src/app.rs:9992
 msgid "Playback isn't ready yet. Sign in to TIDAL first"
 msgstr "A reprodução ainda não está pronta. Inicie primeiro sessão no TIDAL"
 
-#: src/app.rs:9677 src/app.rs:9682
+#: src/app.rs:10380 src/app.rs:10385
 msgid "Pick something to play"
 msgstr "Escolhe algo para ouvir"
 
+#. Translators: {name} is an album, playlist, or mix name.
 #. Translators: {name} is an album name.
-#: src/app.rs:9943 src/app.rs:12867
+#: src/app.rs:10655 src/app.rs:10703 src/app.rs:14100
 #, rust-format
 msgid "Loading {name} to queue…"
 msgstr "A adicionar {name} à fila…"
 
-#: src/app.rs:9962
+#: src/app.rs:10722
 msgid "Playback device changed. Add the album to queue again"
 msgstr "O dispositivo de reprodução mudou. Adiciona o álbum à fila novamente"
 
-#: src/app.rs:9971 src/app.rs:9989 src/app.rs:9998
+#: src/app.rs:10731 src/app.rs:10749 src/app.rs:10758
 msgid "Couldn't load the album's tracks in order. Try again"
 msgstr ""
 "Não foi possível carregar as músicas do álbum por ordem. Tenta novamente"
 
-#: src/app.rs:10037
+#: src/app.rs:10800
 msgid "This album has no playable tracks to queue"
 msgstr "Este álbum não tem músicas que possam ser adicionadas à fila"
 
+#: src/app.rs:10802
+msgid "No playable tracks to queue"
+msgstr ""
+
 #. Translators: {count} is a number of songs and {name} is an album name.
-#: src/app.rs:10046
+#: src/app.rs:10812
 #, rust-format
 msgid "{count} track from {name} added to queue"
 msgid_plural "{count} tracks from {name} added to queue"
@@ -973,7 +1054,7 @@ msgstr[0] "{count} música de {name} adicionada à fila"
 msgstr[1] "{count} músicas de {name} adicionadas à fila"
 
 #. Translators: {count} is a number of songs.
-#: src/app.rs:10090
+#: src/app.rs:10856
 #, rust-format
 msgid "{count} track added to queue"
 msgid_plural "{count} tracks added to queue"
@@ -981,95 +1062,95 @@ msgstr[0] "{count} música adicionada à fila"
 msgstr[1] "{count} músicas adicionadas à fila"
 
 #. Translators: {name} is a song, album, or playlist name.
-#: src/app.rs:10127
+#: src/app.rs:10905
 #, rust-format
 msgid "{name} added to queue"
 msgstr "{name} adicionado à fila"
 
 #. Translators: {name} is a playlist name.
-#: src/app.rs:10436
+#: src/app.rs:11214
 #, rust-format
 msgid "Added to {name}"
 msgstr "Adicionado a {name}"
 
-#: src/app.rs:10438 src/ui/settings.rs:830 src/ui/titlebar.rs:163
+#: src/app.rs:11216 src/ui/settings.rs:1091 src/ui/titlebar.rs:242
 msgid "View"
 msgstr "Ver"
 
-#: src/app.rs:10563
+#: src/app.rs:11350
 msgid "The clipboard has no TIDAL song links"
 msgstr "A área de transferência não tem ligações de músicas do TIDAL"
 
 #. Translators: {count} is the number of pasted links that failed.
-#: src/app.rs:10644
+#: src/app.rs:11431
 #, rust-format
 msgid "{count} pasted link could not be added"
 msgid_plural "{count} pasted links could not be added"
 msgstr[0] "{count} ligação colada não pôde ser adicionada"
 msgstr[1] "{count} ligações coladas não puderam ser adicionadas"
 
-#: src/app.rs:11343
+#: src/app.rs:12146 src/app.rs:12311
 msgid "Removed from playlist"
 msgstr "Removido da playlist"
 
-#: src/app.rs:11414
+#: src/app.rs:12370
 msgid "Playlist created"
 msgstr "Playlist criada"
 
-#: src/app.rs:11446
+#: src/app.rs:12402
 msgid "Playlist updated"
 msgstr "Playlist atualizada"
 
-#: src/app.rs:11463
+#: src/app.rs:12419
 msgid "Playlist is now public"
 msgstr "A playlist está agora pública"
 
-#: src/app.rs:11465
+#: src/app.rs:12421
 msgid "Playlist is now private"
 msgstr "A playlist está agora privada"
 
-#: src/app.rs:11481
+#: src/app.rs:12437
 msgid "Playlist deleted"
 msgstr "Playlist eliminada"
 
-#: src/app.rs:11524
+#: src/app.rs:12480
 msgid "Folder created"
 msgstr "Pasta criada"
 
-#: src/app.rs:11540
+#: src/app.rs:12496
 msgid "Folder renamed"
 msgstr "Pasta renomeada"
 
-#: src/app.rs:11559
+#: src/app.rs:12515
 msgid "Folder deleted"
 msgstr "Pasta eliminada"
 
-#: src/app.rs:11599 src/app.rs:11639 src/app/uploads.rs:511
-#: src/app/uploads.rs:516
+#: src/app.rs:12562 src/app.rs:12602 src/app/uploads.rs:547
+#: src/app/uploads.rs:552
 msgid "Link copied"
 msgstr "Ligação copiada"
 
-#: src/app.rs:11605
+#: src/app.rs:12568
 msgid "Embed code copied"
 msgstr "Código de incorporação copiado"
 
 #. Translators: {count} is a number of song links, always more than one.
-#: src/app.rs:11643
+#: src/app.rs:12606
 #, rust-format
 msgid "{count} link copied"
 msgid_plural "{count} links copied"
 msgstr[0] "{count} ligação copiada"
 msgstr[1] "{count} ligações copiadas"
 
-#: src/app.rs:11719
+#: src/app.rs:12689
 msgid "Picture copied"
 msgstr "Imagem copiada"
 
-#: src/app.rs:11721
+#: src/app.rs:12691
 msgid "The picture could not be copied"
 msgstr "Não foi possível copiar a imagem"
 
-#: src/app.rs:11959
+#: src/app.rs:12936
 msgid ""
 "TIDAL doesn't let apps reorder your playlists, so this order is saved on "
 "this computer"
@@ -1077,83 +1158,83 @@ msgstr ""
 "O TIDAL não permite que as aplicações reordenem as suas playlists, por isso "
 "esta ordem é guardada neste computador"
 
-#: src/app.rs:12006
+#: src/app.rs:12989
 msgid "Restarting local playback"
 msgstr "A reiniciar a reprodução local"
 
-#: src/app.rs:12074
+#: src/app.rs:13057
 msgid "Play history cleared"
 msgstr "Histórico de reprodução apagado"
 
 #. Translators: {size} is a size in megabytes, such as 12.5.
-#: src/app.rs:12085
+#: src/app.rs:13068
 #, rust-format
 msgid "Cleared {size} MB of artwork"
 msgstr "{size} MB de capas apagados"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:12091
+#: src/app.rs:13074
 #, rust-format
 msgid "Couldn't clear artwork: {error}"
 msgstr "Não foi possível apagar as capas: {error}"
 
-#: src/app.rs:12202
+#: src/app.rs:13185
 msgid "Copied as an Equalizer APO profile"
 msgstr "Copiado como perfil do Equalizer APO"
 
-#: src/app.rs:12336
+#: src/app.rs:13319
 msgid "Collaborator invites aren't available in Tidalfast yet"
 msgstr "Os convites de colaborador ainda não estão disponíveis no Tidalfast"
 
-#: src/app.rs:12433
+#: src/app.rs:13416
 msgid "Offline mode is on. Turn it off to check for updates."
 msgstr "O modo offline está ativado. Desative-o para procurar atualizações."
 
-#: src/app.rs:12566
+#: src/app.rs:13562
 msgid "Couldn't change whether Tidalfast starts at login."
 msgstr "Não foi possível alterar se o Tidalfast inicia ao iniciar sessão."
 
-#: src/app.rs:12881 src/ui/collection.rs:1154
+#: src/app.rs:14114 src/ui/collection.rs:1608
 msgid "No playable tracks in this view"
 msgstr "Não há músicas reproduzíveis nesta vista"
 
-#: src/app.rs:13755 src/ui/now_playing_video.rs:212
+#: src/app.rs:15019 src/ui/now_playing_video.rs:234
 msgid "Loading…"
 msgstr "A carregar…"
 
-#: src/app.rs:13880
+#: src/app.rs:15162
 msgid "Couldn't start playback"
 msgstr "Não foi possível iniciar a reprodução"
 
-#: src/app.rs:13881
+#: src/app.rs:15163
 msgid "Couldn't pause"
 msgstr "Não foi possível pausar"
 
-#: src/app.rs:13882
+#: src/app.rs:15164
 msgid "Couldn't skip"
 msgstr "Não foi possível avançar"
 
-#: src/app.rs:13883
+#: src/app.rs:15165
 msgid "Couldn't go back"
 msgstr "Não foi possível voltar"
 
-#: src/app.rs:13884
+#: src/app.rs:15166
 msgid "Couldn't seek"
 msgstr "Não foi possível mudar a posição"
 
-#: src/app.rs:13885
+#: src/app.rs:15167
 msgid "Couldn't change the volume"
 msgstr "Não foi possível alterar o volume"
 
-#: src/app.rs:13886
+#: src/app.rs:15168
 msgid "Couldn't change shuffle"
 msgstr "Não foi possível alterar a ordem aleatória"
 
-#: src/app.rs:13887
+#: src/app.rs:15169
 msgid "Couldn't change repeat"
 msgstr "Não foi possível alterar a repetição"
 
-#: src/app.rs:13930
+#: src/app.rs:15212
 msgid ""
 "No audio output device was found. Connect or enable one, then press play "
 "again."
@@ -1161,16 +1242,16 @@ msgstr ""
 "Não foi encontrado nenhum dispositivo de saída de áudio. Liga ou ativa um e "
 "carrega novamente em Reproduzir."
 
-#: src/app.rs:13935
+#: src/app.rs:15217
 msgid "This video can't be played in Tidalfast"
 msgstr "Este vídeo não pode ser reproduzido no Tidalfast"
 
-#: src/app.rs:13940
+#: src/app.rs:15222
 msgid "No internet connection. Tidalfast will carry on when you're back online"
 msgstr ""
 "Sem ligação à Internet. O Tidalfast continua quando voltares a estar online."
 
-#: src/app.rs:13954
+#: src/app.rs:15236
 msgid "TIDAL doesn't make this playlist's songs available to third-party apps."
 msgstr ""
 "O TIDAL não disponibiliza as músicas desta playlist a aplicações de "
@@ -1178,101 +1259,69 @@ msgstr ""
 
 #. Translators: Keep {track} unchanged. It is the name of the song,
 #. playlist, album, or artist the radio is based on, not translated.
-#: src/app.rs:21642 src/app/radio.rs:38
+#: src/app.rs:22955 src/app/radio.rs:38
 #, rust-format
 msgid "{track} Radio"
 msgstr "Rádio de {track}"
 
-#: src/ui/settings.rs:286
-msgid "General"
-msgstr "Geral"
-
-#: src/ui/settings.rs:287 src/ui/titlebar.rs:179
-msgid "Playback"
-msgstr "Reprodução"
-
-#: src/ui/settings.rs:288 src/ui/settings.rs:1533
-msgid "Downloads"
-msgstr "Transferências"
-
-#: src/ui/settings.rs:289 src/ui/settings.rs:402
-msgid "Account"
-msgstr "Conta"
-
-#: src/ui/settings.rs:290 src/ui/settings.rs:1830
-msgid "About"
-msgstr "Acerca de"
-
-#: src/ui/settings.rs:349
+#: src/ui/settings.rs:347
 msgid "Search settings"
 msgstr "Pesquisar nas definições"
 
-#: src/ui/settings.rs:379 src/ui/keys.rs:255 src/ui/topbar.rs:904
-#: src/ui/titlebar.rs:157
+#: src/ui/settings.rs:351
+msgid "General"
+msgstr "Geral"
+
+#: src/ui/settings.rs:352 src/ui/titlebar.rs:261
+msgid "Playback"
+msgstr "Reprodução"
+
+#: src/ui/settings.rs:353 src/ui/settings.rs:1803
+msgid "Downloads"
+msgstr "Transferências"
+
+#: src/ui/settings.rs:354 src/ui/settings.rs:496
+msgid "Account"
+msgstr "Conta"
+
+#: src/ui/settings.rs:355 src/ui/settings.rs:2102
+msgid "About"
+msgstr "Acerca de"
+
+#: src/ui/settings.rs:464 src/ui/keys.rs:316 src/ui/topbar.rs:947
+#: src/ui/titlebar.rs:231
 msgid "Settings"
 msgstr "Definições"
 
-#: src/ui/settings.rs:403 src/ui/titlebar.rs:160
+#: src/ui/settings.rs:497 src/ui/titlebar.rs:236
 msgid "Sign out"
 msgstr "Terminar sessão"
 
-#: src/ui/settings.rs:404
+#: src/ui/settings.rs:498
 msgid "Streaming quality"
 msgstr "Qualidade de streaming"
 
-#: src/ui/settings.rs:427
+#: src/ui/settings.rs:521
 msgid "TIDAL Free, playback needs a subscription"
 msgstr "TIDAL Free, a reprodução requer uma subscrição"
 
-#: src/ui/settings.rs:446
+#: src/ui/settings.rs:541
 msgid "Audio quality"
 msgstr "Qualidade do áudio"
 
-#: src/ui/settings.rs:447 src/ui/player_utility.rs:485
+#: src/ui/settings.rs:542 src/ui/player_utility.rs:606
 msgid "Bit-perfect (exclusive mode)"
 msgstr "Bit-perfect (modo exclusivo)"
 
-#: src/ui/settings.rs:448
+#: src/ui/settings.rs:543
 msgid "Adaptive streaming"
 msgstr "Streaming adaptativo"
 
-#: src/ui/settings.rs:452
-msgctxt "streaming quality"
-msgid "Low"
-msgstr "Baixa"
-
-#: src/ui/settings.rs:453
+#: src/ui/settings.rs:548
 msgid "AAC 96 kbps, the least data"
 msgstr "AAC 96 kbps, o menor consumo de dados"
 
-#: src/ui/settings.rs:457
-msgctxt "streaming quality"
-msgid "High"
-msgstr "Alta"
-
-#: src/ui/settings.rs:458
-msgid "AAC 320 kbps"
-msgstr "AAC 320 kbps"
-
-#: src/ui/settings.rs:462
-msgctxt "streaming quality"
-msgid "Lossless"
-msgstr "Sem perdas"
-
-#: src/ui/settings.rs:463
-msgid "16-bit, 44.1 kHz"
-msgstr "16 bits, 44,1 kHz"
-
-#: src/ui/settings.rs:467
-msgctxt "streaming quality"
-msgid "Max"
-msgstr "Máx."
-
-#: src/ui/settings.rs:468
-msgid "Up to 24-bit, 192 kHz"
-msgstr "Até 24 bits, 192 kHz"
-
-#: src/ui/settings.rs:476
+#: src/ui/settings.rs:571
 msgid ""
 "Max plays hi-res FLAC when you signed in with “Log in with Max (hi-res)” and "
 "TIDAL has it."
@@ -1280,13 +1329,13 @@ msgstr ""
 "O Max reproduz FLAC de alta resolução se iniciou sessão com «Iniciar sessão "
 "com Max (alta resolução)» e o TIDAL o tiver."
 
-#: src/ui/settings.rs:483
+#: src/ui/settings.rs:578
 msgid "Automatically adjust audio quality based on your network conditions"
 msgstr ""
 "Ajusta automaticamente a qualidade de áudio de acordo com as condições da "
 "sua rede"
 
-#: src/ui/settings.rs:490
+#: src/ui/settings.rs:585
 msgid ""
 "Holds the audio device and sends each track at its own format, untouched. "
 "Equalizer, normalisation and crossfade are off while it is on; volume moves "
@@ -1296,11 +1345,11 @@ msgstr ""
 "intacta. O equalizador, a normalização e a transição ficam desligados; o "
 "volume move o controlo do próprio dispositivo quando tem um."
 
-#: src/ui/settings.rs:548
+#: src/ui/settings.rs:645
 msgid "Video quality"
 msgstr "Qualidade de vídeo"
 
-#: src/ui/settings.rs:553
+#: src/ui/settings.rs:650
 msgid ""
 "Music videos play at this resolution or the closest below. Auto picks the "
 "best that fits the window."
@@ -1308,110 +1357,101 @@ msgstr ""
 "Os videoclipes são reproduzidos nesta resolução ou na mais próxima abaixo. "
 "Automático escolhe a melhor que cabe na janela."
 
-#: src/ui/settings.rs:563
-msgctxt "video quality"
-msgid "Auto"
-msgstr "Automático"
-
-#: src/ui/settings.rs:564
-msgid "The best that fits the window"
-msgstr "A melhor que cabe na janela"
-
-#: src/ui/settings.rs:580
+#: src/ui/settings.rs:678
 msgctxt "playback status"
 msgid "Ready"
 msgstr "Pronto"
 
-#: src/ui/settings.rs:581
+#: src/ui/settings.rs:679
 msgid "TIDAL plays on this computer."
 msgstr "O TIDAL reproduz neste computador."
 
-#: src/ui/settings.rs:585
+#: src/ui/settings.rs:683
 msgctxt "playback status"
 msgid "Connecting"
 msgstr "A ligar"
 
-#: src/ui/settings.rs:586
+#: src/ui/settings.rs:684
 msgid "Starting playback…"
 msgstr "A iniciar a reprodução…"
 
-#: src/ui/settings.rs:590
+#: src/ui/settings.rs:688
 msgctxt "playback status"
 msgid "Unavailable"
 msgstr "Indisponível"
 
-#: src/ui/settings.rs:595
+#: src/ui/settings.rs:693
 msgctxt "playback status"
 msgid "Not signed in"
 msgstr "Sessão não iniciada"
 
-#: src/ui/settings.rs:596
+#: src/ui/settings.rs:694
 msgid "Sign in to TIDAL to play music."
 msgstr "Inicie sessão no TIDAL para reproduzir música."
 
-#: src/ui/settings.rs:600
+#: src/ui/settings.rs:698
 msgid "Playback on this computer"
 msgstr "Reprodução neste computador"
 
-#: src/ui/settings.rs:601
+#: src/ui/settings.rs:699
 msgid "Normalize volume"
 msgstr "Normalizar volume"
 
-#: src/ui/settings.rs:602
+#: src/ui/settings.rs:700
 msgid "Autoplay"
 msgstr "Reprodução automática"
 
-#: src/ui/settings.rs:603
+#: src/ui/settings.rs:701
 msgid "Gapless playback"
 msgstr "Reprodução sem pausas"
 
-#: src/ui/settings.rs:604 src/ui/settings.rs:1813
+#: src/ui/settings.rs:702 src/ui/settings.rs:2085
 msgid "Apply and restart playback"
 msgstr "Aplicar e reiniciar a reprodução"
 
-#: src/ui/settings.rs:605 src/ui/settings.rs:1824
+#: src/ui/settings.rs:703 src/ui/settings.rs:2096
 msgid "Restart local playback to apply these settings."
 msgstr "Reinicia a reprodução local para aplicar estas definições."
 
-#: src/ui/settings.rs:606
+#: src/ui/settings.rs:704
 msgid "Crossfade"
 msgstr "Crossfade"
 
-#: src/ui/settings.rs:607
+#: src/ui/settings.rs:705
 msgid "Report plays to TIDAL"
 msgstr "Comunicar reproduções ao TIDAL"
 
-#: src/ui/settings.rs:608
+#: src/ui/settings.rs:706
 msgid "Allow explicit content"
 msgstr "Permitir conteúdo explícito"
 
-#: src/ui/settings.rs:609
+#: src/ui/settings.rs:707
 msgid "Allow AI content"
 msgstr "Permitir conteúdo de IA"
 
-#: src/ui/settings.rs:610
+#: src/ui/settings.rs:708
 msgid "Output device"
 msgstr "Dispositivo de saída"
 
 #. Translators: {status} is a playback state such as Ready or Not set up.
-#: src/ui/settings.rs:614
+#: src/ui/settings.rs:712
 #, rust-format
 msgid "Status: {status}"
 msgstr "Estado: {status}"
 
-#: src/ui/settings.rs:619
+#: src/ui/settings.rs:717
 msgid "Set the same volume level for all tracks."
 msgstr "Defina o mesmo nível de volume para todas as faixas."
 
-#: src/ui/settings.rs:625
+#: src/ui/settings.rs:724
 msgid "Adjust the length of fading and overlap in between tracks."
 msgstr "Ajuste a duração do fade e da sobreposição entre as faixas."
 
-#: src/ui/settings.rs:630
+#: src/ui/settings.rs:729
 msgid "The speakers or headphones to play on."
 msgstr "As colunas ou auscultadores onde reproduzir."
 
-#: src/ui/settings.rs:636
+#: src/ui/settings.rs:736
 msgid ""
 "Tell TIDAL what you listen to, as its own apps do, for your history and "
 "recommendations."
@@ -1419,19 +1459,19 @@ msgstr ""
 "Informa o TIDAL do que ouve, como as próprias aplicações, para o seu "
 "histórico e recomendações."
 
-#: src/ui/settings.rs:641
+#: src/ui/settings.rs:741
 msgid "Keep playing similar content when your queue ends."
 msgstr "Continue a reproduzir conteúdo semelhante quando a fila terminar."
 
-#: src/ui/settings.rs:645
+#: src/ui/settings.rs:746
 msgid "Play tracks without silence between them."
 msgstr "Reproduz as faixas sem silêncio entre elas."
 
-#: src/ui/settings.rs:648
+#: src/ui/settings.rs:749
 msgid "Output buffer"
 msgstr "Buffer de saída"
 
-#: src/ui/settings.rs:651
+#: src/ui/settings.rs:752
 msgid ""
 "More buffering can prevent clicks on busy computers. Less buffering makes "
 "controls respond sooner."
@@ -1439,11 +1479,11 @@ msgstr ""
 "Um buffer maior pode evitar estalidos em computadores sobrecarregados. Um "
 "buffer menor faz os controlos responderem mais depressa."
 
-#: src/ui/settings.rs:656
+#: src/ui/settings.rs:757
 msgid "Playback settings applied"
 msgstr "Definições de reprodução aplicadas"
 
-#: src/ui/settings.rs:661
+#: src/ui/settings.rs:762
 msgid ""
 "When on, music labeled with the E badge will be playable. To prevent "
 "explicit music from playing, switch this off. Videos aren't included. "
@@ -1453,7 +1493,7 @@ msgstr ""
 "impedir a reprodução de músicas explícitas, desative esta opção. Os vídeos "
 "não estão incluídos. (As faixas aparecerão a cinzento.)"
 
-#: src/ui/settings.rs:668
+#: src/ui/settings.rs:770
 msgid ""
 "When on, music labeled with the AI badge will be playable. To prevent AI-"
 "labeled music from playing, switch this off. (Tracks will appear greyed out.)"
@@ -1462,191 +1502,267 @@ msgstr ""
 "impedir a reprodução de músicas marcadas como AI, desative esta opção. (As "
 "faixas aparecerão a cinzento.)"
 
-#: src/ui/settings.rs:685
+#: src/ui/settings.rs:788
 msgid "Reconnect"
 msgstr "Voltar a ligar"
 
-#: src/ui/settings.rs:717
+#: src/ui/settings.rs:820
 msgid "Off"
 msgstr "Desativado"
 
-#: src/ui/settings.rs:812
+#: src/ui/settings.rs:915
 msgid "Playback settings applied."
 msgstr "Definições de reprodução aplicadas."
 
-#: src/ui/settings.rs:821 src/ui/blocked.rs:18
+#: src/ui/settings.rs:928
+msgid "Last.fm"
+msgstr ""
+
+#: src/ui/settings.rs:929
+msgid "Scrobble to Last.fm"
+msgstr ""
+
+#: src/ui/settings.rs:935
+msgid ""
+"Send each listen to Last.fm with your own API key, for your history and "
+"recommendations."
+msgstr ""
+
+#: src/ui/settings.rs:940
+msgid "API key"
+msgstr ""
+
+#: src/ui/settings.rs:943
+msgid ""
+"Your own Last.fm API key (the public half). The secret is kept in the system "
+"credential store, never in this file."
+msgstr ""
+
+#: src/ui/settings.rs:947
+msgid "API secret"
+msgstr ""
+
+#: src/ui/settings.rs:950
+msgid ""
+"Pasted once and kept in the system credential store; it is never shown again."
+msgstr ""
+
+#: src/ui/settings.rs:954
+msgid "Connection"
+msgstr ""
+
+#: src/ui/settings.rs:957
+msgid "Sign in with Last.fm in the browser to link this computer."
+msgstr ""
+
+#: src/ui/settings.rs:1012
+msgid "Paste the secret once"
+msgstr ""
+
+#: src/ui/settings.rs:1021 src/ui/dialogs.rs:1899 src/ui/dialogs.rs:1964
+#: src/ui/dialogs.rs:2063 src/ui/equalizer.rs:675 src/ui/uploads.rs:1956
+msgid "Save"
+msgstr "Guardar"
+
+#: src/ui/settings.rs:1043
+msgid "Waiting for the browser sign-in…"
+msgstr ""
+
+#: src/ui/settings.rs:1047
+#, rust-format
+msgid "Signed in as {user}"
+msgstr ""
+
+#: src/ui/settings.rs:1051
+#, rust-format
+msgid "Signed in as {user}, but the secret is missing."
+msgstr ""
+
+#: src/ui/settings.rs:1059
+msgid "Not connected."
+msgstr ""
+
+#: src/ui/settings.rs:1065
+msgid "Disconnect"
+msgstr ""
+
+#: src/ui/settings.rs:1070
+msgid "Connect"
+msgstr ""
+
+#: src/ui/settings.rs:1082 src/ui/blocked.rs:18
 msgid "Blocked"
 msgstr "Bloqueados"
 
-#: src/ui/settings.rs:824 src/ui/blocked.rs:41
+#: src/ui/settings.rs:1085 src/ui/blocked.rs:41
 msgid "View and edit your blocked content."
 msgstr "Veja e edite o seu conteúdo bloqueado."
 
-#: src/ui/settings.rs:838
+#: src/ui/settings.rs:1099
 msgid "Appearance"
 msgstr "Aspeto"
 
-#: src/ui/settings.rs:839
+#: src/ui/settings.rs:1100
 msgid "Theme"
 msgstr "Tema"
 
-#: src/ui/settings.rs:840
+#: src/ui/settings.rs:1101
 msgid "Colour from album art"
 msgstr "Cor da capa do álbum"
 
-#: src/ui/settings.rs:841
+#: src/ui/settings.rs:1102
 msgid "Use Tidalfast's title bar"
 msgstr "Usar a barra de título do Tidalfast"
 
-#: src/ui/settings.rs:842
+#: src/ui/settings.rs:1103
 msgid "Animated covers"
 msgstr "Capas animadas"
 
-#: src/ui/settings.rs:843
+#: src/ui/settings.rs:1104
 msgid "Audio metadata"
 msgstr "Metadados de áudio"
 
-#: src/ui/settings.rs:844
+#: src/ui/settings.rs:1105
 msgid "Hide Uploads tab"
 msgstr "Ocultar o separador Carregamentos"
 
-#: src/ui/settings.rs:845
+#: src/ui/settings.rs:1106
 msgid "Show collection in sidebar"
 msgstr "Mostrar a coleção na barra lateral"
 
-#: src/ui/settings.rs:852
+#: src/ui/settings.rs:1113
 msgid "Follow system uses your desktop's light or dark appearance."
 msgstr ""
 "Seguir o sistema usa o aspeto claro ou escuro do teu ambiente de trabalho."
 
-#: src/ui/settings.rs:856 src/ui/settings.rs:2332
+#: src/ui/settings.rs:1117 src/ui/settings.rs:2637
 msgid "Language"
 msgstr "Idioma"
 
-#: src/ui/settings.rs:859
+#: src/ui/settings.rs:1120
 msgid ""
 "System follows your computer's language. Untranslated text stays in English."
 msgstr ""
 "Sistema segue o idioma do computador. O texto não traduzido fica em inglês."
 
-#: src/ui/settings.rs:866
+#: src/ui/settings.rs:1128
 msgid "Use the current cover's colour in the notch player."
 msgstr "Usa a cor da capa atual no leitor do notch."
 
-#: src/ui/settings.rs:870
+#: src/ui/settings.rs:1133
 msgid "Interface zoom"
 msgstr "Zoom da interface"
 
-#: src/ui/settings.rs:874
+#: src/ui/settings.rs:1137
 msgid "Ctrl+Plus and Ctrl+Minus work anywhere; Ctrl+0 resets."
 msgstr "Ctrl+Plus e Ctrl+Minus funcionam em qualquer sítio; Ctrl+0 repõe."
 
-#: src/ui/settings.rs:878
+#: src/ui/settings.rs:1141
 msgid "Cmd+Plus and Cmd+Minus work anywhere; Cmd+0 resets."
 msgstr "Cmd+Plus e Cmd+Minus funcionam em qualquer sítio; Cmd+0 repõe."
 
-#: src/ui/settings.rs:887
+#: src/ui/settings.rs:1150
 msgid ""
 "Draw Tidalfast's own title bar and window buttons instead of the desktop's."
 msgstr ""
 "Desenha a barra de título e os botões de janela do próprio Tidalfast em vez "
 "dos do ambiente de trabalho."
 
-#: src/ui/settings.rs:895
+#: src/ui/settings.rs:1158
 msgid ""
 "Play TIDAL's moving album covers, silently, where covers are shown large."
 msgstr ""
 "Reproduz sem som as capas animadas do TIDAL onde as capas aparecem em grande."
 
-#: src/ui/settings.rs:900
+#: src/ui/settings.rs:1163
 msgid "Show additional fields (e.g. BPM) in track lists."
 msgstr "Mostrar campos adicionais (por exemplo, BPM) nas listas de faixas."
 
-#: src/ui/settings.rs:904
+#: src/ui/settings.rs:1168
 msgid "Hide the Uploads tab from the navigation."
 msgstr "Oculta o separador Carregamentos da navegação."
 
-#: src/ui/settings.rs:910
+#: src/ui/settings.rs:1175
 msgid "Show all collection items directly in the sidebar instead of a submenu."
 msgstr ""
 "Mostra todos os itens da coleção diretamente na barra lateral em vez de num "
 "submenu."
 
-#: src/ui/settings.rs:914
+#: src/ui/settings.rs:1180
 msgid "Player background"
 msgstr "Fundo do leitor"
 
-#: src/ui/settings.rs:917
+#: src/ui/settings.rs:1183
 msgid "Choose your preferred look for the player background."
 msgstr "Escolha o aspeto preferido para o fundo do leitor."
 
-#: src/ui/settings.rs:974
+#: src/ui/settings.rs:1242
 msgctxt "player background"
 msgid "Color"
 msgstr "Cor"
 
-#: src/ui/settings.rs:975
+#: src/ui/settings.rs:1243
 msgctxt "player background"
 msgid "Blur"
 msgstr "Desfocado"
 
-#: src/ui/settings.rs:1147
+#: src/ui/settings.rs:1415
 msgid "Window and tray"
 msgstr "Janela e área de notificação"
 
-#: src/ui/settings.rs:1148
+#: src/ui/settings.rs:1416
 msgid "Keep music playing when the window closes"
 msgstr "Continuar a tocar ao fechar a janela"
 
-#: src/ui/settings.rs:1149
+#: src/ui/settings.rs:1417
 msgid "MacBook notch widget"
 msgstr "Widget do notch do MacBook"
 
-#: src/ui/settings.rs:1150
+#: src/ui/settings.rs:1418
 msgid "Launch at login"
 msgstr "Iniciar ao iniciar sessão"
 
-#: src/ui/settings.rs:1151
+#: src/ui/settings.rs:1419
 msgid "Start minimized"
 msgstr "Iniciar minimizado"
 
-#: src/ui/settings.rs:1158
+#: src/ui/settings.rs:1426
 msgid ""
 "Tidalfast hides to the system tray. Quit from the tray menu or with Ctrl+Q."
 msgstr ""
 "O Tidalfast fica na área de notificação. Sai pelo menu da área de "
 "notificação ou com Ctrl+Q."
 
-#: src/ui/settings.rs:1162
+#: src/ui/settings.rs:1430
 msgid ""
 "Tidalfast hides to the system tray. Quit from the tray menu or with Cmd+Q."
 msgstr ""
 "O Tidalfast fica na área de notificação. Sai pelo menu da área de "
 "notificação ou com Cmd+Q."
 
-#: src/ui/settings.rs:1171
+#: src/ui/settings.rs:1440
 msgid "Show interactive Now Playing widget when hovering over the notch."
 msgstr ""
 "Mostrar widget interativo A reproduzir ao passar o cursor sobre o notch."
 
-#: src/ui/settings.rs:1177
+#: src/ui/settings.rs:1446
 msgid "Open Tidalfast when you log in to this computer."
 msgstr "Abrir o Tidalfast quando iniciares sessão neste computador."
 
-#: src/ui/settings.rs:1184
+#: src/ui/settings.rs:1454
 msgid "When Tidalfast opens at login, start with the window minimized."
 msgstr ""
 "Quando o Tidalfast abrir ao iniciar sessão, começar com a janela minimizada."
 
-#: src/ui/settings.rs:1246
+#: src/ui/settings.rs:1516
 msgid "Plugins (TidaLuna)"
 msgstr "Plugins (TidaLuna)"
 
-#: src/ui/settings.rs:1247
+#: src/ui/settings.rs:1517
 msgid "Enable TidaLuna plugins"
 msgstr "Ativar plugins do TidaLuna"
 
-#: src/ui/settings.rs:1252
+#: src/ui/settings.rs:1522
 msgid ""
 "Run TidaLuna plugins inside Tidalfast. Off by default; turning it off "
 "unloads them and keeps them installed."
@@ -1654,31 +1770,31 @@ msgstr ""
 "Executa os plugins do TidaLuna dentro do Tidalfast. Desativado por "
 "predefinição; ao desativar, são descarregados, mas continuam instalados."
 
-#: src/ui/settings.rs:1274
+#: src/ui/settings.rs:1544
 msgid "Manage"
 msgstr "Gerir"
 
-#: src/ui/settings.rs:1285
+#: src/ui/settings.rs:1555
 msgid "Proxy"
 msgstr "Proxy"
 
-#: src/ui/settings.rs:1287
+#: src/ui/settings.rs:1557
 msgid "Mode, host, port, username and password"
 msgstr "Modo, host, porta, nome de utilizador e palavra-passe"
 
-#: src/ui/settings.rs:1290
+#: src/ui/settings.rs:1560
 msgid "Off, System, HTTP or SOCKS5 proxy for network requests."
 msgstr "Proxy desativado, do sistema, HTTP ou SOCKS5 para os pedidos de rede."
 
-#: src/ui/settings.rs:1293
+#: src/ui/settings.rs:1563
 msgid "Advanced"
 msgstr "Avançadas"
 
-#: src/ui/settings.rs:1294
+#: src/ui/settings.rs:1564
 msgid "Middle-click autoscroll"
 msgstr "Deslocamento automático com o botão do meio"
 
-#: src/ui/settings.rs:1300
+#: src/ui/settings.rs:1570
 msgid ""
 "Middle-click a list, then move the pointer to scroll it. Off by default, "
 "because a middle click usually pastes on Linux."
@@ -1686,11 +1802,11 @@ msgstr ""
 "Clica com o botão do meio numa lista e move o ponteiro para a deslocar. "
 "Desativado por predefinição, porque no Linux o clique do meio costuma colar."
 
-#: src/ui/settings.rs:1305
+#: src/ui/settings.rs:1575
 msgid "TIDAL client"
 msgstr "Cliente do TIDAL"
 
-#: src/ui/settings.rs:1308
+#: src/ui/settings.rs:1578
 msgid ""
 "Optional: a TIDAL client to sign in with instead of the built-in one. Leave "
 "empty to use the built-in one; changes apply at the next sign-in."
@@ -1699,24 +1815,24 @@ msgstr ""
 "em branco para usar o integrado; as alterações aplicam-se no próximo início "
 "de sessão."
 
-#: src/ui/settings.rs:1359
+#: src/ui/settings.rs:1629
 msgid "Client ID"
 msgstr "Client ID"
 
-#: src/ui/settings.rs:1364
+#: src/ui/settings.rs:1634
 msgid "Client secret"
 msgstr "Client secret"
 
-#: src/ui/settings.rs:1369
+#: src/ui/settings.rs:1639
 msgid "Browser sign-in client ID (Max)"
 msgstr "Client ID do início de sessão pelo navegador (Max)"
 
-#: src/ui/settings.rs:1407
+#: src/ui/settings.rs:1677
 msgctxt "proxy"
 msgid "Mode"
 msgstr "Modo"
 
-#: src/ui/settings.rs:1410
+#: src/ui/settings.rs:1680
 msgid ""
 "Off ignores environment variables. System uses them, and the OS proxy on "
 "macOS and Windows."
@@ -1724,23 +1840,23 @@ msgstr ""
 "Desativado ignora as variáveis de ambiente. Sistema usa-as e, no macOS e no "
 "Windows, o proxy do sistema operativo."
 
-#: src/ui/settings.rs:1462 src/ui/login.rs:338
+#: src/ui/settings.rs:1732 src/ui/login.rs:338
 msgid "Apply settings"
 msgstr "Aplicar definições"
 
-#: src/ui/settings.rs:1474
+#: src/ui/settings.rs:1744
 msgid "Not using a proxy."
 msgstr "Sem proxy."
 
-#: src/ui/settings.rs:1475
+#: src/ui/settings.rs:1745
 msgid "Using the system proxy."
 msgstr "A usar o proxy do sistema."
 
-#: src/ui/settings.rs:1484
+#: src/ui/settings.rs:1754
 msgid "Equalizer"
 msgstr "Equalizador"
 
-#: src/ui/settings.rs:1490
+#: src/ui/settings.rs:1760
 msgid ""
 "Shape the sound of playback on this computer with ten sliders or parametric "
 "bands. It does not affect other devices."
@@ -1748,35 +1864,35 @@ msgstr ""
 "Ajuste o som da reprodução neste computador com dez controlos ou bandas "
 "paramétricas. Não afeta outros dispositivos."
 
-#: src/ui/settings.rs:1496
+#: src/ui/settings.rs:1766
 msgid "Presets"
 msgstr "Predefinições"
 
 #. Translators: a search keyword for the equalizer's preamplifier slider.
 #. Translators: the equalizer's preamplifier, which turns everything down to make room for boosts.
-#: src/ui/settings.rs:1498 src/ui/equalizer.rs:406
+#: src/ui/settings.rs:1768 src/ui/equalizer.rs:406
 msgid "Preamp"
 msgstr "Pré-amplificador"
 
 #. Translators: a search keyword for the equalizer's frequency band sliders.
-#: src/ui/settings.rs:1500
+#: src/ui/settings.rs:1770
 msgid "Bands"
 msgstr "Bandas"
 
-#: src/ui/settings.rs:1501 src/ui/equalizer.rs:102
+#: src/ui/settings.rs:1771 src/ui/equalizer.rs:102
 msgctxt "equalizer view"
 msgid "Parametric"
 msgstr "Paramétrico"
 
-#: src/ui/settings.rs:1502 src/ui/equalizer.rs:772
+#: src/ui/settings.rs:1772 src/ui/equalizer.rs:772
 msgid "Headphone correction (AutoEQ)"
 msgstr "Correção de auscultadores (AutoEQ)"
 
-#: src/ui/settings.rs:1536
+#: src/ui/settings.rs:1806
 msgid "Download quality"
 msgstr "Qualidade das transferências"
 
-#: src/ui/settings.rs:1539
+#: src/ui/settings.rs:1809
 msgid ""
 "Downloads are kept inside Tidalfast for offline listening, never as files to "
 "copy."
@@ -1784,151 +1900,151 @@ msgstr ""
 "As transferências ficam dentro do Tidalfast para ouvir offline, nunca como "
 "ficheiros para copiar."
 
-#: src/ui/settings.rs:1543 src/ui/settings.rs:1624
+#: src/ui/settings.rs:1813 src/ui/settings.rs:1895
 msgid "Download over metered connections"
 msgstr "Transferir em ligações com tráfego limitado"
 
-#: src/ui/settings.rs:1546
+#: src/ui/settings.rs:1816
 msgid ""
 "Off: downloads wait while the system reports a metered or charged connection."
 msgstr ""
 "Desativado: as transferências esperam enquanto o sistema indicar uma ligação "
 "limitada ou paga."
 
-#: src/ui/settings.rs:1550
+#: src/ui/settings.rs:1820
 msgid "Downloads at once"
 msgstr "Transferências simultâneas"
 
-#: src/ui/settings.rs:1551
+#: src/ui/settings.rs:1821
 msgid "How many tracks download at the same time."
 msgstr "Quantas faixas são transferidas ao mesmo tempo."
 
-#: src/ui/settings.rs:1554
+#: src/ui/settings.rs:1824
 msgid "Remove all downloads"
 msgstr "Remover todas as transferências"
 
-#: src/ui/settings.rs:1558 src/ui/settings.rs:1575
+#: src/ui/settings.rs:1828 src/ui/settings.rs:1845
 msgid "Offline mode"
 msgstr "Modo offline"
 
-#: src/ui/settings.rs:1561
+#: src/ui/settings.rs:1831
 msgid ""
 "Play only your downloads and make no requests to TIDAL until you turn it off."
 msgstr ""
 "Reproduzir apenas as tuas transferências e não fazer pedidos ao TIDAL até o "
 "desativares."
 
-#: src/ui/settings.rs:1590
+#: src/ui/settings.rs:1860
 msgid "Same as streaming"
 msgstr "Igual ao streaming"
 
-#: src/ui/settings.rs:1668
+#: src/ui/settings.rs:1940
 msgid "Remove all"
 msgstr "Remover tudo"
 
-#: src/ui/settings.rs:1680
+#: src/ui/settings.rs:1952
 msgid "Storage"
 msgstr "Armazenamento"
 
-#: src/ui/settings.rs:1681
+#: src/ui/settings.rs:1953
 msgid "Audio cache"
 msgstr "Cache de áudio"
 
-#: src/ui/settings.rs:1686
+#: src/ui/settings.rs:1958
 msgid "Artwork cache"
 msgstr "Cache de capas"
 
 #. Translators: {folder} is the path of a cache folder.
-#: src/ui/settings.rs:1688 src/ui/settings.rs:1694 src/ui/settings.rs:1709
+#: src/ui/settings.rs:1960 src/ui/settings.rs:1966 src/ui/settings.rs:1981
 #, rust-format
 msgid "Stored in {folder}"
 msgstr "Guardado em {folder}"
 
-#: src/ui/settings.rs:1698
+#: src/ui/settings.rs:1970
 msgid "Play history"
 msgstr "Histórico de reprodução"
 
 #. Translators: {file} is the path of the play history file.
-#: src/ui/settings.rs:1702
+#: src/ui/settings.rs:1974
 #, rust-format
 msgid "Tracks played here are stored in {file}. This file is never uploaded."
 msgstr ""
 "As faixas reproduzidas aqui ficam em {file}. Este ficheiro nunca é enviado."
 
-#: src/ui/settings.rs:1724
+#: src/ui/settings.rs:1996
 msgid "Clear artwork"
 msgstr "Apagar capas"
 
-#: src/ui/settings.rs:1785
+#: src/ui/settings.rs:2057
 msgid "Clear history"
 msgstr "Apagar histórico"
 
-#: src/ui/settings.rs:1831
+#: src/ui/settings.rs:2103
 msgid "Tidalfast is not affiliated with TIDAL."
 msgstr "O Tidalfast não está afiliado ao TIDAL."
 
-#: src/ui/settings.rs:1832 src/ui/topbar.rs:908 src/ui/titlebar.rs:196
+#: src/ui/settings.rs:2104 src/ui/topbar.rs:951 src/ui/titlebar.rs:281
 msgid "Check for updates"
 msgstr "Procurar atualizações"
 
-#: src/ui/settings.rs:1833
+#: src/ui/settings.rs:2105
 msgid "Checking…"
 msgstr "A verificar…"
 
-#: src/ui/settings.rs:1834 src/ui/dialogs.rs:1763 src/ui/keys.rs:265
-#: src/ui/topbar.rs:911 src/ui/titlebar.rs:191
+#: src/ui/settings.rs:2106 src/ui/dialogs.rs:2155 src/ui/keys.rs:326
+#: src/ui/topbar.rs:954 src/ui/titlebar.rs:275
 msgid "Keyboard shortcuts"
 msgstr "Atalhos de teclado"
 
-#: src/ui/settings.rs:1836
+#: src/ui/settings.rs:2108
 msgid "Source code"
 msgstr "Código-fonte"
 
-#: src/ui/settings.rs:1837
+#: src/ui/settings.rs:2109
 msgid "Licenses"
 msgstr "Licenças"
 
-#: src/ui/settings.rs:1913
+#: src/ui/settings.rs:2185
 msgid "Updates"
 msgstr "Atualizações"
 
-#: src/ui/settings.rs:1914
+#: src/ui/settings.rs:2186
 msgid "Automatic update checks"
 msgstr "Procurar atualizações automaticamente"
 
-#: src/ui/settings.rs:1915
+#: src/ui/settings.rs:2187
 msgid "Download updates automatically"
 msgstr "Transferir atualizações automaticamente"
 
-#: src/ui/settings.rs:1916
+#: src/ui/settings.rs:2188
 msgid "Update channel"
 msgstr "Canal de atualização"
 
-#: src/ui/settings.rs:1918
+#: src/ui/settings.rs:2190
 msgctxt "update channel"
 msgid "Stable"
 msgstr "Estável"
 
-#: src/ui/settings.rs:1919
+#: src/ui/settings.rs:2191
 msgctxt "update channel"
 msgid "Beta"
 msgstr "Beta"
 
-#: src/ui/settings.rs:1920
+#: src/ui/settings.rs:2192
 msgctxt "update channel"
 msgid "Dev"
 msgstr "Dev"
 
-#: src/ui/settings.rs:1927
+#: src/ui/settings.rs:2199
 msgid "Checks for a new version once a day. No personal data is sent."
 msgstr ""
 "Procura uma versão nova uma vez por dia. Não são enviados dados pessoais."
 
-#: src/ui/settings.rs:1934
+#: src/ui/settings.rs:2206
 msgid "Downloads in the background. You choose when to restart."
 msgstr "Transfere em segundo plano. Tu escolhes quando reiniciar."
 
-#: src/ui/settings.rs:1941
+#: src/ui/settings.rs:2213
 msgid ""
 "Stable gets tested releases. Beta and Dev get new features earlier and may "
 "be rougher."
@@ -1937,25 +2053,25 @@ msgstr ""
 "podem ser menos polidos."
 
 #. Translators: {query} is the text typed into the settings search field.
-#: src/ui/settings.rs:2012
+#: src/ui/settings.rs:2284
 #, rust-format
 msgid "No settings for “{query}”"
 msgstr "Nenhuma definição para “{query}”"
 
-#: src/ui/settings.rs:2013
+#: src/ui/settings.rs:2285
 msgid "Try fewer words, or check the spelling."
 msgstr "Experimenta menos palavras ou verifica a ortografia."
 
-#: src/ui/settings.rs:2072 src/ui/player_utility.rs:441
+#: src/ui/settings.rs:2344 src/ui/player_utility.rs:537
 msgid "System default"
 msgstr "Predefinição do sistema"
 
-#: src/ui/settings.rs:2303
+#: src/ui/settings.rs:2607
 msgctxt "language"
 msgid "System"
 msgstr "Sistema"
 
-#: src/api/models.rs:303 src/ui/uploads.rs:1283
+#: src/api/models.rs:303 src/ui/uploads.rs:1357
 msgid "Single"
 msgstr "Single"
 
@@ -1963,75 +2079,76 @@ msgstr "Single"
 msgid "Compilation"
 msgstr "Compilação"
 
-#: src/api/models.rs:305 src/model.rs:1183
+#: src/api/models.rs:305 src/model.rs:1215
 msgid "Appears On"
 msgstr "Aparece em"
 
-#: src/model.rs:912
+#: src/model.rs:942
 msgid "Top results"
 msgstr "Principais resultados"
 
-#: src/model.rs:917 src/ui/home_feeds.rs:53
+#: src/model.rs:947 src/ui/search.rs:167 src/ui/home_feeds.rs:54
 msgid "Uploads"
 msgstr "Carregamentos"
 
-#: src/model.rs:1180 src/ui/save_later.rs:20
+#: src/model.rs:1212 src/ui/save_later.rs:20
 msgctxt "filter"
 msgid "All"
 msgstr "Tudo"
 
-#: src/model.rs:1182
+#: src/model.rs:1214
 msgid "Singles & EPs"
 msgstr "Singles e EPs"
 
-#: src/settings.rs:214
+#: src/settings.rs:221
 msgctxt "theme"
 msgid "Dark"
 msgstr "Escuro"
 
-#: src/settings.rs:215
+#: src/settings.rs:222
 msgctxt "theme"
 msgid "Light"
 msgstr "Claro"
 
-#: src/settings.rs:216
+#: src/settings.rs:223
 msgid "Follow system"
 msgstr "Seguir o sistema"
 
-#: src/settings.rs:242
+#: src/settings.rs:249
 msgctxt "proxy"
 msgid "Off"
 msgstr "Desativado"
 
-#: src/settings.rs:243
+#: src/settings.rs:250
 msgctxt "proxy"
 msgid "System"
 msgstr "Sistema"
 
-#: src/ui/artist.rs:63 src/ui/artist.rs:1323
+#: src/ui/artist.rs:80 src/ui/artist.rs:1593
 msgid "Top Tracks"
 msgstr "Faixas principais"
 
-#: src/ui/artist.rs:75 src/ui/artist.rs:222 src/ui/artist.rs:251
-#: src/ui/artist.rs:282 src/ui/artist.rs:359 src/ui/artist.rs:1121
-#: src/ui/artist.rs:2303 src/ui/artist.rs:2353 src/ui/home.rs:523
-#: src/ui/explore.rs:141 src/ui/home_feeds.rs:124 src/ui/home_feeds.rs:183
-#: src/ui/home_feeds.rs:456 src/ui/album_extras.rs:389
+#: src/ui/artist.rs:97 src/ui/artist.rs:288 src/ui/artist.rs:317
+#: src/ui/artist.rs:348 src/ui/artist.rs:438 src/ui/artist.rs:1255
+#: src/ui/artist.rs:2714 src/ui/artist.rs:2764 src/ui/home.rs:633
+#: src/ui/home.rs:945 src/ui/explore.rs:154 src/ui/home_feeds.rs:133
+#: src/ui/album_extras.rs:423
 msgid "View all"
 msgstr "Ver tudo"
 
-#: src/ui/artist.rs:198 src/ui/artist.rs:1615
+#: src/ui/artist.rs:263
 msgid "No popular tracks to show."
 msgstr "Não há músicas populares para mostrar."
 
-#: src/ui/artist.rs:281 src/ui/artist.rs:1415
+#: src/ui/artist.rs:347 src/ui/artist.rs:1689
 msgid "Fans also like"
 msgstr "Os fãs também gostam de"
 
-#: src/ui/artist.rs:354 src/ui/artist.rs:1417 src/ui/collection.rs:1246
-#: src/ui/menus.rs:1207 src/ui/menus.rs:1615 src/ui/menus.rs:1753
-#: src/ui/now_playing.rs:201 src/ui/now_playing_video.rs:187
-#: src/ui/sticky.rs:502 src/ui/album_credits.rs:137
+#: src/ui/artist.rs:428 src/ui/artist.rs:1691 src/ui/collection.rs:1708
+#: src/ui/dialogs.rs:2267 src/ui/menus.rs:1353 src/ui/menus.rs:1805
+#: src/ui/menus.rs:1949 src/ui/now_playing.rs:286 src/ui/now_playing.rs:362
+#: src/ui/now_playing_video.rs:209 src/ui/sticky.rs:511
+#: src/ui/album_credits.rs:141
 msgid "Credits"
 msgstr "Créditos"
 
@@ -2039,205 +2156,254 @@ msgstr "Créditos"
 #. number such as 1.9M.
 #. Translators: {count} is how many people follow the user's own
 #. artist profile, such as 2.
-#: src/ui/artist.rs:489 src/ui/artist.rs:2149
+#: src/ui/artist.rs:582 src/ui/artist.rs:2554
 #, rust-format
 msgid "{count} fan"
 msgid_plural "{count} fans"
 msgstr[0] "{count} fã"
 msgstr[1] "{count} fãs"
 
-#: src/ui/artist.rs:606
+#: src/ui/artist.rs:729
 msgid "Read more"
 msgstr "Ler mais"
 
-#: src/ui/artist.rs:755
+#: src/ui/artist.rs:887
 msgid "No biography for this artist"
 msgstr "Nenhuma biografia para este artista"
 
-#: src/ui/artist.rs:777
+#: src/ui/artist.rs:909
 msgid "Biography"
 msgstr "Biografia"
 
-#: src/ui/artist.rs:781
+#: src/ui/artist.rs:913
 #, rust-format
 msgid "Artist bio from {source}"
 msgstr "Biografia do artista de {source}"
 
-#: src/ui/artist.rs:917 src/ui/collection.rs:1406
+#: src/ui/artist.rs:1050 src/ui/collection.rs:1885
 msgid "Starting…"
 msgstr "A iniciar…"
 
-#: src/ui/artist.rs:983 src/ui/artist.rs:1675 src/ui/artist.rs:1841
-#: src/ui/artist.rs:2278 src/ui/collection.rs:1225 src/ui/menus.rs:483
-#: src/ui/activity.rs:1040 src/ui/activity.rs:1232 src/ui/sticky.rs:495
-#: src/ui/uploads.rs:363 src/ui/uploads.rs:1567
+#: src/ui/artist.rs:1117 src/ui/artist.rs:2005 src/ui/artist.rs:2178
+#: src/ui/artist.rs:2684 src/ui/collection.rs:1679 src/ui/profile.rs:177
+#: src/ui/menus.rs:505 src/ui/activity.rs:1066 src/ui/activity.rs:1258
+#: src/ui/sticky.rs:497 src/ui/uploads.rs:432 src/ui/uploads.rs:1719
 msgid "Share"
 msgstr "Partilhar"
 
-#: src/ui/artist.rs:998 src/ui/artist.rs:1674 src/ui/artist.rs:1852
-#: src/ui/now_playing.rs:909
+#: src/ui/artist.rs:1132 src/ui/artist.rs:2004 src/ui/artist.rs:2189
+#: src/ui/now_playing.rs:1256
 msgid "Artist radio"
 msgstr "Rádio do artista"
 
-#: src/ui/artist.rs:1011 src/ui/artist.rs:1664 src/ui/artist.rs:1862
+#: src/ui/artist.rs:1145 src/ui/artist.rs:1994 src/ui/artist.rs:2199
 msgctxt "artist"
 msgid "Following"
 msgstr "A seguir"
 
-#: src/ui/artist.rs:1017 src/ui/artist.rs:1666 src/ui/artist.rs:1868
-#: src/ui/menus.rs:1761
+#: src/ui/artist.rs:1151 src/ui/artist.rs:1996 src/ui/artist.rs:2205
+#: src/ui/menus.rs:1960
 msgctxt "artist"
 msgid "Follow"
 msgstr "Seguir"
 
-#: src/ui/artist.rs:1067 src/ui/artist.rs:1410
+#: src/ui/artist.rs:1201 src/ui/artist.rs:1684
 msgid "EPs & Singles"
 msgstr "EPs e singles"
 
-#: src/ui/artist.rs:1075 src/ui/artist.rs:1411
+#: src/ui/artist.rs:1209 src/ui/artist.rs:1685
 msgid "Compilations"
 msgstr "Compilações"
 
-#: src/ui/artist.rs:1088 src/ui/artist.rs:1412
+#: src/ui/artist.rs:1222 src/ui/artist.rs:1686
 msgid "Live albums"
 msgstr "Álbuns ao vivo"
 
-#: src/ui/artist.rs:1101 src/ui/artist.rs:1413
+#: src/ui/artist.rs:1235 src/ui/artist.rs:1687
 msgid "Appears on"
 msgstr "Aparece em"
 
-#: src/ui/artist.rs:1321 src/ui/artist.rs:2378
+#: src/ui/artist.rs:1591 src/ui/artist.rs:2789
 msgid "Uploaded tracks"
 msgstr "Faixas carregadas"
 
-#: src/ui/artist.rs:2166
+#: src/ui/artist.rs:1938
+msgid "No albums to show."
+msgstr ""
+
+#: src/ui/artist.rs:1939
+msgid "No singles or EPs to show."
+msgstr ""
+
+#: src/ui/artist.rs:1940
+msgid "No compilations to show."
+msgstr ""
+
+#: src/ui/artist.rs:1941
+msgid "No live albums to show."
+msgstr ""
+
+#: src/ui/artist.rs:1942
+msgid "No appearances to show."
+msgstr ""
+
+#: src/ui/artist.rs:1943
+msgid "No videos to show."
+msgstr ""
+
+#: src/ui/artist.rs:1944
+msgid "No related artists to show."
+msgstr ""
+
+#: src/ui/artist.rs:1945
+msgid "No playlists to show."
+msgstr ""
+
+#: src/ui/artist.rs:1946
+msgid "No credits to show."
+msgstr ""
+
+#: src/ui/artist.rs:2571
 msgid "Add bio"
 msgstr "Adicionar biografia"
 
-#: src/ui/artist.rs:2284 src/ui/collection.rs:1334 src/ui/sticky.rs:532
-#: src/ui/uploads.rs:1264
+#: src/ui/artist.rs:2690 src/ui/collection.rs:1808 src/ui/sticky.rs:556
+#: src/ui/uploads.rs:1338
 msgid "Edit"
 msgstr "Editar"
 
-#: src/ui/artist.rs:2343
+#: src/ui/artist.rs:2754
 msgid "Your profile is empty"
 msgstr "O teu perfil está vazio"
 
-#: src/ui/artist.rs:2346
+#: src/ui/artist.rs:2757
 msgid ""
 "Start creating playlists, adding your social profiles, or uploading a track."
 msgstr ""
 "Começa por criar playlists, adicionar os teus perfis sociais ou carregar uma "
 "faixa."
 
-#: src/ui/collection.rs:577
+#: src/ui/collection.rs:746
 msgid "Add collaborator"
 msgstr "Adicionar colaborador"
 
-#: src/ui/collection.rs:972
+#: src/ui/collection.rs:1376
 msgid "Filter tracks"
 msgstr "Filtrar faixas"
 
-#: src/ui/collection.rs:974
+#: src/ui/collection.rs:1378
 msgid "Filter playlist on title, artist or album"
 msgstr "Filtrar a playlist por título, artista ou álbum"
 
-#: src/ui/collection.rs:1186
+#: src/ui/collection.rs:1640
 msgid "No playable songs in this view"
 msgstr "Nenhuma música reproduzível nesta vista"
 
-#: src/ui/collection.rs:1268 src/ui/collection.rs:1432 src/ui/sticky.rs:512
+#: src/ui/collection.rs:1731 src/ui/collection.rs:1964 src/ui/sticky.rs:526
 msgid "Save as playlist"
 msgstr "Guardar como playlist"
 
-#: src/ui/collection.rs:1280 src/ui/sticky.rs:542
+#: src/ui/collection.rs:1744 src/ui/sticky.rs:568
 msgid "Added"
 msgstr "Adicionado"
 
-#: src/ui/collection.rs:1286 src/ui/sticky.rs:548 src/ui/uploads.rs:745
+#: src/ui/collection.rs:1750 src/ui/sticky.rs:574 src/ui/uploads.rs:817
 msgid "Add"
 msgstr "Adicionar"
 
-#: src/ui/collection.rs:1309 src/ui/sticky.rs:521 src/ui/uploads.rs:249
-#: src/ui/uploads.rs:1320
+#: src/ui/collection.rs:1777 src/ui/sticky.rs:537 src/ui/uploads.rs:252
+#: src/ui/uploads.rs:1394
 msgid "Public"
 msgstr "Pública"
 
-#: src/ui/collection.rs:1311 src/ui/sticky.rs:523
+#: src/ui/collection.rs:1779 src/ui/sticky.rs:539
 msgid "Private"
 msgstr "Privada"
 
-#: src/ui/collection.rs:1447
-msgid "Refreshing…"
-msgstr "A atualizar…"
-
-#: src/ui/collection.rs:1449
-msgid "Refresh"
-msgstr "Atualizar"
-
-#: src/ui/collection.rs:1501
-msgid "Downloading"
-msgstr "A transferir"
-
-#: src/ui/collection.rs:1503 src/ui/collection.rs:1529 src/ui/menus.rs:771
-#: src/ui/menus.rs:1295 src/ui/menus.rs:1453
-msgid "Download"
-msgstr "Transferir"
-
-#: src/ui/collection.rs:1527 src/ui/menus.rs:767 src/ui/menus.rs:1292
-#: src/ui/menus.rs:1450
+#: src/ui/collection.rs:1925 src/ui/collection.rs:1940
+#: src/ui/collection.rs:2081 src/ui/menus.rs:820 src/ui/menus.rs:1481
+#: src/ui/menus.rs:1640
 msgid "Remove download"
 msgstr "Remover transferência"
 
-#: src/ui/collection.rs:2558
+#: src/ui/collection.rs:1950 src/ui/menus.rs:479 src/ui/uploads.rs:437
+msgid "Copy link"
+msgstr "Copiar ligação"
+
+#: src/ui/collection.rs:1979
+msgid "Refreshing…"
+msgstr "A atualizar…"
+
+#: src/ui/collection.rs:1981
+msgid "Refresh"
+msgstr "Atualizar"
+
+#: src/ui/collection.rs:2033
+msgid "Downloading"
+msgstr "A transferir"
+
+#: src/ui/collection.rs:2035 src/ui/collection.rs:2083 src/ui/menus.rs:824
+#: src/ui/menus.rs:1484 src/ui/menus.rs:1643
+msgid "Download"
+msgstr "Transferir"
+
+#: src/ui/collection.rs:3488
 #, rust-format
 msgid "Volume {number}"
 msgstr "Volume {number}"
 
-#: src/ui/collection.rs:2816 src/ui/collection.rs:2845
+#: src/ui/collection.rs:3830 src/ui/collection.rs:3859
 msgid "Unavailable"
 msgstr "Indisponível"
 
-#: src/ui/collection.rs:2822
+#: src/ui/collection.rs:3836
 msgid "You're offline. Reconnect to load more tracks."
 msgstr "Estás offline. Volta a ligar-te para carregar mais músicas."
 
-#: src/ui/collection.rs:3022
+#: src/ui/collection.rs:4073
 msgid "Nothing here yet"
 msgstr "Ainda não há nada aqui"
 
-#: src/ui/collection.rs:3023
+#: src/ui/collection.rs:4074
 msgid "Added tracks appear here."
 msgstr "As músicas adicionadas aparecem aqui."
 
-#: src/ui/collection.rs:3462 src/ui/home.rs:1039
+#: src/ui/collection.rs:4092
+msgid "No matching tracks"
+msgstr ""
+
+#: src/ui/collection.rs:4093
+msgid "Try a different filter."
+msgstr ""
+
+#: src/ui/collection.rs:4556 src/ui/home.rs:1462
 msgid "Your top tracks"
 msgstr "As tuas músicas mais ouvidas"
 
-#: src/ui/collection.rs:3471
+#: src/ui/collection.rs:4565
 msgid "Your most-played tracks from the last four weeks."
 msgstr "As tuas faixas mais ouvidas nas últimas quatro semanas."
 
-#: src/ui/collection.rs:4001
+#: src/ui/collection.rs:4750 src/ui/collection.rs:5188
 msgid "Collaborative Playlist"
 msgstr "Playlist colaborativa"
 
-#: src/ui/collection.rs:4003
+#: src/ui/collection.rs:4752 src/ui/collection.rs:5190
 msgid "Public Playlist"
 msgstr "Playlist pública"
 
-#: src/ui/collection.rs:4386
+#: src/ui/collection.rs:5650
 msgid "No downloads yet"
 msgstr "Ainda sem transferências"
 
-#: src/ui/collection.rs:4389
+#: src/ui/collection.rs:5653
 msgid ""
 "Turn on Download on an album, playlist or mix to play it without a "
 "connection."
 msgstr "Ative Transferir num álbum, playlist ou mix para o ouvir sem ligação."
 
 #. Translators: {count} is the number of people who saved a playlist.
-#: src/ui/collection.rs:4470
+#: src/ui/collection.rs:5734
 #, rust-format
 msgid "{count} save"
 msgid_plural "{count} saves"
@@ -2245,30 +2411,30 @@ msgstr[0] "{count} pessoa guardou"
 msgstr[1] "{count} pessoas guardaram"
 
 #. Translators: {name} is the name of someone who added songs to the playlist.
-#: src/ui/collection.rs:4570
+#: src/ui/collection.rs:5834
 #, rust-format
 msgid "with {name}"
 msgstr "com {name}"
 
 #. Translators: {first} and {second} are names of people who added songs.
-#: src/ui/collection.rs:4574
+#: src/ui/collection.rs:5838
 #, rust-format
 msgid "with {first} and {second}"
 msgstr "com {first} e {second}"
 
 #. Translators: {count} is how many other people added songs to the playlist.
-#: src/ui/collection.rs:4581
+#: src/ui/collection.rs:5845
 #, rust-format
 msgid "and {count} other"
 msgid_plural "and {count} others"
 msgstr[0] "e mais {count} pessoa"
 msgstr[1] "e mais {count} pessoas"
 
-#: src/ui/dialogs.rs:138 src/ui/menus.rs:1689
+#: src/ui/dialogs.rs:303 src/ui/menus.rs:1885
 msgid "Delete playlist"
 msgstr "Eliminar playlist"
 
-#: src/ui/dialogs.rs:148
+#: src/ui/dialogs.rs:313
 msgid ""
 "Are you sure you want to delete this playlist? This action can't be undone."
 msgstr ""
@@ -2276,67 +2442,79 @@ msgstr ""
 "anulada."
 
 #. Translators: {name} is a playlist name.
-#: src/ui/dialogs.rs:153
+#: src/ui/dialogs.rs:318
 #, rust-format
 msgid "“{name}” will no longer appear in My Collection."
 msgstr "“{name}” deixará de aparecer na Minha coleção."
 
-#: src/ui/dialogs.rs:169 src/ui/equalizer.rs:706 src/ui/uploads.rs:1651
-#: src/ui/uploads.rs:1859
+#: src/ui/dialogs.rs:334 src/ui/equalizer.rs:706 src/ui/uploads.rs:1804
+#: src/ui/uploads.rs:2121
 msgid "Delete"
 msgstr "Eliminar"
 
-#: src/ui/dialogs.rs:176 src/ui/dialogs.rs:236 src/ui/dialogs.rs:262
-#: src/ui/login.rs:98 src/ui/login.rs:129 src/ui/uploads.rs:1700
-#: src/ui/uploads.rs:1861
+#: src/ui/dialogs.rs:342 src/ui/dialogs.rs:374 src/ui/dialogs.rs:438
+#: src/ui/dialogs.rs:464 src/ui/login.rs:98 src/ui/login.rs:129
+#: src/ui/uploads.rs:1908 src/ui/uploads.rs:1958 src/ui/uploads.rs:2123
 msgid "Cancel"
 msgstr "Cancelar"
 
-#: src/ui/dialogs.rs:193
+#: src/ui/dialogs.rs:352
+msgid "Log out?"
+msgstr ""
+
+#: src/ui/dialogs.rs:357
+msgid "Are you sure you want to log out of your TIDAL account?"
+msgstr ""
+
+#: src/ui/dialogs.rs:370 src/ui/topbar.rs:974
+msgid "Log out"
+msgstr "Terminar sessão"
+
+#: src/ui/dialogs.rs:395
 msgid "Tracks already in this playlist"
 msgstr "Músicas já presentes nesta playlist"
 
-#: src/ui/dialogs.rs:195 src/ui/dialogs.rs:254
+#: src/ui/dialogs.rs:397 src/ui/dialogs.rs:456
 msgid "Track already in this playlist"
 msgstr "Música já presente nesta playlist"
 
-#: src/ui/dialogs.rs:220 src/ui/dialogs.rs:263
+#: src/ui/dialogs.rs:422 src/ui/dialogs.rs:465
 msgid "Add anyway"
 msgstr "Adicionar na mesma"
 
-#: src/ui/dialogs.rs:294 src/ui/uploads.rs:1649
+#: src/ui/dialogs.rs:497 src/ui/uploads.rs:1802
 msgid "Done"
 msgstr "Concluído"
 
-#: src/ui/dialogs.rs:701
+#: src/ui/dialogs.rs:1090
 #, rust-format
 msgid "This track is already in “{playlist}”. Add it again?"
 msgstr "Esta música já está em “{playlist}”. Adicionar novamente?"
 
-#: src/ui/dialogs.rs:708
+#: src/ui/dialogs.rs:1097
 #, rust-format
 msgid "This track is already in “{playlist}”. Add them anyway?"
 msgstr "Esta música já está em “{playlist}”. Adicioná-las na mesma?"
 
 #. Translators: {name} is a song name and {playlist} a playlist name.
-#: src/ui/dialogs.rs:713
+#: src/ui/dialogs.rs:1102
 #, rust-format
 msgid "“{name}” is already in “{playlist}”. Add it again?"
 msgstr "“{name}” já está em “{playlist}”. Adicionar novamente?"
 
-#: src/ui/dialogs.rs:721
+#: src/ui/dialogs.rs:1110
 #, rust-format
 msgid "“{name}” is already in “{playlist}”. Add them anyway?"
 msgstr "“{name}” já está em “{playlist}”. Adicioná-las na mesma?"
 
-#: src/ui/dialogs.rs:730
+#: src/ui/dialogs.rs:1119
 #, rust-format
 msgid "“{first}” and “{second}” are already in “{playlist}”. Add them anyway?"
 msgstr ""
 "“{first}” e “{second}” já estão em “{playlist}”. Adicioná-las na mesma?"
 
 #. Translators: {first} and {second} are song names, {count} is how many more songs are already in the playlist, and {playlist} is a playlist name.
-#: src/ui/dialogs.rs:739
+#: src/ui/dialogs.rs:1128
 #, rust-format
 msgid ""
 "“{first}”, “{second}”, and {count} more are already in “{playlist}”. Add "
@@ -2351,271 +2529,313 @@ msgstr[1] ""
 "“{first}”, “{second}” e mais {count} músicas já estão em “{playlist}”. "
 "Adicioná-las na mesma?"
 
-#: src/ui/dialogs.rs:781 src/ui/dialogs.rs:884 src/ui/menus.rs:467
+#: src/ui/dialogs.rs:1170 src/ui/dialogs.rs:1273 src/ui/menus.rs:489
 msgid "Copy embed code"
 msgstr "Copiar código de incorporação"
 
-#: src/ui/dialogs.rs:895
+#: src/ui/dialogs.rs:1284
 msgid "By using TIDAL Embeds, you accept the"
 msgstr "Ao utilizar o TIDAL Embeds, aceita os"
 
-#: src/ui/dialogs.rs:901
+#: src/ui/dialogs.rs:1290
 msgid "TIDAL Developer Terms of Service."
 msgstr "Termos de Serviço para Programadores do TIDAL."
 
-#: src/ui/dialogs.rs:1157 src/ui/dialogs.rs:1195
+#: src/ui/dialogs.rs:1548 src/ui/dialogs.rs:1586
 msgid "Make it public"
 msgstr "Tornar pública"
 
-#: src/ui/dialogs.rs:1171
+#: src/ui/dialogs.rs:1562
 msgid "Your playlist will be visible on your Profile and accessible by anyone."
 msgstr ""
 "A sua playlist ficará visível no seu perfil e acessível a qualquer pessoa."
 
-#: src/ui/dialogs.rs:1242 src/ui/dialogs.rs:1560 src/ui/uploads.rs:1231
-#: src/ui/uploads.rs:1800
+#: src/ui/dialogs.rs:1633 src/ui/dialogs.rs:1951 src/ui/uploads.rs:1305
+#: src/ui/uploads.rs:2060
 msgid "Title"
 msgstr "Título"
 
-#: src/ui/dialogs.rs:1268
+#: src/ui/dialogs.rs:1659
 msgid "Write a description"
 msgstr "Escreva uma descrição"
 
-#: src/ui/dialogs.rs:1282
+#: src/ui/dialogs.rs:1673
 #, rust-format
 msgid "{count}/500 characters"
 msgstr "{count}/500 carateres"
 
-#: src/ui/dialogs.rs:1304 src/ui/menus.rs:1669
+#: src/ui/dialogs.rs:1695 src/ui/menus.rs:1865
 msgid "Collaborators"
 msgstr "Colaboradores"
 
-#: src/ui/dialogs.rs:1340 src/ui/dialogs.rs:1353
+#: src/ui/dialogs.rs:1731 src/ui/dialogs.rs:1744
 msgid "Copy invitation link"
 msgstr "Copiar ligação de convite"
 
-#: src/ui/dialogs.rs:1347
+#: src/ui/dialogs.rs:1738
 msgid "Invite others by sharing the link"
 msgstr "Convide outras pessoas partilhando a ligação"
 
-#: src/ui/dialogs.rs:1462
+#: src/ui/dialogs.rs:1853
 msgid "Create playlist"
 msgstr "Criar playlist"
 
-#: src/ui/dialogs.rs:1471
+#: src/ui/dialogs.rs:1862
 msgid "Playlist cover"
 msgstr "Capa da playlist"
 
 #. Translators: {count} is the number of songs.
-#: src/ui/dialogs.rs:1486
+#: src/ui/dialogs.rs:1877
 #, rust-format
 msgid "{count} track will be added."
 msgid_plural "{count} tracks will be added."
 msgstr[0] "{count} música será adicionada."
 msgstr[1] "{count} músicas serão adicionadas."
 
-#: src/ui/dialogs.rs:1508 src/ui/dialogs.rs:1573 src/ui/dialogs.rs:1671
-#: src/ui/equalizer.rs:675 src/ui/uploads.rs:1698
-msgid "Save"
-msgstr "Guardar"
-
-#: src/ui/dialogs.rs:1544
+#: src/ui/dialogs.rs:1935
 msgid "Rename folder"
 msgstr "Mudar o nome da pasta"
 
-#: src/ui/dialogs.rs:1546
+#: src/ui/dialogs.rs:1937
 msgid "New folder"
 msgstr "Nova pasta"
 
-#: src/ui/dialogs.rs:1562
+#: src/ui/dialogs.rs:1953
 msgid "Give your new folder a name"
 msgstr "Dê um nome à sua nova pasta"
 
-#: src/ui/dialogs.rs:1626 src/ui/menus.rs:1653
+#: src/ui/dialogs.rs:2017 src/ui/menus.rs:1849
 msgid "Edit playlist"
 msgstr "Editar playlist"
 
-#: src/ui/dialogs.rs:1635
+#: src/ui/dialogs.rs:2026
 msgid "Selected playlist cover"
 msgstr "Capa da playlist selecionada"
 
-#: src/ui/dialogs.rs:1638
+#: src/ui/dialogs.rs:2029
 msgid "Current playlist cover"
 msgstr "Capa atual da playlist"
 
-#: src/ui/home.rs:194
+#: src/ui/dialogs.rs:2312 src/ui/dialogs.rs:2364 src/ui/now_playing.rs:1052
+#: src/ui/now_playing.rs:1066
+msgid "No credits for this track."
+msgstr "Sem créditos para esta faixa."
+
+#: src/ui/dialogs.rs:2356 src/ui/now_playing.rs:1031
+#: src/ui/now_playing_video.rs:427
+msgid "Released"
+msgstr "Lançamento"
+
+#: src/ui/dialogs.rs:2359 src/ui/now_playing.rs:1034
+msgid "Label"
+msgstr "Editora"
+
+#: src/ui/home.rs:214
 msgid "Created by me"
 msgstr "Criada por mim"
 
-#: src/ui/home.rs:199
+#: src/ui/home.rs:219
 #, rust-format
 msgid "Created by {owner}"
 msgstr "Criada por {owner}"
 
-#: src/ui/home.rs:501 src/ui/home_feeds.rs:54
+#: src/ui/home.rs:581 src/ui/home_feeds.rs:55
 msgid "For you"
 msgstr "Para si"
 
-#: src/ui/home.rs:853 src/ui/home.rs:863 src/ui/home.rs:878
+#: src/ui/home.rs:1276 src/ui/home.rs:1286 src/ui/home.rs:1301
 msgid "Your top artists"
 msgstr "Os teus artistas mais ouvidos"
 
-#: src/ui/home.rs:1040
+#: src/ui/home.rs:1463
 msgid "Show more top tracks"
 msgstr "Mostrar mais músicas mais ouvidas"
 
-#: src/ui/home.rs:1054
+#: src/ui/home.rs:1477
 msgid "Recommended for you"
 msgstr "Recomendado para ti"
 
-#: src/ui/keys.rs:176
+#: src/ui/keys.rs:230
 msgctxt "key"
 msgid "Space"
 msgstr "Espaço"
 
-#: src/ui/keys.rs:177
+#: src/ui/keys.rs:231
 msgid "Play or pause"
 msgstr "Reproduzir ou pausar"
 
-#: src/ui/keys.rs:181
+#: src/ui/keys.rs:235
 msgid "Previous or next"
 msgstr "Anterior ou seguinte"
 
-#: src/ui/keys.rs:185
+#: src/ui/keys.rs:239
 msgid "Seek 10 seconds"
 msgstr "Avançar ou recuar 10 segundos"
 
-#: src/ui/keys.rs:189
+#: src/ui/keys.rs:243
 msgid "Volume up or down"
 msgstr "Aumentar ou diminuir o volume"
 
-#: src/ui/keys.rs:191
+#: src/ui/keys.rs:245
 msgid "Mute or unmute"
 msgstr "Silenciar ou ativar o som"
 
-#: src/ui/keys.rs:194
+#: src/ui/keys.rs:248
 msgid "Add or remove the playing track from My Collection"
 msgstr "Adicionar ou remover a faixa atual da Minha coleção"
 
-#: src/ui/keys.rs:196
+#: src/ui/keys.rs:252
 msgid "Toggle shuffle"
 msgstr "Ativar ou desativar a ordem aleatória"
 
-#: src/ui/keys.rs:197
+#: src/ui/keys.rs:254
 msgid "Cycle repeat"
 msgstr "Alternar o modo de repetição"
 
-#: src/ui/keys.rs:198
+#: src/ui/keys.rs:255
 msgid "Show the queue"
 msgstr "Mostrar a fila"
 
-#: src/ui/keys.rs:199
+#: src/ui/keys.rs:256
 msgid "Show the lyrics"
 msgstr "Mostrar a letra"
 
-#: src/ui/keys.rs:200
+#: src/ui/keys.rs:257
 msgid "Lyrics: leave full screen"
 msgstr "Letra: sair do ecrã inteiro"
 
-#: src/ui/keys.rs:203
+#: src/ui/keys.rs:260
 msgid "Track list: extend or shrink the selection"
 msgstr "Lista de músicas: ampliar ou reduzir a seleção"
 
-#: src/ui/keys.rs:205
+#: src/ui/keys.rs:262
 msgid "Remove from this playlist"
 msgstr "Remover desta playlist"
 
-#: src/ui/keys.rs:208
+#: src/ui/keys.rs:265
 msgid "Track list: select all"
 msgstr "Lista de músicas: selecionar tudo"
 
-#: src/ui/keys.rs:212
+#: src/ui/keys.rs:269
 msgid "Track list: copy the selected tracks' links"
 msgstr "Lista de músicas: copiar as ligações das músicas selecionadas"
 
-#: src/ui/keys.rs:216
+#: src/ui/keys.rs:273
 msgid "Playlist: cut the selected tracks"
 msgstr "Playlist: cortar as músicas selecionadas"
 
-#: src/ui/keys.rs:220
+#: src/ui/keys.rs:277
 msgid "Playlist: add the pasted track links"
 msgstr "Playlist: adicionar as ligações de músicas coladas"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:225
+#: src/ui/keys.rs:282
 msgid "Cmd+F  or  /"
 msgstr "Cmd+F  ou  /"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:228
+#: src/ui/keys.rs:285
 msgid "Ctrl+F  or  /"
 msgstr "Ctrl+F  ou  /"
 
-#: src/ui/keys.rs:234
+#: src/ui/keys.rs:291
 msgid "Show or hide the sidebar"
 msgstr "Mostrar ou ocultar a barra lateral"
 
-#: src/ui/keys.rs:236
+#: src/ui/keys.rs:293
 msgid "Back or forward"
 msgstr "Voltar ou avançar"
 
-#: src/ui/keys.rs:247
+#: src/ui/keys.rs:296
+msgid "Previous or next page"
+msgstr ""
+
+#: src/ui/keys.rs:308
 msgid "Go to the playing artist"
 msgstr "Ir para o artista da música atual"
 
-#: src/ui/keys.rs:251
+#: src/ui/keys.rs:312
 msgid "Go to the playing album"
 msgstr "Ir para o álbum da música atual"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:260
+#: src/ui/keys.rs:321
 msgid "Cmd+/ or ?"
 msgstr "Cmd+/ ou ?"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:263
+#: src/ui/keys.rs:324
 msgid "Ctrl+/ or ?"
 msgstr "Ctrl+/ ou ?"
 
-#: src/ui/keys.rs:269
+#: src/ui/keys.rs:334
 msgid "Close the window"
 msgstr "Fechar a janela"
 
-#: src/ui/keys.rs:271 src/ui/titlebar.rs:161
-msgid "Quit"
-msgstr "Sair"
+#: src/ui/keys.rs:340 src/ui/now_playing.rs:637 src/ui/now_playing_video.rs:184
+#: src/ui/titlebar.rs:256
+msgid "Full screen"
+msgstr "Ecrã inteiro"
 
-#: src/ui/library.rs:31
+#: src/ui/library.rs:44
 msgid "No saved albums"
 msgstr "Nenhum álbum guardado"
 
-#: src/ui/library.rs:32
+#: src/ui/library.rs:45
 msgid "Saved albums appear here."
 msgstr "Os álbuns guardados aparecem aqui."
 
-#: src/ui/library.rs:33
+#: src/ui/library.rs:46
 msgid "Filter albums"
 msgstr "Filtrar álbuns"
 
-#: src/ui/library.rs:37
+#: src/ui/library.rs:50
 msgid "No followed artists"
 msgstr "Nenhum artista seguido"
 
-#: src/ui/library.rs:38
+#: src/ui/library.rs:51
 msgid "Followed artists appear here."
 msgstr "Os artistas que segues aparecem aqui."
 
-#: src/ui/library.rs:39
+#: src/ui/library.rs:52
 msgid "Filter profiles"
 msgstr "Filtrar perfis"
 
-#: src/ui/library.rs:49
+#: src/ui/library.rs:62
 msgid "No mixes yet"
 msgstr "Ainda sem mixes"
 
-#: src/ui/library.rs:52
+#: src/ui/library.rs:65
 msgid "Mixes and radios you add to your collection appear here."
 msgstr "Os mixes e rádios que adicionar à sua coleção aparecem aqui."
+
+#: src/ui/library.rs:165
+msgid "No matching albums"
+msgstr ""
+
+#: src/ui/library.rs:233
+msgid "No matching profiles"
+msgstr ""
+
+#: src/ui/library.rs:774
+msgid "Open folder"
+msgstr ""
+
+#: src/ui/library.rs:824
+msgid "Folder not found"
+msgstr ""
+
+#: src/ui/library.rs:825
+msgid "This folder may have been deleted."
+msgstr ""
+
+#: src/ui/library.rs:903
+msgid "No playlists in this folder"
+msgstr ""
+
+#: src/ui/library.rs:906
+msgid "Drag a playlist onto this folder or choose Move to folder."
+msgstr ""
 
 #: src/ui/login.rs:80
 msgid "Waiting for you to approve in your browser"
@@ -2629,7 +2849,7 @@ msgstr "Não abriu? Abre novamente a página de início de sessão"
 msgid "Paste the address from your browser"
 msgstr "Cole o endereço do seu navegador"
 
-#: src/ui/login.rs:123
+#: src/ui/login.rs:123 src/ui/uploads.rs:1901
 msgid "Continue"
 msgstr "Continuar"
 
@@ -2653,257 +2873,298 @@ msgstr "Iniciar sessão com Max (alta resolução)"
 msgid "Proxy Settings"
 msgstr "Definições de proxy"
 
-#: src/ui/mod.rs:1306
+#: src/ui/mod.rs:1403
 msgid "Minimize"
 msgstr "Minimizar"
 
-#: src/ui/mod.rs:1313
+#: src/ui/mod.rs:1410
 msgid "Restore"
 msgstr "Restaurar"
 
-#: src/ui/mod.rs:1315
+#: src/ui/mod.rs:1412
 msgid "Maximize"
 msgstr "Maximizar"
 
-#: src/ui/radio.rs:346
+#: src/ui/radio.rs:387
 msgid "Based on this playlist"
 msgstr "Com base nesta playlist"
 
-#: src/ui/radio.rs:347
+#: src/ui/radio.rs:388
 msgid "Based on this album"
 msgstr "Com base neste álbum"
 
-#: src/ui/radio.rs:348
+#: src/ui/radio.rs:389
 msgid "Based on this artist"
 msgstr "Com base neste artista"
 
-#: src/ui/radio.rs:349
+#: src/ui/radio.rs:390
 msgid "Based on this track"
 msgstr "Com base nesta música"
 
 #. Translators: {first} is an artist name.
-#: src/ui/radio.rs:367
+#: src/ui/radio.rs:408
 #, rust-format
 msgid "With {first}"
 msgstr "Com {first}"
 
 #. Translators: {first} and {second} are artist names.
-#: src/ui/radio.rs:370
+#: src/ui/radio.rs:411
 #, rust-format
 msgid "With {first} and {second}"
 msgstr "Com {first} e {second}"
 
 #. Translators: {first}, {second} and {third} are artist names.
-#: src/ui/radio.rs:376
+#: src/ui/radio.rs:417
 #, rust-format
 msgid "With {first}, {second} and {third}"
 msgstr "Com {first}, {second} e {third}"
 
 #. Translators: {first}, {second} and {third} are artist names; more follow.
-#: src/ui/radio.rs:383
+#: src/ui/radio.rs:424
 #, rust-format
 msgid "With {first}, {second}, {third} and more"
 msgstr "Com {first}, {second}, {third} e mais"
 
-#: src/ui/search.rs:77 src/ui/search.rs:404
+#: src/ui/search.rs:84 src/ui/search.rs:547
 msgid "Search needs a connection. Turn off offline mode to search TIDAL."
 msgstr ""
 "A pesquisa precisa de ligação. Desativa o modo offline para pesquisar no "
 "TIDAL."
 
 #. Translators: {query} is the text the user searched for.
-#: src/ui/search.rs:121
+#: src/ui/search.rs:128
 #, rust-format
 msgid "No results for “{query}”"
 msgstr "Sem resultados para “{query}”"
 
-#: src/ui/search.rs:123
+#: src/ui/search.rs:130
 msgid "Check the spelling, or try fewer words."
 msgstr "Verifica a ortografia ou experimenta menos palavras."
 
-#: src/ui/search.rs:253
+#: src/ui/search.rs:283
+msgid "No tracks found"
+msgstr ""
+
+#: src/ui/search.rs:284
+msgid "No uploads found"
+msgstr ""
+
+#: src/ui/search.rs:285
+msgid "No artists found"
+msgstr ""
+
+#: src/ui/search.rs:286
+msgid "No albums found"
+msgstr ""
+
+#: src/ui/search.rs:287
+msgid "No playlists found"
+msgstr ""
+
+#: src/ui/search.rs:288
+msgid "No videos found"
+msgstr ""
+
+#: src/ui/search.rs:289
+msgid "No results found"
+msgstr ""
+
+#: src/ui/search.rs:291
+#, rust-format
+msgid "No matching results for “{query}”."
+msgstr ""
+
+#: src/ui/search.rs:386
 #, rust-format
 msgid "Did you mean {query}?"
 msgstr "Querias dizer {query}?"
 
-#: src/ui/search.rs:345
+#: src/ui/search.rs:478
 msgid "Go to genre"
 msgstr "Ir para o género"
 
-#: src/ui/search.rs:409
+#: src/ui/search.rs:552
 msgid "Connect to the internet to search tracks, artists, and playlists."
 msgstr ""
 "Liga-te à Internet para pesquisar músicas, artistas e listas de reprodução."
 
-#: src/ui/search.rs:420
+#: src/ui/search.rs:563
 msgid "Search TIDAL"
 msgstr "Pesquisar no TIDAL"
 
-#: src/ui/search.rs:421
+#: src/ui/search.rs:564
 msgid "Find tracks, artists, albums, and playlists."
 msgstr "Encontre faixas, artistas, álbuns e playlists."
 
-#: src/ui/search.rs:503 src/ui/search.rs:1577 src/ui/search.rs:1781
+#: src/ui/search.rs:670 src/ui/search.rs:1992 src/ui/search.rs:2332
 msgid "Track"
 msgstr "Faixa"
 
-#: src/ui/search.rs:505 src/ui/search.rs:1578 src/ui/search.rs:1801
+#: src/ui/search.rs:672 src/ui/search.rs:1993 src/ui/search.rs:2352
 msgid "Video"
 msgstr "Vídeo"
 
-#: src/ui/search.rs:1150
+#: src/ui/search.rs:1512
 #, rust-format
 msgid "By {owner}"
 msgstr "De {owner}"
 
-#: src/ui/search.rs:1531
+#: src/ui/search.rs:1945
 msgid "Recent Searches"
 msgstr "Pesquisas recentes"
 
-#: src/ui/topbar.rs:317
+#: src/ui/search.rs:1954
+msgid "Clear recent searches"
+msgstr ""
+
+#: src/ui/search.rs:2071
+msgid "Remove from recent searches"
+msgstr ""
+
+#: src/ui/search.rs:2175
+msgid "View all results"
+msgstr ""
+
+#: src/ui/topbar.rs:323
 msgid "Back"
 msgstr "Voltar"
 
-#: src/ui/topbar.rs:318
+#: src/ui/topbar.rs:324
 msgid "Forward"
 msgstr "Avançar"
 
-#: src/ui/topbar.rs:347
+#: src/ui/topbar.rs:353
 msgid "Update ready"
 msgstr "Atualização pronta"
 
-#: src/ui/topbar.rs:349 src/ui/update.rs:113
+#: src/ui/topbar.rs:355 src/ui/update.rs:115
 msgid "Downloading update…"
 msgstr "A transferir a atualização…"
 
 #. Translators: {version} is a version number such as 1.2.0.
-#: src/ui/topbar.rs:353
+#: src/ui/topbar.rs:359
 #, rust-format
 msgid "Update to {version}"
 msgstr "Atualizar para {version}"
 
-#: src/ui/topbar.rs:525
+#: src/ui/topbar.rs:541
 msgid "Offline mode is on. Turn it off in Settings or with Go online."
 msgstr ""
 "O modo offline está ativado. Desativa-o nas Definições ou com “Ficar online”."
 
-#: src/ui/topbar.rs:530
+#: src/ui/topbar.rs:546
 msgid ""
 "Tidalfast is offline. Reconnecting automatically when connection returns."
 msgstr ""
 "O Tidalfast está offline. Voltará a ligar-se automaticamente quando a "
 "ligação for restabelecida."
 
-#: src/ui/topbar.rs:539
+#: src/ui/topbar.rs:555
 msgid "Updating My Collection…"
 msgstr "A atualizar a Minha coleção…"
 
-#: src/ui/topbar.rs:540
+#: src/ui/topbar.rs:556
 msgid "Checking for updates…"
 msgstr "A procurar atualizações…"
 
-#: src/ui/topbar.rs:541
+#: src/ui/topbar.rs:557
 msgid "Waiting for TIDAL…"
 msgstr "A aguardar o TIDAL…"
 
 #. Translators: {version} is a version number such as 1.2.0.
-#: src/ui/topbar.rs:558
+#: src/ui/topbar.rs:574
 #, rust-format
 msgid "Version {version} is available."
 msgstr "A versão {version} está disponível."
 
-#: src/ui/topbar.rs:889
+#: src/ui/topbar.rs:932
 msgid "Profile"
 msgstr "Perfil"
 
-#: src/ui/topbar.rs:894 src/ui/profile.rs:120 src/ui/activity.rs:545
+#: src/ui/topbar.rs:937 src/ui/profile.rs:159 src/ui/activity.rs:545
 msgid "My Activity"
 msgstr "A minha atividade"
 
-#: src/ui/topbar.rs:901
+#: src/ui/topbar.rs:944
 msgid "Manage subscription"
 msgstr "Gerir subscrição"
 
-#: src/ui/topbar.rs:907 src/ui/titlebar.rs:187
+#: src/ui/topbar.rs:950 src/ui/titlebar.rs:270
 msgid "Help"
 msgstr "Ajuda"
 
-#: src/ui/topbar.rs:915
+#: src/ui/topbar.rs:958
 msgid "Get Support"
 msgstr "Obter apoio"
 
-#: src/ui/topbar.rs:917
+#: src/ui/topbar.rs:960
 msgid "Legal"
 msgstr "Legal"
 
-#: src/ui/topbar.rs:918
+#: src/ui/topbar.rs:961
 msgid "Terms and Conditions"
 msgstr "Termos e condições"
 
-#: src/ui/topbar.rs:919
+#: src/ui/topbar.rs:962
 msgid "Privacy Notice"
 msgstr "Aviso de privacidade"
 
-#: src/ui/topbar.rs:923
+#: src/ui/topbar.rs:966
 msgid "Marketplace Terms and Conditions"
 msgstr "Termos e condições do Marketplace"
 
-#: src/ui/topbar.rs:931
-msgid "Log out"
-msgstr "Terminar sessão"
-
-#: src/ui/topbar.rs:946
+#: src/ui/topbar.rs:990
 msgid "Luna Settings"
 msgstr "Definições do Luna"
 
-#: src/ui/update.rs:53
+#: src/ui/update.rs:54
 msgid "Update Tidalfast"
 msgstr "Atualizar o Tidalfast"
 
-#: src/ui/update.rs:104
+#: src/ui/update.rs:106
 msgid "Release notes"
 msgstr "Notas da versão"
 
-#: src/ui/update.rs:111
+#: src/ui/update.rs:113
 msgid "Checking download…"
 msgstr "A verificar a transferência…"
 
 #. Translators: {received} and {total} are sizes in megabytes, such as 12.5.
-#: src/ui/update.rs:129
+#: src/ui/update.rs:131
 #, rust-format
 msgid "{received} of {total} MB"
 msgstr "{received} de {total} MB"
 
-#: src/ui/update.rs:145
+#: src/ui/update.rs:147
 msgid "Ready to install"
 msgstr "Pronto para instalar"
 
-#: src/ui/update.rs:154
+#: src/ui/update.rs:156
 msgid "Music playing on this computer will stop when Tidalfast restarts."
 msgstr ""
 "A música a tocar neste computador vai parar quando o Tidalfast reiniciar."
 
-#: src/ui/update.rs:162
+#: src/ui/update.rs:164
 msgid "Restart to update"
 msgstr "Reiniciar para atualizar"
 
-#: src/ui/update.rs:169
+#: src/ui/update.rs:171
 msgid "Preparing to restart…"
 msgstr "A preparar o reinício…"
 
-#: src/ui/update.rs:202
+#: src/ui/update.rs:204
 msgid "Download from GitHub"
 msgstr "Transferir do GitHub"
 
-#: src/ui/update.rs:207
+#: src/ui/update.rs:209
 msgid "Retry download"
 msgstr "Tentar transferir novamente"
 
-#: src/ui/update.rs:209
+#: src/ui/update.rs:211
 msgid "Update now"
 msgstr "Atualizar agora"
 
-#: src/ui/update.rs:228
+#: src/ui/update.rs:230
 msgid "Later"
 msgstr "Mais tarde"
 
@@ -3089,25 +3350,33 @@ msgstr "Single de {artists}"
 msgid "EP by {artists}"
 msgstr "EP de {artists}"
 
-#: src/ui/home_feeds.rs:52
+#: src/ui/home_feeds.rs:53
 msgid "Staff Picks"
 msgstr "Escolhas da equipa"
 
-#: src/ui/profile.rs:69
+#: src/ui/profile.rs:76
 msgctxt "profile"
 msgid "Followers"
 msgstr "Seguidores"
 
-#: src/ui/profile.rs:73
+#: src/ui/profile.rs:80
 msgctxt "profile"
 msgid "Following"
 msgstr "A seguir"
 
-#: src/ui/profile.rs:135
+#: src/ui/profile.rs:168
+msgid "Following"
+msgstr ""
+
+#: src/ui/profile.rs:170 src/ui/menus.rs:1898
+msgid "Follow"
+msgstr "Seguir"
+
+#: src/ui/profile.rs:191
 msgid "No public playlists yet."
 msgstr "Ainda não há playlists públicas."
 
-#: src/ui/menus.rs:60 src/ui/activity.rs:1564
+#: src/ui/menus.rs:60 src/ui/activity.rs:1601
 msgctxt "menu head"
 msgid "Artist"
 msgstr "Artista"
@@ -3119,109 +3388,106 @@ msgid_plural "{count} Items ({duration})"
 msgstr[0] "{count} item ({duration})"
 msgstr[1] "{count} itens ({duration})"
 
-#: src/ui/menus.rs:315
+#: src/ui/menus.rs:337
 msgid "Share with anyone"
 msgstr "Partilhar com qualquer pessoa"
 
-#: src/ui/menus.rs:328
+#: src/ui/menus.rs:350
 msgid "Music shared from TIDAL can be opened on other services"
 msgstr "A música partilhada a partir do TIDAL pode ser aberta noutros serviços"
 
-#: src/ui/menus.rs:410
+#: src/ui/menus.rs:432
 msgid "Invite as collaborator"
 msgstr "Convidar como colaborador"
 
-#: src/ui/menus.rs:421
+#: src/ui/menus.rs:443
 msgid "Every invite link can be used once."
 msgstr "Cada ligação de convite só pode ser usada uma vez."
 
-#: src/ui/menus.rs:457 src/ui/uploads.rs:368
-msgid "Copy link"
-msgstr "Copiar ligação"
-
-#: src/ui/menus.rs:553
+#: src/ui/menus.rs:580
 msgid "Create new playlist"
 msgstr "Criar nova playlist"
 
-#: src/ui/menus.rs:567
+#: src/ui/menus.rs:594
 msgid "Show all playlists"
 msgstr "Mostrar todas as playlists"
 
-#: src/ui/menus.rs:604
+#: src/ui/menus.rs:631
 msgid "Move to folder"
 msgstr "Mover para a pasta"
 
-#: src/ui/menus.rs:625
+#: src/ui/menus.rs:654
 msgid "Create folder"
 msgstr "Criar pasta"
 
-#: src/ui/menus.rs:644
+#: src/ui/menus.rs:677
+msgid "Folders"
+msgstr ""
+
+#: src/ui/menus.rs:686
 msgid "Show all folders"
 msgstr "Mostrar todas as pastas"
 
-#: src/ui/menus.rs:682
+#: src/ui/menus.rs:735
 msgid "Go to artist"
 msgstr "Ir para o artista"
 
-#: src/ui/menus.rs:750
+#: src/ui/menus.rs:803
 msgid "Remove from Save for Later"
 msgstr "Remover de Guardar para depois"
 
-#: src/ui/menus.rs:1131 src/ui/menus.rs:1257 src/ui/menus.rs:1574
-#: src/ui/videos.rs:398
+#: src/ui/menus.rs:1261 src/ui/menus.rs:1425 src/ui/menus.rs:1764
+#: src/ui/videos.rs:614
 msgid "Play next"
 msgstr "Reproduzir a seguir"
 
-#: src/ui/menus.rs:1138 src/ui/menus.rs:1587 src/ui/now_playing.rs:1136
-#: src/ui/now_playing_video.rs:323 src/ui/videos.rs:405
+#: src/ui/menus.rs:1268 src/ui/menus.rs:1431 src/ui/menus.rs:1777
+#: src/ui/menus.rs:1821 src/ui/menus.rs:1978 src/ui/now_playing.rs:1538
+#: src/ui/now_playing_video.rs:374 src/ui/videos.rs:621
 msgid "Add to queue"
 msgstr "Adicionar à fila"
 
-#: src/ui/menus.rs:1148
+#: src/ui/menus.rs:1278
 msgid "Remove from queue"
 msgstr "Remover da fila"
 
-#: src/ui/menus.rs:1169 src/ui/menus.rs:1268
+#: src/ui/menus.rs:1299 src/ui/menus.rs:1444
 msgid "Remove from playlist"
 msgstr "Remover da playlist"
 
-#: src/ui/menus.rs:1183
+#: src/ui/menus.rs:1328
 msgid "Go to track radio"
 msgstr "Ir para a rádio da faixa"
 
-#: src/ui/menus.rs:1199
+#: src/ui/menus.rs:1345
 msgid "Go to album"
 msgstr "Ir para o álbum"
 
-#: src/ui/menus.rs:1670
+#: src/ui/menus.rs:1866
 msgid "NEW"
 msgstr "NOVO"
 
-#: src/ui/menus.rs:1678
+#: src/ui/menus.rs:1874
 msgid "Make private"
 msgstr "Tornar privada"
 
-#: src/ui/menus.rs:1680
+#: src/ui/menus.rs:1876
 msgid "Make public"
 msgstr "Tornar pública"
 
-#: src/ui/menus.rs:1702
-msgid "Follow"
-msgstr "Seguir"
-
-#: src/ui/menus.rs:1726
+#: src/ui/menus.rs:1922
 msgid "Bio"
 msgstr "Biografia"
 
-#: src/ui/menus.rs:1731
+#: src/ui/menus.rs:1927
 msgid "Go to artist radio"
 msgstr "Ir para a rádio do artista"
 
-#: src/ui/menus.rs:1740 src/ui/blocked.rs:134
+#: src/ui/menus.rs:1936 src/ui/blocked.rs:134
 msgid "Unblock"
 msgstr "Desbloquear"
 
-#: src/ui/menus.rs:1742
+#: src/ui/menus.rs:1938
 msgid "Block"
 msgstr "Bloquear"
 
@@ -3287,70 +3553,70 @@ msgid "TIDAL asked downloads to slow down. They carry on shortly."
 msgstr ""
 "O TIDAL pediu para abrandar as transferências. Continuam dentro de momentos."
 
-#: src/ui/downloads.rs:319 src/ui/downloads.rs:473
+#: src/ui/downloads.rs:319 src/ui/downloads.rs:487
 msgid "Cancel download"
 msgstr "Cancelar transferência"
 
-#: src/ui/downloads.rs:339
+#: src/ui/downloads.rs:346
 #, rust-format
 msgid "Downloading {done} of {total}"
 msgstr "A transferir {done} de {total}"
 
-#: src/ui/downloads.rs:401
+#: src/ui/downloads.rs:408
 msgid "Waiting"
 msgstr "Em espera"
 
-#: src/ui/downloads.rs:419
+#: src/ui/downloads.rs:426
 msgid "Paused"
 msgstr "Em pausa"
 
-#: src/ui/downloads.rs:424
+#: src/ui/downloads.rs:431
 msgid "Failed"
 msgstr "Falhou"
 
-#: src/ui/downloads.rs:483
+#: src/ui/downloads.rs:497
 msgid "Resume download"
 msgstr "Retomar transferência"
 
-#: src/ui/downloads.rs:493
+#: src/ui/downloads.rs:507
 msgid "Pause download"
 msgstr "Pausar transferência"
 
-#: src/ui/downloads.rs:510
+#: src/ui/downloads.rs:524
 msgid "Mixes"
 msgstr "Mixes"
 
-#: src/ui/downloads.rs:511 src/ui/blocked.rs:82 src/ui/save_later.rs:23
+#: src/ui/downloads.rs:525 src/ui/blocked.rs:82 src/ui/save_later.rs:23
 msgid "Artists"
 msgstr "Artistas"
 
-#: src/ui/downloads.rs:537 src/app/downloads.rs:811
+#: src/ui/downloads.rs:551 src/app/downloads.rs:818
 #, rust-format
 msgid "Songs not available: {count}"
 msgstr "Músicas indisponíveis: {count}"
 
-#: src/app/downloads.rs:201
+#: src/app/downloads.rs:204
 msgid "Download started"
 msgstr "Transferência iniciada"
 
-#: src/app/downloads.rs:243
+#: src/app/downloads.rs:246
 msgid "The disk is full. Free up space, then resume the downloads."
 msgstr "O disco está cheio. Liberte espaço e retome as transferências."
 
-#: src/app/downloads.rs:480
+#: src/app/downloads.rs:487
 msgid "Download removed"
 msgstr "Transferência removida"
 
-#: src/app/downloads.rs:792
+#: src/app/downloads.rs:799
 msgid "A download failed"
 msgstr "Uma transferência falhou"
 
-#: src/app/downloads.rs:872
+#: src/app/downloads.rs:879
 #, rust-format
 msgid "Couldn't download {name}"
 msgstr "Não foi possível transferir {name}"
 
-#: src/app/downloads.rs:925
+#: src/app/downloads.rs:933
 #, rust-format
 msgid ""
 "There isn't enough disk space for {name}. It needs about {needed}, and "
@@ -3371,15 +3637,19 @@ msgstr "Silenciar"
 msgid "Volume (%)"
 msgstr "Volume (%)"
 
-#: src/ui/player_utility.rs:370 src/ui/player_utility.rs:433
-msgid "Sound output"
-msgstr "Saída de som"
-
-#: src/ui/player_utility.rs:588 src/ui/player_utility.rs:593
+#: src/ui/player_utility.rs:394 src/ui/player_utility.rs:741
 msgid "Exclusive"
 msgstr "Exclusivo"
 
-#: src/ui/compact.rs:300
+#: src/ui/player_utility.rs:428 src/ui/player_utility.rs:529
+msgid "Sound output"
+msgstr "Saída de som"
+
+#: src/ui/player_utility.rs:735
+msgid "(Unavailable)"
+msgstr ""
+
+#: src/ui/compact.rs:356
 msgid "Exit compact mode"
 msgstr "Sair do modo compacto"
 
@@ -3689,86 +3959,90 @@ msgstr "Atualizar tudo"
 msgid "Find some in the Plugin Store."
 msgstr "Encontre alguns na loja de plugins."
 
-#: src/luna/mod.rs:513
+#: src/luna/mod.rs:527
 msgid "Connects to the internet"
 msgstr "Liga-se à internet"
 
-#: src/luna/mod.rs:515
+#: src/luna/mod.rs:529
 msgid "Talks to other apps on this computer (Discord)"
 msgstr "Comunica com outras aplicações neste computador (Discord)"
 
-#: src/luna/mod.rs:519
+#: src/luna/mod.rs:533
 msgid "Runs a local server other apps on this computer can use"
 msgstr ""
 "Executa um servidor local que outras aplicações neste computador podem usar"
 
-#: src/luna/mod.rs:521
+#: src/luna/mod.rs:535
 msgid "Stores files in its own data folder only"
 msgstr "Guarda ficheiros apenas na sua própria pasta de dados"
 
-#: src/luna/mod.rs:523
+#: src/luna/mod.rs:537
 msgid "Runs background (native) code in the sandbox"
 msgstr "Executa código em segundo plano (nativo) na sandbox"
 
-#: src/luna/mod.rs:525
+#: src/luna/mod.rs:539
 msgid "Changes the app's look or adds controls"
 msgstr "Altera o aspeto da aplicação ou adiciona controlos"
 
-#: src/luna/mod.rs:527
+#: src/luna/mod.rs:541
 msgid "Runs programs on your computer (asks you first)"
 msgstr "Executa programas no seu computador (pergunta antes)"
 
-#: src/luna/mod.rs:531
+#: src/luna/mod.rs:545
 msgid "Changes your TIDAL playlists and favourites itself (asks you first)"
 msgstr ""
 "Altera por si só as suas playlists e favoritos do TIDAL (pergunta antes)"
 
-#: src/luna/mod.rs:533
+#: src/luna/mod.rs:547
 msgid "Uses your TIDAL sign-in (asks you first)"
 msgstr "Usa a sua sessão do TIDAL (pergunta antes)"
 
-#: src/luna/mod.rs:536
+#: src/luna/mod.rs:550
 msgid "Uses keyboard shortcuts across your whole computer (asks you first)"
 msgstr "Usa atalhos de teclado em todo o computador (pergunta antes)"
 
-#: src/luna/mod.rs:540
+#: src/luna/mod.rs:554
 msgid "Talks to another program over its own pipe or socket (asks you first)"
 msgstr ""
 "Comunica com outro programa através de um pipe ou socket próprio (pergunta "
 "antes)"
 
-#: src/luna/mod.rs:542
+#: src/luna/mod.rs:556
 msgid "Saves TIDAL songs as files (asks you first)"
 msgstr "Guarda músicas do TIDAL como ficheiros (pergunta antes)"
 
-#: src/luna/mod.rs:545
+#: src/luna/mod.rs:559
 msgid "Switches the output to exclusive (bit-perfect) mode (asks you first)"
 msgstr "Muda a saída para o modo exclusivo (bit-perfect) (pergunta antes)"
 
-#: src/luna/mod.rs:548
+#: src/luna/mod.rs:562
 msgid "Uses TIDAL's official API as you (asks you first)"
 msgstr "Usa a API oficial do TIDAL em seu nome (pergunta antes)"
 
-#: src/luna/mod.rs:585
+#: src/luna/mod.rs:566
+msgid "Plays local audio files through Tidalfast (asks you first)"
+msgstr ""
+
+#: src/luna/mod.rs:603
 msgid "Not supported"
 msgstr "Sem suporte"
 
-#: src/luna/mod.rs:586
+#: src/luna/mod.rs:604
 msgid "Partly supported"
 msgstr "Suporte parcial"
 
-#: src/luna/mod.rs:587
+#: src/luna/mod.rs:605
 msgid "Needs your permission"
 msgstr "Precisa da sua permissão"
 
-#: src/luna/mod.rs:611
+#: src/luna/mod.rs:629
 msgid ""
 "This build needs TIDAL's own Last.fm key, which Tidalfast does not have."
 msgstr ""
 "Esta versão precisa da chave do Last.fm do próprio TIDAL, que o Tidalfast "
 "não tem."
 
-#: src/luna/mod.rs:615
+#: src/luna/mod.rs:633
 msgid ""
 "It saves TIDAL songs as files, which it does only after you allow it (this "
 "may break TIDAL's terms of use)."
@@ -3776,14 +4050,14 @@ msgstr ""
 "Guarda músicas do TIDAL como ficheiros, mas só depois de o permitir (isto "
 "pode violar os termos de utilização do TIDAL)."
 
-#: src/luna/mod.rs:619
+#: src/luna/mod.rs:637
 msgid ""
 "It needs TIDAL's own remote control code, which Tidalfast does not have."
 msgstr ""
 "Precisa do código de controlo remoto do próprio TIDAL, que o Tidalfast não "
 "tem."
 
-#: src/luna/mod.rs:623
+#: src/luna/mod.rs:641
 msgid ""
 "It works out its bars with ffmpeg in a separate Node process, which "
 "Tidalfast does not have."
@@ -3791,7 +4065,7 @@ msgstr ""
 "Calcula as suas barras com o ffmpeg num processo Node separado, que o "
 "Tidalfast não tem."
 
-#: src/luna/mod.rs:627
+#: src/luna/mod.rs:645
 msgid ""
 "It sends your TIDAL sign-in to its author's server, which it does only after "
 "you allow it."
@@ -3799,7 +4073,7 @@ msgstr ""
 "Envia a sua sessão do TIDAL para o servidor do autor, mas só depois de o "
 "permitir."
 
-#: src/luna/mod.rs:631
+#: src/luna/mod.rs:649
 msgid ""
 "It takes the media keys across the whole computer, which it does only after "
 "you allow it (Windows only)."
@@ -3807,7 +4081,7 @@ msgstr ""
 "Assume as teclas multimédia em todo o computador, mas só depois de o "
 "permitir (apenas Windows)."
 
-#: src/luna/mod.rs:635
+#: src/luna/mod.rs:653
 msgid ""
 "It plays through mpv, which needs your permission to start mpv, talk to it "
 "over its pipe and get TIDAL's audio."
@@ -3815,15 +4089,19 @@ msgstr ""
 "Reproduz através do mpv, o que precisa da sua permissão para iniciar o mpv, "
 "comunicar com ele pelo pipe e obter o áudio do TIDAL."
 
-#: src/luna/mod.rs:639
+#: src/luna/mod.rs:657
 msgid ""
-"It marks playlists inside TIDAL's web \"add to playlist\" window, which "
-"Tidalfast does not have."
+"It uses TIDAL's official API and Home feeds to build its playlist, which it "
+"does only after you allow it."
 msgstr ""
-"Marca playlists dentro da janela web \"Adicionar à playlist\" do TIDAL, que "
-"o Tidalfast não tem."
 
-#: src/luna/mod.rs:643
+#: src/luna/mod.rs:661
+msgid ""
+"It plays your local audio files through Tidalfast, which it does only after "
+"you allow it."
+msgstr ""
+
+#: src/luna/mod.rs:665
 msgid ""
 "It needs a native add-on that Tidalfast cannot load (Tidalfast has its own "
 "media controls)."
@@ -3831,7 +4109,7 @@ msgstr ""
 "Precisa de um suplemento nativo que o Tidalfast não consegue carregar (o "
 "Tidalfast tem os seus próprios controlos multimédia)."
 
-#: src/luna/mod.rs:647
+#: src/luna/mod.rs:669
 msgid ""
 "Last.fm scrobbling needs TIDAL's own Last.fm key, which Tidalfast does not "
 "have."
@@ -3839,7 +4117,7 @@ msgstr ""
 "O scrobbling do Last.fm precisa da chave do Last.fm do próprio TIDAL, que o "
 "Tidalfast não tem."
 
-#: src/luna/mod.rs:651
+#: src/luna/mod.rs:673
 msgid ""
 "The Small depth model works, but the Base model (about 100 MB) is more than "
 "a plugin may download here."
@@ -3847,7 +4125,7 @@ msgstr ""
 "O modelo de profundidade Small funciona, mas o modelo Base (cerca de 100 MB) "
 "é maior do que um plugin pode transferir aqui."
 
-#: src/app/plugins.rs:931
+#: src/app/plugins.rs:974
 #, rust-format
 msgid "{name} updated to {version}"
 msgstr "{name} atualizado para {version}"
@@ -3946,7 +4224,7 @@ msgstr ""
 msgid "{artist} is currently your top streamed artist with {streams}."
 msgstr "{artist} é neste momento o teu artista mais ouvido, com {streams}."
 
-#: src/ui/activity.rs:156 src/ui/activity.rs:1120
+#: src/ui/activity.rs:156 src/ui/activity.rs:1146
 msgid "No streams counted yet this month."
 msgstr "Ainda não foram contadas reproduções este mês."
 
@@ -3956,11 +4234,11 @@ msgstr "Ainda não foram contadas reproduções este mês."
 msgid "{artist} was your top artist in {month} with {streams}."
 msgstr "{artist} foi o teu artista mais ouvido em {month}, com {streams}."
 
-#: src/ui/activity.rs:617 src/ui/activity.rs:1121
+#: src/ui/activity.rs:617 src/ui/activity.rs:1147
 msgid "Updated once a day"
 msgstr "Atualizado uma vez por dia"
 
-#: src/ui/activity.rs:693 src/ui/activity.rs:1020
+#: src/ui/activity.rs:693 src/ui/activity.rs:1046
 msgid "Your Top Artists"
 msgstr "Os teus artistas favoritos"
 
@@ -4010,167 +4288,163 @@ msgstr "Tempo de audição este mês"
 msgid "Streams this month"
 msgstr "Reproduções este mês"
 
-#: src/ui/activity.rs:1065
+#: src/ui/activity.rs:1091
 msgctxt "activity tab"
 msgid "This Month"
 msgstr "Este mês"
 
-#: src/ui/activity.rs:1143
+#: src/ui/activity.rs:1169
 msgid "We do our best to calculate your listening activity."
 msgstr "Fazemos o possível para calcular a tua atividade de audição."
 
-#: src/ui/activity.rs:1159
+#: src/ui/activity.rs:1185
 msgid "Learn more"
 msgstr "Saber mais"
 
 #. Translators: Two artists' names, as in "Bonobo and Khruangbin".
-#: src/ui/activity.rs:1290
+#: src/ui/activity.rs:1324
 #, rust-format
 msgid "{first} and {second}"
 msgstr "{first} e {second}"
 
-#: src/ui/activity.rs:1397
+#: src/ui/activity.rs:1431
 msgid "Your most streamed artist"
 msgstr "O teu artista mais ouvido"
 
-#: src/ui/now_playing.rs:199
+#: src/ui/now_playing.rs:284
 msgid "Similar tracks"
 msgstr "Faixas semelhantes"
 
-#: src/ui/now_playing.rs:452 src/ui/now_playing_video.rs:161
-msgid "Leave full screen (Esc)"
-msgstr "Sair do ecrã inteiro (Esc)"
-
-#: src/ui/now_playing.rs:454 src/ui/now_playing_video.rs:163
-#: src/ui/titlebar.rs:175
-msgid "Full screen"
-msgstr "Ecrã inteiro"
-
-#: src/ui/now_playing.rs:750 src/ui/now_playing_video.rs:374
-msgid "Released"
-msgstr "Lançamento"
-
-#: src/ui/now_playing.rs:753
-msgid "Label"
-msgstr "Editora"
-
-#: src/ui/now_playing.rs:758
-msgid "No credits for this track."
-msgstr "Sem créditos para esta faixa."
-
-#: src/ui/now_playing.rs:908
-msgid "Artist Radio"
-msgstr "Rádio do artista"
-
-#: src/ui/now_playing.rs:920
-msgid "Track Radio"
-msgstr "Rádio da faixa"
-
-#: src/ui/now_playing.rs:921
-msgid "Track radio"
-msgstr "Rádio da faixa"
-
-#: src/ui/now_playing.rs:931
-msgid "Suggested tracks"
-msgstr "Faixas sugeridas"
-
-#: src/ui/now_playing_video.rs:176 src/ui/now_playing_video.rs:402
-msgid "Picture-in-picture"
-msgstr "Imagem na imagem"
-
-#: src/ui/now_playing_video.rs:190 src/ui/now_playing_video.rs:339
+#: src/ui/now_playing.rs:365 src/ui/now_playing_video.rs:212
+#: src/ui/now_playing_video.rs:393
 msgid "Similar videos"
 msgstr "Vídeos semelhantes"
 
-#: src/ui/now_playing_video.rs:206
+#: src/ui/now_playing.rs:635 src/ui/now_playing_video.rs:182
+msgid "Leave full screen (Esc)"
+msgstr "Sair do ecrã inteiro (Esc)"
+
+#: src/ui/now_playing.rs:1255
+msgid "Artist Radio"
+msgstr "Rádio do artista"
+
+#: src/ui/now_playing.rs:1268
+msgid "Track Radio"
+msgstr "Rádio da faixa"
+
+#: src/ui/now_playing.rs:1269
+msgid "Track radio"
+msgstr "Rádio da faixa"
+
+#: src/ui/now_playing.rs:1281
+msgid "Suggested tracks"
+msgstr "Faixas sugeridas"
+
+#: src/ui/now_playing.rs:1289
+msgid "Similar tracks are not available for music videos."
+msgstr ""
+
+#: src/ui/now_playing_video.rs:198 src/ui/now_playing_video.rs:455
+msgid "Picture-in-picture"
+msgstr "Imagem na imagem"
+
+#: src/ui/now_playing_video.rs:228
 msgid "Couldn't load this video's details"
 msgstr "Não foi possível carregar os detalhes deste vídeo"
 
-#: src/ui/now_playing_video.rs:224
+#: src/ui/now_playing_video.rs:246
 msgid "No similar videos"
 msgstr "Nenhum vídeo semelhante"
 
-#: src/ui/now_playing_video.rs:363
+#: src/ui/now_playing_video.rs:418
 msgid "Performer"
 msgstr "Intérprete"
 
-#: src/ui/now_playing_video.rs:483
+#: src/ui/now_playing_video.rs:551
 msgid "Back to the app"
 msgstr "Voltar à aplicação"
 
-#: src/ui/now_playing_video.rs:505
+#: src/ui/now_playing_video.rs:573
 msgid "Back 10 seconds"
 msgstr "Recuar 10 segundos"
 
-#: src/ui/now_playing_video.rs:528
+#: src/ui/now_playing_video.rs:596
 msgid "Forward 10 seconds"
 msgstr "Avançar 10 segundos"
 
-#: src/ui/plugins.rs:884
+#: src/ui/plugins.rs:921
 #, rust-format
 msgid "Loaded plugin {name}!"
 msgstr "Plugin {name} carregado!"
 
-#: src/ui/plugins.rs:986
+#: src/ui/plugins.rs:1023
 msgid "You have no plugins installed!"
 msgstr "Não tem plugins instalados!"
 
-#: src/ui/plugins.rs:1205
+#: src/ui/plugins.rs:1248
 #, rust-format
 msgid "Downloading {got} of {total} MB ({file})"
 msgstr "A transferir {got} de {total} MB ({file})"
 
-#: src/ui/plugins.rs:1207
+#: src/ui/plugins.rs:1250
 #, rust-format
 msgid "Downloading {got} MB ({file})"
 msgstr "A transferir {got} MB ({file})"
 
-#: src/ui/plugins.rs:2215
+#: src/ui/plugins.rs:2305
 msgid "Press keys…"
 msgstr "Prima as teclas…"
 
-#: src/ui/plugins.rs:2217
+#: src/ui/plugins.rs:2307
 msgid "Click, then press keys"
 msgstr "Clique e prima as teclas"
 
-#: src/ui/plugins.rs:2265
+#: src/ui/plugins.rs:2355
 #, rust-format
 msgid "Settings crashed: {error}"
 msgstr "As definições falharam: {error}"
 
-#: src/ui/titlebar.rs:97
+#: src/ui/titlebar.rs:159
 msgid "Menu"
 msgstr "Menu"
 
-#: src/ui/titlebar.rs:143
+#: src/ui/titlebar.rs:216
 msgid "File"
 msgstr "Ficheiro"
 
-#: src/ui/titlebar.rs:147
+#: src/ui/titlebar.rs:221
 msgid "New playlist"
 msgstr "Nova playlist"
 
-#: src/ui/titlebar.rs:170
+#: src/ui/titlebar.rs:250
 msgid "Toggle sidebar"
 msgstr "Mostrar/ocultar barra lateral"
 
-#: src/ui/titlebar.rs:181
+#: src/ui/titlebar.rs:263
 msgid "Play/Pause"
 msgstr "Reproduzir/Pausar"
 
-#: src/ui/titlebar.rs:202
+#: src/ui/titlebar.rs:287
 msgid "Plugins"
 msgstr "Plugins"
 
-#: src/ui/videos.rs:71
+#: src/ui/videos.rs:63
+msgid "Filter videos"
+msgstr ""
+
+#: src/ui/videos.rs:95
+msgid "No matching videos"
+msgstr ""
+
+#: src/ui/videos.rs:117
 msgid "No favourite videos"
 msgstr "Nenhum vídeo favorito"
 
-#: src/ui/videos.rs:72
+#: src/ui/videos.rs:118
 msgid "Videos you favourite on TIDAL appear here."
 msgstr "Os vídeos que marcar como favoritos no TIDAL aparecem aqui."
 
-#: src/ui/videos.rs:90
+#: src/ui/videos.rs:136
 msgid ""
 "You haven't added any videos yet. Tap the heart icon on any video to add it "
 "to your collection."
@@ -4178,33 +4452,33 @@ msgstr ""
 "Ainda não adicionou nenhum vídeo. Toque no ícone do coração em qualquer "
 "vídeo para o adicionar à sua coleção."
 
-#: src/ui/videos.rs:108
+#: src/ui/videos.rs:159
 msgid "View TIDAL's top videos"
 msgstr "Ver os principais vídeos do TIDAL"
 
-#: src/ui/videos.rs:436
+#: src/ui/videos.rs:652
 msgid "Open on TIDAL"
 msgstr "Abrir no TIDAL"
 
-#: src/ui/album_credits.rs:138 src/ui/album_credits.rs:781
+#: src/ui/album_credits.rs:142 src/ui/album_credits.rs:1029
 msgid "Info"
 msgstr "Info"
 
-#: src/ui/album_credits.rs:488 src/ui/album_credits.rs:696
+#: src/ui/album_credits.rs:575 src/ui/album_credits.rs:944
 msgid "No credits for this album."
 msgstr "Sem créditos para este álbum."
 
-#: src/ui/album_credits.rs:709
+#: src/ui/album_credits.rs:957
 msgid "Album Review"
 msgstr "Crítica do álbum"
 
 #. Translators: {source} is where the text comes from, e.g. TiVo.
-#: src/ui/album_credits.rs:743
+#: src/ui/album_credits.rs:991
 #, rust-format
 msgid "Album review from {source}"
 msgstr "Crítica do álbum por {source}"
 
-#: src/ui/album_credits.rs:761
+#: src/ui/album_credits.rs:1009
 msgid "Additional Credits"
 msgstr "Créditos adicionais"
 
@@ -4217,26 +4491,26 @@ msgid "Refresh list"
 msgstr "Atualizar lista"
 
 #. Translators: {title} is a song's title; the button adds it to the playlist.
-#: src/ui/album_extras.rs:302
+#: src/ui/album_extras.rs:331
 #, rust-format
 msgid "Add {title} to the playlist"
 msgstr "Adicionar {title} à playlist"
 
-#: src/ui/album_extras.rs:337
+#: src/ui/album_extras.rs:371
 msgid "Other versions"
 msgstr "Outras versões"
 
 #. Translators: {artist} is the album's artist.
-#: src/ui/album_extras.rs:346
+#: src/ui/album_extras.rs:380
 #, rust-format
 msgid "More albums by {artist}"
 msgstr "Mais álbuns de {artist}"
 
-#: src/ui/album_extras.rs:350
+#: src/ui/album_extras.rs:384
 msgid "Related albums"
 msgstr "Álbuns relacionados"
 
-#: src/ui/album_extras.rs:351
+#: src/ui/album_extras.rs:385
 msgid "Related artists"
 msgstr "Artistas relacionados"
 
@@ -4298,15 +4572,15 @@ msgstr ""
 "Ainda não guardou nenhum vídeo para depois. Escolha Guardar para depois num "
 "vídeo."
 
-#: src/ui/save_later.rs:173
+#: src/ui/save_later.rs:176
 msgid "Nothing saved for later"
 msgstr "Nada guardado para depois"
 
-#: src/ui/purchases.rs:70
+#: src/ui/purchases.rs:73
 msgid "Some purchases couldn't be shown."
 msgstr "Não foi possível mostrar algumas compras."
 
-#: src/ui/purchases.rs:78
+#: src/ui/purchases.rs:81
 msgid ""
 "You haven't purchased any tracks yet. Discover music uploaded directly by "
 "artists."
@@ -4314,7 +4588,7 @@ msgstr ""
 "Ainda não comprou nenhuma música. Descubra música carregada diretamente "
 "pelos artistas."
 
-#: src/ui/purchases.rs:83
+#: src/ui/purchases.rs:86
 msgid ""
 "You haven't purchased any albums yet. Discover music uploaded directly by "
 "artists."
@@ -4322,11 +4596,11 @@ msgstr ""
 "Ainda não comprou nenhum álbum. Descubra música carregada diretamente pelos "
 "artistas."
 
-#: src/ui/purchases.rs:90
+#: src/ui/purchases.rs:93
 msgid "No purchases"
 msgstr "Sem compras"
 
-#: src/ui/purchases.rs:99
+#: src/ui/purchases.rs:102
 msgid "View Uploads"
 msgstr "Ver uploads"
 
@@ -4344,42 +4618,46 @@ msgstr "Removido de Guardar para depois"
 msgid "Couldn't update Save for Later: {error}"
 msgstr "Não foi possível atualizar Guardar para depois: {error}"
 
-#: src/ui/uploads.rs:96
+#: src/ui/uploads.rs:99
 msgid "An error occurred while loading your uploads. Please try again later."
 msgstr ""
 "Ocorreu um erro ao obter os seus carregamentos. Tente novamente mais tarde."
 
-#: src/ui/uploads.rs:107
+#: src/ui/uploads.rs:110
 msgid "Find new fans for your music"
 msgstr "Encontre novos fãs para a sua música"
 
-#: src/ui/uploads.rs:110
+#: src/ui/uploads.rs:113
 msgid ""
 "Upload your track and share it with listeners or collaborators right away"
 msgstr ""
 "Carregue a sua faixa e partilhe-a de imediato com ouvintes ou colaboradores"
 
-#: src/ui/uploads.rs:128
+#: src/ui/uploads.rs:131
 msgid "Or drag and drop file"
 msgstr "Ou arraste e largue um ficheiro"
 
-#: src/ui/uploads.rs:242
+#: src/ui/uploads.rs:245
 msgid "Uploading..."
 msgstr "A carregar..."
 
-#: src/ui/uploads.rs:359 src/ui/uploads.rs:1108
+#: src/ui/uploads.rs:424
+msgid "Open album"
+msgstr ""
+
+#: src/ui/uploads.rs:428 src/ui/uploads.rs:1181
 msgid "Edit album"
 msgstr "Editar álbum"
 
-#: src/ui/uploads.rs:379
+#: src/ui/uploads.rs:448
 msgid "Delete album"
 msgstr "Eliminar álbum"
 
-#: src/ui/uploads.rs:445
+#: src/ui/uploads.rs:517
 msgid "Delete album and tracks?"
 msgstr "Eliminar álbum e faixas?"
 
-#: src/ui/uploads.rs:448
+#: src/ui/uploads.rs:520
 msgid ""
 "This will permanently delete the album and all tracks it contains. You can't "
 "undo this action."
@@ -4387,109 +4665,109 @@ msgstr ""
 "Isto eliminará permanentemente o álbum e todas as faixas que contém. Não "
 "pode anular esta ação."
 
-#: src/ui/uploads.rs:460
+#: src/ui/uploads.rs:532
 msgid "Delete track?"
 msgstr "Eliminar faixa?"
 
-#: src/ui/uploads.rs:463
+#: src/ui/uploads.rs:535
 #, rust-format
 msgid "“{title}” will be permanently deleted. You can't undo this action."
 msgstr "“{title}” será eliminada permanentemente. Não pode anular esta ação."
 
-#: src/ui/uploads.rs:518
+#: src/ui/uploads.rs:590
 #, rust-format
 msgid "Organize {count} new track"
 msgid_plural "Organize {count} new tracks"
 msgstr[0] "Organizar {count} nova faixa"
 msgstr[1] "Organizar {count} novas faixas"
 
-#: src/ui/uploads.rs:528 src/ui/uploads.rs:634
+#: src/ui/uploads.rs:600 src/ui/uploads.rs:706
 msgid "Place this track into one of your existing albums."
 msgstr "Coloque esta faixa num dos seus álbuns existentes."
 
-#: src/ui/uploads.rs:532 src/ui/uploads.rs:638
+#: src/ui/uploads.rs:604 src/ui/uploads.rs:710
 msgid "Place these tracks into one of your existing albums"
 msgstr "Coloque estas faixas num dos seus álbuns existentes"
 
-#: src/ui/uploads.rs:539 src/ui/uploads.rs:632
+#: src/ui/uploads.rs:611 src/ui/uploads.rs:704
 msgid "Add to an existing album"
 msgstr "Adicionar a um álbum existente"
 
-#: src/ui/uploads.rs:550
+#: src/ui/uploads.rs:622
 msgid "Upload as Single"
 msgstr "Carregar como Single"
 
-#: src/ui/uploads.rs:553
+#: src/ui/uploads.rs:625
 msgid "Upload as an individual Single. You can turn it into an album later."
 msgstr ""
 "Carregue como um Single individual. Pode transformá-lo em álbum mais tarde."
 
-#: src/ui/uploads.rs:643 src/ui/uploads.rs:1559
+#: src/ui/uploads.rs:715 src/ui/uploads.rs:1711
 msgid "Move to another album"
 msgstr "Mover para outro álbum"
 
-#: src/ui/uploads.rs:644
+#: src/ui/uploads.rs:716
 msgid "Choose the album this track goes into."
 msgstr "Escolha o álbum onde esta faixa vai ficar."
 
-#: src/ui/uploads.rs:746
+#: src/ui/uploads.rs:818
 msgid "Move"
 msgstr "Mover"
 
-#: src/ui/uploads.rs:1103
+#: src/ui/uploads.rs:1176
 msgid "New single"
 msgstr "Novo single"
 
-#: src/ui/uploads.rs:1104
+#: src/ui/uploads.rs:1177
 msgid "New EP"
 msgstr "Novo EP"
 
-#: src/ui/uploads.rs:1105
+#: src/ui/uploads.rs:1178
 msgid "New album"
 msgstr "Novo álbum"
 
-#: src/ui/uploads.rs:1179
+#: src/ui/uploads.rs:1253
 msgid "Change Image"
 msgstr "Alterar imagem"
 
-#: src/ui/uploads.rs:1188
+#: src/ui/uploads.rs:1262
 msgid "Show spectrogram"
 msgstr "Mostrar espectrograma"
 
-#: src/ui/uploads.rs:1190
+#: src/ui/uploads.rs:1264
 msgid "Create spectrogram"
 msgstr "Criar espectrograma"
 
-#: src/ui/uploads.rs:1209 src/app/uploads.rs:383 src/app/uploads.rs:692
+#: src/ui/uploads.rs:1283 src/app/uploads.rs:419 src/app/uploads.rs:787
 msgid "We're generating your spectrogram artwork. It should be ready soon."
 msgstr "Estamos a gerar a arte do seu espectrograma. Ficará pronta em breve."
 
-#: src/ui/uploads.rs:1253
+#: src/ui/uploads.rs:1327 src/ui/uploads.rs:1883
 msgid "Artist name"
 msgstr "Nome do artista"
 
-#: src/ui/uploads.rs:1278
+#: src/ui/uploads.rs:1352
 msgid "Album type"
 msgstr "Tipo de álbum"
 
-#: src/ui/uploads.rs:1289
+#: src/ui/uploads.rs:1363
 msgid "EP"
 msgstr "EP"
 
-#: src/ui/uploads.rs:1311
+#: src/ui/uploads.rs:1385
 msgid "Visibility"
 msgstr "Visibilidade"
 
-#: src/ui/uploads.rs:1324
+#: src/ui/uploads.rs:1398
 msgid "Discoverable and streamable when at least one track is public."
 msgstr ""
 "Pode ser descoberto e reproduzido quando pelo menos uma faixa é pública."
 
-#: src/ui/uploads.rs:1332
+#: src/ui/uploads.rs:1406
 msgid "Unlisted"
 msgstr "Não listado"
 
-#: src/ui/uploads.rs:1336
+#: src/ui/uploads.rs:1410
 msgid ""
 "Only visible to you and anyone with the link. Hidden from profiles when all "
 "tracks are private."
@@ -4497,7 +4775,7 @@ msgstr ""
 "Visível apenas para si e para quem tiver a ligação. Oculto nos perfis quando "
 "todas as faixas são privadas."
 
-#: src/ui/uploads.rs:1354
+#: src/ui/uploads.rs:1428
 msgid ""
 "This album contains tracks that are still being uploaded or scanned. You can "
 "change visibility once all tracks have finished scanning."
@@ -4505,56 +4783,74 @@ msgstr ""
 "Este álbum contém faixas que ainda estão a ser carregadas ou analisadas. "
 "Poderá alterar a visibilidade quando todas as faixas terminarem a análise."
 
-#: src/ui/uploads.rs:1371
+#: src/ui/uploads.rs:1445
 msgid "Artwork created from the unique characteristics of your track"
 msgstr "Arte criada a partir das caraterísticas únicas da sua faixa"
 
-#: src/ui/uploads.rs:1439
+#: src/ui/uploads.rs:1513
 msgid "Add tracks"
 msgstr "Adicionar faixas"
 
-#: src/ui/uploads.rs:1455
+#: src/ui/uploads.rs:1529
 msgid "This album has no tracks"
 msgstr "Este álbum não tem faixas"
 
-#: src/ui/uploads.rs:1496
+#: src/ui/uploads.rs:1648
 msgid "Preparing..."
 msgstr "A preparar..."
 
-#: src/ui/uploads.rs:1499
+#: src/ui/uploads.rs:1651
 #, rust-format
 msgid "Uploading ({percent}%)..."
 msgstr "A carregar ({percent}%)..."
 
-#: src/ui/uploads.rs:1507
+#: src/ui/uploads.rs:1659
 msgid "Scanning…"
 msgstr "A analisar…"
 
-#: src/ui/uploads.rs:1510
+#: src/ui/uploads.rs:1662
 msgid "Flagged"
 msgstr "Sinalizado"
 
-#: src/ui/uploads.rs:1511
+#: src/ui/uploads.rs:1663
 msgid "Error uploading file"
 msgstr "Erro ao carregar o ficheiro"
 
-#: src/ui/uploads.rs:1552 src/ui/uploads.rs:1787
+#: src/ui/uploads.rs:1704 src/ui/uploads.rs:2047
 msgid "Edit track details"
 msgstr "Editar detalhes da faixa"
 
-#: src/ui/uploads.rs:1568
+#: src/ui/uploads.rs:1720
 msgid "Copy track link"
 msgstr "Copiar ligação da faixa"
 
-#: src/ui/uploads.rs:1576
+#: src/ui/uploads.rs:1728
 msgid "Delete track"
 msgstr "Eliminar faixa"
 
-#: src/ui/uploads.rs:1719
+#: src/ui/uploads.rs:1858
+msgid "Create artist name"
+msgstr ""
+
+#: src/ui/uploads.rs:1866
+msgid ""
+"Before uploading, set up the artist name to release your music under on "
+"TIDAL."
+msgstr ""
+
+#: src/ui/uploads.rs:1899
+msgid "Checking..."
+msgstr ""
+
+#: src/ui/uploads.rs:1906
+msgid "Set up on TIDAL"
+msgstr ""
+
+#: src/ui/uploads.rs:1977
 msgid "Edit name"
 msgstr "Editar nome"
 
-#: src/ui/uploads.rs:1727
+#: src/ui/uploads.rs:1985
 msgid "This name will be used on your profile and all of your tracks."
 msgstr "Este nome será usado no seu perfil e em todas as suas faixas."
 
@@ -4566,36 +4862,51 @@ msgstr "O ficheiro está a ser carregado. Aguarde até terminar."
 msgid "Choose a JPEG or PNG image."
 msgstr "Escolha uma imagem JPEG ou PNG."
 
-#: src/app/uploads.rs:201
-msgid "Before uploading, let us know what name to release your music under."
-msgstr "Antes de carregar, diga-nos com que nome quer lançar a sua música."
-
-#: src/app/uploads.rs:209
+#: src/app/uploads.rs:232
 msgid "Your TIDAL artist profile isn't loaded yet. Try again in a moment."
 msgstr ""
 "O seu perfil de artista do TIDAL ainda não foi carregado. Tente novamente "
 "dentro de instantes."
 
-#: src/app/uploads.rs:224
+#: src/app/uploads.rs:247
 msgid "This file format isn't supported."
 msgstr "Este formato de ficheiro não é suportado."
 
-#: src/app/uploads.rs:250
+#: src/app/uploads.rs:280
 msgid "Untitled"
 msgstr "Sem título"
 
-#: src/app/uploads.rs:497
+#: src/app/uploads.rs:533
 msgid "Upload deleted"
 msgstr "Carregamento eliminado"
 
-#: src/app/uploads.rs:780 src/app/uploads.rs:802 src/app/uploads.rs:805
+#: src/app/uploads.rs:689
+msgid ""
+"No TIDAL artist profile found yet. Finish setup on TIDAL, then continue."
+msgstr ""
+
+#: src/app/uploads.rs:706
+msgid "Couldn't check your TIDAL artist profile. Try again."
+msgstr ""
+
+#: src/app/uploads.rs:875 src/app/uploads.rs:897 src/app/uploads.rs:900
 msgid "Upload failed. Please try again."
 msgstr "Falha no carregamento. Tente novamente."
 
-#: src/app/uploads.rs:820
+#: src/app/uploads.rs:915
 msgid "Upload complete"
 msgstr "Carregamento concluído"
 
-#: src/app/uploads.rs:868
+#: src/app/uploads.rs:963
 msgid "Couldn't save your changes. Try again."
 msgstr "Não foi possível guardar as alterações. Tente novamente."
+
+#~ msgid ""
+#~ "It marks playlists inside TIDAL's web \"add to playlist\" window, which "
+#~ "Tidalfast does not have."
+#~ msgstr ""
+#~ "Marca playlists dentro da janela web \"Adicionar à playlist\" do TIDAL, "
+#~ "que o Tidalfast não tem."
+
+#~ msgid "Before uploading, let us know what name to release your music under."
+#~ msgstr "Antes de carregar, diga-nos com que nome quer lançar a sua música."

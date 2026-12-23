@@ -118,7 +118,8 @@ The AppImage, `.deb`, `.rpm` and `.tar.gz` need glibc 2.39 or newer (Ubuntu 24.0
 
 Tidalfast has no accounts of its own, ads or tracking. It talks to TIDAL for your music, to the
 update feed to check for new versions of itself (sending the app's version, the OS name and a
-random install ID made once and not linked to you), and, only if you turn plugins on, to the
+random install ID made once and not linked to you), only if you turn scrobbling on to Last.fm
+with your own API key, and, only if you turn plugins on, to the
 plugin stores you use and whatever those plugins reach. Details are in
 [How it connects](docs/_reference/how-it-connects.md).
 

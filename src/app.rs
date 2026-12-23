@@ -461,6 +461,12 @@ pub struct App {
     pub(crate) reveal_theme_changes: bool,
 
     pub auth: AuthStatus,
+    /// What the Last.fm link looks like: session, sign-in progress and
+    /// whether the vault holds an API secret.
+    pub lastfm: crate::backend::LastFmStatus,
+    /// The Last.fm API secret typed into settings: a draft until Save,
+    /// never written to the settings file.
+    pub lastfm_secret_draft: String,
     pub user: Option<User>,
     /// The account's TIDAL plan, such as "HIFI", once the backend has read it.
     pub subscription: Option<String>,
@@ -1187,6 +1193,8 @@ impl App {
             theme_transition: fastframe_theme::Transition::default(),
             reveal_theme_changes: true,
             auth: AuthStatus::Starting,
+            lastfm: crate::backend::LastFmStatus::default(),
+            lastfm_secret_draft: String::new(),
             user: None,
             subscription: None,
             local_device_id: None,
@@ -2464,6 +2472,7 @@ impl App {
             match event {
                 Event::Auth(status) => self.handle_auth(status),
                 Event::Subscription(plan) => self.subscription = plan,
+                Event::LastFm(status) => self.lastfm = status,
 
                 Event::Playback(status) => self.handle_playback(status),
                 Event::NetworkStatus(reachable) => {

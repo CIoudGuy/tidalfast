@@ -143,7 +143,8 @@ sha1 = "0.10"
 sha2 = "0.10"
 # Ed25519 signatures on update manifests (already built for fastframe-update).
 ring = "0.17"
-# MD5 for the Luna runtime's crypto shim (`src/luna/`).
+# MD5 for the Luna runtime's crypto shim (`src/luna/`) and the Last.fm
+# `api_sig` (`src/lastfm.rs`).
 md-5 = "0.10"
 base64 = "0.22"
 rand = "0.9"

@@ -6,7 +6,7 @@ msgstr ""
 "Project-Id-Version: Tidalfast\n"
 "Report-Msgid-Bugs-To: https://github.com/CIoudGuy/tidalfast/issues/new?"
 "template=translation.yml\n"
-"POT-Creation-Date: 2026-11-04 17:34+0200\n"
+"POT-Creation-Date: 2026-12-23 20:25-0300\n"
 "PO-Revision-Date: 2026-09-09 13:30+0000\n"
 "Last-Translator: Tidalfast contributors\n"
 "Language-Team: Japanese\n"
@@ -17,13 +17,13 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 
 #. Translators: The play button on a Library card. {name} is the playlist, album, or artist.
-#: src/ui/sidebar.rs:181
+#: src/ui/sidebar.rs:184
 #, rust-format
 msgid "Pause {name}"
 msgstr "{name}を一時停止"
 
 #. Translators: The play button on a Library card. {name} is the playlist, album, or artist.
-#: src/ui/sidebar.rs:184
+#: src/ui/sidebar.rs:187
 #, rust-format
 msgid "Play {name}"
 msgstr "{name}を再生"
@@ -31,180 +31,182 @@ msgstr "{name}を再生"
 #. Translators: Keep {count} exactly as written. A folder's size in the sidebar.
 #. Translators: Keep {count} exactly as written. A playlist's size in the sidebar.
 #. Translators: The label beside the pointer while several items are dragged. {count} is how many.
-#: src/ui/sidebar.rs:405 src/ui/sidebar.rs:1476 src/ui/widgets.rs:2391
+#: src/ui/sidebar.rs:437 src/ui/sidebar.rs:1847 src/ui/widgets.rs:2786
 #, rust-format
 msgid "{count} item"
 msgid_plural "{count} items"
 msgstr[0] "{count}個の項目"
 
-#: src/ui/sidebar.rs:464 src/ui/sidebar.rs:1425 src/ui/sidebar.rs:2421
-#: src/app.rs:3339 src/app.rs:6639 src/app.rs:21632 src/ui/collection.rs:4005
-#: src/ui/collection.rs:4527 src/ui/home.rs:205 src/ui/search.rs:504
-#: src/ui/search.rs:1153 src/ui/search.rs:1576 src/ui/search.rs:1791
+#: src/ui/sidebar.rs:495 src/ui/sidebar.rs:1526 src/ui/sidebar.rs:2911
+#: src/app.rs:3487 src/app.rs:7118 src/app.rs:22945 src/ui/collection.rs:4754
+#: src/ui/collection.rs:5192 src/ui/collection.rs:5791 src/ui/home.rs:225
+#: src/ui/search.rs:671 src/ui/search.rs:1515 src/ui/search.rs:1991
+#: src/ui/search.rs:2342
 msgid "Playlist"
 msgstr "プレイリスト"
 
-#: src/ui/sidebar.rs:474 src/ui/sidebar.rs:1995 src/app.rs:3313
-#: src/app.rs:21637 src/model.rs:913 src/ui/collection.rs:4251
-#: src/ui/collection.rs:4415 src/ui/keys.rs:243 src/ui/search.rs:987
-#: src/ui/save_later.rs:22 src/ui/purchases.rs:38 src/ui/uploads.rs:1430
+#: src/ui/sidebar.rs:505 src/ui/sidebar.rs:2400 src/app.rs:3461
+#: src/app.rs:22950 src/model.rs:943 src/ui/collection.rs:5498
+#: src/ui/collection.rs:5679 src/ui/keys.rs:304 src/ui/search.rs:155
+#: src/ui/save_later.rs:22 src/ui/purchases.rs:41 src/ui/uploads.rs:1504
 msgid "Tracks"
 msgstr "トラック"
 
-#: src/ui/sidebar.rs:509
+#: src/ui/sidebar.rs:540
 msgid "Library order"
 msgstr "ライブラリ順"
 
-#: src/ui/sidebar.rs:512 src/ui/home.rs:766 src/ui/home.rs:776
-#: src/ui/home.rs:797
+#: src/ui/sidebar.rs:543 src/ui/home.rs:1230 src/ui/home.rs:1240
+#: src/ui/home.rs:1259
 msgid "Recently played"
 msgstr "最近再生した順"
 
-#: src/ui/sidebar.rs:514 src/ui/uploads.rs:1742
+#: src/ui/sidebar.rs:545 src/ui/uploads.rs:2000
 msgid "Name"
 msgstr "名前順"
 
-#: src/ui/sidebar.rs:517
+#: src/ui/sidebar.rs:548
 msgid "Recently added"
 msgstr "最近追加した順"
 
-#: src/ui/sidebar.rs:519
+#: src/ui/sidebar.rs:550
 msgid "Local custom order"
 msgstr "ローカルのカスタム順"
 
-#: src/ui/sidebar.rs:520
+#: src/ui/sidebar.rs:551
 msgid "TIDAL order"
 msgstr "TIDAL の順序"
 
-#: src/ui/sidebar.rs:646
+#: src/ui/sidebar.rs:677
 msgid "Show sidebar (Ctrl+B)"
 msgstr "サイドバーを表示 (Ctrl+B)"
 
-#: src/ui/sidebar.rs:647
+#: src/ui/sidebar.rs:678
 msgid "Show sidebar (Cmd+B)"
 msgstr "サイドバーを表示 (Cmd+B)"
 
-#: src/ui/sidebar.rs:668 src/ui/sidebar.rs:1875 src/ui/sidebar.rs:2191
+#: src/ui/sidebar.rs:697 src/ui/sidebar.rs:2280 src/ui/sidebar.rs:2653
 msgid "Music"
 msgstr "ミュージック"
 
-#: src/ui/sidebar.rs:680 src/ui/sidebar.rs:1881 src/ui/sidebar.rs:2204
+#: src/ui/sidebar.rs:709 src/ui/sidebar.rs:2286 src/ui/sidebar.rs:2666
 #: src/ui/explore.rs:69
 msgid "Explore"
 msgstr "探索"
 
-#: src/ui/sidebar.rs:716 src/ui/sidebar.rs:2409 src/ui/library.rs:44
-msgid "Create a playlist"
-msgstr "プレイリストを作成"
-
-#: src/ui/sidebar.rs:1522 src/ui/sidebar.rs:1887 src/ui/feed.rs:33
-msgid "Feed"
-msgstr "フィード"
-
-#: src/ui/sidebar.rs:1631 src/ui/sidebar.rs:1893 src/ui/uploads.rs:53
-#: src/ui/uploads.rs:74 src/ui/uploads.rs:118
-msgid "Upload"
-msgstr "アップロード"
-
-#: src/ui/sidebar.rs:1899 src/ui/sidebar.rs:2221 src/ui/sidebar.rs:2293
+#: src/ui/sidebar.rs:723 src/ui/sidebar.rs:2304 src/ui/sidebar.rs:2683
+#: src/ui/sidebar.rs:2755
 msgid "Collection"
 msgstr "コレクション"
 
-#: src/ui/sidebar.rs:1988 src/ui/library.rs:48 src/ui/now_playing.rs:894
-msgid "Mixes & Radio"
-msgstr "ミックスとラジオ"
+#: src/ui/sidebar.rs:748 src/ui/sidebar.rs:2897 src/ui/library.rs:57
+msgid "Create a playlist"
+msgstr "プレイリストを作成"
 
-#: src/ui/sidebar.rs:1991 src/model.rs:916 src/ui/artist.rs:221
-#: src/ui/artist.rs:1416 src/ui/artist.rs:2389 src/ui/library.rs:42
-#: src/ui/library.rs:43 src/ui/profile.rs:129 src/ui/menus.rs:634
-#: src/ui/downloads.rs:509 src/ui/save_later.rs:24
-msgid "Playlists"
-msgstr "プレイリスト"
-
-#: src/ui/sidebar.rs:1994 src/model.rs:915 src/model.rs:1181
-#: src/ui/artist.rs:1054 src/ui/artist.rs:1409 src/ui/artist.rs:2358
-#: src/ui/library.rs:30 src/ui/downloads.rs:508 src/ui/save_later.rs:21
-#: src/ui/purchases.rs:37
-msgid "Albums"
-msgstr "アルバム"
-
-#: src/ui/sidebar.rs:1996 src/model.rs:918 src/ui/artist.rs:250
-#: src/ui/artist.rs:1414 src/ui/videos.rs:44 src/ui/videos.rs:52
-#: src/ui/save_later.rs:25
-msgid "Videos"
-msgstr "ビデオ"
-
-#: src/ui/sidebar.rs:1997 src/model.rs:914 src/ui/library.rs:36
-msgid "Profiles"
-msgstr "プロフィール"
-
-#: src/ui/sidebar.rs:1998 src/ui/purchases.rs:21
-msgid "Purchases"
-msgstr "購入済み"
-
-#: src/ui/sidebar.rs:2001 src/ui/menus.rs:752 src/ui/save_later.rs:75
-msgid "Save for Later"
-msgstr "後で保存"
-
-#: src/ui/sidebar.rs:2006 src/ui/settings.rs:1707 src/ui/collection.rs:1499
-#: src/ui/collection.rs:4357 src/app/downloads.rs:709
-msgid "Downloaded"
-msgstr "ダウンロード済み"
-
-#: src/ui/sidebar.rs:2390
-msgid "All playlists"
-msgstr "すべてのプレイリスト"
-
-#: src/ui/sidebar.rs:2434
-msgid "Folder"
-msgstr "フォルダ"
-
-#: src/ui/sidebar.rs:2452
-msgid "Sort playlists"
-msgstr "プレイリストを並べ替え"
-
-#: src/ui/sidebar.rs:2502
-msgid "Hide sidebar (Ctrl+B)"
-msgstr "サイドバーを非表示 (Ctrl+B)"
-
-#: src/ui/sidebar.rs:2503
-msgid "Hide sidebar (Cmd+B)"
-msgstr "サイドバーを非表示 (Cmd+B)"
-
-#: src/ui/sidebar.rs:2621 src/app.rs:3377 src/ui/artist.rs:525
-#: src/ui/home.rs:246 src/ui/home.rs:889 src/ui/search.rs:1036
+#: src/ui/sidebar.rs:1727 src/app.rs:3525 src/ui/artist.rs:626
+#: src/ui/home.rs:266 src/ui/home.rs:1312 src/ui/search.rs:1382
 msgid "Artist"
 msgstr "アーティスト"
 
-#: src/ui/sidebar.rs:2717
+#: src/ui/sidebar.rs:1893 src/ui/sidebar.rs:2292 src/ui/feed.rs:33
+msgid "Feed"
+msgstr "フィード"
+
+#: src/ui/sidebar.rs:2008 src/ui/sidebar.rs:2298 src/ui/uploads.rs:53
+#: src/ui/uploads.rs:77 src/ui/uploads.rs:121
+msgid "Upload"
+msgstr "アップロード"
+
+#: src/ui/sidebar.rs:2393 src/ui/library.rs:61 src/ui/now_playing.rs:1243
+msgid "Mixes & Radio"
+msgstr "ミックスとラジオ"
+
+#: src/ui/sidebar.rs:2396 src/model.rs:946 src/ui/artist.rs:287
+#: src/ui/artist.rs:1690 src/ui/artist.rs:2807 src/ui/library.rs:55
+#: src/ui/library.rs:56 src/ui/library.rs:809 src/ui/profile.rs:185
+#: src/ui/menus.rs:666 src/ui/downloads.rs:523 src/ui/save_later.rs:24
+msgid "Playlists"
+msgstr "プレイリスト"
+
+#: src/ui/sidebar.rs:2399 src/model.rs:945 src/model.rs:1213
+#: src/ui/artist.rs:1188 src/ui/artist.rs:1683 src/ui/artist.rs:2769
+#: src/ui/library.rs:43 src/ui/downloads.rs:522 src/ui/save_later.rs:21
+#: src/ui/purchases.rs:40
+msgid "Albums"
+msgstr "アルバム"
+
+#: src/ui/sidebar.rs:2401 src/model.rs:948 src/ui/artist.rs:316
+#: src/ui/artist.rs:1688 src/ui/videos.rs:44 src/ui/save_later.rs:25
+msgid "Videos"
+msgstr "ビデオ"
+
+#: src/ui/sidebar.rs:2402 src/model.rs:944 src/ui/library.rs:49
+msgid "Profiles"
+msgstr "プロフィール"
+
+#: src/ui/sidebar.rs:2403 src/ui/purchases.rs:21
+msgid "Purchases"
+msgstr "購入済み"
+
+#: src/ui/sidebar.rs:2406 src/ui/menus.rs:805 src/ui/save_later.rs:75
+msgid "Save for Later"
+msgstr "後で保存"
+
+#: src/ui/sidebar.rs:2411 src/ui/settings.rs:1979 src/ui/collection.rs:2031
+#: src/ui/collection.rs:5621 src/app/downloads.rs:716
+msgid "Downloaded"
+msgstr "ダウンロード済み"
+
+#: src/ui/sidebar.rs:2866
+msgid "All playlists"
+msgstr "すべてのプレイリスト"
+
+#: src/ui/sidebar.rs:2924
+msgid "Folder"
+msgstr "フォルダ"
+
+#: src/ui/sidebar.rs:2949
+msgid "Sort playlists"
+msgstr "プレイリストを並べ替え"
+
+#: src/ui/sidebar.rs:3010
+msgid "Hide sidebar (Ctrl+B)"
+msgstr "サイドバーを非表示 (Ctrl+B)"
+
+#: src/ui/sidebar.rs:3011
+msgid "Hide sidebar (Cmd+B)"
+msgstr "サイドバーを非表示 (Cmd+B)"
+
+#: src/ui/sidebar.rs:3141
 msgid "Nothing here yet."
 msgstr "まだ何もありません。"
 
-#: src/ui/sidebar.rs:2719
+#: src/ui/sidebar.rs:3143
 msgid "No matches."
 msgstr "一致する項目はありません。"
 
-#: src/ui/sidebar.rs:3412
+#: src/ui/sidebar.rs:3844
 msgid "Sort by recently played"
 msgstr "最近再生した順に並べ替え"
 
-#: src/ui/sidebar.rs:3431 src/ui/equalizer.rs:693
+#: src/ui/sidebar.rs:3863 src/ui/library.rs:778 src/ui/equalizer.rs:693
 msgid "Rename"
 msgstr "名前を変更"
 
-#: src/ui/sidebar.rs:3443
+#: src/ui/sidebar.rs:3875 src/ui/library.rs:789
 msgid "Delete folder"
 msgstr "フォルダを削除"
 
-#: src/ui/sidebar.rs:3460 src/ui/menus.rs:1561 src/ui/videos.rs:433
+#: src/ui/sidebar.rs:3892 src/ui/collection.rs:1908 src/ui/menus.rs:1751
+#: src/ui/videos.rs:649
 msgid "Play now"
 msgstr "今すぐ再生"
 
-#: src/ui/sidebar.rs:3478
+#: src/ui/sidebar.rs:3910
 msgid "Unpin"
 msgstr "固定を解除"
 
-#: src/ui/sidebar.rs:3480
+#: src/ui/sidebar.rs:3912
 msgid "Pin to top"
 msgstr "上部に固定"
 
@@ -219,16 +221,16 @@ msgstr[0] "プレイリスト • {count}曲"
 #. Translators: Keep {count} exactly as written.
 #. Translators: Keep {count} exactly as written. Shown in capitals on page headers.
 #. Translators: Keep {count} exactly as written. It becomes the number of selected tracks.
-#: src/i18n.rs:195 src/ui/collection.rs:4454 src/ui/collection.rs:4483
-#: src/ui/search.rs:699 src/ui/menus.rs:101 src/ui/menus.rs:1244
-#: src/ui/uploads.rs:244 src/ui/uploads.rs:707
+#: src/i18n.rs:195 src/ui/collection.rs:5718 src/ui/collection.rs:5747
+#: src/ui/search.rs:873 src/ui/menus.rs:101 src/ui/menus.rs:1407
+#: src/ui/uploads.rs:247 src/ui/uploads.rs:779
 #, rust-format
 msgid "{count} track"
 msgid_plural "{count} tracks"
 msgstr[0] "{count}曲"
 
 #. Translators: Keep {count} exactly as written. It becomes a number of playlists.
-#: src/i18n.rs:206
+#: src/i18n.rs:206 src/ui/library.rs:727
 #, rust-format
 msgid "{count} playlist"
 msgid_plural "{count} playlists"
@@ -251,109 +253,112 @@ msgstr "{name}、フォルダ、折りたたみ"
 msgid "{name}, folder, expanded"
 msgstr "{name}、フォルダ、展開"
 
-#: src/i18n.rs:262 src/i18n.rs:265 src/ui/keys.rs:239 src/ui/home_feeds.rs:610
-#: src/ui/titlebar.rs:165
+#: src/i18n.rs:262 src/i18n.rs:265 src/ui/home.rs:1174 src/ui/keys.rs:300
+#: src/ui/home_feeds.rs:694 src/ui/titlebar.rs:245
 msgid "Home"
 msgstr "ホーム"
 
-#: src/i18n.rs:369 src/ui/menus.rs:1700
+#: src/i18n.rs:369 src/ui/menus.rs:1896
 msgid "Unfollow"
 msgstr "フォローを解除"
 
-#: src/i18n.rs:371 src/ui/menus.rs:1759
+#: src/i18n.rs:371 src/ui/menus.rs:1958
 msgctxt "artist"
 msgid "Unfollow"
 msgstr "フォロー解除"
 
-#: src/ui/player_bar.rs:710 src/ui/lyrics.rs:172 src/ui/lyrics.rs:375
-#: src/ui/compact.rs:606 src/ui/now_playing.rs:319
+#: src/ui/player_bar.rs:794 src/ui/lyrics.rs:172 src/ui/lyrics.rs:375
+#: src/ui/compact.rs:692 src/ui/now_playing.rs:500
 msgid "Nothing playing"
 msgstr "再生していません"
 
-#: src/ui/player_bar.rs:716 src/app.rs:9694 src/ui/now_playing.rs:320
+#: src/ui/player_bar.rs:800 src/app.rs:10397 src/ui/now_playing.rs:501
 msgid "Pick a track, album, or playlist"
 msgstr "曲、アルバム、プレイリストを選んでください"
 
-#: src/ui/player_bar.rs:1091 src/ui/widgets.rs:2270 src/ui/widgets.rs:3885
-#: src/ui/collection.rs:4070 src/ui/collection.rs:4092 src/ui/dialogs.rs:140
-#: src/ui/radio.rs:256 src/ui/menus.rs:714 src/ui/menus.rs:728
-#: src/ui/menus.rs:1278 src/ui/compact.rs:503
+#: src/ui/player_bar.rs:1223 src/ui/widgets.rs:2656 src/ui/widgets.rs:4680
+#: src/ui/widgets.rs:6232 src/ui/collection.rs:5257 src/ui/collection.rs:5279
+#: src/ui/dialogs.rs:305 src/ui/radio.rs:286 src/ui/menus.rs:767
+#: src/ui/menus.rs:781 src/ui/menus.rs:1461 src/ui/compact.rs:567
+#: src/ui/videos.rs:347
 msgid "Remove from My Collection"
 msgstr "マイコレクションから削除"
 
-#: src/ui/player_bar.rs:1098 src/ui/widgets.rs:2272 src/ui/widgets.rs:3891
-#: src/ui/collection.rs:4069 src/ui/collection.rs:4091 src/ui/radio.rs:255
-#: src/ui/menus.rs:716 src/ui/menus.rs:730 src/ui/menus.rs:1280
-#: src/ui/compact.rs:505
+#: src/ui/player_bar.rs:1230 src/ui/widgets.rs:2658 src/ui/widgets.rs:4686
+#: src/ui/widgets.rs:6238 src/ui/collection.rs:5256 src/ui/collection.rs:5278
+#: src/ui/radio.rs:285 src/ui/menus.rs:769 src/ui/menus.rs:783
+#: src/ui/menus.rs:1463 src/ui/compact.rs:569 src/ui/videos.rs:353
 msgid "Add to My Collection"
 msgstr "マイコレクションに追加"
 
-#: src/ui/player_bar.rs:1169
+#: src/ui/player_bar.rs:1296
 msgid "Don't play this"
 msgstr "この曲を再生しない"
 
-#: src/ui/player_bar.rs:1242 src/ui/queue.rs:1329 src/ui/widgets.rs:2316
-#: src/ui/widgets.rs:3841 src/ui/artist.rs:969 src/ui/artist.rs:1676
-#: src/ui/artist.rs:1835 src/ui/artist.rs:2272 src/ui/collection.rs:1210
-#: src/ui/now_playing.rs:1124 src/ui/now_playing_video.rs:312
-#: src/ui/sticky.rs:488 src/ui/album_credits.rs:549 src/ui/uploads.rs:1542
+#: src/ui/player_bar.rs:1377 src/ui/queue.rs:1462 src/ui/widgets.rs:2702
+#: src/ui/widgets.rs:4622 src/ui/artist.rs:1103 src/ui/artist.rs:2006
+#: src/ui/artist.rs:2172 src/ui/artist.rs:2678 src/ui/collection.rs:1664
+#: src/ui/search.rs:2488 src/ui/now_playing.rs:1527
+#: src/ui/now_playing_video.rs:363 src/ui/videos.rs:377 src/ui/sticky.rs:490
+#: src/ui/album_credits.rs:647 src/ui/uploads.rs:1694
 msgid "More"
 msgstr "その他"
 
-#: src/ui/player_bar.rs:1460 src/ui/player_bar.rs:1467 src/ui/artist.rs:938
-#: src/ui/artist.rs:1672 src/ui/artist.rs:1815 src/ui/artist.rs:1880
-#: src/ui/artist.rs:2218 src/ui/collection.rs:1163 src/ui/menus.rs:1627
-#: src/ui/titlebar.rs:184 src/ui/sticky.rs:562
+#: src/ui/player_bar.rs:1647 src/ui/player_bar.rs:1654 src/ui/artist.rs:1071
+#: src/ui/artist.rs:2002 src/ui/artist.rs:2152 src/ui/artist.rs:2217
+#: src/ui/artist.rs:2624 src/ui/collection.rs:1617 src/ui/collection.rs:1915
+#: src/ui/menus.rs:1817 src/ui/titlebar.rs:266 src/ui/sticky.rs:593
 msgid "Shuffle"
 msgstr "シャッフル"
 
-#: src/ui/player_bar.rs:1493 src/ui/compact.rs:427
-#: src/ui/now_playing_video.rs:498 src/ui/titlebar.rs:183
+#: src/ui/player_bar.rs:1684 src/app.rs:970 src/app.rs:13608
+#: src/ui/compact.rs:483 src/ui/now_playing_video.rs:566 src/ui/titlebar.rs:265
 msgid "Previous"
 msgstr "前へ"
 
-#: src/ui/player_bar.rs:1540 src/ui/collection.rs:1408 src/ui/compact.rs:434
-#: src/ui/now_playing_video.rs:517
+#: src/ui/player_bar.rs:1731 src/ui/collection.rs:1887 src/ui/compact.rs:490
+#: src/ui/now_playing_video.rs:585 src/ui/uploads.rs:408
 msgid "Pause"
 msgstr "一時停止"
 
-#: src/ui/player_bar.rs:1542 src/ui/artist.rs:919 src/ui/artist.rs:1671
-#: src/ui/artist.rs:1822 src/ui/artist.rs:1890 src/ui/artist.rs:2210
-#: src/ui/collection.rs:1410 src/ui/compact.rs:436
-#: src/ui/now_playing_video.rs:519
+#: src/ui/player_bar.rs:1733 src/app.rs:31528 src/ui/artist.rs:1052
+#: src/ui/artist.rs:2001 src/ui/artist.rs:2159 src/ui/artist.rs:2227
+#: src/ui/artist.rs:2616 src/ui/collection.rs:1889 src/ui/compact.rs:492
+#: src/ui/now_playing_video.rs:587 src/ui/uploads.rs:410
 msgid "Play"
 msgstr "再生"
 
-#: src/ui/player_bar.rs:1572 src/ui/compact.rs:446
-#: src/ui/now_playing_video.rs:535 src/ui/titlebar.rs:182
+#: src/ui/player_bar.rs:1763 src/app.rs:969 src/app.rs:13607
+#: src/ui/compact.rs:502 src/ui/now_playing_video.rs:603 src/ui/titlebar.rs:264
 msgid "Next"
 msgstr "次へ"
 
-#: src/ui/player_bar.rs:1581 src/ui/titlebar.rs:185
+#: src/ui/player_bar.rs:1772 src/ui/titlebar.rs:267
 msgid "Repeat"
 msgstr "リピート"
 
-#: src/ui/player_bar.rs:1585
+#: src/ui/player_bar.rs:1776
 msgid "Repeat one"
 msgstr "1曲リピート"
 
-#: src/ui/player_bar.rs:1590
+#: src/ui/player_bar.rs:1781
 msgid "Repeat off"
 msgstr "リピートをオフ"
 
-#: src/ui/player_bar.rs:1721 src/ui/compact.rs:578
+#: src/ui/player_bar.rs:2028 src/ui/compact.rs:648
+#: src/ui/now_playing_video.rs:653
 msgid "Playback position (%)"
 msgstr "再生位置 (%)"
 
-#: src/ui/player_bar.rs:1815 src/ui/player_utility.rs:502
+#: src/ui/player_bar.rs:2186 src/ui/player_utility.rs:623
 msgid "Bit-perfect"
 msgstr "ビットパーフェクト"
 
-#: src/ui/player_bar.rs:1933
+#: src/ui/player_bar.rs:2322 src/ui/keys.rs:330
 msgid "Compact mode"
 msgstr "コンパクトモード"
 
-#: src/ui/player_bar.rs:1997
+#: src/ui/player_bar.rs:2386
 msgid ""
 "Bit-perfect playback: the volume stays at 100%. Turn the volume down on your "
 "device."
@@ -361,103 +366,153 @@ msgstr ""
 "ビットパーフェクト再生：音量は 100% に固定されます。音量はデバイス側で下げて"
 "ください。"
 
-#: src/ui/player_bar.rs:2002
+#: src/ui/player_bar.rs:2391
 msgid "This device's volume can't be changed from Tidalfast"
 msgstr "このデバイスの音量は Tidalfast から変更できません"
 
-#: src/ui/player_bar.rs:2041 src/ui/queue.rs:24 src/ui/queue.rs:41
+#: src/ui/player_bar.rs:2437 src/ui/queue.rs:25 src/ui/queue.rs:43
 msgid "Queue"
 msgstr "再生待ちリスト"
 
-#: src/ui/queue.rs:42 src/ui/menus.rs:578 src/ui/menus.rs:654
+#: src/ui/player_bar.rs:2952 src/ui/settings.rs:660
+msgctxt "video quality"
+msgid "Auto"
+msgstr "自動"
+
+#: src/ui/player_bar.rs:2953 src/ui/settings.rs:661
+msgid "The best that fits the window"
+msgstr "ウィンドウに収まる最良のもの"
+
+#: src/ui/player_bar.rs:2979 src/ui/settings.rs:562
+msgctxt "streaming quality"
+msgid "Max"
+msgstr "最高"
+
+#: src/ui/player_bar.rs:2980 src/ui/settings.rs:563
+msgid "Up to 24-bit, 192 kHz"
+msgstr "最大 24 ビット、192 kHz"
+
+#: src/ui/player_bar.rs:2984 src/ui/settings.rs:557
+msgctxt "streaming quality"
+msgid "Lossless"
+msgstr "ロスレス"
+
+#: src/ui/player_bar.rs:2985 src/ui/settings.rs:558
+msgid "16-bit, 44.1 kHz"
+msgstr "16 ビット、44.1 kHz"
+
+#: src/ui/player_bar.rs:2989 src/ui/settings.rs:552
+msgctxt "streaming quality"
+msgid "High"
+msgstr "高"
+
+#: src/ui/player_bar.rs:2990 src/ui/settings.rs:553
+msgid "AAC 320 kbps"
+msgstr "AAC 320 kbps"
+
+#: src/ui/player_bar.rs:2994 src/ui/settings.rs:547
+msgctxt "streaming quality"
+msgid "Low"
+msgstr "低"
+
+#: src/ui/player_bar.rs:2995
+msgid "AAC 96 kbps"
+msgstr ""
+
+#: src/ui/player_bar.rs:3039
+msgid "Playback settings"
+msgstr ""
+
+#: src/ui/queue.rs:44 src/ui/menus.rs:605 src/ui/menus.rs:697
 msgid "Recent"
 msgstr "履歴"
 
-#: src/ui/queue.rs:79
+#: src/ui/queue.rs:92
 msgid "Save as a playlist"
 msgstr "プレイリストとして保存"
 
-#: src/ui/queue.rs:96 src/ui/queue.rs:1073
+#: src/ui/queue.rs:173 src/ui/queue.rs:1187
 msgid "Clear queue"
 msgstr "再生待ちリストをクリア"
 
-#: src/ui/queue.rs:199 src/ui/queue.rs:212 src/ui/queue.rs:1030
+#: src/ui/queue.rs:278 src/ui/queue.rs:291 src/ui/queue.rs:1135
 msgid "Playing from"
 msgstr "再生元"
 
-#: src/ui/queue.rs:232
+#: src/ui/queue.rs:311
 msgid "Now playing"
 msgstr "再生中"
 
-#: src/ui/queue.rs:274
+#: src/ui/queue.rs:353
 msgid "Nothing queued"
 msgstr "再生待ちの曲はありません"
 
-#: src/ui/queue.rs:275
+#: src/ui/queue.rs:354
 msgid "Queued tracks appear here."
 msgstr "再生待ちに追加した曲がここに表示されます。"
 
 #. Translators: Songs added manually, before the current playlist or album continues.
-#: src/ui/queue.rs:295
+#: src/ui/queue.rs:374
 msgid "Playing next"
 msgstr "次に再生"
 
-#: src/ui/queue.rs:402
+#: src/ui/queue.rs:482
 msgid "Next up from"
 msgstr "次の再生元"
 
 #. Translators: Upcoming songs from the current playlist or album, after manually queued songs.
-#: src/ui/queue.rs:403 src/ui/queue.rs:412
+#: src/ui/queue.rs:483 src/ui/queue.rs:492
 msgid "Next up"
 msgstr "このあと再生"
 
-#: src/ui/queue.rs:458 src/ui/queue.rs:491 src/ui/widgets.rs:5490
-#: src/ui/collection.rs:3211 src/ui/plugins.rs:2270 src/ui/blocked.rs:49
+#: src/ui/queue.rs:538 src/ui/queue.rs:571 src/ui/widgets.rs:6976
+#: src/ui/collection.rs:4305 src/ui/plugins.rs:2360 src/ui/blocked.rs:49
 msgid "Retry"
 msgstr "再試行"
 
-#: src/ui/queue.rs:473
+#: src/ui/queue.rs:553
 msgid "No recent plays"
 msgstr "再生履歴はありません"
 
-#: src/ui/queue.rs:474
+#: src/ui/queue.rs:554
 msgid "Played tracks appear here."
 msgstr "再生した曲がここに表示されます。"
 
-#: src/ui/queue.rs:550
+#: src/ui/queue.rs:630 src/ui/search.rs:244
 msgid "Load more"
 msgstr "さらに読み込む"
 
-#: src/ui/queue.rs:874 src/ui/queue.rs:889 src/ui/titlebar.rs:167
+#: src/ui/queue.rs:971 src/ui/queue.rs:986 src/ui/titlebar.rs:247
 msgid "Play queue"
 msgstr "再生キュー"
 
-#: src/ui/queue.rs:901 src/ui/lyrics.rs:133 src/ui/artist.rs:826
-#: src/ui/dialogs.rs:792 src/ui/dialogs.rs:952 src/ui/dialogs.rs:1776
-#: src/ui/mod.rs:1326 src/ui/now_playing.rs:395 src/ui/now_playing_video.rs:152
-#: src/ui/now_playing_video.rs:490 src/ui/blocked.rs:29 src/ui/uploads.rs:492
+#: src/ui/queue.rs:999 src/ui/lyrics.rs:133 src/ui/artist.rs:958
+#: src/ui/dialogs.rs:1181 src/ui/dialogs.rs:1343 src/ui/dialogs.rs:2168
+#: src/ui/mod.rs:1423 src/ui/now_playing.rs:578 src/ui/now_playing_video.rs:173
+#: src/ui/now_playing_video.rs:558 src/ui/blocked.rs:29 src/ui/uploads.rs:564
 msgid "Close"
 msgstr "閉じる"
 
-#: src/ui/queue.rs:998
+#: src/ui/queue.rs:1103
 msgid "History"
 msgstr "履歴"
 
-#: src/ui/queue.rs:1065 src/ui/widgets.rs:6298
+#: src/ui/queue.rs:1179 src/ui/widgets.rs:7830 src/ui/settings.rs:1030
+#: src/ui/collection.rs:1557
 msgid "Clear"
 msgstr "クリア"
 
 #. Translators: {title} is a song name, {subtitle} its artists.
-#: src/ui/queue.rs:1154 src/ui/widgets.rs:1729
+#: src/ui/queue.rs:1277 src/ui/widgets.rs:2028
 #, rust-format
 msgid "Play {title}, {subtitle}"
 msgstr "{title}を再生、{subtitle}"
 
-#: src/ui/queue.rs:1314 src/ui/dialogs.rs:171
+#: src/ui/queue.rs:1447 src/ui/dialogs.rs:336
 msgid "Remove"
 msgstr "削除"
 
-#: src/ui/lyrics.rs:122 src/ui/compact.rs:316 src/ui/now_playing.rs:211
+#: src/ui/lyrics.rs:122 src/ui/compact.rs:372 src/ui/now_playing.rs:296
 msgid "Lyrics"
 msgstr "歌詞"
 
@@ -469,183 +524,196 @@ msgstr "歌詞を全画面表示"
 msgid "Play a track to see its lyrics."
 msgstr "曲を再生すると歌詞が表示されます。"
 
-#: src/ui/lyrics.rs:184 src/ui/lyrics.rs:201 src/app.rs:12761
-#: src/ui/artist.rs:412 src/ui/artist.rs:446 src/ui/collection.rs:3554
-#: src/ui/collection.rs:3715 src/ui/collection.rs:3748
-#: src/ui/collection.rs:3807 src/ui/collection.rs:3929
-#: src/ui/collection.rs:3962 src/ui/collection.rs:4242 src/ui/library.rs:305
-#: src/ui/library.rs:470 src/ui/downloads.rs:40 src/ui/save_later.rs:154
-#: src/ui/purchases.rs:116
+#: src/ui/lyrics.rs:184 src/ui/lyrics.rs:201 src/ui/lyrics.rs:387
+#: src/ui/lyrics.rs:404 src/app.rs:13993 src/ui/artist.rs:505
+#: src/ui/artist.rs:539 src/ui/collection.rs:4648 src/ui/collection.rs:4893
+#: src/ui/collection.rs:4926 src/ui/collection.rs:4985
+#: src/ui/collection.rs:5116 src/ui/collection.rs:5149
+#: src/ui/collection.rs:5489 src/ui/library.rs:321 src/ui/library.rs:500
+#: src/ui/downloads.rs:40 src/ui/compact.rs:711 src/ui/compact.rs:758
+#: src/ui/now_playing.rs:978 src/ui/now_playing.rs:1007
+#: src/ui/now_playing.rs:1309 src/ui/now_playing.rs:1326
+#: src/ui/save_later.rs:157 src/ui/purchases.rs:119
 msgid "You're offline"
 msgstr "オフラインです"
 
-#: src/ui/lyrics.rs:187 src/ui/lyrics.rs:204 src/ui/artist.rs:415
-#: src/ui/artist.rs:449 src/ui/collection.rs:3557 src/ui/collection.rs:3718
-#: src/ui/collection.rs:3751 src/ui/collection.rs:3810
-#: src/ui/collection.rs:3932 src/ui/collection.rs:3965
-#: src/ui/collection.rs:4245 src/ui/library.rs:308 src/ui/library.rs:473
-#: src/ui/downloads.rs:55 src/ui/save_later.rs:157 src/ui/purchases.rs:119
+#: src/ui/lyrics.rs:187 src/ui/lyrics.rs:204 src/ui/lyrics.rs:390
+#: src/ui/lyrics.rs:407 src/ui/artist.rs:508 src/ui/artist.rs:542
+#: src/ui/collection.rs:4651 src/ui/collection.rs:4896
+#: src/ui/collection.rs:4929 src/ui/collection.rs:4988
+#: src/ui/collection.rs:5119 src/ui/collection.rs:5152
+#: src/ui/collection.rs:5492 src/ui/library.rs:324 src/ui/library.rs:503
+#: src/ui/downloads.rs:55 src/ui/now_playing.rs:981 src/ui/now_playing.rs:1010
+#: src/ui/now_playing.rs:1312 src/ui/now_playing.rs:1329
+#: src/ui/save_later.rs:160 src/ui/purchases.rs:122
 msgid "Tidalfast will reconnect automatically when your connection returns."
 msgstr "接続が回復すると、Tidalfastは自動的に再接続します。"
 
-#: src/ui/lyrics.rs:213 src/ui/lyrics.rs:390 src/ui/settings.rs:592
-#: src/ui/downloads.rs:488 src/ui/now_playing.rs:724
-#: src/ui/album_credits.rs:590 src/ui/album_extras.rs:82
+#: src/ui/lyrics.rs:213 src/ui/lyrics.rs:416 src/ui/settings.rs:690
+#: src/ui/dialogs.rs:2336 src/ui/downloads.rs:502 src/ui/compact.rs:747
+#: src/ui/now_playing.rs:992 src/ui/album_credits.rs:820
+#: src/ui/album_extras.rs:82
 msgid "Try again"
 msgstr "もう一度試す"
 
-#: src/ui/lyrics.rs:224 src/ui/lyrics.rs:401 src/ui/compact.rs:620
+#: src/ui/lyrics.rs:224 src/ui/lyrics.rs:427 src/ui/compact.rs:706
 msgid "No lyrics"
 msgstr "歌詞はありません"
 
-#: src/ui/lyrics.rs:225 src/ui/lyrics.rs:402
+#: src/ui/lyrics.rs:225 src/ui/lyrics.rs:428
 msgid "No lyrics found for this track."
 msgstr "この曲の歌詞は見つかりませんでした。"
 
-#: src/ui/lyrics.rs:234 src/ui/lyrics.rs:411 src/ui/compact.rs:616
+#: src/ui/lyrics.rs:234 src/ui/lyrics.rs:437 src/ui/compact.rs:702
 msgid "Instrumental"
 msgstr "インストゥルメンタル"
 
-#: src/ui/lyrics.rs:235 src/ui/lyrics.rs:412
+#: src/ui/lyrics.rs:235 src/ui/lyrics.rs:438
 msgid "No timed lyrics for this track."
 msgstr "この曲には同期された歌詞がありません。"
 
-#: src/ui/lyrics.rs:359 src/ui/lyrics.rs:741
+#: src/ui/lyrics.rs:359 src/ui/lyrics.rs:781
 msgid "Sync Lyrics"
 msgstr "歌詞を同期"
 
-#: src/ui/lyrics.rs:793
+#: src/ui/lyrics.rs:833
 msgid "The lyrics service is busy right now. Try again in a moment."
 msgstr ""
 "歌詞サービスは現在混み合っています。しばらくしてからもう一度お試しください。"
 
-#: src/ui/lyrics.rs:799
+#: src/ui/lyrics.rs:839
 msgid "Couldn't reach the lyrics service. Check your connection and try again."
 msgstr ""
 "歌詞サービスに接続できませんでした。接続を確認してから、もう一度お試しくださ"
 "い。"
 
 #. Translators: Keep {error} unchanged. It is the original failure detail.
-#: src/ui/lyrics.rs:806
+#: src/ui/lyrics.rs:846
 #, rust-format
 msgid "Couldn't fetch the lyrics: {error}"
 msgstr "歌詞を取得できませんでした：{error}"
 
-#: src/ui/widgets.rs:1379 src/ui/library.rs:45
+#: src/ui/widgets.rs:1560 src/ui/library.rs:58 src/ui/library.rs:873
 msgid "Filter playlists"
 msgstr "プレイリストを絞り込む"
 
-#: src/ui/widgets.rs:1407
+#: src/ui/widgets.rs:1588
 msgid "No editable playlists"
 msgstr "編集できるプレイリストはありません"
 
-#: src/ui/widgets.rs:1409 src/ui/library.rs:297
+#: src/ui/widgets.rs:1590 src/ui/library.rs:313 src/ui/library.rs:897
 msgid "No matching playlists"
 msgstr "一致するプレイリストはありません"
 
 #. Translators: {column} is a column heading of a song list, such as Title.
-#: src/ui/widgets.rs:2939
+#: src/ui/widgets.rs:3434
 #, rust-format
 msgid "Sort by {column}"
 msgstr "{column}で並べ替え"
 
-#: src/ui/widgets.rs:2944
+#: src/ui/widgets.rs:3439
 msgctxt "column heading"
 msgid "TITLE"
 msgstr "タイトル"
 
-#: src/ui/widgets.rs:2951
+#: src/ui/widgets.rs:3446
 msgid "Sort by playlist order"
 msgstr "プレイリストの順に並べ替え"
 
-#: src/ui/widgets.rs:2977
+#: src/ui/widgets.rs:3472
 msgctxt "column heading"
 msgid "ARTIST"
 msgstr "アーティスト"
 
-#: src/ui/widgets.rs:2989
+#: src/ui/widgets.rs:3484
 msgctxt "column heading"
 msgid "ALBUM"
 msgstr "アルバム"
 
-#: src/ui/widgets.rs:3001
+#: src/ui/widgets.rs:3496
 msgctxt "column heading"
 msgid "ADDED BY"
 msgstr "追加したユーザー"
 
-#: src/ui/widgets.rs:3013
+#: src/ui/widgets.rs:3508
 msgctxt "column heading"
 msgid "DATE ADDED"
 msgstr "追加日"
 
-#: src/ui/widgets.rs:3041
+#: src/ui/widgets.rs:3536
 msgctxt "column heading"
 msgid "TIME"
 msgstr "時間"
 
-#: src/ui/widgets.rs:3047
+#: src/ui/widgets.rs:3542
 msgid "Sort by duration"
 msgstr "再生時間で並べ替え"
 
-#: src/ui/widgets.rs:3055
+#: src/ui/widgets.rs:3550
 msgctxt "column heading"
 msgid "BPM"
 msgstr "BPM"
 
-#: src/ui/widgets.rs:3057
+#: src/ui/widgets.rs:3552
 msgctxt "column heading"
 msgid "KEY"
 msgstr "キー"
 
-#: src/ui/widgets.rs:3863 src/ui/menus.rs:500
+#: src/ui/widgets.rs:4656 src/ui/menus.rs:522
 msgid "Add to playlist"
 msgstr "プレイリストに追加"
 
-#: src/ui/widgets.rs:5453 src/app.rs:12347
+#: src/ui/widgets.rs:6287
+msgid "More options"
+msgstr ""
+
+#: src/ui/widgets.rs:6939 src/app.rs:13330
 msgid "That needs a connection. Turn off offline mode to use TIDAL."
 msgstr "接続が必要です。TIDAL を使うにはオフラインモードをオフにしてください。"
 
-#: src/ui/widgets.rs:5461 src/app.rs:13949 src/app.rs:13963
+#: src/ui/widgets.rs:6947 src/app.rs:3904 src/app.rs:15231 src/app.rs:15245
+#: src/ui/dialogs.rs:2314
 msgid "Network connection error. Check your connection."
 msgstr "ネットワーク接続エラーです。接続を確認してください。"
 
-#: src/ui/widgets.rs:5480 src/ui/downloads.rs:84 src/ui/downloads.rs:109
+#: src/ui/widgets.rs:6966 src/ui/dialogs.rs:2330 src/ui/downloads.rs:84
+#: src/ui/downloads.rs:109
 msgid "Go online"
 msgstr "オンラインにする"
 
-#: src/ui/widgets.rs:5988
+#: src/ui/widgets.rs:7518
 msgid "Cut"
 msgstr "切り取り"
 
-#: src/ui/widgets.rs:5993
+#: src/ui/widgets.rs:7523
 msgid "Copy"
 msgstr "コピー"
 
-#: src/ui/widgets.rs:5998
+#: src/ui/widgets.rs:7528
 msgid "Paste"
 msgstr "貼り付け"
 
-#: src/ui/widgets.rs:6015
+#: src/ui/widgets.rs:7545
 msgid "Select all"
 msgstr "すべて選択"
 
-#: src/ui/widgets.rs:6597
+#: src/ui/widgets.rs:8234
 msgid "Host"
 msgstr "ホスト"
 
-#: src/ui/widgets.rs:6614
+#: src/ui/widgets.rs:8251
 msgid "Port"
 msgstr "ポート"
 
-#: src/ui/widgets.rs:6632
+#: src/ui/widgets.rs:8269
 msgid "Username"
 msgstr "ユーザー名"
 
-#: src/ui/widgets.rs:6643
+#: src/ui/widgets.rs:8280
 msgid "Password"
 msgstr "パスワード"
 
-#: src/ui/widgets.rs:6661
+#: src/ui/widgets.rs:8298
 msgid ""
 "Proxy login applies to Web requests. Local playback uses this proxy only "
 "without a login."
@@ -653,28 +721,36 @@ msgstr ""
 "プロキシのログイン情報はWebリクエストに適用されます。ローカル再生では、ログイ"
 "ン情報がない場合のみこのプロキシを使用します。"
 
-#: src/ui/widgets.rs:6665
+#: src/ui/widgets.rs:8302
 msgid ""
 "TIDAL hostnames are resolved by the proxy. Local playback connects directly."
 msgstr ""
 "TIDAL のホスト名はプロキシによって解決されます。ローカル再生は直接接続しま"
 "す。"
 
-#: src/app.rs:1001
+#: src/app.rs:962 src/app.rs:13601
+msgid "Show or hide Tidalfast"
+msgstr ""
+
+#: src/app.rs:972 src/app.rs:13609 src/ui/keys.rs:336 src/ui/titlebar.rs:240
+msgid "Quit"
+msgstr "終了"
+
+#: src/app.rs:1086
 msgid "Restoring proxy settings"
 msgstr "プロキシ設定を復元中"
 
-#: src/app.rs:1353
+#: src/app.rs:1450
 #, rust-format
 msgid "Tidalfast updated to v{version}"
 msgstr "Tidalfast を v{version} に更新しました"
 
-#: src/app.rs:1356 src/ui/settings.rs:1835 src/ui/dialogs.rs:271
+#: src/app.rs:1453 src/ui/settings.rs:2107 src/ui/dialogs.rs:473
 msgid "What's new"
 msgstr "新機能"
 
 #. Translators: {error} is a sentence saying why the proxy password could not be stored.
-#: src/app.rs:2387
+#: src/app.rs:2507
 #, rust-format
 msgid ""
 "{error} The original settings file is kept intact; changed preferences are "
@@ -683,99 +759,99 @@ msgstr ""
 "{error}元の設定ファイルはそのまま保持されます。変更した設定はまだ保存されてい"
 "ません。"
 
-#: src/app.rs:2408
+#: src/app.rs:2528
 #, rust-format
 msgid "Couldn't load AutoEQ's headphone list: {error}"
 msgstr "AutoEQ のヘッドホン一覧を読み込めませんでした: {error}"
 
-#: src/app.rs:2424
+#: src/app.rs:2544
 #, rust-format
 msgid "Couldn't load the AutoEQ profile: {error}"
 msgstr "AutoEQ のプロファイルを読み込めませんでした: {error}"
 
 #. Translators: {version} is a version number such as 1.4.0.
-#: src/app.rs:2568
+#: src/app.rs:2705
 #, rust-format
 msgid "Tidalfast {version} is available"
 msgstr "Tidalfast {version}が利用可能です"
 
-#: src/app.rs:2589
+#: src/app.rs:2726
 msgid "You're up to date"
 msgstr "最新の状態です"
 
-#: src/app.rs:2608
+#: src/app.rs:2745
 msgid "This build can't check for updates"
 msgstr "このビルドでは更新を確認できません"
 
-#: src/app.rs:2610
+#: src/app.rs:2747
 msgid "Couldn't reach the update server"
 msgstr "更新サーバーに接続できませんでした"
 
 #. Translators: {error} is an error message from the playback engine.
-#: src/app.rs:2683
+#: src/app.rs:2820
 #, rust-format
 msgid "Local playback: {error}"
 msgstr "ローカル再生：{error}"
 
-#: src/app.rs:2728
+#: src/app.rs:2865
 msgid "TIDAL hasn't confirmed your playlist changes yet. Try refreshing again."
 msgstr ""
 "TIDAL がプレイリストの変更をまだ確認していません。もう一度更新してみてくださ"
 "い。"
 
-#: src/app.rs:3222
+#: src/app.rs:3369
 msgid "The song you were playing isn't available anymore"
 msgstr "再生していた曲は利用できなくなりました"
 
 #. Translators: {name} is a song title.
-#: src/app.rs:3227
+#: src/app.rs:3374
 #, rust-format
 msgid "{name} isn't available anymore"
 msgstr "{name} は利用できなくなりました"
 
-#: src/app.rs:3321 src/app/radio.rs:191 src/ui/radio.rs:37 src/ui/radio.rs:81
+#: src/app.rs:3469 src/app/radio.rs:191 src/ui/radio.rs:37 src/ui/radio.rs:81
 msgid "Radio"
 msgstr "ラジオ"
 
-#: src/app.rs:3355 src/api/models.rs:306 src/ui/search.rs:502
-#: src/ui/search.rs:1575 src/ui/search.rs:1771 src/ui/feed.rs:123
-#: src/ui/uploads.rs:1295
+#: src/app.rs:3503 src/api/models.rs:306 src/ui/search.rs:669
+#: src/ui/search.rs:1990 src/ui/search.rs:2322 src/ui/feed.rs:123
+#: src/ui/uploads.rs:1369
 msgid "Album"
 msgstr "アルバム"
 
-#: src/app.rs:3386
+#: src/app.rs:3534
 #, rust-format
 msgid "{artist} top tracks"
 msgstr "{artist} のトップトラック"
 
-#: src/app.rs:3388
+#: src/app.rs:3536
 msgid "Top tracks"
 msgstr "人気曲"
 
-#: src/app.rs:3408 src/ui/radio.rs:198 src/ui/radio.rs:215
+#: src/app.rs:3556 src/ui/radio.rs:211 src/ui/radio.rs:233
 msgid "Mix"
 msgstr "ミックス"
 
-#: src/app.rs:3952
+#: src/app.rs:4163
 #, rust-format
 msgid "Left out {count} filters this equalizer does not have"
 msgstr "このイコライザーにない {count} 個のフィルターを省きました"
 
-#: src/app.rs:3961
+#: src/app.rs:4172
 #, rust-format
 msgid "That is not an Equalizer APO profile: {error}"
 msgstr "Equalizer APO のプロファイルではありません: {error}"
 
-#: src/app.rs:4107
+#: src/app.rs:4318
 msgid "Proxy applied. Restarting local playback."
 msgstr "プロキシを適用しました。ローカル再生を再起動しています。"
 
-#: src/app.rs:4109
+#: src/app.rs:4320
 msgid "Proxy settings applied"
 msgstr "プロキシ設定を適用しました"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:4116
+#: src/app.rs:4327
 #, rust-format
 msgid ""
 "Proxy could not be applied: {error}. Previous connection settings are still "
@@ -784,279 +860,284 @@ msgstr ""
 "プロキシを適用できませんでした：{error}。以前の接続設定を引き続き使用していま"
 "す。"
 
-#: src/app.rs:6027
+#: src/app.rs:6496
 msgid "Removed from queue"
 msgstr "キューから削除しました"
 
-#: src/app.rs:6141
+#: src/app.rs:6610
 msgid "Queue cleared"
 msgstr "再生待ちリストをクリアしました"
 
 #. Translators: Keep {date} unchanged. It is a date in YYYY-MM-DD form.
-#: src/app.rs:6171 src/app.rs:21622
+#: src/app.rs:6640 src/app.rs:22935
 #, rust-format
 msgid "Queue {date}"
 msgstr "再生待ち {date}"
 
-#: src/app.rs:6780
+#: src/app.rs:7259
 msgid "Your TIDAL sign-in expired. Please sign in again."
 msgstr "TIDAL のログインの有効期限が切れました。もう一度ログインしてください。"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:6787
+#: src/app.rs:7266
 #, rust-format
 msgid "Couldn't load your profile: {error}"
 msgstr "プロフィールを読み込めませんでした：{error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7172
+#: src/app.rs:7651
 #, rust-format
 msgid "Couldn't load more playlists: {error}"
 msgstr "プレイリストをさらに読み込めませんでした：{error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7480
+#: src/app.rs:7975
 #, rust-format
 msgid "Couldn't create the playlist: {error}"
 msgstr "プレイリストを作成できませんでした：{error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7498 src/app.rs:7516 src/app.rs:7712
+#: src/app.rs:7993 src/app.rs:8011 src/app.rs:8215
 #, rust-format
 msgid "Couldn't update the playlist: {error}"
 msgstr "プレイリストを更新できませんでした：{error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7539 src/app.rs:7676
+#: src/app.rs:8034 src/app.rs:8179
 #, rust-format
 msgid "Playlist change failed: {error}"
 msgstr "プレイリストの変更に失敗しました：{error}"
 
 #. Translators: {name} is an album name and {error} is an error message.
-#: src/app.rs:7560 src/app.rs:9978
+#: src/app.rs:8061 src/app.rs:10738
 #, rust-format
 msgid "Couldn't add {name} to queue: {error}"
 msgstr "{name}を再生待ちリストに追加できませんでした：{error}"
 
-#: src/app.rs:7589
+#: src/app.rs:8091
 msgid "Couldn't delete the folder, its playlists couldn't be moved out"
 msgstr "フォルダを削除できませんでした。中のプレイリストを移動できませんでした"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7596
+#: src/app.rs:8098
 #, rust-format
 msgid "Folder change failed: {error}"
 msgstr "フォルダの変更に失敗しました: {error}"
 
-#: src/app.rs:7887
+#: src/app.rs:8390
 msgid "We won't play this song again"
 msgstr "この曲は今後再生されません"
 
-#: src/app.rs:7890
+#: src/app.rs:8393
 msgid "Couldn't block this song"
 msgstr "この曲をブロックできませんでした"
 
-#: src/app.rs:7919
+#: src/app.rs:8422
 msgid "We'll play this song again"
 msgstr "この曲を再び再生します"
 
-#: src/app.rs:7930
+#: src/app.rs:8433
 msgid "Couldn't unblock this song"
 msgstr "この曲のブロックを解除できませんでした"
 
-#: src/app.rs:7949
+#: src/app.rs:8452
 msgid "We won't play this artist in mixes and radio"
 msgstr "このアーティストはミックスとラジオで再生しません"
 
-#: src/app.rs:7951
+#: src/app.rs:8454
 msgid "We'll play this artist again"
 msgstr "このアーティストを再び再生します"
 
-#: src/app.rs:7956
+#: src/app.rs:8459
 msgid "Couldn't block this artist"
 msgstr "このアーティストをブロックできませんでした"
 
-#: src/app.rs:7958
+#: src/app.rs:8461
 msgid "Couldn't unblock this artist"
 msgstr "このアーティストのブロックを解除できませんでした"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:8038
+#: src/app.rs:8541
 #, rust-format
 msgid "Couldn't update My Collection: {error}"
 msgstr "マイコレクションを更新できませんでした: {error}"
 
 #. Translators: {query} is the words someone searched for.
-#: src/app.rs:8087
+#: src/app.rs:8590
 #, rust-format
 msgid "Nothing on TIDAL matches “{query}”"
 msgstr "TIDAL に「{query}」に一致するものはありません"
 
 #. Translators: {query} is the words someone searched for; {error} is an error message.
-#: src/app.rs:8095
+#: src/app.rs:8598
 #, rust-format
 msgid "Couldn't search for “{query}”: {error}"
 msgstr "「{query}」を検索できませんでした：{error}"
 
-#: src/app.rs:8133 src/ui/keys.rs:230 src/ui/search.rs:153 src/ui/topbar.rs:429
-#: src/ui/titlebar.rs:166
+#: src/app.rs:8637 src/ui/keys.rs:287 src/ui/search.rs:223 src/ui/topbar.rs:435
+#: src/ui/titlebar.rs:246
 msgid "Search"
 msgstr "検索"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:8445
+#: src/app.rs:8959 src/app.rs:8993
 #, rust-format
 msgid "Cannot open this track: {error}"
 msgstr "この曲を開けません：{error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:8517 src/app.rs:8541
+#: src/app.rs:9044 src/app.rs:9068
 #, rust-format
 msgid "Couldn't add to queue: {error}"
 msgstr "再生待ちリストに追加できませんでした：{error}"
 
-#: src/app.rs:8644
+#: src/app.rs:9190
 msgid "This track's album is not on TIDAL"
 msgstr "この曲のアルバムはTIDALにありません"
 
-#: src/app.rs:8657
+#: src/app.rs:9203
 msgid "Tidalfast cannot open this kind of TIDAL link"
 msgstr "Tidalfastはこの種類のTIDALリンクを開けません"
 
-#: src/app.rs:8881
+#: src/app.rs:9540
 msgid "Nothing is playing. Pick something first"
 msgstr "再生中の曲はありません。先に何か選んでください"
 
-#: src/app.rs:9289
+#: src/app.rs:9992
 msgid "Playback isn't ready yet. Sign in to TIDAL first"
 msgstr "再生の準備がまだできていません。先に TIDAL にログインしてください"
 
-#: src/app.rs:9677 src/app.rs:9682
+#: src/app.rs:10380 src/app.rs:10385
 msgid "Pick something to play"
 msgstr "再生するものを選んでください"
 
+#. Translators: {name} is an album, playlist, or mix name.
 #. Translators: {name} is an album name.
-#: src/app.rs:9943 src/app.rs:12867
+#: src/app.rs:10655 src/app.rs:10703 src/app.rs:14100
 #, rust-format
 msgid "Loading {name} to queue…"
 msgstr "{name}を再生待ちリストに読み込み中…"
 
-#: src/app.rs:9962
+#: src/app.rs:10722
 msgid "Playback device changed. Add the album to queue again"
 msgstr ""
 "再生デバイスが変わりました。もう一度アルバムを再生待ちリストに追加してくださ"
 "い"
 
-#: src/app.rs:9971 src/app.rs:9989 src/app.rs:9998
+#: src/app.rs:10731 src/app.rs:10749 src/app.rs:10758
 msgid "Couldn't load the album's tracks in order. Try again"
 msgstr "アルバムの曲を順番どおりに読み込めませんでした。もう一度お試しください"
 
-#: src/app.rs:10037
+#: src/app.rs:10800
 msgid "This album has no playable tracks to queue"
 msgstr "このアルバムには再生待ちリストに追加できる曲がありません"
 
+#: src/app.rs:10802
+msgid "No playable tracks to queue"
+msgstr ""
+
 #. Translators: {count} is a number of songs and {name} is an album name.
-#: src/app.rs:10046
+#: src/app.rs:10812
 #, rust-format
 msgid "{count} track from {name} added to queue"
 msgid_plural "{count} tracks from {name} added to queue"
 msgstr[0] "{name}の{count}曲を再生待ちリストに追加しました"
 
 #. Translators: {count} is a number of songs.
-#: src/app.rs:10090
+#: src/app.rs:10856
 #, rust-format
 msgid "{count} track added to queue"
 msgid_plural "{count} tracks added to queue"
 msgstr[0] "{count}曲を再生待ちリストに追加しました"
 
 #. Translators: {name} is a song, album, or playlist name.
-#: src/app.rs:10127
+#: src/app.rs:10905
 #, rust-format
 msgid "{name} added to queue"
 msgstr "{name}を再生待ちリストに追加しました"
 
 #. Translators: {name} is a playlist name.
-#: src/app.rs:10436
+#: src/app.rs:11214
 #, rust-format
 msgid "Added to {name}"
 msgstr "{name}に追加しました"
 
-#: src/app.rs:10438 src/ui/settings.rs:830 src/ui/titlebar.rs:163
+#: src/app.rs:11216 src/ui/settings.rs:1091 src/ui/titlebar.rs:242
 msgid "View"
 msgstr "表示"
 
-#: src/app.rs:10563
+#: src/app.rs:11350
 msgid "The clipboard has no TIDAL song links"
 msgstr "クリップボードに TIDAL の曲リンクがありません"
 
 #. Translators: {count} is the number of pasted links that failed.
-#: src/app.rs:10644
+#: src/app.rs:11431
 #, rust-format
 msgid "{count} pasted link could not be added"
 msgid_plural "{count} pasted links could not be added"
 msgstr[0] "貼り付けたリンクのうち{count}件を追加できませんでした"
 
-#: src/app.rs:11343
+#: src/app.rs:12146 src/app.rs:12311
 msgid "Removed from playlist"
 msgstr "プレイリストから削除しました"
 
-#: src/app.rs:11414
+#: src/app.rs:12370
 msgid "Playlist created"
 msgstr "プレイリストを作成しました"
 
-#: src/app.rs:11446
+#: src/app.rs:12402
 msgid "Playlist updated"
 msgstr "プレイリストを更新しました"
 
-#: src/app.rs:11463
+#: src/app.rs:12419
 msgid "Playlist is now public"
 msgstr "プレイリストを公開しました"
 
-#: src/app.rs:11465
+#: src/app.rs:12421
 msgid "Playlist is now private"
 msgstr "プレイリストを非公開にしました"
 
-#: src/app.rs:11481
+#: src/app.rs:12437
 msgid "Playlist deleted"
 msgstr "プレイリストを削除しました"
 
-#: src/app.rs:11524
+#: src/app.rs:12480
 msgid "Folder created"
 msgstr "フォルダを作成しました"
 
-#: src/app.rs:11540
+#: src/app.rs:12496
 msgid "Folder renamed"
 msgstr "フォルダ名を変更しました"
 
-#: src/app.rs:11559
+#: src/app.rs:12515
 msgid "Folder deleted"
 msgstr "フォルダを削除しました"
 
-#: src/app.rs:11599 src/app.rs:11639 src/app/uploads.rs:511
-#: src/app/uploads.rs:516
+#: src/app.rs:12562 src/app.rs:12602 src/app/uploads.rs:547
+#: src/app/uploads.rs:552
 msgid "Link copied"
 msgstr "リンクをコピーしました"
 
-#: src/app.rs:11605
+#: src/app.rs:12568
 msgid "Embed code copied"
 msgstr "埋め込みコードをコピーしました"
 
 #. Translators: {count} is a number of song links, always more than one.
-#: src/app.rs:11643
+#: src/app.rs:12606
 #, rust-format
 msgid "{count} link copied"
 msgid_plural "{count} links copied"
 msgstr[0] "{count}件のリンクをコピーしました"
 
-#: src/app.rs:11719
+#: src/app.rs:12689
 msgid "Picture copied"
 msgstr "画像をコピーしました"
 
-#: src/app.rs:11721
+#: src/app.rs:12691
 msgid "The picture could not be copied"
 msgstr "画像をコピーできませんでした"
 
-#: src/app.rs:11959
+#: src/app.rs:12936
 msgid ""
 "TIDAL doesn't let apps reorder your playlists, so this order is saved on "
 "this computer"
@@ -1064,84 +1145,84 @@ msgstr ""
 "TIDAL ではアプリからプレイリストの順序を変更できないため、この順序はこのコン"
 "ピューターに保存されます"
 
-#: src/app.rs:12006
+#: src/app.rs:12989
 msgid "Restarting local playback"
 msgstr "ローカル再生を再起動しています"
 
-#: src/app.rs:12074
+#: src/app.rs:13057
 msgid "Play history cleared"
 msgstr "再生履歴を消去しました"
 
 #. Translators: {size} is a size in megabytes, such as 12.5.
-#: src/app.rs:12085
+#: src/app.rs:13068
 #, rust-format
 msgid "Cleared {size} MB of artwork"
 msgstr "アートワークを{size} MB削除しました"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:12091
+#: src/app.rs:13074
 #, rust-format
 msgid "Couldn't clear artwork: {error}"
 msgstr "アートワークを削除できませんでした：{error}"
 
-#: src/app.rs:12202
+#: src/app.rs:13185
 msgid "Copied as an Equalizer APO profile"
 msgstr "Equalizer APO のプロファイルとしてコピーしました"
 
-#: src/app.rs:12336
+#: src/app.rs:13319
 msgid "Collaborator invites aren't available in Tidalfast yet"
 msgstr "コラボレーターの招待は Tidalfast ではまだ利用できません"
 
-#: src/app.rs:12433
+#: src/app.rs:13416
 msgid "Offline mode is on. Turn it off to check for updates."
 msgstr ""
 "オフラインモードがオンです。アップデートを確認するにはオフにしてください。"
 
-#: src/app.rs:12566
+#: src/app.rs:13562
 msgid "Couldn't change whether Tidalfast starts at login."
 msgstr "ログイン時に Tidalfast を起動する設定を変更できませんでした。"
 
-#: src/app.rs:12881 src/ui/collection.rs:1154
+#: src/app.rs:14114 src/ui/collection.rs:1608
 msgid "No playable tracks in this view"
 msgstr "このビューに再生できる曲はありません"
 
-#: src/app.rs:13755 src/ui/now_playing_video.rs:212
+#: src/app.rs:15019 src/ui/now_playing_video.rs:234
 msgid "Loading…"
 msgstr "読み込み中…"
 
-#: src/app.rs:13880
+#: src/app.rs:15162
 msgid "Couldn't start playback"
 msgstr "再生を開始できませんでした"
 
-#: src/app.rs:13881
+#: src/app.rs:15163
 msgid "Couldn't pause"
 msgstr "一時停止できませんでした"
 
-#: src/app.rs:13882
+#: src/app.rs:15164
 msgid "Couldn't skip"
 msgstr "スキップできませんでした"
 
-#: src/app.rs:13883
+#: src/app.rs:15165
 msgid "Couldn't go back"
 msgstr "前に戻れませんでした"
 
-#: src/app.rs:13884
+#: src/app.rs:15166
 msgid "Couldn't seek"
 msgstr "再生位置を変更できませんでした"
 
-#: src/app.rs:13885
+#: src/app.rs:15167
 msgid "Couldn't change the volume"
 msgstr "音量を変更できませんでした"
 
-#: src/app.rs:13886
+#: src/app.rs:15168
 msgid "Couldn't change shuffle"
 msgstr "シャッフルを変更できませんでした"
 
-#: src/app.rs:13887
+#: src/app.rs:15169
 msgid "Couldn't change repeat"
 msgstr "リピートを変更できませんでした"
 
-#: src/app.rs:13930
+#: src/app.rs:15212
 msgid ""
 "No audio output device was found. Connect or enable one, then press play "
 "again."
@@ -1149,118 +1230,86 @@ msgstr ""
 "音声出力デバイスが見つかりません。デバイスを接続するか有効にしてから、もう一"
 "度再生してください。"
 
-#: src/app.rs:13935
+#: src/app.rs:15217
 msgid "This video can't be played in Tidalfast"
 msgstr "このビデオはTidalfastで再生できません"
 
-#: src/app.rs:13940
+#: src/app.rs:15222
 msgid "No internet connection. Tidalfast will carry on when you're back online"
 msgstr ""
 "インターネットに接続されていません。オンラインに戻ると Tidalfast が再開しま"
 "す。"
 
-#: src/app.rs:13954
+#: src/app.rs:15236
 msgid "TIDAL doesn't make this playlist's songs available to third-party apps."
 msgstr ""
 "TIDAL は、このプレイリストの曲をサードパーティ製アプリに提供していません。"
 
 #. Translators: Keep {track} unchanged. It is the name of the song,
 #. playlist, album, or artist the radio is based on, not translated.
-#: src/app.rs:21642 src/app/radio.rs:38
+#: src/app.rs:22955 src/app/radio.rs:38
 #, rust-format
 msgid "{track} Radio"
 msgstr "{track} のラジオ"
 
-#: src/ui/settings.rs:286
-msgid "General"
-msgstr "一般"
-
-#: src/ui/settings.rs:287 src/ui/titlebar.rs:179
-msgid "Playback"
-msgstr "再生"
-
-#: src/ui/settings.rs:288 src/ui/settings.rs:1533
-msgid "Downloads"
-msgstr "ダウンロード"
-
-#: src/ui/settings.rs:289 src/ui/settings.rs:402
-msgid "Account"
-msgstr "アカウント"
-
-#: src/ui/settings.rs:290 src/ui/settings.rs:1830
-msgid "About"
-msgstr "このアプリについて"
-
-#: src/ui/settings.rs:349
+#: src/ui/settings.rs:347
 msgid "Search settings"
 msgstr "設定を検索"
 
-#: src/ui/settings.rs:379 src/ui/keys.rs:255 src/ui/topbar.rs:904
-#: src/ui/titlebar.rs:157
+#: src/ui/settings.rs:351
+msgid "General"
+msgstr "一般"
+
+#: src/ui/settings.rs:352 src/ui/titlebar.rs:261
+msgid "Playback"
+msgstr "再生"
+
+#: src/ui/settings.rs:353 src/ui/settings.rs:1803
+msgid "Downloads"
+msgstr "ダウンロード"
+
+#: src/ui/settings.rs:354 src/ui/settings.rs:496
+msgid "Account"
+msgstr "アカウント"
+
+#: src/ui/settings.rs:355 src/ui/settings.rs:2102
+msgid "About"
+msgstr "このアプリについて"
+
+#: src/ui/settings.rs:464 src/ui/keys.rs:316 src/ui/topbar.rs:947
+#: src/ui/titlebar.rs:231
 msgid "Settings"
 msgstr "設定"
 
-#: src/ui/settings.rs:403 src/ui/titlebar.rs:160
+#: src/ui/settings.rs:497 src/ui/titlebar.rs:236
 msgid "Sign out"
 msgstr "ログアウト"
 
-#: src/ui/settings.rs:404
+#: src/ui/settings.rs:498
 msgid "Streaming quality"
 msgstr "ストリーミング音質"
 
-#: src/ui/settings.rs:427
+#: src/ui/settings.rs:521
 msgid "TIDAL Free, playback needs a subscription"
 msgstr "TIDAL Free：再生にはサブスクリプションが必要です"
 
-#: src/ui/settings.rs:446
+#: src/ui/settings.rs:541
 msgid "Audio quality"
 msgstr "音質"
 
-#: src/ui/settings.rs:447 src/ui/player_utility.rs:485
+#: src/ui/settings.rs:542 src/ui/player_utility.rs:606
 msgid "Bit-perfect (exclusive mode)"
 msgstr "ビットパーフェクト（排他モード）"
 
-#: src/ui/settings.rs:448
+#: src/ui/settings.rs:543
 msgid "Adaptive streaming"
 msgstr "アダプティブストリーミング"
 
-#: src/ui/settings.rs:452
-msgctxt "streaming quality"
-msgid "Low"
-msgstr "低"
-
-#: src/ui/settings.rs:453
+#: src/ui/settings.rs:548
 msgid "AAC 96 kbps, the least data"
 msgstr "AAC 96 kbps（データ通信量が最小）"
 
-#: src/ui/settings.rs:457
-msgctxt "streaming quality"
-msgid "High"
-msgstr "高"
-
-#: src/ui/settings.rs:458
-msgid "AAC 320 kbps"
-msgstr "AAC 320 kbps"
-
-#: src/ui/settings.rs:462
-msgctxt "streaming quality"
-msgid "Lossless"
-msgstr "ロスレス"
-
-#: src/ui/settings.rs:463
-msgid "16-bit, 44.1 kHz"
-msgstr "16 ビット、44.1 kHz"
-
-#: src/ui/settings.rs:467
-msgctxt "streaming quality"
-msgid "Max"
-msgstr "最高"
-
-#: src/ui/settings.rs:468
-msgid "Up to 24-bit, 192 kHz"
-msgstr "最大 24 ビット、192 kHz"
-
-#: src/ui/settings.rs:476
+#: src/ui/settings.rs:571
 msgid ""
 "Max plays hi-res FLAC when you signed in with “Log in with Max (hi-res)” and "
 "TIDAL has it."
@@ -1268,11 +1317,11 @@ msgstr ""
 "「Max（ハイレゾ）でログイン」でログインし、TIDAL が対応している場合、Max では"
 "ハイレゾ FLAC を再生します。"
 
-#: src/ui/settings.rs:483
+#: src/ui/settings.rs:578
 msgid "Automatically adjust audio quality based on your network conditions"
 msgstr "ネットワークの状況に応じて音質を自動的に調整します"
 
-#: src/ui/settings.rs:490
+#: src/ui/settings.rs:585
 msgid ""
 "Holds the audio device and sends each track at its own format, untouched. "
 "Equalizer, normalisation and crossfade are off while it is on; volume moves "
@@ -1282,11 +1331,11 @@ msgstr ""
 "ザー、音量の正規化、クロスフェードはオフになります。デバイスに独自の音量コン"
 "トロールがあれば、音量はそれを動かします。"
 
-#: src/ui/settings.rs:548
+#: src/ui/settings.rs:645
 msgid "Video quality"
 msgstr "ビデオの画質"
 
-#: src/ui/settings.rs:553
+#: src/ui/settings.rs:650
 msgid ""
 "Music videos play at this resolution or the closest below. Auto picks the "
 "best that fits the window."
@@ -1294,110 +1343,101 @@ msgstr ""
 "ミュージックビデオはこの解像度、またはそれに最も近い低い解像度で再生されま"
 "す。自動はウィンドウに収まる最良のものを選びます。"
 
-#: src/ui/settings.rs:563
-msgctxt "video quality"
-msgid "Auto"
-msgstr "自動"
-
-#: src/ui/settings.rs:564
-msgid "The best that fits the window"
-msgstr "ウィンドウに収まる最良のもの"
-
-#: src/ui/settings.rs:580
+#: src/ui/settings.rs:678
 msgctxt "playback status"
 msgid "Ready"
 msgstr "準備完了"
 
-#: src/ui/settings.rs:581
+#: src/ui/settings.rs:679
 msgid "TIDAL plays on this computer."
 msgstr "TIDAL はこのコンピューターで再生します。"
 
-#: src/ui/settings.rs:585
+#: src/ui/settings.rs:683
 msgctxt "playback status"
 msgid "Connecting"
 msgstr "接続中"
 
-#: src/ui/settings.rs:586
+#: src/ui/settings.rs:684
 msgid "Starting playback…"
 msgstr "再生を開始しています…"
 
-#: src/ui/settings.rs:590
+#: src/ui/settings.rs:688
 msgctxt "playback status"
 msgid "Unavailable"
 msgstr "利用不可"
 
-#: src/ui/settings.rs:595
+#: src/ui/settings.rs:693
 msgctxt "playback status"
 msgid "Not signed in"
 msgstr "ログインしていません"
 
-#: src/ui/settings.rs:596
+#: src/ui/settings.rs:694
 msgid "Sign in to TIDAL to play music."
 msgstr "音楽を再生するには TIDAL にログインしてください。"
 
-#: src/ui/settings.rs:600
+#: src/ui/settings.rs:698
 msgid "Playback on this computer"
 msgstr "このコンピューターでの再生"
 
-#: src/ui/settings.rs:601
+#: src/ui/settings.rs:699
 msgid "Normalize volume"
 msgstr "音量を均一化"
 
-#: src/ui/settings.rs:602
+#: src/ui/settings.rs:700
 msgid "Autoplay"
 msgstr "自動再生"
 
-#: src/ui/settings.rs:603
+#: src/ui/settings.rs:701
 msgid "Gapless playback"
 msgstr "ギャップレス再生"
 
-#: src/ui/settings.rs:604 src/ui/settings.rs:1813
+#: src/ui/settings.rs:702 src/ui/settings.rs:2085
 msgid "Apply and restart playback"
 msgstr "適用して再生を再起動"
 
-#: src/ui/settings.rs:605 src/ui/settings.rs:1824
+#: src/ui/settings.rs:703 src/ui/settings.rs:2096
 msgid "Restart local playback to apply these settings."
 msgstr "これらの設定を適用するには、ローカル再生を再起動してください。"
 
-#: src/ui/settings.rs:606
+#: src/ui/settings.rs:704
 msgid "Crossfade"
 msgstr "クロスフェード"
 
-#: src/ui/settings.rs:607
+#: src/ui/settings.rs:705
 msgid "Report plays to TIDAL"
 msgstr "再生履歴を TIDAL に送信"
 
-#: src/ui/settings.rs:608
+#: src/ui/settings.rs:706
 msgid "Allow explicit content"
 msgstr "露骨なコンテンツを許可"
 
-#: src/ui/settings.rs:609
+#: src/ui/settings.rs:707
 msgid "Allow AI content"
 msgstr "AIコンテンツを許可"
 
-#: src/ui/settings.rs:610
+#: src/ui/settings.rs:708
 msgid "Output device"
 msgstr "出力デバイス"
 
 #. Translators: {status} is a playback state such as Ready or Not set up.
-#: src/ui/settings.rs:614
+#: src/ui/settings.rs:712
 #, rust-format
 msgid "Status: {status}"
 msgstr "状態：{status}"
 
-#: src/ui/settings.rs:619
+#: src/ui/settings.rs:717
 msgid "Set the same volume level for all tracks."
 msgstr "すべてのトラックの音量を同じレベルにします。"
 
-#: src/ui/settings.rs:625
+#: src/ui/settings.rs:724
 msgid "Adjust the length of fading and overlap in between tracks."
 msgstr "トラック間のフェードとオーバーラップの長さを調整します。"
 
-#: src/ui/settings.rs:630
+#: src/ui/settings.rs:729
 msgid "The speakers or headphones to play on."
 msgstr "再生に使うスピーカーまたはヘッドホン。"
 
-#: src/ui/settings.rs:636
+#: src/ui/settings.rs:736
 msgid ""
 "Tell TIDAL what you listen to, as its own apps do, for your history and "
 "recommendations."
@@ -1405,19 +1445,19 @@ msgstr ""
 "TIDAL 公式アプリと同様に、聴いた曲を TIDAL に伝え、履歴やおすすめに反映しま"
 "す。"
 
-#: src/ui/settings.rs:641
+#: src/ui/settings.rs:741
 msgid "Keep playing similar content when your queue ends."
 msgstr "キューが終わったら、似たコンテンツを再生し続けます。"
 
-#: src/ui/settings.rs:645
+#: src/ui/settings.rs:746
 msgid "Play tracks without silence between them."
 msgstr "曲と曲の間に無音を入れずに再生します。"
 
-#: src/ui/settings.rs:648
+#: src/ui/settings.rs:749
 msgid "Output buffer"
 msgstr "出力バッファ"
 
-#: src/ui/settings.rs:651
+#: src/ui/settings.rs:752
 msgid ""
 "More buffering can prevent clicks on busy computers. Less buffering makes "
 "controls respond sooner."
@@ -1425,11 +1465,11 @@ msgstr ""
 "バッファを増やすと、負荷の高いコンピューターでのノイズを防げます。減らすと、"
 "操作への反応が速くなります。"
 
-#: src/ui/settings.rs:656
+#: src/ui/settings.rs:757
 msgid "Playback settings applied"
 msgstr "再生設定を適用しました"
 
-#: src/ui/settings.rs:661
+#: src/ui/settings.rs:762
 msgid ""
 "When on, music labeled with the E badge will be playable. To prevent "
 "explicit music from playing, switch this off. Videos aren't included. "
@@ -1439,7 +1479,7 @@ msgstr ""
 "ぐには、オフにしてください。ビデオは対象外です。(トラックはグレー表示になりま"
 "す。)"
 
-#: src/ui/settings.rs:668
+#: src/ui/settings.rs:770
 msgid ""
 "When on, music labeled with the AI badge will be playable. To prevent AI-"
 "labeled music from playing, switch this off. (Tracks will appear greyed out.)"
@@ -1447,191 +1487,267 @@ msgstr ""
 "オンにすると、AIバッジ付きの音楽を再生できます。AIラベル付きの音楽の再生を防"
 "ぐには、オフにしてください。(トラックはグレー表示になります。)"
 
-#: src/ui/settings.rs:685
+#: src/ui/settings.rs:788
 msgid "Reconnect"
 msgstr "再接続"
 
-#: src/ui/settings.rs:717
+#: src/ui/settings.rs:820
 msgid "Off"
 msgstr "オフ"
 
-#: src/ui/settings.rs:812
+#: src/ui/settings.rs:915
 msgid "Playback settings applied."
 msgstr "再生設定を適用しました。"
 
-#: src/ui/settings.rs:821 src/ui/blocked.rs:18
+#: src/ui/settings.rs:928
+msgid "Last.fm"
+msgstr ""
+
+#: src/ui/settings.rs:929
+msgid "Scrobble to Last.fm"
+msgstr ""
+
+#: src/ui/settings.rs:935
+msgid ""
+"Send each listen to Last.fm with your own API key, for your history and "
+"recommendations."
+msgstr ""
+
+#: src/ui/settings.rs:940
+msgid "API key"
+msgstr ""
+
+#: src/ui/settings.rs:943
+msgid ""
+"Your own Last.fm API key (the public half). The secret is kept in the system "
+"credential store, never in this file."
+msgstr ""
+
+#: src/ui/settings.rs:947
+msgid "API secret"
+msgstr ""
+
+#: src/ui/settings.rs:950
+msgid ""
+"Pasted once and kept in the system credential store; it is never shown again."
+msgstr ""
+
+#: src/ui/settings.rs:954
+msgid "Connection"
+msgstr ""
+
+#: src/ui/settings.rs:957
+msgid "Sign in with Last.fm in the browser to link this computer."
+msgstr ""
+
+#: src/ui/settings.rs:1012
+msgid "Paste the secret once"
+msgstr ""
+
+#: src/ui/settings.rs:1021 src/ui/dialogs.rs:1899 src/ui/dialogs.rs:1964
+#: src/ui/dialogs.rs:2063 src/ui/equalizer.rs:675 src/ui/uploads.rs:1956
+msgid "Save"
+msgstr "保存"
+
+#: src/ui/settings.rs:1043
+msgid "Waiting for the browser sign-in…"
+msgstr ""
+
+#: src/ui/settings.rs:1047
+#, rust-format
+msgid "Signed in as {user}"
+msgstr ""
+
+#: src/ui/settings.rs:1051
+#, rust-format
+msgid "Signed in as {user}, but the secret is missing."
+msgstr ""
+
+#: src/ui/settings.rs:1059
+msgid "Not connected."
+msgstr ""
+
+#: src/ui/settings.rs:1065
+msgid "Disconnect"
+msgstr ""
+
+#: src/ui/settings.rs:1070
+msgid "Connect"
+msgstr ""
+
+#: src/ui/settings.rs:1082 src/ui/blocked.rs:18
 msgid "Blocked"
 msgstr "ブロック中"
 
-#: src/ui/settings.rs:824 src/ui/blocked.rs:41
+#: src/ui/settings.rs:1085 src/ui/blocked.rs:41
 msgid "View and edit your blocked content."
 msgstr "ブロックしたコンテンツを表示・編集します。"
 
-#: src/ui/settings.rs:838
+#: src/ui/settings.rs:1099
 msgid "Appearance"
 msgstr "外観"
 
-#: src/ui/settings.rs:839
+#: src/ui/settings.rs:1100
 msgid "Theme"
 msgstr "テーマ"
 
-#: src/ui/settings.rs:840
+#: src/ui/settings.rs:1101
 msgid "Colour from album art"
 msgstr "アルバムアートの色"
 
-#: src/ui/settings.rs:841
+#: src/ui/settings.rs:1102
 msgid "Use Tidalfast's title bar"
 msgstr "Tidalfast のタイトルバーを使う"
 
-#: src/ui/settings.rs:842
+#: src/ui/settings.rs:1103
 msgid "Animated covers"
 msgstr "アニメーションカバー"
 
-#: src/ui/settings.rs:843
+#: src/ui/settings.rs:1104
 msgid "Audio metadata"
 msgstr "オーディオメタデータ"
 
-#: src/ui/settings.rs:844
+#: src/ui/settings.rs:1105
 msgid "Hide Uploads tab"
 msgstr "アップロードタブを非表示"
 
-#: src/ui/settings.rs:845
+#: src/ui/settings.rs:1106
 msgid "Show collection in sidebar"
 msgstr "サイドバーにコレクションを表示"
 
-#: src/ui/settings.rs:852
+#: src/ui/settings.rs:1113
 msgid "Follow system uses your desktop's light or dark appearance."
 msgstr "「システムに合わせる」ではデスクトップのライト／ダーク設定を使います。"
 
-#: src/ui/settings.rs:856 src/ui/settings.rs:2332
+#: src/ui/settings.rs:1117 src/ui/settings.rs:2637
 msgid "Language"
 msgstr "言語"
 
-#: src/ui/settings.rs:859
+#: src/ui/settings.rs:1120
 msgid ""
 "System follows your computer's language. Untranslated text stays in English."
 msgstr ""
 "「システム」ではコンピューターの言語を使います。翻訳されていないテキストは英"
 "語で表示されます。"
 
-#: src/ui/settings.rs:866
+#: src/ui/settings.rs:1128
 msgid "Use the current cover's colour in the notch player."
 msgstr "ノッチのプレーヤーに現在のジャケットの色を使います。"
 
-#: src/ui/settings.rs:870
+#: src/ui/settings.rs:1133
 msgid "Interface zoom"
 msgstr "表示倍率"
 
-#: src/ui/settings.rs:874
+#: src/ui/settings.rs:1137
 msgid "Ctrl+Plus and Ctrl+Minus work anywhere; Ctrl+0 resets."
 msgstr "Ctrl+プラスとCtrl+マイナスはどこでも使えます。Ctrl+0でリセットします。"
 
-#: src/ui/settings.rs:878
+#: src/ui/settings.rs:1141
 msgid "Cmd+Plus and Cmd+Minus work anywhere; Cmd+0 resets."
 msgstr "Cmd+プラスとCmd+マイナスはどこでも使えます。Cmd+0でリセットします。"
 
-#: src/ui/settings.rs:887
+#: src/ui/settings.rs:1150
 msgid ""
 "Draw Tidalfast's own title bar and window buttons instead of the desktop's."
 msgstr ""
 "デスクトップ環境のものではなく、Tidalfast独自のタイトルバーとウインドウボタン"
 "を表示します。"
 
-#: src/ui/settings.rs:895
+#: src/ui/settings.rs:1158
 msgid ""
 "Play TIDAL's moving album covers, silently, where covers are shown large."
 msgstr ""
 "カバーを大きく表示する場所で、TIDAL の動くアルバムカバーを無音で再生します。"
 
-#: src/ui/settings.rs:900
+#: src/ui/settings.rs:1163
 msgid "Show additional fields (e.g. BPM) in track lists."
 msgstr "トラックリストに追加の項目(BPMなど)を表示します。"
 
-#: src/ui/settings.rs:904
+#: src/ui/settings.rs:1168
 msgid "Hide the Uploads tab from the navigation."
 msgstr "ナビゲーションからアップロードタブを非表示にします。"
 
-#: src/ui/settings.rs:910
+#: src/ui/settings.rs:1175
 msgid "Show all collection items directly in the sidebar instead of a submenu."
 msgstr ""
 "コレクションのすべての項目を、サブメニューではなくサイドバーに直接表示しま"
 "す。"
 
-#: src/ui/settings.rs:914
+#: src/ui/settings.rs:1180
 msgid "Player background"
 msgstr "プレーヤーの背景"
 
-#: src/ui/settings.rs:917
+#: src/ui/settings.rs:1183
 msgid "Choose your preferred look for the player background."
 msgstr "プレーヤーの背景の見た目を選択します。"
 
-#: src/ui/settings.rs:974
+#: src/ui/settings.rs:1242
 msgctxt "player background"
 msgid "Color"
 msgstr "カラー"
 
-#: src/ui/settings.rs:975
+#: src/ui/settings.rs:1243
 msgctxt "player background"
 msgid "Blur"
 msgstr "ぼかし"
 
-#: src/ui/settings.rs:1147
+#: src/ui/settings.rs:1415
 msgid "Window and tray"
 msgstr "ウィンドウとトレイ"
 
-#: src/ui/settings.rs:1148
+#: src/ui/settings.rs:1416
 msgid "Keep music playing when the window closes"
 msgstr "ウインドウを閉じても再生を続ける"
 
-#: src/ui/settings.rs:1149
+#: src/ui/settings.rs:1417
 msgid "MacBook notch widget"
 msgstr "MacBookノッチウィジェット"
 
-#: src/ui/settings.rs:1150
+#: src/ui/settings.rs:1418
 msgid "Launch at login"
 msgstr "ログイン時に起動"
 
-#: src/ui/settings.rs:1151
+#: src/ui/settings.rs:1419
 msgid "Start minimized"
 msgstr "最小化して起動"
 
-#: src/ui/settings.rs:1158
+#: src/ui/settings.rs:1426
 msgid ""
 "Tidalfast hides to the system tray. Quit from the tray menu or with Ctrl+Q."
 msgstr ""
 "Tidalfastはシステムトレイに隠れます。トレイメニューまたはCtrl+Qで終了できま"
 "す。"
 
-#: src/ui/settings.rs:1162
+#: src/ui/settings.rs:1430
 msgid ""
 "Tidalfast hides to the system tray. Quit from the tray menu or with Cmd+Q."
 msgstr ""
 "Tidalfastはシステムトレイに隠れます。トレイメニューまたはCmd+Qで終了できま"
 "す。"
 
-#: src/ui/settings.rs:1171
+#: src/ui/settings.rs:1440
 msgid "Show interactive Now Playing widget when hovering over the notch."
 msgstr ""
 "ノッチの上にカーソルを置いたときに対話型の再生中ウィジェットを表示します。"
 
-#: src/ui/settings.rs:1177
+#: src/ui/settings.rs:1446
 msgid "Open Tidalfast when you log in to this computer."
 msgstr "このコンピューターにログインしたときに Tidalfast を開きます。"
 
-#: src/ui/settings.rs:1184
+#: src/ui/settings.rs:1454
 msgid "When Tidalfast opens at login, start with the window minimized."
 msgstr ""
 "ログイン時に Tidalfast が開くとき、ウィンドウを最小化した状態で開始します。"
 
-#: src/ui/settings.rs:1246
+#: src/ui/settings.rs:1516
 msgid "Plugins (TidaLuna)"
 msgstr "プラグイン（TidaLuna）"
 
-#: src/ui/settings.rs:1247
+#: src/ui/settings.rs:1517
 msgid "Enable TidaLuna plugins"
 msgstr "TidaLuna プラグインを有効にする"
 
-#: src/ui/settings.rs:1252
+#: src/ui/settings.rs:1522
 msgid ""
 "Run TidaLuna plugins inside Tidalfast. Off by default; turning it off "
 "unloads them and keeps them installed."
@@ -1639,31 +1755,31 @@ msgstr ""
 "Tidalfast の中で TidaLuna プラグインを実行します。初期設定ではオフです。オフ"
 "にすると読み込みが解除されますが、インストールは残ります。"
 
-#: src/ui/settings.rs:1274
+#: src/ui/settings.rs:1544
 msgid "Manage"
 msgstr "管理"
 
-#: src/ui/settings.rs:1285
+#: src/ui/settings.rs:1555
 msgid "Proxy"
 msgstr "プロキシ"
 
-#: src/ui/settings.rs:1287
+#: src/ui/settings.rs:1557
 msgid "Mode, host, port, username and password"
 msgstr "モード、ホスト、ポート、ユーザー名、パスワード"
 
-#: src/ui/settings.rs:1290
+#: src/ui/settings.rs:1560
 msgid "Off, System, HTTP or SOCKS5 proxy for network requests."
 msgstr "ネットワークリクエストのプロキシ：オフ、システム、HTTP、SOCKS5。"
 
-#: src/ui/settings.rs:1293
+#: src/ui/settings.rs:1563
 msgid "Advanced"
 msgstr "詳細設定"
 
-#: src/ui/settings.rs:1294
+#: src/ui/settings.rs:1564
 msgid "Middle-click autoscroll"
 msgstr "中クリックで自動スクロール"
 
-#: src/ui/settings.rs:1300
+#: src/ui/settings.rs:1570
 msgid ""
 "Middle-click a list, then move the pointer to scroll it. Off by default, "
 "because a middle click usually pastes on Linux."
@@ -1671,11 +1787,11 @@ msgstr ""
 "リストを中クリックし、ポインタを動かしてスクロールします。Linuxでは中クリック"
 "で貼り付けになることが多いため、既定ではオフです。"
 
-#: src/ui/settings.rs:1305
+#: src/ui/settings.rs:1575
 msgid "TIDAL client"
 msgstr "TIDAL クライアント"
 
-#: src/ui/settings.rs:1308
+#: src/ui/settings.rs:1578
 msgid ""
 "Optional: a TIDAL client to sign in with instead of the built-in one. Leave "
 "empty to use the built-in one; changes apply at the next sign-in."
@@ -1683,24 +1799,24 @@ msgstr ""
 "任意：内蔵のクライアントの代わりにログインに使う TIDAL クライアントです。空の"
 "ままにすると内蔵のものを使います。変更は次回のログインから適用されます。"
 
-#: src/ui/settings.rs:1359
+#: src/ui/settings.rs:1629
 msgid "Client ID"
 msgstr "クライアントID"
 
-#: src/ui/settings.rs:1364
+#: src/ui/settings.rs:1634
 msgid "Client secret"
 msgstr "クライアントシークレット"
 
-#: src/ui/settings.rs:1369
+#: src/ui/settings.rs:1639
 msgid "Browser sign-in client ID (Max)"
 msgstr "ブラウザーログイン用クライアントID（Max）"
 
-#: src/ui/settings.rs:1407
+#: src/ui/settings.rs:1677
 msgctxt "proxy"
 msgid "Mode"
 msgstr "モード"
 
-#: src/ui/settings.rs:1410
+#: src/ui/settings.rs:1680
 msgid ""
 "Off ignores environment variables. System uses them, and the OS proxy on "
 "macOS and Windows."
@@ -1708,23 +1824,23 @@ msgstr ""
 "「オフ」では環境変数を無視します。「システム」では環境変数と、macOSとWindows"
 "ではOSのプロキシを使います。"
 
-#: src/ui/settings.rs:1462 src/ui/login.rs:338
+#: src/ui/settings.rs:1732 src/ui/login.rs:338
 msgid "Apply settings"
 msgstr "設定を適用"
 
-#: src/ui/settings.rs:1474
+#: src/ui/settings.rs:1744
 msgid "Not using a proxy."
 msgstr "プロキシを使用していません。"
 
-#: src/ui/settings.rs:1475
+#: src/ui/settings.rs:1745
 msgid "Using the system proxy."
 msgstr "システムのプロキシを使用しています。"
 
-#: src/ui/settings.rs:1484
+#: src/ui/settings.rs:1754
 msgid "Equalizer"
 msgstr "イコライザー"
 
-#: src/ui/settings.rs:1490
+#: src/ui/settings.rs:1760
 msgid ""
 "Shape the sound of playback on this computer with ten sliders or parametric "
 "bands. It does not affect other devices."
@@ -1732,35 +1848,35 @@ msgstr ""
 "10 本のスライダーまたはパラメトリックバンドで、このコンピューターでの再生音を"
 "調整します。ほかのデバイスには影響しません。"
 
-#: src/ui/settings.rs:1496
+#: src/ui/settings.rs:1766
 msgid "Presets"
 msgstr "プリセット"
 
 #. Translators: a search keyword for the equalizer's preamplifier slider.
 #. Translators: the equalizer's preamplifier, which turns everything down to make room for boosts.
-#: src/ui/settings.rs:1498 src/ui/equalizer.rs:406
+#: src/ui/settings.rs:1768 src/ui/equalizer.rs:406
 msgid "Preamp"
 msgstr "プリアンプ"
 
 #. Translators: a search keyword for the equalizer's frequency band sliders.
-#: src/ui/settings.rs:1500
+#: src/ui/settings.rs:1770
 msgid "Bands"
 msgstr "バンド"
 
-#: src/ui/settings.rs:1501 src/ui/equalizer.rs:102
+#: src/ui/settings.rs:1771 src/ui/equalizer.rs:102
 msgctxt "equalizer view"
 msgid "Parametric"
 msgstr "パラメトリック"
 
-#: src/ui/settings.rs:1502 src/ui/equalizer.rs:772
+#: src/ui/settings.rs:1772 src/ui/equalizer.rs:772
 msgid "Headphone correction (AutoEQ)"
 msgstr "ヘッドホン補正 (AutoEQ)"
 
-#: src/ui/settings.rs:1536
+#: src/ui/settings.rs:1806
 msgid "Download quality"
 msgstr "ダウンロード音質"
 
-#: src/ui/settings.rs:1539
+#: src/ui/settings.rs:1809
 msgid ""
 "Downloads are kept inside Tidalfast for offline listening, never as files to "
 "copy."
@@ -1768,152 +1884,152 @@ msgstr ""
 "ダウンロードはオフライン再生用に Tidalfast 内に保存され、コピーできるファイル"
 "にはなりません。"
 
-#: src/ui/settings.rs:1543 src/ui/settings.rs:1624
+#: src/ui/settings.rs:1813 src/ui/settings.rs:1895
 msgid "Download over metered connections"
 msgstr "従量制接続でもダウンロード"
 
-#: src/ui/settings.rs:1546
+#: src/ui/settings.rs:1816
 msgid ""
 "Off: downloads wait while the system reports a metered or charged connection."
 msgstr ""
 "オフ: システムが従量制または課金接続を報告している間はダウンロードを待機しま"
 "す。"
 
-#: src/ui/settings.rs:1550
+#: src/ui/settings.rs:1820
 msgid "Downloads at once"
 msgstr "同時ダウンロード数"
 
-#: src/ui/settings.rs:1551
+#: src/ui/settings.rs:1821
 msgid "How many tracks download at the same time."
 msgstr "同時にダウンロードするトラック数。"
 
-#: src/ui/settings.rs:1554
+#: src/ui/settings.rs:1824
 msgid "Remove all downloads"
 msgstr "すべてのダウンロードを削除"
 
-#: src/ui/settings.rs:1558 src/ui/settings.rs:1575
+#: src/ui/settings.rs:1828 src/ui/settings.rs:1845
 msgid "Offline mode"
 msgstr "オフラインモード"
 
-#: src/ui/settings.rs:1561
+#: src/ui/settings.rs:1831
 msgid ""
 "Play only your downloads and make no requests to TIDAL until you turn it off."
 msgstr ""
 "ダウンロードした曲だけを再生し、オフにするまで TIDAL へリクエストを送りませ"
 "ん。"
 
-#: src/ui/settings.rs:1590
+#: src/ui/settings.rs:1860
 msgid "Same as streaming"
 msgstr "ストリーミングと同じ"
 
-#: src/ui/settings.rs:1668
+#: src/ui/settings.rs:1940
 msgid "Remove all"
 msgstr "すべて削除"
 
-#: src/ui/settings.rs:1680
+#: src/ui/settings.rs:1952
 msgid "Storage"
 msgstr "ストレージ"
 
-#: src/ui/settings.rs:1681
+#: src/ui/settings.rs:1953
 msgid "Audio cache"
 msgstr "音声キャッシュ"
 
-#: src/ui/settings.rs:1686
+#: src/ui/settings.rs:1958
 msgid "Artwork cache"
 msgstr "アートワークのキャッシュ"
 
 #. Translators: {folder} is the path of a cache folder.
-#: src/ui/settings.rs:1688 src/ui/settings.rs:1694 src/ui/settings.rs:1709
+#: src/ui/settings.rs:1960 src/ui/settings.rs:1966 src/ui/settings.rs:1981
 #, rust-format
 msgid "Stored in {folder}"
 msgstr "保存先：{folder}"
 
-#: src/ui/settings.rs:1698
+#: src/ui/settings.rs:1970
 msgid "Play history"
 msgstr "再生履歴"
 
 #. Translators: {file} is the path of the play history file.
-#: src/ui/settings.rs:1702
+#: src/ui/settings.rs:1974
 #, rust-format
 msgid "Tracks played here are stored in {file}. This file is never uploaded."
 msgstr ""
 "ここで再生した曲は{file}に保存されます。このファイルがアップロードされること"
 "はありません。"
 
-#: src/ui/settings.rs:1724
+#: src/ui/settings.rs:1996
 msgid "Clear artwork"
 msgstr "アートワークを削除"
 
-#: src/ui/settings.rs:1785
+#: src/ui/settings.rs:2057
 msgid "Clear history"
 msgstr "履歴を消去"
 
-#: src/ui/settings.rs:1831
+#: src/ui/settings.rs:2103
 msgid "Tidalfast is not affiliated with TIDAL."
 msgstr "TidalfastはTIDALと提携していません。"
 
-#: src/ui/settings.rs:1832 src/ui/topbar.rs:908 src/ui/titlebar.rs:196
+#: src/ui/settings.rs:2104 src/ui/topbar.rs:951 src/ui/titlebar.rs:281
 msgid "Check for updates"
 msgstr "アップデートを確認"
 
-#: src/ui/settings.rs:1833
+#: src/ui/settings.rs:2105
 msgid "Checking…"
 msgstr "確認中…"
 
-#: src/ui/settings.rs:1834 src/ui/dialogs.rs:1763 src/ui/keys.rs:265
-#: src/ui/topbar.rs:911 src/ui/titlebar.rs:191
+#: src/ui/settings.rs:2106 src/ui/dialogs.rs:2155 src/ui/keys.rs:326
+#: src/ui/topbar.rs:954 src/ui/titlebar.rs:275
 msgid "Keyboard shortcuts"
 msgstr "キーボードショートカット"
 
-#: src/ui/settings.rs:1836
+#: src/ui/settings.rs:2108
 msgid "Source code"
 msgstr "ソースコード"
 
-#: src/ui/settings.rs:1837
+#: src/ui/settings.rs:2109
 msgid "Licenses"
 msgstr "ライセンス"
 
-#: src/ui/settings.rs:1913
+#: src/ui/settings.rs:2185
 msgid "Updates"
 msgstr "アップデート"
 
-#: src/ui/settings.rs:1914
+#: src/ui/settings.rs:2186
 msgid "Automatic update checks"
 msgstr "アップデートを自動確認"
 
-#: src/ui/settings.rs:1915
+#: src/ui/settings.rs:2187
 msgid "Download updates automatically"
 msgstr "アップデートを自動ダウンロード"
 
-#: src/ui/settings.rs:1916
+#: src/ui/settings.rs:2188
 msgid "Update channel"
 msgstr "アップデートチャンネル"
 
-#: src/ui/settings.rs:1918
+#: src/ui/settings.rs:2190
 msgctxt "update channel"
 msgid "Stable"
 msgstr "安定版"
 
-#: src/ui/settings.rs:1919
+#: src/ui/settings.rs:2191
 msgctxt "update channel"
 msgid "Beta"
 msgstr "ベータ版"
 
-#: src/ui/settings.rs:1920
+#: src/ui/settings.rs:2192
 msgctxt "update channel"
 msgid "Dev"
 msgstr "開発版"
 
-#: src/ui/settings.rs:1927
+#: src/ui/settings.rs:2199
 msgid "Checks for a new version once a day. No personal data is sent."
 msgstr "1日1回、新しいバージョンを確認します。個人データは送信されません。"
 
-#: src/ui/settings.rs:1934
+#: src/ui/settings.rs:2206
 msgid "Downloads in the background. You choose when to restart."
 msgstr ""
 "バックグラウンドでダウンロードします。再起動のタイミングは自分で選べます。"
 
-#: src/ui/settings.rs:1941
+#: src/ui/settings.rs:2213
 msgid ""
 "Stable gets tested releases. Beta and Dev get new features earlier and may "
 "be rougher."
@@ -1922,25 +2038,25 @@ msgstr ""
 "け取れますが、不安定な場合があります。"
 
 #. Translators: {query} is the text typed into the settings search field.
-#: src/ui/settings.rs:2012
+#: src/ui/settings.rs:2284
 #, rust-format
 msgid "No settings for “{query}”"
 msgstr "「{query}」に一致する設定はありません"
 
-#: src/ui/settings.rs:2013
+#: src/ui/settings.rs:2285
 msgid "Try fewer words, or check the spelling."
 msgstr "語句を減らすか、スペルを確認してください。"
 
-#: src/ui/settings.rs:2072 src/ui/player_utility.rs:441
+#: src/ui/settings.rs:2344 src/ui/player_utility.rs:537
 msgid "System default"
 msgstr "システムの既定"
 
-#: src/ui/settings.rs:2303
+#: src/ui/settings.rs:2607
 msgctxt "language"
 msgid "System"
 msgstr "システム"
 
-#: src/api/models.rs:303 src/ui/uploads.rs:1283
+#: src/api/models.rs:303 src/ui/uploads.rs:1357
 msgid "Single"
 msgstr "シングル"
 
@@ -1948,75 +2064,76 @@ msgstr "シングル"
 msgid "Compilation"
 msgstr "コンピレーション"
 
-#: src/api/models.rs:305 src/model.rs:1183
+#: src/api/models.rs:305 src/model.rs:1215
 msgid "Appears On"
 msgstr "参加作品"
 
-#: src/model.rs:912
+#: src/model.rs:942
 msgid "Top results"
 msgstr "トップ結果"
 
-#: src/model.rs:917 src/ui/home_feeds.rs:53
+#: src/model.rs:947 src/ui/search.rs:167 src/ui/home_feeds.rs:54
 msgid "Uploads"
 msgstr "アップロード"
 
-#: src/model.rs:1180 src/ui/save_later.rs:20
+#: src/model.rs:1212 src/ui/save_later.rs:20
 msgctxt "filter"
 msgid "All"
 msgstr "すべて"
 
-#: src/model.rs:1182
+#: src/model.rs:1214
 msgid "Singles & EPs"
 msgstr "シングル・EP"
 
-#: src/settings.rs:214
+#: src/settings.rs:221
 msgctxt "theme"
 msgid "Dark"
 msgstr "ダーク"
 
-#: src/settings.rs:215
+#: src/settings.rs:222
 msgctxt "theme"
 msgid "Light"
 msgstr "ライト"
 
-#: src/settings.rs:216
+#: src/settings.rs:223
 msgid "Follow system"
 msgstr "システムに合わせる"
 
-#: src/settings.rs:242
+#: src/settings.rs:249
 msgctxt "proxy"
 msgid "Off"
 msgstr "オフ"
 
-#: src/settings.rs:243
+#: src/settings.rs:250
 msgctxt "proxy"
 msgid "System"
 msgstr "システム"
 
-#: src/ui/artist.rs:63 src/ui/artist.rs:1323
+#: src/ui/artist.rs:80 src/ui/artist.rs:1593
 msgid "Top Tracks"
 msgstr "トップトラック"
 
-#: src/ui/artist.rs:75 src/ui/artist.rs:222 src/ui/artist.rs:251
-#: src/ui/artist.rs:282 src/ui/artist.rs:359 src/ui/artist.rs:1121
-#: src/ui/artist.rs:2303 src/ui/artist.rs:2353 src/ui/home.rs:523
-#: src/ui/explore.rs:141 src/ui/home_feeds.rs:124 src/ui/home_feeds.rs:183
-#: src/ui/home_feeds.rs:456 src/ui/album_extras.rs:389
+#: src/ui/artist.rs:97 src/ui/artist.rs:288 src/ui/artist.rs:317
+#: src/ui/artist.rs:348 src/ui/artist.rs:438 src/ui/artist.rs:1255
+#: src/ui/artist.rs:2714 src/ui/artist.rs:2764 src/ui/home.rs:633
+#: src/ui/home.rs:945 src/ui/explore.rs:154 src/ui/home_feeds.rs:133
+#: src/ui/album_extras.rs:423
 msgid "View all"
 msgstr "すべて表示"
 
-#: src/ui/artist.rs:198 src/ui/artist.rs:1615
+#: src/ui/artist.rs:263
 msgid "No popular tracks to show."
 msgstr "表示できる人気曲はありません。"
 
-#: src/ui/artist.rs:281 src/ui/artist.rs:1415
+#: src/ui/artist.rs:347 src/ui/artist.rs:1689
 msgid "Fans also like"
 msgstr "ファンの間で人気"
 
-#: src/ui/artist.rs:354 src/ui/artist.rs:1417 src/ui/collection.rs:1246
-#: src/ui/menus.rs:1207 src/ui/menus.rs:1615 src/ui/menus.rs:1753
-#: src/ui/now_playing.rs:201 src/ui/now_playing_video.rs:187
-#: src/ui/sticky.rs:502 src/ui/album_credits.rs:137
+#: src/ui/artist.rs:428 src/ui/artist.rs:1691 src/ui/collection.rs:1708
+#: src/ui/dialogs.rs:2267 src/ui/menus.rs:1353 src/ui/menus.rs:1805
+#: src/ui/menus.rs:1949 src/ui/now_playing.rs:286 src/ui/now_playing.rs:362
+#: src/ui/now_playing_video.rs:209 src/ui/sticky.rs:511
+#: src/ui/album_credits.rs:141
 msgid "Credits"
 msgstr "クレジット"
 
@@ -2024,197 +2141,246 @@ msgstr "クレジット"
 #. number such as 1.9M.
 #. Translators: {count} is how many people follow the user's own
 #. artist profile, such as 2.
-#: src/ui/artist.rs:489 src/ui/artist.rs:2149
+#: src/ui/artist.rs:582 src/ui/artist.rs:2554
 #, rust-format
 msgid "{count} fan"
 msgid_plural "{count} fans"
 msgstr[0] "ファン{count}人"
 
-#: src/ui/artist.rs:606
+#: src/ui/artist.rs:729
 msgid "Read more"
 msgstr "続きを読む"
 
-#: src/ui/artist.rs:755
+#: src/ui/artist.rs:887
 msgid "No biography for this artist"
 msgstr "このアーティストの紹介はありません"
 
-#: src/ui/artist.rs:777
+#: src/ui/artist.rs:909
 msgid "Biography"
 msgstr "バイオグラフィー"
 
-#: src/ui/artist.rs:781
+#: src/ui/artist.rs:913
 #, rust-format
 msgid "Artist bio from {source}"
 msgstr "アーティストの経歴の提供元: {source}"
 
-#: src/ui/artist.rs:917 src/ui/collection.rs:1406
+#: src/ui/artist.rs:1050 src/ui/collection.rs:1885
 msgid "Starting…"
 msgstr "起動中…"
 
-#: src/ui/artist.rs:983 src/ui/artist.rs:1675 src/ui/artist.rs:1841
-#: src/ui/artist.rs:2278 src/ui/collection.rs:1225 src/ui/menus.rs:483
-#: src/ui/activity.rs:1040 src/ui/activity.rs:1232 src/ui/sticky.rs:495
-#: src/ui/uploads.rs:363 src/ui/uploads.rs:1567
+#: src/ui/artist.rs:1117 src/ui/artist.rs:2005 src/ui/artist.rs:2178
+#: src/ui/artist.rs:2684 src/ui/collection.rs:1679 src/ui/profile.rs:177
+#: src/ui/menus.rs:505 src/ui/activity.rs:1066 src/ui/activity.rs:1258
+#: src/ui/sticky.rs:497 src/ui/uploads.rs:432 src/ui/uploads.rs:1719
 msgid "Share"
 msgstr "共有"
 
-#: src/ui/artist.rs:998 src/ui/artist.rs:1674 src/ui/artist.rs:1852
-#: src/ui/now_playing.rs:909
+#: src/ui/artist.rs:1132 src/ui/artist.rs:2004 src/ui/artist.rs:2189
+#: src/ui/now_playing.rs:1256
 msgid "Artist radio"
 msgstr "アーティストラジオ"
 
-#: src/ui/artist.rs:1011 src/ui/artist.rs:1664 src/ui/artist.rs:1862
+#: src/ui/artist.rs:1145 src/ui/artist.rs:1994 src/ui/artist.rs:2199
 msgctxt "artist"
 msgid "Following"
 msgstr "フォロー中"
 
-#: src/ui/artist.rs:1017 src/ui/artist.rs:1666 src/ui/artist.rs:1868
-#: src/ui/menus.rs:1761
+#: src/ui/artist.rs:1151 src/ui/artist.rs:1996 src/ui/artist.rs:2205
+#: src/ui/menus.rs:1960
 msgctxt "artist"
 msgid "Follow"
 msgstr "フォロー"
 
-#: src/ui/artist.rs:1067 src/ui/artist.rs:1410
+#: src/ui/artist.rs:1201 src/ui/artist.rs:1684
 msgid "EPs & Singles"
 msgstr "EP とシングル"
 
-#: src/ui/artist.rs:1075 src/ui/artist.rs:1411
+#: src/ui/artist.rs:1209 src/ui/artist.rs:1685
 msgid "Compilations"
 msgstr "コンピレーション"
 
-#: src/ui/artist.rs:1088 src/ui/artist.rs:1412
+#: src/ui/artist.rs:1222 src/ui/artist.rs:1686
 msgid "Live albums"
 msgstr "ライブアルバム"
 
-#: src/ui/artist.rs:1101 src/ui/artist.rs:1413
+#: src/ui/artist.rs:1235 src/ui/artist.rs:1687
 msgid "Appears on"
 msgstr "参加作品"
 
-#: src/ui/artist.rs:1321 src/ui/artist.rs:2378
+#: src/ui/artist.rs:1591 src/ui/artist.rs:2789
 msgid "Uploaded tracks"
 msgstr "アップロードしたトラック"
 
-#: src/ui/artist.rs:2166
+#: src/ui/artist.rs:1938
+msgid "No albums to show."
+msgstr ""
+
+#: src/ui/artist.rs:1939
+msgid "No singles or EPs to show."
+msgstr ""
+
+#: src/ui/artist.rs:1940
+msgid "No compilations to show."
+msgstr ""
+
+#: src/ui/artist.rs:1941
+msgid "No live albums to show."
+msgstr ""
+
+#: src/ui/artist.rs:1942
+msgid "No appearances to show."
+msgstr ""
+
+#: src/ui/artist.rs:1943
+msgid "No videos to show."
+msgstr ""
+
+#: src/ui/artist.rs:1944
+msgid "No related artists to show."
+msgstr ""
+
+#: src/ui/artist.rs:1945
+msgid "No playlists to show."
+msgstr ""
+
+#: src/ui/artist.rs:1946
+msgid "No credits to show."
+msgstr ""
+
+#: src/ui/artist.rs:2571
 msgid "Add bio"
 msgstr "自己紹介を追加"
 
-#: src/ui/artist.rs:2284 src/ui/collection.rs:1334 src/ui/sticky.rs:532
-#: src/ui/uploads.rs:1264
+#: src/ui/artist.rs:2690 src/ui/collection.rs:1808 src/ui/sticky.rs:556
+#: src/ui/uploads.rs:1338
 msgid "Edit"
 msgstr "編集"
 
-#: src/ui/artist.rs:2343
+#: src/ui/artist.rs:2754
 msgid "Your profile is empty"
 msgstr "プロフィールは空です"
 
-#: src/ui/artist.rs:2346
+#: src/ui/artist.rs:2757
 msgid ""
 "Start creating playlists, adding your social profiles, or uploading a track."
 msgstr ""
 "プレイリストを作成したり、SNSのプロフィールを追加したり、トラックをアップロー"
 "ドしたりしましょう。"
 
-#: src/ui/collection.rs:577
+#: src/ui/collection.rs:746
 msgid "Add collaborator"
 msgstr "コラボレーターを追加"
 
-#: src/ui/collection.rs:972
+#: src/ui/collection.rs:1376
 msgid "Filter tracks"
 msgstr "トラックを絞り込む"
 
-#: src/ui/collection.rs:974
+#: src/ui/collection.rs:1378
 msgid "Filter playlist on title, artist or album"
 msgstr "タイトル、アーティスト、アルバムでプレイリストを絞り込む"
 
-#: src/ui/collection.rs:1186
+#: src/ui/collection.rs:1640
 msgid "No playable songs in this view"
 msgstr "このビューに再生できる曲はありません"
 
-#: src/ui/collection.rs:1268 src/ui/collection.rs:1432 src/ui/sticky.rs:512
+#: src/ui/collection.rs:1731 src/ui/collection.rs:1964 src/ui/sticky.rs:526
 msgid "Save as playlist"
 msgstr "プレイリストとして保存"
 
-#: src/ui/collection.rs:1280 src/ui/sticky.rs:542
+#: src/ui/collection.rs:1744 src/ui/sticky.rs:568
 msgid "Added"
 msgstr "追加済み"
 
-#: src/ui/collection.rs:1286 src/ui/sticky.rs:548 src/ui/uploads.rs:745
+#: src/ui/collection.rs:1750 src/ui/sticky.rs:574 src/ui/uploads.rs:817
 msgid "Add"
 msgstr "追加"
 
-#: src/ui/collection.rs:1309 src/ui/sticky.rs:521 src/ui/uploads.rs:249
-#: src/ui/uploads.rs:1320
+#: src/ui/collection.rs:1777 src/ui/sticky.rs:537 src/ui/uploads.rs:252
+#: src/ui/uploads.rs:1394
 msgid "Public"
 msgstr "公開"
 
-#: src/ui/collection.rs:1311 src/ui/sticky.rs:523
+#: src/ui/collection.rs:1779 src/ui/sticky.rs:539
 msgid "Private"
 msgstr "非公開"
 
-#: src/ui/collection.rs:1447
-msgid "Refreshing…"
-msgstr "更新中…"
-
-#: src/ui/collection.rs:1449
-msgid "Refresh"
-msgstr "更新"
-
-#: src/ui/collection.rs:1501
-msgid "Downloading"
-msgstr "ダウンロード中"
-
-#: src/ui/collection.rs:1503 src/ui/collection.rs:1529 src/ui/menus.rs:771
-#: src/ui/menus.rs:1295 src/ui/menus.rs:1453
-msgid "Download"
-msgstr "ダウンロード"
-
-#: src/ui/collection.rs:1527 src/ui/menus.rs:767 src/ui/menus.rs:1292
-#: src/ui/menus.rs:1450
+#: src/ui/collection.rs:1925 src/ui/collection.rs:1940
+#: src/ui/collection.rs:2081 src/ui/menus.rs:820 src/ui/menus.rs:1481
+#: src/ui/menus.rs:1640
 msgid "Remove download"
 msgstr "ダウンロードを削除"
 
-#: src/ui/collection.rs:2558
+#: src/ui/collection.rs:1950 src/ui/menus.rs:479 src/ui/uploads.rs:437
+msgid "Copy link"
+msgstr "リンクをコピー"
+
+#: src/ui/collection.rs:1979
+msgid "Refreshing…"
+msgstr "更新中…"
+
+#: src/ui/collection.rs:1981
+msgid "Refresh"
+msgstr "更新"
+
+#: src/ui/collection.rs:2033
+msgid "Downloading"
+msgstr "ダウンロード中"
+
+#: src/ui/collection.rs:2035 src/ui/collection.rs:2083 src/ui/menus.rs:824
+#: src/ui/menus.rs:1484 src/ui/menus.rs:1643
+msgid "Download"
+msgstr "ダウンロード"
+
+#: src/ui/collection.rs:3488
 #, rust-format
 msgid "Volume {number}"
 msgstr "ディスク {number}"
 
-#: src/ui/collection.rs:2816 src/ui/collection.rs:2845
+#: src/ui/collection.rs:3830 src/ui/collection.rs:3859
 msgid "Unavailable"
 msgstr "利用不可"
 
-#: src/ui/collection.rs:2822
+#: src/ui/collection.rs:3836
 msgid "You're offline. Reconnect to load more tracks."
 msgstr "オフラインです。さらに曲を読み込むには再接続してください。"
 
-#: src/ui/collection.rs:3022
+#: src/ui/collection.rs:4073
 msgid "Nothing here yet"
 msgstr "まだ何もありません"
 
-#: src/ui/collection.rs:3023
+#: src/ui/collection.rs:4074
 msgid "Added tracks appear here."
 msgstr "追加した曲がここに表示されます。"
 
-#: src/ui/collection.rs:3462 src/ui/home.rs:1039
+#: src/ui/collection.rs:4092
+msgid "No matching tracks"
+msgstr ""
+
+#: src/ui/collection.rs:4093
+msgid "Try a different filter."
+msgstr ""
+
+#: src/ui/collection.rs:4556 src/ui/home.rs:1462
 msgid "Your top tracks"
 msgstr "あなたのトップソング"
 
-#: src/ui/collection.rs:3471
+#: src/ui/collection.rs:4565
 msgid "Your most-played tracks from the last four weeks."
 msgstr "過去4週間でよく再生した曲です。"
 
-#: src/ui/collection.rs:4001
+#: src/ui/collection.rs:4750 src/ui/collection.rs:5188
 msgid "Collaborative Playlist"
 msgstr "コラボプレイリスト"
 
-#: src/ui/collection.rs:4003
+#: src/ui/collection.rs:4752 src/ui/collection.rs:5190
 msgid "Public Playlist"
 msgstr "公開プレイリスト"
 
-#: src/ui/collection.rs:4386
+#: src/ui/collection.rs:5650
 msgid "No downloads yet"
 msgstr "ダウンロードはまだありません"
 
-#: src/ui/collection.rs:4389
+#: src/ui/collection.rs:5653
 msgid ""
 "Turn on Download on an album, playlist or mix to play it without a "
 "connection."
@@ -2223,95 +2389,107 @@ msgstr ""
 "できます。"
 
 #. Translators: {count} is the number of people who saved a playlist.
-#: src/ui/collection.rs:4470
+#: src/ui/collection.rs:5734
 #, rust-format
 msgid "{count} save"
 msgid_plural "{count} saves"
 msgstr[0] "保存{count}件"
 
 #. Translators: {name} is the name of someone who added songs to the playlist.
-#: src/ui/collection.rs:4570
+#: src/ui/collection.rs:5834
 #, rust-format
 msgid "with {name}"
 msgstr "{name}と共同"
 
 #. Translators: {first} and {second} are names of people who added songs.
-#: src/ui/collection.rs:4574
+#: src/ui/collection.rs:5838
 #, rust-format
 msgid "with {first} and {second}"
 msgstr "{first}、{second}と共同"
 
 #. Translators: {count} is how many other people added songs to the playlist.
-#: src/ui/collection.rs:4581
+#: src/ui/collection.rs:5845
 #, rust-format
 msgid "and {count} other"
 msgid_plural "and {count} others"
 msgstr[0] "ほか{count}人"
 
-#: src/ui/dialogs.rs:138 src/ui/menus.rs:1689
+#: src/ui/dialogs.rs:303 src/ui/menus.rs:1885
 msgid "Delete playlist"
 msgstr "プレイリストを削除"
 
-#: src/ui/dialogs.rs:148
+#: src/ui/dialogs.rs:313
 msgid ""
 "Are you sure you want to delete this playlist? This action can't be undone."
 msgstr "このプレイリストを削除してもよろしいですか？この操作は取り消せません。"
 
 #. Translators: {name} is a playlist name.
-#: src/ui/dialogs.rs:153
+#: src/ui/dialogs.rs:318
 #, rust-format
 msgid "“{name}” will no longer appear in My Collection."
 msgstr "「{name}」はマイコレクションに表示されなくなります。"
 
-#: src/ui/dialogs.rs:169 src/ui/equalizer.rs:706 src/ui/uploads.rs:1651
-#: src/ui/uploads.rs:1859
+#: src/ui/dialogs.rs:334 src/ui/equalizer.rs:706 src/ui/uploads.rs:1804
+#: src/ui/uploads.rs:2121
 msgid "Delete"
 msgstr "削除"
 
-#: src/ui/dialogs.rs:176 src/ui/dialogs.rs:236 src/ui/dialogs.rs:262
-#: src/ui/login.rs:98 src/ui/login.rs:129 src/ui/uploads.rs:1700
-#: src/ui/uploads.rs:1861
+#: src/ui/dialogs.rs:342 src/ui/dialogs.rs:374 src/ui/dialogs.rs:438
+#: src/ui/dialogs.rs:464 src/ui/login.rs:98 src/ui/login.rs:129
+#: src/ui/uploads.rs:1908 src/ui/uploads.rs:1958 src/ui/uploads.rs:2123
 msgid "Cancel"
 msgstr "キャンセル"
 
-#: src/ui/dialogs.rs:193
+#: src/ui/dialogs.rs:352
+msgid "Log out?"
+msgstr ""
+
+#: src/ui/dialogs.rs:357
+msgid "Are you sure you want to log out of your TIDAL account?"
+msgstr ""
+
+#: src/ui/dialogs.rs:370 src/ui/topbar.rs:974
+msgid "Log out"
+msgstr "ログアウト"
+
+#: src/ui/dialogs.rs:395
 msgid "Tracks already in this playlist"
 msgstr "このプレイリストにすでにある曲"
 
-#: src/ui/dialogs.rs:195 src/ui/dialogs.rs:254
+#: src/ui/dialogs.rs:397 src/ui/dialogs.rs:456
 msgid "Track already in this playlist"
 msgstr "この曲はすでにプレイリストにあります"
 
-#: src/ui/dialogs.rs:220 src/ui/dialogs.rs:263
+#: src/ui/dialogs.rs:422 src/ui/dialogs.rs:465
 msgid "Add anyway"
 msgstr "追加する"
 
-#: src/ui/dialogs.rs:294 src/ui/uploads.rs:1649
+#: src/ui/dialogs.rs:497 src/ui/uploads.rs:1802
 msgid "Done"
 msgstr "完了"
 
-#: src/ui/dialogs.rs:701
+#: src/ui/dialogs.rs:1090
 #, rust-format
 msgid "This track is already in “{playlist}”. Add it again?"
 msgstr "この曲はすでに「{playlist}」にあります。もう一度追加しますか？"
 
-#: src/ui/dialogs.rs:708
+#: src/ui/dialogs.rs:1097
 #, rust-format
 msgid "This track is already in “{playlist}”. Add them anyway?"
 msgstr "この曲はすでに「{playlist}」にあります。それでも追加しますか？"
 
 #. Translators: {name} is a song name and {playlist} a playlist name.
-#: src/ui/dialogs.rs:713
+#: src/ui/dialogs.rs:1102
 #, rust-format
 msgid "“{name}” is already in “{playlist}”. Add it again?"
 msgstr "「{name}」はすでに「{playlist}」にあります。もう一度追加しますか？"
 
-#: src/ui/dialogs.rs:721
+#: src/ui/dialogs.rs:1110
 #, rust-format
 msgid "“{name}” is already in “{playlist}”. Add them anyway?"
 msgstr "「{name}」はすでに「{playlist}」にあります。それでも追加しますか？"
 
-#: src/ui/dialogs.rs:730
+#: src/ui/dialogs.rs:1119
 #, rust-format
 msgid "“{first}” and “{second}” are already in “{playlist}”. Add them anyway?"
 msgstr ""
@@ -2319,7 +2497,7 @@ msgstr ""
 "か？"
 
 #. Translators: {first} and {second} are song names, {count} is how many more songs are already in the playlist, and {playlist} is a playlist name.
-#: src/ui/dialogs.rs:739
+#: src/ui/dialogs.rs:1128
 #, rust-format
 msgid ""
 "“{first}”, “{second}”, and {count} more are already in “{playlist}”. Add "
@@ -2331,270 +2509,312 @@ msgstr[0] ""
 "「{first}」、「{second}」、ほか{count}曲はすでに「{playlist}」にあります。そ"
 "れでも追加しますか？"
 
-#: src/ui/dialogs.rs:781 src/ui/dialogs.rs:884 src/ui/menus.rs:467
+#: src/ui/dialogs.rs:1170 src/ui/dialogs.rs:1273 src/ui/menus.rs:489
 msgid "Copy embed code"
 msgstr "埋め込みコードをコピー"
 
-#: src/ui/dialogs.rs:895
+#: src/ui/dialogs.rs:1284
 msgid "By using TIDAL Embeds, you accept the"
 msgstr "TIDAL Embeds を使用すると、次に同意したものとみなされます:"
 
-#: src/ui/dialogs.rs:901
+#: src/ui/dialogs.rs:1290
 msgid "TIDAL Developer Terms of Service."
 msgstr "TIDAL 開発者利用規約"
 
-#: src/ui/dialogs.rs:1157 src/ui/dialogs.rs:1195
+#: src/ui/dialogs.rs:1548 src/ui/dialogs.rs:1586
 msgid "Make it public"
 msgstr "公開にする"
 
-#: src/ui/dialogs.rs:1171
+#: src/ui/dialogs.rs:1562
 msgid "Your playlist will be visible on your Profile and accessible by anyone."
 msgstr ""
 "プレイリストはプロフィールに表示され、誰でもアクセスできるようになります。"
 
-#: src/ui/dialogs.rs:1242 src/ui/dialogs.rs:1560 src/ui/uploads.rs:1231
-#: src/ui/uploads.rs:1800
+#: src/ui/dialogs.rs:1633 src/ui/dialogs.rs:1951 src/ui/uploads.rs:1305
+#: src/ui/uploads.rs:2060
 msgid "Title"
 msgstr "タイトル"
 
-#: src/ui/dialogs.rs:1268
+#: src/ui/dialogs.rs:1659
 msgid "Write a description"
 msgstr "説明を入力"
 
-#: src/ui/dialogs.rs:1282
+#: src/ui/dialogs.rs:1673
 #, rust-format
 msgid "{count}/500 characters"
 msgstr "{count}/500文字"
 
-#: src/ui/dialogs.rs:1304 src/ui/menus.rs:1669
+#: src/ui/dialogs.rs:1695 src/ui/menus.rs:1865
 msgid "Collaborators"
 msgstr "コラボレーター"
 
-#: src/ui/dialogs.rs:1340 src/ui/dialogs.rs:1353
+#: src/ui/dialogs.rs:1731 src/ui/dialogs.rs:1744
 msgid "Copy invitation link"
 msgstr "招待リンクをコピー"
 
-#: src/ui/dialogs.rs:1347
+#: src/ui/dialogs.rs:1738
 msgid "Invite others by sharing the link"
 msgstr "リンクを共有して他のユーザーを招待"
 
-#: src/ui/dialogs.rs:1462
+#: src/ui/dialogs.rs:1853
 msgid "Create playlist"
 msgstr "プレイリストを作成"
 
-#: src/ui/dialogs.rs:1471
+#: src/ui/dialogs.rs:1862
 msgid "Playlist cover"
 msgstr "プレイリストのカバー"
 
 #. Translators: {count} is the number of songs.
-#: src/ui/dialogs.rs:1486
+#: src/ui/dialogs.rs:1877
 #, rust-format
 msgid "{count} track will be added."
 msgid_plural "{count} tracks will be added."
 msgstr[0] "{count}曲が追加されます。"
 
-#: src/ui/dialogs.rs:1508 src/ui/dialogs.rs:1573 src/ui/dialogs.rs:1671
-#: src/ui/equalizer.rs:675 src/ui/uploads.rs:1698
-msgid "Save"
-msgstr "保存"
-
-#: src/ui/dialogs.rs:1544
+#: src/ui/dialogs.rs:1935
 msgid "Rename folder"
 msgstr "フォルダの名前を変更"
 
-#: src/ui/dialogs.rs:1546
+#: src/ui/dialogs.rs:1937
 msgid "New folder"
 msgstr "新しいフォルダ"
 
-#: src/ui/dialogs.rs:1562
+#: src/ui/dialogs.rs:1953
 msgid "Give your new folder a name"
 msgstr "新しいフォルダの名前を入力"
 
-#: src/ui/dialogs.rs:1626 src/ui/menus.rs:1653
+#: src/ui/dialogs.rs:2017 src/ui/menus.rs:1849
 msgid "Edit playlist"
 msgstr "プレイリストを編集"
 
-#: src/ui/dialogs.rs:1635
+#: src/ui/dialogs.rs:2026
 msgid "Selected playlist cover"
 msgstr "選択したプレイリストのカバー"
 
-#: src/ui/dialogs.rs:1638
+#: src/ui/dialogs.rs:2029
 msgid "Current playlist cover"
 msgstr "現在のプレイリストのカバー"
 
-#: src/ui/home.rs:194
+#: src/ui/dialogs.rs:2312 src/ui/dialogs.rs:2364 src/ui/now_playing.rs:1052
+#: src/ui/now_playing.rs:1066
+msgid "No credits for this track."
+msgstr "この曲のクレジットはありません。"
+
+#: src/ui/dialogs.rs:2356 src/ui/now_playing.rs:1031
+#: src/ui/now_playing_video.rs:427
+msgid "Released"
+msgstr "リリース"
+
+#: src/ui/dialogs.rs:2359 src/ui/now_playing.rs:1034
+msgid "Label"
+msgstr "レーベル"
+
+#: src/ui/home.rs:214
 msgid "Created by me"
 msgstr "自分で作成"
 
-#: src/ui/home.rs:199
+#: src/ui/home.rs:219
 #, rust-format
 msgid "Created by {owner}"
 msgstr "作成者：{owner}"
 
-#: src/ui/home.rs:501 src/ui/home_feeds.rs:54
+#: src/ui/home.rs:581 src/ui/home_feeds.rs:55
 msgid "For you"
 msgstr "あなたへ"
 
-#: src/ui/home.rs:853 src/ui/home.rs:863 src/ui/home.rs:878
+#: src/ui/home.rs:1276 src/ui/home.rs:1286 src/ui/home.rs:1301
 msgid "Your top artists"
 msgstr "あなたのトップアーティスト"
 
-#: src/ui/home.rs:1040
+#: src/ui/home.rs:1463
 msgid "Show more top tracks"
 msgstr "トップソングをもっと見る"
 
-#: src/ui/home.rs:1054
+#: src/ui/home.rs:1477
 msgid "Recommended for you"
 msgstr "おすすめ"
 
-#: src/ui/keys.rs:176
+#: src/ui/keys.rs:230
 msgctxt "key"
 msgid "Space"
 msgstr "スペース"
 
-#: src/ui/keys.rs:177
+#: src/ui/keys.rs:231
 msgid "Play or pause"
 msgstr "再生／一時停止"
 
-#: src/ui/keys.rs:181
+#: src/ui/keys.rs:235
 msgid "Previous or next"
 msgstr "前へ／次へ"
 
-#: src/ui/keys.rs:185
+#: src/ui/keys.rs:239
 msgid "Seek 10 seconds"
 msgstr "10秒シーク"
 
-#: src/ui/keys.rs:189
+#: src/ui/keys.rs:243
 msgid "Volume up or down"
 msgstr "音量を上げる／下げる"
 
-#: src/ui/keys.rs:191
+#: src/ui/keys.rs:245
 msgid "Mute or unmute"
 msgstr "ミュート／ミュート解除"
 
-#: src/ui/keys.rs:194
+#: src/ui/keys.rs:248
 msgid "Add or remove the playing track from My Collection"
 msgstr "再生中のトラックをマイコレクションに追加または削除"
 
-#: src/ui/keys.rs:196
+#: src/ui/keys.rs:252
 msgid "Toggle shuffle"
 msgstr "シャッフルの切り替え"
 
-#: src/ui/keys.rs:197
+#: src/ui/keys.rs:254
 msgid "Cycle repeat"
 msgstr "リピートの切り替え"
 
-#: src/ui/keys.rs:198
+#: src/ui/keys.rs:255
 msgid "Show the queue"
 msgstr "再生待ちリストを表示"
 
-#: src/ui/keys.rs:199
+#: src/ui/keys.rs:256
 msgid "Show the lyrics"
 msgstr "歌詞を表示"
 
-#: src/ui/keys.rs:200
+#: src/ui/keys.rs:257
 msgid "Lyrics: leave full screen"
 msgstr "歌詞：全画面表示を終了"
 
-#: src/ui/keys.rs:203
+#: src/ui/keys.rs:260
 msgid "Track list: extend or shrink the selection"
 msgstr "曲一覧：選択範囲を広げる／狭める"
 
-#: src/ui/keys.rs:205
+#: src/ui/keys.rs:262
 msgid "Remove from this playlist"
 msgstr "このプレイリストから削除"
 
-#: src/ui/keys.rs:208
+#: src/ui/keys.rs:265
 msgid "Track list: select all"
 msgstr "曲リスト：すべて選択"
 
-#: src/ui/keys.rs:212
+#: src/ui/keys.rs:269
 msgid "Track list: copy the selected tracks' links"
 msgstr "曲リスト：選択した曲のリンクをコピー"
 
-#: src/ui/keys.rs:216
+#: src/ui/keys.rs:273
 msgid "Playlist: cut the selected tracks"
 msgstr "プレイリスト：選択した曲を切り取る"
 
-#: src/ui/keys.rs:220
+#: src/ui/keys.rs:277
 msgid "Playlist: add the pasted track links"
 msgstr "プレイリスト：貼り付けた曲のリンクを追加"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:225
+#: src/ui/keys.rs:282
 msgid "Cmd+F  or  /"
 msgstr "Cmd+F  または  /"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:228
+#: src/ui/keys.rs:285
 msgid "Ctrl+F  or  /"
 msgstr "Ctrl+F  または  /"
 
-#: src/ui/keys.rs:234
+#: src/ui/keys.rs:291
 msgid "Show or hide the sidebar"
 msgstr "サイドバーの表示／非表示"
 
-#: src/ui/keys.rs:236
+#: src/ui/keys.rs:293
 msgid "Back or forward"
 msgstr "戻る／進む"
 
-#: src/ui/keys.rs:247
+#: src/ui/keys.rs:296
+msgid "Previous or next page"
+msgstr ""
+
+#: src/ui/keys.rs:308
 msgid "Go to the playing artist"
 msgstr "再生中のアーティストへ移動"
 
-#: src/ui/keys.rs:251
+#: src/ui/keys.rs:312
 msgid "Go to the playing album"
 msgstr "再生中のアルバムへ移動"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:260
+#: src/ui/keys.rs:321
 msgid "Cmd+/ or ?"
 msgstr "Cmd+/ または ?"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:263
+#: src/ui/keys.rs:324
 msgid "Ctrl+/ or ?"
 msgstr "Ctrl+/ または ?"
 
-#: src/ui/keys.rs:269
+#: src/ui/keys.rs:334
 msgid "Close the window"
 msgstr "ウインドウを閉じる"
 
-#: src/ui/keys.rs:271 src/ui/titlebar.rs:161
-msgid "Quit"
-msgstr "終了"
+#: src/ui/keys.rs:340 src/ui/now_playing.rs:637 src/ui/now_playing_video.rs:184
+#: src/ui/titlebar.rs:256
+msgid "Full screen"
+msgstr "全画面"
 
-#: src/ui/library.rs:31
+#: src/ui/library.rs:44
 msgid "No saved albums"
 msgstr "保存したアルバムはありません"
 
-#: src/ui/library.rs:32
+#: src/ui/library.rs:45
 msgid "Saved albums appear here."
 msgstr "保存したアルバムがここに表示されます。"
 
-#: src/ui/library.rs:33
+#: src/ui/library.rs:46
 msgid "Filter albums"
 msgstr "アルバムを絞り込む"
 
-#: src/ui/library.rs:37
+#: src/ui/library.rs:50
 msgid "No followed artists"
 msgstr "フォローしているアーティストはいません"
 
-#: src/ui/library.rs:38
+#: src/ui/library.rs:51
 msgid "Followed artists appear here."
 msgstr "フォローしたアーティストがここに表示されます。"
 
-#: src/ui/library.rs:39
+#: src/ui/library.rs:52
 msgid "Filter profiles"
 msgstr "プロフィールを絞り込む"
 
-#: src/ui/library.rs:49
+#: src/ui/library.rs:62
 msgid "No mixes yet"
 msgstr "ミックスはまだありません"
 
-#: src/ui/library.rs:52
+#: src/ui/library.rs:65
 msgid "Mixes and radios you add to your collection appear here."
 msgstr "コレクションに追加したミックスとラジオはここに表示されます。"
+
+#: src/ui/library.rs:165
+msgid "No matching albums"
+msgstr ""
+
+#: src/ui/library.rs:233
+msgid "No matching profiles"
+msgstr ""
+
+#: src/ui/library.rs:774
+msgid "Open folder"
+msgstr ""
+
+#: src/ui/library.rs:824
+msgid "Folder not found"
+msgstr ""
+
+#: src/ui/library.rs:825
+msgid "This folder may have been deleted."
+msgstr ""
+
+#: src/ui/library.rs:903
+msgid "No playlists in this folder"
+msgstr ""
+
+#: src/ui/library.rs:906
+msgid "Drag a playlist onto this folder or choose Move to folder."
+msgstr ""
 
 #: src/ui/login.rs:80
 msgid "Waiting for you to approve in your browser"
@@ -2608,7 +2828,7 @@ msgstr "開きませんか？ログインページをもう一度開く"
 msgid "Paste the address from your browser"
 msgstr "ブラウザーのアドレスを貼り付けてください"
 
-#: src/ui/login.rs:123
+#: src/ui/login.rs:123 src/ui/uploads.rs:1901
 msgid "Continue"
 msgstr "続ける"
 
@@ -2632,257 +2852,298 @@ msgstr "Max（ハイレゾ）でログイン"
 msgid "Proxy Settings"
 msgstr "プロキシ設定"
 
-#: src/ui/mod.rs:1306
+#: src/ui/mod.rs:1403
 msgid "Minimize"
 msgstr "最小化"
 
-#: src/ui/mod.rs:1313
+#: src/ui/mod.rs:1410
 msgid "Restore"
 msgstr "元に戻す"
 
-#: src/ui/mod.rs:1315
+#: src/ui/mod.rs:1412
 msgid "Maximize"
 msgstr "最大化"
 
-#: src/ui/radio.rs:346
+#: src/ui/radio.rs:387
 msgid "Based on this playlist"
 msgstr "このプレイリストをもとに作成"
 
-#: src/ui/radio.rs:347
+#: src/ui/radio.rs:388
 msgid "Based on this album"
 msgstr "このアルバムをもとに作成"
 
-#: src/ui/radio.rs:348
+#: src/ui/radio.rs:389
 msgid "Based on this artist"
 msgstr "このアーティストをもとに作成"
 
-#: src/ui/radio.rs:349
+#: src/ui/radio.rs:390
 msgid "Based on this track"
 msgstr "この曲をもとに作成"
 
 #. Translators: {first} is an artist name.
-#: src/ui/radio.rs:367
+#: src/ui/radio.rs:408
 #, rust-format
 msgid "With {first}"
 msgstr "{first}の曲を収録"
 
 #. Translators: {first} and {second} are artist names.
-#: src/ui/radio.rs:370
+#: src/ui/radio.rs:411
 #, rust-format
 msgid "With {first} and {second}"
 msgstr "{first}、{second}の曲を収録"
 
 #. Translators: {first}, {second} and {third} are artist names.
-#: src/ui/radio.rs:376
+#: src/ui/radio.rs:417
 #, rust-format
 msgid "With {first}, {second} and {third}"
 msgstr "{first}、{second}、{third}の曲を収録"
 
 #. Translators: {first}, {second} and {third} are artist names; more follow.
-#: src/ui/radio.rs:383
+#: src/ui/radio.rs:424
 #, rust-format
 msgid "With {first}, {second}, {third} and more"
 msgstr "{first}、{second}、{third}などの曲を収録"
 
-#: src/ui/search.rs:77 src/ui/search.rs:404
+#: src/ui/search.rs:84 src/ui/search.rs:547
 msgid "Search needs a connection. Turn off offline mode to search TIDAL."
 msgstr ""
 "検索には接続が必要です。TIDAL を検索するにはオフラインモードをオフにしてくだ"
 "さい。"
 
 #. Translators: {query} is the text the user searched for.
-#: src/ui/search.rs:121
+#: src/ui/search.rs:128
 #, rust-format
 msgid "No results for “{query}”"
 msgstr "「{query}」の検索結果はありません"
 
-#: src/ui/search.rs:123
+#: src/ui/search.rs:130
 msgid "Check the spelling, or try fewer words."
 msgstr "スペルを確認するか、語句を減らしてください。"
 
-#: src/ui/search.rs:253
+#: src/ui/search.rs:283
+msgid "No tracks found"
+msgstr ""
+
+#: src/ui/search.rs:284
+msgid "No uploads found"
+msgstr ""
+
+#: src/ui/search.rs:285
+msgid "No artists found"
+msgstr ""
+
+#: src/ui/search.rs:286
+msgid "No albums found"
+msgstr ""
+
+#: src/ui/search.rs:287
+msgid "No playlists found"
+msgstr ""
+
+#: src/ui/search.rs:288
+msgid "No videos found"
+msgstr ""
+
+#: src/ui/search.rs:289
+msgid "No results found"
+msgstr ""
+
+#: src/ui/search.rs:291
+#, rust-format
+msgid "No matching results for “{query}”."
+msgstr ""
+
+#: src/ui/search.rs:386
 #, rust-format
 msgid "Did you mean {query}?"
 msgstr "もしかして: {query}"
 
-#: src/ui/search.rs:345
+#: src/ui/search.rs:478
 msgid "Go to genre"
 msgstr "ジャンルへ"
 
-#: src/ui/search.rs:409
+#: src/ui/search.rs:552
 msgid "Connect to the internet to search tracks, artists, and playlists."
 msgstr ""
 "曲、アーティスト、プレイリストを検索するにはインターネットに接続してくださ"
 "い。"
 
-#: src/ui/search.rs:420
+#: src/ui/search.rs:563
 msgid "Search TIDAL"
 msgstr "TIDAL を検索"
 
-#: src/ui/search.rs:421
+#: src/ui/search.rs:564
 msgid "Find tracks, artists, albums, and playlists."
 msgstr "トラック、アーティスト、アルバム、プレイリストを検索。"
 
-#: src/ui/search.rs:503 src/ui/search.rs:1577 src/ui/search.rs:1781
+#: src/ui/search.rs:670 src/ui/search.rs:1992 src/ui/search.rs:2332
 msgid "Track"
 msgstr "トラック"
 
-#: src/ui/search.rs:505 src/ui/search.rs:1578 src/ui/search.rs:1801
+#: src/ui/search.rs:672 src/ui/search.rs:1993 src/ui/search.rs:2352
 msgid "Video"
 msgstr "ビデオ"
 
-#: src/ui/search.rs:1150
+#: src/ui/search.rs:1512
 #, rust-format
 msgid "By {owner}"
 msgstr "作成者：{owner}"
 
-#: src/ui/search.rs:1531
+#: src/ui/search.rs:1945
 msgid "Recent Searches"
 msgstr "最近の検索"
 
-#: src/ui/topbar.rs:317
+#: src/ui/search.rs:1954
+msgid "Clear recent searches"
+msgstr ""
+
+#: src/ui/search.rs:2071
+msgid "Remove from recent searches"
+msgstr ""
+
+#: src/ui/search.rs:2175
+msgid "View all results"
+msgstr ""
+
+#: src/ui/topbar.rs:323
 msgid "Back"
 msgstr "戻る"
 
-#: src/ui/topbar.rs:318
+#: src/ui/topbar.rs:324
 msgid "Forward"
 msgstr "進む"
 
-#: src/ui/topbar.rs:347
+#: src/ui/topbar.rs:353
 msgid "Update ready"
 msgstr "アップデートの準備完了"
 
-#: src/ui/topbar.rs:349 src/ui/update.rs:113
+#: src/ui/topbar.rs:355 src/ui/update.rs:115
 msgid "Downloading update…"
 msgstr "アップデートをダウンロード中…"
 
 #. Translators: {version} is a version number such as 1.2.0.
-#: src/ui/topbar.rs:353
+#: src/ui/topbar.rs:359
 #, rust-format
 msgid "Update to {version}"
 msgstr "{version}にアップデート"
 
-#: src/ui/topbar.rs:525
+#: src/ui/topbar.rs:541
 msgid "Offline mode is on. Turn it off in Settings or with Go online."
 msgstr ""
 "オフラインモードがオンです。設定または「オンラインにする」からオフにできま"
 "す。"
 
-#: src/ui/topbar.rs:530
+#: src/ui/topbar.rs:546
 msgid ""
 "Tidalfast is offline. Reconnecting automatically when connection returns."
 msgstr "Tidalfastはオフラインです。接続が回復すると自動的に再接続します。"
 
-#: src/ui/topbar.rs:539
+#: src/ui/topbar.rs:555
 msgid "Updating My Collection…"
 msgstr "マイコレクションを更新中…"
 
-#: src/ui/topbar.rs:540
+#: src/ui/topbar.rs:556
 msgid "Checking for updates…"
 msgstr "アップデートを確認しています…"
 
-#: src/ui/topbar.rs:541
+#: src/ui/topbar.rs:557
 msgid "Waiting for TIDAL…"
 msgstr "TIDAL を待っています…"
 
 #. Translators: {version} is a version number such as 1.2.0.
-#: src/ui/topbar.rs:558
+#: src/ui/topbar.rs:574
 #, rust-format
 msgid "Version {version} is available."
 msgstr "バージョン{version}が利用可能です。"
 
-#: src/ui/topbar.rs:889
+#: src/ui/topbar.rs:932
 msgid "Profile"
 msgstr "プロフィール"
 
-#: src/ui/topbar.rs:894 src/ui/profile.rs:120 src/ui/activity.rs:545
+#: src/ui/topbar.rs:937 src/ui/profile.rs:159 src/ui/activity.rs:545
 msgid "My Activity"
 msgstr "マイアクティビティ"
 
-#: src/ui/topbar.rs:901
+#: src/ui/topbar.rs:944
 msgid "Manage subscription"
 msgstr "サブスクリプションを管理"
 
-#: src/ui/topbar.rs:907 src/ui/titlebar.rs:187
+#: src/ui/topbar.rs:950 src/ui/titlebar.rs:270
 msgid "Help"
 msgstr "ヘルプ"
 
-#: src/ui/topbar.rs:915
+#: src/ui/topbar.rs:958
 msgid "Get Support"
 msgstr "サポートを受ける"
 
-#: src/ui/topbar.rs:917
+#: src/ui/topbar.rs:960
 msgid "Legal"
 msgstr "法的情報"
 
-#: src/ui/topbar.rs:918
+#: src/ui/topbar.rs:961
 msgid "Terms and Conditions"
 msgstr "利用規約"
 
-#: src/ui/topbar.rs:919
+#: src/ui/topbar.rs:962
 msgid "Privacy Notice"
 msgstr "プライバシー通知"
 
-#: src/ui/topbar.rs:923
+#: src/ui/topbar.rs:966
 msgid "Marketplace Terms and Conditions"
 msgstr "マーケットプレイス利用規約"
 
-#: src/ui/topbar.rs:931
-msgid "Log out"
-msgstr "ログアウト"
-
-#: src/ui/topbar.rs:946
+#: src/ui/topbar.rs:990
 msgid "Luna Settings"
 msgstr "Luna設定"
 
-#: src/ui/update.rs:53
+#: src/ui/update.rs:54
 msgid "Update Tidalfast"
 msgstr "Tidalfastをアップデート"
 
-#: src/ui/update.rs:104
+#: src/ui/update.rs:106
 msgid "Release notes"
 msgstr "リリースノート"
 
-#: src/ui/update.rs:111
+#: src/ui/update.rs:113
 msgid "Checking download…"
 msgstr "ダウンロードを確認中…"
 
 #. Translators: {received} and {total} are sizes in megabytes, such as 12.5.
-#: src/ui/update.rs:129
+#: src/ui/update.rs:131
 #, rust-format
 msgid "{received} of {total} MB"
 msgstr "{received} / {total} MB"
 
-#: src/ui/update.rs:145
+#: src/ui/update.rs:147
 msgid "Ready to install"
 msgstr "インストールの準備完了"
 
-#: src/ui/update.rs:154
+#: src/ui/update.rs:156
 msgid "Music playing on this computer will stop when Tidalfast restarts."
 msgstr ""
 "Tidalfastを再起動すると、このコンピューターで再生中の音楽は停止します。"
 
-#: src/ui/update.rs:162
+#: src/ui/update.rs:164
 msgid "Restart to update"
 msgstr "再起動してアップデート"
 
-#: src/ui/update.rs:169
+#: src/ui/update.rs:171
 msgid "Preparing to restart…"
 msgstr "再起動の準備中…"
 
-#: src/ui/update.rs:202
+#: src/ui/update.rs:204
 msgid "Download from GitHub"
 msgstr "GitHubからダウンロード"
 
-#: src/ui/update.rs:207
+#: src/ui/update.rs:209
 msgid "Retry download"
 msgstr "ダウンロードを再試行"
 
-#: src/ui/update.rs:209
+#: src/ui/update.rs:211
 msgid "Update now"
 msgstr "今すぐ更新"
 
-#: src/ui/update.rs:228
+#: src/ui/update.rs:230
 msgid "Later"
 msgstr "後で"
 
@@ -3063,25 +3324,33 @@ msgstr "{artists} のシングル"
 msgid "EP by {artists}"
 msgstr "{artists} のEP"
 
-#: src/ui/home_feeds.rs:52
+#: src/ui/home_feeds.rs:53
 msgid "Staff Picks"
 msgstr "スタッフのおすすめ"
 
-#: src/ui/profile.rs:69
+#: src/ui/profile.rs:76
 msgctxt "profile"
 msgid "Followers"
 msgstr "フォロワー"
 
-#: src/ui/profile.rs:73
+#: src/ui/profile.rs:80
 msgctxt "profile"
 msgid "Following"
 msgstr "フォロー中"
 
-#: src/ui/profile.rs:135
+#: src/ui/profile.rs:168
+msgid "Following"
+msgstr ""
+
+#: src/ui/profile.rs:170 src/ui/menus.rs:1898
+msgid "Follow"
+msgstr "フォロー"
+
+#: src/ui/profile.rs:191
 msgid "No public playlists yet."
 msgstr "公開プレイリストはまだありません。"
 
-#: src/ui/menus.rs:60 src/ui/activity.rs:1564
+#: src/ui/menus.rs:60 src/ui/activity.rs:1601
 msgctxt "menu head"
 msgid "Artist"
 msgstr "アーティスト"
@@ -3092,109 +3361,106 @@ msgid "{count} Item ({duration})"
 msgid_plural "{count} Items ({duration})"
 msgstr[0] "{count} 件 ({duration})"
 
-#: src/ui/menus.rs:315
+#: src/ui/menus.rs:337
 msgid "Share with anyone"
 msgstr "誰とでも共有"
 
-#: src/ui/menus.rs:328
+#: src/ui/menus.rs:350
 msgid "Music shared from TIDAL can be opened on other services"
 msgstr "TIDALから共有した音楽は他のサービスでも開けます"
 
-#: src/ui/menus.rs:410
+#: src/ui/menus.rs:432
 msgid "Invite as collaborator"
 msgstr "コラボレーターとして招待"
 
-#: src/ui/menus.rs:421
+#: src/ui/menus.rs:443
 msgid "Every invite link can be used once."
 msgstr "招待リンクは1回だけ使用できます。"
 
-#: src/ui/menus.rs:457 src/ui/uploads.rs:368
-msgid "Copy link"
-msgstr "リンクをコピー"
-
-#: src/ui/menus.rs:553
+#: src/ui/menus.rs:580
 msgid "Create new playlist"
 msgstr "新しいプレイリストを作成"
 
-#: src/ui/menus.rs:567
+#: src/ui/menus.rs:594
 msgid "Show all playlists"
 msgstr "すべてのプレイリストを表示"
 
-#: src/ui/menus.rs:604
+#: src/ui/menus.rs:631
 msgid "Move to folder"
 msgstr "フォルダに移動"
 
-#: src/ui/menus.rs:625
+#: src/ui/menus.rs:654
 msgid "Create folder"
 msgstr "フォルダを作成"
 
-#: src/ui/menus.rs:644
+#: src/ui/menus.rs:677
+msgid "Folders"
+msgstr ""
+
+#: src/ui/menus.rs:686
 msgid "Show all folders"
 msgstr "すべてのフォルダを表示"
 
-#: src/ui/menus.rs:682
+#: src/ui/menus.rs:735
 msgid "Go to artist"
 msgstr "アーティストへ移動"
 
-#: src/ui/menus.rs:750
+#: src/ui/menus.rs:803
 msgid "Remove from Save for Later"
 msgstr "「後で保存」から削除"
 
-#: src/ui/menus.rs:1131 src/ui/menus.rs:1257 src/ui/menus.rs:1574
-#: src/ui/videos.rs:398
+#: src/ui/menus.rs:1261 src/ui/menus.rs:1425 src/ui/menus.rs:1764
+#: src/ui/videos.rs:614
 msgid "Play next"
 msgstr "次に再生"
 
-#: src/ui/menus.rs:1138 src/ui/menus.rs:1587 src/ui/now_playing.rs:1136
-#: src/ui/now_playing_video.rs:323 src/ui/videos.rs:405
+#: src/ui/menus.rs:1268 src/ui/menus.rs:1431 src/ui/menus.rs:1777
+#: src/ui/menus.rs:1821 src/ui/menus.rs:1978 src/ui/now_playing.rs:1538
+#: src/ui/now_playing_video.rs:374 src/ui/videos.rs:621
 msgid "Add to queue"
 msgstr "再生待ちリストに追加"
 
-#: src/ui/menus.rs:1148
+#: src/ui/menus.rs:1278
 msgid "Remove from queue"
 msgstr "再生待ちリストから削除"
 
-#: src/ui/menus.rs:1169 src/ui/menus.rs:1268
+#: src/ui/menus.rs:1299 src/ui/menus.rs:1444
 msgid "Remove from playlist"
 msgstr "プレイリストから削除"
 
-#: src/ui/menus.rs:1183
+#: src/ui/menus.rs:1328
 msgid "Go to track radio"
 msgstr "トラックラジオへ移動"
 
-#: src/ui/menus.rs:1199
+#: src/ui/menus.rs:1345
 msgid "Go to album"
 msgstr "アルバムへ移動"
 
-#: src/ui/menus.rs:1670
+#: src/ui/menus.rs:1866
 msgid "NEW"
 msgstr "NEW"
 
-#: src/ui/menus.rs:1678
+#: src/ui/menus.rs:1874
 msgid "Make private"
 msgstr "非公開にする"
 
-#: src/ui/menus.rs:1680
+#: src/ui/menus.rs:1876
 msgid "Make public"
 msgstr "公開にする"
 
-#: src/ui/menus.rs:1702
-msgid "Follow"
-msgstr "フォロー"
-
-#: src/ui/menus.rs:1726
+#: src/ui/menus.rs:1922
 msgid "Bio"
 msgstr "バイオグラフィー"
 
-#: src/ui/menus.rs:1731
+#: src/ui/menus.rs:1927
 msgid "Go to artist radio"
 msgstr "アーティストのラジオへ移動"
 
-#: src/ui/menus.rs:1740 src/ui/blocked.rs:134
+#: src/ui/menus.rs:1936 src/ui/blocked.rs:134
 msgid "Unblock"
 msgstr "ブロックを解除"
 
-#: src/ui/menus.rs:1742
+#: src/ui/menus.rs:1938
 msgid "Block"
 msgstr "ブロック"
 
@@ -3258,72 +3524,72 @@ msgid "TIDAL asked downloads to slow down. They carry on shortly."
 msgstr ""
 "TIDALからダウンロードの速度を落とすよう求められました。まもなく再開します。"
 
-#: src/ui/downloads.rs:319 src/ui/downloads.rs:473
+#: src/ui/downloads.rs:319 src/ui/downloads.rs:487
 msgid "Cancel download"
 msgstr "ダウンロードをキャンセル"
 
-#: src/ui/downloads.rs:339
+#: src/ui/downloads.rs:346
 #, rust-format
 msgid "Downloading {done} of {total}"
 msgstr "{total}曲中{done}曲をダウンロード中"
 
-#: src/ui/downloads.rs:401
+#: src/ui/downloads.rs:408
 msgid "Waiting"
 msgstr "待機中"
 
-#: src/ui/downloads.rs:419
+#: src/ui/downloads.rs:426
 msgid "Paused"
 msgstr "一時停止中"
 
-#: src/ui/downloads.rs:424
+#: src/ui/downloads.rs:431
 msgid "Failed"
 msgstr "失敗"
 
-#: src/ui/downloads.rs:483
+#: src/ui/downloads.rs:497
 msgid "Resume download"
 msgstr "ダウンロードを再開"
 
-#: src/ui/downloads.rs:493
+#: src/ui/downloads.rs:507
 msgid "Pause download"
 msgstr "ダウンロードを一時停止"
 
-#: src/ui/downloads.rs:510
+#: src/ui/downloads.rs:524
 msgid "Mixes"
 msgstr "ミックス"
 
-#: src/ui/downloads.rs:511 src/ui/blocked.rs:82 src/ui/save_later.rs:23
+#: src/ui/downloads.rs:525 src/ui/blocked.rs:82 src/ui/save_later.rs:23
 msgid "Artists"
 msgstr "アーティスト"
 
-#: src/ui/downloads.rs:537 src/app/downloads.rs:811
+#: src/ui/downloads.rs:551 src/app/downloads.rs:818
 #, rust-format
 msgid "Songs not available: {count}"
 msgstr "利用できない曲: {count}"
 
-#: src/app/downloads.rs:201
+#: src/app/downloads.rs:204
 msgid "Download started"
 msgstr "ダウンロードを開始しました"
 
-#: src/app/downloads.rs:243
+#: src/app/downloads.rs:246
 msgid "The disk is full. Free up space, then resume the downloads."
 msgstr ""
 "ディスクがいっぱいです。空き容量を確保してからダウンロードを再開してくださ"
 "い。"
 
-#: src/app/downloads.rs:480
+#: src/app/downloads.rs:487
 msgid "Download removed"
 msgstr "ダウンロードを削除しました"
 
-#: src/app/downloads.rs:792
+#: src/app/downloads.rs:799
 msgid "A download failed"
 msgstr "ダウンロードに失敗しました"
 
-#: src/app/downloads.rs:872
+#: src/app/downloads.rs:879
 #, rust-format
 msgid "Couldn't download {name}"
 msgstr "{name} をダウンロードできませんでした"
 
-#: src/app/downloads.rs:925
+#: src/app/downloads.rs:933
 #, rust-format
 msgid ""
 "There isn't enough disk space for {name}. It needs about {needed}, and "
@@ -3344,15 +3610,19 @@ msgstr "ミュート"
 msgid "Volume (%)"
 msgstr "音量 (%)"
 
-#: src/ui/player_utility.rs:370 src/ui/player_utility.rs:433
-msgid "Sound output"
-msgstr "サウンド出力"
-
-#: src/ui/player_utility.rs:588 src/ui/player_utility.rs:593
+#: src/ui/player_utility.rs:394 src/ui/player_utility.rs:741
 msgid "Exclusive"
 msgstr "排他"
 
-#: src/ui/compact.rs:300
+#: src/ui/player_utility.rs:428 src/ui/player_utility.rs:529
+msgid "Sound output"
+msgstr "サウンド出力"
+
+#: src/ui/player_utility.rs:735
+msgid "(Unavailable)"
+msgstr ""
+
+#: src/ui/compact.rs:356
 msgid "Exit compact mode"
 msgstr "コンパクトモードを終了"
 
@@ -3663,84 +3933,88 @@ msgstr "すべて更新"
 msgid "Find some in the Plugin Store."
 msgstr "プラグインストアで探してみましょう。"
 
-#: src/luna/mod.rs:513
+#: src/luna/mod.rs:527
 msgid "Connects to the internet"
 msgstr "インターネットに接続します"
 
-#: src/luna/mod.rs:515
+#: src/luna/mod.rs:529
 msgid "Talks to other apps on this computer (Discord)"
 msgstr "このコンピューター上の他のアプリと通信します（Discord）"
 
-#: src/luna/mod.rs:519
+#: src/luna/mod.rs:533
 msgid "Runs a local server other apps on this computer can use"
 msgstr "このコンピューター上の他のアプリが使えるローカルサーバーを起動します"
 
-#: src/luna/mod.rs:521
+#: src/luna/mod.rs:535
 msgid "Stores files in its own data folder only"
 msgstr "専用のデータフォルダーにのみファイルを保存します"
 
-#: src/luna/mod.rs:523
+#: src/luna/mod.rs:537
 msgid "Runs background (native) code in the sandbox"
 msgstr "サンドボックス内でバックグラウンドの（ネイティブ）コードを実行します"
 
-#: src/luna/mod.rs:525
+#: src/luna/mod.rs:539
 msgid "Changes the app's look or adds controls"
 msgstr "アプリの外観を変更したり、コントロールを追加したりします"
 
-#: src/luna/mod.rs:527
+#: src/luna/mod.rs:541
 msgid "Runs programs on your computer (asks you first)"
 msgstr "コンピューター上でプログラムを実行します（事前に確認します）"
 
-#: src/luna/mod.rs:531
+#: src/luna/mod.rs:545
 msgid "Changes your TIDAL playlists and favourites itself (asks you first)"
 msgstr "TIDALのプレイリストやお気に入りを自分で変更します（事前に確認します）"
 
-#: src/luna/mod.rs:533
+#: src/luna/mod.rs:547
 msgid "Uses your TIDAL sign-in (asks you first)"
 msgstr "TIDALのログイン情報を使用します（事前に確認します）"
 
-#: src/luna/mod.rs:536
+#: src/luna/mod.rs:550
 msgid "Uses keyboard shortcuts across your whole computer (asks you first)"
 msgstr ""
 "コンピューター全体でキーボードショートカットを使用します（事前に確認します）"
 
-#: src/luna/mod.rs:540
+#: src/luna/mod.rs:554
 msgid "Talks to another program over its own pipe or socket (asks you first)"
 msgstr ""
 "独自のパイプまたはソケットで別のプログラムと通信します（事前に確認します）"
 
-#: src/luna/mod.rs:542
+#: src/luna/mod.rs:556
 msgid "Saves TIDAL songs as files (asks you first)"
 msgstr "TIDALの曲をファイルとして保存します（事前に確認します）"
 
-#: src/luna/mod.rs:545
+#: src/luna/mod.rs:559
 msgid "Switches the output to exclusive (bit-perfect) mode (asks you first)"
 msgstr ""
 "出力を排他（ビットパーフェクト）モードに切り替えます（事前に確認します）"
 
-#: src/luna/mod.rs:548
+#: src/luna/mod.rs:562
 msgid "Uses TIDAL's official API as you (asks you first)"
 msgstr "あなたとしてTIDALの公式APIを使用します（事前に確認します）"
 
-#: src/luna/mod.rs:585
+#: src/luna/mod.rs:566
+msgid "Plays local audio files through Tidalfast (asks you first)"
+msgstr ""
+
+#: src/luna/mod.rs:603
 msgid "Not supported"
 msgstr "非対応"
 
-#: src/luna/mod.rs:586
+#: src/luna/mod.rs:604
 msgid "Partly supported"
 msgstr "一部対応"
 
-#: src/luna/mod.rs:587
+#: src/luna/mod.rs:605
 msgid "Needs your permission"
 msgstr "許可が必要です"
 
-#: src/luna/mod.rs:611
+#: src/luna/mod.rs:629
 msgid ""
 "This build needs TIDAL's own Last.fm key, which Tidalfast does not have."
 msgstr ""
 "このビルドにはTIDAL独自のLast.fmキーが必要ですが、Tidalfastにはありません。"
 
-#: src/luna/mod.rs:615
+#: src/luna/mod.rs:633
 msgid ""
 "It saves TIDAL songs as files, which it does only after you allow it (this "
 "may break TIDAL's terms of use)."
@@ -3748,12 +4022,12 @@ msgstr ""
 "TIDALの曲をファイルとして保存しますが、許可した後にのみ行います（TIDALの利用"
 "規約に違反する可能性があります）。"
 
-#: src/luna/mod.rs:619
+#: src/luna/mod.rs:637
 msgid ""
 "It needs TIDAL's own remote control code, which Tidalfast does not have."
 msgstr "TIDAL独自のリモコン用コードが必要ですが、Tidalfastにはありません。"
 
-#: src/luna/mod.rs:623
+#: src/luna/mod.rs:641
 msgid ""
 "It works out its bars with ffmpeg in a separate Node process, which "
 "Tidalfast does not have."
@@ -3761,14 +4035,14 @@ msgstr ""
 "別のNodeプロセスでffmpegを使ってバーを計算しますが、Tidalfastにはそれがありま"
 "せん。"
 
-#: src/luna/mod.rs:627
+#: src/luna/mod.rs:645
 msgid ""
 "It sends your TIDAL sign-in to its author's server, which it does only after "
 "you allow it."
 msgstr ""
 "TIDALのログイン情報を作者のサーバーに送信しますが、許可した後にのみ行います。"
 
-#: src/luna/mod.rs:631
+#: src/luna/mod.rs:649
 msgid ""
 "It takes the media keys across the whole computer, which it does only after "
 "you allow it (Windows only)."
@@ -3776,7 +4050,7 @@ msgstr ""
 "コンピューター全体でメディアキーを使用しますが、許可した後にのみ行います"
 "（Windowsのみ）。"
 
-#: src/luna/mod.rs:635
+#: src/luna/mod.rs:653
 msgid ""
 "It plays through mpv, which needs your permission to start mpv, talk to it "
 "over its pipe and get TIDAL's audio."
@@ -3784,15 +4058,19 @@ msgstr ""
 "mpv経由で再生します。mpvの起動、パイプ経由の通信、TIDALの音声の取得には許可が"
 "必要です。"
 
-#: src/luna/mod.rs:639
+#: src/luna/mod.rs:657
 msgid ""
-"It marks playlists inside TIDAL's web \"add to playlist\" window, which "
-"Tidalfast does not have."
+"It uses TIDAL's official API and Home feeds to build its playlist, which it "
+"does only after you allow it."
 msgstr ""
-"TIDALのWebの「プレイリストに追加」ウィンドウ内でプレイリストに印を付けます"
-"が、Tidalfastにはそのウィンドウがありません。"
 
-#: src/luna/mod.rs:643
+#: src/luna/mod.rs:661
+msgid ""
+"It plays your local audio files through Tidalfast, which it does only after "
+"you allow it."
+msgstr ""
+
+#: src/luna/mod.rs:665
 msgid ""
 "It needs a native add-on that Tidalfast cannot load (Tidalfast has its own "
 "media controls)."
@@ -3800,7 +4078,7 @@ msgstr ""
 "Tidalfastが読み込めないネイティブのアドオンが必要です（Tidalfastには独自のメ"
 "ディアコントロールがあります）。"
 
-#: src/luna/mod.rs:647
+#: src/luna/mod.rs:669
 msgid ""
 "Last.fm scrobbling needs TIDAL's own Last.fm key, which Tidalfast does not "
 "have."
@@ -3808,7 +4086,7 @@ msgstr ""
 "Last.fmのスクロブルにはTIDAL独自のLast.fmキーが必要ですが、Tidalfastにはあり"
 "ません。"
 
-#: src/luna/mod.rs:651
+#: src/luna/mod.rs:673
 msgid ""
 "The Small depth model works, but the Base model (about 100 MB) is more than "
 "a plugin may download here."
@@ -3816,7 +4094,7 @@ msgstr ""
 "Smallの深度モデルは動作しますが、Baseモデル（約100 MB）はプラグインがここでダ"
 "ウンロードできるサイズを超えています。"
 
-#: src/app/plugins.rs:931
+#: src/app/plugins.rs:974
 #, rust-format
 msgid "{name} updated to {version}"
 msgstr "{name} を {version} に更新しました"
@@ -3913,7 +4191,7 @@ msgstr ""
 msgid "{artist} is currently your top streamed artist with {streams}."
 msgstr "今いちばん再生しているアーティストは{artist}（{streams}）です。"
 
-#: src/ui/activity.rs:156 src/ui/activity.rs:1120
+#: src/ui/activity.rs:156 src/ui/activity.rs:1146
 msgid "No streams counted yet this month."
 msgstr "今月の再生はまだ集計されていません。"
 
@@ -3923,11 +4201,11 @@ msgstr "今月の再生はまだ集計されていません。"
 msgid "{artist} was your top artist in {month} with {streams}."
 msgstr "{month}にいちばん再生したアーティストは{artist}（{streams}）でした。"
 
-#: src/ui/activity.rs:617 src/ui/activity.rs:1121
+#: src/ui/activity.rs:617 src/ui/activity.rs:1147
 msgid "Updated once a day"
 msgstr "1日1回更新"
 
-#: src/ui/activity.rs:693 src/ui/activity.rs:1020
+#: src/ui/activity.rs:693 src/ui/activity.rs:1046
 msgid "Your Top Artists"
 msgstr "あなたのトップアーティスト"
 
@@ -3977,167 +4255,163 @@ msgstr "今月の再生時間"
 msgid "Streams this month"
 msgstr "今月の再生回数"
 
-#: src/ui/activity.rs:1065
+#: src/ui/activity.rs:1091
 msgctxt "activity tab"
 msgid "This Month"
 msgstr "今月"
 
-#: src/ui/activity.rs:1143
+#: src/ui/activity.rs:1169
 msgid "We do our best to calculate your listening activity."
 msgstr "再生アクティビティはできる限り正確に集計しています。"
 
-#: src/ui/activity.rs:1159
+#: src/ui/activity.rs:1185
 msgid "Learn more"
 msgstr "詳細"
 
 #. Translators: Two artists' names, as in "Bonobo and Khruangbin".
-#: src/ui/activity.rs:1290
+#: src/ui/activity.rs:1324
 #, rust-format
 msgid "{first} and {second}"
 msgstr "{first}と{second}"
 
-#: src/ui/activity.rs:1397
+#: src/ui/activity.rs:1431
 msgid "Your most streamed artist"
 msgstr "いちばん再生したアーティスト"
 
-#: src/ui/now_playing.rs:199
+#: src/ui/now_playing.rs:284
 msgid "Similar tracks"
 msgstr "似ている曲"
 
-#: src/ui/now_playing.rs:452 src/ui/now_playing_video.rs:161
-msgid "Leave full screen (Esc)"
-msgstr "全画面表示を終了 (Esc)"
-
-#: src/ui/now_playing.rs:454 src/ui/now_playing_video.rs:163
-#: src/ui/titlebar.rs:175
-msgid "Full screen"
-msgstr "全画面"
-
-#: src/ui/now_playing.rs:750 src/ui/now_playing_video.rs:374
-msgid "Released"
-msgstr "リリース"
-
-#: src/ui/now_playing.rs:753
-msgid "Label"
-msgstr "レーベル"
-
-#: src/ui/now_playing.rs:758
-msgid "No credits for this track."
-msgstr "この曲のクレジットはありません。"
-
-#: src/ui/now_playing.rs:908
-msgid "Artist Radio"
-msgstr "アーティストラジオ"
-
-#: src/ui/now_playing.rs:920
-msgid "Track Radio"
-msgstr "トラックラジオ"
-
-#: src/ui/now_playing.rs:921
-msgid "Track radio"
-msgstr "トラックラジオ"
-
-#: src/ui/now_playing.rs:931
-msgid "Suggested tracks"
-msgstr "おすすめの曲"
-
-#: src/ui/now_playing_video.rs:176 src/ui/now_playing_video.rs:402
-msgid "Picture-in-picture"
-msgstr "ピクチャーインピクチャー"
-
-#: src/ui/now_playing_video.rs:190 src/ui/now_playing_video.rs:339
+#: src/ui/now_playing.rs:365 src/ui/now_playing_video.rs:212
+#: src/ui/now_playing_video.rs:393
 msgid "Similar videos"
 msgstr "似たビデオ"
 
-#: src/ui/now_playing_video.rs:206
+#: src/ui/now_playing.rs:635 src/ui/now_playing_video.rs:182
+msgid "Leave full screen (Esc)"
+msgstr "全画面表示を終了 (Esc)"
+
+#: src/ui/now_playing.rs:1255
+msgid "Artist Radio"
+msgstr "アーティストラジオ"
+
+#: src/ui/now_playing.rs:1268
+msgid "Track Radio"
+msgstr "トラックラジオ"
+
+#: src/ui/now_playing.rs:1269
+msgid "Track radio"
+msgstr "トラックラジオ"
+
+#: src/ui/now_playing.rs:1281
+msgid "Suggested tracks"
+msgstr "おすすめの曲"
+
+#: src/ui/now_playing.rs:1289
+msgid "Similar tracks are not available for music videos."
+msgstr ""
+
+#: src/ui/now_playing_video.rs:198 src/ui/now_playing_video.rs:455
+msgid "Picture-in-picture"
+msgstr "ピクチャーインピクチャー"
+
+#: src/ui/now_playing_video.rs:228
 msgid "Couldn't load this video's details"
 msgstr "このビデオの詳細を読み込めませんでした"
 
-#: src/ui/now_playing_video.rs:224
+#: src/ui/now_playing_video.rs:246
 msgid "No similar videos"
 msgstr "似たビデオはありません"
 
-#: src/ui/now_playing_video.rs:363
+#: src/ui/now_playing_video.rs:418
 msgid "Performer"
 msgstr "パフォーマー"
 
-#: src/ui/now_playing_video.rs:483
+#: src/ui/now_playing_video.rs:551
 msgid "Back to the app"
 msgstr "アプリに戻る"
 
-#: src/ui/now_playing_video.rs:505
+#: src/ui/now_playing_video.rs:573
 msgid "Back 10 seconds"
 msgstr "10秒戻る"
 
-#: src/ui/now_playing_video.rs:528
+#: src/ui/now_playing_video.rs:596
 msgid "Forward 10 seconds"
 msgstr "10秒進む"
 
-#: src/ui/plugins.rs:884
+#: src/ui/plugins.rs:921
 #, rust-format
 msgid "Loaded plugin {name}!"
 msgstr "プラグイン {name} を読み込みました！"
 
-#: src/ui/plugins.rs:986
+#: src/ui/plugins.rs:1023
 msgid "You have no plugins installed!"
 msgstr "インストールされているプラグインはありません！"
 
-#: src/ui/plugins.rs:1205
+#: src/ui/plugins.rs:1248
 #, rust-format
 msgid "Downloading {got} of {total} MB ({file})"
 msgstr "{got} / {total} MBをダウンロード中（{file}）"
 
-#: src/ui/plugins.rs:1207
+#: src/ui/plugins.rs:1250
 #, rust-format
 msgid "Downloading {got} MB ({file})"
 msgstr "{got} MBをダウンロード中（{file}）"
 
-#: src/ui/plugins.rs:2215
+#: src/ui/plugins.rs:2305
 msgid "Press keys…"
 msgstr "キーを押してください…"
 
-#: src/ui/plugins.rs:2217
+#: src/ui/plugins.rs:2307
 msgid "Click, then press keys"
 msgstr "クリックしてからキーを押してください"
 
-#: src/ui/plugins.rs:2265
+#: src/ui/plugins.rs:2355
 #, rust-format
 msgid "Settings crashed: {error}"
 msgstr "設定がクラッシュしました：{error}"
 
-#: src/ui/titlebar.rs:97
+#: src/ui/titlebar.rs:159
 msgid "Menu"
 msgstr "メニュー"
 
-#: src/ui/titlebar.rs:143
+#: src/ui/titlebar.rs:216
 msgid "File"
 msgstr "ファイル"
 
-#: src/ui/titlebar.rs:147
+#: src/ui/titlebar.rs:221
 msgid "New playlist"
 msgstr "新しいプレイリスト"
 
-#: src/ui/titlebar.rs:170
+#: src/ui/titlebar.rs:250
 msgid "Toggle sidebar"
 msgstr "サイドバーの表示切り替え"
 
-#: src/ui/titlebar.rs:181
+#: src/ui/titlebar.rs:263
 msgid "Play/Pause"
 msgstr "再生/一時停止"
 
-#: src/ui/titlebar.rs:202
+#: src/ui/titlebar.rs:287
 msgid "Plugins"
 msgstr "プラグイン"
 
-#: src/ui/videos.rs:71
+#: src/ui/videos.rs:63
+msgid "Filter videos"
+msgstr ""
+
+#: src/ui/videos.rs:95
+msgid "No matching videos"
+msgstr ""
+
+#: src/ui/videos.rs:117
 msgid "No favourite videos"
 msgstr "お気に入りのビデオはありません"
 
-#: src/ui/videos.rs:72
+#: src/ui/videos.rs:118
 msgid "Videos you favourite on TIDAL appear here."
 msgstr "TIDALでお気に入りに追加したビデオがここに表示されます。"
 
-#: src/ui/videos.rs:90
+#: src/ui/videos.rs:136
 msgid ""
 "You haven't added any videos yet. Tap the heart icon on any video to add it "
 "to your collection."
@@ -4145,33 +4419,33 @@ msgstr ""
 "まだビデオを追加していません。ビデオのハートアイコンをタップすると、コレク"
 "ションに追加されます。"
 
-#: src/ui/videos.rs:108
+#: src/ui/videos.rs:159
 msgid "View TIDAL's top videos"
 msgstr "TIDALのトップビデオを見る"
 
-#: src/ui/videos.rs:436
+#: src/ui/videos.rs:652
 msgid "Open on TIDAL"
 msgstr "TIDALで開く"
 
-#: src/ui/album_credits.rs:138 src/ui/album_credits.rs:781
+#: src/ui/album_credits.rs:142 src/ui/album_credits.rs:1029
 msgid "Info"
 msgstr "情報"
 
-#: src/ui/album_credits.rs:488 src/ui/album_credits.rs:696
+#: src/ui/album_credits.rs:575 src/ui/album_credits.rs:944
 msgid "No credits for this album."
 msgstr "このアルバムのクレジットはありません。"
 
-#: src/ui/album_credits.rs:709
+#: src/ui/album_credits.rs:957
 msgid "Album Review"
 msgstr "アルバムレビュー"
 
 #. Translators: {source} is where the text comes from, e.g. TiVo.
-#: src/ui/album_credits.rs:743
+#: src/ui/album_credits.rs:991
 #, rust-format
 msgid "Album review from {source}"
 msgstr "アルバムレビューの提供元: {source}"
 
-#: src/ui/album_credits.rs:761
+#: src/ui/album_credits.rs:1009
 msgid "Additional Credits"
 msgstr "その他のクレジット"
 
@@ -4184,26 +4458,26 @@ msgid "Refresh list"
 msgstr "リストを更新"
 
 #. Translators: {title} is a song's title; the button adds it to the playlist.
-#: src/ui/album_extras.rs:302
+#: src/ui/album_extras.rs:331
 #, rust-format
 msgid "Add {title} to the playlist"
 msgstr "{title} をプレイリストに追加"
 
-#: src/ui/album_extras.rs:337
+#: src/ui/album_extras.rs:371
 msgid "Other versions"
 msgstr "他のバージョン"
 
 #. Translators: {artist} is the album's artist.
-#: src/ui/album_extras.rs:346
+#: src/ui/album_extras.rs:380
 #, rust-format
 msgid "More albums by {artist}"
 msgstr "{artist}のその他のアルバム"
 
-#: src/ui/album_extras.rs:350
+#: src/ui/album_extras.rs:384
 msgid "Related albums"
 msgstr "関連アルバム"
 
-#: src/ui/album_extras.rs:351
+#: src/ui/album_extras.rs:385
 msgid "Related artists"
 msgstr "関連アーティスト"
 
@@ -4262,15 +4536,15 @@ msgid ""
 msgstr ""
 "後で保存したビデオはまだありません。ビデオで「後で保存」を選んでください。"
 
-#: src/ui/save_later.rs:173
+#: src/ui/save_later.rs:176
 msgid "Nothing saved for later"
 msgstr "後で保存したものはありません"
 
-#: src/ui/purchases.rs:70
+#: src/ui/purchases.rs:73
 msgid "Some purchases couldn't be shown."
 msgstr "一部の購入済み項目を表示できませんでした。"
 
-#: src/ui/purchases.rs:78
+#: src/ui/purchases.rs:81
 msgid ""
 "You haven't purchased any tracks yet. Discover music uploaded directly by "
 "artists."
@@ -4278,7 +4552,7 @@ msgstr ""
 "購入した曲はまだありません。アーティストが直接アップロードした音楽を見つけま"
 "しょう。"
 
-#: src/ui/purchases.rs:83
+#: src/ui/purchases.rs:86
 msgid ""
 "You haven't purchased any albums yet. Discover music uploaded directly by "
 "artists."
@@ -4286,11 +4560,11 @@ msgstr ""
 "購入したアルバムはまだありません。アーティストが直接アップロードした音楽を見"
 "つけましょう。"
 
-#: src/ui/purchases.rs:90
+#: src/ui/purchases.rs:93
 msgid "No purchases"
 msgstr "購入履歴はありません"
 
-#: src/ui/purchases.rs:99
+#: src/ui/purchases.rs:102
 msgid "View Uploads"
 msgstr "アップロードを見る"
 
@@ -4308,43 +4582,47 @@ msgstr "「後で保存」から削除しました"
 msgid "Couldn't update Save for Later: {error}"
 msgstr "「後で保存」を更新できませんでした: {error}"
 
-#: src/ui/uploads.rs:96
+#: src/ui/uploads.rs:99
 msgid "An error occurred while loading your uploads. Please try again later."
 msgstr ""
 "アップロードの読み込み中にエラーが発生しました。しばらくしてからもう一度お試"
 "しください。"
 
-#: src/ui/uploads.rs:107
+#: src/ui/uploads.rs:110
 msgid "Find new fans for your music"
 msgstr "あなたの音楽の新しいファンを見つけよう"
 
-#: src/ui/uploads.rs:110
+#: src/ui/uploads.rs:113
 msgid ""
 "Upload your track and share it with listeners or collaborators right away"
 msgstr ""
 "トラックをアップロードして、リスナーやコラボレーターとすぐに共有できます"
 
-#: src/ui/uploads.rs:128
+#: src/ui/uploads.rs:131
 msgid "Or drag and drop file"
 msgstr "またはファイルをドラッグ＆ドロップ"
 
-#: src/ui/uploads.rs:242
+#: src/ui/uploads.rs:245
 msgid "Uploading..."
 msgstr "アップロード中..."
 
-#: src/ui/uploads.rs:359 src/ui/uploads.rs:1108
+#: src/ui/uploads.rs:424
+msgid "Open album"
+msgstr ""
+
+#: src/ui/uploads.rs:428 src/ui/uploads.rs:1181
 msgid "Edit album"
 msgstr "アルバムを編集"
 
-#: src/ui/uploads.rs:379
+#: src/ui/uploads.rs:448
 msgid "Delete album"
 msgstr "アルバムを削除"
 
-#: src/ui/uploads.rs:445
+#: src/ui/uploads.rs:517
 msgid "Delete album and tracks?"
 msgstr "アルバムとトラックを削除しますか？"
 
-#: src/ui/uploads.rs:448
+#: src/ui/uploads.rs:520
 msgid ""
 "This will permanently delete the album and all tracks it contains. You can't "
 "undo this action."
@@ -4352,107 +4630,107 @@ msgstr ""
 "アルバムと、そこに含まれるすべてのトラックが完全に削除されます。この操作は取"
 "り消せません。"
 
-#: src/ui/uploads.rs:460
+#: src/ui/uploads.rs:532
 msgid "Delete track?"
 msgstr "トラックを削除しますか？"
 
-#: src/ui/uploads.rs:463
+#: src/ui/uploads.rs:535
 #, rust-format
 msgid "“{title}” will be permanently deleted. You can't undo this action."
 msgstr "「{title}」は完全に削除されます。この操作は取り消せません。"
 
-#: src/ui/uploads.rs:518
+#: src/ui/uploads.rs:590
 #, rust-format
 msgid "Organize {count} new track"
 msgid_plural "Organize {count} new tracks"
 msgstr[0] "新しいトラック{count}件を整理"
 
-#: src/ui/uploads.rs:528 src/ui/uploads.rs:634
+#: src/ui/uploads.rs:600 src/ui/uploads.rs:706
 msgid "Place this track into one of your existing albums."
 msgstr "このトラックを既存のアルバムに入れます。"
 
-#: src/ui/uploads.rs:532 src/ui/uploads.rs:638
+#: src/ui/uploads.rs:604 src/ui/uploads.rs:710
 msgid "Place these tracks into one of your existing albums"
 msgstr "これらのトラックを既存のアルバムに入れます"
 
-#: src/ui/uploads.rs:539 src/ui/uploads.rs:632
+#: src/ui/uploads.rs:611 src/ui/uploads.rs:704
 msgid "Add to an existing album"
 msgstr "既存のアルバムに追加"
 
-#: src/ui/uploads.rs:550
+#: src/ui/uploads.rs:622
 msgid "Upload as Single"
 msgstr "シングルとしてアップロード"
 
-#: src/ui/uploads.rs:553
+#: src/ui/uploads.rs:625
 msgid "Upload as an individual Single. You can turn it into an album later."
 msgstr ""
 "個別のシングルとしてアップロードします。後でアルバムにすることもできます。"
 
-#: src/ui/uploads.rs:643 src/ui/uploads.rs:1559
+#: src/ui/uploads.rs:715 src/ui/uploads.rs:1711
 msgid "Move to another album"
 msgstr "別のアルバムに移動"
 
-#: src/ui/uploads.rs:644
+#: src/ui/uploads.rs:716
 msgid "Choose the album this track goes into."
 msgstr "このトラックを入れるアルバムを選んでください。"
 
-#: src/ui/uploads.rs:746
+#: src/ui/uploads.rs:818
 msgid "Move"
 msgstr "移動"
 
-#: src/ui/uploads.rs:1103
+#: src/ui/uploads.rs:1176
 msgid "New single"
 msgstr "新しいシングル"
 
-#: src/ui/uploads.rs:1104
+#: src/ui/uploads.rs:1177
 msgid "New EP"
 msgstr "新しいEP"
 
-#: src/ui/uploads.rs:1105
+#: src/ui/uploads.rs:1178
 msgid "New album"
 msgstr "新しいアルバム"
 
-#: src/ui/uploads.rs:1179
+#: src/ui/uploads.rs:1253
 msgid "Change Image"
 msgstr "画像を変更"
 
-#: src/ui/uploads.rs:1188
+#: src/ui/uploads.rs:1262
 msgid "Show spectrogram"
 msgstr "スペクトログラムを表示"
 
-#: src/ui/uploads.rs:1190
+#: src/ui/uploads.rs:1264
 msgid "Create spectrogram"
 msgstr "スペクトログラムを作成"
 
-#: src/ui/uploads.rs:1209 src/app/uploads.rs:383 src/app/uploads.rs:692
+#: src/ui/uploads.rs:1283 src/app/uploads.rs:419 src/app/uploads.rs:787
 msgid "We're generating your spectrogram artwork. It should be ready soon."
 msgstr "スペクトログラムのアートワークを生成しています。まもなく完了します。"
 
-#: src/ui/uploads.rs:1253
+#: src/ui/uploads.rs:1327 src/ui/uploads.rs:1883
 msgid "Artist name"
 msgstr "アーティスト名"
 
-#: src/ui/uploads.rs:1278
+#: src/ui/uploads.rs:1352
 msgid "Album type"
 msgstr "アルバムの種類"
 
-#: src/ui/uploads.rs:1289
+#: src/ui/uploads.rs:1363
 msgid "EP"
 msgstr "EP"
 
-#: src/ui/uploads.rs:1311
+#: src/ui/uploads.rs:1385
 msgid "Visibility"
 msgstr "公開設定"
 
-#: src/ui/uploads.rs:1324
+#: src/ui/uploads.rs:1398
 msgid "Discoverable and streamable when at least one track is public."
 msgstr "少なくとも1つのトラックが公開されていれば、検索・再生できます。"
 
-#: src/ui/uploads.rs:1332
+#: src/ui/uploads.rs:1406
 msgid "Unlisted"
 msgstr "限定公開"
 
-#: src/ui/uploads.rs:1336
+#: src/ui/uploads.rs:1410
 msgid ""
 "Only visible to you and anyone with the link. Hidden from profiles when all "
 "tracks are private."
@@ -4460,7 +4738,7 @@ msgstr ""
 "あなたとリンクを知っている人だけが閲覧できます。すべてのトラックが非公開の場"
 "合、プロフィールには表示されません。"
 
-#: src/ui/uploads.rs:1354
+#: src/ui/uploads.rs:1428
 msgid ""
 "This album contains tracks that are still being uploaded or scanned. You can "
 "change visibility once all tracks have finished scanning."
@@ -4468,56 +4746,74 @@ msgstr ""
 "このアルバムには、アップロード中またはスキャン中のトラックがあります。すべて"
 "のトラックのスキャンが完了すると、公開設定を変更できます。"
 
-#: src/ui/uploads.rs:1371
+#: src/ui/uploads.rs:1445
 msgid "Artwork created from the unique characteristics of your track"
 msgstr "トラック固有の特徴から作られたアートワーク"
 
-#: src/ui/uploads.rs:1439
+#: src/ui/uploads.rs:1513
 msgid "Add tracks"
 msgstr "トラックを追加"
 
-#: src/ui/uploads.rs:1455
+#: src/ui/uploads.rs:1529
 msgid "This album has no tracks"
 msgstr "このアルバムにはトラックがありません"
 
-#: src/ui/uploads.rs:1496
+#: src/ui/uploads.rs:1648
 msgid "Preparing..."
 msgstr "準備中..."
 
-#: src/ui/uploads.rs:1499
+#: src/ui/uploads.rs:1651
 #, rust-format
 msgid "Uploading ({percent}%)..."
 msgstr "アップロード中 ({percent}%)..."
 
-#: src/ui/uploads.rs:1507
+#: src/ui/uploads.rs:1659
 msgid "Scanning…"
 msgstr "スキャン中…"
 
-#: src/ui/uploads.rs:1510
+#: src/ui/uploads.rs:1662
 msgid "Flagged"
 msgstr "フラグ付き"
 
-#: src/ui/uploads.rs:1511
+#: src/ui/uploads.rs:1663
 msgid "Error uploading file"
 msgstr "ファイルのアップロード中にエラーが発生しました"
 
-#: src/ui/uploads.rs:1552 src/ui/uploads.rs:1787
+#: src/ui/uploads.rs:1704 src/ui/uploads.rs:2047
 msgid "Edit track details"
 msgstr "トラックの詳細を編集"
 
-#: src/ui/uploads.rs:1568
+#: src/ui/uploads.rs:1720
 msgid "Copy track link"
 msgstr "トラックのリンクをコピー"
 
-#: src/ui/uploads.rs:1576
+#: src/ui/uploads.rs:1728
 msgid "Delete track"
 msgstr "トラックを削除"
 
-#: src/ui/uploads.rs:1719
+#: src/ui/uploads.rs:1858
+msgid "Create artist name"
+msgstr ""
+
+#: src/ui/uploads.rs:1866
+msgid ""
+"Before uploading, set up the artist name to release your music under on "
+"TIDAL."
+msgstr ""
+
+#: src/ui/uploads.rs:1899
+msgid "Checking..."
+msgstr ""
+
+#: src/ui/uploads.rs:1906
+msgid "Set up on TIDAL"
+msgstr ""
+
+#: src/ui/uploads.rs:1977
 msgid "Edit name"
 msgstr "名前を編集"
 
-#: src/ui/uploads.rs:1727
+#: src/ui/uploads.rs:1985
 msgid "This name will be used on your profile and all of your tracks."
 msgstr "この名前はプロフィールとすべてのトラックで使用されます。"
 
@@ -4529,36 +4825,51 @@ msgstr "ファイルはアップロード中です。完了するまでお待ち
 msgid "Choose a JPEG or PNG image."
 msgstr "JPEGまたはPNGの画像を選択してください。"
 
-#: src/app/uploads.rs:201
-msgid "Before uploading, let us know what name to release your music under."
-msgstr "アップロードする前に、音楽をリリースする名前を教えてください。"
-
-#: src/app/uploads.rs:209
+#: src/app/uploads.rs:232
 msgid "Your TIDAL artist profile isn't loaded yet. Try again in a moment."
 msgstr ""
 "TIDALのアーティストプロフィールがまだ読み込まれていません。しばらくしてからも"
 "う一度お試しください。"
 
-#: src/app/uploads.rs:224
+#: src/app/uploads.rs:247
 msgid "This file format isn't supported."
 msgstr "このファイル形式には対応していません。"
 
-#: src/app/uploads.rs:250
+#: src/app/uploads.rs:280
 msgid "Untitled"
 msgstr "無題"
 
-#: src/app/uploads.rs:497
+#: src/app/uploads.rs:533
 msgid "Upload deleted"
 msgstr "アップロードを削除しました"
 
-#: src/app/uploads.rs:780 src/app/uploads.rs:802 src/app/uploads.rs:805
+#: src/app/uploads.rs:689
+msgid ""
+"No TIDAL artist profile found yet. Finish setup on TIDAL, then continue."
+msgstr ""
+
+#: src/app/uploads.rs:706
+msgid "Couldn't check your TIDAL artist profile. Try again."
+msgstr ""
+
+#: src/app/uploads.rs:875 src/app/uploads.rs:897 src/app/uploads.rs:900
 msgid "Upload failed. Please try again."
 msgstr "アップロードに失敗しました。もう一度お試しください。"
 
-#: src/app/uploads.rs:820
+#: src/app/uploads.rs:915
 msgid "Upload complete"
 msgstr "アップロードが完了しました"
 
-#: src/app/uploads.rs:868
+#: src/app/uploads.rs:963
 msgid "Couldn't save your changes. Try again."
 msgstr "変更を保存できませんでした。もう一度お試しください。"
+
+#~ msgid ""
+#~ "It marks playlists inside TIDAL's web \"add to playlist\" window, which "
+#~ "Tidalfast does not have."
+#~ msgstr ""
+#~ "TIDALのWebの「プレイリストに追加」ウィンドウ内でプレイリストに印を付けます"
+#~ "が、Tidalfastにはそのウィンドウがありません。"
+
+#~ msgid "Before uploading, let us know what name to release your music under."
+#~ msgstr "アップロードする前に、音楽をリリースする名前を教えてください。"

@@ -939,6 +939,32 @@ pub enum Command {
     },
     /// Settings: "Report plays to TIDAL".
     SetPlayReporting(bool),
+    /// Settings: the Last.fm scrobbling toggle.
+    SetLastFmEnabled(bool),
+    /// Settings: the listener's own Last.fm API key.
+    SetLastFmApiKey(String),
+    /// The Last.fm API secret typed into settings: keep it in the vault.
+    LastFmSaveSecret(String),
+    /// Forget the Last.fm API secret; the stored session needs it to sign.
+    LastFmClearSecret,
+    /// Start the browser sign-in (token, authorize, session).
+    LastFmConnect,
+    /// Cancel the sign-in and forget the session and the queued
+    /// scrobbles. The key and the secret stay.
+    LastFmDisconnect,
+    /// The vault answered the Last.fm restore.
+    LastFmRestored {
+        secret_lease: CredentialLease,
+        secret: Result<crate::credentials::Loaded, crate::credentials::Error>,
+        session_lease: CredentialLease,
+        session: Result<crate::credentials::Loaded, crate::credentials::Error>,
+    },
+    /// The vault changed: read the Last.fm entries again.
+    LastFmRefresh,
+    /// The browser sign-in produced a session.
+    LastFmGranted(crate::lastfm::LastFmSessionData),
+    /// The browser sign-in failed.
+    LastFmGrantFailed(String),
     /// Local listening statistics; answered by [`Event::Stats`].
     Stats {
         request: u64,
@@ -1083,6 +1109,8 @@ pub enum Event {
         query: ActivityQuery,
         result: Result<ActivityReply, String>,
     },
+    /// The Last.fm link changed.
+    LastFm(LastFmStatus),
     /// How an offline download is getting on.
     Offline(crate::tidal_engine::OfflineEvent),
     /// Every song kept for offline listening, in the order they were kept,
@@ -1105,6 +1133,19 @@ pub enum LocalPlayback {
     Connecting,
     Ready { device_id: String },
     Failed(String),
+}
+
+/// What settings shows about the Last.fm link.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LastFmStatus {
+    /// The session's display name (`None` is signed out).
+    pub session_user: Option<String>,
+    /// A browser sign-in is under way.
+    pub login_busy: bool,
+    /// Why the last sign-in failed, if it did.
+    pub login_error: Option<String>,
+    /// The vault holds an API secret.
+    pub secret_set: bool,
 }
 
 pub use fastframe_shell::Waker;
@@ -1288,6 +1329,7 @@ impl Backend {
                     if restore_sign_in {
                         worker.restore_session();
                     }
+                    worker.restore_lastfm();
                     worker.run(command_rx).await;
                 });
                 // The worker, and with it the engine, is gone. The threads
@@ -1714,6 +1756,18 @@ struct Worker {
     network_reachable: bool,
     /// Play reporting to TIDAL and the local listening statistics.
     plays: crate::play_report::PlayReporting,
+    /// Scrobbling to Last.fm with the listener's own API key.
+    lastfm: crate::lastfm::Scrobbler,
+    /// Settings mirror for the scrobbler: the key and the toggle travel
+    /// as commands, the secret and session live only in the vault and
+    /// these caches.
+    lastfm_api_key: String,
+    lastfm_secret: Option<String>,
+    lastfm_session: Option<crate::lastfm::LastFmSessionData>,
+    /// The browser sign-in under way; a new one aborts it first.
+    lastfm_login: Option<tokio::task::AbortHandle>,
+    /// Why the last Last.fm sign-in failed, if it did.
+    lastfm_login_error: Option<String>,
     /// The My Activity dump ran this launch.
     activity_dumped: bool,
     /// Offline downloads under way; dropped once finished.
@@ -1743,15 +1797,23 @@ impl Worker {
         commands: mpsc::UnboundedSender<Command>,
         waker: Waker,
     ) -> Self {
-        let report_plays = crate::settings::Settings::load(&dirs.settings_file()).report_plays;
+        let settings = crate::settings::Settings::load(&dirs.settings_file());
         let plays = crate::play_report::PlayReporting::spawn(
             dirs.play_report_queue_file(),
             dirs.listens_file(),
-            report_plays,
+            settings.report_plays,
         );
+        let lastfm = crate::lastfm::Scrobbler::spawn(dirs.lastfm_queue_file());
+        lastfm.set_enabled(settings.lastfm_enabled);
         Self {
             runtime,
             plays,
+            lastfm,
+            lastfm_api_key: settings.lastfm_api_key,
+            lastfm_secret: None,
+            lastfm_session: None,
+            lastfm_login: None,
+            lastfm_login_error: None,
             activity_dumped: false,
             offline_jobs: HashMap::new(),
             offline_client: None,
@@ -1837,6 +1899,255 @@ impl Worker {
                 self.sign_in(flow);
             }
         }
+    }
+
+    // ---- Last.fm ---------------------------------------------------------------
+
+    fn restore_lastfm(&self) {
+        let secret_lease = self.credentials.lease(CredentialSlot::LastFmSecret);
+        let session_lease = self.credentials.lease(CredentialSlot::LastFmSession);
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let secret = secret_lease.load_patiently().await;
+            let session = session_lease.load_patiently().await;
+            let _ = commands.send(Command::LastFmRestored {
+                secret_lease,
+                secret,
+                session_lease,
+                session,
+            });
+        });
+    }
+
+    fn on_lastfm_restored(
+        &mut self,
+        secret_lease: CredentialLease,
+        secret: Result<crate::credentials::Loaded, crate::credentials::Error>,
+        session_lease: CredentialLease,
+        session: Result<crate::credentials::Loaded, crate::credentials::Error>,
+    ) {
+        if !secret_lease.current() || !session_lease.current() {
+            return;
+        }
+        match secret {
+            Ok(loaded) => {
+                if let Some(error) = loaded.warning {
+                    self.emit(Event::Error(error.to_string()));
+                }
+                self.lastfm_secret = match loaded.grant {
+                    Some(StoredGrant::LastFmSecret(secret)) => Some(secret.0),
+                    _ => None,
+                };
+            }
+            Err(error) => self.emit(Event::Error(error.to_string())),
+        }
+        match session {
+            Ok(loaded) => {
+                if let Some(error) = loaded.warning {
+                    self.emit(Event::Error(error.to_string()));
+                }
+                self.lastfm_session = match loaded.grant {
+                    Some(StoredGrant::LastFmSession(session)) => Some(session),
+                    _ => None,
+                };
+            }
+            Err(error) => self.emit(Event::Error(error.to_string())),
+        }
+        self.push_lastfm_creds();
+    }
+
+    fn lastfm_client(&self, secret: &str) -> Option<crate::lastfm::LastFmClient> {
+        crate::lastfm::client_from_parts(&self.lastfm_api_key, secret, &self.http)
+    }
+
+    /// Pushes the current key, secret and session to the scrobbler and
+    /// tells settings what the link looks like now.
+    fn push_lastfm_creds(&self) {
+        let creds = match (&self.lastfm_secret, &self.lastfm_session) {
+            (Some(secret), Some(session)) => self
+                .lastfm_client(secret)
+                .map(|client| (client, session.clone())),
+            _ => None,
+        };
+        self.lastfm.set_creds(creds);
+        self.emit(Event::LastFm(LastFmStatus {
+            session_user: self
+                .lastfm_session
+                .as_ref()
+                .map(|session| session.name.clone()),
+            login_busy: self.lastfm_login.is_some(),
+            login_error: self.lastfm_login_error.clone(),
+            secret_set: self
+                .lastfm_secret
+                .as_deref()
+                .is_some_and(|secret| !secret.is_empty()),
+        }));
+    }
+
+    fn save_lastfm_secret(&mut self, secret: String) {
+        let secret = secret.trim().to_string();
+        if secret.is_empty() {
+            self.clear_lastfm_secret();
+            return;
+        }
+        self.credentials.invalidate(CredentialSlot::LastFmSecret);
+        let lease = self.credentials.lease(CredentialSlot::LastFmSecret);
+        let saving = lease.save(StoredGrant::LastFmSecret(crate::credentials::LastFmSecret(
+            secret,
+        )));
+        let commands = self.commands.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let result = saving.await;
+            if !lease.current() {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    let _ = commands.send(Command::LastFmRefresh);
+                }
+                Err(error) if error != crate::credentials::Error::Stale => {
+                    let _ = events.send(Event::Error(
+                        "Could not keep the Last.fm secret in the credential store.".to_string(),
+                    ));
+                }
+                Err(_) => {}
+            }
+            waker.wake();
+        });
+    }
+
+    fn clear_lastfm_secret(&mut self) {
+        self.credentials.invalidate(CredentialSlot::LastFmSecret);
+        let lease = self.credentials.lease(CredentialSlot::LastFmSecret);
+        let deleting = lease.delete();
+        let commands = self.commands.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let result = deleting.await;
+            if !lease.current() {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    let _ = commands.send(Command::LastFmRefresh);
+                }
+                Err(error) if error != crate::credentials::Error::Stale => {
+                    let _ = events.send(Event::Error(
+                        "Could not forget the Last.fm secret.".to_string(),
+                    ));
+                }
+                Err(_) => {}
+            }
+            waker.wake();
+        });
+    }
+
+    fn connect_lastfm(&mut self) {
+        if self.lastfm_login.is_some() {
+            return;
+        }
+        let secret = self.lastfm_secret.clone().unwrap_or_default();
+        let Some(client) = self.lastfm_client(&secret) else {
+            self.lastfm_login_error = Some("Add the Last.fm API key and secret first.".to_string());
+            self.push_lastfm_creds();
+            return;
+        };
+        self.lastfm_login_error = None;
+        let commands = self.commands.clone();
+        let login = tokio::spawn(async move {
+            let (token, url) = match crate::lastfm::begin_login(&client).await {
+                Ok(auth) => auth,
+                Err(error) => {
+                    let _ = commands.send(Command::LastFmGrantFailed(error.to_string()));
+                    return;
+                }
+            };
+            match crate::opener::web_address(&url) {
+                Some(address) => {
+                    if let Err(error) = crate::opener::open(address) {
+                        log::warn!("could not open the Last.fm authorization page: {error}");
+                    }
+                }
+                None => log::warn!("refusing to open a non-web Last.fm authorization page"),
+            }
+            let wait = crate::lastfm::wait_session(&client, &token);
+            match tokio::time::timeout(std::time::Duration::from_secs(300), wait).await {
+                Ok(Ok(session)) => {
+                    let _ = commands.send(Command::LastFmGranted(session));
+                }
+                Ok(Err(error)) => {
+                    let _ = commands.send(Command::LastFmGrantFailed(error.to_string()));
+                }
+                Err(_) => {
+                    let _ = commands.send(Command::LastFmGrantFailed(
+                        "The Last.fm sign-in timed out before the page was authorized.".to_string(),
+                    ));
+                }
+            }
+        });
+        self.lastfm_login = Some(login.abort_handle());
+        self.push_lastfm_creds();
+    }
+
+    fn on_lastfm_granted(&mut self, session: crate::lastfm::LastFmSessionData) {
+        self.lastfm_login = None;
+        self.lastfm_login_error = None;
+        self.lastfm_session = Some(session.clone());
+        self.push_lastfm_creds();
+        self.credentials.invalidate(CredentialSlot::LastFmSession);
+        let lease = self.credentials.lease(CredentialSlot::LastFmSession);
+        let saving = lease.save(StoredGrant::LastFmSession(session));
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let result = saving.await;
+            if !lease.current() {
+                return;
+            }
+            if let Err(error) = result
+                && error != crate::credentials::Error::Stale
+            {
+                let _ = events.send(Event::Error(
+                    "Signed in to Last.fm, but the session could not be remembered.".to_string(),
+                ));
+            }
+            waker.wake();
+        });
+    }
+
+    fn disconnect_lastfm(&mut self) {
+        if let Some(login) = self.lastfm_login.take() {
+            login.abort();
+        }
+        self.lastfm_login_error = None;
+        self.lastfm_session = None;
+        self.lastfm.set_creds(None);
+        self.lastfm.disarm();
+        self.push_lastfm_creds();
+        self.credentials.invalidate(CredentialSlot::LastFmSession);
+        let lease = self.credentials.lease(CredentialSlot::LastFmSession);
+        let deleting = lease.delete();
+        let queue_file = self.dirs.lastfm_queue_file();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let result = deleting.await;
+            tokio::fs::remove_file(&queue_file).await.ok();
+            if !lease.current() {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    let _ = commands.send(Command::LastFmRefresh);
+                }
+                Err(error) if error != crate::credentials::Error::Stale => {
+                    log::warn!("could not forget the Last.fm session: {error}");
+                }
+                Err(_) => {}
+            }
+        });
     }
 
     fn persist_proxy_password(&mut self, proxy: &ProxyConfig) {
@@ -1975,9 +2286,32 @@ impl Worker {
                 }
                 Command::Shutdown => {
                     self.plays.shutdown().await;
+                    self.lastfm.shutdown().await;
                     break;
                 }
                 Command::SetPlayReporting(enabled) => self.plays.set_enabled(enabled),
+                Command::SetLastFmEnabled(enabled) => self.lastfm.set_enabled(enabled),
+                Command::SetLastFmApiKey(key) => {
+                    self.lastfm_api_key = key;
+                    self.push_lastfm_creds();
+                }
+                Command::LastFmSaveSecret(secret) => self.save_lastfm_secret(secret),
+                Command::LastFmClearSecret => self.clear_lastfm_secret(),
+                Command::LastFmConnect => self.connect_lastfm(),
+                Command::LastFmDisconnect => self.disconnect_lastfm(),
+                Command::LastFmRestored {
+                    secret_lease,
+                    secret,
+                    session_lease,
+                    session,
+                } => self.on_lastfm_restored(secret_lease, secret, session_lease, session),
+                Command::LastFmRefresh => self.restore_lastfm(),
+                Command::LastFmGranted(session) => self.on_lastfm_granted(session),
+                Command::LastFmGrantFailed(message) => {
+                    self.lastfm_login = None;
+                    self.lastfm_login_error = Some(message);
+                    self.push_lastfm_creds();
+                }
                 Command::Stats { request, query } => self.stats(request, query),
                 Command::MyActivity { request, query } => self.my_activity(request, query),
                 Command::SignIn {
@@ -2644,6 +2978,7 @@ impl Worker {
 
     fn engine_notify(&self) -> crate::player::Notify {
         let plays = self.plays.clone();
+        let lastfm = self.lastfm.clone();
         let events = self.events.clone();
         let waker = self.waker.clone();
         let local = Arc::clone(&self.local);
@@ -2655,6 +2990,12 @@ impl Worker {
             }
             if let EngineEvent::State(state) = event {
                 plays.observe(&state);
+                if let Some(track) = state.track.as_ref() {
+                    lastfm.observe(crate::lastfm::TrackSnapshot::of(
+                        state.track_sequence,
+                        track,
+                    ));
+                }
                 *local.lock().unwrap_or_else(|lock| lock.into_inner()) = state.clone();
                 let _ = events.send(Event::Local(Box::new(state)));
                 waker.wake();

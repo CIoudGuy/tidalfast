@@ -465,6 +465,12 @@ pub struct Settings {
     /// Activity and recommendations. See [`crate::play_report`].
     #[serde(default = "default_true")]
     pub report_plays: bool,
+    /// Scrobble to Last.fm with the listener's own API key. Off in files
+    /// from before it existed. See [`crate::lastfm`].
+    pub lastfm_enabled: bool,
+    /// The listener's own Last.fm API key (the public half; the secret
+    /// lives only in the platform credential store).
+    pub lastfm_api_key: String,
     pub download_updates_automatically: bool,
     /// The release channel self-update follows (`stable`, `beta`, `dev`).
     pub update_channel: UpdateChannel,
@@ -647,6 +653,8 @@ impl Default for Settings {
             compact_size: crate::settings::COMPACT_SIZE,
             check_for_updates: true,
             report_plays: true,
+            lastfm_enabled: false,
+            lastfm_api_key: String::new(),
             download_updates_automatically: false,
             update_channel: UpdateChannel::Stable,
             last_run_version: String::new(),
@@ -1772,6 +1780,23 @@ mod tests {
         );
         super::ManualProxy::parse(super::ManualKind::Http, "localhost", "8080", "", "").unwrap();
         super::ManualProxy::parse(super::ManualKind::Http, "::1", "8080", "", "").unwrap();
+    }
+
+    #[test]
+    fn lastfm_stays_off_without_a_key_and_round_trips() {
+        let older: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!older.lastfm_enabled);
+        assert!(older.lastfm_api_key.is_empty());
+
+        let settings = Settings {
+            lastfm_enabled: true,
+            lastfm_api_key: "dummy-key".into(),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert!(restored.lastfm_enabled);
+        assert_eq!(restored.lastfm_api_key, "dummy-key");
     }
 
     #[test]

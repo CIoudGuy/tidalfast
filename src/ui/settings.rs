@@ -925,6 +925,158 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         });
     }
 
+    let lastfm = gettext(locale, "Last.fm");
+    let scrobble = gettext(locale, "Scrobble to Last.fm");
+    let lastfm_rows = [
+        RowText::new(
+            scrobble.clone(),
+            gettext(
+                locale,
+                "Send each listen to Last.fm with your own API key, for your history and recommendations.",
+            ),
+        )
+        .test("switch-lastfm"),
+        RowText::new(
+            gettext(locale, "API key"),
+            gettext(
+                locale,
+                "Your own Last.fm API key (the public half). The secret is kept in the system credential store, never in this file.",
+            ),
+        ),
+        RowText::new(
+            gettext(locale, "API secret"),
+            gettext(
+                locale,
+                "Pasted once and kept in the system credential store; it is never shown again.",
+            ),
+        ),
+        RowText::new(
+            gettext(locale, "Connection"),
+            gettext(
+                locale,
+                "Sign in with Last.fm in the browser to link this computer.",
+            ),
+        ),
+    ];
+    if playback_tab && section_matches(&needle, &lastfm, &lastfm_rows) {
+        any_visible = true;
+        section(ui, &palette, &lastfm, |ui| {
+            filtered_row(ui, &palette, &needle, &lastfm, &lastfm_rows[0], |ui| {
+                if widgets::switch(ui, &palette, &scrobble, &mut app.settings.lastfm_enabled)
+                    .changed()
+                {
+                    changed = true;
+                    app.backend.send(crate::backend::Command::SetLastFmEnabled(
+                        app.settings.lastfm_enabled,
+                    ));
+                }
+            });
+            filtered_row(ui, &palette, &needle, &lastfm, &lastfm_rows[1], |ui| {
+                let response = Frame::new()
+                    .fill(palette.surface)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        widgets::text_edit(
+                            ui,
+                            locale,
+                            egui::TextEdit::singleline(&mut app.settings.lastfm_api_key)
+                                .font(theme::regular(13.0))
+                                .frame(egui::Frame::NONE)
+                                .desired_width(220.0),
+                        )
+                    })
+                    .inner;
+                if response.changed() {
+                    changed = true;
+                    app.backend.send(crate::backend::Command::SetLastFmApiKey(
+                        app.settings.lastfm_api_key.clone(),
+                    ));
+                }
+            });
+            filtered_row(ui, &palette, &needle, &lastfm, &lastfm_rows[2], |ui| {
+                ui.horizontal(|ui| {
+                    Frame::new()
+                        .fill(palette.surface)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            widgets::text_edit(
+                                ui,
+                                locale,
+                                egui::TextEdit::singleline(&mut app.lastfm_secret_draft)
+                                    .password(true)
+                                    .hint_text(
+                                        egui::RichText::new(gettext(
+                                            locale,
+                                            "Paste the secret once",
+                                        ))
+                                        .color(palette.dim),
+                                    )
+                                    .font(theme::regular(13.0))
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(220.0),
+                            );
+                        });
+                    if theme::pill_button(ui, &palette, &gettext(locale, "Save"), true).clicked()
+                        && !app.lastfm_secret_draft.trim().is_empty()
+                    {
+                        app.backend.send(crate::backend::Command::LastFmSaveSecret(
+                            app.lastfm_secret_draft.clone(),
+                        ));
+                        app.lastfm_secret_draft.clear();
+                    }
+                    if app.lastfm.secret_set
+                        && theme::pill_button(ui, &palette, &gettext(locale, "Clear"), false)
+                            .clicked()
+                    {
+                        app.backend.send(crate::backend::Command::LastFmClearSecret);
+                    }
+                });
+            });
+            filtered_row(ui, &palette, &needle, &lastfm, &lastfm_rows[3], |ui| {
+                ui.horizontal(|ui| {
+                    // Translators: {user} is the Last.fm display name.
+                    let (status, linked): (String, bool) =
+                        match (&app.lastfm.session_user, app.lastfm.login_busy) {
+                            (_, true) => (
+                                gettext(locale, "Waiting for the browser sign-in…").into(),
+                                false,
+                            ),
+                            (Some(user), false) if app.lastfm.secret_set => (
+                                gettext(locale, "Signed in as {user}").replace("{user}", user),
+                                true,
+                            ),
+                            (Some(user), false) => (
+                                gettext(locale, "Signed in as {user}, but the secret is missing.")
+                                    .replace("{user}", user),
+                                false,
+                            ),
+                            (None, false) => (
+                                app.lastfm
+                                    .login_error
+                                    .clone()
+                                    .unwrap_or_else(|| gettext(locale, "Not connected.").into()),
+                                false,
+                            ),
+                        };
+                    theme::subtle(ui, &palette, &status);
+                    if linked || app.lastfm.login_busy {
+                        if theme::pill_button(ui, &palette, &gettext(locale, "Disconnect"), false)
+                            .clicked()
+                        {
+                            app.backend.send(crate::backend::Command::LastFmDisconnect);
+                        }
+                    } else if theme::pill_button(ui, &palette, &gettext(locale, "Connect"), true)
+                        .clicked()
+                    {
+                        app.backend.send(crate::backend::Command::LastFmConnect);
+                    }
+                });
+            });
+        });
+    }
+
     // TIDAL's Settings has "Blocked: View and edit your blocked content."
     // under Playback.
     let blocked = gettext(locale, "Blocked");

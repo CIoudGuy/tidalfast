@@ -40,12 +40,23 @@ pub enum Slot {
     /// The TIDAL OAuth grant (device-code or PKCE).
     Tidal,
     Proxy,
+    /// The listener's own Last.fm API secret. The public key lives in
+    /// settings; both survive a TIDAL sign-out. Disconnecting clears the
+    /// session below, and the secret only when the listener clears it.
+    LastFmSecret,
+    /// The Last.fm session from `auth.getSession`.
+    LastFmSession,
 }
 
 impl Slot {
     /// The account grants a sign-out removes.
     pub const ACCOUNT: [Self; 1] = [Self::Tidal];
-    pub const ALL: [Self; 2] = [Self::Tidal, Self::Proxy];
+    pub const ALL: [Self; 4] = [
+        Self::Tidal,
+        Self::Proxy,
+        Self::LastFmSecret,
+        Self::LastFmSession,
+    ];
     pub(crate) fn index(self) -> usize {
         self as usize
     }
@@ -53,6 +64,8 @@ impl Slot {
         match self {
             Self::Tidal => "tidal",
             Self::Proxy => "proxy-password",
+            Self::LastFmSecret => "lastfm-secret",
+            Self::LastFmSession => "lastfm-session",
         }
     }
 }
@@ -62,7 +75,13 @@ impl Slot {
 pub enum Grant {
     Tidal(crate::auth::tidal::TidalGrant),
     Proxy(ProxyPassword),
+    LastFmSecret(LastFmSecret),
+    LastFmSession(crate::lastfm::LastFmSessionData),
 }
+
+/// No Debug implementation: the API secret signs every Last.fm call.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct LastFmSecret(pub String);
 
 /// No Debug implementation: the password is usable, and the username is private.
 /// A saved password belongs to one network endpoint and username.
@@ -92,6 +111,10 @@ impl Grant {
         match (slot, self) {
             (Slot::Tidal, Self::Tidal(grant)) => grant.valid(),
             (Slot::Proxy, Self::Proxy(password)) => password.valid(),
+            (Slot::LastFmSecret, Self::LastFmSecret(secret)) => !secret.0.is_empty(),
+            (Slot::LastFmSession, Self::LastFmSession(session)) => {
+                !session.name.is_empty() && !session.session_key().is_empty()
+            }
             _ => false,
         }
     }
@@ -227,7 +250,7 @@ type Job = Box<dyn FnOnce(&mut dyn ProtectedStore) + Send>;
 struct Inner {
     dirs: AppDirs,
     profile: String,
-    generations: [AtomicU64; 2],
+    generations: [AtomicU64; 4],
     // Held only around the tiny local marker files, never a native store call.
     markers: Mutex<()>,
     jobs: mpsc::SyncSender<Job>,
@@ -383,7 +406,7 @@ impl Store {
                 let path = self.inner.dirs.proxy_secret_file();
                 vec![path.clone(), path.with_extension("tmp")]
             }
-            Slot::Tidal => Vec::new(),
+            Slot::Tidal | Slot::LastFmSecret | Slot::LastFmSession => Vec::new(),
         }
     }
 
@@ -426,7 +449,7 @@ impl Store {
     fn legacy(&self, slot: Slot) -> Result<Option<Grant>, Error> {
         match slot {
             Slot::Proxy => self.legacy_proxy(),
-            Slot::Tidal => Ok(None),
+            Slot::Tidal | Slot::LastFmSecret | Slot::LastFmSession => Ok(None),
         }
     }
 }
@@ -774,6 +797,74 @@ mod tests {
         assert!(key.ends_with(":tidal"));
         let marker = std::fs::read_to_string(f.store.marker_path(Slot::Tidal)).unwrap();
         assert!(!marker.contains("dummy"));
+    }
+
+    fn lastfm_secret(secret: &str) -> Grant {
+        Grant::LastFmSecret(LastFmSecret(secret.into()))
+    }
+
+    fn lastfm_session() -> Grant {
+        Grant::LastFmSession(crate::lastfm::LastFmSessionData::new(
+            "ouvinte",
+            "dummy-session",
+        ))
+    }
+
+    #[tokio::test]
+    async fn lastfm_entries_survive_a_restart_whole() {
+        let f = Fixture::new();
+        let secret = lastfm_secret("dummy-secret");
+        let session = lastfm_session();
+        f.store
+            .lease(Slot::LastFmSecret)
+            .save(secret.clone())
+            .await
+            .unwrap();
+        f.store
+            .lease(Slot::LastFmSession)
+            .save(session.clone())
+            .await
+            .unwrap();
+        let restarted = f.restart();
+        let loaded_secret = restarted.lease(Slot::LastFmSecret).load().await.unwrap();
+        assert!(loaded_secret.grant == Some(secret));
+        assert_eq!(loaded_secret.warning, None);
+        let loaded_session = restarted.lease(Slot::LastFmSession).load().await.unwrap();
+        assert!(loaded_session.grant == Some(session));
+        let key = f.store.lease(Slot::LastFmSecret).key();
+        assert!(key.ends_with(":lastfm-secret"));
+        let key = f.store.lease(Slot::LastFmSession).key();
+        assert!(key.ends_with(":lastfm-session"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_misplaced_lastfm_entry_is_refused() {
+        let f = Fixture::new();
+        assert_eq!(
+            f.store
+                .lease(Slot::LastFmSecret)
+                .save(lastfm_secret(""))
+                .await,
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            f.store
+                .lease(Slot::LastFmSecret)
+                .save(tidal("dummy-access"))
+                .await,
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            f.store
+                .lease(Slot::LastFmSession)
+                .save(lastfm_secret("dummy-secret"))
+                .await,
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            f.store.lease(Slot::Tidal).save(lastfm_session()).await,
+            Err(Error::Invalid)
+        );
     }
 
     #[tokio::test]

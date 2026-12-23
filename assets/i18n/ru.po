@@ -6,7 +6,7 @@ msgstr ""
 "Project-Id-Version: Tidalfast\n"
 "Report-Msgid-Bugs-To: https://github.com/CIoudGuy/tidalfast/issues/new?"
 "template=translation.yml\n"
-"POT-Creation-Date: 2026-11-04 17:34+0200\n"
+"POT-Creation-Date: 2026-12-23 20:25-0300\n"
 "PO-Revision-Date: 2026-09-23 20:00+0000\n"
 "Last-Translator: Tidalfast contributors\n"
 "Language-Team: Russian\n"
@@ -18,13 +18,13 @@ msgstr ""
 ">= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 1 : 2);\n"
 
 #. Translators: The play button on a Library card. {name} is the playlist, album, or artist.
-#: src/ui/sidebar.rs:181
+#: src/ui/sidebar.rs:184
 #, rust-format
 msgid "Pause {name}"
 msgstr "Приостановить {name}"
 
 #. Translators: The play button on a Library card. {name} is the playlist, album, or artist.
-#: src/ui/sidebar.rs:184
+#: src/ui/sidebar.rs:187
 #, rust-format
 msgid "Play {name}"
 msgstr "Воспроизвести {name}"
@@ -32,7 +32,7 @@ msgstr "Воспроизвести {name}"
 #. Translators: Keep {count} exactly as written. A folder's size in the sidebar.
 #. Translators: Keep {count} exactly as written. A playlist's size in the sidebar.
 #. Translators: The label beside the pointer while several items are dragged. {count} is how many.
-#: src/ui/sidebar.rs:405 src/ui/sidebar.rs:1476 src/ui/widgets.rs:2391
+#: src/ui/sidebar.rs:437 src/ui/sidebar.rs:1847 src/ui/widgets.rs:2786
 #, rust-format
 msgid "{count} item"
 msgid_plural "{count} items"
@@ -40,174 +40,176 @@ msgstr[0] "{count} элемент"
 msgstr[1] "{count} элемента"
 msgstr[2] "{count} элементов"
 
-#: src/ui/sidebar.rs:464 src/ui/sidebar.rs:1425 src/ui/sidebar.rs:2421
-#: src/app.rs:3339 src/app.rs:6639 src/app.rs:21632 src/ui/collection.rs:4005
-#: src/ui/collection.rs:4527 src/ui/home.rs:205 src/ui/search.rs:504
-#: src/ui/search.rs:1153 src/ui/search.rs:1576 src/ui/search.rs:1791
+#: src/ui/sidebar.rs:495 src/ui/sidebar.rs:1526 src/ui/sidebar.rs:2911
+#: src/app.rs:3487 src/app.rs:7118 src/app.rs:22945 src/ui/collection.rs:4754
+#: src/ui/collection.rs:5192 src/ui/collection.rs:5791 src/ui/home.rs:225
+#: src/ui/search.rs:671 src/ui/search.rs:1515 src/ui/search.rs:1991
+#: src/ui/search.rs:2342
 msgid "Playlist"
 msgstr "Плейлист"
 
-#: src/ui/sidebar.rs:474 src/ui/sidebar.rs:1995 src/app.rs:3313
-#: src/app.rs:21637 src/model.rs:913 src/ui/collection.rs:4251
-#: src/ui/collection.rs:4415 src/ui/keys.rs:243 src/ui/search.rs:987
-#: src/ui/save_later.rs:22 src/ui/purchases.rs:38 src/ui/uploads.rs:1430
+#: src/ui/sidebar.rs:505 src/ui/sidebar.rs:2400 src/app.rs:3461
+#: src/app.rs:22950 src/model.rs:943 src/ui/collection.rs:5498
+#: src/ui/collection.rs:5679 src/ui/keys.rs:304 src/ui/search.rs:155
+#: src/ui/save_later.rs:22 src/ui/purchases.rs:41 src/ui/uploads.rs:1504
 msgid "Tracks"
 msgstr "Треки"
 
-#: src/ui/sidebar.rs:509
+#: src/ui/sidebar.rs:540
 msgid "Library order"
 msgstr "Порядок медиатеки"
 
-#: src/ui/sidebar.rs:512 src/ui/home.rs:766 src/ui/home.rs:776
-#: src/ui/home.rs:797
+#: src/ui/sidebar.rs:543 src/ui/home.rs:1230 src/ui/home.rs:1240
+#: src/ui/home.rs:1259
 msgid "Recently played"
 msgstr "Недавно прослушанные"
 
-#: src/ui/sidebar.rs:514 src/ui/uploads.rs:1742
+#: src/ui/sidebar.rs:545 src/ui/uploads.rs:2000
 msgid "Name"
 msgstr "Название"
 
-#: src/ui/sidebar.rs:517
+#: src/ui/sidebar.rs:548
 msgid "Recently added"
 msgstr "Недавно добавленные"
 
-#: src/ui/sidebar.rs:519
+#: src/ui/sidebar.rs:550
 msgid "Local custom order"
 msgstr "Свой локальный порядок"
 
-#: src/ui/sidebar.rs:520
+#: src/ui/sidebar.rs:551
 msgid "TIDAL order"
 msgstr "Порядок TIDAL"
 
-#: src/ui/sidebar.rs:646
+#: src/ui/sidebar.rs:677
 msgid "Show sidebar (Ctrl+B)"
 msgstr "Показать боковую панель (Ctrl+B)"
 
-#: src/ui/sidebar.rs:647
+#: src/ui/sidebar.rs:678
 msgid "Show sidebar (Cmd+B)"
 msgstr "Показать боковую панель (Cmd+B)"
 
-#: src/ui/sidebar.rs:668 src/ui/sidebar.rs:1875 src/ui/sidebar.rs:2191
+#: src/ui/sidebar.rs:697 src/ui/sidebar.rs:2280 src/ui/sidebar.rs:2653
 msgid "Music"
 msgstr "Музыка"
 
-#: src/ui/sidebar.rs:680 src/ui/sidebar.rs:1881 src/ui/sidebar.rs:2204
+#: src/ui/sidebar.rs:709 src/ui/sidebar.rs:2286 src/ui/sidebar.rs:2666
 #: src/ui/explore.rs:69
 msgid "Explore"
 msgstr "Обзор"
 
-#: src/ui/sidebar.rs:716 src/ui/sidebar.rs:2409 src/ui/library.rs:44
-msgid "Create a playlist"
-msgstr "Создать плейлист"
-
-#: src/ui/sidebar.rs:1522 src/ui/sidebar.rs:1887 src/ui/feed.rs:33
-msgid "Feed"
-msgstr "Лента"
-
-#: src/ui/sidebar.rs:1631 src/ui/sidebar.rs:1893 src/ui/uploads.rs:53
-#: src/ui/uploads.rs:74 src/ui/uploads.rs:118
-msgid "Upload"
-msgstr "Загрузить"
-
-#: src/ui/sidebar.rs:1899 src/ui/sidebar.rs:2221 src/ui/sidebar.rs:2293
+#: src/ui/sidebar.rs:723 src/ui/sidebar.rs:2304 src/ui/sidebar.rs:2683
+#: src/ui/sidebar.rs:2755
 msgid "Collection"
 msgstr "Коллекция"
 
-#: src/ui/sidebar.rs:1988 src/ui/library.rs:48 src/ui/now_playing.rs:894
-msgid "Mixes & Radio"
-msgstr "Миксы и радио"
+#: src/ui/sidebar.rs:748 src/ui/sidebar.rs:2897 src/ui/library.rs:57
+msgid "Create a playlist"
+msgstr "Создать плейлист"
 
-#: src/ui/sidebar.rs:1991 src/model.rs:916 src/ui/artist.rs:221
-#: src/ui/artist.rs:1416 src/ui/artist.rs:2389 src/ui/library.rs:42
-#: src/ui/library.rs:43 src/ui/profile.rs:129 src/ui/menus.rs:634
-#: src/ui/downloads.rs:509 src/ui/save_later.rs:24
-msgid "Playlists"
-msgstr "Плейлисты"
-
-#: src/ui/sidebar.rs:1994 src/model.rs:915 src/model.rs:1181
-#: src/ui/artist.rs:1054 src/ui/artist.rs:1409 src/ui/artist.rs:2358
-#: src/ui/library.rs:30 src/ui/downloads.rs:508 src/ui/save_later.rs:21
-#: src/ui/purchases.rs:37
-msgid "Albums"
-msgstr "Альбомы"
-
-#: src/ui/sidebar.rs:1996 src/model.rs:918 src/ui/artist.rs:250
-#: src/ui/artist.rs:1414 src/ui/videos.rs:44 src/ui/videos.rs:52
-#: src/ui/save_later.rs:25
-msgid "Videos"
-msgstr "Видео"
-
-#: src/ui/sidebar.rs:1997 src/model.rs:914 src/ui/library.rs:36
-msgid "Profiles"
-msgstr "Профили"
-
-#: src/ui/sidebar.rs:1998 src/ui/purchases.rs:21
-msgid "Purchases"
-msgstr "Покупки"
-
-#: src/ui/sidebar.rs:2001 src/ui/menus.rs:752 src/ui/save_later.rs:75
-msgid "Save for Later"
-msgstr "Сохранить на потом"
-
-#: src/ui/sidebar.rs:2006 src/ui/settings.rs:1707 src/ui/collection.rs:1499
-#: src/ui/collection.rs:4357 src/app/downloads.rs:709
-msgid "Downloaded"
-msgstr "Скачанное"
-
-#: src/ui/sidebar.rs:2390
-msgid "All playlists"
-msgstr "Все плейлисты"
-
-#: src/ui/sidebar.rs:2434
-msgid "Folder"
-msgstr "Папка"
-
-#: src/ui/sidebar.rs:2452
-msgid "Sort playlists"
-msgstr "Сортировка плейлистов"
-
-#: src/ui/sidebar.rs:2502
-msgid "Hide sidebar (Ctrl+B)"
-msgstr "Скрыть боковую панель (Ctrl+B)"
-
-#: src/ui/sidebar.rs:2503
-msgid "Hide sidebar (Cmd+B)"
-msgstr "Скрыть боковую панель (Cmd+B)"
-
-#: src/ui/sidebar.rs:2621 src/app.rs:3377 src/ui/artist.rs:525
-#: src/ui/home.rs:246 src/ui/home.rs:889 src/ui/search.rs:1036
+#: src/ui/sidebar.rs:1727 src/app.rs:3525 src/ui/artist.rs:626
+#: src/ui/home.rs:266 src/ui/home.rs:1312 src/ui/search.rs:1382
 msgid "Artist"
 msgstr "Исполнитель"
 
-#: src/ui/sidebar.rs:2717
+#: src/ui/sidebar.rs:1893 src/ui/sidebar.rs:2292 src/ui/feed.rs:33
+msgid "Feed"
+msgstr "Лента"
+
+#: src/ui/sidebar.rs:2008 src/ui/sidebar.rs:2298 src/ui/uploads.rs:53
+#: src/ui/uploads.rs:77 src/ui/uploads.rs:121
+msgid "Upload"
+msgstr "Загрузить"
+
+#: src/ui/sidebar.rs:2393 src/ui/library.rs:61 src/ui/now_playing.rs:1243
+msgid "Mixes & Radio"
+msgstr "Миксы и радио"
+
+#: src/ui/sidebar.rs:2396 src/model.rs:946 src/ui/artist.rs:287
+#: src/ui/artist.rs:1690 src/ui/artist.rs:2807 src/ui/library.rs:55
+#: src/ui/library.rs:56 src/ui/library.rs:809 src/ui/profile.rs:185
+#: src/ui/menus.rs:666 src/ui/downloads.rs:523 src/ui/save_later.rs:24
+msgid "Playlists"
+msgstr "Плейлисты"
+
+#: src/ui/sidebar.rs:2399 src/model.rs:945 src/model.rs:1213
+#: src/ui/artist.rs:1188 src/ui/artist.rs:1683 src/ui/artist.rs:2769
+#: src/ui/library.rs:43 src/ui/downloads.rs:522 src/ui/save_later.rs:21
+#: src/ui/purchases.rs:40
+msgid "Albums"
+msgstr "Альбомы"
+
+#: src/ui/sidebar.rs:2401 src/model.rs:948 src/ui/artist.rs:316
+#: src/ui/artist.rs:1688 src/ui/videos.rs:44 src/ui/save_later.rs:25
+msgid "Videos"
+msgstr "Видео"
+
+#: src/ui/sidebar.rs:2402 src/model.rs:944 src/ui/library.rs:49
+msgid "Profiles"
+msgstr "Профили"
+
+#: src/ui/sidebar.rs:2403 src/ui/purchases.rs:21
+msgid "Purchases"
+msgstr "Покупки"
+
+#: src/ui/sidebar.rs:2406 src/ui/menus.rs:805 src/ui/save_later.rs:75
+msgid "Save for Later"
+msgstr "Сохранить на потом"
+
+#: src/ui/sidebar.rs:2411 src/ui/settings.rs:1979 src/ui/collection.rs:2031
+#: src/ui/collection.rs:5621 src/app/downloads.rs:716
+msgid "Downloaded"
+msgstr "Скачанное"
+
+#: src/ui/sidebar.rs:2866
+msgid "All playlists"
+msgstr "Все плейлисты"
+
+#: src/ui/sidebar.rs:2924
+msgid "Folder"
+msgstr "Папка"
+
+#: src/ui/sidebar.rs:2949
+msgid "Sort playlists"
+msgstr "Сортировка плейлистов"
+
+#: src/ui/sidebar.rs:3010
+msgid "Hide sidebar (Ctrl+B)"
+msgstr "Скрыть боковую панель (Ctrl+B)"
+
+#: src/ui/sidebar.rs:3011
+msgid "Hide sidebar (Cmd+B)"
+msgstr "Скрыть боковую панель (Cmd+B)"
+
+#: src/ui/sidebar.rs:3141
 msgid "Nothing here yet."
 msgstr "Здесь пока ничего нет."
 
-#: src/ui/sidebar.rs:2719
+#: src/ui/sidebar.rs:3143
 msgid "No matches."
 msgstr "Ничего не найдено."
 
-#: src/ui/sidebar.rs:3412
+#: src/ui/sidebar.rs:3844
 msgid "Sort by recently played"
 msgstr "Сортировать по недавно прослушанным"
 
-#: src/ui/sidebar.rs:3431 src/ui/equalizer.rs:693
+#: src/ui/sidebar.rs:3863 src/ui/library.rs:778 src/ui/equalizer.rs:693
 msgid "Rename"
 msgstr "Переименовать"
 
-#: src/ui/sidebar.rs:3443
+#: src/ui/sidebar.rs:3875 src/ui/library.rs:789
 msgid "Delete folder"
 msgstr "Удалить папку"
 
-#: src/ui/sidebar.rs:3460 src/ui/menus.rs:1561 src/ui/videos.rs:433
+#: src/ui/sidebar.rs:3892 src/ui/collection.rs:1908 src/ui/menus.rs:1751
+#: src/ui/videos.rs:649
 msgid "Play now"
 msgstr "Воспроизвести"
 
-#: src/ui/sidebar.rs:3478
+#: src/ui/sidebar.rs:3910
 msgid "Unpin"
 msgstr "Открепить"
 
-#: src/ui/sidebar.rs:3480
+#: src/ui/sidebar.rs:3912
 msgid "Pin to top"
 msgstr "Закрепить сверху"
 
@@ -224,9 +226,9 @@ msgstr[2] "Плейлист • {count} треков"
 #. Translators: Keep {count} exactly as written.
 #. Translators: Keep {count} exactly as written. Shown in capitals on page headers.
 #. Translators: Keep {count} exactly as written. It becomes the number of selected tracks.
-#: src/i18n.rs:195 src/ui/collection.rs:4454 src/ui/collection.rs:4483
-#: src/ui/search.rs:699 src/ui/menus.rs:101 src/ui/menus.rs:1244
-#: src/ui/uploads.rs:244 src/ui/uploads.rs:707
+#: src/i18n.rs:195 src/ui/collection.rs:5718 src/ui/collection.rs:5747
+#: src/ui/search.rs:873 src/ui/menus.rs:101 src/ui/menus.rs:1407
+#: src/ui/uploads.rs:247 src/ui/uploads.rs:779
 #, rust-format
 msgid "{count} track"
 msgid_plural "{count} tracks"
@@ -235,7 +237,7 @@ msgstr[1] "{count} трека"
 msgstr[2] "{count} треков"
 
 #. Translators: Keep {count} exactly as written. It becomes a number of playlists.
-#: src/i18n.rs:206
+#: src/i18n.rs:206 src/ui/library.rs:727
 #, rust-format
 msgid "{count} playlist"
 msgid_plural "{count} playlists"
@@ -262,109 +264,112 @@ msgstr "{name}, папка, свёрнута"
 msgid "{name}, folder, expanded"
 msgstr "{name}, папка, развёрнута"
 
-#: src/i18n.rs:262 src/i18n.rs:265 src/ui/keys.rs:239 src/ui/home_feeds.rs:610
-#: src/ui/titlebar.rs:165
+#: src/i18n.rs:262 src/i18n.rs:265 src/ui/home.rs:1174 src/ui/keys.rs:300
+#: src/ui/home_feeds.rs:694 src/ui/titlebar.rs:245
 msgid "Home"
 msgstr "Главная"
 
-#: src/i18n.rs:369 src/ui/menus.rs:1700
+#: src/i18n.rs:369 src/ui/menus.rs:1896
 msgid "Unfollow"
 msgstr "Отписаться"
 
-#: src/i18n.rs:371 src/ui/menus.rs:1759
+#: src/i18n.rs:371 src/ui/menus.rs:1958
 msgctxt "artist"
 msgid "Unfollow"
 msgstr "Отписаться"
 
-#: src/ui/player_bar.rs:710 src/ui/lyrics.rs:172 src/ui/lyrics.rs:375
-#: src/ui/compact.rs:606 src/ui/now_playing.rs:319
+#: src/ui/player_bar.rs:794 src/ui/lyrics.rs:172 src/ui/lyrics.rs:375
+#: src/ui/compact.rs:692 src/ui/now_playing.rs:500
 msgid "Nothing playing"
 msgstr "Ничего не играет"
 
-#: src/ui/player_bar.rs:716 src/app.rs:9694 src/ui/now_playing.rs:320
+#: src/ui/player_bar.rs:800 src/app.rs:10397 src/ui/now_playing.rs:501
 msgid "Pick a track, album, or playlist"
 msgstr "Выбери трек, альбом или плейлист"
 
-#: src/ui/player_bar.rs:1091 src/ui/widgets.rs:2270 src/ui/widgets.rs:3885
-#: src/ui/collection.rs:4070 src/ui/collection.rs:4092 src/ui/dialogs.rs:140
-#: src/ui/radio.rs:256 src/ui/menus.rs:714 src/ui/menus.rs:728
-#: src/ui/menus.rs:1278 src/ui/compact.rs:503
+#: src/ui/player_bar.rs:1223 src/ui/widgets.rs:2656 src/ui/widgets.rs:4680
+#: src/ui/widgets.rs:6232 src/ui/collection.rs:5257 src/ui/collection.rs:5279
+#: src/ui/dialogs.rs:305 src/ui/radio.rs:286 src/ui/menus.rs:767
+#: src/ui/menus.rs:781 src/ui/menus.rs:1461 src/ui/compact.rs:567
+#: src/ui/videos.rs:347
 msgid "Remove from My Collection"
 msgstr "Удалить из Моей коллекции"
 
-#: src/ui/player_bar.rs:1098 src/ui/widgets.rs:2272 src/ui/widgets.rs:3891
-#: src/ui/collection.rs:4069 src/ui/collection.rs:4091 src/ui/radio.rs:255
-#: src/ui/menus.rs:716 src/ui/menus.rs:730 src/ui/menus.rs:1280
-#: src/ui/compact.rs:505
+#: src/ui/player_bar.rs:1230 src/ui/widgets.rs:2658 src/ui/widgets.rs:4686
+#: src/ui/widgets.rs:6238 src/ui/collection.rs:5256 src/ui/collection.rs:5278
+#: src/ui/radio.rs:285 src/ui/menus.rs:769 src/ui/menus.rs:783
+#: src/ui/menus.rs:1463 src/ui/compact.rs:569 src/ui/videos.rs:353
 msgid "Add to My Collection"
 msgstr "Добавить в Мою коллекцию"
 
-#: src/ui/player_bar.rs:1169
+#: src/ui/player_bar.rs:1296
 msgid "Don't play this"
 msgstr "Не воспроизводить это"
 
-#: src/ui/player_bar.rs:1242 src/ui/queue.rs:1329 src/ui/widgets.rs:2316
-#: src/ui/widgets.rs:3841 src/ui/artist.rs:969 src/ui/artist.rs:1676
-#: src/ui/artist.rs:1835 src/ui/artist.rs:2272 src/ui/collection.rs:1210
-#: src/ui/now_playing.rs:1124 src/ui/now_playing_video.rs:312
-#: src/ui/sticky.rs:488 src/ui/album_credits.rs:549 src/ui/uploads.rs:1542
+#: src/ui/player_bar.rs:1377 src/ui/queue.rs:1462 src/ui/widgets.rs:2702
+#: src/ui/widgets.rs:4622 src/ui/artist.rs:1103 src/ui/artist.rs:2006
+#: src/ui/artist.rs:2172 src/ui/artist.rs:2678 src/ui/collection.rs:1664
+#: src/ui/search.rs:2488 src/ui/now_playing.rs:1527
+#: src/ui/now_playing_video.rs:363 src/ui/videos.rs:377 src/ui/sticky.rs:490
+#: src/ui/album_credits.rs:647 src/ui/uploads.rs:1694
 msgid "More"
 msgstr "Ещё"
 
-#: src/ui/player_bar.rs:1460 src/ui/player_bar.rs:1467 src/ui/artist.rs:938
-#: src/ui/artist.rs:1672 src/ui/artist.rs:1815 src/ui/artist.rs:1880
-#: src/ui/artist.rs:2218 src/ui/collection.rs:1163 src/ui/menus.rs:1627
-#: src/ui/titlebar.rs:184 src/ui/sticky.rs:562
+#: src/ui/player_bar.rs:1647 src/ui/player_bar.rs:1654 src/ui/artist.rs:1071
+#: src/ui/artist.rs:2002 src/ui/artist.rs:2152 src/ui/artist.rs:2217
+#: src/ui/artist.rs:2624 src/ui/collection.rs:1617 src/ui/collection.rs:1915
+#: src/ui/menus.rs:1817 src/ui/titlebar.rs:266 src/ui/sticky.rs:593
 msgid "Shuffle"
 msgstr "Перемешать"
 
-#: src/ui/player_bar.rs:1493 src/ui/compact.rs:427
-#: src/ui/now_playing_video.rs:498 src/ui/titlebar.rs:183
+#: src/ui/player_bar.rs:1684 src/app.rs:970 src/app.rs:13608
+#: src/ui/compact.rs:483 src/ui/now_playing_video.rs:566 src/ui/titlebar.rs:265
 msgid "Previous"
 msgstr "Предыдущий"
 
-#: src/ui/player_bar.rs:1540 src/ui/collection.rs:1408 src/ui/compact.rs:434
-#: src/ui/now_playing_video.rs:517
+#: src/ui/player_bar.rs:1731 src/ui/collection.rs:1887 src/ui/compact.rs:490
+#: src/ui/now_playing_video.rs:585 src/ui/uploads.rs:408
 msgid "Pause"
 msgstr "Пауза"
 
-#: src/ui/player_bar.rs:1542 src/ui/artist.rs:919 src/ui/artist.rs:1671
-#: src/ui/artist.rs:1822 src/ui/artist.rs:1890 src/ui/artist.rs:2210
-#: src/ui/collection.rs:1410 src/ui/compact.rs:436
-#: src/ui/now_playing_video.rs:519
+#: src/ui/player_bar.rs:1733 src/app.rs:31528 src/ui/artist.rs:1052
+#: src/ui/artist.rs:2001 src/ui/artist.rs:2159 src/ui/artist.rs:2227
+#: src/ui/artist.rs:2616 src/ui/collection.rs:1889 src/ui/compact.rs:492
+#: src/ui/now_playing_video.rs:587 src/ui/uploads.rs:410
 msgid "Play"
 msgstr "Воспроизвести"
 
-#: src/ui/player_bar.rs:1572 src/ui/compact.rs:446
-#: src/ui/now_playing_video.rs:535 src/ui/titlebar.rs:182
+#: src/ui/player_bar.rs:1763 src/app.rs:969 src/app.rs:13607
+#: src/ui/compact.rs:502 src/ui/now_playing_video.rs:603 src/ui/titlebar.rs:264
 msgid "Next"
 msgstr "Следующий"
 
-#: src/ui/player_bar.rs:1581 src/ui/titlebar.rs:185
+#: src/ui/player_bar.rs:1772 src/ui/titlebar.rs:267
 msgid "Repeat"
 msgstr "Повтор"
 
-#: src/ui/player_bar.rs:1585
+#: src/ui/player_bar.rs:1776
 msgid "Repeat one"
 msgstr "Повторять один трек"
 
-#: src/ui/player_bar.rs:1590
+#: src/ui/player_bar.rs:1781
 msgid "Repeat off"
 msgstr "Выключить повтор"
 
-#: src/ui/player_bar.rs:1721 src/ui/compact.rs:578
+#: src/ui/player_bar.rs:2028 src/ui/compact.rs:648
+#: src/ui/now_playing_video.rs:653
 msgid "Playback position (%)"
 msgstr "Позиция воспроизведения (%)"
 
-#: src/ui/player_bar.rs:1815 src/ui/player_utility.rs:502
+#: src/ui/player_bar.rs:2186 src/ui/player_utility.rs:623
 msgid "Bit-perfect"
 msgstr "Bit-perfect"
 
-#: src/ui/player_bar.rs:1933
+#: src/ui/player_bar.rs:2322 src/ui/keys.rs:330
 msgid "Compact mode"
 msgstr "Компактный режим"
 
-#: src/ui/player_bar.rs:1997
+#: src/ui/player_bar.rs:2386
 msgid ""
 "Bit-perfect playback: the volume stays at 100%. Turn the volume down on your "
 "device."
@@ -372,103 +377,153 @@ msgstr ""
 "Воспроизведение bit-perfect: громкость остаётся на 100 %. Уменьшите её на "
 "своём устройстве."
 
-#: src/ui/player_bar.rs:2002
+#: src/ui/player_bar.rs:2391
 msgid "This device's volume can't be changed from Tidalfast"
 msgstr "Громкость этого устройства нельзя изменить из Tidalfast"
 
-#: src/ui/player_bar.rs:2041 src/ui/queue.rs:24 src/ui/queue.rs:41
+#: src/ui/player_bar.rs:2437 src/ui/queue.rs:25 src/ui/queue.rs:43
 msgid "Queue"
 msgstr "Очередь"
 
-#: src/ui/queue.rs:42 src/ui/menus.rs:578 src/ui/menus.rs:654
+#: src/ui/player_bar.rs:2952 src/ui/settings.rs:660
+msgctxt "video quality"
+msgid "Auto"
+msgstr "Авто"
+
+#: src/ui/player_bar.rs:2953 src/ui/settings.rs:661
+msgid "The best that fits the window"
+msgstr "Лучшее, что помещается в окно"
+
+#: src/ui/player_bar.rs:2979 src/ui/settings.rs:562
+msgctxt "streaming quality"
+msgid "Max"
+msgstr "Макс."
+
+#: src/ui/player_bar.rs:2980 src/ui/settings.rs:563
+msgid "Up to 24-bit, 192 kHz"
+msgstr "До 24 бит, 192 кГц"
+
+#: src/ui/player_bar.rs:2984 src/ui/settings.rs:557
+msgctxt "streaming quality"
+msgid "Lossless"
+msgstr "Без потерь"
+
+#: src/ui/player_bar.rs:2985 src/ui/settings.rs:558
+msgid "16-bit, 44.1 kHz"
+msgstr "16 бит, 44,1 кГц"
+
+#: src/ui/player_bar.rs:2989 src/ui/settings.rs:552
+msgctxt "streaming quality"
+msgid "High"
+msgstr "Высокое"
+
+#: src/ui/player_bar.rs:2990 src/ui/settings.rs:553
+msgid "AAC 320 kbps"
+msgstr "AAC 320 кбит/с"
+
+#: src/ui/player_bar.rs:2994 src/ui/settings.rs:547
+msgctxt "streaming quality"
+msgid "Low"
+msgstr "Низкое"
+
+#: src/ui/player_bar.rs:2995
+msgid "AAC 96 kbps"
+msgstr ""
+
+#: src/ui/player_bar.rs:3039
+msgid "Playback settings"
+msgstr ""
+
+#: src/ui/queue.rs:44 src/ui/menus.rs:605 src/ui/menus.rs:697
 msgid "Recent"
 msgstr "Недавние"
 
-#: src/ui/queue.rs:79
+#: src/ui/queue.rs:92
 msgid "Save as a playlist"
 msgstr "Сохранить как плейлист"
 
-#: src/ui/queue.rs:96 src/ui/queue.rs:1073
+#: src/ui/queue.rs:173 src/ui/queue.rs:1187
 msgid "Clear queue"
 msgstr "Очистить очередь"
 
-#: src/ui/queue.rs:199 src/ui/queue.rs:212 src/ui/queue.rs:1030
+#: src/ui/queue.rs:278 src/ui/queue.rs:291 src/ui/queue.rs:1135
 msgid "Playing from"
 msgstr "Источник воспроизведения"
 
-#: src/ui/queue.rs:232
+#: src/ui/queue.rs:311
 msgid "Now playing"
 msgstr "Сейчас играет"
 
-#: src/ui/queue.rs:274
+#: src/ui/queue.rs:353
 msgid "Nothing queued"
 msgstr "Очередь пуста"
 
-#: src/ui/queue.rs:275
+#: src/ui/queue.rs:354
 msgid "Queued tracks appear here."
 msgstr "Здесь появятся добавленные в очередь треки."
 
 #. Translators: Songs added manually, before the current playlist or album continues.
-#: src/ui/queue.rs:295
+#: src/ui/queue.rs:374
 msgid "Playing next"
 msgstr "Добавлено в очередь"
 
-#: src/ui/queue.rs:402
+#: src/ui/queue.rs:482
 msgid "Next up from"
 msgstr "Далее из"
 
 #. Translators: Upcoming songs from the current playlist or album, after manually queued songs.
-#: src/ui/queue.rs:403 src/ui/queue.rs:412
+#: src/ui/queue.rs:483 src/ui/queue.rs:492
 msgid "Next up"
 msgstr "Далее"
 
-#: src/ui/queue.rs:458 src/ui/queue.rs:491 src/ui/widgets.rs:5490
-#: src/ui/collection.rs:3211 src/ui/plugins.rs:2270 src/ui/blocked.rs:49
+#: src/ui/queue.rs:538 src/ui/queue.rs:571 src/ui/widgets.rs:6976
+#: src/ui/collection.rs:4305 src/ui/plugins.rs:2360 src/ui/blocked.rs:49
 msgid "Retry"
 msgstr "Повторить"
 
-#: src/ui/queue.rs:473
+#: src/ui/queue.rs:553
 msgid "No recent plays"
 msgstr "Нет недавних прослушиваний"
 
-#: src/ui/queue.rs:474
+#: src/ui/queue.rs:554
 msgid "Played tracks appear here."
 msgstr "Здесь появятся прослушанные треки."
 
-#: src/ui/queue.rs:550
+#: src/ui/queue.rs:630 src/ui/search.rs:244
 msgid "Load more"
 msgstr "Загрузить ещё"
 
-#: src/ui/queue.rs:874 src/ui/queue.rs:889 src/ui/titlebar.rs:167
+#: src/ui/queue.rs:971 src/ui/queue.rs:986 src/ui/titlebar.rs:247
 msgid "Play queue"
 msgstr "Очередь воспроизведения"
 
-#: src/ui/queue.rs:901 src/ui/lyrics.rs:133 src/ui/artist.rs:826
-#: src/ui/dialogs.rs:792 src/ui/dialogs.rs:952 src/ui/dialogs.rs:1776
-#: src/ui/mod.rs:1326 src/ui/now_playing.rs:395 src/ui/now_playing_video.rs:152
-#: src/ui/now_playing_video.rs:490 src/ui/blocked.rs:29 src/ui/uploads.rs:492
+#: src/ui/queue.rs:999 src/ui/lyrics.rs:133 src/ui/artist.rs:958
+#: src/ui/dialogs.rs:1181 src/ui/dialogs.rs:1343 src/ui/dialogs.rs:2168
+#: src/ui/mod.rs:1423 src/ui/now_playing.rs:578 src/ui/now_playing_video.rs:173
+#: src/ui/now_playing_video.rs:558 src/ui/blocked.rs:29 src/ui/uploads.rs:564
 msgid "Close"
 msgstr "Закрыть"
 
-#: src/ui/queue.rs:998
+#: src/ui/queue.rs:1103
 msgid "History"
 msgstr "История"
 
-#: src/ui/queue.rs:1065 src/ui/widgets.rs:6298
+#: src/ui/queue.rs:1179 src/ui/widgets.rs:7830 src/ui/settings.rs:1030
+#: src/ui/collection.rs:1557
 msgid "Clear"
 msgstr "Очистить"
 
 #. Translators: {title} is a song name, {subtitle} its artists.
-#: src/ui/queue.rs:1154 src/ui/widgets.rs:1729
+#: src/ui/queue.rs:1277 src/ui/widgets.rs:2028
 #, rust-format
 msgid "Play {title}, {subtitle}"
 msgstr "Воспроизвести {title}, {subtitle}"
 
-#: src/ui/queue.rs:1314 src/ui/dialogs.rs:171
+#: src/ui/queue.rs:1447 src/ui/dialogs.rs:336
 msgid "Remove"
 msgstr "Удалить"
 
-#: src/ui/lyrics.rs:122 src/ui/compact.rs:316 src/ui/now_playing.rs:211
+#: src/ui/lyrics.rs:122 src/ui/compact.rs:372 src/ui/now_playing.rs:296
 msgid "Lyrics"
 msgstr "Текст песни"
 
@@ -480,185 +535,198 @@ msgstr "Текст песни на весь экран"
 msgid "Play a track to see its lyrics."
 msgstr "Включи трек, чтобы увидеть его текст."
 
-#: src/ui/lyrics.rs:184 src/ui/lyrics.rs:201 src/app.rs:12761
-#: src/ui/artist.rs:412 src/ui/artist.rs:446 src/ui/collection.rs:3554
-#: src/ui/collection.rs:3715 src/ui/collection.rs:3748
-#: src/ui/collection.rs:3807 src/ui/collection.rs:3929
-#: src/ui/collection.rs:3962 src/ui/collection.rs:4242 src/ui/library.rs:305
-#: src/ui/library.rs:470 src/ui/downloads.rs:40 src/ui/save_later.rs:154
-#: src/ui/purchases.rs:116
+#: src/ui/lyrics.rs:184 src/ui/lyrics.rs:201 src/ui/lyrics.rs:387
+#: src/ui/lyrics.rs:404 src/app.rs:13993 src/ui/artist.rs:505
+#: src/ui/artist.rs:539 src/ui/collection.rs:4648 src/ui/collection.rs:4893
+#: src/ui/collection.rs:4926 src/ui/collection.rs:4985
+#: src/ui/collection.rs:5116 src/ui/collection.rs:5149
+#: src/ui/collection.rs:5489 src/ui/library.rs:321 src/ui/library.rs:500
+#: src/ui/downloads.rs:40 src/ui/compact.rs:711 src/ui/compact.rs:758
+#: src/ui/now_playing.rs:978 src/ui/now_playing.rs:1007
+#: src/ui/now_playing.rs:1309 src/ui/now_playing.rs:1326
+#: src/ui/save_later.rs:157 src/ui/purchases.rs:119
 msgid "You're offline"
 msgstr "Нет подключения к сети"
 
-#: src/ui/lyrics.rs:187 src/ui/lyrics.rs:204 src/ui/artist.rs:415
-#: src/ui/artist.rs:449 src/ui/collection.rs:3557 src/ui/collection.rs:3718
-#: src/ui/collection.rs:3751 src/ui/collection.rs:3810
-#: src/ui/collection.rs:3932 src/ui/collection.rs:3965
-#: src/ui/collection.rs:4245 src/ui/library.rs:308 src/ui/library.rs:473
-#: src/ui/downloads.rs:55 src/ui/save_later.rs:157 src/ui/purchases.rs:119
+#: src/ui/lyrics.rs:187 src/ui/lyrics.rs:204 src/ui/lyrics.rs:390
+#: src/ui/lyrics.rs:407 src/ui/artist.rs:508 src/ui/artist.rs:542
+#: src/ui/collection.rs:4651 src/ui/collection.rs:4896
+#: src/ui/collection.rs:4929 src/ui/collection.rs:4988
+#: src/ui/collection.rs:5119 src/ui/collection.rs:5152
+#: src/ui/collection.rs:5492 src/ui/library.rs:324 src/ui/library.rs:503
+#: src/ui/downloads.rs:55 src/ui/now_playing.rs:981 src/ui/now_playing.rs:1010
+#: src/ui/now_playing.rs:1312 src/ui/now_playing.rs:1329
+#: src/ui/save_later.rs:160 src/ui/purchases.rs:122
 msgid "Tidalfast will reconnect automatically when your connection returns."
 msgstr "Tidalfast автоматически подключится, когда соединение восстановится."
 
-#: src/ui/lyrics.rs:213 src/ui/lyrics.rs:390 src/ui/settings.rs:592
-#: src/ui/downloads.rs:488 src/ui/now_playing.rs:724
-#: src/ui/album_credits.rs:590 src/ui/album_extras.rs:82
+#: src/ui/lyrics.rs:213 src/ui/lyrics.rs:416 src/ui/settings.rs:690
+#: src/ui/dialogs.rs:2336 src/ui/downloads.rs:502 src/ui/compact.rs:747
+#: src/ui/now_playing.rs:992 src/ui/album_credits.rs:820
+#: src/ui/album_extras.rs:82
 msgid "Try again"
 msgstr "Попробовать снова"
 
-#: src/ui/lyrics.rs:224 src/ui/lyrics.rs:401 src/ui/compact.rs:620
+#: src/ui/lyrics.rs:224 src/ui/lyrics.rs:427 src/ui/compact.rs:706
 msgid "No lyrics"
 msgstr "Нет текста песни"
 
-#: src/ui/lyrics.rs:225 src/ui/lyrics.rs:402
+#: src/ui/lyrics.rs:225 src/ui/lyrics.rs:428
 msgid "No lyrics found for this track."
 msgstr "Текст этой песни не найден."
 
-#: src/ui/lyrics.rs:234 src/ui/lyrics.rs:411 src/ui/compact.rs:616
+#: src/ui/lyrics.rs:234 src/ui/lyrics.rs:437 src/ui/compact.rs:702
 msgid "Instrumental"
 msgstr "Инструментальная композиция"
 
-#: src/ui/lyrics.rs:235 src/ui/lyrics.rs:412
+#: src/ui/lyrics.rs:235 src/ui/lyrics.rs:438
 msgid "No timed lyrics for this track."
 msgstr "Для этого трека нет синхронизированного текста."
 
-#: src/ui/lyrics.rs:359 src/ui/lyrics.rs:741
+#: src/ui/lyrics.rs:359 src/ui/lyrics.rs:781
 msgid "Sync Lyrics"
 msgstr "Синхронизировать текст"
 
-#: src/ui/lyrics.rs:793
+#: src/ui/lyrics.rs:833
 msgid "The lyrics service is busy right now. Try again in a moment."
 msgstr ""
 "Сервис текстов песен сейчас перегружен. Повторите попытку через минуту."
 
-#: src/ui/lyrics.rs:799
+#: src/ui/lyrics.rs:839
 msgid "Couldn't reach the lyrics service. Check your connection and try again."
 msgstr ""
 "Не удалось подключиться к сервису текстов песен. Проверьте подключение и "
 "повторите попытку."
 
 #. Translators: Keep {error} unchanged. It is the original failure detail.
-#: src/ui/lyrics.rs:806
+#: src/ui/lyrics.rs:846
 #, rust-format
 msgid "Couldn't fetch the lyrics: {error}"
 msgstr "Не удалось получить текст песни: {error}"
 
-#: src/ui/widgets.rs:1379 src/ui/library.rs:45
+#: src/ui/widgets.rs:1560 src/ui/library.rs:58 src/ui/library.rs:873
 msgid "Filter playlists"
 msgstr "Фильтр плейлистов"
 
-#: src/ui/widgets.rs:1407
+#: src/ui/widgets.rs:1588
 msgid "No editable playlists"
 msgstr "Нет плейлистов, которые можно изменить"
 
-#: src/ui/widgets.rs:1409 src/ui/library.rs:297
+#: src/ui/widgets.rs:1590 src/ui/library.rs:313 src/ui/library.rs:897
 msgid "No matching playlists"
 msgstr "Подходящих плейлистов нет"
 
 #. Translators: {column} is a column heading of a song list, such as Title.
-#: src/ui/widgets.rs:2939
+#: src/ui/widgets.rs:3434
 #, rust-format
 msgid "Sort by {column}"
 msgstr "Сортировка: {column}"
 
-#: src/ui/widgets.rs:2944
+#: src/ui/widgets.rs:3439
 msgctxt "column heading"
 msgid "TITLE"
 msgstr "НАЗВАНИЕ"
 
-#: src/ui/widgets.rs:2951
+#: src/ui/widgets.rs:3446
 msgid "Sort by playlist order"
 msgstr "Сортировать в порядке плейлиста"
 
-#: src/ui/widgets.rs:2977
+#: src/ui/widgets.rs:3472
 msgctxt "column heading"
 msgid "ARTIST"
 msgstr "ИСПОЛНИТЕЛЬ"
 
-#: src/ui/widgets.rs:2989
+#: src/ui/widgets.rs:3484
 msgctxt "column heading"
 msgid "ALBUM"
 msgstr "АЛЬБОМ"
 
-#: src/ui/widgets.rs:3001
+#: src/ui/widgets.rs:3496
 msgctxt "column heading"
 msgid "ADDED BY"
 msgstr "КТО ДОБАВИЛ"
 
-#: src/ui/widgets.rs:3013
+#: src/ui/widgets.rs:3508
 msgctxt "column heading"
 msgid "DATE ADDED"
 msgstr "ДАТА ДОБАВЛЕНИЯ"
 
-#: src/ui/widgets.rs:3041
+#: src/ui/widgets.rs:3536
 msgctxt "column heading"
 msgid "TIME"
 msgstr "ВРЕМЯ"
 
-#: src/ui/widgets.rs:3047
+#: src/ui/widgets.rs:3542
 msgid "Sort by duration"
 msgstr "Сортировать по длительности"
 
-#: src/ui/widgets.rs:3055
+#: src/ui/widgets.rs:3550
 msgctxt "column heading"
 msgid "BPM"
 msgstr "BPM"
 
-#: src/ui/widgets.rs:3057
+#: src/ui/widgets.rs:3552
 msgctxt "column heading"
 msgid "KEY"
 msgstr "ТОНАЛЬНОСТЬ"
 
-#: src/ui/widgets.rs:3863 src/ui/menus.rs:500
+#: src/ui/widgets.rs:4656 src/ui/menus.rs:522
 msgid "Add to playlist"
 msgstr "Добавить в плейлист"
 
-#: src/ui/widgets.rs:5453 src/app.rs:12347
+#: src/ui/widgets.rs:6287
+msgid "More options"
+msgstr ""
+
+#: src/ui/widgets.rs:6939 src/app.rs:13330
 msgid "That needs a connection. Turn off offline mode to use TIDAL."
 msgstr ""
 "Для этого нужно подключение. Выключите автономный режим, чтобы пользоваться "
 "TIDAL."
 
-#: src/ui/widgets.rs:5461 src/app.rs:13949 src/app.rs:13963
+#: src/ui/widgets.rs:6947 src/app.rs:3904 src/app.rs:15231 src/app.rs:15245
+#: src/ui/dialogs.rs:2314
 msgid "Network connection error. Check your connection."
 msgstr "Ошибка сетевого подключения. Проверьте соединение."
 
-#: src/ui/widgets.rs:5480 src/ui/downloads.rs:84 src/ui/downloads.rs:109
+#: src/ui/widgets.rs:6966 src/ui/dialogs.rs:2330 src/ui/downloads.rs:84
+#: src/ui/downloads.rs:109
 msgid "Go online"
 msgstr "Подключиться"
 
-#: src/ui/widgets.rs:5988
+#: src/ui/widgets.rs:7518
 msgid "Cut"
 msgstr "Вырезать"
 
-#: src/ui/widgets.rs:5993
+#: src/ui/widgets.rs:7523
 msgid "Copy"
 msgstr "Копировать"
 
-#: src/ui/widgets.rs:5998
+#: src/ui/widgets.rs:7528
 msgid "Paste"
 msgstr "Вставить"
 
-#: src/ui/widgets.rs:6015
+#: src/ui/widgets.rs:7545
 msgid "Select all"
 msgstr "Выделить всё"
 
-#: src/ui/widgets.rs:6597
+#: src/ui/widgets.rs:8234
 msgid "Host"
 msgstr "Хост"
 
-#: src/ui/widgets.rs:6614
+#: src/ui/widgets.rs:8251
 msgid "Port"
 msgstr "Порт"
 
-#: src/ui/widgets.rs:6632
+#: src/ui/widgets.rs:8269
 msgid "Username"
 msgstr "Имя пользователя"
 
-#: src/ui/widgets.rs:6643
+#: src/ui/widgets.rs:8280
 msgid "Password"
 msgstr "Пароль"
 
-#: src/ui/widgets.rs:6661
+#: src/ui/widgets.rs:8298
 msgid ""
 "Proxy login applies to Web requests. Local playback uses this proxy only "
 "without a login."
@@ -666,28 +734,36 @@ msgstr ""
 "Логин прокси применяется к веб-запросам. Локальное воспроизведение "
 "использует этот прокси только без логина."
 
-#: src/ui/widgets.rs:6665
+#: src/ui/widgets.rs:8302
 msgid ""
 "TIDAL hostnames are resolved by the proxy. Local playback connects directly."
 msgstr ""
 "Имена хостов TIDAL разрешаются через прокси. Локальное воспроизведение "
 "подключается напрямую."
 
-#: src/app.rs:1001
+#: src/app.rs:962 src/app.rs:13601
+msgid "Show or hide Tidalfast"
+msgstr ""
+
+#: src/app.rs:972 src/app.rs:13609 src/ui/keys.rs:336 src/ui/titlebar.rs:240
+msgid "Quit"
+msgstr "Выход"
+
+#: src/app.rs:1086
 msgid "Restoring proxy settings"
 msgstr "Восстановление настроек прокси"
 
-#: src/app.rs:1353
+#: src/app.rs:1450
 #, rust-format
 msgid "Tidalfast updated to v{version}"
 msgstr "Tidalfast обновлён до v{version}"
 
-#: src/app.rs:1356 src/ui/settings.rs:1835 src/ui/dialogs.rs:271
+#: src/app.rs:1453 src/ui/settings.rs:2107 src/ui/dialogs.rs:473
 msgid "What's new"
 msgstr "Что нового"
 
 #. Translators: {error} is a sentence saying why the proxy password could not be stored.
-#: src/app.rs:2387
+#: src/app.rs:2507
 #, rust-format
 msgid ""
 "{error} The original settings file is kept intact; changed preferences are "
@@ -696,99 +772,99 @@ msgstr ""
 "{error} Исходный файл настроек не изменён; изменённые параметры пока не "
 "сохранены."
 
-#: src/app.rs:2408
+#: src/app.rs:2528
 #, rust-format
 msgid "Couldn't load AutoEQ's headphone list: {error}"
 msgstr "Не удалось загрузить список наушников AutoEQ: {error}"
 
-#: src/app.rs:2424
+#: src/app.rs:2544
 #, rust-format
 msgid "Couldn't load the AutoEQ profile: {error}"
 msgstr "Не удалось загрузить профиль AutoEQ: {error}"
 
 #. Translators: {version} is a version number such as 1.4.0.
-#: src/app.rs:2568
+#: src/app.rs:2705
 #, rust-format
 msgid "Tidalfast {version} is available"
 msgstr "Доступен Tidalfast {version}"
 
-#: src/app.rs:2589
+#: src/app.rs:2726
 msgid "You're up to date"
 msgstr "У вас последняя версия"
 
-#: src/app.rs:2608
+#: src/app.rs:2745
 msgid "This build can't check for updates"
 msgstr "Эта сборка не может проверять обновления"
 
-#: src/app.rs:2610
+#: src/app.rs:2747
 msgid "Couldn't reach the update server"
 msgstr "Не удалось связаться с сервером обновлений"
 
 #. Translators: {error} is an error message from the playback engine.
-#: src/app.rs:2683
+#: src/app.rs:2820
 #, rust-format
 msgid "Local playback: {error}"
 msgstr "Локальное воспроизведение: {error}"
 
-#: src/app.rs:2728
+#: src/app.rs:2865
 msgid "TIDAL hasn't confirmed your playlist changes yet. Try refreshing again."
 msgstr ""
 "TIDAL ещё не подтвердил изменения вашего плейлиста. Попробуйте обновить ещё "
 "раз."
 
-#: src/app.rs:3222
+#: src/app.rs:3369
 msgid "The song you were playing isn't available anymore"
 msgstr "Трек, который вы слушали, больше недоступен"
 
 #. Translators: {name} is a song title.
-#: src/app.rs:3227
+#: src/app.rs:3374
 #, rust-format
 msgid "{name} isn't available anymore"
 msgstr "{name} больше недоступен"
 
-#: src/app.rs:3321 src/app/radio.rs:191 src/ui/radio.rs:37 src/ui/radio.rs:81
+#: src/app.rs:3469 src/app/radio.rs:191 src/ui/radio.rs:37 src/ui/radio.rs:81
 msgid "Radio"
 msgstr "Радио"
 
-#: src/app.rs:3355 src/api/models.rs:306 src/ui/search.rs:502
-#: src/ui/search.rs:1575 src/ui/search.rs:1771 src/ui/feed.rs:123
-#: src/ui/uploads.rs:1295
+#: src/app.rs:3503 src/api/models.rs:306 src/ui/search.rs:669
+#: src/ui/search.rs:1990 src/ui/search.rs:2322 src/ui/feed.rs:123
+#: src/ui/uploads.rs:1369
 msgid "Album"
 msgstr "Альбом"
 
-#: src/app.rs:3386
+#: src/app.rs:3534
 #, rust-format
 msgid "{artist} top tracks"
 msgstr "Популярные треки: {artist}"
 
-#: src/app.rs:3388
+#: src/app.rs:3536
 msgid "Top tracks"
 msgstr "Популярные треки"
 
-#: src/app.rs:3408 src/ui/radio.rs:198 src/ui/radio.rs:215
+#: src/app.rs:3556 src/ui/radio.rs:211 src/ui/radio.rs:233
 msgid "Mix"
 msgstr "Микс"
 
-#: src/app.rs:3952
+#: src/app.rs:4163
 #, rust-format
 msgid "Left out {count} filters this equalizer does not have"
 msgstr "Пропущено фильтров, которых нет в этом эквалайзере: {count}"
 
-#: src/app.rs:3961
+#: src/app.rs:4172
 #, rust-format
 msgid "That is not an Equalizer APO profile: {error}"
 msgstr "Это не профиль Equalizer APO: {error}"
 
-#: src/app.rs:4107
+#: src/app.rs:4318
 msgid "Proxy applied. Restarting local playback."
 msgstr "Прокси применён. Перезапуск локального воспроизведения."
 
-#: src/app.rs:4109
+#: src/app.rs:4320
 msgid "Proxy settings applied"
 msgstr "Настройки прокси применены"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:4116
+#: src/app.rs:4327
 #, rust-format
 msgid ""
 "Proxy could not be applied: {error}. Previous connection settings are still "
@@ -797,177 +873,182 @@ msgstr ""
 "Не удалось применить прокси: {error}. Используются прежние настройки "
 "подключения."
 
-#: src/app.rs:6027
+#: src/app.rs:6496
 msgid "Removed from queue"
 msgstr "Удалено из очереди"
 
-#: src/app.rs:6141
+#: src/app.rs:6610
 msgid "Queue cleared"
 msgstr "Очередь очищена"
 
 #. Translators: Keep {date} unchanged. It is a date in YYYY-MM-DD form.
-#: src/app.rs:6171 src/app.rs:21622
+#: src/app.rs:6640 src/app.rs:22935
 #, rust-format
 msgid "Queue {date}"
 msgstr "Очередь {date}"
 
-#: src/app.rs:6780
+#: src/app.rs:7259
 msgid "Your TIDAL sign-in expired. Please sign in again."
 msgstr "Срок действия входа в TIDAL истёк. Войдите снова."
 
 #. Translators: {error} is an error message.
-#: src/app.rs:6787
+#: src/app.rs:7266
 #, rust-format
 msgid "Couldn't load your profile: {error}"
 msgstr "Не удалось загрузить профиль: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7172
+#: src/app.rs:7651
 #, rust-format
 msgid "Couldn't load more playlists: {error}"
 msgstr "Не удалось загрузить ещё плейлисты: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7480
+#: src/app.rs:7975
 #, rust-format
 msgid "Couldn't create the playlist: {error}"
 msgstr "Не удалось создать плейлист: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7498 src/app.rs:7516 src/app.rs:7712
+#: src/app.rs:7993 src/app.rs:8011 src/app.rs:8215
 #, rust-format
 msgid "Couldn't update the playlist: {error}"
 msgstr "Не удалось обновить плейлист: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7539 src/app.rs:7676
+#: src/app.rs:8034 src/app.rs:8179
 #, rust-format
 msgid "Playlist change failed: {error}"
 msgstr "Не удалось изменить плейлист: {error}"
 
 #. Translators: {name} is an album name and {error} is an error message.
-#: src/app.rs:7560 src/app.rs:9978
+#: src/app.rs:8061 src/app.rs:10738
 #, rust-format
 msgid "Couldn't add {name} to queue: {error}"
 msgstr "Не удалось добавить «{name}» в очередь: {error}"
 
-#: src/app.rs:7589
+#: src/app.rs:8091
 msgid "Couldn't delete the folder, its playlists couldn't be moved out"
 msgstr "Не удалось удалить папку: плейлисты из неё не удалось вынести"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:7596
+#: src/app.rs:8098
 #, rust-format
 msgid "Folder change failed: {error}"
 msgstr "Не удалось изменить папку: {error}"
 
-#: src/app.rs:7887
+#: src/app.rs:8390
 msgid "We won't play this song again"
 msgstr "Этот трек больше не будет воспроизводиться"
 
-#: src/app.rs:7890
+#: src/app.rs:8393
 msgid "Couldn't block this song"
 msgstr "Не удалось заблокировать этот трек"
 
-#: src/app.rs:7919
+#: src/app.rs:8422
 msgid "We'll play this song again"
 msgstr "Мы снова будем включать эту песню"
 
-#: src/app.rs:7930
+#: src/app.rs:8433
 msgid "Couldn't unblock this song"
 msgstr "Не удалось разблокировать песню"
 
-#: src/app.rs:7949
+#: src/app.rs:8452
 msgid "We won't play this artist in mixes and radio"
 msgstr "Мы не будем включать этого исполнителя в миксах и радио"
 
-#: src/app.rs:7951
+#: src/app.rs:8454
 msgid "We'll play this artist again"
 msgstr "Мы снова будем включать этого исполнителя"
 
-#: src/app.rs:7956
+#: src/app.rs:8459
 msgid "Couldn't block this artist"
 msgstr "Не удалось заблокировать исполнителя"
 
-#: src/app.rs:7958
+#: src/app.rs:8461
 msgid "Couldn't unblock this artist"
 msgstr "Не удалось разблокировать исполнителя"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:8038
+#: src/app.rs:8541
 #, rust-format
 msgid "Couldn't update My Collection: {error}"
 msgstr "Не удалось обновить Мою коллекцию: {error}"
 
 #. Translators: {query} is the words someone searched for.
-#: src/app.rs:8087
+#: src/app.rs:8590
 #, rust-format
 msgid "Nothing on TIDAL matches “{query}”"
 msgstr "В TIDAL ничего не найдено по запросу «{query}»"
 
 #. Translators: {query} is the words someone searched for; {error} is an error message.
-#: src/app.rs:8095
+#: src/app.rs:8598
 #, rust-format
 msgid "Couldn't search for “{query}”: {error}"
 msgstr "Не удалось найти «{query}»: {error}"
 
-#: src/app.rs:8133 src/ui/keys.rs:230 src/ui/search.rs:153 src/ui/topbar.rs:429
-#: src/ui/titlebar.rs:166
+#: src/app.rs:8637 src/ui/keys.rs:287 src/ui/search.rs:223 src/ui/topbar.rs:435
+#: src/ui/titlebar.rs:246
 msgid "Search"
 msgstr "Поиск"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:8445
+#: src/app.rs:8959 src/app.rs:8993
 #, rust-format
 msgid "Cannot open this track: {error}"
 msgstr "Не удаётся открыть этот трек: {error}"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:8517 src/app.rs:8541
+#: src/app.rs:9044 src/app.rs:9068
 #, rust-format
 msgid "Couldn't add to queue: {error}"
 msgstr "Не удалось добавить в очередь: {error}"
 
-#: src/app.rs:8644
+#: src/app.rs:9190
 msgid "This track's album is not on TIDAL"
 msgstr "Альбома этого трека нет в TIDAL"
 
-#: src/app.rs:8657
+#: src/app.rs:9203
 msgid "Tidalfast cannot open this kind of TIDAL link"
 msgstr "Tidalfast не умеет открывать такие ссылки TIDAL"
 
-#: src/app.rs:8881
+#: src/app.rs:9540
 msgid "Nothing is playing. Pick something first"
 msgstr "Ничего не играет. Сначала выбери, что включить"
 
-#: src/app.rs:9289
+#: src/app.rs:9992
 msgid "Playback isn't ready yet. Sign in to TIDAL first"
 msgstr "Воспроизведение ещё не готово. Сначала войдите в TIDAL"
 
-#: src/app.rs:9677 src/app.rs:9682
+#: src/app.rs:10380 src/app.rs:10385
 msgid "Pick something to play"
 msgstr "Выбери, что включить"
 
+#. Translators: {name} is an album, playlist, or mix name.
 #. Translators: {name} is an album name.
-#: src/app.rs:9943 src/app.rs:12867
+#: src/app.rs:10655 src/app.rs:10703 src/app.rs:14100
 #, rust-format
 msgid "Loading {name} to queue…"
 msgstr "Добавление «{name}» в очередь…"
 
-#: src/app.rs:9962
+#: src/app.rs:10722
 msgid "Playback device changed. Add the album to queue again"
 msgstr "Устройство воспроизведения сменилось. Добавь альбом в очередь ещё раз"
 
-#: src/app.rs:9971 src/app.rs:9989 src/app.rs:9998
+#: src/app.rs:10731 src/app.rs:10749 src/app.rs:10758
 msgid "Couldn't load the album's tracks in order. Try again"
 msgstr "Не удалось загрузить треки альбома по порядку. Попробуй ещё раз"
 
-#: src/app.rs:10037
+#: src/app.rs:10800
 msgid "This album has no playable tracks to queue"
 msgstr "В этом альбоме нет треков, которые можно добавить в очередь"
 
+#: src/app.rs:10802
+msgid "No playable tracks to queue"
+msgstr ""
+
 #. Translators: {count} is a number of songs and {name} is an album name.
-#: src/app.rs:10046
+#: src/app.rs:10812
 #, rust-format
 msgid "{count} track from {name} added to queue"
 msgid_plural "{count} tracks from {name} added to queue"
@@ -976,7 +1057,7 @@ msgstr[1] "{count} трека из «{name}» добавлены в очеред
 msgstr[2] "{count} треков из «{name}» добавлено в очередь"
 
 #. Translators: {count} is a number of songs.
-#: src/app.rs:10090
+#: src/app.rs:10856
 #, rust-format
 msgid "{count} track added to queue"
 msgid_plural "{count} tracks added to queue"
@@ -985,27 +1066,27 @@ msgstr[1] "{count} трека добавлены в очередь"
 msgstr[2] "{count} треков добавлено в очередь"
 
 #. Translators: {name} is a song, album, or playlist name.
-#: src/app.rs:10127
+#: src/app.rs:10905
 #, rust-format
 msgid "{name} added to queue"
 msgstr "Добавлено в очередь: {name}"
 
 #. Translators: {name} is a playlist name.
-#: src/app.rs:10436
+#: src/app.rs:11214
 #, rust-format
 msgid "Added to {name}"
 msgstr "Добавлено в «{name}»"
 
-#: src/app.rs:10438 src/ui/settings.rs:830 src/ui/titlebar.rs:163
+#: src/app.rs:11216 src/ui/settings.rs:1091 src/ui/titlebar.rs:242
 msgid "View"
 msgstr "Вид"
 
-#: src/app.rs:10563
+#: src/app.rs:11350
 msgid "The clipboard has no TIDAL song links"
 msgstr "В буфере обмена нет ссылок на треки TIDAL"
 
 #. Translators: {count} is the number of pasted links that failed.
-#: src/app.rs:10644
+#: src/app.rs:11431
 #, rust-format
 msgid "{count} pasted link could not be added"
 msgid_plural "{count} pasted links could not be added"
@@ -1013,53 +1094,53 @@ msgstr[0] "Не удалось добавить {count} вставленную �
 msgstr[1] "Не удалось добавить {count} вставленные ссылки"
 msgstr[2] "Не удалось добавить {count} вставленных ссылок"
 
-#: src/app.rs:11343
+#: src/app.rs:12146 src/app.rs:12311
 msgid "Removed from playlist"
 msgstr "Удалено из плейлиста"
 
-#: src/app.rs:11414
+#: src/app.rs:12370
 msgid "Playlist created"
 msgstr "Плейлист создан"
 
-#: src/app.rs:11446
+#: src/app.rs:12402
 msgid "Playlist updated"
 msgstr "Плейлист обновлён"
 
-#: src/app.rs:11463
+#: src/app.rs:12419
 msgid "Playlist is now public"
 msgstr "Плейлист теперь открытый"
 
-#: src/app.rs:11465
+#: src/app.rs:12421
 msgid "Playlist is now private"
 msgstr "Плейлист теперь закрытый"
 
-#: src/app.rs:11481
+#: src/app.rs:12437
 msgid "Playlist deleted"
 msgstr "Плейлист удалён"
 
-#: src/app.rs:11524
+#: src/app.rs:12480
 msgid "Folder created"
 msgstr "Папка создана"
 
-#: src/app.rs:11540
+#: src/app.rs:12496
 msgid "Folder renamed"
 msgstr "Папка переименована"
 
-#: src/app.rs:11559
+#: src/app.rs:12515
 msgid "Folder deleted"
 msgstr "Папка удалена"
 
-#: src/app.rs:11599 src/app.rs:11639 src/app/uploads.rs:511
-#: src/app/uploads.rs:516
+#: src/app.rs:12562 src/app.rs:12602 src/app/uploads.rs:547
+#: src/app/uploads.rs:552
 msgid "Link copied"
 msgstr "Ссылка скопирована"
 
-#: src/app.rs:11605
+#: src/app.rs:12568
 msgid "Embed code copied"
 msgstr "Код для вставки скопирован"
 
 #. Translators: {count} is a number of song links, always more than one.
-#: src/app.rs:11643
+#: src/app.rs:12606
 #, rust-format
 msgid "{count} link copied"
 msgid_plural "{count} links copied"
@@ -1067,15 +1148,15 @@ msgstr[0] "Скопирована {count} ссылка"
 msgstr[1] "Скопировано {count} ссылки"
 msgstr[2] "Скопировано {count} ссылок"
 
-#: src/app.rs:11719
+#: src/app.rs:12689
 msgid "Picture copied"
 msgstr "Изображение скопировано"
 
-#: src/app.rs:11721
+#: src/app.rs:12691
 msgid "The picture could not be copied"
 msgstr "Не удалось скопировать изображение"
 
-#: src/app.rs:11959
+#: src/app.rs:12936
 msgid ""
 "TIDAL doesn't let apps reorder your playlists, so this order is saved on "
 "this computer"
@@ -1083,83 +1164,83 @@ msgstr ""
 "TIDAL не позволяет приложениям менять порядок плейлистов, поэтому этот "
 "порядок сохранён на этом компьютере"
 
-#: src/app.rs:12006
+#: src/app.rs:12989
 msgid "Restarting local playback"
 msgstr "Перезапуск локального воспроизведения"
 
-#: src/app.rs:12074
+#: src/app.rs:13057
 msgid "Play history cleared"
 msgstr "История прослушивания очищена"
 
 #. Translators: {size} is a size in megabytes, such as 12.5.
-#: src/app.rs:12085
+#: src/app.rs:13068
 #, rust-format
 msgid "Cleared {size} MB of artwork"
 msgstr "Удалено {size} МБ обложек"
 
 #. Translators: {error} is an error message.
-#: src/app.rs:12091
+#: src/app.rs:13074
 #, rust-format
 msgid "Couldn't clear artwork: {error}"
 msgstr "Не удалось удалить обложки: {error}"
 
-#: src/app.rs:12202
+#: src/app.rs:13185
 msgid "Copied as an Equalizer APO profile"
 msgstr "Скопировано как профиль Equalizer APO"
 
-#: src/app.rs:12336
+#: src/app.rs:13319
 msgid "Collaborator invites aren't available in Tidalfast yet"
 msgstr "Приглашения соавторов в Tidalfast пока недоступны"
 
-#: src/app.rs:12433
+#: src/app.rs:13416
 msgid "Offline mode is on. Turn it off to check for updates."
 msgstr "Автономный режим включён. Выключите его, чтобы проверять обновления."
 
-#: src/app.rs:12566
+#: src/app.rs:13562
 msgid "Couldn't change whether Tidalfast starts at login."
 msgstr "Не удалось изменить запуск Tidalfast при входе в систему."
 
-#: src/app.rs:12881 src/ui/collection.rs:1154
+#: src/app.rs:14114 src/ui/collection.rs:1608
 msgid "No playable tracks in this view"
 msgstr "Здесь нет треков, доступных для воспроизведения"
 
-#: src/app.rs:13755 src/ui/now_playing_video.rs:212
+#: src/app.rs:15019 src/ui/now_playing_video.rs:234
 msgid "Loading…"
 msgstr "Загрузка…"
 
-#: src/app.rs:13880
+#: src/app.rs:15162
 msgid "Couldn't start playback"
 msgstr "Не удалось начать воспроизведение"
 
-#: src/app.rs:13881
+#: src/app.rs:15163
 msgid "Couldn't pause"
 msgstr "Не удалось поставить на паузу"
 
-#: src/app.rs:13882
+#: src/app.rs:15164
 msgid "Couldn't skip"
 msgstr "Не удалось переключить трек"
 
-#: src/app.rs:13883
+#: src/app.rs:15165
 msgid "Couldn't go back"
 msgstr "Не удалось вернуться назад"
 
-#: src/app.rs:13884
+#: src/app.rs:15166
 msgid "Couldn't seek"
 msgstr "Не удалось перемотать"
 
-#: src/app.rs:13885
+#: src/app.rs:15167
 msgid "Couldn't change the volume"
 msgstr "Не удалось изменить громкость"
 
-#: src/app.rs:13886
+#: src/app.rs:15168
 msgid "Couldn't change shuffle"
 msgstr "Не удалось изменить режим перемешивания"
 
-#: src/app.rs:13887
+#: src/app.rs:15169
 msgid "Couldn't change repeat"
 msgstr "Не удалось изменить режим повтора"
 
-#: src/app.rs:13930
+#: src/app.rs:15212
 msgid ""
 "No audio output device was found. Connect or enable one, then press play "
 "again."
@@ -1167,117 +1248,85 @@ msgstr ""
 "Устройство вывода звука не найдено. Подключи или включи его, затем снова "
 "нажми «Воспроизвести»."
 
-#: src/app.rs:13935
+#: src/app.rs:15217
 msgid "This video can't be played in Tidalfast"
 msgstr "Это видео нельзя воспроизвести в Tidalfast"
 
-#: src/app.rs:13940
+#: src/app.rs:15222
 msgid "No internet connection. Tidalfast will carry on when you're back online"
 msgstr ""
 "Нет подключения к интернету. Tidalfast продолжит, когда вы снова будете в "
 "сети."
 
-#: src/app.rs:13954
+#: src/app.rs:15236
 msgid "TIDAL doesn't make this playlist's songs available to third-party apps."
 msgstr "TIDAL не предоставляет сторонним приложениям треки этого плейлиста."
 
 #. Translators: Keep {track} unchanged. It is the name of the song,
 #. playlist, album, or artist the radio is based on, not translated.
-#: src/app.rs:21642 src/app/radio.rs:38
+#: src/app.rs:22955 src/app/radio.rs:38
 #, rust-format
 msgid "{track} Radio"
 msgstr "Радио по треку «{track}»"
 
-#: src/ui/settings.rs:286
-msgid "General"
-msgstr "Общие"
-
-#: src/ui/settings.rs:287 src/ui/titlebar.rs:179
-msgid "Playback"
-msgstr "Воспроизведение"
-
-#: src/ui/settings.rs:288 src/ui/settings.rs:1533
-msgid "Downloads"
-msgstr "Загрузки"
-
-#: src/ui/settings.rs:289 src/ui/settings.rs:402
-msgid "Account"
-msgstr "Аккаунт"
-
-#: src/ui/settings.rs:290 src/ui/settings.rs:1830
-msgid "About"
-msgstr "О программе"
-
-#: src/ui/settings.rs:349
+#: src/ui/settings.rs:347
 msgid "Search settings"
 msgstr "Поиск настроек"
 
-#: src/ui/settings.rs:379 src/ui/keys.rs:255 src/ui/topbar.rs:904
-#: src/ui/titlebar.rs:157
+#: src/ui/settings.rs:351
+msgid "General"
+msgstr "Общие"
+
+#: src/ui/settings.rs:352 src/ui/titlebar.rs:261
+msgid "Playback"
+msgstr "Воспроизведение"
+
+#: src/ui/settings.rs:353 src/ui/settings.rs:1803
+msgid "Downloads"
+msgstr "Загрузки"
+
+#: src/ui/settings.rs:354 src/ui/settings.rs:496
+msgid "Account"
+msgstr "Аккаунт"
+
+#: src/ui/settings.rs:355 src/ui/settings.rs:2102
+msgid "About"
+msgstr "О программе"
+
+#: src/ui/settings.rs:464 src/ui/keys.rs:316 src/ui/topbar.rs:947
+#: src/ui/titlebar.rs:231
 msgid "Settings"
 msgstr "Настройки"
 
-#: src/ui/settings.rs:403 src/ui/titlebar.rs:160
+#: src/ui/settings.rs:497 src/ui/titlebar.rs:236
 msgid "Sign out"
 msgstr "Выйти из аккаунта"
 
-#: src/ui/settings.rs:404
+#: src/ui/settings.rs:498
 msgid "Streaming quality"
 msgstr "Качество потоковой передачи"
 
-#: src/ui/settings.rs:427
+#: src/ui/settings.rs:521
 msgid "TIDAL Free, playback needs a subscription"
 msgstr "TIDAL Free, для воспроизведения нужна подписка"
 
-#: src/ui/settings.rs:446
+#: src/ui/settings.rs:541
 msgid "Audio quality"
 msgstr "Качество звука"
 
-#: src/ui/settings.rs:447 src/ui/player_utility.rs:485
+#: src/ui/settings.rs:542 src/ui/player_utility.rs:606
 msgid "Bit-perfect (exclusive mode)"
 msgstr "Bit-perfect (монопольный режим)"
 
-#: src/ui/settings.rs:448
+#: src/ui/settings.rs:543
 msgid "Adaptive streaming"
 msgstr "Адаптивная потоковая передача"
 
-#: src/ui/settings.rs:452
-msgctxt "streaming quality"
-msgid "Low"
-msgstr "Низкое"
-
-#: src/ui/settings.rs:453
+#: src/ui/settings.rs:548
 msgid "AAC 96 kbps, the least data"
 msgstr "AAC 96 кбит/с, меньше всего трафика"
 
-#: src/ui/settings.rs:457
-msgctxt "streaming quality"
-msgid "High"
-msgstr "Высокое"
-
-#: src/ui/settings.rs:458
-msgid "AAC 320 kbps"
-msgstr "AAC 320 кбит/с"
-
-#: src/ui/settings.rs:462
-msgctxt "streaming quality"
-msgid "Lossless"
-msgstr "Без потерь"
-
-#: src/ui/settings.rs:463
-msgid "16-bit, 44.1 kHz"
-msgstr "16 бит, 44,1 кГц"
-
-#: src/ui/settings.rs:467
-msgctxt "streaming quality"
-msgid "Max"
-msgstr "Макс."
-
-#: src/ui/settings.rs:468
-msgid "Up to 24-bit, 192 kHz"
-msgstr "До 24 бит, 192 кГц"
-
-#: src/ui/settings.rs:476
+#: src/ui/settings.rs:571
 msgid ""
 "Max plays hi-res FLAC when you signed in with “Log in with Max (hi-res)” and "
 "TIDAL has it."
@@ -1285,11 +1334,11 @@ msgstr ""
 "Max воспроизводит Hi-Res FLAC, если вы вошли через «Войти с Max (Hi-Res)» и "
 "он есть в TIDAL."
 
-#: src/ui/settings.rs:483
+#: src/ui/settings.rs:578
 msgid "Automatically adjust audio quality based on your network conditions"
 msgstr "Автоматически подстраивает качество звука под состояние сети"
 
-#: src/ui/settings.rs:490
+#: src/ui/settings.rs:585
 msgid ""
 "Holds the audio device and sends each track at its own format, untouched. "
 "Equalizer, normalisation and crossfade are off while it is on; volume moves "
@@ -1299,11 +1348,11 @@ msgstr ""
 "без изменений. Эквалайзер, нормализация и кроссфейд отключены; громкость "
 "управляет собственным регулятором устройства, если он есть."
 
-#: src/ui/settings.rs:548
+#: src/ui/settings.rs:645
 msgid "Video quality"
 msgstr "Качество видео"
 
-#: src/ui/settings.rs:553
+#: src/ui/settings.rs:650
 msgid ""
 "Music videos play at this resolution or the closest below. Auto picks the "
 "best that fits the window."
@@ -1311,110 +1360,101 @@ msgstr ""
 "Музыкальные видео воспроизводятся в этом разрешении или ближайшем меньшем. "
 "Авто выбирает лучшее из подходящих по размеру окна."
 
-#: src/ui/settings.rs:563
-msgctxt "video quality"
-msgid "Auto"
-msgstr "Авто"
-
-#: src/ui/settings.rs:564
-msgid "The best that fits the window"
-msgstr "Лучшее, что помещается в окно"
-
-#: src/ui/settings.rs:580
+#: src/ui/settings.rs:678
 msgctxt "playback status"
 msgid "Ready"
 msgstr "Готово"
 
-#: src/ui/settings.rs:581
+#: src/ui/settings.rs:679
 msgid "TIDAL plays on this computer."
 msgstr "TIDAL воспроизводит музыку на этом компьютере."
 
-#: src/ui/settings.rs:585
+#: src/ui/settings.rs:683
 msgctxt "playback status"
 msgid "Connecting"
 msgstr "Подключение"
 
-#: src/ui/settings.rs:586
+#: src/ui/settings.rs:684
 msgid "Starting playback…"
 msgstr "Запуск воспроизведения…"
 
-#: src/ui/settings.rs:590
+#: src/ui/settings.rs:688
 msgctxt "playback status"
 msgid "Unavailable"
 msgstr "Недоступно"
 
-#: src/ui/settings.rs:595
+#: src/ui/settings.rs:693
 msgctxt "playback status"
 msgid "Not signed in"
 msgstr "Вход не выполнен"
 
-#: src/ui/settings.rs:596
+#: src/ui/settings.rs:694
 msgid "Sign in to TIDAL to play music."
 msgstr "Войдите в TIDAL, чтобы слушать музыку."
 
-#: src/ui/settings.rs:600
+#: src/ui/settings.rs:698
 msgid "Playback on this computer"
 msgstr "Воспроизведение на этом компьютере"
 
-#: src/ui/settings.rs:601
+#: src/ui/settings.rs:699
 msgid "Normalize volume"
 msgstr "Нормализация громкости"
 
-#: src/ui/settings.rs:602
+#: src/ui/settings.rs:700
 msgid "Autoplay"
 msgstr "Автовоспроизведение"
 
-#: src/ui/settings.rs:603
+#: src/ui/settings.rs:701
 msgid "Gapless playback"
 msgstr "Воспроизведение без пауз"
 
-#: src/ui/settings.rs:604 src/ui/settings.rs:1813
+#: src/ui/settings.rs:702 src/ui/settings.rs:2085
 msgid "Apply and restart playback"
 msgstr "Применить и перезапустить воспроизведение"
 
-#: src/ui/settings.rs:605 src/ui/settings.rs:1824
+#: src/ui/settings.rs:703 src/ui/settings.rs:2096
 msgid "Restart local playback to apply these settings."
 msgstr "Перезапусти локальное воспроизведение, чтобы применить эти настройки."
 
-#: src/ui/settings.rs:606
+#: src/ui/settings.rs:704
 msgid "Crossfade"
 msgstr "Кроссфейд"
 
-#: src/ui/settings.rs:607
+#: src/ui/settings.rs:705
 msgid "Report plays to TIDAL"
 msgstr "Сообщать TIDAL о прослушиваниях"
 
-#: src/ui/settings.rs:608
+#: src/ui/settings.rs:706
 msgid "Allow explicit content"
 msgstr "Разрешить откровенный контент"
 
-#: src/ui/settings.rs:609
+#: src/ui/settings.rs:707
 msgid "Allow AI content"
 msgstr "Разрешить контент ИИ"
 
-#: src/ui/settings.rs:610
+#: src/ui/settings.rs:708
 msgid "Output device"
 msgstr "Устройство вывода"
 
 #. Translators: {status} is a playback state such as Ready or Not set up.
-#: src/ui/settings.rs:614
+#: src/ui/settings.rs:712
 #, rust-format
 msgid "Status: {status}"
 msgstr "Состояние: {status}"
 
-#: src/ui/settings.rs:619
+#: src/ui/settings.rs:717
 msgid "Set the same volume level for all tracks."
 msgstr "Установить одинаковый уровень громкости для всех треков."
 
-#: src/ui/settings.rs:625
+#: src/ui/settings.rs:724
 msgid "Adjust the length of fading and overlap in between tracks."
 msgstr "Настройте длительность затухания и наложения между треками."
 
-#: src/ui/settings.rs:630
+#: src/ui/settings.rs:729
 msgid "The speakers or headphones to play on."
 msgstr "Динамики или наушники для воспроизведения."
 
-#: src/ui/settings.rs:636
+#: src/ui/settings.rs:736
 msgid ""
 "Tell TIDAL what you listen to, as its own apps do, for your history and "
 "recommendations."
@@ -1422,20 +1462,20 @@ msgstr ""
 "Сообщает TIDAL, что вы слушаете, как его собственные приложения, — для "
 "истории и рекомендаций."
 
-#: src/ui/settings.rs:641
+#: src/ui/settings.rs:741
 msgid "Keep playing similar content when your queue ends."
 msgstr ""
 "Продолжать воспроизведение похожего контента, когда очередь закончится."
 
-#: src/ui/settings.rs:645
+#: src/ui/settings.rs:746
 msgid "Play tracks without silence between them."
 msgstr "Треки воспроизводятся без тишины между ними."
 
-#: src/ui/settings.rs:648
+#: src/ui/settings.rs:749
 msgid "Output buffer"
 msgstr "Буфер вывода"
 
-#: src/ui/settings.rs:651
+#: src/ui/settings.rs:752
 msgid ""
 "More buffering can prevent clicks on busy computers. Less buffering makes "
 "controls respond sooner."
@@ -1443,11 +1483,11 @@ msgstr ""
 "Больший буфер помогает избежать щелчков на загруженном компьютере. Меньший "
 "ускоряет отклик элементов управления."
 
-#: src/ui/settings.rs:656
+#: src/ui/settings.rs:757
 msgid "Playback settings applied"
 msgstr "Настройки воспроизведения применены"
 
-#: src/ui/settings.rs:661
+#: src/ui/settings.rs:762
 msgid ""
 "When on, music labeled with the E badge will be playable. To prevent "
 "explicit music from playing, switch this off. Videos aren't included. "
@@ -1457,7 +1497,7 @@ msgstr ""
 "Чтобы запретить воспроизведение музыки с откровенным контентом, выключите "
 "эту функцию. Видео не включены. (Треки будут отображаться серым.)"
 
-#: src/ui/settings.rs:668
+#: src/ui/settings.rs:770
 msgid ""
 "When on, music labeled with the AI badge will be playable. To prevent AI-"
 "labeled music from playing, switch this off. (Tracks will appear greyed out.)"
@@ -1466,194 +1506,270 @@ msgstr ""
 "Чтобы запретить воспроизведение музыки с пометкой AI, выключите эту функцию. "
 "(Треки будут отображаться серым.)"
 
-#: src/ui/settings.rs:685
+#: src/ui/settings.rs:788
 msgid "Reconnect"
 msgstr "Переподключиться"
 
-#: src/ui/settings.rs:717
+#: src/ui/settings.rs:820
 msgid "Off"
 msgstr "Выкл."
 
-#: src/ui/settings.rs:812
+#: src/ui/settings.rs:915
 msgid "Playback settings applied."
 msgstr "Настройки воспроизведения применены."
 
-#: src/ui/settings.rs:821 src/ui/blocked.rs:18
+#: src/ui/settings.rs:928
+msgid "Last.fm"
+msgstr ""
+
+#: src/ui/settings.rs:929
+msgid "Scrobble to Last.fm"
+msgstr ""
+
+#: src/ui/settings.rs:935
+msgid ""
+"Send each listen to Last.fm with your own API key, for your history and "
+"recommendations."
+msgstr ""
+
+#: src/ui/settings.rs:940
+msgid "API key"
+msgstr ""
+
+#: src/ui/settings.rs:943
+msgid ""
+"Your own Last.fm API key (the public half). The secret is kept in the system "
+"credential store, never in this file."
+msgstr ""
+
+#: src/ui/settings.rs:947
+msgid "API secret"
+msgstr ""
+
+#: src/ui/settings.rs:950
+msgid ""
+"Pasted once and kept in the system credential store; it is never shown again."
+msgstr ""
+
+#: src/ui/settings.rs:954
+msgid "Connection"
+msgstr ""
+
+#: src/ui/settings.rs:957
+msgid "Sign in with Last.fm in the browser to link this computer."
+msgstr ""
+
+#: src/ui/settings.rs:1012
+msgid "Paste the secret once"
+msgstr ""
+
+#: src/ui/settings.rs:1021 src/ui/dialogs.rs:1899 src/ui/dialogs.rs:1964
+#: src/ui/dialogs.rs:2063 src/ui/equalizer.rs:675 src/ui/uploads.rs:1956
+msgid "Save"
+msgstr "Сохранить"
+
+#: src/ui/settings.rs:1043
+msgid "Waiting for the browser sign-in…"
+msgstr ""
+
+#: src/ui/settings.rs:1047
+#, rust-format
+msgid "Signed in as {user}"
+msgstr ""
+
+#: src/ui/settings.rs:1051
+#, rust-format
+msgid "Signed in as {user}, but the secret is missing."
+msgstr ""
+
+#: src/ui/settings.rs:1059
+msgid "Not connected."
+msgstr ""
+
+#: src/ui/settings.rs:1065
+msgid "Disconnect"
+msgstr ""
+
+#: src/ui/settings.rs:1070
+msgid "Connect"
+msgstr ""
+
+#: src/ui/settings.rs:1082 src/ui/blocked.rs:18
 msgid "Blocked"
 msgstr "Заблокированные"
 
-#: src/ui/settings.rs:824 src/ui/blocked.rs:41
+#: src/ui/settings.rs:1085 src/ui/blocked.rs:41
 msgid "View and edit your blocked content."
 msgstr "Просматривайте и редактируйте заблокированный контент."
 
-#: src/ui/settings.rs:838
+#: src/ui/settings.rs:1099
 msgid "Appearance"
 msgstr "Внешний вид"
 
-#: src/ui/settings.rs:839
+#: src/ui/settings.rs:1100
 msgid "Theme"
 msgstr "Тема"
 
-#: src/ui/settings.rs:840
+#: src/ui/settings.rs:1101
 msgid "Colour from album art"
 msgstr "Цвет из обложки"
 
-#: src/ui/settings.rs:841
+#: src/ui/settings.rs:1102
 msgid "Use Tidalfast's title bar"
 msgstr "Использовать заголовок окна Tidalfast"
 
-#: src/ui/settings.rs:842
+#: src/ui/settings.rs:1103
 msgid "Animated covers"
 msgstr "Анимированные обложки"
 
-#: src/ui/settings.rs:843
+#: src/ui/settings.rs:1104
 msgid "Audio metadata"
 msgstr "Метаданные аудио"
 
-#: src/ui/settings.rs:844
+#: src/ui/settings.rs:1105
 msgid "Hide Uploads tab"
 msgstr "Скрыть вкладку «Загрузки»"
 
-#: src/ui/settings.rs:845
+#: src/ui/settings.rs:1106
 msgid "Show collection in sidebar"
 msgstr "Показывать коллекцию в боковой панели"
 
-#: src/ui/settings.rs:852
+#: src/ui/settings.rs:1113
 msgid "Follow system uses your desktop's light or dark appearance."
 msgstr ""
 "«Как в системе» использует светлое или тёмное оформление рабочего стола."
 
-#: src/ui/settings.rs:856 src/ui/settings.rs:2332
+#: src/ui/settings.rs:1117 src/ui/settings.rs:2637
 msgid "Language"
 msgstr "Язык"
 
-#: src/ui/settings.rs:859
+#: src/ui/settings.rs:1120
 msgid ""
 "System follows your computer's language. Untranslated text stays in English."
 msgstr ""
 "«Системный» использует язык компьютера. Непереведённый текст остаётся на "
 "английском."
 
-#: src/ui/settings.rs:866
+#: src/ui/settings.rs:1128
 msgid "Use the current cover's colour in the notch player."
 msgstr "Использовать цвет текущей обложки в плеере у выреза экрана."
 
-#: src/ui/settings.rs:870
+#: src/ui/settings.rs:1133
 msgid "Interface zoom"
 msgstr "Масштаб интерфейса"
 
-#: src/ui/settings.rs:874
+#: src/ui/settings.rs:1137
 msgid "Ctrl+Plus and Ctrl+Minus work anywhere; Ctrl+0 resets."
 msgstr "Ctrl+Plus и Ctrl+Minus работают везде; Ctrl+0 сбрасывает масштаб."
 
-#: src/ui/settings.rs:878
+#: src/ui/settings.rs:1141
 msgid "Cmd+Plus and Cmd+Minus work anywhere; Cmd+0 resets."
 msgstr "Cmd+Plus и Cmd+Minus работают везде; Cmd+0 сбрасывает масштаб."
 
-#: src/ui/settings.rs:887
+#: src/ui/settings.rs:1150
 msgid ""
 "Draw Tidalfast's own title bar and window buttons instead of the desktop's."
 msgstr ""
 "Рисовать собственную строку заголовка и кнопки окна Tidalfast вместо "
 "элементов окружения рабочего стола."
 
-#: src/ui/settings.rs:895
+#: src/ui/settings.rs:1158
 msgid ""
 "Play TIDAL's moving album covers, silently, where covers are shown large."
 msgstr ""
 "Воспроизводит без звука анимированные обложки TIDAL там, где обложки "
 "показаны крупно."
 
-#: src/ui/settings.rs:900
+#: src/ui/settings.rs:1163
 msgid "Show additional fields (e.g. BPM) in track lists."
 msgstr "Показывать дополнительные поля (например, BPM) в списках треков."
 
-#: src/ui/settings.rs:904
+#: src/ui/settings.rs:1168
 msgid "Hide the Uploads tab from the navigation."
 msgstr "Скрыть вкладку «Загрузки» в навигации."
 
-#: src/ui/settings.rs:910
+#: src/ui/settings.rs:1175
 msgid "Show all collection items directly in the sidebar instead of a submenu."
 msgstr ""
 "Показывать все элементы коллекции прямо в боковой панели, а не в подменю."
 
-#: src/ui/settings.rs:914
+#: src/ui/settings.rs:1180
 msgid "Player background"
 msgstr "Фон плеера"
 
-#: src/ui/settings.rs:917
+#: src/ui/settings.rs:1183
 msgid "Choose your preferred look for the player background."
 msgstr "Выберите, как будет выглядеть фон плеера."
 
-#: src/ui/settings.rs:974
+#: src/ui/settings.rs:1242
 msgctxt "player background"
 msgid "Color"
 msgstr "Цвет"
 
-#: src/ui/settings.rs:975
+#: src/ui/settings.rs:1243
 msgctxt "player background"
 msgid "Blur"
 msgstr "Размытие"
 
-#: src/ui/settings.rs:1147
+#: src/ui/settings.rs:1415
 msgid "Window and tray"
 msgstr "Окно и трей"
 
-#: src/ui/settings.rs:1148
+#: src/ui/settings.rs:1416
 msgid "Keep music playing when the window closes"
 msgstr "Продолжать воспроизведение после закрытия окна"
 
-#: src/ui/settings.rs:1149
+#: src/ui/settings.rs:1417
 msgid "MacBook notch widget"
 msgstr "Виджет для выреза MacBook"
 
-#: src/ui/settings.rs:1150
+#: src/ui/settings.rs:1418
 msgid "Launch at login"
 msgstr "Запускать при входе в систему"
 
-#: src/ui/settings.rs:1151
+#: src/ui/settings.rs:1419
 msgid "Start minimized"
 msgstr "Запускать свёрнутым"
 
-#: src/ui/settings.rs:1158
+#: src/ui/settings.rs:1426
 msgid ""
 "Tidalfast hides to the system tray. Quit from the tray menu or with Ctrl+Q."
 msgstr ""
 "Tidalfast сворачивается в системный трей. Выйти можно через меню трея или по "
 "Ctrl+Q."
 
-#: src/ui/settings.rs:1162
+#: src/ui/settings.rs:1430
 msgid ""
 "Tidalfast hides to the system tray. Quit from the tray menu or with Cmd+Q."
 msgstr ""
 "Tidalfast сворачивается в системный трей. Выйти можно через меню трея или по "
 "Cmd+Q."
 
-#: src/ui/settings.rs:1171
+#: src/ui/settings.rs:1440
 msgid "Show interactive Now Playing widget when hovering over the notch."
 msgstr ""
 "Показывать интерактивный виджет «Сейчас играет» при наведении курсора на "
 "вырез."
 
-#: src/ui/settings.rs:1177
+#: src/ui/settings.rs:1446
 msgid "Open Tidalfast when you log in to this computer."
 msgstr "Открывать Tidalfast, когда вы входите в систему на этом компьютере."
 
-#: src/ui/settings.rs:1184
+#: src/ui/settings.rs:1454
 msgid "When Tidalfast opens at login, start with the window minimized."
 msgstr ""
 "Когда Tidalfast открывается при входе в систему, запускать его со свёрнутым "
 "окном."
 
-#: src/ui/settings.rs:1246
+#: src/ui/settings.rs:1516
 msgid "Plugins (TidaLuna)"
 msgstr "Плагины (TidaLuna)"
 
-#: src/ui/settings.rs:1247
+#: src/ui/settings.rs:1517
 msgid "Enable TidaLuna plugins"
 msgstr "Включить плагины TidaLuna"
 
-#: src/ui/settings.rs:1252
+#: src/ui/settings.rs:1522
 msgid ""
 "Run TidaLuna plugins inside Tidalfast. Off by default; turning it off "
 "unloads them and keeps them installed."
@@ -1661,31 +1777,31 @@ msgstr ""
 "Запускает плагины TidaLuna внутри Tidalfast. По умолчанию выключено; при "
 "выключении они выгружаются, но остаются установленными."
 
-#: src/ui/settings.rs:1274
+#: src/ui/settings.rs:1544
 msgid "Manage"
 msgstr "Управление"
 
-#: src/ui/settings.rs:1285
+#: src/ui/settings.rs:1555
 msgid "Proxy"
 msgstr "Прокси"
 
-#: src/ui/settings.rs:1287
+#: src/ui/settings.rs:1557
 msgid "Mode, host, port, username and password"
 msgstr "Режим, хост, порт, имя пользователя и пароль"
 
-#: src/ui/settings.rs:1290
+#: src/ui/settings.rs:1560
 msgid "Off, System, HTTP or SOCKS5 proxy for network requests."
 msgstr "Прокси для сетевых запросов: выключен, системный, HTTP или SOCKS5."
 
-#: src/ui/settings.rs:1293
+#: src/ui/settings.rs:1563
 msgid "Advanced"
 msgstr "Дополнительно"
 
-#: src/ui/settings.rs:1294
+#: src/ui/settings.rs:1564
 msgid "Middle-click autoscroll"
 msgstr "Автопрокрутка средней кнопкой"
 
-#: src/ui/settings.rs:1300
+#: src/ui/settings.rs:1570
 msgid ""
 "Middle-click a list, then move the pointer to scroll it. Off by default, "
 "because a middle click usually pastes on Linux."
@@ -1694,11 +1810,11 @@ msgstr ""
 "По умолчанию выключено, потому что в Linux средний щелчок обычно вставляет "
 "текст."
 
-#: src/ui/settings.rs:1305
+#: src/ui/settings.rs:1575
 msgid "TIDAL client"
 msgstr "Клиент TIDAL"
 
-#: src/ui/settings.rs:1308
+#: src/ui/settings.rs:1578
 msgid ""
 "Optional: a TIDAL client to sign in with instead of the built-in one. Leave "
 "empty to use the built-in one; changes apply at the next sign-in."
@@ -1706,24 +1822,24 @@ msgstr ""
 "Необязательно: клиент TIDAL для входа вместо встроенного. Оставьте пустым, "
 "чтобы использовать встроенный; изменения применяются при следующем входе."
 
-#: src/ui/settings.rs:1359
+#: src/ui/settings.rs:1629
 msgid "Client ID"
 msgstr "Client ID"
 
-#: src/ui/settings.rs:1364
+#: src/ui/settings.rs:1634
 msgid "Client secret"
 msgstr "Client secret"
 
-#: src/ui/settings.rs:1369
+#: src/ui/settings.rs:1639
 msgid "Browser sign-in client ID (Max)"
 msgstr "Client ID для входа через браузер (Max)"
 
-#: src/ui/settings.rs:1407
+#: src/ui/settings.rs:1677
 msgctxt "proxy"
 msgid "Mode"
 msgstr "Режим"
 
-#: src/ui/settings.rs:1410
+#: src/ui/settings.rs:1680
 msgid ""
 "Off ignores environment variables. System uses them, and the OS proxy on "
 "macOS and Windows."
@@ -1731,23 +1847,23 @@ msgstr ""
 "«Выкл.» игнорирует переменные окружения. «Системный» использует их, а в "
 "macOS и Windows также прокси ОС."
 
-#: src/ui/settings.rs:1462 src/ui/login.rs:338
+#: src/ui/settings.rs:1732 src/ui/login.rs:338
 msgid "Apply settings"
 msgstr "Применить настройки"
 
-#: src/ui/settings.rs:1474
+#: src/ui/settings.rs:1744
 msgid "Not using a proxy."
 msgstr "Прокси не используется."
 
-#: src/ui/settings.rs:1475
+#: src/ui/settings.rs:1745
 msgid "Using the system proxy."
 msgstr "Используется системный прокси."
 
-#: src/ui/settings.rs:1484
+#: src/ui/settings.rs:1754
 msgid "Equalizer"
 msgstr "Эквалайзер"
 
-#: src/ui/settings.rs:1490
+#: src/ui/settings.rs:1760
 msgid ""
 "Shape the sound of playback on this computer with ten sliders or parametric "
 "bands. It does not affect other devices."
@@ -1755,35 +1871,35 @@ msgstr ""
 "Настройте звук воспроизведения на этом компьютере десятью ползунками или "
 "параметрическими полосами. Другие устройства это не затрагивает."
 
-#: src/ui/settings.rs:1496
+#: src/ui/settings.rs:1766
 msgid "Presets"
 msgstr "Пресеты"
 
 #. Translators: a search keyword for the equalizer's preamplifier slider.
 #. Translators: the equalizer's preamplifier, which turns everything down to make room for boosts.
-#: src/ui/settings.rs:1498 src/ui/equalizer.rs:406
+#: src/ui/settings.rs:1768 src/ui/equalizer.rs:406
 msgid "Preamp"
 msgstr "Предусилитель"
 
 #. Translators: a search keyword for the equalizer's frequency band sliders.
-#: src/ui/settings.rs:1500
+#: src/ui/settings.rs:1770
 msgid "Bands"
 msgstr "Полосы"
 
-#: src/ui/settings.rs:1501 src/ui/equalizer.rs:102
+#: src/ui/settings.rs:1771 src/ui/equalizer.rs:102
 msgctxt "equalizer view"
 msgid "Parametric"
 msgstr "Параметрический"
 
-#: src/ui/settings.rs:1502 src/ui/equalizer.rs:772
+#: src/ui/settings.rs:1772 src/ui/equalizer.rs:772
 msgid "Headphone correction (AutoEQ)"
 msgstr "Коррекция наушников (AutoEQ)"
 
-#: src/ui/settings.rs:1536
+#: src/ui/settings.rs:1806
 msgid "Download quality"
 msgstr "Качество загрузки"
 
-#: src/ui/settings.rs:1539
+#: src/ui/settings.rs:1809
 msgid ""
 "Downloads are kept inside Tidalfast for offline listening, never as files to "
 "copy."
@@ -1791,152 +1907,152 @@ msgstr ""
 "Загрузки хранятся внутри Tidalfast для прослушивания офлайн, а не в виде "
 "файлов для копирования."
 
-#: src/ui/settings.rs:1543 src/ui/settings.rs:1624
+#: src/ui/settings.rs:1813 src/ui/settings.rs:1895
 msgid "Download over metered connections"
 msgstr "Загружать через лимитные подключения"
 
-#: src/ui/settings.rs:1546
+#: src/ui/settings.rs:1816
 msgid ""
 "Off: downloads wait while the system reports a metered or charged connection."
 msgstr ""
 "Выкл.: загрузки ждут, пока система сообщает о лимитном или платном "
 "подключении."
 
-#: src/ui/settings.rs:1550
+#: src/ui/settings.rs:1820
 msgid "Downloads at once"
 msgstr "Одновременные загрузки"
 
-#: src/ui/settings.rs:1551
+#: src/ui/settings.rs:1821
 msgid "How many tracks download at the same time."
 msgstr "Сколько треков загружается одновременно."
 
-#: src/ui/settings.rs:1554
+#: src/ui/settings.rs:1824
 msgid "Remove all downloads"
 msgstr "Удалить все загрузки"
 
-#: src/ui/settings.rs:1558 src/ui/settings.rs:1575
+#: src/ui/settings.rs:1828 src/ui/settings.rs:1845
 msgid "Offline mode"
 msgstr "Автономный режим"
 
-#: src/ui/settings.rs:1561
+#: src/ui/settings.rs:1831
 msgid ""
 "Play only your downloads and make no requests to TIDAL until you turn it off."
 msgstr ""
 "Воспроизводить только загруженные треки и не отправлять запросы в TIDAL, "
 "пока режим не выключен."
 
-#: src/ui/settings.rs:1590
+#: src/ui/settings.rs:1860
 msgid "Same as streaming"
 msgstr "Как при стриминге"
 
-#: src/ui/settings.rs:1668
+#: src/ui/settings.rs:1940
 msgid "Remove all"
 msgstr "Удалить всё"
 
-#: src/ui/settings.rs:1680
+#: src/ui/settings.rs:1952
 msgid "Storage"
 msgstr "Хранилище"
 
-#: src/ui/settings.rs:1681
+#: src/ui/settings.rs:1953
 msgid "Audio cache"
 msgstr "Кэш аудио"
 
-#: src/ui/settings.rs:1686
+#: src/ui/settings.rs:1958
 msgid "Artwork cache"
 msgstr "Кэш обложек"
 
 #. Translators: {folder} is the path of a cache folder.
-#: src/ui/settings.rs:1688 src/ui/settings.rs:1694 src/ui/settings.rs:1709
+#: src/ui/settings.rs:1960 src/ui/settings.rs:1966 src/ui/settings.rs:1981
 #, rust-format
 msgid "Stored in {folder}"
 msgstr "Хранится в {folder}"
 
-#: src/ui/settings.rs:1698
+#: src/ui/settings.rs:1970
 msgid "Play history"
 msgstr "История прослушивания"
 
 #. Translators: {file} is the path of the play history file.
-#: src/ui/settings.rs:1702
+#: src/ui/settings.rs:1974
 #, rust-format
 msgid "Tracks played here are stored in {file}. This file is never uploaded."
 msgstr ""
 "Треки, прослушанные здесь, хранятся в {file}. Этот файл никуда не "
 "отправляется."
 
-#: src/ui/settings.rs:1724
+#: src/ui/settings.rs:1996
 msgid "Clear artwork"
 msgstr "Очистить обложки"
 
-#: src/ui/settings.rs:1785
+#: src/ui/settings.rs:2057
 msgid "Clear history"
 msgstr "Очистить историю"
 
-#: src/ui/settings.rs:1831
+#: src/ui/settings.rs:2103
 msgid "Tidalfast is not affiliated with TIDAL."
 msgstr "Tidalfast не связан с TIDAL."
 
-#: src/ui/settings.rs:1832 src/ui/topbar.rs:908 src/ui/titlebar.rs:196
+#: src/ui/settings.rs:2104 src/ui/topbar.rs:951 src/ui/titlebar.rs:281
 msgid "Check for updates"
 msgstr "Проверить обновления"
 
-#: src/ui/settings.rs:1833
+#: src/ui/settings.rs:2105
 msgid "Checking…"
 msgstr "Проверка…"
 
-#: src/ui/settings.rs:1834 src/ui/dialogs.rs:1763 src/ui/keys.rs:265
-#: src/ui/topbar.rs:911 src/ui/titlebar.rs:191
+#: src/ui/settings.rs:2106 src/ui/dialogs.rs:2155 src/ui/keys.rs:326
+#: src/ui/topbar.rs:954 src/ui/titlebar.rs:275
 msgid "Keyboard shortcuts"
 msgstr "Сочетания клавиш"
 
-#: src/ui/settings.rs:1836
+#: src/ui/settings.rs:2108
 msgid "Source code"
 msgstr "Исходный код"
 
-#: src/ui/settings.rs:1837
+#: src/ui/settings.rs:2109
 msgid "Licenses"
 msgstr "Лицензии"
 
-#: src/ui/settings.rs:1913
+#: src/ui/settings.rs:2185
 msgid "Updates"
 msgstr "Обновления"
 
-#: src/ui/settings.rs:1914
+#: src/ui/settings.rs:2186
 msgid "Automatic update checks"
 msgstr "Автоматически проверять обновления"
 
-#: src/ui/settings.rs:1915
+#: src/ui/settings.rs:2187
 msgid "Download updates automatically"
 msgstr "Загружать обновления автоматически"
 
-#: src/ui/settings.rs:1916
+#: src/ui/settings.rs:2188
 msgid "Update channel"
 msgstr "Канал обновлений"
 
-#: src/ui/settings.rs:1918
+#: src/ui/settings.rs:2190
 msgctxt "update channel"
 msgid "Stable"
 msgstr "Стабильный"
 
-#: src/ui/settings.rs:1919
+#: src/ui/settings.rs:2191
 msgctxt "update channel"
 msgid "Beta"
 msgstr "Бета"
 
-#: src/ui/settings.rs:1920
+#: src/ui/settings.rs:2192
 msgctxt "update channel"
 msgid "Dev"
 msgstr "Dev"
 
-#: src/ui/settings.rs:1927
+#: src/ui/settings.rs:2199
 msgid "Checks for a new version once a day. No personal data is sent."
 msgstr ""
 "Раз в день проверяет, есть ли новая версия. Личные данные не отправляются."
 
-#: src/ui/settings.rs:1934
+#: src/ui/settings.rs:2206
 msgid "Downloads in the background. You choose when to restart."
 msgstr "Загружается в фоне. Когда перезапустить, решаешь ты."
 
-#: src/ui/settings.rs:1941
+#: src/ui/settings.rs:2213
 msgid ""
 "Stable gets tested releases. Beta and Dev get new features earlier and may "
 "be rougher."
@@ -1945,25 +2061,25 @@ msgstr ""
 "функции раньше, но могут быть менее стабильными."
 
 #. Translators: {query} is the text typed into the settings search field.
-#: src/ui/settings.rs:2012
+#: src/ui/settings.rs:2284
 #, rust-format
 msgid "No settings for “{query}”"
 msgstr "Нет настроек по запросу «{query}»"
 
-#: src/ui/settings.rs:2013
+#: src/ui/settings.rs:2285
 msgid "Try fewer words, or check the spelling."
 msgstr "Попробуй меньше слов или проверь написание."
 
-#: src/ui/settings.rs:2072 src/ui/player_utility.rs:441
+#: src/ui/settings.rs:2344 src/ui/player_utility.rs:537
 msgid "System default"
 msgstr "По умолчанию в системе"
 
-#: src/ui/settings.rs:2303
+#: src/ui/settings.rs:2607
 msgctxt "language"
 msgid "System"
 msgstr "Системный"
 
-#: src/api/models.rs:303 src/ui/uploads.rs:1283
+#: src/api/models.rs:303 src/ui/uploads.rs:1357
 msgid "Single"
 msgstr "Сингл"
 
@@ -1971,75 +2087,76 @@ msgstr "Сингл"
 msgid "Compilation"
 msgstr "Сборник"
 
-#: src/api/models.rs:305 src/model.rs:1183
+#: src/api/models.rs:305 src/model.rs:1215
 msgid "Appears On"
 msgstr "Встречается в"
 
-#: src/model.rs:912
+#: src/model.rs:942
 msgid "Top results"
 msgstr "Лучшие результаты"
 
-#: src/model.rs:917 src/ui/home_feeds.rs:53
+#: src/model.rs:947 src/ui/search.rs:167 src/ui/home_feeds.rs:54
 msgid "Uploads"
 msgstr "Загрузки"
 
-#: src/model.rs:1180 src/ui/save_later.rs:20
+#: src/model.rs:1212 src/ui/save_later.rs:20
 msgctxt "filter"
 msgid "All"
 msgstr "Все"
 
-#: src/model.rs:1182
+#: src/model.rs:1214
 msgid "Singles & EPs"
 msgstr "Синглы и EP"
 
-#: src/settings.rs:214
+#: src/settings.rs:221
 msgctxt "theme"
 msgid "Dark"
 msgstr "Тёмная"
 
-#: src/settings.rs:215
+#: src/settings.rs:222
 msgctxt "theme"
 msgid "Light"
 msgstr "Светлая"
 
-#: src/settings.rs:216
+#: src/settings.rs:223
 msgid "Follow system"
 msgstr "Как в системе"
 
-#: src/settings.rs:242
+#: src/settings.rs:249
 msgctxt "proxy"
 msgid "Off"
 msgstr "Выкл."
 
-#: src/settings.rs:243
+#: src/settings.rs:250
 msgctxt "proxy"
 msgid "System"
 msgstr "Системный"
 
-#: src/ui/artist.rs:63 src/ui/artist.rs:1323
+#: src/ui/artist.rs:80 src/ui/artist.rs:1593
 msgid "Top Tracks"
 msgstr "Популярные треки"
 
-#: src/ui/artist.rs:75 src/ui/artist.rs:222 src/ui/artist.rs:251
-#: src/ui/artist.rs:282 src/ui/artist.rs:359 src/ui/artist.rs:1121
-#: src/ui/artist.rs:2303 src/ui/artist.rs:2353 src/ui/home.rs:523
-#: src/ui/explore.rs:141 src/ui/home_feeds.rs:124 src/ui/home_feeds.rs:183
-#: src/ui/home_feeds.rs:456 src/ui/album_extras.rs:389
+#: src/ui/artist.rs:97 src/ui/artist.rs:288 src/ui/artist.rs:317
+#: src/ui/artist.rs:348 src/ui/artist.rs:438 src/ui/artist.rs:1255
+#: src/ui/artist.rs:2714 src/ui/artist.rs:2764 src/ui/home.rs:633
+#: src/ui/home.rs:945 src/ui/explore.rs:154 src/ui/home_feeds.rs:133
+#: src/ui/album_extras.rs:423
 msgid "View all"
 msgstr "Показать все"
 
-#: src/ui/artist.rs:198 src/ui/artist.rs:1615
+#: src/ui/artist.rs:263
 msgid "No popular tracks to show."
 msgstr "Популярных треков нет."
 
-#: src/ui/artist.rs:281 src/ui/artist.rs:1415
+#: src/ui/artist.rs:347 src/ui/artist.rs:1689
 msgid "Fans also like"
 msgstr "Поклонникам также нравится"
 
-#: src/ui/artist.rs:354 src/ui/artist.rs:1417 src/ui/collection.rs:1246
-#: src/ui/menus.rs:1207 src/ui/menus.rs:1615 src/ui/menus.rs:1753
-#: src/ui/now_playing.rs:201 src/ui/now_playing_video.rs:187
-#: src/ui/sticky.rs:502 src/ui/album_credits.rs:137
+#: src/ui/artist.rs:428 src/ui/artist.rs:1691 src/ui/collection.rs:1708
+#: src/ui/dialogs.rs:2267 src/ui/menus.rs:1353 src/ui/menus.rs:1805
+#: src/ui/menus.rs:1949 src/ui/now_playing.rs:286 src/ui/now_playing.rs:362
+#: src/ui/now_playing_video.rs:209 src/ui/sticky.rs:511
+#: src/ui/album_credits.rs:141
 msgid "Credits"
 msgstr "Авторы"
 
@@ -2047,7 +2164,7 @@ msgstr "Авторы"
 #. number such as 1.9M.
 #. Translators: {count} is how many people follow the user's own
 #. artist profile, such as 2.
-#: src/ui/artist.rs:489 src/ui/artist.rs:2149
+#: src/ui/artist.rs:582 src/ui/artist.rs:2554
 #, rust-format
 msgid "{count} fan"
 msgid_plural "{count} fans"
@@ -2055,190 +2172,239 @@ msgstr[0] "{count} поклонник"
 msgstr[1] "{count} поклонника"
 msgstr[2] "{count} поклонников"
 
-#: src/ui/artist.rs:606
+#: src/ui/artist.rs:729
 msgid "Read more"
 msgstr "Читать далее"
 
-#: src/ui/artist.rs:755
+#: src/ui/artist.rs:887
 msgid "No biography for this artist"
 msgstr "Нет биографии этого исполнителя"
 
-#: src/ui/artist.rs:777
+#: src/ui/artist.rs:909
 msgid "Biography"
 msgstr "Биография"
 
-#: src/ui/artist.rs:781
+#: src/ui/artist.rs:913
 #, rust-format
 msgid "Artist bio from {source}"
 msgstr "Биография исполнителя: {source}"
 
-#: src/ui/artist.rs:917 src/ui/collection.rs:1406
+#: src/ui/artist.rs:1050 src/ui/collection.rs:1885
 msgid "Starting…"
 msgstr "Запуск…"
 
-#: src/ui/artist.rs:983 src/ui/artist.rs:1675 src/ui/artist.rs:1841
-#: src/ui/artist.rs:2278 src/ui/collection.rs:1225 src/ui/menus.rs:483
-#: src/ui/activity.rs:1040 src/ui/activity.rs:1232 src/ui/sticky.rs:495
-#: src/ui/uploads.rs:363 src/ui/uploads.rs:1567
+#: src/ui/artist.rs:1117 src/ui/artist.rs:2005 src/ui/artist.rs:2178
+#: src/ui/artist.rs:2684 src/ui/collection.rs:1679 src/ui/profile.rs:177
+#: src/ui/menus.rs:505 src/ui/activity.rs:1066 src/ui/activity.rs:1258
+#: src/ui/sticky.rs:497 src/ui/uploads.rs:432 src/ui/uploads.rs:1719
 msgid "Share"
 msgstr "Поделиться"
 
-#: src/ui/artist.rs:998 src/ui/artist.rs:1674 src/ui/artist.rs:1852
-#: src/ui/now_playing.rs:909
+#: src/ui/artist.rs:1132 src/ui/artist.rs:2004 src/ui/artist.rs:2189
+#: src/ui/now_playing.rs:1256
 msgid "Artist radio"
 msgstr "Радио исполнителя"
 
-#: src/ui/artist.rs:1011 src/ui/artist.rs:1664 src/ui/artist.rs:1862
+#: src/ui/artist.rs:1145 src/ui/artist.rs:1994 src/ui/artist.rs:2199
 msgctxt "artist"
 msgid "Following"
 msgstr "В подписках"
 
-#: src/ui/artist.rs:1017 src/ui/artist.rs:1666 src/ui/artist.rs:1868
-#: src/ui/menus.rs:1761
+#: src/ui/artist.rs:1151 src/ui/artist.rs:1996 src/ui/artist.rs:2205
+#: src/ui/menus.rs:1960
 msgctxt "artist"
 msgid "Follow"
 msgstr "Подписаться"
 
-#: src/ui/artist.rs:1067 src/ui/artist.rs:1410
+#: src/ui/artist.rs:1201 src/ui/artist.rs:1684
 msgid "EPs & Singles"
 msgstr "EP и синглы"
 
-#: src/ui/artist.rs:1075 src/ui/artist.rs:1411
+#: src/ui/artist.rs:1209 src/ui/artist.rs:1685
 msgid "Compilations"
 msgstr "Сборники"
 
-#: src/ui/artist.rs:1088 src/ui/artist.rs:1412
+#: src/ui/artist.rs:1222 src/ui/artist.rs:1686
 msgid "Live albums"
 msgstr "Концертные альбомы"
 
-#: src/ui/artist.rs:1101 src/ui/artist.rs:1413
+#: src/ui/artist.rs:1235 src/ui/artist.rs:1687
 msgid "Appears on"
 msgstr "Участвует в"
 
-#: src/ui/artist.rs:1321 src/ui/artist.rs:2378
+#: src/ui/artist.rs:1591 src/ui/artist.rs:2789
 msgid "Uploaded tracks"
 msgstr "Загруженные треки"
 
-#: src/ui/artist.rs:2166
+#: src/ui/artist.rs:1938
+msgid "No albums to show."
+msgstr ""
+
+#: src/ui/artist.rs:1939
+msgid "No singles or EPs to show."
+msgstr ""
+
+#: src/ui/artist.rs:1940
+msgid "No compilations to show."
+msgstr ""
+
+#: src/ui/artist.rs:1941
+msgid "No live albums to show."
+msgstr ""
+
+#: src/ui/artist.rs:1942
+msgid "No appearances to show."
+msgstr ""
+
+#: src/ui/artist.rs:1943
+msgid "No videos to show."
+msgstr ""
+
+#: src/ui/artist.rs:1944
+msgid "No related artists to show."
+msgstr ""
+
+#: src/ui/artist.rs:1945
+msgid "No playlists to show."
+msgstr ""
+
+#: src/ui/artist.rs:1946
+msgid "No credits to show."
+msgstr ""
+
+#: src/ui/artist.rs:2571
 msgid "Add bio"
 msgstr "Добавить биографию"
 
-#: src/ui/artist.rs:2284 src/ui/collection.rs:1334 src/ui/sticky.rs:532
-#: src/ui/uploads.rs:1264
+#: src/ui/artist.rs:2690 src/ui/collection.rs:1808 src/ui/sticky.rs:556
+#: src/ui/uploads.rs:1338
 msgid "Edit"
 msgstr "Изменить"
 
-#: src/ui/artist.rs:2343
+#: src/ui/artist.rs:2754
 msgid "Your profile is empty"
 msgstr "Ваш профиль пуст"
 
-#: src/ui/artist.rs:2346
+#: src/ui/artist.rs:2757
 msgid ""
 "Start creating playlists, adding your social profiles, or uploading a track."
 msgstr ""
 "Создавайте плейлисты, добавляйте профили в соцсетях или загрузите трек."
 
-#: src/ui/collection.rs:577
+#: src/ui/collection.rs:746
 msgid "Add collaborator"
 msgstr "Добавить соавтора"
 
-#: src/ui/collection.rs:972
+#: src/ui/collection.rs:1376
 msgid "Filter tracks"
 msgstr "Фильтр по трекам"
 
-#: src/ui/collection.rs:974
+#: src/ui/collection.rs:1378
 msgid "Filter playlist on title, artist or album"
 msgstr "Фильтр плейлиста по названию, исполнителю или альбому"
 
-#: src/ui/collection.rs:1186
+#: src/ui/collection.rs:1640
 msgid "No playable songs in this view"
 msgstr "В этом представлении нет треков для воспроизведения"
 
-#: src/ui/collection.rs:1268 src/ui/collection.rs:1432 src/ui/sticky.rs:512
+#: src/ui/collection.rs:1731 src/ui/collection.rs:1964 src/ui/sticky.rs:526
 msgid "Save as playlist"
 msgstr "Сохранить как плейлист"
 
-#: src/ui/collection.rs:1280 src/ui/sticky.rs:542
+#: src/ui/collection.rs:1744 src/ui/sticky.rs:568
 msgid "Added"
 msgstr "Добавлено"
 
-#: src/ui/collection.rs:1286 src/ui/sticky.rs:548 src/ui/uploads.rs:745
+#: src/ui/collection.rs:1750 src/ui/sticky.rs:574 src/ui/uploads.rs:817
 msgid "Add"
 msgstr "Добавить"
 
-#: src/ui/collection.rs:1309 src/ui/sticky.rs:521 src/ui/uploads.rs:249
-#: src/ui/uploads.rs:1320
+#: src/ui/collection.rs:1777 src/ui/sticky.rs:537 src/ui/uploads.rs:252
+#: src/ui/uploads.rs:1394
 msgid "Public"
 msgstr "Открытый"
 
-#: src/ui/collection.rs:1311 src/ui/sticky.rs:523
+#: src/ui/collection.rs:1779 src/ui/sticky.rs:539
 msgid "Private"
 msgstr "Закрытый"
 
-#: src/ui/collection.rs:1447
-msgid "Refreshing…"
-msgstr "Обновление…"
-
-#: src/ui/collection.rs:1449
-msgid "Refresh"
-msgstr "Обновить"
-
-#: src/ui/collection.rs:1501
-msgid "Downloading"
-msgstr "Скачивание"
-
-#: src/ui/collection.rs:1503 src/ui/collection.rs:1529 src/ui/menus.rs:771
-#: src/ui/menus.rs:1295 src/ui/menus.rs:1453
-msgid "Download"
-msgstr "Скачать"
-
-#: src/ui/collection.rs:1527 src/ui/menus.rs:767 src/ui/menus.rs:1292
-#: src/ui/menus.rs:1450
+#: src/ui/collection.rs:1925 src/ui/collection.rs:1940
+#: src/ui/collection.rs:2081 src/ui/menus.rs:820 src/ui/menus.rs:1481
+#: src/ui/menus.rs:1640
 msgid "Remove download"
 msgstr "Удалить загрузку"
 
-#: src/ui/collection.rs:2558
+#: src/ui/collection.rs:1950 src/ui/menus.rs:479 src/ui/uploads.rs:437
+msgid "Copy link"
+msgstr "Скопировать ссылку"
+
+#: src/ui/collection.rs:1979
+msgid "Refreshing…"
+msgstr "Обновление…"
+
+#: src/ui/collection.rs:1981
+msgid "Refresh"
+msgstr "Обновить"
+
+#: src/ui/collection.rs:2033
+msgid "Downloading"
+msgstr "Скачивание"
+
+#: src/ui/collection.rs:2035 src/ui/collection.rs:2083 src/ui/menus.rs:824
+#: src/ui/menus.rs:1484 src/ui/menus.rs:1643
+msgid "Download"
+msgstr "Скачать"
+
+#: src/ui/collection.rs:3488
 #, rust-format
 msgid "Volume {number}"
 msgstr "Диск {number}"
 
-#: src/ui/collection.rs:2816 src/ui/collection.rs:2845
+#: src/ui/collection.rs:3830 src/ui/collection.rs:3859
 msgid "Unavailable"
 msgstr "Недоступно"
 
-#: src/ui/collection.rs:2822
+#: src/ui/collection.rs:3836
 msgid "You're offline. Reconnect to load more tracks."
 msgstr "Вы не в сети. Подключитесь, чтобы загрузить больше треков."
 
-#: src/ui/collection.rs:3022
+#: src/ui/collection.rs:4073
 msgid "Nothing here yet"
 msgstr "Здесь пока ничего нет"
 
-#: src/ui/collection.rs:3023
+#: src/ui/collection.rs:4074
 msgid "Added tracks appear here."
 msgstr "Здесь появятся добавленные треки."
 
-#: src/ui/collection.rs:3462 src/ui/home.rs:1039
+#: src/ui/collection.rs:4092
+msgid "No matching tracks"
+msgstr ""
+
+#: src/ui/collection.rs:4093
+msgid "Try a different filter."
+msgstr ""
+
+#: src/ui/collection.rs:4556 src/ui/home.rs:1462
 msgid "Your top tracks"
 msgstr "Твои топ-треки"
 
-#: src/ui/collection.rs:3471
+#: src/ui/collection.rs:4565
 msgid "Your most-played tracks from the last four weeks."
 msgstr "Самое прослушиваемое за последние четыре недели."
 
-#: src/ui/collection.rs:4001
+#: src/ui/collection.rs:4750 src/ui/collection.rs:5188
 msgid "Collaborative Playlist"
 msgstr "Совместный плейлист"
 
-#: src/ui/collection.rs:4003
+#: src/ui/collection.rs:4752 src/ui/collection.rs:5190
 msgid "Public Playlist"
 msgstr "Открытый плейлист"
 
-#: src/ui/collection.rs:4386
+#: src/ui/collection.rs:5650
 msgid "No downloads yet"
 msgstr "Пока ничего не скачано"
 
-#: src/ui/collection.rs:4389
+#: src/ui/collection.rs:5653
 msgid ""
 "Turn on Download on an album, playlist or mix to play it without a "
 "connection."
@@ -2247,7 +2413,7 @@ msgstr ""
 "подключения."
 
 #. Translators: {count} is the number of people who saved a playlist.
-#: src/ui/collection.rs:4470
+#: src/ui/collection.rs:5734
 #, rust-format
 msgid "{count} save"
 msgid_plural "{count} saves"
@@ -2256,19 +2422,19 @@ msgstr[1] "{count} сохранения"
 msgstr[2] "{count} сохранений"
 
 #. Translators: {name} is the name of someone who added songs to the playlist.
-#: src/ui/collection.rs:4570
+#: src/ui/collection.rs:5834
 #, rust-format
 msgid "with {name}"
 msgstr "с {name}"
 
 #. Translators: {first} and {second} are names of people who added songs.
-#: src/ui/collection.rs:4574
+#: src/ui/collection.rs:5838
 #, rust-format
 msgid "with {first} and {second}"
 msgstr "с {first} и {second}"
 
 #. Translators: {count} is how many other people added songs to the playlist.
-#: src/ui/collection.rs:4581
+#: src/ui/collection.rs:5845
 #, rust-format
 msgid "and {count} other"
 msgid_plural "and {count} others"
@@ -2276,77 +2442,89 @@ msgstr[0] "и ещё {count} человек"
 msgstr[1] "и ещё {count} человека"
 msgstr[2] "и ещё {count} человек"
 
-#: src/ui/dialogs.rs:138 src/ui/menus.rs:1689
+#: src/ui/dialogs.rs:303 src/ui/menus.rs:1885
 msgid "Delete playlist"
 msgstr "Удалить плейлист"
 
-#: src/ui/dialogs.rs:148
+#: src/ui/dialogs.rs:313
 msgid ""
 "Are you sure you want to delete this playlist? This action can't be undone."
 msgstr ""
 "Вы уверены, что хотите удалить этот плейлист? Это действие нельзя отменить."
 
 #. Translators: {name} is a playlist name.
-#: src/ui/dialogs.rs:153
+#: src/ui/dialogs.rs:318
 #, rust-format
 msgid "“{name}” will no longer appear in My Collection."
 msgstr "«{name}» больше не будет в Моей коллекции."
 
-#: src/ui/dialogs.rs:169 src/ui/equalizer.rs:706 src/ui/uploads.rs:1651
-#: src/ui/uploads.rs:1859
+#: src/ui/dialogs.rs:334 src/ui/equalizer.rs:706 src/ui/uploads.rs:1804
+#: src/ui/uploads.rs:2121
 msgid "Delete"
 msgstr "Удалить"
 
-#: src/ui/dialogs.rs:176 src/ui/dialogs.rs:236 src/ui/dialogs.rs:262
-#: src/ui/login.rs:98 src/ui/login.rs:129 src/ui/uploads.rs:1700
-#: src/ui/uploads.rs:1861
+#: src/ui/dialogs.rs:342 src/ui/dialogs.rs:374 src/ui/dialogs.rs:438
+#: src/ui/dialogs.rs:464 src/ui/login.rs:98 src/ui/login.rs:129
+#: src/ui/uploads.rs:1908 src/ui/uploads.rs:1958 src/ui/uploads.rs:2123
 msgid "Cancel"
 msgstr "Отмена"
 
-#: src/ui/dialogs.rs:193
+#: src/ui/dialogs.rs:352
+msgid "Log out?"
+msgstr ""
+
+#: src/ui/dialogs.rs:357
+msgid "Are you sure you want to log out of your TIDAL account?"
+msgstr ""
+
+#: src/ui/dialogs.rs:370 src/ui/topbar.rs:974
+msgid "Log out"
+msgstr "Выйти"
+
+#: src/ui/dialogs.rs:395
 msgid "Tracks already in this playlist"
 msgstr "Треки уже есть в этом плейлисте"
 
-#: src/ui/dialogs.rs:195 src/ui/dialogs.rs:254
+#: src/ui/dialogs.rs:397 src/ui/dialogs.rs:456
 msgid "Track already in this playlist"
 msgstr "Трек уже есть в этом плейлисте"
 
-#: src/ui/dialogs.rs:220 src/ui/dialogs.rs:263
+#: src/ui/dialogs.rs:422 src/ui/dialogs.rs:465
 msgid "Add anyway"
 msgstr "Всё равно добавить"
 
-#: src/ui/dialogs.rs:294 src/ui/uploads.rs:1649
+#: src/ui/dialogs.rs:497 src/ui/uploads.rs:1802
 msgid "Done"
 msgstr "Готово"
 
-#: src/ui/dialogs.rs:701
+#: src/ui/dialogs.rs:1090
 #, rust-format
 msgid "This track is already in “{playlist}”. Add it again?"
 msgstr "Этот трек уже есть в «{playlist}». Добавить ещё раз?"
 
-#: src/ui/dialogs.rs:708
+#: src/ui/dialogs.rs:1097
 #, rust-format
 msgid "This track is already in “{playlist}”. Add them anyway?"
 msgstr "Этот трек уже есть в «{playlist}». Всё равно добавить их?"
 
 #. Translators: {name} is a song name and {playlist} a playlist name.
-#: src/ui/dialogs.rs:713
+#: src/ui/dialogs.rs:1102
 #, rust-format
 msgid "“{name}” is already in “{playlist}”. Add it again?"
 msgstr "«{name}» уже есть в «{playlist}». Добавить ещё раз?"
 
-#: src/ui/dialogs.rs:721
+#: src/ui/dialogs.rs:1110
 #, rust-format
 msgid "“{name}” is already in “{playlist}”. Add them anyway?"
 msgstr "«{name}» уже есть в «{playlist}». Всё равно добавить их?"
 
-#: src/ui/dialogs.rs:730
+#: src/ui/dialogs.rs:1119
 #, rust-format
 msgid "“{first}” and “{second}” are already in “{playlist}”. Add them anyway?"
 msgstr "«{first}» и «{second}» уже есть в «{playlist}». Всё равно добавить их?"
 
 #. Translators: {first} and {second} are song names, {count} is how many more songs are already in the playlist, and {playlist} is a playlist name.
-#: src/ui/dialogs.rs:739
+#: src/ui/dialogs.rs:1128
 #, rust-format
 msgid ""
 "“{first}”, “{second}”, and {count} more are already in “{playlist}”. Add "
@@ -2364,62 +2542,62 @@ msgstr[2] ""
 "«{first}», «{second}» и ещё {count} треков уже есть в «{playlist}». Всё "
 "равно добавить их?"
 
-#: src/ui/dialogs.rs:781 src/ui/dialogs.rs:884 src/ui/menus.rs:467
+#: src/ui/dialogs.rs:1170 src/ui/dialogs.rs:1273 src/ui/menus.rs:489
 msgid "Copy embed code"
 msgstr "Копировать код для вставки"
 
-#: src/ui/dialogs.rs:895
+#: src/ui/dialogs.rs:1284
 msgid "By using TIDAL Embeds, you accept the"
 msgstr "Используя TIDAL Embeds, вы принимаете"
 
-#: src/ui/dialogs.rs:901
+#: src/ui/dialogs.rs:1290
 msgid "TIDAL Developer Terms of Service."
 msgstr "Условия использования TIDAL для разработчиков."
 
-#: src/ui/dialogs.rs:1157 src/ui/dialogs.rs:1195
+#: src/ui/dialogs.rs:1548 src/ui/dialogs.rs:1586
 msgid "Make it public"
 msgstr "Сделать открытым"
 
-#: src/ui/dialogs.rs:1171
+#: src/ui/dialogs.rs:1562
 msgid "Your playlist will be visible on your Profile and accessible by anyone."
 msgstr "Ваш плейлист будет виден в профиле и доступен всем."
 
-#: src/ui/dialogs.rs:1242 src/ui/dialogs.rs:1560 src/ui/uploads.rs:1231
-#: src/ui/uploads.rs:1800
+#: src/ui/dialogs.rs:1633 src/ui/dialogs.rs:1951 src/ui/uploads.rs:1305
+#: src/ui/uploads.rs:2060
 msgid "Title"
 msgstr "Название"
 
-#: src/ui/dialogs.rs:1268
+#: src/ui/dialogs.rs:1659
 msgid "Write a description"
 msgstr "Добавьте описание"
 
-#: src/ui/dialogs.rs:1282
+#: src/ui/dialogs.rs:1673
 #, rust-format
 msgid "{count}/500 characters"
 msgstr "{count}/500 символов"
 
-#: src/ui/dialogs.rs:1304 src/ui/menus.rs:1669
+#: src/ui/dialogs.rs:1695 src/ui/menus.rs:1865
 msgid "Collaborators"
 msgstr "Соавторы"
 
-#: src/ui/dialogs.rs:1340 src/ui/dialogs.rs:1353
+#: src/ui/dialogs.rs:1731 src/ui/dialogs.rs:1744
 msgid "Copy invitation link"
 msgstr "Скопировать ссылку-приглашение"
 
-#: src/ui/dialogs.rs:1347
+#: src/ui/dialogs.rs:1738
 msgid "Invite others by sharing the link"
 msgstr "Приглашайте других, поделившись ссылкой"
 
-#: src/ui/dialogs.rs:1462
+#: src/ui/dialogs.rs:1853
 msgid "Create playlist"
 msgstr "Создать плейлист"
 
-#: src/ui/dialogs.rs:1471
+#: src/ui/dialogs.rs:1862
 msgid "Playlist cover"
 msgstr "Обложка плейлиста"
 
 #. Translators: {count} is the number of songs.
-#: src/ui/dialogs.rs:1486
+#: src/ui/dialogs.rs:1877
 #, rust-format
 msgid "{count} track will be added."
 msgid_plural "{count} tracks will be added."
@@ -2427,208 +2605,250 @@ msgstr[0] "Будет добавлен {count} трек."
 msgstr[1] "Будут добавлены {count} трека."
 msgstr[2] "Будет добавлено {count} треков."
 
-#: src/ui/dialogs.rs:1508 src/ui/dialogs.rs:1573 src/ui/dialogs.rs:1671
-#: src/ui/equalizer.rs:675 src/ui/uploads.rs:1698
-msgid "Save"
-msgstr "Сохранить"
-
-#: src/ui/dialogs.rs:1544
+#: src/ui/dialogs.rs:1935
 msgid "Rename folder"
 msgstr "Переименовать папку"
 
-#: src/ui/dialogs.rs:1546
+#: src/ui/dialogs.rs:1937
 msgid "New folder"
 msgstr "Новая папка"
 
-#: src/ui/dialogs.rs:1562
+#: src/ui/dialogs.rs:1953
 msgid "Give your new folder a name"
 msgstr "Придумайте название для новой папки"
 
-#: src/ui/dialogs.rs:1626 src/ui/menus.rs:1653
+#: src/ui/dialogs.rs:2017 src/ui/menus.rs:1849
 msgid "Edit playlist"
 msgstr "Редактировать плейлист"
 
-#: src/ui/dialogs.rs:1635
+#: src/ui/dialogs.rs:2026
 msgid "Selected playlist cover"
 msgstr "Выбранная обложка плейлиста"
 
-#: src/ui/dialogs.rs:1638
+#: src/ui/dialogs.rs:2029
 msgid "Current playlist cover"
 msgstr "Текущая обложка плейлиста"
 
-#: src/ui/home.rs:194
+#: src/ui/dialogs.rs:2312 src/ui/dialogs.rs:2364 src/ui/now_playing.rs:1052
+#: src/ui/now_playing.rs:1066
+msgid "No credits for this track."
+msgstr "Для этого трека нет сведений об авторах."
+
+#: src/ui/dialogs.rs:2356 src/ui/now_playing.rs:1031
+#: src/ui/now_playing_video.rs:427
+msgid "Released"
+msgstr "Выпущено"
+
+#: src/ui/dialogs.rs:2359 src/ui/now_playing.rs:1034
+msgid "Label"
+msgstr "Лейбл"
+
+#: src/ui/home.rs:214
 msgid "Created by me"
 msgstr "Создано мной"
 
-#: src/ui/home.rs:199
+#: src/ui/home.rs:219
 #, rust-format
 msgid "Created by {owner}"
 msgstr "Автор: {owner}"
 
-#: src/ui/home.rs:501 src/ui/home_feeds.rs:54
+#: src/ui/home.rs:581 src/ui/home_feeds.rs:55
 msgid "For you"
 msgstr "Для вас"
 
-#: src/ui/home.rs:853 src/ui/home.rs:863 src/ui/home.rs:878
+#: src/ui/home.rs:1276 src/ui/home.rs:1286 src/ui/home.rs:1301
 msgid "Your top artists"
 msgstr "Твои топ-исполнители"
 
-#: src/ui/home.rs:1040
+#: src/ui/home.rs:1463
 msgid "Show more top tracks"
 msgstr "Показать больше топ-треков"
 
-#: src/ui/home.rs:1054
+#: src/ui/home.rs:1477
 msgid "Recommended for you"
 msgstr "Рекомендации для тебя"
 
-#: src/ui/keys.rs:176
+#: src/ui/keys.rs:230
 msgctxt "key"
 msgid "Space"
 msgstr "Пробел"
 
-#: src/ui/keys.rs:177
+#: src/ui/keys.rs:231
 msgid "Play or pause"
 msgstr "Воспроизведение или пауза"
 
-#: src/ui/keys.rs:181
+#: src/ui/keys.rs:235
 msgid "Previous or next"
 msgstr "Предыдущий или следующий"
 
-#: src/ui/keys.rs:185
+#: src/ui/keys.rs:239
 msgid "Seek 10 seconds"
 msgstr "Перемотка на 10 секунд"
 
-#: src/ui/keys.rs:189
+#: src/ui/keys.rs:243
 msgid "Volume up or down"
 msgstr "Увеличить или уменьшить громкость"
 
-#: src/ui/keys.rs:191
+#: src/ui/keys.rs:245
 msgid "Mute or unmute"
 msgstr "Выключить или включить звук"
 
-#: src/ui/keys.rs:194
+#: src/ui/keys.rs:248
 msgid "Add or remove the playing track from My Collection"
 msgstr "Добавить текущий трек в Мою коллекцию или удалить его"
 
-#: src/ui/keys.rs:196
+#: src/ui/keys.rs:252
 msgid "Toggle shuffle"
 msgstr "Включить или выключить перемешивание"
 
-#: src/ui/keys.rs:197
+#: src/ui/keys.rs:254
 msgid "Cycle repeat"
 msgstr "Переключить режим повтора"
 
-#: src/ui/keys.rs:198
+#: src/ui/keys.rs:255
 msgid "Show the queue"
 msgstr "Показать очередь"
 
-#: src/ui/keys.rs:199
+#: src/ui/keys.rs:256
 msgid "Show the lyrics"
 msgstr "Показать текст песни"
 
-#: src/ui/keys.rs:200
+#: src/ui/keys.rs:257
 msgid "Lyrics: leave full screen"
 msgstr "Текст песни: выйти из полноэкранного режима"
 
-#: src/ui/keys.rs:203
+#: src/ui/keys.rs:260
 msgid "Track list: extend or shrink the selection"
 msgstr "Список треков: расширить или сузить выделение"
 
-#: src/ui/keys.rs:205
+#: src/ui/keys.rs:262
 msgid "Remove from this playlist"
 msgstr "Удалить из этого плейлиста"
 
-#: src/ui/keys.rs:208
+#: src/ui/keys.rs:265
 msgid "Track list: select all"
 msgstr "Список треков: выделить всё"
 
-#: src/ui/keys.rs:212
+#: src/ui/keys.rs:269
 msgid "Track list: copy the selected tracks' links"
 msgstr "Список треков: скопировать ссылки на выбранные треки"
 
-#: src/ui/keys.rs:216
+#: src/ui/keys.rs:273
 msgid "Playlist: cut the selected tracks"
 msgstr "Плейлист: вырезать выбранные треки"
 
-#: src/ui/keys.rs:220
+#: src/ui/keys.rs:277
 msgid "Playlist: add the pasted track links"
 msgstr "Плейлист: добавить вставленные ссылки на треки"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:225
+#: src/ui/keys.rs:282
 msgid "Cmd+F  or  /"
 msgstr "Cmd+F  или  /"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:228
+#: src/ui/keys.rs:285
 msgid "Ctrl+F  or  /"
 msgstr "Ctrl+F  или  /"
 
-#: src/ui/keys.rs:234
+#: src/ui/keys.rs:291
 msgid "Show or hide the sidebar"
 msgstr "Показать или скрыть боковую панель"
 
-#: src/ui/keys.rs:236
+#: src/ui/keys.rs:293
 msgid "Back or forward"
 msgstr "Назад или вперёд"
 
-#: src/ui/keys.rs:247
+#: src/ui/keys.rs:296
+msgid "Previous or next page"
+msgstr ""
+
+#: src/ui/keys.rs:308
 msgid "Go to the playing artist"
 msgstr "Перейти к исполнителю текущего трека"
 
-#: src/ui/keys.rs:251
+#: src/ui/keys.rs:312
 msgid "Go to the playing album"
 msgstr "Перейти к альбому текущего трека"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:260
+#: src/ui/keys.rs:321
 msgid "Cmd+/ or ?"
 msgstr "Cmd+/ или ?"
 
 #. Translators: Keep the key names. Only the word "or" is translated.
-#: src/ui/keys.rs:263
+#: src/ui/keys.rs:324
 msgid "Ctrl+/ or ?"
 msgstr "Ctrl+/ или ?"
 
-#: src/ui/keys.rs:269
+#: src/ui/keys.rs:334
 msgid "Close the window"
 msgstr "Закрыть окно"
 
-#: src/ui/keys.rs:271 src/ui/titlebar.rs:161
-msgid "Quit"
-msgstr "Выход"
+#: src/ui/keys.rs:340 src/ui/now_playing.rs:637 src/ui/now_playing_video.rs:184
+#: src/ui/titlebar.rs:256
+msgid "Full screen"
+msgstr "Во весь экран"
 
-#: src/ui/library.rs:31
+#: src/ui/library.rs:44
 msgid "No saved albums"
 msgstr "Нет сохранённых альбомов"
 
-#: src/ui/library.rs:32
+#: src/ui/library.rs:45
 msgid "Saved albums appear here."
 msgstr "Здесь появятся сохранённые альбомы."
 
-#: src/ui/library.rs:33
+#: src/ui/library.rs:46
 msgid "Filter albums"
 msgstr "Фильтр по альбомам"
 
-#: src/ui/library.rs:37
+#: src/ui/library.rs:50
 msgid "No followed artists"
 msgstr "Нет исполнителей в подписках"
 
-#: src/ui/library.rs:38
+#: src/ui/library.rs:51
 msgid "Followed artists appear here."
 msgstr "Здесь появятся исполнители из твоих подписок."
 
-#: src/ui/library.rs:39
+#: src/ui/library.rs:52
 msgid "Filter profiles"
 msgstr "Фильтр по профилям"
 
-#: src/ui/library.rs:49
+#: src/ui/library.rs:62
 msgid "No mixes yet"
 msgstr "Миксов пока нет"
 
-#: src/ui/library.rs:52
+#: src/ui/library.rs:65
 msgid "Mixes and radios you add to your collection appear here."
 msgstr "Миксы и радио, добавленные в коллекцию, появятся здесь."
+
+#: src/ui/library.rs:165
+msgid "No matching albums"
+msgstr ""
+
+#: src/ui/library.rs:233
+msgid "No matching profiles"
+msgstr ""
+
+#: src/ui/library.rs:774
+msgid "Open folder"
+msgstr ""
+
+#: src/ui/library.rs:824
+msgid "Folder not found"
+msgstr ""
+
+#: src/ui/library.rs:825
+msgid "This folder may have been deleted."
+msgstr ""
+
+#: src/ui/library.rs:903
+msgid "No playlists in this folder"
+msgstr ""
+
+#: src/ui/library.rs:906
+msgid "Drag a playlist onto this folder or choose Move to folder."
+msgstr ""
 
 #: src/ui/login.rs:80
 msgid "Waiting for you to approve in your browser"
@@ -2642,7 +2862,7 @@ msgstr "Не открылось? Открой страницу входа ещё
 msgid "Paste the address from your browser"
 msgstr "Вставьте адрес из браузера"
 
-#: src/ui/login.rs:123
+#: src/ui/login.rs:123 src/ui/uploads.rs:1901
 msgid "Continue"
 msgstr "Продолжить"
 
@@ -2666,257 +2886,298 @@ msgstr "Войти с Max (Hi-Res)"
 msgid "Proxy Settings"
 msgstr "Настройки прокси"
 
-#: src/ui/mod.rs:1306
+#: src/ui/mod.rs:1403
 msgid "Minimize"
 msgstr "Свернуть"
 
-#: src/ui/mod.rs:1313
+#: src/ui/mod.rs:1410
 msgid "Restore"
 msgstr "Восстановить"
 
-#: src/ui/mod.rs:1315
+#: src/ui/mod.rs:1412
 msgid "Maximize"
 msgstr "Развернуть"
 
-#: src/ui/radio.rs:346
+#: src/ui/radio.rs:387
 msgid "Based on this playlist"
 msgstr "На основе этого плейлиста"
 
-#: src/ui/radio.rs:347
+#: src/ui/radio.rs:388
 msgid "Based on this album"
 msgstr "На основе этого альбома"
 
-#: src/ui/radio.rs:348
+#: src/ui/radio.rs:389
 msgid "Based on this artist"
 msgstr "На основе этого исполнителя"
 
-#: src/ui/radio.rs:349
+#: src/ui/radio.rs:390
 msgid "Based on this track"
 msgstr "На основе этого трека"
 
 #. Translators: {first} is an artist name.
-#: src/ui/radio.rs:367
+#: src/ui/radio.rs:408
 #, rust-format
 msgid "With {first}"
 msgstr "С участием {first}"
 
 #. Translators: {first} and {second} are artist names.
-#: src/ui/radio.rs:370
+#: src/ui/radio.rs:411
 #, rust-format
 msgid "With {first} and {second}"
 msgstr "С участием {first} и {second}"
 
 #. Translators: {first}, {second} and {third} are artist names.
-#: src/ui/radio.rs:376
+#: src/ui/radio.rs:417
 #, rust-format
 msgid "With {first}, {second} and {third}"
 msgstr "С участием {first}, {second} и {third}"
 
 #. Translators: {first}, {second} and {third} are artist names; more follow.
-#: src/ui/radio.rs:383
+#: src/ui/radio.rs:424
 #, rust-format
 msgid "With {first}, {second}, {third} and more"
 msgstr "С участием {first}, {second}, {third} и других"
 
-#: src/ui/search.rs:77 src/ui/search.rs:404
+#: src/ui/search.rs:84 src/ui/search.rs:547
 msgid "Search needs a connection. Turn off offline mode to search TIDAL."
 msgstr ""
 "Для поиска нужно подключение. Выключите автономный режим, чтобы искать в "
 "TIDAL."
 
 #. Translators: {query} is the text the user searched for.
-#: src/ui/search.rs:121
+#: src/ui/search.rs:128
 #, rust-format
 msgid "No results for “{query}”"
 msgstr "Ничего не найдено по запросу «{query}»"
 
-#: src/ui/search.rs:123
+#: src/ui/search.rs:130
 msgid "Check the spelling, or try fewer words."
 msgstr "Проверь написание или попробуй меньше слов."
 
-#: src/ui/search.rs:253
+#: src/ui/search.rs:283
+msgid "No tracks found"
+msgstr ""
+
+#: src/ui/search.rs:284
+msgid "No uploads found"
+msgstr ""
+
+#: src/ui/search.rs:285
+msgid "No artists found"
+msgstr ""
+
+#: src/ui/search.rs:286
+msgid "No albums found"
+msgstr ""
+
+#: src/ui/search.rs:287
+msgid "No playlists found"
+msgstr ""
+
+#: src/ui/search.rs:288
+msgid "No videos found"
+msgstr ""
+
+#: src/ui/search.rs:289
+msgid "No results found"
+msgstr ""
+
+#: src/ui/search.rs:291
+#, rust-format
+msgid "No matching results for “{query}”."
+msgstr ""
+
+#: src/ui/search.rs:386
 #, rust-format
 msgid "Did you mean {query}?"
 msgstr "Возможно, вы имели в виду {query}?"
 
-#: src/ui/search.rs:345
+#: src/ui/search.rs:478
 msgid "Go to genre"
 msgstr "Перейти к жанру"
 
-#: src/ui/search.rs:409
+#: src/ui/search.rs:552
 msgid "Connect to the internet to search tracks, artists, and playlists."
 msgstr ""
 "Подключитесь к интернету, чтобы искать треки, исполнителей и плейлисты."
 
-#: src/ui/search.rs:420
+#: src/ui/search.rs:563
 msgid "Search TIDAL"
 msgstr "Поиск в TIDAL"
 
-#: src/ui/search.rs:421
+#: src/ui/search.rs:564
 msgid "Find tracks, artists, albums, and playlists."
 msgstr "Ищите треки, исполнителей, альбомы и плейлисты."
 
-#: src/ui/search.rs:503 src/ui/search.rs:1577 src/ui/search.rs:1781
+#: src/ui/search.rs:670 src/ui/search.rs:1992 src/ui/search.rs:2332
 msgid "Track"
 msgstr "Трек"
 
-#: src/ui/search.rs:505 src/ui/search.rs:1578 src/ui/search.rs:1801
+#: src/ui/search.rs:672 src/ui/search.rs:1993 src/ui/search.rs:2352
 msgid "Video"
 msgstr "Видео"
 
-#: src/ui/search.rs:1150
+#: src/ui/search.rs:1512
 #, rust-format
 msgid "By {owner}"
 msgstr "Автор: {owner}"
 
-#: src/ui/search.rs:1531
+#: src/ui/search.rs:1945
 msgid "Recent Searches"
 msgstr "Недавние запросы"
 
-#: src/ui/topbar.rs:317
+#: src/ui/search.rs:1954
+msgid "Clear recent searches"
+msgstr ""
+
+#: src/ui/search.rs:2071
+msgid "Remove from recent searches"
+msgstr ""
+
+#: src/ui/search.rs:2175
+msgid "View all results"
+msgstr ""
+
+#: src/ui/topbar.rs:323
 msgid "Back"
 msgstr "Назад"
 
-#: src/ui/topbar.rs:318
+#: src/ui/topbar.rs:324
 msgid "Forward"
 msgstr "Вперёд"
 
-#: src/ui/topbar.rs:347
+#: src/ui/topbar.rs:353
 msgid "Update ready"
 msgstr "Обновление готово"
 
-#: src/ui/topbar.rs:349 src/ui/update.rs:113
+#: src/ui/topbar.rs:355 src/ui/update.rs:115
 msgid "Downloading update…"
 msgstr "Загрузка обновления…"
 
 #. Translators: {version} is a version number such as 1.2.0.
-#: src/ui/topbar.rs:353
+#: src/ui/topbar.rs:359
 #, rust-format
 msgid "Update to {version}"
 msgstr "Обновить до {version}"
 
-#: src/ui/topbar.rs:525
+#: src/ui/topbar.rs:541
 msgid "Offline mode is on. Turn it off in Settings or with Go online."
 msgstr ""
 "Автономный режим включён. Выключите его в настройках или кнопкой "
 "«Подключиться»."
 
-#: src/ui/topbar.rs:530
+#: src/ui/topbar.rs:546
 msgid ""
 "Tidalfast is offline. Reconnecting automatically when connection returns."
 msgstr ""
 "Tidalfast не в сети. Подключение восстановится автоматически, когда сеть "
 "станет доступна."
 
-#: src/ui/topbar.rs:539
+#: src/ui/topbar.rs:555
 msgid "Updating My Collection…"
 msgstr "Обновление Моей коллекции…"
 
-#: src/ui/topbar.rs:540
+#: src/ui/topbar.rs:556
 msgid "Checking for updates…"
 msgstr "Проверка обновлений…"
 
-#: src/ui/topbar.rs:541
+#: src/ui/topbar.rs:557
 msgid "Waiting for TIDAL…"
 msgstr "Ожидание TIDAL…"
 
 #. Translators: {version} is a version number such as 1.2.0.
-#: src/ui/topbar.rs:558
+#: src/ui/topbar.rs:574
 #, rust-format
 msgid "Version {version} is available."
 msgstr "Доступна версия {version}."
 
-#: src/ui/topbar.rs:889
+#: src/ui/topbar.rs:932
 msgid "Profile"
 msgstr "Профиль"
 
-#: src/ui/topbar.rs:894 src/ui/profile.rs:120 src/ui/activity.rs:545
+#: src/ui/topbar.rs:937 src/ui/profile.rs:159 src/ui/activity.rs:545
 msgid "My Activity"
 msgstr "Моя активность"
 
-#: src/ui/topbar.rs:901
+#: src/ui/topbar.rs:944
 msgid "Manage subscription"
 msgstr "Управление подпиской"
 
-#: src/ui/topbar.rs:907 src/ui/titlebar.rs:187
+#: src/ui/topbar.rs:950 src/ui/titlebar.rs:270
 msgid "Help"
 msgstr "Справка"
 
-#: src/ui/topbar.rs:915
+#: src/ui/topbar.rs:958
 msgid "Get Support"
 msgstr "Получить поддержку"
 
-#: src/ui/topbar.rs:917
+#: src/ui/topbar.rs:960
 msgid "Legal"
 msgstr "Правовая информация"
 
-#: src/ui/topbar.rs:918
+#: src/ui/topbar.rs:961
 msgid "Terms and Conditions"
 msgstr "Условия использования"
 
-#: src/ui/topbar.rs:919
+#: src/ui/topbar.rs:962
 msgid "Privacy Notice"
 msgstr "Уведомление о конфиденциальности"
 
-#: src/ui/topbar.rs:923
+#: src/ui/topbar.rs:966
 msgid "Marketplace Terms and Conditions"
 msgstr "Условия использования Marketplace"
 
-#: src/ui/topbar.rs:931
-msgid "Log out"
-msgstr "Выйти"
-
-#: src/ui/topbar.rs:946
+#: src/ui/topbar.rs:990
 msgid "Luna Settings"
 msgstr "Настройки Luna"
 
-#: src/ui/update.rs:53
+#: src/ui/update.rs:54
 msgid "Update Tidalfast"
 msgstr "Обновить Tidalfast"
 
-#: src/ui/update.rs:104
+#: src/ui/update.rs:106
 msgid "Release notes"
 msgstr "Примечания к выпуску"
 
-#: src/ui/update.rs:111
+#: src/ui/update.rs:113
 msgid "Checking download…"
 msgstr "Проверка загрузки…"
 
 #. Translators: {received} and {total} are sizes in megabytes, such as 12.5.
-#: src/ui/update.rs:129
+#: src/ui/update.rs:131
 #, rust-format
 msgid "{received} of {total} MB"
 msgstr "{received} из {total} МБ"
 
-#: src/ui/update.rs:145
+#: src/ui/update.rs:147
 msgid "Ready to install"
 msgstr "Готово к установке"
 
-#: src/ui/update.rs:154
+#: src/ui/update.rs:156
 msgid "Music playing on this computer will stop when Tidalfast restarts."
 msgstr "Музыка на этом компьютере остановится при перезапуске Tidalfast."
 
-#: src/ui/update.rs:162
+#: src/ui/update.rs:164
 msgid "Restart to update"
 msgstr "Перезапустить и обновить"
 
-#: src/ui/update.rs:169
+#: src/ui/update.rs:171
 msgid "Preparing to restart…"
 msgstr "Подготовка к перезапуску…"
 
-#: src/ui/update.rs:202
+#: src/ui/update.rs:204
 msgid "Download from GitHub"
 msgstr "Скачать с GitHub"
 
-#: src/ui/update.rs:207
+#: src/ui/update.rs:209
 msgid "Retry download"
 msgstr "Повторить загрузку"
 
-#: src/ui/update.rs:209
+#: src/ui/update.rs:211
 msgid "Update now"
 msgstr "Обновить сейчас"
 
-#: src/ui/update.rs:228
+#: src/ui/update.rs:230
 msgid "Later"
 msgstr "Позже"
 
@@ -3107,25 +3368,33 @@ msgstr "Сингл: {artists}"
 msgid "EP by {artists}"
 msgstr "EP: {artists}"
 
-#: src/ui/home_feeds.rs:52
+#: src/ui/home_feeds.rs:53
 msgid "Staff Picks"
 msgstr "Выбор редакции"
 
-#: src/ui/profile.rs:69
+#: src/ui/profile.rs:76
 msgctxt "profile"
 msgid "Followers"
 msgstr "Подписчики"
 
-#: src/ui/profile.rs:73
+#: src/ui/profile.rs:80
 msgctxt "profile"
 msgid "Following"
 msgstr "Подписки"
 
-#: src/ui/profile.rs:135
+#: src/ui/profile.rs:168
+msgid "Following"
+msgstr ""
+
+#: src/ui/profile.rs:170 src/ui/menus.rs:1898
+msgid "Follow"
+msgstr "Подписаться"
+
+#: src/ui/profile.rs:191
 msgid "No public playlists yet."
 msgstr "Публичных плейлистов пока нет."
 
-#: src/ui/menus.rs:60 src/ui/activity.rs:1564
+#: src/ui/menus.rs:60 src/ui/activity.rs:1601
 msgctxt "menu head"
 msgid "Artist"
 msgstr "Исполнитель"
@@ -3138,109 +3407,106 @@ msgstr[0] "{count} элемент ({duration})"
 msgstr[1] "{count} элемента ({duration})"
 msgstr[2] "{count} элементов ({duration})"
 
-#: src/ui/menus.rs:315
+#: src/ui/menus.rs:337
 msgid "Share with anyone"
 msgstr "Поделиться с кем угодно"
 
-#: src/ui/menus.rs:328
+#: src/ui/menus.rs:350
 msgid "Music shared from TIDAL can be opened on other services"
 msgstr "Музыку из TIDAL можно открыть и в других сервисах"
 
-#: src/ui/menus.rs:410
+#: src/ui/menus.rs:432
 msgid "Invite as collaborator"
 msgstr "Пригласить как соавтора"
 
-#: src/ui/menus.rs:421
+#: src/ui/menus.rs:443
 msgid "Every invite link can be used once."
 msgstr "Каждую ссылку-приглашение можно использовать только один раз."
 
-#: src/ui/menus.rs:457 src/ui/uploads.rs:368
-msgid "Copy link"
-msgstr "Скопировать ссылку"
-
-#: src/ui/menus.rs:553
+#: src/ui/menus.rs:580
 msgid "Create new playlist"
 msgstr "Создать плейлист"
 
-#: src/ui/menus.rs:567
+#: src/ui/menus.rs:594
 msgid "Show all playlists"
 msgstr "Показать все плейлисты"
 
-#: src/ui/menus.rs:604
+#: src/ui/menus.rs:631
 msgid "Move to folder"
 msgstr "Переместить в папку"
 
-#: src/ui/menus.rs:625
+#: src/ui/menus.rs:654
 msgid "Create folder"
 msgstr "Создать папку"
 
-#: src/ui/menus.rs:644
+#: src/ui/menus.rs:677
+msgid "Folders"
+msgstr ""
+
+#: src/ui/menus.rs:686
 msgid "Show all folders"
 msgstr "Показать все папки"
 
-#: src/ui/menus.rs:682
+#: src/ui/menus.rs:735
 msgid "Go to artist"
 msgstr "Перейти к исполнителю"
 
-#: src/ui/menus.rs:750
+#: src/ui/menus.rs:803
 msgid "Remove from Save for Later"
 msgstr "Убрать из «Сохранить на потом»"
 
-#: src/ui/menus.rs:1131 src/ui/menus.rs:1257 src/ui/menus.rs:1574
-#: src/ui/videos.rs:398
+#: src/ui/menus.rs:1261 src/ui/menus.rs:1425 src/ui/menus.rs:1764
+#: src/ui/videos.rs:614
 msgid "Play next"
 msgstr "Воспроизвести следующим"
 
-#: src/ui/menus.rs:1138 src/ui/menus.rs:1587 src/ui/now_playing.rs:1136
-#: src/ui/now_playing_video.rs:323 src/ui/videos.rs:405
+#: src/ui/menus.rs:1268 src/ui/menus.rs:1431 src/ui/menus.rs:1777
+#: src/ui/menus.rs:1821 src/ui/menus.rs:1978 src/ui/now_playing.rs:1538
+#: src/ui/now_playing_video.rs:374 src/ui/videos.rs:621
 msgid "Add to queue"
 msgstr "Добавить в очередь"
 
-#: src/ui/menus.rs:1148
+#: src/ui/menus.rs:1278
 msgid "Remove from queue"
 msgstr "Удалить из очереди"
 
-#: src/ui/menus.rs:1169 src/ui/menus.rs:1268
+#: src/ui/menus.rs:1299 src/ui/menus.rs:1444
 msgid "Remove from playlist"
 msgstr "Удалить из плейлиста"
 
-#: src/ui/menus.rs:1183
+#: src/ui/menus.rs:1328
 msgid "Go to track radio"
 msgstr "Перейти к радио трека"
 
-#: src/ui/menus.rs:1199
+#: src/ui/menus.rs:1345
 msgid "Go to album"
 msgstr "Перейти к альбому"
 
-#: src/ui/menus.rs:1670
+#: src/ui/menus.rs:1866
 msgid "NEW"
 msgstr "НОВОЕ"
 
-#: src/ui/menus.rs:1678
+#: src/ui/menus.rs:1874
 msgid "Make private"
 msgstr "Сделать закрытым"
 
-#: src/ui/menus.rs:1680
+#: src/ui/menus.rs:1876
 msgid "Make public"
 msgstr "Сделать открытым"
 
-#: src/ui/menus.rs:1702
-msgid "Follow"
-msgstr "Подписаться"
-
-#: src/ui/menus.rs:1726
+#: src/ui/menus.rs:1922
 msgid "Bio"
 msgstr "Биография"
 
-#: src/ui/menus.rs:1731
+#: src/ui/menus.rs:1927
 msgid "Go to artist radio"
 msgstr "Перейти к радио исполнителя"
 
-#: src/ui/menus.rs:1740 src/ui/blocked.rs:134
+#: src/ui/menus.rs:1936 src/ui/blocked.rs:134
 msgid "Unblock"
 msgstr "Разблокировать"
 
-#: src/ui/menus.rs:1742
+#: src/ui/menus.rs:1938
 msgid "Block"
 msgstr "Заблокировать"
 
@@ -3305,70 +3571,70 @@ msgstr ""
 msgid "TIDAL asked downloads to slow down. They carry on shortly."
 msgstr "TIDAL попросил замедлить загрузки. Они скоро продолжатся."
 
-#: src/ui/downloads.rs:319 src/ui/downloads.rs:473
+#: src/ui/downloads.rs:319 src/ui/downloads.rs:487
 msgid "Cancel download"
 msgstr "Отменить загрузку"
 
-#: src/ui/downloads.rs:339
+#: src/ui/downloads.rs:346
 #, rust-format
 msgid "Downloading {done} of {total}"
 msgstr "Загрузка {done} из {total}"
 
-#: src/ui/downloads.rs:401
+#: src/ui/downloads.rs:408
 msgid "Waiting"
 msgstr "Ожидание"
 
-#: src/ui/downloads.rs:419
+#: src/ui/downloads.rs:426
 msgid "Paused"
 msgstr "Приостановлено"
 
-#: src/ui/downloads.rs:424
+#: src/ui/downloads.rs:431
 msgid "Failed"
 msgstr "Ошибка"
 
-#: src/ui/downloads.rs:483
+#: src/ui/downloads.rs:497
 msgid "Resume download"
 msgstr "Возобновить загрузку"
 
-#: src/ui/downloads.rs:493
+#: src/ui/downloads.rs:507
 msgid "Pause download"
 msgstr "Приостановить загрузку"
 
-#: src/ui/downloads.rs:510
+#: src/ui/downloads.rs:524
 msgid "Mixes"
 msgstr "Миксы"
 
-#: src/ui/downloads.rs:511 src/ui/blocked.rs:82 src/ui/save_later.rs:23
+#: src/ui/downloads.rs:525 src/ui/blocked.rs:82 src/ui/save_later.rs:23
 msgid "Artists"
 msgstr "Исполнители"
 
-#: src/ui/downloads.rs:537 src/app/downloads.rs:811
+#: src/ui/downloads.rs:551 src/app/downloads.rs:818
 #, rust-format
 msgid "Songs not available: {count}"
 msgstr "Недоступные песни: {count}"
 
-#: src/app/downloads.rs:201
+#: src/app/downloads.rs:204
 msgid "Download started"
 msgstr "Загрузка начата"
 
-#: src/app/downloads.rs:243
+#: src/app/downloads.rs:246
 msgid "The disk is full. Free up space, then resume the downloads."
 msgstr "Диск заполнен. Освободите место и возобновите загрузки."
 
-#: src/app/downloads.rs:480
+#: src/app/downloads.rs:487
 msgid "Download removed"
 msgstr "Загрузка удалена"
 
-#: src/app/downloads.rs:792
+#: src/app/downloads.rs:799
 msgid "A download failed"
 msgstr "Не удалось скачать трек"
 
-#: src/app/downloads.rs:872
+#: src/app/downloads.rs:879
 #, rust-format
 msgid "Couldn't download {name}"
 msgstr "Не удалось загрузить {name}"
 
-#: src/app/downloads.rs:925
+#: src/app/downloads.rs:933
 #, rust-format
 msgid ""
 "There isn't enough disk space for {name}. It needs about {needed}, and "
@@ -3389,15 +3655,19 @@ msgstr "Выключить звук"
 msgid "Volume (%)"
 msgstr "Громкость (%)"
 
-#: src/ui/player_utility.rs:370 src/ui/player_utility.rs:433
-msgid "Sound output"
-msgstr "Вывод звука"
-
-#: src/ui/player_utility.rs:588 src/ui/player_utility.rs:593
+#: src/ui/player_utility.rs:394 src/ui/player_utility.rs:741
 msgid "Exclusive"
 msgstr "Монопольно"
 
-#: src/ui/compact.rs:300
+#: src/ui/player_utility.rs:428 src/ui/player_utility.rs:529
+msgid "Sound output"
+msgstr "Вывод звука"
+
+#: src/ui/player_utility.rs:735
+msgid "(Unavailable)"
+msgstr ""
+
+#: src/ui/compact.rs:356
 msgid "Exit compact mode"
 msgstr "Выйти из компактного режима"
 
@@ -3707,86 +3977,90 @@ msgstr "Обновить все"
 msgid "Find some in the Plugin Store."
 msgstr "Найдите их в магазине плагинов."
 
-#: src/luna/mod.rs:513
+#: src/luna/mod.rs:527
 msgid "Connects to the internet"
 msgstr "Подключается к интернету"
 
-#: src/luna/mod.rs:515
+#: src/luna/mod.rs:529
 msgid "Talks to other apps on this computer (Discord)"
 msgstr "Взаимодействует с другими приложениями на этом компьютере (Discord)"
 
-#: src/luna/mod.rs:519
+#: src/luna/mod.rs:533
 msgid "Runs a local server other apps on this computer can use"
 msgstr ""
 "Запускает локальный сервер, которым могут пользоваться другие приложения на "
 "этом компьютере"
 
-#: src/luna/mod.rs:521
+#: src/luna/mod.rs:535
 msgid "Stores files in its own data folder only"
 msgstr "Хранит файлы только в собственной папке данных"
 
-#: src/luna/mod.rs:523
+#: src/luna/mod.rs:537
 msgid "Runs background (native) code in the sandbox"
 msgstr "Выполняет фоновый (нативный) код в песочнице"
 
-#: src/luna/mod.rs:525
+#: src/luna/mod.rs:539
 msgid "Changes the app's look or adds controls"
 msgstr "Меняет внешний вид приложения или добавляет элементы управления"
 
-#: src/luna/mod.rs:527
+#: src/luna/mod.rs:541
 msgid "Runs programs on your computer (asks you first)"
 msgstr "Запускает программы на вашем компьютере (сначала спросит)"
 
-#: src/luna/mod.rs:531
+#: src/luna/mod.rs:545
 msgid "Changes your TIDAL playlists and favourites itself (asks you first)"
 msgstr "Сам изменяет ваши плейлисты и избранное в TIDAL (сначала спросит)"
 
-#: src/luna/mod.rs:533
+#: src/luna/mod.rs:547
 msgid "Uses your TIDAL sign-in (asks you first)"
 msgstr "Использует ваш вход в TIDAL (сначала спросит)"
 
-#: src/luna/mod.rs:536
+#: src/luna/mod.rs:550
 msgid "Uses keyboard shortcuts across your whole computer (asks you first)"
 msgstr "Использует сочетания клавиш на всём компьютере (сначала спросит)"
 
-#: src/luna/mod.rs:540
+#: src/luna/mod.rs:554
 msgid "Talks to another program over its own pipe or socket (asks you first)"
 msgstr ""
 "Взаимодействует с другой программой через собственный канал или сокет "
 "(сначала спросит)"
 
-#: src/luna/mod.rs:542
+#: src/luna/mod.rs:556
 msgid "Saves TIDAL songs as files (asks you first)"
 msgstr "Сохраняет песни TIDAL в виде файлов (сначала спросит)"
 
-#: src/luna/mod.rs:545
+#: src/luna/mod.rs:559
 msgid "Switches the output to exclusive (bit-perfect) mode (asks you first)"
 msgstr "Переключает вывод в монопольный режим (bit-perfect) (сначала спросит)"
 
-#: src/luna/mod.rs:548
+#: src/luna/mod.rs:562
 msgid "Uses TIDAL's official API as you (asks you first)"
 msgstr "Использует официальный API TIDAL от вашего имени (сначала спросит)"
 
-#: src/luna/mod.rs:585
+#: src/luna/mod.rs:566
+msgid "Plays local audio files through Tidalfast (asks you first)"
+msgstr ""
+
+#: src/luna/mod.rs:603
 msgid "Not supported"
 msgstr "Не поддерживается"
 
-#: src/luna/mod.rs:586
+#: src/luna/mod.rs:604
 msgid "Partly supported"
 msgstr "Поддерживается частично"
 
-#: src/luna/mod.rs:587
+#: src/luna/mod.rs:605
 msgid "Needs your permission"
 msgstr "Нужно ваше разрешение"
 
-#: src/luna/mod.rs:611
+#: src/luna/mod.rs:629
 msgid ""
 "This build needs TIDAL's own Last.fm key, which Tidalfast does not have."
 msgstr ""
 "Этой сборке нужен собственный ключ Last.fm от TIDAL, которого у Tidalfast "
 "нет."
 
-#: src/luna/mod.rs:615
+#: src/luna/mod.rs:633
 msgid ""
 "It saves TIDAL songs as files, which it does only after you allow it (this "
 "may break TIDAL's terms of use)."
@@ -3794,14 +4068,14 @@ msgstr ""
 "Сохраняет песни TIDAL в виде файлов, но только после вашего разрешения (это "
 "может нарушать условия использования TIDAL)."
 
-#: src/luna/mod.rs:619
+#: src/luna/mod.rs:637
 msgid ""
 "It needs TIDAL's own remote control code, which Tidalfast does not have."
 msgstr ""
 "Ему нужен собственный код удалённого управления TIDAL, которого у Tidalfast "
 "нет."
 
-#: src/luna/mod.rs:623
+#: src/luna/mod.rs:641
 msgid ""
 "It works out its bars with ffmpeg in a separate Node process, which "
 "Tidalfast does not have."
@@ -3809,7 +4083,7 @@ msgstr ""
 "Рассчитывает свои полосы с помощью ffmpeg в отдельном процессе Node, "
 "которого у Tidalfast нет."
 
-#: src/luna/mod.rs:627
+#: src/luna/mod.rs:645
 msgid ""
 "It sends your TIDAL sign-in to its author's server, which it does only after "
 "you allow it."
@@ -3817,7 +4091,7 @@ msgstr ""
 "Отправляет ваш вход в TIDAL на сервер автора, но только после вашего "
 "разрешения."
 
-#: src/luna/mod.rs:631
+#: src/luna/mod.rs:649
 msgid ""
 "It takes the media keys across the whole computer, which it does only after "
 "you allow it (Windows only)."
@@ -3825,7 +4099,7 @@ msgstr ""
 "Перехватывает медиаклавиши на всём компьютере, но только после вашего "
 "разрешения (только Windows)."
 
-#: src/luna/mod.rs:635
+#: src/luna/mod.rs:653
 msgid ""
 "It plays through mpv, which needs your permission to start mpv, talk to it "
 "over its pipe and get TIDAL's audio."
@@ -3833,15 +4107,19 @@ msgstr ""
 "Воспроизводит через mpv. Для этого нужно ваше разрешение запустить mpv, "
 "взаимодействовать с ним через канал и получать звук TIDAL."
 
-#: src/luna/mod.rs:639
+#: src/luna/mod.rs:657
 msgid ""
-"It marks playlists inside TIDAL's web \"add to playlist\" window, which "
-"Tidalfast does not have."
+"It uses TIDAL's official API and Home feeds to build its playlist, which it "
+"does only after you allow it."
 msgstr ""
-"Он отмечает плейлисты в веб-окне TIDAL «Добавить в плейлист», которого в "
-"Tidalfast нет."
 
-#: src/luna/mod.rs:643
+#: src/luna/mod.rs:661
+msgid ""
+"It plays your local audio files through Tidalfast, which it does only after "
+"you allow it."
+msgstr ""
+
+#: src/luna/mod.rs:665
 msgid ""
 "It needs a native add-on that Tidalfast cannot load (Tidalfast has its own "
 "media controls)."
@@ -3849,7 +4127,7 @@ msgstr ""
 "Ему нужно нативное дополнение, которое Tidalfast не может загрузить (в "
 "Tidalfast есть собственное управление медиа)."
 
-#: src/luna/mod.rs:647
+#: src/luna/mod.rs:669
 msgid ""
 "Last.fm scrobbling needs TIDAL's own Last.fm key, which Tidalfast does not "
 "have."
@@ -3857,7 +4135,7 @@ msgstr ""
 "Скробблинг в Last.fm требует собственный ключ Last.fm от TIDAL, которого у "
 "Tidalfast нет."
 
-#: src/luna/mod.rs:651
+#: src/luna/mod.rs:673
 msgid ""
 "The Small depth model works, but the Base model (about 100 MB) is more than "
 "a plugin may download here."
@@ -3865,7 +4143,7 @@ msgstr ""
 "Модель глубины Small работает, но модель Base (около 100 МБ) больше, чем "
 "плагин может здесь скачать."
 
-#: src/app/plugins.rs:931
+#: src/app/plugins.rs:974
 #, rust-format
 msgid "{name} updated to {version}"
 msgstr "{name} обновлён до {version}"
@@ -3966,7 +4244,7 @@ msgstr ""
 msgid "{artist} is currently your top streamed artist with {streams}."
 msgstr "{artist} сейчас ваш самый прослушиваемый исполнитель: {streams}."
 
-#: src/ui/activity.rs:156 src/ui/activity.rs:1120
+#: src/ui/activity.rs:156 src/ui/activity.rs:1146
 msgid "No streams counted yet this month."
 msgstr "В этом месяце прослушиваний пока не учтено."
 
@@ -3976,11 +4254,11 @@ msgstr "В этом месяце прослушиваний пока не учт
 msgid "{artist} was your top artist in {month} with {streams}."
 msgstr "{artist} был вашим главным исполнителем за {month}: {streams}."
 
-#: src/ui/activity.rs:617 src/ui/activity.rs:1121
+#: src/ui/activity.rs:617 src/ui/activity.rs:1147
 msgid "Updated once a day"
 msgstr "Обновляется раз в день"
 
-#: src/ui/activity.rs:693 src/ui/activity.rs:1020
+#: src/ui/activity.rs:693 src/ui/activity.rs:1046
 msgid "Your Top Artists"
 msgstr "Ваши любимые исполнители"
 
@@ -4030,167 +4308,163 @@ msgstr "Время прослушивания за месяц"
 msgid "Streams this month"
 msgstr "Прослушиваний за месяц"
 
-#: src/ui/activity.rs:1065
+#: src/ui/activity.rs:1091
 msgctxt "activity tab"
 msgid "This Month"
 msgstr "Этот месяц"
 
-#: src/ui/activity.rs:1143
+#: src/ui/activity.rs:1169
 msgid "We do our best to calculate your listening activity."
 msgstr "Мы стараемся как можно точнее подсчитать вашу активность."
 
-#: src/ui/activity.rs:1159
+#: src/ui/activity.rs:1185
 msgid "Learn more"
 msgstr "Подробнее"
 
 #. Translators: Two artists' names, as in "Bonobo and Khruangbin".
-#: src/ui/activity.rs:1290
+#: src/ui/activity.rs:1324
 #, rust-format
 msgid "{first} and {second}"
 msgstr "{first} и {second}"
 
-#: src/ui/activity.rs:1397
+#: src/ui/activity.rs:1431
 msgid "Your most streamed artist"
 msgstr "Ваш самый прослушиваемый исполнитель"
 
-#: src/ui/now_playing.rs:199
+#: src/ui/now_playing.rs:284
 msgid "Similar tracks"
 msgstr "Похожие треки"
 
-#: src/ui/now_playing.rs:452 src/ui/now_playing_video.rs:161
-msgid "Leave full screen (Esc)"
-msgstr "Выйти из полноэкранного режима (Esc)"
-
-#: src/ui/now_playing.rs:454 src/ui/now_playing_video.rs:163
-#: src/ui/titlebar.rs:175
-msgid "Full screen"
-msgstr "Во весь экран"
-
-#: src/ui/now_playing.rs:750 src/ui/now_playing_video.rs:374
-msgid "Released"
-msgstr "Выпущено"
-
-#: src/ui/now_playing.rs:753
-msgid "Label"
-msgstr "Лейбл"
-
-#: src/ui/now_playing.rs:758
-msgid "No credits for this track."
-msgstr "Для этого трека нет сведений об авторах."
-
-#: src/ui/now_playing.rs:908
-msgid "Artist Radio"
-msgstr "Радио исполнителя"
-
-#: src/ui/now_playing.rs:920
-msgid "Track Radio"
-msgstr "Радио трека"
-
-#: src/ui/now_playing.rs:921
-msgid "Track radio"
-msgstr "Радио трека"
-
-#: src/ui/now_playing.rs:931
-msgid "Suggested tracks"
-msgstr "Рекомендуемые треки"
-
-#: src/ui/now_playing_video.rs:176 src/ui/now_playing_video.rs:402
-msgid "Picture-in-picture"
-msgstr "Картинка в картинке"
-
-#: src/ui/now_playing_video.rs:190 src/ui/now_playing_video.rs:339
+#: src/ui/now_playing.rs:365 src/ui/now_playing_video.rs:212
+#: src/ui/now_playing_video.rs:393
 msgid "Similar videos"
 msgstr "Похожие видео"
 
-#: src/ui/now_playing_video.rs:206
+#: src/ui/now_playing.rs:635 src/ui/now_playing_video.rs:182
+msgid "Leave full screen (Esc)"
+msgstr "Выйти из полноэкранного режима (Esc)"
+
+#: src/ui/now_playing.rs:1255
+msgid "Artist Radio"
+msgstr "Радио исполнителя"
+
+#: src/ui/now_playing.rs:1268
+msgid "Track Radio"
+msgstr "Радио трека"
+
+#: src/ui/now_playing.rs:1269
+msgid "Track radio"
+msgstr "Радио трека"
+
+#: src/ui/now_playing.rs:1281
+msgid "Suggested tracks"
+msgstr "Рекомендуемые треки"
+
+#: src/ui/now_playing.rs:1289
+msgid "Similar tracks are not available for music videos."
+msgstr ""
+
+#: src/ui/now_playing_video.rs:198 src/ui/now_playing_video.rs:455
+msgid "Picture-in-picture"
+msgstr "Картинка в картинке"
+
+#: src/ui/now_playing_video.rs:228
 msgid "Couldn't load this video's details"
 msgstr "Не удалось загрузить сведения об этом видео"
 
-#: src/ui/now_playing_video.rs:224
+#: src/ui/now_playing_video.rs:246
 msgid "No similar videos"
 msgstr "Нет похожих видео"
 
-#: src/ui/now_playing_video.rs:363
+#: src/ui/now_playing_video.rs:418
 msgid "Performer"
 msgstr "Исполнитель"
 
-#: src/ui/now_playing_video.rs:483
+#: src/ui/now_playing_video.rs:551
 msgid "Back to the app"
 msgstr "Вернуться в приложение"
 
-#: src/ui/now_playing_video.rs:505
+#: src/ui/now_playing_video.rs:573
 msgid "Back 10 seconds"
 msgstr "Назад на 10 секунд"
 
-#: src/ui/now_playing_video.rs:528
+#: src/ui/now_playing_video.rs:596
 msgid "Forward 10 seconds"
 msgstr "Вперёд на 10 секунд"
 
-#: src/ui/plugins.rs:884
+#: src/ui/plugins.rs:921
 #, rust-format
 msgid "Loaded plugin {name}!"
 msgstr "Плагин {name} загружен!"
 
-#: src/ui/plugins.rs:986
+#: src/ui/plugins.rs:1023
 msgid "You have no plugins installed!"
 msgstr "Нет установленных плагинов!"
 
-#: src/ui/plugins.rs:1205
+#: src/ui/plugins.rs:1248
 #, rust-format
 msgid "Downloading {got} of {total} MB ({file})"
 msgstr "Загрузка {got} из {total} МБ ({file})"
 
-#: src/ui/plugins.rs:1207
+#: src/ui/plugins.rs:1250
 #, rust-format
 msgid "Downloading {got} MB ({file})"
 msgstr "Загрузка {got} МБ ({file})"
 
-#: src/ui/plugins.rs:2215
+#: src/ui/plugins.rs:2305
 msgid "Press keys…"
 msgstr "Нажмите клавиши…"
 
-#: src/ui/plugins.rs:2217
+#: src/ui/plugins.rs:2307
 msgid "Click, then press keys"
 msgstr "Нажмите, затем клавиши"
 
-#: src/ui/plugins.rs:2265
+#: src/ui/plugins.rs:2355
 #, rust-format
 msgid "Settings crashed: {error}"
 msgstr "Сбой настроек: {error}"
 
-#: src/ui/titlebar.rs:97
+#: src/ui/titlebar.rs:159
 msgid "Menu"
 msgstr "Меню"
 
-#: src/ui/titlebar.rs:143
+#: src/ui/titlebar.rs:216
 msgid "File"
 msgstr "Файл"
 
-#: src/ui/titlebar.rs:147
+#: src/ui/titlebar.rs:221
 msgid "New playlist"
 msgstr "Новый плейлист"
 
-#: src/ui/titlebar.rs:170
+#: src/ui/titlebar.rs:250
 msgid "Toggle sidebar"
 msgstr "Показать/скрыть боковую панель"
 
-#: src/ui/titlebar.rs:181
+#: src/ui/titlebar.rs:263
 msgid "Play/Pause"
 msgstr "Воспроизвести/Пауза"
 
-#: src/ui/titlebar.rs:202
+#: src/ui/titlebar.rs:287
 msgid "Plugins"
 msgstr "Плагины"
 
-#: src/ui/videos.rs:71
+#: src/ui/videos.rs:63
+msgid "Filter videos"
+msgstr ""
+
+#: src/ui/videos.rs:95
+msgid "No matching videos"
+msgstr ""
+
+#: src/ui/videos.rs:117
 msgid "No favourite videos"
 msgstr "Нет избранных видео"
 
-#: src/ui/videos.rs:72
+#: src/ui/videos.rs:118
 msgid "Videos you favourite on TIDAL appear here."
 msgstr "Видео, добавленные в избранное в TIDAL, появятся здесь."
 
-#: src/ui/videos.rs:90
+#: src/ui/videos.rs:136
 msgid ""
 "You haven't added any videos yet. Tap the heart icon on any video to add it "
 "to your collection."
@@ -4198,33 +4472,33 @@ msgstr ""
 "Вы ещё не добавили ни одного видео. Нажмите значок сердца на любом видео, "
 "чтобы добавить его в коллекцию."
 
-#: src/ui/videos.rs:108
+#: src/ui/videos.rs:159
 msgid "View TIDAL's top videos"
 msgstr "Смотреть лучшие видео TIDAL"
 
-#: src/ui/videos.rs:436
+#: src/ui/videos.rs:652
 msgid "Open on TIDAL"
 msgstr "Открыть в TIDAL"
 
-#: src/ui/album_credits.rs:138 src/ui/album_credits.rs:781
+#: src/ui/album_credits.rs:142 src/ui/album_credits.rs:1029
 msgid "Info"
 msgstr "Информация"
 
-#: src/ui/album_credits.rs:488 src/ui/album_credits.rs:696
+#: src/ui/album_credits.rs:575 src/ui/album_credits.rs:944
 msgid "No credits for this album."
 msgstr "Для этого альбома нет сведений об авторах."
 
-#: src/ui/album_credits.rs:709
+#: src/ui/album_credits.rs:957
 msgid "Album Review"
 msgstr "Рецензия на альбом"
 
 #. Translators: {source} is where the text comes from, e.g. TiVo.
-#: src/ui/album_credits.rs:743
+#: src/ui/album_credits.rs:991
 #, rust-format
 msgid "Album review from {source}"
 msgstr "Обзор альбома от {source}"
 
-#: src/ui/album_credits.rs:761
+#: src/ui/album_credits.rs:1009
 msgid "Additional Credits"
 msgstr "Дополнительные участники"
 
@@ -4237,26 +4511,26 @@ msgid "Refresh list"
 msgstr "Обновить список"
 
 #. Translators: {title} is a song's title; the button adds it to the playlist.
-#: src/ui/album_extras.rs:302
+#: src/ui/album_extras.rs:331
 #, rust-format
 msgid "Add {title} to the playlist"
 msgstr "Добавить {title} в плейлист"
 
-#: src/ui/album_extras.rs:337
+#: src/ui/album_extras.rs:371
 msgid "Other versions"
 msgstr "Другие версии"
 
 #. Translators: {artist} is the album's artist.
-#: src/ui/album_extras.rs:346
+#: src/ui/album_extras.rs:380
 #, rust-format
 msgid "More albums by {artist}"
 msgstr "Ещё альбомы: {artist}"
 
-#: src/ui/album_extras.rs:350
+#: src/ui/album_extras.rs:384
 msgid "Related albums"
 msgstr "Похожие альбомы"
 
-#: src/ui/album_extras.rs:351
+#: src/ui/album_extras.rs:385
 msgid "Related artists"
 msgstr "Похожие исполнители"
 
@@ -4318,15 +4592,15 @@ msgstr ""
 "Вы ещё не сохранили на потом ни одного видео. Выберите «Сохранить на потом» "
 "у видео."
 
-#: src/ui/save_later.rs:173
+#: src/ui/save_later.rs:176
 msgid "Nothing saved for later"
 msgstr "Ничего не сохранено на потом"
 
-#: src/ui/purchases.rs:70
+#: src/ui/purchases.rs:73
 msgid "Some purchases couldn't be shown."
 msgstr "Не удалось показать некоторые покупки."
 
-#: src/ui/purchases.rs:78
+#: src/ui/purchases.rs:81
 msgid ""
 "You haven't purchased any tracks yet. Discover music uploaded directly by "
 "artists."
@@ -4334,7 +4608,7 @@ msgstr ""
 "Вы ещё не купили ни одного трека. Откройте для себя музыку, загруженную "
 "напрямую исполнителями."
 
-#: src/ui/purchases.rs:83
+#: src/ui/purchases.rs:86
 msgid ""
 "You haven't purchased any albums yet. Discover music uploaded directly by "
 "artists."
@@ -4342,11 +4616,11 @@ msgstr ""
 "Вы ещё не купили ни одного альбома. Откройте для себя музыку, загруженную "
 "напрямую исполнителями."
 
-#: src/ui/purchases.rs:90
+#: src/ui/purchases.rs:93
 msgid "No purchases"
 msgstr "Нет покупок"
 
-#: src/ui/purchases.rs:99
+#: src/ui/purchases.rs:102
 msgid "View Uploads"
 msgstr "Смотреть загрузки"
 
@@ -4364,43 +4638,47 @@ msgstr "Убрано из «Сохранить на потом»"
 msgid "Couldn't update Save for Later: {error}"
 msgstr "Не удалось обновить «Сохранить на потом»: {error}"
 
-#: src/ui/uploads.rs:96
+#: src/ui/uploads.rs:99
 msgid "An error occurred while loading your uploads. Please try again later."
 msgstr ""
 "При получении списка ваших загрузок произошла ошибка. Повторите попытку "
 "позже."
 
-#: src/ui/uploads.rs:107
+#: src/ui/uploads.rs:110
 msgid "Find new fans for your music"
 msgstr "Найдите новых поклонников для своей музыки"
 
-#: src/ui/uploads.rs:110
+#: src/ui/uploads.rs:113
 msgid ""
 "Upload your track and share it with listeners or collaborators right away"
 msgstr ""
 "Загрузите свой трек и сразу поделитесь им со слушателями или соавторами"
 
-#: src/ui/uploads.rs:128
+#: src/ui/uploads.rs:131
 msgid "Or drag and drop file"
 msgstr "Или перетащите файл сюда"
 
-#: src/ui/uploads.rs:242
+#: src/ui/uploads.rs:245
 msgid "Uploading..."
 msgstr "Загрузка..."
 
-#: src/ui/uploads.rs:359 src/ui/uploads.rs:1108
+#: src/ui/uploads.rs:424
+msgid "Open album"
+msgstr ""
+
+#: src/ui/uploads.rs:428 src/ui/uploads.rs:1181
 msgid "Edit album"
 msgstr "Изменить альбом"
 
-#: src/ui/uploads.rs:379
+#: src/ui/uploads.rs:448
 msgid "Delete album"
 msgstr "Удалить альбом"
 
-#: src/ui/uploads.rs:445
+#: src/ui/uploads.rs:517
 msgid "Delete album and tracks?"
 msgstr "Удалить альбом и треки?"
 
-#: src/ui/uploads.rs:448
+#: src/ui/uploads.rs:520
 msgid ""
 "This will permanently delete the album and all tracks it contains. You can't "
 "undo this action."
@@ -4408,18 +4686,18 @@ msgstr ""
 "Альбом и все его треки будут удалены без возможности восстановления. Это "
 "действие нельзя отменить."
 
-#: src/ui/uploads.rs:460
+#: src/ui/uploads.rs:532
 msgid "Delete track?"
 msgstr "Удалить трек?"
 
-#: src/ui/uploads.rs:463
+#: src/ui/uploads.rs:535
 #, rust-format
 msgid "“{title}” will be permanently deleted. You can't undo this action."
 msgstr ""
 "«{title}» будет удалён без возможности восстановления. Это действие нельзя "
 "отменить."
 
-#: src/ui/uploads.rs:518
+#: src/ui/uploads.rs:590
 #, rust-format
 msgid "Organize {count} new track"
 msgid_plural "Organize {count} new tracks"
@@ -4427,91 +4705,91 @@ msgstr[0] "Упорядочить {count} новый трек"
 msgstr[1] "Упорядочить {count} новых трека"
 msgstr[2] "Упорядочить {count} новых треков"
 
-#: src/ui/uploads.rs:528 src/ui/uploads.rs:634
+#: src/ui/uploads.rs:600 src/ui/uploads.rs:706
 msgid "Place this track into one of your existing albums."
 msgstr "Поместите этот трек в один из ваших альбомов."
 
-#: src/ui/uploads.rs:532 src/ui/uploads.rs:638
+#: src/ui/uploads.rs:604 src/ui/uploads.rs:710
 msgid "Place these tracks into one of your existing albums"
 msgstr "Поместите эти треки в один из ваших альбомов"
 
-#: src/ui/uploads.rs:539 src/ui/uploads.rs:632
+#: src/ui/uploads.rs:611 src/ui/uploads.rs:704
 msgid "Add to an existing album"
 msgstr "Добавить в существующий альбом"
 
-#: src/ui/uploads.rs:550
+#: src/ui/uploads.rs:622
 msgid "Upload as Single"
 msgstr "Загрузить как сингл"
 
-#: src/ui/uploads.rs:553
+#: src/ui/uploads.rs:625
 msgid "Upload as an individual Single. You can turn it into an album later."
 msgstr "Загрузите как отдельный сингл. Позже его можно превратить в альбом."
 
-#: src/ui/uploads.rs:643 src/ui/uploads.rs:1559
+#: src/ui/uploads.rs:715 src/ui/uploads.rs:1711
 msgid "Move to another album"
 msgstr "Переместить в другой альбом"
 
-#: src/ui/uploads.rs:644
+#: src/ui/uploads.rs:716
 msgid "Choose the album this track goes into."
 msgstr "Выберите альбом, в который попадёт этот трек."
 
-#: src/ui/uploads.rs:746
+#: src/ui/uploads.rs:818
 msgid "Move"
 msgstr "Переместить"
 
-#: src/ui/uploads.rs:1103
+#: src/ui/uploads.rs:1176
 msgid "New single"
 msgstr "Новый сингл"
 
-#: src/ui/uploads.rs:1104
+#: src/ui/uploads.rs:1177
 msgid "New EP"
 msgstr "Новый EP"
 
-#: src/ui/uploads.rs:1105
+#: src/ui/uploads.rs:1178
 msgid "New album"
 msgstr "Новый альбом"
 
-#: src/ui/uploads.rs:1179
+#: src/ui/uploads.rs:1253
 msgid "Change Image"
 msgstr "Изменить изображение"
 
-#: src/ui/uploads.rs:1188
+#: src/ui/uploads.rs:1262
 msgid "Show spectrogram"
 msgstr "Показать спектрограмму"
 
-#: src/ui/uploads.rs:1190
+#: src/ui/uploads.rs:1264
 msgid "Create spectrogram"
 msgstr "Создать спектрограмму"
 
-#: src/ui/uploads.rs:1209 src/app/uploads.rs:383 src/app/uploads.rs:692
+#: src/ui/uploads.rs:1283 src/app/uploads.rs:419 src/app/uploads.rs:787
 msgid "We're generating your spectrogram artwork. It should be ready soon."
 msgstr "Мы создаём обложку из спектрограммы. Она скоро будет готова."
 
-#: src/ui/uploads.rs:1253
+#: src/ui/uploads.rs:1327 src/ui/uploads.rs:1883
 msgid "Artist name"
 msgstr "Имя исполнителя"
 
-#: src/ui/uploads.rs:1278
+#: src/ui/uploads.rs:1352
 msgid "Album type"
 msgstr "Тип альбома"
 
-#: src/ui/uploads.rs:1289
+#: src/ui/uploads.rs:1363
 msgid "EP"
 msgstr "EP"
 
-#: src/ui/uploads.rs:1311
+#: src/ui/uploads.rs:1385
 msgid "Visibility"
 msgstr "Видимость"
 
-#: src/ui/uploads.rs:1324
+#: src/ui/uploads.rs:1398
 msgid "Discoverable and streamable when at least one track is public."
 msgstr "Доступен для поиска и прослушивания, если хотя бы один трек открытый."
 
-#: src/ui/uploads.rs:1332
+#: src/ui/uploads.rs:1406
 msgid "Unlisted"
 msgstr "По ссылке"
 
-#: src/ui/uploads.rs:1336
+#: src/ui/uploads.rs:1410
 msgid ""
 "Only visible to you and anyone with the link. Hidden from profiles when all "
 "tracks are private."
@@ -4519,7 +4797,7 @@ msgstr ""
 "Виден только вам и всем, у кого есть ссылка. Скрыт из профилей, если все "
 "треки закрытые."
 
-#: src/ui/uploads.rs:1354
+#: src/ui/uploads.rs:1428
 msgid ""
 "This album contains tracks that are still being uploaded or scanned. You can "
 "change visibility once all tracks have finished scanning."
@@ -4527,56 +4805,74 @@ msgstr ""
 "В этом альбоме есть треки, которые ещё загружаются или проверяются. "
 "Видимость можно будет изменить, когда проверка всех треков завершится."
 
-#: src/ui/uploads.rs:1371
+#: src/ui/uploads.rs:1445
 msgid "Artwork created from the unique characteristics of your track"
 msgstr "Обложка, созданная на основе уникальных характеристик вашего трека"
 
-#: src/ui/uploads.rs:1439
+#: src/ui/uploads.rs:1513
 msgid "Add tracks"
 msgstr "Добавить треки"
 
-#: src/ui/uploads.rs:1455
+#: src/ui/uploads.rs:1529
 msgid "This album has no tracks"
 msgstr "В этом альбоме нет треков"
 
-#: src/ui/uploads.rs:1496
+#: src/ui/uploads.rs:1648
 msgid "Preparing..."
 msgstr "Подготовка..."
 
-#: src/ui/uploads.rs:1499
+#: src/ui/uploads.rs:1651
 #, rust-format
 msgid "Uploading ({percent}%)..."
 msgstr "Загрузка ({percent}%)..."
 
-#: src/ui/uploads.rs:1507
+#: src/ui/uploads.rs:1659
 msgid "Scanning…"
 msgstr "Проверка…"
 
-#: src/ui/uploads.rs:1510
+#: src/ui/uploads.rs:1662
 msgid "Flagged"
 msgstr "Помечен"
 
-#: src/ui/uploads.rs:1511
+#: src/ui/uploads.rs:1663
 msgid "Error uploading file"
 msgstr "Ошибка при загрузке файла"
 
-#: src/ui/uploads.rs:1552 src/ui/uploads.rs:1787
+#: src/ui/uploads.rs:1704 src/ui/uploads.rs:2047
 msgid "Edit track details"
 msgstr "Изменить сведения о треке"
 
-#: src/ui/uploads.rs:1568
+#: src/ui/uploads.rs:1720
 msgid "Copy track link"
 msgstr "Скопировать ссылку на трек"
 
-#: src/ui/uploads.rs:1576
+#: src/ui/uploads.rs:1728
 msgid "Delete track"
 msgstr "Удалить трек"
 
-#: src/ui/uploads.rs:1719
+#: src/ui/uploads.rs:1858
+msgid "Create artist name"
+msgstr ""
+
+#: src/ui/uploads.rs:1866
+msgid ""
+"Before uploading, set up the artist name to release your music under on "
+"TIDAL."
+msgstr ""
+
+#: src/ui/uploads.rs:1899
+msgid "Checking..."
+msgstr ""
+
+#: src/ui/uploads.rs:1906
+msgid "Set up on TIDAL"
+msgstr ""
+
+#: src/ui/uploads.rs:1977
 msgid "Edit name"
 msgstr "Изменить имя"
 
-#: src/ui/uploads.rs:1727
+#: src/ui/uploads.rs:1985
 msgid "This name will be used on your profile and all of your tracks."
 msgstr "Это имя будет использоваться в вашем профиле и для всех ваших треков."
 
@@ -4588,36 +4884,52 @@ msgstr "Файл сейчас загружается. Подождите, пок
 msgid "Choose a JPEG or PNG image."
 msgstr "Выберите изображение JPEG или PNG."
 
-#: src/app/uploads.rs:201
-msgid "Before uploading, let us know what name to release your music under."
-msgstr "Прежде чем загружать, скажите, под каким именем выпускать вашу музыку."
-
-#: src/app/uploads.rs:209
+#: src/app/uploads.rs:232
 msgid "Your TIDAL artist profile isn't loaded yet. Try again in a moment."
 msgstr ""
 "Ваш профиль исполнителя TIDAL ещё не загружен. Повторите попытку через "
 "минуту."
 
-#: src/app/uploads.rs:224
+#: src/app/uploads.rs:247
 msgid "This file format isn't supported."
 msgstr "Этот формат файла не поддерживается."
 
-#: src/app/uploads.rs:250
+#: src/app/uploads.rs:280
 msgid "Untitled"
 msgstr "Без названия"
 
-#: src/app/uploads.rs:497
+#: src/app/uploads.rs:533
 msgid "Upload deleted"
 msgstr "Загрузка удалена"
 
-#: src/app/uploads.rs:780 src/app/uploads.rs:802 src/app/uploads.rs:805
+#: src/app/uploads.rs:689
+msgid ""
+"No TIDAL artist profile found yet. Finish setup on TIDAL, then continue."
+msgstr ""
+
+#: src/app/uploads.rs:706
+msgid "Couldn't check your TIDAL artist profile. Try again."
+msgstr ""
+
+#: src/app/uploads.rs:875 src/app/uploads.rs:897 src/app/uploads.rs:900
 msgid "Upload failed. Please try again."
 msgstr "Не удалось загрузить. Повторите попытку."
 
-#: src/app/uploads.rs:820
+#: src/app/uploads.rs:915
 msgid "Upload complete"
 msgstr "Загрузка завершена"
 
-#: src/app/uploads.rs:868
+#: src/app/uploads.rs:963
 msgid "Couldn't save your changes. Try again."
 msgstr "Не удалось сохранить изменения. Повторите попытку."
+
+#~ msgid ""
+#~ "It marks playlists inside TIDAL's web \"add to playlist\" window, which "
+#~ "Tidalfast does not have."
+#~ msgstr ""
+#~ "Он отмечает плейлисты в веб-окне TIDAL «Добавить в плейлист», которого в "
+#~ "Tidalfast нет."
+
+#~ msgid "Before uploading, let us know what name to release your music under."
+#~ msgstr ""
+#~ "Прежде чем загружать, скажите, под каким именем выпускать вашу музыку."

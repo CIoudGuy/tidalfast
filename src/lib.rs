@@ -36,6 +36,7 @@ pub mod http;
 pub mod i18n;
 pub mod images;
 pub mod install_id;
+pub mod lastfm;
 pub mod liked;
 pub mod limiter;
 pub mod link;

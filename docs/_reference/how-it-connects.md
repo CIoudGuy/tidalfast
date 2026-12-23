@@ -48,6 +48,7 @@ and the account's store country, which goes on every catalog request.
 | Internal v2 | `https://api.tidal.com/v2/` | The library (folders, favourite playlists and mixes), Home feed, and the Feed with its count of new items |
 | OpenAPI v2 | `https://openapi.tidal.com/v2/` | `trackManifests`, the stream for Lossless; lyrics; similar artists and suggested videos; creating and changing playlists; Save for Later; Upload (your uploaded releases, their tracks and details) |
 | Images | `https://resources.tidal.com/images/` and `https://images.tidal.com/` | Cover art and mix artwork |
+| Last.fm (optional) | `https://ws.audioscrobbler.com/2.0/` | `auth.getToken`, `auth.getSession`, `track.updateNowPlaying` and `track.scrobble` with your own API key, only after you turn on scrobbling in Settings |
 
 Everything is plain HTTPS with `Authorization: Bearer <token>`. The responses
 are mapped into Tidalfast's own models, so the interface does not depend on
@@ -127,6 +128,9 @@ depends on your plan and on which sign-in you used.
 - The TIDAL grant (tokens and the sign-in flow) is kept in the system
   credential store: Credential Manager on Windows and Secret Service on Linux.
   A proxy password, if you set one, is a separate entry in the same store.
+  A Last.fm API secret and session, if you link Last.fm, are separate entries
+  in the same store; waiting scrobbles are a readable queue
+  (`lastfm_queue.json`) in the state directory.
 - Settings, session and history are readable JSON in the config and state
   directories; metadata caches are in the cache directory and can be deleted
   at any time. Sign out removes the grant and every account's cached library.

@@ -14,6 +14,7 @@ Tidalfast follows each platform's conventions. On Linux:
 | --- | --- | --- |
 | Settings | `~/.config/tidalfast/settings.json` | Yes, you lose preferences |
 | TIDAL grants | System credential store | Use Sign out in Settings |
+| Last.fm API secret and session | System credential store | Disconnect (and Clear the secret) in Settings, Playback, Last.fm |
 | Credential revocation markers | `~/.local/state/tidalfast/credential-storage/` | Keep after a failed sign-out deletion |
 | Proxy password | System credential store | Clear the password and apply the manual proxy settings |
 | Offline copies (a song is whole only when its details and its full length of sound are both there; half-written files are removed at start, and downloads pause below 256 MB free) | `~/.local/state/tidalfast/offline/` | Yes, you download them again |
@@ -25,6 +26,7 @@ Tidalfast follows each platform's conventions. On Linux:
 | Play history | `~/.local/state/tidalfast/history.json` | Yes |
 | Listening statistics log | `~/.local/state/tidalfast/listens.jsonl` | Yes, the local statistics start over |
 | Plays waiting to be reported to TIDAL | `~/.local/state/tidalfast/play-reports.json` | Yes, those plays are not reported |
+| Scrobbles waiting for Last.fm | `~/.local/state/tidalfast/lastfm_queue.json` | Yes, those scrobbles are not sent |
 | Audio cache | `~/.cache/tidalfast/audio/` | Always |
 | Artwork cache | `~/.cache/tidalfast/art/` | Always |
 | Lyrics cache | `~/.cache/tidalfast/lyrics/` | Always |
@@ -191,6 +193,8 @@ MilkDrop) are ignored.
 | `offline_mode` | `false` | Offline mode (Settings, Downloads): only downloaded music plays, and Tidalfast makes no requests to TIDAL, its update host, lyrics or artwork servers until it is turned off. It lasts across restarts. Plugins' own network requests are not covered |
 | `video_quality` | `auto` | Music videos' picture quality (`auto` picks the best stream that fits the window, up to 1080p) |
 | `report_plays` | `true` | Send plays to TIDAL (`ec.tidal.com`) so listens count in TIDAL history, My Activity, and recommendations |
+| `lastfm_enabled` | `false` | Scrobble to Last.fm with your own API key (Settings, Playback, Last.fm); needs the key below, the secret in the credential store, and a browser sign-in |
+| `lastfm_api_key` | none | Your own Last.fm API key (the public half); the secret lives only in the system credential store |
 | `zoom` | `1.0` | Interface zoom factor (`Ctrl++` / `Ctrl+-`) |
 | `compact_pos` / `compact_size` | none / default | Saved logical position and inner size of the Compact mode window |
 | `videos_page_sort` | default | Sort order for **My Collection > Videos** |

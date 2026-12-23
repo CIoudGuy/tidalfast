@@ -18,7 +18,8 @@ current release.
   refresh tokens) is kept in the system credential store: Credential Manager
   on Windows and Secret Service on Linux. Your TIDAL password never passes
   through Tidalfast; you sign in on TIDAL's own pages. A proxy password, if
-  you set one, uses the same store.
+  you set one, uses the same store. A Last.fm API secret and session, if you
+  link Last.fm, are separate entries in the same store.
 - **Settings and history.** Settings, window positions, recent plays, the
   last session live in the config
   directory. Every song you listen to in Tidalfast is also recorded in a
@@ -55,6 +56,15 @@ Tidalfast connects only to the services below.
 - **LRCLIB.** When the lyrics panel is open and TIDAL has no lyrics for the
   song, Tidalfast sends its artist, title, album and length to
   [lrclib.net](https://lrclib.net). Nothing identifying you is included.
+- **Last.fm (optional, off by default).** Only after you turn on **Scrobble
+  to Last.fm** in Settings with your own API key, secret and browser
+  sign-in, Tidalfast tells Last.fm what is playing (`track.updateNowPlaying`)
+  and scrobbles each listen (`track.scrobble`, half the track or four
+  minutes, whichever comes first): artist, title, album and when it started,
+  under your Last.fm account. Scrobbles wait in a local queue
+  (`lastfm_queue.json`) while Last.fm cannot be reached. Disconnect in
+  Settings to stop them and forget the session; the key and secret stay
+  until you clear them.
 - **Cisco's OpenH264 (Linux, once).** Animated album covers and
   music videos are H.264 video. When no OpenH264 library is installed (a system package, or
   the Flatpak extension), Tidalfast downloads Cisco's own build once from

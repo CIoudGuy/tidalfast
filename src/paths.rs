@@ -141,6 +141,11 @@ impl AppDirs {
         self.state.join("play-reports.json")
     }
 
+    /// Scrobbles waiting for Last.fm. See [`crate::lastfm`].
+    pub fn lastfm_queue_file(&self) -> PathBuf {
+        self.state.join("lastfm_queue.json")
+    }
+
     /// Every listen made here, for the listening statistics. See
     /// [`crate::play_stats`].
     pub fn listens_file(&self) -> PathBuf {
