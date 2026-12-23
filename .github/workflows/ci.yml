@@ -236,6 +236,9 @@ jobs:
         with:
           name: ${{ vars.CACHIX_CACHE }}
           skipPush: true
+      # Evaluate every covered system, not only this runner's, so a system
+      # dropping out of nixpkgs fails here instead of in a user's checkout.
+      - run: nix flake check --no-build --all-systems
       - run: nix build .#default
       # Only a successful main push publishes. PRs and manual branch builds
       # can read the public cache, but never receive its upload credential.

@@ -99,3 +99,26 @@ environment.systemPackages = [
   inputs.tidalfast.packages."${pkgs.stdenv.hostPlatform.system}".default
 ];
 ```
+
+From a checkout, the same package runs without installing anything:
+
+```console
+nix run .#tidalfast   # = nix run .             (apps.default)
+nix build .#tidalfast # = nix build .#default; result is ./result
+nix profile install .#tidalfast
+```
+
+The package wraps its Wayland, X11, GL, D-Bus and audio libraries on
+Linux, plus the desktop file and icon, so a Nix binary needs neither
+`nix-ld` nor system development packages to run. It builds from source:
+there is no public binary cache yet (see the
+[Nix binary cache notes]({{ '/nix-cache/' | relative_url }})).
+
+The flake covers `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`.
+`x86_64-darwin` is not among them: nixpkgs 26.11 dropped Intel Macs, so
+that system no longer evaluates on `nixos-unstable`. (`nix flake check
+--all-systems --no-build` evaluates every covered system; CI runs it.)
+
+For development, `nix develop` in a checkout provides the pinned Rust
+toolchain from `rust-toolchain.toml`, rust-analyzer, and the Linux or
+macOS libraries the build links and loads.
