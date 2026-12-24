@@ -30,7 +30,7 @@ player center-controls = div.skipButtonWrapper div.playButton div.skipButtonWrap
 player progress = p.scrubberTime div.scrubberBar p.scrubberTime
 player scrubber-bar = div.progressBarWrapper
 player progress-bar = div.fillingBlock
-player progress-wrapper = div.knob div.fillingBlock div.interactionLayer -div.toolTip
+player progress-wrapper = div.knob div.fillingBlock div.interactionLayer div.toolTip
 player progress-range = div.fillingBlock
 
 # The header's arrows and search field (TIDAL: any view).
@@ -130,7 +130,7 @@ explore cloud-row:0 = a.button a.button
 artist page = -style div.header div.moduleContainer
 artist page-artist-header = div.headerContainer -div.smallHeader
 artist page-artist-header-box = div.profileBackground div.dataContainer div.actionContainer
-artist page-artist-background = -img.artworkImage -img.artworkImage
+artist page-artist-background = img.artworkImage -img.artworkImage
 artist page-artist-data = div.detailContainer
 artist page-artist-detail = div.textGroup
 artist page-artist-text = div.titleContainer div.metaText

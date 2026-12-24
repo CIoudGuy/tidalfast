@@ -40,12 +40,24 @@ pub enum Slot {
     /// The TIDAL OAuth grant (device-code or PKCE).
     Tidal,
     Proxy,
+    /// The Last.fm shared API secret supplied by the listener.
+    LastFmSecret,
+    /// The Last.fm session key and username obtained via auth.getSession.
+    LastFmSession,
+    /// The ListenBrainz (or compatible server) user token.
+    ListenBrainzToken,
 }
 
 impl Slot {
     /// The account grants a sign-out removes.
     pub const ACCOUNT: [Self; 1] = [Self::Tidal];
-    pub const ALL: [Self; 2] = [Self::Tidal, Self::Proxy];
+    pub const ALL: [Self; 5] = [
+        Self::Tidal,
+        Self::Proxy,
+        Self::LastFmSecret,
+        Self::LastFmSession,
+        Self::ListenBrainzToken,
+    ];
     pub(crate) fn index(self) -> usize {
         self as usize
     }
@@ -53,6 +65,9 @@ impl Slot {
         match self {
             Self::Tidal => "tidal",
             Self::Proxy => "proxy-password",
+            Self::LastFmSecret => "lastfm-secret",
+            Self::LastFmSession => "lastfm-session",
+            Self::ListenBrainzToken => "listenbrainz-token",
         }
     }
 }
@@ -62,6 +77,46 @@ impl Slot {
 pub enum Grant {
     Tidal(crate::auth::tidal::TidalGrant),
     Proxy(ProxyPassword),
+    LastFmSecret(LastFmSecret),
+    LastFmSession(LastFmSession),
+    ListenBrainzToken(ListenBrainzToken),
+}
+
+/// No Debug implementation: contains a usable Last.fm shared secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastFmSecret {
+    pub secret: String,
+}
+
+impl LastFmSecret {
+    fn valid(&self) -> bool {
+        !self.secret.trim().is_empty()
+    }
+}
+
+/// No Debug implementation: contains a usable Last.fm session key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastFmSession {
+    pub key: String,
+    pub username: String,
+}
+
+impl LastFmSession {
+    fn valid(&self) -> bool {
+        !self.key.trim().is_empty() && !self.username.trim().is_empty()
+    }
+}
+
+/// No Debug implementation: contains a usable ListenBrainz user token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenBrainzToken {
+    pub token: String,
+}
+
+impl ListenBrainzToken {
+    fn valid(&self) -> bool {
+        !self.token.trim().is_empty()
+    }
 }
 
 /// No Debug implementation: the password is usable, and the username is private.
@@ -92,6 +147,9 @@ impl Grant {
         match (slot, self) {
             (Slot::Tidal, Self::Tidal(grant)) => grant.valid(),
             (Slot::Proxy, Self::Proxy(password)) => password.valid(),
+            (Slot::LastFmSecret, Self::LastFmSecret(secret)) => secret.valid(),
+            (Slot::LastFmSession, Self::LastFmSession(session)) => session.valid(),
+            (Slot::ListenBrainzToken, Self::ListenBrainzToken(token)) => token.valid(),
             _ => false,
         }
     }
@@ -149,6 +207,44 @@ impl Error {
                 "The credential store did not retain the proxy password. It is available only for this session."
             }
             Self::Stale => "The proxy settings changed while the password was being stored.",
+        }
+    }
+
+    pub(crate) fn lastfm_message(self) -> &'static str {
+        match self {
+            Self::Unavailable | Self::Locked => {
+                "Unlock or enable the system credential store to remember Last.fm credentials."
+            }
+            Self::Timeout => {
+                "The credential store did not respond. Last.fm credentials are available only for this session."
+            }
+            Self::Invalid => "Stored Last.fm credentials are invalid. Connect Last.fm again.",
+            Self::Filesystem => {
+                "Unable to update Last.fm credential storage. Check the application state directory permissions."
+            }
+            Self::Verification => {
+                "The credential store did not retain the Last.fm credentials. They are available only for this session."
+            }
+            Self::Stale => "Last.fm settings changed while credentials were being stored.",
+        }
+    }
+
+    pub(crate) fn listenbrainz_message(self) -> &'static str {
+        match self {
+            Self::Unavailable | Self::Locked => {
+                "Unlock or enable the system credential store to remember the ListenBrainz token."
+            }
+            Self::Timeout => {
+                "The credential store did not respond. The ListenBrainz token is available only for this session."
+            }
+            Self::Invalid => "Stored ListenBrainz token is invalid. Enter it again.",
+            Self::Filesystem => {
+                "Unable to update ListenBrainz credential storage. Check the application state directory permissions."
+            }
+            Self::Verification => {
+                "The credential store did not retain the ListenBrainz token. It is available only for this session."
+            }
+            Self::Stale => "ListenBrainz settings changed while the token was being stored.",
         }
     }
 }
@@ -227,7 +323,7 @@ type Job = Box<dyn FnOnce(&mut dyn ProtectedStore) + Send>;
 struct Inner {
     dirs: AppDirs,
     profile: String,
-    generations: [AtomicU64; 2],
+    generations: [AtomicU64; Slot::ALL.len()],
     // Held only around the tiny local marker files, never a native store call.
     markers: Mutex<()>,
     jobs: mpsc::SyncSender<Job>,
@@ -383,7 +479,9 @@ impl Store {
                 let path = self.inner.dirs.proxy_secret_file();
                 vec![path.clone(), path.with_extension("tmp")]
             }
-            Slot::Tidal => Vec::new(),
+            Slot::Tidal | Slot::LastFmSecret | Slot::LastFmSession | Slot::ListenBrainzToken => {
+                Vec::new()
+            }
         }
     }
 
@@ -426,7 +524,9 @@ impl Store {
     fn legacy(&self, slot: Slot) -> Result<Option<Grant>, Error> {
         match slot {
             Slot::Proxy => self.legacy_proxy(),
-            Slot::Tidal => Ok(None),
+            Slot::Tidal | Slot::LastFmSecret | Slot::LastFmSession | Slot::ListenBrainzToken => {
+                Ok(None)
+            }
         }
     }
 }
@@ -938,7 +1038,21 @@ mod tests {
     async fn native_store_round_trip() {
         let f = Fixture::new();
         let store = Store::new(f.dirs.clone());
-        let grants = [tidal("dummy-access"), proxy_password()];
+        let grants = [
+            tidal("dummy-access"),
+            proxy_password(),
+            Grant::LastFmSecret(LastFmSecret {
+                secret: "dummy-lastfm-secret".into(),
+            }),
+            Grant::LastFmSession(LastFmSession {
+                key: "dummy-lastfm-session".into(),
+                username: "listener".into(),
+            }),
+            Grant::ListenBrainzToken(ListenBrainzToken {
+                token: "dummy-lb-token".into(),
+            }),
+        ];
+        assert_eq!(Slot::ALL.len(), grants.len());
         for (slot, grant) in Slot::ALL.into_iter().zip(grants.iter()) {
             store.lease(slot).save(grant.clone()).await.unwrap();
         }
@@ -948,6 +1062,9 @@ mod tests {
         }
         store.revoke_account().unwrap();
         store.revoke(Slot::Proxy).unwrap();
+        store.revoke(Slot::LastFmSecret).unwrap();
+        store.revoke(Slot::LastFmSession).unwrap();
+        store.revoke(Slot::ListenBrainzToken).unwrap();
         for slot in Slot::ALL {
             let lease = store.lease(slot);
             lease.delete().await.unwrap();
@@ -959,6 +1076,73 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn all_slots_round_trip_and_account_signout_keeps_scrobblers() {
+        let f = Fixture::new();
+        let grants = [
+            tidal("dummy-access"),
+            proxy_password(),
+            Grant::LastFmSecret(LastFmSecret {
+                secret: "dummy-lastfm-secret".into(),
+            }),
+            Grant::LastFmSession(LastFmSession {
+                key: "dummy-lastfm-session".into(),
+                username: "listener".into(),
+            }),
+            Grant::ListenBrainzToken(ListenBrainzToken {
+                token: "dummy-lb-token".into(),
+            }),
+        ];
+        assert_eq!(Slot::ALL.len(), grants.len());
+        for (slot, grant) in Slot::ALL.into_iter().zip(grants.iter()) {
+            f.store.lease(slot).save(grant.clone()).await.unwrap();
+        }
+        let restarted = f.restart();
+        for (slot, grant) in Slot::ALL.into_iter().zip(grants.iter()) {
+            assert!(restarted.lease(slot).load().await.unwrap().grant == Some(grant.clone()));
+        }
+        // Signing out of TIDAL revokes only the TIDAL account slot, keeping
+        // Last.fm and ListenBrainz credentials intact.
+        restarted.revoke_account().unwrap();
+        let after_signout = f.restart();
+        assert!(
+            after_signout
+                .lease(Slot::Tidal)
+                .load()
+                .await
+                .unwrap()
+                .grant
+                .is_none()
+        );
+        assert!(
+            after_signout
+                .lease(Slot::LastFmSecret)
+                .load()
+                .await
+                .unwrap()
+                .grant
+                == Some(grants[2].clone())
+        );
+        assert!(
+            after_signout
+                .lease(Slot::LastFmSession)
+                .load()
+                .await
+                .unwrap()
+                .grant
+                == Some(grants[3].clone())
+        );
+        assert!(
+            after_signout
+                .lease(Slot::ListenBrainzToken)
+                .load()
+                .await
+                .unwrap()
+                .grant
+                == Some(grants[4].clone())
+        );
     }
 
     #[tokio::test]

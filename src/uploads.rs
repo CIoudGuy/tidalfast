@@ -206,6 +206,18 @@ pub struct Recheck {
 }
 
 impl Uploads {
+    /// Clears all account-scoped upload state while preserving monotonic job
+    /// and dialog serials so late answers from a previous session are ignored.
+    pub fn reset(&mut self) {
+        let next_job = self.next_job;
+        let dialog_serial = self.dialog_serial;
+        *self = Self {
+            next_job,
+            dialog_serial,
+            ..Self::default()
+        };
+    }
+
     pub fn new_job(&mut self) -> u64 {
         self.next_job += 1;
         self.next_job

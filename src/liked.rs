@@ -235,6 +235,16 @@ impl LikedSongs {
             .collect()
     }
 
+    /// Tracks TIDAL itself returned for the listener's favourite tracks,
+    /// excluding any track with a pending local change.
+    pub fn tidal_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.server
+            .items
+            .iter()
+            .filter(|saved| !self.changes.contains_key(&saved.track.uri))
+            .map(|saved| &saved.track)
+    }
+
     /// Demo fixtures and already loaded UI data can seed the same model.
     pub fn seed(&mut self, view: &PagedList<SavedTrack>) {
         if !self.server.loaded_once && view.loaded_once {
@@ -676,5 +686,20 @@ mod tests {
         let mut broken = cache;
         broken.next_offset = Some(75);
         assert!(!broken.valid_for("alice"));
+    }
+
+    #[test]
+    fn tidal_tracks_returns_server_items_and_excludes_pending_changes() {
+        let mut songs = loaded(3, 3);
+        let kept_uri = item(0).track.uri.clone();
+        let changed_uri = item(1).track.uri.clone();
+        songs.change(changed_uri.clone(), false, item(1).track);
+        songs.change("tidal:track:local-only".into(), true, item(99).track);
+
+        let uris: Vec<&str> = songs.tidal_tracks().map(|t| t.uri.as_str()).collect();
+        assert!(uris.contains(&kept_uri.as_str()));
+        assert!(!uris.contains(&changed_uri.as_str()));
+        assert!(!uris.contains(&"tidal:track:local-only"));
+        assert_eq!(uris.len(), 2);
     }
 }

@@ -21,8 +21,8 @@ use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -132,6 +132,145 @@ pub enum FromWorker {
     },
 }
 
+/// Shared app-state hints used to adaptively pace sustained compute-heavy
+/// Web Workers so background DSP loops never peg a CPU core at 100% while
+/// paused, unfocused, or hidden, while letting short bursts run full speed.
+pub(crate) struct WorkerPace {
+    pub hidden: AtomicBool,
+    pub focused: AtomicBool,
+    pub playing: AtomicBool,
+}
+
+impl Default for WorkerPace {
+    fn default() -> Self {
+        Self {
+            hidden: AtomicBool::new(false),
+            focused: AtomicBool::new(true),
+            playing: AtomicBool::new(false),
+        }
+    }
+}
+
+type WakeSignal = Arc<(Mutex<u64>, Condvar)>;
+
+fn signal_wake(wake: &WakeSignal) {
+    if let Ok(mut seq) = wake.0.lock() {
+        *seq = seq.wrapping_add(1);
+        wake.1.notify_all();
+    }
+}
+
+/// Adaptive duty-cycle pacer for sustained worker JS and native WebCodecs
+/// compute loops. Short bursts (< `BURST_GRACE`, e.g. interactive messages and
+/// tests) run at 100% speed with zero sleep; sustained loops past `BURST_GRACE`
+/// yield between state-dependent work slices and wake immediately on worker
+/// termination or playback resume.
+struct CpuPacer {
+    pace: Arc<WorkerPace>,
+    stop: Arc<AtomicBool>,
+    wake: WakeSignal,
+    ticks: Cell<u32>,
+    burst_start: Cell<Instant>,
+    slice_start: Cell<Instant>,
+}
+
+impl CpuPacer {
+    const BURST_GRACE: Duration = Duration::from_millis(60);
+    /// Only reset the burst grace after genuine sustained idle (not short
+    /// streaming fetch gaps between decode chunks).
+    const IDLE_RESET: Duration = Duration::from_millis(500);
+    const WORK_FOCUSED_PLAYING: Duration = Duration::from_millis(12);
+    const REST_FOCUSED_PLAYING: Duration = Duration::from_millis(28);
+    const WORK_UNFOCUSED_PLAYING: Duration = Duration::from_millis(10);
+    const REST_UNFOCUSED_PLAYING: Duration = Duration::from_millis(55);
+    const WORK_PAUSED: Duration = Duration::from_millis(6);
+    const REST_PAUSED: Duration = Duration::from_millis(120);
+    const WORK_HIDDEN: Duration = Duration::from_millis(5);
+    const REST_HIDDEN: Duration = Duration::from_millis(160);
+
+    fn new(pace: Arc<WorkerPace>, stop: Arc<AtomicBool>, wake: WakeSignal) -> Self {
+        let now = Instant::now();
+        Self {
+            pace,
+            stop,
+            wake,
+            ticks: Cell::new(0),
+            burst_start: Cell::new(now),
+            slice_start: Cell::new(now),
+        }
+    }
+
+    fn budget(&self) -> (Duration, Duration) {
+        if self.pace.hidden.load(Ordering::Relaxed) {
+            (Self::WORK_HIDDEN, Self::REST_HIDDEN)
+        } else if !self.pace.playing.load(Ordering::Relaxed) {
+            (Self::WORK_PAUSED, Self::REST_PAUSED)
+        } else if !self.pace.focused.load(Ordering::Relaxed) {
+            (Self::WORK_UNFOCUSED_PLAYING, Self::REST_UNFOCUSED_PLAYING)
+        } else {
+            (Self::WORK_FOCUSED_PLAYING, Self::REST_FOCUSED_PLAYING)
+        }
+    }
+
+    fn note_idle(&self) {
+        let now = Instant::now();
+        self.burst_start.set(now);
+        self.slice_start.set(now);
+        self.ticks.set(0);
+    }
+
+    fn check(&self) {
+        let t = self.ticks.get().wrapping_add(1);
+        self.ticks.set(t);
+        if (t & 63) != 0 {
+            return;
+        }
+        self.check_slice();
+    }
+
+    fn check_slice(&self) {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.burst_start.get()) < Self::BURST_GRACE {
+            return;
+        }
+        let (work_slice, rest) = self.budget();
+        if now.saturating_duration_since(self.slice_start.get()) < work_slice {
+            return;
+        }
+        let (lock, cv) = &*self.wake;
+        if let Ok(guard) = lock.lock()
+            && !self.stop.load(Ordering::Acquire)
+        {
+            let _ = cv.wait_timeout(guard, rest);
+        }
+        self.slice_start.set(Instant::now());
+    }
+}
+
+thread_local! {
+    static CURRENT_PACER: RefCell<Option<Rc<CpuPacer>>> = const { RefCell::new(None) };
+}
+
+struct PacerGuard;
+
+impl Drop for PacerGuard {
+    fn drop(&mut self) {
+        CURRENT_PACER.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+/// Called from heavy native worker ops (such as WebCodecs audio decoding) so
+/// Rust-side decode work shares the worker's adaptive CPU pacing budget.
+pub(super) fn pace_native_work() {
+    CURRENT_PACER.with(|cell| {
+        if let Some(pacer) = cell.borrow().as_ref() {
+            pacer.check_slice();
+        }
+    });
+}
+
 /// Launch parameters for a dedicated worker thread.
 pub struct Spawn {
     pub plugin: Option<String>,
@@ -144,12 +283,14 @@ pub struct Spawn {
     pub wasm_watchdog: Duration,
     pub wasm_memory_limit: usize,
     pub blobs: BlobRegistry,
+    pub pace: Arc<WorkerPace>,
 }
 
 struct WorkerSlot {
     plugin: Option<String>,
     tx: Sender<ToWorker>,
     stop: Arc<AtomicBool>,
+    wake: WakeSignal,
 }
 
 /// Active dedicated workers for a Luna runtime. Lives on the main Luna thread.
@@ -185,14 +326,24 @@ impl WorkerHub {
         let handle = self.next;
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let wake: WakeSignal = Arc::new((Mutex::new(0u64), Condvar::new()));
         let plugin = spawn.plugin.clone();
         let stop_flag = stop.clone();
+        let wake_flag = wake.clone();
         std::thread::Builder::new()
             .name(format!("luna-worker-{handle}"))
             .stack_size(16 * 1024 * 1024)
-            .spawn(move || worker_main(handle, spawn, rx, luna, stop_flag))
+            .spawn(move || worker_main(handle, spawn, rx, luna, stop_flag, wake_flag))
             .map_err(|e| format!("Could not start worker thread: {e}"))?;
-        self.workers.insert(handle, WorkerSlot { plugin, tx, stop });
+        self.workers.insert(
+            handle,
+            WorkerSlot {
+                plugin,
+                tx,
+                stop,
+                wake,
+            },
+        );
         Ok(handle)
     }
 
@@ -211,9 +362,16 @@ impl WorkerHub {
         Ok(())
     }
 
+    pub fn wake_all(&self) {
+        for slot in self.workers.values() {
+            signal_wake(&slot.wake);
+        }
+    }
+
     pub fn terminate(&mut self, handle: u32) {
         if let Some(slot) = self.workers.remove(&handle) {
             slot.stop.store(true, Ordering::Release);
+            signal_wake(&slot.wake);
             let _ = slot.tx.send(ToWorker::Terminate);
         }
         self.ops.retain(|_, (h, _)| *h != handle);
@@ -267,6 +425,7 @@ impl WorkerHub {
     pub fn stop_all(&mut self) {
         for (_, slot) in self.workers.drain() {
             slot.stop.store(true, Ordering::Release);
+            signal_wake(&slot.wake);
             let _ = slot.tx.send(ToWorker::Terminate);
         }
         self.ops.clear();
@@ -542,14 +701,40 @@ pub(super) fn make_js_buffers<'js>(
     Ok(arr)
 }
 
+/// Lowers a plugin worker thread slightly below normal priority so the UI and
+/// audio threads stay responsive without starving compute-heavy workers (such
+/// as WebCodecs audio analysis) at lowest/idle priority under desktop load.
+#[cfg(windows)]
+fn step_back_worker() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: the current thread's pseudo-handle needs no closing.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn step_back_worker() {
+    // SAFETY: plain system call on the calling thread; nothing is borrowed.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn step_back_worker() {}
+
 fn worker_main(
     handle: u32,
     spawn: Spawn,
     rx: Receiver<ToWorker>,
     luna: Sender<Msg>,
     stop: Arc<AtomicBool>,
+    wake: WakeSignal,
 ) {
-    super::video::step_back();
+    step_back_worker();
     let memory_limit = if spawn.memory_limit == 0 {
         0
     } else {
@@ -564,7 +749,7 @@ fn worker_main(
         stop,
         memory_limit,
     });
-    let ran = std::panic::catch_unwind(AssertUnwindSafe(|| run(&spawn, &state, &rx)));
+    let ran = std::panic::catch_unwind(AssertUnwindSafe(|| run(&spawn, &state, &rx, wake)));
     if let Err(err) = match ran {
         Ok(r) => r,
         Err(_) => Err("Worker panicked".into()),
@@ -575,16 +760,31 @@ fn worker_main(
     let _ = luna.send(Msg::Worker(FromWorker::Closed { handle }));
 }
 
-fn run(spawn: &Spawn, state: &Rc<WorkerState>, rx: &Receiver<ToWorker>) -> Result<(), String> {
+fn run(
+    spawn: &Spawn,
+    state: &Rc<WorkerState>,
+    rx: &Receiver<ToWorker>,
+    wake: WakeSignal,
+) -> Result<(), String> {
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(state.memory_limit);
     rt.set_max_stack_size(8 * 1024 * 1024);
     let gc = super::runtime::GcCap::new(state.memory_limit);
+    let pacer = Rc::new(CpuPacer::new(spawn.pace.clone(), state.stop.clone(), wake));
+    CURRENT_PACER.with(|cell| {
+        *cell.borrow_mut() = Some(pacer.clone());
+    });
+    let _pacer_guard = PacerGuard;
     {
         let stop = state.stop.clone();
         let gc = gc.clone();
+        let pacer = pacer.clone();
         rt.set_interrupt_handler(Some(Box::new(move || {
             gc.check();
+            if stop.load(Ordering::Acquire) {
+                return true;
+            }
+            pacer.check();
             stop.load(Ordering::Acquire)
         })));
     }
@@ -604,7 +804,7 @@ fn run(spawn: &Spawn, state: &Rc<WorkerState>, rx: &Receiver<ToWorker>) -> Resul
     gc.attach(&ctx);
     let res = match install(&ctx, spawn, state) {
         Ok(entries) => {
-            let r = drive(spawn, state, rx, &rt, &ctx, &entries);
+            let r = drive(spawn, state, rx, &rt, &ctx, &entries, &pacer);
             drop(entries);
             r
         }
@@ -936,6 +1136,7 @@ fn drive(
     rt: &Runtime,
     ctx: &Context,
     entries: &Entries,
+    pacer: &CpuPacer,
 ) -> Result<(), String> {
     let entry_src = String::from_utf8_lossy(&spawn.bytes).into_owned();
     let filename = format!(
@@ -989,6 +1190,7 @@ fn drive(
         } else {
             Duration::from_secs(60)
         };
+        let slept_from = Instant::now();
         let first = match rx.recv_timeout(wait) {
             Ok(m) => Some(m),
             Err(RecvTimeoutError::Timeout) => None,
@@ -997,6 +1199,9 @@ fn drive(
                 break;
             }
         };
+        if slept_from.elapsed() >= CpuPacer::IDLE_RESET {
+            pacer.note_idle();
+        }
         for msg in first
             .into_iter()
             .chain(std::iter::from_fn(|| rx.try_recv().ok()))
@@ -1027,4 +1232,75 @@ fn drive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_pacer_allows_short_bursts_and_paces_sustained_load_with_fast_stop() {
+        let pace = Arc::new(WorkerPace::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake: WakeSignal = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let pacer = CpuPacer::new(pace.clone(), stop.clone(), wake.clone());
+
+        // Paused by default -> deepest non-hidden rest budget.
+        assert_eq!(
+            pacer.budget(),
+            (CpuPacer::WORK_PAUSED, CpuPacer::REST_PAUSED)
+        );
+        pace.playing.store(true, Ordering::Relaxed);
+        assert_eq!(
+            pacer.budget(),
+            (
+                CpuPacer::WORK_FOCUSED_PLAYING,
+                CpuPacer::REST_FOCUSED_PLAYING
+            )
+        );
+        pace.focused.store(false, Ordering::Relaxed);
+        assert_eq!(
+            pacer.budget(),
+            (
+                CpuPacer::WORK_UNFOCUSED_PLAYING,
+                CpuPacer::REST_UNFOCUSED_PLAYING
+            )
+        );
+        pace.hidden.store(true, Ordering::Relaxed);
+        assert_eq!(
+            pacer.budget(),
+            (CpuPacer::WORK_HIDDEN, CpuPacer::REST_HIDDEN)
+        );
+
+        // Inside burst grace window: checking 256 times does zero sleep.
+        let t0 = Instant::now();
+        for _ in 0..256 {
+            pacer.check();
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(15),
+            "short burst must not sleep"
+        );
+
+        // Simulate sustained loop past grace + slice and ensure stop wakes immediately.
+        let past = Instant::now() - Duration::from_millis(200);
+        pacer.burst_start.set(past);
+        pacer.slice_start.set(past);
+        let wake_bg = wake.clone();
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(8));
+            stop_bg.store(true, Ordering::Release);
+            signal_wake(&wake_bg);
+        });
+        let t1 = Instant::now();
+        pacer.ticks.set(63);
+        pacer.check();
+        handle.join().unwrap();
+        assert!(
+            t1.elapsed() < Duration::from_millis(45),
+            "stop signal must wake pacer immediately, elapsed={:?}",
+            t1.elapsed()
+        );
+    }
 }

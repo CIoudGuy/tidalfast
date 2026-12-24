@@ -117,6 +117,11 @@ const COTTON_CANDY_TWILIGHT_ADAPTIVE: Base = Base {
         "adaptive/base/linux-adaptive.css",
     ],
 };
+/// Tidal TUI's defaults: declares the `--tui-*`, `--border-*`, and `--font-*` tokens.
+const TIDAL_TUI_SETTINGS: Base = Base {
+    repo: "InterstellarOne/Tidal-TUI",
+    paths: &["tui-settings.css"],
+};
 
 pub const CATALOG: &[CatalogEntry] = &[
     // MIT.
@@ -204,7 +209,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         description: "A terminal-style theme: monospace text and box borders, after spicetify-text.",
         repo: "InterstellarOne/Tidal-TUI",
         path: "tidaluna.css",
-        base: None,
+        base: Some(&TIDAL_TUI_SETTINGS),
     },
     // MIT.
     CatalogEntry {

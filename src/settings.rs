@@ -465,6 +465,53 @@ pub struct Settings {
     /// Activity and recommendations. See [`crate::play_report`].
     #[serde(default = "default_true")]
     pub report_plays: bool,
+    /// Settings -> Playback: scrobble played tracks to Last.fm (off by default).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lastfm_enabled: bool,
+    /// Last.fm API key supplied by the listener.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lastfm_api_key: String,
+    /// Last.fm shared API secret held only in memory and in the platform
+    /// credential store; never written to `settings.json`.
+    #[serde(skip)]
+    pub lastfm_api_secret: String,
+    /// Send Now Playing updates while playing (on by default).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub lastfm_now_playing: bool,
+    /// Sync liked/unliked tracks with Last.fm / ListenBrainz (off by default).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lastfm_sync_loved: bool,
+    /// Percentage of track duration to listen before scrobbling (50..=95,
+    /// capped at 4 minutes).
+    #[serde(
+        default = "default_lastfm_scrobble_percent",
+        skip_serializing_if = "is_default_lastfm_scrobble_percent"
+    )]
+    pub lastfm_scrobble_percent: u8,
+    /// Also scrobble music videos (off by default).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lastfm_scrobble_videos: bool,
+    /// Include all track artists instead of primary artist only (off by default).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lastfm_all_artists: bool,
+    /// Strip common remaster/deluxe/edition tags from track and album titles
+    /// before scrobbling (off by default).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lastfm_clean_tags: bool,
+    /// Strip featuring annotations (`(feat. ...)`, `[ft. ...]`) from track
+    /// titles before scrobbling (off by default).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lastfm_strip_feat: bool,
+    /// Settings -> Playback: scrobble played tracks to ListenBrainz (off by default).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub listenbrainz_enabled: bool,
+    /// Optional custom ListenBrainz-compatible API URL (blank = official ListenBrainz).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listenbrainz_url: String,
+    /// ListenBrainz user token held only in memory and in the platform
+    /// credential store; never written to `settings.json`.
+    #[serde(skip)]
+    pub listenbrainz_token: String,
     pub download_updates_automatically: bool,
     /// The release channel self-update follows (`stable`, `beta`, `dev`).
     pub update_channel: UpdateChannel,
@@ -647,6 +694,19 @@ impl Default for Settings {
             compact_size: crate::settings::COMPACT_SIZE,
             check_for_updates: true,
             report_plays: true,
+            lastfm_enabled: false,
+            lastfm_api_key: String::new(),
+            lastfm_api_secret: String::new(),
+            lastfm_now_playing: true,
+            lastfm_sync_loved: false,
+            lastfm_scrobble_percent: crate::scrobble::DEFAULT_SCROBBLE_PERCENT,
+            lastfm_scrobble_videos: false,
+            lastfm_all_artists: false,
+            lastfm_clean_tags: false,
+            lastfm_strip_feat: false,
+            listenbrainz_enabled: false,
+            listenbrainz_url: String::new(),
+            listenbrainz_token: String::new(),
             download_updates_automatically: false,
             update_channel: UpdateChannel::Stable,
             last_run_version: String::new(),
@@ -694,11 +754,43 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_lastfm_scrobble_percent() -> u8 {
+    crate::lastfm::DEFAULT_SCROBBLE_PERCENT
+}
+
+fn is_default_lastfm_scrobble_percent(value: &u8) -> bool {
+    *value == crate::lastfm::DEFAULT_SCROBBLE_PERCENT
+}
+
 fn default_buffer_ms() -> u32 {
     crate::sink::DEFAULT_BUFFER_MS
 }
 
 impl Settings {
+    /// Shared scrobbling options derived from user settings.
+    pub fn scrobble_options(&self) -> crate::scrobble::ScrobbleOptions {
+        crate::scrobble::ScrobbleOptions {
+            now_playing: self.lastfm_now_playing,
+            sync_loved: self.lastfm_sync_loved,
+            scrobble_percent: self.lastfm_scrobble_percent.clamp(
+                crate::scrobble::MIN_SCROBBLE_PERCENT,
+                crate::scrobble::MAX_SCROBBLE_PERCENT,
+            ),
+            scrobble_videos: self.lastfm_scrobble_videos,
+            all_artists: self.lastfm_all_artists,
+            strip_remaster_tags: self.lastfm_clean_tags,
+            strip_feat_tags: self.lastfm_strip_feat,
+        }
+    }
+
     /// The playback quality to ask TIDAL for.
     pub fn quality(&self) -> crate::api::Quality {
         use crate::api::Quality;
@@ -1666,6 +1758,83 @@ mod tests {
     fn an_empty_proxy_is_omitted_from_the_file() {
         let json = serde_json::to_string(&Settings::default()).unwrap();
         assert!(!json.contains("proxy"));
+    }
+
+    #[test]
+    fn lastfm_settings_default_off_and_secret_never_serializes_or_logs() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.lastfm_enabled);
+        assert!(legacy.lastfm_api_key.is_empty());
+        assert!(legacy.lastfm_api_secret.is_empty());
+        assert!(legacy.lastfm_now_playing);
+        assert!(!legacy.lastfm_sync_loved);
+        assert_eq!(
+            legacy.lastfm_scrobble_percent,
+            crate::lastfm::DEFAULT_SCROBBLE_PERCENT
+        );
+        assert!(!legacy.lastfm_scrobble_videos);
+        assert!(!legacy.lastfm_all_artists);
+        assert!(!legacy.lastfm_clean_tags);
+        assert!(!legacy.lastfm_strip_feat);
+        assert!(!legacy.listenbrainz_enabled);
+        assert!(legacy.listenbrainz_url.is_empty());
+        assert!(legacy.listenbrainz_token.is_empty());
+
+        let defaults_json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!defaults_json.contains("lastfm"));
+        assert!(!defaults_json.contains("listenbrainz"));
+
+        let settings = Settings {
+            lastfm_enabled: true,
+            lastfm_api_key: "demo-public-key".into(),
+            lastfm_api_secret: "super-private-lastfm-secret".into(),
+            lastfm_now_playing: false,
+            lastfm_sync_loved: true,
+            lastfm_scrobble_percent: 75,
+            lastfm_scrobble_videos: true,
+            lastfm_all_artists: true,
+            lastfm_clean_tags: true,
+            lastfm_strip_feat: true,
+            listenbrainz_enabled: true,
+            listenbrainz_url: "https://maloja.example.com".into(),
+            listenbrainz_token: "super-private-lb-token".into(),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"lastfm_enabled\":true"));
+        assert!(json.contains("\"lastfm_api_key\":\"demo-public-key\""));
+        assert!(json.contains("\"lastfm_now_playing\":false"));
+        assert!(json.contains("\"lastfm_sync_loved\":true"));
+        assert!(json.contains("\"lastfm_scrobble_percent\":75"));
+        assert!(json.contains("\"lastfm_scrobble_videos\":true"));
+        assert!(json.contains("\"lastfm_all_artists\":true"));
+        assert!(json.contains("\"lastfm_clean_tags\":true"));
+        assert!(json.contains("\"lastfm_strip_feat\":true"));
+        assert!(json.contains("\"listenbrainz_enabled\":true"));
+        assert!(json.contains("\"listenbrainz_url\":\"https://maloja.example.com\""));
+        assert!(!json.contains("super-private-lastfm-secret"));
+        assert!(!json.contains("lastfm_api_secret"));
+        assert!(!json.contains("super-private-lb-token"));
+        assert!(!json.contains("listenbrainz_token"));
+
+        let debug = format!("{settings:?}");
+        assert!(!debug.contains("super-private-lastfm-secret"));
+        assert!(!debug.contains("super-private-lb-token"));
+
+        let reloaded: Settings = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.lastfm_enabled);
+        assert_eq!(reloaded.lastfm_api_key, "demo-public-key");
+        assert!(reloaded.lastfm_api_secret.is_empty());
+        assert!(!reloaded.lastfm_now_playing);
+        assert!(reloaded.lastfm_sync_loved);
+        assert_eq!(reloaded.lastfm_scrobble_percent, 75);
+        assert!(reloaded.lastfm_scrobble_videos);
+        assert!(reloaded.lastfm_all_artists);
+        assert!(reloaded.lastfm_clean_tags);
+        assert!(reloaded.lastfm_strip_feat);
+        assert!(reloaded.listenbrainz_enabled);
+        assert_eq!(reloaded.listenbrainz_url, "https://maloja.example.com");
+        assert!(reloaded.listenbrainz_token.is_empty());
     }
 
     #[test]

@@ -4612,3 +4612,100 @@ msgstr "Завантаження завершено"
 #: src/app/uploads.rs:868
 msgid "Couldn't save your changes. Try again."
 msgstr "Не вдалося зберегти зміни. Спробуйте ще раз."
+
+
+#: src/ui/settings.rs:949
+msgid "Scrobble to Last.fm"
+msgstr "Скробблити в Last.fm"
+
+#: src/ui/settings.rs:985
+msgid "API key"
+msgstr "Ключ API"
+
+#: src/ui/settings.rs:1007
+msgid "API secret"
+msgstr "Секрет API"
+
+#: src/ui/settings.rs:1035
+msgid "Disconnect"
+msgstr "Відключити"
+
+#: src/ui/settings.rs:1045
+msgid "Connected as {username}"
+msgstr "Підключено як {username}"
+
+#: src/ui/settings.rs:1062
+msgid "Waiting for Last.fm..."
+msgstr "Очікування Last.fm..."
+
+#: src/ui/settings.rs:1075
+msgid "Connect"
+msgstr "Підключити"
+
+#: src/ui/settings.rs:1089
+msgid "Session expired"
+msgstr "Сесія закінчилася"
+
+#: src/ui/settings.rs
+msgid "Scrobbling"
+msgstr "Скробблінг"
+
+#: src/ui/settings.rs
+msgid "Scrobble to ListenBrainz"
+msgstr "Скробблінг у ListenBrainz"
+
+#: src/ui/settings.rs
+msgid "Send Now Playing"
+msgstr "Надсилати «Зараз грає»"
+
+#: src/ui/settings.rs
+msgid "Sync liked tracks"
+msgstr "Синхронізувати улюблені треки"
+
+#: src/ui/settings.rs
+msgid "Scrobble after"
+msgstr "Скробблити після"
+
+#: src/ui/settings.rs
+msgid "Include all artists"
+msgstr "Включати всіх виконавців"
+
+#: src/ui/settings.rs
+msgid "Strip remaster tags"
+msgstr "Прибирати позначки ремастера"
+
+#: src/ui/settings.rs
+msgid "Strip featuring tags"
+msgstr "Прибирати позначки feat."
+
+#: src/ui/settings.rs
+msgid "Scrobble music videos"
+msgstr "Скробблити музичні відео"
+
+#: src/ui/settings.rs
+msgid "Get API key"
+msgstr "Отримати ключ API"
+
+#: src/ui/settings.rs
+msgid "Get token"
+msgstr "Отримати токен"
+
+#: src/ui/settings.rs
+msgid "User token"
+msgstr "Токен користувача"
+
+#: src/ui/settings.rs
+msgid "Server URL"
+msgstr "URL сервера"
+
+#: src/ui/settings.rs
+msgid "Checking token..."
+msgstr "Перевірка токена..."
+
+#: src/ui/settings.rs
+msgid "Invalid token"
+msgstr "Недійсний токен"
+
+#: src/ui/settings.rs
+msgid "{count} queued"
+msgstr "У черзі: {count}"

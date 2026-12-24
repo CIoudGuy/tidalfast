@@ -65,6 +65,8 @@ pub const EMITTED_ACTIONS: &[&str] = &[
     "content/LOAD_ITEM_LYRICS",
     "content/LOAD_ITEM_LYRICS_SUCCESS",
     "content/LOAD_ITEM_LYRICS_FAIL",
+    "mix/LOAD_TRACK_MIX_ID_SUCCESS",
+    "mix/LOAD_TRACK_MIX_ID_FAIL",
     "view/ENTERED_NOWPLAYING",
     "view/EXIT_NOWPLAYING",
     "settings/SET_NOW_PLAYING_ACTIVE_VIEW",
@@ -84,6 +86,14 @@ pub const EXCLUSIVE_ASKED: &str = "exclusive (bit-perfect) output is switched on
 /// Why a plugin's `player/SET_DEVICE_MODE("exclusive")` did nothing after
 /// the user said no.
 pub const EXCLUSIVE_DENIED: &str = "you did not allow this plugin to switch the output to exclusive (bit-perfect) mode, so it stays shared";
+
+/// Why a plugin's playlist removal waited for account-write approval.
+pub const ACCOUNT_WRITE_ASKED: &str =
+    "changing your TIDAL playlists requires account-write permission; you were asked first";
+
+/// Why a plugin's playlist removal did nothing after account-write denial.
+pub const ACCOUNT_WRITE_DENIED: &str =
+    "you did not allow this plugin to change your TIDAL playlists";
 
 /// What a plugin-dispatched action means for Tidalfast.
 #[derive(Clone, Debug, PartialEq)]
@@ -590,6 +600,71 @@ pub fn action_outcome(kind: &str, payload: &Value, snap: &PlaybackSnapshot) -> A
                 None => Unknown,
             }
         }
+        "content/REMOVE_MEDIA_ITEMS_FROM_PLAYLIST" => {
+            let playlist = payload
+                .get("playlistUUID")
+                .or_else(|| payload.get("playlistId"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if playlist.is_empty() {
+                return Ignored;
+            }
+            let indices: Vec<u32> = payload
+                .get("removeIndices")
+                .or_else(|| payload.get("indices"))
+                .or_else(|| payload.get("itemIndices"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| num(v).filter(|n| n.is_finite() && *n >= 0.0))
+                        .filter_map(|n| u32::try_from(n.trunc() as u64).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut item_ids = ids(payload
+                .get("mediaItemIds")
+                .or_else(|| payload.get("mediaItemIdsToRemove"))
+                .or_else(|| payload.get("ids"))
+                .unwrap_or(&Value::Null));
+            if item_ids.is_empty() {
+                item_ids = ids(&json!([payload["mediaItemId"]]));
+            }
+            if indices.is_empty() && item_ids.is_empty() {
+                Ignored
+            } else {
+                one(C::RemoveFromPlaylist {
+                    playlist: playlist.to_string(),
+                    indices,
+                    ids: item_ids,
+                })
+            }
+        }
+        "player/PRELOAD_NEXT_ITEM" => one(C::PreloadNext),
+        "player/PRELOAD_ITEM" => {
+            let id = ids(&json!([payload
+                .get("productId")
+                .or_else(|| payload.get("mediaProduct").and_then(|m| m.get("productId")))
+                .or_else(|| payload.get("mediaItemId"))
+                .or_else(|| payload.get("id"))]))
+            .into_iter()
+            .next();
+            let kind = payload
+                .get("productType")
+                .or_else(|| {
+                    payload
+                        .get("mediaProduct")
+                        .and_then(|m| m.get("productType"))
+                })
+                .and_then(Value::as_str)
+                .unwrap_or("track")
+                .to_string();
+            match id {
+                Some(id) if !id.is_empty() => one(C::PreloadItem { id, kind }),
+                _ => Ignored,
+            }
+        }
+        // Handled locally in core.js (async track radio lookup and playQueue source metadata).
+        "mix/LOAD_TRACK_MIX_ID" | "playQueue/SET_SOURCE_PROPERTIES" => Commands(Vec::new()),
         "message/MESSAGE_INFO" | "message/MESSAGE_WARN" | "message/MESSAGE_ERROR" => {
             let level = match kind {
                 "message/MESSAGE_WARN" => NotifyLevel::Warn,
@@ -1055,23 +1130,32 @@ pub struct StateParts {
     songs: Option<(SongsPart, u64)>,
     favorites: Option<(FavoritesPart, u64)>,
     lists: Option<(ListsPart, u64)>,
+    /// Currently playing `(id, kind, item)` tracked separately from `songs` so
+    /// switching tracks within an unchanged `known_items` map sends only the
+    /// single playing track delta instead of re-serializing all `known_items`.
+    playing: Option<CachedPlaying>,
+    /// Last observed `(current_id, position_bits, playback_state)` and the
+    /// UNIX-epoch ms timestamp when it changed. Keeping this stable across
+    /// reads between position updates preserves Redux object identity and
+    /// gives plugins an honest clock anchor for interpolating playback time.
+    time_sync: Option<(Option<String>, u64, super::host::PlaybackState, f64)>,
 }
+
+type PlayingItem = (String, String, Value);
+type CachedPlaying = (Option<PlayingItem>, u64);
 
 /// The queue's rows and the source each row names.
 struct QueuePart(Arc<Vec<super::host::QueueEntry>>, Option<QueueSource>);
-/// The songs, and the playing one with its kind.
-struct SongsPart(
-    Arc<BTreeMap<String, Value>>,
-    Option<(String, String, Value)>,
-);
+/// The cached songs map (`known_items`), tagged by pointer identity.
+struct SongsPart(Arc<BTreeMap<String, Value>>);
 /// Favourite tracks, albums, artists, playlists, and videos.
 struct FavoritesPart([Arc<Vec<String>>; 3], Vec<String>, Option<Arc<Vec<String>>>);
 /// The loaded lists' ids by name.
 struct ListsPart(BTreeMap<String, Arc<Vec<String>>>);
 
 impl StateParts {
-    /// The tags of the parts as `snap` has them.
-    fn tags(&mut self, snap: &PlaybackSnapshot) -> [u64; 4] {
+    /// The tags of the parts as `snap` has them: `[queue, songs, favorites, lists, playing]`.
+    fn tags(&mut self, snap: &PlaybackSnapshot) -> ([u64; 4], u64) {
         fn tag<K>(
             next: &mut u64,
             slot: &mut Option<(K, u64)>,
@@ -1088,7 +1172,8 @@ impl StateParts {
             }
         }
         let queue = QueuePart(Arc::clone(&snap.queue), snap.source.clone());
-        let songs = SongsPart(Arc::clone(&snap.known_items), playing_item(snap));
+        let songs = SongsPart(Arc::clone(&snap.known_items));
+        let playing = playing_item(snap);
         let favorites = FavoritesPart(
             [
                 Arc::clone(&snap.favorite_tracks),
@@ -1105,12 +1190,12 @@ impl StateParts {
                 .map(|(k, v)| (k.clone(), Arc::clone(v)))
                 .collect(),
         );
-        [
+        let parts = [
             tag(&mut self.next, &mut self.queue, queue, |a, b| {
                 Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1
             }),
             tag(&mut self.next, &mut self.songs, songs, |a, b| {
-                Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1
+                Arc::ptr_eq(&a.0, &b.0)
             }),
             tag(&mut self.next, &mut self.favorites, favorites, |a, b| {
                 let same_videos = match (&a.2, &b.2) {
@@ -1127,8 +1212,35 @@ impl StateParts {
                         .zip(&b.0)
                         .all(|((n, x), (m, y))| n == m && Arc::ptr_eq(x, y))
             }),
-        ]
+        ];
+        let playing_tag = tag(&mut self.next, &mut self.playing, playing, |a, b| a == b);
+        (parts, playing_tag)
     }
+
+    fn time_sync_ms(&mut self, snap: &PlaybackSnapshot) -> f64 {
+        let current_id = snap
+            .current_index
+            .and_then(|i| snap.queue.get(i))
+            .map(|e| e.id.as_str());
+        let pos_bits = snap.position.to_bits();
+        if let Some((ref id, bits, state, ts)) = self.time_sync
+            && id.as_deref() == current_id
+            && bits == pos_bits
+            && state == snap.state
+        {
+            return ts;
+        }
+        let ts = now_unix_ms();
+        self.time_sync = Some((current_id.map(str::to_string), pos_bits, snap.state, ts));
+        ts
+    }
+}
+
+fn now_unix_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
 }
 
 /// The playing song's id, kind and JSON, as `content.mediaItems` holds it.
@@ -1142,19 +1254,38 @@ fn playing_item(snap: &PlaybackSnapshot) -> Option<(String, String, Value)> {
 /// (`{ "queue": 3, ... }`, as the last answer gave them): those are left
 /// out, and the answer's `tidalfastParts` tags the parts as they are now.
 pub fn redux_state_parts(snap: &PlaybackSnapshot, have: &Value, parts: &mut StateParts) -> Value {
-    let tags = parts.tags(snap);
+    let (tags, playing_tag) = parts.tags(snap);
+    let sync_ms = parts.time_sync_ms(snap);
     let held = |p: Part| {
         let i = Part::ALL.iter().position(|q| *q == p).unwrap_or(0);
         have.get(p.name()).and_then(Value::as_u64) == Some(tags[i])
     };
-    let mut state = redux_state_with(snap, |p| !held(p));
+    let send_songs = !held(Part::Songs);
+    let playing_held = have.get("playing").and_then(Value::as_u64) == Some(playing_tag);
+    for (idx, p) in Part::ALL.iter().enumerate() {
+        if !held(*p) {
+            super::ui_stats::record_redux_part(idx);
+        }
+    }
+    let mut state = redux_state_with(snap, sync_ms, |p| !held(p));
     if let Some(o) = state.as_object_mut() {
-        let tags: serde_json::Map<String, Value> = Part::ALL
+        if !send_songs
+            && !playing_held
+            && let Some((id, kind, item)) = playing_item(snap)
+        {
+            super::ui_stats::record_redux_current_delta();
+            o.insert(
+                "tidalfastCurrentMediaItem".into(),
+                json!({ "id": id, "entry": { "item": item, "type": kind } }),
+            );
+        }
+        let mut tag_map: serde_json::Map<String, Value> = Part::ALL
             .iter()
             .zip(tags)
             .map(|(p, t)| (p.name().to_string(), json!(t)))
             .collect();
-        o.insert("tidalfastParts".into(), Value::Object(tags));
+        tag_map.insert("playing".into(), json!(playing_tag));
+        o.insert("tidalfastParts".into(), Value::Object(tag_map));
     }
     state
 }
@@ -1162,11 +1293,15 @@ pub fn redux_state_parts(snap: &PlaybackSnapshot, have: &Value, parts: &mut Stat
 /// The redux store slices plugins read (`playbackControls`, `playQueue`,
 /// `favorites`, `session`, `user`, and the current item in `content`).
 pub fn redux_state(snap: &PlaybackSnapshot) -> Value {
-    redux_state_with(snap, |_| true)
+    redux_state_with(snap, now_unix_ms(), |_| true)
 }
 
 /// [`redux_state`] with only the large parts `include` keeps.
-fn redux_state_with(snap: &PlaybackSnapshot, include: impl Fn(Part) -> bool) -> Value {
+fn redux_state_with(
+    snap: &PlaybackSnapshot,
+    sync_ms: f64,
+    include: impl Fn(Part) -> bool,
+) -> Value {
     let current_id = snap
         .current_index
         .and_then(|i| snap.queue.get(i))
@@ -1179,12 +1314,24 @@ fn redux_state_with(snap: &PlaybackSnapshot, include: impl Fn(Part) -> bool) -> 
             .collect()
     });
     let media_items = include(Part::Songs).then(|| {
-        let mut media_items = serde_json::Map::new();
+        // Precompute video IDs once in O(Q) instead of scanning `snap.queue`
+        // per `known_items` entry (O(M * Q)). Empty in audio-only queues.
+        let mut video_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for e in snap.queue.iter() {
+            if e.kind.eq_ignore_ascii_case("video") {
+                video_ids.insert(e.id.as_str());
+            }
+        }
+        let mut media_items = serde_json::Map::with_capacity(snap.known_items.len() + 1);
         if let Some((id, kind, item)) = playing_item(snap) {
             media_items.insert(id, json!({ "item": item, "type": kind }));
         }
         for (id, item) in snap.known_items.iter() {
-            let kind = product_type_for(snap, Some(id));
+            let kind = if !video_ids.is_empty() && video_ids.contains(id.as_str()) {
+                "video"
+            } else {
+                "track"
+            };
             media_items
                 .entry(id.clone())
                 .or_insert_with(|| json!({ "item": item, "type": kind }));
@@ -1214,7 +1361,7 @@ fn redux_state_with(snap: &PlaybackSnapshot, include: impl Fn(Part) -> bool) -> 
             "playbackState": snap.state.as_tidal(),
             "desiredPlaybackState": snap.desired_state.as_tidal(),
             "latestCurrentTime": snap.position,
-            "latestCurrentTimeSyncTimestamp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0),
+            "latestCurrentTimeSyncTimestamp": sync_ms,
             "volume": snap.volume,
             "volumeUnmute": 100,
             "muted": snap.muted,
@@ -1323,10 +1470,24 @@ pub fn event_action(event: &LunaEvent, snap: &PlaybackSnapshot) -> Option<(Strin
                 }),
             )
         }
-        LunaEvent::Preload { id } => (
-            s("player/PRELOAD_ITEM"),
-            json!({ "productId": id, "productType": product_type_for(snap, Some(id)) }),
-        ),
+        LunaEvent::Preload { id } => {
+            let ref_id = snap
+                .queue
+                .iter()
+                .skip(snap.current_index.map_or(0, |i| i + 1))
+                .find(|e| e.id == *id)
+                .or_else(|| snap.queue.iter().find(|e| e.id == *id))
+                .map(|e| e.uid.as_str())
+                .unwrap_or(id.as_str());
+            (
+                s("player/PRELOAD_ITEM"),
+                json!({
+                    "productId": id,
+                    "productType": product_type_for(snap, Some(id)),
+                    "referenceId": ref_id,
+                }),
+            )
+        }
         LunaEvent::PlaybackState(st) => (
             s("playbackControls/SET_PLAYBACK_STATE"),
             json!(st.as_tidal()),
@@ -1345,11 +1506,11 @@ pub fn event_action(event: &LunaEvent, snap: &PlaybackSnapshot) -> Option<(Strin
         ),
         LunaEvent::QueueChanged => (
             s("playQueue/RESET"),
-            redux_state_with(snap, |p| p == Part::Queue)["playQueue"].take(),
+            redux_state_with(snap, 0.0, |p| p == Part::Queue)["playQueue"].take(),
         ),
         LunaEvent::FavoritesChanged => (
             s("favorites/SET_FAVORITE_IDS"),
-            redux_state_with(snap, |p| p == Part::Favorites)["favorites"].take(),
+            redux_state_with(snap, 0.0, |p| p == Part::Favorites)["favorites"].take(),
         ),
         LunaEvent::OpenUrl(_) => return None,
         LunaEvent::Action { kind, payload } => (kind.clone(), payload.clone()),
@@ -1489,5 +1650,97 @@ mod parity_tests {
             "Repeat One / replay must get a fresh playbackSessionId"
         );
         assert!(EMITTED_ACTIONS.contains(&"playbackControls/ENDED"));
+    }
+
+    #[test]
+    fn latest_current_time_sync_timestamp_stays_stable_until_playback_advances() {
+        let mut parts = StateParts::default();
+        let mut snap = PlaybackSnapshot {
+            state: super::super::host::PlaybackState::Playing,
+            position: 12.5,
+            queue: Arc::new(vec![QueueEntry {
+                uid: "42:0".into(),
+                id: "42".into(),
+                kind: "track".into(),
+            }]),
+            current_index: Some(0),
+            ..Default::default()
+        };
+        let have = json!({});
+        let s1 = redux_state_parts(&snap, &have, &mut parts);
+        let ts1 = s1["playbackControls"]["latestCurrentTimeSyncTimestamp"]
+            .as_f64()
+            .unwrap();
+        assert!(ts1 > 0.0);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let s2 = redux_state_parts(&snap, &have, &mut parts);
+        let ts2 = s2["playbackControls"]["latestCurrentTimeSyncTimestamp"]
+            .as_f64()
+            .unwrap();
+        assert_eq!(
+            ts1, ts2,
+            "sync timestamp must stay stable when track, position, and state are unchanged"
+        );
+        snap.position = 13.0;
+        let s3 = redux_state_parts(&snap, &have, &mut parts);
+        let ts3 = s3["playbackControls"]["latestCurrentTimeSyncTimestamp"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            ts3 >= ts1 + 10.0,
+            "sync timestamp must refresh when position advances: ts1={ts1} ts3={ts3}"
+        );
+    }
+
+    #[test]
+    fn changing_current_item_reuses_songs_part_and_sends_single_delta() {
+        let mut parts = StateParts::default();
+        let known = Arc::new(BTreeMap::from([
+            ("1".into(), json!({ "id": 1, "title": "One" })),
+            ("2".into(), json!({ "id": 2, "title": "Two" })),
+        ]));
+        let queue = Arc::new(vec![
+            QueueEntry {
+                uid: "1:0".into(),
+                id: "1".into(),
+                kind: "track".into(),
+            },
+            QueueEntry {
+                uid: "2:1".into(),
+                id: "2".into(),
+                kind: "video".into(),
+            },
+        ]);
+        let mut snap = PlaybackSnapshot {
+            queue,
+            known_items: Arc::clone(&known),
+            current_index: Some(0),
+            current_item: Some(json!({ "id": 1, "title": "One" })),
+            ..Default::default()
+        };
+        let s1 = redux_state_parts(&snap, &json!({}), &mut parts);
+        assert_eq!(s1["content"]["mediaItems"]["2"]["type"], "video");
+        let tags1 = s1["tidalfastParts"].clone();
+
+        // Advance to track 2 with the exact same `known_items` Arc.
+        snap.current_index = Some(1);
+        snap.current_item = Some(json!({ "id": 2, "title": "Two (fresh)" }));
+        let s2 = redux_state_parts(&snap, &tags1, &mut parts);
+        assert!(
+            s2["content"].get("mediaItems").is_none(),
+            "full mediaItems must not rebuild when known_items Arc is unchanged"
+        );
+        assert_eq!(s2["tidalfastCurrentMediaItem"]["id"], "2");
+        assert_eq!(
+            s2["tidalfastCurrentMediaItem"]["entry"]["item"]["title"],
+            "Two (fresh)"
+        );
+        assert_eq!(s2["tidalfastCurrentMediaItem"]["entry"]["type"], "video");
+
+        // Reading again with the updated tags sends neither full songs nor delta.
+        let tags2 = s2["tidalfastParts"].clone();
+        let s3 = redux_state_parts(&snap, &tags2, &mut parts);
+        assert!(s3["content"].get("mediaItems").is_none());
+        assert!(s3.get("tidalfastCurrentMediaItem").is_none());
     }
 }

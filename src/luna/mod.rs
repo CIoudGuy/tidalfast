@@ -69,6 +69,7 @@ mod sweep;
 mod tests;
 pub mod themes;
 pub mod tidal_pseudo;
+pub mod ui_stats;
 pub mod versions;
 pub mod video;
 mod wasm;
@@ -78,10 +79,51 @@ mod worker;
 mod writes;
 mod ws;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
+
+/// Lock-free-when-empty mirror of the Redux action types currently registered
+/// in JS `interceptors`. Lets the UI thread skip blocking `Gate::offer` round
+/// trips whenever no plugin intercepts an action.
+#[derive(Default)]
+pub(crate) struct InterceptorSet {
+    count: AtomicUsize,
+    types: RwLock<HashSet<String>>,
+}
+
+impl InterceptorSet {
+    pub(crate) fn replace(&self, next: HashSet<String>) {
+        let len = next.len();
+        if let Ok(mut guard) = self.types.write() {
+            *guard = next;
+            self.count.store(len, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, kind: &str) -> bool {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.types.read().ok().is_some_and(|s| s.contains(kind))
+    }
+}
+
+/// RAII guard marking that the UI thread is synchronously waiting for Luna to
+/// answer an interactive input or action verdict. Decrements on drop.
+pub struct InteractiveWaitGuard {
+    waiters: Arc<AtomicU32>,
+}
+
+impl Drop for InteractiveWaitGuard {
+    fn drop(&mut self) {
+        self.waiters.fetch_sub(1, Ordering::Release);
+    }
+}
 
 pub use child::{ProgramChoice, ProgramRequest};
 pub use host::{
@@ -838,6 +880,19 @@ const COMPAT: &[CompatRow] = &[
             reason: "Its frame limit works; its memory guard and recovery need TIDAL's Electron window and developer tools.",
         },
     },
+    CompatRow {
+        repo: "jxnxsdev/luna-plugins",
+        name: "@jxnxsdev/total-play-time",
+        note: CompatNote {
+            level: Compat::PartlySupported,
+            reason: "As in TIDAL 2.46.0+, its player bar anchor is gone so its pill does not appear; TotalPlayTime shows a queue total instead.",
+        },
+    },
+    not_supported(
+        "Solomag/lunatic-ui",
+        "@solomag/desktop-connect-native",
+        "It needs UDP mDNS sockets (dgram) to act as a TIDAL Connect receiver, which Tidalfast does not provide.",
+    ),
 ];
 
 /// What is known about a plugin that is not fully working here, by the
@@ -1307,6 +1362,13 @@ pub struct Luna {
     trees: runtime::TreeCell,
     /// The plugins' own windows (see [`page`]).
     pages: Arc<page::PageWindows>,
+    /// Redux action types that currently have at least one JS interceptor.
+    intercepted: Arc<InterceptorSet>,
+    /// Count of UI-thread callers currently blocked waiting on Luna.
+    interactive_waiters: Arc<AtomicU32>,
+    /// Whether any plugin, theme, live/dev watcher, or non-empty overlay is
+    /// currently active. When false, the UI skips per-frame DOM bridge work.
+    active_content: Arc<std::sync::atomic::AtomicBool>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
@@ -1324,8 +1386,38 @@ impl Luna {
             overlay: views.overlay,
             trees: views.trees,
             pages: views.pages,
+            intercepted: views.intercepted,
+            interactive_waiters: views.interactive_waiters,
+            active_content: views.active_content,
             thread: Arc::new(Mutex::new(Some(thread))),
         })
+    }
+
+    /// Whether any enabled plugin, active theme, live watcher, or non-empty
+    /// overlay is currently active. Single atomic load on the UI thread so an
+    /// idle Luna runtime with zero plugins and zero themes stays zero-overhead.
+    #[inline]
+    pub fn has_active_content(&self) -> bool {
+        self.active_content.load(Ordering::Acquire)
+    }
+
+    /// Whether any plugin or internal listener currently registered a Redux
+    /// interceptor for `kind`. Cheap on the UI thread (single atomic load when
+    /// no interceptors exist).
+    #[inline]
+    pub fn has_interceptor(&self, kind: &str) -> bool {
+        self.intercepted.contains(kind)
+    }
+
+    /// Signal that the UI thread is entering a bounded synchronous wait for
+    /// Luna. Wakes any in-flight `dom.wait_layout` on the Luna thread so it
+    /// yields immediately instead of deadlocking with UI input.
+    pub fn enter_interactive_wait(&self) -> InteractiveWaitGuard {
+        self.interactive_waiters.fetch_add(1, Ordering::AcqRel);
+        self.trees.1.notify_all();
+        InteractiveWaitGuard {
+            waiters: Arc::clone(&self.interactive_waiters),
+        }
     }
 
     /// The plugins' open windows (Electron's `BrowserWindow`), for the UI
@@ -1412,8 +1504,14 @@ impl Luna {
     pub fn dom_event_verdict(&self, event: dom::DomEvent, wait: Duration) -> Option<bool> {
         let number = self.number_event();
         let (tx, rx) = std::sync::mpsc::channel();
+        let _wait_guard = self.enter_interactive_wait();
+        let started = ui_stats::ui_enabled().then(std::time::Instant::now);
         self.tx.send(Msg::DomEvent(event, number, Some(tx))).ok()?;
-        rx.recv_timeout(wait).ok()
+        let res = rx.recv_timeout(wait).ok();
+        if let Some(started) = started {
+            ui_stats::record_input_verdict(started.elapsed(), res.is_none());
+        }
+        res
     }
 
     /// Plugins the background check updated after `seq` (cheap: no full

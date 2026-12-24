@@ -4562,3 +4562,100 @@ msgstr "アップロードが完了しました"
 #: src/app/uploads.rs:868
 msgid "Couldn't save your changes. Try again."
 msgstr "変更を保存できませんでした。もう一度お試しください。"
+
+
+#: src/ui/settings.rs:949
+msgid "Scrobble to Last.fm"
+msgstr "Last.fm に Scrobble"
+
+#: src/ui/settings.rs:985
+msgid "API key"
+msgstr "API キー"
+
+#: src/ui/settings.rs:1007
+msgid "API secret"
+msgstr "API シークレット"
+
+#: src/ui/settings.rs:1035
+msgid "Disconnect"
+msgstr "接続解除"
+
+#: src/ui/settings.rs:1045
+msgid "Connected as {username}"
+msgstr "{username} として接続中"
+
+#: src/ui/settings.rs:1062
+msgid "Waiting for Last.fm..."
+msgstr "Last.fm の承認を待機中..."
+
+#: src/ui/settings.rs:1075
+msgid "Connect"
+msgstr "接続"
+
+#: src/ui/settings.rs:1089
+msgid "Session expired"
+msgstr "セッションの有効期限が切れました"
+
+#: src/ui/settings.rs
+msgid "Scrobbling"
+msgstr "スクロブル"
+
+#: src/ui/settings.rs
+msgid "Scrobble to ListenBrainz"
+msgstr "ListenBrainzにスクロブル"
+
+#: src/ui/settings.rs
+msgid "Send Now Playing"
+msgstr "再生中の曲を送信"
+
+#: src/ui/settings.rs
+msgid "Sync liked tracks"
+msgstr "お気に入りの曲を同期"
+
+#: src/ui/settings.rs
+msgid "Scrobble after"
+msgstr "スクロブルする再生割合"
+
+#: src/ui/settings.rs
+msgid "Include all artists"
+msgstr "すべてのアーティストを含める"
+
+#: src/ui/settings.rs
+msgid "Strip remaster tags"
+msgstr "リマスター表記を除去"
+
+#: src/ui/settings.rs
+msgid "Strip featuring tags"
+msgstr "feat.表記を除去"
+
+#: src/ui/settings.rs
+msgid "Scrobble music videos"
+msgstr "ミュージックビデオをスクロブル"
+
+#: src/ui/settings.rs
+msgid "Get API key"
+msgstr "APIキーを取得"
+
+#: src/ui/settings.rs
+msgid "Get token"
+msgstr "トークンを取得"
+
+#: src/ui/settings.rs
+msgid "User token"
+msgstr "ユーザートークン"
+
+#: src/ui/settings.rs
+msgid "Server URL"
+msgstr "サーバーURL"
+
+#: src/ui/settings.rs
+msgid "Checking token..."
+msgstr "トークンを確認中..."
+
+#: src/ui/settings.rs
+msgid "Invalid token"
+msgstr "無効なトークン"
+
+#: src/ui/settings.rs
+msgid "{count} queued"
+msgstr "{count}件待機中"

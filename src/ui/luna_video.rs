@@ -46,6 +46,12 @@ thread_local! {
     static TEXTURES: RefCell<HashMap<u64, Tex>> = RefCell::default();
 }
 
+/// Drops cached `egui::TextureHandle` entries when the `eframe` window and its
+/// `egui::Context` are recreated.
+pub fn forget_textures() {
+    TEXTURES.with(|t| t.borrow_mut().clear());
+}
+
 /// The drawn size: the CSS size, one side from the other by the clip's
 /// shape, else the `width`/`height` attributes, else the clip's own size.
 fn size(node: &VNode, clip: [u32; 2], width: Option<f32>, height: Option<f32>) -> egui::Vec2 {

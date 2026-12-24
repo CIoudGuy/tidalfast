@@ -143,6 +143,22 @@ pub(crate) fn backdrop_layers(
     if let Some(host) = host {
         let corners = super::plugin_dom::corners(host).unwrap_or(CornerRadius::ZERO);
         let painter = ui.painter().with_clip_rect(clip);
+        if let Some((gpu_filter, cpu_filter)) = super::plugin_dom::now_playing_backdrop_filter() {
+            if super::backdrop::available() {
+                super::backdrop::paint(&painter, rect, corners, &gpu_filter);
+            } else {
+                let [r, g, b] = cpu_filter.apply_color([96, 96, 96]);
+                let avg = (f32::from(r) + f32::from(g) + f32::from(b)) / 3.0;
+                if avg > 108.0 {
+                    let alpha = ((avg - 96.0) / 159.0 * 170.0).clamp(0.0, 200.0) as u8;
+                    painter.rect_filled(
+                        rect,
+                        corners,
+                        Color32::from_rgba_unmultiplied(r, g, b, alpha),
+                    );
+                }
+            }
+        }
         if let Some((filter, _)) = super::plugin_dom::backdrop_fill(host) {
             super::backdrop::paint(&painter, rect, corners, &filter);
         }
@@ -317,7 +333,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(outer));
-            theme::apply_local(ui, &theme::Palette::dark());
+            let np_palette =
+                if !app.palette.dark && super::plugin_dom::now_playing_is_light_themed(ui.ctx()) {
+                    app.palette
+                } else {
+                    theme::Palette::dark()
+                };
+            theme::apply_local(ui, &np_palette);
             if super::now_playing_video::playing(app) {
                 if super::plugin_dom::on()
                     && let Some(now) = app.now_playing()
@@ -1795,6 +1817,7 @@ mod tests {
             title: "Offline Track".into(),
             artists: Vec::new(),
             album: String::new(),
+            album_artist: None,
             art_url: None,
             art_small_url: None,
             duration_ms: 180_000,
@@ -1848,6 +1871,7 @@ mod tests {
             title: "Video Clip".into(),
             artists: Vec::new(),
             album: String::new(),
+            album_artist: None,
             art_url: None,
             art_small_url: None,
             duration_ms: 210_000,

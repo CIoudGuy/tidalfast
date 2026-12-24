@@ -560,35 +560,276 @@ impl YBands {
     }
 }
 
+/// Per-overlay feature flags precomputed once per `DomOverlay::version` so
+/// `underlay::flush` can skip the entire pass when no visual host overrides
+/// exist and avoid unused per-node work (text-shadows, masks, filters, icons).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct UnderlayFlags {
+    pub has_hidden: bool,
+    pub has_color: bool,
+    pub has_text_shadow: bool,
+    pub has_icon_fill: bool,
+    pub has_transform: bool,
+    pub has_filter: bool,
+    pub has_mask: bool,
+    pub has_pseudos: bool,
+    pub has_box_style: bool,
+}
+
+impl UnderlayFlags {
+    pub(super) fn from_overlay(o: &crate::luna::dom::DomOverlay) -> Self {
+        let mut f = Self::default();
+        for (k, h) in &o.hosts {
+            if k.is_empty() {
+                continue;
+            }
+            let st = &h.style;
+            f.has_hidden |= h.hidden();
+            f.has_color |= st.color.is_some();
+            f.has_text_shadow |= st.text_shadow.is_some();
+            f.has_icon_fill |= st.fill.is_some() || st.color.is_some();
+            f.has_transform |=
+                st.transform.is_some() || st.animation.is_some() || st.custom.is_some();
+            f.has_filter |= st.filter.is_some();
+            f.has_mask |= st.mask_image.is_some();
+            f.has_pseudos |= h.before.is_some() || h.after.is_some();
+            f.has_box_style |= st.background_color.is_some()
+                || st.background_image.is_some()
+                || st.border.is_some()
+                || st.border_color.is_some()
+                || st.border_width.is_some()
+                || st.border_image.is_some()
+                || st.box_shadow.is_some()
+                || st.backdrop_filter.is_some()
+                || st.custom.is_some()
+                || h.glass;
+        }
+        f
+    }
+
+    #[inline]
+    pub(super) fn any(self) -> bool {
+        self.has_hidden
+            || self.has_color
+            || self.has_text_shadow
+            || self.has_icon_fill
+            || self.has_transform
+            || self.has_filter
+            || self.has_mask
+            || self.has_pseudos
+            || self.has_box_style
+    }
+}
+
+/// Structural indices derived solely from a [`HostTree`], cached across frames
+/// by `Arc::ptr_eq` so unchanged frames (such as 60 Hz canvas or hover repaints)
+/// reuse the node lookup map, rect sort, Y-band index, and ancestor tables with
+/// zero per-frame allocations.
+struct TreeIndex {
+    tree: Arc<HostTree>,
+    pos: HashMap<String, usize>,
+    parent: Vec<Option<usize>>,
+    held: Vec<Option<Rect>>,
+    ink_holds: Vec<bool>,
+    content: Vec<bool>,
+    media: Vec<bool>,
+    sized: Vec<(Rect, usize)>,
+    sized_bands: YBands,
+    over_img: Vec<bool>,
+    behind_np: Vec<bool>,
+    shelf_clip: Vec<Option<Rect>>,
+    main_node: Option<usize>,
+    main_clip: Option<Rect>,
+    native_round: Vec<bool>,
+}
+
+impl TreeIndex {
+    fn build(tree: Arc<HostTree>) -> Self {
+        let len = tree.nodes.len();
+        let mut pos: HashMap<String, usize> = HashMap::with_capacity(len);
+        for (i, n) in tree.nodes.iter().enumerate() {
+            pos.insert(n.key.clone(), i);
+        }
+        let parent: Vec<Option<usize>> = tree
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                n.parent
+                    .as_deref()
+                    .and_then(|p| pos.get(p))
+                    .copied()
+                    .filter(|p| *p < i)
+            })
+            .collect();
+        let mut held: Vec<Option<Rect>> = vec![None; len];
+        let mut has_img_desc = vec![false; len];
+        let mut ink_holds = vec![false; len];
+        let mut has_child = vec![false; len];
+        for (i, node) in tree.nodes.iter().enumerate().rev() {
+            let own = node
+                .rect
+                .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
+            let r = own.or(held[i]).filter(|r| r.is_positive());
+            held[i] = r;
+            if let Some(p) = parent[i] {
+                has_child[p] = true;
+                if let Some(r) = r {
+                    held[p] = Some(held[p].map_or(r, |all| all.union(r)));
+                }
+                if has_img_desc[i] || node.tag == "img" {
+                    has_img_desc[p] = true;
+                }
+                let has_ink_box = ink_holds[i]
+                    || (node.tag != "svg" && node.rect.is_some_and(|b| b[2] > 0.0 && b[3] > 0.0));
+                if has_ink_box {
+                    ink_holds[p] = true;
+                }
+            }
+        }
+        let is_media_tag = |idx: usize| {
+            matches!(
+                tree.nodes[idx].tag.as_ref(),
+                "img" | "video" | "canvas" | "svg"
+            )
+        };
+        let media: Vec<bool> = (0..len).map(is_media_tag).collect();
+        let content: Vec<bool> = (0..len)
+            .map(|idx| is_media_tag(idx) || has_child[idx] || tree.nodes[idx].text.is_some())
+            .collect();
+        let mut sized: Vec<(Rect, usize)> = tree
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                let b = n.rect?;
+                let r = Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3]));
+                r.is_positive().then_some((r, i))
+            })
+            .collect();
+        sized.sort_by(|a, b| a.0.area().total_cmp(&b.0.area()).then(b.1.cmp(&a.1)));
+        let sized_bands = YBands::from_y_ranges(
+            sized.iter().map(|(r, _)| (r.min.y - 2.0, r.max.y + 2.0)),
+            sized.len(),
+        );
+        let mut prev_imgs: HashMap<&str, Vec<[f32; 4]>> = HashMap::new();
+        let mut over_img = vec![false; len];
+        for (i, n) in tree.nodes.iter().enumerate() {
+            let (Some(p), Some(nr)) = (n.parent.as_deref(), n.rect) else {
+                continue;
+            };
+            if n.tag == "img" {
+                prev_imgs.entry(p).or_default().push(nr);
+            } else if !has_img_desc[i]
+                && let Some(imgs) = prev_imgs.get(p)
+                && imgs.iter().any(|pr| {
+                    (pr[0] - nr[0]).abs() < 2.0
+                        && (pr[1] - nr[1]).abs() < 2.0
+                        && (pr[2] - nr[2]).abs() < 2.0
+                        && (pr[3] - nr[3]).abs() < 2.0
+                })
+            {
+                over_img[i] = true;
+            }
+        }
+        let np_covers = [keys::NOW_PLAYING, keys::NP_FULLSCREEN_VIEW]
+            .into_iter()
+            .any(|k| {
+                pos.get(k)
+                    .and_then(|&idx| tree.nodes[idx].rect)
+                    .is_some_and(|b| b[2] > 0.0 && b[3] > 0.0)
+            });
+        let mut behind_np = vec![false; len];
+        let mut shelf_clip: Vec<Option<Rect>> = vec![None; len];
+        let mut native_round = vec![false; len];
+        for (i, node) in tree.nodes.iter().enumerate() {
+            let p = parent[i];
+            if np_covers {
+                let above_np_root = matches!(
+                    node.key.as_str(),
+                    keys::NOW_PLAYING
+                        | keys::NP_FULLSCREEN
+                        | keys::NP_FULLSCREEN_VIEW
+                        | keys::QUEUE_WRAPPER
+                        | keys::QUEUE_PANEL
+                        | keys::FOOTER
+                        | keys::BAR
+                        | keys::MODAL
+                        | keys::CONTEXT_MENU
+                );
+                let behind_np_root = matches!(
+                    node.key.as_str(),
+                    keys::MAIN_CONTAINER
+                        | keys::CONTAINER_ROW
+                        | keys::SIDEBAR
+                        | keys::MAIN
+                        | keys::MAIN_CONTENT
+                        | keys::HEADER
+                );
+                behind_np[i] = if above_np_root {
+                    false
+                } else if behind_np_root {
+                    true
+                } else {
+                    p.is_some_and(|pi| behind_np[pi])
+                };
+            }
+            let own = node
+                .rect
+                .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
+            shelf_clip[i] = if node.key.starts_with("shelf:") {
+                own.filter(|r| r.is_positive())
+                    .or_else(|| p.and_then(|pi| shelf_clip[pi]))
+            } else {
+                p.and_then(|pi| shelf_clip[pi])
+            };
+            native_round[i] = node_native_round(node, p.map(|pi| &tree.nodes[pi]));
+        }
+        let main_node = pos.get(keys::MAIN).copied();
+        let main_clip = main_node
+            .and_then(|m| tree.nodes[m].rect)
+            .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])))
+            .filter(|r| r.is_positive());
+        Self {
+            tree,
+            pos,
+            parent,
+            held,
+            ink_holds,
+            content,
+            media,
+            sized,
+            sized_bands,
+            over_img,
+            behind_np,
+            shelf_clip,
+            main_node,
+            main_clip,
+            native_round,
+        }
+    }
+}
+
 /// The parts the pass drew, in paint order, and the tree's shape: whose
 /// each drawn shape is.
 struct Drawn {
     /// Per layer, `(shape_start_idx, part_node, part_rect)` sorted stably by
     /// `shape_start_idx`.
     parts_by_layer: HashMap<LayerId, Vec<(usize, usize, Option<Rect>)>>,
-    /// Each element's parent.
-    up: Vec<Option<usize>>,
+    /// Shared cached tree indices (`parent`, `sized`, `sized_bands`, `content`, `media`).
+    index: Arc<TreeIndex>,
+    /// Parent pointers for synthetic `::before` and `::after` boxes appended
+    /// at indices `>= real`.
+    extra_up: Vec<Option<usize>>,
     /// How many are the tree's own: the rest are `::before` and `::after`
     /// boxes, which hold nothing.
     real: usize,
-    /// The tree's elements with boxes of their own, smallest first.
-    sized: Vec<(Rect, usize)>,
-    /// Y-band index into `sized` (preserving `sized` order per band).
-    sized_bands: YBands,
-    /// Whether each node has media/text/children of its own (not an empty leaf overlay).
-    content: Vec<bool>,
-    /// Whether each node is a media element (`img`/`video`/`canvas`/`svg`).
-    media: Vec<bool>,
 }
 
 impl Drawn {
     fn new(
         parts: impl Iterator<Item = (LayerId, usize, usize, Option<Rect>)>,
-        up: Vec<Option<usize>>,
-        real: usize,
-        sized: Vec<(Rect, usize)>,
-        content: Vec<bool>,
-        media: Vec<bool>,
+        index: Arc<TreeIndex>,
     ) -> Self {
         let mut parts_by_layer: HashMap<LayerId, Vec<(usize, usize, Option<Rect>)>> =
             HashMap::new();
@@ -601,27 +842,45 @@ impl Drawn {
         for list in parts_by_layer.values_mut() {
             list.sort_by_key(|p| p.0);
         }
-        let sized_bands = YBands::from_y_ranges(
-            sized.iter().map(|(r, _)| (r.min.y - 2.0, r.max.y + 2.0)),
-            sized.len(),
-        );
+        let real = index.tree.nodes.len();
         Self {
             parts_by_layer,
-            up,
+            index,
+            extra_up: Vec::new(),
             real,
-            sized,
-            sized_bands,
-            content,
-            media,
+        }
+    }
+
+    fn push_pseudo(&mut self, parent: usize) -> usize {
+        let idx = self.real + self.extra_up.len();
+        self.extra_up.push(Some(parent));
+        idx
+    }
+
+    #[inline]
+    fn parent_of(&self, node: usize) -> Option<usize> {
+        if node < self.real {
+            self.index.parent.get(node).copied().flatten()
+        } else {
+            self.extra_up.get(node - self.real).copied().flatten()
+        }
+    }
+
+    #[inline]
+    fn real_node(&self, node: usize) -> usize {
+        if node < self.real {
+            node
+        } else {
+            self.parent_of(node).unwrap_or(node)
         }
     }
 
     fn has_content(&self, node: usize) -> bool {
-        self.content.get(node).copied().unwrap_or(false)
+        self.index.content.get(node).copied().unwrap_or(false)
     }
 
     fn is_media(&self, node: usize) -> bool {
-        self.media.get(node).copied().unwrap_or(false)
+        self.index.media.get(node).copied().unwrap_or(false)
     }
 
     /// Element `a` is `b` or inside it.
@@ -630,7 +889,7 @@ impl Drawn {
             if a == b {
                 return true;
             }
-            match self.up.get(a).copied().flatten() {
+            match self.parent_of(a) {
                 Some(parent) => a = parent,
                 None => return false,
             }
@@ -645,12 +904,19 @@ impl Drawn {
             return false;
         }
         let media_node = self.is_media(node);
-        self.sized_bands
+        self.index
+            .sized_bands
             .band(bounds.center().y)
             .iter()
             .find_map(|&si| {
-                let (r, owner) = self.sized[si];
+                let (r, owner) = self.index.sized[si];
                 if !r.expand(2.0).contains_rect(bounds) {
+                    return None;
+                }
+                // An ancestor whose visible/viewport box is smaller than `node`
+                // (such as `MAIN_CONTENT` above a floating player bar while
+                // `PAGE` extends beneath it) must not steal shapes inside `node`.
+                if owner != node && self.within(node, owner) {
                     return None;
                 }
                 // An empty leaf sibling overlay (e.g. a glare/scrim div)
@@ -772,10 +1038,34 @@ fn has_nonzero_margin(st: &crate::luna::dom::Style) -> bool {
     .any(|m| m.is_some() && !is_zero_css_val(m))
 }
 
+fn is_exact_100_pct(v: Option<&str>) -> bool {
+    let Some(v) = v else {
+        return false;
+    };
+    let s = v.trim().trim_end_matches("!important").trim();
+    s == "100%"
+}
+
+fn axis_full_cover(start: Option<&str>, end: Option<&str>, size: Option<&str>) -> bool {
+    let both_zero = is_zero_css_val(start) && is_zero_css_val(end) && is_full_dim_val(size);
+    let pct_100 = is_exact_100_pct(size)
+        && start.is_none_or(|v| is_zero_css_val(Some(v)))
+        && end.is_none_or(|v| is_zero_css_val(Some(v)));
+    both_zero || pct_100
+}
+
+fn has_no_transform(st: &crate::luna::dom::Style) -> bool {
+    st.transform.as_deref().is_none_or(|t| {
+        let clean = t.trim().trim_end_matches("!important").trim();
+        clean.is_empty() || clean.eq_ignore_ascii_case("none")
+    })
+}
+
 /// A theme's `::before` or `::after` with a place of its own: drawn as a
 /// box there, not as a layer over its whole element. Exact full-box covers
-/// (`position: absolute; inset: 0;` with no explicit sub-box size, margin, or
-/// transform) return `false` so they paint as host box layers.
+/// (`position: absolute; inset: 0;` or `top: 0; left: 0; width: 100%;
+/// height: 100%;` with no nonzero margin or transform) return `false` so
+/// they paint as host box layers.
 pub(super) fn placed(st: &crate::luna::dom::Style) -> bool {
     let Some(pos) = st.position.as_deref().map(str::trim) else {
         return false;
@@ -794,14 +1084,14 @@ pub(super) fn placed(st: &crate::luna::dom::Style) -> bool {
         return false;
     }
     if is_abs
-        && is_zero_css_val(st.left.as_deref())
-        && is_zero_css_val(st.right.as_deref())
-        && is_zero_css_val(st.top.as_deref())
-        && is_zero_css_val(st.bottom.as_deref())
-        && is_full_dim_val(st.width.as_deref())
-        && is_full_dim_val(st.height.as_deref())
+        && axis_full_cover(st.left.as_deref(), st.right.as_deref(), st.width.as_deref())
+        && axis_full_cover(
+            st.top.as_deref(),
+            st.bottom.as_deref(),
+            st.height.as_deref(),
+        )
         && !has_nonzero_margin(st)
-        && st.transform.is_none()
+        && has_no_transform(st)
     {
         return false;
     }
@@ -818,7 +1108,7 @@ fn pseudo_style(
     st: &crate::luna::dom::Style,
 ) -> Option<crate::luna::dom::Style> {
     use crate::luna::tidal_pseudo::{self, TidalPseudo};
-    if st.content.is_some() {
+    if st.has_content() {
         return Some(st.clone());
     }
     let TidalPseudo::Box(own) = tidal_pseudo::of(node, after)? else {
@@ -1034,6 +1324,48 @@ type BorderInfoCache = (
 );
 type CachedTextShadow = Option<Arc<[super::super::theme_layout::TextShadowLayer]>>;
 type TextShadowCache = (u64, [f32; 2], HashMap<String, CachedTextShadow>);
+type LayerBounds = HashMap<LayerId, Vec<Rect>>;
+
+/// Bounding rect of `Shape::Text` runs inside `shape` alone, skipping sibling
+/// meshes/rects in `Shape::Vec` wrappers created by `paint_boxes`.
+fn words_bounding_rect(shape: &egui::Shape) -> Rect {
+    match shape {
+        egui::Shape::Text(t) => t.visual_bounding_rect(),
+        egui::Shape::Vec(all) => {
+            let mut r = Rect::NOTHING;
+            for s in all {
+                r = r.union(words_bounding_rect(s));
+            }
+            r
+        }
+        _ => Rect::NOTHING,
+    }
+}
+
+fn shapes_bounds(shapes: &[egui::Shape]) -> Rect {
+    let mut r = Rect::NOTHING;
+    for s in shapes {
+        r = r.union(s.visual_bounding_rect());
+    }
+    r
+}
+
+fn ensure_layer_bounds<'a>(
+    cache: &'a mut LayerBounds,
+    list: &egui::layers::PaintList,
+    layer: LayerId,
+) -> &'a [Rect] {
+    let expected = list.next_idx().0;
+    let valid = cache.get(&layer).is_some_and(|b| b.len() == expected);
+    if !valid {
+        let computed: Vec<Rect> = list
+            .all_entries()
+            .map(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect))
+            .collect();
+        cache.insert(layer, computed);
+    }
+    cache.get(&layer).map(Vec::as_slice).unwrap_or(&[])
+}
 
 #[derive(Default)]
 pub(super) struct Underlay {
@@ -1048,6 +1380,8 @@ pub(super) struct Underlay {
     seen: HashSet<String>,
     /// The elements as this pass drew them.
     pub(super) now: Option<Arc<HostTree>>,
+    /// Cached structural index for `now`, reused across unchanged frames via `Arc::ptr_eq`.
+    tree_index: Option<Arc<TreeIndex>>,
     /// Each `::before` and `::after` as a box of its own, for the overlay
     /// they were made of: its key to its style, `None` for no box.
     pseudo: (u64, HashMap<String, Option<crate::luna::dom::Style>>),
@@ -1187,127 +1521,54 @@ pub(super) fn flush(ctx: &egui::Context) {
     if !on() {
         return;
     }
+    let _timer = crate::luna::ui_stats::time_underlay_flush();
     let boxes = with(|s| {
         let parts = std::mem::take(&mut s.underlay.parts);
         s.underlay.parts_seen.clear();
         #[cfg(any(test, feature = "demo"))]
         s.underlay.painted.clear();
         let tree = s.underlay.now.clone();
-        if !s.has_host_styles {
+        let flags = s.underlay_flags;
+        if !flags.any() {
+            crate::luna::ui_stats::record_underlay_skipped();
             return None;
         }
         let tree = tree?;
-        let pos: HashMap<&str, usize> = tree
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.key.as_str(), i))
-            .collect();
+        let index = match &s.underlay.tree_index {
+            Some(cached) if Arc::ptr_eq(&cached.tree, &tree) => {
+                crate::luna::ui_stats::record_underlay_cache_hit();
+                Arc::clone(cached)
+            }
+            _ => {
+                let built = Arc::new(TreeIndex::build(Arc::clone(&tree)));
+                s.underlay.tree_index = Some(Arc::clone(&built));
+                built
+            }
+        };
+        let pos = &index.pos;
+        let held = &index.held;
+        let ink_holds = &index.ink_holds;
+        let len = tree.nodes.len();
         // The layer of the nearest part above each element (elements are
         // in document order, a parent before its own).
-        let mut scope: Vec<Option<(LayerId, usize)>> = vec![None; tree.nodes.len()];
+        let mut scope: Vec<Option<(LayerId, usize)>> = vec![None; len];
         for (key, layer, at) in &parts {
-            if let Some(i) = pos.get(key.as_str()) {
-                scope[*i] = Some((*layer, *at));
+            if let Some(&i) = pos.get(key.as_str()) {
+                scope[i] = Some((*layer, *at));
             }
         }
-        // An element with no box of its own noted (a wrapper nothing is
-        // drawn for) is as large as what it holds.
-        let mut held: Vec<Option<Rect>> = vec![None; tree.nodes.len()];
-        for (i, node) in tree.nodes.iter().enumerate().rev() {
-            let own = node
-                .rect
-                .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
-            let r = own.or(held[i]).filter(|r| r.is_positive());
-            held[i] = r;
-            if let (Some(r), Some(p)) = (
-                r,
-                node.parent
-                    .as_deref()
-                    .and_then(|p| pos.get(p))
-                    .filter(|p| **p < i),
-            ) {
-                held[*p] = Some(held[*p].map_or(r, |all| all.union(r)));
-            }
-        }
-        // Hidden elements, and everything in them.
-        let mut hidden = vec![false; tree.nodes.len()];
-        // Elements that contain an `img` descendant (for `over_img`) and elements
-        // that hold non-`svg` descendants with positive rects (for `inked`).
-        let mut has_img_desc = vec![false; tree.nodes.len()];
-        let mut ink_holds = vec![false; tree.nodes.len()];
-        for (i, node) in tree.nodes.iter().enumerate().rev() {
-            if let Some(p) = node
-                .parent
-                .as_deref()
-                .and_then(|p| pos.get(p))
-                .copied()
-                .filter(|p| *p < i)
-            {
-                if has_img_desc[i] || node.tag == "img" {
-                    has_img_desc[p] = true;
-                }
-                let has_ink_box = ink_holds[i]
-                    || (node.tag != "svg" && node.rect.is_some_and(|b| b[2] > 0.0 && b[3] > 0.0));
-                if has_ink_box {
-                    ink_holds[p] = true;
-                }
-            }
-        }
-        let mut has_child = vec![false; tree.nodes.len()];
-        for n in &tree.nodes {
-            if let Some(p) = n.parent.as_deref()
-                && let Some(&pi) = pos.get(p)
-            {
-                has_child[pi] = true;
-            }
-        }
-        let is_media_tag = |idx: usize| {
-            matches!(
-                tree.nodes[idx].tag.as_ref(),
-                "img" | "video" | "canvas" | "svg"
-            )
+        let mut hidden = if flags.has_hidden {
+            vec![false; len]
+        } else {
+            Vec::new()
         };
-        let media: Vec<bool> = (0..tree.nodes.len()).map(is_media_tag).collect();
-        let content: Vec<bool> = (0..tree.nodes.len())
-            .map(|idx| is_media_tag(idx) || has_child[idx] || tree.nodes[idx].text.is_some())
-            .collect();
         // Whose each shape is.
         let mut drawn = Drawn::new(
             parts.iter().filter_map(|(key, layer, at)| {
                 let i = *pos.get(key.as_str())?;
                 Some((*layer, *at, i, held[i]))
             }),
-            tree.nodes
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    n.parent
-                        .as_deref()
-                        .and_then(|p| pos.get(p))
-                        .copied()
-                        .filter(|p| *p < i)
-                })
-                .collect(),
-            tree.nodes.len(),
-            {
-                let mut sized: Vec<(Rect, usize)> = tree
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, n)| {
-                        let b = n.rect?;
-                        let r = Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3]));
-                        r.is_positive().then_some((r, i))
-                    })
-                    .collect();
-                // Smallest box first; of boxes the same size, deeper in
-                // the tree first (a child inside a same-sized parent wins).
-                sized.sort_by(|a, b| a.0.area().total_cmp(&b.0.area()).then(b.1.cmp(&a.1)));
-                sized
-            },
-            content,
-            media,
+            Arc::clone(&index),
         );
         // The `::before` and `::after` boxes and parsed border info of this overlay.
         if s.underlay.pseudo.0 != s.overlay.version {
@@ -1331,24 +1592,24 @@ pub(super) fn flush(ctx: &egui::Context) {
         {
             s.underlay.text_shadows = (s.overlay.version, s.frame.viewport, HashMap::new());
         }
-        let np_covers = pos
-            .get(keys::NOW_PLAYING)
-            .and_then(|&idx| tree.nodes[idx].rect)
-            .is_some_and(|b| b[2] > 0.0 && b[3] > 0.0);
-        let mut behind_np = vec![false; tree.nodes.len()];
+        let need_boxes = flags.has_box_style
+            || flags.has_pseudos
+            || flags.has_transform
+            || flags.has_filter
+            || flags.has_mask;
         // Per-node effective outer rect and inner content box (accounting for
         // parent `border-box` borders so same-rect child borders/fills nest
         // cleanly inside parent borders).
-        let mut eff_outer: Vec<Option<Rect>> = vec![None; tree.nodes.len()];
-        let mut eff_content: Vec<Option<Rect>> = vec![None; tree.nodes.len()];
-        // Nearest enclosing horizontal shelf viewport rect per node (so cards
-        // scrolled past a shelf's right edge are never painted unclipped).
-        let mut shelf_clip: Vec<Option<Rect>> = vec![None; tree.nodes.len()];
-        let main_node = pos.get(keys::MAIN).copied();
-        let main_clip: Option<Rect> = main_node
-            .and_then(|m| tree.nodes[m].rect)
-            .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])))
-            .filter(|r| r.is_positive());
+        let mut eff_outer: Vec<Option<Rect>> = if need_boxes {
+            vec![None; len]
+        } else {
+            Vec::new()
+        };
+        let mut eff_content: Vec<Option<Rect>> = if need_boxes {
+            vec![None; len]
+        } else {
+            Vec::new()
+        };
         // By layer, in the order the layers come up.
         let mut boxes: Layered = Vec::new();
         // The elements a theme transforms, innermost first.
@@ -1362,8 +1623,16 @@ pub(super) fn flush(ctx: &egui::Context) {
         // Every drawn element's box and its effective inherited `text-shadow`
         // layers, shared via `Arc` and memoized per owner across frames.
         let mut text_shadows: Vec<(LayerId, Rect, CachedTextShadow)> = Vec::new();
-        let mut text_shadow_owner: Vec<Option<usize>> = vec![None; tree.nodes.len()];
-        let mut owner_ts_resolved: Vec<Option<CachedTextShadow>> = vec![None; tree.nodes.len()];
+        let mut text_shadow_owner: Vec<Option<usize>> = if flags.has_text_shadow {
+            vec![None; len]
+        } else {
+            Vec::new()
+        };
+        let mut owner_ts_resolved: Vec<Option<CachedTextShadow>> = if flags.has_text_shadow {
+            vec![None; len]
+        } else {
+            Vec::new()
+        };
         let mut any_text_shadow = false;
         // Native anchors carrying `mask-image: linear-gradient(...)` or `radial-gradient(...)`.
         let mut masks: Vec<(LayerId, Rect, String, usize, f32)> = Vec::new();
@@ -1371,58 +1640,22 @@ pub(super) fn flush(ctx: &egui::Context) {
         // what it holds that the theme fills.
         let mut icons: Vec<(LayerId, Rect, String, String)> = Vec::new();
         for (i, node) in tree.nodes.iter().enumerate() {
-            let parent_idx = node
-                .parent
-                .as_deref()
-                .and_then(|p| pos.get(p))
-                .copied()
-                .filter(|p| *p < i);
+            let parent_idx = index.parent[i];
             if scope[i].is_none() {
                 scope[i] = parent_idx.and_then(|p| scope[p]);
             }
-            let above = parent_idx.is_some_and(|p| hidden[p]);
-            let own_hidden = s.overlay.hosts.get(&node.key).is_some_and(|h| h.hidden());
-            hidden[i] = above || own_hidden;
-            if np_covers {
-                let above_np_root = matches!(
-                    node.key.as_str(),
-                    keys::NOW_PLAYING
-                        | keys::QUEUE_WRAPPER
-                        | keys::QUEUE_PANEL
-                        | keys::FOOTER
-                        | keys::BAR
-                        | keys::MODAL
-                        | keys::CONTEXT_MENU
-                );
-                let behind_np_root = matches!(
-                    node.key.as_str(),
-                    keys::MAIN_CONTAINER
-                        | keys::CONTAINER_ROW
-                        | keys::SIDEBAR
-                        | keys::MAIN
-                        | keys::MAIN_CONTENT
-                        | keys::HEADER
-                );
-                behind_np[i] = if above_np_root {
-                    false
-                } else if behind_np_root {
-                    true
-                } else {
-                    parent_idx.is_some_and(|p| behind_np[p])
-                };
-                if behind_np[i] {
-                    continue;
-                }
+            let host_ref = s.overlay.hosts.get(&node.key);
+            if flags.has_hidden {
+                let above = parent_idx.is_some_and(|p| hidden[p]);
+                let own_hidden = host_ref.is_some_and(|h| h.hidden());
+                hidden[i] = above || own_hidden;
+            }
+            if index.behind_np[i] {
+                continue;
             }
             let own = node
                 .rect
                 .map(|b| Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3])));
-            shelf_clip[i] = if node.key.starts_with("shelf:") {
-                own.filter(|r| r.is_positive())
-                    .or_else(|| parent_idx.and_then(|p| shelf_clip[p]))
-            } else {
-                parent_idx.and_then(|p| shelf_clip[p])
-            };
             let (layer, at) = scope[i].unwrap_or((LayerId::background(), 0));
             let slot_of = |boxes: &mut Layered| match boxes.iter().position(|(l, _, _)| *l == layer)
             {
@@ -1432,7 +1665,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                     boxes.len() - 1
                 }
             };
-            if hidden[i] {
+            if flags.has_hidden && hidden[i] {
                 // What was drawn in its box, and in those of what it
                 // holds, is taken out.
                 if let Some(r) = own.filter(|r| r.is_positive()) {
@@ -1442,46 +1675,40 @@ pub(super) fn flush(ctx: &egui::Context) {
                 continue;
             }
             if let Some(r) = own.filter(|r| r.is_positive()) {
-                let key = s
-                    .overlay
-                    .hosts
-                    .get(&node.key)
-                    .filter(|h| {
-                        h.style.color.is_some() && !ink_holds[i] && !words_claimed(&node.key)
-                    })
-                    .map(|_| node.key.clone());
-                any_ink |= key.is_some();
-                inked.push((layer, r, key));
-                let own_ts = s
-                    .overlay
-                    .hosts
-                    .get(&node.key)
-                    .and_then(|h| h.style.text_shadow.as_deref());
-                text_shadow_owner[i] = match own_ts {
-                    Some(raw) => {
-                        let clean = raw.trim().trim_end_matches("!important").trim();
-                        if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
-                            None
-                        } else {
-                            Some(i)
-                        }
-                    }
-                    None => parent_idx.and_then(|p| text_shadow_owner[p]),
-                };
-                if text_shadow_claimed(&node.key) {
-                    text_shadows.push((layer, r, None));
-                } else if let Some(owner_idx) = text_shadow_owner[i] {
-                    let cached = owner_ts_resolved[owner_idx]
-                        .get_or_insert_with(|| {
-                            let owner_key = &tree.nodes[owner_idx].key;
-                            if let Some(hit) = s.underlay.text_shadows.2.get(owner_key.as_str()) {
-                                return hit.clone();
+                if flags.has_color {
+                    let key = host_ref
+                        .filter(|h| {
+                            h.style.color.is_some() && !ink_holds[i] && !words_claimed(&node.key)
+                        })
+                        .map(|_| node.key.clone());
+                    any_ink |= key.is_some();
+                    inked.push((layer, r, key));
+                }
+                if flags.has_text_shadow {
+                    let own_ts = host_ref.and_then(|h| h.style.text_shadow.as_deref());
+                    text_shadow_owner[i] = match own_ts {
+                        Some(raw) => {
+                            let clean = raw.trim().trim_end_matches("!important").trim();
+                            if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
+                                None
+                            } else {
+                                Some(i)
                             }
-                            let parsed =
-                                s.overlay
-                                    .hosts
-                                    .get(owner_key.as_str())
-                                    .and_then(|owner_host| {
+                        }
+                        None => parent_idx.and_then(|p| text_shadow_owner[p]),
+                    };
+                    if text_shadow_claimed(&node.key) {
+                        text_shadows.push((layer, r, None));
+                    } else if let Some(owner_idx) = text_shadow_owner[i] {
+                        let cached = owner_ts_resolved[owner_idx]
+                            .get_or_insert_with(|| {
+                                let owner_key = &tree.nodes[owner_idx].key;
+                                if let Some(hit) = s.underlay.text_shadows.2.get(owner_key.as_str())
+                                {
+                                    return hit.clone();
+                                }
+                                let parsed = s.overlay.hosts.get(owner_key.as_str()).and_then(
+                                    |owner_host| {
                                         let em = owner_host
                                             .style
                                             .font_size
@@ -1503,50 +1730,44 @@ pub(super) fn flush(ctx: &egui::Context) {
                                             em,
                                         );
                                         (!layers.is_empty()).then(|| Arc::<[_]>::from(layers))
-                                    });
-                            s.underlay
-                                .text_shadows
-                                .2
-                                .insert(owner_key.clone(), parsed.clone());
-                            parsed
-                        })
-                        .clone();
-                    if cached.is_some() {
-                        any_text_shadow = true;
+                                    },
+                                );
+                                s.underlay
+                                    .text_shadows
+                                    .2
+                                    .insert(owner_key.clone(), parsed.clone());
+                                parsed
+                            })
+                            .clone();
+                        if cached.is_some() {
+                            any_text_shadow = true;
+                        }
+                        text_shadows.push((layer, r, cached));
+                    } else {
+                        text_shadows.push((layer, r, None));
                     }
-                    text_shadows.push((layer, r, cached));
-                } else {
-                    text_shadows.push((layer, r, None));
                 }
-                let free = |key: &str| !claimed(key) && !words_claimed(key);
-                let parent_claimed_same_rect = parent_idx.is_some_and(|p| {
-                    words_claimed(&tree.nodes[p].key) && tree.nodes[p].rect == node.rect
-                });
-                let inks = |key: &str| {
-                    s.overlay
-                        .hosts
-                        .get(key)
-                        .is_some_and(|h| h.style.fill.is_some() || h.style.color.is_some())
-                };
-                if node.tag == "svg"
-                    && !parent_claimed_same_rect
-                    && free(&node.key)
-                    && inks(&node.key)
-                {
-                    icons.push((layer, r, node.key.clone(), node.key.clone()));
+                if flags.has_icon_fill && node.tag == "svg" {
+                    let free = |key: &str| !claimed(key) && !words_claimed(key);
+                    let parent_claimed_same_rect = parent_idx.is_some_and(|p| {
+                        words_claimed(&tree.nodes[p].key) && tree.nodes[p].rect == node.rect
+                    });
+                    let inks =
+                        host_ref.is_some_and(|h| h.style.fill.is_some() || h.style.color.is_some());
+                    if !parent_claimed_same_rect && free(&node.key) && inks {
+                        icons.push((layer, r, node.key.clone(), node.key.clone()));
+                    }
                 }
             }
             // What an `svg` holds (`use`, `path`) with a fill of its own.
-            if let Some(p) = parent_idx
+            if flags.has_icon_fill
+                && let Some(p) = parent_idx
                 && tree.nodes[p].tag == "svg"
-                && !hidden[p]
+                && !(flags.has_hidden && hidden[p])
                 && !claimed(&node.key)
                 && !claimed(&tree.nodes[p].key)
                 && !words_claimed(&tree.nodes[p].key)
-                && s.overlay
-                    .hosts
-                    .get(&node.key)
-                    .is_some_and(|h| h.style.fill.is_some())
+                && host_ref.is_some_and(|h| h.style.fill.is_some())
                 && let Some(b) = tree.nodes[p].rect
             {
                 let r = Rect::from_min_size(egui::pos2(b[0], b[1]), egui::vec2(b[2], b[3]));
@@ -1555,6 +1776,9 @@ pub(super) fn flush(ctx: &egui::Context) {
                 if r.is_positive() {
                     icons.push((layer, r, icon, node.key.clone()));
                 }
+            }
+            if !need_boxes {
+                continue;
             }
             let raw_r = own.or(held[i]).filter(|r| r.is_positive());
             let clamped_r = raw_r.map(|r| {
@@ -1566,7 +1790,6 @@ pub(super) fn flush(ctx: &egui::Context) {
                     r
                 }
             });
-            let host_ref = s.overlay.hosts.get(&node.key);
             let border_info = host_ref.and_then(|h| {
                 if let Some(&cached) = s.underlay.border_info.2.get(&node.key) {
                     cached
@@ -1626,13 +1849,15 @@ pub(super) fn flush(ctx: &egui::Context) {
                 continue;
             };
             let r = eff_outer[i].unwrap_or(raw_r);
-            if (host.style.transform.is_some() || host.style.animation.is_some())
+            if flags.has_transform
+                && (host.style.transform.is_some() || host.style.animation.is_some())
                 && !transform_claimed(&node.key)
             {
                 movers.push((layer, node.key.clone(), r, i));
             }
-            let native_round = node_native_round(node, parent_idx.map(|p| &tree.nodes[p]));
-            if let Some(f) = host.style.filter.as_deref()
+            let native_round = index.native_round[i];
+            if flags.has_filter
+                && let Some(f) = host.style.filter.as_deref()
                 && !filter_claimed(&node.key)
             {
                 filters.push((
@@ -1644,7 +1869,9 @@ pub(super) fn flush(ctx: &egui::Context) {
                     native_round,
                 ));
             }
-            if let Some(m) = host.style.mask_image.as_deref() {
+            if flags.has_mask
+                && let Some(m) = host.style.mask_image.as_deref()
+            {
                 let resolved = super::resolve_vars_cow(m, &s.vars);
                 if super::is_linear_mask(&resolved) || super::is_radial_mask(&resolved) {
                     let em = host
@@ -1664,6 +1891,9 @@ pub(super) fn flush(ctx: &egui::Context) {
                     masks.push((layer, r, resolved.into_owned(), i, em));
                 }
             }
+            if !flags.has_box_style && !flags.has_pseudos {
+                continue;
+            }
             let skip_fill = fill_claimed(&node.key);
             let skip_border = border_claimed(&node.key);
             let skip_layers = layers_claimed(&node.key);
@@ -1671,7 +1901,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             let skip_backdrop = backdrop_claimed(&node.key);
             let skip_host_box =
                 skip_fill && skip_border && skip_layers && skip_shadow && skip_backdrop;
-            let has_pseudos = host.before.is_some() || host.after.is_some();
+            let has_pseudos = flags.has_pseudos && (host.before.is_some() || host.after.is_some());
             if skip_host_box && !has_pseudos {
                 continue;
             }
@@ -1704,7 +1934,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                     let Some(st) = st else {
                         continue;
                     };
-                    if st.content.is_none() && skip_layers {
+                    if !st.has_content() && skip_layers {
                         continue;
                     }
                     let key = format!("{}::{}", node.key, if after { "after" } else { "before" });
@@ -1722,15 +1952,14 @@ pub(super) fn flush(ctx: &egui::Context) {
                     else {
                         continue;
                     };
-                    if !placed(style) && st.content.is_some() {
+                    if !placed(style) && st.has_content() {
                         continue;
                     }
                     let Some(at) = pseudo_rect(style, pseudo_host_r, &s.vars, s.frame.viewport)
                     else {
                         continue;
                     };
-                    let of = drawn.up.len();
-                    drawn.up.push(Some(i));
+                    let of = drawn.push_pseudo(i);
                     if style.transform.is_some() || style.animation.is_some() {
                         movers.push((layer, key.clone(), at, of));
                     }
@@ -1775,27 +2004,6 @@ pub(super) fn flush(ctx: &egui::Context) {
         if !any_text_shadow {
             text_shadows.clear();
         }
-        // O(N) parent-keyed check for non-img siblings without img descendants sharing a preceding img rect.
-        let mut prev_imgs: HashMap<&str, Vec<[f32; 4]>> = HashMap::new();
-        let mut over_img = vec![false; tree.nodes.len()];
-        for (i, n) in tree.nodes.iter().enumerate() {
-            let (Some(p), Some(nr)) = (n.parent.as_deref(), n.rect) else {
-                continue;
-            };
-            if n.tag == "img" {
-                prev_imgs.entry(p).or_default().push(nr);
-            } else if !has_img_desc[i]
-                && let Some(imgs) = prev_imgs.get(p)
-                && imgs.iter().any(|pr| {
-                    (pr[0] - nr[0]).abs() < 2.0
-                        && (pr[1] - nr[1]).abs() < 2.0
-                        && (pr[2] - nr[2]).abs() < 2.0
-                        && (pr[3] - nr[3]).abs() < 2.0
-                })
-            {
-                over_img[i] = true;
-            }
-        }
         let shell_floor: Vec<(LayerId, usize)> = parts
             .iter()
             .filter_map(|(key, layer, at)| {
@@ -1819,31 +2027,18 @@ pub(super) fn flush(ctx: &egui::Context) {
             masks,
             icons,
             drawn,
-            over_img,
             shell_floor,
-            main_node,
-            main_clip,
-            shelf_clip,
         ))
     });
-    let Some((
-        mut boxes,
-        movers,
-        filters,
-        inked,
-        text_shadows,
-        masks,
-        icons,
-        drawn,
-        over_img,
-        shell_floor,
-        main_node,
-        main_clip,
-        shelf_clip,
-    )) = boxes
+    let Some((mut boxes, movers, filters, inked, text_shadows, masks, icons, drawn, shell_floor)) =
+        boxes
     else {
         return;
     };
+    let main_node = drawn.index.main_node;
+    let main_clip = drawn.index.main_clip;
+    let over_img = &drawn.index.over_img;
+    let shelf_clip = &drawn.index.shelf_clip;
     // A moved element no part lays out: the theme's margin, border and
     // padding move what it holds, and its box is drawn round that.
     let movers: Vec<_> = movers
@@ -1871,15 +2066,17 @@ pub(super) fn flush(ctx: &egui::Context) {
             (layer, key, r, node, around, shift, margin)
         })
         .collect();
+    let mut layer_bounds: LayerBounds = HashMap::new();
     let placed = paint_boxes(
         ctx,
         boxes,
         &drawn,
-        &over_img,
+        over_img,
         &shell_floor,
         main_node,
         main_clip,
-        &shelf_clip,
+        shelf_clip,
+        &mut layer_bounds,
     );
     // The icons a theme colours and no part reads (batched per `LayerId` with
     // `YBands` so each layer is scanned once instead of once per icon).
@@ -1908,11 +2105,11 @@ pub(super) fn flush(ctx: &egui::Context) {
             );
             ctx.graphics_mut(|g| {
                 let list = g.entry(layer);
-                let hits: Vec<(usize, egui::Color32)> = list
-                    .all_entries()
+                let bounds = ensure_layer_bounds(&mut layer_bounds, list, layer);
+                let hits: Vec<(usize, egui::Color32)> = bounds
+                    .iter()
                     .enumerate()
-                    .filter_map(|(i, c)| {
-                        let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    .filter_map(|(i, &b)| {
                         if !b.is_positive() {
                             return None;
                         }
@@ -1975,7 +2172,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 .enumerate()
                 .filter(|(_, c)| words(&c.shape))
                 .filter_map(|(i, c)| {
-                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    let b = words_bounding_rect(&c.shape).intersect(c.clip_rect);
                     if !b.is_positive() {
                         return None;
                     }
@@ -2030,7 +2227,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                     .enumerate()
                     .filter(|(_, c)| words(&c.shape))
                     .filter_map(|(i, c)| {
-                        let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                        let b = words_bounding_rect(&c.shape).intersect(c.clip_rect);
                         if !b.is_positive() {
                             return None;
                         }
@@ -2136,9 +2333,10 @@ pub(super) fn flush(ctx: &egui::Context) {
             );
             ctx.graphics_mut(|g| {
                 let list = g.entry(layer);
+                let bounds = ensure_layer_bounds(&mut layer_bounds, list, layer);
                 let mut hits: Vec<(usize, Vec<usize>)> = Vec::new();
                 for (i, c) in list.all_entries().enumerate() {
-                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    let b = bounds[i];
                     if !b.is_positive() {
                         continue;
                     }
@@ -2226,11 +2424,10 @@ pub(super) fn flush(ctx: &egui::Context) {
                 // coordinates so sibling movers never steal or double-transform
                 // shapes that an earlier sibling shifted into their rect, while
                 // ancestor movers still compose cleanly onto descendant shapes.
-                let orig_bounds: Vec<Rect> = list
-                    .all_entries()
-                    .map(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect))
-                    .collect();
+                let orig_bounds: Vec<Rect> =
+                    ensure_layer_bounds(&mut layer_bounds, list, layer).to_vec();
                 let orig_clips: Vec<Rect> = list.all_entries().map(|c| c.clip_rect).collect();
+                let mut mutated_layer = false;
                 let orig_placed_own: Vec<Option<Rect>> = layer_placed
                     .iter()
                     .map(|&pi| {
@@ -2251,11 +2448,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 let mut stamp = 0usize;
                 for (node, around, t, boxed) in layer_movers {
                     let is_pseudo = node >= drawn.real;
-                    let real_node = if is_pseudo {
-                        drawn.up.get(node).copied().flatten().unwrap_or(node)
-                    } else {
-                        node
-                    };
+                    let real_node = drawn.real_node(node);
                     let in_main = main_node.is_some_and(|m| {
                         real_node < drawn.real && real_node != m && drawn.within(real_node, m)
                     });
@@ -2316,6 +2509,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                         }
                     }
                     for &i in &whole {
+                        mutated_layer = true;
                         list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
                             c.shape.transform(t);
                             if around.expand(2.0).contains_rect(orig_clips[i]) {
@@ -2331,6 +2525,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                         });
                     }
                     for (i, moves, own) in parts {
+                        mutated_layer = true;
                         list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
                             if let egui::Shape::Vec(all) = &mut c.shape {
                                 for (k, by) in moves {
@@ -2355,6 +2550,9 @@ pub(super) fn flush(ctx: &egui::Context) {
                             }
                         });
                     }
+                }
+                if mutated_layer && !masks.is_empty() {
+                    layer_bounds.remove(&layer);
                 }
             });
         }
@@ -2413,10 +2611,11 @@ pub(super) fn flush(ctx: &egui::Context) {
             ctx.graphics_mut(|g| {
                 let list = g.entry(layer);
                 let end = list.next_idx().0;
+                let bounds = ensure_layer_bounds(&mut layer_bounds, list, layer);
                 let mut in_place_hits: Vec<(usize, Vec<usize>)> = Vec::new();
                 let mut band_hits: Vec<(usize, usize)> = Vec::new();
                 for (i, c) in list.all_entries().take(end).enumerate() {
-                    let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    let b = bounds[i];
                     if !b.is_positive() {
                         continue;
                     }
@@ -2862,11 +3061,14 @@ fn paint_boxes(
     main_node: Option<usize>,
     main_clip: Option<Rect>,
     shelf_clip: &[Option<Rect>],
+    layer_bounds: &mut LayerBounds,
 ) -> Vec<Placed> {
     let mut placed = Vec::new();
     let content_rect = ctx.content_rect();
     for (layer, boxes, gone) in boxes {
         let end = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+        crate::luna::ui_stats::record_underlay_shapes(end);
+        let mut bounds: Option<Vec<Rect>> = None;
         // What the pass drew inside hidden elements goes first.
         if !gone.is_empty() {
             let gone_bands = YBands::from_y_ranges(
@@ -2875,26 +3077,34 @@ fn paint_boxes(
             );
             ctx.graphics_mut(|g| {
                 let list = g.entry(layer);
-                let inside: Vec<usize> = list
+                let mut bvec: Vec<Rect> = list
                     .all_entries()
                     .take(end)
+                    .map(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect))
+                    .collect();
+                let inside: Vec<usize> = bvec
+                    .iter()
                     .enumerate()
-                    .filter(|(i, c)| {
-                        let b = c.shape.visual_bounding_rect().intersect(c.clip_rect);
+                    .filter(|(i, b)| {
                         b.is_positive()
                             && gone_bands.band(b.center().y).iter().any(|&gi| {
                                 let (r, node) = gone[gi];
-                                r.expand(2.0).contains_rect(b) && drawn.mine(layer, *i, b, node)
+                                r.expand(2.0).contains_rect(**b) && drawn.mine(layer, *i, **b, node)
                             })
                     })
                     .map(|(i, _)| i)
                     .collect();
                 for i in inside {
                     list.reset_shape(egui::layers::ShapeIdx(i));
+                    bvec[i] = Rect::NOTHING;
                 }
+                bounds = Some(bvec);
             });
         }
         if boxes.is_empty() {
+            if let Some(bvec) = bounds {
+                layer_bounds.insert(layer, bvec);
+            }
             continue;
         }
         let ui = egui::Ui::new(
@@ -2909,6 +3119,8 @@ fn paint_boxes(
             match_rect: Rect,
             under: Vec<egui::Shape>,
             border: Vec<egui::Shape>,
+            under_bounds: Rect,
+            border_bounds: Rect,
             node: usize,
         }
         // Each box's shapes: under-content fills/layers and perimeter borders.
@@ -2954,11 +3166,7 @@ fn paint_boxes(
             if opacity < 0.004 {
                 continue;
             }
-            let real_node = if node < drawn.real {
-                node
-            } else {
-                drawn.up.get(node).copied().flatten().unwrap_or(node)
-            };
+            let real_node = drawn.real_node(node);
             let in_main = main_node.is_some_and(|m| {
                 real_node < drawn.real && real_node != m && drawn.within(real_node, m)
             });
@@ -2980,12 +3188,12 @@ fn paint_boxes(
             {
                 continue;
             }
-            PAINTING.with(|p| p.set(true));
             let native_corner = if native_round {
                 CornerRadius::same((r.width().min(r.height()) / 2.0).round().clamp(0.0, 255.0) as u8)
             } else {
                 CornerRadius::ZERO
             };
+            PAINTING.with(|p| p.set(true));
             let (under, border) = quiet(|| {
                 super::anchor_look::paint_look_split_granular(
                     &ui,
@@ -3003,11 +3211,15 @@ fn paint_boxes(
             });
             PAINTING.with(|p| p.set(false));
             if !under.is_empty() || !border.is_empty() {
+                let under_bounds = shapes_bounds(&under);
+                let border_bounds = shapes_bounds(&border);
                 made.push(MadeBox {
                     rect: r,
                     match_rect,
                     under,
                     border,
+                    under_bounds,
+                    border_bounds,
                     node,
                 });
                 #[cfg(any(test, feature = "demo"))]
@@ -3015,6 +3227,9 @@ fn paint_boxes(
             }
         }
         if made.is_empty() {
+            if let Some(bvec) = bounds {
+                layer_bounds.insert(layer, bvec);
+            }
             continue;
         }
         let floor_at = shell_floor
@@ -3025,13 +3240,17 @@ fn paint_boxes(
             .unwrap_or(0);
         ctx.graphics_mut(|g| {
             let list = g.entry(layer);
-            let mut bounds = Vec::with_capacity(end);
+            let mut bounds = bounds.unwrap_or_else(|| {
+                list.all_entries()
+                    .take(end)
+                    .map(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect))
+                    .collect()
+            });
             let mut clips = Vec::with_capacity(end);
             let mut pics = Vec::with_capacity(end);
             let mut is_words = Vec::with_capacity(end);
             let mut is_line = Vec::with_capacity(end);
             for c in list.all_entries().take(end) {
-                bounds.push(c.shape.visual_bounding_rect().intersect(c.clip_rect));
                 clips.push(c.clip_rect);
                 pics.push(picture(&c.shape));
                 is_words.push(words(&c.shape));
@@ -3125,7 +3344,7 @@ fn paint_boxes(
             // Where each box goes: before a shape, or after one (`after_under`
             // runs before `after_border` so child fills never overwrite parent
             // borders in the same slot).
-            type Slots = BTreeMap<usize, Vec<(usize, Vec<egui::Shape>)>>;
+            type Slots = BTreeMap<usize, Vec<(usize, Vec<egui::Shape>, Rect)>>;
             let mut before: Slots = BTreeMap::new();
             let mut after_under: Slots = BTreeMap::new();
             let mut after_border: Slots = BTreeMap::new();
@@ -3134,6 +3353,8 @@ fn paint_boxes(
                 match_rect: mr,
                 under,
                 border,
+                under_bounds,
+                border_bounds,
                 node,
             } in made
             {
@@ -3144,11 +3365,7 @@ fn paint_boxes(
                 let unclipped = |i: usize| {
                     !visible_r.is_positive() || clips[i].expand(2.0).contains_rect(visible_r)
                 };
-                let real_node = if node < drawn.real {
-                    node
-                } else {
-                    drawn.up.get(node).copied().flatten().unwrap_or(node)
-                };
+                let real_node = drawn.real_node(node);
                 let in_main = main_node.is_some_and(|m| {
                     real_node < drawn.real && real_node != m && drawn.within(real_node, m)
                 });
@@ -3189,17 +3406,26 @@ fn paint_boxes(
                             }
                         }
                     {
-                        after_under.entry(i).or_default().push((node, under));
+                        after_under
+                            .entry(i)
+                            .or_default()
+                            .push((node, under, under_bounds));
                     } else if let Some(i) =
                         first_in_bands(&center_bands, mr.min.y - 1.0, mr.max.y + 1.0, &|i| {
                             !shell_bg(i) && inside(bounds[i], mr)
                         })
                     {
-                        before.entry(i).or_default().push((node, under));
+                        before
+                            .entry(i)
+                            .or_default()
+                            .push((node, under, under_bounds));
                     } else if let Some(i) = first_in_bands(&touch_bands, mr.min.y, mr.max.y, &|i| {
                         !shell_bg(i) && mostly_in(bounds[i], mr)
                     }) {
-                        before.entry(i).or_default().push((node, under));
+                        before
+                            .entry(i)
+                            .or_default()
+                            .push((node, under, under_bounds));
                     } else if let Some(i) = round_bands
                         .band(mr.center().y)
                         .iter()
@@ -3207,10 +3433,16 @@ fn paint_boxes(
                         .copied()
                         .find(|&i| round(bounds[i], mr))
                     {
-                        after_under.entry(i).or_default().push((node, under));
+                        after_under
+                            .entry(i)
+                            .or_default()
+                            .push((node, under, under_bounds));
                     } else if fallback_clip.is_positive() {
                         let start = list.next_idx().0;
                         let len = under.len();
+                        for s in &under {
+                            bounds.push(s.visual_bounding_rect().intersect(fallback_clip));
+                        }
                         list.extend(fallback_clip, under);
                         for idx in start..start + len {
                             placed.push(Placed {
@@ -3230,13 +3462,19 @@ fn paint_boxes(
                                 && (inside(bounds[i], mr) || mostly_in(bounds[i], mr))
                         })
                     {
-                        after_border.entry(i).or_default().push((node, border));
+                        after_border
+                            .entry(i)
+                            .or_default()
+                            .push((node, border, border_bounds));
                     } else if let Some(i) =
                         last_in_bands(&touch_bands, mr.min.y - 1.0, mr.max.y + 1.0, &|i| {
                             unclipped(i) && (inside(bounds[i], mr) || mostly_in(bounds[i], mr))
                         })
                     {
-                        after_border.entry(i).or_default().push((node, border));
+                        after_border
+                            .entry(i)
+                            .or_default()
+                            .push((node, border, border_bounds));
                     } else if let Some(i) = round_bands
                         .band(mr.center().y)
                         .iter()
@@ -3244,7 +3482,10 @@ fn paint_boxes(
                         .copied()
                         .find(|&i| !is_line[i] && unclipped(i) && round(bounds[i], mr))
                     {
-                        after_border.entry(i).or_default().push((node, border));
+                        after_border
+                            .entry(i)
+                            .or_default()
+                            .push((node, border, border_bounds));
                     } else if let Some(i) = round_bands
                         .band(mr.center().y)
                         .iter()
@@ -3252,10 +3493,16 @@ fn paint_boxes(
                         .copied()
                         .find(|&i| unclipped(i) && round(bounds[i], mr))
                     {
-                        after_border.entry(i).or_default().push((node, border));
+                        after_border
+                            .entry(i)
+                            .or_default()
+                            .push((node, border, border_bounds));
                     } else if fallback_clip.is_positive() {
                         let start = list.next_idx().0;
                         let len = border.len();
+                        for s in &border {
+                            bounds.push(s.visual_bounding_rect().intersect(fallback_clip));
+                        }
                         list.extend(fallback_clip, border);
                         for idx in start..start + len {
                             placed.push(Placed {
@@ -3282,17 +3529,24 @@ fn paint_boxes(
                 let over_b = after_border.remove(&i).unwrap_or_default();
                 let mut all = Vec::new();
                 let mut held = Vec::new();
-                for (node, shapes) in under {
+                let mut extra_bounds = Rect::NOTHING;
+                for (node, shapes, sb) in under {
                     let from = all.len();
                     all.extend(shapes);
                     held.push((node, from..all.len()));
+                    extra_bounds = extra_bounds.union(sb);
                 }
                 let own = all.len();
                 all.push(egui::Shape::Noop);
-                for (node, shapes) in over_u.into_iter().chain(over_b) {
+                for (node, shapes, sb) in over_u.into_iter().chain(over_b) {
                     let from = all.len();
                     all.extend(shapes);
                     held.push((node, from..all.len()));
+                    extra_bounds = extra_bounds.union(sb);
+                }
+                let clipped = extra_bounds.intersect(clips[i]);
+                if clipped.is_positive() {
+                    bounds[i] = bounds[i].union(clipped);
                 }
                 list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
                     all[own] = std::mem::replace(&mut c.shape, egui::Shape::Noop);
@@ -3305,6 +3559,7 @@ fn paint_boxes(
                     own,
                 });
             }
+            layer_bounds.insert(layer, bounds);
         });
     }
     placed
@@ -3929,6 +4184,19 @@ mod theme_underlay_tests {
             "exact inset:0 full cover belongs to box_layers"
         );
 
+        let top_left_100 = crate::luna::dom::Style {
+            position: Some("absolute".into()),
+            top: Some("0".into()),
+            left: Some("0".into()),
+            width: Some("100%".into()),
+            height: Some("100%".into()),
+            ..Default::default()
+        };
+        assert!(
+            !placed(&top_left_100),
+            "top:0 left:0 width:100% height:100% full cover belongs to box_layers"
+        );
+
         let sub_bar = crate::luna::dom::Style {
             position: Some("absolute".into()),
             left: Some("0".into()),
@@ -3951,5 +4219,92 @@ mod theme_underlay_tests {
             placed(&fixed_cover),
             "fixed pseudo always belongs to underlay"
         );
+    }
+
+    #[test]
+    fn underlay_flags_skips_non_visual_overrides_and_tracks_features() {
+        let mut o = DomOverlay::default();
+        o.hosts.insert(
+            "row:0".into(),
+            HostOverride {
+                attrs: vec![("data-seen".into(), "1".into())],
+                classes: vec!["tagged".into()],
+                listens: vec!["click".into()],
+                ..Default::default()
+            },
+        );
+        assert!(
+            !UnderlayFlags::from_overlay(&o).any(),
+            "attrs/classes/listens alone need no underlay flush"
+        );
+        o.hosts.insert(
+            "card:0".into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("#112233".into()),
+                    filter: Some("brightness(1.1)".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let flags = UnderlayFlags::from_overlay(&o);
+        assert!(flags.any());
+        assert!(flags.has_box_style);
+        assert!(flags.has_filter);
+        assert!(!flags.has_hidden);
+        assert!(!flags.has_text_shadow);
+        assert!(!flags.has_mask);
+        assert!(!flags.has_pseudos);
+    }
+
+    #[test]
+    fn tree_index_cache_reuses_same_arc_across_flushes() {
+        let tree = Arc::new(HostTree {
+            nodes: vec![HostNode {
+                key: "box".into(),
+                parent: None,
+                tag: "div".into(),
+                rect: Some([10.0, 10.0, 100.0, 40.0]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut o = DomOverlay {
+            version: 1,
+            ..Default::default()
+        };
+        o.hosts.insert(
+            "box".into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("#ff0000".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        super::super::test_clear_underlay();
+        super::super::test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        let mut ptr1 = None;
+        let mut ptr2 = None;
+        for slot in [&mut ptr1, &mut ptr2] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    super::super::test_underlay_flush(ui.ctx(), Arc::clone(&tree));
+                },
+            );
+            out.textures_delta.clear();
+            *slot = with(|s| s.underlay.tree_index.as_ref().map(Arc::as_ptr));
+        }
+        super::super::test_overlay(None);
+        super::super::test_clear_underlay();
+        assert!(ptr1.is_some());
+        assert_eq!(ptr1, ptr2, "identical HostTree Arc must reuse TreeIndex");
     }
 }

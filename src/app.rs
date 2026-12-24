@@ -377,6 +377,16 @@ pub struct App {
     proxy_request: u64,
     last_proxy_applied: u64,
     proxy_form_edited: bool,
+    pub lastfm_status: crate::lastfm::LastFmStatus,
+    pub lastfm_pending: usize,
+    pub lastfm_last_scrobbled: Option<crate::scrobble::ScrobbleSummary>,
+    lastfm_form_edited: bool,
+    pub lastfm_credentials_dirty: bool,
+    pub listenbrainz_status: crate::listenbrainz::ListenBrainzStatus,
+    pub listenbrainz_pending: usize,
+    pub listenbrainz_last_scrobbled: Option<crate::scrobble::ScrobbleSummary>,
+    listenbrainz_form_edited: bool,
+    pub listenbrainz_credentials_dirty: bool,
     settings_dirty: bool,
     last_settings_save: Instant,
     pub backend: Backend,
@@ -409,6 +419,9 @@ pub struct App {
     /// Whether the desktop asks for less motion.
     pub motion: crate::motion::Motion,
     pub window_hidden: bool,
+    /// Identifier of the `egui::Context` currently attached to this app, so
+    /// stale video textures and decoder threads are stopped on hide/recreate.
+    attached_ctx_id: Option<u64>,
     /// The window should close but the process should stay in the tray.
     pub hide_intent: bool,
     /// The outer loop should recreate the hidden window.
@@ -863,16 +876,9 @@ pub struct App {
     /// Playlist or mix URIs requested via `ContextQueueSongs` to append to the
     /// manual queue instead of inserting at the front.
     pending_context_queue_append: HashSet<String>,
-    /// Background reply slot for paginated search requests.
-    search_page_reply: SearchPageReplySlot,
     /// Whether Windows taskbar thumbnail tooltips need a refresh after a language change.
     thumbbar_refresh: bool,
 }
-
-/// Background reply slot for paginated search results.
-type SearchPageReplySlot = std::sync::Arc<
-    std::sync::Mutex<Option<(u64, SearchFilter, Option<crate::api::models::SearchResults>)>>,
->;
 
 /// How many plays the Home shelf asks for: it shows sixteen cards.
 const HOME_RECENTS: u32 = 50;
@@ -886,6 +892,54 @@ fn media_app() -> fastframe_now_playing::App {
     let mut app = fastframe_now_playing::App::new("tidalfast", "Tidalfast");
     app.uri_schemes = vec!["tidal".into(), "https".into(), "http".into()];
     app
+}
+
+/// Builds the OS media-controls snapshot (Windows SMTC, Linux MPRIS, macOS Now
+/// Playing) from the current [`NowPlaying`] state so external scrobblers and
+/// system overlays receive complete, accurate track metadata.
+fn build_media_state(now: &NowPlaying, art_file: Option<PathBuf>) -> (MediaState, Vec<String>) {
+    let mut artists: Vec<String> = now
+        .artists
+        .iter()
+        .map(|artist| artist.name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    if artists.is_empty() {
+        let fallback = now.subtitle.trim();
+        if !fallback.is_empty() {
+            artists.push(fallback.to_string());
+        }
+    }
+    let track = (!now.title.trim().is_empty()).then(|| MediaTrack {
+        id: now.uri.clone(),
+        title: now.title.clone(),
+        artists: artists.clone(),
+        album: now.album_name.clone(),
+        duration: (now.duration_ms > 0).then(|| Duration::from_millis(u64::from(now.duration_ms))),
+        art_file,
+        art_url: now.art_url.clone(),
+        url: crate::util::open_tidal_url(&now.uri).or_else(|| Some(now.uri.clone())),
+        ..MediaTrack::default()
+    });
+    let state = MediaState {
+        playback: if now.playing {
+            MediaPlayback::Playing
+        } else {
+            MediaPlayback::Paused
+        },
+        track,
+        position: Duration::from_millis(u64::from(now.position_ms)),
+        volume: Some(f64::from(now.volume_percent) / 100.0),
+        shuffle: Some(now.shuffle),
+        repeat: Some(match now.repeat {
+            RepeatMode::Off => MediaRepeat::Off,
+            RepeatMode::Track => MediaRepeat::Track,
+            RepeatMode::Context => MediaRepeat::Playlist,
+        }),
+        ..MediaState::default()
+    };
+    (state, artists)
 }
 
 const TRAY_SHOW: &str = "show";
@@ -1141,6 +1195,16 @@ impl App {
             proxy_request: 0,
             last_proxy_applied: 0,
             proxy_form_edited: false,
+            lastfm_status: crate::lastfm::LastFmStatus::Disconnected,
+            lastfm_pending: 0,
+            lastfm_last_scrobbled: None,
+            lastfm_form_edited: false,
+            lastfm_credentials_dirty: false,
+            listenbrainz_status: crate::listenbrainz::ListenBrainzStatus::Disconnected,
+            listenbrainz_pending: 0,
+            listenbrainz_last_scrobbled: None,
+            listenbrainz_form_edited: false,
+            listenbrainz_credentials_dirty: false,
             settings_dirty: false,
             last_settings_save: Instant::now(),
             backend,
@@ -1157,6 +1221,7 @@ impl App {
             budget: crate::power::Budget::default(),
             motion: crate::motion::Motion::default(),
             window_hidden: false,
+            attached_ctx_id: None,
             hide_intent: false,
             wants_show: false,
             switch_intent: false,
@@ -1418,7 +1483,6 @@ impl App {
             plugins,
             highlight_track: None,
             pending_context_queue_append: HashSet::new(),
-            search_page_reply: std::sync::Arc::new(std::sync::Mutex::new(None)),
             thumbbar_refresh: false,
         };
         app.local.volume = app.settings.volume;
@@ -1463,6 +1527,7 @@ impl App {
         ctx.add_image_loader(std::sync::Arc::new(self.backend.art().scaler()));
         // The covers the last window's egui held are gone with it.
         self.backend.art().forget_textures();
+        crate::ui::plugin_dom::forget_textures();
         // The blurred covers behind the now-playing view and the page
         // headers are textures of the last window's egui. A handle keeps
         // its id, which means nothing (or another texture) to the new
@@ -1470,6 +1535,18 @@ impl App {
         // Drop them; they are blurred again off the interface thread.
         self.lyrics_backdrop = Default::default();
         self.softened_covers = Default::default();
+        let ctx_id = crate::video_cover::context_id(ctx);
+        if let Some(previous) = self.attached_ctx_id.replace(ctx_id)
+            && previous != ctx_id
+        {
+            crate::video_player::stop_for_context(previous);
+            crate::video_cover::stop_for_context(previous);
+        }
+        #[cfg(target_os = "linux")]
+        if crate::window::custom_titlebar() {
+            let ctx = ctx.clone();
+            crate::window::ensure_linux_window_controls(move || ctx.request_repaint());
+        }
         ctx.set_theme(self.theme_preference());
         self.applied_dark = None;
         self.applied_theme_key = None;
@@ -1509,6 +1586,11 @@ impl App {
         self.window_hidden = true;
         self.hide_intent = false;
         self.wants_show = false;
+        if let Some(ctx_id) = self.attached_ctx_id.take() {
+            crate::video_player::stop_for_context(ctx_id);
+            crate::video_cover::stop_for_context(ctx_id);
+            crate::ui::plugin_dom::forget_textures();
+        }
         self.luna_visibility(true);
     }
 
@@ -2508,6 +2590,48 @@ impl App {
                     config,
                     result,
                 } => self.handle_proxy_applied(request, config, result),
+                Event::LastFmRestored { secret, status } => {
+                    if let Some(status) = status {
+                        self.lastfm_status = status;
+                    }
+                    if !self.lastfm_form_edited
+                        && let Some(secret) = secret
+                    {
+                        self.settings.lastfm_api_secret = secret;
+                    }
+                }
+                Event::LastFmStatus(status) => self.lastfm_status = status,
+                Event::LastFmAuthUrl(url) => {
+                    let _ = std::thread::Builder::new()
+                        .name("lastfm-open-auth".into())
+                        .spawn(move || {
+                            if let Err(error) = crate::opener::open(&url) {
+                                log::warn!("unable to open Last.fm authorization URL: {error}");
+                            }
+                        });
+                }
+                Event::LastFmPending(count) => self.lastfm_pending = count,
+                Event::LastFmLastScrobbled(summary) => {
+                    self.lastfm_last_scrobbled = Some(summary);
+                }
+                Event::LastFmStorageFailed(error) => {
+                    self.toast_error(error.lastfm_message().to_string());
+                }
+                Event::ListenBrainzRestored { token } => {
+                    if !self.listenbrainz_form_edited
+                        && let Some(token) = token
+                    {
+                        self.settings.listenbrainz_token = token;
+                    }
+                }
+                Event::ListenBrainzStatus(status) => self.listenbrainz_status = status,
+                Event::ListenBrainzPending(count) => self.listenbrainz_pending = count,
+                Event::ListenBrainzLastScrobbled(summary) => {
+                    self.listenbrainz_last_scrobbled = Some(summary);
+                }
+                Event::ListenBrainzStorageFailed(error) => {
+                    self.toast_error(error.listenbrainz_message().to_string());
+                }
                 Event::Error(message) => self.toast_error(message),
                 Event::AutoEqIndex(result) => {
                     self.eq_ui.busy = false;
@@ -2760,6 +2884,11 @@ impl App {
                 self.sign_in_url = Some(url.clone())
             }
             AuthStatus::SignedOut => {
+                if let Some(track) = &self.local.track
+                    && crate::tidal_engine::video::is_video_uri(&track.uri)
+                {
+                    crate::video_player::stop_uri(&track.uri);
+                }
                 self.sign_in_url = None;
                 self.user = None;
                 self.subscription = None;
@@ -2769,6 +2898,19 @@ impl App {
                 self.local_playback = LocalPlayback::Unavailable;
                 self.remote = None;
                 self.account_caches_due = false;
+                self.recent_contexts.clear();
+                self.recent_playlist_ids.clear();
+                self.resume_track = None;
+                self.resume_context = None;
+                self.resume_position_ms = 0;
+                self.resume_queue.clear();
+                self.resume_repeat = None;
+                self.resume_order.clear();
+                self.resume_upcoming.clear();
+                self.queue_history.clear();
+                self.history_prev = None;
+                self.history_ignore = None;
+                self.history_since = None;
                 self.session_dirty = true;
                 self.reset_data();
             }
@@ -3096,6 +3238,17 @@ impl App {
         self.artist_pages.clear();
         self.mix_pages.clear();
         self.artist_top_pages.clear();
+        self.radio_pages.clear();
+        self.profiles.clear();
+        self.home_tabs.clear();
+        self.shelf_pages.clear();
+        self.page_titles.clear();
+        self.uploads.reset();
+        self.activity.reset();
+        self.user_names.clear();
+        self.user_names_missing.clear();
+        self.user_images.clear();
+        self.user_names_revision = self.user_names_revision.wrapping_add(1);
 
         self.saved.clear();
         self.saved_pending.clear();
@@ -3127,10 +3280,6 @@ impl App {
         self.search.catalogue_pending = false;
         self.search.playlists_pending = false;
         self.search.loading_more = false;
-        *self
-            .search_page_reply
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
         self.search.error = None;
         self.table_rows.clear();
         self.page_used.clear();
@@ -3253,10 +3402,17 @@ impl App {
         if state.seek_sequence != self.local.seek_sequence || track_changed {
             self.pending_local_position = None;
         }
-        if state.seek_sequence != self.local.seek_sequence
+        let same_uri_replay = state.track_sequence != self.local.track_sequence
+            && state.track.is_some()
+            && state.track.as_ref().map(|t| t.uri.as_str())
+                == self.local.track.as_ref().map(|t| t.uri.as_str());
+        if (state.seek_sequence != self.local.seek_sequence || same_uri_replay)
             && let Some(controls) = &self.media_controls
         {
             controls.seeked(Duration::from_millis(u64::from(state.position_ms)));
+        }
+        if same_uri_replay {
+            self.media_controls_dirty = true;
         }
         if let Some(error) = &state.error
             && self.local.error.as_deref() != Some(error.as_str())
@@ -3287,6 +3443,12 @@ impl App {
         // names this one.
         if self.local.is_active() && !state.is_active() {
             self.poll_remote_soon();
+        }
+        if let Some(prev) = &self.local.track
+            && crate::tidal_engine::video::is_video_uri(&prev.uri)
+            && state.track.as_ref().map(|t| t.uri.as_str()) != Some(prev.uri.as_str())
+        {
+            crate::video_player::stop_uri(&prev.uri);
         }
         self.local = state;
         if let Some(volume) = held_volume {
@@ -4664,17 +4826,13 @@ impl App {
                 let art_file_owned = art_file.cloned();
                 let (state, snapshot) = match self.now_playing_shared() {
                     Some(now) => {
-                        let artists: Vec<String> = now
-                            .artists
-                            .iter()
-                            .map(|artist| artist.name.clone())
-                            .collect();
+                        let (state, artists) = build_media_state(&now, art_file_owned);
                         let snapshot = MediaSyncSnapshot {
                             has_track: true,
                             playing: now.playing,
                             uri: now.uri.clone(),
                             title: now.title.clone(),
-                            artists: artists.clone(),
+                            artists,
                             album: now.album_name.clone(),
                             duration_ms: now.duration_ms,
                             art_url: now.art_url.clone(),
@@ -4684,33 +4842,6 @@ impl App {
                             shuffle: now.shuffle,
                             repeat: now.repeat,
                             last_position_sent: Instant::now(),
-                        };
-                        let state = MediaState {
-                            playback: if now.playing {
-                                MediaPlayback::Playing
-                            } else {
-                                MediaPlayback::Paused
-                            },
-                            track: Some(MediaTrack {
-                                id: now.uri.clone(),
-                                title: now.title.clone(),
-                                artists,
-                                album: now.album_name.clone(),
-                                duration: Some(Duration::from_millis(u64::from(now.duration_ms))),
-                                art_file: art_file_owned,
-                                art_url: now.art_url.clone(),
-                                url: Some(now.uri.clone()),
-                                ..MediaTrack::default()
-                            }),
-                            position: Duration::from_millis(u64::from(now.position_ms)),
-                            volume: Some(f64::from(now.volume_percent) / 100.0),
-                            shuffle: Some(now.shuffle),
-                            repeat: Some(match now.repeat {
-                                RepeatMode::Off => MediaRepeat::Off,
-                                RepeatMode::Track => MediaRepeat::Track,
-                                RepeatMode::Context => MediaRepeat::Playlist,
-                            }),
-                            ..MediaState::default()
                         };
                         (state, snapshot)
                     }
@@ -6814,10 +6945,6 @@ impl App {
         self.search.committed = query.clone();
         self.search.playlists = None;
         self.search.loading_more = false;
-        *self
-            .search_page_reply
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
         self.search.error = None;
         if self.settings.offline_mode {
             // Nothing is asked of TIDAL: the page says so.
@@ -8626,6 +8753,43 @@ impl App {
                         self.show_search_playlists();
                     }
                     Err(error) => self.search_failed(&gettext(self.locale, "Search"), error),
+                }
+            }
+            ApiResponse::SearchPage {
+                serial,
+                filter,
+                result,
+            } => {
+                if serial != self.search.serial {
+                    return;
+                }
+                self.search.loading_more = false;
+                let uris = {
+                    let Some(results_arc) = self.search.results.get_mut() else {
+                        return;
+                    };
+                    let results = std::sync::Arc::make_mut(results_arc);
+                    match result {
+                        Ok(page) => {
+                            let mut uris = Vec::new();
+                            if let Some(tracks) = &page.tracks {
+                                uris.extend(tracks.items.iter().map(|t| t.uri.clone()));
+                            }
+                            if let Some(uploads) = &page.uploads {
+                                uris.extend(uploads.items.iter().map(|t| t.uri.clone()));
+                            }
+                            Self::merge_search_page(results, filter, page);
+                            uris
+                        }
+                        Err(error) => {
+                            log::debug!("search page failed: {error}");
+                            Self::stop_search_page(results, filter);
+                            Vec::new()
+                        }
+                    }
+                };
+                if !uris.is_empty() {
+                    self.request_contains(uris);
                 }
             }
             ApiResponse::Artist { id, result } => {
@@ -11470,6 +11634,40 @@ impl App {
         }
     }
 
+    fn sync_scrobble_love(&self, uri: &str, loved: bool) {
+        if !uri.starts_with("tidal:track:")
+            || !self.settings.lastfm_sync_loved
+            || (!self.settings.lastfm_enabled && !self.settings.listenbrainz_enabled)
+        {
+            return;
+        }
+        let resolved = self
+            .local
+            .track
+            .as_ref()
+            .filter(|t| t.uri == uri)
+            .map(|t| (t.artists.clone(), t.title.clone()))
+            .or_else(|| self.known_track(uri).map(|t| (t.artists, t.name)))
+            .or_else(|| {
+                self.library
+                    .liked
+                    .items
+                    .iter()
+                    .find(|s| s.track.uri == uri)
+                    .map(|s| (s.track.artists.clone(), s.track.name.clone()))
+            });
+        if let Some((artists, title)) = resolved
+            && !title.trim().is_empty()
+            && !artists.is_empty()
+        {
+            self.backend.send(Command::SyncScrobbleLove {
+                artists,
+                title,
+                loved,
+            });
+        }
+    }
+
     fn set_saved(&mut self, uri: String, saved: bool) {
         let message = self.saved_message(&uri, saved);
         self.confirm(format!("save:{uri}"), message, None);
@@ -11480,6 +11678,7 @@ impl App {
                 .api(ApiRequest::FollowPlaylist { id, follow: saved });
             return;
         }
+        self.sync_scrobble_love(&uri, saved);
         self.set_saved_state(uri.clone(), saved);
         self.saved_writes.insert(uri.clone(), saved);
         if self.change_liked_song(&uri, saved) {
@@ -11518,7 +11717,6 @@ impl App {
     fn apply_actions(&mut self, ctx: &egui::Context) {
         self.request_wanted_user_names();
         self.poll_uploads(ctx);
-        self.poll_search_page();
         if self.actions.is_empty() {
             return;
         }
@@ -12040,6 +12238,7 @@ impl App {
                 }
                 let mut changed_tracks = false;
                 for uri in &uris {
+                    self.sync_scrobble_love(uri, saved);
                     self.set_saved_state(uri.clone(), saved);
                     self.saved_writes.insert(uri.clone(), saved);
                     changed_tracks |= self.change_liked_song(uri, saved);
@@ -12634,7 +12833,7 @@ impl App {
                 self.mark_settings_dirty();
             }
             Action::SetSearchFilter(filter) => self.search.filter = filter,
-            Action::LoadMoreSearch => self.load_more_search(ctx),
+            Action::LoadMoreSearch => self.load_more_search(),
             // The field takes focus and its dropdown shows the recent
             // searches over the page, as TIDAL's.
             Action::FocusSearch => self.search.focus_requested = true,
@@ -12691,6 +12890,82 @@ impl App {
             }
             Action::ApplyProxy => self.request_proxy(false),
             Action::ProxyEdited => self.proxy_form_edited = true,
+            Action::SetLastFmEnabled(enabled) => {
+                self.settings.lastfm_enabled = enabled;
+                self.mark_settings_dirty();
+                self.backend.send(Command::SetLastFmEnabled(enabled));
+            }
+            Action::LastFmEdited => {
+                self.lastfm_form_edited = true;
+                self.lastfm_credentials_dirty = true;
+            }
+            Action::SaveLastFmCredentials => {
+                self.lastfm_credentials_dirty = false;
+                let api_key = self.settings.lastfm_api_key.trim().to_string();
+                self.settings.lastfm_api_key = api_key.clone();
+                let api_secret = self.settings.lastfm_api_secret.trim().to_string();
+                self.mark_settings_dirty();
+                self.backend.send(Command::SetLastFmConfig {
+                    api_key,
+                    api_secret,
+                });
+            }
+            Action::ConnectLastFm => {
+                self.lastfm_credentials_dirty = false;
+                let api_key = self.settings.lastfm_api_key.trim().to_string();
+                self.settings.lastfm_api_key = api_key.clone();
+                let api_secret = self.settings.lastfm_api_secret.trim().to_string();
+                self.mark_settings_dirty();
+                self.backend.send(Command::ConnectLastFm {
+                    api_key,
+                    api_secret,
+                });
+            }
+            Action::CancelLastFmConnect => self.backend.send(Command::CancelLastFmConnect),
+            Action::DisconnectLastFm => {
+                self.lastfm_last_scrobbled = None;
+                self.backend.send(Command::DisconnectLastFm);
+            }
+            Action::FlushLastFm => self.backend.send(Command::FlushLastFm),
+            Action::UpdateScrobbleOptions => {
+                self.mark_settings_dirty();
+                self.backend.send(Command::SetScrobbleOptions(
+                    self.settings.scrobble_options(),
+                ));
+            }
+            Action::SetListenBrainzEnabled(enabled) => {
+                self.settings.listenbrainz_enabled = enabled;
+                self.mark_settings_dirty();
+                self.backend.send(Command::SetListenBrainzEnabled(enabled));
+            }
+            Action::ListenBrainzEdited => {
+                self.listenbrainz_form_edited = true;
+                self.listenbrainz_credentials_dirty = true;
+            }
+            Action::SaveListenBrainzConfig => {
+                self.listenbrainz_credentials_dirty = false;
+                let url = self.settings.listenbrainz_url.trim().to_string();
+                self.settings.listenbrainz_url = url.clone();
+                let token = self.settings.listenbrainz_token.trim().to_string();
+                self.mark_settings_dirty();
+                self.backend
+                    .send(Command::SetListenBrainzConfig { url, token });
+            }
+            Action::ConnectListenBrainz => {
+                self.listenbrainz_credentials_dirty = false;
+                let url = self.settings.listenbrainz_url.trim().to_string();
+                self.settings.listenbrainz_url = url.clone();
+                let token = self.settings.listenbrainz_token.trim().to_string();
+                self.mark_settings_dirty();
+                self.backend
+                    .send(Command::ConnectListenBrainz { url, token });
+            }
+            Action::DisconnectListenBrainz => {
+                self.settings.listenbrainz_token.clear();
+                self.listenbrainz_last_scrobbled = None;
+                self.backend.send(Command::DisconnectListenBrainz);
+            }
+            Action::FlushListenBrainz => self.backend.send(Command::FlushListenBrainz),
             Action::CancelSignIn => {
                 self.backend.send(Command::CancelSignIn);
                 self.sign_in_url = None;
@@ -13601,7 +13876,7 @@ impl App {
         }
     }
 
-    fn load_more_search(&mut self, ctx: &egui::Context) {
+    fn load_more_search(&mut self) {
         if !self.network_reachable
             || self.search.loading_more
             || self.search.committed.is_empty()
@@ -13627,61 +13902,13 @@ impl App {
             }
         };
         self.search.loading_more = true;
-        let query = self.search.committed.clone();
-        let serial = self.search.serial;
-        let access = self.backend.tidal_access();
-        let slot = std::sync::Arc::clone(&self.search_page_reply);
-        let ctx = ctx.clone();
-        let _ = std::thread::Builder::new()
-            .name("search-page".into())
-            .spawn(move || {
-                let page = access.block_on(|client| async move {
-                    client.search_page(&query, types, offset).await
-                });
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((serial, filter, page));
-                ctx.request_repaint();
-            });
-    }
-
-    fn poll_search_page(&mut self) {
-        let reply = self
-            .search_page_reply
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let Some((serial, filter, incoming)) = reply else {
-            return;
-        };
-        if serial != self.search.serial {
-            return;
-        }
-        self.search.loading_more = false;
-        let uris = {
-            let Some(results_arc) = self.search.results.get_mut() else {
-                return;
-            };
-            let results = std::sync::Arc::make_mut(results_arc);
-            match incoming {
-                Some(page) => {
-                    let mut uris = Vec::new();
-                    if let Some(tracks) = &page.tracks {
-                        uris.extend(tracks.items.iter().map(|t| t.uri.clone()));
-                    }
-                    if let Some(uploads) = &page.uploads {
-                        uris.extend(uploads.items.iter().map(|t| t.uri.clone()));
-                    }
-                    Self::merge_search_page(results, filter, page);
-                    uris
-                }
-                None => {
-                    Self::stop_search_page(results, filter);
-                    Vec::new()
-                }
-            }
-        };
-        if !uris.is_empty() {
-            self.request_contains(uris);
-        }
+        self.backend.api(ApiRequest::SearchPage {
+            query: self.search.committed.clone(),
+            types,
+            offset,
+            serial: self.search.serial,
+            filter,
+        });
     }
 
     pub(crate) fn merge_search_page(
@@ -14855,6 +15082,16 @@ impl App {
 
     /// Final teardown at real quit.
     pub fn shutdown(&mut self) {
+        if let Some(ctx_id) = self.attached_ctx_id.take() {
+            crate::video_player::stop_for_context(ctx_id);
+            crate::video_cover::stop_for_context(ctx_id);
+            crate::ui::plugin_dom::forget_textures();
+        }
+        #[cfg(not(test))]
+        {
+            crate::video_player::stop();
+            crate::video_cover::stop_all();
+        }
         self.flush_download_queue(true);
         self.save_state();
         self.backend.shutdown();
@@ -16262,6 +16499,86 @@ mod tests {
         receive_availability_rows(&mut app, "pl1", None);
         app.receive_playlist_cache("alice", "pl1", 0, old_availability_cache(false));
         assert_eq!(shown_availability(&mut app, "pl1"), None);
+    }
+
+    #[test]
+    fn account_switch_clears_account_caches_and_signed_out_clears_session_resume() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.uploads.loaded = true;
+        let old_job = app.uploads.new_job();
+        app.profiles.insert(
+            "alice".into(),
+            Loadable::Loaded(crate::api::models::Profile::default()),
+        );
+        app.home_tabs
+            .insert("for-you".into(), Loadable::Loaded(Vec::new()));
+        app.shelf_pages
+            .insert("pages/x".into(), Loadable::Loaded(Vec::new()));
+        app.page_titles
+            .insert("pages/x".into(), "Alice Shelf".into());
+        app.radio_pages
+            .insert("tidal:track:1".into(), RadioPage::default());
+        app.user_names.insert("u1".into(), Some("Alice".into()));
+        app.user_names_missing.insert("u2".into());
+        app.user_images
+            .insert("u1".into(), Some("https://img".into()));
+        app.recent_contexts.push("tidal:playlist:p1".into());
+        app.recent_playlist_ids.push("p1".into());
+        app.resume_track = Some("tidal:track:1".into());
+        app.resume_context = Some("tidal:playlist:p1".into());
+        app.resume_position_ms = 42_000;
+        app.resume_queue.push("tidal:track:2".into());
+        app.resume_repeat = Some(RepeatMode::Track);
+        app.resume_order.push("tidal:track:3".into());
+        app.resume_upcoming.push("tidal:track:4".into());
+        app.queue_history.push(Track {
+            uri: "tidal:track:0".into(),
+            ..Default::default()
+        });
+        app.history_prev = Some(Track {
+            uri: "tidal:track:1".into(),
+            ..Default::default()
+        });
+        app.history_ignore = Some("tidal:track:1".into());
+
+        // Normal startup Connected clears in-memory caches without wiping cold-start resume state.
+        app.handle_auth(AuthStatus::Connected {
+            username: "alice".into(),
+        });
+        assert!(!app.uploads.loaded);
+        assert_eq!(
+            app.uploads.new_job(),
+            old_job + 1,
+            "monotonic upload job id preserved"
+        );
+        assert!(app.profiles.is_empty());
+        assert!(app.home_tabs.is_empty());
+        assert!(app.shelf_pages.is_empty());
+        assert!(app.page_titles.is_empty());
+        assert!(app.radio_pages.is_empty());
+        assert!(app.user_names.is_empty());
+        assert!(app.user_names_missing.is_empty());
+        assert!(app.user_images.is_empty());
+        assert_eq!(app.resume_track.as_deref(), Some("tidal:track:1"));
+        assert_eq!(app.recent_playlist_ids, vec!["p1"]);
+        assert_eq!(app.queue_history.len(), 1);
+
+        // Signing out clears session resume, recent contexts/playlists, and queue history.
+        app.handle_auth(AuthStatus::SignedOut);
+        assert!(app.recent_contexts.is_empty());
+        assert!(app.recent_playlist_ids.is_empty());
+        assert!(app.resume_track.is_none());
+        assert!(app.resume_context.is_none());
+        assert_eq!(app.resume_position_ms, 0);
+        assert!(app.resume_queue.is_empty());
+        assert!(app.resume_repeat.is_none());
+        assert!(app.resume_order.is_empty());
+        assert!(app.resume_upcoming.is_empty());
+        assert!(app.queue_history.is_empty());
+        assert!(app.history_prev.is_none());
+        assert!(app.history_ignore.is_none());
+        app.backend.shutdown();
     }
 
     #[test]
@@ -19437,6 +19754,30 @@ mod tests {
         app.rebuild_recents();
         // 906, liked here and not described by TIDAL yet.
         assert!(app.change_liked_song("tidal:track:906", true));
+        // 908 and 909, returned by TIDAL in Liked Songs; 909 also has a
+        // pending local change so it is excluded until TIDAL confirms it.
+        app.liked_songs.absorb(
+            0,
+            crate::api::models::Page {
+                items: vec![
+                    SavedTrack {
+                        added_at: None,
+                        track: song("908"),
+                    },
+                    SavedTrack {
+                        added_at: None,
+                        track: song("909"),
+                    },
+                ],
+                total: 2,
+                next: None,
+                limit: 50,
+                offset: 0,
+            },
+            0,
+        );
+        app.liked_songs
+            .change("tidal:track:909".into(), false, song("909"));
         app.sync_liked_songs();
         // 907, only on a Home shelf, whose card names the song and no more.
         app.home.shelves = Loadable::Loaded(std::sync::Arc::new(vec![crate::api::models::Shelf {
@@ -19460,6 +19801,11 @@ mod tests {
             .expect("the row's details");
         assert_eq!(track.album_uri.as_deref(), Some("tidal:album:A1"));
         assert_eq!(track.isrc.as_deref(), Some("USRC1553"));
+        let liked = app
+            .offset_track(&load("tidal:track:908"))
+            .expect("a liked song returned by TIDAL starts with its details");
+        assert_eq!(liked.album_uri.as_deref(), Some("tidal:album:A1"));
+        assert_eq!(liked.isrc.as_deref(), Some("USRC1908"));
         let started: Vec<&str> = [
             "tidal:track:554",
             "tidal:track:555",
@@ -19467,6 +19813,7 @@ mod tests {
             "tidal:track:905",
             "tidal:track:906",
             "tidal:track:907",
+            "tidal:track:909",
         ]
         .into_iter()
         .filter(|uri| app.offset_track(&load(uri)).is_some())
@@ -19480,6 +19827,56 @@ mod tests {
             app.offset_track(&load("tidal:track:553")).is_none(),
             "an explicit song the settings refuse waits for its context"
         );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn known_track_finds_artist_top_tracks_radio_and_search_results() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let song = |id: &str| Track {
+            id: Some(id.into()),
+            uri: format!("tidal:track:{id}"),
+            name: format!("Track {id}"),
+            external_ids: crate::api::models::ExternalIds {
+                isrc: Some(format!("USRC2{id}")),
+            },
+            ..Default::default()
+        };
+        app.artist_pages.insert(
+            "art1".into(),
+            ArtistPage {
+                top_tracks: Loadable::Loaded(std::sync::Arc::new(vec![song("101")])),
+                ..Default::default()
+            },
+        );
+        app.radio_pages.insert(
+            "rad1".into(),
+            RadioPage {
+                songs: Loadable::Loaded(vec![song("102")]),
+                ..Default::default()
+            },
+        );
+        app.search.results =
+            Loadable::Loaded(std::sync::Arc::new(crate::api::models::SearchResults {
+                tracks: Some(crate::api::models::Page {
+                    items: vec![song("103")],
+                    ..Default::default()
+                }),
+                uploads: Some(crate::api::models::Page {
+                    items: vec![song("104")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+        for id in ["101", "102", "103", "104"] {
+            let found = app.known_track(id).expect("track should be known");
+            assert_eq!(found.uri, format!("tidal:track:{id}"));
+            assert_eq!(
+                found.external_ids.isrc.as_deref(),
+                Some(format!("USRC2{id}").as_str())
+            );
+        }
         app.backend.shutdown();
     }
 
@@ -23633,6 +24030,55 @@ mod tests {
         assert_eq!(app.media_art, None, "a path into a deleted cache");
 
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn build_media_state_publishes_clean_metadata_for_external_scrobblers() {
+        let mut now = NowPlaying {
+            local: true,
+            device_name: None,
+            device_kind: None,
+            uri: "tidal:track:12345".into(),
+            id: Some("12345".into()),
+            title: "Veridis Quo".into(),
+            artists: Vec::new(),
+            subtitle: "Daft Punk".into(),
+            album_name: "Discovery".into(),
+            album_id: None,
+            art_url: None,
+            art_small: None,
+            duration_ms: 344_000,
+            position_ms: 12_000,
+            playing: true,
+            loading: false,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume_percent: 100,
+            can_control: true,
+            can_set_volume: true,
+            resuming: false,
+        };
+        let (state, artists) = build_media_state(&now, None);
+        assert_eq!(artists, vec!["Daft Punk"]);
+        let track = state.track.expect("track present");
+        assert_eq!(track.title, "Veridis Quo");
+        assert_eq!(track.artists, vec!["Daft Punk"]);
+        assert_eq!(track.album, "Discovery");
+        assert_eq!(track.duration, Some(Duration::from_millis(344_000)));
+        assert_eq!(
+            track.url.as_deref(),
+            Some("https://tidal.com/browse/track/12345")
+        );
+
+        // Zero duration must be omitted rather than publishing Duration::ZERO.
+        now.duration_ms = 0;
+        let (state_zero, _) = build_media_state(&now, None);
+        assert_eq!(state_zero.track.unwrap().duration, None);
+
+        // Blank title placeholder is withheld until metadata arrives.
+        now.title.clear();
+        let (state_empty, _) = build_media_state(&now, None);
+        assert!(state_empty.track.is_none());
     }
 
     /// Changes the conditions as the power reader would.
@@ -31519,6 +31965,85 @@ mod equalizer_tests {
             gettext(Locale::German, "Play")
         );
         assert_eq!(config.menu.len(), 7);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn search_page_ignores_stale_serial_without_clobbering_live_pagination() {
+        let mut app = app("search-page-serial");
+        app.backend.set_offline(true);
+        app.search.serial = 2;
+        app.search.committed = "daft punk".into();
+        app.search.filter = SearchFilter::Songs;
+        app.search.results =
+            Loadable::Loaded(std::sync::Arc::new(crate::api::models::SearchResults {
+                tracks: Some(crate::api::models::Page {
+                    items: vec![Track {
+                        id: Some("1".into()),
+                        uri: "tidal:track:1".into(),
+                        ..Track::default()
+                    }],
+                    total: 100,
+                    next: Some("next".into()),
+                    limit: 50,
+                    offset: 0,
+                }),
+                ..Default::default()
+            }));
+
+        app.load_more_search();
+        assert!(app.search.loading_more);
+
+        // A late response for an earlier search serial is ignored and leaves
+        // loading_more active for the live serial 2 request.
+        app.handle_api(ApiResponse::SearchPage {
+            serial: 1,
+            filter: SearchFilter::Songs,
+            result: Ok(crate::api::models::SearchResults {
+                tracks: Some(crate::api::models::Page {
+                    items: vec![Track {
+                        id: Some("stale".into()),
+                        uri: "tidal:track:stale".into(),
+                        ..Track::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        });
+        assert!(app.search.loading_more);
+
+        // Then the live serial 2 page arrives and merges cleanly.
+        app.handle_api(ApiResponse::SearchPage {
+            serial: 2,
+            filter: SearchFilter::Songs,
+            result: Ok(crate::api::models::SearchResults {
+                tracks: Some(crate::api::models::Page {
+                    items: vec![Track {
+                        id: Some("2".into()),
+                        uri: "tidal:track:2".into(),
+                        ..Track::default()
+                    }],
+                    total: 100,
+                    next: None,
+                    limit: 50,
+                    offset: 50,
+                }),
+                ..Default::default()
+            }),
+        });
+        assert!(!app.search.loading_more);
+        let items = &app
+            .search
+            .results
+            .get()
+            .unwrap()
+            .tracks
+            .as_ref()
+            .unwrap()
+            .items;
+        let uris: Vec<&str> = items.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris, vec!["tidal:track:1", "tidal:track:2"]);
         app.backend.shutdown();
     }
 }

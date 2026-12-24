@@ -391,16 +391,15 @@ const go = () => {
 	const panelB = document.createElement("div");
 	panelB.id = "panel-b";
 	panelB.textContent = "v1";
-	host.append(panelA, panelB);
-	D.flush();
-	R.built1 = true;
-
-	setTimeout(() => {
+	panelB.addEventListener("click", () => {
 		const b0 = D.hostBuilds ?? 0;
 		panelB.textContent = "v2";
 		D.flush();
 		R.built2 = { hostBuilds: (D.hostBuilds ?? 0) - b0 };
-	}, 60);
+	});
+	host.append(panelA, panelB);
+	D.flush();
+	R.built1 = true;
 };
 setTimeout(go, 10);
 "##,
@@ -421,6 +420,21 @@ setTimeout(go, 10);
         })
         .is_some()
     }));
+    let panel_b_id = ov1
+        .injected
+        .iter()
+        .find_map(|g| {
+            find_vnode(&g.nodes, &|n| {
+                n.attrs.iter().any(|(k, v)| k == "id" && v == "panel-b")
+            })
+            .map(|n| n.id)
+        })
+        .expect("panel-b vnode id");
+    luna.dom_event(super::dom::DomEvent {
+        target: super::dom::DomTarget::Node(panel_b_id),
+        kind: "click".into(),
+        data: json!({}),
+    });
     let ov2 = overlay_until(&luna, 15, |o| {
         o.injected.iter().any(|g| {
             find_vnode(&g.nodes, &|n| {

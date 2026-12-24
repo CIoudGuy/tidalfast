@@ -25,7 +25,7 @@ use super::{plugin_dom, plugin_slots};
 /// closes. A dark palette, themed or not, already reads there.
 pub(super) fn bar_palette(app: &App, ctx: &egui::Context) -> crate::theme::Palette {
     let over_view = super::now_playing::slide(ctx, super::now_playing::open(app));
-    if app.palette.dark || over_view <= 0.0 {
+    if app.palette.dark || over_view <= 0.0 || plugin_dom::now_playing_is_light_themed(ctx) {
         app.palette
     } else {
         app.palette
@@ -88,9 +88,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // bar is the filtered page under it with the theme's own fill over it,
     // laid in the bar before its contents; else the stand-in above.
     let backdrop = (over_view <= 0.0)
-        .then(|| plugin_dom::backdrop_fill(keys::FOOTER))
+        .then(|| plugin_dom::backdrop_fill(keys::FOOTER).or_else(plugin_dom::bar_glass_backdrop))
         .flatten()
-        .or_else(plugin_dom::bar_glass_backdrop)
         .and_then(|(backdrop, own)| {
             let own = plugin_dom::footer_under_glass(own?, palette.window);
             (own.a() < 255).then_some((backdrop, own))
@@ -967,13 +966,68 @@ fn now_playing_block(
     let source = app.playing_from();
     // The words' box is TIDAL 2.46.0's `_titleArtistStack_`, centred in the
     // bar: the title's line box 22, the artists' 20 and the source's 2 + 18,
-    // 1 apart (64; 43 without a source). It clips what it holds, and each
-    // line lies whole in it (a source line's "g" or "y" was cut at 52).
-    let stack = if source.is_some() {
+    // 1 apart (64; 43 without a source). When plugins inject elements above
+    // the title, below the artist row, or at the stack's end, the stack
+    // expands cleanly up to the bar's height so those rows remain visible.
+    let base_stack = if source.is_some() {
         TRACK_STACK
     } else {
         TRACK_STACK_NO_SOURCE
     };
+    let bar_overlay = plugin_dom::has_injected()
+        .then(plugin_dom::overlay)
+        .flatten();
+    let slot_h = |key, pos| {
+        bar_overlay
+            .as_deref()
+            .and_then(|o| plugin_slots::slot_size_in(ui.ctx(), o, key, pos))
+            .map(|v| v.y)
+            .unwrap_or(0.0)
+    };
+    let above_h = if bar_overlay.is_some() {
+        slot_h(keys::TITLE_STACK, Position::Prepend).max(slot_h(keys::TITLE, Position::Before))
+    } else {
+        0.0
+    };
+    let above_step = if above_h > 0.5 {
+        above_h + LINE_GAP
+    } else {
+        0.0
+    };
+    let artist_row_block = bar_overlay
+        .as_deref()
+        .is_some_and(|o| plugin_slots::slot_is_block_in(o, keys::ARTIST_ROW, Position::Append));
+    let below_artist_h1 = if artist_row_block {
+        slot_h(keys::ARTIST_ROW, Position::Append)
+    } else {
+        0.0
+    };
+    let below_artist_h2 = if bar_overlay.is_some() {
+        slot_h(keys::ARTIST_ROW, Position::After)
+    } else {
+        0.0
+    };
+    let below_artist_step = (if below_artist_h1 > 0.5 {
+        below_artist_h1 + LINE_GAP
+    } else {
+        0.0
+    }) + (if below_artist_h2 > 0.5 {
+        below_artist_h2 + LINE_GAP
+    } else {
+        0.0
+    });
+    let stack_end_h = if bar_overlay.is_some() {
+        slot_h(keys::TITLE_STACK, Position::Append)
+    } else {
+        0.0
+    };
+    let stack_end_step = if stack_end_h > 0.5 {
+        stack_end_h + LINE_GAP
+    } else {
+        0.0
+    };
+    let stack = (base_stack + above_step + below_artist_step + stack_end_step)
+        .min(region.height().max(base_stack));
     let text_rect = Rect::from_min_size(pos2(text_left, cy - stack / 2.0), vec2(text_width, stack));
     let info_response = ui.interact(text_rect, egui::Id::new("now-playing-info"), drag_sense);
     // The space around the title and artists is the bar's own: it opens
@@ -984,7 +1038,6 @@ fn now_playing_block(
     // A theme's card behind the title and artists (`._trackContent_`):
     // its place is kept under the words and filled once they are laid out.
     let card = card.map(|c| (c, ui.painter().add(Shape::Noop)));
-    let has_source = source.is_some();
     let mut text_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(text_rect)
@@ -997,7 +1050,29 @@ fn now_playing_block(
     let row = |font: egui::FontId| text_ui.fonts_mut(|f| f.row_height(&font));
     let (title_row, small_row) = (row(theme::semibold(14.0)), row(theme::regular(12.0)));
     let stack_top = text_rect.top();
-    line_at(&mut text_ui, stack_top + TITLE_LINE.1, title_row);
+    if plugin_dom::on() {
+        let mut ax = text_left;
+        for (key, position) in [
+            (keys::TITLE_STACK, Position::Prepend),
+            (keys::TITLE, Position::Before),
+        ] {
+            if let Some(r) = plugin_slots::at_within(
+                ui,
+                key,
+                position,
+                egui::pos2(ax, stack_top),
+                egui::Align2::LEFT_TOP,
+                line_room,
+            ) {
+                ax = r.right() + 6.0;
+                reach = reach.max(r.right());
+                line_end = line_end.max(r.right());
+            }
+        }
+    }
+    let title_top = stack_top + above_step;
+    advance_to(&mut text_ui, title_top);
+    line_at(&mut text_ui, title_top + TITLE_LINE.1, title_row);
     // Luna plugins may rewrite the title (translators) or hide it.
     // A title a plugin gave the song in a TIDAL answer comes first.
     let shown = now
@@ -1091,7 +1166,7 @@ fn now_playing_block(
     // A line a plugin left out takes no room; one it hid keeps it.
     let artist_shown = [keys::ARTIST_ROW, keys::ARTIST].map(plugin_dom::shown);
     let artist_gone = artist_shown.contains(&plugin_dom::Shown::Gone);
-    let mut line_top = stack_top + TITLE_LINE.0 + LINE_GAP;
+    let mut line_top = title_top + TITLE_LINE.0 + LINE_GAP;
     advance_to(&mut text_ui, line_top);
     if !artist_gone {
         line_at(&mut text_ui, line_top + ARTIST_LINE.1, small_row);
@@ -1145,7 +1220,7 @@ fn now_playing_block(
     if plugin_dom::on() {
         let artist_rect = artist_row.response.rect;
         plugin_dom::player_part(PlayerPart::Artist, artist_rect);
-        // After the title, and in or after the artist line (SongReleaseDate).
+        // After the title, and in or after the artist line.
         let mut x = artist_rect.right() + 6.0;
         for (key, position) in [
             (keys::TITLE, Position::After),
@@ -1165,14 +1240,73 @@ fn now_playing_block(
                 line_end = line_end.max(r.right());
             }
         }
+        if !artist_row_block
+            && let Some(r) = plugin_slots::at_within(
+                ui,
+                keys::ARTIST_ROW,
+                Position::Append,
+                egui::pos2(x, artist_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                line_room,
+            )
+        {
+            reach = reach.max(r.right());
+            line_end = line_end.max(r.right());
+        }
+    }
+    if !artist_gone {
+        line_top += ARTIST_LINE.0 + LINE_GAP;
+    }
+    if plugin_dom::on() {
+        if artist_row_block
+            && let Some(r) = plugin_slots::at_within(
+                ui,
+                keys::ARTIST_ROW,
+                Position::Append,
+                egui::pos2(text_left, line_top),
+                egui::Align2::LEFT_TOP,
+                line_room,
+            )
+        {
+            reach = reach.max(r.right());
+            line_end = line_end.max(r.right());
+            if below_artist_h1 > 0.5 {
+                line_top += below_artist_h1 + LINE_GAP;
+            }
+        }
+        if let Some(r) = plugin_slots::at_within(
+            ui,
+            keys::ARTIST_ROW,
+            Position::After,
+            egui::pos2(text_left, line_top),
+            egui::Align2::LEFT_TOP,
+            line_room,
+        ) {
+            reach = reach.max(r.right());
+            line_end = line_end.max(r.right());
+            if below_artist_h2 > 0.5 {
+                line_top += below_artist_h2 + LINE_GAP;
+            }
+        }
     }
     if let Some(from) = source {
-        if !artist_gone {
-            line_top += ARTIST_LINE.0 + LINE_GAP;
-            advance_to(&mut text_ui, line_top);
-        }
+        advance_to(&mut text_ui, line_top);
         line_at(&mut text_ui, line_top + SOURCE_LINE.1, small_row);
         source_line(app, &mut text_ui, &from, artist_color);
+        line_top += SOURCE_LINE.0 + LINE_GAP;
+    }
+    if plugin_dom::on()
+        && let Some(r) = plugin_slots::at_within(
+            ui,
+            keys::TITLE_STACK,
+            Position::Append,
+            egui::pos2(text_left, line_top),
+            egui::Align2::LEFT_TOP,
+            line_room,
+        )
+    {
+        reach = reach.max(r.right());
+        line_end = line_end.max(r.right());
     }
     if (cover_response
         .as_ref()
@@ -1252,11 +1386,6 @@ fn now_playing_block(
         let actions = heart_rect.union(heart_rect.translate(vec2(more_shift, 0.0)));
         // Down the card holds TIDAL's lines, centred in the bar (the
         // words' box, `_titleArtistStack_`).
-        let stack = if has_source {
-            TRACK_STACK
-        } else {
-            TRACK_STACK_NO_SOURCE
-        };
         let content = Rect::from_min_max(
             pos2(words.left(), cy - stack / 2.0),
             pos2(actions.right().max(words.right()), cy + stack / 2.0),
@@ -1937,20 +2066,6 @@ fn transport(
         };
     let mut current_time_rect =
         Rect::from_center_size(pos2(slider_left - 24.0, row_cy), vec2(32.0, 14.0));
-    if time_shown(keys::CURRENT_TIME) {
-        current_time_rect = time_text(
-            ui,
-            [keys::CURRENT_TIME_WRAP, keys::CURRENT_TIME],
-            current_time_at,
-            current_time_anchor,
-            time_row,
-            plugin_dom::text(
-                keys::CURRENT_TIME,
-                &util::format_duration_ms(shown_position),
-            ),
-            current_time_color,
-        );
-    }
     let (slider_rect, slider_w) = if let Some(css_r) = css_bar {
         (
             Rect::from_center_size(css_r.center(), vec2(css_r.width(), bar_thickness.max(16.0))),
@@ -2067,7 +2182,56 @@ fn transport(
         pos2(slider_left + slider_width + 32.0, row_cy),
         vec2(32.0, 14.0),
     );
+    let bar_fill_color = effective_progress_fill(&palette).unwrap_or(palette.text);
+    let bar_rail_color = plugin_dom::fill(keys::PROGRESS_RANGE)
+        .filter(|c| c.a() > 0)
+        .or_else(|| plugin_dom::fill(keys::PROGRESS_WRAPPER).filter(|c| c.a() > 0))
+        .unwrap_or(palette.surface);
+    let footer_bg = plugin_dom::fill(keys::FOOTER)
+        .filter(|c| c.a() == 255)
+        .unwrap_or(palette.panel);
+    let clock_bg_at = |keys_pair: [&str; 2], fallback_at: egui::Pos2| -> Color32 {
+        let probe = plugin_dom::positioned_box_in(keys_pair[1], time_row, vec2(32.0, 14.0))
+            .or_else(|| plugin_dom::positioned_box_in(keys_pair[0], time_row, vec2(32.0, 14.0)))
+            .map_or(fallback_at, |(r, _)| r.center());
+        if slider_rect.contains(probe) {
+            let filled_x = slider_rect.left() + slider_w * fraction.clamp(0.0, 1.0);
+            if probe.x <= filled_x {
+                bar_fill_color
+            } else {
+                bar_rail_color
+            }
+        } else {
+            footer_bg
+        }
+    };
+    if time_shown(keys::CURRENT_TIME) {
+        let bg = clock_bg_at(
+            [keys::CURRENT_TIME_WRAP, keys::CURRENT_TIME],
+            current_time_at,
+        );
+        let blended = plugin_dom::blend_over(
+            &[keys::CURRENT_TIME, keys::CURRENT_TIME_WRAP],
+            current_time_color,
+            bg,
+        );
+        current_time_rect = time_text(
+            ui,
+            [keys::CURRENT_TIME_WRAP, keys::CURRENT_TIME],
+            current_time_at,
+            current_time_anchor,
+            time_row,
+            plugin_dom::text(
+                keys::CURRENT_TIME,
+                &util::format_duration_ms(shown_position),
+            ),
+            blended,
+        );
+    }
     if time_shown(keys::DURATION) {
+        let bg = clock_bg_at([keys::DURATION_WRAP, keys::DURATION], duration_at);
+        let blended =
+            plugin_dom::blend_over(&[keys::DURATION, keys::DURATION_WRAP], duration_color, bg);
         duration_rect = time_text(
             ui,
             [keys::DURATION_WRAP, keys::DURATION],
@@ -2075,7 +2239,7 @@ fn transport(
             duration_anchor,
             time_row,
             plugin_dom::text(keys::DURATION, &util::format_duration_ms(duration)),
-            duration_color,
+            blended,
         );
     }
     if plugin_dom::on() {

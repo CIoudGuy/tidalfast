@@ -259,7 +259,8 @@
 		},
 	});
 	// HTML Popover API (`popover` attribute, `showPopover`/`hidePopover`/`togglePopover`).
-	const openPopovers = new Set();
+	const openPopovers = D.openPopovers ?? new Set();
+	const openModals = D.openModals ?? new Set();
 	const popoverState = (el) => {
 		if (!el.hasAttribute("popover")) {
 			throw domErr("Not supported on elements that are not popovers.", "NotSupportedError");
@@ -460,6 +461,7 @@
 				return v;
 			},
 			set(v) {
+				if (this.type === "file" && String(v ?? "") === "") this._files = null;
 				inputValue.set.call(this, v);
 			},
 		});
@@ -606,6 +608,80 @@
 	});
 	addFn(P("HTMLInputElement"), "stepDown", function (n) {
 		stepBy(this, n, -1);
+	});
+	// `<input type="file">.click()` / `showPicker()`: open the host's native
+	// file dialog, populate `files` with real `File` objects, and dispatch
+	// `input` + `change` (or `cancel` when dismissed).
+	const parseAcceptFilters = (accept) => {
+		if (!accept || typeof accept !== "string") return [];
+		const exts = [];
+		const push = (...xs) => {
+			for (const x of xs) if (!exts.includes(x)) exts.push(x);
+		};
+		for (const raw of accept.split(",")) {
+			const tok = raw.trim().toLowerCase();
+			if (!tok) continue;
+			if (tok === "image/*") push("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "avif", "ico");
+			else if (tok === "audio/*") push("mp3", "flac", "wav", "ogg", "m4a", "aac", "opus");
+			else if (tok === "video/*") push("mp4", "webm", "mkv", "mov");
+			else if (tok.startsWith(".")) push(tok.slice(1));
+			else if (tok === "image/jpeg") push("jpg", "jpeg");
+			else if (tok === "image/png") push("png");
+			else if (tok === "image/webp") push("webp");
+			else if (tok === "image/gif") push("gif");
+			else if (tok === "image/svg+xml") push("svg");
+			else if (tok === "image/avif") push("avif");
+			else if (tok === "application/json") push("json");
+			else if (tok === "text/css") push("css");
+			else if (tok === "text/plain") push("txt");
+			else if (tok.includes("/")) {
+				const sub = tok.split("/")[1]?.replace(/^\w+\+/, "");
+				if (sub && sub !== "*") push(sub);
+			}
+		}
+		return exts.length > 0 ? [{ name: "Accepted files", extensions: exts }] : [];
+	};
+	const openFilePicker = (input) => {
+		if (typeof L.fileDialog !== "function") return;
+		const filters = parseAcceptFilters(input.getAttribute("accept") ?? "");
+		const properties = input.multiple ? ["openFile", "multiSelections"] : ["openFile"];
+		L.fileDialog("open", { filters, properties, __readFiles: true })
+			.then((res) => {
+				if (!res || res.canceled || !Array.isArray(res.files) || res.files.length === 0) {
+					input.dispatchEvent(new g.Event("cancel", { bubbles: false }));
+					return;
+				}
+				const picked = res.files.map((f) => new g.File([L.b64dec(f.data)], f.name, { type: f.type, lastModified: f.lastModified }));
+				input._files = new g.FileList(MAKE, picked);
+				input._value = `C:\\fakepath\\${picked[0].name}`;
+				input.dispatchEvent(new g.Event("input", { bubbles: true }));
+				input.dispatchEvent(new g.Event("change", { bubbles: true }));
+			})
+			.catch((err) => L.reportError?.(err));
+	};
+	const baseInputClick = P("Element")?.click;
+	if (baseInputClick) {
+		put(P("HTMLInputElement"), "click", {
+			value: function click() {
+				if (this.type === "file" && this._hostKey === undefined) {
+					if (this.disabled) return;
+					const ev = new g.MouseEvent("click", { bubbles: true, cancelable: true });
+					if (this.dispatchEvent(ev)) openFilePicker(this);
+					return;
+				}
+				baseInputClick.call(this);
+			},
+			writable: true,
+			enumerable: false,
+		});
+	}
+	addFn(P("HTMLInputElement"), "showPicker", function showPicker() {
+		if (this.disabled || this.readOnly) {
+			throw domErr("Failed to execute 'showPicker' on 'HTMLInputElement': The control is disabled or read-only.", "InvalidStateError");
+		}
+		if (this.type === "file" && this._hostKey === undefined) {
+			openFilePicker(this);
+		}
 	});
 	put(P("HTMLTextAreaElement"), "type", {
 		get() {
@@ -897,12 +973,14 @@
 		}
 		if (!this.isConnected) throw domErr("Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.", "InvalidStateError");
 		this._modal = true;
+		openModals.add(this);
 		this.setAttribute("open", "");
 	});
 	addFn(DlgP, "close", function (rv) {
 		if (!this.hasAttribute("open")) return;
 		this.removeAttribute("open");
 		this._modal = false;
+		openModals.delete(this);
 		if (rv !== undefined) this._returnValue = String(rv);
 		setTimeout(() => this.dispatchEvent(new g.Event("close")), 0);
 	});
@@ -1811,6 +1889,7 @@
 			constructor(key, files) {
 				if (key !== MAKE) throw ILLEGAL("FileList");
 				Object.defineProperty(this, "_files", { value: files });
+				for (let i = 0; i < files.length; i++) Object.defineProperty(this, i, { value: files[i], enumerable: true });
 			}
 			get length() {
 				return this._files.length;

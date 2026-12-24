@@ -2060,6 +2060,26 @@ pub fn inline(ui: &mut egui::Ui, key: &str, position: Position) -> bool {
     inline_with(ui, key, position, false, None, None)
 }
 
+/// Cached width of what plugins drew inline at `key`/`position`, using a
+/// caller-fetched `overlay` so callers scanning multiple slots per row avoid
+/// repeated `RefCell` borrows and `Arc` clones.
+pub fn inline_width_in(
+    ctx: &egui::Context,
+    overlay: &crate::luna::dom::DomOverlay,
+    key: &str,
+    position: Position,
+) -> f32 {
+    if !overlay
+        .injected
+        .iter()
+        .any(|i| i.anchor == key && i.position == position && !i.nodes.is_empty())
+    {
+        return 0.0;
+    }
+    ctx.data(|d| d.get_temp::<f32>(egui::Id::new(("luna-inline-w", key, position as u8))))
+        .unwrap_or(0.0)
+}
+
 /// [`inline`] for elements inside a host element whose text is `size`
 /// points, which they inherit (custom-fonts' tag in TIDAL's 12-pixel title).
 pub fn inline_sized(ui: &mut egui::Ui, key: &str, position: Position, size: f32) -> bool {
@@ -2341,7 +2361,19 @@ fn inline_with(
                 plugin_dom::request_frame(ui.ctx());
             }
         }
+        ui.min_rect().width()
     });
+    if range.is_none() {
+        let used_w = if drawn { run.inner } else { 0.0 };
+        let width_id = egui::Id::new(("luna-inline-w", key, position as u8));
+        let last_w: Option<f32> = ui.ctx().data(|d| d.get_temp(width_id));
+        if last_w.is_none_or(|w| (w - used_w).abs() > 0.5) {
+            ui.ctx().data_mut(|d| d.insert_temp(width_id, used_w));
+            if drawn {
+                plugin_dom::request_frame(ui.ctx());
+            }
+        }
+    }
     let height = if rtl_run {
         tallest
     } else {
@@ -2563,16 +2595,61 @@ pub fn at_within(
 /// How wide what plugins put at `key`/`position` was when last drawn
 /// there; `None` while nothing is there.
 pub fn slot_width(ctx: &egui::Context, key: &str, position: Position) -> Option<f32> {
-    let overlay = plugin_dom::overlay()?;
+    slot_size(ctx, key, position).map(|v| v.x)
+}
+
+/// Size of what plugins put at `key`/`position` when last drawn there, using a
+/// caller-fetched `overlay`; `None` while nothing is there.
+pub fn slot_size_in(
+    ctx: &egui::Context,
+    overlay: &crate::luna::dom::DomOverlay,
+    key: &str,
+    position: Position,
+) -> Option<Vec2> {
     overlay
         .injected
         .iter()
         .any(|i| i.anchor == key && i.position == position && !i.nodes.is_empty())
         .then(|| {
             ctx.data(|d| d.get_temp::<Vec2>(egui::Id::new(("luna-slot", key, position as u8))))
-                .map(|v| v.x)
         })
         .flatten()
+}
+
+/// Size of what plugins put at `key`/`position` when last drawn there;
+/// `None` while nothing is there.
+pub fn slot_size(ctx: &egui::Context, key: &str, position: Position) -> Option<Vec2> {
+    let overlay = plugin_dom::overlay()?;
+    slot_size_in(ctx, &overlay, key, position)
+}
+
+/// Whether what plugins put at `key`/`position` starts on a new block line
+/// (at least one visible injected node has block-level `display` or is a
+/// block element without an inline `display`).
+pub fn slot_is_block_in(
+    overlay: &crate::luna::dom::DomOverlay,
+    key: &str,
+    position: Position,
+) -> bool {
+    overlay
+        .at(key, position)
+        .filter(|n| !n.style.hidden())
+        .any(|n| {
+            let d = n.style.display.as_deref().map(str::trim).unwrap_or("");
+            if !d.is_empty() {
+                !d.starts_with("inline") && d != "contents"
+            } else {
+                block(&n.tag)
+            }
+        })
+}
+
+/// Whether what plugins put at `key`/`position` starts on a new block line.
+pub fn slot_is_block(key: &str, position: Position) -> bool {
+    let Some(overlay) = plugin_dom::overlay() else {
+        return false;
+    };
+    slot_is_block_in(&overlay, key, position)
 }
 
 /// [`at`] for an anchor whose box does not clip (TIDAL's player bar cover):
@@ -2820,6 +2897,7 @@ pub fn floating(ui: &egui::Ui) {
     {
         return;
     }
+    let _timer = crate::luna::ui_stats::time_plugin_slots();
     let vars = plugin_dom::vars();
     let cx = Cx {
         vars: &vars,
@@ -4155,6 +4233,162 @@ pub(crate) fn paint_url_background(
     );
 }
 
+/// Parses an SVG document's intrinsic `(width, height)` in CSS pixels from its
+/// root `<svg ...>` opening tag (`width`/`height` attributes, falling back to
+/// `viewBox="minX minY w h"` when omitted or percentage-based).
+pub(crate) fn svg_intrinsic_size(bytes: &[u8]) -> Option<Vec2> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let start = text.find("<svg")?;
+    let rest = &text[start..];
+    let end = rest.find('>')?;
+    let tag = &rest[..end];
+
+    let attr = |name: &str| -> Option<&str> {
+        let bytes = tag.as_bytes();
+        let nb = name.as_bytes();
+        let mut i = 0;
+        while i + nb.len() < bytes.len() {
+            if bytes[i..i + nb.len()].eq_ignore_ascii_case(nb)
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            {
+                let mut j = i + nb.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let q = bytes[j];
+                        let val_start = j + 1;
+                        if let Some(rel) = tag[val_start..].find(q as char) {
+                            return Some(tag[val_start..val_start + rel].trim());
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    };
+
+    let parse_px = |raw: &str| -> Option<f32> {
+        let s = raw.trim();
+        if s.ends_with('%') {
+            return None;
+        }
+        let num = s.strip_suffix("px").unwrap_or(s).trim();
+        num.parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 0.0)
+    };
+
+    let vb = attr("viewBox").and_then(|v| {
+        let nums: Vec<f32> = v
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f32>().ok())
+            .collect();
+        (nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0).then_some(Vec2::new(nums[2], nums[3]))
+    });
+
+    let w = attr("width").and_then(parse_px);
+    let h = attr("height").and_then(parse_px);
+    match (w, h, vb) {
+        (Some(w), Some(h), _) => Some(Vec2::new(w, h)),
+        (Some(w), None, Some(v)) => Some(Vec2::new(w, w * v.y / v.x)),
+        (None, Some(h), Some(v)) => Some(Vec2::new(h * v.x / v.y, h)),
+        (None, None, Some(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Paint a `content: url(...)` pseudo-element image (such as a
+/// `data:image/svg+xml,...` logo) directly onto `painter`, computing its
+/// target rect from the image's intrinsic size and applying optional
+/// rotation in radians. Never locks `plugin_dom::STATE`, so it is safe to
+/// call while `plugin_dom` holds its state borrow.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn paint_content_image(
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    url: &str,
+    text_color: Color32,
+    explicit_size: [Option<f32>; 2],
+    scale: f32,
+    rot: f32,
+    place: impl FnOnce(Vec2) -> Rect,
+) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('<') {
+        return;
+    }
+    let Some(source) = cached_bg_source(trimmed, text_color) else {
+        return;
+    };
+    let svg_nat = match &source {
+        CachedBgSource::Bytes(_, bytes) => svg_intrinsic_size(bytes),
+        CachedBgSource::Uri(_) => None,
+    };
+    let image = match source {
+        CachedBgSource::Uri(uri) => egui::Image::new(uri),
+        CachedBgSource::Bytes(uri, bytes) => {
+            track_dynamic_image(ctx, &uri);
+            egui::Image::from_bytes(uri, bytes)
+        }
+    }
+    .texture_options(egui::TextureOptions::LINEAR);
+    let hint_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let hint_base = match (explicit_size, svg_nat) {
+        ([Some(iw), Some(ih)], _) => Vec2::new(iw, ih),
+        ([Some(iw), None], Some(sn)) => Vec2::new(iw, iw * sn.y / sn.x),
+        ([None, Some(ih)], Some(sn)) => Vec2::new(ih * sn.x / sn.y, ih),
+        ([None, None], Some(sn)) => sn,
+        ([Some(iw), None], None) => Vec2::splat(iw),
+        ([None, Some(ih)], None) => Vec2::splat(ih),
+        ([None, None], None) => Vec2::splat(256.0),
+    };
+    let hint = (hint_base * hint_scale).clamp(Vec2::splat(16.0), Vec2::splat(2048.0));
+    let texture = match image.load_for_size(ctx, hint) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => texture,
+        Ok(egui::load::TexturePoll::Pending { .. }) => {
+            if !crate::theme::unseen(ctx) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
+        Err(_) => return,
+    };
+    let natural = svg_nat.unwrap_or(texture.size);
+    if natural.x <= 0.0 || natural.y <= 0.0 {
+        return;
+    }
+    let rect = place(natural);
+    if !rect.is_positive() || !rect.intersects(painter.clip_rect()) {
+        return;
+    }
+    let mut mesh = egui::Mesh::with_texture(texture.id);
+    mesh.add_rect_with_uv(
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE.gamma_multiply(painter.opacity()),
+    );
+    if rot.abs() > 1e-4 {
+        let c = rect.center();
+        let rotation = egui::emath::Rot2::from_angle(rot);
+        for v in &mut mesh.vertices {
+            v.pos = c + rotation * (v.pos - c);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// Paint the `url()` image of `style`'s background into `rect` (an anchor's
 /// box or `::before` layer), sized and placed as the style says, clipped to
 /// `style.border_radius` or `fallback_corners` when unset/inherited.
@@ -4345,6 +4579,10 @@ impl<K: PartialEq, V> BoundedLru<K, V> {
             None
         }
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// Bounded LRU URI tracker for dynamic `bytes://luna-svg-*` and
@@ -4394,6 +4632,16 @@ thread_local! {
     /// Dynamic `bytes://luna-svg-*` and `bytes://luna-img-*` URIs registered in egui.
     static DYNAMIC_IMAGES: std::cell::RefCell<DynamicImageLru> =
         std::cell::RefCell::new(DynamicImageLru::new(DYNAMIC_IMG_CAP));
+}
+
+/// Drops cached blurred `egui::TextureHandle` entries and dynamic image tracking
+/// when the `eframe` window and its `egui::Context` are recreated.
+pub fn forget_textures() {
+    BLURRED.with(|c| c.borrow_mut().clear());
+    DYNAMIC_IMAGES.with(|lru| lru.borrow_mut().ticks.clear());
+    if let Ok(mut done) = BLUR_DONE.lock() {
+        done.clear();
+    }
 }
 
 fn track_dynamic_image(ctx: &egui::Context, uri: &str) {
@@ -6196,6 +6444,11 @@ thread_local! {
     /// `overflow: clip` element so positioned/blurred gradient meshes stay
     /// strictly inside its rounded padding box.
     static OVERFLOW_CLIP: std::cell::Cell<Option<(Rect, CornerRadius)>> = const { std::cell::Cell::new(None) };
+    /// True while laying out flow children inside a non-scrolling box that
+    /// clips overflow and has a definite width or `max-width`, so a
+    /// `width: max-content` descendant measures at its unconstrained natural
+    /// width without stretching the clipped container past its bound.
+    static CLIPPED_FLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Non-transparent backgrounds painted by `under` or `between` positioned
     /// siblings of the current container, so transparent flow children above
     /// them (such as an active segmented-control button over an absolute white
@@ -6214,6 +6467,14 @@ fn clips_overflow(style: &Style) -> bool {
             v.split_whitespace()
                 .any(|t| matches!(t, "hidden" | "clip" | "auto" | "scroll" | "overlay"))
         })
+}
+
+fn is_max_content(v: &Option<String>, vars: &BTreeMap<String, String>) -> bool {
+    v.as_deref().is_some_and(|s| {
+        css::resolve_vars_cow(s, vars)
+            .trim()
+            .eq_ignore_ascii_case("max-content")
+    })
 }
 
 /// Where a flex row (`row`, `display`, `style`) puts its items across:
@@ -6881,6 +7142,12 @@ fn draw_box(
             || listens("contextmenu"));
     let min_width = cx.len(&style.min_width, font, ui.available_width());
     let max_width = cx.len(&style.max_width, font, ui.available_width());
+    let max_content_w = width.is_none()
+        && max_width.is_none()
+        && (is_max_content(&style.width, cx.vars) || is_max_content(&style.min_width, cx.vars));
+    if max_content_w {
+        inherit.ellipsis = false;
+    }
     let min_height = cx
         .len(&style.min_height, font, 0.0)
         .map(|h| (h - block_inset).max(0.0));
@@ -6910,7 +7177,8 @@ fn draw_box(
     // CSS; in the app a plugin's block shrinks to what it holds unless it
     // shows a box, so it sits beside the app's own widgets.
     let width = width.or_else(|| {
-        (in_column
+        (!max_content_w
+            && in_column
             && (fill.is_some()
                 || border.is_some()
                 || spreads
@@ -7100,18 +7368,19 @@ fn draw_box(
             .flatten()
     };
     let content_id = egui::Id::new(("luna-content", node.id));
-    let ellipsis = style
-        .text_overflow
-        .as_deref()
-        .is_some_and(|t| t.contains("ellipsis"))
-        || style
-            .white_space
+    let ellipsis = !max_content_w
+        && (style
+            .text_overflow
             .as_deref()
-            .is_some_and(|w| w.contains("nowrap"))
-            && style
-                .overflow
+            .is_some_and(|t| t.contains("ellipsis"))
+            || style
+                .white_space
                 .as_deref()
-                .is_some_and(|o| o.contains("hidden"));
+                .is_some_and(|w| w.contains("nowrap"))
+                && style
+                    .overflow
+                    .as_deref()
+                    .is_some_and(|o| o.contains("hidden")));
     // A block's words, in it or in its spans, end in "…" where they reach
     // its edge (DownloadManager's tile labels); a flex or grid box has no
     // line of its own to cut.
@@ -7335,7 +7604,9 @@ fn draw_box(
         None
     };
     let mut leaf_response: Option<egui::Response> = None;
-    let inner = ui.scope(|ui| {
+    let parent_avail_w = ui.available_width();
+    let clipped_parent = CLIPPED_FLOW.with(|c| c.get());
+    let mut render_box = |ui: &mut egui::Ui| {
         if let Some(o) = opacity {
             ui.multiply_opacity(o);
         }
@@ -7350,8 +7621,21 @@ fn draw_box(
         // A border goes over the background picture (custom-fonts' dashed
         // pink border round its gradient).
         let hand_edge = (by_hand && bg.is_some()).then(|| ui.painter().add(egui::Shape::Noop));
+        let mut flow_clip_range: Option<(egui::LayerId, usize, usize)> = None;
         let shown = frame
             .show(ui, |ui| {
+                let prev_clipped = CLIPPED_FLOW.with(|c| {
+                    c.replace(
+                        clips_self && scroll.is_none() && (width.is_some() || max_width.is_some()),
+                    )
+                });
+                let flow_from = (clips_self && scroll.is_none()).then(|| {
+                    let layer = ui.layer_id();
+                    (
+                        layer,
+                        ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0),
+                    )
+                });
                 if own_context {
                     drawn |= paint_under(ui, true);
                 }
@@ -7454,7 +7738,8 @@ fn draw_box(
                 // overflowed its container's width must wrap to `avail_w`
                 // instead of forcing `Extend` past the container's right edge
                 // (Radiant Lyrics' long line-synced lyric spans).
-                let wraps_overflow = row
+                let wraps_overflow = !max_content_w
+                    && row
                     && !display.contains("flex")
                     && !display.contains("grid")
                     && width.is_none()
@@ -7465,9 +7750,10 @@ fn draw_box(
                         .is_some_and(|w| w.contains("nowrap") || w.trim() == "pre")
                     && (ui.style().wrap_mode == Some(egui::TextWrapMode::Wrap)
                         || last_used.is_some_and(|w| w > avail_w + 0.5));
-                let shrink = ((shrink
-                    && (row || (plugin_dom::drawing_page() && (cross_center || end)))
-                    && !wraps_overflow)
+                let shrink = (max_content_w
+                    || (shrink
+                        && (row || (plugin_dom::drawing_page() && (cross_center || end)))
+                        && !wraps_overflow)
                     || fits)
                     && width.is_none()
                     && !matches!(
@@ -8241,9 +8527,25 @@ fn draw_box(
                     }
                     out
                 });
+                if let Some((layer, from)) = flow_from {
+                    let to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
+                    flow_clip_range = Some((layer, from, to));
+                }
+                CLIPPED_FLOW.with(|c| c.set(prev_clipped));
             })
             .response;
         let r_box = shown.rect - margin.map_or(Margin::ZERO, margin_of);
+        if let Some((layer, from, to)) = flow_clip_range.take() {
+            let clip_r = padding_box(r_box).intersect(ui.clip_rect());
+            ui.ctx().graphics_mut(|g| {
+                let list = g.entry(layer);
+                for i in from..to {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                        c.clip_rect = c.clip_rect.intersect(clip_r);
+                    });
+                }
+            });
+        }
         // Resolve percentage and per-corner `border-radius` against the actual
         // laid-out border box so `inset: 0`, flex-grown, and content-sized
         // elements get accurate corners for shadows, backdrops, fills,
@@ -8425,8 +8727,24 @@ fn draw_box(
             );
         }
         shown
-    });
-    let rect = inner.inner.rect;
+    };
+    let rect = if max_content_w {
+        let mut child_ui = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+            ui.cursor().min,
+            vec2(100_000.0, ui.available_height()),
+        )));
+        let shown = render_box(&mut child_ui);
+        let r = shown.rect;
+        let reserve = if clipped_parent {
+            vec2(r.width().min(parent_avail_w), r.height())
+        } else {
+            r.size()
+        };
+        ui.allocate_space(reserve);
+        r
+    } else {
+        ui.scope(render_box).inner.rect
+    };
     if let Some(c) = content_natural {
         if held_column {
             let last: Option<f32> = ui.data(|d| d.get_temp(natural_id));

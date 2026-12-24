@@ -943,6 +943,7 @@ mod tests {
             title: "Song".into(),
             artists: Vec::new(),
             album: String::new(),
+            album_artist: None,
             art_url: None,
             art_small_url: None,
             duration_ms: 180_000,

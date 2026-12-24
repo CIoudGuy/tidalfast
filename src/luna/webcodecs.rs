@@ -76,6 +76,7 @@ enum Backend {
         params: CodecParameters,
         fallback_rate: u32,
         fallback_channels: usize,
+        sample_buf: Option<(symphonia::core::audio::SignalSpec, SampleBuffer<f32>)>,
     },
     Pcm {
         format: PcmFormat,
@@ -166,9 +167,9 @@ fn symphonia_channels(channels: usize) -> Option<Channels> {
 }
 
 fn f32_slice_to_le_bytes(samples: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(samples.len() * 4);
-    for &s in samples {
-        out.extend_from_slice(&s.to_le_bytes());
+    let mut out = vec![0u8; samples.len() * 4];
+    for (dst, &s) in out.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+        *dst = s.to_le_bytes();
     }
     out
 }
@@ -178,14 +179,15 @@ fn deinterleave_planar_bytes(interleaved: &[f32], channels: usize, frames: usize
         let len = frames.min(interleaved.len());
         return f32_slice_to_le_bytes(&interleaved[..len]);
     }
-    let mut out = Vec::with_capacity(channels * frames * 4);
+    let mut out = vec![0u8; channels * frames * 4];
     for ch in 0..channels {
-        for frame in 0..frames {
+        let plane = &mut out[ch * frames * 4..(ch + 1) * frames * 4];
+        for (frame, dst) in plane.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let s = interleaved
                 .get(frame * channels + ch)
                 .copied()
                 .unwrap_or(0.0);
-            out.extend_from_slice(&s.to_le_bytes());
+            *dst = s.to_le_bytes();
         }
     }
     out
@@ -296,6 +298,7 @@ impl Backend {
             params,
             fallback_rate,
             fallback_channels,
+            sample_buf: None,
         })
     }
 
@@ -307,9 +310,13 @@ impl Backend {
                 }
             }
             Self::Symphonia {
-                decoder, params, ..
+                decoder,
+                params,
+                sample_buf,
+                ..
             } => {
                 decoder.reset();
+                *sample_buf = None;
                 if let Ok(fresh) =
                     symphonia::default::get_codecs().make(params, &DecoderOptions::default())
                 {
@@ -355,6 +362,7 @@ impl Backend {
                 decoder,
                 fallback_rate,
                 fallback_channels,
+                sample_buf,
                 ..
             } => {
                 let packet = Packet::new_from_slice(0, 0, 0, data);
@@ -376,7 +384,17 @@ impl Backend {
                 } else {
                     *fallback_rate
                 };
-                let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                let needed = decoded.capacity() * spec.channels.count();
+                let reuse = sample_buf
+                    .as_ref()
+                    .is_some_and(|(s, b)| *s == spec && b.capacity() >= needed);
+                if !reuse {
+                    *sample_buf = Some((
+                        spec,
+                        SampleBuffer::<f32>::new(decoded.capacity() as u64, spec),
+                    ));
+                }
+                let (_, buf) = sample_buf.as_mut().expect("sample buffer initialized");
                 buf.copy_interleaved_ref(decoded);
                 let bytes = deinterleave_planar_bytes(buf.samples(), channels, frames);
                 Ok(Some(DecodedPlanar {
@@ -556,16 +574,31 @@ fn js_decode<'js>(
     off: f64,
     len: f64,
 ) -> rquickjs::Result<Option<Object<'js>>> {
-    let chunk = slice_from_ab(&ctx, Some(buf), off, len, MAX_CHUNK_BYTES)?.unwrap_or_default();
-    let decoded = STATE.with(|cell| {
-        let mut s = cell.borrow_mut();
-        let dec = s
-            .decoders
-            .get_mut(&(id as u64))
-            .ok_or_else(|| "AudioDecoder is closed".to_string())?;
-        dec.decode(&chunk)
-    });
+    // Borrow encoded bytes directly from the ArrayBuffer without a per-packet Vec copy.
+    let decoded = {
+        // SAFETY: slice does not escape this block and no JS runs while borrowed.
+        let all = unsafe { buf.as_bytes() }
+            .ok_or_else(|| Exception::throw_type(&ctx, "detached buffer"))?;
+        let start = (off.max(0.0) as usize).min(all.len());
+        let count = (len.max(0.0) as usize).min(all.len() - start);
+        if count > MAX_CHUNK_BYTES {
+            return Err(Exception::throw_range(
+                &ctx,
+                "WebCodecs buffer exceeds maximum size",
+            ));
+        }
+        let chunk = &all[start..start + count];
+        STATE.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let dec = s
+                .decoders
+                .get_mut(&(id as u64))
+                .ok_or_else(|| "AudioDecoder is closed".to_string())?;
+            dec.decode(chunk)
+        })
+    };
     let decoded = decoded.map_err(|e| Exception::throw_message(&ctx, &e))?;
+    super::worker::pace_native_work();
     let Some(audio) = decoded else {
         return Ok(None);
     };

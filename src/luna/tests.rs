@@ -81,6 +81,8 @@ mod plugin_round65_tests;
 mod plugin_round66_tests;
 #[path = "plugin_round67_tests.rs"]
 mod plugin_round67_tests;
+#[path = "plugin_round68_tests.rs"]
+mod plugin_round68_tests;
 #[cfg(feature = "demo")]
 #[path = "plugrec_tests.rs"]
 mod plugrec_tests;
@@ -174,6 +176,8 @@ mod theme_round66_tests;
 mod theme_round67_tests;
 #[path = "theme_round68_tests.rs"]
 mod theme_round68_tests;
+#[path = "theme_round69_tests.rs"]
+mod theme_round69_tests;
 #[path = "theme_tests.rs"]
 mod theme_tests;
 #[path = "tidal247_tests.rs"]

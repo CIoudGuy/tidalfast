@@ -11,7 +11,8 @@
 //!   adjustment, and zero banding or corner creases on sharp 0 px corners
 //! - Premultiplied alpha blending matching `egui_glow` and `backdrop.rs`
 
-use std::sync::{Arc, Mutex, Weak};
+use std::cell::RefCell;
+use std::sync::{Arc, Weak};
 
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
@@ -403,6 +404,14 @@ impl<C, V> ContextCache<C, V> {
     }
 
     fn get_or_insert_with(&mut self, ctx: &Arc<C>, init: impl FnOnce() -> V) -> &mut V {
+        // Hot path: single live GL context skips Weak::upgrade + retain and
+        // Arc::downgrade atomic RMW on every box-shadow draw callback.
+        if self.entries.len() == 1
+            && self.entries[0].0.strong_count() > 0
+            && std::ptr::eq(self.entries[0].0.as_ptr(), Arc::as_ptr(ctx))
+        {
+            return &mut self.entries[0].1;
+        }
         self.prune();
         let weak = Arc::downgrade(ctx);
         if let Some(pos) = self.entries.iter().position(|(w, _)| w.ptr_eq(&weak)) {
@@ -413,7 +422,10 @@ impl<C, V> ContextCache<C, V> {
     }
 }
 
-static GPU: Mutex<ContextCache<glow::Context, Option<Gpu>>> = Mutex::new(ContextCache::new());
+thread_local! {
+    static GPU: RefCell<ContextCache<glow::Context, Option<Gpu>>> =
+        const { RefCell::new(ContextCache::new()) };
+}
 
 unsafe fn compile_program(gl: &glow::Context, header: &str) -> Option<glow::Program> {
     unsafe {
@@ -487,15 +499,6 @@ unsafe fn draw(
     inset: bool,
     opacity: f32,
 ) {
-    let Ok(mut all) = GPU.lock() else {
-        return;
-    };
-    let Some(gpu) = all
-        .get_or_insert_with(gl, || unsafe { Gpu::new(gl) })
-        .as_ref()
-    else {
-        return;
-    };
     let ppp = info.pixels_per_point;
     let [screen_w, screen_h] = info.screen_size_px.map(|v| v as i32);
     if screen_w <= 0 || screen_h <= 0 {
@@ -547,75 +550,85 @@ unsafe fn draw(
     if q_x1 <= q_x0 || q_y1 <= q_y0 {
         return;
     }
-    let ndc_x = |x: f32| x / screen_w as f32 * 2.0 - 1.0;
-    let ndc_y = |y: f32| y / screen_h as f32 * 2.0 - 1.0;
-    let bounds = [
-        box_rect.min.x * ppp,
-        screen_h as f32 - box_rect.max.y * ppp,
-        box_rect.width() * ppp,
-        box_rect.height() * ppp,
-    ];
-    let [ur, ug, ub, ua] = layer.color.to_srgba_unmultiplied();
-    let col = [
-        f32::from(ur) / 255.0,
-        f32::from(ug) / 255.0,
-        f32::from(ub) / 255.0,
-        (f32::from(ua) / 255.0) * opacity,
-    ];
-    let px_scale = ppp * scale;
-    unsafe {
-        gl.viewport(0, 0, screen_w, screen_h);
-        gl.enable(glow::SCISSOR_TEST);
-        gl.scissor(
-            clip.left_px,
-            clip.from_bottom_px,
-            clip.width_px,
-            clip.height_px,
-        );
-        gl.enable(glow::BLEND);
-        gl.blend_equation(glow::FUNC_ADD);
-        gl.blend_func_separate(
-            glow::ONE,
-            glow::ONE_MINUS_SRC_ALPHA,
-            glow::ONE_MINUS_DST_ALPHA,
-            glow::ONE,
-        );
-        gl.bind_vertex_array(Some(gpu.vao));
-        gl.use_program(Some(gpu.program));
-        gl.uniform_4_f32(
-            gpu.u_quad.as_ref(),
-            ndc_x(q_x0),
-            ndc_y(q_y0),
-            ndc_x(q_x1),
-            ndc_y(q_y1),
-        );
-        gl.uniform_4_f32(
-            gpu.u_box.as_ref(),
-            bounds[0],
-            bounds[1],
-            bounds[2],
-            bounds[3],
-        );
-        // GL's y runs up: bottom-left (sw), bottom-right (se), top-right (ne), top-left (nw).
-        gl.uniform_4_f32(
-            gpu.u_radii.as_ref(),
-            f32::from(corners.sw) * px_scale,
-            f32::from(corners.se) * px_scale,
-            f32::from(corners.ne) * px_scale,
-            f32::from(corners.nw) * px_scale,
-        );
-        gl.uniform_2_f32(
-            gpu.u_offset.as_ref(),
-            layer.offset_x * px_scale,
-            -layer.offset_y * px_scale,
-        );
-        gl.uniform_1_f32(gpu.u_sigma.as_ref(), (layer.blur * 0.5) * px_scale);
-        gl.uniform_1_f32(gpu.u_spread.as_ref(), layer.spread * px_scale);
-        gl.uniform_4_f32(gpu.u_color.as_ref(), col[0], col[1], col[2], col[3]);
-        gl.uniform_1_i32(gpu.u_inset.as_ref(), i32::from(inset));
-        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-        gl.bind_vertex_array(None);
-    }
+    let _timer = crate::luna::ui_stats::time_shadow_callback();
+    GPU.with(|cell| {
+        let mut all = cell.borrow_mut();
+        let Some(gpu) = all
+            .get_or_insert_with(gl, || unsafe { Gpu::new(gl) })
+            .as_ref()
+        else {
+            return;
+        };
+        let ndc_x = |x: f32| x / screen_w as f32 * 2.0 - 1.0;
+        let ndc_y = |y: f32| y / screen_h as f32 * 2.0 - 1.0;
+        let bounds = [
+            box_rect.min.x * ppp,
+            screen_h as f32 - box_rect.max.y * ppp,
+            box_rect.width() * ppp,
+            box_rect.height() * ppp,
+        ];
+        let [ur, ug, ub, ua] = layer.color.to_srgba_unmultiplied();
+        let col = [
+            f32::from(ur) / 255.0,
+            f32::from(ug) / 255.0,
+            f32::from(ub) / 255.0,
+            (f32::from(ua) / 255.0) * opacity,
+        ];
+        let px_scale = ppp * scale;
+        unsafe {
+            gl.viewport(0, 0, screen_w, screen_h);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(
+                clip.left_px,
+                clip.from_bottom_px,
+                clip.width_px,
+                clip.height_px,
+            );
+            gl.enable(glow::BLEND);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
+            gl.bind_vertex_array(Some(gpu.vao));
+            gl.use_program(Some(gpu.program));
+            gl.uniform_4_f32(
+                gpu.u_quad.as_ref(),
+                ndc_x(q_x0),
+                ndc_y(q_y0),
+                ndc_x(q_x1),
+                ndc_y(q_y1),
+            );
+            gl.uniform_4_f32(
+                gpu.u_box.as_ref(),
+                bounds[0],
+                bounds[1],
+                bounds[2],
+                bounds[3],
+            );
+            // GL's y runs up: bottom-left (sw), bottom-right (se), top-right (ne), top-left (nw).
+            gl.uniform_4_f32(
+                gpu.u_radii.as_ref(),
+                f32::from(corners.sw) * px_scale,
+                f32::from(corners.se) * px_scale,
+                f32::from(corners.ne) * px_scale,
+                f32::from(corners.nw) * px_scale,
+            );
+            gl.uniform_2_f32(
+                gpu.u_offset.as_ref(),
+                layer.offset_x * px_scale,
+                -layer.offset_y * px_scale,
+            );
+            gl.uniform_1_f32(gpu.u_sigma.as_ref(), (layer.blur * 0.5) * px_scale);
+            gl.uniform_1_f32(gpu.u_spread.as_ref(), layer.spread * px_scale);
+            gl.uniform_4_f32(gpu.u_color.as_ref(), col[0], col[1], col[2], col[3]);
+            gl.uniform_1_i32(gpu.u_inset.as_ref(), i32::from(inset));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.bind_vertex_array(None);
+        }
+    });
 }
 
 // -----------------------------------------------------------------------------
@@ -1146,5 +1159,33 @@ mod tests {
                 "GPU inset shadow should use PaintCallback"
             );
         }
+    }
+
+    #[test]
+    fn context_cache_fast_path_hits_single_context_and_prunes_dead_entries() {
+        let mut cache: ContextCache<u32, usize> = ContextCache::new();
+        let a = Arc::new(1u32);
+        let mut inits = 0usize;
+        *cache.get_or_insert_with(&a, || {
+            inits += 1;
+            10
+        }) += 1;
+        // Repeated lookups on the sole live context hit the fast path with no re-init.
+        assert_eq!(
+            *cache.get_or_insert_with(&a, || {
+                inits += 1;
+                99
+            }),
+            11
+        );
+        assert_eq!(inits, 1);
+
+        let b = Arc::new(2u32);
+        assert_eq!(*cache.get_or_insert_with(&b, || 20), 20);
+        assert_eq!(cache.entries.len(), 2);
+
+        drop(a);
+        assert_eq!(*cache.get_or_insert_with(&b, || 99), 20);
+        assert_eq!(cache.entries.len(), 1);
     }
 }

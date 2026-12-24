@@ -241,6 +241,11 @@ const STORE_INDEX: &[(&str, &str, &str)] = &[
         "@solomag/lunatic-appearance",
     ),
     (
+        "Solomag/lunatic-ui",
+        "solomag.desktop-connect-native.mjs",
+        "@solomag/desktop-connect-native",
+    ),
+    (
         "Drousis3/Tidaluna-nice-to-have-plugins",
         "imp.local-files.mjs",
         "@imp/local-files",
@@ -266,7 +271,7 @@ fn labels_match_their_store_entries_and_nothing_else() {
     got.sort_unstable();
     want.sort_unstable();
     assert_eq!(got, want);
-    assert_eq!(got.len(), 20);
+    assert_eq!(got.len(), 22);
     // Every row targets an entry of the index, in the repository it names.
     for row in COMPAT {
         assert!(
@@ -325,7 +330,8 @@ fn labels_are_keyed_by_store_and_package_name() {
             "Avatar",
             "Themer",
             "@solomag/lunatic-appearance",
-            "@visiuun/optimizer"
+            "@visiuun/optimizer",
+            "@jxnxsdev/total-play-time",
         ]
     );
     // Fully supported plugins carry no label.
@@ -339,11 +345,6 @@ fn labels_are_keyed_by_store_and_package_name() {
             "visiuun/tidaluna-plugins",
             "visiuun.immersive-bloom.mjs",
             "@visiuun/immersive-bloom",
-        ),
-        (
-            "jxnxsdev/luna-plugins",
-            "jxnxsdev.total-play-time.mjs",
-            "@jxnxsdev/total-play-time",
         ),
         (
             "jxnxsdev/luna-plugins",
@@ -463,6 +464,8 @@ const NEW_REASONS: &[&str] = &[
     "@solomag/lunatic-appearance",
     "@visiuun/dj",
     "@visiuun/optimizer",
+    "@jxnxsdev/total-play-time",
+    "@solomag/desktop-connect-native",
 ];
 
 /// The plugins that run once the user gives them a permission are labelled
@@ -493,9 +496,15 @@ fn plugins_behind_a_permission_say_so() {
         // Both DJ mode and transitions-only call mixer.open() (WebContentsView)
         // as their first step, which needs a browser engine.
         "@visiuun/dj",
+        // Needs UDP mDNS sockets (dgram) for TIDAL Connect receiver discovery.
+        "@solomag/desktop-connect-native",
     ] {
         assert_eq!(level(name), Some(Compat::NotSupported), "{name}");
     }
+    assert_eq!(
+        level("@jxnxsdev/total-play-time"),
+        Some(Compat::PartlySupported)
+    );
     assert_eq!(level("@squadgazzz/playlist-indicator"), None);
     assert_eq!(level("@jxnxsdev/miniplayer"), None);
     assert_eq!(level("@jxnxsdev/lyrics-everywhere"), None);

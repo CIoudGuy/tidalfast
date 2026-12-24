@@ -913,10 +913,10 @@
 	const PSEUDO_KINDS = new Set(["before", "after", "track", "thumb", "selection"]);
 	const sheetSize = (sh) => (sh._szVer === sh._ver ? sh._sz : ((sh._szVer = sh._ver), (sh._sz = (sh._src ?? "").length || sh.cssRules.reduce((n, r) => n + (r.cssText?.length ?? 0), 0))));
 	let tidalHoverItems = null;
-	const compileSheet = (sh, tree, own, pluginOnly, sizeKey) => {
+	const compileSheet = (sh, tree, own, pluginOnly, sizeKey, themeDefault = false) => {
 		const cache = (sh._cache ??= new Map());
 		const prev = cache.get(tree);
-		if (prev && prev.ver === (sh._ver ?? 1) && prev.own === own && prev.pluginOnly === pluginOnly && (!prev.hasMedia || prev.sizeKey === sizeKey)) return prev;
+		if (prev && prev.ver === (sh._ver ?? 1) && prev.own === own && prev.pluginOnly === pluginOnly && prev.themeDefault === themeDefault && (!prev.hasMedia || prev.sizeKey === sizeKey)) return prev;
 		let hasMedia = false;
 		const rules = [];
 		const fonts = [];
@@ -943,6 +943,7 @@
 		let hasSiblings = false;
 		let empty = false;
 		let author = false;
+		let authorVars = false;
 		let localOrder = 0;
 		const readsVars = (v) => {
 			if (v.includes("var(")) for (const m of v.matchAll(/var\(\s*(--[\w-]+)/g)) varNames.add(m[1]);
@@ -1066,7 +1067,9 @@
 							pseudoSigs.push(`${last.peName}:${sig}`);
 							continue;
 						}
-						const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree, containers };
+						const usesVar = decls.some((d) => String(d.value).includes("var("));
+						if (!own && decls.some((d) => d.name.startsWith("--"))) authorVars = true;
+						const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, themeDefault, usesVar, tree, containers };
 						if (!own) author = true;
 						ownReads(steps.at(-1).c);
 						const tkey = keyOf(last);
@@ -1116,6 +1119,7 @@
 			ver: sh._ver ?? 1,
 			own,
 			pluginOnly,
+			themeDefault,
 			hasMedia,
 			sizeKey,
 			localOrder,
@@ -1142,6 +1146,7 @@
 			hasSiblings,
 			empty,
 			author,
+			authorVars,
 			pseudoSig: pseudoSigs.join("\u0002"),
 			hasSig: hasSigs.join("\0"),
 		};
@@ -1220,6 +1225,7 @@
 		let order = 0;
 		let bytes = 0;
 		let author = false;
+		let authorVars = false;
 		const hostRules = [];
 		const slotted = [];
 		const parts = [];
@@ -1244,7 +1250,8 @@
 				}
 				bytes += sz;
 			}
-			const cs = compileSheet(sh, tree, own, pluginOnly, size);
+			const themeDefault = sh === themedTidal;
+			const cs = compileSheet(sh, tree, own, pluginOnly, size, themeDefault);
 			compiledList.push({ sh, cs, tree, own, pluginOnly });
 			const baseOrder = order;
 			order += cs.localOrder;
@@ -1306,6 +1313,7 @@
 			if (cs.hasSiblings) hasSiblings = true;
 			if (cs.empty) empty = true;
 			if (cs.author) author = true;
+			if (cs.authorVars) authorVars = true;
 		}
 		if (author && !L.page) {
 			if (!tidalHoverItems) {
@@ -1345,7 +1353,7 @@
 		const regSig = registered.size || initials.size ? `${[...registered].sort().join("\0")}\u0001${[...initials].map(([k, v]) => `${k}=${v}`).sort().join("\0")}` : "";
 		const pseudoSig = compiledList.filter((s) => s.cs.pseudoSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.pseudoSig}`).join("\u0003");
 		const hasSig = compiledList.filter((s) => s.cs.hasSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.hasSig}`).join("\u0003");
-		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, active: active || (author && !L.page && !!CASCADE?.states?.active), regSig, pseudoSig, hasSig, sheets: compiledList };
+		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, active: active || (author && !L.page && !!CASCADE?.states?.active), authorVars, regSig, pseudoSig, hasSig, sheets: compiledList };
 		return index;
 	};
 	// `@keyframes` body -> [[offset 0..1, Map name -> value]], sorted.
@@ -2387,6 +2395,7 @@
 			const reach = reachingRules(ix, el, tree);
 			if (reach) {
 				const out = shadowCascade(matched, reach, inline);
+				out._author = true;
 				if (el._hostKey !== undefined && !out.has("margin") && !(out.has("margin-top") && out.has("margin-right") && out.has("margin-bottom") && out.has("margin-left"))) out._partialMargin = true;
 				return out;
 			}
@@ -2418,7 +2427,11 @@
 		}
 		if (imp._partialMargin !== undefined) normal._partialMargin = imp._partialMargin;
 		for (const [k, v] of imp) put(normal, k, v);
-		if (el._hostKey !== undefined && !normal.has("margin") && !(normal.has("margin-top") && normal.has("margin-right") && normal.has("margin-bottom") && normal.has("margin-left"))) normal._partialMargin = true;
+		if (el._hostKey !== undefined) {
+			const rootVarsAuthor = ix.authorVars || !!(g.document.documentElement?._pluginStyle || g.document.body?._pluginStyle || D.wimp?._pluginStyle);
+			normal._author = !!el._pluginStyle || matched.some((r) => !r.own || r.themeDefault || (rootVarsAuthor && r.usesVar));
+			if (!normal.has("margin") && !(normal.has("margin-top") && normal.has("margin-right") && normal.has("margin-bottom") && normal.has("margin-left"))) normal._partialMargin = true;
+		}
 		return normal;
 	};
 	// The rules of other trees that reach `el`: `:host` rules of its own
@@ -3488,12 +3501,20 @@
 					if (vars === (el._cc?.myVars ?? NO_VARS)) vars = new Map(vars);
 					vars.set(k, v);
 				}
-			// The words it draws (Tidal TUI's `content: "Tabs"` box labels).
-			const words = hasContent(decls) ? contentText(fastResolve(decls.get("content"), vars)) : "";
+			// The words and/or image URL it draws (`content: "Tabs"`,
+			// `content: ""`, or `content: url("data:image/svg+xml,...")`).
+			const explicitContent = hasContent(decls);
+			const rawContent = explicitContent ? fastResolve(decls.get("content"), vars) : "";
+			if (explicitContent && /^(none|normal)$/i.test(rawContent.trim())) continue;
+			const resolvedContent = explicitContent;
+			const words = resolvedContent ? contentText(rawContent) : "";
+			const imgUrl = resolvedContent ? contentUrl(rawContent) : null;
 			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
-			const st = toStyle(decls, vars, pseudoParent) ?? (words.trim() ? {} : null);
+			const st = toStyle(decls, vars, pseudoParent) ?? (words.trim() || imgUrl ? {} : null);
 			if (!st) continue;
+			if (imgUrl) st["content-image"] = imgUrl;
 			if (words.trim()) st.content = words;
+			else if (resolvedContent && !imgUrl) st.content = "";
 			// `--img: none` on TIDAL's header art box drops the art its
 			// own rule paints from that variable.
 			if (/^none$/i.test((decls.get("--img") ?? "").trim()) && st["background-image"] === undefined) st["background-image"] = "none";
@@ -3548,6 +3569,20 @@
 			},
 		);
 		return out;
+	};
+	const contentUrl = (v) => {
+		let found = null;
+		String(v ?? "").replace(
+			/url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|([^)\s]+))\s*\)|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'/gi,
+			(_, dq, sq, bare) => {
+				if (found === null && (dq !== undefined || sq !== undefined || bare !== undefined)) {
+					const raw = dq !== undefined ? unescapeCss(dq) : sq !== undefined ? unescapeCss(sq) : bare.trim();
+					if (raw) found = raw;
+				}
+				return "";
+			},
+		);
+		return found;
 	};
 	// A plugin element's own `::before` / `::after` boxes (lyrics-everywhere's
 	// speech-bubble tail): drawn as the element's first and last child, so
@@ -3684,7 +3719,8 @@
 			if (own) myVars = own;
 		}
 		const parentForStyle = parentOwn ? { ...(parentStyle ?? {}), ...parentOwn } : parentStyle;
-		let st = decls ? toStyle(decls, myVars, parentForStyle) : null;
+		const skipHostDefault = el._hostKey !== undefined && decls && decls._author === false;
+		let st = decls && !skipHostDefault ? toStyle(decls, myVars, parentForStyle) : null;
 		let inh = st ? { ...(parentStyle ?? {}), ...pickInherited(st) } : parentStyle;
 		if (st?.["-webkit-text-fill-color"] === null) {
 			delete st["-webkit-text-fill-color"];
@@ -3948,7 +3984,7 @@
 		const walk = (el, vars, parentStyle) => {
 			if (L.stat) L.stat("css: visit", Date.now());
 			const decls = cascade(ix, el);
-			const { myVars, st, inh } = resolved(el, decls, vars, parentStyle);
+			let { myVars, st, inh } = resolved(el, decls, vars, parentStyle);
 			const isRoot = isRootEl(el);
 			if (st) {
 				if (el._hostKey === undefined && !isRoot) injStyles.set(el, st);
@@ -3976,7 +4012,17 @@
 				if (page["background-image"] === "none") delete page["background-image"];
 				if (el === D.wimp) wimpFill = st?.["background-color"];
 			}
-			for (const c of D.flatKids(el)) if (c instanceof g.Element && c.localName !== "head" && c.localName !== "style" && c.localName !== "script") walk(c, myVars, inh);
+			let childAuthor = false;
+			for (const c of D.flatKids(el)) if (c instanceof g.Element && c.localName !== "head" && c.localName !== "style" && c.localName !== "script") if (walk(c, myVars, inh)) childAuthor = true;
+			// A hover-only TIDAL overlay container (e.g. `._overlay_91ba65b`) whose
+			// own rule only came from `tidalAuthorSheet` (`opacity: 0`) must still
+			// publish its opacity gate when an author rule styled a descendant inside it.
+			if (childAuthor && el._hostKey !== undefined && !isRoot && decls && decls._author === false && ix.bytes > 0 && decls.has("opacity")) {
+				const op = decls.get("opacity");
+				const cur = hostStyles.get(el);
+				hostStyles.set(el, cur ? { ...cur, opacity: fastResolve(op, myVars).trim() } : { opacity: fastResolve(op, myVars).trim() });
+			}
+			return !!(decls?._author) || childAuthor;
 		};
 		const t1 = L.stat ? Date.now() : 0;
 		if (html) walk(html, NO_VARS, null);

@@ -246,9 +246,10 @@ fn a_read_of_the_state_leaves_out_only_the_parts_the_reader_holds() {
         "queue" => read["playQueue"].get("elements").is_some(),
         "songs" => read["content"].get("mediaItems").is_some(),
         "favorites" => read.get("favorites").is_some(),
+        "playing" => read.get("tidalfastCurrentMediaItem").is_some(),
         _ => read["content"].get("trackLists").is_some(),
     };
-    let all = ["queue", "songs", "favorites", "lists"];
+    let all = ["queue", "songs", "favorites", "lists", "playing"];
     let mut held = first["tidalfastParts"].clone();
     let again = redux_state_parts(&snap, &held, &mut parts);
     assert_eq!(again["tidalfastParts"], held, "nothing changed");
@@ -278,8 +279,8 @@ fn a_read_of_the_state_leaves_out_only_the_parts_the_reader_holds() {
             "songs",
             Box::new(|s| s.known_items = songs(&[(1, "A"), (2, "B (live)"), (3, "C")])),
         ),
-        ("songs", Box::new(|s| s.current_item = Some(item(2, "B")))),
-        ("songs", Box::new(|s| s.current_index = Some(1))),
+        ("playing", Box::new(|s| s.current_item = Some(item(2, "B")))),
+        ("playing", Box::new(|s| s.current_index = Some(1))),
         (
             "favorites",
             Box::new(|s| s.favorite_tracks = Vec::new().into()),

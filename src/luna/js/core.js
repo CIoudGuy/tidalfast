@@ -695,13 +695,24 @@
 	// ---------------------------------------------------------------- tidal "modules"
 	// Luna searches TIDAL's webpack modules. Tidalfast offers a small set of
 	// properties the host chooses to share (e.g. the Last.fm API key).
+	const smoothPlaybackTime = (pc) => {
+		const base = +pc?.latestCurrentTime || 0;
+		if (pc?.playbackState !== "PLAYING") return base;
+		const sync = +pc.latestCurrentTimeSyncTimestamp;
+		if (!Number.isFinite(sync) || sync <= 0) return base;
+		const dt = Math.max(0, Math.min(2, (Date.now() - sync) / 1000));
+		const t = base + dt;
+		const dur = +pc.playbackContext?.actualDuration;
+		return Number.isFinite(dur) && dur > 0 ? Math.min(t, dur) : t;
+	};
+	L.playbackTime = smoothPlaybackTime;
 	const hostProps = callOp("module_props", null) ?? {};
 	const tidalModules = {
 		tidalfast: {
 			...hostProps,
 			activePlayer: {
 				get currentTime() {
-					return L.reduxStore?.getState().playbackControls.latestCurrentTime ?? 0;
+					return smoothPlaybackTime(L.reduxStore?.getState().playbackControls);
 				},
 			},
 		},
@@ -758,7 +769,57 @@
 	});
 
 	// ---------------------------------------------------------------- redux
-	const interceptors = {};
+	const interceptorsRaw = {};
+	let interceptorsSynced = "";
+	const syncInterceptors = () => {
+		const active = Object.keys(interceptorsRaw)
+			.filter((k) => interceptorsRaw[k]?.size > 0)
+			.sort();
+		const key = active.join("\0");
+		if (key === interceptorsSynced) return;
+		try {
+			callOp("redux.interceptors", { types: active });
+			interceptorsSynced = key;
+		} catch {}
+	};
+	const wrapInterceptorSet = (set) => {
+		if (!set || set._lunaTracked) return set;
+		const origAdd = set.add.bind(set);
+		const origDel = set.delete.bind(set);
+		const origClear = set.clear.bind(set);
+		set.add = (v) => {
+			const was = set.size;
+			const r = origAdd(v);
+			if (was === 0 && set.size > 0) syncInterceptors();
+			return r;
+		};
+		set.delete = (v) => {
+			const r = origDel(v);
+			if (r && set.size === 0) syncInterceptors();
+			return r;
+		};
+		set.clear = () => {
+			const was = set.size;
+			origClear();
+			if (was > 0) syncInterceptors();
+		};
+		Object.defineProperty(set, "_lunaTracked", { value: true });
+		return set;
+	};
+	const interceptors = new Proxy(interceptorsRaw, {
+		set(target, prop, value) {
+			if (typeof prop === "string" && value instanceof Set) wrapInterceptorSet(value);
+			target[prop] = value;
+			if (typeof prop === "string") syncInterceptors();
+			return true;
+		},
+		deleteProperty(target, prop) {
+			const had = prop in target;
+			delete target[prop];
+			if (had && typeof prop === "string") syncInterceptors();
+			return true;
+		},
+	});
 	const subscribers = new Set();
 	// subscriber -> the plugin that subscribed it.
 	const subscriberOwners = new Map();
@@ -782,6 +843,8 @@
 		const s = callOp("state", { have: held.tags }) ?? {};
 		const tags = s.tidalfastParts;
 		delete s.tidalfastParts;
+		const curItem = s.tidalfastCurrentMediaItem;
+		delete s.tidalfastCurrentMediaItem;
 		if (!tags) return s;
 		const q = (s.playQueue ??= {});
 		const c = (s.content ??= {});
@@ -793,6 +856,7 @@
 		else c.trackLists = held.lists;
 		if ("favorites" in s) held.favorites = s.favorites;
 		else s.favorites = held.favorites;
+		if (curItem && curItem.id) s._tidalfastCurItem = curItem;
 		held.tags = tags;
 		return s;
 	};
@@ -1023,7 +1087,10 @@
 	// that removes a row and reads the queue back must see the row gone, so
 	// the edit shows until the real queue changes (or a moment passes).
 	let queueOverlay = null;
+	let sourcePropsOverlay = null;
 	let realQueueSig = "";
+	let realSourceSig = "";
+	const sourceSig = (q) => `${q?.sourceEntityId ?? ""}|${q?.sourceEntityType ?? ""}|${q?.sourceName ?? ""}|${q?.sourceUrl ?? ""}`;
 	const queueSig = (q) => {
 		const els = q?.elements ?? [];
 		if (els !== sigOf) {
@@ -1050,6 +1117,23 @@
 			if (i < ci) ci--;
 		} else if (type === "playQueue/CLEAR_ACTIVE_ITEMS" || type === "playQueue/CLEAR_QUEUE") {
 			els = [...els.slice(0, ci + 1), ...els.slice(ci + 1 + clearRoom)];
+		} else if (type === "playQueue/RESET") {
+			sourcePropsOverlay = null;
+			return;
+		} else if (type === "playQueue/SET_SOURCE_PROPERTIES" && p && typeof p === "object") {
+			const patch = {};
+			if ("name" in p) patch.sourceName = p.name;
+			if ("trackListName" in p) patch.sourceTrackListName = p.trackListName;
+			if ("entityId" in p) patch.sourceEntityId = p.entityId;
+			if ("entityType" in p) patch.sourceEntityType = p.entityType;
+			if ("url" in p) patch.sourceUrl = p.url;
+			if ("sourceName" in p) patch.sourceName = p.sourceName;
+			if ("sourceTrackListName" in p) patch.sourceTrackListName = p.sourceTrackListName;
+			if ("sourceEntityId" in p) patch.sourceEntityId = p.sourceEntityId;
+			if ("sourceEntityType" in p) patch.sourceEntityType = p.sourceEntityType;
+			if ("sourceUrl" in p) patch.sourceUrl = p.sourceUrl;
+			sourcePropsOverlay = { sourceSig: realSourceSig, patch: { ...(sourcePropsOverlay?.patch ?? {}), ...patch } };
+			return;
 		} else return;
 		queueOverlay = { at: Date.now(), sig: realQueueSig, patch: { elements: els, currentIndex: ci } };
 	};
@@ -1084,7 +1168,10 @@
 		if (cached === null || now - cachedAt > 50) {
 			const s = readState();
 			realQueueSig = queueSig(s.playQueue);
+			realSourceSig = sourceSig(s.playQueue);
 			if (queueOverlay && (queueOverlay.sig !== realQueueSig || now - queueOverlay.at > 2500)) queueOverlay = null;
+			if (sourcePropsOverlay && sourcePropsOverlay.sourceSig !== realSourceSig) sourcePropsOverlay = null;
+			if (sourcePropsOverlay && s.playQueue) s.playQueue = { ...s.playQueue, ...sourcePropsOverlay.patch };
 			if (queueOverlay && s.playQueue) s.playQueue = { ...s.playQueue, ...queueOverlay.patch };
 			const c = s.content ?? {};
 			// Redux keeps one object until it changes, and plugins key their
@@ -1102,6 +1189,14 @@
 					if (kept !== old[id]) (merged ??= { ...old })[id] = kept;
 				}
 				content[k] = merged ?? old;
+			}
+			const curItem = s._tidalfastCurItem;
+			delete s._tidalfastCurItem;
+			if (curItem && curItem.id) {
+				hostMediaItems.add(curItem.id);
+				const old = content.mediaItems ?? {};
+				const kept = stabilize(old[curItem.id], curItem.entry);
+				if (kept !== old[curItem.id]) content.mediaItems = { ...old, [curItem.id]: kept };
 			}
 			for (const [id, rec] of pluginMediaItems) {
 				if (!hostMediaItems.has(id) && !(id in content.mediaItems)) {
@@ -1196,6 +1291,20 @@
 			// The host refused a store write the reducer made (an exclusive
 			// output the platform lacks): put the slice's value back.
 			if (reply && reply.patch) for (const [slice, patch] of Object.entries(reply.patch)) local[slice] = { ...local[slice], ...patch };
+			// Account-write gated Redux action (playlist removal): ask via the
+			// existing account-write prompt and re-dispatch if approved.
+			if (reply && reply.askAccountWrite && who) {
+				const pl = String(action.payload?.playlistUUID ?? action.payload?.playlistId ?? "");
+				const url = `https://desktop.tidal.com/v1/playlists/${encodeURIComponent(pl)}/items`;
+				L.allowAccountWrite(who, "DELETE", url)
+					.then((allowed) => {
+						if (!allowed) return;
+						callOp("redux.dispatch", { type: action.type, payload: action.payload === undefined ? null : action.payload, plugin: who });
+						invalidate();
+						notifySubscribers();
+					})
+					.catch(L.reportError);
+			}
 		} catch (err) {
 			L.reportError(err);
 		}
@@ -1239,10 +1348,12 @@
 		if (devLog.redux !== null) logRedux(type, payload);
 		const watch = editableAnswer(type) && payload !== undefined ? { type, payload, json: JSON.stringify(payload), left: 120 } : null;
 		const go = runInterceptors(type, payload);
-		if (go)
+		if (go) {
+			if (type === "playQueue/RESET") sourcePropsOverlay = null;
 			try {
 				localReducer(type, payload);
 			} catch {}
+		}
 		// An interceptor that read the store saw it before the action: what
 		// it reads next has the action in it.
 		invalidate();
@@ -1859,7 +1970,7 @@
 	// the host's native dialog; the plugin's `fs` can then reach the pick.
 	L.fileDialog = async (kind, a, b) => {
 		const o = (b !== undefined ? b : a) ?? {};
-		const r = await callOpAsync("file_dialog", { kind, title: o.title, defaultPath: o.defaultPath, filters: o.filters, properties: o.properties, content: typeof o.__content === "string" ? o.__content : undefined });
+		const r = await callOpAsync("file_dialog", { kind, title: o.title, defaultPath: o.defaultPath, filters: o.filters, properties: o.properties, content: typeof o.__content === "string" ? o.__content : undefined, readFiles: o.__readFiles === true ? true : undefined });
 		return r ?? (kind === "save" ? { canceled: true, filePath: "" } : { canceled: true, filePaths: [] });
 	};
 	const nativeExports = {};
@@ -2552,6 +2663,8 @@
 	const loadTokens = {};
 	const pendingDiscards = {};
 	const importing = {};
+	// Plugin names currently checking for or downloading a batch update in Rust.
+	const updatingPlugins = new Set();
 	// A stale instance: its own unloads run; when nothing else owns or is
 	// currently importing the plugin (`modules[name] === undefined && !importing[name]`),
 	// what it left behind goes too.
@@ -2612,6 +2725,7 @@
 			}
 			if (typeof ns.Settings === "function" || (ns.Settings && typeof ns.Settings === "object")) settingsRoots[name] = newSettingsRoot(name, ns.Settings);
 			status(name, "loaded", { hasSettings: !!settingsRoots[name] });
+			updatingPlugins.delete(name);
 			// Rendered now only when its card is on screen (a reload or an
 			// enable from the Plugins tab).
 			syncSettings();
@@ -2622,16 +2736,18 @@
 			if (!current()) return;
 			const msg = err?.message ?? String(err);
 			plugin.loadError._ = msg;
+			updatingPlugins.delete(name);
 			await unloadPlugin({ name, quiet: true });
 			status(name, "error", { error: msg, stack: err?.stack ?? null });
 		}
 	};
 	// TidaLuna's `pendingDependencyOf` (1.20.7-beta): another enabled plugin
-	// `dependant` uses that has not loaded yet.
+	// `dependant` uses that has not loaded yet, or is still mid-update in the
+	// same batch update pass.
 	const pendingDependencyOf = (plugin, dependant) => {
 		for (const other of Object.values(LunaPlugin.plugins)) {
 			if (other === plugin || other === dependant || !other.dependants.has(dependant)) continue;
-			if (other._enabled._ && other.store.installed !== false && modules[other.name] === undefined) return other;
+			if (other._enabled._ && other.store.installed !== false && (modules[other.name] === undefined || updatingPlugins.has(other.name))) return other;
 		}
 		return undefined;
 	};
@@ -2651,6 +2767,15 @@
 				callOp("plugin.control", { name: dependant.name, action: "reload" });
 			} catch (err) {
 				L.reportError(err);
+			}
+		}
+	};
+	// After a plugin exits the batch-update set without reloading (no update
+	// available or fetch failed), unblock any dependant that was waiting on it.
+	const flushPendingDependants = () => {
+		for (const plugin of Object.values(LunaPlugin.plugins)) {
+			if (modules[plugin.name] !== undefined && !updatingPlugins.has(plugin.name) && plugin.dependants.size > 0) {
+				loadDependants(plugin);
 			}
 		}
 	};
@@ -2705,6 +2830,17 @@
 		switch (kind) {
 			case "load":
 				return void loadPlugin(arg);
+			case "updating_plugins": {
+				const next = new Set(Array.isArray(arg?.names) ? arg.names : []);
+				let released = false;
+				for (const prev of updatingPlugins) {
+					if (!next.has(prev)) released = true;
+				}
+				updatingPlugins.clear();
+				for (const n of next) updatingPlugins.add(n);
+				if (released) flushPendingDependants();
+				return;
+			}
 			case "deliver_to_plugin": {
 				const target = arg?.plugin;
 				if (!target || modules[target] === undefined) return;
@@ -2764,6 +2900,7 @@
 						}
 					}
 				}
+				if (Array.isArray(arg.local) && arg.local.length) L.forgetLocalStorage?.(arg.local);
 				return;
 			}
 			case "render_settings":

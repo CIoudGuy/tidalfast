@@ -159,11 +159,22 @@ impl Shared {
 }
 
 struct Clip {
+    ctx_id: u64,
     shared: Arc<Shared>,
     texture: Option<TextureHandle>,
     last_painted: Instant,
     /// The pass that painted it last.
     last_pass: u64,
+}
+
+/// Stable per-`egui::Context` identifier so textures and decoder threads tied
+/// to a destroyed window context are recognized and dropped cleanly.
+pub(crate) fn context_id(ctx: &egui::Context) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = egui::Id::new("tidalfast-window-context-id");
+    ctx.data_mut(|data| {
+        *data.get_temp_mut_or_insert_with(id, || NEXT.fetch_add(1, Ordering::Relaxed))
+    })
 }
 
 impl Drop for Clip {
@@ -226,12 +237,20 @@ pub fn paint(
     let pass = ui.ctx().cumulative_pass_nr();
     sweep(&mut clips, now, pass);
     let key = (uuid.to_string(), size);
+    let ctx_id = context_id(ui.ctx());
     // With less motion asked for, a clip already on screen holds its
     // frame and no new one starts: the still cover stays.
     let reduced = crate::motion::reduced(ui.ctx());
     // Nobody sees the window (covered by others): the clip holds its frame
     // and its decoder waits, as for a paused song.
     let animate = animate && !reduced && !crate::theme::unseen(ui.ctx());
+    if clips
+        .get(&key)
+        .is_some_and(|existing| existing.ctx_id != ctx_id)
+    {
+        // Window context was recreated: drop the stale texture and thread.
+        clips.remove(&key);
+    }
     if reduced && !clips.contains_key(&key) {
         return false;
     }
@@ -245,6 +264,7 @@ pub fn paint(
             Arc::clone(&shared),
         );
         Clip {
+            ctx_id,
             shared,
             texture: None,
             last_painted: now,
@@ -348,6 +368,14 @@ pub fn sweep_idle(ctx: &egui::Context, enabled: bool) {
 pub fn stop_all() {
     if let Ok(mut clips) = clips().lock() {
         clips.clear();
+    }
+}
+
+/// Stops every animated cover tied to `ctx_id` (e.g. when a window is hidden
+/// or replaced by a new `egui::Context`).
+pub(crate) fn stop_for_context(ctx_id: u64) {
+    if let Ok(mut clips) = clips().lock() {
+        clips.retain(|_, clip| clip.ctx_id != ctx_id);
     }
 }
 

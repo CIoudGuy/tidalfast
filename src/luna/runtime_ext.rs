@@ -111,33 +111,31 @@ pub(crate) fn export_file_name() -> String {
     )
 }
 
-/// The base of a colourway at `url`, from its GitHub repository's file list.
+/// The base (or companion defaults stylesheet) of a theme at `url`, from its
+/// GitHub repository's file list.
 fn find_base(c: &reqwest::blocking::Client, url: &str, css: &str) -> Option<(String, String)> {
     let os = super::super::themes::this_os();
-    super::super::themes::discover_base(
-        url,
-        css,
-        os,
-        &mut |repo_ref| {
-            let (repo, reference) = repo_ref.split_once('@')?;
-            let r = c
-                .get(format!(
-                    "https://api.github.com/repos/{repo}/git/trees/{reference}?recursive=1"
-                ))
-                .send()
-                .ok()?;
-            let v: Value = r.error_for_status().ok()?.json().ok()?;
-            Some(
-                v["tree"]
-                    .as_array()?
-                    .iter()
-                    .filter(|e| e["type"] == "blob")
-                    .filter_map(|e| e["path"].as_str().map(str::to_string))
-                    .collect(),
-            )
-        },
-        &mut |u| fetch_text(c, u).ok(),
-    )
+    let mut list = |repo_ref: &str| {
+        let (repo, reference) = repo_ref.split_once('@')?;
+        let r = c
+            .get(format!(
+                "https://api.github.com/repos/{repo}/git/trees/{reference}?recursive=1"
+            ))
+            .send()
+            .ok()?;
+        let v: Value = r.error_for_status().ok()?.json().ok()?;
+        Some(
+            v["tree"]
+                .as_array()?
+                .iter()
+                .filter(|e| e["type"] == "blob")
+                .filter_map(|e| e["path"].as_str().map(str::to_string))
+                .collect(),
+        )
+    };
+    let mut get = |u: &str| fetch_text(c, u).ok();
+    super::super::themes::discover_base(url, css, os, &mut list, &mut get)
+        .or_else(|| super::super::themes::discover_companion(url, css, os, &mut list, &mut get))
 }
 
 fn fetch_text(c: &reqwest::blocking::Client, url: &str) -> Result<String, String> {
@@ -234,17 +232,43 @@ impl Engine {
     }
 
     fn apply_saved_themes(&self) {
-        let list: Vec<(String, Option<String>)> = self
-            .inner
-            .borrow()
-            .themes
-            .iter()
-            .filter(|(_, t)| t["enabled"].as_bool() == Some(true))
-            .map(|(u, t)| (u.clone(), super::super::themes::applied_css(t)))
-            .collect();
-        for (url, css) in list {
+        let list: Vec<(String, Option<String>, bool)> = {
+            let mut i = self.inner.borrow_mut();
+            let mut backfilled = false;
+            let list = i
+                .themes
+                .iter_mut()
+                .filter(|(_, t)| t["enabled"].as_bool() == Some(true))
+                .map(|(u, t)| {
+                    let catalog_base = t["baseCss"]
+                        .is_null()
+                        .then(|| crate::plugins::store_index::catalog_base(u))
+                        .flatten();
+                    let needs_companion = catalog_base.is_some();
+                    if let Some(base) = catalog_base {
+                        t["base"] = json!(base);
+                        backfilled = true;
+                    }
+                    (
+                        u.clone(),
+                        super::super::themes::applied_css(t),
+                        needs_companion,
+                    )
+                })
+                .collect();
+            if backfilled {
+                i.save_themes();
+            }
+            list
+        };
+        for (url, css, needs_companion) in list {
             match css {
-                Some(css) => self.apply_theme(&url, Some(css)),
+                Some(css) => {
+                    self.apply_theme(&url, Some(css));
+                    if needs_companion {
+                        self.fetch_theme(&url);
+                    }
+                }
                 None => self.fetch_theme(&url),
             }
         }
@@ -374,7 +398,8 @@ impl Engine {
             (
                 t.and_then(|t| t["base"].as_str())
                     .filter(|b| super::is_secure_source(b))
-                    .map(str::to_string),
+                    .map(str::to_string)
+                    .or_else(|| crate::plugins::store_index::catalog_base(url)),
                 t.is_some_and(|t| !t["baseCss"].is_null()),
             )
         };
@@ -454,7 +479,11 @@ impl Engine {
             // repository, kept inside this theme's own entry. A base named
             // already (the catalogue's, or found before) is taken as fetched.
             let (named, has_base) = i.themes.get(&url).map_or((false, false), |t| {
-                (t["base"].is_string(), !t["baseCss"].is_null())
+                (
+                    t["base"].is_string()
+                        || crate::plugins::store_index::catalog_base(&url).is_some(),
+                    !t["baseCss"].is_null(),
+                )
             });
             let base = match &result {
                 Ok(_) if named => found_base,
@@ -522,7 +551,7 @@ impl Engine {
     }
 
     pub(super) fn set_theme_enabled(&self, url: &str, on: bool) {
-        let css = {
+        let (css, needs_companion) = {
             let mut i = self.inner.borrow_mut();
             let Some(t) = i.themes.get_mut(url) else {
                 return;
@@ -531,15 +560,32 @@ impl Engine {
             if on {
                 t["enabledAt"] = json!(now_ms());
             }
+            let catalog_base = on
+                .then(|| {
+                    t["baseCss"]
+                        .is_null()
+                        .then(|| crate::plugins::store_index::catalog_base(url))
+                })
+                .flatten()
+                .flatten();
+            let needs_companion = catalog_base.is_some();
+            if let Some(base) = catalog_base {
+                t["base"] = json!(base);
+            }
             let css = super::super::themes::applied_css(t);
             i.save_themes();
-            css
+            (css, needs_companion)
         };
         if on {
             self.others_off(url);
         }
         match (on, css) {
-            (true, Some(css)) => self.apply_theme(url, Some(css)),
+            (true, Some(css)) => {
+                self.apply_theme(url, Some(css));
+                if needs_companion {
+                    self.fetch_theme(url);
+                }
+            }
             (true, None) => self.fetch_theme(url),
             (false, _) => self.apply_theme(url, None),
         }

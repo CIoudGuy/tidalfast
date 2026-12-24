@@ -4425,3 +4425,100 @@ msgstr "上传完成"
 #: src/app/uploads.rs:868
 msgid "Couldn't save your changes. Try again."
 msgstr "无法保存你的更改。请重试。"
+
+
+#: src/ui/settings.rs:949
+msgid "Scrobble to Last.fm"
+msgstr "同步播放记录到 Last.fm"
+
+#: src/ui/settings.rs:985
+msgid "API key"
+msgstr "API 密钥"
+
+#: src/ui/settings.rs:1007
+msgid "API secret"
+msgstr "API 密文"
+
+#: src/ui/settings.rs:1035
+msgid "Disconnect"
+msgstr "断开连接"
+
+#: src/ui/settings.rs:1045
+msgid "Connected as {username}"
+msgstr "已连接为 {username}"
+
+#: src/ui/settings.rs:1062
+msgid "Waiting for Last.fm..."
+msgstr "正在等待 Last.fm..."
+
+#: src/ui/settings.rs:1075
+msgid "Connect"
+msgstr "连接"
+
+#: src/ui/settings.rs:1089
+msgid "Session expired"
+msgstr "会话已过期"
+
+#: src/ui/settings.rs
+msgid "Scrobbling"
+msgstr "播放记录"
+
+#: src/ui/settings.rs
+msgid "Scrobble to ListenBrainz"
+msgstr "同步播放记录到 ListenBrainz"
+
+#: src/ui/settings.rs
+msgid "Send Now Playing"
+msgstr "发送正在播放状态"
+
+#: src/ui/settings.rs
+msgid "Sync liked tracks"
+msgstr "同步喜欢的曲目"
+
+#: src/ui/settings.rs
+msgid "Scrobble after"
+msgstr "记录阈值"
+
+#: src/ui/settings.rs
+msgid "Include all artists"
+msgstr "包含所有艺人"
+
+#: src/ui/settings.rs
+msgid "Strip remaster tags"
+msgstr "去除重制版标签"
+
+#: src/ui/settings.rs
+msgid "Strip featuring tags"
+msgstr "去除合作艺人标签"
+
+#: src/ui/settings.rs
+msgid "Scrobble music videos"
+msgstr "记录音乐视频"
+
+#: src/ui/settings.rs
+msgid "Get API key"
+msgstr "获取 API 密钥"
+
+#: src/ui/settings.rs
+msgid "Get token"
+msgstr "获取令牌"
+
+#: src/ui/settings.rs
+msgid "User token"
+msgstr "用户令牌"
+
+#: src/ui/settings.rs
+msgid "Server URL"
+msgstr "服务器地址"
+
+#: src/ui/settings.rs
+msgid "Checking token..."
+msgstr "正在验证令牌..."
+
+#: src/ui/settings.rs
+msgid "Invalid token"
+msgstr "无效令牌"
+
+#: src/ui/settings.rs
+msgid "{count} queued"
+msgstr "{count} 首待同步"

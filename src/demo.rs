@@ -1743,6 +1743,7 @@ fn play_here(app: &mut App) {
             .as_ref()
             .map(|now| now.album_name.clone())
             .unwrap_or_default(),
+        album_artist: None,
         art_url: now.as_ref().and_then(|now| now.art_url.clone()),
         art_small_url: now.as_ref().and_then(|now| now.art_small.clone()),
         duration_ms: now.as_ref().map(|now| now.duration_ms).unwrap_or_default(),

@@ -944,6 +944,580 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         });
     }
 
+    let scrobbling_section = gettext(locale, "Scrobbling");
+    let lastfm_toggle = gettext(locale, "Scrobble to Last.fm");
+    let listenbrainz_toggle = gettext(locale, "Scrobble to ListenBrainz");
+    let now_playing_toggle = gettext(locale, "Send Now Playing");
+    let sync_loved_toggle = gettext(locale, "Sync liked tracks");
+    let scrobble_after_title = gettext(locale, "Scrobble after");
+    let all_artists_toggle = gettext(locale, "Include all artists");
+    let strip_remaster_toggle = gettext(locale, "Strip remaster tags");
+    let strip_feat_toggle = gettext(locale, "Strip featuring tags");
+    let scrobble_videos_toggle = gettext(locale, "Scrobble music videos");
+    let any_scrobbler = app.settings.lastfm_enabled || app.settings.listenbrainz_enabled;
+    let scrobbling_rows = [
+        RowText::new(lastfm_toggle.clone(), ""),
+        RowText::new(listenbrainz_toggle.clone(), ""),
+        RowText::new(now_playing_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(sync_loved_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(scrobble_after_title.clone(), "").when(any_scrobbler),
+        RowText::new(all_artists_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(strip_remaster_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(strip_feat_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(scrobble_videos_toggle.clone(), "").when(any_scrobbler),
+    ];
+    if playback_tab && section_matches(&needle, &scrobbling_section, &scrobbling_rows) {
+        any_visible = true;
+        section(ui, &palette, &scrobbling_section, |ui| {
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &scrobbling_section,
+                &scrobbling_rows[0],
+                |ui| {
+                    if widgets::switch(
+                        ui,
+                        &palette,
+                        &lastfm_toggle,
+                        &mut app.settings.lastfm_enabled,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                        app.actions
+                            .push(Action::SetLastFmEnabled(app.settings.lastfm_enabled));
+                    }
+                },
+            );
+            if app.settings.lastfm_enabled
+                && scrobbling_rows[0].matches(&needle, &scrobbling_section)
+            {
+                ui.add_space(6.0);
+                let locked = matches!(
+                    app.lastfm_status,
+                    crate::lastfm::LastFmStatus::Connected { .. }
+                        | crate::lastfm::LastFmStatus::Authorizing
+                );
+                let proxy_ready = crate::lastfm::proxy_available();
+                let mut edited_now = false;
+                let mut commit = false;
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if !proxy_ready
+                    || !app.settings.lastfm_api_key.trim().is_empty()
+                    || !app.settings.lastfm_api_secret.trim().is_empty()
+                {
+                    ui.add_enabled_ui(!locked, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            let half = ((ui.available_width() - 12.0) / 2.0).max(80.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(half);
+                                let label = gettext(locale, "API key");
+                                let response = widgets::labeled_field(
+                                    ui,
+                                    &palette,
+                                    locale,
+                                    &label,
+                                    &mut app.settings.lastfm_api_key,
+                                    &label,
+                                    false,
+                                );
+                                if response.changed() {
+                                    edited_now = true;
+                                    app.actions.push(Action::LastFmEdited);
+                                }
+                                if response.lost_focus() || (response.has_focus() && enter) {
+                                    commit = true;
+                                }
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(half);
+                                let label = gettext(locale, "API secret");
+                                let response = widgets::labeled_field(
+                                    ui,
+                                    &palette,
+                                    locale,
+                                    &label,
+                                    &mut app.settings.lastfm_api_secret,
+                                    &label,
+                                    true,
+                                );
+                                if response.changed() {
+                                    edited_now = true;
+                                    app.actions.push(Action::LastFmEdited);
+                                }
+                                if response.lost_focus() || (response.has_focus() && enter) {
+                                    commit = true;
+                                }
+                            });
+                        });
+                    });
+                    if !locked && commit && (app.lastfm_credentials_dirty || edited_now) {
+                        changed = true;
+                        app.actions.push(Action::SaveLastFmCredentials);
+                    }
+                    ui.add_space(10.0);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    match &app.lastfm_status {
+                        crate::lastfm::LastFmStatus::Connected { username } => {
+                            if theme::soft_button(
+                                ui,
+                                &palette,
+                                None,
+                                &gettext(locale, "Disconnect"),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                app.actions.push(Action::DisconnectLastFm);
+                            }
+                            let label = gettext(locale, "Connected as {username}")
+                                .replace("{username}", username);
+                            if theme::soft_button(
+                                ui,
+                                &palette,
+                                Some(Icon::ExternalLink),
+                                &label,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                    crate::lastfm::profile_url(username),
+                                ));
+                            }
+                            if app.lastfm_pending > 0 {
+                                let queued = gettext(locale, "{count} queued")
+                                    .replace("{count}", &app.lastfm_pending.to_string());
+                                theme::subtle(ui, &palette, &queued);
+                                if theme::soft_button(
+                                    ui,
+                                    &palette,
+                                    None,
+                                    &gettext(locale, "Retry"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    app.actions.push(Action::FlushLastFm);
+                                }
+                            } else if let Some(last) = &app.lastfm_last_scrobbled {
+                                theme::subtle(
+                                    ui,
+                                    &palette,
+                                    &format!("{} - {}", last.artist, last.track),
+                                );
+                            }
+                        }
+                        crate::lastfm::LastFmStatus::Authorizing => {
+                            if theme::soft_button(
+                                ui,
+                                &palette,
+                                None,
+                                &gettext(locale, "Cancel"),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                app.actions.push(Action::CancelLastFmConnect);
+                            }
+                            theme::subtle(ui, &palette, &gettext(locale, "Waiting for Last.fm..."));
+                        }
+                        status => {
+                            let ready = proxy_ready
+                                || (!app.settings.lastfm_api_key.trim().is_empty()
+                                    && !app.settings.lastfm_api_secret.trim().is_empty());
+                            if ui
+                                .add_enabled_ui(ready, |ui| {
+                                    theme::pill_button(
+                                        ui,
+                                        &palette,
+                                        &gettext(locale, "Connect"),
+                                        true,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                changed = true;
+                                app.actions.push(Action::ConnectLastFm);
+                            }
+                            if !proxy_ready
+                                && theme::soft_button(
+                                    ui,
+                                    &palette,
+                                    Some(Icon::ExternalLink),
+                                    &gettext(locale, "Get API key"),
+                                    false,
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                    crate::lastfm::API_KEY_CREATE_URL,
+                                ));
+                            }
+                            match status {
+                                crate::lastfm::LastFmStatus::SessionExpired => {
+                                    theme::subtle(
+                                        ui,
+                                        &palette,
+                                        &gettext(locale, "Session expired"),
+                                    );
+                                }
+                                crate::lastfm::LastFmStatus::Error(message) => {
+                                    theme::subtle(ui, &palette, message);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            }
+
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &scrobbling_section,
+                &scrobbling_rows[1],
+                |ui| {
+                    if widgets::switch(
+                        ui,
+                        &palette,
+                        &listenbrainz_toggle,
+                        &mut app.settings.listenbrainz_enabled,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                        app.actions.push(Action::SetListenBrainzEnabled(
+                            app.settings.listenbrainz_enabled,
+                        ));
+                    }
+                },
+            );
+            if app.settings.listenbrainz_enabled
+                && scrobbling_rows[1].matches(&needle, &scrobbling_section)
+            {
+                ui.add_space(6.0);
+                let lb_busy = matches!(
+                    app.listenbrainz_status,
+                    crate::listenbrainz::ListenBrainzStatus::Validating
+                );
+                let mut lb_edited = false;
+                let mut lb_commit = false;
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.add_enabled_ui(!lb_busy, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let half = ((ui.available_width() - 12.0) / 2.0).max(80.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(half);
+                            let label = gettext(locale, "User token");
+                            let response = widgets::labeled_field(
+                                ui,
+                                &palette,
+                                locale,
+                                &label,
+                                &mut app.settings.listenbrainz_token,
+                                &label,
+                                true,
+                            );
+                            if response.changed() {
+                                lb_edited = true;
+                                app.actions.push(Action::ListenBrainzEdited);
+                            }
+                            if response.lost_focus() || (response.has_focus() && enter) {
+                                lb_commit = true;
+                            }
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(half);
+                            let label = gettext(locale, "Server URL");
+                            let response = widgets::labeled_field(
+                                ui,
+                                &palette,
+                                locale,
+                                &label,
+                                &mut app.settings.listenbrainz_url,
+                                crate::listenbrainz::DEFAULT_API_URL,
+                                false,
+                            );
+                            if response.changed() {
+                                lb_edited = true;
+                                app.actions.push(Action::ListenBrainzEdited);
+                            }
+                            if response.lost_focus() || (response.has_focus() && enter) {
+                                lb_commit = true;
+                            }
+                        });
+                    });
+                });
+                if !lb_busy && lb_commit && (app.listenbrainz_credentials_dirty || lb_edited) {
+                    changed = true;
+                    app.actions.push(Action::SaveListenBrainzConfig);
+                }
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    match &app.listenbrainz_status {
+                        crate::listenbrainz::ListenBrainzStatus::Connected { username } => {
+                            if theme::soft_button(
+                                ui,
+                                &palette,
+                                None,
+                                &gettext(locale, "Disconnect"),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                changed = true;
+                                app.actions.push(Action::DisconnectListenBrainz);
+                            }
+                            let label = gettext(locale, "Connected as {username}")
+                                .replace("{username}", username);
+                            if let Some(url) = crate::listenbrainz::profile_url(
+                                &app.settings.listenbrainz_url,
+                                username,
+                            ) {
+                                if theme::soft_button(
+                                    ui,
+                                    &palette,
+                                    Some(Icon::ExternalLink),
+                                    &label,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                }
+                            } else {
+                                theme::subtle(ui, &palette, &label);
+                            }
+                            if app.listenbrainz_pending > 0 {
+                                let queued = gettext(locale, "{count} queued")
+                                    .replace("{count}", &app.listenbrainz_pending.to_string());
+                                theme::subtle(ui, &palette, &queued);
+                                if theme::soft_button(
+                                    ui,
+                                    &palette,
+                                    None,
+                                    &gettext(locale, "Retry"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    app.actions.push(Action::FlushListenBrainz);
+                                }
+                            } else if let Some(last) = &app.listenbrainz_last_scrobbled {
+                                theme::subtle(
+                                    ui,
+                                    &palette,
+                                    &format!("{} - {}", last.artist, last.track),
+                                );
+                            }
+                        }
+                        crate::listenbrainz::ListenBrainzStatus::Validating => {
+                            theme::subtle(ui, &palette, &gettext(locale, "Checking token..."));
+                        }
+                        status => {
+                            let ready = !app.settings.listenbrainz_token.trim().is_empty();
+                            if ui
+                                .add_enabled_ui(ready, |ui| {
+                                    theme::pill_button(
+                                        ui,
+                                        &palette,
+                                        &gettext(locale, "Connect"),
+                                        true,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                changed = true;
+                                app.actions.push(Action::ConnectListenBrainz);
+                            }
+                            if theme::soft_button(
+                                ui,
+                                &palette,
+                                Some(Icon::ExternalLink),
+                                &gettext(locale, "Get token"),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                    crate::listenbrainz::TOKEN_SETTINGS_URL,
+                                ));
+                            }
+                            match status {
+                                crate::listenbrainz::ListenBrainzStatus::InvalidToken => {
+                                    theme::subtle(ui, &palette, &gettext(locale, "Invalid token"));
+                                }
+                                crate::listenbrainz::ListenBrainzStatus::Error(message) => {
+                                    theme::subtle(ui, &palette, message);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            }
+
+            if any_scrobbler {
+                let mut opts_changed = false;
+                filtered_row(
+                    ui,
+                    &palette,
+                    &needle,
+                    &scrobbling_section,
+                    &scrobbling_rows[2],
+                    |ui| {
+                        if widgets::switch(
+                            ui,
+                            &palette,
+                            &now_playing_toggle,
+                            &mut app.settings.lastfm_now_playing,
+                        )
+                        .changed()
+                        {
+                            opts_changed = true;
+                        }
+                    },
+                );
+                filtered_row(
+                    ui,
+                    &palette,
+                    &needle,
+                    &scrobbling_section,
+                    &scrobbling_rows[3],
+                    |ui| {
+                        if widgets::switch(
+                            ui,
+                            &palette,
+                            &sync_loved_toggle,
+                            &mut app.settings.lastfm_sync_loved,
+                        )
+                        .changed()
+                        {
+                            opts_changed = true;
+                        }
+                    },
+                );
+                filtered_row_sized(
+                    ui,
+                    &palette,
+                    &needle,
+                    &scrobbling_section,
+                    &scrobbling_rows[4],
+                    240.0,
+                    |ui| {
+                        let mut pct = app.settings.lastfm_scrobble_percent.clamp(
+                            crate::scrobble::MIN_SCROBBLE_PERCENT,
+                            crate::scrobble::MAX_SCROBBLE_PERCENT,
+                        );
+                        let resp = setting_slider(
+                            ui,
+                            &palette,
+                            &mut pct,
+                            crate::scrobble::MIN_SCROBBLE_PERCENT
+                                ..=crate::scrobble::MAX_SCROBBLE_PERCENT,
+                            |s| s.step_by(5.0),
+                            |v| v.speed(1.0).suffix("%"),
+                        );
+                        if resp.changed() {
+                            app.settings.lastfm_scrobble_percent = pct;
+                            opts_changed = true;
+                        }
+                    },
+                );
+                filtered_row(
+                    ui,
+                    &palette,
+                    &needle,
+                    &scrobbling_section,
+                    &scrobbling_rows[5],
+                    |ui| {
+                        if widgets::switch(
+                            ui,
+                            &palette,
+                            &all_artists_toggle,
+                            &mut app.settings.lastfm_all_artists,
+                        )
+                        .changed()
+                        {
+                            opts_changed = true;
+                        }
+                    },
+                );
+                filtered_row(
+                    ui,
+                    &palette,
+                    &needle,
+                    &scrobbling_section,
+                    &scrobbling_rows[6],
+                    |ui| {
+                        if widgets::switch(
+                            ui,
+                            &palette,
+                            &strip_remaster_toggle,
+                            &mut app.settings.lastfm_clean_tags,
+                        )
+                        .changed()
+                        {
+                            opts_changed = true;
+                        }
+                    },
+                );
+                filtered_row(
+                    ui,
+                    &palette,
+                    &needle,
+                    &scrobbling_section,
+                    &scrobbling_rows[7],
+                    |ui| {
+                        if widgets::switch(
+                            ui,
+                            &palette,
+                            &strip_feat_toggle,
+                            &mut app.settings.lastfm_strip_feat,
+                        )
+                        .changed()
+                        {
+                            opts_changed = true;
+                        }
+                    },
+                );
+                filtered_row(
+                    ui,
+                    &palette,
+                    &needle,
+                    &scrobbling_section,
+                    &scrobbling_rows[8],
+                    |ui| {
+                        if widgets::switch(
+                            ui,
+                            &palette,
+                            &scrobble_videos_toggle,
+                            &mut app.settings.lastfm_scrobble_videos,
+                        )
+                        .changed()
+                        {
+                            opts_changed = true;
+                        }
+                    },
+                );
+                if opts_changed {
+                    changed = true;
+                    app.actions.push(Action::UpdateScrobbleOptions);
+                }
+            }
+        });
+    }
+
     let appearance = gettext(locale, "Appearance");
     let theme_title = gettext(locale, "Theme");
     let accent_from_art = gettext(locale, "Colour from album art");

@@ -573,7 +573,10 @@ pub(crate) fn run() -> eframe::Result<()> {
             .spawn(tidalfast::appimage::integrate);
     }
     #[cfg(target_os = "linux")]
-    tidalfast::window::init_linux_window_controls();
+    if settings.custom_titlebar {
+        let wake = waker.clone();
+        tidalfast::window::ensure_linux_window_controls(move || wake.wake());
+    }
     tidalfast::window::set_custom_titlebar(settings.custom_titlebar);
     // Colour emoji: the fonts are found off this thread. A demo capture
     // draws every picture in the frame that shows it.

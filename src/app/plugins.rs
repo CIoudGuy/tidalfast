@@ -743,22 +743,41 @@ impl App {
 
     /// What [`Self::luna_favorites`] and [`Self::luna_favorite_videos`] are
     /// made of, as one number: the saved flags' revision and the library's
-    /// albums, artists and videos. Read every pass; nothing is made.
+    /// albums, artists and videos. O(1) for populated lists via `PagedList`
+    /// revisions and boundary metadata so steady UI frames never scan all items.
     fn favorites_print(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.saved.revision().hash(&mut h);
-        self.library.albums.items.len().hash(&mut h);
-        for saved in &self.library.albums.items {
-            saved.album.id.hash(&mut h);
+        self.library.albums.revision.hash(&mut h);
+        let albums = &self.library.albums.items;
+        albums.len().hash(&mut h);
+        if albums.len() <= 8 {
+            for saved in albums {
+                saved.album.id.hash(&mut h);
+            }
+        } else {
+            albums.as_ptr().hash(&mut h);
+            albums[0].album.id.hash(&mut h);
+            albums[albums.len() - 1].album.id.hash(&mut h);
         }
-        self.library.artists.items.len().hash(&mut h);
-        for artist in &self.library.artists.items {
+        let artists = &self.library.artists.items;
+        self.library.artists.after.hash(&mut h);
+        artists.len().hash(&mut h);
+        for artist in artists {
             artist.id.hash(&mut h);
         }
-        self.library.videos.items.len().hash(&mut h);
-        for video in &self.library.videos.items {
-            video.id.hash(&mut h);
+        self.library.videos.revision.hash(&mut h);
+        let videos = &self.library.videos.items;
+        videos.len().hash(&mut h);
+        if videos.len() <= 8 {
+            for video in videos {
+                video.id.hash(&mut h);
+            }
+        } else {
+            videos.as_ptr().hash(&mut h);
+            videos[0].id.hash(&mut h);
+            videos[videos.len() - 1].id.hash(&mut h);
         }
         h.finish()
     }
@@ -835,7 +854,7 @@ impl App {
             // playing are there before the first sync.
             let now = self.now_playing();
             let snap = self.luna_playback(now.as_ref());
-            self.plugins.host.set_snapshot(snap);
+            self.plugins.host.replace_snapshot(snap);
             self.plugins.start_luna(self.dirs.luna_dir());
             if let (Some(luna), Some(urls)) = (&self.plugins.luna, demo_luna()) {
                 // Installed ones load from disk; installing again would reload them.
@@ -1123,17 +1142,50 @@ impl App {
                 name,
             })
         });
-        snap.current_item = if tidal_id_str(&now.uri, "video").is_some() {
+        let cached_track = if tidal_id_str(&now.uri, "video").is_some() {
             now.id
                 .as_ref()
                 .and_then(|id| self.track_cache.get(&format!("video:{id}")))
-                .map(track_json)
         } else {
-            now.id
-                .as_ref()
-                .and_then(|id| self.track_cache.get(id))
-                .map(track_json)
+            now.id.as_ref().and_then(|id| self.track_cache.get(id))
         };
+        let track_sig = cached_track.map_or(0usize, |t| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            t.id.hash(&mut h);
+            t.uri.hash(&mut h);
+            t.name.hash(&mut h);
+            t.duration_ms.hash(&mut h);
+            t.explicit.hash(&mut h);
+            t.track_number.hash(&mut h);
+            t.disc_number.hash(&mut h);
+            t.external_ids.isrc.hash(&mut h);
+            t.audio_quality.hash(&mut h);
+            t.quality_tags.hash(&mut h);
+            t.artists.len().hash(&mut h);
+            for a in &t.artists {
+                a.id.hash(&mut h);
+                a.name.hash(&mut h);
+            }
+            if let Some(a) = &t.album {
+                a.id.hash(&mut h);
+                a.name.hash(&mut h);
+                pick_image(&a.images, 640).hash(&mut h);
+            }
+            (h.finish() as usize).max(1)
+        });
+        let reuse_current = self
+            .plugins
+            .seen
+            .current_item_key
+            .as_ref()
+            .is_some_and(|(uri, sig)| *sig == track_sig && uri == &now.uri);
+        if !reuse_current {
+            let built = cached_track.map(track_json);
+            self.plugins.seen.current_item_key = Some((now.uri.clone(), track_sig));
+            self.plugins.seen.current_item_json = built;
+        }
+        snap.current_item = self.plugins.seen.current_item_json.clone();
         // The stream's format is the playing song's only once the engine
         // plays that song: a song just double-clicked is shown at once,
         // while the engine still reports the one before it, whose format
@@ -1185,6 +1237,7 @@ impl App {
 
     /// Refresh what plugins read and tell them what changed.
     pub(super) fn luna_sync(&mut self, now: Option<&NowPlaying>, window: WindowState) {
+        let _sync_timer = crate::luna::ui_stats::time_luna_sync();
         // The queue, its songs and the favourites are the ones plugins have
         // until they change ([`Self::luna_shared`]).
         let snap = self.luna_playback(now);
@@ -1241,13 +1294,21 @@ impl App {
         let current_track_id: Option<String> = now
             .and_then(|n| media_id_kind(&n.uri))
             .map(|(id, _)| id.to_string());
-        let route_payload = json!({
-            "pathname": page,
-            "path": page,
-            "params": route_params(&page),
-            "search": search,
-            "hash": ""
-        });
+        let route = format!("{page}{search}");
+        let route_payload = match &self.plugins.seen.route_cache {
+            Some((cached_route, payload)) if *cached_route == route => payload.clone(),
+            _ => {
+                let payload = json!({
+                    "pathname": page,
+                    "path": page,
+                    "params": route_params(&page),
+                    "search": search,
+                    "hash": ""
+                });
+                self.plugins.seen.route_cache = Some((route.clone(), payload.clone()));
+                payload
+            }
+        };
         let mut emitted_track = false;
         let mut emitted_state = false;
         let mut emitted_route = false;
@@ -1367,7 +1428,6 @@ impl App {
             }
             seen.favorites = Some(favorites);
         }
-        let route = format!("{page}{search}");
         if seen.page.as_deref() != Some(route.as_str()) {
             events.push(LunaEvent::Action {
                 kind: "router/NAVIGATED".into(),
@@ -1438,7 +1498,7 @@ impl App {
             }
             seen.exclusive = snap.exclusive_mode;
         }
-        self.plugins.host.set_snapshot(snap);
+        self.plugins.host.replace_snapshot(snap);
         if let Some(luna) = &self.plugins.luna {
             for event in events {
                 luna.event(event);
@@ -1493,6 +1553,17 @@ impl App {
                     own,
                     carrier,
                 });
+            }
+            HostRequest::Command(HostCommand::PreloadNext) => {
+                self.backend.player(PlayerCommand::PreloadNext);
+            }
+            HostRequest::Command(HostCommand::PreloadItem { id, kind }) => {
+                let uri = if kind.eq_ignore_ascii_case("video") {
+                    format!("tidal:video:{id}")
+                } else {
+                    track_uri(&id)
+                };
+                self.backend.player(PlayerCommand::PreloadTrack(uri));
             }
             HostRequest::Command(HostCommand::SetExclusiveMode(on)) => {
                 // As the Bit-perfect switch in Settings does: the setting,
@@ -1831,7 +1902,7 @@ impl App {
         let is = |t: &&Track| {
             t.id.as_deref() == Some(id) || tidal_id(&t.uri, "track").as_deref() == Some(id)
         };
-        let lists = self
+        let mut lists = self
             .album_pages
             .values()
             .flat_map(|p| p.tracks.items.iter())
@@ -1840,8 +1911,28 @@ impl App {
                 self.artist_top_pages
                     .values()
                     .flat_map(|p| p.tracks.items.iter()),
-            );
-        if let Some(t) = lists.clone().find(is) {
+            )
+            .chain(
+                self.artist_pages
+                    .values()
+                    .filter_map(|p| p.top_tracks.get())
+                    .flat_map(|tracks| tracks.iter()),
+            )
+            .chain(
+                self.radio_pages
+                    .values()
+                    .filter_map(|p| p.songs.get())
+                    .flat_map(|songs| songs.iter()),
+            )
+            .chain(self.liked_songs.tidal_tracks())
+            .chain(self.search.results.get().into_iter().flat_map(|results| {
+                results
+                    .tracks
+                    .iter()
+                    .flat_map(|page| page.items.iter())
+                    .chain(results.uploads.iter().flat_map(|page| page.items.iter()))
+            }));
+        if let Some(t) = lists.find(is) {
             return Some(t.clone());
         }
         self.playlist_pages
@@ -1959,7 +2050,9 @@ impl App {
             | HostCommand::CloseWindow
             | HostCommand::OpenEditor { .. }
             | HostCommand::CloseEditor(_)
-            | HostCommand::ReplaceAudio { .. } => Vec::new(),
+            | HostCommand::ReplaceAudio { .. }
+            | HostCommand::PreloadNext
+            | HostCommand::PreloadItem { .. } => Vec::new(),
             HostCommand::PlayNext(ids) => vec![Action::InsertInQueue {
                 items: ids.iter().map(|id| self.queue_item(id)).collect(),
                 position: 0,
@@ -2033,6 +2126,28 @@ impl App {
                     playlist_name: name,
                     items: ids.iter().map(|id| self.queue_item(id)).collect(),
                 }]
+            }
+            HostCommand::RemoveFromPlaylist {
+                playlist,
+                indices,
+                ids,
+            } => {
+                if !indices.is_empty() {
+                    vec![Action::RemovePlaylistIndices {
+                        playlist_id: playlist,
+                        indices,
+                    }]
+                } else if !ids.is_empty() {
+                    vec![Action::RemoveFromPlaylist {
+                        playlist_id: playlist,
+                        uris: ids
+                            .iter()
+                            .map(|id| self.queue_item(id).uri().to_string())
+                            .collect(),
+                    }]
+                } else {
+                    Vec::new()
+                }
             }
         }
     }

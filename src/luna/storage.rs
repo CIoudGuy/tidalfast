@@ -94,6 +94,8 @@ pub struct Storage {
     cache: HashMap<PathBuf, BTreeMap<String, Value>>,
     /// Bytes each cached store holds as JSON (keys and values).
     sizes: HashMap<PathBuf, usize>,
+    /// Per-key JSON byte sizes so updates/deletes avoid re-serializing old entries.
+    key_sizes: HashMap<PathBuf, HashMap<String, usize>>,
     /// Stores changed since they were last handed to the writer.
     pending: BTreeSet<PathBuf>,
     written: HashMap<PathBuf, Instant>,
@@ -184,9 +186,23 @@ impl StoredClaims {
 }
 
 enum Job {
-    Write(PathBuf, Vec<u8>),
+    Write(PathBuf, BTreeMap<String, Value>),
     Remove(PathBuf),
     Done(mpsc::Sender<()>),
+}
+
+fn write_map_atomic(path: &Path, map: BTreeMap<String, Value>) {
+    let snapshot = Value::Object(map.into_iter().collect());
+    match serde_json::to_vec_pretty(&snapshot) {
+        Ok(bytes) => {
+            if let Err(e) = write_atomic(path, &bytes) {
+                log::warn!(target: "luna", "could not save {}: {e}", path.display());
+            }
+        }
+        Err(e) => {
+            log::warn!(target: "luna", "could not save {}: {e}", path.display());
+        }
+    }
 }
 
 struct Writer {
@@ -202,11 +218,7 @@ impl Writer {
             .spawn(move || {
                 for job in rx {
                     match job {
-                        Job::Write(path, bytes) => {
-                            if let Err(e) = write_atomic(&path, &bytes) {
-                                log::warn!(target: "luna", "could not save {}: {e}", path.display());
-                            }
-                        }
+                        Job::Write(path, map) => write_map_atomic(&path, map),
                         Job::Remove(path) => match std::fs::remove_file(&path) {
                             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                                 log::warn!(target: "luna", "could not remove {}: {e}", path.display());
@@ -231,12 +243,35 @@ fn entry_bytes(key: &str, value: &Value) -> usize {
     key.len() + serde_json::to_vec(value).map_or(0, |b| b.len()) + 8
 }
 
+/// Exact byte length of `s` when serialized as a JSON string (including quotes),
+/// with zero heap allocation.
+fn json_str_len(s: &str) -> usize {
+    let mut len = 2 + s.len();
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => len += 1,
+            0x00..=0x1f => len += 5,
+            _ => {}
+        }
+    }
+    len
+}
+
+fn local_kv_bytes(key: &str, value: &Value) -> usize {
+    let val_len = match value {
+        Value::String(s) => json_str_len(s),
+        _ => serde_json::to_vec(value).map_or(0, |b| b.len()),
+    };
+    json_str_len(key) + val_len + 2
+}
+
 impl Storage {
     pub fn new(root: PathBuf) -> Self {
         Storage {
             root,
             cache: HashMap::new(),
             sizes: HashMap::new(),
+            key_sizes: HashMap::new(),
             pending: BTreeSet::new(),
             written: HashMap::new(),
             writer: None,
@@ -278,8 +313,15 @@ impl Storage {
                 Some(Value::Object(m)) => m.into_iter().collect(),
                 _ => BTreeMap::new(),
             };
-            let size = map.iter().map(|(k, v)| entry_bytes(k, v)).sum();
+            let mut per_key = HashMap::with_capacity(map.len());
+            let mut size = 0usize;
+            for (k, v) in &map {
+                let bytes = entry_bytes(k, v);
+                size += bytes;
+                per_key.insert(k.clone(), bytes);
+            }
             self.sizes.insert(file.to_path_buf(), size);
+            self.key_sizes.insert(file.to_path_buf(), per_key);
             self.cache.insert(file.to_path_buf(), map);
         }
         self.cache.entry(file.to_path_buf()).or_default()
@@ -292,12 +334,21 @@ impl Storage {
 
     pub fn set(&mut self, store: &str, key: &str, value: Value) -> std::io::Result<()> {
         let (file, key) = self.file(store, key);
-        let map = self.load(&file);
-        let old = match map.get(&key) {
-            Some(v) if *v == value => return Ok(()),
-            Some(v) => entry_bytes(&key, v),
-            None => 0,
-        };
+        self.load(&file);
+        if self
+            .cache
+            .get(&file)
+            .and_then(|m| m.get(&key))
+            .is_some_and(|v| *v == value)
+        {
+            return Ok(());
+        }
+        let old = self
+            .key_sizes
+            .get(&file)
+            .and_then(|m| m.get(&key))
+            .copied()
+            .unwrap_or(0);
         let new = entry_bytes(&key, &value);
         let size = self.sizes.get(&file).copied().unwrap_or(0);
         let after = size.saturating_sub(old) + new;
@@ -307,7 +358,14 @@ impl Storage {
                 MAX_STORE_BYTES >> 20
             )));
         }
-        self.load(&file).insert(key, value);
+        self.cache
+            .entry(file.clone())
+            .or_default()
+            .insert(key.clone(), value);
+        self.key_sizes
+            .entry(file.clone())
+            .or_default()
+            .insert(key, new);
         self.sizes.insert(file.clone(), after);
         self.changed(file);
         Ok(())
@@ -315,14 +373,124 @@ impl Storage {
 
     pub fn delete(&mut self, store: &str, key: &str) -> std::io::Result<()> {
         let (file, key) = self.file(store, key);
-        let Some(old) = self.load(&file).remove(&key) else {
+        self.load(&file);
+        let Some(_) = self.cache.get_mut(&file).and_then(|m| m.remove(&key)) else {
             return Ok(());
         };
+        let old_bytes = self
+            .key_sizes
+            .get_mut(&file)
+            .and_then(|m| m.remove(&key))
+            .unwrap_or(0);
         let size = self.sizes.get(&file).copied().unwrap_or(0);
         self.sizes
-            .insert(file.clone(), size.saturating_sub(entry_bytes(&key, &old)));
+            .insert(file.clone(), size.saturating_sub(old_bytes));
         self.changed(file);
         Ok(())
+    }
+
+    /// Snapshot of all `localStorage` entries, called once lazily by JS to
+    /// warm its in-memory mirror.
+    pub fn local_all(&mut self) -> Value {
+        let (file, data_key) = self.file(LOCAL_STORAGE, LOCAL_KEY);
+        match self.load(&file).get(&data_key) {
+            Some(Value::Object(m)) => Value::Object(m.clone()),
+            _ => Value::Object(serde_json::Map::new()),
+        }
+    }
+
+    /// Set a single `localStorage` item in O(1) without cloning or
+    /// re-serializing the rest of the shared store.
+    pub fn local_set(&mut self, key: &str, value: String) -> std::io::Result<()> {
+        let (file, data_key) = self.file(LOCAL_STORAGE, LOCAL_KEY);
+        self.load(&file);
+        let (old_kv, had_data_obj) = match self.cache.get(&file).and_then(|m| m.get(&data_key)) {
+            Some(Value::Object(items)) => {
+                if items.get(key).and_then(Value::as_str) == Some(value.as_str()) {
+                    return Ok(());
+                }
+                let old = items.get(key).map_or(0, |v| local_kv_bytes(key, v));
+                (old, true)
+            }
+            _ => (0, false),
+        };
+        let new_kv = json_str_len(key) + json_str_len(&value) + 2;
+        let base_overhead = if had_data_obj { 0 } else { data_key.len() + 10 };
+        let old_data_size = if had_data_obj {
+            0
+        } else {
+            self.key_sizes
+                .get(&file)
+                .and_then(|m| m.get(&data_key))
+                .copied()
+                .unwrap_or(0)
+        };
+        let size = self.sizes.get(&file).copied().unwrap_or(0);
+        let delta_add = base_overhead + new_kv;
+        let delta_sub = old_kv + old_data_size;
+        let after = size.saturating_sub(delta_sub) + delta_add;
+        if delta_add > delta_sub && after > MAX_STORE_BYTES {
+            return Err(std::io::Error::other(format!(
+                "QuotaExceededError: a store may hold {} MB",
+                MAX_STORE_BYTES >> 20
+            )));
+        }
+        let map = self.cache.entry(file.clone()).or_default();
+        let entry = map
+            .entry(data_key.clone())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        if let Value::Object(items) = entry {
+            items.insert(key.to_string(), Value::String(value));
+        }
+        self.sizes.insert(file.clone(), after);
+        let ks = self.key_sizes.entry(file.clone()).or_default();
+        if had_data_obj {
+            let cur = ks.get(&data_key).copied().unwrap_or(0);
+            ks.insert(data_key, cur.saturating_sub(old_kv) + new_kv);
+        } else {
+            ks.insert(data_key, base_overhead + new_kv);
+        }
+        self.changed(file);
+        Ok(())
+    }
+
+    /// Delete a single `localStorage` item in O(1), removing the backing file
+    /// once the last key is gone.
+    pub fn local_delete(&mut self, key: &str) -> std::io::Result<()> {
+        let (file, data_key) = self.file(LOCAL_STORAGE, LOCAL_KEY);
+        self.load(&file);
+        let (removed_bytes, now_empty) = {
+            let Some(Value::Object(items)) =
+                self.cache.get_mut(&file).and_then(|m| m.get_mut(&data_key))
+            else {
+                return Ok(());
+            };
+            let Some(old) = items.remove(key) else {
+                return Ok(());
+            };
+            (local_kv_bytes(key, &old), items.is_empty())
+        };
+        if now_empty {
+            return self.delete(LOCAL_STORAGE, LOCAL_KEY);
+        }
+        let size = self.sizes.get(&file).copied().unwrap_or(0);
+        self.sizes
+            .insert(file.clone(), size.saturating_sub(removed_bytes));
+        if let Some(ks) = self.key_sizes.get_mut(&file)
+            && let Some(cur) = ks.get_mut(&data_key)
+        {
+            *cur = cur.saturating_sub(removed_bytes);
+        }
+        self.changed(file);
+        Ok(())
+    }
+
+    /// Clear every `localStorage` entry and remove the empty backing file.
+    pub fn local_clear(&mut self) -> std::io::Result<()> {
+        self.delete(LOCAL_STORAGE, LOCAL_KEY)
     }
 
     /// A store changed: hand it to the writer now, or when its interval
@@ -347,17 +515,12 @@ impl Storage {
             return;
         };
         // A store with nothing left in it is no file (it reads the same).
+        // Pretty-printing happens on the background writer thread so large
+        // stores never stall the Luna runtime loop.
         let job = if map.is_empty() {
             Job::Remove(file.to_path_buf())
         } else {
-            let snapshot = Value::Object(map.clone().into_iter().collect());
-            match serde_json::to_vec_pretty(&snapshot) {
-                Ok(bytes) => Job::Write(file.to_path_buf(), bytes),
-                Err(e) => {
-                    log::warn!(target: "luna", "could not save {}: {e}", file.display());
-                    return;
-                }
-            }
+            Job::Write(file.to_path_buf(), map.clone())
         };
         if self.writer.is_none() {
             self.writer = Writer::start();
@@ -371,11 +534,7 @@ impl Storage {
         };
         // No writer thread: write here.
         match job {
-            Job::Write(path, bytes) => {
-                if let Err(e) = write_atomic(&path, &bytes) {
-                    log::warn!(target: "luna", "could not save {}: {e}", path.display());
-                }
-            }
+            Job::Write(path, map) => write_map_atomic(&path, map),
             Job::Remove(path) => {
                 let _ = std::fs::remove_file(path);
             }
@@ -457,16 +616,8 @@ impl Storage {
                 let _ = self.delete(store, &key);
             }
         }
-        if !doomed.local.is_empty()
-            && let Some(Value::Object(mut items)) = self.get(LOCAL_STORAGE, LOCAL_KEY)
-        {
-            let before = items.len();
-            items.retain(|k, _| !doomed.local.contains(k));
-            if items.is_empty() {
-                let _ = self.delete(LOCAL_STORAGE, LOCAL_KEY);
-            } else if items.len() != before {
-                let _ = self.set(LOCAL_STORAGE, LOCAL_KEY, Value::Object(items));
-            }
+        for key in &doomed.local {
+            let _ = self.local_delete(key);
         }
     }
 
@@ -667,6 +818,65 @@ mod tests {
         s.purge(&theirs.alone(&[]));
         s.flush();
         assert!(!file("storage", LOCAL_STORAGE).exists());
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Per-key `localStorage` mutations preserve the `{"data": {...}}` disk
+    /// format, enforce the store size cap, load pre-existing files, and
+    /// remove the file when cleared or emptied.
+    #[test]
+    fn per_key_local_storage_persists_caps_and_clears() {
+        let root = dir("local-per-key");
+        let path = root
+            .join("storage")
+            .join(format!("{}.json", safe_name(LOCAL_STORAGE)));
+
+        // Pre-existing file written in the legacy {"data": {...}} format.
+        write_json(
+            &path,
+            &json!({ "data": { "existing": "hello\n\"world\"" } }),
+        )
+        .unwrap();
+
+        let mut s = Storage::new(root.clone());
+        assert_eq!(s.local_all(), json!({ "existing": "hello\n\"world\"" }));
+        s.local_set("a", "1".into()).unwrap();
+        s.local_set("b", "2".into()).unwrap();
+        // Repeating the same value is a no-op.
+        s.local_set("a", "1".into()).unwrap();
+        s.flush();
+        assert_eq!(
+            read_json(&path),
+            Some(json!({ "data": { "existing": "hello\n\"world\"", "a": "1", "b": "2" } }))
+        );
+
+        // Quota enforcement rejects oversized values without clobbering existing keys.
+        let huge = "x".repeat(MAX_STORE_BYTES + 1024);
+        let err = s.local_set("too-big", huge).unwrap_err();
+        assert!(err.to_string().contains("QuotaExceededError"), "{err}");
+        assert!(s.local_all().get("too-big").is_none());
+
+        // Single-key delete preserves siblings; clear removes the file.
+        s.local_delete("a").unwrap();
+        s.flush();
+        assert_eq!(
+            read_json(&path),
+            Some(json!({ "data": { "existing": "hello\n\"world\"", "b": "2" } }))
+        );
+        s.local_clear().unwrap();
+        s.flush();
+        assert!(!path.exists());
+        assert_eq!(s.local_all(), json!({}));
+
+        // Verify json_str_len matches serde_json byte length on control chars & UTF-8.
+        for sample in ["", "plain", "a\"b\\c\n\t\r\u{0000}\u{001f}é🎵"] {
+            assert_eq!(
+                json_str_len(sample),
+                serde_json::to_vec(sample).unwrap().len(),
+                "sample={sample:?}"
+            );
+        }
         drop(s);
         let _ = std::fs::remove_dir_all(&root);
     }

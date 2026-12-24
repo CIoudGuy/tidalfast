@@ -127,11 +127,12 @@ fn start_with(name: &str, body: &str, files: Files, host: Arc<dyn LunaHost>) -> 
 struct RecordingHost {
     seen: Mutex<Vec<(Option<String>, String, String)>>,
     manifest_b64: Mutex<Option<String>>,
+    snap: Mutex<PlaybackSnapshot>,
 }
 
 impl LunaHost for RecordingHost {
     fn playback(&self) -> PlaybackSnapshot {
-        PlaybackSnapshot::default()
+        self.snap.lock().unwrap().clone()
     }
     fn command(&self, _cmd: HostCommand) {}
     fn changed(&self) {}
@@ -1222,6 +1223,62 @@ try {
     assert!(
         out["elapsedMs"].as_u64().unwrap_or(99999) < 2000,
         "hidden window throttled Worker postMessage round-trips: {out}"
+    );
+    luna.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn active_player_current_time_interpolates_smoothly_while_playing() {
+    let files: Files = Arc::default();
+    let body = r#"
+try {
+	const p = lib.PlayState.activePlayer;
+	const s1 = lib.redux.store.getState();
+	const t1 = p.currentTime;
+	const sync1 = s1.playbackControls.latestCurrentTimeSyncTimestamp;
+	await new Promise((r) => setTimeout(r, 90));
+	const s2 = lib.redux.store.getState();
+	const t2 = p.currentTime;
+	const sync2 = s2.playbackControls.latestCurrentTimeSyncTimestamp;
+	R.sameControls = s1.playbackControls === s2.playbackControls;
+	R.sameSync = sync1 === sync2;
+	R.t1 = t1;
+	R.t2 = t2;
+	R.delta = t2 - t1;
+	R.done = true;
+} catch (e) {
+	fail("fatal", e);
+	R.done = true;
+}
+"#;
+    let host = Arc::new(RecordingHost::default());
+    *host.snap.lock().unwrap() = PlaybackSnapshot {
+        state: crate::luna::PlaybackState::Playing,
+        desired_state: crate::luna::PlaybackState::Playing,
+        position: 10.0,
+        duration: Some(180.0),
+        queue: Arc::new(vec![crate::luna::QueueEntry {
+            id: "123".into(),
+            uid: "123:0".into(),
+            kind: "track".into(),
+        }]),
+        current_index: Some(0),
+        ..Default::default()
+    };
+    let (luna, dir) = start_with("SmoothTime", body, files, host);
+    let out = until(&luna, &dir, 15, |v| v["done"] == json!(true));
+    assert!(out.get("fatal").is_none(), "{out}");
+    assert_eq!(out["sameSync"], json!(true), "{out}");
+    assert_eq!(
+        out["sameControls"],
+        json!(true),
+        "playbackControls identity must stay stable between position ticks: {out}"
+    );
+    let delta = out["delta"].as_f64().unwrap_or(0.0);
+    assert!(
+        (0.05..0.5).contains(&delta),
+        "activePlayer.currentTime should interpolate forward while PLAYING: {out}"
     );
     luna.shutdown();
     let _ = std::fs::remove_dir_all(dir);

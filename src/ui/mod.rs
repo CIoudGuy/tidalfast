@@ -305,13 +305,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     widgets::cancel_drag_on_escape(ctx);
     widgets::drag_ghost(ctx, &app.palette, app.locale);
     toasts(app, ctx, player_bar::reserved_height(ctx) + 16.0);
-    // Now Playing paints over a dark backdrop even in Light mode, so keep
-    // window caption buttons high-contrast on the dark palette while open.
-    let controls_palette = if view {
-        theme::Palette::dark()
-    } else {
-        app.palette
-    };
+    // Now Playing paints over a dark backdrop even in Light mode (unless a
+    // theme explicitly lightens it), so keep window caption buttons high-contrast.
+    let controls_palette =
+        if view && (app.palette.dark || !plugin_dom::now_playing_is_light_themed(ctx)) {
+            theme::Palette::dark()
+        } else {
+            app.palette
+        };
     window_controls(ui, &controls_palette, app.locale);
     window_resize(ui);
     cursor::apply(ctx);
@@ -1316,23 +1317,22 @@ pub(super) fn window_controls_reservation(
         return controls_reservation(false, false, queue, lyrics, topbar_width, 0.0);
     }
     let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+    let custom = crate::window::custom_titlebar();
     #[cfg(target_os = "linux")]
-    let width = crate::window::linux_window_controls().right.len() as f32 * 36.0
-        + if crate::window::linux_window_controls().right.is_empty() {
-            0.0
-        } else {
-            LINUX_CONTROLS_MARGIN
-        };
+    let width = if custom {
+        let right = &crate::window::linux_window_controls().right;
+        right.len() as f32 * 36.0
+            + if right.is_empty() {
+                0.0
+            } else {
+                LINUX_CONTROLS_MARGIN
+            }
+    } else {
+        0.0
+    };
     #[cfg(not(target_os = "linux"))]
     let width = WINDOWS_WINDOW_CONTROLS_WIDTH;
-    controls_reservation(
-        crate::window::custom_titlebar(),
-        fullscreen,
-        queue,
-        lyrics,
-        topbar_width,
-        width,
-    )
+    controls_reservation(custom, fullscreen, queue, lyrics, topbar_width, width)
 }
 
 /// Draws caption controls over the outermost header on both Windows and Linux.

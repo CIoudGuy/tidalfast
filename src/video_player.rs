@@ -79,6 +79,7 @@ impl Shared {
 
 struct Player {
     uri: String,
+    ctx_id: u64,
     shared: Arc<Shared>,
     texture: Option<TextureHandle>,
     /// The time of the frame in the texture.
@@ -158,7 +159,11 @@ fn paint_from(
     let Ok(mut slot) = player().lock() else {
         return false;
     };
-    if slot.as_ref().is_none_or(|player| player.uri != uri) {
+    let ctx_id = crate::video_cover::context_id(ui.ctx());
+    if slot
+        .as_ref()
+        .is_none_or(|player| player.uri != uri || player.ctx_id != ctx_id)
+    {
         let shared = Arc::new(Shared::default());
         start(
             ui.ctx().clone(),
@@ -169,6 +174,7 @@ fn paint_from(
         );
         *slot = Some(Player {
             uri: uri.to_string(),
+            ctx_id,
             shared,
             texture: None,
             shown_ms: None,
@@ -252,6 +258,24 @@ fn paint_from(
 /// Stops the decoder (playback moved on to a song).
 pub fn stop() {
     if let Ok(mut slot) = player().lock() {
+        *slot = None;
+    }
+}
+
+/// Stops the decoder if its texture and repaint context belong to `ctx_id`.
+pub(crate) fn stop_for_context(ctx_id: u64) {
+    if let Ok(mut slot) = player().lock()
+        && slot.as_ref().is_some_and(|active| active.ctx_id == ctx_id)
+    {
+        *slot = None;
+    }
+}
+
+/// Stops the decoder if it is currently playing `uri`.
+pub(crate) fn stop_uri(uri: &str) {
+    if let Ok(mut slot) = player().lock()
+        && slot.as_ref().is_some_and(|active| active.uri == uri)
+    {
         *slot = None;
     }
 }
@@ -710,6 +734,7 @@ mod tests {
         );
         *player().lock().unwrap() = Some(Player {
             uri: "tidal:video:idle".into(),
+            ctx_id: crate::video_cover::context_id(&ctx),
             shared,
             texture: Some(texture),
             shown_ms: Some(1_000),
@@ -759,5 +784,74 @@ mod tests {
             "playing visible video must schedule repaint"
         );
         stop();
+    }
+
+    #[test]
+    fn context_recreation_and_stop_helpers_drop_stale_player_and_signal_thread() {
+        let _guard = PLAYER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let hub = Arc::new(VideoHub::default());
+        let ctx1 = egui::Context::default();
+        let ctx2 = egui::Context::default();
+        let id1 = crate::video_cover::context_id(&ctx1);
+        let id2 = crate::video_cover::context_id(&ctx2);
+        assert_ne!(id1, id2);
+
+        let shared1 = Arc::new(Shared::default());
+        let texture1 = ctx1.load_texture(
+            "music-video",
+            Frame::filled([2, 2], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        *player().lock().unwrap() = Some(Player {
+            uri: "tidal:video:recreate".into(),
+            ctx_id: id1,
+            shared: Arc::clone(&shared1),
+            texture: Some(texture1),
+            shown_ms: Some(1_000),
+        });
+
+        // Unrelated context or URI does not disturb the active player.
+        stop_for_context(id2);
+        stop_uri("tidal:video:other");
+        assert!(!shared1.stop.load(Ordering::SeqCst));
+
+        // Painting on a recreated egui::Context drops the stale player/texture.
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(64.0, 64.0));
+        let mut output = ctx2.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!paint_from(
+                ui,
+                &hub,
+                None,
+                "tidal:video:recreate",
+                rect,
+                1_000
+            ));
+        });
+        output.textures_delta.clear();
+        assert!(
+            shared1.stop.load(Ordering::SeqCst),
+            "old context player thread must be stopped on context change"
+        );
+        let active_ctx_id = player().lock().unwrap().as_ref().map(|p| p.ctx_id);
+        assert_eq!(active_ctx_id, Some(id2));
+
+        // stop_for_context(id2) stops the new player cleanly.
+        stop_for_context(id2);
+        assert!(player().lock().unwrap().is_none());
+
+        // stop_uri stops only a matching URI.
+        let shared3 = Arc::new(Shared::default());
+        *player().lock().unwrap() = Some(Player {
+            uri: "tidal:video:leave".into(),
+            ctx_id: id2,
+            shared: Arc::clone(&shared3),
+            texture: None,
+            shown_ms: None,
+        });
+        stop_uri("tidal:video:leave");
+        assert!(shared3.stop.load(Ordering::SeqCst));
+        assert!(player().lock().unwrap().is_none());
     }
 }

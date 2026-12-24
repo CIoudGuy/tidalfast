@@ -156,6 +156,11 @@ struct State {
     /// (styles, pseudo-elements, text, attrs, classes, or glass), as opposed to
     /// document-level listeners only.
     has_host_styles: bool,
+    /// Granular underlay feature flags computed once per overlay version.
+    underlay_flags: underlay::UnderlayFlags,
+    /// Whether `overlay.injected` contains any element anchored to a non-root
+    /// host element (window-level `""` overlays do not depend on scroll rects).
+    has_anchored_injected: bool,
     /// Some plugin set an `<img>`'s `src` in this overlay ([`picture`]).
     pictures: bool,
     luna: Option<Luna>,
@@ -180,8 +185,10 @@ struct State {
     /// ids in it.
     locale: crate::i18n::Locale,
     /// The `min-width` of each column plugins insert before the time
-    /// column (0 where none is set), in order.
+    /// column (0 where none is set), in order, plus the cached `(anchor, position)`
+    /// that holds them so `extra_header()` is O(1) per frame.
     extra_cols: Vec<f32>,
+    extra_header: Option<(String, Position)>,
     /// How wide what plugins put before a track row's buttons is (the
     /// widest row last frame, and so far this frame): TIDAL's buttons
     /// column grows by it in every row, see-through ones too.
@@ -451,6 +458,7 @@ fn host_moved<V: super::css_motion::Lerp>(
 
 thread_local! {
     static ON: Cell<bool> = const { Cell::new(false) };
+    static HAS_HOST_STYLES: Cell<bool> = const { Cell::new(false) };
     static STATE: RefCell<State> = RefCell::new(State::default());
     /// The plugin window whose page is being drawn ([`with_page`]).
     static PAGE: RefCell<Option<PageScope>> = const { RefCell::new(None) };
@@ -613,8 +621,23 @@ pub fn fullscreen_emulated() -> bool {
     EMULATED_FULLSCREEN.with(Cell::get)
 }
 
+#[inline]
 pub fn on() -> bool {
     ON.with(Cell::get)
+}
+
+#[inline]
+fn has_host_styles() -> bool {
+    HAS_HOST_STYLES.with(Cell::get)
+}
+
+/// Drops cached plugin canvas, video, and slot `egui::TextureHandle` entries
+/// when Luna stops/goes dormant or the `eframe` window is recreated.
+pub fn forget_textures() {
+    super::luna_canvas::forget_textures();
+    super::luna_video::forget_textures();
+    super::plugin_slots::forget_textures();
+    DOT_MESH_CACHE.with(|c| c.borrow_mut().clear());
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -679,16 +702,21 @@ pub fn node_drawn(id: u64, r: Rect) {
 /// `window` the window's rect, `page` what the main area shows.
 pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page: &Page) {
     css::set_device_scale(ctx.pixels_per_point());
-    let Some(luna) = luna else {
+    // When Luna is enabled with zero active plugins, themes, live watchers,
+    // or overlays, skip the entire per-frame DOM bridge so scroll/idle cost
+    // matches Luna OFF.
+    let Some(luna) = luna.filter(|l| l.has_active_content()) else {
         if on() {
             ON.with(|o| o.set(false));
-            // Luna stopped: drop everything, put the user's fonts back.
+            HAS_HOST_STYLES.with(|h| h.set(false));
+            // Luna stopped or became dormant: drop everything, put the user's fonts back.
             let had_fonts = with(|s| {
                 let had = s.fonts_key.is_some_and(|k| k != 0);
                 *s = State::default();
                 had
             });
             underlay::clear_claims();
+            forget_textures();
             if had_fonts {
                 crate::theme::install_plugin_fonts(ctx, &[], None);
             }
@@ -726,6 +754,9 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
                 old.may_move_boxes_with_diff(&overlay, &changed_keys)
             };
             s.has_host_styles = overlay_has_host_styles(&s.overlay);
+            HAS_HOST_STYLES.with(|h| h.set(s.has_host_styles));
+            s.underlay_flags = underlay::UnderlayFlags::from_overlay(&s.overlay);
+            s.has_anchored_injected = s.overlay.injected.iter().any(|i| !i.anchor.is_empty());
             s.pictures = sets_pictures(&s.overlay);
             if boxes_moved {
                 s.boxes_moved = true;
@@ -762,7 +793,7 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
                 s.click_seq = seq;
                 s.click_pending.push(key);
             }
-            s.extra_cols = extra_column_mins(&s.overlay);
+            recompute_extra_cols(s);
             if let Some((key, top, seq)) = &s.overlay.scroll_top
                 && *seq != s.scroll_top_seq
             {
@@ -1004,8 +1035,8 @@ fn carry_looks_with_diff(
     let label_changed = changed_keys.iter().any(|&k| {
         let has_label = |o: &DomOverlay| {
             o.hosts.get(k).is_some_and(|h| {
-                h.before.as_ref().is_some_and(|p| p.content.is_some())
-                    || h.after.as_ref().is_some_and(|p| p.content.is_some())
+                h.before.as_ref().is_some_and(|p| p.has_content())
+                    || h.after.as_ref().is_some_and(|p| p.has_content())
             })
         };
         has_label(old) || has_label(new)
@@ -1310,8 +1341,9 @@ pub fn end_frame(ctx: &egui::Context) {
         };
         if let Some(wait) = scroll_wait
             && !s.has_host_styles
-            && s.overlay.injected.is_empty()
+            && !s.has_anchored_injected
         {
+            crate::luna::ui_stats::record_dom_scroll_skipped();
             ctx.request_repaint_after(wait);
             unchanged = true;
         }
@@ -1320,11 +1352,38 @@ pub fn end_frame(ctx: &egui::Context) {
         replace_underlay_now(s, s.sent.clone());
         let mut sent_this_frame = false;
         if !unchanged || ack.is_some() {
-            #[cfg(test)]
-            TREE_BUILDS.with(|n| n.set(n.get() + 1));
-            let mut tree = dom_anchors::build(&frame);
-            tree.laid_out = s.laid_out;
-            let tree = Arc::new(tree);
+            let mut fast_clock = false;
+            let tree = if ack.is_none()
+                && scroll_wait.is_none()
+                && let Some(last) = &s.last_frame
+                && let Some(prev_tree) = s.sent.as_deref()
+                && only_position_moved(last, &mut frame)
+                && let Some(player) = &frame.player
+            {
+                let mut patched = prev_tree.clone();
+                if dom_anchors::patch_player_position(&mut patched, player) {
+                    #[cfg(test)]
+                    TREE_BUILDS.with(|n| n.set(n.get() + 1));
+                    patched.laid_out = s.laid_out;
+                    fast_clock = true;
+                    crate::luna::ui_stats::record_dom_fast_clock();
+                    Arc::new(patched)
+                } else {
+                    let _t = crate::luna::ui_stats::time_dom_build();
+                    #[cfg(test)]
+                    TREE_BUILDS.with(|n| n.set(n.get() + 1));
+                    let mut tree = dom_anchors::build(&frame);
+                    tree.laid_out = s.laid_out;
+                    Arc::new(tree)
+                }
+            } else {
+                let _t = crate::luna::ui_stats::time_dom_build();
+                #[cfg(test)]
+                TREE_BUILDS.with(|n| n.set(n.get() + 1));
+                let mut tree = dom_anchors::build(&frame);
+                tree.laid_out = s.laid_out;
+                Arc::new(tree)
+            };
             replace_underlay_now(s, Some(Arc::clone(&tree)));
             let send = if let Some(wait) = scroll_wait {
                 ctx.request_repaint_after(wait);
@@ -1351,7 +1410,8 @@ pub fn end_frame(ctx: &egui::Context) {
                 // keeps quick-queue's button on the row that was there.
                 // With the pointer outside the window, or the same boxes
                 // (the clock's text changed), the answer cannot change.
-                let rehover = s.overlay.hover
+                let rehover = !fast_clock
+                    && s.overlay.hover
                     && ctx.input(|i| i.pointer.hover_pos()).is_some()
                     && s.sent.as_ref().is_none_or(|old| !same_boxes(old, &tree));
                 // The runtime reconciles the tree kept here to compare the
@@ -1359,10 +1419,13 @@ pub fn end_frame(ctx: &egui::Context) {
                 if let Some(luna) = &s.luna {
                     luna.sync_dom(Arc::clone(&tree));
                 }
-                s.sent_levels = stack_levels(&tree);
+                if !fast_clock {
+                    s.sent_levels = stack_levels(&tree);
+                }
                 if let Some(old) = s.sent.replace(tree) {
                     free_later(old);
                 }
+                recompute_extra_cols(s);
                 s.sent_at = Some(Instant::now());
                 sent_this_frame = true;
                 if rehover {
@@ -1424,6 +1487,7 @@ pub fn end_frame(ctx: &egui::Context) {
         s.frame = next;
     });
     underlay::flush(ctx);
+    crate::luna::ui_stats::maybe_report_ui();
 }
 
 #[allow(dead_code)]
@@ -1681,13 +1745,17 @@ fn host_outlines(
         .collect()
 }
 
-/// Words a theme's `::before` / `::after` draws on an app element (Tidal
-/// TUI's `Tabs` and `Playing` box labels, or ASCII glyph icon replacements):
-/// where, how big, in what colour, and any `text-shadow`.
+/// Words or `content: url(...)` images a theme's `::before` / `::after` draws
+/// on an app element: where, how big, font family, rotation/scale, colour,
+/// and any `text-shadow`.
 #[derive(Clone, Debug, PartialEq)]
 struct HostLabel {
     key: String,
     text: String,
+    /// `content: url(...)` image URL (e.g. `data:image/svg+xml,...`).
+    image_url: Option<String>,
+    /// Explicit CSS `width` / `height` for `content: url(...)`, if set.
+    image_size: [Option<f32>; 2],
     /// From the element's top-left corner: the box's margins, `top` /
     /// `left` and `translate`.
     offset: egui::Vec2,
@@ -1695,17 +1763,71 @@ struct HostLabel {
     anchor_frac: egui::Vec2,
     /// Percentage `translate` relative to the label's own galley size.
     self_frac: egui::Vec2,
+    /// Uniform `transform: scale(...)` factor (`1.0` when unset).
+    scale: f32,
+    /// Clockwise `transform: rotate(...)` angle in radians.
+    rotation: f32,
     center_x: bool,
     center_y: bool,
     size: f32,
     weight: u16,
+    font_family: Option<String>,
     /// `None` takes the element's own colour, else the page's words.
     color: Option<Color32>,
     fill: Option<Color32>,
     text_shadow: Vec<super::theme_layout::TextShadowLayer>,
-    /// An `::after` in the flow of an element with words (Tidalify's
-    /// `LIFY` after the title bar's name): from its right edge.
+    /// An `::after` in the flow of an element with words (from its right edge).
     after_words: bool,
+}
+
+fn parse_css_angle_rad(raw: &str) -> Option<f32> {
+    let a = raw.trim().trim_end_matches("!important").trim();
+    if let Some(v) = a.strip_suffix("deg") {
+        v.trim().parse::<f32>().ok().map(f32::to_radians)
+    } else if let Some(v) = a.strip_suffix("grad") {
+        v.trim()
+            .parse::<f32>()
+            .ok()
+            .map(|n| n * std::f32::consts::PI / 200.0)
+    } else if let Some(v) = a.strip_suffix("rad") {
+        v.trim().parse::<f32>().ok()
+    } else if let Some(v) = a.strip_suffix("turn") {
+        v.trim()
+            .parse::<f32>()
+            .ok()
+            .map(|n| n * std::f32::consts::TAU)
+    } else {
+        a.parse::<f32>().ok().filter(|n| *n == 0.0).map(|_| 0.0)
+    }
+    .filter(|n| n.is_finite())
+}
+
+fn rotate_rad(raw: &str) -> f32 {
+    let low = raw.to_ascii_lowercase();
+    let mut rest = low.as_str();
+    let mut out = 0.0f32;
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open]
+            .trim()
+            .rsplit([' ', ')'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Some(close) = anchor_look::matching_paren(&rest[open..]) else {
+            break;
+        };
+        let args = anchor_look::split_top_args(&rest[open + 1..open + close]);
+        rest = &rest[open + close + 1..];
+        match name {
+            "rotate" | "rotatez" => {
+                if let Some(rad) = args.first().and_then(|a| parse_css_angle_rad(a)) {
+                    out += rad;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn pct_value(raw: Option<&String>, vars: &BTreeMap<String, String>) -> Option<f32> {
@@ -1782,36 +1904,44 @@ fn host_labels(
             .into_iter()
             .filter_map(|(a, p)| Some((a, p?)))
         {
+            if p.hidden() {
+                continue;
+            }
+            let image_url = p
+                .content_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_string);
             // Words only: a picture (`url()`, or its unwrapped `data:`/`http:` URL),
             // a gradient, a counter or an attribute is not a label to write out.
-            let Some(raw) = p.content.as_deref() else {
-                continue;
-            };
-            let trimmed = raw.trim();
-            let low = trimmed.to_ascii_lowercase();
-            if trimmed.is_empty()
-                || [
-                    "data:image/",
-                    "data:application/",
-                    "blob:",
-                    "http://",
-                    "https://",
-                ]
-                .iter()
-                .any(|prefix| low.starts_with(prefix))
-                || [
-                    "url(",
-                    "counter(",
-                    "counters(",
-                    "attr(",
-                    "image-set(",
-                    "linear-gradient(",
-                    "radial-gradient(",
-                    "conic-gradient(",
-                ]
-                .iter()
-                .any(|f| low.contains(f))
-            {
+            let raw_text = p.content.as_deref().filter(|raw| {
+                let trimmed = raw.trim();
+                let low = trimmed.to_ascii_lowercase();
+                !trimmed.is_empty()
+                    && ![
+                        "data:image/",
+                        "data:application/",
+                        "blob:",
+                        "http://",
+                        "https://",
+                    ]
+                    .iter()
+                    .any(|prefix| low.starts_with(prefix))
+                    && ![
+                        "url(",
+                        "counter(",
+                        "counters(",
+                        "attr(",
+                        "image-set(",
+                        "linear-gradient(",
+                        "radial-gradient(",
+                        "conic-gradient(",
+                    ]
+                    .iter()
+                    .any(|f| low.contains(f))
+            });
+            if raw_text.is_none() && image_url.is_none() {
                 continue;
             }
             let after_words = after
@@ -1820,10 +1950,9 @@ fn host_labels(
                     .position
                     .as_deref()
                     .is_some_and(|v| matches!(v.trim(), "absolute" | "fixed"));
-            let text = if after_words { raw } else { trimmed };
-            if p.hidden() {
-                continue;
-            }
+            let text = raw_text
+                .map(|raw| if after_words { raw } else { raw.trim() })
+                .unwrap_or("");
             let size = len(p.font_size.as_ref(), 14.0)
                 .unwrap_or(14.0)
                 .clamp(6.0, 64.0);
@@ -1853,13 +1982,20 @@ fn host_labels(
                 + left_px
                 + len(p.padding_left.as_ref(), size).unwrap_or(padding[3]);
             let top = len(p.margin_top.as_ref(), size).unwrap_or(margin[0]) + top_px;
-            let (moved, self_frac) =
-                p.transform
-                    .as_deref()
-                    .map_or((egui::Vec2::ZERO, egui::Vec2::ZERO), |t| {
-                        let resolved = css::resolve_vars(t, vars);
-                        (translation(&resolved), translate_pcts(&resolved))
-                    });
+            let (moved, self_frac, scale, rotation) = p.transform.as_deref().map_or(
+                (egui::Vec2::ZERO, egui::Vec2::ZERO, 1.0, 0.0),
+                |t| {
+                    let resolved = css::resolve_vars(t, vars);
+                    (
+                        translation(&resolved),
+                        translate_pcts(&resolved),
+                        super::theme_motion::transform_scale(&resolved)
+                            .filter(|s| s.is_finite() && *s > 0.0)
+                            .unwrap_or(1.0),
+                        rotate_rad(&resolved),
+                    )
+                },
+            );
             let weight = p
                 .font_weight
                 .as_deref()
@@ -1870,6 +2006,19 @@ fn host_labels(
                     n => n.parse::<u16>().ok(),
                 })
                 .unwrap_or(500);
+            let font_family = p
+                .font_family
+                .as_deref()
+                .or(h.style.font_family.as_deref())
+                .map(|raw| {
+                    let resolved = css::resolve_vars(raw, vars);
+                    resolved
+                        .trim()
+                        .trim_end_matches("!important")
+                        .trim()
+                        .to_string()
+                })
+                .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("inherit"));
             let own = |s: &crate::luna::dom::Style| {
                 s.color
                     .as_deref()
@@ -1877,9 +2026,13 @@ fn host_labels(
             };
             let host_color = own(&h.style);
             let color = own(p).or(host_color);
-            if color.is_some_and(|c| c.a() == 0) {
+            if text.is_empty() && image_url.is_none() {
                 continue;
             }
+            if image_url.is_none() && color.is_some_and(|c| c.a() == 0) {
+                continue;
+            }
+            let image_size = [len(p.width.as_ref(), size), len(p.height.as_ref(), size)];
             let fill = p
                 .background_color
                 .as_deref()
@@ -1902,28 +2055,39 @@ fn host_labels(
                 .align_items
                 .as_deref()
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("center"));
-            // When a theme hides an icon button's native glyph (`color: transparent`
-            // or icon-only button without words) and replaces it with `::before` /
-            // `::after` `content`, center the replacement glyph inside the button
-            // unless explicit offsets were specified.
-            let icon_button_center = tag == "button"
-                && !after_words
-                && !words
-                && left == 0.0
-                && top == 0.0
-                && left_frac == 0.0
-                && top_frac == 0.0
-                && moved == egui::Vec2::ZERO;
+            let has_inset = |v: Option<&String>| {
+                v.is_some_and(|raw| {
+                    let resolved = css::resolve_vars(raw, vars);
+                    let clean = resolved.trim().trim_end_matches("!important").trim();
+                    !clean.is_empty() && !clean.eq_ignore_ascii_case("auto")
+                })
+            };
+            let explicit_pos = has_inset(p.left.as_ref())
+                || has_inset(p.right.as_ref())
+                || has_inset(p.top.as_ref())
+                || has_inset(p.bottom.as_ref())
+                || left != 0.0
+                || top != 0.0;
+            // When a theme hides an icon button's native glyph and replaces it
+            // with `::before` / `::after` `content`, center the replacement
+            // glyph inside the button whenever explicit inset/margin offsets
+            // are unset (even when `transform: translate(...)` nudges it).
+            let icon_button_center = tag == "button" && !after_words && !words && !explicit_pos;
             out.push(HostLabel {
                 key: key.clone(),
                 text: text.to_string(),
+                image_url,
+                image_size,
                 offset: egui::vec2(left, top) + moved,
                 anchor_frac: egui::vec2(left_frac, top_frac),
                 self_frac,
+                scale,
+                rotation,
                 center_x: explicit_center_x || icon_button_center,
                 center_y: explicit_center_y || icon_button_center,
                 size,
                 weight,
+                font_family,
                 color,
                 fill,
                 text_shadow,
@@ -1997,10 +2161,126 @@ pub(super) fn text_shadow_shapes(
     out
 }
 
-/// Words themes draw on the app's elements in `::before` / `::after`
-/// (Tidal TUI's `Tabs` over the navigation, `Playing` over the player bar,
-/// and ASCII icon glyphs on buttons), positioned cleanly with margins, `%`
-/// anchoring, centering, transforms, and `text-shadow`.
+fn is_scroll_clip_node(n: &crate::luna::dom::HostNode) -> bool {
+    n.scroll.is_some()
+        || matches!(
+            n.key.as_str(),
+            dom_anchors::keys::MAIN
+                | dom_anchors::keys::MAIN_CONTENT
+                | dom_anchors::keys::QUEUE_PANEL
+                | dom_anchors::keys::SIDEBAR
+                | dom_anchors::keys::LIST_SCROLL
+        )
+        || n.key.starts_with("shelf:")
+}
+
+fn scroll_clip_for_node(
+    tree: &crate::luna::dom::HostTree,
+    node_by_key: &HashMap<&str, usize>,
+    start_idx: usize,
+    vp_rect: Rect,
+) -> Rect {
+    let mut clip = vp_rect;
+    let mut up = tree.nodes[start_idx].parent.as_deref();
+    let mut depth = 0;
+    while let Some(pk) = up {
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+        let Some(&pi) = node_by_key.get(pk) else {
+            break;
+        };
+        let parent = &tree.nodes[pi];
+        if is_scroll_clip_node(parent)
+            && let Some([px, py, pw, ph]) = parent.rect
+            && pw > 0.0
+            && ph > 0.0
+        {
+            clip = clip.intersect(Rect::from_min_size(egui::pos2(px, py), egui::vec2(pw, ph)));
+        }
+        up = parent.parent.as_deref();
+    }
+    clip
+}
+
+fn node_within_any(
+    tree: &crate::luna::dom::HostTree,
+    node_by_key: &HashMap<&str, usize>,
+    start_idx: usize,
+    ancestors: &[&str],
+) -> bool {
+    let mut cur = Some(start_idx);
+    let mut depth = 0;
+    while let Some(idx) = cur {
+        if ancestors.contains(&tree.nodes[idx].key.as_str()) {
+            return true;
+        }
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+        cur = tree.nodes[idx]
+            .parent
+            .as_deref()
+            .and_then(|pk| node_by_key.get(pk).copied());
+    }
+    false
+}
+
+/// Resolves a host label's `font-family` directly against `State`'s loaded
+/// families and egui's installed fonts without re-entering `with()`.
+fn resolve_label_font(
+    ctx: &egui::Context,
+    s: &State,
+    family: Option<&str>,
+    size: f32,
+    weight: u16,
+) -> egui::FontId {
+    let Some(raw) = family.map(str::trim).filter(|f| !f.is_empty()) else {
+        return font_at(size, weight);
+    };
+    let name = s.element_fonts.get(raw).cloned().or_else(|| {
+        pick_family(&css::family_list(raw), &mut |n| {
+            s.font_names.iter().any(|known| known == n)
+        })
+    });
+    if let Some(name) = name {
+        let w = match weight {
+            w if w >= 700 => fastframe_fonts::Weight::Bold,
+            w if w >= 600 => fastframe_fonts::Weight::SemiBold,
+            w if w >= 500 => fastframe_fonts::Weight::Medium,
+            _ => fastframe_fonts::Weight::Regular,
+        };
+        let regular = egui::FontFamily::Name(name.as_str().into());
+        let wanted = if matches!(w, fastframe_fonts::Weight::Regular) {
+            regular.clone()
+        } else {
+            egui::FontFamily::Name(crate::theme::weighted_family(&name, w).into())
+        };
+        if let Some(found) = ctx.fonts(|f| {
+            let has = |fam: &egui::FontFamily| f.definitions().families.contains_key(fam);
+            [wanted, regular].into_iter().find(has)
+        }) {
+            return egui::FontId::new(size, found);
+        }
+    }
+    for candidate in css::family_list(raw) {
+        match candidate {
+            css::Family::Generic(css::Generic::Monospace) => {
+                return egui::FontId::monospace(size);
+            }
+            css::Family::Generic(css::Generic::SystemUi | css::Generic::Serif) => break,
+            _ => {}
+        }
+    }
+    font_at(size, weight)
+}
+
+/// Words and `content: url(...)` images themes draw on the app's elements in
+/// `::before` / `::after`, positioned with margins, `%` anchoring, centering,
+/// scale/rotation transforms, `font-family`, `text-shadow`, and clipped to
+/// enclosing scroll containers and overlay layers (Now Playing / floating queue).
 fn paint_host_labels(ctx: &egui::Context, s: &mut State) {
     let key = (s.overlay.version, s.frame.viewport);
     if s.labels.as_ref().map(|(v, at, _)| (*v, *at)) != Some(key) {
@@ -2029,24 +2309,112 @@ fn paint_host_labels(ctx: &egui::Context, s: &mut State) {
         .theme
         .as_ref()
         .map_or(Color32::WHITE, |(_, _, themed)| themed.text);
-    let painter = ctx.layer_painter(egui::LayerId::new(
+    let vp_rect = Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(s.frame.viewport[0].max(1.0), s.frame.viewport[1].max(1.0)),
+    );
+    let node_by_key: HashMap<&str, usize> = tree
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.key.as_str(), i))
+        .collect();
+    let np_rect = s
+        .frame
+        .now_playing
+        .as_ref()
+        .and_then(|np| np.rect)
+        .map(|[x, y, w, h]| Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+    let queue_rect = s
+        .frame
+        .queue_panel
+        .and_then(|(r, _)| r)
+        .map(|[x, y, w, h]| Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+    let fullscreen = s.frame.shell.fullscreen;
+    let np_open = s.frame.now_playing.is_some();
+    let base_painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
         egui::Id::new("luna-host-labels"),
     ));
     for l in labels {
-        let Some([x, y, w, h]) = tree
-            .nodes
-            .iter()
-            .find(|n| n.key == l.key)
-            .and_then(|n| n.rect)
-        else {
+        let Some(&idx) = node_by_key.get(l.key.as_str()) else {
+            continue;
+        };
+        let Some([x, y, w, h]) = tree.nodes[idx].rect else {
             continue;
         };
         if w <= 0.0 || h <= 0.0 {
             continue;
         }
+        let host_rect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+        if node_occluded_by_overlay(
+            tree,
+            &node_by_key,
+            idx,
+            host_rect,
+            fullscreen,
+            np_open,
+            np_rect,
+            queue_rect,
+        ) {
+            continue;
+        }
+        let clip = scroll_clip_for_node(tree, &node_by_key, idx, vp_rect);
+        if !clip.is_positive() {
+            continue;
+        }
+        let painter = base_painter.with_clip_rect(clip);
         let color = l.color.unwrap_or(text);
-        let galley = painter.layout_no_wrap(l.text.clone(), font_at(l.size, l.weight), color);
+        if let Some(url) = l.image_url.as_deref() {
+            super::plugin_slots::paint_content_image(
+                &painter,
+                ctx,
+                url,
+                color,
+                l.image_size,
+                l.scale,
+                l.rotation,
+                |nat| {
+                    let unscaled = match l.image_size {
+                        [Some(iw), Some(ih)] => egui::vec2(iw, ih),
+                        [Some(iw), None] => egui::vec2(iw, iw * nat.y / nat.x),
+                        [None, Some(ih)] => egui::vec2(ih * nat.x / nat.y, ih),
+                        [None, None] => nat,
+                    };
+                    let draw_size = unscaled * l.scale;
+                    let center_x = if l.after_words {
+                        x + w + unscaled.x * 0.5
+                    } else if l.center_x && l.anchor_frac.x == 0.0 {
+                        x + w * 0.5
+                    } else if l.anchor_frac.x != 0.0 {
+                        x + w * l.anchor_frac.x + unscaled.x * 0.5
+                    } else {
+                        x + unscaled.x * 0.5
+                    };
+                    let center_y = if l.center_y && l.anchor_frac.y == 0.0 {
+                        y + h * 0.5
+                    } else if l.anchor_frac.y != 0.0 {
+                        y + h * l.anchor_frac.y + unscaled.y * 0.5
+                    } else if l.offset.y == 0.0 && l.self_frac.y == 0.0 {
+                        // Align replaced `content: url(...)` vertically inside a
+                        // flex/header host when no explicit vertical offset is set.
+                        y + h * 0.5
+                    } else {
+                        y + unscaled.y * 0.5
+                    };
+                    let center = egui::pos2(
+                        center_x + l.offset.x + draw_size.x * l.self_frac.x,
+                        center_y + l.offset.y + draw_size.y * l.self_frac.y,
+                    );
+                    Rect::from_center_size(center, draw_size)
+                },
+            );
+        }
+        if l.text.is_empty() {
+            continue;
+        }
+        let font = resolve_label_font(ctx, s, l.font_family.as_deref(), l.size, l.weight);
+        let galley = painter.layout_no_wrap(l.text.clone(), font, color);
         let gsize = galley.size();
         let base_x = if l.after_words {
             x + w
@@ -2066,27 +2434,166 @@ fn paint_host_labels(ctx: &egui::Context, s: &mut State) {
         );
         // Keep inside the window edge without shifting centered glyphs.
         let at = egui::pos2(at.x.max(4.0), at.y.max(0.0));
-        if let Some(fill) = l.fill {
-            painter.rect_filled(
-                Rect::from_min_size(at, gsize).expand2(egui::vec2(3.0, 0.0)),
-                0.0,
-                fill,
-            );
+        let label_rect = Rect::from_min_size(at, gsize);
+        let vis_rect = if l.rotation.abs() > 1e-4 {
+            let (s, c) = l.rotation.sin_cos();
+            let rw = gsize.x * c.abs() + gsize.y * s.abs();
+            let rh = gsize.x * s.abs() + gsize.y * c.abs();
+            Rect::from_center_size(label_rect.center(), egui::vec2(rw, rh))
+        } else {
+            label_rect
+        };
+        if !vis_rect.expand(4.0).intersects(clip) {
+            continue;
         }
+        if let Some(fill) = l.fill {
+            painter.rect_filled(label_rect.expand2(egui::vec2(3.0, 0.0)), 0.0, fill);
+        }
+        let mut shape = if l.rotation.abs() > 1e-4 {
+            let center = at + gsize * 0.5;
+            let rot = egui::emath::Rot2::from_angle(l.rotation);
+            let draw_pos = center - rot * (gsize * 0.5);
+            let mut ts = egui::epaint::TextShape::new(draw_pos, Arc::clone(&galley), color);
+            ts.angle = l.rotation;
+            ts
+        } else {
+            egui::epaint::TextShape::new(at, Arc::clone(&galley), color)
+        };
         if !l.text_shadow.is_empty() {
-            let base = egui::epaint::TextShape::new(at, Arc::clone(&galley), color);
-            for sh in text_shadow_shapes(&base, &l.text_shadow) {
+            for sh in text_shadow_shapes(&shape, &l.text_shadow) {
                 painter.add(sh);
             }
         }
-        painter.galley(at, galley, text);
+        shape.fallback_color = text;
+        painter.add(egui::Shape::Text(shape));
     }
+}
+
+/// Whether a host anchor at `idx` / `host_rect` is covered by an active full-
+/// viewport or docked overlay (fullscreen Now Playing, docked Now Playing, or
+/// the floating play queue) and must not paint `Order::Middle` labels or
+/// outlines over it.
+#[expect(clippy::too_many_arguments)]
+fn node_occluded_by_overlay(
+    tree: &HostTree,
+    node_by_key: &HashMap<&str, usize>,
+    idx: usize,
+    host_rect: Rect,
+    fullscreen: bool,
+    np_open: bool,
+    np_rect: Option<Rect>,
+    queue_rect: Option<Rect>,
+) -> bool {
+    if fullscreen
+        && !node_within_any(
+            tree,
+            node_by_key,
+            idx,
+            &[
+                dom_anchors::keys::NP_FULLSCREEN,
+                dom_anchors::keys::NP_FULLSCREEN_VIEW,
+                dom_anchors::keys::CONTEXT_MENU,
+                dom_anchors::keys::MODAL,
+            ],
+        )
+    {
+        return true;
+    }
+    if np_open
+        && !node_within_any(
+            tree,
+            node_by_key,
+            idx,
+            &[
+                dom_anchors::keys::NOW_PLAYING,
+                dom_anchors::keys::NP_FULLSCREEN,
+                dom_anchors::keys::NP_FULLSCREEN_VIEW,
+                dom_anchors::keys::FOOTER,
+                dom_anchors::keys::BAR,
+                dom_anchors::keys::QUEUE_PANEL,
+                dom_anchors::keys::QUEUE_WRAPPER,
+                dom_anchors::keys::CONTEXT_MENU,
+                dom_anchors::keys::MODAL,
+            ],
+        )
+        && (node_within_any(
+            tree,
+            node_by_key,
+            idx,
+            &[
+                dom_anchors::keys::MAIN_CONTAINER,
+                dom_anchors::keys::CONTAINER_ROW,
+                dom_anchors::keys::SIDEBAR,
+                dom_anchors::keys::SIDEBAR_NAV,
+                dom_anchors::keys::MAIN,
+                dom_anchors::keys::MAIN_CONTENT,
+                dom_anchors::keys::SCROLL_SLOT,
+                dom_anchors::keys::HEADER,
+            ],
+        ) || np_rect.is_some_and(|nr| nr.contains_rect(host_rect)))
+    {
+        return true;
+    }
+    if let Some(qr) = queue_rect
+        && !node_within_any(
+            tree,
+            node_by_key,
+            idx,
+            &[
+                dom_anchors::keys::QUEUE_PANEL,
+                dom_anchors::keys::QUEUE_WRAPPER,
+                dom_anchors::keys::FOOTER,
+                dom_anchors::keys::BAR,
+                dom_anchors::keys::CONTEXT_MENU,
+                dom_anchors::keys::MODAL,
+            ],
+        )
+        && qr.contains_rect(host_rect)
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn test_node_occluded(
+    tree: &HostTree,
+    key: &str,
+    fullscreen: bool,
+    np_open: bool,
+    np_rect: Option<Rect>,
+    queue_rect: Option<Rect>,
+) -> bool {
+    let node_by_key: HashMap<&str, usize> = tree
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.key.as_str(), i))
+        .collect();
+    let Some(&idx) = node_by_key.get(key) else {
+        return false;
+    };
+    let Some([x, y, w, h]) = tree.nodes[idx].rect else {
+        return false;
+    };
+    let host_rect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+    node_occluded_by_overlay(
+        tree,
+        &node_by_key,
+        idx,
+        host_rect,
+        fullscreen,
+        np_open,
+        np_rect,
+        queue_rect,
+    )
 }
 
 /// Outlines plugins set on the app's elements, drawn over the page round
 /// the element's box (clipped to any enclosing scroll container so outlines
-/// never bleed over app chrome, honoring `outline-style`, `opacity`, and
-/// `transform`). Read once per overlay; nothing is drawn while no rule sets one.
+/// never bleed over app chrome or Now Playing, honoring `outline-style`,
+/// `opacity`, and `transform`). Read once per overlay; nothing is drawn while
+/// no rule sets one.
 fn paint_host_outlines(ctx: &egui::Context, s: &mut State) {
     let key = (s.overlay.version, s.frame.viewport);
     if s.outlines.as_ref().map(|(v, at, _)| (*v, *at)) != Some(key) {
@@ -2112,42 +2619,19 @@ fn paint_host_outlines(ctx: &egui::Context, s: &mut State) {
         .enumerate()
         .map(|(i, n)| (n.key.as_str(), i))
         .collect();
-    let is_scroll_clip = |n: &crate::luna::dom::HostNode| -> bool {
-        n.scroll.is_some()
-            || matches!(
-                n.key.as_str(),
-                dom_anchors::keys::MAIN
-                    | dom_anchors::keys::MAIN_CONTENT
-                    | dom_anchors::keys::QUEUE_PANEL
-                    | dom_anchors::keys::SIDEBAR
-                    | dom_anchors::keys::LIST_SCROLL
-            )
-            || n.key.starts_with("shelf:")
-    };
-    let scroll_clip_for = |start_idx: usize| -> Rect {
-        let mut clip = vp_rect;
-        let mut up = tree.nodes[start_idx].parent.as_deref();
-        let mut depth = 0;
-        while let Some(pk) = up {
-            depth += 1;
-            if depth > 64 {
-                break;
-            }
-            let Some(&pi) = node_by_key.get(pk) else {
-                break;
-            };
-            let parent = &tree.nodes[pi];
-            if is_scroll_clip(parent)
-                && let Some([px, py, pw, ph]) = parent.rect
-                && pw > 0.0
-                && ph > 0.0
-            {
-                clip = clip.intersect(Rect::from_min_size(egui::pos2(px, py), egui::vec2(pw, ph)));
-            }
-            up = parent.parent.as_deref();
-        }
-        clip
-    };
+    let np_rect = s
+        .frame
+        .now_playing
+        .as_ref()
+        .and_then(|np| np.rect)
+        .map(|[x, y, w, h]| Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+    let queue_rect = s
+        .frame
+        .queue_panel
+        .and_then(|(r, _)| r)
+        .map(|[x, y, w, h]| Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+    let fullscreen = s.frame.shell.fullscreen;
+    let np_open = s.frame.now_playing.is_some();
     // Clone outline specs + resolved rects/clips before calling `box_transform`
     // (which borrows the thread-local state).
     let work: Vec<(HostOutline, Rect, Rect)> = outlines
@@ -2159,7 +2643,19 @@ fn paint_host_outlines(ctx: &egui::Context, s: &mut State) {
                 return None;
             }
             let rect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
-            let clip = scroll_clip_for(idx);
+            if node_occluded_by_overlay(
+                tree,
+                &node_by_key,
+                idx,
+                rect,
+                fullscreen,
+                np_open,
+                np_rect,
+                queue_rect,
+            ) {
+                return None;
+            }
+            let clip = scroll_clip_for_node(tree, &node_by_key, idx, vp_rect);
             clip.is_positive().then_some((o.clone(), rect, clip))
         })
         .collect();
@@ -2525,14 +3021,20 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
     }
     s.text_point = None;
     // Moves go out while a document-level listener wants them (oneko), or
-    // to a plugin element under the pointer that listens itself.
-    let moves = under.is_some_and(|(_, _, m)| m)
-        || s.overlay.hosts.get("").is_some_and(|h| {
-            h.listens
-                .iter()
-                .any(|l| l == "mousemove" || l == "pointermove")
-        });
-    if moves && let Some(p) = pos {
+    // to a plugin element under the pointer that listens itself. Only emit
+    // the specific move event type(s) that are actually listened for.
+    let node_moves = under.is_some_and(|(_, _, m)| m);
+    let doc_listens_move = |kind: &str| {
+        s.overlay
+            .hosts
+            .get("")
+            .is_some_and(|h| h.listens.iter().any(|l| l == kind))
+    };
+    let want_pointer = node_moves || doc_listens_move("pointermove");
+    let want_mouse = node_moves || doc_listens_move("mousemove");
+    if (want_pointer || want_mouse)
+        && let Some(p) = pos
+    {
         let due = s
             .mouse_sent
             .is_none_or(|(at, when)| at != p && when.elapsed() >= Duration::from_millis(33));
@@ -2547,13 +3049,29 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
             if let (DomTarget::Node(_), Some((_, r, _))) = (&t, under) {
                 data["rect"] = json!([r.min.x, r.min.y, r.width(), r.height()]);
             }
-            for kind in ["pointermove", "mousemove"] {
+            if want_pointer && want_mouse {
+                for kind in ["pointermove", "mousemove"] {
+                    emit(
+                        luna,
+                        DomEvent {
+                            target: t.clone(),
+                            kind: kind.into(),
+                            data: data.clone(),
+                        },
+                    );
+                }
+            } else {
+                let kind = if want_pointer {
+                    "pointermove"
+                } else {
+                    "mousemove"
+                };
                 emit(
                     luna,
                     DomEvent {
-                        target: t.clone(),
+                        target: t,
                         kind: kind.into(),
-                        data: data.clone(),
+                        data,
                     },
                 );
             }
@@ -2644,7 +3162,25 @@ fn same_but_rects(a: &HostTree, b: &HostTree) -> bool {
                 && x.attrs == y.attrs
                 && x.text == y.text
                 && x.value == y.value
+                && x.rect.is_some() == y.rect.is_some()
         })
+}
+
+/// The frames differ only in `player.position` (1 Hz playback clock tick).
+/// `frame` is compared as it is, with `position` put back after.
+fn only_position_moved(last: &Frame, frame: &mut Frame) -> bool {
+    let (Some(was), Some(now)) = (&last.player, &mut frame.player) else {
+        return false;
+    };
+    if was.position == now.position {
+        return false;
+    }
+    let pos = std::mem::replace(&mut now.position, was.position);
+    let same = last == frame;
+    if let Some(now) = &mut frame.player {
+        now.position = pos;
+    }
+    same
 }
 
 /// The frames differ only in the now-playing cover's lean. `frame` is
@@ -4662,10 +5198,12 @@ pub fn row_text(list: &str, index: usize, window: Color32) -> Option<RowText> {
     };
     let made = (made != RowText::default()).then_some(made);
     theme_boxes(|b| {
-        b.row_text
-            .entry(list.to_string())
-            .or_default()
-            .insert(index, (window, made));
+        if let Some(rows) = b.row_text.get_mut(list) {
+            rows.insert(index, (window, made));
+        } else {
+            b.row_text
+                .insert(list.to_string(), HashMap::from([(index, (window, made))]));
+        }
     });
     made
 }
@@ -4679,7 +5217,7 @@ pub fn row_text(list: &str, index: usize, window: Color32) -> Option<RowText> {
 /// (the cotton candy family's `._textHigh_bbc1075`, Mocha Blue's
 /// `[class*="active"]`). `None` while no rule names it: the accent stays.
 pub fn playing_title(list: &str, index: usize, window: Color32) -> Option<Color32> {
-    if !on() {
+    if !on() || !has_host_styles() {
         return None;
     }
     with_row_cell_key(list, index, "title-text", |key| {
@@ -4702,7 +5240,7 @@ type RowDecorCache =
 /// `inner`), resolved at most once per `(overlay, list, row)` without heap
 /// allocation on hit.
 pub fn row_wrapper_borders_cached(list: &str, index: usize) -> RowWrapperBorders {
-    if !on() {
+    if !on() || !has_host_styles() {
         return [None; 2];
     }
     if let Some(hit) = theme_boxes(|b| {
@@ -4718,10 +5256,12 @@ pub fn row_wrapper_borders_cached(list: &str, index: usize) -> RowWrapperBorders
         .map(|(sides, color, radius)| (sides, color, radius, false));
     let made = [slot, inner];
     theme_boxes(|b| {
-        b.row_wrapper_borders
-            .entry(list.to_string())
-            .or_default()
-            .insert(index, made);
+        if let Some(rows) = b.row_wrapper_borders.get_mut(list) {
+            rows.insert(index, made);
+        } else {
+            b.row_wrapper_borders
+                .insert(list.to_string(), HashMap::from([(index, made)]));
+        }
     });
     made
 }
@@ -4729,7 +5269,7 @@ pub fn row_wrapper_borders_cached(list: &str, index: usize) -> RowWrapperBorders
 /// Cached corners of a track row's hover/picked fill (`index-col`, `image-col`,
 /// `title`, `context`), resolved once per `(overlay, list, row)`.
 pub fn row_fill_corners_cached(list: &str, index: usize) -> egui::CornerRadius {
-    if !on() {
+    if !on() || !has_host_styles() {
         return egui::CornerRadius::same(5);
     }
     if let Some(hit) = theme_boxes(|b| {
@@ -4753,10 +5293,12 @@ pub fn row_fill_corners_cached(list: &str, index: usize) -> egui::CornerRadius {
         se: last,
     };
     theme_boxes(|b| {
-        b.row_fill_corners
-            .entry(list.to_string())
-            .or_default()
-            .insert(index, made);
+        if let Some(rows) = b.row_fill_corners.get_mut(list) {
+            rows.insert(index, made);
+        } else {
+            b.row_fill_corners
+                .insert(list.to_string(), HashMap::from([(index, made)]));
+        }
     });
     made
 }
@@ -4768,7 +5310,7 @@ pub fn row_glyph_cached(
     index: usize,
     name: &'static str,
 ) -> (Option<Color32>, Option<Color32>) {
-    if !on() {
+    if !on() || !has_host_styles() {
         return (None, None);
     }
     if let Some(hit) = theme_boxes(|b| {
@@ -4786,10 +5328,12 @@ pub fn row_glyph_cached(
     };
     let made = (icon, btn);
     theme_boxes(|b| {
-        b.row_glyph
-            .entry(list.to_string())
-            .or_default()
-            .insert((index, name), made);
+        if let Some(rows) = b.row_glyph.get_mut(list) {
+            rows.insert((index, name), made);
+        } else {
+            b.row_glyph
+                .insert(list.to_string(), HashMap::from([((index, name), made)]));
+        }
     });
     made
 }
@@ -4809,7 +5353,7 @@ pub struct RowDecor {
 /// Cached row decoration (`fill`, `inset_edge`, `outline_sides`, `border_image`,
 /// `hidden`) for `row:<list>:<index>`.
 pub fn row_decor_cached(list: &str, index: usize, accent: Color32) -> RowDecor {
-    if !on() {
+    if !on() || !has_host_styles() {
         return RowDecor::default();
     }
     if let Some(hit) = theme_boxes(|b| {
@@ -4850,10 +5394,14 @@ pub fn row_decor_cached(list: &str, index: usize, accent: Color32) -> RowDecor {
         }
     });
     theme_boxes(|b| {
-        b.row_decor
-            .entry(list.to_string())
-            .or_default()
-            .insert(index, (accent, made.clone()));
+        if let Some(rows) = b.row_decor.get_mut(list) {
+            rows.insert(index, (accent, made.clone()));
+        } else {
+            b.row_decor.insert(
+                list.to_string(),
+                HashMap::from([(index, (accent, made.clone()))]),
+            );
+        }
     });
     made
 }
@@ -6390,7 +6938,11 @@ pub fn paints_box(key: &str) -> bool {
         return false;
     }
     let viewport = viewport();
-    with(|s| cached_box_layers(s, key, viewport, false).is_some_and(|l| !l.is_empty()))
+    with(|s| {
+        cached_box_layers(s, key, viewport, false).is_some_and(|l| !l.is_empty())
+            || s.host(key)
+                .is_some_and(|h| backdrop_of(h, &s.vars).is_some())
+    })
 }
 
 /// What a theme made of the home page's feed (`div._feed_412931c`, the
@@ -7268,27 +7820,103 @@ pub fn take_click(key: &str) -> bool {
     })
 }
 
+/// The injected header group placed immediately before a track table's
+/// `:time-col` header. Resolves each `:time-col` in `sent` to its preceding
+/// host sibling (matching [`before_anchor`]) so playlists (`:added-col`),
+/// album-column tables (`:album-col`), and albums (`:artist-col`) all match
+/// generically. Falls back to well-known preceding column keys before `sent`
+/// is populated.
+fn extra_header_slot<'a>(
+    o: &'a DomOverlay,
+    sent: Option<&HostTree>,
+) -> Option<&'a crate::luna::dom::Injected> {
+    if o.injected.is_empty() {
+        return None;
+    }
+    if let Some(tree) = sent {
+        let mut best: Option<&crate::luna::dom::Injected> = None;
+        for node in &tree.nodes {
+            if !node.key.ends_with(":time-col") {
+                continue;
+            }
+            let prev = tree
+                .nodes
+                .iter()
+                .take_while(|n| n.key != node.key)
+                .filter(|n| n.parent == node.parent)
+                .last();
+            let (anchor, position) = match prev {
+                Some(p) => (p.key.as_str(), Position::After),
+                None => (node.parent.as_deref().unwrap_or(""), Position::Prepend),
+            };
+            if let Some(inj) = o
+                .injected
+                .iter()
+                .find(|i| i.anchor == anchor && i.position == position && !i.nodes.is_empty())
+                && best.is_none_or(|b| inj.nodes.len() > b.nodes.len())
+            {
+                best = Some(inj);
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    o.injected
+        .iter()
+        .filter(|i| {
+            !i.nodes.is_empty()
+                && ((i.position == Position::After
+                    && (i.anchor.ends_with(":added-col")
+                        || i.anchor.ends_with(":album-col")
+                        || i.anchor.ends_with(":artist-col")
+                        || i.anchor.ends_with(":title-col")
+                        || i.anchor.ends_with(":bpm-col")
+                        || i.anchor.ends_with(":key-col")))
+                    || (i.position == Position::Before && i.anchor.ends_with(":time-col")))
+        })
+        .max_by_key(|i| i.nodes.len())
+}
+
 /// The columns plugins put before the time column: header cells inserted
 /// before `span[role=columnheader]._timeColumn_`, each its `min-width` (0
 /// without one), in order.
-fn extra_column_mins(o: &DomOverlay) -> Vec<f32> {
-    o.injected
+fn extra_column_mins(
+    o: &DomOverlay,
+    sent: Option<&HostTree>,
+) -> (Vec<f32>, Option<(String, Position)>) {
+    let Some(inj) = extra_header_slot(o, sent) else {
+        return (Vec::new(), None);
+    };
+    let mins = inj
+        .nodes
         .iter()
-        .filter(|i| i.anchor.ends_with(":artist-col") && i.position == Position::After)
-        .max_by_key(|i| i.nodes.len())
-        .map(|i| {
-            i.nodes
-                .iter()
-                .map(|n| {
-                    let read =
-                        |v: &Option<String>| css::length(v.as_deref()?, 12.0, 0.0, [0.0, 0.0]);
-                    read(&n.style.min_width)
-                        .unwrap_or(0.0)
-                        .max(read(&n.style.width).unwrap_or(0.0))
-                })
-                .collect()
+        .map(|n| {
+            let read = |v: &Option<String>| css::length(v.as_deref()?, 12.0, 0.0, [0.0, 0.0]);
+            read(&n.style.min_width)
+                .unwrap_or(0.0)
+                .max(read(&n.style.width).unwrap_or(0.0))
         })
-        .unwrap_or_default()
+        .collect();
+    (mins, Some((inj.anchor.clone(), inj.position)))
+}
+
+fn recompute_extra_cols(s: &mut State) {
+    let (cols, header) = extra_column_mins(&s.overlay, s.sent.as_deref());
+    s.extra_cols = cols;
+    s.extra_header = header;
+}
+
+/// Fast check: whether Luna is on and at least one plugin injected DOM nodes.
+#[inline]
+pub fn has_injected() -> bool {
+    if !on() {
+        return false;
+    }
+    if let Some(has) = in_page(|p| !p.overlay.injected.is_empty()) {
+        return has;
+    }
+    with(|s| s.overlay.version != 0 && !s.overlay.injected.is_empty())
 }
 
 /// The widths of the columns plugins insert before the time column, in
@@ -7379,17 +8007,13 @@ pub fn extra_header(
     widths: &[f32],
     look: super::plugin_slots::Look,
 ) {
-    let Some(overlay) = overlay() else { return };
-    // The first table that has header cells from plugins.
-    let Some(anchor) = overlay
-        .injected
-        .iter()
-        .find(|i| i.anchor.ends_with(":artist-col") && i.position == Position::After)
-        .map(|i| i.anchor.clone())
-    else {
+    if !on() {
+        return;
+    }
+    let Some((anchor, position)) = with(|s| s.extra_header.clone()) else {
         return;
     };
-    super::plugin_slots::columns(ui, &anchor, Position::After, point, widths, look);
+    super::plugin_slots::columns(ui, &anchor, position, point, widths, look);
 }
 
 /// The cells plugins inserted before a row's duration, as columns
@@ -7493,17 +8117,26 @@ pub fn row(ui: &egui::Ui, list: &str, index: usize, r: Rect, fill: impl FnOnce(&
         let pos = table_slot(&mut s.frame.lists, list, |l| {
             l.rows.last().is_some_and(|last| last.index >= index)
         });
-        let table = s.frame.lists[pos].id.clone();
-        let key = dom_anchors::keys::row(&table, index);
-        let fallback_key = (table != list).then(|| dom_anchors::keys::row(list, index));
-        let hit = s.scroll_pending.as_deref() == Some(key.as_str())
-            || fallback_key
-                .as_deref()
-                .is_some_and(|fb| s.scroll_pending.as_deref() == Some(fb));
-        if hit {
-            s.scroll_pending = None;
+        let table = s.frame.lists[pos].id.as_str();
+        let hit = if let Some(pending) = s.scroll_pending.as_deref() {
+            let matched = with_row_key(table, index, |k| k == pending)
+                || (table != list && with_row_key(list, index, |k| k == pending));
+            if matched {
+                s.scroll_pending = None;
+            }
+            matched
+        } else {
+            false
+        };
+        if let Some((ref mut l_buf, ref mut idx, ref mut t_buf)) = s.row_table {
+            l_buf.clear();
+            l_buf.push_str(list);
+            *idx = index;
+            t_buf.clear();
+            t_buf.push_str(table);
+        } else {
+            s.row_table = Some((list.to_string(), index, table.to_string()));
         }
-        s.row_table = Some((list.to_string(), index, table));
         (pos, hit)
     });
     let mut row = TrackRow {
@@ -7991,7 +8624,7 @@ pub fn main_scroll(ui: &egui::Ui, top: f32, height: f32, viewport: Rect) {
         s.main_top = Some(top);
         moved
     });
-    if moved && listens(dom_anchors::keys::MAIN, "scroll") {
+    if moved && (listens(dom_anchors::keys::MAIN, "scroll") || listens("", "scroll")) {
         send(
             DomTarget::Host(dom_anchors::keys::MAIN.into()),
             "scroll",
@@ -8577,7 +9210,7 @@ pub(crate) fn backdrop_of(
             [h.before.as_ref(), h.after.as_ref()]
                 .into_iter()
                 .flatten()
-                .filter(|p| !p.hidden()),
+                .filter(|p| !p.hidden() && !underlay::placed(p)),
         )
         .find_map(|s| {
             let f = resolve_vars_cow(s.backdrop_filter.as_deref()?, vars);
@@ -10638,20 +11271,76 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
     p
 }
 
-/// The colour a theme's main container shows when its `background-image` has
-/// a layer that covers the container (Sugarcoat: a pale grey under pastel
-/// glows, over a black `background-color`): that layer with the ones above it
-/// laid on. A gradient counts as its average colour, a radial one at half
-/// strength (it fades out). `None` when no layer covers, so a container of
-/// translucent glows over its colour keeps that colour.
+/// Applies CSS `mix-blend-mode` on the first matching anchor in `keys` when
+/// compositing `fg` over a known background `bg` colour. Returns `fg`
+/// unchanged while Luna is off or when no blend mode (or `normal`) is set.
+pub fn blend_over(keys: &[&str], fg: Color32, bg: Color32) -> Color32 {
+    if !on() {
+        return fg;
+    }
+    let mode = keys.iter().find_map(|key| {
+        host(key, |h, vars| {
+            let raw = h.style.mix_blend_mode.as_deref()?;
+            let resolved = css::resolve_vars(raw, vars);
+            let clean = resolved.trim().trim_end_matches("!important").trim();
+            (!clean.is_empty() && !clean.eq_ignore_ascii_case("normal"))
+                .then(|| clean.to_ascii_lowercase())
+        })
+    });
+    match mode.as_deref() {
+        Some(m) => blend_css_mode(m, fg, bg),
+        None => fg,
+    }
+}
+
+pub(crate) fn blend_css_mode(mode: &str, fg: Color32, bg: Color32) -> Color32 {
+    let [sr, sg, sb, sa] = fg.to_srgba_unmultiplied();
+    let [dr, dg, db, _] = bg.to_srgba_unmultiplied();
+    let ch = |s: u8, d: u8| -> u8 {
+        let sf = f32::from(s) / 255.0;
+        let df = f32::from(d) / 255.0;
+        let out = match mode {
+            "difference" => (df - sf).abs(),
+            "exclusion" => df + sf - 2.0 * df * sf,
+            "multiply" => df * sf,
+            "screen" => df + sf - df * sf,
+            "lighten" => df.max(sf),
+            "darken" => df.min(sf),
+            _ => sf,
+        };
+        (out.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    Color32::from_rgba_unmultiplied(ch(sr, dr), ch(sg, dg), ch(sb, db), sa)
+}
+
+/// The colour a theme's main container (`._mainContainer_`, `#main`, `#wimp`
+/// shell, or `body`/`html` page) shows when its `background-image` has a layer
+/// that covers the viewport (e.g. an opaque gradient over a dark fallback
+/// colour): that layer with the ones above it laid on. A gradient counts as
+/// its average colour, a radial one at half strength (it fades out). `None`
+/// when no layer covers, so a container of translucent glows over its colour
+/// keeps that colour.
 fn painted_container(o: &DomOverlay) -> Option<Color32> {
-    let image = o
-        .hosts
-        .get(dom_anchors::keys::MAIN_CONTAINER)?
-        .style
-        .background_image
-        .as_deref()?;
-    let value = css::resolve_vars(&super::theme_gradient::keep_spin(image, &o.vars), &o.vars);
+    let candidates = [
+        o.hosts
+            .get(dom_anchors::keys::MAIN_CONTAINER)
+            .and_then(|h| h.style.background_image.as_deref()),
+        o.hosts
+            .get(dom_anchors::keys::MAIN)
+            .and_then(|h| h.style.background_image.as_deref()),
+        o.hosts
+            .get(dom_anchors::keys::SHELL)
+            .and_then(|h| h.style.background_image.as_deref()),
+        o.page.background_image.as_deref(),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(|image| painted_image_color(image, &o.vars))
+}
+
+fn painted_image_color(image: &str, vars: &BTreeMap<String, String>) -> Option<Color32> {
+    let value = css::resolve_vars(&super::theme_gradient::keep_spin(image, vars), vars);
     let layers: Vec<PageLayer> = css::split_top(&value, ',')
         .iter()
         .filter_map(|layer| page_layer(layer.trim()))
@@ -10792,6 +11481,71 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
 fn luminance(c: Color32) -> f32 {
     let [r, g, b, _] = c.to_srgba_unmultiplied();
     (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
+}
+
+/// The resolved CSS `filter` a theme sets on TIDAL's Now Playing backdrop
+/// (`div._background_42cea4e`, falling back to legacy `.now-playing-background-image`),
+/// claiming each anchor only when a color/blur filter is actually handled here.
+pub fn now_playing_backdrop_filter() -> Option<(
+    Arc<super::backdrop::Backdrop>,
+    crate::css_filter::ColorFilter,
+)> {
+    if !on() {
+        return None;
+    }
+    let read = |key: &str| {
+        host(key, |h, vars| {
+            let raw = h.style.filter.as_deref()?;
+            let resolved = resolve_vars_cow(raw, vars);
+            let color = crate::css_filter::ColorFilter::parse(&resolved)?;
+            let gpu = super::backdrop::Backdrop::parse_cached(&resolved)?;
+            underlay::claim_filter();
+            Some((gpu, color))
+        })
+    };
+    let primary = read(dom_anchors::keys::NP_BACKGROUND);
+    let legacy = read(dom_anchors::keys::NP_BG_IMAGE);
+    primary.or(legacy)
+}
+
+/// Whether the active theme renders Now Playing over a light surface rather
+/// than TIDAL's default dark cover backdrop (via a brightening/inverting CSS
+/// `filter` on the backdrop, or an opaque light `#nowPlaying` fill with the
+/// cover hidden).
+pub fn now_playing_is_light_themed(ctx: &egui::Context) -> bool {
+    if !on() {
+        return false;
+    }
+    let bright_filter = |key: &str| {
+        underlay::quiet(|| {
+            host(key, |h, vars| {
+                let raw = h.style.filter.as_deref()?;
+                let resolved = resolve_vars_cow(raw, vars);
+                let filter = crate::css_filter::ColorFilter::parse(&resolved)?;
+                let [r, g, b] = filter.apply_color([96, 96, 96]);
+                Some(luminance(Color32::from_rgb(r, g, b)) > 0.55)
+            })
+        })
+        .unwrap_or(false)
+    };
+    if bright_filter(dom_anchors::keys::NP_BACKGROUND)
+        || bright_filter(dom_anchors::keys::NP_BG_IMAGE)
+    {
+        return true;
+    }
+    if [
+        dom_anchors::keys::NP_BACKGROUND,
+        dom_anchors::keys::NP_BG_IMAGE,
+    ]
+    .into_iter()
+    .any(hidden)
+    {
+        let np_host = dom_anchors::now_playing_host(window_fullscreen(ctx));
+        if underlay::quiet(|| fill(np_host)).is_some_and(|c| c.a() >= 128 && luminance(c) > 0.55) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The fill for a native surface whose host a plugin restyled: the
@@ -11843,9 +12597,40 @@ fn paint_own_layers_filtered(
             {
                 return Some(layers.clone());
             }
-            let mut moved = (*vars).clone();
-            moved.extend(values.iter().cloned());
-            let layers = Arc::new(box_layers(host, &moved, viewport));
+            type MovedVarsCache = (
+                std::sync::Weak<BTreeMap<String, String>>,
+                BTreeMap<String, String>,
+            );
+            thread_local! {
+                static MOVED_VARS: RefCell<Option<MovedVarsCache>> =
+                    const { RefCell::new(None) };
+            }
+            let vars_ptr = Arc::as_ptr(&vars);
+            let (weak, mut buf) = match MOVED_VARS.with(|cell| cell.borrow_mut().take()) {
+                Some((w, m)) if w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), vars_ptr) => {
+                    (w, m)
+                }
+                _ => (Arc::downgrade(&vars), (*vars).clone()),
+            };
+            let mut saved: Vec<(String, Option<String>)> = Vec::with_capacity(values.len());
+            for (k, v) in &values {
+                let prev = buf.insert(k.clone(), v.clone());
+                saved.push((k.clone(), prev));
+            }
+            let layers = Arc::new(box_layers(host, &buf, viewport));
+            for (k, prev) in saved.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        buf.insert(k, v);
+                    }
+                    None => {
+                        buf.remove(&k);
+                    }
+                }
+            }
+            MOVED_VARS.with(|cell| {
+                *cell.borrow_mut() = Some((weak, buf));
+            });
             s.moving_layers
                 .insert(key.to_string(), (values, layers.clone()));
             return Some(layers);
@@ -12102,7 +12887,7 @@ pub fn box_layers(
         .into_iter()
         .flatten()
         .filter(|p| !p.hidden())
-        .filter(|p| !underlay::placed(p) && (!underlay::painting() || p.content.is_some()))
+        .filter(|p| !underlay::placed(p) && (!underlay::painting() || p.has_content()))
         .collect();
     // A see-through box (no fill of its own, or a clear one) whose backdrop
     // filter is drawn ([`super::backdrop`]) shows the filtered window
@@ -12113,12 +12898,13 @@ pub fn box_layers(
     let drawn = see_through.then(|| backdrop_of(h, vars)).flatten();
     if let Some(backdrop) = drawn.as_ref() {
         out.push(BoxLayer::Backdrop(Arc::new(backdrop.clone())));
-    } else if let Some(r) = std::iter::once(&h.style)
-        .chain(pseudo.iter().copied())
-        .find_map(|s| {
-            let f = resolve_vars_cow(s.backdrop_filter.as_deref()?, vars);
-            super::plugin_slots::blur_points(&f, viewport)
-        })
+    } else if !super::backdrop::available()
+        && let Some(r) = std::iter::once(&h.style)
+            .chain(pseudo.iter().copied())
+            .find_map(|s| {
+                let f = resolve_vars_cow(s.backdrop_filter.as_deref()?, vars);
+                super::plugin_slots::blur_points(&f, viewport)
+            })
     {
         out.push(BoxLayer::Frost(r));
     }
@@ -14290,6 +15076,23 @@ fn paint_dots(
     paint_dots_rounded(painter, r, at, radius, color, tile, None);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DotMeshKey {
+    r: [u32; 4],
+    at: [u32; 2],
+    radius: u32,
+    tile: [u32; 2],
+    clip_rounded: Option<([u32; 4], egui::CornerRadius)>,
+    visible: [u32; 4],
+}
+
+const DOT_MESH_CACHE_CAP: usize = 32;
+
+thread_local! {
+    static DOT_MESH_CACHE: RefCell<Vec<(DotMeshKey, Arc<egui::Mesh>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
 /// [`paint_dots`] clipped to an optional rounded host outline so starfield
 /// dots do not spill outside a rounded card or panel's corners.
 fn paint_dots_rounded(
@@ -14304,30 +15107,151 @@ fn paint_dots_rounded(
     if color.a() == 0 || radius <= 0.0 {
         return;
     }
-    let [w, h] = tile.unwrap_or([r.width(), r.height()]);
+    let clip_box = clip_rounded.map_or(r, |(hr, _)| r.intersect(hr));
+    let visible = painter.clip_rect().intersect(clip_box);
+    if !visible.is_positive() {
+        return;
+    }
+    let Some([w, h]) = tile else {
+        let (w, h) = (r.width(), r.height());
+        if w < 4.0 || h < 4.0 {
+            return;
+        }
+        let c = egui::pos2(r.left() + w * at[0], r.top() + h * at[1]);
+        if let Some((hr, cr)) = clip_rounded
+            && cr != egui::CornerRadius::ZERO
+            && !point_in_rounded_rect(c, hr, cr)
+        {
+            return;
+        }
+        painter
+            .with_clip_rect(visible)
+            .circle_filled(c, radius.max(0.5), color);
+        return;
+    };
     // A tile this small is a texture, not stars: nothing a dot would show.
     if w < 4.0 || h < 4.0 {
         return;
     }
-    let clip_box = clip_rounded.map_or(r, |(hr, _)| r.intersect(hr));
-    let painter = painter.with_clip_rect(painter.clip_rect().intersect(clip_box));
-    let draw_r = radius.max(0.5);
-    let mut y = r.top();
-    while y < r.bottom() {
-        let mut x = r.left();
-        while x < r.right() {
-            let c = egui::pos2(x + w * at[0], y + h * at[1]);
-            if let Some((hr, cr)) = clip_rounded
-                && cr != egui::CornerRadius::ZERO
-                && !point_in_rounded_rect(c, hr, cr)
-            {
-                x += w;
-                continue;
-            }
-            painter.circle_filled(c, draw_r, color);
-            x += w;
+    let rect_bits = |b: Rect| {
+        [
+            b.min.x.to_bits(),
+            b.min.y.to_bits(),
+            b.max.x.to_bits(),
+            b.max.y.to_bits(),
+        ]
+    };
+    let key = DotMeshKey {
+        r: rect_bits(r),
+        at: [at[0].to_bits(), at[1].to_bits()],
+        radius: radius.to_bits(),
+        tile: [w.to_bits(), h.to_bits()],
+        clip_rounded: clip_rounded.map(|(hr, cr)| (rect_bits(hr), cr)),
+        visible: rect_bits(visible),
+    };
+    let template = DOT_MESH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            let entry = cache.remove(pos);
+            let mesh = Arc::clone(&entry.1);
+            cache.push(entry);
+            return mesh;
         }
-        y += h;
+        let draw_r = radius.max(0.5);
+        let outer_r = draw_r + 0.5;
+        let segs: usize = if draw_r <= 1.25 {
+            4
+        } else if draw_r <= 2.5 {
+            6
+        } else if draw_r <= 8.0 {
+            12
+        } else {
+            20
+        };
+        let mut unit = [(0.0_f32, 0.0_f32); 20];
+        for (i, slot) in unit[..segs].iter_mut().enumerate() {
+            let a = (i as f32) * std::f32::consts::TAU / (segs as f32);
+            *slot = (a.cos(), a.sin());
+        }
+        let ox = w * at[0];
+        let oy = h * at[1];
+        let col_start = ((visible.left() - outer_r - r.left() - ox) / w)
+            .floor()
+            .max(0.0) as i32;
+        let col_end = ((visible.right() + outer_r - r.left() - ox) / w)
+            .ceil()
+            .max(0.0) as i32;
+        let row_start = ((visible.top() - outer_r - r.top() - oy) / h)
+            .floor()
+            .max(0.0) as i32;
+        let row_end = ((visible.bottom() + outer_r - r.top() - oy) / h)
+            .ceil()
+            .max(0.0) as i32;
+        let cols = (col_end - col_start + 1).max(0) as usize;
+        let rows = (row_end - row_start + 1).max(0) as usize;
+        let est = cols.saturating_mul(rows).min(8192);
+        // Batch every visible dot of the tiled layer into a single template Mesh
+        // (WHITE inner vertices, TRANSPARENT AA fringe) so animated color/alpha
+        // frames recolor in-place without repeating trig or clipping.
+        let mut mesh = egui::Mesh::default();
+        mesh.vertices.reserve(est * (1 + segs * 2));
+        mesh.indices.reserve(est * (segs * 9));
+        let solid = Color32::WHITE;
+        let clear = Color32::TRANSPARENT;
+        let s = segs as u32;
+        for row in row_start..=row_end {
+            let y = r.top() + (row as f32) * h;
+            if y >= r.bottom() {
+                break;
+            }
+            let cy = y + oy;
+            for col in col_start..=col_end {
+                let x = r.left() + (col as f32) * w;
+                if x >= r.right() {
+                    break;
+                }
+                let c = egui::pos2(x + ox, cy);
+                if let Some((hr, cr)) = clip_rounded
+                    && cr != egui::CornerRadius::ZERO
+                    && !point_in_rounded_rect(c, hr, cr)
+                {
+                    continue;
+                }
+                let center = mesh.vertices.len() as u32;
+                mesh.colored_vertex(c, solid);
+                let inner0 = center + 1;
+                for &(ux, uy) in &unit[..segs] {
+                    mesh.colored_vertex(egui::pos2(c.x + ux * draw_r, c.y + uy * draw_r), solid);
+                }
+                let outer0 = inner0 + s;
+                for &(ux, uy) in &unit[..segs] {
+                    mesh.colored_vertex(egui::pos2(c.x + ux * outer_r, c.y + uy * outer_r), clear);
+                }
+                for i in 0..s {
+                    let next = (i + 1) % s;
+                    mesh.add_triangle(center, inner0 + i, inner0 + next);
+                    mesh.add_triangle(inner0 + i, outer0 + i, outer0 + next);
+                    mesh.add_triangle(inner0 + i, outer0 + next, inner0 + next);
+                }
+            }
+        }
+        let arc = Arc::new(mesh);
+        if cache.len() >= DOT_MESH_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((key, Arc::clone(&arc)));
+        arc
+    });
+    if !template.indices.is_empty() {
+        let mut mesh = (*template).clone();
+        if color != Color32::WHITE {
+            for v in &mut mesh.vertices {
+                if v.color != Color32::TRANSPARENT {
+                    v.color = color;
+                }
+            }
+        }
+        painter.with_clip_rect(visible).add(mesh);
     }
 }
 
@@ -15125,9 +16049,18 @@ pub(crate) fn fonts_tick(ctx: &egui::Context) {
                 h.finish()
             }
         };
+        let has_host_label_fonts = s.overlay.hosts.values().any(|h| {
+            [h.before.as_ref(), h.after.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|p| {
+                    p.content.as_deref().is_some_and(|c| !c.trim().is_empty())
+                        && (p.font_family.is_some() || h.style.font_family.is_some())
+                })
+        });
         let elements = match &s.element_families {
             Some((v, list)) if *v == version => list.clone(),
-            prev if s.overlay.injected.is_empty() && pages.is_empty() => {
+            prev if s.overlay.injected.is_empty() && pages.is_empty() && !has_host_label_fonts => {
                 let list = prev
                     .as_ref()
                     .map(|(_, list)| list.clone())
@@ -15163,6 +16096,20 @@ pub(crate) fn fonts_tick(ctx: &egui::Context) {
                 {
                     for n in &i.nodes {
                         walk(n, &mut seen);
+                    }
+                }
+                for h in s.overlay.hosts.values() {
+                    for p in [h.before.as_ref(), h.after.as_ref()].into_iter().flatten() {
+                        if p.content.as_deref().is_some_and(|c| !c.trim().is_empty())
+                            && let Some(raw) =
+                                p.font_family.as_deref().or(h.style.font_family.as_deref())
+                        {
+                            let resolved = css::resolve_vars(raw, &s.vars);
+                            let clean = resolved.trim().trim_end_matches("!important").trim();
+                            if !clean.is_empty() && !clean.eq_ignore_ascii_case("inherit") {
+                                seen.insert(clean.to_string());
+                            }
+                        }
                     }
                 }
                 let list = Arc::new(seen.into_iter().collect::<Vec<_>>());
@@ -15673,6 +16620,7 @@ pub(crate) fn test_host_labels_for(o: &DomOverlay, key: &str, tag: &str) -> Vec<
     tags.insert(key, (tag, false));
     host_labels(o, &tags, &o.vars, [1600.0, 900.0])
         .into_iter()
+        .filter(|l| !l.text.is_empty())
         .map(|l| l.text)
         .collect()
 }
@@ -15699,6 +16647,7 @@ pub(crate) fn test_sent(tree: HostTree) {
     with(|s| {
         s.sent_levels = stack_levels(&tree);
         s.sent = Some(Arc::new(tree));
+        recompute_extra_cols(s);
     });
 }
 
@@ -15741,6 +16690,9 @@ pub(crate) fn test_overlay_keep(o: DomOverlay) {
         s.vars = Arc::new(o.vars.clone());
         s.vars_root_version = None;
         s.has_host_styles = overlay_has_host_styles(&o);
+        HAS_HOST_STYLES.with(|h| h.set(s.has_host_styles));
+        s.underlay_flags = underlay::UnderlayFlags::from_overlay(&o);
+        s.has_anchored_injected = o.injected.iter().any(|i| !i.anchor.is_empty());
         s.pictures = sets_pictures(&o);
         s.overlay = Arc::new(o);
     });
@@ -15877,9 +16829,12 @@ pub(crate) fn test_overlay(overlay: Option<DomOverlay>) {
                 s.vars = Arc::new(o.vars.clone());
                 s.vars_root_version = None;
                 s.has_host_styles = overlay_has_host_styles(&o);
-                s.extra_cols = extra_column_mins(&o);
+                HAS_HOST_STYLES.with(|h| h.set(s.has_host_styles));
+                s.underlay_flags = underlay::UnderlayFlags::from_overlay(&o);
+                s.has_anchored_injected = o.injected.iter().any(|i| !i.anchor.is_empty());
                 s.pictures = sets_pictures(&o);
                 s.overlay = Arc::new(o);
+                recompute_extra_cols(s);
                 s.box_layers = None;
                 s.nav_blur = None;
                 s.theme_boxes = None;
@@ -15889,6 +16844,7 @@ pub(crate) fn test_overlay(overlay: Option<DomOverlay>) {
         }
         None => {
             ON.with(|on| on.set(false));
+            HAS_HOST_STYLES.with(|h| h.set(false));
             with(|s| *s = State::default());
         }
     }
@@ -17180,6 +18136,80 @@ mod tests {
         );
         assert!(find("next").is_none(), "a transparent label");
         assert!(find("pic").is_none(), "a picture is no label");
+    }
+
+    #[test]
+    fn host_labels_center_translated_icons_parse_rotation_font_and_svg_url() {
+        let mut o = DomOverlay {
+            version: 696,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "play".into(),
+            HostOverride {
+                before: Some(Style {
+                    content: Some("▶".into()),
+                    position: Some("absolute".into()),
+                    transform: Some("translate(3px, -3px)".into()),
+                    font_family: Some("monospace".into()),
+                    ..Style::default()
+                }),
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "vol".into(),
+            HostOverride {
+                before: Some(Style {
+                    content: Some("V".into()),
+                    position: Some("absolute".into()),
+                    transform: Some("translateX(-2px) rotate(180deg)".into()),
+                    ..Style::default()
+                }),
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "logo".into(),
+            HostOverride {
+                before: Some(Style {
+                    content_image: Some("data:image/svg+xml,%3Csvg%3E%3C/svg%3E".into()),
+                    transform: Some("translateX(-40px) scale(0.13)".into()),
+                    ..Style::default()
+                }),
+                ..HostOverride::default()
+            },
+        );
+        let tags = BTreeMap::from([
+            ("play", ("button", false)),
+            ("vol", ("button", false)),
+            ("logo", ("div", false)),
+        ]);
+        let labels = host_labels(&o, &tags, &BTreeMap::new(), [1280.0, 800.0]);
+        let play = labels.iter().find(|l| l.key == "play").expect("play label");
+        assert!(
+            play.center_x && play.center_y,
+            "translated icon button stays centered"
+        );
+        assert_eq!(play.offset, egui::vec2(3.0, -3.0));
+        assert_eq!(play.font_family.as_deref(), Some("monospace"));
+
+        let vol = labels.iter().find(|l| l.key == "vol").expect("vol label");
+        assert!(vol.center_x && vol.center_y);
+        assert!((vol.rotation - std::f32::consts::PI).abs() < 1e-4);
+        assert_eq!(vol.offset, egui::vec2(-2.0, 0.0));
+
+        let logo = labels
+            .iter()
+            .find(|l| l.key == "logo")
+            .expect("svg logo label");
+        assert!(logo.text.is_empty());
+        assert_eq!(
+            logo.image_url.as_deref(),
+            Some("data:image/svg+xml,%3Csvg%3E%3C/svg%3E")
+        );
+        assert!((logo.scale - 0.13).abs() < 1e-4);
+        assert_eq!(logo.offset, egui::vec2(-40.0, 0.0));
     }
 
     /// An outline follows its box's corners: the cotton candy family rings
@@ -22559,5 +23589,43 @@ mod tests {
         let result = web_font("https://example.invalid/offline-test-font.woff2");
         crate::http::set_offline_mode(false);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn paint_dots_rounded_batches_tiled_starfield_into_single_mesh() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                paint_dots_rounded(
+                    ui.painter(),
+                    rect,
+                    [0.5, 0.5],
+                    1.5,
+                    Color32::WHITE,
+                    Some([64.0, 64.0]),
+                    None,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let meshes = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+            .count();
+        let circles = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
+            .count();
+        assert_eq!(meshes, 1, "tiled dots must batch into a single Mesh");
+        assert_eq!(circles, 0, "tiled dots must not emit individual circles");
+        let got = test_colour_at(&out.shapes, egui::pos2(32.0, 32.0), Color32::BLACK);
+        assert_eq!(got, Color32::WHITE, "dot center must be painted");
     }
 }

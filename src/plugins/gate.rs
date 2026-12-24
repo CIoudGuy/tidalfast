@@ -509,6 +509,22 @@ impl Gate {
         if redux.is_empty() && self.pending.is_empty() {
             return vec![Outcome::Go(action)];
         }
+        // Fast path: when no earlier action is pending and no plugin intercepts
+        // any of these Redux action types, apply optimistically with 0 ms UI
+        // stall while still notifying the Luna store asynchronously.
+        if let Some(luna) = luna
+            && self.pending.is_empty()
+            && !redux.iter().any(|(kind, _)| luna.has_interceptor(kind))
+        {
+            crate::luna::ui_stats::record_gate_bypass();
+            for (kind, payload) in redux {
+                luna.event(crate::luna::LunaEvent::Action {
+                    kind: kind.to_string(),
+                    payload,
+                });
+            }
+            return vec![Outcome::Go(action)];
+        }
         let replies: Vec<Receiver<bool>> = match luna {
             Some(luna) => redux
                 .into_iter()
@@ -523,7 +539,13 @@ impl Gate {
             answers,
             asked: Instant::now(),
         });
-        self.drain(INLINE_WAIT)
+        let _wait_guard = luna.map(Luna::enter_interactive_wait);
+        let started = crate::luna::ui_stats::ui_enabled().then(Instant::now);
+        let out = self.drain(INLINE_WAIT);
+        if let Some(started) = started {
+            crate::luna::ui_stats::record_gate_wait(started.elapsed(), !self.pending.is_empty());
+        }
+        out
     }
 
     /// Actions whose answers came in since; call every frame.
@@ -757,6 +779,38 @@ mod tests {
             .as_deref(),
             Some("4")
         );
+    }
+
+    #[test]
+    fn offer_bypasses_blocking_when_no_plugin_intercepts_action() {
+        let dir = std::env::temp_dir().join(format!(
+            "tidalfast-gate-bypass-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let mut cfg = LunaConfig::new(dir.clone());
+        cfg.default_stores = false;
+        cfg.auto_update = false;
+        cfg.wait_for_dom = Duration::ZERO;
+        let luna = crate::luna::Luna::start(cfg, Arc::new(Host)).unwrap();
+        luna.sync(Duration::from_secs(5));
+        assert!(!luna.has_interceptor("router/PUSH"));
+        let mut gate = Gate::default();
+        let started = Instant::now();
+        let out = gate.offer(
+            Some(&luna),
+            Action::Open(Page::Album("42".into())),
+            &GateEnv::default(),
+        );
+        assert!(matches!(out.as_slice(), [Outcome::Go(Action::Open(_))]));
+        assert!(gate.is_idle());
+        assert!(
+            started.elapsed() < INLINE_WAIT,
+            "bypass should settle immediately without blocking: {:?}",
+            started.elapsed()
+        );
+        luna.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

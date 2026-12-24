@@ -353,15 +353,26 @@ pub struct Style {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_region: Option<String>,
     /// The words a theme's `::before` / `::after` on an anchor draws
-    /// (`content: "Tabs"`, Tidal TUI's box labels): only on those boxes,
-    /// and only when there are words to show.
+    /// (`content: "Tabs"`, box labels), or `Some("")` when CSS explicitly
+    /// declares empty `content: ""` to create a decorative pseudo-element box.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// An image URL declared by `content: url(...)` on a `::before` / `::after`
+    /// pseudo-element (e.g. `data:image/svg+xml,...`), kept separate from text
+    /// [`Style::content`] so raw URLs never render as literal strings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_image: Option<String>,
 }
 
 impl Style {
     pub fn is_empty(&self) -> bool {
         *self == Style::default()
+    }
+
+    /// Whether CSS explicitly declared a non-`none`/`normal` `content` value
+    /// (`""`, text words, or `url(...)`) on this pseudo-element.
+    pub fn has_content(&self) -> bool {
+        self.content.is_some() || self.content_image.is_some()
     }
 
     /// `display: none` or `visibility: hidden`.
@@ -799,6 +810,56 @@ impl DomOverlay {
 
     pub fn host(&self, key: &str) -> Option<&HostOverride> {
         self.hosts.get(key)
+    }
+
+    /// Whether the overlay carries any plugin- or theme-authored content
+    /// (ignoring built-in TIDAL `:root` layout variables when no stylesheets,
+    /// host overrides, injected nodes, or hooks exist).
+    pub fn has_plugin_content(&self) -> bool {
+        let Self {
+            version: _,
+            theme_version: _,
+            root_theme_version: _,
+            vars: _,
+            page,
+            wimp_fill,
+            hosts,
+            injected,
+            fonts,
+            scroll_to,
+            scroll_top,
+            node_scrolls,
+            clicks,
+            css_bytes,
+            keyframes,
+            hover,
+            active,
+            keys_first,
+            measure,
+            image_overrides,
+        } = self;
+        *css_bytes > 0
+            || !hosts.is_empty()
+            || !injected.is_empty()
+            || !page.is_empty()
+            || !fonts.is_empty()
+            || !keyframes.is_empty()
+            || wimp_fill.is_some()
+            || !image_overrides.is_empty()
+            || *hover
+            || *active
+            || *keys_first
+            || scroll_to.is_some()
+            || scroll_top.is_some()
+            || !node_scrolls.is_empty()
+            || !clicks.is_empty()
+            || !measure.is_empty()
+    }
+
+    /// Whether the overlay carries no overrides, injected nodes, CSS variables,
+    /// page styling, fonts, animations, measurements, stylesheets, or event hooks.
+    pub fn is_empty(&self) -> bool {
+        !self.has_plugin_content() && self.vars.is_empty()
     }
 
     pub fn hidden(&self, key: &str) -> bool {

@@ -341,14 +341,15 @@
 	};
 
 	// `mix/LOAD_TRACK_MIX_ID` (track-radio): TIDAL's reply names the track's
-	// mix, which the track resource carries.
+	// mix, from the track resource or `/tracks/{id}/mix`.
 	intercept("mix/LOAD_TRACK_MIX_ID", null, (payload) => {
-		const id = payload?.id;
+		const id = typeof payload === "object" && payload !== null ? (payload.id ?? payload.trackId) : payload;
 		(async () => {
 			let mixId;
 			try {
 				const track = await hostGet("host.track", { id: String(id) });
 				mixId = track?.mixes?.TRACK_MIX ?? track?.mixes?.trackMix;
+				if (!mixId) mixId = await hostGet("host.track_mix", { id: String(id) });
 			} catch {}
 			L.internalTimeout(() => {
 				if (mixId) L.hostDispatch("mix/LOAD_TRACK_MIX_ID_SUCCESS", JSON.stringify({ id, mixId }));
@@ -675,6 +676,18 @@
 	};
 	const trackTableRows = (scope = "") =>
 		[...document.querySelectorAll(`${scope} [data-test="tracklist-row"]`)].filter((row) => row.closest('[data-test="media-table-suggested-items"]') === null);
+	const isRowSelected = (row) =>
+		row.getAttribute?.("aria-selected") === "true" ||
+		row.getAttribute?.("data-test") === "tracklist-row--selected-true" ||
+		(typeof row.className === "string" && row.className.includes("_tableRowSelected_"));
+	const selectedTrackRows = (scope = "") => {
+		const sel = scope
+			? `${scope} [data-test="tracklist-row"], ${scope} [data-test="tracklist-row--selected-true"]`
+			: '[data-test="tracklist-row"], [data-test="tracklist-row--selected-true"]';
+		return [...document.querySelectorAll(sel)].filter(
+			(row) => isRowSelected(row) && row.closest('[data-test="media-table-suggested-items"]') === null,
+		);
+	};
 
 	// ---------------------------------------------------------------- Playlist & MediaItems
 	const playlistChangeQueues = new Map();
@@ -751,11 +764,33 @@
 			const row = trackTableRows('[data-test="playlist-page"]')[0];
 			if (row === undefined) return undefined;
 			const sel = trackTableProps(row, "getSelectedPlaylistItems");
-			if (sel === undefined) {
-				libTrace.warn("Couldn't find TIDAL's playlist selection, the playlist page may have changed");
-				return undefined;
+			if (sel !== undefined) {
+				return { items: sel.getSelectedPlaylistItems(), clear: () => sel.clearSelection?.() };
 			}
-			return { items: sel.getSelectedPlaylistItems(), clear: () => sel.clearSelection?.() };
+			const selected = selectedTrackRows('[data-test="playlist-page"]');
+			if (selected.length === 0) return { items: [], clear: () => {} };
+			const uuid = Playlist.currentUUID;
+			const cached = uuid ? cachedPlaylistItemRefs(uuid)?.items : undefined;
+			const mediaItems = reduxStore.getState().content?.mediaItems;
+			const items = [];
+			for (const r of selected) {
+				const rawId = r.getAttribute("data-track-id") || r.getAttribute("data-item-id");
+				if (!rawId) continue;
+				const idxAttr = r.getAttribute("data-index");
+				const idx = idxAttr !== null && /^\d+$/.test(idxAttr) ? Number(idxAttr) : -1;
+				const ref =
+					(idx >= 0 && cached?.[idx]?.id === String(rawId) ? cached[idx] : undefined) ??
+					cached?.find((it) => String(it?.id) === String(rawId));
+				if (ref) {
+					items.push(ref);
+					continue;
+				}
+				const kind = mediaItems?.[rawId]?.type ?? mediaItems?.[Number(rawId)]?.type;
+				const type = kind === "video" || kind === "videos" ? "videos" : "tracks";
+				const itemId = r.getAttribute("data-item-uuid") || r.getAttribute("data-item-id") || String(rawId);
+				items.push({ id: String(rawId), type, meta: { itemId } });
+			}
+			return { items, clear: () => {} };
 		}
 		get isOwn() {
 			return String(this.tidalPlaylist?.creator?.id) === String(reduxStore.getState().session?.userId);
@@ -867,7 +902,17 @@
 				const mediaItems = reduxStore.getState().content?.mediaItems;
 				return new this(ids.map((id) => ({ item: { id }, type: mediaItems?.[id]?.type ?? "track" })));
 			}
-			return undefined;
+			const selected = selectedTrackRows();
+			if (selected.length === 0) return undefined;
+			const mediaItems = reduxStore.getState().content?.mediaItems;
+			const items = [];
+			for (const row of selected) {
+				const rawId = row.getAttribute("data-track-id") || row.getAttribute("data-item-id");
+				if (!rawId) continue;
+				const id = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
+				items.push({ item: { id }, type: mediaItems?.[rawId]?.type ?? mediaItems?.[id]?.type ?? "track" });
+			}
+			return items.length > 0 ? new this(items) : undefined;
 		}
 		async title() {
 			for await (const m of await this.mediaItems()) return m.tidalItem.title;
@@ -1330,6 +1375,7 @@
 			const playing = ctx && String(ctx.actualProductId) === String(this.id) && (audioQuality === undefined || audioQuality === null || audioQuality === ctx.actualAudioQuality);
 			const entry = { audioQuality, listener, playing, trace: this.trace };
 			watchFormats();
+			formatState();
 			this.formatListeners.add(entry);
 			const watchers = formatWatchers.get(String(this.id)) ?? new Set();
 			formatWatchers.set(String(this.id), watchers);
@@ -1475,6 +1521,7 @@
 		formatWatch = reduxStore.subscribe(watch);
 		// The first plugin to ask started it, but it serves all of them.
 		L.disownSubscriber(watch);
+		formatState();
 	};
 	const formatState = () => {
 		const ctx = PlayState.playbackContext;
@@ -1534,7 +1581,8 @@
 			// TIDAL's base player (shared by its players).
 			class BasePlayer {
 				get currentTime() {
-					return st().playbackControls?.latestCurrentTime ?? 0;
+					const pc = st().playbackControls;
+					return L.playbackTime?.(pc) ?? (pc?.latestCurrentTime ?? 0);
 				}
 				get currentStreamingSessionId() {
 					return ctx()?.playbackSessionId ?? st().activePlayer?.currentStreamingSessionId ?? undefined;
@@ -1620,7 +1668,8 @@
 			return reduxStore.getState().playQueue;
 		}
 		static get currentTime() {
-			return this.playbackControls.latestCurrentTime ?? 0;
+			const pc = this.playbackControls;
+			return L.playbackTime?.(pc) ?? (pc.latestCurrentTime ?? 0);
 		}
 		static nextMediaItem() {
 			return MediaItem.fromId(this.playQueue.elements[this.playQueue.currentIndex + 1]?.mediaItemId);
@@ -1678,7 +1727,8 @@
 			actions["playQueue/RESET"]({ ...PlayState.playQueue, ...q });
 		}
 		static get playTime() {
-			return this.playbackControls.latestCurrentTime;
+			const pc = this.playbackControls;
+			return L.playbackTime?.(pc) ?? (pc.latestCurrentTime ?? 0);
 		}
 		static seek(t) {
 			actions["playbackControls/SEEK"](t);
@@ -1795,8 +1845,17 @@
 				button.appendChild(span);
 				row.appendChild(button);
 				this.elem = span;
+			} else if (this._element.style.display === "none") {
+				this._element.style.display = "";
 			}
-			if (!shown.some((x) => x.id === this.id)) shown.push({ id: this.id, plugin: this.plugin ?? null, text: this._text, ...this._look() });
+			const look = this._look();
+			const existing = shown.find((x) => x.id === this.id);
+			if (existing) {
+				existing.text = this._text;
+				Object.assign(existing, look);
+			} else {
+				shown.push({ id: this.id, plugin: this.plugin ?? null, text: this._text, ...look });
+			}
 			callOp("context_menu.items", { items: shown });
 			// The plugin styles and words its element after show() returns.
 			L.internalTimeout(() => {

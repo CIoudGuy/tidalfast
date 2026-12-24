@@ -3530,7 +3530,7 @@ new MutationObserver(() => {
     for v in ["0.1000", "0.2000", "0.3000"] {
         with_progress(&mut t, &format!("--progress: {v}"));
         luna.sync_dom(t.clone());
-        std::thread::sleep(Duration::from_millis(60));
+        luna.sync(Duration::from_secs(5));
     }
     overlay_until(&luna, 10, |o| opacity(o).as_deref() == Some("0.3000"));
     for v in ["0.4000", "0.7000"] {
@@ -8642,5 +8642,80 @@ R.ready = true;
         "color-scheme: dark with all: initial must detect dark scheme"
     );
 
+    finish(luna, dir);
+}
+
+/// `IntersectionObserver` applies CSS `rootMargin` (pixels and percentages),
+/// and `querySelectorAll(":modal, :popover-open")` uses the O(1) top-layer
+/// registry while returning exact connected matches in document order.
+#[test]
+fn intersection_observer_honors_root_margin_and_top_layer_qsa_matches_exact() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+// Place a target 40px below the 600px viewport bottom: outside with 0px
+// margin, inside with 60px bottom margin, and inside with 10% (60px) margin.
+const box = document.createElement("div");
+box.style.position = "fixed";
+box.style.left = "0px";
+box.style.top = "640px";
+box.style.width = "100px";
+box.style.height = "20px";
+document.body.append(box);
+
+const seen = { zero: null, px: null, pct: null };
+new IntersectionObserver((es) => { seen.zero = es[es.length - 1].isIntersecting; }, { rootMargin: "0px" }).observe(box);
+new IntersectionObserver((es) => { seen.px = es[es.length - 1].isIntersecting; }, { rootMargin: "60px 0px 60px 0px" }).observe(box);
+new IntersectionObserver((es) => { seen.pct = es[es.length - 1].isIntersecting; }, { rootMargin: "0px 0px 10% 0px" }).observe(box);
+
+// Top-layer O(1) querySelectorAll(":modal, :popover-open"):
+const p1 = document.createElement("div");
+p1.id = "pop1";
+p1.setAttribute("popover", "manual");
+const dlg = document.createElement("dialog");
+dlg.id = "dlg1";
+const p2 = document.createElement("div");
+p2.id = "pop2";
+p2.setAttribute("popover", "manual");
+document.body.append(p1, dlg, p2);
+// Open out of DOM order so document-order sorting is exercised.
+p2.showPopover();
+dlg.showModal();
+p1.showPopover();
+const beforeRuns = D.qsaRuns ?? 0;
+R.openAll = [...document.querySelectorAll(":modal, :popover-open")].map((e) => e.id);
+R.firstOne = document.querySelector(":modal, :popover-open")?.id ?? null;
+R.onlyModal = [...document.querySelectorAll(":modal")].map((e) => e.id);
+R.qsaWalks = (D.qsaRuns ?? 0) - beforeRuns;
+// Closing, removing attributes, and detaching all drop out immediately.
+p1.hidePopover();
+dlg.close();
+p2.removeAttribute("popover");
+R.afterClose = [...document.querySelectorAll(":modal, :popover-open")].map((e) => e.id);
+
+setTimeout(() => {
+	R.seen = seen;
+	R.done = true;
+}, 300);
+"##,
+    );
+    let mut t = tree();
+    t.viewport = [800.0, 600.0];
+    luna.sync_dom(t);
+    let r = results_until(&luna, &dir, 10, |r| r["done"] == json!(true));
+    assert_eq!(
+        r["seen"],
+        json!({ "zero": false, "px": true, "pct": true }),
+        "{r}"
+    );
+    assert_eq!(r["openAll"], json!(["pop1", "dlg1", "pop2"]), "{r}");
+    assert_eq!(r["firstOne"], json!("pop1"), "{r}");
+    assert_eq!(r["onlyModal"], json!(["dlg1"]), "{r}");
+    assert_eq!(
+        r["qsaWalks"],
+        json!(0),
+        "top-layer query must not walk DOM: {r}"
+    );
+    assert_eq!(r["afterClose"], json!([]), "{r}");
     finish(luna, dir);
 }

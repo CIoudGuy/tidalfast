@@ -256,6 +256,17 @@ pub struct ActivityState {
 }
 
 impl ActivityState {
+    /// Clears all account-scoped activity state while advancing `first_request`
+    /// past any in-flight request from the signed-out session.
+    pub fn reset(&mut self) {
+        let next_request = self.next_request;
+        *self = Self {
+            next_request,
+            first_request: next_request + 1,
+            ..Self::default()
+        };
+    }
+
     /// Forgets everything read for another account or on another day.
     fn keep_for(&mut self, account: Option<&str>, today: Date) {
         if self.account.as_deref() != account || self.day != Some(today) {

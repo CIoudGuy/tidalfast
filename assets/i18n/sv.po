@@ -4561,3 +4561,100 @@ msgstr "Uppladdningen är klar"
 #: src/app/uploads.rs:868
 msgid "Couldn't save your changes. Try again."
 msgstr "Det gick inte att spara ändringarna. Försök igen."
+
+
+#: src/ui/settings.rs:949
+msgid "Scrobble to Last.fm"
+msgstr "Skrobbla till Last.fm"
+
+#: src/ui/settings.rs:985
+msgid "API key"
+msgstr "API-nyckel"
+
+#: src/ui/settings.rs:1007
+msgid "API secret"
+msgstr "API-hemlighet"
+
+#: src/ui/settings.rs:1035
+msgid "Disconnect"
+msgstr "Koppla från"
+
+#: src/ui/settings.rs:1045
+msgid "Connected as {username}"
+msgstr "Ansluten som {username}"
+
+#: src/ui/settings.rs:1062
+msgid "Waiting for Last.fm..."
+msgstr "Väntar på Last.fm..."
+
+#: src/ui/settings.rs:1075
+msgid "Connect"
+msgstr "Anslut"
+
+#: src/ui/settings.rs:1089
+msgid "Session expired"
+msgstr "Sessionen har gått ut"
+
+#: src/ui/settings.rs
+msgid "Scrobbling"
+msgstr "Scrobbling"
+
+#: src/ui/settings.rs
+msgid "Scrobble to ListenBrainz"
+msgstr "Scrobbla till ListenBrainz"
+
+#: src/ui/settings.rs
+msgid "Send Now Playing"
+msgstr "Skicka spelar nu"
+
+#: src/ui/settings.rs
+msgid "Sync liked tracks"
+msgstr "Synkronisera gillade låtar"
+
+#: src/ui/settings.rs
+msgid "Scrobble after"
+msgstr "Scrobbla efter"
+
+#: src/ui/settings.rs
+msgid "Include all artists"
+msgstr "Inkludera alla artister"
+
+#: src/ui/settings.rs
+msgid "Strip remaster tags"
+msgstr "Ta bort remaster-taggar"
+
+#: src/ui/settings.rs
+msgid "Strip featuring tags"
+msgstr "Ta bort feat.-taggar"
+
+#: src/ui/settings.rs
+msgid "Scrobble music videos"
+msgstr "Scrobbla musikvideor"
+
+#: src/ui/settings.rs
+msgid "Get API key"
+msgstr "Hämta API-nyckel"
+
+#: src/ui/settings.rs
+msgid "Get token"
+msgstr "Hämta token"
+
+#: src/ui/settings.rs
+msgid "User token"
+msgstr "Användartoken"
+
+#: src/ui/settings.rs
+msgid "Server URL"
+msgstr "Server-URL"
+
+#: src/ui/settings.rs
+msgid "Checking token..."
+msgstr "Kontrollerar token..."
+
+#: src/ui/settings.rs
+msgid "Invalid token"
+msgstr "Ogiltig token"
+
+#: src/ui/settings.rs
+msgid "{count} queued"
+msgstr "{count} i kö"

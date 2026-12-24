@@ -4599,3 +4599,100 @@ msgstr "Carregamento concluído"
 #: src/app/uploads.rs:868
 msgid "Couldn't save your changes. Try again."
 msgstr "Não foi possível guardar as alterações. Tente novamente."
+
+
+#: src/ui/settings.rs:949
+msgid "Scrobble to Last.fm"
+msgstr "Fazer scrobble no Last.fm"
+
+#: src/ui/settings.rs:985
+msgid "API key"
+msgstr "Chave de API"
+
+#: src/ui/settings.rs:1007
+msgid "API secret"
+msgstr "Segredo de API"
+
+#: src/ui/settings.rs:1035
+msgid "Disconnect"
+msgstr "Desligar"
+
+#: src/ui/settings.rs:1045
+msgid "Connected as {username}"
+msgstr "Ligado como {username}"
+
+#: src/ui/settings.rs:1062
+msgid "Waiting for Last.fm..."
+msgstr "A aguardar o Last.fm..."
+
+#: src/ui/settings.rs:1075
+msgid "Connect"
+msgstr "Ligar"
+
+#: src/ui/settings.rs:1089
+msgid "Session expired"
+msgstr "Sessão expirada"
+
+#: src/ui/settings.rs
+msgid "Scrobbling"
+msgstr "Scrobbling"
+
+#: src/ui/settings.rs
+msgid "Scrobble to ListenBrainz"
+msgstr "Fazer scrobbling no ListenBrainz"
+
+#: src/ui/settings.rs
+msgid "Send Now Playing"
+msgstr "Enviar a reproduzir agora"
+
+#: src/ui/settings.rs
+msgid "Sync liked tracks"
+msgstr "Sincronizar faixas favoritas"
+
+#: src/ui/settings.rs
+msgid "Scrobble after"
+msgstr "Fazer scrobbling após"
+
+#: src/ui/settings.rs
+msgid "Include all artists"
+msgstr "Incluir todos os artistas"
+
+#: src/ui/settings.rs
+msgid "Strip remaster tags"
+msgstr "Remover etiquetas de remasterização"
+
+#: src/ui/settings.rs
+msgid "Strip featuring tags"
+msgstr "Remover etiquetas feat."
+
+#: src/ui/settings.rs
+msgid "Scrobble music videos"
+msgstr "Fazer scrobbling de vídeos musicais"
+
+#: src/ui/settings.rs
+msgid "Get API key"
+msgstr "Obter chave de API"
+
+#: src/ui/settings.rs
+msgid "Get token"
+msgstr "Obter token"
+
+#: src/ui/settings.rs
+msgid "User token"
+msgstr "Token de utilizador"
+
+#: src/ui/settings.rs
+msgid "Server URL"
+msgstr "URL do servidor"
+
+#: src/ui/settings.rs
+msgid "Checking token..."
+msgstr "A verificar token..."
+
+#: src/ui/settings.rs
+msgid "Invalid token"
+msgstr "Token inválido"
+
+#: src/ui/settings.rs
+msgid "{count} queued"
+msgstr "{count} em fila"

@@ -11,10 +11,36 @@
 //! With less motion asked for by the desktop the box stays at the start of
 //! its animation.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::css_motion;
 use crate::luna::dom::Style;
+
+const ANIM_CACHE_CAP: usize = 64;
+
+thread_local! {
+    static ANIM_CACHE: RefCell<Vec<(String, Arc<Vec<css_motion::Animation>>)>> =
+        const { RefCell::new(Vec::new()) };
+    static PROP_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn animations_cached(style: &Style) -> Option<Arc<Vec<css_motion::Animation>>> {
+    let raw = style.animation.as_deref()?;
+    ANIM_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, parsed)) = cache.iter().find(|(k, _)| k.as_str() == raw) {
+            return Some(Arc::clone(parsed));
+        }
+        let parsed = Arc::new(css_motion::animations(style));
+        if cache.len() >= ANIM_CACHE_CAP {
+            cache.drain(..ANIM_CACHE_CAP / 2);
+        }
+        cache.push((raw.to_string(), Arc::clone(&parsed)));
+        Some(parsed)
+    })
+}
 
 /// Where the box's background sits, as fractions of the room around it
 /// (`0%` is the start, `100%` the end), per axis.
@@ -37,19 +63,33 @@ pub fn parse_position(value: &str) -> Option<Position> {
         Share(f32),
     }
     use Word::{Center, Share, X, Y};
-    let lower = value.to_ascii_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    let word = |w: &str| match w {
-        "left" => Some(X(0.0)),
-        "right" => Some(X(1.0)),
-        "top" => Some(Y(0.0)),
-        "bottom" => Some(Y(1.0)),
-        "center" => Some(Center),
-        w => Some(Share(
-            w.strip_suffix('%')?.trim().parse::<f32>().ok()? / 100.0,
-        )),
+    let mut words = [""; 4];
+    let mut len = 0usize;
+    for w in value.split_whitespace() {
+        if len == 4 {
+            return None;
+        }
+        words[len] = w;
+        len += 1;
+    }
+    let word = |w: &str| {
+        if w.eq_ignore_ascii_case("left") {
+            Some(X(0.0))
+        } else if w.eq_ignore_ascii_case("right") {
+            Some(X(1.0))
+        } else if w.eq_ignore_ascii_case("top") {
+            Some(Y(0.0))
+        } else if w.eq_ignore_ascii_case("bottom") {
+            Some(Y(1.0))
+        } else if w.eq_ignore_ascii_case("center") {
+            Some(Center)
+        } else {
+            Some(Share(
+                w.strip_suffix('%')?.trim().parse::<f32>().ok()? / 100.0,
+            ))
+        }
     };
-    match words.as_slice() {
+    match &words[..len] {
         [one] => match word(one)? {
             X(x) | Share(x) => Some((x, 0.5)),
             Y(y) => Some((0.5, y)),
@@ -394,7 +434,14 @@ pub fn custom_values_at(
             names.dedup();
             let mut moved = false;
             for name in names {
-                let Some(initial) = vars.get(&format!("@property {name}")) else {
+                let initial = PROP_SCRATCH.with(|buf| {
+                    let mut buf = buf.borrow_mut();
+                    buf.clear();
+                    buf.push_str("@property ");
+                    buf.push_str(name);
+                    vars.get(buf.as_str()).map(String::as_str)
+                });
+                let Some(initial) = initial else {
                     continue;
                 };
                 let values = frames.iter().filter_map(|(offset, s)| {
@@ -472,13 +519,12 @@ fn running(
     interval_ms: impl Fn(f64) -> u64,
     mut use_frames: impl FnMut(&[(f32, Style)], &css_motion::Animation, f32) -> bool,
 ) {
-    if style.animation.is_none() {
+    let Some(list) = animations_cached(style) else {
         return;
-    }
-    let list = css_motion::animations(style);
+    };
     let now = ctx.input(|i| i.time);
     let reduced = crate::motion::reduced(ctx);
-    for a in &list {
+    for a in list.iter() {
         let Some(frames) = keyframes.get(&a.name) else {
             continue;
         };
@@ -939,5 +985,13 @@ mod tests {
         assert!((run_at(25.0, 0).0 - 1.0).abs() < 1e-3);
         // Advancing anim_gen resets the clock to t=0 at time=25.0.
         assert!((run_at(25.0, 1).0 - 0.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn animation_cache_reuses_arc_across_frames() {
+        let s = style();
+        let a = animations_cached(&s).expect("parsed animations");
+        let b = animations_cached(&s).expect("cached animations");
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }

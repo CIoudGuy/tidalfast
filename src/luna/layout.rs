@@ -11,10 +11,19 @@
 //! drawing it (a window that does not draw, or a frame stuck long before
 //! it), and once drawing it, [`CARRY`] for the tree.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::dom::HostTree;
+
+/// Outcome of [`wait`]: either a laid-out (or timed-out) tree arrived, or the
+/// wait aborted early because the UI thread is blocked waiting on Luna input.
+pub(crate) struct WaitResult {
+    pub tree: Option<Arc<HostTree>>,
+    pub timed_out: bool,
+    pub aborted_for_input: bool,
+}
 
 /// The newest host tree the UI sent, not reconciled yet (trees coalesce),
 /// what the UI said about its frames, and the signal that either changed.
@@ -118,12 +127,33 @@ impl TreeSlot {
 /// Wait for the tree laid out with overlay `want` (see the module), at
 /// least `floor` for the UI to start drawing it; returns the newest tree
 /// sent, laid out with it or not.
-pub(crate) fn wait(cell: &TreeCell, want: u64, floor: Duration) -> Option<Arc<HostTree>> {
+///
+/// If `interactive_waiters` becomes non-zero while waiting, the UI thread is
+/// currently blocked waiting for Luna to answer a click/key/action verdict, so
+/// this wait aborts immediately instead of deadlocking until timeout.
+pub(crate) fn wait(
+    cell: &TreeCell,
+    want: u64,
+    floor: Duration,
+    interactive_waiters: Option<&AtomicU32>,
+) -> WaitResult {
     let (slot, arrived) = &**cell;
-    let mut slot = slot.lock().ok()?;
+    let Ok(mut slot) = slot.lock() else {
+        return WaitResult {
+            tree: None,
+            timed_out: false,
+            aborted_for_input: false,
+        };
+    };
     let start = slot.now();
+    let mut timed_out = false;
+    let mut aborted_for_input = false;
     loop {
         if slot.tree.as_ref().is_some_and(|t| t.laid_out >= want) {
+            break;
+        }
+        if interactive_waiters.is_some_and(|w| w.load(Ordering::Acquire) > 0) {
+            aborted_for_input = true;
             break;
         }
         let now = slot.now();
@@ -131,19 +161,31 @@ pub(crate) fn wait(cell: &TreeCell, want: u64, floor: Duration) -> Option<Arc<Ho
             .deadline(want, floor, start)
             .saturating_duration_since(now);
         if left.is_zero() {
+            timed_out = true;
             break;
         }
         #[cfg(test)]
         {
             slot.waiting = Some(now);
         }
-        slot = arrived.wait_timeout(slot, left).ok()?.0;
+        let Ok((next, _)) = arrived.wait_timeout(slot, left) else {
+            return WaitResult {
+                tree: None,
+                timed_out: false,
+                aborted_for_input: false,
+            };
+        };
+        slot = next;
     }
     #[cfg(test)]
     {
         slot.waiting = None;
     }
-    slot.tree.take()
+    WaitResult {
+        tree: slot.tree.take(),
+        timed_out,
+        aborted_for_input,
+    }
 }
 
 #[cfg(test)]
@@ -226,13 +268,30 @@ mod tests {
             // The deadline is long past.
             s.set_clock(t0 + CARRY + PICKUP_CAP);
         }
-        let tree = wait(&cell, 2, FLOOR).expect("the newest tree");
+        let res = wait(&cell, 2, FLOOR, None);
+        let tree = res.tree.expect("the newest tree");
+        assert!(res.timed_out);
+        assert!(!res.aborted_for_input);
         assert_eq!(tree.laid_out, 1);
         cell.0.lock().unwrap().tree = Some(Arc::new(HostTree {
             laid_out: 2,
             ..Default::default()
         }));
-        assert_eq!(wait(&cell, 2, FLOOR).map(|t| t.laid_out), Some(2));
-        assert!(wait(&cell, 2, FLOOR).is_none(), "taken");
+        assert_eq!(
+            wait(&cell, 2, FLOOR, None).tree.map(|t| t.laid_out),
+            Some(2)
+        );
+        assert!(wait(&cell, 2, FLOOR, None).tree.is_none(), "taken");
+    }
+
+    #[test]
+    fn the_wait_aborts_immediately_when_ui_waits_on_luna_input() {
+        let cell: TreeCell = Arc::default();
+        let waiters = AtomicU32::new(1);
+        let started = Instant::now();
+        let res = wait(&cell, 1, Duration::from_secs(1), Some(&waiters));
+        assert!(res.aborted_for_input);
+        assert!(!res.timed_out);
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }

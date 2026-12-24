@@ -488,6 +488,32 @@ fn line(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width: f32) -> 
     widgets::ellipsized(ui, text, font, color, width.max(20.0), 1)
 }
 
+/// The opposite app mode when a theme draws only in the other
+/// `prefers-color-scheme` (light-only theme while app is Dark, or dark-only
+/// while app is Light). `None` when the theme already applies in this mode.
+pub(super) fn mode_switch_target(
+    palette: &Palette,
+    previews: Option<&crate::ui::theme_preview::Previews>,
+) -> Option<crate::settings::ThemeChoice> {
+    let light_only = crate::ui::theme_preview::only_in(previews?)?;
+    (light_only == palette.dark).then_some(if light_only {
+        crate::settings::ThemeChoice::Light
+    } else {
+        crate::settings::ThemeChoice::Dark
+    })
+}
+
+fn mode_switch_label(locale: Locale, choice: crate::settings::ThemeChoice) -> String {
+    gettext(
+        locale,
+        match choice {
+            crate::settings::ThemeChoice::Light => "Switch to Light",
+            _ => "Switch to Dark",
+        },
+    )
+    .into_owned()
+}
+
 /// "Shows only in Light mode" for a theme that draws nothing in the app's
 /// current Dark or Light (every rule under the other
 /// `prefers-color-scheme`), so that Active never looks broken. `None` when
@@ -1248,7 +1274,12 @@ pub(super) fn themes_tab(
         [one] => t("Applied: {name}").replace("{name}", &theme_label(one, index).0),
         many => t("Applied: {n} themes").replace("{n}", &many.len().to_string()),
     };
-    // An applied theme that draws nothing in the current mode says so.
+    // An applied theme that draws nothing in the current mode offers a direct
+    // mode switch action alongside its status line.
+    let mode_target = match active.as_slice() {
+        [one] => mode_switch_target(palette, theme_previews(one, index)),
+        _ => None,
+    };
     let note = match active.as_slice() {
         [one] => mode_note(locale, palette, theme_previews(one, index)),
         _ => None,
@@ -1259,7 +1290,17 @@ pub(super) fn themes_tab(
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            theme::text(ui, status, theme::semibold(14.0), palette.text);
+            ui.horizontal(|ui| {
+                theme::text(ui, status, theme::semibold(14.0), palette.text);
+                if let Some(target) = mode_target {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = mode_switch_label(locale, target);
+                        if theme::pill_button(ui, palette, &label, true).clicked() {
+                            out.push(Do::SetAppTheme(target));
+                        }
+                    });
+                }
+            });
             ui.add_space(2.0);
             if let Some(note) = &note {
                 caption(ui, note, palette.secondary);

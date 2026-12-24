@@ -148,8 +148,29 @@ pub struct LinuxWindowControls {
 static LINUX_CONTROLS: std::sync::OnceLock<LinuxWindowControls> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
+static LINUX_CONTROLS_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 pub(crate) static LINUX_ICONS: std::sync::OnceLock<[Option<Vec<u8>>; 4]> =
     std::sync::OnceLock::new();
+
+/// Starts reading Linux desktop window-button preferences and symbolic icons
+/// once on a background thread, calling `wake` when finished.
+#[cfg(target_os = "linux")]
+pub fn ensure_linux_window_controls(wake: impl FnOnce() + Send + 'static) {
+    if LINUX_CONTROLS.get().is_some()
+        || LINUX_CONTROLS_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("linux-window-controls".into())
+        .spawn(move || {
+            init_linux_window_controls();
+            wake();
+        });
+}
 
 /// Read desktop preferences at startup, before any UI is drawn. They come
 /// through the desktop portal, which answers inside a Flatpak too, and each
@@ -222,7 +243,10 @@ pub fn init_linux_window_controls() {
 
 #[cfg(target_os = "linux")]
 pub fn linux_window_controls() -> &'static LinuxWindowControls {
-    LINUX_CONTROLS.get_or_init(|| parse_linux_controls(":minimize,maximize,close").unwrap())
+    static DEFAULT_CONTROLS: std::sync::OnceLock<LinuxWindowControls> = std::sync::OnceLock::new();
+    LINUX_CONTROLS.get().unwrap_or_else(|| {
+        DEFAULT_CONTROLS.get_or_init(|| parse_linux_controls(":minimize,maximize,close").unwrap())
+    })
 }
 
 #[cfg(target_os = "linux")]

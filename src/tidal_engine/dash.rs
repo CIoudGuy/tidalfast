@@ -44,10 +44,23 @@ pub fn step_back(segment: usize, start_ms: u32, target_ms: u32, average_ms: f64)
 /// the whole stream. The download holds the initialisation segment and
 /// then media segments.
 pub fn start_ms(download: &Download, cancel: &AtomicBool) -> Result<u32> {
-    let init_end = download
-        .end_of(0, cancel)
-        .ok_or_else(|| anyhow!("the initialisation segment did not arrive"))?;
-    let (mut reader, _) = download.reader(true);
+    start_ms_window(download, None, cancel)
+}
+
+/// Like [`start_ms`], reading through an optional `(init_end, from)` window
+/// over `download`.
+pub fn start_ms_window(
+    download: &Download,
+    window: Option<(u64, u64)>,
+    cancel: &AtomicBool,
+) -> Result<u32> {
+    let init_end = match window {
+        Some((init_end, _)) => init_end,
+        None => download
+            .end_of(0, cancel)
+            .ok_or_else(|| anyhow!("the initialisation segment did not arrive"))?,
+    };
+    let (mut reader, _) = download.reader_window(true, window);
     let mut init = vec![0u8; init_end as usize];
     reader
         .read_exact(&mut init)

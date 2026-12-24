@@ -1363,3 +1363,100 @@ try {
     );
     finish(luna, dir);
 }
+
+/// A canvas drawn inside `requestAnimationFrame` must flush before `runFrame`
+/// checks `frameWork` so animations keep running at ~60 Hz past frame 10
+/// instead of collapsing to the 100 ms idle cadence, and repeated clears of an
+/// already-blank canvas must stop publishing and drop to idle.
+#[test]
+fn raf_canvas_draws_keep_full_rate_and_blank_clears_idle() {
+    let (luna, dir) = start(
+        "RafCanvasPace",
+        r##"
+try {
+	const c = document.createElement("canvas");
+	c.width = 64;
+	c.height = 64;
+	document.body.appendChild(c);
+	const ctx = c.getContext("2d");
+	// Verify fast-path rgba() parsing matches standard parsing.
+	ctx.fillStyle = "rgba(255, 128, 0, 0.5)";
+	const parsedFast = ctx.fillStyle;
+	ctx.fillStyle = "RGBA( 255 , 128 , 0 , 0.5 )";
+	const parsedSlow = ctx.fillStyle;
+	R.colorMatch = parsedFast === parsedSlow;
+
+	let n = 0;
+	const gaps = [];
+	let prev = performance.now();
+	const stepDraw = () => {
+		const now = performance.now();
+		if (n > 0) gaps.push(Math.round(now - prev));
+		prev = now;
+		n++;
+		ctx.clearRect(0, 0, 64, 64);
+		const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 24);
+		g.addColorStop(0, `rgba(255,255,255,${0.4 + (n % 5) * 0.05})`);
+		g.addColorStop(1, "rgba(255,255,255,0)");
+		ctx.fillStyle = g;
+		ctx.fillRect(0, 0, 64, 64);
+		if (n < 22) {
+			requestAnimationFrame(stepDraw);
+		} else {
+			R.drawGaps = gaps;
+			// Now clear every frame without drawing anything: after the first
+			// blank publish, subsequent clears are no-ops and rAF enters idle.
+			let idleN = 0;
+			const idleGaps = [];
+			prev = performance.now();
+			const stepBlank = () => {
+				const t = performance.now();
+				if (idleN > 0) idleGaps.push(Math.round(t - prev));
+				prev = t;
+				idleN++;
+				ctx.clearRect(0, 0, 64, 64);
+				if (idleN < 16) requestAnimationFrame(stepBlank);
+				else {
+					R.idleGaps = idleGaps;
+					R.done = true;
+				}
+			};
+			requestAnimationFrame(stepBlank);
+		}
+	};
+	requestAnimationFrame(stepDraw);
+} catch (e) { fail("main", e); }
+"##,
+    );
+    let r = until(&luna, &dir, 15, |r| {
+        r["done"] == json!(true) || !r["main"].is_null()
+    });
+    assert_eq!(r["main"], Value::Null, "{r}");
+    assert_eq!(r["colorMatch"], json!(true), "{r}");
+    let draw_gaps: Vec<u64> = r["drawGaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    // Look at frames 12..21 (past IDLE_AFTER = 10): before the fix every single
+    // gap here was >= 100 ms.
+    let late = &draw_gaps[11..];
+    let avg_late: f64 = late.iter().sum::<u64>() as f64 / late.len() as f64;
+    assert!(
+        avg_late < 45.0,
+        "2D canvas rAF throttled past IDLE_AFTER: avg_late={avg_late:.1} ms gaps={draw_gaps:?}"
+    );
+    let idle_gaps: Vec<u64> = r["idleGaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    let max_idle = idle_gaps.iter().copied().max().unwrap_or(0);
+    assert!(
+        max_idle >= 80,
+        "repeated blank clearRect should settle into idle cadence: idle_gaps={idle_gaps:?}"
+    );
+    finish(luna, dir);
+}

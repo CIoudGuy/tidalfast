@@ -373,6 +373,14 @@ pub fn local_track(track: Track) -> LocalTrack {
         .as_ref()
         .map(|album| album.uri.clone())
         .filter(|uri| !uri.is_empty());
+    let album_artist = track.album.as_ref().and_then(|album| {
+        album
+            .artists
+            .iter()
+            .map(|artist| artist.name.trim())
+            .find(|name| !name.is_empty())
+            .map(str::to_string)
+    });
     let isrc = track
         .external_ids
         .isrc
@@ -385,6 +393,7 @@ pub fn local_track(track: Track) -> LocalTrack {
         isrc,
         album_uri,
         album: track.album.map(|album| album.name).unwrap_or_default(),
+        album_artist,
         artists: track.artists,
         art_url,
         art_small_url,
@@ -403,6 +412,7 @@ pub fn local_video(video: super::models::Video) -> LocalTrack {
         title: video.name,
         artists: video.artists,
         album: String::new(),
+        album_artist: None,
         duration_ms: video.duration.saturating_mul(1000),
         album_uri: None,
         isrc: None,

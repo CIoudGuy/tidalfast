@@ -24,7 +24,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
@@ -310,6 +310,14 @@ impl<C, V> ContextCache<C, V> {
     }
 
     fn get_or_insert_with(&mut self, ctx: &Arc<C>, init: impl FnOnce() -> V) -> &mut V {
+        // Hot path: single live GL context skips Weak::upgrade + retain and
+        // Arc::downgrade atomic RMW on every backdrop-filter draw callback.
+        if self.entries.len() == 1
+            && self.entries[0].0.strong_count() > 0
+            && std::ptr::eq(self.entries[0].0.as_ptr(), Arc::as_ptr(ctx))
+        {
+            return &mut self.entries[0].1;
+        }
         self.prune();
         let weak = Arc::downgrade(ctx);
         if let Some(pos) = self.entries.iter().position(|(w, _)| w.ptr_eq(&weak)) {
@@ -320,9 +328,12 @@ impl<C, V> ContextCache<C, V> {
     }
 }
 
-/// The GPU objects per GL context (the main window's and any other
-/// window's), made on first use; `None` where they could not be made.
-static GPU: Mutex<ContextCache<glow::Context, Option<Gpu>>> = Mutex::new(ContextCache::new());
+thread_local! {
+    /// The GPU objects per GL context (the main window's and any other
+    /// window's), made on first use; `None` where they could not be made.
+    static GPU: RefCell<ContextCache<glow::Context, Option<Gpu>>> =
+        const { RefCell::new(ContextCache::new()) };
+}
 
 unsafe fn program(gl: &glow::Context, header: &str, fs: &str) -> Option<glow::Program> {
     unsafe {
@@ -604,15 +615,6 @@ unsafe fn draw(
     corners: CornerRadius,
     opacity: f32,
 ) {
-    let Ok(mut all) = GPU.lock() else {
-        return;
-    };
-    let Some(gpu) = all
-        .get_or_insert_with(gl, || unsafe { Gpu::new(gl) })
-        .as_mut()
-    else {
-        return;
-    };
     let ppp = info.pixels_per_point;
     let [screen_w, screen_h] = info.screen_size_px.map(|v| v as i32);
     // The box as the window has it (its corners), and the part of it on
@@ -649,132 +651,142 @@ unsafe fn draw(
     else {
         return;
     };
-    let size = [copy_w, copy_h];
-    let (halvings, sigma) = if blur_px >= 0.5 {
-        plan(blur_px, size)
-    } else {
-        (0, 0.0)
-    };
-    unsafe {
-        gl.disable(glow::SCISSOR_TEST);
-        gl.disable(glow::BLEND);
-        gl.bind_vertex_array(Some(gpu.vao));
-        gl.active_texture(glow::TEXTURE0);
-        // The window's pixels under the visible cropped box.
-        let Some(src) = gpu.level(gl, 0, size) else {
-            return restore(gl);
+    let _timer = crate::luna::ui_stats::time_backdrop_pass();
+    GPU.with(|cell| {
+        let mut all = cell.borrow_mut();
+        let Some(gpu) = all
+            .get_or_insert_with(gl, || unsafe { Gpu::new(gl) })
+            .as_mut()
+        else {
+            return;
         };
-        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(src.fbo));
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-        gl.blit_framebuffer(
-            copy_x,
-            copy_y,
-            copy_x + size[0],
-            copy_y + size[1],
-            0,
-            0,
-            size[0],
-            size[1],
-            glow::COLOR_BUFFER_BIT,
-            glow::NEAREST,
-        );
-        gl.use_program(Some(gpu.pass.program));
-        // Halve it while the blur is wide.
-        let (mut tex, mut at) = (src, size);
-        for i in 1..=halvings as usize {
-            let next = [(at[0] + 1) / 2, (at[1] + 1) / 2];
-            let Some(dst) = gpu.level(gl, i, next) else {
+        let size = [copy_w, copy_h];
+        let (halvings, sigma) = if blur_px >= 0.5 {
+            plan(blur_px, size)
+        } else {
+            (0, 0.0)
+        };
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.bind_vertex_array(Some(gpu.vao));
+            gl.active_texture(glow::TEXTURE0);
+            // The window's pixels under the visible cropped box.
+            let Some(src) = gpu.level(gl, 0, size) else {
                 return restore(gl);
             };
-            gpu.run(gl, (tex, at), (dst, next), [0.0, 0.0], &[1.0]);
-            (tex, at) = (dst, next);
-        }
-        if sigma >= 0.3 {
-            let (weights, len) = gaussian_weights(sigma);
-            let Some(mid) = Gpu::grow(gl, &mut gpu.scratch, at) else {
-                return restore(gl);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(src.fbo));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.blit_framebuffer(
+                copy_x,
+                copy_y,
+                copy_x + size[0],
+                copy_y + size[1],
+                0,
+                0,
+                size[0],
+                size[1],
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            gl.use_program(Some(gpu.pass.program));
+            // Halve it while the blur is wide.
+            let (mut tex, mut at) = (src, size);
+            for i in 1..=halvings as usize {
+                let next = [(at[0] + 1) / 2, (at[1] + 1) / 2];
+                let Some(dst) = gpu.level(gl, i, next) else {
+                    return restore(gl);
+                };
+                gpu.run(gl, (tex, at), (dst, next), [0.0, 0.0], &[1.0]);
+                (tex, at) = (dst, next);
+            }
+            if sigma >= 0.3 {
+                let (weights, len) = gaussian_weights(sigma);
+                let Some(mid) = Gpu::grow(gl, &mut gpu.scratch, at) else {
+                    return restore(gl);
+                };
+                gpu.run(gl, (tex, at), (mid, at), [1.0, 0.0], &weights[..len]);
+                gpu.run(gl, (mid, at), (tex, at), [0.0, 1.0], &weights[..len]);
+            }
+            // Into the window, inside the box's corners.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, screen_w, screen_h);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(
+                clip.left_px,
+                clip.from_bottom_px,
+                clip.width_px,
+                clip.height_px,
+            );
+            gl.enable(glow::BLEND);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
+            let c = &gpu.composite;
+            gl.use_program(Some(c.program));
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex.texture));
+            let ndc = |x: f32, y: f32| {
+                [
+                    x / screen_w as f32 * 2.0 - 1.0,
+                    y / screen_h as f32 * 2.0 - 1.0,
+                ]
             };
-            gpu.run(gl, (tex, at), (mid, at), [1.0, 0.0], &weights[..len]);
-            gpu.run(gl, (mid, at), (tex, at), [0.0, 1.0], &weights[..len]);
+            // Composite only over the visible box (padded by 1 px for rounded-edge
+            // anti-aliasing) while `u_region` maps fragment coords into the
+            // margin-expanded blurred copy.
+            let qx0 = vis_x.saturating_sub(1).clamp(0, screen_w);
+            let qy0 = vis_y.saturating_sub(1).clamp(0, screen_h);
+            let qx1 = vis_x
+                .saturating_add(vis_w)
+                .saturating_add(1)
+                .clamp(0, screen_w);
+            let qy1 = vis_y
+                .saturating_add(vis_h)
+                .saturating_add(1)
+                .clamp(0, screen_h);
+            let lo = ndc(qx0 as f32, qy0 as f32);
+            let hi = ndc(qx1 as f32, qy1 as f32);
+            gl.uniform_4_f32(c.quad.as_ref(), lo[0], lo[1], hi[0], hi[1]);
+            gl.uniform_1_i32(c.tex.as_ref(), 0);
+            gl.uniform_2_f32(c.tex_size.as_ref(), tex.size[0] as f32, tex.size[1] as f32);
+            gl.uniform_2_f32(c.src_size.as_ref(), at[0] as f32, at[1] as f32);
+            gl.uniform_4_f32(
+                c.region.as_ref(),
+                copy_x as f32,
+                copy_y as f32,
+                size[0] as f32,
+                size[1] as f32,
+            );
+            gl.uniform_4_f32(
+                c.bounds.as_ref(),
+                bounds[0],
+                bounds[1],
+                bounds[2],
+                bounds[3],
+            );
+            // GL's y runs up: bottom left, bottom right, top right, top left.
+            gl.uniform_4_f32(
+                c.radii.as_ref(),
+                f32::from(corners.sw) * ppp,
+                f32::from(corners.se) * ppp,
+                f32::from(corners.ne) * ppp,
+                f32::from(corners.nw) * ppp,
+            );
+            gl.uniform_1_f32(c.opacity.as_ref(), opacity.clamp(0.0, 1.0));
+            let mut rows = [0.0f32; MAX_STEPS * 12];
+            for (i, m) in backdrop.rows.iter().take(MAX_STEPS).enumerate() {
+                rows[i * 12..i * 12 + 12].copy_from_slice(m);
+            }
+            gl.uniform_1_i32(c.steps.as_ref(), backdrop.rows.len().min(MAX_STEPS) as i32);
+            gl.uniform_4_f32_slice(c.rows.as_ref(), &rows);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            restore(gl);
         }
-        // Into the window, inside the box's corners.
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.viewport(0, 0, screen_w, screen_h);
-        gl.enable(glow::SCISSOR_TEST);
-        gl.scissor(
-            clip.left_px,
-            clip.from_bottom_px,
-            clip.width_px,
-            clip.height_px,
-        );
-        gl.enable(glow::BLEND);
-        gl.blend_equation(glow::FUNC_ADD);
-        gl.blend_func_separate(
-            glow::ONE,
-            glow::ONE_MINUS_SRC_ALPHA,
-            glow::ONE_MINUS_DST_ALPHA,
-            glow::ONE,
-        );
-        let c = &gpu.composite;
-        gl.use_program(Some(c.program));
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex.texture));
-        let ndc = |x: f32, y: f32| {
-            [
-                x / screen_w as f32 * 2.0 - 1.0,
-                y / screen_h as f32 * 2.0 - 1.0,
-            ]
-        };
-        // Composite only over the visible box (padded by 1 px for rounded-edge
-        // anti-aliasing) while `u_region` maps fragment coords into the
-        // margin-expanded blurred copy.
-        let qx0 = vis_x.saturating_sub(1).clamp(0, screen_w);
-        let qy0 = vis_y.saturating_sub(1).clamp(0, screen_h);
-        let qx1 = vis_x
-            .saturating_add(vis_w)
-            .saturating_add(1)
-            .clamp(0, screen_w);
-        let qy1 = vis_y
-            .saturating_add(vis_h)
-            .saturating_add(1)
-            .clamp(0, screen_h);
-        let lo = ndc(qx0 as f32, qy0 as f32);
-        let hi = ndc(qx1 as f32, qy1 as f32);
-        gl.uniform_4_f32(c.quad.as_ref(), lo[0], lo[1], hi[0], hi[1]);
-        gl.uniform_1_i32(c.tex.as_ref(), 0);
-        gl.uniform_2_f32(c.tex_size.as_ref(), tex.size[0] as f32, tex.size[1] as f32);
-        gl.uniform_2_f32(c.src_size.as_ref(), at[0] as f32, at[1] as f32);
-        gl.uniform_4_f32(
-            c.region.as_ref(),
-            copy_x as f32,
-            copy_y as f32,
-            size[0] as f32,
-            size[1] as f32,
-        );
-        gl.uniform_4_f32(
-            c.bounds.as_ref(),
-            bounds[0],
-            bounds[1],
-            bounds[2],
-            bounds[3],
-        );
-        // GL's y runs up: bottom left, bottom right, top right, top left.
-        gl.uniform_4_f32(
-            c.radii.as_ref(),
-            f32::from(corners.sw) * ppp,
-            f32::from(corners.se) * ppp,
-            f32::from(corners.ne) * ppp,
-            f32::from(corners.nw) * ppp,
-        );
-        gl.uniform_1_f32(c.opacity.as_ref(), opacity.clamp(0.0, 1.0));
-        let mut rows = [0.0f32; MAX_STEPS * 12];
-        for (i, m) in backdrop.rows.iter().take(MAX_STEPS).enumerate() {
-            rows[i * 12..i * 12 + 12].copy_from_slice(m);
-        }
-        gl.uniform_1_i32(c.steps.as_ref(), backdrop.rows.len().min(MAX_STEPS) as i32);
-        gl.uniform_4_f32_slice(c.rows.as_ref(), &rows);
-        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-        restore(gl);
-    }
+    });
 }
 
 /// What egui_glow does not set again after a callback.

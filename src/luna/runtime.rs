@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,8 +35,8 @@ use super::fork::{FromChild, Reply as ForkReply, Route as ForkRoute, ToChild};
 use super::host::{HostCommand, LunaEvent, LunaHost, NetRequest, NetVerdict, NotifyLevel};
 use super::net::{NetHub, Target};
 use super::redux::{
-    ActionOutcome, EXCLUSIVE_ASKED, EXCLUSIVE_DENIED, EXCLUSIVE_UNSUPPORTED, action_outcome,
-    event_action, is_tidal_action, redux_state_parts,
+    ACCOUNT_WRITE_ASKED, ACCOUNT_WRITE_DENIED, ActionOutcome, EXCLUSIVE_ASKED, EXCLUSIVE_DENIED,
+    EXCLUSIVE_UNSUPPORTED, action_outcome, event_action, is_tidal_action, redux_state_parts,
 };
 use super::settings::{SettingValue, SettingsNode};
 use super::storage::{self, LOCAL_STORAGE, PLUGIN_STORAGE, Storage, StoredClaims};
@@ -437,6 +438,15 @@ struct Inner {
     live_busy: HashSet<String>,
     /// Plugin URLs the automatic update check is installing.
     auto_updating: HashSet<String>,
+    /// Plugin names currently undergoing a batch `check_updates(true)` check
+    /// or package download/reload, synced to JS so dependants wait for all
+    /// updating dependencies instead of reloading prematurely.
+    updating_plugins: HashSet<String>,
+    updating_sent: Vec<String>,
+    /// Redux action types with active JS interceptors, mirrored for the UI.
+    intercepted: Arc<super::InterceptorSet>,
+    /// Count of UI-thread callers currently blocked waiting on Luna.
+    interactive_waiters: Arc<AtomicU32>,
     /// Hide-settings flags waiting for an imported plugin's package.
     pending_hide: HashMap<String, bool>,
     /// The Plugins tab is open ([`super::Luna::set_settings_open`]), and
@@ -473,6 +483,10 @@ struct Inner {
     /// grants that prompt (`Once` or `Always`), the plugin reloads automatically
     /// so it starts working without an app restart.
     sync_program_asks: HashSet<String>,
+    /// Shared visibility/focus/playback hints for adaptive worker CPU pacing.
+    worker_pace: Arc<super::worker::WorkerPace>,
+    /// Shared flag telling the UI whether any plugin, theme, or overlay is active.
+    active_content: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) type OverlayCell = Arc<Mutex<Arc<DomOverlay>>>;
@@ -485,6 +499,10 @@ pub(crate) struct Views {
     pub overlay: OverlayCell,
     pub trees: TreeCell,
     pub pages: Arc<super::page::PageWindows>,
+    pub intercepted: Arc<super::InterceptorSet>,
+    pub interactive_waiters: Arc<AtomicU32>,
+    pub worker_pace: Arc<super::worker::WorkerPace>,
+    pub active_content: Arc<std::sync::atomic::AtomicBool>,
 }
 pub(crate) use super::layout::TreeCell;
 
@@ -501,6 +519,10 @@ const LOG_PUBLISH: Duration = Duration::from_millis(500);
 /// intervals while each overlay build takes a while) before the messages
 /// waiting get their turn.
 const TICK_BUDGET: Duration = Duration::from_millis(50);
+/// Tighter budget used whenever the UI thread is blocked waiting on an
+/// interactive verdict (`Msg::Dispatch` or `Msg::DomEvent`), so clicks and
+/// navigation are answered immediately instead of hitting timeout.
+const INTERACTIVE_BUDGET: Duration = Duration::from_millis(4);
 /// How long a stopping plugin's unloads (an `await` on closing its own
 /// server, say) may run before the runtime closes what it left open.
 const UNLOAD_GRACE: Duration = Duration::from_secs(3);
@@ -625,6 +647,19 @@ impl Inner {
             })
             .collect();
         (mine, others)
+    }
+
+    /// Claim a single `localStorage` key for the calling plugin in O(1).
+    fn claim_local_key(&mut self, who: &Who, key: &str) {
+        let Some(plugin) = who.attributed() else {
+            return;
+        };
+        let Some(r) = self.record_mut(&plugin) else {
+            return;
+        };
+        if r.stored.claim_local([key.to_string()]) {
+            self.save_records();
+        }
     }
 
     /// [`Inner::claim_storage`] for a write: for the shared `localStorage`
@@ -1042,7 +1077,23 @@ impl Inner {
         }
     }
 
+    fn has_active_content(&self) -> bool {
+        self.records.iter().any(|r| r.enabled)
+            || self
+                .themes
+                .values()
+                .any(|t| t["enabled"].as_bool() == Some(true))
+            || !self.live.is_empty()
+            || self.overlay.lock().is_ok_and(|o| o.has_plugin_content())
+    }
+
+    fn sync_active_content(&self) {
+        self.active_content
+            .store(self.has_active_content(), Ordering::Release);
+    }
+
     fn publish(&mut self) {
+        self.sync_active_content();
         let logs_due = self.logs_dirty && self.last_publish.elapsed() >= LOG_PUBLISH;
         if !self.dirty && !logs_due {
             return;
@@ -1530,6 +1581,7 @@ fn publish_overlay(inner: &S, mut ov: DomOverlay) -> Result<Value, String> {
     let Some((moved, version)) = changed else {
         return Ok(Value::Null);
     };
+    inner.borrow().sync_active_content();
     REPAINTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if moved {
         inner.borrow_mut().boxes_version = version;
@@ -2284,6 +2336,25 @@ It is installed and switched on; what it may do is asked when it does it, and it
                 &mut inner.borrow_mut().state_parts,
             ))
         }
+        "redux.interceptors" => {
+            // `callOp` is closure-private to the runtime shims (`core.js`),
+            // which syncs the active interceptor key set synchronously inside
+            // `lib.redux.intercept(...)` while a plugin frame is on the stack.
+            let next: HashSet<String> = a
+                .get("types")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.len() <= 128)
+                        .take(512)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            inner.borrow().intercepted.replace(next);
+            Ok(Value::Null)
+        }
         "redux.dispatch" => {
             let kind = str_of(a, "type");
             let payload = a.get("payload").cloned().unwrap_or(Value::Null);
@@ -2326,6 +2397,39 @@ It is installed and switched on; what it may do is asked when it does it, and it
                 }
                 outcome => outcome,
             };
+            // Removing items from a playlist mutates the signed-in TIDAL
+            // account: require the existing account-write grant.
+            let outcome = match outcome {
+                ActionOutcome::Commands(cmds)
+                    if cmds
+                        .iter()
+                        .any(|c| matches!(c, HostCommand::RemoveFromPlaylist { .. })) =>
+                {
+                    let standing = match plugin {
+                        Some(p) => inner.borrow().writes.standing(p),
+                        None => super::writes::Standing::Denied,
+                    };
+                    match standing {
+                        super::writes::Standing::Allowed => {
+                            if let Some(p) = plugin {
+                                inner.borrow_mut().used(p, Permission::AccountWrites);
+                            }
+                            ActionOutcome::Commands(cmds)
+                        }
+                        super::writes::Standing::Ask => {
+                            ActionOutcome::Bookkeeping(ACCOUNT_WRITE_ASKED)
+                        }
+                        super::writes::Standing::Denied => {
+                            ActionOutcome::Bookkeeping(ACCOUNT_WRITE_DENIED)
+                        }
+                    }
+                }
+                outcome => outcome,
+            };
+            let ask_account_write = matches!(
+                &outcome,
+                ActionOutcome::Bookkeeping(why) if *why == ACCOUNT_WRITE_ASKED
+            );
             // An exclusive mode the platform lacks, or one the user has not
             // allowed (yet): the plugin's store write (applied before this
             // call) goes back.
@@ -2419,6 +2523,8 @@ It is installed and switched on; what it may do is asked when it does it, and it
             }
             Ok(if revert {
                 json!({ "patch": { "player": { "activeDeviceMode": "shared" } } })
+            } else if ask_account_write {
+                json!({ "askAccountWrite": true })
             } else {
                 Value::Null
             })
@@ -2453,6 +2559,35 @@ It is installed and switched on; what it may do is asked when it does it, and it
             }
             Ok(json!(i.storage.keys(store)))
         }
+        "storage.local_get_all" => {
+            let mut i = inner.borrow_mut();
+            let v = i.storage.local_all();
+            super::ui_stats::record_local_storage_get(v.as_object().map_or(0, |m| m.len()));
+            Ok(v)
+        }
+        "storage.local_set" => {
+            let (key, val) = (str_of(a, "key"), str_of(a, "value"));
+            let mut i = inner.borrow_mut();
+            i.storage
+                .local_set(key, val.to_string())
+                .map_err(|e| e.to_string())?;
+            i.claim_local_key(who, key);
+            super::ui_stats::record_local_storage_set(key.len() + val.len());
+            Ok(Value::Null)
+        }
+        "storage.local_del" => {
+            let key = str_of(a, "key");
+            let mut i = inner.borrow_mut();
+            i.storage.local_delete(key).map_err(|e| e.to_string())?;
+            super::ui_stats::record_local_storage_set(key.len());
+            Ok(Value::Null)
+        }
+        "storage.local_clear" => {
+            let mut i = inner.borrow_mut();
+            i.storage.local_clear().map_err(|e| e.to_string())?;
+            super::ui_stats::record_local_storage_set(0);
+            Ok(Value::Null)
+        }
         "plugin.status" => {
             let name = str_of(a, "name").to_string();
             let state = str_of(a, "state");
@@ -2479,6 +2614,7 @@ It is installed and switched on; what it may do is asked when it does it, and it
                         rt.settings = None;
                     }
                     i.waiting_for_dep.remove(&name);
+                    i.updating_plugins.remove(&name);
                     if !i.startup_wave {
                         let ready_deps: Vec<String> = i
                             .waiting_for_dep
@@ -2503,12 +2639,20 @@ It is installed and switched on; what it may do is asked when it does it, and it
                 }
                 "error" => {
                     let err = str_of(a, "error").to_string();
-                    if i.startup_wave
-                        && !i.startup_retried.contains(&name)
-                        && let Some(dep) =
-                            missing_enabled_plugin_dep(&err, &name, &i.records, &i.rts)
-                    {
-                        i.startup_retried.insert(name.clone());
+                    i.updating_plugins.remove(&name);
+                    let dep_loading = missing_enabled_plugin_dep(&err, &name, &i.records, &i.rts)
+                        .filter(|dep| {
+                            (i.startup_wave && !i.startup_retried.contains(&name))
+                                || matches!(
+                                    i.rts.get(dep.as_str()).and_then(|rt| rt.status.as_ref()),
+                                    Some(PluginStatus::Loading)
+                                )
+                                || i.updating_plugins.contains(dep.as_str())
+                        });
+                    if let Some(dep) = dep_loading {
+                        if i.startup_wave {
+                            i.startup_retried.insert(name.clone());
+                        }
                         i.waiting_for_dep.insert(name.clone(), dep.clone());
                         i.rt(&name).status = Some(PluginStatus::Loading);
                         i.log(
@@ -2545,6 +2689,7 @@ It is installed and switched on; what it may do is asked when it does it, and it
                     }
                 }
                 "unloaded" => {
+                    i.updating_plugins.remove(&name);
                     // Its unloads are done: the runtime closes what they left.
                     if i.closing.remove(&name).is_some() {
                         i.close_plugin_io(&name);
@@ -2665,14 +2810,27 @@ It is installed and switched on; what it may do is asked when it does it, and it
         // on such a read.
         "dom.wait_layout" => {
             let floor = Duration::from_millis(a["ms"].as_u64().unwrap_or(64).min(250));
-            let (cell, want) = {
+            let (cell, want, waiters) = {
                 let i = inner.borrow();
                 if i.laid_out >= i.boxes_version {
                     return Ok(Value::Null);
                 }
-                (i.trees.clone(), i.boxes_version)
+                (
+                    i.trees.clone(),
+                    i.boxes_version,
+                    i.interactive_waiters.clone(),
+                )
             };
-            let Some(tree) = super::layout::wait(&cell, want, floor) else {
+            let started = super::ui_stats::luna_enabled().then(Instant::now);
+            let res = super::layout::wait(&cell, want, floor, Some(waiters.as_ref()));
+            if let Some(started) = started {
+                super::ui_stats::record_wait_layout(
+                    started.elapsed(),
+                    res.timed_out,
+                    res.aborted_for_input,
+                );
+            }
+            let Some(tree) = res.tree else {
                 return Ok(Value::Null);
             };
             let mut i = inner.borrow_mut();
@@ -3670,11 +3828,85 @@ fn file_dialog(a: &Value, host: &dyn LunaHost, runtime: super::RuntimeId) -> Res
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    Ok(if save {
-        json!({ "canceled": false, "filePath": shown[0] })
-    } else {
-        json!({ "canceled": false, "filePaths": shown })
-    })
+    if save {
+        return Ok(json!({ "canceled": false, "filePath": shown[0] }));
+    }
+    if a.get("readFiles").and_then(Value::as_bool) == Some(true) {
+        const MAX_PICKED_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_TOTAL_PICKED_BYTES: u64 = 64 * 1024 * 1024;
+        let mut total_bytes: u64 = 0;
+        let mut files = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            if !meta.is_file()
+                || meta.len() > MAX_PICKED_BYTES
+                || total_bytes.saturating_add(meta.len()) > MAX_TOTAL_PICKED_BYTES
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let len = bytes.len() as u64;
+            if len > MAX_PICKED_BYTES || total_bytes.saturating_add(len) > MAX_TOTAL_PICKED_BYTES {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(len);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mime = mime_for_extension(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default(),
+            );
+            let last_modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64);
+            files.push(json!({
+                "name": name,
+                "type": mime,
+                "size": bytes.len(),
+                "lastModified": last_modified,
+                "data": B64.encode(&bytes),
+            }));
+        }
+        return Ok(json!({ "canceled": false, "filePaths": shown, "files": files }));
+    }
+    Ok(json!({ "canceled": false, "filePaths": shown }))
+}
+
+fn mime_for_extension(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" | "jpe" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "json" => "application/json",
+        "css" => "text/css",
+        "txt" | "lrc" | "md" => "text/plain",
+        "html" | "htm" => "text/html",
+        "js" | "mjs" => "text/javascript",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" | "mp4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "opus" => "audio/opus",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        _ => "application/octet-stream",
+    }
 }
 
 /// What a `fetch` takes from its runtime: the client and where a large body
@@ -3842,6 +4074,7 @@ fn op_async_run(
         "host.album_items" => Ok(Value::Array(host.album_items(id))),
         "host.playlist_items" => Ok(Value::Array(host.playlist_items(id))),
         "host.mix_items" => Ok(Value::Array(host.mix_items(id))),
+        "host.track_mix" => Ok(host.track_mix(id).map(Value::String).unwrap_or(Value::Null)),
         "host.lyrics" => Ok(host.lyrics(id).unwrap_or(Value::Null)),
         "host.isrc" => Ok(host
             .track_by_isrc(str_of(a, "isrc"))
@@ -4970,6 +5203,7 @@ impl Engine {
 
     /// Trigger a QuickJS garbage collection cycle at a safe Rust boundary.
     fn run_gc(&self) {
+        let started = super::ui_stats::luna_enabled().then(Instant::now);
         self.ctx.with(|c| {
             // SAFETY: `c` is the live Luna context on this thread and we are
             // outside JS execution.
@@ -4978,6 +5212,9 @@ impl Engine {
                 rquickjs::qjs::JS_RunGC(rt);
             }
         });
+        if let Some(started) = started {
+            super::ui_stats::record_run_gc(started.elapsed());
+        }
     }
 
     fn on_failure(&self, f: JsFailure) {
@@ -5279,6 +5516,7 @@ impl Engine {
     fn tick(&self) -> Option<Duration> {
         let mut next = None;
         let started = Instant::now();
+        let waiters = self.inner.borrow().interactive_waiters.clone();
         for _ in 0..50 {
             self.pump();
             next = self.timers_tick(false);
@@ -5291,12 +5529,19 @@ impl Engine {
                 next = self.timers_tick(true);
             }
             // Timers still due go round again, but not for longer than
-            // TICK_BUDGET: messages (the user's clicks, the UI's boxes) get
-            // their turn in between while plugins keep the thread busy.
-            if !due_now || started.elapsed() >= TICK_BUDGET {
+            // TICK_BUDGET (or immediately yield when a UI interactive waiter
+            // is blocked on Luna).
+            let waiting = waiters.load(Ordering::Acquire) > 0;
+            let budget = if waiting {
+                INTERACTIVE_BUDGET
+            } else {
+                TICK_BUDGET
+            };
+            if !due_now || waiting || started.elapsed() >= budget {
                 break;
             }
         }
+        self.sync_updating_plugins();
         // Sweep expired `closing` unloads first so a plugin queued in
         // `load_after` loads in this same tick instead of waiting up to 60 s.
         let now = Instant::now();
@@ -5358,11 +5603,13 @@ impl Engine {
         let reserved = is_reserved_name(name)
             .then_some("Named like one of the runtime's own modules; it would replace that module for every plugin");
         if let Some(why) = super::unsupported(name).or(reserved) {
-            self.inner.borrow_mut().to_disable.push((
-                name.to_string(),
-                why.to_string(),
-                DisableKind::Permanent,
-            ));
+            {
+                let mut i = self.inner.borrow_mut();
+                i.updating_plugins.remove(name);
+                i.to_disable
+                    .push((name.to_string(), why.to_string(), DisableKind::Permanent));
+            }
+            self.sync_updating_plugins();
             self.apply_disables();
             return;
         }
@@ -5387,17 +5634,29 @@ impl Engine {
         let code = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) => {
-                self.inner.borrow_mut().to_disable.push((
-                    name.to_string(),
-                    format!("Plugin code is missing ({e}); reinstall it"),
-                    DisableKind::Permanent,
-                ));
+                {
+                    let mut i = self.inner.borrow_mut();
+                    i.updating_plugins.remove(name);
+                    i.to_disable.push((
+                        name.to_string(),
+                        format!("Plugin code is missing ({e}); reinstall it"),
+                        DisableKind::Permanent,
+                    ));
+                }
+                self.sync_updating_plugins();
                 self.apply_disables();
                 return;
             }
         };
-        let spec = {
+        let (spec, had_prior) = {
             let mut i = self.inner.borrow_mut();
+            let had_prior = i.rts.get(name).is_some_and(|rt| {
+                rt.loaded_seq > 0
+                    || matches!(
+                        rt.status,
+                        Some(PluginStatus::Running | PluginStatus::Failed(_))
+                    )
+            });
             i.generation += 1;
             let spec = format!("plugin:{}@{}", urlencoding::encode(name), i.generation);
             let note = ships_native_addon(&code).then(|| NATIVE_ADDON_NOTE.to_string());
@@ -5408,12 +5667,17 @@ impl Engine {
             rt.message = None;
             rt.note = note;
             i.dirty = true;
-            spec
+            (spec, had_prior)
         };
-        // The running generation's WebAssembly memory goes before the new
-        // one starts: it counts against the same per-plugin cap.
-        self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, name));
-        self.run_gc();
+        // Only drop prior WebAssembly memory and run GC when reloading a
+        // previously loaded plugin; cold startup skips per-plugin stop-the-world
+        // GC sweeps so early user input is not stalled.
+        if had_prior {
+            self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, name));
+            self.run_gc();
+        } else {
+            super::ui_stats::record_run_gc_skipped();
+        }
         self.host_call(
             "load",
             json!({ "name": name, "spec": spec, "url": url, "pkg": pkg }),
@@ -5433,6 +5697,7 @@ impl Engine {
         self.ctx.with(|ctx| super::wasm::drop_owner(&ctx, name));
         self.run_gc();
         let mut i = self.inner.borrow_mut();
+        i.storage.flush();
         i.boxes.retain(|b| b.plugin != name);
         i.dirty = true;
         i.codes
@@ -5489,6 +5754,10 @@ impl Engine {
             if !update {
                 i.outcome(url.clone(), Err(format!("Not a plugin URL: {url}")));
             }
+            drop(i);
+            if update {
+                self.clear_updating_by_url(&url);
+            }
             return;
         }
         if !is_secure_source(&url) {
@@ -5499,6 +5768,10 @@ impl Engine {
             i.pending_import.remove(&url);
             if !update {
                 i.outcome(url.clone(), Err(e));
+            }
+            drop(i);
+            if update {
+                self.clear_updating_by_url(&url);
             }
             return;
         }
@@ -5512,6 +5785,10 @@ impl Engine {
             i.log(None, LogLevel::Error, format!("{url}: {why}"));
             if !update {
                 i.outcome(url.clone(), Err(why.to_string()));
+            }
+            drop(i);
+            if update {
+                self.clear_updating_by_url(&url);
             }
             return;
         }
@@ -5556,6 +5833,9 @@ impl Engine {
                         if update { "update" } else { "install" }
                     ),
                 );
+                if update {
+                    self.clear_updating_by_url(&url);
+                }
                 return;
             }
         };
@@ -5602,10 +5882,13 @@ impl Engine {
         if let Some(e) = taken {
             let mut i = self.inner.borrow_mut();
             i.auto_updating.remove(&url);
+            i.updating_plugins.remove(&name);
             i.log(None, LogLevel::Error, format!("Could not install: {e}"));
             if !update {
                 i.outcome(url.clone(), Err(e));
             }
+            drop(i);
+            self.sync_updating_plugins();
             return;
         }
         // A plugin that changed its package name keeps its address: the copy
@@ -5631,11 +5914,14 @@ impl Engine {
         if update && stale.is_empty() && self.inner.borrow().record(&name).is_none() {
             let mut i = self.inner.borrow_mut();
             i.auto_updating.remove(&url);
+            i.updating_plugins.remove(&name);
             i.log(
                 None,
                 LogLevel::Info,
                 format!("Dropped an update of {name}: it was uninstalled meanwhile"),
             );
+            drop(i);
+            self.sync_updating_plugins();
             return;
         }
         for old in &stale {
@@ -5658,7 +5944,10 @@ impl Engine {
             }
             let path = i.storage.code_path(&name);
             if let Err(e) = storage::write_atomic(&path, code.as_bytes()) {
+                i.updating_plugins.remove(&name);
                 i.log(None, LogLevel::Error, format!("Could not save {name}: {e}"));
+                drop(i);
+                self.sync_updating_plugins();
                 return;
             }
             let enabled = match i.record_mut(&name) {
@@ -5745,6 +6034,44 @@ impl Engine {
         if enabled {
             // `load` unloads the running copy first (its unloads run).
             self.load_plugin(&name);
+        } else if update {
+            self.inner.borrow_mut().updating_plugins.remove(&name);
+            self.sync_updating_plugins();
+        }
+    }
+
+    fn sync_updating_plugins(&self) {
+        let names = {
+            let mut i = self.inner.borrow_mut();
+            let mut names: Vec<String> = i.updating_plugins.iter().cloned().collect();
+            names.sort_unstable();
+            if names == i.updating_sent {
+                return;
+            }
+            i.updating_sent = names.clone();
+            names
+        };
+        self.host_call("updating_plugins", json!({ "names": names }));
+    }
+
+    fn clear_updating_by_url(&self, url: &str) {
+        let key = super::plugin_identity(url);
+        let removed = {
+            let mut i = self.inner.borrow_mut();
+            let doomed: Vec<String> = i
+                .records
+                .iter()
+                .filter(|r| super::plugin_identity(&r.url) == key)
+                .map(|r| r.name.clone())
+                .collect();
+            let before = i.updating_plugins.len();
+            for n in doomed {
+                i.updating_plugins.remove(&n);
+            }
+            i.updating_plugins.len() != before
+        };
+        if removed {
+            self.sync_updating_plugins();
         }
     }
 
@@ -5771,6 +6098,7 @@ impl Engine {
         i.writes.revoke(name);
         i.sync_program_asks.remove(name);
         i.waiting_for_dep.remove(name);
+        i.updating_plugins.remove(name);
         i.startup_retried.remove(name);
         i.children.forget_plugin(name);
         i.rts.remove(name);
@@ -5818,7 +6146,11 @@ impl Engine {
         // not get the old values back from them.
         self.host_call(
             "forget_storage",
-            json!({ "settings": doomed.settings, "stores": doomed.stores }),
+            json!({
+                "settings": doomed.settings,
+                "stores": doomed.stores,
+                "local": doomed.local,
+            }),
         );
         doomed
     }
@@ -5887,6 +6219,15 @@ impl Engine {
                 })
                 .collect()
         };
+        if apply {
+            {
+                let mut i = self.inner.borrow_mut();
+                for (name, _, _) in &list {
+                    i.updating_plugins.insert(name.clone());
+                }
+            }
+            self.sync_updating_plugins();
+        }
         for (name, url, from) in list {
             self.spawn_fetch(move |c| Fetched::UpdateInfo {
                 name,
@@ -5909,11 +6250,20 @@ impl Engine {
         let pkg = match result {
             Ok(p) => p,
             Err(e) => {
-                self.inner.borrow_mut().log(
-                    Some(&name),
-                    LogLevel::Debug,
-                    format!("Update check failed: {e}"),
-                );
+                {
+                    let mut i = self.inner.borrow_mut();
+                    if apply {
+                        i.updating_plugins.remove(&name);
+                    }
+                    i.log(
+                        Some(&name),
+                        LogLevel::Debug,
+                        format!("Update check failed: {e}"),
+                    );
+                }
+                if apply {
+                    self.sync_updating_plugins();
+                }
                 return;
             }
         };
@@ -5925,17 +6275,38 @@ impl Engine {
             let mut i = self.inner.borrow_mut();
             let same = pkg["name"].as_str() == Some(name.as_str());
             let Some(r) = i.record_mut(&name) else {
+                if apply {
+                    i.updating_plugins.remove(&name);
+                }
+                drop(i);
+                if apply {
+                    self.sync_updating_plugins();
+                }
                 return;
             };
             if r.url != from || r.dev.is_some() {
+                if apply {
+                    i.updating_plugins.remove(&name);
+                }
+                drop(i);
+                if apply {
+                    self.sync_updating_plugins();
+                }
                 return;
             }
             if !same {
+                if apply {
+                    i.updating_plugins.remove(&name);
+                }
                 i.log(
                     Some(&name),
                     LogLevel::Debug,
                     format!("Stays on {from}: {url} is another plugin"),
                 );
+                drop(i);
+                if apply {
+                    self.sync_updating_plugins();
+                }
                 return;
             }
             if let Some(r) = i.record_mut(&name) {
@@ -5956,6 +6327,10 @@ impl Engine {
             .map(|r| r.package["hash"].as_str().map(str::to_string))
         else {
             // Uninstalled while the check was out.
+            if apply {
+                self.inner.borrow_mut().updating_plugins.remove(&name);
+                self.sync_updating_plugins();
+            }
             return;
         };
         let new = pkg["hash"].as_str().map(str::to_string);
@@ -5969,8 +6344,18 @@ impl Engine {
                 self.inner.borrow_mut().auto_updating.insert(url.clone());
                 self.install(&url, true);
             }
-        } else if self.inner.borrow_mut().latest.remove(&name).is_some() {
-            self.inner.borrow_mut().dirty = true;
+        } else {
+            let mut i = self.inner.borrow_mut();
+            if apply {
+                i.updating_plugins.remove(&name);
+            }
+            if i.latest.remove(&name).is_some() {
+                i.dirty = true;
+            }
+            drop(i);
+            if apply {
+                self.sync_updating_plugins();
+            }
         }
     }
 
@@ -6159,13 +6544,36 @@ impl Engine {
         if let Msg::DomSync = msg {
             return true;
         }
-        // Input goes to the document the user acted on.
-        self.apply_dom_sync_in_order();
+        // Only sync pending host trees before messages that observe or
+        // synchronize with the DOM, not before background I/O or 1 Hz ticks.
+        if !matches!(
+            msg,
+            Msg::Event(LunaEvent::Position(_))
+                | Msg::Net(_)
+                | Msg::Ws(_)
+                | Msg::Child(_)
+                | Msg::Fork(_)
+                | Msg::Worker(_)
+                | Msg::Fetched(_)
+                | Msg::OpDone { .. }
+        ) {
+            self.apply_dom_sync_in_order();
+        }
         if is_user_gesture(&msg) {
             self.inner.borrow_mut().gesture_at = Some(Instant::now());
         }
         match msg {
-            Msg::Event(ev) => self.handle_event(ev),
+            Msg::Event(ev) => {
+                if let LunaEvent::PlaybackState(st) = &ev {
+                    let playing = *st == super::host::PlaybackState::Playing;
+                    let i = self.inner.borrow();
+                    i.worker_pace.playing.store(playing, Ordering::Relaxed);
+                    if playing {
+                        i.workers.wake_all();
+                    }
+                }
+                self.handle_event(ev);
+            }
             Msg::Install(url) => self.install(&url, false),
             Msg::Update(url) => self.install(&url, true),
             Msg::Uninstall(name) => self.remove_plugin(&name),
@@ -6766,6 +7174,7 @@ impl Engine {
                 i.dirty = true;
             }
             Msg::Sync(reply) => {
+                self.apply_dom_sync_in_order();
                 self.tick();
                 // Everything up to now is visible (and saved) once `sync`
                 // returns.
@@ -6806,8 +7215,23 @@ impl Engine {
                 drop(inner);
                 self.apply_dom_sync_in_order();
             }
-            Msg::Hidden(hidden) => self.host_call("visibility", json!({ "hidden": hidden })),
-            Msg::Focused(focused) => self.host_call("focus", json!({ "focused": focused })),
+            Msg::Hidden(hidden) => {
+                let i = self.inner.borrow();
+                i.worker_pace.hidden.store(hidden, Ordering::Relaxed);
+                if !hidden {
+                    i.workers.wake_all();
+                }
+                drop(i);
+                self.host_call("visibility", json!({ "hidden": hidden }));
+            }
+            Msg::Focused(focused) => {
+                self.inner
+                    .borrow()
+                    .worker_pace
+                    .focused
+                    .store(focused, Ordering::Relaxed);
+                self.host_call("focus", json!({ "focused": focused }));
+            }
             Msg::Screens => self.host_call("screen", Value::Null),
             Msg::Editor { window, text } => self.host_call(
                 "editor",
@@ -7430,7 +7854,15 @@ fn setup_with(
         overlay,
         trees,
         pages,
+        intercepted,
+        interactive_waiters,
+        worker_pace,
+        active_content,
     } = views;
+    worker_pace.playing.store(
+        host.playback().state == super::host::PlaybackState::Playing,
+        Ordering::Relaxed,
+    );
     let inner: S = Rc::new(RefCell::new(Inner {
         storage: Storage::new(cfg.data_dir.clone()),
         cfg,
@@ -7494,6 +7926,10 @@ fn setup_with(
         live_off_dev: HashSet::new(),
         live_busy: HashSet::new(),
         auto_updating: HashSet::new(),
+        updating_plugins: HashSet::new(),
+        updating_sent: Vec::new(),
+        intercepted,
+        interactive_waiters,
         pending_hide: HashMap::new(),
         settings_open: false,
         settings_sent: None,
@@ -7514,12 +7950,15 @@ fn setup_with(
         pending_local_permits: Vec::new(),
         inflight_local_playback: HashMap::new(),
         sync_program_asks: HashSet::new(),
+        worker_pace,
+        active_content,
     }));
     super::register_local_playback_runtime(id, inner.borrow().tx.clone());
     for warning in record_warnings {
         inner.borrow_mut().log(None, LogLevel::Warn, warning);
     }
     ext::load_saved(&inner);
+    inner.borrow().sync_active_content();
     inner.borrow_mut().load_source_maps();
     if pinned_added || stores_moved || defaults_added {
         inner.borrow_mut().save_stores();
@@ -7668,7 +8107,7 @@ fn setup_with(
             let host = inner.borrow().host.clone();
             let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 REPAINTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                host.changed()
+                host.frame_changed()
             });
             super::canvas::install(&ctx, notify.clone())?;
             super::video::install(&ctx, notify)?;
@@ -7734,6 +8173,7 @@ fn setup_with(
                             wasm_watchdog: i.cfg.wasm_watchdog,
                             wasm_memory_limit: i.cfg.wasm_memory_limit,
                             blobs: i.blobs.clone(),
+                            pace: i.worker_pace.clone(),
                         };
                         let tx = i.tx.clone();
                         let handle = i
@@ -7873,14 +8313,29 @@ fn run(
     let interval = cfg.update_interval;
     let wait_for_dom = cfg.wait_for_dom;
     let engine = setup(cfg, host, tx, shared, views)?;
-    // The page exists before plugins run (TIDAL's does): the first host
-    // tree is in the document when their code starts.
-    let until = Instant::now() + wait_for_dom;
+    // The signed-in app shell exists before plugins run (TIDAL's does):
+    // apply incoming host trees until the player footer anchor is in the
+    // document (or `wait_for_dom` expires while still on the login screen),
+    // so startup queries for `#footerPlayer` / `#progressBar` succeed on
+    // load instead of racing past a pre-login frame. When zero plugins and
+    // zero themes are enabled, skip the DOM wait completely.
+    let until = if engine.inner.borrow().has_active_content() {
+        Instant::now() + wait_for_dom
+    } else {
+        Instant::now()
+    };
     while Instant::now() < until {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Msg::DomSync) => {
                 engine.apply_dom_sync();
-                break;
+                let ready = engine.inner.borrow().sent_tree.as_ref().is_some_and(|t| {
+                    t.nodes
+                        .iter()
+                        .any(|n| n.key == super::dom_anchors::keys::FOOTER)
+                });
+                if ready {
+                    break;
+                }
             }
             Ok(msg) => {
                 if !engine.handle(msg) {
@@ -7963,52 +8418,141 @@ fn run(
     };
     let mut stats = LoopStats::new();
     let mut woke = Instant::now();
-    loop {
-        let wait = engine
-            .tick()
-            .unwrap_or(Duration::from_secs(60))
-            .min(next_update.saturating_duration_since(Instant::now()))
-            .min(if engine.has_dev() || engine.has_live() {
-                next_dev.saturating_duration_since(Instant::now())
-            } else {
-                Duration::from_secs(60)
-            })
-            .min(Duration::from_secs(60));
-        stats.busy(woke);
-        if let Some(line) = stats.report() {
-            engine.inner.borrow_mut().log(None, LogLevel::Info, line);
+    let mut fg: VecDeque<Msg> = VecDeque::new();
+    let mut bg: VecDeque<Msg> = VecDeque::new();
+    let mut dom_sync_pending = false;
+    let waiters = engine.inner.borrow().interactive_waiters.clone();
+    let is_bg = |m: &Msg| {
+        matches!(
+            m,
+            Msg::Net(_)
+                | Msg::Ws(_)
+                | Msg::Child(_)
+                | Msg::Fork(_)
+                | Msg::Worker(_)
+                | Msg::Fetched(_)
+                | Msg::Sync(_)
+        )
+    };
+    let route = |m: Msg, fg: &mut VecDeque<Msg>, bg: &mut VecDeque<Msg>, dom_sync: &mut bool| {
+        if matches!(m, Msg::DomSync) {
+            *dom_sync = true;
+        } else if is_bg(&m) {
+            bg.push_back(m);
+        } else if matches!(m, Msg::Event(LunaEvent::Position(_)))
+            && matches!(fg.back(), Some(Msg::Event(LunaEvent::Position(_))))
+        {
+            *fg.back_mut().expect("checked non-empty") = m;
+        } else {
+            fg.push_back(m);
         }
-        let got = rx.recv_timeout(wait);
-        woke = Instant::now();
-        stats.wake(got.as_ref().ok());
-        match got {
-            Ok(m) => {
-                if !engine.handle(m) {
-                    break;
-                }
-                let mut stop = false;
-                // Input that keeps coming (a frame's tree, scroll and hover
-                // while a list scrolls) is taken for at most DRAIN_BUDGET
-                // before due timers, animation frames and promise jobs get
-                // their turn, as a browser's event loop runs them between
-                // its input tasks; else they wait for the input to stop.
-                let draining = Instant::now();
-                while draining.elapsed() < DRAIN_BUDGET
-                    && let Ok(m) = rx.try_recv()
-                {
-                    stats.count(&m);
-                    if !engine.handle(m) {
-                        stop = true;
-                        break;
-                    }
-                }
-                if stop {
-                    break;
-                }
-                engine.apply_dom_sync_in_order();
+    };
+    let has_pending_tree = |engine: &Engine| {
+        engine
+            .inner
+            .borrow()
+            .trees
+            .0
+            .lock()
+            .is_ok_and(|g| g.tree.is_some())
+    };
+    loop {
+        while let Ok(m) = rx.try_recv() {
+            stats.count(&m);
+            route(m, &mut fg, &mut bg, &mut dom_sync_pending);
+        }
+        if dom_sync_pending && !has_pending_tree(&engine) {
+            dom_sync_pending = false;
+        }
+        let ui_waiting = waiters.load(Ordering::Acquire) > 0;
+        if fg.is_empty() && bg.is_empty() && !dom_sync_pending {
+            let wait = engine
+                .tick()
+                .unwrap_or(Duration::from_secs(60))
+                .min(next_update.saturating_duration_since(Instant::now()))
+                .min(if engine.has_dev() || engine.has_live() {
+                    next_dev.saturating_duration_since(Instant::now())
+                } else {
+                    Duration::from_secs(60)
+                })
+                .min(Duration::from_secs(60));
+            stats.busy(woke);
+            if let Some(line) = stats.report() {
+                engine.inner.borrow_mut().log(None, LogLevel::Info, line);
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            let got = rx.recv_timeout(wait);
+            woke = Instant::now();
+            stats.wake(got.as_ref().ok());
+            match got {
+                Ok(m) => route(m, &mut fg, &mut bg, &mut dom_sync_pending),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else if fg.is_empty() && ui_waiting {
+            // UI is waiting on an interactive verdict while background work is
+            // queued: pump JS timers/microtasks so async interceptors resolve,
+            // then sleep briefly on `rx` instead of spinning a core.
+            let wait = engine
+                .tick()
+                .unwrap_or(Duration::from_millis(2))
+                .min(Duration::from_millis(2));
+            let got = rx.recv_timeout(wait);
+            match got {
+                Ok(m) => {
+                    stats.count(&m);
+                    route(m, &mut fg, &mut bg, &mut dom_sync_pending);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            // Due timers run between budgeted message batches even under
+            // sustained input; `tick()` itself yields promptly when
+            // `interactive_waiters > 0`.
+            let _ = engine.tick();
+        }
+        let mut stop = false;
+        // Foreground UI input and action verdicts always preempt background
+        // I/O, position ticks, and coalesced DOM syncs.
+        let draining = Instant::now();
+        loop {
+            while let Ok(m) = rx.try_recv() {
+                stats.count(&m);
+                route(m, &mut fg, &mut bg, &mut dom_sync_pending);
+            }
+            let waiting = waiters.load(Ordering::Acquire) > 0;
+            let next_msg = if let Some(m) = fg.pop_front() {
+                Some(m)
+            } else if !waiting {
+                bg.pop_front()
+            } else {
+                None
+            };
+            let Some(m) = next_msg else {
+                break;
+            };
+            if !engine.handle(m) {
+                stop = true;
+                break;
+            }
+            let budget = if waiters.load(Ordering::Acquire) > 0 {
+                INTERACTIVE_BUDGET
+            } else {
+                DRAIN_BUDGET
+            };
+            if draining.elapsed() >= budget {
+                break;
+            }
+        }
+        if stop {
+            break;
+        }
+        if dom_sync_pending && !has_pending_tree(&engine) {
+            dom_sync_pending = false;
+        }
+        if dom_sync_pending && waiters.load(Ordering::Acquire) == 0 {
+            dom_sync_pending = false;
+            engine.apply_dom_sync_in_order();
         }
         if Instant::now() >= next_dev {
             if engine.has_dev() {
@@ -8095,8 +8639,9 @@ impl LoopStats {
         let [snap, overlay, canvas] = REPAINTS
             .each_ref()
             .map(|r| r.swap(0, std::sync::atomic::Ordering::Relaxed));
+        let extra = super::ui_stats::take_luna_extra_summary();
         let line = format!(
-            "stats {secs:.0}s: {} wakes, busy {:.0} ms ({:.2}% of a core); repaints asked: snapshot {snap}, overlay {overlay}, canvas {canvas}; {}",
+            "stats {secs:.0}s: {} wakes, busy {:.0} ms ({:.2}% of a core); repaints asked: snapshot {snap}, overlay {overlay}, canvas {canvas}; {}; {extra}",
             self.wakes,
             self.busy.as_secs_f32() * 1000.0,
             self.busy.as_secs_f32() / secs * 100.0,
@@ -8109,7 +8654,7 @@ impl LoopStats {
 }
 
 fn stats_enabled() -> bool {
-    std::env::var_os("TIDALFAST_LUNA_STATS").is_some()
+    super::ui_stats::luna_enabled()
 }
 
 pub(crate) fn spawn(

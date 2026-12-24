@@ -109,6 +109,14 @@ fn listeners_hear_once_stop_when_disabled_and_are_not_doubled_by_enabling() {
     settle(&luna, &dir, &heard, 1);
     assert_eq!(heard(&dir), [1; 6], "{}", results(&dir));
 
+    // Wait for the 30 ms interval to tick at least once before disabling,
+    // since fast event delivery can finish `deliver` + `settle` in under 30 ms.
+    let tick_deadline = Instant::now() + Duration::from_secs(5);
+    while count(&dir, "tick") == 0 && Instant::now() < tick_deadline {
+        luna.sync(Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     luna.set_enabled("Compat", false);
     wait_until(&luna, 10, |s| {
         plugin(s, "Compat").unwrap().status == PluginStatus::Disabled

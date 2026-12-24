@@ -44,6 +44,13 @@ pub const BACKGROUND_PASS_WAIT: std::time::Duration = std::time::Duration::from_
 /// no pass of its own due.
 pub const BACKGROUND_PASS_IDLE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Minimum interval between immediate canvas/video wakes while focused
+/// (coalesces back-to-back publishes within one frame).
+const FRAME_WAKE_FOCUSED: std::time::Duration = std::time::Duration::from_millis(8);
+/// Minimum interval between canvas/video wakes while visible but unfocused
+/// (caps ambient background animation repaints to ~30 Hz).
+const FRAME_WAKE_UNFOCUSED: std::time::Duration = std::time::Duration::from_millis(33);
+
 pub struct AppHost {
     snapshot: Mutex<PlaybackSnapshot>,
     /// The lists the app offered recently and the track JSON for their
@@ -65,6 +72,8 @@ pub struct AppHost {
     next_pass: Mutex<Option<std::time::Instant>>,
     /// Nobody sees the window (minimised, closed to the tray, covered).
     hidden: std::sync::atomic::AtomicBool,
+    /// Last scheduled or issued canvas/video frame wake timestamp for pacing.
+    last_frame_wake: Mutex<Option<std::time::Instant>>,
     /// Spaces out the TIDAL calls plugins make with the user's session.
     tidal_pace: Pace,
     /// The words the app shows for a song (TIDAL's, or LRCLIB's where
@@ -375,6 +384,7 @@ impl AppHost {
             waker,
             next_pass: Mutex::new(None),
             hidden: std::sync::atomic::AtomicBool::new(false),
+            last_frame_wake: Mutex::new(None),
             tidal_pace: Pace::new(TIDAL_GAP),
             app_lyrics: Mutex::new(None),
             app_lyrics_ready: std::sync::Condvar::new(),
@@ -490,6 +500,16 @@ impl AppHost {
         changed
     }
 
+    /// Replace the state plugins read without paying for equality comparison
+    /// when the caller does not need the `changed` flag.
+    pub fn replace_snapshot(&self, snapshot: PlaybackSnapshot) {
+        let old = {
+            let mut current = self.snapshot.lock().unwrap_or_else(|l| l.into_inner());
+            std::mem::replace(&mut *current, snapshot)
+        };
+        drop(old);
+    }
+
     /// A loaded list the next actions name (`content.trackLists[name]`),
     /// with the tracks' JSON for `content.mediaItems`.
     pub fn set_track_list(&self, name: &str, ids: Vec<String>, items: Vec<(String, Value)>) {
@@ -555,6 +575,49 @@ impl AppHost {
                 .filter(|d| *d <= BACKGROUND_PASS_WAIT)
                 .unwrap_or(BACKGROUND_PASS_IDLE),
         )
+    }
+
+    /// Whether a canvas or video frame should wake the UI immediately: true
+    /// whenever the window is visible (focused or unfocused on another
+    /// display), false when hidden.
+    pub fn wakes_for_frame(&self) -> bool {
+        !self.hidden.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Computes when the UI should wake for a newly published canvas/video
+    /// frame: `None` when hidden or when a paced wake is already pending for
+    /// this interval, `Some(Duration::ZERO)` for an immediate wake, or
+    /// `Some(delay)` to schedule the next paced slot.
+    pub fn frame_wake_delay(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if !self.wakes_for_frame() {
+            return None;
+        }
+        let focused = self
+            .window
+            .lock()
+            .unwrap_or_else(|l| l.into_inner())
+            .focused;
+        let min_gap = if focused {
+            FRAME_WAKE_FOCUSED
+        } else {
+            FRAME_WAKE_UNFOCUSED
+        };
+        let mut last = self
+            .last_frame_wake
+            .lock()
+            .unwrap_or_else(|l| l.into_inner());
+        match *last {
+            Some(at) if at > now => None,
+            Some(at) if now.saturating_duration_since(at) < min_gap => {
+                let target = at + min_gap;
+                *last = Some(target);
+                Some(target.saturating_duration_since(now))
+            }
+            _ => {
+                *last = Some(now);
+                Some(std::time::Duration::ZERO)
+            }
+        }
     }
 
     /// Wake the window for a change plugins made, now or after
@@ -837,6 +900,15 @@ impl LunaHost for AppHost {
                 vec![("limit", PAGE.to_string()), ("offset", offset.to_string())],
             )
         })
+    }
+
+    fn track_mix(&self, id: &str) -> Option<String> {
+        let id = numeric(id)?;
+        self.get(format!("tracks/{id}/mix"), Vec::new())?
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     fn lyrics(&self, id: &str) -> Option<Value> {
@@ -1234,6 +1306,19 @@ impl LunaHost for AppHost {
 
     fn boxes_changed(&self) {
         self.wake_for_change(true);
+    }
+
+    fn frame_changed(&self) {
+        let Some(delay) = self.frame_wake_delay(std::time::Instant::now()) else {
+            return;
+        };
+        if let Some(waker) = &self.waker {
+            if delay.is_zero() {
+                waker.wake();
+            } else {
+                waker.wake_after(delay);
+            }
+        }
     }
 
     /// Plugins may reach the network (that is what the permissions on the
@@ -2824,5 +2909,40 @@ mod tests {
         );
         assert_eq!(t.observe(None, 0, false), Some(("9".into(), "video")));
         assert_eq!(t.observe(None, 0, false), None);
+    }
+
+    #[test]
+    fn frame_changed_wakes_while_unfocused_visible_and_stops_when_hidden() {
+        let host = AppHost::new(None, None);
+        host.set_window(WindowState {
+            focused: false,
+            ..Default::default()
+        });
+        host.set_hidden(false);
+        // DOM changes still coalesce in the background, while visible canvas/video
+        // frames wake immediately.
+        assert!(
+            host.change_delay(std::time::Instant::now(), false)
+                .is_some()
+        );
+        assert!(host.wakes_for_frame());
+        let t0 = std::time::Instant::now();
+        assert_eq!(host.frame_wake_delay(t0), Some(std::time::Duration::ZERO));
+        // Unfocused publishes inside the 33 ms cadence schedule one paced slot
+        // and suppress redundant wakes until that slot passes.
+        assert_eq!(
+            host.frame_wake_delay(t0 + std::time::Duration::from_millis(10)),
+            Some(std::time::Duration::from_millis(23))
+        );
+        assert_eq!(
+            host.frame_wake_delay(t0 + std::time::Duration::from_millis(20)),
+            None
+        );
+        host.set_hidden(true);
+        assert!(!host.wakes_for_frame());
+        assert_eq!(
+            host.frame_wake_delay(t0 + std::time::Duration::from_secs(1)),
+            None
+        );
     }
 }

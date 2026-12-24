@@ -56,9 +56,48 @@
 		return [f(0), f(8), f(4)];
 	};
 	const colorCache = new Map();
+	// Fast path for comma-separated `rgba(r,g,b,a)` / `rgb(r,g,b)` without
+	// regex or cache churn (hot in per-frame canvas gradient stops).
+	const parseRgbFast = (s) => {
+		const isA = s.startsWith("rgba(");
+		if (!isA && !s.startsWith("rgb(")) return undefined;
+		const end = s.length - 1;
+		if (s.charCodeAt(end) !== 41) return undefined;
+		const start = isA ? 5 : 4;
+		const c1 = s.indexOf(",", start);
+		if (c1 < 0) return undefined;
+		const c2 = s.indexOf(",", c1 + 1);
+		if (c2 < 0) return undefined;
+		const c3 = s.indexOf(",", c2 + 1);
+		if (isA && c3 < 0) return undefined;
+		if (c3 >= 0 && s.indexOf(",", c3 + 1) >= 0) return undefined;
+		const s0 = s.slice(start, c1);
+		const s1 = s.slice(c1 + 1, c2);
+		const s2 = s.slice(c2 + 1, c3 >= 0 ? c3 : end);
+		if (s0.includes("%") || s1.includes("%") || s2.includes("%") || s2.includes("/")) return undefined;
+		if (!s0.trim() || !s1.trim() || !s2.trim()) return undefined;
+		const r = +s0;
+		const gg = +s1;
+		const b = +s2;
+		let a = 1;
+		if (c3 >= 0) {
+			const s3 = s.slice(c3 + 1, end);
+			if (s3.includes("%") || !s3.trim()) return undefined;
+			a = +s3;
+		}
+		if (Number.isNaN(r) || Number.isNaN(gg) || Number.isNaN(b) || Number.isNaN(a)) return undefined;
+		return [
+			Math.max(0, Math.min(255, r)) / 255,
+			Math.max(0, Math.min(255, gg)) / 255,
+			Math.max(0, Math.min(255, b)) / 255,
+			Math.max(0, Math.min(1, a)),
+		];
+	};
 	// A CSS colour as [r, g, b, a] in 0..1, or null.
 	const parseColor = (v) => {
 		const key = String(v);
+		const fast = parseRgbFast(key);
+		if (fast !== undefined) return fast;
 		let c = colorCache.get(key);
 		if (c !== undefined) return c;
 		c = parseColorUncached(key.trim().toLowerCase());
@@ -496,24 +535,115 @@
 	// canvas.rs).
 	const encodePaint = (style, alpha, m) => {
 		if (style instanceof CanvasGradient) {
-			const st = [style._stops.length];
-			for (const [o, c] of style._stops) st.push(o, c[0], c[1], c[2], c[3] * alpha);
-			if (style._kind === "linear") return new Float32Array([1, ...style._args, ...m, ...st]).buffer;
-			if (style._kind === "radial") return new Float32Array([2, ...style._args, ...m, ...st]).buffer;
+			const stops = style._stops;
+			const n = stops.length;
+			if (style._kind === "linear") {
+				const out = new Float32Array(12 + n * 5);
+				const a = style._args;
+				out[0] = 1;
+				out[1] = a[0];
+				out[2] = a[1];
+				out[3] = a[2];
+				out[4] = a[3];
+				out[5] = m[0];
+				out[6] = m[1];
+				out[7] = m[2];
+				out[8] = m[3];
+				out[9] = m[4];
+				out[10] = m[5];
+				out[11] = n;
+				let p = 12;
+				for (let i = 0; i < n; i++) {
+					const st = stops[i];
+					const c = st[1];
+					out[p++] = st[0];
+					out[p++] = c[0];
+					out[p++] = c[1];
+					out[p++] = c[2];
+					out[p++] = c[3] * alpha;
+				}
+				return out.buffer;
+			}
+			if (style._kind === "radial") {
+				const out = new Float32Array(14 + n * 5);
+				const a = style._args;
+				out[0] = 2;
+				out[1] = a[0];
+				out[2] = a[1];
+				out[3] = a[2];
+				out[4] = a[3];
+				out[5] = a[4];
+				out[6] = a[5];
+				out[7] = m[0];
+				out[8] = m[1];
+				out[9] = m[2];
+				out[10] = m[3];
+				out[11] = m[4];
+				out[12] = m[5];
+				out[13] = n;
+				let p = 14;
+				for (let i = 0; i < n; i++) {
+					const st = stops[i];
+					const c = st[1];
+					out[p++] = st[0];
+					out[p++] = c[0];
+					out[p++] = c[1];
+					out[p++] = c[2];
+					out[p++] = c[3] * alpha;
+				}
+				return out.buffer;
+			}
 			// Conic gradients are drawn as their middle colour.
-			const mid = style._stops[style._stops.length >> 1]?.[1] ?? [0, 0, 0, 0];
-			return new Float32Array([0, mid[0], mid[1], mid[2], mid[3] * alpha]).buffer;
+			const mid = stops[n >> 1]?.[1] ?? [0, 0, 0, 0];
+			const out = new Float32Array(5);
+			out[0] = 0;
+			out[1] = mid[0];
+			out[2] = mid[1];
+			out[3] = mid[2];
+			out[4] = mid[3] * alpha;
+			return out.buffer;
 		}
 		if (style instanceof CanvasPattern) {
 			const id = surfOf(style._src);
 			if (id == null) return new Float32Array([0, 0, 0, 0, 0]).buffer;
-			return new Float32Array([3, id, style._rep, ...mul(m, style._m), alpha]).buffer;
+			const pm = mul(m, style._m);
+			const out = new Float32Array(10);
+			out[0] = 3;
+			out[1] = id;
+			out[2] = style._rep;
+			out[3] = pm[0];
+			out[4] = pm[1];
+			out[5] = pm[2];
+			out[6] = pm[3];
+			out[7] = pm[4];
+			out[8] = pm[5];
+			out[9] = alpha;
+			return out.buffer;
 		}
 		const c = style;
-		return new Float32Array([0, c[0], c[1], c[2], c[3] * alpha]).buffer;
+		const out = new Float32Array(5);
+		out[0] = 0;
+		out[1] = c[0];
+		out[2] = c[1];
+		out[3] = c[2];
+		out[4] = c[3] * alpha;
+		return out.buffer;
+	};
+	const rectScratch = new Float32Array(10);
+	const packRect = (x, y, w, h, m) => {
+		rectScratch[0] = +x;
+		rectScratch[1] = +y;
+		rectScratch[2] = +w;
+		rectScratch[3] = +h;
+		rectScratch[4] = m[0];
+		rectScratch[5] = m[1];
+		rectScratch[6] = m[2];
+		rectScratch[7] = m[3];
+		rectScratch[8] = m[4];
+		rectScratch[9] = m[5];
+		return rectScratch.buffer;
 	};
 	const COMPOSITE = ["source-over", "source-in", "source-out", "source-atop", "destination-over", "destination-in", "destination-out", "destination-atop", "lighter", "copy", "xor", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity"];
-	const CLEAR = 26;
 
 	// The native surface behind an image source, or null.
 	const surfOf = (src) => {
@@ -552,26 +682,32 @@
 	};
 
 	// ---------------------------------------------------------------- publishing
-	// Canvases that drew since their last publish, sent after the current
-	// task (so after all of a frame's callbacks).
+	// Canvases that drew since their last publish, flushed at the end of the
+	// animation frame (see `runFrame` in dom.js) or on the next timer tick
+	// when drawn outside rAF.
 	const pending = new Set();
-	let flushArmed = false;
+	let flushTimer = null;
 	const flush = () => {
-		flushArmed = false;
-		for (const c of pending) {
+		if (flushTimer !== null) {
+			L.clearInternal?.(flushTimer);
+			flushTimer = null;
+		}
+		if (!pending.size) return;
+		const batch = [...pending];
+		pending.clear();
+		for (const c of batch) {
 			try {
 				c._present();
 			} catch (err) {
 				L.reportError(err);
 			}
 		}
-		pending.clear();
 	};
+	M.flush = flush;
 	const schedule = (ctx) => {
 		pending.add(ctx);
-		if (!flushArmed) {
-			flushArmed = true;
-			L.internalTimeout(flush, 0);
+		if (flushTimer === null) {
+			flushTimer = L.internalTimeout(flush, 0);
 		}
 	};
 
@@ -856,7 +992,7 @@
 		}
 		fillRect(x, y, w, h) {
 			if (!finite(x, y, w, h) || !w || !h) return;
-			N.fill(this._id, this._rect(x, y, w, h), encodePaint(this._s.fill, this._s.globalAlpha, this._s.m), false, this._s.op);
+			N.fillRect(this._id, packRect(x, y, w, h, this._s.m), encodePaint(this._s.fill, this._s.globalAlpha, this._s.m), this._s.op);
 			this._changed();
 		}
 		strokeRect(x, y, w, h) {
@@ -868,7 +1004,7 @@
 		}
 		clearRect(x, y, w, h) {
 			if (!finite(x, y, w, h) || !w || !h) return;
-			N.fill(this._id, this._rect(x, y, w, h), new Float32Array([0, 0, 0, 0, 1]).buffer, false, CLEAR);
+			N.clearRect(this._id, packRect(x, y, w, h, this._s.m));
 			this._changed();
 		}
 		// images
@@ -1608,28 +1744,41 @@
 		if (isHtmlCanvas(canvas)) L.dom?.markDirty?.();
 		return canvas._ctx;
 	};
-	const dataUrl = (ctx, w, h) => {
-		if (!w || !h) return "data:,";
-		let id = ctx instanceof CanvasRenderingContext2D ? ctx._id : null;
-		let tmp = false;
-		if (id == null) {
-			id = N.create(w, h);
-			tmp = true;
-		}
-		const png = N.png(id);
-		if (tmp) N.free(id);
-		return "data:image/png;base64," + L.b64encRaw(png, 0, png.byteLength);
+	const canvasMime = (type) => {
+		const t = typeof type === "string" ? type.trim().toLowerCase() : "";
+		return t === "image/jpeg" || t === "image/webp" ? t : "image/png";
 	};
-	const pngBlob = (ctx, w, h) => {
+	const encodeCanvas = (ctx, w, h, type, quality) => {
+		const mime = canvasMime(type);
 		let id = ctx instanceof CanvasRenderingContext2D ? ctx._id : null;
 		let tmp = false;
 		if (id == null) {
 			id = N.create(w, h);
 			tmp = true;
 		}
-		const png = N.png(id);
+		let bytes =
+			mime === "image/png"
+				? N.png(id)
+				: typeof quality === "number"
+					? N.encode(id, mime, quality)
+					: N.encode(id, mime);
+		let outMime = mime;
+		if (outMime !== "image/png" && bytes.byteLength === 0) {
+			bytes = N.png(id);
+			outMime = "image/png";
+		}
 		if (tmp) N.free(id);
-		return new Blob([new Uint8Array(png)], { type: "image/png" });
+		return { mime: outMime, bytes };
+	};
+	const dataUrl = (ctx, w, h, type, quality) => {
+		if (!w || !h) return "data:,";
+		const { mime, bytes } = encodeCanvas(ctx, w, h, type, quality);
+		return `data:${mime};base64,` + L.b64encRaw(bytes, 0, bytes.byteLength);
+	};
+	const canvasBlob = (ctx, w, h, type, quality) => {
+		if (!w || !h) return null;
+		const { mime, bytes } = encodeCanvas(ctx, w, h, type, quality);
+		return new Blob([new Uint8Array(bytes)], { type: mime });
 	};
 	if (g.HTMLCanvasElement) {
 		const CP = g.HTMLCanvasElement.prototype;
@@ -1637,11 +1786,11 @@
 			getContext(type, attrs) {
 				return contextFor(this, type, attrs);
 			},
-			toDataURL() {
-				return dataUrl(this._ctx, this.width, this.height);
+			toDataURL(type, quality) {
+				return dataUrl(this._ctx, this.width, this.height, type, quality);
 			},
-			toBlob(cb) {
-				const b = pngBlob(this._ctx, this.width, this.height);
+			toBlob(cb, type, quality) {
+				const b = canvasBlob(this._ctx, this.width, this.height, type, quality);
 				setTimeout(() => cb(b));
 			},
 			captureStream() {
@@ -1704,8 +1853,8 @@
 			if (this._el) return contextFor(this._el, type, attrs);
 			return contextFor(this, type, attrs);
 		}
-		convertToBlob() {
-			return Promise.resolve(pngBlob(this._el?._ctx ?? this._ctx, this.width, this.height));
+		convertToBlob(opts) {
+			return Promise.resolve(canvasBlob(this._el?._ctx ?? this._ctx, this.width, this.height, opts?.type, opts?.quality));
 		}
 		transferToImageBitmap() {
 			return bitmapFrom(this._el ?? this);
@@ -3454,10 +3603,13 @@
 				this._state = "unconfigured";
 				this._id = null;
 				this._queue = [];
+				this._qHead = 0;
 				this._flushes = [];
 				this._scheduled = false;
 				this._ondequeue = null;
 				this._decodedBytes = 0;
+				const heapLimit = Number(L.callOp?.("heap.limit", null)) || 0;
+				this._gcBytes = heapLimit > 0 ? Math.max(512 * 1024, Math.min(8 * 1024 * 1024, Math.floor(heapLimit / 16))) : 4 * 1024 * 1024;
 				this._owner = L.pluginFromStack?.() ?? L.running ?? null;
 				activeDecoders.add(this);
 			}
@@ -3465,7 +3617,7 @@
 				return this._state;
 			}
 			get decodeQueueSize() {
-				return this._queue.length;
+				return this._queue.length - this._qHead;
 			}
 			get ondequeue() {
 				return this._ondequeue;
@@ -3537,7 +3689,7 @@
 				if (this._state !== "configured") {
 					return Promise.reject(domErr("AudioDecoder is not configured.", "InvalidStateError"));
 				}
-				if (this._queue.length === 0) return Promise.resolve();
+				if (this._queue.length === this._qHead) return Promise.resolve();
 				return new Promise((resolve, reject) => {
 					this._flushes.push({ resolve, reject });
 					this._schedule();
@@ -3546,6 +3698,7 @@
 			reset() {
 				if (this._state === "closed") throw domErr("Cannot reset a closed AudioDecoder.", "InvalidStateError");
 				this._queue.length = 0;
+				this._qHead = 0;
 				const err = domErr("AudioDecoder was reset.", "AbortError");
 				for (const f of this._flushes.splice(0)) f.reject(err);
 				this._releaseNative();
@@ -3556,6 +3709,7 @@
 				if (this._state === "closed") return;
 				this._state = "closed";
 				this._queue.length = 0;
+				this._qHead = 0;
 				const err = domErr("AudioDecoder was closed.", "AbortError");
 				for (const f of this._flushes.splice(0)) f.reject(err);
 				this._releaseNative();
@@ -3572,6 +3726,7 @@
 				if (this._state === "closed") return;
 				this._state = "closed";
 				this._queue.length = 0;
+				this._qHead = 0;
 				for (const f of this._flushes.splice(0)) f.reject(err);
 				this._releaseNative();
 				L.internalTimeout(() => {
@@ -3592,11 +3747,12 @@
 				if (this._state !== "configured" || this._id === null) return;
 				// Yield periodically so UI frames stay smooth on the main thread and
 				// worker cancel/terminate messages are checked promptly off-thread.
-				const deadline = g.performance.now() + (inWorker ? 24 : 6);
-				const maxChunks = inWorker ? 32 : 16;
+				const deadline = g.performance.now() + (inWorker ? 20 : 6);
+				const maxChunks = inWorker ? 64 : 16;
 				let count = 0;
-				while (this._state === "configured" && this._queue.length > 0 && (count === 0 || (count < maxChunks && g.performance.now() < deadline))) {
-					let chunk = this._queue.shift();
+				while (this._state === "configured" && this._qHead < this._queue.length && (count === 0 || (count < maxChunks && g.performance.now() < deadline))) {
+					let chunk = this._queue[this._qHead];
+					this._queue[this._qHead++] = undefined;
 					count++;
 					let decoded;
 					try {
@@ -3626,17 +3782,24 @@
 					}
 					chunk = null;
 					decoded = null;
-					if (this._decodedBytes >= 512 * 1024) {
+					if (this._decodedBytes >= this._gcBytes) {
 						this._decodedBytes = 0;
 						L.maybeGc?.();
 					}
 				}
+				if (this._qHead === this._queue.length) {
+					this._queue.length = 0;
+					this._qHead = 0;
+				} else if (this._qHead >= 64 && this._qHead * 2 >= this._queue.length) {
+					this._queue = this._queue.slice(this._qHead);
+					this._qHead = 0;
+				}
 				if (count > 0 && this._state === "configured") {
 					this.dispatchEvent(new g.Event("dequeue"));
 				}
-				if (this._state === "configured" && this._queue.length > 0) {
+				if (this._state === "configured" && this._qHead < this._queue.length) {
 					this._schedule();
-				} else if (this._state === "configured" && this._queue.length === 0 && this._flushes.length > 0) {
+				} else if (this._state === "configured" && this._qHead === this._queue.length && this._flushes.length > 0) {
 					if (this._decodedBytes > 0) {
 						this._decodedBytes = 0;
 						L.maybeGc?.();

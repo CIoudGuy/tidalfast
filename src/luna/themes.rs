@@ -381,6 +381,111 @@ pub fn base_candidates(paths: &[String], colourway_path: &str, os: &[&str]) -> V
     found.into_iter().map(|(_, p)| p.clone()).collect()
 }
 
+/// Custom properties `css` reads via `var(...)` without declaring,
+/// excluding TIDAL's own design-system prefixes (`--wave-`, `--market-`,
+/// `--os-`, `--frosted-`, `--glass-`).
+pub fn missing_vars(css: &str) -> HashSet<String> {
+    let own = declared_vars(css);
+    used_vars(css)
+        .into_iter()
+        .filter(|v| {
+            !own.contains(v)
+                && !v.starts_with("--wave-")
+                && !v.starts_with("--market-")
+                && !v.starts_with("--os-")
+                && !v.starts_with("--frosted-")
+                && !v.starts_with("--glass-")
+        })
+        .collect()
+}
+
+const COMPANION_WORDS: &[&str] = &[
+    "settings",
+    "defaults",
+    "default",
+    "config",
+    "vars",
+    "variables",
+    "tokens",
+];
+
+/// Paths in a repository that look like companion token/settings stylesheets
+/// for `theme_path` (e.g. `tui-settings.css`, `defaults.css`, `tokens.css`),
+/// nearest the theme's folder first and filtered to this machine's OS.
+pub fn companion_candidates(paths: &[String], theme_path: &str, os: &[&str]) -> Vec<String> {
+    let words = file_words;
+    let mut found: Vec<(usize, &String)> = paths
+        .iter()
+        .filter(|p| p.to_ascii_lowercase().ends_with(".css") && p.as_str() != theme_path)
+        .filter(|p| {
+            words(p)
+                .iter()
+                .any(|w| COMPANION_WORDS.contains(&w.as_str()))
+        })
+        .filter(|p| {
+            let w = words(p);
+            let mut named = SYSTEMS
+                .iter()
+                .filter(|s| w.iter().any(|x| x == *s))
+                .peekable();
+            named.peek().is_none() || named.any(|s| os.contains(s))
+        })
+        .map(|p| {
+            let shared = p
+                .split('/')
+                .zip(theme_path.split('/'))
+                .take_while(|(a, b)| a == b)
+                .count();
+            (shared, p)
+        })
+        .collect();
+    found.sort_by_key(|(shared, p)| {
+        (
+            std::cmp::Reverse(*shared),
+            p.matches('/').count(),
+            (*p).clone(),
+        )
+    });
+    found.into_iter().map(|(_, p)| p.clone()).collect()
+}
+
+/// Companion defaults stylesheet for a standalone theme at `url` that reads
+/// many custom properties without declaring them (`missing_vars >= 8`):
+/// locates a small companion settings/defaults file in the same GitHub
+/// repository whose declared variables satisfy `is_colourway_of(companion, css)`.
+pub fn discover_companion(
+    url: &str,
+    css: &str,
+    os: &[&str],
+    list: &mut dyn FnMut(&str) -> Option<Vec<String>>,
+    get: &mut dyn FnMut(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    if looks_like_colourway(css) || missing_vars(css).len() < COLOURWAY_MIN_VARS {
+        return None;
+    }
+    let canon = canonical_url(url);
+    let rest = canon.strip_prefix("https://raw.githubusercontent.com/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let (owner, repo, reference) = (parts[0], parts[1], parts[2]);
+    let path = parts[3..].join("/").replace("%20", " ");
+    let paths = list(&format!("{owner}/{repo}@{reference}"))?;
+    for candidate in companion_candidates(&paths, &path, os).into_iter().take(4) {
+        let candidate_url = format!(
+            "https://raw.githubusercontent.com/{owner}/{repo}/{reference}/{}",
+            candidate.replace(' ', "%20")
+        );
+        if let Some(companion) = get(&candidate_url)
+            && is_colourway_of(&companion, css)
+        {
+            return Some((candidate_url, companion));
+        }
+    }
+    None
+}
+
 /// The base of a colourway at `url`, found in its repository: the repository's
 /// file list (`list`) gives the candidates, each fetched (`get`) and kept only
 /// if the colourway really is one of it. Its address and CSS. GitHub raw

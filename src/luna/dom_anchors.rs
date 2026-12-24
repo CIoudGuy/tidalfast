@@ -73,6 +73,8 @@ pub mod keys {
     /// `:is(._container_cb5cbe4 ._searchFieldWithPopover_267e090)
     /// .searchFieldWithinSearchFieldWithPopover`).
     pub const HEADER_BAR: &str = "main-header-bar";
+    /// TIDAL's header brand link (`a._logo_be7e755._logoVisible_8b04f1c`).
+    pub const HEADER_LOGO: &str = "main-header-logo";
     pub const NAV_ARROWS: &str = "navigation-arrows";
     /// The back and forward buttons in [`NAV_ARROWS`].
     pub const NAV_BACK: &str = "navigation-arrows:back";
@@ -137,7 +139,11 @@ pub mod keys {
     /// `div.content-header`, the header box's parent.
     pub const PAGE_HEADER_MODULE: &str = "page-header-module";
     pub const PAGE_CONTENT_HEADER: &str = "page-content-header";
+    /// A playlist page's header wrapper (`div[data-test=playlist-header-container]`).
+    pub const PLAYLIST_HEADER_CONTAINER: &str = "playlist-header-container";
     pub const PAGE_SMALL_HEADER: &str = "page-small-header";
+    /// A playlist's pinned header inner bar (`div._smallHeader_224566f > div._bar_21140dc`).
+    pub const PAGE_SMALL_HEADER_BAR: &str = "page-small-header-bar";
     /// The pinned header's cover on an album (TIDAL 2.47.0:
     /// `div._smallHeader_f2c3791 > div.tidal-ui__geometry.css-kb5cm1.
     /// _coverArt_79d862c > div > div > img._cellImage_0ef8dd3[data-test=
@@ -158,6 +164,8 @@ pub mod keys {
     /// (`span.wave-badge[data-test=quality-badge-<tier>]`).
     pub const PAGE_QUALITY: &str = "page-quality-badge";
     pub const PAGE_FILTER: &str = "page-filter-input";
+    /// The magnifier icon inside [`PAGE_FILTER_BOX`] (`svg._icon_77f3f89._icon_74fb190`).
+    pub const PAGE_FILTER_ICON: &str = "page-filter-icon";
     /// The pill round the page's filter field
     /// (`div._container_080b5dc._filter_f2e5a33`, `_contentFilter_2d85a1d`
     /// or `_myTracksFilter_bfc484b` by page).
@@ -360,6 +368,8 @@ pub mod keys {
     pub const PROGRESS_RANGE: &str = "progress-range";
     pub const PROGRESS_INDICATOR: &str = "progress-indicator";
     pub const PROGRESS_KNOB: &str = "progress-knob";
+    /// The seek-bar hover timestamp tooltip (`div._toolTip_01e988e._smallText_a636ed6`).
+    pub const PROGRESS_TOOLTIP: &str = "progress-tooltip";
     pub const DURATION_WRAP: &str = "duration-wrap";
     pub const DURATION: &str = "duration";
     pub const UTILITY: &str = "utility-container";
@@ -944,6 +954,10 @@ pub mod keys {
     /// with its words.
     pub const PAGE_BIOGRAPHY: &str = "page-biography";
     pub const PAGE_BIOGRAPHY_TEXT: &str = "page-biography-text";
+    /// TIDAL 2.47.0's profile biography section (`section[data-test=profile-biography]
+    /// ._container_800b403 > div._text_bda4407._clamped_c59e908`).
+    pub const PAGE_PROFILE_BIOGRAPHY: &str = "page-profile-biography";
+    pub const PAGE_PROFILE_BIOGRAPHY_TEXT: &str = "page-profile-biography-text";
     pub const PAGE_READ_MORE: &str = "page-read-more";
     pub const PAGE_READ_MORE_TEXT: &str = "page-read-more-text";
     /// A paragraph of the biography (`p`).
@@ -1119,7 +1133,7 @@ const LITERAL_CLASSES: &[(&str, &str)] = &[
     ("fullscreen", "_fullscreen_236d61b"),
     ("main", "_main_a5d9f44"),
     ("mainContainer", "_mainContainer_6519c30"),
-    ("nowPlayingContainer", "_nowPlayingContainer_378ac1a"),
+    ("nowPlayingContainer", "_nowPlayingContainer_88d37df"),
     ("progressBarWrapper", "_progressBarWrapper_f1fad6d"),
     ("range", "_range_ce0e571"),
     ("indicator", "_indicator_46d3a9b"),
@@ -3724,6 +3738,41 @@ impl Frame {
     }
 }
 
+/// Fast in-place update when only `PlayerBar::position` changed (1 Hz
+/// playback clock tick), avoiding a full ~1,000-node `build(&frame)`.
+/// Returns `true` if both clock and progress-bar nodes were found and updated.
+pub fn patch_player_position(tree: &mut HostTree, p: &PlayerBar) -> bool {
+    let whole = p.position.max(0.0).floor();
+    let fraction = if p.duration > 0.0 {
+        (whole / p.duration).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut hit_time = false;
+    let mut hit_bar = false;
+    for node in &mut tree.nodes {
+        if node.key == keys::CURRENT_TIME {
+            node.text = Some(format_time(p.position));
+            hit_time = true;
+        } else if node.key == keys::PROGRESS_BAR {
+            let now_str = format!("{}", whole as u64);
+            let style_str = format!("--progress: {:.4}", fraction);
+            for (k, v) in &mut node.attrs {
+                if k == "aria-valuenow" {
+                    *v = std::borrow::Cow::Owned(now_str.clone());
+                } else if k == "style" {
+                    *v = std::borrow::Cow::Owned(style_str.clone());
+                }
+            }
+            hit_bar = true;
+        }
+        if hit_time && hit_bar {
+            break;
+        }
+    }
+    hit_time && hit_bar
+}
+
 /// The anchor tree for `frame`, parents before children.
 pub fn build(frame: &Frame) -> HostTree {
     let mut out =
@@ -4328,11 +4377,15 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
     }
     // TIDAL 2.46.0 keeps the header out of `main`: `div._contentArea_` in
     // the row, before `main`'s slot, holds it, and `main` keeps room for it
-    // by its top padding.
+    // by its top padding. In TIDAL 2.47.0 `_contentArea_` is a `width: 0px`
+    // flex wrapper around `#mainHeader`, so its box is the header's rect
+    // (`s.header`), not the full main column (as a sibling of `SCROLL_SLOT`,
+    // giving it `main_rect` steals un-anchored shapes inside `PAGE` whenever
+    // `PAGE` extends beneath a floating player bar).
     out.push(
         el(CONTENT_AREA, Some(CONTAINER_ROW), "div")
             .modules(&["contentArea"])
-            .at(main_rect(frame)),
+            .at(s.header),
     );
     out.push(el(CONTENT_AREA_SPACER, Some(CONTENT_AREA), "div"));
     // TIDAL 2.47.0's page box beside the sidebar, under the title bar, is
@@ -4368,13 +4421,17 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
     let mut header = el(HEADER, Some(CONTENT_AREA), "div")
         .id("mainHeader")
         .test("main-layout-header")
-        .modules(&["header", "solidHeader"])
+        .class("_header_3fe665f")
+        .modules(&["solidHeader"])
         .at(s.header);
     if !s.fullscreen {
         header = header.class("_newPlayerEnabled_9fcbb36");
     }
     if docked_view {
         header = header.class("_nowPlayingVisible_03bf437");
+    }
+    if frame.main_scroll.is_some_and(|[top, _]| top > 0.5) {
+        header = header.class("_scrolled_38d655a");
     }
     out.push(header);
     out.push(
@@ -4383,6 +4440,7 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
             .test("header")
             .at(s.header),
     );
+    out.push(el(HEADER_LOGO, Some(HEADER_BAR), "a").class("_logo_be7e755 _logoVisible_8b04f1c"));
     // TIDAL 2.46.0's `div._container_bb78f1d[data-test=navigation-arrows]`
     // (the cotton candy family's `[class="_container_bb78f1d"] {
     // transform: translateY(-7em) }` lifts it out of the window).
@@ -4420,6 +4478,7 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
     out.push(
         el(SEARCH, Some(HEADER_BAR), "div")
             .test("search-popover-container")
+            .class("_container_5116191 _isLoggedIn_9399dce")
             .modules(&["searchPopoverContainer", "searchFieldWithPopover"])
             .at(s.search),
     );
@@ -5046,9 +5105,10 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     if page.feed {
         node = node.class("_feed_412931c");
     }
-    // An artist's page box (TIDAL 2.47.0, captured).
+    // An artist's page box (TIDAL 2.47.0, captured:
+    // `div[data-test=artist-profile]._page_a286c2a._theme_4041340`).
     if page.page_id.as_deref() == Some("artist") {
-        node = node.test("artist-profile");
+        node = node.test("artist-profile").class("_theme_4041340");
     }
     if let Some(id) = &page.page_id {
         node = node.attr("data-track--page-id", id.clone());
@@ -5451,6 +5511,8 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             .modules(&["imageWrapper"]);
             if card.artist {
                 wrapper = wrapper.class("_round_5776dee");
+            } else {
+                wrapper = wrapper.class("_rounded_cc3b823");
             }
             out.push(wrapper.at(Some(cover)));
             // TIDAL 2.46.0's card picture is `img._image_145331a`, a mix's
@@ -5694,6 +5756,10 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
             move_before(out, PAGE_FILTER_BOX, keys::LIST_PANEL_INNER);
         }
         out.push(
+            el(keys::PAGE_FILTER_ICON, Some(PAGE_FILTER_BOX), "svg")
+                .class("_icon_77f3f89 _icon_74fb190"),
+        );
+        out.push(
             // TIDAL 2.46.0's filter field is named Search
             // (korean-translation translates it).
             el(PAGE_FILTER, Some(PAGE_FILTER_BOX), "input")
@@ -5770,6 +5836,13 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                     n.rect = rect;
                 }
                 keys::PAGE_CONTENT_HEADER
+            } else if header_id == Some("playlist") {
+                out.push(
+                    el(keys::PLAYLIST_HEADER_CONTAINER, Some(PAGE), "div")
+                        .test("playlist-header-container")
+                        .at(rect),
+                );
+                keys::PLAYLIST_HEADER_CONTAINER
             } else {
                 PAGE
             };
@@ -5947,18 +6020,41 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
     // header box in `div.content-header`, whether it shows or not.
     let small_parent = if header_module {
         keys::PAGE_CONTENT_HEADER
+    } else if header_id == Some("playlist")
+        && out.iter().any(|n| n.key == keys::PLAYLIST_HEADER_CONTAINER)
+    {
+        keys::PLAYLIST_HEADER_CONTAINER
     } else {
         PAGE
     };
+    let small_class = if header_id == Some("playlist") {
+        "_smallHeader_224566f"
+    } else {
+        "_smallHeader_f2c3791"
+    };
     if page.small_header.is_none() && header_module {
-        out.push(el(keys::PAGE_SMALL_HEADER, Some(small_parent), "div").modules(&["smallHeader"]));
+        out.push(el(keys::PAGE_SMALL_HEADER, Some(small_parent), "div").class(small_class));
     }
     if let Some(bar) = page.small_header {
-        out.push(
-            el(keys::PAGE_SMALL_HEADER, Some(small_parent), "div")
-                .modules(&["smallHeader", "showHeader"])
+        let mut small = el(keys::PAGE_SMALL_HEADER, Some(small_parent), "div")
+            .class(small_class)
+            .modules(&["showHeader"])
+            .at(Some(bar));
+        if header_id == Some("playlist") {
+            small = small.test("small-header");
+        }
+        out.push(small);
+        if header_id == Some("playlist") {
+            out.push(
+                el(
+                    keys::PAGE_SMALL_HEADER_BAR,
+                    Some(keys::PAGE_SMALL_HEADER),
+                    "div",
+                )
+                .class("_bar_21140dc")
                 .at(Some(bar)),
-        );
+            );
+        }
         // An album's pinned header shows its cover first, as TIDAL 2.47.0
         // draws it (captured): Giorgeous's and Sunken Tidal's
         // `[class^="_smallHeader_"] [class*="tidal-ui__geometry"]
@@ -6713,7 +6809,9 @@ fn settings_row(
                 let mut button = el(control.clone(), Some(key), "button")
                     .class("_button_94c5125")
                     .class("_medium_c24bed2");
-                if !primary {
+                if primary {
+                    button = button.class("_primary_7ac4b44");
+                } else {
                     button = button.class("_secondary_ff6dcd8");
                 }
                 if let Some(test) = row.test.filter(|t| t.starts_with("button-")) {
@@ -6940,7 +7038,9 @@ fn header_actions(out: &mut Vec<HostNode>, actions: &[HeaderAction], markup: &He
             .attr("data-type", "button")
             .at(a.rect);
         if a.test == "credits-button" {
-            button = button.class("_creditsButton_7354af1");
+            button = button
+                .class("_creditsButton_7354af1")
+                .class("_creditsOverlay_b234d8c");
         }
         if let Some(checked) = a.checked {
             button = button
@@ -7188,8 +7288,9 @@ fn artist_header_nodes(out: &mut Vec<HostNode>, page: &Page, rect: Rect) {
             .at(Some(rect)),
     );
     out.push(
-        el(ARTIST_BACKDROP, Some(ARTIST_BACKGROUND), "div")
-            .class("_profileBackdrop_1f536e8")
+        el(ARTIST_BACKDROP, Some(ARTIST_BACKGROUND), "img")
+            .test("profile-backdrop")
+            .class("_artworkImage_5bde5a4 _artwork_1c05848 _profilePoster_95d5b58 _profileBackdrop_1f536e8")
             .at(Some(rect)),
     );
     out.push(
@@ -7293,6 +7394,27 @@ fn artist_meta_nodes(out: &mut Vec<HostNode>, page: &Page) {
                     .at(if i == 0 { *rect } else { None }),
             );
         }
+        // TIDAL 2.47.0's profile biography section under the artist's modules.
+        let bio_parent = if out.iter().any(|n| n.key == ARTIST_MODULES) {
+            ARTIST_MODULES
+        } else {
+            PAGE
+        };
+        out.push(
+            el(PAGE_PROFILE_BIOGRAPHY, Some(bio_parent), "section")
+                .test("profile-biography")
+                .class("_container_800b403")
+                .at(*rect),
+        );
+        out.push(
+            el(
+                PAGE_PROFILE_BIOGRAPHY_TEXT,
+                Some(PAGE_PROFILE_BIOGRAPHY),
+                "div",
+            )
+            .class("_text_bda4407 _clamped_c59e908")
+            .at(*rect),
+        );
     }
     if let Some((label, rect)) = &meta.read_more {
         out.push(link(el(PAGE_READ_MORE, Some(PAGE_ARTIST_ABOUT), "button")).at(*rect));
@@ -8409,6 +8531,14 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
                 .at(row.number_rect),
         );
         out.push(el(cell("play-icon"), Some(&cell("play")), "svg").class("_icon_77f3f89"));
+        if row.playing {
+            out.push(
+                el(cell("playing-indicator"), Some(&overlay), "svg")
+                    .test("current-playing-indicator")
+                    .class("_icon_77f3f89 _soundbarIcon_a5393b4 _qualityHigh_39ef787")
+                    .at(row.number_rect),
+            );
+        }
     }
     // The thumbnail, TIDAL 2.47.0's (captured on a playlist and the
     // songs): `div._coverColumn_0ef67fe[role=cell] > figure[data-test=
@@ -8460,6 +8590,14 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
         out.push(
             el(cell("image-play-icon"), Some(&cell("image-play")), "svg").class("_icon_77f3f89"),
         );
+        if row.playing && row.number.is_none() {
+            out.push(
+                el(cell("playing-indicator"), Some(&overlay), "svg")
+                    .test("current-playing-indicator")
+                    .class("_icon_77f3f89 _soundbarIcon_a5393b4 _qualityHigh_39ef787")
+                    .at(Some(image)),
+            );
+        }
     }
     let title = cell("title");
     out.push(
@@ -8508,8 +8646,14 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
     // 2.46.0: `i._badge_57d1ccb._explicitBadge_b93510b[data-test=
     // explicit-badge][title=Explicit]`, captured).
     if row.explicit {
+        let badges = cell("badges");
         out.push(
-            el(cell("explicit"), Some(&title_wrap), "i")
+            el(badges.clone(), Some(&title_wrap), "span")
+                .class("_badges_109b255")
+                .at(row.explicit_rect),
+        );
+        out.push(
+            el(cell("explicit"), Some(&badges), "i")
                 .class("_badge_57d1ccb _explicitBadge_b93510b")
                 .test("explicit-badge")
                 .attr("title", "Explicit")
@@ -9223,8 +9367,13 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             "Next",
         )
     });
+    let repeat_label = if p.repeat == "one" {
+        "Repeat one"
+    } else {
+        "Repeat"
+    };
     out.push(
-        button(REPEAT, "repeat", "Repeat", square(p.rect(P::Repeat)))
+        button(REPEAT, "repeat", repeat_label, square(p.rect(P::Repeat)))
             .modules(&["repeatButton"])
             .attr(
                 "data-type",
@@ -9330,6 +9479,10 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .modules(&["interactionLayer"])
             .test("interaction-layer")
             .at(p.rect(P::Progress)),
+    );
+    out.push(
+        el(PROGRESS_TOOLTIP, Some(PROGRESS_WRAPPER), "div")
+            .class("_toolTip_01e988e _smallText_a636ed6"),
     );
     out.push(clock(DURATION_WRAP, p.rect(P::Duration)));
     out.push(
@@ -9441,11 +9594,20 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             _ => 16.0,
         };
         let icon_rect = centered_icon_rect(btn_rect, glyph_size);
-        out.push(
-            el(icon, Some(button), "svg")
-                .modules(&["icon"])
-                .at(icon_rect),
-        );
+        let mut svg = el(icon, Some(button), "svg")
+            .modules(&["icon"])
+            .at(icon_rect);
+        if button == MUTE {
+            let volume_test = if p.muted || volume == 0 {
+                "icon--player__volume-mute"
+            } else if volume <= 50 {
+                "icon--player__volume-mid"
+            } else {
+                "icon--player__volume"
+            };
+            svg = svg.test(volume_test);
+        }
+        out.push(svg);
         out.push(el(icon_use, Some(icon), "use").at(None));
     }
     // TIDAL 2.46.0's quality badge, the utility container's second child
@@ -12918,5 +13080,24 @@ mod tests {
         );
         assert_eq!(attr(mix_rows, "role"), Some("table"));
         assert_eq!(attr(mix_rows, "aria-label"), Some("Tracklist"));
+    }
+
+    #[test]
+    fn patch_player_position_matches_full_tree_build_exactly() {
+        let mut frame = sample_frame();
+        if let Some(p) = frame.player.as_mut() {
+            p.position = 12.0;
+            p.duration = 240.0;
+        }
+        let mut patched = build(&frame);
+        if let Some(p) = frame.player.as_mut() {
+            p.position = 87.0;
+        }
+        let expected = build(&frame);
+        assert!(patch_player_position(
+            &mut patched,
+            frame.player.as_ref().unwrap()
+        ));
+        assert_eq!(patched, expected);
     }
 }

@@ -99,7 +99,7 @@ pub struct QueueSource {
 /// hands every snapshot the same ones until they change, so a snapshot of a
 /// long queue is cheap to make, to copy and to compare (the same lists
 /// compare equal without being read).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct PlaybackSnapshot {
     pub state: PlaybackState,
     /// What the user asked for (PLAYING while buffering, for instance).
@@ -168,6 +168,88 @@ pub struct PlaybackSnapshot {
     pub replace_ended: u64,
     /// The length of that song in seconds, once the engine knows it.
     pub replaced_duration: Option<f64>,
+}
+
+#[inline]
+fn arc_eq<T: PartialEq>(a: &Arc<T>, b: &Arc<T>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
+impl PartialEq for PlaybackSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            state,
+            desired_state,
+            position,
+            volume,
+            muted,
+            shuffle,
+            repeat,
+            queue,
+            current_index,
+            removable_rows,
+            clearable_rows,
+            source,
+            current_item,
+            duration,
+            audio_quality,
+            bit_depth,
+            sample_rate,
+            codec,
+            bitrate,
+            country_code,
+            user_id,
+            profile_name,
+            favorite_tracks,
+            favorite_albums,
+            favorite_artists,
+            favorite_playlists,
+            track_lists,
+            known_items,
+            window,
+            exclusive_mode,
+            replaced_audio,
+            replace_ended,
+            replaced_duration,
+        } = self;
+        *state == other.state
+            && *desired_state == other.desired_state
+            && *position == other.position
+            && *volume == other.volume
+            && *muted == other.muted
+            && *shuffle == other.shuffle
+            && *repeat == other.repeat
+            && *removable_rows == other.removable_rows
+            && *clearable_rows == other.clearable_rows
+            && *current_index == other.current_index
+            && *duration == other.duration
+            && *bit_depth == other.bit_depth
+            && *sample_rate == other.sample_rate
+            && *bitrate == other.bitrate
+            && *window == other.window
+            && *exclusive_mode == other.exclusive_mode
+            && *replaced_audio == other.replaced_audio
+            && *replace_ended == other.replace_ended
+            && *replaced_duration == other.replaced_duration
+            && *source == other.source
+            && *audio_quality == other.audio_quality
+            && *codec == other.codec
+            && *country_code == other.country_code
+            && *user_id == other.user_id
+            && *profile_name == other.profile_name
+            && *favorite_playlists == other.favorite_playlists
+            && *current_item == other.current_item
+            && arc_eq(queue, &other.queue)
+            && arc_eq(favorite_tracks, &other.favorite_tracks)
+            && arc_eq(favorite_albums, &other.favorite_albums)
+            && arc_eq(favorite_artists, &other.favorite_artists)
+            && track_lists.len() == other.track_lists.len()
+            && track_lists
+                .iter()
+                .zip(&other.track_lists)
+                .all(|((k1, v1), (k2, v2))| k1 == k2 && arc_eq(v1, v2))
+            && arc_eq(known_items, &other.known_items)
+    }
 }
 
 /// State of the app's window as Electron's `BrowserWindow` reports it.
@@ -262,6 +344,20 @@ pub enum HostCommand {
     AddToPlaylist {
         playlist: String,
         ids: Vec<String>,
+    },
+    /// Remove items from a playlist by 0-based indices or media item ids
+    /// (`content/REMOVE_MEDIA_ITEMS_FROM_PLAYLIST`), gated by account-write permission.
+    RemoveFromPlaylist {
+        playlist: String,
+        indices: Vec<u32>,
+        ids: Vec<String>,
+    },
+    /// Preload the next queued track now (`player/PRELOAD_NEXT_ITEM`).
+    PreloadNext,
+    /// Preload a specific track or video (`player/PRELOAD_ITEM`).
+    PreloadItem {
+        id: String,
+        kind: String,
     },
     /// Replace the queue with these tracks and play the one at `index`.
     PlayNowFrom {
@@ -497,6 +593,10 @@ pub trait LunaHost: Send + Sync + 'static {
     fn mix_items(&self, _id: &str) -> Vec<Value> {
         Vec::new()
     }
+    /// Track radio mix id (`/tracks/{id}/mix`; `mix/LOAD_TRACK_MIX_ID`). May block.
+    fn track_mix(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// TIDAL lyrics JSON. May block.
     fn lyrics(&self, _id: &str) -> Option<Value> {
         None
@@ -614,6 +714,13 @@ pub trait LunaHost: Send + Sync + 'static {
     fn boxes_changed(&self) {
         self.changed();
     }
+    /// A plugin `<canvas>` or `<video>` published a new frame. Unlike
+    /// arbitrary DOM changes, visual frame updates repaint right away while
+    /// the window is visible (even unfocused on another display) and stay
+    /// quiet while hidden. Called on the Luna thread or video decoder thread.
+    fn frame_changed(&self) {
+        self.changed();
+    }
 }
 
 /// Things that happened in Tidalfast, pushed into the runtime with
@@ -645,4 +752,55 @@ pub enum LunaEvent {
     OpenUrl(String),
     /// Any other TIDAL action, verbatim.
     Action { kind: String, payload: Value },
+}
+
+#[cfg(test)]
+mod snapshot_eq_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn playback_snapshot_partial_eq_uses_ptr_eq_and_preserves_value_equality() {
+        let map_a = Arc::new(BTreeMap::from([
+            (
+                "1".to_string(),
+                serde_json::json!({ "id": 1, "title": "A" }),
+            ),
+            (
+                "2".to_string(),
+                serde_json::json!({ "id": 2, "title": "B" }),
+            ),
+        ]));
+        let map_b = Arc::new((*map_a).clone());
+        let map_c = Arc::new(BTreeMap::from([(
+            "1".to_string(),
+            serde_json::json!({ "id": 1, "title": "Changed" }),
+        )]));
+
+        let snap1 = PlaybackSnapshot {
+            known_items: Arc::clone(&map_a),
+            ..Default::default()
+        };
+        let snap_same_arc = PlaybackSnapshot {
+            known_items: Arc::clone(&map_a),
+            ..Default::default()
+        };
+        let snap_equal_arc = PlaybackSnapshot {
+            known_items: map_b,
+            ..Default::default()
+        };
+        let snap_diff_arc = PlaybackSnapshot {
+            known_items: map_c,
+            ..Default::default()
+        };
+
+        assert!(Arc::ptr_eq(&snap1.known_items, &snap_same_arc.known_items));
+        assert_eq!(snap1, snap_same_arc);
+        assert!(!Arc::ptr_eq(
+            &snap1.known_items,
+            &snap_equal_arc.known_items
+        ));
+        assert_eq!(snap1, snap_equal_arc);
+        assert_ne!(snap1, snap_diff_arc);
+    }
 }

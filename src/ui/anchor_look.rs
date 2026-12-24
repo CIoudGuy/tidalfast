@@ -1427,10 +1427,11 @@ pub fn paint_part(
     }
 }
 
-/// The look draws more than one colour: a shadow, gradients or pictures,
-/// `::before` / `::after` boxes, borders or an inset glow.
+/// The look draws more than one colour: a backdrop filter, shadow, gradients
+/// or pictures, `::before` / `::after` boxes, borders or an inset glow.
 pub fn paints_beyond_fill(look: &AnchorLook) -> bool {
-    look.layers
+    look.backdrop.is_some()
+        || look.layers
         || look.sides.is_some()
         || look.sides_styled.is_some()
         || look.border_image.is_some()
@@ -2547,10 +2548,12 @@ pub fn menu_box_looks() -> Option<[Option<Arc<AnchorLook>>; 2]> {
     let menu = anchor_look(THEME_MENU);
     let more = |l: &Option<Arc<AnchorLook>>| {
         l.as_ref().is_some_and(|l| {
-            l.layers
+            l.backdrop.is_some()
+                || l.layers
                 || l.sides.is_some()
                 || l.sides_styled.is_some()
                 || l.border_image.is_some()
+                || l.has_outer_shadow()
                 || l.has_inset_shadow()
         })
     };
@@ -2615,30 +2618,65 @@ pub fn paint_menu_boxes(ctx: &egui::Context, native_fill: Color32) {
         } else {
             // A menu the theme makes see-through (`background-color:
             // transparent`) has nothing of TIDAL's under the theme's box:
-            // its `::before` glass lies over the page (Lunallena's half
-            // black over the blurred page), not over the menu's colour.
-            if !menu_see_through() {
+            // its `::before` glass lies over the page (half black over the
+            // blurred page), not over the menu's colour. When the menu itself
+            // carries a `backdrop-filter` or outer shadow, defer its fill
+            // into `paint_with` so the backdrop and shadow paint underneath
+            // the menu fill instead of on top of it.
+            let [outer, menu] = menus.clone().unwrap_or_default();
+            let see_through = menu_see_through();
+            let outer_defers = outer
+                .as_ref()
+                .is_some_and(|l| l.backdrop.is_some() || l.has_outer_shadow());
+            let menu_defers = menu
+                .as_ref()
+                .is_some_and(|l| l.backdrop.is_some() || l.has_outer_shadow());
+            let defer_fill = !see_through && (outer_defers || menu_defers);
+            if !see_through && !defer_fill {
                 ui.painter().rect_filled(rect, corner, native_fill);
                 super::underlay::claim_fill_of(CONTEXT_MENU);
             }
-            let [outer, menu] = menus.clone().unwrap_or_default();
+            let mut deferred_painted = false;
             for (key, look) in [(THEME_MENU_BOX, &outer), (THEME_MENU, &menu)] {
                 if let Some(look) = look {
-                    // The menu's own fill is the palette's, laid already.
+                    // The menu's own fill is the palette's, laid already or
+                    // passed here under its (or the outer box's) backdrop/shadow.
+                    let pass_to_outer = key == THEME_MENU_BOX
+                        && defer_fill
+                        && menu.is_none()
+                        && look.fill.is_none();
+                    let (boxed_fill, pass_native) = if key == THEME_MENU_BOX {
+                        (
+                            look.fill,
+                            if pass_to_outer {
+                                native_fill
+                            } else {
+                                Color32::TRANSPARENT
+                            },
+                        )
+                    } else if defer_fill {
+                        (None, native_fill)
+                    } else {
+                        (None, Color32::TRANSPARENT)
+                    };
                     let boxed = AnchorLook {
-                        fill: if key == THEME_MENU_BOX {
-                            look.fill
-                        } else {
-                            None
-                        },
+                        fill: boxed_fill,
                         ..AnchorLook::clone(look)
                     };
-                    paint_with(&ui, key, &boxed, rect, corner, Color32::TRANSPARENT);
+                    paint_with(&ui, key, &boxed, rect, corner, pass_native);
                     if key == THEME_MENU_BOX {
                         if look.fill.is_some() {
                             super::underlay::claim_fill_of(THEME_MENU_BOX);
                         }
+                        if pass_to_outer {
+                            super::underlay::claim_fill_of(CONTEXT_MENU);
+                            deferred_painted = true;
+                        }
                     } else if key == THEME_MENU {
+                        if defer_fill {
+                            super::underlay::claim_fill_of(CONTEXT_MENU);
+                            deferred_painted = true;
+                        }
                         if look.backdrop.is_some() {
                             super::underlay::claim_backdrop_of(CONTEXT_MENU);
                         }
@@ -2658,6 +2696,10 @@ pub fn paint_menu_boxes(ctx: &egui::Context, native_fill: Color32) {
                         }
                     }
                 }
+            }
+            if defer_fill && !deferred_painted {
+                ui.painter().rect_filled(rect, corner, native_fill);
+                super::underlay::claim_fill_of(CONTEXT_MENU);
             }
         }
         let shapes = ctx.graphics_mut(|g| {

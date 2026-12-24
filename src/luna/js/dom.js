@@ -1991,7 +1991,10 @@
 			touch();
 			k = this._name(k);
 			v = String(v);
-			if (!reconciling && this._hostKey !== undefined && k !== "class" && k !== "style") (this._pluginAttrs ??= new Set()).add(k);
+			if (!reconciling) {
+				if (k === "style") this._pluginStyle = true;
+				else if (this._hostKey !== undefined && k !== "class") (this._pluginAttrs ??= new Set()).add(k);
+			}
 			this._setAttr(k, v);
 		}
 		_setAttr(k, v) {
@@ -2023,6 +2026,7 @@
 		}
 		removeAttribute(k) {
 			k = this._name(k);
+			if (!reconciling && k === "style") this._pluginStyle = true;
 			this._pluginAttrs?.delete(k);
 			this._removeAttr(k);
 		}
@@ -2036,7 +2040,14 @@
 			}
 			const before = k === "style" ? (this._style?._m ?? declsOf(old)) : NO_DECLS;
 			if (k === "style" && this._style) this._style._setSilently("");
-			if (k === "popover") this._popoverOpen = false;
+			if (k === "popover") {
+				this._popoverOpen = false;
+				D.openPopovers.delete(this);
+			}
+			if (k === "open") {
+				this._modal = false;
+				D.openModals.delete(this);
+			}
 			if (!reconciling) {
 				if (this._hostKey !== undefined) bumpHost();
 				else bumpInjVer(this);
@@ -2084,6 +2095,7 @@
 		}
 		_styleChanged() {
 			if (this._styleSync) return;
+			this._pluginStyle = true;
 			touch();
 			const old = this._attrs.get("style") ?? null;
 			const text = this._style.cssText;
@@ -2322,7 +2334,36 @@
 			return 0;
 		}
 		get scrollWidth() {
-			return this.clientWidth;
+			const r = this.getBoundingClientRect();
+			if (r.width === 0 && r.height === 0) return 0;
+			let need = false;
+			for (const c of this.childNodes) {
+				if (c.nodeType === 1 && c._style?.getPropertyValue?.("display")?.trim() !== "none" && !wantRects.has(c) && unmeasured(c)) {
+					D.wantRect(c);
+					need = true;
+				}
+			}
+			if (need) forceLayout();
+			let maxRight = r.right;
+			const walk = (n, depth) => {
+				for (const c of n.childNodes) {
+					if (c.nodeType !== 1 || c._pluginRemoved) continue;
+					const cr = c._rect;
+					if (cr && (cr[2] > 0 || cr[3] > 0)) {
+						const right = cr[0] + cr[2];
+						if (right > maxRight) maxRight = right;
+					}
+					if (c.childNodes.length === 0 || depth >= 8) continue;
+					let ovx = c._style?.getPropertyValue?.("overflow-x") || c._style?.getPropertyValue?.("overflow") || "";
+					if (!ovx) {
+						const props = L.css?.cascaded?.(c)?.props;
+						ovx = props?.get("overflow-x") || props?.get("overflow") || "";
+					}
+					if (!/hidden|clip|scroll|auto/.test(ovx)) walk(c, depth + 1);
+				}
+			};
+			if (this.childNodes.length > 0) walk(this, 0);
+			return Math.max(r.width, maxRight - r.left);
 		}
 		get scrollHeight() {
 			if (this._scroll) return Math.max(this._scroll[1], this.clientHeight);
@@ -3887,12 +3928,67 @@
 	// rests on the tree, tags, ids, classes and attributes alone (no
 	// pseudo-class: `:hover`, `:checked` and the like read other state),
 	// from a root in the document (a detached tree changes silently).
+	D.openPopovers = new Set();
+	D.openModals = new Set();
+	const topLayerMask = (list) => {
+		if (list._topLayer !== undefined) return list._topLayer;
+		let mask = 0;
+		for (const x of list) {
+			if (x.steps.length !== 1) return (list._topLayer = 0);
+			const c = x.steps[0].c;
+			if (c.pe || c.scope || c.nest || (c.tag && c.tag !== "*") || c.ids.length || c.classes.length || c.attrs.length || c.pseudos.length !== 1) {
+				return (list._topLayer = 0);
+			}
+			const name = c.pseudos[0].name;
+			if (name === "popover-open") mask |= 1;
+			else if (name === "modal") mask |= 2;
+			else return (list._topLayer = 0);
+		}
+		return (list._topLayer = mask);
+	};
+	const isDescendantInTree = (root, el) => {
+		for (let p = el.parentNode; p; p = p.parentNode) if (p === root) return true;
+		return false;
+	};
+	const qsaTopLayer = (root, mask, first) => {
+		const out = [];
+		const seen = mask === 3 ? new Set() : null;
+		const consider = (el) => {
+			if (seen) {
+				if (seen.has(el)) return;
+				seen.add(el);
+			}
+			if (isDescendantInTree(root, el)) out.push(el);
+		};
+		if (mask & 1) {
+			for (const el of D.openPopovers) {
+				if (!el._popoverOpen) {
+					D.openPopovers.delete(el);
+					continue;
+				}
+				if (el.isConnected && el.hasAttribute("popover")) consider(el);
+			}
+		}
+		if (mask & 2) {
+			for (const el of D.openModals) {
+				if (!el._modal) {
+					D.openModals.delete(el);
+					continue;
+				}
+				if (el.isConnected && el.hasAttribute("open")) consider(el);
+			}
+		}
+		if (out.length > 1) out.sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+		return first ? (out.length ? [out[0]] : []) : out;
+	};
 	let qsaMemo = new Map();
 	let qsaMemoVer = -1;
 	const plainList = (list) => (list._plain ??= list.every((x) => x.steps.every((st) => !st.c.pseudos.length && !st.c.scope && !st.c.nest && !st.c.pe)));
 	const qsa = (root, sel, first) => {
 		touch();
 		const list = compileList(sel);
+		const topMask = topLayerMask(list);
+		if (topMask) return qsaTopLayer(root, topMask, first);
 		if (!plainList(list) || !(root === g.document || (root instanceof Element && root.isConnected))) return qsaRun(root, sel, list, first);
 		if (qsaMemoVer !== treeVer) {
 			qsaMemo = new Map();
@@ -4666,13 +4762,13 @@
 	let rafQ = new Map();
 	let rafSeq = 1;
 	let rafArmed = false;
-	let lastFrame = 0;
+	let frameAnchor = 0;
 	// Frames at ~60 Hz while they change something (the document, a style,
 	// a canvas); after IDLE_AFTER frames in a row that changed nothing (a loop
 	// waiting for its next step, a sleeping sprite), ~10 Hz until one does
 	// again or the user acts. Tidalfast repaints only on change, so an idle
 	// loop at full rate would cost CPU for no visible frame.
-	const FRAME_MS = 16;
+	const FRAME_MS = 1000 / 60;
 	const IDLE_FRAME_MS = 100;
 	const IDLE_AFTER = 10;
 	// While the window is in the background (not focused), animations that
@@ -4680,9 +4776,10 @@
 	// loops that change now and then (oneko's sleeping cat flips a sprite
 	// every few steps) and idle ones run at ~4 Hz, so a sprite's change
 	// does not bring back a fast loop.
-	const BACKGROUND_FRAME_MS = 33;
+	const BACKGROUND_FRAME_MS = 1000 / 30;
 	const BACKGROUND_IDLE_MS = 250;
 	const BACKGROUND_STEADY = 3;
+	let lastFrameEvery = FRAME_MS;
 	let idleFrames = 0;
 	// Frames in a row that changed something.
 	let busyFrames = 0;
@@ -4694,8 +4791,9 @@
 			const f = g.__canvas[k];
 			if (typeof f === "function")
 				g.__canvas[k] = (...a) => {
-					frameWork++;
-					return f(...a);
+					const r = f(...a);
+					if (r !== false) frameWork++;
+					return r;
 				};
 		}
 	const armFrame = () => {
@@ -4703,16 +4801,21 @@
 		rafArmed = true;
 		const idle = idleFrames >= IDLE_AFTER;
 		const every = L.unfocused ? (busyFrames >= BACKGROUND_STEADY ? BACKGROUND_FRAME_MS : BACKGROUND_IDLE_MS) : idle ? IDLE_FRAME_MS : FRAME_MS;
-		L.internalTimeout(runFrame, Math.max(0, every - (Date.now() - lastFrame)));
+		lastFrameEvery = every;
+		const now = g.performance.now();
+		const delay = every >= IDLE_FRAME_MS ? every : frameAnchor > 0 ? Math.max(0, Math.round(frameAnchor + every - now)) : 0;
+		L.internalTimeout(runFrame, delay);
 	};
 	const runFrame = () => {
 		rafArmed = false;
 		// A hidden window draws no frames: callbacks wait until it shows.
 		if (L.hidden) return;
-		lastFrame = Date.now();
+		const t = g.performance.now();
+		// Advance the cadence anchor for active animations without bursting
+		// after a stall; idle loops always measure their full sleep from now.
+		frameAnchor = frameAnchor > 0 && lastFrameEvery < IDLE_FRAME_MS && t - frameAnchor <= lastFrameEvery * 2 ? frameAnchor + lastFrameEvery : t;
 		const q = rafQ;
 		rafQ = new Map();
-		const t = g.performance.now();
 		const work = frameWork;
 		inFrame = true;
 		for (const { cb, plugin } of q.values()) {
@@ -4726,8 +4829,10 @@
 			}
 		}
 		inFrame = false;
-		// The frame's style pass, after its callbacks, as in a browser.
+		// The frame's style and canvas passes run right after its callbacks so
+		// canvas draws publish inside the frame and count toward frameWork.
 		if (fresh.size) D.styleTick();
+		L.media?.flush?.();
 		idleFrames = frameWork === work ? idleFrames + 1 : 0;
 		busyFrames = frameWork === work ? 0 : busyFrames + 1;
 		armFrame();
@@ -4805,12 +4910,31 @@
 				}
 		}
 	}
+	const parseRootMargin = (raw) => {
+		const s = String(raw ?? "0px").trim();
+		if (!s) return [[0, false], [0, false], [0, false], [0, false]];
+		const tokens = s.split(/\s+/);
+		if (tokens.length > 4) return [[0, false], [0, false], [0, false], [0, false]];
+		const parsed = [];
+		for (const tok of tokens) {
+			if (tok === "0") {
+				parsed.push([0, false]);
+				continue;
+			}
+			const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)$/i.exec(tok);
+			if (!m) return [[0, false], [0, false], [0, false], [0, false]];
+			parsed.push([parseFloat(m[1]), m[2] === "%"]);
+		}
+		const [t, r = t, b = t, l = r] = parsed;
+		return [t, r, b, l];
+	};
 	class IntersectionObserver {
 		constructor(cb, opts = {}) {
 			this._cb = cb;
 			this._t = new Map();
 			this.root = opts.root ?? null;
 			this.rootMargin = opts.rootMargin ?? "0px";
+			this._margin = parseRootMargin(this.rootMargin);
 			const th = opts.threshold ?? 0;
 			this.thresholds = Array.isArray(th) ? th : [th];
 			this._plugin = L.pluginFromStack();
@@ -4836,7 +4960,13 @@
 			return [];
 		}
 		_check() {
-			const rr = this.root ? this.root.getBoundingClientRect() : rectObj([0, 0, g.innerWidth, g.innerHeight]);
+			const base = this.root ? this.root.getBoundingClientRect() : rectObj([0, 0, g.innerWidth, g.innerHeight]);
+			const [mt, mr, mb, ml] = this._margin;
+			const top = base.top - (mt[1] ? (base.height * mt[0]) / 100 : mt[0]);
+			const right = base.right + (mr[1] ? (base.width * mr[0]) / 100 : mr[0]);
+			const bottom = base.bottom + (mb[1] ? (base.height * mb[0]) / 100 : mb[0]);
+			const left = base.left - (ml[1] ? (base.width * ml[0]) / 100 : ml[0]);
+			const rr = rectObj([left, top, Math.max(0, right - left), Math.max(0, bottom - top)]);
 			const entries = [];
 			for (const [el, last] of this._t) {
 				const r = el.getBoundingClientRect();
@@ -5188,35 +5318,32 @@
 			// descendants' (`order` is filled in tree order), so backwards is
 			// deepest first.
 			for (const [parent, want] of [...order].reverse()) {
-				let prev = null;
+				const kids = parent.childNodes;
+				let scan = 0;
 				for (const el of want) {
 					if (el._pluginRemoved || (el._pluginMoved && el.parentNode !== parent)) continue;
-					const kids = parent.childNodes;
-					let ok;
-					if (el.parentNode !== parent) ok = false;
+					let nextIdx = -1;
+					for (let i = scan; i < kids.length; i++) {
+						const k = kids[i];
+						if (k._hostKey !== undefined && k._hostParent === parent) {
+							nextIdx = i;
+							break;
+						}
+					}
+					if (nextIdx >= 0 && kids[nextIdx] === el) {
+						scan = nextIdx + 1;
+						continue;
+					}
+					hostDomChanged = true;
+					const ref = nextIdx >= 0 ? kids[nextIdx] : null;
+					parent.insertBefore(el, ref);
+					el._pluginMoved = false;
+					if (ref !== null && kids[nextIdx] === el) scan = nextIdx + 1;
+					else if (ref === null && kids[kids.length - 1] === el) scan = kids.length;
 					else {
-						let p = null;
-						for (let i = kids.indexOf(el) - 1; i >= 0; i--)
-							if (kids[i]._hostKey !== undefined && kids[i]._hostParent === parent) {
-								p = kids[i];
-								break;
-							}
-						ok = p === prev;
+						const pos = kids.indexOf(el);
+						if (pos >= 0) scan = pos + 1;
 					}
-					if (!ok) {
-						hostDomChanged = true;
-						let ref = null;
-						if (prev) {
-							for (let i = kids.indexOf(prev) + 1; i < kids.length; i++)
-								if (kids[i] !== el && kids[i]._hostKey !== undefined && kids[i]._hostParent === parent) {
-									ref = kids[i];
-									break;
-								}
-						} else ref = kids.find((k) => k !== el && k._hostKey !== undefined && k._hostParent === parent) ?? null;
-						parent.insertBefore(el, ref);
-						el._pluginMoved = false;
-					}
-					prev = el;
 				}
 			}
 		} finally {
@@ -5461,10 +5588,11 @@
 	let vidSeq = L.page?.vidBase ?? 1;
 	let lastJson = "";
 	const listenTypes = (n) => {
+		if (!n._ls?.size && !n._on) return NO_TYPES;
 		const out = [];
 		if (n._ls) for (const k of n._ls.keys()) out.push(k);
 		if (n._on) for (const [k, v] of Object.entries(n._on)) if (v) out.push(k);
-		return out;
+		return out.length ? out : NO_TYPES;
 	};
 	const NO_TYPES = [];
 	const POSITIONED = /^(fixed|absolute|sticky|relative)$/;
@@ -5877,47 +6005,52 @@
 			if (!L.page && !(parent._injCount > 0)) return;
 			const kids = parent.childNodes;
 			const hostIdx = [];
-			kids.forEach((k, i) => {
+			for (let i = 0; i < kids.length; i++) {
+				const k = kids[i];
 				if (isHost(k) || k === parent._hostText) hostIdx.push(i);
-			});
-			kids.forEach((k, i) => {
+			}
+			const hostCount = hostIdx.length;
+			let hCursor = 0;
+			for (let i = 0; i < kids.length; i++) {
+				const k = kids[i];
 				if (isHost(k)) {
 					if (k._injCount > 0) scan(k, k._hostKey);
-					return;
+					continue;
 				}
-				if (k === parent._hostText) return;
+				if (k === parent._hostText) continue;
 				// Text a plugin wrote straight into a host element is the
 				// element's own text (`text` below), not an element beside
 				// it: custom-fonts' `title.innerHTML += ...` showed the
 				// title twice.
-				if (k instanceof Text && isHost(parent) && parent._textTouched) return;
-				if (k._sprite || (k instanceof Element && SKIP.has(k.localName))) return;
+				if (k instanceof Text && isHost(parent) && parent._textTouched) continue;
+				if (k._sprite || (k instanceof Element && SKIP.has(k.localName))) continue;
 				if (k === wimp || k === body || k === html) {
 					if (k._injCount > 0) scan(k, "");
-					return;
+					continue;
 				}
-				const before = hostIdx.filter((j) => j < i);
-				const after = hostIdx.filter((j) => j > i);
+				while (hCursor < hostCount && hostIdx[hCursor] < i) hCursor++;
+				const hasBefore = hCursor > 0;
+				const hasAfter = hCursor < hostCount;
 				let anchor = anchorKey,
 					pos = "append";
-				const prevHost = before.length ? kids[before.at(-1)] : null;
-				if (!hostIdx.length) pos = "append";
-				else if (!before.length) pos = "prepend";
-				else if (!after.length) pos = "append";
+				const prevHost = hasBefore ? kids[hostIdx[hCursor - 1]] : null;
+				if (!hostCount) pos = "append";
+				else if (!hasBefore) pos = "prepend";
+				else if (!hasAfter) pos = "append";
 				else if (prevHost && isHost(prevHost)) {
 					anchor = prevHost._hostKey;
 					pos = "after";
 				} else pos = "prepend";
-				if (anchorKey === "" && (prevHost || after.length) && parent === wimp) {
-					const h = prevHost && isHost(prevHost) ? prevHost : kids[after[0]];
+				if (anchorKey === "" && (prevHost || hasAfter) && parent === wimp) {
+					const h = prevHost && isHost(prevHost) ? prevHost : kids[hostIdx[hCursor]];
 					if (h && isHost(h)) {
 						anchor = h._hostKey;
 						pos = prevHost && isHost(prevHost) ? "after" : "before";
 					}
 				}
-				if (anchor === undefined || anchor === null) return;
+				if (anchor === undefined || anchor === null) continue;
 				let v = buildVNode(k, comp, isHost(parent) ? parent : null);
-				if (!v) return;
+				if (!v) continue;
 				// Inside an app element CSS hides, a plugin's element is
 				// hidden with it.
 				const style = hiddenBy(parent, k, v.style);
@@ -5933,7 +6066,7 @@
 				} else {
 					push(anchor, pos, v);
 				}
-			});
+			}
 		};
 		// A plugin window's page is drawn whole, from its root element, as
 		// a browser draws a document; the app page's plugin elements sit at
@@ -7275,16 +7408,35 @@
 
 	// ---------------------------------------------------------------- storage
 	// localStorage: one persisted store shared by all plugins, like TIDAL's origin.
-	const lsGet = () => L.callOp("storage.get", { store: "@luna/localStorage", key: "data" }) ?? {};
+	// Cached in memory after first read; mutations persist only the changed key
+	// so reads and single-key writes never clone or re-serialize the whole store.
+	let lsCache = null;
+	const lsLoad = () => {
+		if (lsCache === null) {
+			const d = Object.create(null);
+			const raw = L.callOp("storage.local_get_all", null);
+			if (raw && typeof raw === "object" && !Array.isArray(raw)) Object.assign(d, raw);
+			lsCache = d;
+		}
+		return lsCache;
+	};
 	// A full store throws what Chromium throws: a DOMException named
 	// QuotaExceededError (code 22), which plugins check for to make room.
-	const lsPut = (d) => {
+	const lsWrapQuota = (fn) => {
 		try {
-			return L.callOp("storage.set", { store: "@luna/localStorage", key: "data", value: d });
+			return fn();
 		} catch (err) {
 			if (/^QuotaExceededError\b/.test(String(err?.message))) throw new g.DOMException(err.message, "QuotaExceededError");
 			throw err;
 		}
+	};
+	L.forgetLocalStorage = (keys) => {
+		if (lsCache === null) return;
+		if (!Array.isArray(keys)) {
+			lsCache = null;
+			return;
+		}
+		for (const k of keys) delete lsCache[k];
 	};
 	// Storage, as Chromium's: the methods on Storage.prototype and each
 	// stored item a named property of the object (`localStorage.k`,
@@ -7373,21 +7525,25 @@
 	};
 	const own = Object.prototype.hasOwnProperty;
 	g.localStorage = D.makeStorage({
-		get: (k) => lsGet()[k],
-		has: (k) => own.call(lsGet(), k),
+		get: (k) => lsLoad()[k],
+		has: (k) => own.call(lsLoad(), k),
 		set: (k, v) => {
-			const d = lsGet();
+			const d = lsLoad();
+			if (own.call(d, k) && d[k] === v) return;
+			lsWrapQuota(() => L.callOp("storage.local_set", { key: k, value: v }));
 			d[k] = v;
-			lsPut(d);
 		},
 		remove: (k) => {
-			const d = lsGet();
+			const d = lsLoad();
 			if (!own.call(d, k)) return;
 			delete d[k];
-			lsPut(d);
+			L.callOp("storage.local_del", { key: k });
 		},
-		clear: () => lsPut({}),
-		keys: () => Object.keys(lsGet()),
+		clear: () => {
+			lsCache = Object.create(null);
+			L.callOp("storage.local_clear", null);
+		},
+		keys: () => Object.keys(lsLoad()),
 	});
 	g.sessionStorage = D.mapStorage();
 

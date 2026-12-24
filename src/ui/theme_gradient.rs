@@ -178,6 +178,8 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static PARSE_ANY_CACHE: RefCell<Vec<(String, Option<Arc<Angled>>)>> =
         const { RefCell::new(Vec::new()) };
+    static MESH_SCRATCH: RefCell<(Vec<Pos2>, Vec<Pos2>, Vec<f32>)> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Extracts `(inner_args, repeating, webkit)` from a linear gradient function.
@@ -755,37 +757,38 @@ pub fn mesh(
         a.1.lerp_to_gamma(b.1, ((t - a.0) / span).clamp(0.0, 1.0))
     };
     // Band edges: the box's own extent and every stop inside it, iterated
-    // without allocating a temporary `Vec<f32>` or per-band clip buffers.
+    // using thread-local scratch buffers to avoid per-box heap allocations.
     let mut mesh = egui::Mesh::default();
-    let mut scratch = Vec::with_capacity(outline.len() + 4);
-    let mut poly = Vec::with_capacity(outline.len() + 4);
-    let mut emit_band = |a: f32, b: f32| {
-        if b - a < 1e-6 {
-            return;
+    let (mut scratch, mut poly, mut splits) =
+        MESH_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    {
+        let mut emit_band = |a: f32, b: f32| {
+            if b - a < 1e-6 {
+                return;
+            }
+            super::plugin_dom::clip_band_into(outline, along, a, b, &mut scratch, &mut poly);
+            if poly.len() < 3 {
+                return;
+            }
+            let first = mesh.vertices.len() as u32;
+            for p in &poly {
+                mesh.colored_vertex(*p, colour(along(*p).clamp(a, b), (a + b) / 2.0));
+            }
+            for i in 1..poly.len() as u32 - 1 {
+                mesh.add_triangle(first, first + i, first + i + 1);
+            }
+        };
+        let mut prev = lo;
+        for &(at, _) in &g.stops {
+            if at > lo && at < hi {
+                emit_band(prev, at);
+                prev = at;
+            }
         }
-        super::plugin_dom::clip_band_into(outline, along, a, b, &mut scratch, &mut poly);
-        if poly.len() < 3 {
-            return;
-        }
-        let first = mesh.vertices.len() as u32;
-        for p in &poly {
-            mesh.colored_vertex(*p, colour(along(*p).clamp(a, b), (a + b) / 2.0));
-        }
-        for i in 1..poly.len() as u32 - 1 {
-            mesh.add_triangle(first, first + i, first + i + 1);
-        }
-    };
-    let mut prev = lo;
-    for &(at, _) in &g.stops {
-        if at > lo && at < hi {
-            emit_band(prev, at);
-            prev = at;
-        }
+        emit_band(prev, hi);
     }
-    emit_band(prev, hi);
     if half_aa > 0.0 && outline.len() >= 3 {
         let offsets = super::plugin_dom::outward_feather_offsets(outline, half_aa * 2.0);
-        let mut splits: Vec<f32> = Vec::with_capacity(8);
         let n = outline.len();
         for i in 0..n {
             let j = (i + 1) % n;
@@ -832,6 +835,10 @@ pub fn mesh(
             }
         }
     }
+    scratch.clear();
+    poly.clear();
+    splits.clear();
+    MESH_SCRATCH.with(|s| *s.borrow_mut() = (scratch, poly, splits));
     Some(mesh)
 }
 

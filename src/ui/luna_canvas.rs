@@ -40,8 +40,18 @@ struct Tex {
     pass: u64,
 }
 
+type FittedPixels = (u64, u32, Arc<lc::Pixels>);
+
 thread_local! {
     static TEXTURES: RefCell<HashMap<u64, Tex>> = RefCell::default();
+    static FITTED_PIXELS: RefCell<HashMap<u64, FittedPixels>> = RefCell::default();
+}
+
+/// Drops cached `egui::TextureHandle` entries when the `eframe` window and its
+/// `egui::Context` are recreated (compact mode, tray restore, titlebar toggle).
+pub fn forget_textures() {
+    TEXTURES.with(|t| t.borrow_mut().clear());
+    FITTED_PIXELS.with(|c| c.borrow_mut().clear());
 }
 
 /// Supported CSS `mix-blend-mode` values composited via OpenGL blend state.
@@ -113,6 +123,7 @@ impl CanvasBlend {
 /// Draws the canvas at its CSS size (`width`/`height`), or its pixel size.
 /// `true` when it took room.
 pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<f32>) -> bool {
+    let _timer = crate::luna::ui_stats::time_luna_canvas();
     let Some(id) = key(node) else { return false };
     let frame = lc::frame(id);
     let blend = CanvasBlend::parse(node.style.mix_blend_mode.as_deref());
@@ -137,26 +148,46 @@ pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<
     }
     match frame {
         Some(Frame::Pixels(p)) if p.w > 0 && p.h > 0 => {
-            if let Some(mode) = blend {
+            // Premultiplied all-zero RGBA is identity under both standard
+            // source-over and all supported `CanvasBlend` modes.
+            if p.blank {
+                return true;
+            }
+            if blend.is_some() || super::backdrop::available() {
                 let opacity = ui.opacity();
                 let max_side = ui.ctx().input(|i| i.max_texture_side) as u32;
                 let pixels = if p.w > max_side || p.h > max_side {
-                    let img = crate::texture_fit::fit(
-                        ui.ctx(),
-                        egui::ColorImage::from_rgba_premultiplied(
-                            [p.w as usize, p.h as usize],
-                            &p.rgba,
-                        ),
-                    );
-                    let mut rgba = Vec::with_capacity(img.pixels.len() * 4);
-                    for px in img.pixels {
-                        rgba.extend_from_slice(&px.to_array());
-                    }
-                    Arc::new(lc::Pixels {
-                        w: img.size[0] as u32,
-                        h: img.size[1] as u32,
-                        version: p.version,
-                        rgba,
+                    FITTED_PIXELS.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        if let Some((ver, side, cached)) = cache.get(&id)
+                            && *ver == p.version
+                            && *side == max_side
+                        {
+                            return Arc::clone(cached);
+                        }
+                        let img = crate::texture_fit::fit(
+                            ui.ctx(),
+                            egui::ColorImage::from_rgba_premultiplied(
+                                [p.w as usize, p.h as usize],
+                                &p.rgba,
+                            ),
+                        );
+                        let mut rgba = Vec::with_capacity(img.pixels.len() * 4);
+                        for px in img.pixels {
+                            rgba.extend_from_slice(&px.to_array());
+                        }
+                        let fitted = Arc::new(lc::Pixels {
+                            w: img.size[0] as u32,
+                            h: img.size[1] as u32,
+                            version: p.version,
+                            rgba,
+                            blank: p.blank,
+                        });
+                        if cache.len() >= 16 {
+                            cache.clear();
+                        }
+                        cache.insert(id, (p.version, max_side, Arc::clone(&fitted)));
+                        fitted
                     })
                 } else {
                     p
@@ -175,7 +206,7 @@ pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<
                     ),
                 };
                 let cb = egui_glow::CallbackFn::new(move |info, painter| {
-                    blit_pixels_2d(id, &pixels, &info, painter, corners, opacity, mode);
+                    blit_pixels_2d(id, &pixels, &info, painter, corners, opacity, blend);
                 });
                 ui.painter().add(egui::PaintCallback {
                     rect: area,
@@ -405,6 +436,7 @@ struct Screen {
 
 struct Blit {
     prog: glow::Program,
+    tex: Option<glow::UniformLocation>,
     alpha: Option<glow::UniformLocation>,
     buf: glow::Buffer,
 }
@@ -679,7 +711,7 @@ fn blit_pixels_2d(
     painter: &egui_glow::Painter,
     corners: [(egui::Pos2, f32); 4],
     opacity: f32,
-    blend: CanvasBlend,
+    blend: Option<CanvasBlend>,
 ) {
     let gl = painter.gl();
     let vp = info.viewport_in_pixels();
@@ -707,7 +739,7 @@ fn blit_pixels_2d(
                 clip.width_px,
                 clip.height_px,
             );
-            cache.blit_with_blend(gl, tex, info.viewport, corners, opacity, true, Some(blend));
+            cache.blit_with_blend(gl, tex, info.viewport, corners, opacity, true, blend);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_vertex_array(None);
             gl.use_program(None);
@@ -939,13 +971,23 @@ impl GlCache {
                     log::warn!("Luna canvas quad program failed");
                     return;
                 };
+                let tex = gl.get_uniform_location(prog, "u_tex");
                 let alpha = gl.get_uniform_location(prog, "u_alpha");
-                self.blit = Some(Blit { prog, alpha, buf });
+                self.blit = Some(Blit {
+                    prog,
+                    tex,
+                    alpha,
+                    buf,
+                });
             }
             let Some(b) = &self.blit else { return };
             let bytes = pack_blit_quad_uv(corners, viewport, top_down);
             gl.use_program(Some(b.prog));
+            gl.uniform_1_i32(b.tex.as_ref(), 0);
             gl.uniform_1_f32(b.alpha.as_ref(), opacity.clamp(0.0, 1.0));
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+            gl.color_mask(true, true, true, true);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(b.buf));
@@ -972,15 +1014,15 @@ impl GlCache {
                 }
             }
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            if blend.is_some() {
-                gl.blend_equation(glow::FUNC_ADD);
-                gl.blend_func_separate(
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ONE_MINUS_DST_ALPHA,
-                    glow::ONE,
-                );
-            }
+            // Always restore egui_glow's expected blend state (normal 2D blits
+            // also alter alpha blend_func_separate compared to egui_glow).
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
             gl.disable_vertex_attrib_array(0);
             gl.disable_vertex_attrib_array(1);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1509,6 +1551,7 @@ mod tests {
                 h,
                 version: 1,
                 rgba: vec![255; (w * h * 4) as usize],
+                blank: false,
             }))),
         );
         let node = VNode {
@@ -1714,6 +1757,7 @@ mod tests {
                 h: 8,
                 version: 1,
                 rgba: vec![128; 8 * 8 * 4],
+                blank: false,
             }))),
         );
         let mut node = VNode {

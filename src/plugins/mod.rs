@@ -70,6 +70,12 @@ pub(crate) struct Seen {
     /// cached track count they were built from.
     pub items_key: Option<(u64, usize)>,
     pub items: Arc<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Cached TIDAL JSON for the currently playing track, keyed by
+    /// `(now.uri, track_cache.len())`.
+    pub current_item_key: Option<(String, usize)>,
+    pub current_item_json: Option<serde_json::Value>,
+    /// Cached router payload JSON for the current `(page, search)` route.
+    pub route_cache: Option<(String, serde_json::Value)>,
     /// The favourite tracks, albums and artists plugins read, and a print
     /// of what they were made from (the saved flags and the library).
     pub favorites_key: Option<u64>,

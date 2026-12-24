@@ -557,6 +557,10 @@ struct Opened {
 /// The download being decoded.
 struct Decoding {
     download: Download,
+    /// Media segment index in the whole stream where `download` begins.
+    first_segment: usize,
+    /// Start time in ms of `first_segment` in the whole stream.
+    download_base_ms: f64,
     media: Media,
 }
 
@@ -619,7 +623,9 @@ impl Worker {
     }
 
     fn run(mut self, source: Source, uri: &str, start_ms: u32) {
-        if video::is_video_uri(uri) {
+        // A plugin's source for a video (for example a plugin's own song
+        // while a video is loaded) is audio and plays as a track does.
+        if video::is_video_uri(uri) && !matches!(source, Source::Replaced { .. }) {
             return self.run_video(source, uri, start_ms);
         }
         let opened = match open(source, uri, &self.meter) {
@@ -803,7 +809,12 @@ impl Worker {
         {
             log::warn!("unable to start at {start_ms} ms: {error:#}");
         }
-        Ok(Decoding { download, media })
+        Ok(Decoding {
+            download,
+            first_segment: 0,
+            download_base_ms: 0.0,
+            media,
+        })
     }
 
     fn seek(&self, opened: &Opened, decoding: &mut Decoding, target_ms: u32) -> Result<()> {
@@ -821,6 +832,13 @@ impl Worker {
                 decoding.media.skip_to(target_ms);
                 return Ok(());
             }
+            match self.seek_buffered(opened, decoding, target_ms, duration_ms, at) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => {
+                    log::debug!("in-buffer DASH seek failed ({error:#}); trying segment fetch")
+                }
+            }
             match self.jump(opened, target_ms, duration_ms) {
                 Ok(jumped) => {
                     *decoding = jumped;
@@ -829,12 +847,91 @@ impl Worker {
                 Err(error) => log::debug!("seek by segment failed ({error:#}); from the top"),
             }
         }
-        // Decoding again from the start, dropping what comes before.
+        // Decoding again from the start, dropping what comes before. Keep the
+        // existing download alive when it already starts at segment 0 so the
+        // stream is not re-fetched or prevented from caching.
+        if decoding.first_segment == 0 && decoding.download.segment_window(0, segments).is_some() {
+            let mut media = Media::open(&decoding.download, &opened.mime, &self.cancel)?;
+            media.skip_to(target_ms);
+            decoding.media = media;
+            return Ok(());
+        }
         let download = opened.origin.download(0);
         let mut media = Media::open(&download, &opened.mime, &self.cancel)?;
         media.skip_to(target_ms);
-        *decoding = Decoding { download, media };
+        *decoding = Decoding {
+            download,
+            first_segment: 0,
+            download_base_ms: 0.0,
+            media,
+        };
         Ok(())
+    }
+
+    /// Reopens the decoder on a media segment that has already started
+    /// arriving in `decoding.download`, keeping the download alive (no
+    /// network re-fetch and preserving `on_complete` caching).
+    fn seek_buffered(
+        &self,
+        opened: &Opened,
+        decoding: &mut Decoding,
+        target_ms: u32,
+        duration_ms: u32,
+        current_ms: u32,
+    ) -> Result<bool> {
+        let Some(segments) = opened.origin.segments() else {
+            return Ok(false);
+        };
+        if f64::from(target_ms) < decoding.download_base_ms {
+            return Ok(false);
+        }
+        let total_local = segments.saturating_sub(decoding.first_segment);
+        let Some(last_arrived) = decoding.download.last_arrived_segment(total_local) else {
+            return Ok(false);
+        };
+        let average = f64::from(duration_ms) / segments as f64;
+        let mut segment =
+            dash::estimate(target_ms, duration_ms, segments).max(decoding.first_segment);
+        if target_ms <= current_ms {
+            // A backward seek (including pause rewind) targets audio that has
+            // already been decoded from this download, so clamp an overestimate
+            // to the latest arrived segment instead of re-fetching.
+            segment = segment.min(decoding.first_segment + last_arrived);
+        }
+        for _ in 0..4 {
+            if self.cancelled() {
+                bail!("cancelled");
+            }
+            if segment < decoding.first_segment {
+                return Ok(false);
+            }
+            let local = segment - decoding.first_segment;
+            let Some(window) = decoding.download.segment_window(local, total_local) else {
+                return Ok(false);
+            };
+            let start_ms = dash::start_ms_window(&decoding.download, window, &self.cancel)?;
+            if start_ms > target_ms {
+                if segment > decoding.first_segment {
+                    segment = dash::step_back(segment, start_ms, target_ms, average)
+                        .max(decoding.first_segment);
+                    continue;
+                }
+                if decoding.first_segment > 0 {
+                    return Ok(false);
+                }
+            }
+            let mut media =
+                Media::open_windowed(&decoding.download, window, &opened.mime, &self.cancel)?;
+            media.base_ms = f64::from(start_ms);
+            media.reached_ms = start_ms;
+            media.skip_to(target_ms);
+            decoding.media = media;
+            log::debug!(
+                "in-buffer seek to {target_ms} ms from segment {segment} (starts at {start_ms} ms)"
+            );
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Fetches a DASH stream from the media segment that holds `target_ms`,
@@ -858,11 +955,17 @@ impl Worker {
             }
             let mut media = Media::open(&download, &opened.mime, &self.cancel)?;
             media.base_ms = f64::from(start_ms);
+            media.reached_ms = start_ms;
             media.skip_to(target_ms);
             log::debug!(
                 "seek to {target_ms} ms from segment {segment}, which starts at {start_ms} ms"
             );
-            return Ok(Decoding { download, media });
+            return Ok(Decoding {
+                download,
+                first_segment: segment,
+                download_base_ms: f64::from(start_ms),
+                media,
+            });
         }
         bail!("no segment starts before {target_ms} ms")
     }
@@ -1218,9 +1321,18 @@ struct Media {
 
 impl Media {
     fn open(download: &Download, mime: &str, cancel: &AtomicBool) -> Result<Self> {
+        Self::open_windowed(download, None, mime, cancel)
+    }
+
+    fn open_windowed(
+        download: &Download,
+        window: Option<(u64, u64)>,
+        mime: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
         let mp4 = mime.contains("mp4") || mime.contains("m4a") || mime.starts_with("mp4a");
         if mp4 {
-            let (mut reader, _) = download.reader(true);
+            let (mut reader, _) = download.reader_window(true, window);
             if dash::read_moov(&mut reader).is_some_and(|moov| !dash::sample_tables_fit(&moov)) {
                 bail!("the stream's index is damaged");
             }
@@ -1228,15 +1340,22 @@ impl Media {
         // MP4 is opened as a stream: a seekable source makes symphonia walk
         // every top-level box first, which for DASH means every segment.
         // A file with its index at the end needs the walk, so falls back.
-        match Self::probe(download, mime, !mp4) {
+        match Self::probe_windowed(download, window, mime, !mp4) {
             Ok(media) => Ok(media),
-            Err(_) if mp4 && !cancel.load(Ordering::SeqCst) => Self::probe(download, mime, true),
+            Err(_) if mp4 && !cancel.load(Ordering::SeqCst) => {
+                Self::probe_windowed(download, window, mime, true)
+            }
             Err(error) => Err(error),
         }
     }
 
-    fn probe(download: &Download, mime: &str, seekable: bool) -> Result<Self> {
-        let (reader, flag) = download.reader(seekable);
+    fn probe_windowed(
+        download: &Download,
+        window: Option<(u64, u64)>,
+        mime: &str,
+        seekable: bool,
+    ) -> Result<Self> {
+        let (reader, flag) = download.reader_window(seekable, window);
         let stream = MediaSourceStream::new(Box::new(reader), MediaSourceStreamOptions::default());
         let mut hint = Hint::new();
         hint.mime_type(mime);
@@ -1270,7 +1389,7 @@ impl Media {
         // AAC starts with the encoder's priming, which only the MP4 index
         // tells apart from the music; symphonia does not read it.
         let trim = if params.codec == CODEC_TYPE_AAC {
-            let (mut reader, _) = download.reader(true);
+            let (mut reader, _) = download.reader_window(true, window);
             dash::read_moov(&mut reader)
                 .and_then(|moov| dash::trim(&moov))
                 .unwrap_or_default()

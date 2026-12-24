@@ -922,7 +922,8 @@ fn op(s: &State, name: &str, a: &Value) -> Result<Value, String> {
             if s.laid_out.get() >= s.boxes_version.get() {
                 return Ok(Value::Null);
             }
-            let Some(tree) = super::layout::wait(&s.window.trees, s.boxes_version.get(), floor)
+            let Some(tree) =
+                super::layout::wait(&s.window.trees, s.boxes_version.get(), floor, None).tree
             else {
                 return Ok(Value::Null);
             };

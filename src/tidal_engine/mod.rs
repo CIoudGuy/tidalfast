@@ -940,6 +940,8 @@ impl Core {
                 own,
                 carrier,
             } => self.replace_audio(uri, url.map(|u| u.0), own, carrier.map(|track| *track)),
+            PlayerCommand::PreloadNext => self.preload_next_now(),
+            PlayerCommand::PreloadTrack(uri) => self.preload_uri(uri),
             PlayerCommand::Transfer => {}
         }
     }
@@ -2421,6 +2423,9 @@ impl Core {
         let (Some(current), Some(next)) = (&mut self.current, &mut self.next) else {
             return;
         };
+        if !matches!(lock(&self.queue).peek(), Advance::Track(t) if t.uri == next.track.uri) {
+            return;
+        }
         if !can_crossfade_tracks(&current.track, &next.track) {
             return;
         }
@@ -2473,6 +2478,55 @@ impl Core {
     fn drop_next(&mut self) {
         self.next = None;
         self.update(|state| set(&mut state.preloading, None));
+    }
+
+    /// Opens the next queued track ahead immediately when requested by a
+    /// plugin (`player/PRELOAD_NEXT_ITEM`), replacing any stale preloaded track.
+    fn preload_next_now(&mut self) {
+        self.check_preload();
+        if self.next.is_some() {
+            return;
+        }
+        let peek = lock(&self.queue).peek();
+        if let Advance::Track(track) = peek {
+            let uri = track.uri.clone();
+            log::info!("preloading next track {uri} on request");
+            self.next = Some(self.open(track, 0));
+            self.update(|state| {
+                state.preloading = Some(uri);
+                state.preload_sequence = state.preload_sequence.wrapping_add(1);
+                true
+            });
+        }
+    }
+
+    /// Opens a specific track URI ahead when requested by a plugin
+    /// (`player/PRELOAD_ITEM`), without clobbering a preloaded stream that
+    /// already matches the real upcoming track.
+    fn preload_uri(&mut self, uri: String) {
+        if self.next.as_ref().is_some_and(|n| n.track.uri == uri) {
+            return;
+        }
+        let peek = lock(&self.queue).peek();
+        if let Some(next) = &self.next
+            && matches!(&peek, Advance::Track(t) if t.uri == next.track.uri)
+        {
+            return;
+        }
+        let track = match peek {
+            Advance::Track(t) if t.uri == uri => t,
+            _ => lock(&self.queue).known(&uri).unwrap_or_else(|| LocalTrack {
+                uri: uri.clone(),
+                ..LocalTrack::default()
+            }),
+        };
+        log::info!("preloading {uri} on request");
+        self.next = Some(self.open(track, 0));
+        self.update(|state| {
+            state.preloading = Some(uri);
+            state.preload_sequence = state.preload_sequence.wrapping_add(1);
+            true
+        });
     }
 
     fn restore(&mut self, snapshot: &Snapshot) {

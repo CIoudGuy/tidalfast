@@ -198,6 +198,10 @@ pub struct LocalTrack {
     pub title: String,
     pub artists: Vec<ArtistRef>,
     pub album: String,
+    /// Primary album artist when known (used for accurate scrobbling on
+    /// compilations and collaborations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
     pub art_url: Option<String>,
     pub art_small_url: Option<String>,
     pub duration_ms: u32,
@@ -455,6 +459,12 @@ pub enum PlayerCommand {
         /// this song, which stays the one shown (no new song).
         carrier: Option<Box<LocalTrack>>,
     },
+    /// Preload the next queued track now when requested by a plugin
+    /// (`player/PRELOAD_NEXT_ITEM`).
+    PreloadNext,
+    /// Preload a specific track URI ahead when requested by a plugin
+    /// (`player/PRELOAD_ITEM`).
+    PreloadTrack(String),
     /// Take over the active Connect session. The local TIDAL engine has no
     /// other device to take over from, so it ignores this.
     Transfer,

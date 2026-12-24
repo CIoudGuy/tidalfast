@@ -39,13 +39,17 @@ fn the_command_reports_its_name_and_passes_the_update_version_check() {
 }
 
 /// The upstream project's name appears only in the MIT credit lines: the
-/// About page and the README. Spelled in two halves so this file does not
-/// match itself.
+/// About page, the README, and the guide. Spelled in two halves so this file
+/// does not match itself.
 #[test]
 fn no_file_carries_the_old_name() {
     let old = ["spoti", "fast"].concat();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let credited = [root.join("README.md"), root.join("src/ui/settings.rs")];
+    let credited = [
+        root.join("README.md"),
+        root.join("src/ui/settings.rs"),
+        root.join("docs/_guide/what-is-tidalfast.md"),
+    ];
     let skipped = [
         "target",
         "_site",

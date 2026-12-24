@@ -886,15 +886,83 @@ impl Download {
     /// A reader from the start. `seekable` is what it tells the demuxer,
     /// and can change later through the returned flag.
     pub fn reader(&self, seekable: bool) -> (Reader, Arc<AtomicBool>) {
+        self.reader_window(seekable, None)
+    }
+
+    /// A reader from the start, optionally skipping bytes between
+    /// `window.0` (end of the initialisation segment) and `window.1` (start
+    /// of a later media segment already held in this download).
+    pub fn reader_window(
+        &self,
+        seekable: bool,
+        window: Option<(u64, u64)>,
+    ) -> (Reader, Arc<AtomicBool>) {
         let flag = Arc::new(AtomicBool::new(seekable));
         (
             Reader {
                 shared: Arc::clone(&self.shared),
                 pos: 0,
                 seekable: Arc::clone(&flag),
+                window,
             },
             flag,
         )
+    }
+
+    /// The `(init_end, from)` window for `local_segment` (0-indexed media
+    /// segment relative to this download's start) when its bytes have already
+    /// started arriving in this download.
+    ///
+    /// Returns `None` if the download has errored or that segment has not
+    /// started arriving yet, `Some(None)` for segment 0 (no window needed),
+    /// or `Some(Some((init_end, from)))` for a later segment.
+    pub fn segment_window(
+        &self,
+        local_segment: usize,
+        total_local_segments: usize,
+    ) -> Option<Option<(u64, u64)>> {
+        if local_segment >= total_local_segments {
+            return None;
+        }
+        let state = self.shared.lock();
+        if state.error.is_some() || state.ends.is_empty() {
+            return None;
+        }
+        if state.complete && local_segment + 1 >= state.ends.len() {
+            return None;
+        }
+        let from = *state.ends.get(local_segment)?;
+        if state.arrived.available(from) == 0 {
+            return None;
+        }
+        if local_segment == 0 {
+            return Some(None);
+        }
+        Some(Some((state.ends[0], from)))
+    }
+
+    /// Highest 0-indexed local media segment whose bytes have already started
+    /// arriving in this download (bounded by `total_local_segments`).
+    pub fn last_arrived_segment(&self, total_local_segments: usize) -> Option<usize> {
+        if total_local_segments == 0 {
+            return None;
+        }
+        let state = self.shared.lock();
+        if state.error.is_some() || state.ends.is_empty() {
+            return None;
+        }
+        let count = if state.complete {
+            state.ends.len().saturating_sub(1)
+        } else {
+            state.ends.len()
+        };
+        let mut index = count.min(total_local_segments).checked_sub(1)?;
+        loop {
+            if state.arrived.available(state.ends[index]) > 0 {
+                return Some(index);
+            }
+            index = index.checked_sub(1)?;
+        }
     }
 
     /// Bytes taken off the network so far, and the whole length once
@@ -951,6 +1019,26 @@ pub struct Reader {
     shared: Arc<Shared>,
     pos: u64,
     seekable: Arc<AtomicBool>,
+    /// Optional `(init_end, from)` window over `shared`: logical bytes
+    /// `0..init_end` map to `0..init_end`, and logical bytes `init_end..`
+    /// map to `from..` in `shared`.
+    window: Option<(u64, u64)>,
+}
+
+impl Reader {
+    fn physical(&self, logical: u64) -> u64 {
+        match self.window {
+            Some((init_end, from)) if logical >= init_end => logical - init_end + from,
+            _ => logical,
+        }
+    }
+
+    fn logical_len(&self, physical_len: u64) -> u64 {
+        match self.window {
+            Some((init_end, from)) => init_end + physical_len.saturating_sub(from),
+            None => physical_len,
+        }
+    }
 }
 
 impl Read for Reader {
@@ -963,18 +1051,23 @@ impl Read for Reader {
             if self.shared.cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
-            let available = state.arrived.available(self.pos);
+            let phys = self.physical(self.pos);
+            let available = state.arrived.available(phys);
             if available > 0 {
-                let count = (available as usize).min(out.len());
+                let room = match self.window {
+                    Some((init_end, _)) if self.pos < init_end => (init_end - self.pos) as usize,
+                    _ => usize::MAX,
+                };
+                let count = (available as usize).min(out.len()).min(room);
                 // Bytes that have arrived never change, so a file is read
                 // without holding up the download.
                 let data = state.data.share();
                 drop(state);
-                data.read_at(self.pos, &mut out[..count])?;
+                data.read_at(phys, &mut out[..count])?;
                 self.pos += count as u64;
                 return Ok(count);
             }
-            if state.len.is_some_and(|len| self.pos >= len) {
+            if state.len.is_some_and(|len| phys >= len) {
                 return Ok(0);
             }
             if let Some(error) = &state.error {
@@ -983,12 +1076,12 @@ impl Read for Reader {
             if state.complete {
                 return Ok(0);
             }
-            if state.len.is_some() && self.pos > state.frontier.saturating_add(JUMP) {
-                if state.wanted != Some(self.pos) {
-                    state.wanted = Some(self.pos);
+            if state.len.is_some() && phys > state.frontier.saturating_add(JUMP) {
+                if state.wanted != Some(phys) {
+                    state.wanted = Some(phys);
                     self.shared.changed.notify_all();
                 }
-            } else if state.wanted.is_some_and(|wanted| wanted == self.pos) {
+            } else if state.wanted.is_some_and(|wanted| wanted == phys) {
                 state.wanted = None;
             }
             state = self
@@ -1021,7 +1114,7 @@ impl Seek for Reader {
                         .unwrap_or_else(PoisonError::into_inner)
                         .0;
                 }
-                let len = state.len.unwrap_or(state.data.len());
+                let len = self.logical_len(state.len.unwrap_or(state.data.len()));
                 Some(len as i128 + delta as i128)
             }
         };
@@ -1044,7 +1137,7 @@ impl MediaSource for Reader {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        self.shared.lock().len
+        self.shared.lock().len.map(|len| self.logical_len(len))
     }
 }
 

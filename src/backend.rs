@@ -313,6 +313,13 @@ pub enum ApiRequest {
         query: String,
         serial: u64,
     },
+    SearchPage {
+        query: String,
+        types: &'static [&'static str],
+        offset: u32,
+        serial: u64,
+        filter: crate::model::SearchFilter,
+    },
     /// The dropdown under the search field while a query is typed.
     Suggestions {
         query: String,
@@ -643,6 +650,11 @@ pub enum ApiResponse {
         serial: u64,
         result: ApiResult<SearchResults>,
     },
+    SearchPage {
+        serial: u64,
+        filter: crate::model::SearchFilter,
+        result: ApiResult<SearchResults>,
+    },
     Suggestions {
         serial: u64,
         result: ApiResult<crate::api::models::SearchSuggestions>,
@@ -816,6 +828,47 @@ pub enum Command {
         lease: CredentialLease,
         result: Result<crate::credentials::Loaded, crate::credentials::Error>,
     },
+    LastFmCredentialsRestored {
+        secret_lease: CredentialLease,
+        secret_result: Result<crate::credentials::Loaded, crate::credentials::Error>,
+        session_lease: CredentialLease,
+        session_result: Result<crate::credentials::Loaded, crate::credentials::Error>,
+    },
+    SetLastFmEnabled(bool),
+    SetLastFmConfig {
+        api_key: String,
+        api_secret: String,
+    },
+    ConnectLastFm {
+        api_key: String,
+        api_secret: String,
+    },
+    CancelLastFmConnect,
+    DisconnectLastFm,
+    FlushLastFm,
+    LastFmEvent(crate::lastfm::ScrobblerEvent),
+    SetScrobbleOptions(crate::scrobble::ScrobbleOptions),
+    SyncScrobbleLove {
+        artists: Vec<crate::api::models::ArtistRef>,
+        title: String,
+        loved: bool,
+    },
+    ListenBrainzCredentialsRestored {
+        token_lease: CredentialLease,
+        token_result: Result<crate::credentials::Loaded, crate::credentials::Error>,
+    },
+    SetListenBrainzEnabled(bool),
+    SetListenBrainzConfig {
+        url: String,
+        token: String,
+    },
+    ConnectListenBrainz {
+        url: String,
+        token: String,
+    },
+    DisconnectListenBrainz,
+    FlushListenBrainz,
+    ListenBrainzEvent(crate::listenbrainz::ListenBrainzEvent),
     /// Apply the proxy, then start a sign-in.
     SignIn {
         request: u64,
@@ -998,6 +1051,22 @@ pub enum Event {
         config: ProxyConfig,
         result: Result<bool, String>,
     },
+    LastFmRestored {
+        secret: Option<String>,
+        status: Option<crate::lastfm::LastFmStatus>,
+    },
+    LastFmStatus(crate::lastfm::LastFmStatus),
+    LastFmAuthUrl(String),
+    LastFmPending(usize),
+    LastFmLastScrobbled(crate::scrobble::ScrobbleSummary),
+    LastFmStorageFailed(crate::credentials::Error),
+    ListenBrainzRestored {
+        token: Option<String>,
+    },
+    ListenBrainzStatus(crate::listenbrainz::ListenBrainzStatus),
+    ListenBrainzPending(usize),
+    ListenBrainzLastScrobbled(crate::scrobble::ScrobbleSummary),
+    ListenBrainzStorageFailed(crate::credentials::Error),
     UpdateSupport(Result<crate::updates::Installation, String>),
     UpdateProgress {
         received: u64,
@@ -1240,7 +1309,12 @@ impl Backend {
             .enable_all()
             .build()
             .expect("unable to start the async runtime");
-        let http = if restore_sign_in {
+        let wait_for_proxy = restore_sign_in
+            && matches!(
+                engine_config.proxy,
+                ProxyConfig::Http(_) | ProxyConfig::Socks(_)
+            );
+        let http = if wait_for_proxy {
             Http::unavailable("Restoring proxy settings".into())
         } else if cfg!(test) {
             // Tests never reach the network: artwork and the rest fail at
@@ -1286,6 +1360,7 @@ impl Backend {
                         .0
                         .set((worker.api.clone(), worker.runtime.clone()));
                     if restore_sign_in {
+                        worker.enable_lastfm_restore();
                         worker.restore_session();
                     }
                     worker.run(command_rx).await;
@@ -1714,6 +1789,12 @@ struct Worker {
     network_reachable: bool,
     /// Play reporting to TIDAL and the local listening statistics.
     plays: crate::play_report::PlayReporting,
+    /// Native Last.fm scrobbler (dormant in demo mode and when off).
+    lastfm: crate::lastfm::LastFmScrobbler,
+    /// Native ListenBrainz scrobbler (dormant in demo mode and when off).
+    listenbrainz: crate::listenbrainz::ListenBrainzScrobbler,
+    /// True once a real session starts until scrobbler keyring slots are queued.
+    lastfm_restore_pending: bool,
     /// The My Activity dump ran this launch.
     activity_dumped: bool,
     /// Offline downloads under way; dropped once finished.
@@ -1749,9 +1830,36 @@ impl Worker {
             dirs.listens_file(),
             report_plays,
         );
+        let lastfm_commands = commands.clone();
+        let lastfm = crate::lastfm::LastFmScrobbler::spawn(
+            dirs.lastfm_queue_file(),
+            http.clone(),
+            false,
+            String::new(),
+            crate::scrobble::ScrobbleOptions::default(),
+            false,
+            move |event| {
+                let _ = lastfm_commands.send(Command::LastFmEvent(event));
+            },
+        );
+        let lb_commands = commands.clone();
+        let listenbrainz = crate::listenbrainz::ListenBrainzScrobbler::spawn(
+            dirs.listenbrainz_queue_file(),
+            http.clone(),
+            false,
+            String::new(),
+            crate::scrobble::ScrobbleOptions::default(),
+            false,
+            move |event| {
+                let _ = lb_commands.send(Command::ListenBrainzEvent(event));
+            },
+        );
         Self {
             runtime,
             plays,
+            lastfm,
+            listenbrainz,
+            lastfm_restore_pending: false,
             activity_dumped: false,
             offline_jobs: HashMap::new(),
             offline_client: None,
@@ -1907,10 +2015,12 @@ impl Worker {
         };
         if self.proxy_revision == 0 {
             let mut config = self.engine_config.proxy.clone();
-            if let Some(password) = &password {
-                config.restore_password(password);
-            }
-            if let Err(error) = self.apply_proxy(config.clone()) {
+            let restored = password
+                .as_ref()
+                .is_some_and(|password| config.restore_password(password));
+            if (restored || self.restoring_proxy)
+                && let Err(error) = self.apply_proxy(config.clone())
+            {
                 self.http.block(error.clone());
                 config = ProxyConfig::Invalid(error.clone());
                 self.engine_config.proxy = config.clone();
@@ -1958,6 +2068,10 @@ impl Worker {
                 && !matches!(
                     &command,
                     Command::ProxyRestored { .. }
+                        | Command::LastFmCredentialsRestored { .. }
+                        | Command::LastFmEvent(_)
+                        | Command::ListenBrainzCredentialsRestored { .. }
+                        | Command::ListenBrainzEvent(_)
                         | Command::ApplyProxy { .. }
                         | Command::SignIn { .. }
                         | Command::SignOut
@@ -1973,8 +2087,70 @@ impl Worker {
                 Command::CredentialsRestored { lease, result } => {
                     self.on_credentials_restored(lease, result)
                 }
+                Command::LastFmCredentialsRestored {
+                    secret_lease,
+                    secret_result,
+                    session_lease,
+                    session_result,
+                } => self.on_lastfm_credentials_restored(
+                    secret_lease,
+                    secret_result,
+                    session_lease,
+                    session_result,
+                ),
+                Command::SetLastFmEnabled(enabled) => {
+                    self.maybe_restore_lastfm();
+                    self.lastfm.set_enabled(enabled);
+                }
+                Command::SetLastFmConfig {
+                    api_key,
+                    api_secret,
+                } => self.apply_lastfm_config(api_key, api_secret),
+                Command::ConnectLastFm {
+                    api_key,
+                    api_secret,
+                } => {
+                    self.apply_lastfm_config(api_key, api_secret);
+                    self.lastfm.start_connect();
+                }
+                Command::CancelLastFmConnect => self.lastfm.cancel_connect(),
+                Command::DisconnectLastFm => self.disconnect_lastfm(),
+                Command::FlushLastFm => self.lastfm.flush(),
+                Command::LastFmEvent(event) => self.on_lastfm_event(event),
+                Command::SetScrobbleOptions(options) => {
+                    self.lastfm.set_options(options);
+                    self.listenbrainz.set_options(options);
+                }
+                Command::SyncScrobbleLove {
+                    artists,
+                    title,
+                    loved,
+                } => {
+                    self.lastfm.sync_love(artists.clone(), title.clone(), loved);
+                    self.listenbrainz.sync_love(artists, title, loved);
+                }
+                Command::ListenBrainzCredentialsRestored {
+                    token_lease,
+                    token_result,
+                } => self.on_listenbrainz_credentials_restored(token_lease, token_result),
+                Command::SetListenBrainzEnabled(enabled) => {
+                    self.maybe_restore_lastfm();
+                    self.listenbrainz.set_enabled(enabled);
+                }
+                Command::SetListenBrainzConfig { url, token } => {
+                    self.apply_listenbrainz_config(url, token);
+                }
+                Command::ConnectListenBrainz { url, token } => {
+                    self.apply_listenbrainz_config(url, token);
+                    self.listenbrainz.validate();
+                }
+                Command::DisconnectListenBrainz => self.disconnect_listenbrainz(),
+                Command::FlushListenBrainz => self.listenbrainz.flush(),
+                Command::ListenBrainzEvent(event) => self.on_listenbrainz_event(event),
                 Command::Shutdown => {
                     self.plays.shutdown().await;
+                    self.lastfm.shutdown().await;
+                    self.listenbrainz.shutdown().await;
                     break;
                 }
                 Command::SetPlayReporting(enabled) => self.plays.set_enabled(enabled),
@@ -2009,6 +2185,13 @@ impl Worker {
                 Command::ApplyProxy { request, config } => self.change_proxy(request, config, None),
                 Command::Player(command) => self.player(command),
                 Command::Api(ApiRequest::Search { query, serial }) => self.search(query, serial),
+                Command::Api(ApiRequest::SearchPage {
+                    query,
+                    types,
+                    offset,
+                    serial,
+                    filter,
+                }) => self.search_page(query, types, offset, serial, filter),
                 Command::Api(ApiRequest::Home { generation }) => self.home(generation),
                 Command::Api(ApiRequest::Upload(request)) if request.streams() => {
                     self.upload_file(request);
@@ -2091,6 +2274,8 @@ impl Worker {
                     }
                 }
                 Command::GoOnline => {
+                    self.lastfm.flush();
+                    self.listenbrainz.flush();
                     if let Some((grant, lease)) = self.unverified.take() {
                         self.begin(grant, lease);
                     }
@@ -2101,6 +2286,10 @@ impl Worker {
                     if reachable && let Some(engine) = &self.engine {
                         // A song waiting for the network carries on now.
                         engine.network_back();
+                    }
+                    if reachable {
+                        self.lastfm.flush();
+                        self.listenbrainz.flush();
                     }
                     if reachable && let Some((grant, lease)) = self.unverified.take() {
                         self.begin(grant, lease);
@@ -2309,13 +2498,40 @@ impl Worker {
     // ---- sign-in -----------------------------------------------------------
 
     fn restore_session(&mut self) {
-        self.restoring_proxy = true;
-        let lease = self.credentials.lease(CredentialSlot::Proxy);
-        let commands = self.commands.clone();
-        tokio::spawn(async move {
-            let result = lease.load_patiently().await;
-            let _ = commands.send(Command::ProxyRestored { lease, result });
-        });
+        let wait_for_proxy = matches!(
+            self.engine_config.proxy,
+            ProxyConfig::Http(_) | ProxyConfig::Socks(_)
+        );
+        self.restoring_proxy = wait_for_proxy;
+        if wait_for_proxy {
+            let lease = self.credentials.lease(CredentialSlot::Proxy);
+            let commands = self.commands.clone();
+            tokio::spawn(async move {
+                let result = lease.load_patiently().await;
+                let _ = commands.send(Command::ProxyRestored { lease, result });
+            });
+        } else {
+            // System and Off proxy modes do not require a stored proxy
+            // password before opening connections. Restore the TIDAL sign-in
+            // first so it enters the credential store's single FIFO worker
+            // ahead of the background proxy password lookup for Settings.
+            self.tidal_restore_started = true;
+            let tidal_lease = self.credentials.lease(CredentialSlot::Tidal);
+            let proxy_lease = self.credentials.lease(CredentialSlot::Proxy);
+            let commands = self.commands.clone();
+            tokio::spawn(async move {
+                let tidal_result = tidal_lease.load_patiently().await;
+                let _ = commands.send(Command::CredentialsRestored {
+                    lease: tidal_lease,
+                    result: tidal_result,
+                });
+                let proxy_result = proxy_lease.load_patiently().await;
+                let _ = commands.send(Command::ProxyRestored {
+                    lease: proxy_lease,
+                    result: proxy_result,
+                });
+            });
+        }
     }
 
     fn restore_tidal_grant(&mut self) {
@@ -2330,11 +2546,322 @@ impl Worker {
         });
     }
 
+    fn enable_lastfm_restore(&mut self) {
+        let settings = crate::settings::Settings::load(&self.dirs.settings_file());
+        let options = settings.scrobble_options();
+        self.lastfm
+            .activate(settings.lastfm_enabled, settings.lastfm_api_key, options);
+        self.listenbrainz.activate(
+            settings.listenbrainz_enabled,
+            settings.listenbrainz_url,
+            options,
+        );
+        self.lastfm_restore_pending = true;
+    }
+
+    fn maybe_restore_lastfm(&mut self) {
+        if !std::mem::take(&mut self.lastfm_restore_pending) {
+            return;
+        }
+        let secret_lease = self.credentials.lease(CredentialSlot::LastFmSecret);
+        let session_lease = self.credentials.lease(CredentialSlot::LastFmSession);
+        let lb_lease = self.credentials.lease(CredentialSlot::ListenBrainzToken);
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let secret_result = secret_lease.load_patiently().await;
+            let session_result = session_lease.load_patiently().await;
+            let _ = commands.send(Command::LastFmCredentialsRestored {
+                secret_lease,
+                secret_result,
+                session_lease,
+                session_result,
+            });
+            let token_result = lb_lease.load_patiently().await;
+            let _ = commands.send(Command::ListenBrainzCredentialsRestored {
+                token_lease: lb_lease,
+                token_result,
+            });
+        });
+    }
+
+    fn on_lastfm_credentials_restored(
+        &mut self,
+        secret_lease: CredentialLease,
+        secret_result: Result<crate::credentials::Loaded, crate::credentials::Error>,
+        session_lease: CredentialLease,
+        session_result: Result<crate::credentials::Loaded, crate::credentials::Error>,
+    ) {
+        let secret = if secret_lease.current() {
+            match secret_result {
+                Ok(loaded) => {
+                    if let Some(error) = loaded.warning {
+                        self.emit(Event::LastFmStorageFailed(error));
+                    }
+                    match loaded.grant {
+                        Some(StoredGrant::LastFmSecret(secret)) => Some(secret.secret),
+                        _ => None,
+                    }
+                }
+                Err(error) => {
+                    if error != crate::credentials::Error::Stale {
+                        self.emit(Event::LastFmStorageFailed(error));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let session = if session_lease.current() {
+            match session_result {
+                Ok(loaded) => {
+                    if let Some(error) = loaded.warning {
+                        self.emit(Event::LastFmStorageFailed(error));
+                    }
+                    match loaded.grant {
+                        Some(StoredGrant::LastFmSession(session)) => Some(session),
+                        _ => None,
+                    }
+                }
+                Err(error) => {
+                    if error != crate::credentials::Error::Stale {
+                        self.emit(Event::LastFmStorageFailed(error));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if secret_lease.current() {
+            self.lastfm.set_secret(secret.clone());
+        }
+        if session_lease.current() {
+            self.lastfm.set_session(session.clone());
+        }
+        self.lastfm.set_credentials_loaded();
+        let status = session_lease.current().then_some(match session {
+            Some(session) => crate::lastfm::LastFmStatus::Connected {
+                username: session.username,
+            },
+            None => crate::lastfm::LastFmStatus::Disconnected,
+        });
+        self.emit(Event::LastFmRestored { secret, status });
+    }
+
+    fn apply_lastfm_config(&mut self, api_key: String, api_secret: String) {
+        self.maybe_restore_lastfm();
+        self.lastfm.set_api_key(api_key);
+        let secret = api_secret.trim().to_string();
+        if secret.is_empty() {
+            self.lastfm.set_secret(None);
+            if let Err(error) = self.credentials.revoke(CredentialSlot::LastFmSecret) {
+                self.emit(Event::LastFmStorageFailed(error));
+            }
+            let lease = self.credentials.lease(CredentialSlot::LastFmSecret);
+            let deleting = lease.delete();
+            let events = self.events.clone();
+            let waker = self.waker.clone();
+            tokio::spawn(async move {
+                if let Err(error) = deleting.await
+                    && error != crate::credentials::Error::Stale
+                {
+                    let _ = events.send(Event::LastFmStorageFailed(error));
+                    waker.wake();
+                }
+            });
+        } else {
+            self.lastfm.set_secret(Some(secret.clone()));
+            self.credentials.invalidate(CredentialSlot::LastFmSecret);
+            let lease = self.credentials.lease(CredentialSlot::LastFmSecret);
+            let saving = lease.save(StoredGrant::LastFmSecret(
+                crate::credentials::LastFmSecret { secret },
+            ));
+            let events = self.events.clone();
+            let waker = self.waker.clone();
+            tokio::spawn(async move {
+                if let Err(error) = saving.await
+                    && error != crate::credentials::Error::Stale
+                {
+                    let _ = events.send(Event::LastFmStorageFailed(error));
+                    waker.wake();
+                }
+            });
+        }
+    }
+
+    fn revoke_lastfm_session(&mut self) {
+        if let Err(error) = self.credentials.revoke(CredentialSlot::LastFmSession) {
+            self.emit(Event::LastFmStorageFailed(error));
+        }
+        let lease = self.credentials.lease(CredentialSlot::LastFmSession);
+        let deleting = lease.delete();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            if let Err(error) = deleting.await
+                && error != crate::credentials::Error::Stale
+            {
+                let _ = events.send(Event::LastFmStorageFailed(error));
+                waker.wake();
+            }
+        });
+    }
+
+    fn disconnect_lastfm(&mut self) {
+        self.revoke_lastfm_session();
+        self.lastfm.disconnect();
+    }
+
+    fn on_lastfm_event(&mut self, event: crate::lastfm::ScrobblerEvent) {
+        use crate::lastfm::{LastFmStatus, ScrobblerEvent};
+        match event {
+            ScrobblerEvent::Status(status) => self.emit(Event::LastFmStatus(status)),
+            ScrobblerEvent::AuthUrl(url) => self.emit(Event::LastFmAuthUrl(url)),
+            ScrobblerEvent::Connected(session) => {
+                let username = session.username.clone();
+                self.credentials.invalidate(CredentialSlot::LastFmSession);
+                let lease = self.credentials.lease(CredentialSlot::LastFmSession);
+                let saving = lease.save(StoredGrant::LastFmSession(session));
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = saving.await
+                        && error != crate::credentials::Error::Stale
+                    {
+                        let _ = events.send(Event::LastFmStorageFailed(error));
+                        waker.wake();
+                    }
+                });
+                self.emit(Event::LastFmStatus(LastFmStatus::Connected { username }));
+            }
+            ScrobblerEvent::SessionInvalidated => {
+                self.revoke_lastfm_session();
+                self.emit(Event::LastFmStatus(LastFmStatus::SessionExpired));
+            }
+            ScrobblerEvent::Disconnected => {
+                self.emit(Event::LastFmStatus(LastFmStatus::Disconnected));
+            }
+            ScrobblerEvent::PendingCount(count) => self.emit(Event::LastFmPending(count)),
+            ScrobblerEvent::LastScrobbled(summary) => {
+                self.emit(Event::LastFmLastScrobbled(summary));
+            }
+        }
+    }
+
+    fn on_listenbrainz_credentials_restored(
+        &mut self,
+        token_lease: CredentialLease,
+        token_result: Result<crate::credentials::Loaded, crate::credentials::Error>,
+    ) {
+        let token = if token_lease.current() {
+            match token_result {
+                Ok(loaded) => {
+                    if let Some(error) = loaded.warning {
+                        self.emit(Event::ListenBrainzStorageFailed(error));
+                    }
+                    match loaded.grant {
+                        Some(StoredGrant::ListenBrainzToken(tok)) => Some(tok.token),
+                        _ => None,
+                    }
+                }
+                Err(error) => {
+                    if error != crate::credentials::Error::Stale {
+                        self.emit(Event::ListenBrainzStorageFailed(error));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if token_lease.current() {
+            self.listenbrainz.set_token(token.clone());
+        }
+        self.listenbrainz.set_credentials_loaded();
+        self.emit(Event::ListenBrainzRestored { token });
+    }
+
+    fn apply_listenbrainz_config(&mut self, url: String, token: String) {
+        self.maybe_restore_lastfm();
+        let trimmed_token = token.trim().to_string();
+        if trimmed_token.is_empty() {
+            self.listenbrainz.set_config(url, None);
+            if let Err(error) = self.credentials.revoke(CredentialSlot::ListenBrainzToken) {
+                self.emit(Event::ListenBrainzStorageFailed(error));
+            }
+            let lease = self.credentials.lease(CredentialSlot::ListenBrainzToken);
+            let deleting = lease.delete();
+            let events = self.events.clone();
+            let waker = self.waker.clone();
+            tokio::spawn(async move {
+                if let Err(error) = deleting.await
+                    && error != crate::credentials::Error::Stale
+                {
+                    let _ = events.send(Event::ListenBrainzStorageFailed(error));
+                    waker.wake();
+                }
+            });
+        } else {
+            self.listenbrainz
+                .set_config(url, Some(trimmed_token.clone()));
+            self.credentials
+                .invalidate(CredentialSlot::ListenBrainzToken);
+            let lease = self.credentials.lease(CredentialSlot::ListenBrainzToken);
+            let saving = lease.save(StoredGrant::ListenBrainzToken(
+                crate::credentials::ListenBrainzToken {
+                    token: trimmed_token,
+                },
+            ));
+            let events = self.events.clone();
+            let waker = self.waker.clone();
+            tokio::spawn(async move {
+                if let Err(error) = saving.await
+                    && error != crate::credentials::Error::Stale
+                {
+                    let _ = events.send(Event::ListenBrainzStorageFailed(error));
+                    waker.wake();
+                }
+            });
+        }
+    }
+
+    fn disconnect_listenbrainz(&mut self) {
+        if let Err(error) = self.credentials.revoke(CredentialSlot::ListenBrainzToken) {
+            self.emit(Event::ListenBrainzStorageFailed(error));
+        }
+        let lease = self.credentials.lease(CredentialSlot::ListenBrainzToken);
+        let deleting = lease.delete();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            if let Err(error) = deleting.await
+                && error != crate::credentials::Error::Stale
+            {
+                let _ = events.send(Event::ListenBrainzStorageFailed(error));
+                waker.wake();
+            }
+        });
+        self.listenbrainz.disconnect();
+    }
+
+    fn on_listenbrainz_event(&mut self, event: crate::listenbrainz::ListenBrainzEvent) {
+        use crate::listenbrainz::ListenBrainzEvent;
+        match event {
+            ListenBrainzEvent::Status(status) => self.emit(Event::ListenBrainzStatus(status)),
+            ListenBrainzEvent::PendingCount(count) => self.emit(Event::ListenBrainzPending(count)),
+            ListenBrainzEvent::LastScrobbled(summary) => {
+                self.emit(Event::ListenBrainzLastScrobbled(summary));
+            }
+        }
+    }
+
     fn on_credentials_restored(
         &mut self,
         lease: CredentialLease,
         result: Result<crate::credentials::Loaded, crate::credentials::Error>,
     ) {
+        self.maybe_restore_lastfm();
         if !lease.current() {
             return;
         }
@@ -2609,6 +3136,9 @@ impl Worker {
     fn end_session(&mut self) {
         self.plays.finish_listen();
         self.plays.set_account(None);
+        let stopped = LocalState::default();
+        self.lastfm.observe(&stopped);
+        self.listenbrainz.observe(&stopped);
         self.cancel_search();
         for (_, job) in self.offline_jobs.drain() {
             job.cancel();
@@ -2627,6 +3157,7 @@ impl Worker {
     }
 
     fn sign_out(&mut self) {
+        self.maybe_restore_lastfm();
         self.tidal_restore_started = true;
         self.authorization_attempt += 1;
         self.pkce = None;
@@ -2644,6 +3175,8 @@ impl Worker {
 
     fn engine_notify(&self) -> crate::player::Notify {
         let plays = self.plays.clone();
+        let lastfm = self.lastfm.clone();
+        let listenbrainz = self.listenbrainz.clone();
         let events = self.events.clone();
         let waker = self.waker.clone();
         let local = Arc::clone(&self.local);
@@ -2655,6 +3188,8 @@ impl Worker {
             }
             if let EngineEvent::State(state) = event {
                 plays.observe(&state);
+                lastfm.observe(&state);
+                listenbrainz.observe(&state);
                 *local.lock().unwrap_or_else(|lock| lock.into_inner()) = state.clone();
                 let _ = events.send(Event::Local(Box::new(state)));
                 waker.wake();
@@ -3312,6 +3847,24 @@ impl Worker {
         self.search_tasks.push(task);
     }
 
+    fn search_page(
+        &mut self,
+        query: String,
+        types: &'static [&'static str],
+        offset: u32,
+        serial: u64,
+        filter: crate::model::SearchFilter,
+    ) {
+        let task = self.dispatch(ApiRequest::SearchPage {
+            query,
+            types,
+            offset,
+            serial,
+            filter,
+        });
+        self.search_tasks.push(task);
+    }
+
     /// Reads Home: the shelves first, then the cards of each shelf TIDAL
     /// sent without them, a few at a time, each answered as it arrives.
     /// With `TIDALFAST_DUMP_HOME=1`, TIDAL's raw answers and the timings
@@ -3702,6 +4255,7 @@ fn response_expired(response: &ApiResponse) -> bool {
         ApiResponse::Contains { result, .. } => expired(result),
         ApiResponse::SearchStarted { .. } => false,
         ApiResponse::Search { result, .. } => expired(result),
+        ApiResponse::SearchPage { result, .. } => expired(result),
         ApiResponse::Suggestions { result, .. } => expired(result),
         ApiResponse::PlaySearch { result, .. } => expired(result),
         ApiResponse::Artist { result, .. } => expired(result),
@@ -4085,6 +4639,17 @@ async fn handle(api: &ApiGateway, request: ApiRequest) -> ApiResponse {
             )),
             query,
             serial,
+        },
+        ApiRequest::SearchPage {
+            query,
+            types,
+            offset,
+            serial,
+            filter,
+        } => ApiResponse::SearchPage {
+            result: call!(search_page(&query, types, offset)),
+            serial,
+            filter,
         },
         ApiRequest::PlaySearch {
             kind,
@@ -5237,6 +5802,11 @@ mod backend_regression_tests {
             serial: 1,
             result: Err(expired_err()),
         }));
+        assert!(response_expired(&ApiResponse::SearchPage {
+            serial: 1,
+            filter: crate::model::SearchFilter::Songs,
+            result: Err(expired_err()),
+        }));
         assert!(response_expired(&ApiResponse::Album {
             id: "a1".into(),
             result: Err(expired_err()),
@@ -5622,5 +6192,203 @@ mod backend_regression_tests {
         assert_eq!(back.track_number, Some(5));
         assert_eq!(back.disc_number, Some(2));
         assert_eq!(back.external_ids.isrc.as_deref(), Some("USABC2600005"));
+    }
+
+    #[test]
+    fn non_manual_proxy_starts_tidal_restore_without_blocking_on_proxy_keyring() {
+        let root = crate::paths::unique_test_dir("backend-proxy-startup-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (proxy, expected_wait) in [
+                (ProxyConfig::System, false),
+                (ProxyConfig::Off, false),
+                (
+                    crate::settings::Settings {
+                        proxy_mode: crate::settings::ProxyMode::Http,
+                        proxy_host: "127.0.0.1".into(),
+                        proxy_port: "8080".into(),
+                        ..Default::default()
+                    }
+                    .proxy_config()
+                    .unwrap(),
+                    true,
+                ),
+            ] {
+                let config = crate::app::engine_config(
+                    &dirs,
+                    &crate::settings::Settings::default(),
+                    proxy,
+                    Arc::default(),
+                );
+                let gate = RuntimeGate::new(tokio::runtime::Handle::current());
+                let http = Http::unavailable("test".into());
+                let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+                let activity = Arc::new(NetActivity::default());
+                let (event_tx, _event_rx) = std::sync::mpsc::channel();
+                let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+                let mut worker = Worker::new(
+                    gate,
+                    dirs.clone(),
+                    config,
+                    http,
+                    art,
+                    activity,
+                    event_tx,
+                    command_tx,
+                    Waker::default(),
+                );
+                worker.restore_session();
+                assert_eq!(worker.restoring_proxy, expected_wait);
+                assert_eq!(worker.tidal_restore_started, !expected_wait);
+                let first = tokio::time::timeout(Duration::from_secs(5), command_rx.recv())
+                    .await
+                    .expect("first restore command arrives")
+                    .expect("command channel open");
+                if expected_wait {
+                    assert!(matches!(first, Command::ProxyRestored { .. }));
+                } else {
+                    assert!(matches!(first, Command::CredentialsRestored { .. }));
+                    let second = tokio::time::timeout(Duration::from_secs(5), command_rx.recv())
+                        .await
+                        .expect("second restore command arrives")
+                        .expect("command channel open");
+                    assert!(matches!(second, Command::ProxyRestored { .. }));
+                }
+                worker.plays.shutdown().await;
+                worker.lastfm.shutdown().await;
+                worker.listenbrainz.shutdown().await;
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn demo_mode_does_not_restore_lastfm_and_tidal_signout_keeps_lastfm() {
+        let root = crate::paths::unique_test_dir("backend-lastfm-isolation-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let config = crate::app::engine_config(
+            &dirs,
+            &crate::settings::Settings::default(),
+            ProxyConfig::Off,
+            Arc::default(),
+        );
+        // Demo mode (`restore_sign_in = false`) never touches Last.fm keyring slots.
+        let mut backend = Backend::spawn(dirs.clone(), config.clone(), Waker::default(), false);
+        std::thread::sleep(Duration::from_millis(40));
+        let events = backend.poll();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::LastFmRestored { .. })),
+            "demo/no-restore launch must never restore Last.fm credentials"
+        );
+        backend.shutdown();
+
+        // Signing out of TIDAL preserves Last.fm secret and session slots.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let gate = RuntimeGate::new(tokio::runtime::Handle::current());
+            let http = Http::unavailable("test".into());
+            let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+            let activity = Arc::new(NetActivity::default());
+            let (event_tx, _event_rx) = std::sync::mpsc::channel();
+            let (command_tx, _command_rx) = mpsc::unbounded_channel();
+            let mut worker = Worker::new(
+                gate,
+                dirs.clone(),
+                config,
+                http,
+                art,
+                activity,
+                event_tx,
+                command_tx,
+                Waker::default(),
+            );
+            assert!(!worker.lastfm_restore_pending);
+            worker
+                .credentials
+                .lease(CredentialSlot::LastFmSecret)
+                .save(StoredGrant::LastFmSecret(
+                    crate::credentials::LastFmSecret {
+                        secret: "kept-secret".into(),
+                    },
+                ))
+                .await
+                .unwrap();
+            worker
+                .credentials
+                .lease(CredentialSlot::LastFmSession)
+                .save(StoredGrant::LastFmSession(
+                    crate::credentials::LastFmSession {
+                        key: "kept-session".into(),
+                        username: "listener".into(),
+                    },
+                ))
+                .await
+                .unwrap();
+            worker
+                .credentials
+                .lease(CredentialSlot::ListenBrainzToken)
+                .save(StoredGrant::ListenBrainzToken(
+                    crate::credentials::ListenBrainzToken {
+                        token: "kept-lb-token".into(),
+                    },
+                ))
+                .await
+                .unwrap();
+
+            worker.sign_out();
+            assert!(
+                worker
+                    .credentials
+                    .lease(CredentialSlot::LastFmSecret)
+                    .load()
+                    .await
+                    .unwrap()
+                    .grant
+                    .is_some()
+            );
+            assert!(
+                worker
+                    .credentials
+                    .lease(CredentialSlot::LastFmSession)
+                    .load()
+                    .await
+                    .unwrap()
+                    .grant
+                    .is_some()
+            );
+            assert!(
+                worker
+                    .credentials
+                    .lease(CredentialSlot::ListenBrainzToken)
+                    .load()
+                    .await
+                    .unwrap()
+                    .grant
+                    .is_some()
+            );
+            worker.plays.shutdown().await;
+            worker.lastfm.shutdown().await;
+            worker.listenbrainz.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

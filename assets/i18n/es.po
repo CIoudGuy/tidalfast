@@ -4610,3 +4610,100 @@ msgstr "Subida completada"
 #: src/app/uploads.rs:868
 msgid "Couldn't save your changes. Try again."
 msgstr "No se pudieron guardar los cambios. Inténtalo de nuevo."
+
+
+#: src/ui/settings.rs:949
+msgid "Scrobble to Last.fm"
+msgstr "Hacer scrobble en Last.fm"
+
+#: src/ui/settings.rs:985
+msgid "API key"
+msgstr "Clave de API"
+
+#: src/ui/settings.rs:1007
+msgid "API secret"
+msgstr "Secreto de API"
+
+#: src/ui/settings.rs:1035
+msgid "Disconnect"
+msgstr "Desconectar"
+
+#: src/ui/settings.rs:1045
+msgid "Connected as {username}"
+msgstr "Conectado como {username}"
+
+#: src/ui/settings.rs:1062
+msgid "Waiting for Last.fm..."
+msgstr "Esperando a Last.fm..."
+
+#: src/ui/settings.rs:1075
+msgid "Connect"
+msgstr "Conectar"
+
+#: src/ui/settings.rs:1089
+msgid "Session expired"
+msgstr "Sesión expirada"
+
+#: src/ui/settings.rs
+msgid "Scrobbling"
+msgstr "Scrobbling"
+
+#: src/ui/settings.rs
+msgid "Scrobble to ListenBrainz"
+msgstr "Hacer scrobbling en ListenBrainz"
+
+#: src/ui/settings.rs
+msgid "Send Now Playing"
+msgstr "Enviar reproducción actual"
+
+#: src/ui/settings.rs
+msgid "Sync liked tracks"
+msgstr "Sincronizar canciones favoritas"
+
+#: src/ui/settings.rs
+msgid "Scrobble after"
+msgstr "Hacer scrobbling tras"
+
+#: src/ui/settings.rs
+msgid "Include all artists"
+msgstr "Incluir todos los artistas"
+
+#: src/ui/settings.rs
+msgid "Strip remaster tags"
+msgstr "Quitar etiquetas de remasterización"
+
+#: src/ui/settings.rs
+msgid "Strip featuring tags"
+msgstr "Quitar etiquetas de colaboración"
+
+#: src/ui/settings.rs
+msgid "Scrobble music videos"
+msgstr "Hacer scrobbling de vídeos musicales"
+
+#: src/ui/settings.rs
+msgid "Get API key"
+msgstr "Obtener clave API"
+
+#: src/ui/settings.rs
+msgid "Get token"
+msgstr "Obtener token"
+
+#: src/ui/settings.rs
+msgid "User token"
+msgstr "Token de usuario"
+
+#: src/ui/settings.rs
+msgid "Server URL"
+msgstr "URL del servidor"
+
+#: src/ui/settings.rs
+msgid "Checking token..."
+msgstr "Comprobando token..."
+
+#: src/ui/settings.rs
+msgid "Invalid token"
+msgstr "Token no válido"
+
+#: src/ui/settings.rs
+msgid "{count} queued"
+msgstr "{count} en cola"

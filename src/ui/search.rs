@@ -31,7 +31,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     };
     let labels: Vec<_> = order.iter().map(|f| (*f, f.label(app.locale))).collect();
     let mut chosen = None;
-    egui::Frame::new()
+    let pills_bg = if super::plugin_dom::on() {
+        Some((
+            ui.painter().add(egui::Shape::Noop),
+            ui.painter().add(egui::Shape::Noop),
+        ))
+    } else {
+        None
+    };
+    let bar_resp = egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(12, 0))
         .show(ui, |ui| {
             // TIDAL keeps the pills in one row that scrolls sideways when
@@ -41,6 +49,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // past the edge can still be reached.
             chosen = filter_pills(ui, &labels, app.search.filter);
         });
+    if let Some((area_slot, pills_slot)) = pills_bg {
+        use crate::luna::dom_anchors::keys;
+        let bar_rect =
+            Rect::from_x_y_ranges(ui.max_rect().x_range(), bar_resp.response.rect.y_range());
+        for (slot, key) in [
+            (area_slot, keys::SEARCH_PILLS_AREA),
+            (pills_slot, keys::SEARCH_PILLS),
+        ] {
+            if let Some(look) = super::plugin_dom::anchor_look(key).filter(|l| l.paints_box()) {
+                super::plugin_dom::paint_box_in(ui, slot, key, &look, bar_rect);
+                look.claim();
+            }
+            super::plugin_dom::part_layer(ui, key);
+        }
+    }
     if let Some(filter) = chosen {
         app.actions.push(Action::SetSearchFilter(filter));
     }

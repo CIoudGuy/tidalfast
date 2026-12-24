@@ -61,6 +61,8 @@ pub struct Pixels {
     pub h: u32,
     pub version: u64,
     pub rgba: Vec<u8>,
+    /// True when every pixel in `rgba` is transparent zero (`[0, 0, 0, 0]`).
+    pub blank: bool,
 }
 
 /// A WebGL2 canvas: what one frame drew.
@@ -382,12 +384,12 @@ pub fn test_frame(id: u64, f: Option<Frame>) {
     set_frame(id, f);
 }
 
-fn set_frame(id: u64, f: Option<Frame>) {
+fn set_frame(id: u64, f: Option<Frame>) -> Option<Frame> {
     let mut m = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
     match f {
         Some(f) => m.insert(id, f),
         None => m.remove(&id),
-    };
+    }
 }
 
 /// The vertex inputs (`in` / `attribute`) a vertex shader declares, in
@@ -463,10 +465,17 @@ struct Surface {
     /// Bumped by every change; published when it differs.
     version: u64,
     published: u64,
+    /// True when every pixel in `pix` is known to be transparent zero.
+    blank: bool,
+    /// Whether the most recently published frame was blank.
+    published_blank: bool,
     /// A loaded image's file, decoded into `pix` on first use: pages load
     /// many images they never draw (uwu-ifier preloads a hundred). Until
     /// then it holds no pixels and counts nothing against the budget.
     encoded: Option<Vec<u8>>,
+    /// Recycled RGBA frame buffers reclaimed from replaced `Arc<Pixels>`
+    /// snapshots via `Arc::try_unwrap`, avoiding per-frame heap churn at 60 Hz.
+    spare_bufs: Vec<Vec<u8>>,
 }
 
 impl Surface {
@@ -480,7 +489,10 @@ impl Surface {
             saved: Vec::new(),
             version: 1,
             published: 0,
+            blank: true,
+            published_blank: false,
             encoded: None,
+            spare_bufs: Vec::new(),
         }
     }
 
@@ -495,7 +507,10 @@ impl Surface {
             saved: Vec::new(),
             version: 1,
             published: 0,
+            blank: false,
+            published_blank: false,
             encoded: Some(data),
+            spare_bufs: Vec::new(),
         }
     }
 
@@ -599,11 +614,21 @@ fn throw(ctx: &Ctx<'_>, msg: impl std::fmt::Display) -> rquickjs::Error {
     Exception::throw_message(ctx, &msg.to_string())
 }
 
-fn floats(buf: &ArrayBuffer<'_>) -> Vec<f32> {
-    // SAFETY: copied out at once; no JavaScript runs while the slice lives.
+/// Borrows an `ArrayBuffer`'s `f32` payload without copying when aligned on
+/// little-endian hosts (the normal case for QuickJS buffers).
+fn with_floats<R>(buf: &ArrayBuffer<'_>, f: impl FnOnce(&[f32]) -> R) -> R {
+    // SAFETY: no JavaScript runs while the slice lives.
     let bytes = unsafe { buf.as_bytes() }.unwrap_or_default();
+    let count = bytes.len() / 4;
+    #[cfg(target_endian = "little")]
+    if count > 0 && bytes.as_ptr().cast::<f32>().is_aligned() {
+        // SAFETY: `bytes` covers `count * 4` valid bytes and is aligned to `f32`.
+        let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), count) };
+        return f(slice);
+    }
     let (words, _) = bytes.as_chunks::<4>();
-    words.iter().map(|c| f32::from_le_bytes(*c)).collect()
+    let v: Vec<f32> = words.iter().map(|c| f32::from_le_bytes(*c)).collect();
+    f(&v)
 }
 
 fn bytes(buf: &ArrayBuffer<'_>) -> Vec<u8> {
@@ -1005,43 +1030,446 @@ fn decode<'js>(ctx: Ctx<'js>, buf: ArrayBuffer<'js>) -> rquickjs::Result<Vec<f64
     Ok(vec![id as f64, f64::from(w), f64::from(h)])
 }
 
-/// `fill(id, path, paint, evenodd, blend)`.
-fn fill(id: f64, path: ArrayBuffer<'_>, paint: ArrayBuffer<'_>, evenodd: bool, mode: f64) {
-    let (p, pa) = (floats(&path), floats(&paint));
-    let Some(path) = path_of(&p) else { return };
-    let id = id as u64;
-    with(|s| {
-        let src = take_source(s, id, &pa);
-        if let Some(sur) = s.surfaces.get_mut(&id) {
-            let rule = if evenodd {
-                FillRule::EvenOdd
+enum FastFill {
+    NotHandled,
+    NoOp,
+    Drawn,
+}
+
+/// Builds a transformed rectangle path from `[x, y, w, h, a, b, c, d, e, f]`.
+fn rect_path(r: &[f32]) -> Option<tiny_skia::Path> {
+    let (x, y, w, h) = (r[0], r[1], r[2], r[3]);
+    let (a, b, c, d, e, f) = (r[4], r[5], r[6], r[7], r[8], r[9]);
+    let pt = |px: f32, py: f32| (a * px + c * py + e, b * px + d * py + f);
+    let (x0, y0) = pt(x, y);
+    let (x1, y1) = pt(x + w, y);
+    let (x2, y2) = pt(x + w, y + h);
+    let (x3, y3) = pt(x, y + h);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    pb.line_to(x2, y2);
+    pb.line_to(x3, y3);
+    pb.close();
+    pb.finish()
+}
+
+/// Fast direct rasterizer for axis-aligned concentric radial gradients inside a
+/// rectangle (glows, blooms, spotlights, particles). Clips tightly to the
+/// ellipse's exact scanlines so transparent corners do zero work, and uses a
+/// stack premultiplied LUT. Falls back to `tiny_skia` whenever clips,
+/// rotations, non-concentric circles, subpixel rect edges, or other blend
+/// modes are used.
+fn fill_radial_rect_fast(
+    pix: &mut Pixmap,
+    rect_dev: [f32; 4],
+    pa: &[f32],
+    mode: BlendMode,
+) -> FastFill {
+    if pa.first().copied().unwrap_or(0.0) as u32 != 2 || pa.len() < 14 {
+        return FastFill::NotHandled;
+    }
+    if !matches!(
+        mode,
+        BlendMode::SourceOver | BlendMode::Plus | BlendMode::Screen
+    ) {
+        return FastFill::NotHandled;
+    }
+    let (x0, y0, r0) = (pa[1], pa[2], pa[3].max(0.0));
+    let (x1, y1, r1) = (pa[4], pa[5], pa[6].max(0.0));
+    if r0 != 0.0 || r1 <= 0.0 || (x0 - x1).abs() > 1e-6 || (y0 - y1).abs() > 1e-6 {
+        return FastFill::NotHandled;
+    }
+    let (pm_a, pm_b, pm_c, pm_d, pm_e, pm_f) = (pa[7], pa[8], pa[9], pa[10], pa[11], pa[12]);
+    if pm_b != 0.0 || pm_c != 0.0 || pm_a.abs() <= 1e-6 || pm_d.abs() <= 1e-6 {
+        return FastFill::NotHandled;
+    }
+    let mut st = stops(&pa[13..], 0.0);
+    if st.len() < 2 {
+        return FastFill::NotHandled;
+    }
+    if st.windows(2).any(|w| w[1].0 < w[0].0) {
+        st.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let cx = pm_a * x0 + pm_e;
+    let cy = pm_d * y0 + pm_f;
+    let rx = pm_a.abs() * r1;
+    let ry = pm_d.abs() * r1;
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !rx.is_finite()
+        || !ry.is_finite()
+        || rx <= 0.0
+        || ry <= 0.0
+    {
+        return FastFill::NotHandled;
+    }
+    let [dx0, dy0, dx1, dy1] = rect_dev;
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return FastFill::NoOp;
+    }
+    let (w, h) = (pix.width() as f32, pix.height() as f32);
+    let outer_transparent = st.last().is_some_and(|(_, c)| c.alpha() <= 1.0 / 512.0);
+    if outer_transparent {
+        let edge_ok = |v: f32, outside_ellipse: bool, outside_canvas: bool| {
+            outside_ellipse || outside_canvas || v.fract() == 0.0
+        };
+        if !(edge_ok(dx0, dx0 <= cx - rx, dx0 <= 0.0)
+            && edge_ok(dx1, dx1 >= cx + rx, dx1 >= w)
+            && edge_ok(dy0, dy0 <= cy - ry, dy0 <= 0.0)
+            && edge_ok(dy1, dy1 >= cy + ry, dy1 >= h))
+        {
+            return FastFill::NotHandled;
+        }
+    } else if !((dx0 <= 0.0 || dx0.fract() == 0.0)
+        && (dx1 >= w || dx1.fract() == 0.0)
+        && (dy0 <= 0.0 || dy0.fract() == 0.0)
+        && (dy1 >= h || dy1.fract() == 0.0))
+    {
+        return FastFill::NotHandled;
+    }
+
+    const LUT_LEN: usize = 1024;
+    let mut lut = [[0u8; 4]; LUT_LEN];
+    let straight = |c: Color| -> [f32; 4] { [c.red(), c.green(), c.blue(), c.alpha()] };
+    let mut any_visible = false;
+    let mut si = 0usize;
+    let last_stop = st.len() - 1;
+    for (i, entry) in lut.iter_mut().enumerate() {
+        let t = i as f32 / (LUT_LEN - 1) as f32;
+        while si < last_stop && st[si + 1].0 <= t {
+            si += 1;
+        }
+        // Interpolate stops in straight sRGBA and premultiply afterwards,
+        // matching HTML5 Canvas2D gradients and tiny-skia's RadialGradient.
+        let rgba = if t <= st[0].0 {
+            straight(st[0].1)
+        } else if si >= last_stop {
+            straight(st[last_stop].1)
+        } else {
+            let (t0, c0) = (st[si].0, straight(st[si].1));
+            let (t1, c1) = (st[si + 1].0, straight(st[si + 1].1));
+            let span = t1 - t0;
+            if span <= 1e-7 {
+                c1
             } else {
-                FillRule::Winding
+                let f = ((t - t0) / span).clamp(0.0, 1.0);
+                [
+                    c0[0] + (c1[0] - c0[0]) * f,
+                    c0[1] + (c1[1] - c0[1]) * f,
+                    c0[2] + (c1[2] - c0[2]) * f,
+                    c0[3] + (c1[3] - c0[3]) * f,
+                ]
+            }
+        };
+        let a = rgba[3].clamp(0.0, 1.0);
+        let px = [
+            ((rgba[0].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
+            ((rgba[1].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
+            ((rgba[2].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
+            (a * 255.0 + 0.5) as u8,
+        ];
+        if px != [0, 0, 0, 0] {
+            any_visible = true;
+        }
+        *entry = px;
+    }
+    if !any_visible {
+        return FastFill::NoOp;
+    }
+
+    let mut bx0 = dx0.max(0.0);
+    let mut bx1 = dx1.min(w);
+    let mut by0 = dy0.max(0.0);
+    let mut by1 = dy1.min(h);
+    if outer_transparent {
+        bx0 = bx0.max((cx - rx).floor());
+        bx1 = bx1.min((cx + rx).ceil());
+        by0 = by0.max((cy - ry).floor());
+        by1 = by1.min((cy + ry).ceil());
+    }
+    let pw = pix.width() as usize;
+    let ph = pix.height() as usize;
+    let x_start = (bx0.max(0.0) as usize).min(pw);
+    let x_end = (bx1.max(0.0) as usize).min(pw);
+    let y_start = (by0.max(0.0) as usize).min(ph);
+    let y_end = (by1.max(0.0) as usize).min(ph);
+    if x_start >= x_end || y_start >= y_end {
+        return FastFill::NoOp;
+    }
+
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    let scale = (LUT_LEN - 1) as f32;
+    let (pixels, _) = pix.data_mut().as_chunks_mut::<4>();
+    for py in y_start..y_end {
+        let ny = (py as f32 + 0.5 - cy) * inv_ry;
+        let ny2 = ny * ny;
+        let (row_x0, row_x1) = if outer_transparent {
+            if ny2 >= 1.0 {
+                continue;
+            }
+            let half = (1.0 - ny2).sqrt() * rx;
+            let lo = ((cx - half).floor().max(0.0) as usize).max(x_start);
+            let hi = ((cx + half).ceil().max(0.0) as usize).min(x_end);
+            if lo >= hi {
+                continue;
+            }
+            (lo, hi)
+        } else {
+            (x_start, x_end)
+        };
+        let row = &mut pixels[py * pw + row_x0..py * pw + row_x1];
+        let mut nx = (row_x0 as f32 + 0.5 - cx) * inv_rx;
+        match mode {
+            BlendMode::Plus => {
+                for dst in row {
+                    let d2 = nx * nx + ny2;
+                    nx += inv_rx;
+                    let s = if d2 < 1.0 {
+                        lut[((d2.sqrt() * scale + 0.5) as usize).min(LUT_LEN - 1)]
+                    } else if outer_transparent {
+                        continue;
+                    } else {
+                        lut[LUT_LEN - 1]
+                    };
+                    dst[0] = dst[0].saturating_add(s[0]);
+                    dst[1] = dst[1].saturating_add(s[1]);
+                    dst[2] = dst[2].saturating_add(s[2]);
+                    dst[3] = dst[3].saturating_add(s[3]);
+                }
+            }
+            BlendMode::SourceOver => {
+                for dst in row {
+                    let d2 = nx * nx + ny2;
+                    nx += inv_rx;
+                    let s = if d2 < 1.0 {
+                        lut[((d2.sqrt() * scale + 0.5) as usize).min(LUT_LEN - 1)]
+                    } else if outer_transparent {
+                        continue;
+                    } else {
+                        lut[LUT_LEN - 1]
+                    };
+                    if s == [0, 0, 0, 0] {
+                        continue;
+                    }
+                    if s[3] == 255 {
+                        *dst = s;
+                    } else {
+                        let inv_a = 255 - u32::from(s[3]);
+                        dst[0] =
+                            s[0].saturating_add(((u32::from(dst[0]) * inv_a + 127) / 255) as u8);
+                        dst[1] =
+                            s[1].saturating_add(((u32::from(dst[1]) * inv_a + 127) / 255) as u8);
+                        dst[2] =
+                            s[2].saturating_add(((u32::from(dst[2]) * inv_a + 127) / 255) as u8);
+                        dst[3] =
+                            s[3].saturating_add(((u32::from(dst[3]) * inv_a + 127) / 255) as u8);
+                    }
+                }
+            }
+            BlendMode::Screen => {
+                for dst in row {
+                    let d2 = nx * nx + ny2;
+                    nx += inv_rx;
+                    let s = if d2 < 1.0 {
+                        lut[((d2.sqrt() * scale + 0.5) as usize).min(LUT_LEN - 1)]
+                    } else if outer_transparent {
+                        continue;
+                    } else {
+                        lut[LUT_LEN - 1]
+                    };
+                    for c in 0..4 {
+                        let sc = u32::from(s[c]);
+                        let dc = u32::from(dst[c]);
+                        dst[c] = (sc + dc - (sc * dc + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+            _ => return FastFill::NotHandled,
+        }
+    }
+    FastFill::Drawn
+}
+
+/// `fillRect(id, rect_and_m, paint, blend)`.
+fn fill_rect(id: f64, rect: ArrayBuffer<'_>, paint: ArrayBuffer<'_>, mode: f64) {
+    with_floats(&rect, |r| {
+        if r.len() < 10 || r[..10].iter().any(|v| !v.is_finite()) || r[2] == 0.0 || r[3] == 0.0 {
+            return;
+        }
+        let id = id as u64;
+        let bm = blend(mode as f32);
+        with_floats(&paint, |pa| {
+            with(|s| {
+                let axis_aligned = r[5] == 0.0 && r[6] == 0.0;
+                if axis_aligned
+                    && let Some(sur) = s.surfaces.get_mut(&id)
+                    && sur.clip.is_none()
+                {
+                    let (a, d, e, f) = (r[4], r[7], r[8], r[9]);
+                    let dx0 = (a * r[0] + e).min(a * (r[0] + r[2]) + e);
+                    let dx1 = (a * r[0] + e).max(a * (r[0] + r[2]) + e);
+                    let dy0 = (d * r[1] + f).min(d * (r[1] + r[3]) + f);
+                    let dy1 = (d * r[1] + f).max(d * (r[1] + r[3]) + f);
+                    if let Some(pix) = &mut sur.pix {
+                        match fill_radial_rect_fast(pix, [dx0, dy0, dx1, dy1], pa, bm) {
+                            FastFill::Drawn => {
+                                sur.blank = false;
+                                sur.version += 1;
+                                return;
+                            }
+                            FastFill::NoOp => return,
+                            FastFill::NotHandled => {}
+                        }
+                        if pa.first().copied().unwrap_or(0.0) as u32 == 0
+                            && let Some(rc) = Rect::from_ltrb(dx0, dy0, dx1, dy1)
+                        {
+                            let p = paint_with(shader(pa, None), mode as f32);
+                            pix.fill_rect(rc, &p, Transform::identity(), None);
+                            sur.blank = false;
+                            sur.version += 1;
+                            return;
+                        }
+                    }
+                }
+                let Some(path) = rect_path(r) else { return };
+                let src = take_source(s, id, pa);
+                if let Some(sur) = s.surfaces.get_mut(&id) {
+                    if let Some(pix) = &mut sur.pix {
+                        let p = paint_with(
+                            shader(pa, src.as_ref().and_then(|x| x.1.pix.as_ref())),
+                            mode as f32,
+                        );
+                        pix.fill_path(
+                            &path,
+                            &p,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            sur.clip.as_ref(),
+                        );
+                    }
+                    sur.blank = false;
+                    sur.version += 1;
+                }
+                put_back(s, src);
+            });
+        });
+    });
+}
+
+/// `clearRect(id, rect_and_m)`.
+fn clear_rect(id: f64, rect: ArrayBuffer<'_>) {
+    with_floats(&rect, |r| {
+        if r.len() < 10 || r[..10].iter().any(|v| !v.is_finite()) || r[2] == 0.0 || r[3] == 0.0 {
+            return;
+        }
+        let id = id as u64;
+        with(|s| {
+            let Some(sur) = s.surfaces.get_mut(&id) else {
+                return;
             };
+            if sur.blank {
+                return;
+            }
+            if sur.clip.is_none() && r[5] == 0.0 && r[6] == 0.0 {
+                let (a, d, e, f) = (r[4], r[7], r[8], r[9]);
+                let dx0 = (a * r[0] + e).min(a * (r[0] + r[2]) + e);
+                let dx1 = (a * r[0] + e).max(a * (r[0] + r[2]) + e);
+                let dy0 = (d * r[1] + f).min(d * (r[1] + r[3]) + f);
+                let dy1 = (d * r[1] + f).max(d * (r[1] + r[3]) + f);
+                let (sw, sh) = (sur.w as f32, sur.h as f32);
+                if dx0 <= 0.0 && dy0 <= 0.0 && dx1 >= sw && dy1 >= sh {
+                    if let Some(pix) = &mut sur.pix {
+                        pix.data_mut().fill(0);
+                    }
+                    sur.blank = true;
+                    sur.version += 1;
+                    return;
+                }
+                if dx1 <= 0.0 || dy1 <= 0.0 || dx0 >= sw || dy0 >= sh {
+                    return;
+                }
+                if dx0.fract() == 0.0
+                    && dy0.fract() == 0.0
+                    && dx1.fract() == 0.0
+                    && dy1.fract() == 0.0
+                {
+                    let ix0 = (dx0.max(0.0) as usize).min(sur.w as usize);
+                    let ix1 = (dx1.min(sw) as usize).min(sur.w as usize);
+                    let iy0 = (dy0.max(0.0) as usize).min(sur.h as usize);
+                    let iy1 = (dy1.min(sh) as usize).min(sur.h as usize);
+                    if ix0 < ix1 && iy0 < iy1 {
+                        if let Some(pix) = &mut sur.pix {
+                            let stride = sur.w as usize * 4;
+                            let data = pix.data_mut();
+                            for row in iy0..iy1 {
+                                data[row * stride + ix0 * 4..row * stride + ix1 * 4].fill(0);
+                            }
+                        }
+                        sur.version += 1;
+                    }
+                    return;
+                }
+            }
+            let Some(path) = rect_path(r) else { return };
             if let Some(pix) = &mut sur.pix {
-                let paint = paint_with(
-                    shader(&pa, src.as_ref().and_then(|x| x.1.pix.as_ref())),
-                    mode as f32,
-                );
+                let p = paint_with(Shader::SolidColor(Color::BLACK), 26.0);
                 pix.fill_path(
                     &path,
-                    &paint,
-                    rule,
+                    &p,
+                    FillRule::Winding,
                     Transform::identity(),
                     sur.clip.as_ref(),
                 );
             }
             sur.version += 1;
-        }
-        put_back(s, src);
+        });
+    });
+}
+
+/// `fill(id, path, paint, evenodd, blend)`.
+fn fill(id: f64, path: ArrayBuffer<'_>, paint: ArrayBuffer<'_>, evenodd: bool, mode: f64) {
+    let Some(path) = with_floats(&path, path_of) else {
+        return;
+    };
+    let id = id as u64;
+    with_floats(&paint, |pa| {
+        with(|s| {
+            let src = take_source(s, id, pa);
+            if let Some(sur) = s.surfaces.get_mut(&id) {
+                let rule = if evenodd {
+                    FillRule::EvenOdd
+                } else {
+                    FillRule::Winding
+                };
+                if let Some(pix) = &mut sur.pix {
+                    let paint = paint_with(
+                        shader(pa, src.as_ref().and_then(|x| x.1.pix.as_ref())),
+                        mode as f32,
+                    );
+                    pix.fill_path(
+                        &path,
+                        &paint,
+                        rule,
+                        Transform::identity(),
+                        sur.clip.as_ref(),
+                    );
+                }
+                sur.blank = false;
+                sur.version += 1;
+            }
+            put_back(s, src);
+        });
     });
 }
 
 /// `stroke(id, path, paint, [width, cap, join, miter, blend, dashOffset,
 /// dash...])`.
 fn stroke(id: f64, path: ArrayBuffer<'_>, paint: ArrayBuffer<'_>, opts: Vec<f64>) {
-    let (p, pa) = (floats(&path), floats(&paint));
-    let Some(path) = path_of(&p) else { return };
+    let Some(path) = with_floats(&path, path_of) else {
+        return;
+    };
     let o = |i: usize| opts.get(i).copied().unwrap_or(0.0) as f32;
     let width = o(0);
     // Also rejects NaN.
@@ -1069,24 +1497,27 @@ fn stroke(id: f64, path: ArrayBuffer<'_>, paint: ArrayBuffer<'_>, opts: Vec<f64>
         },
     };
     let id = id as u64;
-    with(|s| {
-        let src = take_source(s, id, &pa);
-        if let Some(sur) = s.surfaces.get_mut(&id) {
-            if let Some(pix) = &mut sur.pix {
-                let paint = paint_with(
-                    shader(&pa, src.as_ref().and_then(|x| x.1.pix.as_ref())),
-                    o(4),
-                );
-                pix.stroke_path(&path, &paint, &st, Transform::identity(), sur.clip.as_ref());
+    with_floats(&paint, |pa| {
+        with(|s| {
+            let src = take_source(s, id, pa);
+            if let Some(sur) = s.surfaces.get_mut(&id) {
+                if let Some(pix) = &mut sur.pix {
+                    let paint = paint_with(
+                        shader(pa, src.as_ref().and_then(|x| x.1.pix.as_ref())),
+                        o(4),
+                    );
+                    pix.stroke_path(&path, &paint, &st, Transform::identity(), sur.clip.as_ref());
+                }
+                sur.blank = false;
+                sur.version += 1;
             }
-            sur.version += 1;
-        }
-        put_back(s, src);
+            put_back(s, src);
+        });
     });
 }
 
 fn clip(id: f64, path: ArrayBuffer<'_>, evenodd: bool) {
-    let p = floats(&path);
+    let built = with_floats(&path, path_of);
     let rule = if evenodd {
         FillRule::EvenOdd
     } else {
@@ -1096,7 +1527,7 @@ fn clip(id: f64, path: ArrayBuffer<'_>, evenodd: bool) {
         let Some(sur) = s.surfaces.get_mut(&(id as u64)) else {
             return;
         };
-        let Some(path) = path_of(&p) else {
+        let Some(path) = built else {
             // Clipping to nothing.
             sur.clip = Mask::new(sur.w.max(1), sur.h.max(1));
             return;
@@ -1136,12 +1567,18 @@ fn restore(id: f64) {
 fn clear_all(id: f64) {
     with(|s| {
         if let Some(sur) = s.surfaces.get_mut(&(id as u64)) {
-            if let Some(p) = &mut sur.pix {
-                p.fill(Color::TRANSPARENT);
+            if !sur.blank
+                && let Some(p) = &mut sur.pix
+            {
+                p.data_mut().fill(0);
             }
             sur.clip = None;
             sur.saved.clear();
-            sur.version += 1;
+            let was_blank = sur.blank;
+            sur.blank = true;
+            if !was_blank || !sur.published_blank || sur.published == 0 {
+                sur.version += 1;
+            }
         }
     });
 }
@@ -1221,6 +1658,7 @@ fn draw_image(id: f64, a: Vec<f64>) {
                 );
                 dst.fill_rect(rect, &paint, ctm, sur.clip.as_ref());
             }
+            sur.blank = false;
             sur.version += 1;
         }
         if back != u64::MAX
@@ -1344,6 +1782,7 @@ fn put_data(id: f64, buf: ArrayBuffer<'_>, a: Vec<f64>) {
                 out[di..di + 4].copy_from_slice(&[pm(px[0]), pm(px[1]), pm(px[2]), px[3]]);
             }
         }
+        sur.blank = false;
         sur.version += 1;
     });
 }
@@ -1355,6 +1794,65 @@ fn png<'js>(ctx: Ctx<'js>, id: f64) -> rquickjs::Result<ArrayBuffer<'js>> {
             Some(p) => p.encode_png().ok(),
             // A 0x0 canvas gives "data:," in browsers; an empty buffer here.
             None => Some(Vec::new()),
+        }
+    });
+    ArrayBuffer::new(ctx, out.unwrap_or_default())
+}
+
+fn encode<'js>(
+    ctx: Ctx<'js>,
+    id: f64,
+    mime: String,
+    quality: rquickjs::function::Opt<Option<f64>>,
+) -> rquickjs::Result<ArrayBuffer<'js>> {
+    let out = with(|s| {
+        let sur = realized(s, id as u64)?;
+        let Some(p) = &sur.pix else {
+            return Some(Vec::new());
+        };
+        let w = p.width();
+        let h = p.height();
+        let kind = mime.trim().to_ascii_lowercase();
+        if kind == "image/jpeg" {
+            // Premultiplied RGB already equals straight RGB composited over
+            // opaque black (#000000), matching HTML5 Canvas JPEG export.
+            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            for px in p.data().as_chunks::<4>().0 {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            let img = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(w, h, rgb)?;
+            let q = quality
+                .0
+                .flatten()
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                .unwrap_or(0.92);
+            let q_u8 = (q * 100.0).round().clamp(1.0, 100.0) as u8;
+            let mut buf = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, q_u8)
+                .encode_image(&img)
+                .ok()?;
+            Some(buf)
+        } else if kind == "image/webp" {
+            let mut rgba = Vec::with_capacity(p.data().len());
+            for px in p.data().as_chunks::<4>().0 {
+                let a = px[3];
+                let un = |c: u8| {
+                    if a == 0 {
+                        0
+                    } else {
+                        ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
+                    }
+                };
+                rgba.extend_from_slice(&[un(px[0]), un(px[1]), un(px[2]), a]);
+            }
+            let img = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, rgba)?;
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut buf, image::ImageFormat::WebP)
+                .ok()?;
+            Some(buf.into_inner())
+        } else {
+            p.encode_png().ok()
         }
     });
     ArrayBuffer::new(ctx, out.unwrap_or_default())
@@ -1378,41 +1876,43 @@ fn text(
     let Some(path) = text_path(&s, &pf, &family) else {
         return;
     };
-    let pa = floats(&paint);
     let id = id as u64;
-    with(|st| {
-        let src = take_source(st, id, &pa);
-        if let Some(sur) = st.surfaces.get_mut(&id) {
-            if let Some(pix) = &mut sur.pix {
-                let paint = paint_with(
-                    shader(&pa, src.as_ref().and_then(|x| x.1.pix.as_ref())),
-                    o[2] as f32,
-                );
-                if o[0] != 0.0 {
-                    let stroke = Stroke {
-                        width: o[1] as f32,
-                        ..Stroke::default()
-                    };
-                    pix.stroke_path(
-                        &path,
-                        &paint,
-                        &stroke,
-                        Transform::identity(),
-                        sur.clip.as_ref(),
+    with_floats(&paint, |pa| {
+        with(|st| {
+            let src = take_source(st, id, pa);
+            if let Some(sur) = st.surfaces.get_mut(&id) {
+                if let Some(pix) = &mut sur.pix {
+                    let paint = paint_with(
+                        shader(pa, src.as_ref().and_then(|x| x.1.pix.as_ref())),
+                        o[2] as f32,
                     );
-                } else {
-                    pix.fill_path(
-                        &path,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        sur.clip.as_ref(),
-                    );
+                    if o[0] != 0.0 {
+                        let stroke = Stroke {
+                            width: o[1] as f32,
+                            ..Stroke::default()
+                        };
+                        pix.stroke_path(
+                            &path,
+                            &paint,
+                            &stroke,
+                            Transform::identity(),
+                            sur.clip.as_ref(),
+                        );
+                    } else {
+                        pix.fill_path(
+                            &path,
+                            &paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            sur.clip.as_ref(),
+                        );
+                    }
                 }
+                sur.blank = false;
+                sur.version += 1;
             }
-            sur.version += 1;
-        }
-        put_back(st, src);
+            put_back(st, src);
+        });
     });
 }
 
@@ -1430,7 +1930,9 @@ fn measure_js(
 }
 
 /// Publishes a 2D canvas's pixels when they changed since the last time.
-fn publish(id: f64) {
+/// Returns `true` when a new frame was published, or `false` when nothing
+/// changed (including repeated clears of an already-blank canvas).
+fn publish(id: f64) -> bool {
     let id = id as u64;
     let (frame, notify) = with(|s| {
         let notify = s.notify.clone();
@@ -1440,25 +1942,51 @@ fn publish(id: f64) {
         if sur.published == sur.version {
             return (None, None);
         }
+        if sur.blank && sur.published_blank && sur.published > 0 {
+            sur.published = sur.version;
+            return (None, None);
+        }
         sur.published = sur.version;
+        sur.published_blank = sur.blank;
+        let needed = (sur.w as usize)
+            .saturating_mul(sur.h as usize)
+            .saturating_mul(4);
+        let mut rgba = sur.spare_bufs.pop().unwrap_or_default();
+        rgba.clear();
+        if sur.blank {
+            rgba.resize(needed, 0);
+        } else if let Some(p) = sur.pix.as_ref() {
+            rgba.extend_from_slice(p.data());
+        }
+        super::ui_stats::record_canvas_bytes(rgba.len());
         let px = Pixels {
             w: sur.w,
             h: sur.h,
             version: sur.version,
-            rgba: sur
-                .pix
-                .as_ref()
-                .map(|p| p.data().to_vec())
-                .unwrap_or_default(),
+            rgba,
+            blank: sur.blank,
         };
         (Some(Frame::Pixels(Arc::new(px))), notify)
     });
     if let Some(f) = frame {
-        set_frame(id, Some(f));
+        if let Some(Frame::Pixels(old)) = set_frame(id, Some(f))
+            && let Ok(old_px) = Arc::try_unwrap(old)
+            && !old_px.rgba.is_empty()
+        {
+            with(|s| {
+                if let Some(sur) = s.surfaces.get_mut(&id)
+                    && sur.spare_bufs.len() < 2
+                {
+                    sur.spare_bufs.push(old_px.rgba);
+                }
+            });
+        }
         if let Some(n) = notify {
             n();
         }
+        return true;
     }
+    false
 }
 
 /// Registers a WebGL program; returns its key.
@@ -1927,6 +2455,8 @@ pub(super) fn install(ctx: &Ctx<'_>, notify: Notify) -> rquickjs::Result<()> {
         "free" => free,
         "decode" => decode,
         "fill" => fill,
+        "fillRect" => fill_rect,
+        "clearRect" => clear_rect,
         "stroke" => stroke,
         "clip" => clip,
         "save" => save,
@@ -1936,6 +2466,7 @@ pub(super) fn install(ctx: &Ctx<'_>, notify: Notify) -> rquickjs::Result<()> {
         "getData" => get_data,
         "putData" => put_data,
         "png" => png,
+        "encode" => encode,
         "text" => text,
         "measure" => measure_js,
         "publish" => publish,
@@ -2183,5 +2714,125 @@ mod tests {
             0.0, 20.0, 20.0, 400.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
         ];
         assert!(text_path("Hi", &p, "").is_some());
+    }
+
+    #[test]
+    fn fast_radial_gradient_matches_tiny_skia_and_clear_tracks_blank() {
+        let (w, h) = (96u32, 64u32);
+        // Elliptical concentric radial gradient, matching common bloom/glow draws:
+        // transform translate(40, 30) scale(36, 22), fillRect(-1, -1, 2, 2).
+        let paint: Vec<f32> = vec![
+            2.0, // radial
+            0.0, 0.0, 0.0, // x0, y0, r0
+            0.0, 0.0, 1.0, // x1, y1, r1
+            36.0, 0.0, 0.0, 22.0, 40.0, 30.0, // transform
+            3.0,  // 3 stops
+            0.0, 1.0, 0.85, 0.6, 0.72, // warm inner stop
+            0.55, 0.4, 0.7, 1.0, 0.30, // cool mid stop
+            1.0, 0.4, 0.7, 1.0, 0.0, // transparent outer edge
+        ];
+        let rect_m = [-1.0, -1.0, 2.0, 2.0, 36.0, 0.0, 0.0, 22.0, 40.0, 30.0];
+        let path = rect_path(&rect_m).unwrap();
+        let rect_dev = [4.0, 8.0, 76.0, 52.0];
+
+        for (mode_idx, bm) in [
+            (0.0f32, BlendMode::SourceOver),
+            (8.0f32, BlendMode::Plus),
+            (12.0f32, BlendMode::Screen),
+        ] {
+            let mut fast_pix = Pixmap::new(w, h).unwrap();
+            let mut ref_pix = Pixmap::new(w, h).unwrap();
+            // Seed with an existing semi-transparent backdrop so blending math is exercised.
+            let seed = Color::from_rgba(0.2, 0.35, 0.5, 0.4).unwrap();
+            fast_pix.fill(seed);
+            ref_pix.fill(seed);
+
+            assert!(matches!(
+                fill_radial_rect_fast(&mut fast_pix, rect_dev, &paint, bm),
+                FastFill::Drawn
+            ));
+            let p = paint_with(shader(&paint, None), mode_idx);
+            ref_pix.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+
+            let max_diff = fast_pix
+                .data()
+                .iter()
+                .zip(ref_pix.data().iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 2,
+                "fast radial gradient differed from tiny-skia for {bm:?}: max_diff={max_diff}"
+            );
+        }
+
+        // Blank publish tracking on a fresh surface: first blank publish succeeds,
+        // repeated blank clears skip republishing, drawing publishes non-blank,
+        // and clearing back to blank publishes once to clear the screen.
+        std::thread::spawn(move || {
+            let id = create(32.0, 32.0);
+            assert!(publish(id), "initial blank frame publishes once");
+            assert!(!publish(id), "unchanged blank canvas does not republish");
+            with(|s| {
+                let sur = s.surfaces.get_mut(&(id as u64)).unwrap();
+                sur.pix.as_mut().unwrap().fill(Color::WHITE);
+                sur.blank = false;
+                sur.version += 1;
+            });
+            assert!(publish(id), "drawn frame publishes");
+            let f = frame(id as u64).unwrap();
+            match f {
+                Frame::Pixels(px) => assert!(!px.blank),
+                Frame::Gl(_) => panic!("expected Pixels"),
+            }
+            clear_all(id);
+            assert!(publish(id), "transition back to blank publishes once");
+            match frame(id as u64).unwrap() {
+                Frame::Pixels(px) => assert!(px.blank),
+                Frame::Gl(_) => panic!("expected Pixels"),
+            }
+            clear_all(id);
+            assert!(
+                !publish(id),
+                "repeated clear on an already-blank canvas skips republish"
+            );
+            shutdown();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn publish_recycles_rgba_buffer_across_frames() {
+        std::thread::spawn(move || {
+            let id = create(32.0, 32.0);
+            let mut ptrs = Vec::new();
+            for step in 0..4 {
+                with(|s| {
+                    let sur = s.surfaces.get_mut(&(id as u64)).unwrap();
+                    sur.pix.as_mut().unwrap().fill(if step % 2 == 0 {
+                        Color::WHITE
+                    } else {
+                        Color::BLACK
+                    });
+                    sur.blank = false;
+                    sur.version += 1;
+                });
+                assert!(publish(id));
+                let Frame::Pixels(px) = frame(id as u64).unwrap() else {
+                    panic!("expected Pixels");
+                };
+                ptrs.push(px.rgba.as_ptr() as usize);
+                drop(px);
+            }
+            // Frame 0 allocates buf A; frame 1 allocates buf B and recycles A;
+            // frame 2 reuses A and recycles B; frame 3 reuses B.
+            assert_eq!(ptrs[2], ptrs[0], "frame 2 should reuse frame 0 buffer");
+            assert_eq!(ptrs[3], ptrs[1], "frame 3 should reuse frame 1 buffer");
+            shutdown();
+        })
+        .join()
+        .unwrap();
     }
 }

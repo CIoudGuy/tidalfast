@@ -1780,6 +1780,40 @@ fn a_plugins_own_song_plays_from_its_start_and_holds_at_its_end() {
     );
 }
 
+/// A song of a plugin's own can stand in for a video (for example a
+/// plugin's library while a video is loaded): its source is audio and
+/// plays as a track does, while the video stays the item shown.
+#[test]
+fn a_plugins_own_song_plays_for_a_video() {
+    let catalog = FakeCatalog::new();
+    let (engine, states) = quiet_engine_with(config(), Arc::clone(&catalog) as Arc<dyn Catalog>);
+    let own = serve(wav(22_050, 1.0), None);
+    engine
+        .command(PlayerCommand::ReplaceAudio {
+            uri: "tidal:video:9".into(),
+            url: Some(SourceUrl(own.url.clone())),
+            own: true,
+            carrier: Some(Box::new(LocalTrack {
+                uri: "tidal:video:9".into(),
+                title: "A video".into(),
+                ..LocalTrack::default()
+            })),
+        })
+        .unwrap();
+    let playing = until(&states, |state| {
+        state.playback == Playback::Playing
+            && state
+                .format
+                .as_ref()
+                .is_some_and(|f| f.origin == AudioOrigin::Plugin)
+    });
+    assert_eq!(
+        playing.track.as_ref().map(|t| t.uri.as_str()),
+        Some("tidal:video:9")
+    );
+    engine.shutdown();
+}
+
 /// A song of a plugin's own can start when nothing is loaded (the music
 /// ended): it takes the place of the last song, which stays the song the
 /// player reports, so a plugin that hears a new song (and ends its own)
@@ -1866,4 +1900,141 @@ fn a_plugins_own_song_starts_with_nothing_loaded_without_a_new_song() {
         "the song the bar shows stays"
     );
     fresh.shutdown();
+}
+
+/// Seeking backward (as pause does to rewind the output buffer's delay) or
+/// within segments that have already arrived in a remote DASH download must
+/// reuse the existing download instead of cancelling it, re-fetching segments,
+/// and dropping `on_complete` caching.
+#[test]
+fn seeking_within_buffered_dash_reuses_download_and_still_caches() {
+    let fixture = include_bytes!("fixtures/aac-lc.mp4");
+    let parts = [
+        Arc::new(fixture[..632].to_vec()),
+        Arc::new(fixture[632..8016].to_vec()),
+        Arc::new(fixture[8016..17840].to_vec()),
+        Arc::new(fixture[17840..].to_vec()),
+    ];
+    let (s2_asked_tx, s2_asked_rx) = mpsc::channel();
+    let s2_asked_tx = Mutex::new(Some(s2_asked_tx));
+    let (s2_release_tx, s2_release_rx) = mpsc::channel();
+    let s2_release_rx = Mutex::new(s2_release_rx);
+    let server_parts = parts.clone();
+    let (base, log) = serve_with(move |path, _, _| {
+        let index = match path {
+            "/init" => 0,
+            "/s0" => 1,
+            "/s1" => 2,
+            "/s2" => {
+                if let Some(tx) = lock(&s2_asked_tx).take() {
+                    let _ = tx.send(());
+                }
+                let _ = lock(&s2_release_rx).recv_timeout(Duration::from_secs(10));
+                3
+            }
+            _ => return Reply::Status(404),
+        };
+        Reply::Body {
+            body: Arc::clone(&server_parts[index]),
+            stall: None,
+        }
+    });
+
+    struct DashCatalog {
+        urls: Vec<String>,
+    }
+
+    impl Catalog for DashCatalog {
+        fn context_tracks(&self, _: &str) -> Result<Vec<LocalTrack>> {
+            Ok(vec![track(1)])
+        }
+
+        fn tracks(&self, _: &[String]) -> Result<Vec<LocalTrack>> {
+            Ok(vec![track(1)])
+        }
+
+        fn stream(&self, _: &str, quality: Quality) -> Result<StreamInfo> {
+            Ok(StreamInfo {
+                urls: self.urls.clone(),
+                mime: "audio/mp4".into(),
+                codec: "mp4a.40.2".into(),
+                quality,
+                ..StreamInfo::default()
+            })
+        }
+
+        fn autoplay(&self, _: &str) -> Result<Vec<LocalTrack>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let cache = Scratch::new("dash-pause-cache");
+    let catalog = Arc::new(DashCatalog {
+        urls: ["/init", "/s0", "/s1", "/s2"]
+            .into_iter()
+            .map(|path| format!("{base}{path}"))
+            .collect(),
+    });
+    let (engine, states) = engine_with(kept_config(Some(&cache), None), catalog);
+    engine
+        .command(PlayerCommand::Load(LoadSpec {
+            uris: vec!["tidal:track:1".into()],
+            play: false,
+            ..LoadSpec::default()
+        }))
+        .unwrap();
+    until(&states, paused_on("tidal:track:1"));
+
+    // Wait until /init, /s0, and /s1 have finished arriving and /s2 is in flight.
+    s2_asked_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("/s2 should be requested while download progresses");
+
+    // 1. Seek forward into segment 1 (already buffered).
+    engine.command(PlayerCommand::Seek(450)).unwrap();
+    let s1 = until(&states, |state| state.seek_sequence == 1);
+    assert!(
+        (400..=550).contains(&s1.position_ms),
+        "expected ~450 ms, got {} ms",
+        s1.position_ms
+    );
+
+    // 2. Seek backward slightly within segment 1 (as pause rewinds output delay).
+    engine.command(PlayerCommand::Seek(380)).unwrap();
+    let s2 = until(&states, |state| state.seek_sequence == 2);
+    assert!(
+        (330..=450).contains(&s2.position_ms),
+        "expected ~380 ms, got {} ms",
+        s2.position_ms
+    );
+
+    // 3. Seek backward into segment 0 (also already buffered).
+    engine.command(PlayerCommand::Seek(100)).unwrap();
+    let s3 = until(&states, |state| state.seek_sequence == 3);
+    assert!(
+        (60..=180).contains(&s3.position_ms),
+        "expected ~100 ms, got {} ms",
+        s3.position_ms
+    );
+
+    // Release /s2 so the original download finishes and writes the track to cache.
+    let _ = s2_release_tx.send(());
+    let kept = ContentCache::peek(cache.0.join("tidal"), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !kept.contains("tidal:track:1", Quality::Lossless) {
+        assert!(
+            Instant::now() < deadline,
+            "the DASH track should still be cached after in-buffer seeks"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut asked: Vec<String> = lock(&log).iter().map(|(path, _)| path.clone()).collect();
+    asked.sort();
+    assert_eq!(
+        asked,
+        vec!["/init", "/s0", "/s1", "/s2"],
+        "in-buffer DASH seeks must not re-fetch any segments"
+    );
+    engine.shutdown();
 }

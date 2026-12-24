@@ -134,6 +134,7 @@ enum Do {
     /// Update every listed installed plugin.
     UpdateAll(Vec<String>),
     SetThemeEnabled(String, bool),
+    SetAppTheme(crate::settings::ThemeChoice),
     ReloadTheme(String),
     UninstallTheme(String),
     Setting(String, String, SettingValue),
@@ -433,6 +434,7 @@ fn apply(
                 }
             }
             Do::SetThemeEnabled(url, on) => runtime.set_theme_enabled(&url, on),
+            Do::SetAppTheme(choice) => app.actions.push(Action::SetTheme(choice)),
             Do::ReloadTheme(url) => runtime.reload_theme(&url),
             Do::UninstallTheme(url) => runtime.uninstall_theme(&url),
             Do::Setting(plugin, id, value) => runtime.settings_input(&plugin, &id, value),
