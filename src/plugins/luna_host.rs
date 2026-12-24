@@ -1469,8 +1469,9 @@ impl AppHost {
                 }
             })
         });
+        let log_route = redact_user_path_for_log(&shown);
         log::info!(
-            "Luna plugin {} {did} {method} {}/{shown} through the app: {}",
+            "Luna plugin {} {did} {method} {}/{log_route} through the app: {}",
             plugin.unwrap_or("?"),
             if api == Api::V1 { "v1" } else { "v2" },
             match &answer {
@@ -1640,6 +1641,19 @@ fn is_desktop_playbackinfo(request: &NetRequest) -> bool {
 
 /// Which playlist a write to this v1 path changed: `Some(Some(id))` one
 /// playlist, `Some(None)` the account's list of them, `None` neither.
+/// Masks the user-id path segment in `users/<id>/...` before writing an API
+/// route to the application log so account IDs are never written in cleartext.
+fn redact_user_path_for_log(path: &str) -> String {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    if let [first, id, ..] = parts.as_mut_slice()
+        && first.eq_ignore_ascii_case("users")
+        && !id.is_empty()
+    {
+        *id = "<user>";
+    }
+    parts.join("/")
+}
+
 fn playlist_changed(path: &str) -> Option<Option<String>> {
     let parts: Vec<&str> = path.split('/').collect();
     match parts.as_slice() {
@@ -2944,5 +2958,19 @@ mod tests {
             host.frame_wake_delay(t0 + std::time::Duration::from_secs(1)),
             None
         );
+    }
+
+    #[test]
+    fn redact_user_path_for_log_masks_user_ids_only() {
+        assert_eq!(
+            redact_user_path_for_log("users/987654321/favorites/tracks"),
+            "users/<user>/favorites/tracks"
+        );
+        assert_eq!(redact_user_path_for_log("users/42"), "users/<user>");
+        assert_eq!(
+            redact_user_path_for_log("playlists/abc-123/items"),
+            "playlists/abc-123/items"
+        );
+        assert_eq!(redact_user_path_for_log("tracks/555"), "tracks/555");
     }
 }

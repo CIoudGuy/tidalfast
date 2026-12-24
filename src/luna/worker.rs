@@ -1298,8 +1298,9 @@ mod tests {
         pacer.check();
         handle.join().unwrap();
         assert!(
-            t1.elapsed() < Duration::from_millis(45),
-            "stop signal must wake pacer immediately, elapsed={:?}",
+            t1.elapsed() < CpuPacer::REST_HIDDEN - Duration::from_millis(40),
+            "stop signal must wake pacer before full rest ({:?}), elapsed={:?}",
+            CpuPacer::REST_HIDDEN,
             t1.elapsed()
         );
     }

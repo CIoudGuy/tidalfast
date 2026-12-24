@@ -1203,14 +1203,15 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 && scrobbling_rows[1].matches(&needle, &scrobbling_section)
             {
                 ui.add_space(6.0);
-                let lb_busy = matches!(
+                let lb_locked = matches!(
                     app.listenbrainz_status,
-                    crate::listenbrainz::ListenBrainzStatus::Validating
+                    crate::listenbrainz::ListenBrainzStatus::Connected { .. }
+                        | crate::listenbrainz::ListenBrainzStatus::Validating
                 );
                 let mut lb_edited = false;
                 let mut lb_commit = false;
                 let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                ui.add_enabled_ui(!lb_busy, |ui| {
+                ui.add_enabled_ui(!lb_locked, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         let half = ((ui.available_width() - 12.0) / 2.0).max(80.0);
@@ -1256,7 +1257,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                         });
                     });
                 });
-                if !lb_busy && lb_commit && (app.listenbrainz_credentials_dirty || lb_edited) {
+                if !lb_locked && lb_commit && (app.listenbrainz_credentials_dirty || lb_edited) {
                     changed = true;
                     app.actions.push(Action::SaveListenBrainzConfig);
                 }

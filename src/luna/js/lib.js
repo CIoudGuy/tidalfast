@@ -2729,7 +2729,7 @@
 		}
 		static replaceUrls(value) {
 			const s = String(value);
-			if (this._replacements.size === 0 || !s.includes("resources.tidal.com")) return s;
+			if (this._replacements.size === 0 || !s.includes("/images/")) return s;
 			return s.replace(tidalImageUrlRe, (url, idPath) => this._replacements.get(idPath.replaceAll("/", "-").toLowerCase()) ?? url);
 		}
 		static _update() {

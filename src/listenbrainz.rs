@@ -771,7 +771,7 @@ impl Actor {
                     self.emit(ListenBrainzEvent::Status(ListenBrainzStatus::Error(
                         err.clone(),
                     )));
-                } else if self.token.is_none() {
+                } else if self.token.is_none() || changed {
                     self.emit(ListenBrainzEvent::Status(ListenBrainzStatus::Disconnected));
                 }
             }
@@ -1434,6 +1434,65 @@ mod tests {
         let parsed: Value = serde_json::from_str(&import_req.body).unwrap();
         assert_eq!(parsed["listen_type"], "import");
         assert_eq!(parsed["payload"].as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn set_config_change_while_connected_emits_disconnected() {
+        let dir = crate::paths::unique_test_dir("lb-set-config-disconnect");
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = spawn_mock(|req, _| match req.path.as_str() {
+            "/1/validate-token" => (
+                200,
+                r#"{"code":200,"message":"Token valid.","valid":true,"user_name":"alice"}"#.into(),
+                vec![],
+            ),
+            _ => (404, "{}".into(), vec![]),
+        })
+        .await;
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let scrobbler = ListenBrainzScrobbler::spawn(
+            dir.join("lb-queue.json"),
+            Http::new(reqwest::Client::new()),
+            true,
+            server.url.clone(),
+            ScrobbleOptions::default(),
+            true,
+            move |event| {
+                let _ = ev_tx.send(event);
+            },
+        );
+        scrobbler.set_token(Some("good-token".into()));
+        scrobbler.set_credentials_loaded();
+        let mut connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !connected && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ListenBrainzEvent::Status(ListenBrainzStatus::Connected { username }))) =
+                tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+                && username == "alice"
+            {
+                connected = true;
+            }
+        }
+        assert!(connected, "must connect first");
+
+        // Changing config while keeping a non-empty token clears the session
+        // and must emit Disconnected so the UI never shows stale Connected status.
+        scrobbler.set_config(server.url.clone(), Some("different-token".into()));
+        let mut saw_disconnected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !saw_disconnected && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ListenBrainzEvent::Status(ListenBrainzStatus::Disconnected))) =
+                tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+            {
+                saw_disconnected = true;
+            }
+        }
+        scrobbler.shutdown().await;
+        assert!(
+            saw_disconnected,
+            "SetConfig changing token/url must emit Disconnected"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

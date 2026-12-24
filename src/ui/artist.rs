@@ -2695,7 +2695,7 @@ fn own_buttons(app: &mut App, ui: &mut egui::Ui, artist: &Artist, share: bool, m
 
 /// A section heading at TIDAL's 19 points with "View all" at the right;
 /// answers whether View all was clicked.
-fn heading_view_all(app: &App, ui: &mut egui::Ui, title: &str, salt: &str) -> bool {
+fn heading_view_all(app: &App, ui: &mut egui::Ui, title: &str, id_key: &str) -> bool {
     let palette = app.palette;
     let (heading, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
@@ -2719,7 +2719,7 @@ fn heading_view_all(app: &App, ui: &mut egui::Ui, title: &str, salt: &str) -> bo
         pos2(heading.right() - galley.size().x, heading.center().y - 11.0),
         vec2(galley.size().x, 22.0),
     );
-    let response = ui.interact(rect, ui.id().with(salt), Sense::click());
+    let response = ui.interact(rect, ui.id().with(id_key), Sense::click());
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref()));
     let color = crate::motion::color(

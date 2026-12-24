@@ -2799,8 +2799,8 @@ fn drag_label(locale: Locale, track: &DragTrack) -> String {
 /// by its cards in two shelves (a favourite artist is also on a later
 /// shelf): the second card's popup then shuts the menu the first just
 /// opened. Call once per card and pass, in the same order every frame.
-pub fn menu_id(ui: &Ui, salt: &str, key: &str) -> egui::Id {
-    let base = ui.make_persistent_id((salt, key));
+pub fn menu_id(ui: &Ui, id_key: &str, key: &str) -> egui::Id {
+    let base = ui.make_persistent_id((id_key, key));
     let pass = ui.ctx().cumulative_pass_nr();
     let nth = ui.ctx().data_mut(|data| {
         let seen = data.get_temp_mut_or_insert_with(base.with("seen"), || (pass, 0_u32));
@@ -7346,11 +7346,11 @@ pub fn chips<T: PartialEq + Copy>(
 pub fn underline_tabs(
     ui: &mut Ui,
     palette: &Palette,
-    salt: &str,
+    id_key: &str,
     labels: &[String],
     active: usize,
 ) -> Option<usize> {
-    underline_tabs_named(ui, palette, salt, labels, active, &[])
+    underline_tabs_named(ui, palette, id_key, labels, active, &[])
 }
 
 /// [`underline_tabs`] whose tabs are Home's vibe tabs, `names[i]` (TIDAL's
@@ -7361,7 +7361,7 @@ pub fn underline_tabs(
 pub fn underline_tabs_named(
     ui: &mut Ui,
     palette: &Palette,
-    salt: &str,
+    id_key: &str,
     labels: &[String],
     active: usize,
     names: &[&str],
@@ -7377,7 +7377,7 @@ pub fn underline_tabs_named(
     let mut clicked = None;
     // A narrow window can leave the tabs wider than the row: the wheel moves
     // them sideways (the selected one is brought into view when it changes).
-    let strip_id = ui.id().with((salt, "strip"));
+    let strip_id = ui.id().with((id_key, "strip"));
     let seen_id = strip_id.with("seen");
     let seen = ui.data(|data| data.get_temp::<usize>(seen_id));
     ui.data_mut(|data| data.insert_temp(seen_id, active));
@@ -7430,7 +7430,7 @@ pub fn underline_tabs_named(
                             continue;
                         }
                         let response =
-                            ui.interact(hit, ui.id().with((salt, index)), Sense::click());
+                            ui.interact(hit, ui.id().with((id_key, index)), Sense::click());
                         response.widget_info(|| {
                             egui::WidgetInfo::selected(
                                 egui::WidgetType::Button,
@@ -8265,7 +8265,7 @@ pub fn labeled_field(
     label: &str,
     value: &mut String,
     hint: &str,
-    password: bool,
+    masked: bool,
 ) -> egui::Response {
     let response = ui
         .vertical(|ui| {
@@ -8282,7 +8282,7 @@ pub fn labeled_field(
                         egui::TextEdit::singleline(value)
                             .hint_text(egui::RichText::new(hint).color(palette.dim))
                             .font(theme::regular(14.0))
-                            .password(password)
+                            .password(masked)
                             .frame(egui::Frame::NONE)
                             .desired_width(ui.available_width()),
                     )
