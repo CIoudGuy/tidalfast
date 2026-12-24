@@ -1225,19 +1225,32 @@ gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fbo
     );
     let r = until(&luna, &dir, 15, |r| r["done"] == json!(true));
     assert_eq!(r["gl"], Value::Null, "{r}");
-    let o = luna.dom_overlay();
-    let cid = o
-        .injected
-        .iter()
-        .flat_map(|i| i.nodes.iter())
-        .find_map(|n| {
-            n.markup
-                .as_deref()?
-                .strip_prefix("canvas:")?
-                .parse::<u64>()
-                .ok()
-        })
-        .expect("canvas in overlay");
+    let cid = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let o = luna.dom_overlay();
+            if let Some(id) = o
+                .injected
+                .iter()
+                .flat_map(|i| i.nodes.iter())
+                .find_map(|n| {
+                    n.markup
+                        .as_deref()?
+                        .strip_prefix("canvas:")?
+                        .parse::<u64>()
+                        .ok()
+                })
+            {
+                break id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "canvas in overlay"
+            );
+            luna.sync(std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    };
     let frame = match canvas::frame(cid).expect("gl frame") {
         Frame::Gl(g) => g,
         _ => panic!("expected gl frame"),
