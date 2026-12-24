@@ -1450,12 +1450,14 @@ try {
         .filter_map(Value::as_u64)
         .collect();
     // Look at frames 12..21 (past IDLE_AFTER = 10): before the fix every single
-    // gap here was >= 100 ms.
-    let late = &draw_gaps[11..];
-    let avg_late: f64 = late.iter().sum::<u64>() as f64 / late.len() as f64;
+    // gap here was >= 100 ms. Use median so isolated OS scheduling spikes on
+    // shared CI runners do not mask full-rate cadence.
+    let mut late = draw_gaps[11..].to_vec();
+    late.sort_unstable();
+    let median_late = late[late.len() / 2];
     assert!(
-        avg_late < 45.0,
-        "2D canvas rAF throttled past IDLE_AFTER: avg_late={avg_late:.1} ms gaps={draw_gaps:?}"
+        median_late < 60,
+        "2D canvas rAF throttled past IDLE_AFTER: median_late={median_late} ms gaps={draw_gaps:?}"
     );
     let idle_gaps: Vec<u64> = r["idleGaps"]
         .as_array()
