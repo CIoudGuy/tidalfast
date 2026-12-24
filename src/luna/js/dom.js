@@ -6390,55 +6390,62 @@
 			layoutDirty ||= layout;
 			D.flush();
 		}, 33);
-		checkGeometry();
-		if (!wholeDue && stylePatch.size) {
-			let sent = false;
-			try {
-				sent = sendStyles();
-			} catch (err) {
-				L.reportError(err);
+		try {
+			checkGeometry();
+			if (!wholeDue && stylePatch.size) {
+				let sent = false;
+				try {
+					sent = sendStyles();
+				} catch (err) {
+					L.reportError(err);
+				}
+				if (sent) {
+					L.clearInternal(retry);
+					stylePatch.clear();
+					return;
+				}
 			}
-			if (sent) {
+			// Before the build: a change while it runs asks for the next one.
+			wholeDue = false;
+			stylePatch.clear();
+			let ov;
+			try {
+				ov = build();
+			} catch (err) {
+				wholeDue = true;
 				L.clearInternal(retry);
-				stylePatch.clear();
+				L.reportError(err);
 				return;
 			}
-		}
-		// Before the build: a change while it runs asks for the next one.
-		wholeDue = false;
-		stylePatch.clear();
-		let ov;
-		try {
-			ov = build();
-		} catch (err) {
-			wholeDue = true;
 			L.clearInternal(retry);
-			L.reportError(err);
-			return;
-		}
-		L.clearInternal(retry);
-		try {
-			if (sendChanges(ov)) return;
-		} catch (err) {
+			try {
+				if (sendChanges(ov)) return;
+			} catch (err) {
+				went = null;
+				L.reportError(err);
+			}
+			const t0 = L.stat ? Date.now() : 0;
+			const json = L.stringify(ov);
+			if (L.stat) L.stat("overlay json", t0);
+			if (json === lastJson) return;
+			lastJson = json;
+			const t1 = L.stat ? Date.now() : 0;
 			went = null;
-			L.reportError(err);
+			try {
+				// The JSON just made is what goes, not a second one of the same.
+				if (L.callOpJson("dom.overlay", json) === true) boxesPending = true;
+				went = wentOf(ov);
+			} catch (err) {
+				wholeDue = true;
+				L.reportError(err);
+			}
+			if (L.stat) L.stat(`overlay sent (~${Math.round(json.length / 1000)} kB)`, t1);
+		} finally {
+			// Measure the 33 ms coalesce window from when this flush finished
+			// so a slow build never causes a 0 ms back-to-back flush in the
+			// same tick before the UI has seen the overlay.
+			lastFlush = Date.now();
 		}
-		const t0 = L.stat ? Date.now() : 0;
-		const json = L.stringify(ov);
-		if (L.stat) L.stat("overlay json", t0);
-		if (json === lastJson) return;
-		lastJson = json;
-		const t1 = L.stat ? Date.now() : 0;
-		went = null;
-		try {
-			// The JSON just made is what goes, not a second one of the same.
-			if (L.callOpJson("dom.overlay", json) === true) boxesPending = true;
-			went = wentOf(ov);
-		} catch (err) {
-			wholeDue = true;
-			L.reportError(err);
-		}
-		if (L.stat) L.stat(`overlay sent (~${Math.round(json.length / 1000)} kB)`, t1);
 	};
 	if (L.stat) {
 		const flush = D.flush;
