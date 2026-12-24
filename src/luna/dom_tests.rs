@@ -8413,14 +8413,26 @@ R.ready = true;
 "#,
     );
     let _r = results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
-    let o = luna.dom_overlay();
-    let mut nodes = Vec::new();
     fn collect<'a>(n: &'a dom::VNode, out: &mut Vec<&'a dom::VNode>) {
         out.push(n);
         for c in &n.children {
             collect(c, out);
         }
     }
+    let o = overlay_until(&luna, 10, |o| {
+        let mut nodes = Vec::new();
+        for inj in &o.injected {
+            for n in &inj.nodes {
+                collect(n, &mut nodes);
+            }
+        }
+        nodes.iter().any(|n| {
+            n.attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v == "clip-word")
+        })
+    });
+    let mut nodes = Vec::new();
     for inj in &o.injected {
         for n in &inj.nodes {
             collect(n, &mut nodes);
