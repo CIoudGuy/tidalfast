@@ -59,6 +59,7 @@
 - **Narrow windows.** Headers, track tables and the open queue follow TIDAL's narrow layout.
 - **Explicit albums.** Album cards show TIDAL's E after an explicit title.
 - **Equalizer, lyrics, credits.** In the now playing view and Settings.
+- **Native scrobbling (optional).** Built-in Last.fm (BYOK) and free ListenBrainz (plus self-hosted ListenBrainz-compatible servers) under Settings -> Playback, with Now Playing, loved-track sync, tag cleanup, and an offline queue.
 - **Desktop integration.** System tray, media keys, launch at login (optional), start minimized.
 - **16 languages.** English, Chinese (Simplified and Traditional), Dutch, French, German, Italian, Japanese, Polish, Portuguese (Brazil and Portugal), Russian, Spanish, Swedish, Turkish and Ukrainian.
 

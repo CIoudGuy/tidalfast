@@ -207,7 +207,8 @@ What is left, and why (all refused on purpose):
   Searching all 86 distinct plugins of the 30 stores for what they look up found only
   Last.fm's app key, secret, API URL and session key (`lastFmApiKey`,
   `lastFmSecret`, `lastFmApiUrl`, `getLastFmSessionKey`): TIDAL's own Last.fm
-  credentials, which Tidalfast has not (it removed Last.fm). No plugin uses
+  credentials, which Tidalfast does not ship (use Tidalfast's built-in Last.fm
+  or ListenBrainz scrobbling under Settings -> Playback instead). No plugin uses
   `tidalModules`, `Page`, `dns`, `showErrorBox` or `lunaMuiTheme`.
 - **The app's own look**: styling of a menu entry beyond its text colour and
   hiding it.

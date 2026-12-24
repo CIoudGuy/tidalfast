@@ -1,101 +1,43 @@
 ---
 title: Download
-description: Download the app for Windows or Linux, with install instructions for each.
+description: Download Tidalfast for Windows, Linux, or Nix.
 nav_order: 1
 ---
 
 {% assign v = site.tidalfast_version %}
 {% assign base = "https://github.com/CIoudGuy/tidalfast/releases/download/v" | append: v %}
 
-The current version is **v{{ v }}**. Older versions are on the
-[releases page](https://github.com/CIoudGuy/tidalfast/releases).
+Current release: **v{{ v }}** ([all releases](https://github.com/CIoudGuy/tidalfast/releases)). Builds target 64-bit x86_64 PCs.
 
 ## Windows
 
-Download and run the installer. It adds Tidalfast to the Start menu and does
-not need an administrator password. Builds are for 64-bit Intel and AMD PCs.
+- **[Windows installer]({{ base }}/tidalfast-v{{ v }}-x86_64-pc-windows-msvc-setup.exe)** (adds Start menu shortcut, no admin password needed)
+- **[Windows portable ZIP]({{ base }}/tidalfast-v{{ v }}-x86_64-pc-windows-msvc.zip)** (extract and run `tidalfast.exe`)
 
-- [Windows installer]({{ base }}/tidalfast-v{{ v }}-x86_64-pc-windows-msvc-setup.exe)
-
-To run Tidalfast without an installer, download the ZIP file, extract it, and
-open `tidalfast.exe`.
-
-- [Windows ZIP]({{ base }}/tidalfast-v{{ v }}-x86_64-pc-windows-msvc.zip)
-
-Either way, SmartScreen may warn about an unknown publisher on first run;
-choose **More info**, then **Run anyway**.
-
-From the first signed release, Windows builds are signed for free by [SignPath.io](https://about.signpath.io), with a
-certificate by [SignPath Foundation](https://signpath.org). See the
-[code signing policy](https://github.com/CIoudGuy/tidalfast#code-signing-policy).
-
-Tidalfast needs OpenGL 2.0 or newer, which every current Windows graphics
-driver provides. In a virtual machine or remote session that only has the
-Microsoft Basic Display Adapter, it may not start; install the machine's
-graphics driver, or enable GPU acceleration for the virtual machine.
-
-To choose which app opens TIDAL links, use **Settings → Apps → Default apps**
-in Windows.
-
-Uninstalling while Tidalfast runs removes nothing until it is closed. The
-installer offers to close it for you; closing it that way ends it at once.
+If SmartScreen warns on first launch, choose **More info**, then **Run anyway**. Requires OpenGL 2.0 or newer. Windows releases are code-signed via [SignPath.io](https://about.signpath.io) ([policy](https://github.com/CIoudGuy/tidalfast#code-signing-policy)).
 
 ## Linux
 
-### AppImage
+Requires glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 40 or newer), ALSA, PulseAudio or PipeWire, and Wayland or X11.
 
-- [AppImage (Intel and AMD, 64-bit)]({{ base }}/tidalfast-v{{ v }}-x86_64.AppImage)
-
-One file, no installation: make it executable and run it.
-
-```sh
-chmod +x ~/Downloads/tidalfast-v{{ v }}-x86_64.AppImage
-~/Downloads/tidalfast-v{{ v }}-x86_64.AppImage
-```
-
-The AppImage bundles no libraries: like the DEB and RPM, it needs glibc 2.39
-or newer and your desktop's own libraries. Running it needs FUSE; without
-FUSE, start it with `--appimage-extract-and-run`. It updates itself: when a
-release is out, Tidalfast downloads and checks the new AppImage, replaces the
-file it was started from, and restarts into it. If the folder it sits in is
-not writable, it only tells you and you download the new file yourself.
-
-On first run an AppImage adds itself to your applications menu and opens
-`tidal://` links, the way the packages do: it writes
-`~/.local/share/applications/tidalfast.desktop` and an icon under
-`~/.local/share/icons`, and updates the entry's path if you move the file. It
-never changes an entry named `tidalfast.desktop` that it did not write. To turn
-this off, set `"appimage_integration": false` in `settings.json`.
-
-### Debian, Ubuntu, Fedora and similar
-
-- [DEB package]({{ base }}/tidalfast-v{{ v }}-x86_64.deb)
-- [RPM package]({{ base }}/tidalfast-v{{ v }}-x86_64.rpm)
-
-### Other distributions
-
-- [Linux archive (Intel and AMD, 64-bit)]({{ base }}/tidalfast-v{{ v }}-x86_64-unknown-linux-gnu.tar.gz)
-
-Unpack, put `tidalfast` on your PATH, and copy the desktop entry and icon
-from the bundled `packaging/` directory if you want it in your launcher and
-handling `tidal:` links.
-The binary needs ALSA, PulseAudio or PipeWire, and Wayland or X11.
-
-Or build from source: see the [build instructions]({{ '/getting-started/#build-from-source' | relative_url }}).
+- **[AppImage]({{ base }}/tidalfast-v{{ v }}-x86_64.AppImage)**: self-updating single file (`chmod +x` and run; use `--appimage-extract-and-run` without FUSE). Adds itself to your launcher on first run (disable with `"appimage_integration": false` in `settings.json`).
+- **[DEB package]({{ base }}/tidalfast-v{{ v }}-x86_64.deb)** (Debian, Ubuntu, Mint)
+- **[RPM package]({{ base }}/tidalfast-v{{ v }}-x86_64.rpm)** (Fedora, openSUSE, RHEL)
+- **[Portable tar.gz]({{ base }}/tidalfast-v{{ v }}-x86_64-unknown-linux-gnu.tar.gz)** (unpack and run `tidalfast`; desktop file and icons are in `packaging/`)
 
 ## Nix
 
-Add the repository [flake](https://github.com/CIoudGuy/tidalfast) to your
-inputs:
+Run directly without installing:
+
+```sh
+nix run github:CIoudGuy/tidalfast
+```
+
+Or add the flake to your NixOS config:
 
 ```nix
 inputs.tidalfast.url = "github:CIoudGuy/tidalfast";
+# environment.systemPackages = [ inputs.tidalfast.packages.${pkgs.stdenv.hostPlatform.system}.default ];
 ```
 
-On NixOS, install the default package:
-
-```nix
-environment.systemPackages = [
-  inputs.tidalfast.packages."${pkgs.stdenv.hostPlatform.system}".default
-];
-```
+For development, `nix develop` provides the pinned Rust toolchain and system libraries. Or see [Build from source]({{ '/getting-started/#build-from-source' | relative_url }}).

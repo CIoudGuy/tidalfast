@@ -1,35 +1,20 @@
 ---
 title: Make It Even Faster
-description: Fast song starts, scrolling performance, and how to keep large libraries light.
+description: How Tidalfast keeps startup, playback, scrolling, and plugins fast.
 nav_order: 6
 ---
 
-## Faster starts and skips
+## Instant starts and gapless skips
 
-Tidalfast begins playing a track as soon as the first audio arrives instead of
-waiting for the full buffer, skips do not wait on fades, and the next song in
-your queue preloads early so transitions stay instant and gapless.
+Tidalfast starts playback as soon as the first audio arrives instead of waiting for a full buffer, skips without waiting on fades, and preloads the next track early for gapless transitions. Playing from Liked Songs, search results, or far down a long playlist starts the clicked track immediately using metadata already on screen.
 
-## Scrolling and large libraries
+## Light on CPU and memory
 
-The sidebar is drawn alongside every page, so its sorting work can affect
-scrolling elsewhere in the window. Library ordering looks up each row's
-position once per sort instead of repeatedly searching the full saved order,
-which keeps large libraries smooth while preserving your chosen sort, pins,
-and folders.
+- **On-demand drawing.** The window only repaints when something changes, pauses animations while hidden or minimised, and follows your display's frame pacing.
+- **Fast large libraries.** Sidebar sorting indexes saved positions once instead of scanning repeatedly, and large track tables draw only visible rows.
+- **Zero-cost plugins when off.** The TidaLuna compatibility runtime stays completely unloaded until you turn on **Enable TidaLuna plugins** in **Settings > Plugins (TidaLuna)**, costing zero CPU and zero memory while off.
+- **Fast plugins when on.** Heavy plugin Web Workers run on dedicated background threads, DOM and CSS updates are batched and cached per frame, and animations pause automatically when the window is minimised or in the tray.
 
-The main window draws only as needed, pauses animations when covered or
-minimised, and follows the display's frame pacing.
+## Smooth over slow networks
 
-## Plugins
-
-Tidalfast has no built-in plugins. The TidaLuna compatibility runtime stays
-completely unloaded until you turn on **Enable TidaLuna plugins** in
-**Settings > Plugins (TidaLuna)**, so it costs zero CPU and zero memory when
-off. When enabled, heavy plugin Web Workers run on dedicated background
-threads so scrolling and playback stay smooth.
-
-## Network delays
-
-If TIDAL is slow to answer, the top bar shows a spinner. Your playlists and
-Home show what they showed last time until the update arrives.
+When TIDAL is slow to respond, Home, your playlists, and Liked Songs render immediately from local cache and refresh cleanly once the network replies.
