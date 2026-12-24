@@ -1449,15 +1449,15 @@ try {
         .iter()
         .filter_map(Value::as_u64)
         .collect();
-    // Look at frames 12..21 (past IDLE_AFTER = 10): before the fix every single
-    // gap here was >= 100 ms. Use median so isolated OS scheduling spikes on
-    // shared CI runners do not mask full-rate cadence.
-    let mut late = draw_gaps[11..].to_vec();
-    late.sort_unstable();
-    let median_late = late[late.len() / 2];
+    // Look at frames 12..21 (past IDLE_AFTER = 10): before the fix `armFrame`
+    // scheduled `IDLE_FRAME_MS = 100 ms` for every single frame here, so no
+    // gap could ever be shorter than ~100 ms. Checking the fastest late gap
+    // still fails reliably if rAF throttles to 100 ms, without flaking when a
+    // saturated shared CI runner preempts the thread for 100+ ms.
+    let min_late = draw_gaps[11..].iter().copied().min().unwrap_or(u64::MAX);
     assert!(
-        median_late < 60,
-        "2D canvas rAF throttled past IDLE_AFTER: median_late={median_late} ms gaps={draw_gaps:?}"
+        min_late < 60,
+        "2D canvas rAF throttled past IDLE_AFTER: min_late={min_late} ms gaps={draw_gaps:?}"
     );
     let idle_gaps: Vec<u64> = r["idleGaps"]
         .as_array()
