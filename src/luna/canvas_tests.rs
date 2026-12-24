@@ -1243,10 +1243,7 @@ gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fbo
             {
                 break id;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "canvas in overlay"
-            );
+            assert!(std::time::Instant::now() < deadline, "canvas in overlay");
             luna.sync(std::time::Duration::from_secs(5));
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
