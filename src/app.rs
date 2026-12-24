@@ -9136,8 +9136,10 @@ impl App {
                     Err(error) => {
                         if matches!(error, crate::api::ApiError::Status { status: 404, .. }) {
                             self.resume_track_gone(&format!("tidal:video:{id}"), "");
+                        } else if let crate::api::ApiError::Status { status, .. } = error {
+                            log::debug!("video lookup failed with HTTP {status}");
                         } else {
-                            log::debug!("video {id}: {error}");
+                            log::debug!("video lookup failed");
                         }
                         if self.pending_link.as_deref()
                             == Some(format!("tidal:video:{id}").as_str())
