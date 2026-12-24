@@ -328,11 +328,7 @@ fn song(
         let left = cover.right() + 12.0;
         let room = (menu_rect.left() - 8.0 - left).max(1.0);
         let badges = widgets::mark_icons(mark);
-        let title_color = if current {
-            palette.accent
-        } else {
-            palette.text
-        };
+        let title_color = super::player_bar::title_ink(app, current);
         let title = crate::bidi::layout(
             ui.painter(),
             &track.name,

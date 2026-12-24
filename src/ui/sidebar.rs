@@ -762,6 +762,7 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
     let (entries, pinned_rows) = cached_entries(app, Filter::Playlists, sort, "", false, true);
     let playing_context = app.playing_context_uri();
     let context_playing = app.believed_playing();
+    let playing_name = palette.playing_name(super::player_bar::playing_quality(app));
     let custom_order = sort == LibrarySort::Local;
     egui::ScrollArea::vertical()
         .id_salt("sidebar-rail-list")
@@ -855,10 +856,12 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                             CornerRadius::same(2),
                             egui::Color32::from_black_alpha(150),
                         );
-                        Icon::Volume2.image(palette.playing_name(), 16.0).paint_at(
-                            ui,
-                            Rect::from_center_size(cover.center(), Vec2::splat(16.0)),
-                        );
+                        Icon::Volume2
+                            .image(palette.on_cover(playing_name), 16.0)
+                            .paint_at(
+                                ui,
+                                Rect::from_center_size(cover.center(), Vec2::splat(16.0)),
+                            );
                     }
                 }
                 finish_entry_interaction(app, ui, &response, entry, false, custom_order, true);
@@ -3108,6 +3111,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     let pins = app.settings.library_pins();
     let playing_context = app.playing_context_uri();
     let context_playing = app.believed_playing();
+    let playing_name = palette.playing_name(super::player_bar::playing_quality(app));
     let current_page = app.page().clone();
 
     crate::autoscroll::show(
@@ -3307,7 +3311,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                                 t.title_color.unwrap_or(palette.text)
                             }
                             Some(t) if t.title_inherits => t.color.unwrap_or(palette.text),
-                            _ => palette.playing_name(),
+                            _ => playing_name,
                         }
                     } else {
                         themed.and_then(|t| t.color).unwrap_or(palette.text)
@@ -3437,7 +3441,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             Vec2::splat(16.0),
                         );
                         Icon::Volume2
-                            .image(palette.playing_name(), 16.0)
+                            .image(playing_name, 16.0)
                             .paint_at(ui, icon_rect);
                     } else if pinned {
                         let icon_rect = Rect::from_center_size(
@@ -3609,6 +3613,7 @@ fn library_grid(
     let pins = app.settings.library_pins();
     let playing_context = app.playing_context_uri();
     let context_playing = app.believed_playing();
+    let playing_name = palette.playing_name(super::player_bar::playing_quality(app));
     let current_page = app.page().clone();
     let layout = grid_layout(ui.available_width());
     let origin = ui.cursor().min;
@@ -3724,11 +3729,7 @@ fn library_grid(
                             ),
                             &entry.name,
                             theme::medium(13.5),
-                            if playing {
-                                palette.playing_name()
-                            } else {
-                                palette.text
-                            },
+                            if playing { playing_name } else { palette.text },
                         );
                         paint_grid_text(
                             ui,

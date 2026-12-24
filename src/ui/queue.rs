@@ -1333,13 +1333,14 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
             Some(app.backend.art()),
         );
     }
+    let ink = super::player_bar::title_ink(app, current);
     if current {
         ui.painter().rect_filled(
             cover,
             egui::CornerRadius::same(2),
             egui::Color32::from_black_alpha(110),
         );
-        Icon::Volume2.image(palette.accent, 16.0).paint_at(
+        Icon::Volume2.image(palette.on_cover(ink), 16.0).paint_at(
             ui,
             egui::Rect::from_center_size(cover.center(), egui::vec2(16.0, 16.0)),
         );
@@ -1385,11 +1386,7 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
         .as_deref()
         .map(|k| super::plugin_dom::queue_row_colors(k, current))
         .unwrap_or((None, None));
-    let title_color = themed_title.unwrap_or(if current {
-        palette.accent
-    } else {
-        palette.text
-    });
+    let title_color = themed_title.unwrap_or(ink);
     let title = widgets::ellipsized(ui, &words, title_font, title_color, text.width(), 1);
     let mut title_ui = ui.new_child(
         egui::UiBuilder::new()

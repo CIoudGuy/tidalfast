@@ -2337,14 +2337,8 @@ fn extras(
     run.slot(ui, 0, keys::UTILITY, Position::Append);
     // The quality pill sits at the bar's far right, as in TIDAL. Only this
     // computer's playback knows what it actually plays.
-    if let Some(now) = now.filter(|now| now.local)
-        && let Some(mut badge) = app
-            .local
-            .format
-            .as_ref()
-            .and_then(quality_badge)
-            .or_else(|| Some(expected_quality_badge(app.badge_quality(now))))
-    {
+    if let Some(now) = now.filter(|now| now.local) {
+        let mut badge = badge(app, now);
         // Exclusive output that reaches the device untouched.
         if app.local.output.bit_perfect {
             badge.detail = format!("{} · {}", badge.detail, gettext(app.locale, "Bit-perfect"));
@@ -2864,6 +2858,30 @@ pub(crate) fn quality_badge(format: &crate::tidal_engine::StreamFormat) -> Optio
         detail,
         quality,
     })
+}
+
+/// The badge of what plays: the stream's own quality when it plays here,
+/// else the one it is expected at.
+fn badge(app: &App, now: &NowPlaying) -> QualityBadge {
+    let stream = app.local.format.as_ref().filter(|_| now.local);
+    stream
+        .and_then(quality_badge)
+        .unwrap_or_else(|| expected_quality_badge(app.badge_quality(now)))
+}
+
+/// The quality of what plays, which TIDAL colours it by.
+pub(crate) fn playing_quality(app: &App) -> crate::tidal_engine::Quality {
+    app.now_playing_shared()
+        .map_or_else(Default::default, |now| badge(app, &now).quality)
+}
+
+/// The colour of a song's title in a list: the playing one's by its quality.
+pub(crate) fn title_ink(app: &App, current: bool) -> egui::Color32 {
+    if current {
+        app.palette.playing(playing_quality(app))
+    } else {
+        app.palette.text
+    }
 }
 
 fn expected_quality_badge(quality: crate::tidal_engine::Quality) -> QualityBadge {
@@ -4507,6 +4525,29 @@ mod narrow_tests {
             let rect = pill(&ctx, &mut app, width).expect("the pill with room");
             assert!(rect.left() >= width / 2.0 + 108.0, "{width}: {rect:?}");
         }
+    }
+
+    /// TIDAL colours the playing song by its quality. Once another device
+    /// plays, the last stream of this computer says nothing about it.
+    #[test]
+    fn the_playing_title_takes_its_qualitys_colour() {
+        use crate::tidal_engine::Quality;
+        let (_ctx, mut app) = setup();
+        for (show, quality) in [
+            ("quality-pill", Quality::Lossless),
+            ("quality-pill-max", Quality::HiResLossless),
+        ] {
+            crate::demo::apply_flags(&mut app, Some("home"), Some(show));
+            app.refresh_frame_now();
+            assert_eq!(playing_quality(&app), quality);
+            assert_eq!(title_ink(&app, true), app.palette.playing(quality));
+            assert_eq!(title_ink(&app, false), app.palette.text);
+        }
+        assert!(app.local.format.is_some());
+        app.local.track = None;
+        app.refresh_frame_now();
+        assert!(!app.now_playing().unwrap().local);
+        assert_ne!(playing_quality(&app), Quality::HiResLossless);
     }
 
     /// Every shape drawn in a window `width` wide once the bar settled.

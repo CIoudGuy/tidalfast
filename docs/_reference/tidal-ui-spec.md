@@ -181,6 +181,10 @@ Where it differs from tidal.com above, Tidalfast follows the desktop app.
   paints the window itself keeps its accent). TIDAL's accent has no hover state in the captures; the tokens name
   `-accent-bright` #66fff3 for it, which Tidalfast has not adopted (its hover is #7dfff4). The current song's row
   in the Tracks table (a different list from the playing one) is plain white in TIDAL.
+- What plays is coloured by its quality (the `_qualityMax_`, `_qualityHigh_` and `_qualityLow_` rules of TIDAL
+  desktop 2.48.0's index sheet). A track row's title and the queue's: #ffd432 for Max, the accent #33ffee for
+  lossless, white for less. The playing playlist in the sidebar: #ffbf00 for Max, #16d8a7 for lossless, white for
+  less. Tidalfast: `Palette::playing` and `Palette::playing_name`.
 
 ## 16. Narrow window (TIDAL desktop, 1000x1183)
 Measured 2026-10 with the window 1000 wide: beside the open play queue the page runs from x 240 to 650 (album

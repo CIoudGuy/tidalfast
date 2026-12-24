@@ -2349,6 +2349,8 @@ fn classic_row_cells(
     playlist_index: Option<u32>,
 ) -> Option<Rect> {
     let palette = app.palette;
+    // What marks the row that plays.
+    let playing_ink = super::player_bar::title_ink(app, is_current);
     let width = rect.width();
     if row.picked {
         // Keep the existing translucent selection, using a neutral palette
@@ -2393,10 +2395,10 @@ fn classic_row_cells(
             };
             theme::paint_icon(ui, icon, cell, 14.0, palette.text);
         } else if playing {
-            theme::paint_icon(ui, Icon::AudioLines, cell, 16.0, palette.accent);
+            theme::paint_icon(ui, Icon::AudioLines, cell, 16.0, playing_ink);
         } else {
             let default_color = if is_current {
-                palette.accent
+                playing_ink
             } else {
                 palette.secondary
             };
@@ -2483,7 +2485,13 @@ fn classic_row_cells(
                 theme::paint_icon(ui, icon, cover_rect, 16.0, Color32::WHITE);
             } else if playing {
                 scrim(110);
-                theme::paint_icon(ui, Icon::AudioLines, cover_rect, 16.0, palette.accent);
+                theme::paint_icon(
+                    ui,
+                    Icon::AudioLines,
+                    cover_rect,
+                    16.0,
+                    palette.on_cover(playing_ink),
+                );
             }
         }
         x += cols.cover;
@@ -2497,7 +2505,7 @@ fn classic_row_cells(
 
     // Title and artists.
     let title_color = if is_current && !unavailable {
-        palette.accent
+        playing_ink
     } else {
         palette.text
     };
@@ -3953,6 +3961,8 @@ fn tidal_row_cells(
     playlist_index: Option<u32>,
 ) -> Rect {
     let palette = app.palette;
+    // What marks the row that plays.
+    let playing_ink = super::player_bar::title_ink(app, is_current);
     let painter = ui.painter().clone();
     let cols = tidal_columns(
         rect.width(),
@@ -4038,13 +4048,9 @@ fn tidal_row_cells(
             None => theme::paint_icon(ui, icon, number, 16.0, palette.text),
         }
     } else if playing {
-        theme::paint_icon(ui, Icon::AudioLines, number, 16.0, palette.accent);
+        theme::paint_icon(ui, Icon::AudioLines, number, 16.0, playing_ink);
     } else if drawn("index-number") {
-        let base_num = if is_current {
-            palette.accent
-        } else {
-            palette.dim
-        };
+        let base_num = if is_current { playing_ink } else { palette.dim };
         let num_color = list
             .map(|l| {
                 let after_col =
@@ -4135,7 +4141,13 @@ fn tidal_row_cells(
                 };
                 theme::paint_icon(ui, icon, cover, 16.0, Color32::WHITE);
             } else if playing {
-                theme::paint_icon(ui, Icon::AudioLines, cover, 16.0, palette.accent);
+                theme::paint_icon(
+                    ui,
+                    Icon::AudioLines,
+                    cover,
+                    16.0,
+                    palette.on_cover(playing_ink),
+                );
             }
         }
         x += cols.cover;
@@ -4159,10 +4171,12 @@ fn tidal_row_cells(
         );
         child.set_clip_rect(title_rect.intersect(ui.clip_rect()));
         child.spacing_mut().item_spacing = vec2(4.0, 0.0);
-        // The playing title is the accent, or a theme's colour for it.
+        // The playing title is its quality's colour, or a theme's for it.
         let color = if is_current && !unavailable {
             list.and_then(|l| super::plugin_dom::playing_title(l, row.index, palette.window))
-                .unwrap_or(palette.accent)
+                // TIDAL's own rule for a lossless one, which Luna knows.
+                .filter(|color| *color != palette.accent)
+                .unwrap_or(playing_ink)
         } else {
             title_color
         };

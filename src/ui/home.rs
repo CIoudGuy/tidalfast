@@ -1098,11 +1098,7 @@ fn compact_item<'a>(
         let room = (menu_rect.left() - 8.0 - left).max(1.0);
         let badges = widgets::mark_icons(mark);
         let badges_w = widgets::card_marks_width(mark);
-        let title_color = if current {
-            palette.accent
-        } else {
-            palette.text
-        };
+        let title_color = super::player_bar::title_ink(app, current);
         let title_galley = crate::bidi::layout(
             ui.painter(),
             title,
