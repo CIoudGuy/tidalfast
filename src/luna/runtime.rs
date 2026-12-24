@@ -487,6 +487,8 @@ struct Inner {
     worker_pace: Arc<super::worker::WorkerPace>,
     /// Shared flag telling the UI whether any plugin, theme, or overlay is active.
     active_content: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this runtime already has a native file dialog open.
+    file_dialog_open: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) type OverlayCell = Arc<Mutex<Arc<DomOverlay>>>;
@@ -3706,6 +3708,7 @@ fn op_async(inner: &S, who: Who, name: String, arg: String, id: f64) {
         let grants = Grants {
             writes: i.writes.clone(),
             permits: i.permits.clone(),
+            file_dialog_open: i.file_dialog_open.clone(),
         };
         (i.tx.clone(), i.host.clone(), http, grants, i.id)
     };
@@ -3741,13 +3744,16 @@ fn op_async(inner: &S, who: Who, name: String, arg: String, id: f64) {
     }
 }
 
-/// Whether a file dialog is open: a second one asked for meanwhile is
-/// answered as cancelled instead of stacking windows.
-static FILE_DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// `dialog.showOpenDialog` / `showSaveDialog` for a plugin: the host's
 /// native dialog, and the pick becomes reachable to that plugin's `fs`.
-fn file_dialog(a: &Value, host: &dyn LunaHost, runtime: super::RuntimeId) -> Result<Value, String> {
+/// A second dialog asked for in the same runtime while one is open is
+/// answered as cancelled instead of stacking windows.
+fn file_dialog(
+    a: &Value,
+    host: &dyn LunaHost,
+    runtime: super::RuntimeId,
+    dialog_open: &std::sync::atomic::AtomicBool,
+) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
     let save = str_of(a, "kind") == "save";
     let properties: Vec<&str> = a["properties"]
@@ -3799,11 +3805,11 @@ fn file_dialog(a: &Value, host: &dyn LunaHost, runtime: super::RuntimeId) -> Res
         r[key] = if save { json!("") } else { json!([]) };
         r
     };
-    if FILE_DIALOG_OPEN.swap(true, Ordering::AcqRel) {
+    if dialog_open.swap(true, Ordering::AcqRel) {
         return Ok(cancelled());
     }
     let picked = std::panic::catch_unwind(AssertUnwindSafe(|| host.file_dialog(plugin, &request)));
-    FILE_DIALOG_OPEN.store(false, Ordering::Release);
+    dialog_open.store(false, Ordering::Release);
     let Some(paths) = picked.ok().flatten().filter(|p| !p.is_empty()) else {
         return Ok(cancelled());
     };
@@ -3920,6 +3926,7 @@ struct FetchCtx {
 struct Grants {
     writes: Arc<super::writes::Grants>,
     permits: Arc<super::permits::Permits>,
+    file_dialog_open: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// An asynchronous op on a worker thread, for a plugin of `runtime`.
@@ -4081,7 +4088,7 @@ fn op_async_run(
             .map(Value::String)
             .unwrap_or(Value::Null)),
         "host.isrc_tracks" => Ok(Value::Array(host.tracks_by_isrc(str_of(a, "isrc")))),
-        "file_dialog" => file_dialog(a, host, runtime),
+        "file_dialog" => file_dialog(a, host, runtime, &grants.file_dialog_open),
         // The TIDAL sign-in, for a plugin the user allowed (`op_async`
         // checked): the current token, never logged, and hidden from log
         // lines from now on.
@@ -4119,7 +4126,7 @@ fn op_async_run(
                 None => Value::Null,
             })
         }
-        "audio.save" => audio_save(a, host, runtime),
+        "audio.save" => audio_save(a, host, runtime, &grants.file_dialog_open),
         // A `fetchMediaItemStream` consumed only by sinks that drop every
         // chunk (node.js's `AudioStream`, a CDN warm-up after a stall): the
         // song's stream read to its end and dropped here. Nothing reaches
@@ -4182,7 +4189,12 @@ fn op_async_run(
 /// save TIDAL audio: the file goes where the user picked for this plugin in
 /// a file dialog; elsewhere the user is asked for a folder first (once for
 /// each folder the plugin names).
-fn audio_save(a: &Value, host: &dyn LunaHost, runtime: super::RuntimeId) -> Result<Value, String> {
+fn audio_save(
+    a: &Value,
+    host: &dyn LunaHost,
+    runtime: super::RuntimeId,
+    dialog_open: &std::sync::atomic::AtomicBool,
+) -> Result<Value, String> {
     let plugin = a.get("plugin").and_then(Value::as_str).ok_or("EACCES")?;
     let id = str_of(a, "id");
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
@@ -4215,6 +4227,7 @@ fn audio_save(a: &Value, host: &dyn LunaHost, runtime: super::RuntimeId) -> Resu
                         }),
                         host,
                         runtime,
+                        dialog_open,
                     )?;
                     let folder = picked["filePaths"][0]
                         .as_str()
@@ -7952,6 +7965,7 @@ fn setup_with(
         sync_program_asks: HashSet::new(),
         worker_pace,
         active_content,
+        file_dialog_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }));
     super::register_local_playback_runtime(id, inner.borrow().tx.clone());
     for warning in record_warnings {

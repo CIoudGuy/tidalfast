@@ -182,3 +182,124 @@ await item.download(["/not/picked", "New.m4a"], "HI_RES_LOSSLESS");
     luna.shutdown();
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// Two separate Luna runtimes opening file dialogs at the exact same time
+/// must not cancel each other's dialog.
+#[test]
+fn separate_runtimes_do_not_cancel_each_others_file_dialogs() {
+    struct SyncDialogHost {
+        inner: DashHost,
+        gate: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    }
+
+    impl LunaHost for SyncDialogHost {
+        fn playback(&self) -> PlaybackSnapshot {
+            self.inner.playback()
+        }
+        fn command(&self, cmd: HostCommand) {
+            self.inner.command(cmd);
+        }
+        fn notify(&self, plugin: Option<&str>, level: NotifyLevel, message: &str) {
+            self.inner.notify(plugin, level, message);
+        }
+        fn outbound(&self, plugin: Option<&str>, request: &NetRequest) -> NetVerdict {
+            self.inner.outbound(plugin, request)
+        }
+        fn file_dialog(
+            &self,
+            plugin: Option<&str>,
+            req: &FileDialogRequest,
+        ) -> Option<Vec<std::path::PathBuf>> {
+            let (lock, cv) = &*self.gate;
+            let mut n = lock.lock().unwrap();
+            *n += 1;
+            if *n >= 2 {
+                cv.notify_all();
+            } else {
+                let _ = cv.wait_timeout_while(n, Duration::from_secs(5), |c| *c < 2);
+            }
+            self.inner.file_dialog(plugin, req)
+        }
+        fn track(&self, id: &str) -> Option<serde_json::Value> {
+            self.inner.track(id)
+        }
+        fn artist(&self, id: &str) -> Option<serde_json::Value> {
+            self.inner.artist(id)
+        }
+        fn playback_info(&self, id: &str, quality: Option<&str>) -> Option<serde_json::Value> {
+            self.inner.playback_info(id, quality)
+        }
+        fn audio_source(
+            &self,
+            plugin: Option<&str>,
+            track: &str,
+            quality: Option<&str>,
+        ) -> Result<AudioSource, String> {
+            self.inner.audio_source(plugin, track, quality)
+        }
+    }
+
+    let gate = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let base_a = temp_dir("round45-sync-a");
+    let base_b = temp_dir("round45-sync-b");
+    let folder_a = base_a.join("Music");
+    let folder_b = base_b.join("Music");
+    std::fs::create_dir_all(&folder_a).unwrap();
+    std::fs::create_dir_all(&folder_b).unwrap();
+
+    let host_a = Arc::new(SyncDialogHost {
+        inner: DashHost {
+            folder: folder_a.clone(),
+        },
+        gate: gate.clone(),
+    });
+    let host_b = Arc::new(SyncDialogHost {
+        inner: DashHost {
+            folder: folder_b.clone(),
+        },
+        gate: gate.clone(),
+    });
+    let luna_a = Luna::start(config(&base_a.join("luna")), host_a).unwrap();
+    let luna_b = Luna::start(config(&base_b.join("luna")), host_b).unwrap();
+
+    let files: Files = Arc::default();
+    files.lock().unwrap().insert(
+        "/SaveOne.json".into(),
+        json!({ "name": "SaveOne", "version": "1.0.0", "hash": "s1" })
+            .to_string()
+            .into_bytes(),
+    );
+    files.lock().unwrap().insert(
+        "/SaveOne.mjs".into(),
+        br#"var lib = luna?.core?.modules?.["@luna/lib"];
+export const unloads = new Set();
+const item = await lib.MediaItem.fromId(5);
+await item.download(["/not/picked", "Song.m4a"], "HI_RES_LOSSLESS");
+"#
+        .to_vec(),
+    );
+    let served = serve(files);
+    luna_a.install(&format!("{served}/SaveOne.mjs"));
+    luna_b.install(&format!("{served}/SaveOne.mjs"));
+
+    let end = Instant::now() + Duration::from_secs(30);
+    while !(folder_a.join("Song.m4a").exists() && folder_b.join("Song.m4a").exists()) {
+        for luna in [&luna_a, &luna_b] {
+            if let Some(q) = luna.pending_permission() {
+                luna.answer_permission(q.id, ProgramChoice::Once);
+            }
+            luna.sync(Duration::from_secs(5));
+        }
+        assert!(
+            Instant::now() < end,
+            "both runtimes should save their song concurrently (entered={})",
+            *gate.0.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(*gate.0.lock().unwrap(), 2);
+    luna_a.shutdown();
+    luna_b.shutdown();
+    let _ = std::fs::remove_dir_all(base_a);
+    let _ = std::fs::remove_dir_all(base_b);
+}
