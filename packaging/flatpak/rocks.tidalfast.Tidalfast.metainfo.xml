@@ -47,6 +47,11 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.5.1" date="2026-12-24">
+      <url>https://github.com/CIoudGuy/tidalfast/releases/tag/v1.5.1</url>
+    </release>
+    <release version="1.5.1-alpha.2" date="2026-12-24" type="development"/>
+    <release version="1.5.1-alpha.1" date="2026-12-20" type="development"/>
     <release version="1.5.0" date="2026-12-20">
       <url>https://github.com/CIoudGuy/tidalfast/releases/tag/v1.5.0</url>
     </release>
