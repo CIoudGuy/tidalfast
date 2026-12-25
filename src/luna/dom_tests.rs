@@ -4606,13 +4606,16 @@ for (const c of ["m-spin", "m-lin", "m-off"]) {
 	el.className = c;
 	document.body.append(el);
 }
-const syncFade = document.createElement("div");
-syncFade.className = "m-fade m-fade-sync";
-document.body.append(syncFade);
-getComputedStyle(document.body);
-syncFade.classList.add("visible");
 R.reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-window.addEventListener("click", () => {
+window.addEventListener("click", (ev) => {
+	if (ev.detail === 2) {
+		const syncFade = document.createElement("div");
+		syncFade.className = "m-fade m-fade-sync";
+		document.body.append(syncFade);
+		getComputedStyle(document.body);
+		syncFade.classList.add("visible");
+		return;
+	}
 	const f = document.createElement("canvas");
 	f.className = "m-fade";
 	document.body.append(f);
@@ -4623,7 +4626,7 @@ window.addEventListener("click", () => {
 "##,
     );
     luna.sync_dom(tree());
-    let o = overlay_until(&luna, 10, |o| o.at("", Position::Append).count() >= 4);
+    let o = overlay_until(&luna, 10, |o| o.at("", Position::Append).count() >= 3);
     let nodes: Vec<_> = o.at("", Position::Append).collect();
     let by = |cls: &str| {
         nodes
@@ -4659,9 +4662,29 @@ window.addEventListener("click", () => {
         Some("steps(4,jump-end)")
     );
     assert_eq!(dom_results(&dir)["reduce"], json!(false));
-    // Deterministic check: an element styled at opacity 0 via getComputedStyle
-    // and toggled to .visible before its first overlay flush always carries `from`.
-    let sync_fade = by("m-fade m-fade-sync visible");
+    // Deterministic check: once initial tree sync has settled, an element
+    // styled at opacity 0 via getComputedStyle and toggled to .visible before
+    // its first overlay flush always carries `from` on that first flush.
+    luna.dom_event(DomEvent {
+        target: DomTarget::Host(String::new()),
+        kind: "click".into(),
+        data: json!({ "detail": 2 }),
+    });
+    let o = overlay_until(&luna, 10, |o| {
+        o.at("", Position::Append).any(|n| {
+            n.attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v == "m-fade m-fade-sync visible")
+        })
+    });
+    let sync_fade = o
+        .at("", Position::Append)
+        .find(|n| {
+            n.attrs
+                .iter()
+                .any(|(k, v)| k == "class" && v == "m-fade m-fade-sync visible")
+        })
+        .unwrap();
     assert_eq!(sync_fade.style.opacity.as_deref(), Some("1"));
     let sync_from = sync_fade
         .from
@@ -4681,7 +4704,7 @@ window.addEventListener("click", () => {
     luna.dom_event(DomEvent {
         target: DomTarget::Host(String::new()),
         kind: "click".into(),
-        data: Value::Null,
+        data: json!({ "detail": 1 }),
     });
     let mut shown_at_zero = false;
     let o = overlay_until(&luna, 10, |o| {

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::dom::{HostNode, HostTree, VNode};
+use super::dom::{DomEvent, DomTarget, HostNode, HostTree, VNode};
 use super::dom_tests::{finish, overlay_until, results_until, start, tree};
 use super::*;
 
@@ -1492,6 +1492,367 @@ startTest();
     assert!(
         refoc_avg < unf_avg * 0.75,
         "t.every stayed mutated after refocus: unf_avg={unf_avg} ({unf:?}), refoc_avg={refoc_avg} ({refoc:?})"
+    );
+    finish(luna, dir);
+}
+
+#[test]
+fn active_and_hover_clicks_keep_cascade_and_skip_unmatched_hosts() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const st = document.createElement("style");
+st.textContent = `
+	.dj-btn:active .dj-orb { opacity: 0.4; transform: scale(0.9); }
+	.special-hover:hover { color: rgb(1, 2, 3); }
+	.host-press-target:active { opacity: 0.5; }
+`;
+document.head.append(st);
+
+const ready = () => {
+	const footer = document.querySelector('[data-test="footer-player"]');
+	if (!footer || D.hosts.size < 400) return setTimeout(ready, 15);
+	const btn = document.createElement("div");
+	btn.className = "dj-btn";
+	const orb = document.createElement("span");
+	orb.className = "dj-orb";
+	orb.textContent = "orb";
+	btn.append(orb);
+	footer.append(btn);
+	D.flush();
+
+	// Phase 1: spam-clicking non-matching host rows must not reset cascade or rebuild hosts.
+	const c0 = D.cascadeRuns ?? 0;
+	const r0 = D.cascadeResets ?? 0;
+	const h0 = D.hostBuilds ?? 0;
+	const p0 = D.overlayPatches ?? 0;
+	for (let i = 0; i < 20; i++) {
+		D.event({ target: { kind: "host", id: `perf-row:${i}` }, type: "active", data: { down: true } });
+		D.flush();
+		D.event({ target: { kind: "host", id: "" }, type: "active", data: { down: false } });
+		D.flush();
+	}
+	R.unmatchedActive = {
+		resets: (D.cascadeResets ?? 0) - r0,
+		cascades: (D.cascadeRuns ?? 0) - c0,
+		hostBuilds: (D.hostBuilds ?? 0) - h0,
+		patches: (D.overlayPatches ?? 0) - p0,
+	};
+
+	// Phase 2: moving hover across non-matching host rows must not bump hoverGen or rebuild hosts.
+	const hc0 = D.cascadeRuns ?? 0;
+	const hr0 = D.cascadeResets ?? 0;
+	const hh0 = D.hostBuilds ?? 0;
+	const hg0 = D.hoverGen();
+	for (let i = 0; i < 20; i++) {
+		D.event({ target: { kind: "host", id: `perf-row:${i}` }, type: "hover", data: {} });
+		D.flush();
+	}
+	D.event({ target: { kind: "host", id: "" }, type: "hover", data: {} });
+	D.flush();
+	R.unmatchedHover = {
+		resets: (D.cascadeResets ?? 0) - hr0,
+		cascades: (D.cascadeRuns ?? 0) - hc0,
+		hostBuilds: (D.hostBuilds ?? 0) - hh0,
+		hoverGenDelta: D.hoverGen() - hg0,
+	};
+
+	// Phase 3: pressing the injected .dj-btn must style .dj-orb via fastInj with 0 resets and 0 hostBuilds.
+	const btnId = btn._vid;
+	const mc0 = D.cascadeRuns ?? 0;
+	const mr0 = D.cascadeResets ?? 0;
+	const mh0 = D.hostBuilds ?? 0;
+	D.event({ target: { kind: "node", id: btnId }, type: "active", data: { down: true } });
+	D.flush();
+	const downOpacity = getComputedStyle(orb).opacity;
+	const downTransform = getComputedStyle(orb).transform;
+	D.event({ target: { kind: "host", id: "" }, type: "active", data: { down: false } });
+	D.flush();
+	const upOpacity = getComputedStyle(orb).opacity;
+	R.matchingInjectedActive = {
+		resets: (D.cascadeResets ?? 0) - mr0,
+		cascades: (D.cascadeRuns ?? 0) - mc0,
+		hostBuilds: (D.hostBuilds ?? 0) - mh0,
+		downOpacity,
+		downTransform,
+		upOpacity,
+	};
+
+	// Phase 4: pressing a host element with a matching :active rule styles it without resetting the page.
+	const pressHost = document.querySelector(".host-press-target");
+	const ph0 = D.cascadeResets ?? 0;
+	const pc0 = D.cascadeRuns ?? 0;
+	D.event({ target: { kind: "host", id: "press-host" }, type: "active", data: { down: true } });
+	D.flush();
+	const hostDownOpacity = getComputedStyle(pressHost).opacity;
+	D.event({ target: { kind: "host", id: "" }, type: "active", data: { down: false } });
+	D.flush();
+	const hostUpOpacity = getComputedStyle(pressHost).opacity;
+	R.matchingHostActive = {
+		resets: (D.cascadeResets ?? 0) - ph0,
+		cascades: (D.cascadeRuns ?? 0) - pc0,
+		hostDownOpacity,
+		hostUpOpacity,
+	};
+
+	// Phase 5: pressing a TIDAL host button listed in CASCADE.states.active
+	// without any author rule styling it must skip invalidation cleanly.
+	const tc0 = D.cascadeRuns ?? 0;
+	const tr0 = D.cascadeResets ?? 0;
+	const th0 = D.hostBuilds ?? 0;
+	for (let i = 0; i < 10; i++) {
+		D.event({ target: { kind: "host", id: "tidal-plain-btn" }, type: "active", data: { down: true } });
+		D.flush();
+		D.event({ target: { kind: "host", id: "" }, type: "active", data: { down: false } });
+		D.flush();
+	}
+	R.tidalPlainActive = {
+		resets: (D.cascadeResets ?? 0) - tr0,
+		cascades: (D.cascadeRuns ?? 0) - tc0,
+		hostBuilds: (D.hostBuilds ?? 0) - th0,
+	};
+
+	// Phase 6: detaching a pressed element cleanly clears :active without resetting the page.
+	const dr0 = D.cascadeResets ?? 0;
+	D.event({ target: { kind: "node", id: btnId }, type: "active", data: { down: true } });
+	D.flush();
+	btn.remove();
+	D.flush();
+	R.detachedActive = {
+		resets: (D.cascadeResets ?? 0) - dr0,
+		orbOpacityAfterRemove: getComputedStyle(orb).opacity,
+	};
+};
+setTimeout(ready, 10);
+"##,
+    );
+    let mut t = large_host_tree(150, 0.0);
+    t.nodes.push(HostNode {
+        key: "press-host".into(),
+        parent: Some("footer-player".into()),
+        tag: Cow::Borrowed("button"),
+        attrs: vec![(Cow::Borrowed("class"), Cow::Borrowed("host-press-target"))],
+        text: Some("Press".into()),
+        rect: Some([10.0, 10.0, 80.0, 30.0]),
+        value: None,
+        scroll: None,
+    });
+    t.nodes.push(HostNode {
+        key: "tidal-plain-btn".into(),
+        parent: Some("footer-player".into()),
+        tag: Cow::Borrowed("a"),
+        attrs: vec![(Cow::Borrowed("class"), Cow::Borrowed("_button_11682af"))],
+        text: Some("Plain".into()),
+        rect: Some([100.0, 10.0, 80.0, 30.0]),
+        value: None,
+        scroll: None,
+    });
+    luna.sync_dom(Arc::new(t));
+    let r = results_until(&luna, &dir, 15, |v| v.get("detachedActive").is_some());
+
+    assert_eq!(
+        r["unmatchedActive"]["resets"], 0,
+        "unmatched clicks wiped cascade cache: {r}"
+    );
+    assert_eq!(
+        r["unmatchedActive"]["cascades"], 0,
+        "unmatched clicks ran cascades: {r}"
+    );
+    assert_eq!(
+        r["unmatchedActive"]["hostBuilds"], 0,
+        "unmatched clicks rebuilt hosts: {r}"
+    );
+    assert_eq!(
+        r["unmatchedActive"]["patches"], 0,
+        "unmatched clicks sent overlay patches: {r}"
+    );
+
+    assert_eq!(
+        r["unmatchedHover"]["resets"], 0,
+        "unmatched hover reset cascade: {r}"
+    );
+    assert_eq!(
+        r["unmatchedHover"]["cascades"], 0,
+        "unmatched hover ran cascades: {r}"
+    );
+    assert_eq!(
+        r["unmatchedHover"]["hoverGenDelta"], 0,
+        "unmatched hover bumped hoverGen: {r}"
+    );
+    assert_eq!(
+        r["unmatchedHover"]["hostBuilds"], 0,
+        "unmatched hover rebuilt hosts: {r}"
+    );
+
+    assert_eq!(r["matchingInjectedActive"]["downOpacity"], "0.4", "{r}");
+    assert_eq!(r["matchingInjectedActive"]["upOpacity"], "1", "{r}");
+    assert_eq!(
+        r["matchingInjectedActive"]["resets"], 0,
+        "matching injected :active reset cascade: {r}"
+    );
+    assert_eq!(
+        r["matchingInjectedActive"]["hostBuilds"], 0,
+        "matching injected :active broke fastInj: {r}"
+    );
+    assert!(
+        r["matchingInjectedActive"]["cascades"].as_u64().unwrap() <= 8,
+        "matching injected :active cascaded too many elements: {r}"
+    );
+
+    assert_eq!(r["matchingHostActive"]["hostDownOpacity"], "0.5", "{r}");
+    assert_eq!(r["matchingHostActive"]["hostUpOpacity"], "1", "{r}");
+    assert_eq!(
+        r["matchingHostActive"]["resets"], 0,
+        "matching host :active reset cascade: {r}"
+    );
+    assert!(
+        r["matchingHostActive"]["cascades"].as_u64().unwrap() <= 8,
+        "matching host :active cascaded too many elements: {r}"
+    );
+
+    assert_eq!(
+        r["tidalPlainActive"]["resets"], 0,
+        "plain TIDAL button click reset cascade: {r}"
+    );
+    assert_eq!(
+        r["tidalPlainActive"]["cascades"], 0,
+        "plain TIDAL button click ran cascades: {r}"
+    );
+    assert_eq!(
+        r["tidalPlainActive"]["hostBuilds"], 0,
+        "plain TIDAL button click rebuilt hosts: {r}"
+    );
+
+    assert_eq!(r["detachedActive"]["resets"], 0, "{r}");
+    assert_eq!(
+        r["detachedActive"]["orbOpacityAfterRemove"], "1",
+        "detached pressed element kept stale :active style: {r}"
+    );
+    finish(luna, dir);
+}
+
+#[test]
+fn spam_click_burst_does_not_starve_animation_frames() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const st = document.createElement("style");
+st.textContent = `.dj-btn:active .dj-orb { transform: scale(0.9); }`;
+document.head.append(st);
+
+const canvas = document.createElement("canvas");
+canvas.width = 64;
+canvas.height = 64;
+Object.assign(canvas.style, {
+	position: "fixed",
+	inset: "0",
+	pointerEvents: "none",
+	mixBlendMode: "screen",
+});
+document.body.append(canvas);
+const ctx = canvas.getContext("2d");
+
+let clicks = 0;
+document.addEventListener("mousedown", () => { clicks++; }, true);
+
+let frames = 0;
+let resetsAtStart = 0;
+let measuring = false;
+let lastT = 0;
+let maxGap = 0;
+const draw = (t) => {
+	ctx.clearRect(0, 0, 64, 64);
+	ctx.fillStyle = `rgba(255, 255, 255, ${(frames % 10 + 1) / 10})`;
+	ctx.fillRect(0, 0, 16, 16);
+	if (measuring) {
+		frames++;
+		if (lastT > 0) maxGap = Math.max(maxGap, t - lastT);
+		lastT = t;
+	}
+	requestAnimationFrame(draw);
+};
+requestAnimationFrame(draw);
+
+window.addEventListener("click", (ev) => {
+	if (ev.detail === 99) {
+		D.flush();
+		measuring = true;
+		frames = 0;
+		lastT = 0;
+		maxGap = 0;
+		resetsAtStart = D.cascadeResets ?? 0;
+		R.started = true;
+	} else if (ev.detail === 100) {
+		measuring = false;
+		R.done = {
+			frames,
+			maxGap,
+			clicks,
+			resets: (D.cascadeResets ?? 0) - resetsAtStart,
+		};
+	}
+});
+"##,
+    );
+    luna.set_focused(true);
+    luna.sync_dom(Arc::new(large_host_tree(150, 0.0)));
+    overlay_until(&luna, 10, |o| o.active);
+    luna.dom_event(DomEvent {
+        target: DomTarget::Host(String::new()),
+        kind: "click".into(),
+        data: json!({ "detail": 99 }),
+    });
+    results_until(&luna, &dir, 10, |v| v.get("started") == Some(&json!(true)));
+
+    // Spam 20 rapid clicks (active down + mousedown + active up + mouseup + click)
+    // spaced over ~300 ms while the 60 FPS canvas rAF loop runs.
+    for i in 0..20 {
+        let row = format!("perf-row:{i}");
+        luna.dom_event(DomEvent {
+            target: DomTarget::Host(row.clone()),
+            kind: "active".into(),
+            data: json!({ "down": true }),
+        });
+        luna.dom_event(DomEvent {
+            target: DomTarget::Host(row.clone()),
+            kind: "mousedown".into(),
+            data: json!({ "button": 0 }),
+        });
+        std::thread::sleep(Duration::from_millis(8));
+        luna.dom_event(DomEvent {
+            target: DomTarget::Host(String::new()),
+            kind: "active".into(),
+            data: json!({ "down": false }),
+        });
+        luna.dom_event(DomEvent {
+            target: DomTarget::Host(row.clone()),
+            kind: "mouseup".into(),
+            data: json!({ "button": 0 }),
+        });
+        luna.dom_event(DomEvent {
+            target: DomTarget::Host(row),
+            kind: "click".into(),
+            data: json!({ "detail": 1 }),
+        });
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    luna.dom_event(DomEvent {
+        target: DomTarget::Host(String::new()),
+        kind: "click".into(),
+        data: json!({ "detail": 100 }),
+    });
+    let r = results_until(&luna, &dir, 15, |v| v.get("done").is_some());
+    assert_eq!(
+        r["done"]["resets"], 0,
+        "spam clicks caused full CSS cascade resets: {r}"
+    );
+    assert!(
+        r["done"]["frames"].as_u64().unwrap() >= 8,
+        "animation frames starved during spam clicks: {r}"
+    );
+    assert!(
+        r["done"]["maxGap"].as_f64().unwrap() < 120.0,
+        "animation frame stalled during spam clicks: {r}"
     );
     finish(luna, dir);
 }

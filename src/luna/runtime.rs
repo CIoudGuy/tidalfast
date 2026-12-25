@@ -8376,6 +8376,121 @@ const ENTRY_POINTS: &[&str] = &[
 /// shims hold them.
 const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__gc_maybe", "__blob_put", "__blob_del", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__worker", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork", "__luna_worker"]) delete globalThis[k];"#;
 
+fn is_bg_msg(m: &Msg) -> bool {
+    matches!(
+        m,
+        Msg::Net(_)
+            | Msg::Ws(_)
+            | Msg::Child(_)
+            | Msg::Fork(_)
+            | Msg::Worker(_)
+            | Msg::Fetched(_)
+            | Msg::Sync(_)
+    )
+}
+
+/// Queues `m` into `fg`, `bg`, or `dom_sync`, coalescing redundant high-rate
+/// inputs (playback ticks, pointer moves, rapid plugin/theme toggle or setting
+/// spam) without reordering across lifecycle barriers or reply-bearing events.
+fn route_msg(m: Msg, fg: &mut VecDeque<Msg>, bg: &mut VecDeque<Msg>, dom_sync: &mut bool) {
+    if matches!(m, Msg::DomSync) {
+        *dom_sync = true;
+        return;
+    }
+    if is_bg_msg(&m) {
+        bg.push_back(m);
+        return;
+    }
+    match m {
+        Msg::Event(LunaEvent::Position(_))
+            if matches!(fg.back(), Some(Msg::Event(LunaEvent::Position(_)))) =>
+        {
+            *fg.back_mut().expect("checked non-empty") = m;
+        }
+        Msg::DomEvent(ref ev, _, None) if ev.kind == "mousemove" || ev.kind == "pointermove" => {
+            // Coalesce back-to-back fire-and-forget move pairs (`pointermove`
+            // + `mousemove`) while keeping strictly monotonic event numbers.
+            for slot in fg.iter_mut().rev() {
+                match slot {
+                    Msg::DomEvent(prev, _, None) if prev.kind == ev.kind => {
+                        *slot = m;
+                        return;
+                    }
+                    Msg::DomEvent(prev, _, None)
+                        if prev.kind == "mousemove" || prev.kind == "pointermove" => {}
+                    _ => break,
+                }
+            }
+            fg.push_back(m);
+        }
+        Msg::SetEnabled(ref name, _) => {
+            for slot in fg.iter_mut().rev() {
+                match slot {
+                    Msg::SetEnabled(prev, _) if prev == name => {
+                        *slot = m;
+                        return;
+                    }
+                    Msg::Install(_)
+                    | Msg::Update(_)
+                    | Msg::Uninstall(_)
+                    | Msg::ResetPlugin(_)
+                    | Msg::Reload(_)
+                    | Msg::InstallDev(_)
+                    | Msg::Import { .. }
+                    | Msg::ImportSettings(_)
+                    | Msg::ResetAll => break,
+                    _ => {}
+                }
+            }
+            fg.push_back(m);
+        }
+        Msg::SetThemeEnabled(ref url, _) => {
+            for slot in fg.iter_mut().rev() {
+                match slot {
+                    Msg::SetThemeEnabled(prev, _) if prev == url => {
+                        *slot = m;
+                        return;
+                    }
+                    Msg::InstallTheme(_)
+                    | Msg::ReloadTheme(_)
+                    | Msg::UninstallTheme(_)
+                    | Msg::DisableThemes
+                    | Msg::ImportSettings(_)
+                    | Msg::ResetAll => break,
+                    _ => {}
+                }
+            }
+            fg.push_back(m);
+        }
+        Msg::SettingsInput {
+            ref plugin, ref id, ..
+        } => {
+            for slot in fg.iter_mut().rev() {
+                match slot {
+                    Msg::SettingsInput {
+                        plugin: pp, id: pi, ..
+                    } if pp == plugin && pi == id => {
+                        *slot = m;
+                        return;
+                    }
+                    Msg::SetEnabled(p, _)
+                    | Msg::ResetPlugin(p)
+                    | Msg::Reload(p)
+                    | Msg::Uninstall(p)
+                        if p == plugin =>
+                    {
+                        break;
+                    }
+                    Msg::ImportSettings(_) | Msg::ResetAll => break,
+                    _ => {}
+                }
+            }
+            fg.push_back(m);
+        }
+        other => fg.push_back(other),
+    }
+}
+
 fn run(
     cfg: LunaConfig,
     host: Arc<dyn LunaHost>,
@@ -8497,31 +8612,6 @@ fn run(
     let mut bg: VecDeque<Msg> = VecDeque::new();
     let mut dom_sync_pending = false;
     let waiters = engine.inner.borrow().interactive_waiters.clone();
-    let is_bg = |m: &Msg| {
-        matches!(
-            m,
-            Msg::Net(_)
-                | Msg::Ws(_)
-                | Msg::Child(_)
-                | Msg::Fork(_)
-                | Msg::Worker(_)
-                | Msg::Fetched(_)
-                | Msg::Sync(_)
-        )
-    };
-    let route = |m: Msg, fg: &mut VecDeque<Msg>, bg: &mut VecDeque<Msg>, dom_sync: &mut bool| {
-        if matches!(m, Msg::DomSync) {
-            *dom_sync = true;
-        } else if is_bg(&m) {
-            bg.push_back(m);
-        } else if matches!(m, Msg::Event(LunaEvent::Position(_)))
-            && matches!(fg.back(), Some(Msg::Event(LunaEvent::Position(_))))
-        {
-            *fg.back_mut().expect("checked non-empty") = m;
-        } else {
-            fg.push_back(m);
-        }
-    };
     let has_pending_tree = |engine: &Engine| {
         engine
             .inner
@@ -8534,15 +8624,16 @@ fn run(
     loop {
         while let Ok(m) = rx.try_recv() {
             stats.count(&m);
-            route(m, &mut fg, &mut bg, &mut dom_sync_pending);
+            route_msg(m, &mut fg, &mut bg, &mut dom_sync_pending);
         }
         if dom_sync_pending && !has_pending_tree(&engine) {
             dom_sync_pending = false;
         }
         let ui_waiting = waiters.load(Ordering::Acquire) > 0;
-        if fg.is_empty() && bg.is_empty() && !dom_sync_pending {
-            let wait = engine
-                .tick()
+        let tick_due = if fg.is_empty() && bg.is_empty() && !dom_sync_pending {
+            let next_tick = engine.tick();
+            let due = next_tick.map(|d| Instant::now() + d);
+            let wait = next_tick
                 .unwrap_or(Duration::from_secs(60))
                 .min(next_update.saturating_duration_since(Instant::now()))
                 .min(if engine.has_dev() || engine.has_live() {
@@ -8559,41 +8650,46 @@ fn run(
             woke = Instant::now();
             stats.wake(got.as_ref().ok());
             match got {
-                Ok(m) => route(m, &mut fg, &mut bg, &mut dom_sync_pending),
+                Ok(m) => route_msg(m, &mut fg, &mut bg, &mut dom_sync_pending),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            due
         } else if fg.is_empty() && ui_waiting {
             // UI is waiting on an interactive verdict while background work is
             // queued: pump JS timers/microtasks so async interceptors resolve,
             // then sleep briefly on `rx` instead of spinning a core.
-            let wait = engine
-                .tick()
+            let next_tick = engine.tick();
+            let due = next_tick.map(|d| Instant::now() + d);
+            let wait = next_tick
                 .unwrap_or(Duration::from_millis(2))
                 .min(Duration::from_millis(2));
             let got = rx.recv_timeout(wait);
             match got {
                 Ok(m) => {
                     stats.count(&m);
-                    route(m, &mut fg, &mut bg, &mut dom_sync_pending);
+                    route_msg(m, &mut fg, &mut bg, &mut dom_sync_pending);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            due
         } else {
             // Due timers run between budgeted message batches even under
             // sustained input; `tick()` itself yields promptly when
             // `interactive_waiters > 0`.
-            let _ = engine.tick();
-        }
+            engine.tick().map(|d| Instant::now() + d)
+        };
         let mut stop = false;
         // Foreground UI input and action verdicts always preempt background
-        // I/O, position ticks, and coalesced DOM syncs.
+        // I/O, position ticks, and coalesced DOM syncs, while yielding back to
+        // `tick()` once a scheduled timer (`requestAnimationFrame`) becomes due.
         let draining = Instant::now();
+        let mut handled = 0usize;
         loop {
             while let Ok(m) = rx.try_recv() {
                 stats.count(&m);
-                route(m, &mut fg, &mut bg, &mut dom_sync_pending);
+                route_msg(m, &mut fg, &mut bg, &mut dom_sync_pending);
             }
             let waiting = waiters.load(Ordering::Acquire) > 0;
             let next_msg = if let Some(m) = fg.pop_front() {
@@ -8610,12 +8706,16 @@ fn run(
                 stop = true;
                 break;
             }
-            let budget = if waiters.load(Ordering::Acquire) > 0 {
+            handled += 1;
+            let waiting = waiters.load(Ordering::Acquire) > 0;
+            let budget = if waiting {
                 INTERACTIVE_BUDGET
             } else {
                 DRAIN_BUDGET
             };
-            if draining.elapsed() >= budget {
+            if draining.elapsed() >= budget
+                || (!waiting && handled >= 1 && tick_due.is_some_and(|due| Instant::now() >= due))
+            {
                 break;
             }
         }
@@ -9122,5 +9222,106 @@ mod setup_tests {
             missing_enabled_plugin_dep("boom on load", "Dependant", &records, &HashMap::new()),
             None
         );
+    }
+
+    #[test]
+    fn route_msg_coalesces_pointer_moves_and_toggle_spam() {
+        let mut fg = VecDeque::new();
+        let mut bg = VecDeque::new();
+        let mut dom_sync = false;
+
+        let mv = |kind: &str, x: i32, num: u64| {
+            Msg::DomEvent(
+                DomEvent {
+                    target: crate::luna::dom::DomTarget::Host(String::new()),
+                    kind: kind.into(),
+                    data: json!({ "clientX": x }),
+                },
+                num,
+                None,
+            )
+        };
+        route_msg(mv("pointermove", 1, 1), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("mousemove", 1, 2), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("pointermove", 2, 3), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("mousemove", 2, 4), &mut fg, &mut bg, &mut dom_sync);
+        // Hover events must never coalesce so enter/leave pairs stay intact.
+        route_msg(mv("hover", 10, 5), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("hover", 20, 6), &mut fg, &mut bg, &mut dom_sync);
+        assert_eq!(fg.len(), 4);
+        assert!(matches!(&fg[0], Msg::DomEvent(e, 3, None) if e.kind == "pointermove"));
+        assert!(matches!(&fg[1], Msg::DomEvent(e, 4, None) if e.kind == "mousemove"));
+        assert!(matches!(&fg[2], Msg::DomEvent(e, 5, None) if e.kind == "hover"));
+        assert!(matches!(&fg[3], Msg::DomEvent(e, 6, None) if e.kind == "hover"));
+
+        fg.clear();
+        route_msg(
+            Msg::SetEnabled("bloom".into(), false),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SetEnabled("bloom".into(), true),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SetEnabled("bloom".into(), false),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SetThemeEnabled("https://t".into(), true),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SetThemeEnabled("https://t".into(), false),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SettingsInput {
+                plugin: "bloom".into(),
+                id: "intensity".into(),
+                value: SettingValue::Number(40.0),
+            },
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SettingsInput {
+                plugin: "bloom".into(),
+                id: "intensity".into(),
+                value: SettingValue::Number(85.0),
+            },
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        assert_eq!(fg.len(), 3);
+        assert!(matches!(&fg[0], Msg::SetEnabled(n, false) if n == "bloom"));
+        assert!(matches!(&fg[1], Msg::SetThemeEnabled(u, false) if u == "https://t"));
+        assert!(matches!(
+            &fg[2],
+            Msg::SettingsInput { plugin, id, value: SettingValue::Number(v) }
+                if plugin == "bloom" && id == "intensity" && (*v - 85.0).abs() < f64::EPSILON
+        ));
+
+        // Lifecycle barriers stop coalescing across uninstall/reload.
+        route_msg(Msg::Reload("bloom".into()), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(
+            Msg::SetEnabled("bloom".into(), true),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        assert_eq!(fg.len(), 5);
     }
 }

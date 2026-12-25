@@ -352,45 +352,66 @@
 		reshaped.clear();
 		return out;
 	};	D.styleGen = () => styleGen;
-	// The pointer moved from one element to another. Only the elements
-	// whose `:hover` state changes (those over the old one and not the new
-	// one, and the other way round) that a compound reading `:hover` can
-	// match (`subjects`), and what a selector can reach from them, can match
-	// differently: each of them is handed over, and css.js forgets what the
-	// compounds it matches reach (the element, what is inside it, the
-	// siblings after it) while every other element keeps its cascade, as
-	// Chromium invalidates a hover change; a row's hover restyled the whole
-	// page before.
+	// The pointer moved or a press started/ended. Only the elements whose
+	// `:hover` / `:active` state changed (those over the old one and not the
+	// new one, and the other way round) that a matching compound can match
+	// (`subjects`), and what a selector can reach from them, can match
+	// differently. When nothing matches (or `tryForgetState` sees nothing
+	// cached can change), no generation bumps and no overlay build runs.
 	let hoverGen = 0;
+	let activeGen = 0;
 	const hoverTops = new Set();
-	const hoverMoved = (was, now, subjects) => {
+	const activeTops = new Set();
+	const flatAnc = (e) => e.parentElement ?? (e.parentNode instanceof ShadowRoot ? e.parentNode.host : null);
+	const collectStateChanged = (was, now, subjects) => {
 		const chain = (e) => {
 			const out = new Set();
-			for (let x = e; x; x = x.parentElement) out.add(x);
+			for (let x = e; x; x = flatAnc(x)) out.add(x);
 			return out;
 		};
 		const overWas = chain(was);
 		const overNow = chain(now);
+		const changed = [];
 		const add = (e, other) => {
-			for (let x = e; x && !other.has(x); x = x.parentElement) if (subjects.some((c) => compoundTest(x, c, null))) hoverTops.add(x);
+			for (let x = e; x && !other.has(x); x = flatAnc(x)) if (subjects.some((c) => compoundTest(x, c, null))) changed.push(x);
 		};
 		add(was, overNow);
 		add(now, overWas);
-		hoverGen++;
-		bumpHost();
+		return changed;
+	};
+	const stateMoved = (which, was, now, subjects) => {
+		const changed = collectStateChanged(was, now, subjects);
+		if (!changed.length) return;
+		const eager = L.css?.tryForgetState?.(which, changed);
+		if (eager === false) return;
+		if (which === "active") {
+			if (eager === null) for (const x of changed) activeTops.add(x);
+			activeGen++;
+		} else {
+			if (eager === null) for (const x of changed) hoverTops.add(x);
+			hoverGen++;
+		}
+		if (eager === true) L.css.syncStateGen(which);
 		contentDirty();
 	};
-	// The hovered element taken out of the document (the row under the
-	// pointer scrolled away): the elements that held it lose `:hover` as it
-	// goes, so the chain it had then is kept (`unhover`) and css.js forgets,
-	// before it uses any cascade, those a `:hover` compound matches, with
-	// what is inside them (`loseHover`). The next hover event restyled the
-	// whole page instead, and until it came the chain kept its hover look.
+	const hoverMoved = (was, now, subjects) => stateMoved("hover", was, now, subjects);
+	const activeMoved = (was, now, subjects) => stateMoved("active", was, now, subjects);
+	// A hovered or pressed element taken out of the document (the row under
+	// the pointer scrolled away, or a pressed button removed): the elements
+	// that held it lose `:hover` / `:active` as it goes, so its ancestor
+	// chain is kept (`unhover` / `unpress`) and css.js forgets matching
+	// elements before using any cascade (`loseHover` / `loseActive`).
 	let hoverLost = null;
+	let activeLost = null;
 	const unhover = (c) => {
-		if (!hovered || !(c instanceof Element) || !c.isConnected || !(c === hovered || c.contains(hovered))) return;
+		if (!hovered || !(c instanceof Element) || !c.isConnected || !(c === hovered || flatContains(c, hovered))) return;
 		hoverLost ??= new Set();
-		for (let x = hovered; x; x = x.parentElement) hoverLost.add(x);
+		for (let x = hovered; x; x = flatAnc(x)) hoverLost.add(x);
+	};
+	const unpress = (c) => {
+		if (!pressed || !(c instanceof Element) || !c.isConnected || !(c === pressed || flatContains(c, pressed))) return;
+		activeLost ??= new Set();
+		for (let x = pressed; x; x = flatAnc(x)) activeLost.add(x);
 	};
 	D.loseHover = (subjects) => {
 		if (!hoverLost) return;
@@ -399,16 +420,39 @@
 		// No `:hover` rule, or one any element may answer (the next hover
 		// event restyles the page then).
 		if (!subjects) return;
-		for (const x of lost) if (subjects.some((c) => compoundTest(x, c, null))) hoverTops.add(x);
-		hoverGen++;
-		bumpHost();
+		let hit = false;
+		for (const x of lost)
+			if (subjects.some((c) => compoundTest(x, c, null))) {
+				hoverTops.add(x);
+				hit = true;
+			}
+		if (hit) hoverGen++;
+	};
+	D.loseActive = (subjects) => {
+		if (!activeLost) return;
+		const lost = activeLost;
+		activeLost = null;
+		if (!subjects) return;
+		let hit = false;
+		for (const x of lost)
+			if (subjects.some((c) => compoundTest(x, c, null))) {
+				activeTops.add(x);
+				hit = true;
+			}
+		if (hit) activeGen++;
 	};
 	D.hoverGen = () => hoverGen;
-	// Moves when any of the five generations does (each only grows).
-	D.genSum = () => domGen + structGen + styleGen + hoverGen + cssVersion;
+	D.activeGen = () => activeGen;
+	// Moves when any of the six generations does (each only grows).
+	D.genSum = () => domGen + structGen + styleGen + hoverGen + activeGen + cssVersion;
 	D.takeHoverTops = () => {
 		const out = [...hoverTops];
 		hoverTops.clear();
+		return out;
+	};
+	D.takeActiveTops = () => {
+		const out = [...activeTops];
+		activeTops.clear();
 		return out;
 	};
 	D.takeRestyled = () => {
@@ -988,6 +1032,7 @@
 			const prev = this.childNodes[i - 1] ?? null;
 			const next = this.childNodes[i + 1] ?? null;
 			unhover(c);
+			unpress(c);
 			if (!(this instanceof Element && (SKIP.has(this.localName) || this._sprite))) {
 				const w = (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				if (w) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) - w;
@@ -1069,6 +1114,7 @@
 				if (!skipC) deltaW -= (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				c._inInjSelf = 0;
 				unhover(c);
+				unpress(c);
 				c.parentNode = null;
 				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
 			}
@@ -2194,6 +2240,7 @@
 				if (!skipC) deltaW -= (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				c._inInjSelf = 0;
 				unhover(c);
+				unpress(c);
 				c.parentNode = null;
 				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
 			}
@@ -5551,12 +5598,14 @@
 			return;
 		}
 		if (type === "active") {
-			// The primary button pressed (`down`) or let go: `:active` rules
-			// and TIDAL's rules for a press change what they reach.
+			// The primary button pressed (`down`) or let go: only `:active` styles change.
 			const now = data?.down === true ? el : null;
 			if (pressed !== now) {
+				const was = pressed;
 				pressed = now;
-				markDirty();
+				const reach = L.css?.activeReach?.() ?? null;
+				if (reach === "all") markDirty();
+				else if (reach) activeMoved(was?.isConnected ? was : null, now, reach);
 			}
 			return;
 		}

@@ -890,7 +890,7 @@
 	// (`getComputedStyle` asks once per element of a page walk).
 	let indexAt = [];
 	const POSITIONAL = new Set(["nth-child", "nth-last-child", "nth-of-type", "nth-last-of-type", "first-child", "last-child", "only-child", "first-of-type", "last-of-type", "only-of-type", "empty"]);
-	const readsHover = (c) => c.pseudos.some((p) => p.name === "hover" || [...(p.list ?? []), ...(p.nth?.of ?? [])].some((x) => x.steps.some((st) => readsHover(st.c))));
+	const readsPseudo = (c, name) => c.pseudos.some((p) => p.name === name || [...(p.list ?? []), ...(p.nth?.of ?? [])].some((x) => x.steps.some((st) => readsPseudo(st.c, name))));
 	const hoverOwn = (c) => ({ ...c, pseudos: [], pe: false, scope: false });
 	const hoverKey = (c) => [c.tag, c.ids, c.classes, c.attrs];
 	const hoverSubjectObjs = new Map();
@@ -916,6 +916,30 @@
 	const PSEUDO_KINDS = new Set(["before", "after", "track", "thumb", "selection", "scrollbar", "scrollbar-track", "scrollbar-thumb", "scrollbar-thumb-hover"]);
 	const sheetSize = (sh) => (sh._szVer === sh._ver ? sh._sz : ((sh._szVer = sh._ver), (sh._sz = (sh._src ?? "").length || sh.cssRules.reduce((n, r) => n + (r.cssText?.length ?? 0), 0))));
 	let tidalHoverItems = null;
+	let tidalActiveItems = null;
+	const buildTidalStateItems = (pseudoName, pairs) => {
+		const out = [];
+		for (const [state, how] of pairs)
+			for (const name of Object.keys(CASCADE?.states?.[state] ?? {})) {
+				const m = /^([a-z][a-z0-9-]*)(?:\.(.+)|(_[A-Za-z0-9]+_)\*|@(.+)|#(.+))?$/.exec(name);
+				if (!m) continue;
+				const q = (v) => JSON.stringify(v);
+				const sel = m[2] !== undefined ? `${m[1]}[class~=${q(m[2])}]` : m[3] ? `${m[1]}[class*=${q(m[3])}]` : m[4] !== undefined ? `${m[1]}[data-test=${q(m[4])}]` : m[5] !== undefined ? `${m[1]}[id=${q(m[5])}]` : m[1];
+				let list;
+				try {
+					list = D.sel.parse(how === "self" ? `${sel}:${pseudoName}` : `:${pseudoName} ${sel}`);
+				} catch (_) {
+					continue;
+				}
+				for (const s of list) {
+					const c = hoverOwn(s.steps[0].c);
+					const subject = how === "down" ? hoverSubject(s.steps.at(-1).c) : null;
+					const key = JSON.stringify([hoverKey(c), how, subject && hoverKey(subject), false]);
+					out.push([key, { c, how, subject, sib: false, tidalOnly: true }]);
+				}
+			}
+		return out;
+	};
 	const compileSheet = (sh, tree, own, pluginOnly, sizeKey, themeDefault = false) => {
 		const cache = (sh._cache ??= new Map());
 		const prev = cache.get(tree);
@@ -932,6 +956,7 @@
 		const ownTests = new Map();
 		const varNames = new Set();
 		const hoverItems = new Map();
+		const activeItems = new Map();
 		const sibItems = new Map();
 		const hasItems = new Map();
 		const hasSigs = [];
@@ -939,6 +964,7 @@
 		let hover = false;
 		let active = false;
 		let hoverHas = false;
+		let activeHas = false;
 		let userSelect = false;
 		let styleAttr = false;
 		let styleSiblings = false;
@@ -963,15 +989,32 @@
 			}
 			for (const p of c.pseudos) if ((p.name === "is" || p.name === "where") && p.list?.length === 1) ownReads(p.list[0].steps.at(-1).c);
 		};
-		const hoverAt = (c, how, subject, sib, found) => {
-			if (c.pseudos.some((p) => p.name === "hover")) {
+		const pseudoAt = (c, name, items, how, subject, sib, found) => {
+			if (c.pseudos.some((p) => p.name === name)) {
 				const h = { c: hoverOwn(c), how, subject: how === "down" || how === "side" || how === "next" ? subject : null, sib: how === "whole" && sib };
 				const key = JSON.stringify([hoverKey(h.c), h.how, h.subject && hoverKey(h.subject), h.sib]);
-				if (!hoverItems.has(key)) hoverItems.set(key, h);
+				if (!items.has(key)) items.set(key, h);
 				found.n++;
 			}
 			for (const p of c.pseudos)
-				for (const x of p.list ?? []) x.steps.forEach((st, j) => hoverAt(st.c, how === "self" && j === x.steps.length - 1 ? "self" : "whole", null, sib, found));
+				for (const x of p.list ?? []) x.steps.forEach((st, j) => pseudoAt(st.c, name, items, how === "self" && j === x.steps.length - 1 ? "self" : "whole", null, sib, found));
+		};
+		const collectPseudo = (r, list, name, items) => {
+			let has = r._sel.includes(":has(");
+			const sib = /[+~]/.test(r._sel);
+			for (const sel of list) {
+				const found = { n: 0 };
+				const last = sel.steps.length - 1;
+				const subject = hoverSubject(sel.steps[last].c);
+				sel.steps.forEach((st, i) => {
+					const next = sel.steps[i + 1]?.comb;
+					const further = sel.steps.slice(i + 2).some((s) => s.comb === "+" || s.comb === "~");
+					const how = i === last ? "self" : next === "+" && !further ? "next" : next === "+" || next === "~" ? "side" : "down";
+					pseudoAt(st.c, name, items, how, subject, sib, found);
+				});
+				if (!found.n && sel.steps.some((st) => readsPseudo(st.c, name))) has = true;
+			}
+			return has;
 		};
 		const siblingSubjectsOf = (steps, outer) => {
 			for (let k = 0; k < steps.length; k++) {
@@ -993,23 +1036,13 @@
 				if (r instanceof CSSStyleRule) {
 					const list = r.selectors;
 					if (!list) continue;
-					if (r._sel.includes(":active")) active = true;
+					if (r._sel.includes(":active")) {
+						active = true;
+						if (collectPseudo(r, list, "active", activeItems)) activeHas = true;
+					}
 					if (r._sel.includes(":hover")) {
 						hover = true;
-						if (r._sel.includes(":has(")) hoverHas = true;
-						const sib = /[+~]/.test(r._sel);
-						for (const sel of list) {
-							const found = { n: 0 };
-							const last = sel.steps.length - 1;
-							const subject = hoverSubject(sel.steps[last].c);
-							sel.steps.forEach((st, i) => {
-								const next = sel.steps[i + 1]?.comb;
-								const further = sel.steps.slice(i + 2).some((s) => s.comb === "+" || s.comb === "~");
-								const how = i === last ? "self" : next === "+" && !further ? "next" : next === "+" || next === "~" ? "side" : "down";
-								hoverAt(st.c, how, subject, sib, found);
-							});
-							if (!found.n && sel.steps.some((st) => readsHover(st.c))) hoverHas = true;
-						}
+						if (collectPseudo(r, list, "hover", hoverItems)) hoverHas = true;
 					}
 					const readsStyle = /\[\s*style\b/i.test(r._sel);
 					if (readsStyle) styleAttr = true;
@@ -1117,6 +1150,10 @@
 			ownReads(h.c);
 			if (h.subject) ownReads(h.subject);
 		}
+		for (const h of activeItems.values()) {
+			ownReads(h.c);
+			if (h.subject) ownReads(h.subject);
+		}
 		for (const x of sibItems.values()) ownReads(x.steps[0].c);
 		const out = {
 			ver: sh._ver ?? 1,
@@ -1137,11 +1174,13 @@
 			ownTests,
 			varNames,
 			hoverItems,
+			activeItems,
 			sibItems,
 			hasItems,
 			hover,
 			active,
 			hoverHas,
+			activeHas,
 			userSelect,
 			styleAttr,
 			styleSiblings,
@@ -1205,7 +1244,9 @@
 		let hover = false;
 		let active = false;
 		let hoverHas = false;
+		let activeHas = false;
 		const hoverReach = new Map();
+		const activeReach = new Map();
 		let userSelect = false;
 		let styleAttr = false;
 		let structural = false;
@@ -1300,6 +1341,7 @@
 				for (const [tk, tv] of tm) tests.set(tk, tv);
 			}
 			for (const [k, h] of cs.hoverItems) if (!hoverReach.has(k)) hoverReach.set(k, h);
+			for (const [k, h] of cs.activeItems) if (!activeReach.has(k)) activeReach.set(k, h);
 			for (const [k, it] of cs.hasItems) {
 				if (!hasSeen.has(k)) {
 					hasSeen.add(k);
@@ -1319,6 +1361,7 @@
 			if (cs.hover) hover = true;
 			if (cs.active) active = true;
 			if (cs.hoverHas) hoverHas = true;
+			if (cs.activeHas) activeHas = true;
 			if (cs.userSelect) userSelect = true;
 			if (cs.styleAttr) styleAttr = true;
 			if (cs.styleSiblings) styleSiblings = true;
@@ -1329,36 +1372,24 @@
 			if (cs.authorVars) authorVars = true;
 		}
 		if (author && !L.page) {
-			if (!tidalHoverItems) {
-				tidalHoverItems = [];
-				for (const [state, how] of [
-					["hover", "self"],
-					["^hover", "down"],
-				])
-					for (const name of Object.keys(CASCADE?.states?.[state] ?? {})) {
-						const m = /^([a-z][a-z0-9-]*)(?:\.(.+)|(_[A-Za-z0-9]+_)\*|@(.+)|#(.+))?$/.exec(name);
-						if (!m) continue;
-						const q = (v) => JSON.stringify(v);
-						const sel = m[2] !== undefined ? `${m[1]}[class~=${q(m[2])}]` : m[3] ? `${m[1]}[class*=${q(m[3])}]` : m[4] !== undefined ? `${m[1]}[data-test=${q(m[4])}]` : m[5] !== undefined ? `${m[1]}[id=${q(m[5])}]` : m[1];
-						let list;
-						try {
-							list = D.sel.parse(how === "self" ? `${sel}:hover` : `:hover ${sel}`);
-						} catch (_) {
-							continue;
-						}
-						for (const s of list) {
-							const c = hoverOwn(s.steps[0].c);
-							const subject = how === "down" ? hoverSubject(s.steps.at(-1).c) : null;
-							const key = JSON.stringify([hoverKey(c), how, subject && hoverKey(subject), false]);
-							tidalHoverItems.push([key, { c, how, subject, sib: false }]);
-						}
-					}
-			}
+			tidalHoverItems ??= buildTidalStateItems("hover", [
+				["hover", "self"],
+				["^hover", "down"],
+			]);
 			hover = true;
 			for (const [key, h] of tidalHoverItems) {
 				if (!hoverReach.has(key)) hoverReach.set(key, h);
 				ownReads(h.c);
 				if (h.subject) ownReads(h.subject);
+			}
+			if (CASCADE?.states?.active) {
+				tidalActiveItems ??= buildTidalStateItems("active", [["active", "self"]]);
+				active = true;
+				for (const [key, h] of tidalActiveItems) {
+					if (!activeReach.has(key)) activeReach.set(key, h);
+					ownReads(h.c);
+					if (h.subject) ownReads(h.subject);
+				}
 			}
 		}
 		if (skipped && !warnedCss) L.callOp("log", { plugin: null, level: "warn", msg: `${skipped} style sheet(s) left out: plugin and theme CSS is capped at ${MAX_CSS_BYTES >> 20} MB` });
@@ -1366,7 +1397,7 @@
 		const regSig = registered.size || initials.size ? `${[...registered].sort().join("\0")}\u0001${[...initials].map(([k, v]) => `${k}=${v}`).sort().join("\0")}` : "";
 		const pseudoSig = compiledList.filter((s) => s.cs.pseudoSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.pseudoSig}`).join("\u0003");
 		const hasSig = compiledList.filter((s) => s.cs.hasSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.hasSig}`).join("\u0003");
-		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, active: active || (author && !L.page && !!CASCADE?.states?.active), authorVars, regSig, pseudoSig, hasSig, sheets: compiledList };
+		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], active, activeHas, activeReach: [...activeReach.values()], activeSubjects: [...new Map([...activeReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, authorVars, regSig, pseudoSig, hasSig, sheets: compiledList };
 		return index;
 	};
 	// `@keyframes` body -> [[offset 0..1, Map name -> value]], sorted.
@@ -1396,12 +1427,16 @@
 	// -3em` on the album's list panel, which TIDAL 2.46.0 ignores).
 	const invalidDecl = (name, value) => /^padding(-(top|right|bottom|left))?$/.test(name) && /(^|\s)-(\d|\.\d)/.test(String(value)) && !/var\(|calc\(|min\(|max\(|clamp\(/i.test(String(value));
 	const usesHover = () => !!buildIndex().hover;
-	// What a change of the hovered element can restyle: nothing (null),
-	// anything ("all"), or what is in and after the elements whose state
-	// changed and one of these compounds matches.
+	// What a change of the hovered or pressed element can restyle: nothing
+	// (null), anything ("all"), or what is in and after the elements whose
+	// state changed and one of these compounds matches.
 	const hoverReach = () => {
 		const ix = buildIndex();
 		return !ix.hover ? null : ix.hoverHas ? "all" : ix.hoverSubjects;
+	};
+	const activeReach = () => {
+		const ix = buildIndex();
+		return !ix.active ? null : ix.activeHas ? "all" : ix.activeSubjects;
 	};
 	// Where a rule is indexed, by the compound its selector ends in (the
 	// element it styles): its id, else its first class, else the tag, else
@@ -1485,7 +1520,7 @@
 			if (kinds.size >= 20000) kinds.clear();
 			// Counted for the tests that check what makes a kind.
 			D.kindsMade = (D.kindsMade ?? 0) + 1;
-			kind = { cands: null, has: null, sib: undefined, hover: null };
+			kind = { cands: null, has: null, sib: undefined, hover: null, active: null };
 			kinds.set(key, kind);
 		}
 		return kind;
@@ -1507,10 +1542,14 @@
 		return kind.sib;
 	};
 
-	// The `:hover` compounds (`hoverReach` entries) those allow.
+	// The `:hover` / `:active` compounds (`hoverReach` / `activeReach` entries) those allow.
 	const kindHover = (ix, el) => {
 		const kind = kindOf(ix, el);
 		return (kind.hover ??= ix.hoverReach.filter((h) => D.sel.ownTest(el, h.c)));
+	};
+	const kindActive = (ix, el) => {
+		const kind = kindOf(ix, el);
+		return (kind.active ??= ix.activeReach.filter((h) => D.sel.ownTest(el, h.c)));
 	};
 
 	// ---------------------------------------------------------------- cascade
@@ -1526,6 +1565,7 @@
 	let memoStyleGen = -1;
 	let memoStructGen = -1;
 	let memoHoverGen = -1;
+	let memoActiveGen = -1;
 	// What the `:has(...)` compounds answered for an element (see `up` in
 	// cascade) when its cascade or the last change inside it was matched:
 	// what every cascade kept in its subtree was matched under. Forgotten
@@ -1553,52 +1593,78 @@
 		for (const c of n.childNodes ?? []) forgetSubtree(c, into);
 		if (n._shadow) for (const c of n._shadow.childNodes) forgetSubtree(c, into);
 	};
-	// The elements whose `:hover` state changed (each one a `:hover`
-	// compound matches): what each compound's change reaches (`hoverReach`
-	// in the index) is forgotten, and every other element keeps its cascade.
-	// A row's `[role="row"]:hover .btn` forgot the whole row before, each
-	// cell and what is in it matched again for the one button.
-	const forgetHover = (ix, changed) => {
+	// The elements whose `:hover` or `:active` state changed (each one a
+	// matching compound matches): what each compound's change reaches is
+	// forgotten, and every other element keeps its cascade. A `tidalOnly`
+	// rule (from `CASCADE.states`, with no author rule for that state) can
+	// only alter an element that already has an author declaration or an
+	// inherited style from its parent, so unstyled host elements skip
+	// invalidation altogether. Returns true iff at least one cached element
+	// was forgotten.
+	const canSkipTidal = (el) => {
+		const cur = memo.get(el);
+		return cur !== undefined && !(cur && cur._author) && !!el._cc && !el._cc.parent && !el._cc.inh;
+	};
+	const forgetState = (ix, changed, kindFn) => {
 		const down = new Map();
 		const side = new Map();
 		const next = new Map();
-		const into = (m, x, s) => {
+		let forgot = false;
+		const forgetOne = (el, tidalOnly) => {
+			if (tidalOnly && canSkipTidal(el)) return;
+			if (!memo.has(el) && !pmemo.has(el) && !el._cc) return;
+			noteHostForget(el);
+			memo.delete(el);
+			pmemo.delete(el);
+			forgot = true;
+		};
+		const into = (m, x, s, tidalOnly) => {
 			let a = m.get(x);
-			if (!a) m.set(x, (a = new Set()));
-			a.add(s);
+			if (!a) m.set(x, (a = new Map()));
+			const prev = a.get(s);
+			if (prev === undefined || (prev && !tidalOnly)) a.set(s, !!tidalOnly);
 		};
 		for (const x of changed) {
 			if (!(x instanceof g.Element)) continue;
-			for (const h of kindHover(ix, x)) {
-				if (h.how === "self") {
-					memo.delete(x);
-					pmemo.delete(x);
-				} else if (h.how === "down") into(down, x, h.subject);
-				else if (h.how === "side") into(side, x, h.subject);
-				else if (h.how === "next") into(next, x, h.subject);
+			for (const h of kindFn(ix, x)) {
+				if (h.how === "self") forgetOne(x, !!h.tidalOnly);
+				else if (h.how === "down") into(down, x, h.subject, !!h.tidalOnly);
+				else if (h.how === "side") into(side, x, h.subject, !!h.tidalOnly);
+				else if (h.how === "next") into(next, x, h.subject, !!h.tidalOnly);
 				else {
 					forgetSubtree(x);
 					if (h.sib) for (let n = x.nextSibling; n; n = n.nextSibling) forgetSubtree(n);
+					forgot = true;
 				}
 			}
 		}
 		const forgetIn = (n, subjects) => {
-			for (const s of subjects)
+			let matched = false;
+			let tidalOnly = true;
+			for (const [s, t] of subjects) {
 				if (D.sel.ownTest(n, s)) {
-					memo.delete(n);
-					pmemo.delete(n);
-					break;
+					matched = true;
+					if (!t) {
+						tidalOnly = false;
+						break;
+					}
 				}
+			}
+			if (matched) forgetOne(n, tidalOnly);
 			for (const c of n.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+			if (n._shadow) for (const c of n._shadow.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
 		};
 		for (const [x, subjects] of down) {
 			// One inside another that asks the same: done there.
 			let covered = false;
 			for (let y = x.parentElement; y && !covered; y = y.parentElement) {
 				const above = down.get(y);
-				if (above && [...subjects].every((s) => above.has(s))) covered = true;
+				if (above && [...subjects].every(([s, t]) => above.has(s) && (!above.get(s) || t))) covered = true;
 			}
-			if (!covered) for (const c of x.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+			if (!covered) {
+				for (const c of x.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+				if (x._shadow) for (const c of x._shadow.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+			}
 		}
 		for (const [x, subjects] of side) for (let n = x.nextSibling; n; n = n.nextSibling) if (n instanceof g.Element) forgetIn(n, subjects);
 		for (const [x, subjects] of next)
@@ -1607,6 +1673,22 @@
 					forgetIn(n, subjects);
 					break;
 				}
+		return forgot;
+	};
+	const forgetHover = (ix, changed) => forgetState(ix, changed, kindHover);
+	const forgetActive = (ix, changed) => forgetState(ix, changed, kindActive);
+	// Eagerly forget affected elements for a hover/active transition while the
+	// cascade cache is warm: returns `true` when at least one element was
+	// forgotten, `false` when nothing could change (skipping any overlay build),
+	// or `null` when the cache is not yet warm and the change should be queued.
+	const tryForgetState = (which, changed) => {
+		const ix = buildIndex();
+		if (!memoIx || memoIx !== ix || memoGen !== D.domGen() || memoHoverGen !== D.hoverGen() || memoActiveGen !== D.activeGen()) return null;
+		return forgetState(ix, changed, which === "active" ? kindActive : kindHover);
+	};
+	const syncStateGen = (which) => {
+		if (which === "active") memoActiveGen = D.activeGen();
+		else memoHoverGen = D.hoverGen();
 	};
 	const BG_LONG = ["background-color", "background-image", "background-position", "background-size", "background-repeat"];
 	const RADIUS_LONG = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
@@ -2200,9 +2282,10 @@
 		return true;
 	};
 	const cascade = (ix, el) => {
-		// The hovered element left the document: what lost `:hover` with it
-		// is handed over with the hover changes (below).
+		// A hovered or pressed element left the document: what lost `:hover` /
+		// `:active` with it is handed over with the state changes (below).
 		D.loseHover(ix.hover && !ix.hoverHas ? ix.hoverSubjects : null);
+		D.loseActive(ix.active && !ix.activeHas ? ix.activeSubjects : null);
 		const mustReset = !memoIx || memoGen !== D.domGen() || (memoStructGen !== D.structGen() && (ix.hasSiblings || memoIx.hasSiblings)) || (memoIx !== ix && (memoIx.regSig !== ix.regSig || memoIx.tidalRules !== ix.tidalRules || !invalidateRuleDiff(memoIx, ix)));
 		if (mustReset) {
 			hostForgetSeq++;
@@ -2216,7 +2299,9 @@
 			memoStyleGen = D.styleGen();
 			memoStructGen = D.structGen();
 			memoHoverGen = D.hoverGen();
+			memoActiveGen = D.activeGen();
 			D.takeHoverTops();
+			D.takeActiveTops();
 			D.takeRestyled();
 			D.takeInserted();
 			D.takeDetached();
@@ -2302,6 +2387,12 @@
 			// and the siblings after them where a rule reads those.
 			memoHoverGen = D.hoverGen();
 			forgetHover(ix, D.takeHoverTops());
+		}
+		if (memoActiveGen !== D.activeGen()) {
+			// A press started or ended: forget only what the changed `:active`
+			// elements reach.
+			memoActiveGen = D.activeGen();
+			forgetActive(ix, D.takeActiveTops());
 		}
 		if (memo.has(el)) return memo.get(el);
 		const t0 = L.stat ? Date.now() : 0;
@@ -2417,10 +2508,11 @@
 		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
 		const normal = new Map();
 		const imp = new Map();
-		const tidalOwn = ix.tidalRules ? tidalRulesOf(el) : null;
+		let tidalOwn;
 		for (const r of matched)
 			for (const d of r.decls) {
-				if (tidalOwn !== null && !r.own) {
+				if (ix.tidalRules && !r.own) {
+					tidalOwn ??= tidalRulesOf(el);
 					const lost = loses(tidalOwn, d, r.spec);
 					if (lost) {
 						const dst = lost.imp ? imp : normal;
@@ -3796,7 +3888,7 @@
 	const restyle = (els) => {
 		const ix = buildIndex();
 		if (!computed || computed.ix !== ix || ix.styleAttr) return null;
-		if (memoIx !== ix || memoGen !== D.domGen() || memoStructGen !== D.structGen() || memoHoverGen !== D.hoverGen()) return null;
+		if (memoIx !== ix || memoGen !== D.domGen() || memoStructGen !== D.structGen() || memoHoverGen !== D.hoverGen() || memoActiveGen !== D.activeGen() || computed.hoverGen !== D.hoverGen() || computed.activeGen !== D.activeGen()) return null;
 		const { styles, boxes } = computed;
 		const ownPseudo = ix.pseudo.before.size > 0 || ix.pseudo.after.size > 0;
 		const roots = ROOTS();
@@ -3866,6 +3958,7 @@
 			hostForgetSeq === computed.hostForgetSeq &&
 			memoGen === D.domGen() &&
 			memoHoverGen === D.hoverGen() &&
+			memoActiveGen === D.activeGen() &&
 			!L.page
 		) {
 			const injStyles = new Map();
@@ -3982,6 +4075,8 @@
 				computed.styles = styles;
 				computed.injStyles = injStyles;
 				computed.boxes = injBoxes;
+				computed.hoverGen = D.hoverGen();
+				computed.activeGen = D.activeGen();
 				return { ix, styles, vars: computed.hostVars, page: computed.hostPage, wimpFill: computed.wimpFill, scrollbar: computed.hostScrollbar, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo: computed.hostPseudo, boxes: injBoxes, selectable: computed.hostSelectable, fastInj: true };
 			}
 		}
@@ -4197,7 +4292,7 @@
 			}
 			if (Object.keys(sb).length) scrollbar = sb;
 		}
-		computed = { ix, styles, hostStyles, injStyles, boxes, hostMutGen: D.hostMutGen(), hostForgetSeq, rootVars, hostVars: vars, hostPage: page, wimpFill, hostScrollbar: scrollbar, hostKeyframes: { ...keyframes }, hostPseudo: pseudo, hostSelectable: selectable, hostAnimatedEls };
+		computed = { ix, styles, hostStyles, injStyles, boxes, hostMutGen: D.hostMutGen(), hostForgetSeq, hoverGen: D.hoverGen(), activeGen: D.activeGen(), rootVars, hostVars: vars, hostPage: page, wimpFill, hostScrollbar: scrollbar, hostKeyframes: { ...keyframes }, hostPseudo: pseudo, hostSelectable: selectable, hostAnimatedEls };
 		animatedEls = nextAnimated;
 		animCheckedAt = D.genSum();
 		L.css._animOn = animatedEls.size > 0;
@@ -5031,5 +5126,5 @@
 	const varsRead = () => index?.varNames ?? null;
 	// Whether a rule looks at siblings, children or position: then a changed
 	// class can change what matches outside the element's own subtree.
-	L.css = { setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, treeSheets, styleElementDirty, sheetAttrChanged, checkAnimReflow, _animOn: false, _animAt: -1, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, attrMatters, varsRead, rangeParts };
+	L.css = { setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, treeSheets, styleElementDirty, sheetAttrChanged, checkAnimReflow, _animOn: false, _animAt: -1, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, activeReach, tryForgetState, syncStateGen, attrMatters, varsRead, rangeParts };
 })();
