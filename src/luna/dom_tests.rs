@@ -4606,6 +4606,11 @@ for (const c of ["m-spin", "m-lin", "m-off"]) {
 	el.className = c;
 	document.body.append(el);
 }
+const syncFade = document.createElement("div");
+syncFade.className = "m-fade m-fade-sync";
+document.body.append(syncFade);
+getComputedStyle(document.body);
+syncFade.classList.add("visible");
 R.reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
 window.addEventListener("click", () => {
 	const f = document.createElement("canvas");
@@ -4618,7 +4623,7 @@ window.addEventListener("click", () => {
 "##,
     );
     luna.sync_dom(tree());
-    let o = overlay_until(&luna, 10, |o| o.at("", Position::Append).count() >= 3);
+    let o = overlay_until(&luna, 10, |o| o.at("", Position::Append).count() >= 4);
     let nodes: Vec<_> = o.at("", Position::Append).collect();
     let by = |cls: &str| {
         nodes
@@ -4654,14 +4659,30 @@ window.addEventListener("click", () => {
         Some("steps(4,jump-end)")
     );
     assert_eq!(dom_results(&dir)["reduce"], json!(false));
-    // Inserted at opacity 0, visible a frame later: the first overlay that
-    // shows it carries where its fade starts.
+    // Deterministic check: an element styled at opacity 0 via getComputedStyle
+    // and toggled to .visible before its first overlay flush always carries `from`.
+    let sync_fade = by("m-fade m-fade-sync visible");
+    assert_eq!(sync_fade.style.opacity.as_deref(), Some("1"));
+    let sync_from = sync_fade
+        .from
+        .as_ref()
+        .expect("the style of its first pass");
+    assert_eq!(sync_from.opacity.as_deref(), Some("0"));
+    assert!(
+        sync_from
+            .transition
+            .as_deref()
+            .is_some_and(|t| t.starts_with("opacity 0.12"))
+    );
+    // Inserted at opacity 0, visible a frame later (3d-cover's canvas): if
+    // both land in one overlay flush, that overlay carries where the fade
+    // starts; otherwise an intermediate overlay already shipped opacity 0.
+    let before_click = o.version;
     luna.dom_event(DomEvent {
         target: DomTarget::Host(String::new()),
         kind: "click".into(),
         data: Value::Null,
     });
-    // (An overlay built between the two shows it at 0 itself.)
     let mut shown_at_zero = false;
     let o = overlay_until(&luna, 10, |o| {
         let canvas = o.at("", Position::Append).find(|n| n.tag == "canvas");
@@ -4672,7 +4693,7 @@ window.addEventListener("click", () => {
         .at("", Position::Append)
         .find(|n| n.tag == "canvas")
         .unwrap();
-    if !shown_at_zero {
+    if !shown_at_zero && o.version == before_click + 1 {
         let from = fade.from.as_ref().expect("the style of its first pass");
         assert_eq!(from.opacity.as_deref(), Some("0"));
         assert!(

@@ -4658,22 +4658,27 @@ mod theme_underlay_tests {
                 },
             );
             out.textures_delta.clear();
-            with(|s| s.underlay.plan.as_ref().map(Arc::as_ptr))
+            with(|s| s.underlay.plan.clone()).expect("cached FlushPlan")
         };
         let p1 = run_once();
         let p2 = run_once();
-        assert!(p1.is_some());
-        assert_eq!(p1, p2, "unchanged flush inputs must reuse cached FlushPlan");
+        assert!(
+            Arc::ptr_eq(&p1, &p2),
+            "unchanged flush inputs must reuse cached FlushPlan"
+        );
 
         // Adding a native claim must invalidate FlushPlan via claims_gen.
         claim_fill_of("plan-box");
         let p3 = run_once();
-        assert_ne!(p2, p3, "new claim must rebuild FlushPlan");
+        assert!(!Arc::ptr_eq(&p2, &p3), "new claim must rebuild FlushPlan");
 
         // Swapping overlay version must rebuild FlushPlan.
         super::super::test_overlay(Some(make_overlay(11, "#00ff00")));
         let p4 = run_once();
-        assert_ne!(p3, p4, "overlay swap must rebuild FlushPlan");
+        assert!(
+            !Arc::ptr_eq(&p3, &p4),
+            "overlay swap must rebuild FlushPlan"
+        );
 
         super::super::test_overlay(None);
         super::super::test_clear_underlay();
@@ -4784,12 +4789,14 @@ mod theme_underlay_tests {
 
         // Pure injected-only carry (changed == None) preserves cached FlushPlan.
         super::super::with(|s| {
-            assert!(s.underlay.plan.is_some(), "expected cached FlushPlan");
-            let plan_ptr = Arc::as_ptr(s.underlay.plan.as_ref().unwrap());
+            let plan_before =
+                Arc::clone(s.underlay.plan.as_ref().expect("expected cached FlushPlan"));
             s.underlay.carry_overlay(10, 11, None);
-            assert_eq!(
-                s.underlay.plan.as_ref().map(Arc::as_ptr),
-                Some(plan_ptr),
+            assert!(
+                s.underlay
+                    .plan
+                    .as_ref()
+                    .is_some_and(|after| Arc::ptr_eq(&plan_before, after)),
                 "injected-only overlay update must preserve FlushPlan"
             );
             // Host change clears cached FlushPlan.
