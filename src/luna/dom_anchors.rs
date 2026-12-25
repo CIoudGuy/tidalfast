@@ -3773,8 +3773,62 @@ pub fn patch_player_position(tree: &mut HostTree, p: &PlayerBar) -> bool {
     hit_time && hit_bar
 }
 
+/// TIDAL 2.48.0's three playing-quality display buckets for Luna DOM classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QualityTier {
+    Max,
+    High,
+    Low,
+}
+
+impl QualityTier {
+    fn of(player: Option<&PlayerBar>) -> Self {
+        let q = player.and_then(|p| p.quality.as_deref().or(p.expected_quality.as_deref()));
+        match q {
+            Some("HI_RES_LOSSLESS" | "HI_RES") => Self::Max,
+            // Synthetic test frames without a player quality keep Lossless
+            // (`High` in TIDAL's class naming) so existing theme tests stay stable.
+            Some("LOSSLESS") | None => Self::High,
+            Some(_) => Self::Low,
+        }
+    }
+
+    fn sidebar_class(self) -> Option<&'static str> {
+        match self {
+            Self::Max => Some("_qualityMax_749cef8"),
+            Self::High => Some("_qualityHigh_39ef787"),
+            Self::Low => None,
+        }
+    }
+
+    fn track_title_class(self) -> Option<&'static str> {
+        match self {
+            Self::Max => Some("_textMax_002bfe5"),
+            Self::High => Some("_textHigh_bbc1075"),
+            Self::Low => None,
+        }
+    }
+
+    fn queue_title_class(self) -> Option<&'static str> {
+        match self {
+            Self::Max => Some("_textMax_26ee91a"),
+            Self::High => Some("_textHigh_ee6a2ff"),
+            Self::Low => None,
+        }
+    }
+
+    fn queue_icon_class(self) -> Option<&'static str> {
+        match self {
+            Self::Max => Some("_iconMax_a30a60b"),
+            Self::High => Some("_iconHigh_968d0ec"),
+            Self::Low => None,
+        }
+    }
+}
+
 /// The anchor tree for `frame`, parents before children.
 pub fn build(frame: &Frame) -> HostTree {
+    let tier = QualityTier::of(frame.player.as_ref());
     let mut out =
         Vec::with_capacity(64 + frame.lists.iter().map(|l| l.rows.len() * 8).sum::<usize>());
     shell(&mut out, frame);
@@ -3813,7 +3867,7 @@ pub fn build(frame: &Frame) -> HostTree {
         if artist_page && list.id.starts_with("artist:") {
             artist_track_table(&mut out, list_parent, list);
         } else {
-            track_list(&mut out, list_parent, list, container);
+            track_list_with_quality(&mut out, list_parent, list, container, tier);
         }
     }
     // A page of TIDAL's modules has them in the order it shows them
@@ -3944,17 +3998,18 @@ pub fn build(frame: &Frame) -> HostTree {
         .class("_titleLink_712223c")
         .test("playqueue-item-title"),
     );
-    out.push(
-        el(
-            keys::QUEUE_ROLE_PLAYING,
-            Some(keys::QUEUE_ROLE_PLAYING_LINK),
-            "p",
-        )
-        .class("_marketText_1lyag_1")
-        .class("_medium20_1lyag_192")
-        .class("_titleText_6563d98")
-        .class("_textHigh_ee6a2ff"),
-    );
+    let mut queue_role_playing = el(
+        keys::QUEUE_ROLE_PLAYING,
+        Some(keys::QUEUE_ROLE_PLAYING_LINK),
+        "p",
+    )
+    .class("_marketText_1lyag_1")
+    .class("_medium20_1lyag_192")
+    .class("_titleText_6563d98");
+    if let Some(cls) = tier.queue_title_class() {
+        queue_role_playing = queue_role_playing.class(cls);
+    }
+    out.push(queue_role_playing);
     for key in [keys::QUEUE_ROLE_ROW, keys::QUEUE_ROLE_HOVER_ROW] {
         out.push(
             el(key, Some(keys::QUEUE_ROLE_ITEMS), "div")
@@ -4034,7 +4089,7 @@ pub fn build(frame: &Frame) -> HostTree {
         }
     }
     if frame.queue_panel.is_some() && !frame.queue_rows.is_empty() {
-        queue_rows(&mut out, &frame.queue_rows);
+        queue_rows_with_quality(&mut out, &frame.queue_rows, tier);
     }
     // TIDAL's order in the items container: the header, then the list; the
     // hidden stand-ins for the rows' words follow them.
@@ -4365,7 +4420,12 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
     }
     out.push(row);
     let start = out.len();
-    sidebar(out, &frame.sidebar, docked_view);
+    sidebar_with_quality(
+        out,
+        &frame.sidebar,
+        docked_view,
+        QualityTier::of(frame.player.as_ref()),
+    );
     if frame.under_now_playing {
         // The sidebar's wrapper and aside keep the boxes noted this frame;
         // what they hold was drawn before the view covered it.
@@ -4662,6 +4722,15 @@ fn sidebar_header(out: &mut Vec<HostNode>, side: &Sidebar) {
 }
 
 pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
+    sidebar_with_quality(out, side, docked_view, QualityTier::High);
+}
+
+fn sidebar_with_quality(
+    out: &mut Vec<HostNode>,
+    side: &Sidebar,
+    docked_view: bool,
+    tier: QualityTier,
+) {
     use keys::*;
     // TIDAL's wrapper and the navigation `aside` in it are two elements:
     // themes style them apart (`[class*=_sidebarWrapper_]` glass,
@@ -5035,11 +5104,13 @@ pub fn sidebar(out: &mut Vec<HostNode>, side: &Sidebar, docked_view: bool) {
             .class("_marketText_1lyag_1")
             .class("_medium20_1lyag_192");
         if side.playing == Some(i) {
-            // TIDAL 2.46.0 marks the playing playlist's name with the
-            // playing song's quality (`_qualityHigh_39ef787` for a lossless
-            // one), whose rule gives it TIDAL's teal over a theme's
-            // catch-all `* { color }` (Meteor Night's white).
-            title = title.class("_qualityHigh_39ef787");
+            // TIDAL 2.48.0 marks the playing playlist's name with the
+            // playing song's quality (`_qualityMax_749cef8` for Max,
+            // `_qualityHigh_39ef787` for lossless, plain for lossy), whose
+            // rule keeps TIDAL's yellow/teal over a catch-all `* { color }`.
+            if let Some(cls) = tier.sidebar_class() {
+                title = title.class(cls);
+            }
         }
         if let Some((name, _)) = side.row_words.get(i).filter(|(name, _)| !name.is_empty()) {
             title = title.text(name.clone());
@@ -7842,6 +7913,16 @@ fn search_pill_nodes(out: &mut Vec<HostNode>, page: &Page, row: Option<Rect>) {
 /// `container`: `parent` is TIDAL's media table (an album's or playlist's
 /// list panel), and the list is the labelled box in it.
 pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, container: bool) {
+    track_list_with_quality(out, parent, list, container, QualityTier::High);
+}
+
+fn track_list_with_quality(
+    out: &mut Vec<HostNode>,
+    parent: &str,
+    list: &TrackList,
+    container: bool,
+    tier: QualityTier,
+) {
     // TIDAL 2.46.0 (captured): the table is `div[aria-label=Tracklist]
     // [role=table]`, its header row `div._tableHeader_._smallText_a636ed6
     // [role=row]` (its 12-point small text: Tidal Tags' own headings there
@@ -8127,7 +8208,7 @@ pub fn track_list(out: &mut Vec<HostNode>, parent: &str, list: &TrackList, conta
             item.attr("draggable", "true")
                 .at(row.wrapper_rects.map(|[_, inner]| inner).or(row.rect)),
         );
-        track_row(out, &inner, &list.id, row);
+        track_row_with_quality(out, &inner, &list.id, row, tier);
     }
 }
 
@@ -8446,6 +8527,16 @@ fn row_button_icons(
 
 /// `div[data-test=tracklist-row]` and its cells, in `parent`.
 pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackRow) {
+    track_row_with_quality(out, parent, list, row, QualityTier::High);
+}
+
+fn track_row_with_quality(
+    out: &mut Vec<HostNode>,
+    parent: &str,
+    list: &str,
+    row: &TrackRow,
+    tier: QualityTier,
+) {
     let key = keys::row(list, row.index);
     let cell = |name: &str| keys::row_cell(list, row.index, name);
     let mut node = el(key.clone(), Some(parent), "div")
@@ -8532,12 +8623,13 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
         );
         out.push(el(cell("play-icon"), Some(&cell("play")), "svg").class("_icon_77f3f89"));
         if row.playing {
-            out.push(
-                el(cell("playing-indicator"), Some(&overlay), "svg")
-                    .test("current-playing-indicator")
-                    .class("_icon_77f3f89 _soundbarIcon_a5393b4 _qualityHigh_39ef787")
-                    .at(row.number_rect),
-            );
+            let mut indicator = el(cell("playing-indicator"), Some(&overlay), "svg")
+                .test("current-playing-indicator")
+                .class("_icon_77f3f89 _soundbarIcon_a5393b4");
+            if let Some(cls) = tier.sidebar_class() {
+                indicator = indicator.class(cls);
+            }
+            out.push(indicator.at(row.number_rect));
         }
     }
     // The thumbnail, TIDAL 2.47.0's (captured on a playlist and the
@@ -8591,12 +8683,13 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
             el(cell("image-play-icon"), Some(&cell("image-play")), "svg").class("_icon_77f3f89"),
         );
         if row.playing && row.number.is_none() {
-            out.push(
-                el(cell("playing-indicator"), Some(&overlay), "svg")
-                    .test("current-playing-indicator")
-                    .class("_icon_77f3f89 _soundbarIcon_a5393b4 _qualityHigh_39ef787")
-                    .at(Some(image)),
-            );
+            let mut indicator = el(cell("playing-indicator"), Some(&overlay), "svg")
+                .test("current-playing-indicator")
+                .class("_icon_77f3f89 _soundbarIcon_a5393b4");
+            if let Some(cls) = tier.sidebar_class() {
+                indicator = indicator.class(cls);
+            }
+            out.push(indicator.at(Some(image)));
         }
     }
     let title = cell("title");
@@ -8623,15 +8716,17 @@ pub fn track_row(out: &mut Vec<HostNode>, parent: &str, list: &str, row: &TrackR
             .at(row.title_wrap.or(row.title_rect)),
     );
     // The title's words sit in the span itself, not in a link (TIDAL
-    // 2.46.0: `span._titleText_51cccae.table--inactive-title[data-id]
+    // 2.48.0: `span._titleText_51cccae.table--inactive-title[data-id]
     // [title]`), so a theme's `a { color }` does not reach them and its
     // `[class*="active"]` does (Catppuccin Mocha Blue's blue titles). The
     // playing row's title keeps that class and adds the playing song's
-    // quality, `_textHigh_bbc1075` for a lossless one, whose TIDAL rule
-    // draws it in the accent token (captured).
+    // quality (`_textMax_002bfe5` for Max, `_textHigh_bbc1075` for lossless,
+    // plain for lossy).
     let mut title_text = el(cell("title-text"), Some(&title_wrap), "span").modules(&["titleText"]);
-    if row.playing {
-        title_text = title_text.class("_textHigh_bbc1075");
+    if row.playing
+        && let Some(cls) = tier.track_title_class()
+    {
+        title_text = title_text.class(cls);
     }
     out.push(
         title_text
@@ -10101,6 +10196,10 @@ pub fn now_playing(out: &mut Vec<HostNode>, np: &NowPlaying, fullscreen: bool) {
 /// p._titleText_6563d98`), the artist links and the cross or "..." button,
 /// in the order they are on screen.
 pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
+    queue_rows_with_quality(out, rows, QualityTier::High);
+}
+
+fn queue_rows_with_quality(out: &mut Vec<HostNode>, rows: &[QueueRow], tier: QualityTier) {
     use keys::*;
     let span = rows.iter().filter_map(|r| r.rect).reduce(|a, b| {
         let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
@@ -10176,12 +10275,19 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
                 .at(row.cover_rect),
         );
         if row.now_playing {
+            let icon_wrap = part("playing-icon");
             out.push(
-                el(part("playing-icon"), Some(&part("cell")), "span")
+                el(icon_wrap.clone(), Some(&part("cell")), "span")
                     .class("_nowPlayingIconContainer_615aacb")
                     .test("nowplaying-icon")
                     .at(row.cover_rect),
             );
+            let mut icon =
+                el(part("playing-icon-svg"), Some(&icon_wrap), "svg").class("_icon_77f3f89");
+            if let Some(cls) = tier.queue_icon_class() {
+                icon = icon.class(cls);
+            }
+            out.push(icon.at(row.cover_rect));
         }
         out.push(
             el(part("cover-box"), Some(&part("cell")), "div")
@@ -10258,11 +10364,17 @@ pub fn queue_rows(out: &mut Vec<HostNode>, rows: &[QueueRow]) {
                 .attr("href", format!("/track/{}", row.track_id))
                 .at(row.title_words.or(row.title_rect)),
         );
+        let mut title = el(part("title"), Some(&part("title-link")), "p")
+            .class("_marketText_1lyag_1")
+            .class("_medium20_1lyag_192")
+            .class("_titleText_6563d98");
+        if row.now_playing
+            && let Some(cls) = tier.queue_title_class()
+        {
+            title = title.class(cls);
+        }
         out.push(
-            el(part("title"), Some(&part("title-link")), "p")
-                .class("_marketText_1lyag_1")
-                .class("_medium20_1lyag_192")
-                .class("_titleText_6563d98")
+            title
                 .text(row.title.clone())
                 .at(row.title_words.or(row.title_rect)),
         );
@@ -13099,5 +13211,74 @@ mod tests {
             frame.player.as_ref().unwrap()
         ));
         assert_eq!(patched, expected);
+    }
+
+    #[test]
+    fn playing_quality_classes_follow_max_lossless_and_lossy() {
+        let tree_for = |quality: &str| {
+            let mut frame = sample_frame();
+            frame.player.as_mut().unwrap().quality = Some(quality.into());
+            frame.sidebar.rows = vec![(Some([8.0, 200.0, 224.0, 52.0]), false)];
+            frame.sidebar.playing = Some(0);
+            frame.queue_panel = Some((Some([900.0, 60.0, 320.0, 600.0]), false));
+            frame.queue_rows = vec![QueueRow {
+                id: "0".into(),
+                track_id: "1234".into(),
+                title: "Song One".into(),
+                artists: vec![],
+                cover_url: None,
+                priority: "priority_now",
+                now_playing: true,
+                removable: false,
+                rect: Some([912.0, 120.0, 296.0, 56.0]),
+                cover_rect: Some([916.0, 126.0, 44.0, 44.0]),
+                title_rect: Some([972.0, 130.0, 180.0, 20.0]),
+                title_words: None,
+                artist_rect: None,
+                artist_links: vec![],
+                action_rect: None,
+                heading: None,
+            }];
+            build(&frame)
+        };
+        let classes =
+            |tree: &HostTree, key: &str| attr(find(tree, key), "class").unwrap_or("").to_string();
+        let q_title = format!("{}:title", keys::queue_item("0"));
+        let q_icon = format!("{}:playing-icon-svg", keys::queue_item("0"));
+
+        let max = tree_for("HI_RES_LOSSLESS");
+        assert!(classes(&max, &keys::lib_row_title(0)).contains("_qualityMax_749cef8"));
+        assert!(!classes(&max, &keys::lib_row_title(0)).contains("_qualityHigh_39ef787"));
+        assert!(
+            classes(&max, &keys::row_cell("album:55", 0, "title-text"))
+                .contains("_textMax_002bfe5")
+        );
+        assert!(
+            classes(&max, &keys::row_cell("album:55", 0, "playing-indicator"))
+                .contains("_qualityMax_749cef8")
+        );
+        assert!(classes(&max, keys::QUEUE_ROLE_PLAYING).contains("_textMax_26ee91a"));
+        assert!(classes(&max, &q_title).contains("_textMax_26ee91a"));
+        assert!(classes(&max, &q_icon).contains("_iconMax_a30a60b"));
+
+        let lossless = tree_for("LOSSLESS");
+        assert!(classes(&lossless, &keys::lib_row_title(0)).contains("_qualityHigh_39ef787"));
+        assert!(
+            classes(&lossless, &keys::row_cell("album:55", 0, "title-text"))
+                .contains("_textHigh_bbc1075")
+        );
+        assert!(classes(&lossless, keys::QUEUE_ROLE_PLAYING).contains("_textHigh_ee6a2ff"));
+        assert!(classes(&lossless, &q_title).contains("_textHigh_ee6a2ff"));
+        assert!(classes(&lossless, &q_icon).contains("_iconHigh_968d0ec"));
+
+        let lossy = tree_for("HIGH");
+        let side_low = classes(&lossy, &keys::lib_row_title(0));
+        assert!(!side_low.contains("_qualityMax_") && !side_low.contains("_qualityHigh_"));
+        let row_low = classes(&lossy, &keys::row_cell("album:55", 0, "title-text"));
+        assert!(!row_low.contains("_textMax_") && !row_low.contains("_textHigh_"));
+        let queue_low = classes(&lossy, &q_title);
+        assert!(!queue_low.contains("_textMax_") && !queue_low.contains("_textHigh_"));
+        let icon_low = classes(&lossy, &q_icon);
+        assert!(!icon_low.contains("_iconMax_") && !icon_low.contains("_iconHigh_"));
     }
 }

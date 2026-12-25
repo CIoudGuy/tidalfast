@@ -309,6 +309,7 @@ fn song(
             Icon::Music,
             Some(app.backend.art()),
         );
+        let title_color = super::player_bar::title_ink(app, current);
         if hovered {
             ui.painter().rect_filled(
                 cover,
@@ -324,15 +325,22 @@ fn song(
                 ui,
                 Rect::from_center_size(cover.center(), Vec2::splat(18.0)),
             );
+        } else if playing {
+            ui.painter().rect_filled(
+                cover,
+                CornerRadius::same(2),
+                egui::Color32::from_black_alpha(110),
+            );
+            Icon::Volume2
+                .image(palette.on_cover(title_color), 16.0)
+                .paint_at(
+                    ui,
+                    Rect::from_center_size(cover.center(), Vec2::splat(16.0)),
+                );
         }
         let left = cover.right() + 12.0;
         let room = (menu_rect.left() - 8.0 - left).max(1.0);
         let badges = widgets::mark_icons(mark);
-        let title_color = if current {
-            palette.accent
-        } else {
-            palette.text
-        };
         let title = crate::bidi::layout(
             ui.painter(),
             &track.name,

@@ -181,6 +181,15 @@ Where it differs from tidal.com above, Tidalfast follows the desktop app.
   paints the window itself keeps its accent). TIDAL's accent has no hover state in the captures; the tokens name
   `-accent-bright` #66fff3 for it, which Tidalfast has not adopted (its hover is #7dfff4). The current song's row
   in the Tracks table (a different list from the playing one) is plain white in TIDAL.
+- What plays is coloured by its quality (TIDAL desktop 2.48.0's `_textMax_`/`_qualityMax_`,
+  `_textHigh_`/`_qualityHigh_` and `_qualityLow_` rules, plus its streaming quality radio buttons):
+  - Track rows, uploads, queue, Home compact items and recommended songs: #ffd432 for Max, the accent #33ffee
+    for lossless, and plain text colour for lossy streams (High/Low).
+  - Playing playlist in the sidebar and the Max quality pill: #ffbf00 (`--market-core-yellow-text-dark-mode-color`)
+    for Max, #16d8a7 (`--market-core-teal-text-dark-mode-color`) for lossless, and plain text colour for lossy.
+  - Streaming quality radio controls (Settings and quality popover): #ffd432 for Max, #33ffee for Lossless, and
+    plain text colour for High/Low (`Palette::playing` and `Palette::playing_name`).
+  - Seek bar stays the accent colour (TIDAL does not colour the seek bar by quality).
 
 ## 16. Narrow window (TIDAL desktop, 1000x1183)
 Measured 2026-10 with the window 1000 wide: beside the open play queue the page runs from x 240 to 650 (album

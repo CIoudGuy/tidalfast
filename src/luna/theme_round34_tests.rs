@@ -398,3 +398,52 @@ fn one_titletext_module_does_not_take_anothers_rules() {
     pd::test_overlay(None);
     assert_eq!(idle, Some(egui::Color32::from_rgb(200, 210, 250)));
 }
+
+#[test]
+fn max_playing_title_follows_rainbow_yellow_token_and_beats_catch_all() {
+    use crate::ui::plugin_dom as pd;
+    let list = "album:55";
+    let key = dom_anchors::keys::row_cell(list, 0, "title-text");
+
+    let mut frame = dom_anchors::sample_frame();
+    frame.player.as_mut().unwrap().quality = Some("HI_RES_LOSSLESS".into());
+    frame.sidebar.rows = vec![(Some([8.0, 300.0, 224.0, 52.0]), false)];
+    frame.sidebar.playing = Some(0);
+
+    // A catch-all `* { color }` leaves Max playing sidebar and queue rows to TIDAL.
+    let snow = r#"/* {"name": "Snow Max"} */
+* { color: rgb(240, 240, 250); }
+"#;
+    let o = overlay_of(
+        &frame,
+        "snow-max.css",
+        snow,
+        &dom_anchors::keys::row_cell(list, 1, "title-text"),
+    );
+    assert_eq!(
+        o.hosts
+            .get(&dom_anchors::keys::lib_row_title(0))
+            .and_then(|h| h.style.color.as_deref()),
+        None
+    );
+    assert_eq!(
+        o.hosts
+            .get(dom_anchors::keys::QUEUE_ROLE_PLAYING)
+            .and_then(|h| h.style.color.as_deref()),
+        None
+    );
+
+    // Changing only the accent token keeps a Max playing title yellow; changing
+    // `--wave-color-solid-rainbow-yellow-fill` recolours the Max playing title.
+    let custom_yellow = r#"/* {"name": "Amber Max"} */
+:root {
+  --wave-color-solid-accent-fill: rgb(255, 1, 1);
+  --wave-color-solid-rainbow-yellow-fill: rgb(255, 190, 40);
+}
+"#;
+    let o = overlay_of(&frame, "amber-max.css", custom_yellow, &key);
+    pd::test_overlay(Some((*o).clone()));
+    let playing = pd::playing_title(list, 0, WINDOW);
+    pd::test_overlay(None);
+    assert_eq!(playing, Some(egui::Color32::from_rgb(255, 190, 40)));
+}

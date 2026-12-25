@@ -4513,14 +4513,20 @@ pub fn tidal_panel_text(palette: Palette, panel: SidePanel) -> Palette {
     if !on() {
         return palette;
     }
-    let accent = match panel {
-        SidePanel::Queue => with(|s| queue_accent(&s.overlay)).unwrap_or(palette.accent),
-        SidePanel::Sidebar => palette.accent,
+    let (accent, warning) = match panel {
+        SidePanel::Queue => {
+            with(|s| queue_playing_colors(&s.overlay, palette.accent, palette.warning))
+        }
+        SidePanel::Sidebar => (palette.accent, palette.warning),
     };
-    // A theme of root tokens alone keeps TIDAL's words but its accent
-    // reaches the queue's playing song.
+    // A theme of root tokens alone keeps TIDAL's words but its accent and
+    // yellow quality token reach the queue's playing song.
     if !palette.themed {
-        return Palette { accent, ..palette };
+        return Palette {
+            accent,
+            warning,
+            ..palette
+        };
     }
     let viewport = viewport();
     let (text, secondary, dim) = with(|s| {
@@ -4545,29 +4551,42 @@ pub fn tidal_panel_text(palette: Palette, panel: SidePanel) -> Palette {
         secondary,
         dim,
         accent,
+        warning,
         ..palette
     }
 }
 
-/// The colour TIDAL gives the play queue's playing song under a theme: a
+/// The colours TIDAL gives the play queue's playing song under a theme: a
 /// theme's rule for its title that beats TIDAL's own for the playing one
-/// (TIDAL's market text there, the cotton candy family's white), else the
-/// theme's accent token, which the queue reads whatever the window (Rose
-/// Pine's foam, Tidalify's red, Minimalist Black's green, Lunallena's
-/// mint). A catch-all `* { color }` (Meteor Night's white) does not beat
-/// TIDAL's rule. `None` keeps the accent.
-fn queue_accent(o: &DomOverlay) -> Option<Color32> {
+/// (TIDAL's market text there, the cotton candy family's white) overrides
+/// both lossless and Max; otherwise the theme's accent and rainbow-yellow
+/// tokens apply, which the queue reads whatever the window (Rose Pine's
+/// foam, Tidalify's red, Minimalist Black's green, Lunallena's mint). A
+/// catch-all `* { color }` (Meteor Night's white) does not beat TIDAL's rule.
+fn queue_playing_colors(
+    o: &DomOverlay,
+    default_accent: Color32,
+    default_warning: Color32,
+) -> (Color32, Color32) {
     let role = o
         .hosts
         .get(dom_anchors::keys::QUEUE_ROLE_PLAYING)
         .and_then(|h| style_color(&h.style, |s| s.color.as_ref(), &o.vars).filter(|c| c.a() > 0));
-    role.or_else(|| {
+    if let Some(color) = role {
+        let color = opaque(color);
+        return (color, color);
+    }
+    let var = |name: &str| {
         o.vars
-            .get("--wave-color-solid-accent-fill")
+            .get(name)
             .and_then(|v| css::color(&css::resolve_vars(v, &o.vars)))
             .filter(|c| c.a() > 0)
-    })
-    .map(opaque)
+            .map(opaque)
+    };
+    (
+        var("--wave-color-solid-accent-fill").unwrap_or(default_accent),
+        var("--wave-color-solid-rainbow-yellow-fill").unwrap_or(default_warning),
+    )
 }
 
 /// One of TIDAL's side panels, whose words [`tidal_panel_text`] colours.

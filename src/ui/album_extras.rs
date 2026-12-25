@@ -236,11 +236,7 @@ fn recommended_row(
         } else {
             Icon::PlayFilled
         };
-        let icon_color = if is_current {
-            palette.accent
-        } else {
-            palette.text
-        };
+        let icon_color = super::player_bar::title_ink(app, is_current);
         theme::paint_icon(ui, icon, number, 16.0, icon_color);
     }
     x += cols.number;
@@ -275,11 +271,7 @@ fn recommended_row(
     };
     let mut title = cell_ui(ui, cell(x, cols.title));
     title.spacing_mut().item_spacing = vec2(4.0, 0.0);
-    let title_color = if is_current {
-        palette.accent
-    } else {
-        palette.text
-    };
+    let title_color = super::player_bar::title_ink(app, is_current);
     theme::text(&mut title, &song.name, font.clone(), title_color);
     if song.explicit {
         widgets::explicit_badge(&mut title, &palette);

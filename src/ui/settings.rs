@@ -2965,7 +2965,12 @@ fn quality_choice(
         }
         let center = egui::pos2(rect.left() + 10.0, rect.center().y);
         if selected {
-            painter.circle_filled(center, 10.0, palette.text);
+            let quality = match level {
+                "Max" => crate::tidal_engine::Quality::HiResLossless,
+                "High" => crate::tidal_engine::Quality::Lossless,
+                _ => crate::tidal_engine::Quality::Low,
+            };
+            painter.circle_filled(center, 10.0, palette.playing(quality));
             painter.circle_filled(center, 4.0, palette.window);
         } else {
             painter.circle_stroke(center, 9.0, Stroke::new(1.5, palette.secondary));

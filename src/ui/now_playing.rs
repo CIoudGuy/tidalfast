@@ -1512,7 +1512,11 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
             .layout(Layout::left_to_right(Align::Center)),
     );
     title_ui.spacing_mut().item_spacing.x = 8.0;
-    let title_color = if is_active { CYAN } else { Color32::WHITE };
+    let title_color = if is_active {
+        theme::Palette::dark().playing(super::player_bar::playing_quality(app))
+    } else {
+        Color32::WHITE
+    };
     let galley = widgets::ellipsized(
         &title_ui,
         &song.name,

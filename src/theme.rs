@@ -4,6 +4,7 @@
 //! All colors use [`Palette`] so light, dark, and album-art-tinted themes stay
 //! consistent.
 
+use crate::tidal_engine::Quality;
 use egui::{Color32, CornerRadius, Response, Sense, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -49,6 +50,11 @@ pub struct Palette {
 /// playlist in the sidebar. It is a different colour from the accent
 /// (#33ffee), which is TIDAL's seek bar, links and the queue's playing song.
 pub const TEAL: Color32 = Color32::from_rgb(0x16, 0xd8, 0xa7);
+
+/// TIDAL's `--market-core-yellow-text-dark-mode-color` (#ffbf00), [`TEAL`]'s
+/// counterpart for the Max quality pill and a sidebar playlist playing in Max
+/// (TIDAL desktop 2.48.0).
+pub const YELLOW: Color32 = Color32::from_rgb(0xff, 0xbf, 0x00);
 
 impl Palette {
     /// TIDAL's own Dark palette (no theme): the fixed shades sampled from
@@ -103,18 +109,53 @@ impl Palette {
     }
 
     /// What TIDAL draws for the playing playlist in the sidebar (its name
-    /// and the speaker over its cover): its green-teal, not the cyan accent
-    /// of the seek bar and the queue's playing song. Where a Luna theme
-    /// paints the window itself (a light one, whose teal would be unreadable)
-    /// the accent stands in, as TIDAL restyles it there. A dark window a
-    /// theme paints keeps TIDAL's teal while the accent is TIDAL's own
-    /// (Catppuccin Mocha Blue's navy, Tidalify's black and Synthwave '77's
-    /// purple in TIDAL's captures).
-    pub fn playing_name(&self) -> Color32 {
-        if self.tidal_dark() || (self.dark && self.accent == Palette::dark().accent) {
-            TEAL
+    /// and the speaker over its cover): yellow for Max, green-teal for
+    /// lossless, and the text's own colour for lossy streams (TIDAL desktop
+    /// 2.48.0's `_qualityMax_749cef8` and `_qualityHigh_39ef787`). Where a
+    /// Luna theme paints the window itself (a light one, whose dark-mode
+    /// shades would be unreadable) the palette's own playing colours stand
+    /// in. A dark window a theme paints keeps TIDAL's teal and yellow while
+    /// the accent is TIDAL's own (Catppuccin Mocha Blue's navy, Tidalify's
+    /// black and Synthwave '77's purple in TIDAL's captures).
+    pub fn playing_name(&self, quality: Quality) -> Color32 {
+        let own = self.tidal_dark() || (self.dark && self.accent == Palette::dark().accent);
+        match quality {
+            Quality::HiResLossless if own => YELLOW,
+            Quality::Lossless if own => TEAL,
+            _ => self.playing(quality),
+        }
+    }
+
+    /// What TIDAL draws for the playing song in a track list, uploads, Home
+    /// and the queue, by its `quality`: yellow for Max, the accent for
+    /// lossless, and the text's own colour for lossy streams (TIDAL desktop
+    /// 2.48.0's `_textMax_`/`_qualityMax_`, `_textHigh_`/`_qualityHigh_` and
+    /// `_qualityLow_` rules).
+    pub fn playing(&self, quality: Quality) -> Color32 {
+        match quality {
+            Quality::HiResLossless => self.warning,
+            Quality::Lossless => self.accent,
+            Quality::High | Quality::Low => self.text,
+        }
+    }
+
+    /// `color` from [`Self::playing`] or [`Self::playing_name`] for an icon
+    /// drawn over a darkened cover scrim: Light mode's dark ink, dark gold,
+    /// and deep teal switch to bright high-contrast shades so they remain
+    /// legible over the black scrim.
+    pub fn on_cover(&self, color: Color32) -> Color32 {
+        if color == self.text {
+            Color32::WHITE
+        } else if !self.dark && !self.themed {
+            if color == self.warning {
+                Palette::dark().warning
+            } else if color == self.accent {
+                Palette::dark().accent
+            } else {
+                color
+            }
         } else {
-            self.accent
+            color
         }
     }
 
@@ -1580,27 +1621,47 @@ mod tests {
     fn tidals_two_teals_are_kept_apart_in_dark() {
         let dark = Palette::dark();
         assert_eq!(dark.accent, Color32::from_rgb(0x33, 0xff, 0xee));
-        assert_eq!(dark.playing_name(), Color32::from_rgb(0x16, 0xd8, 0xa7));
-        assert_ne!(dark.playing_name(), dark.accent);
+        assert_eq!(
+            dark.playing_name(Quality::Lossless),
+            Color32::from_rgb(0x16, 0xd8, 0xa7)
+        );
+        assert_ne!(dark.playing_name(Quality::Lossless), dark.accent);
+        assert_eq!(dark.playing(Quality::Lossless), dark.accent);
+        assert_eq!(
+            dark.playing(Quality::HiResLossless),
+            Color32::from_rgb(0xff, 0xd4, 0x32)
+        );
+        assert_eq!(dark.playing_name(Quality::HiResLossless), YELLOW);
+        assert_eq!(dark.playing(Quality::High), dark.text);
+        assert_eq!(dark.playing_name(Quality::Low), dark.text);
         let light = Palette::light();
-        assert_eq!(light.playing_name(), light.accent);
+        assert_eq!(light.playing_name(Quality::Lossless), light.accent);
+        assert_eq!(light.playing_name(Quality::HiResLossless), light.warning);
+        assert_eq!(light.on_cover(light.text), Color32::WHITE);
+        assert_eq!(light.on_cover(light.warning), dark.warning);
+        assert_eq!(light.on_cover(light.accent), dark.accent);
         let themed = Palette {
             themed: true,
             own_surfaces: false,
             accent: Color32::from_rgb(0xff, 0x20, 0x20),
             ..dark
         };
-        assert_eq!(themed.playing_name(), themed.accent, "a theme's accent");
+        assert_eq!(
+            themed.playing_name(Quality::Lossless),
+            themed.accent,
+            "a theme's accent"
+        );
         let tokens_only = Palette {
             themed: true,
             own_surfaces: true,
             ..dark
         };
         assert_eq!(
-            tokens_only.playing_name(),
+            tokens_only.playing_name(Quality::Lossless),
             Color32::from_rgb(0x16, 0xd8, 0xa7),
             "TIDAL keeps its own sidebar under a theme that only sets root tokens"
         );
+        assert_eq!(tokens_only.playing_name(Quality::HiResLossless), YELLOW);
     }
 
     /// A theme that paints a dark window of its own and leaves TIDAL's
@@ -1616,14 +1677,15 @@ mod tests {
             window: Color32::from_rgb(30, 30, 46),
             ..dark
         };
-        assert_eq!(painted.playing_name(), TEAL);
+        assert_eq!(painted.playing_name(Quality::Lossless), TEAL);
+        assert_eq!(painted.playing_name(Quality::HiResLossless), YELLOW);
         let light = Palette {
             themed: true,
             own_surfaces: false,
             ..Palette::light()
         };
         assert_eq!(
-            light.playing_name(),
+            light.playing_name(Quality::Lossless),
             light.accent,
             "a light window's accent"
         );

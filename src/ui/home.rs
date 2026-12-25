@@ -1069,7 +1069,8 @@ fn compact_item<'a>(
     let hovered = response.hovered() || menu.hovered();
     let context_here = app.playing_context_is(uri);
     let current = context_here || app.current_track_uri().as_deref() == Some(uri);
-    let playing_here = context_here && app.believed_playing();
+    let playing_here = current && app.believed_playing();
+    let title_color = super::player_bar::title_ink(app, current);
     if ui.is_rect_visible(rect) {
         widgets::paint_cover(
             ui,
@@ -1093,16 +1094,21 @@ fn compact_item<'a>(
                 ui,
                 Rect::from_center_size(cover.center(), Vec2::splat(18.0)),
             );
+        } else if playing_here {
+            let corner = CornerRadius::same(if circular { 28 } else { 2 });
+            ui.painter()
+                .rect_filled(cover, corner, egui::Color32::from_black_alpha(110));
+            Icon::Volume2
+                .image(palette.on_cover(title_color), 16.0)
+                .paint_at(
+                    ui,
+                    Rect::from_center_size(cover.center(), Vec2::splat(16.0)),
+                );
         }
         let left = cover.right() + 12.0;
         let room = (menu_rect.left() - 8.0 - left).max(1.0);
         let badges = widgets::mark_icons(mark);
         let badges_w = widgets::card_marks_width(mark);
-        let title_color = if current {
-            palette.accent
-        } else {
-            palette.text
-        };
         let title_galley = crate::bidi::layout(
             ui.painter(),
             title,

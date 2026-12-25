@@ -757,7 +757,7 @@
 					'.is-fullscreen [class^="_fullscreen_"], .is-compact-mode [class^="_fullscreen_"] { opacity: 1; pointer-events: auto; }\n' +
 					// The badge's words take the tier's colour over a theme's rule
 					// on all of TIDAL's text (`._marketText_ { color }`).
-					":root { --market-core-teal-text-color: #16d8a7; --market-core-yellow-text-color: #ffd432; }\n" +
+					":root { --market-core-teal-text-color: #16d8a7; --market-core-yellow-text-color: #ffbf00; }\n" +
 					// A disabled button in the player is at half strength
 					// (TIDAL 2.46.0's own rule): OneClickLyrics' button for a
 					// song without words.
@@ -792,8 +792,11 @@
 					"._navigationItem_4e9deae { color: initial; }\n" +
 					":where(._navigationItem_4e9deae) > ._marketText_1lyag_1 { color: initial; }\n" +
 					"._qualityHigh_39ef787:is(._textContent_462c76e ._title_8b245d1, ._textContent_462c76e ._subtitle_c0fd197) { color: initial; }\n" +
+					"._qualityMax_749cef8:is(._textContent_462c76e ._title_8b245d1, ._textContent_462c76e ._subtitle_c0fd197) { color: initial; }\n" +
 					"._textHigh_ee6a2ff, ._textHigh_ee6a2ff span { color: initial; }\n" +
+					"._textMax_26ee91a, ._textMax_26ee91a span { color: initial; }\n" +
 					"._textHigh_bbc1075 { color: var(--wave-color-solid-accent-fill); }\n" +
+					"._textMax_002bfe5 { color: var(--wave-color-solid-rainbow-yellow-fill); }\n" +
 					"._title_2bc5e10 { color: var(--wave-color-solid-contrast-fill); }\n" +
 					'[data-test="progress-indicator"] { background-color: currentColor; }\n' +
 					"._knob_34bda21 { background-color: var(--wave-color-solid-contrast-fill); }\n" +
@@ -3673,7 +3676,7 @@
 		["--market-core-text-20-color", "#ffffff8c"],
 		["--market-core-text-30-color", "#ffffff4d"],
 		["--market-core-teal-text-color", "#16d8a7"],
-		["--market-core-yellow-text-color", "#ffd432"],
+		["--market-core-yellow-text-color", "#ffbf00"],
 		["--market-core-type-regular-weight", "400"],
 		["--market-core-type-medium-weight", "500"],
 		["--market-core-type-semibold-weight", "600"],

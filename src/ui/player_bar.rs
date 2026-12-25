@@ -2337,14 +2337,8 @@ fn extras(
     run.slot(ui, 0, keys::UTILITY, Position::Append);
     // The quality pill sits at the bar's far right, as in TIDAL. Only this
     // computer's playback knows what it actually plays.
-    if let Some(now) = now.filter(|now| now.local)
-        && let Some(mut badge) = app
-            .local
-            .format
-            .as_ref()
-            .and_then(quality_badge)
-            .or_else(|| Some(expected_quality_badge(app.badge_quality(now))))
-    {
+    if let Some(now) = now.filter(|now| now.local) {
+        let mut badge = badge(app, now);
         // Exclusive output that reaches the device untouched.
         if app.local.output.bit_perfect {
             badge.detail = format!("{} · {}", badge.detail, gettext(app.locale, "Bit-perfect"));
@@ -2866,6 +2860,30 @@ pub(crate) fn quality_badge(format: &crate::tidal_engine::StreamFormat) -> Optio
     })
 }
 
+/// The badge of what plays: the stream's own quality when it plays here,
+/// else the one it is expected at.
+fn badge(app: &App, now: &NowPlaying) -> QualityBadge {
+    let stream = app.local.format.as_ref().filter(|_| now.local);
+    stream
+        .and_then(quality_badge)
+        .unwrap_or_else(|| expected_quality_badge(app.badge_quality(now)))
+}
+
+/// The quality of what plays, which TIDAL colours it by.
+pub(crate) fn playing_quality(app: &App) -> crate::tidal_engine::Quality {
+    app.now_playing_shared()
+        .map_or_else(Default::default, |now| badge(app, &now).quality)
+}
+
+/// The colour of a song's title in a list: the playing one's by its quality.
+pub(crate) fn title_ink(app: &App, current: bool) -> egui::Color32 {
+    if current {
+        app.palette.playing(playing_quality(app))
+    } else {
+        app.palette.text
+    }
+}
+
 fn expected_quality_badge(quality: crate::tidal_engine::Quality) -> QualityBadge {
     use crate::tidal_engine::Quality;
     let (tier, tone, label) = match quality {
@@ -3096,7 +3114,12 @@ fn quality_popover(
             frame.show(ui, |ui| {
                 ui.set_width(width - 24.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
-                theme::text(ui, &badge.label, theme::bold(14.0), primary_ink);
+                let badge_ink = if is_video {
+                    primary_ink
+                } else {
+                    pop_palette.playing(badge.quality)
+                };
+                theme::text(ui, &badge.label, theme::bold(14.0), badge_ink);
                 theme::text(ui, &badge.detail, theme::regular(12.0), secondary_ink);
                 ui.add_space(4.0);
                 let (sep_rect, _) =
@@ -3125,6 +3148,7 @@ fn quality_popover(
                             &label,
                             &detail,
                             selected,
+                            pop_palette.accent,
                             primary_ink,
                             secondary_ink,
                         ) {
@@ -3140,26 +3164,30 @@ fn quality_popover(
                     let choices = [
                         (
                             "HI_RES_LOSSLESS",
+                            crate::tidal_engine::Quality::HiResLossless,
                             pgettext(locale, "streaming quality", "Max"),
                             gettext(locale, "Up to 24-bit, 192 kHz"),
                         ),
                         (
                             "LOSSLESS",
+                            crate::tidal_engine::Quality::Lossless,
                             pgettext(locale, "streaming quality", "Lossless"),
                             gettext(locale, "16-bit, 44.1 kHz"),
                         ),
                         (
                             "HIGH",
+                            crate::tidal_engine::Quality::High,
                             pgettext(locale, "streaming quality", "High"),
                             gettext(locale, "AAC 320 kbps"),
                         ),
                         (
                             "LOW",
+                            crate::tidal_engine::Quality::Low,
                             pgettext(locale, "streaming quality", "Low"),
                             gettext(locale, "AAC 96 kbps"),
                         ),
                     ];
-                    for (name, label, detail) in &choices {
+                    for (name, tier, label, detail) in &choices {
                         let selected = app.settings.tidal_quality == *name;
                         if quality_popover_choice(
                             ui,
@@ -3167,6 +3195,7 @@ fn quality_popover(
                             label,
                             detail,
                             selected,
+                            pop_palette.playing(*tier),
                             primary_ink,
                             secondary_ink,
                         ) {
@@ -3236,12 +3265,14 @@ fn quality_popover(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quality_popover_choice(
     ui: &mut egui::Ui,
     palette: &crate::theme::Palette,
     label: &str,
     detail: &str,
     selected: bool,
+    selected_ink: Color32,
     primary_ink: Color32,
     secondary_ink: Color32,
 ) -> bool {
@@ -3262,15 +3293,14 @@ fn quality_popover_choice(
         egui::Stroke::new(
             1.5,
             if selected {
-                palette.accent
+                selected_ink
             } else {
                 secondary_ink
             },
         ),
     );
     if selected {
-        ui.painter()
-            .circle_filled(radio_center, 3.2, palette.accent);
+        ui.painter().circle_filled(radio_center, 3.2, selected_ink);
     }
     let text_x = rect.left() + 28.0;
     let label_galley = ui.painter().layout_no_wrap(
@@ -4507,6 +4537,29 @@ mod narrow_tests {
             let rect = pill(&ctx, &mut app, width).expect("the pill with room");
             assert!(rect.left() >= width / 2.0 + 108.0, "{width}: {rect:?}");
         }
+    }
+
+    /// TIDAL colours the playing song by its quality. Once another device
+    /// plays, the last stream of this computer says nothing about it.
+    #[test]
+    fn the_playing_title_takes_its_qualitys_colour() {
+        use crate::tidal_engine::Quality;
+        let (_ctx, mut app) = setup();
+        for (show, quality) in [
+            ("quality-pill", Quality::Lossless),
+            ("quality-pill-max", Quality::HiResLossless),
+        ] {
+            crate::demo::apply_flags(&mut app, Some("home"), Some(show));
+            app.refresh_frame_now();
+            assert_eq!(playing_quality(&app), quality);
+            assert_eq!(title_ink(&app, true), app.palette.playing(quality));
+            assert_eq!(title_ink(&app, false), app.palette.text);
+        }
+        assert!(app.local.format.is_some());
+        app.local.track = None;
+        app.refresh_frame_now();
+        assert!(!app.now_playing().unwrap().local);
+        assert_ne!(playing_quality(&app), Quality::HiResLossless);
     }
 
     /// Every shape drawn in a window `width` wide once the bar settled.

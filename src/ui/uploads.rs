@@ -1587,11 +1587,7 @@ fn edit(app: &mut App, ui: &mut egui::Ui, mut draft: EditDraft) {
                         } else {
                             Icon::PlayFilled
                         };
-                        let icon_color = if is_current {
-                            palette.accent
-                        } else {
-                            palette.text
-                        };
+                        let icon_color = super::player_bar::title_ink(app, is_current);
                         theme::paint_icon(ui, icon, play_rect, 14.0, icon_color);
                     } else {
                         ui.painter().text(
@@ -1625,11 +1621,7 @@ fn edit(app: &mut App, ui: &mut egui::Ui, mut draft: EditDraft) {
                 }
                 let left = rect.left() + 44.0;
                 let room = rect.right() - 90.0 - left;
-                let title_color = if is_current {
-                    palette.accent
-                } else {
-                    palette.text
-                };
+                let title_color = super::player_bar::title_ink(app, is_current);
                 let title = widgets::ellipsized(
                     ui,
                     &row.title,
