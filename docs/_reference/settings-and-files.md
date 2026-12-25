@@ -20,9 +20,9 @@ nav_order: 0
 | `luna/` | State | Yes (removes installed plugins and storage) |
 | `play-reports.json`, `lastfm_queue.json`, `listenbrainz_queue.json` | State | Yes (drops unsent plays/scrobbles) |
 | `tidalfast.log`, `panic.log` | State | Always |
-| `audio/`, `art/`, `lyrics/`, `playlists/`, `library/`, `home/`, `liked-songs/` | Cache | Always (never signs you out) |
+| `audio/`, `art/`, `activity-art.json`, `lyrics/`, `playlists/`, `library/`, `home/`, `liked-songs/` | Cache | Always (never signs you out) |
 
-Signing out in Settings deletes the TIDAL grant and all account-scoped library caches (`playlists/`, `library/`, `home/`, `liked-songs/`). Optional Last.fm and ListenBrainz credentials survive TIDAL sign-out until you disconnect them in Settings.
+Signing out in Settings deletes the TIDAL grant and all account-scoped library caches (`playlists/`, `library/`, `home/`, `liked-songs/`, `activity-art.json`). Optional Last.fm and ListenBrainz credentials survive TIDAL sign-out until you disconnect them in Settings.
 
 ## Credential storage
 

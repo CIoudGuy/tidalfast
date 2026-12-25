@@ -7,7 +7,7 @@ nav_order: 3
 
 ## Player bar and playback
 
-- **Quality switcher.** Click the quality badge in the player bar to switch between **Low**, **High**, **Lossless**, and **Max** on the fly.
+- **Quality switcher and highlights.** Click the quality badge in the player bar to switch between **Low**, **High**, **Lossless**, and **Max** on the fly. Playing songs, queue items, sidebar playlists, and quality controls follow the active stream quality (gold for Max, cyan/teal for Lossless, plain text for High/Low), matching TIDAL desktop.
 - **Seek preview.** Hover along the seek bar to preview timestamps before clicking.
 - **Now Playing.** Click the track info or an empty area of the player bar to slide up the Now Playing view with large cover art, **Similar tracks**, **Credits**, and **Lyrics** tabs. Press `Esc` to close it.
 - **Play vs Shuffle.** **Play** starts from the first available song (with Shuffle off). **Shuffle** starts a fresh shuffled run. Double-clicking a row starts immediately at that row without waiting for earlier pages of a long playlist to load.
@@ -36,7 +36,7 @@ Open **Settings > Playback > Scrobbling** to connect either or both services (bo
 - **Drag-and-drop.** Drag songs from any list, the queue, or the player bar onto a sidebar playlist, Favourites, or directly into an open editable playlist. Hold near the top or bottom edge to auto-scroll while dragging.
 - **Sidebar and shelves.** Double-click a sidebar item to play it right away. Hold `Shift` while scrolling the mouse wheel to scroll horizontal shelves. Middle-click any list to autoscroll (automatic on Windows; enable under **Settings > Appearance** on Linux).
 - **Credits and recommendations.** Open **Credits** on any album for full contributor roles and album reviews. Editable playlists show **Recommended songs** at the bottom.
-- **Upload and My Activity.** Drop audio files on **Upload** to manage your TIDAL uploads, and check **My Activity** for monthly top artists plus local listening stats.
+- **Upload and My Activity.** Drop audio files on **Upload** to manage your TIDAL uploads, and check **My Activity** for scrollable monthly TIDAL Top Artists plus local listening stats (Today through All Time ranges, interactive charts, artwork across every tab, and Import/Export/Clear history tools).
 
 ## Offline downloads and Offline mode
 

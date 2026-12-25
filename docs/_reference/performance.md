@@ -1,6 +1,6 @@
 ---
 title: Performance
-description: Performance targets, v1.5.1 speedups, and how to run the built-in benchmarks.
+description: Performance targets, v1.5.2 speedups, and how to run the built-in benchmarks.
 nav_order: 12
 ---
 
@@ -19,11 +19,12 @@ Measured on Windows 11 (release build, `--features demo`, off-screen window):
 | Idle CPU while playing (plugins off) | < 1% of one core |
 | Long session (200 track changes, 4 plugins) | Flat ~370 MB (bounded caches) |
 
-## What makes v1.5.1 faster
+## What makes v1.5.2 faster
 
 - **Zero overhead when TidaLuna is off.** The plugin runtime stays completely unloaded unless you enable **Settings > Plugins (TidaLuna)**.
-- **Much lower CPU with TidaLuna enabled.** Incremental host-DOM patches, per-frame style/cascade caching, single-pass selector/class/attribute indexes, and idle `requestAnimationFrame` throttling cut plugin wakeups and overlay rebuilds dramatically while keeping full plugin and theme parity.
-- **Instant playback from Liked Songs and search.** Tracks play immediately using metadata already in memory without extra round-trips.
+- **2.4x to 3.1x faster animated themes.** Static vs animated theme layer splitting, cached gradient meshes and compiled keyframes, and copy-on-write overlay updates cut idle CPU by up to 67% on animated themes while keeping full theme parity.
+- **Half the idle and paused plugin load.** Incremental host-DOM patches, blank/identical canvas frame skipping, sleeping CSS keyframe holds, and throttled idle loops cut background wakeups dramatically.
+- **Instant playback and O(1) audio cache.** Tracks from Liked Songs, Search, Artist, and Radio start immediately from loaded metadata, and cached streams index once at startup so evictions and size checks stay O(1).
 - **Bounded memory on long sessions.** Artwork textures, lyrics, audio buffers, and plugin caches are capped and evicted cleanly so memory stays flat across hundreds of track changes.
 - **Paused background work.** Animations and plugin frame loops pause automatically when the window is minimised or in the tray.
 
