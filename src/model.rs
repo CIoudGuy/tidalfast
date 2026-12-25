@@ -1417,6 +1417,8 @@ pub enum Dialog {
         owned: bool,
     },
     ConfirmSignOut,
+    /// Explicit confirmation before wiping locally tracked listening history.
+    ConfirmClearActivityStats,
     TrackCredits {
         track: Box<Track>,
     },
@@ -1523,6 +1525,20 @@ pub enum Action {
     CheckUploadArtist,
     /// Shows a month on My Activity's Top Artists page; `None` is This Month.
     SelectActivityMonth(Option<crate::activity::MonthKey>),
+    /// Refreshes TIDAL My Activity and local listening stats on demand.
+    RefreshActivity,
+    /// Switches the time range shown in Tidalfast's local listening section.
+    SetActivityLocalRange(crate::activity::LocalRange),
+    /// Switches the active list tab under Tidalfast's local listening section.
+    SetActivityLocalTab(crate::activity::LocalTab),
+    /// Switches the sort order under Tidalfast's local listening section.
+    SetActivityLocalSort(crate::activity::LocalSort),
+    /// Exports Tidalfast's local listening history to a file (`None` opens save dialog).
+    ExportActivityStats(Option<std::path::PathBuf>),
+    /// Imports and merges local listening history from a file (`None` opens file picker).
+    ImportActivityStats(Option<std::path::PathBuf>),
+    /// Clears all locally tracked listening history after explicit confirmation.
+    ClearActivityStats,
     /// Copies My Activity's hero as a picture, as TIDAL's Share does.
     ShareActivity,
     /// The window's picture taken for [`Action::ShareActivity`].

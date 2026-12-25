@@ -1233,7 +1233,7 @@
 			// Draws WebGL would refuse (reading past a buffer) are dropped
 			// natively; their error is what getError reports next.
 			const err = N.glPublish(this._id, this._canvas.width, this._canvas.height, JSON.stringify(cmds));
-			if (err && !this._glErr) this._glErr = err;
+			if (err > 0 && !this._glErr) this._glErr = err;
 		}
 		getContextAttributes() {
 			return { ...this._attrs };

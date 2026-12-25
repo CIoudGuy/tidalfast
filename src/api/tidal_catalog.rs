@@ -387,6 +387,21 @@ pub fn local_track(track: Track) -> LocalTrack {
         .as_deref()
         .filter(|isrc| !isrc.is_empty())
         .map(str::to_ascii_uppercase);
+    let mut artists = track.artists;
+    if let Some(album) = &track.album {
+        for artist in &mut artists {
+            if artist.picture.is_none()
+                && let Some(id) = artist.id.as_deref()
+                && let Some(pic) = album
+                    .artists
+                    .iter()
+                    .find(|a| a.id.as_deref() == Some(id))
+                    .and_then(|a| a.picture.clone())
+            {
+                artist.picture = Some(pic);
+            }
+        }
+    }
     LocalTrack {
         uri: track.uri,
         title: track.name,
@@ -394,7 +409,7 @@ pub fn local_track(track: Track) -> LocalTrack {
         album_uri,
         album: track.album.map(|album| album.name).unwrap_or_default(),
         album_artist,
-        artists: track.artists,
+        artists,
         art_url,
         art_small_url,
         duration_ms: track.duration_ms,

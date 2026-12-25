@@ -1,7 +1,7 @@
 [package]
 name = "tidalfast"
 default-run = "tidalfast"
-version = "1.5.1"
+version = "1.5.2-alpha.4"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -377,7 +377,9 @@ epaint_default_fonts = { git = "https://github.com/CIoudGuy/egui", rev = "7d7696
 # (#5) without leaving the held letter in front, runtime Wayland outputs and
 # seats bound after a round trip, macOS drawRect redraws deferred until a
 # scale factor change is delivered, Windows minimum window size kept when the
-# system moves a window, and macOS Quit/AppleEvent reply handling under
-# `macos-quit-as-close`. eframe from the fork above calls the Occluded API and
-# shares that device. Move both forks together with the other apps.
-winit = { git = "https://github.com/crmne/winit", rev = "87de1de06e4561e7a77a1f05ab337fbaac4adbb9" }
+# system moves a window, Windows DWM non-client rendering kept on fullscreen
+# exit to prevent classic frame flashes, and macOS Quit/AppleEvent reply
+# handling under `macos-quit-as-close`. eframe from the fork above calls the
+# Occluded API and shares that device. Move both forks together with the other
+# apps.
+winit = { git = "https://github.com/crmne/winit", rev = "cfa4c46bcdfa807b3ef82365ba1523ba3d6fa396" }

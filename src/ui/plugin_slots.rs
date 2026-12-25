@@ -324,13 +324,23 @@ pub(crate) mod css {
         if let Some(hex) = v.strip_prefix('#') {
             return hex_color(hex);
         }
-        let relative = ["rgba", "rgb", "hsla", "hsl"].iter().any(|f| {
-            func_ci(v, f)
-                .is_some_and(|args| starts_with_ignore_ascii_case(args.trim_start(), "from "))
-        });
-        if relative {
-            let lower = ascii_cow_lower(v);
-            return modern(&lower);
+        for f in [
+            "rgba", "rgb", "hsla", "hsl", "hwba", "hwb", "oklab", "oklch", "lab", "lch",
+        ] {
+            if let Some(args) = func_ci(v, f)
+                && starts_with_ignore_ascii_case(args.trim_start(), "from")
+                && args
+                    .trim_start()
+                    .as_bytes()
+                    .get(4)
+                    .is_some_and(u8::is_ascii_whitespace)
+            {
+                if let Some(c) = relative_color(f, args) {
+                    return Some(c);
+                }
+                let lower = ascii_cow_lower(v);
+                return modern(&lower);
+            }
         }
         if let Some(args) = func_ci(v, "rgba").or_else(|| func_ci(v, "rgb")) {
             let (n, len) = numbers_4(args, false);
@@ -799,6 +809,497 @@ pub(crate) mod css {
         }
         let [r, g, b, a] = from(out).clamp().to_rgba8();
         Some(Color32::from_rgba_unmultiplied(r, g, b, a))
+    }
+
+    /// Evaluates CSS Color 5 relative color syntax (`rgb(from ...)`,
+    /// `hsl(from ...)`, `hwb(from ...)`, `oklab(from ...)`, `oklch(from ...)`,
+    /// `lab(from ...)`, `lch(from ...)`), including channel variables,
+    /// percentages, angle units, `none`, and `calc(...)` / `min()` / `max()` /
+    /// `clamp()` expressions.
+    fn relative_color(fn_name: &str, args: &str) -> Option<Color32> {
+        use csscolorparser::Color;
+        let rest = strip_prefix_ignore_ascii_case(args.trim_start(), "from")?.trim_start();
+        let mut iter = words_iter(rest);
+        let origin_tok = iter.next()?;
+        let origin = color(origin_tok)?;
+        // Remaining channel syntax after `<origin>`: split top-level `/` for optional alpha.
+        let tail = rest[origin_tok.len()..].trim();
+        let (chan_part, alpha_part) = split_top_once(tail, '/');
+        let mut chans = [""; 3];
+        let mut count = 0usize;
+        for tok in words_iter(chan_part) {
+            if count >= 3 {
+                return None;
+            }
+            chans[count] = tok;
+            count += 1;
+        }
+        if count != 3 {
+            return None;
+        }
+        let alpha_tok = alpha_part.map(str::trim).filter(|s| !s.is_empty());
+        let [or, og, ob, oa] = origin.to_srgba_unmultiplied();
+        let oc = Color::from_rgba8(or, og, ob, oa);
+        let orig_a = f32::from(oa) / 255.0;
+        let eval_alpha = |vars: &[(&str, f32)]| -> Option<f32> {
+            match alpha_tok {
+                Some(tok) => eval_rel_expr(tok, vars, 1.0, false).map(|a| a.clamp(0.0, 1.0)),
+                None => Some(orig_a),
+            }
+        };
+        match fn_name {
+            "rgb" | "rgba" => {
+                let vars = [
+                    ("r", f32::from(or)),
+                    ("g", f32::from(og)),
+                    ("b", f32::from(ob)),
+                    ("alpha", orig_a),
+                ];
+                let r = eval_rel_expr(chans[0], &vars, 255.0, false)?;
+                let g = eval_rel_expr(chans[1], &vars, 255.0, false)?;
+                let b = eval_rel_expr(chans[2], &vars, 255.0, false)?;
+                let a = eval_alpha(&vars)?;
+                Some(Color32::from_rgba_unmultiplied(
+                    r.round().clamp(0.0, 255.0) as u8,
+                    g.round().clamp(0.0, 255.0) as u8,
+                    b.round().clamp(0.0, 255.0) as u8,
+                    (a * 255.0).round().clamp(0.0, 255.0) as u8,
+                ))
+            }
+            "hsl" | "hsla" => {
+                let [oh, os, ol, _] = oc.to_hsla();
+                let vars = [
+                    ("h", oh.rem_euclid(360.0)),
+                    ("s", os * 100.0),
+                    ("l", ol * 100.0),
+                    ("alpha", orig_a),
+                ];
+                let h = eval_rel_expr(chans[0], &vars, 360.0, true)?.rem_euclid(360.0);
+                let s = (eval_rel_expr(chans[1], &vars, 100.0, false)? / 100.0).clamp(0.0, 1.0);
+                let l = (eval_rel_expr(chans[2], &vars, 100.0, false)? / 100.0).clamp(0.0, 1.0);
+                let a = eval_alpha(&vars)?;
+                let [r, g, b, al] = Color::from_hsla(h, s, l, a).clamp().to_rgba8();
+                Some(Color32::from_rgba_unmultiplied(r, g, b, al))
+            }
+            "hwb" | "hwba" => {
+                let [oh, ow, ob, _] = oc.to_hwba();
+                let vars = [
+                    ("h", oh.rem_euclid(360.0)),
+                    ("w", ow * 100.0),
+                    ("b", ob * 100.0),
+                    ("alpha", orig_a),
+                ];
+                let h = eval_rel_expr(chans[0], &vars, 360.0, true)?.rem_euclid(360.0);
+                let w = (eval_rel_expr(chans[1], &vars, 100.0, false)? / 100.0).clamp(0.0, 1.0);
+                let b = (eval_rel_expr(chans[2], &vars, 100.0, false)? / 100.0).clamp(0.0, 1.0);
+                let a = eval_alpha(&vars)?;
+                let [r, g, bl, al] = Color::from_hwba(h, w, b, a).clamp().to_rgba8();
+                Some(Color32::from_rgba_unmultiplied(r, g, bl, al))
+            }
+            "oklab" => {
+                let [ol, oa_c, ob_c, _] = oc.to_oklaba();
+                let vars = [("l", ol), ("a", oa_c), ("b", ob_c), ("alpha", orig_a)];
+                let l = eval_rel_expr(chans[0], &vars, 1.0, false)?.clamp(0.0, 1.0);
+                let a_c = eval_rel_expr(chans[1], &vars, 0.4, false)?;
+                let b_c = eval_rel_expr(chans[2], &vars, 0.4, false)?;
+                let a = eval_alpha(&vars)?;
+                let [r, g, b, al] = Color::from_oklaba(l, a_c, b_c, a).clamp().to_rgba8();
+                Some(Color32::from_rgba_unmultiplied(r, g, b, al))
+            }
+            "oklch" => {
+                let [ol, oc_c, oh_rad, _] = oc.to_oklcha();
+                let vars = [
+                    ("l", ol),
+                    ("c", oc_c),
+                    ("h", oh_rad.to_degrees().rem_euclid(360.0)),
+                    ("alpha", orig_a),
+                ];
+                let l = eval_rel_expr(chans[0], &vars, 1.0, false)?.clamp(0.0, 1.0);
+                let c = eval_rel_expr(chans[1], &vars, 0.4, false)?.max(0.0);
+                let h = eval_rel_expr(chans[2], &vars, 360.0, true)?.rem_euclid(360.0);
+                let a = eval_alpha(&vars)?;
+                let [r, g, b, al] = Color::from_oklcha(l, c, h.to_radians(), a)
+                    .clamp()
+                    .to_rgba8();
+                Some(Color32::from_rgba_unmultiplied(r, g, b, al))
+            }
+            "lab" => {
+                let [ol, oa_c, ob_c, _] = oc.to_laba();
+                let vars = [("l", ol), ("a", oa_c), ("b", ob_c), ("alpha", orig_a)];
+                let l = eval_rel_expr(chans[0], &vars, 100.0, false)?.clamp(0.0, 100.0);
+                let a_c = eval_rel_expr(chans[1], &vars, 125.0, false)?;
+                let b_c = eval_rel_expr(chans[2], &vars, 125.0, false)?;
+                let a = eval_alpha(&vars)?;
+                let [r, g, b, al] = Color::from_laba(l, a_c, b_c, a).clamp().to_rgba8();
+                Some(Color32::from_rgba_unmultiplied(r, g, b, al))
+            }
+            "lch" => {
+                let [ol, oc_c, oh_rad, _] = oc.to_lcha();
+                let vars = [
+                    ("l", ol),
+                    ("c", oc_c),
+                    ("h", oh_rad.to_degrees().rem_euclid(360.0)),
+                    ("alpha", orig_a),
+                ];
+                let l = eval_rel_expr(chans[0], &vars, 100.0, false)?.clamp(0.0, 100.0);
+                let c = eval_rel_expr(chans[1], &vars, 150.0, false)?.max(0.0);
+                let h = eval_rel_expr(chans[2], &vars, 360.0, true)?.rem_euclid(360.0);
+                let a = eval_alpha(&vars)?;
+                let [r, g, b, al] = Color::from_lcha(l, c, h.to_radians(), a).clamp().to_rgba8();
+                Some(Color32::from_rgba_unmultiplied(r, g, b, al))
+            }
+            _ => None,
+        }
+    }
+
+    fn split_top_once(s: &str, sep: char) -> (&str, Option<&str>) {
+        let mut depth = 0i32;
+        for (i, c) in s.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                c if c == sep && depth == 0 => {
+                    return (&s[..i], Some(&s[i + c.len_utf8()..]));
+                }
+                _ => {}
+            }
+        }
+        (s, None)
+    }
+
+    struct RelExpr<'a> {
+        s: &'a str,
+        pos: usize,
+        vars: &'a [(&'a str, f32)],
+        pct_ref: f32,
+        is_hue: bool,
+    }
+
+    impl<'a> RelExpr<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(c) = self.s[self.pos..].chars().next() {
+                if c.is_whitespace() {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&self) -> Option<char> {
+            self.s[self.pos..].chars().next()
+        }
+
+        fn parse_add(&mut self) -> Option<f32> {
+            let mut left = self.parse_mul()?;
+            loop {
+                self.skip_ws();
+                let op = match self.peek() {
+                    Some('+') => '+',
+                    Some('-') => '-',
+                    _ => break,
+                };
+                self.pos += 1;
+                let right = self.parse_mul()?;
+                left = if op == '+' {
+                    left + right
+                } else {
+                    left - right
+                };
+            }
+            left.is_finite().then_some(left)
+        }
+
+        fn parse_mul(&mut self) -> Option<f32> {
+            let mut left = self.parse_unary()?;
+            loop {
+                self.skip_ws();
+                let op = match self.peek() {
+                    Some('*') => '*',
+                    Some('/') => '/',
+                    _ => break,
+                };
+                self.pos += 1;
+                let right = self.parse_unary()?;
+                left = if op == '*' {
+                    left * right
+                } else if right.abs() > 1e-12 {
+                    left / right
+                } else {
+                    return None;
+                };
+            }
+            left.is_finite().then_some(left)
+        }
+
+        fn parse_unary(&mut self) -> Option<f32> {
+            self.skip_ws();
+            match self.peek() {
+                Some('+') => {
+                    self.pos += 1;
+                    self.parse_unary()
+                }
+                Some('-') => {
+                    self.pos += 1;
+                    self.parse_unary().map(|v| -v)
+                }
+                _ => self.parse_atom(),
+            }
+        }
+
+        fn parse_atom(&mut self) -> Option<f32> {
+            self.skip_ws();
+            if self.peek() == Some('(') {
+                self.pos += 1;
+                let v = self.parse_add()?;
+                self.skip_ws();
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.pos += 1;
+                return Some(v);
+            }
+            let start = self.pos;
+            let rest = &self.s[start..];
+            if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                while self.s[self.pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    self.pos += 1;
+                }
+                let ident = &self.s[start..self.pos];
+                self.skip_ws();
+                if self.peek() == Some('(') {
+                    let end = matching_paren(self.s, self.pos)?;
+                    let inner = &self.s[self.pos + 1..end];
+                    self.pos = end + 1;
+                    if ident.eq_ignore_ascii_case("calc") {
+                        return eval_rel_expr(inner, self.vars, self.pct_ref, self.is_hue);
+                    }
+                    if ident.eq_ignore_ascii_case("min") || ident.eq_ignore_ascii_case("max") {
+                        let is_min = ident.eq_ignore_ascii_case("min");
+                        let mut acc: Option<f32> = None;
+                        for part in split_top_iter(inner, ',') {
+                            let val = eval_rel_expr(part, self.vars, self.pct_ref, self.is_hue)?;
+                            acc = Some(match acc {
+                                Some(cur) if is_min => cur.min(val),
+                                Some(cur) => cur.max(val),
+                                None => val,
+                            });
+                        }
+                        return acc;
+                    }
+                    if ident.eq_ignore_ascii_case("clamp") {
+                        let mut parts = split_top_iter(inner, ',');
+                        let lo =
+                            eval_rel_expr(parts.next()?, self.vars, self.pct_ref, self.is_hue)?;
+                        let mid =
+                            eval_rel_expr(parts.next()?, self.vars, self.pct_ref, self.is_hue)?;
+                        let hi =
+                            eval_rel_expr(parts.next()?, self.vars, self.pct_ref, self.is_hue)?;
+                        if parts.next().is_some() {
+                            return None;
+                        }
+                        return Some(mid.clamp(lo, hi));
+                    }
+                    return None;
+                }
+                if ident.eq_ignore_ascii_case("none") {
+                    return Some(0.0);
+                }
+                return self
+                    .vars
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(ident))
+                    .map(|(_, v)| *v);
+            }
+            // Number with optional `%` or angle unit (`deg`, `grad`, `rad`, `turn`).
+            while self.s[self.pos..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '.')
+            {
+                self.pos += 1;
+            }
+            if self.s[self.pos..].starts_with(['e', 'E']) {
+                let save = self.pos;
+                self.pos += 1;
+                if self.s[self.pos..].starts_with(['+', '-']) {
+                    self.pos += 1;
+                }
+                let exp_start = self.pos;
+                while self.s[self.pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                {
+                    self.pos += 1;
+                }
+                if self.pos == exp_start {
+                    self.pos = save;
+                }
+            }
+            let num_str = &self.s[start..self.pos];
+            if !is_valid_css_number(num_str) {
+                return None;
+            }
+            let n: f32 = num_str.parse().ok()?;
+            if self.peek() == Some('%') {
+                self.pos += 1;
+                return Some(n / 100.0 * self.pct_ref);
+            }
+            let unit_start = self.pos;
+            while self.s[self.pos..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            {
+                self.pos += 1;
+            }
+            let unit = &self.s[unit_start..self.pos];
+            if unit.is_empty() {
+                return Some(n);
+            }
+            if self.is_hue
+                || unit.eq_ignore_ascii_case("deg")
+                || unit.eq_ignore_ascii_case("grad")
+                || unit.eq_ignore_ascii_case("rad")
+                || unit.eq_ignore_ascii_case("turn")
+            {
+                let scale = if unit.eq_ignore_ascii_case("deg") {
+                    1.0
+                } else if unit.eq_ignore_ascii_case("grad") {
+                    0.9
+                } else if unit.eq_ignore_ascii_case("rad") {
+                    180.0 / std::f32::consts::PI
+                } else if unit.eq_ignore_ascii_case("turn") {
+                    360.0
+                } else {
+                    return None;
+                };
+                return Some(n * scale);
+            }
+            None
+        }
+    }
+
+    fn eval_rel_expr(expr: &str, vars: &[(&str, f32)], pct_ref: f32, is_hue: bool) -> Option<f32> {
+        let mut p = RelExpr {
+            s: expr.trim(),
+            pos: 0,
+            vars,
+            pct_ref,
+            is_hue,
+        };
+        let v = p.parse_add()?;
+        p.skip_ws();
+        (p.pos == p.s.len() && v.is_finite()).then_some(v)
+    }
+
+    /// Parses CSS `clip-path: inset(top [right [bottom [left]]] [round <radius>])`
+    /// into an inset clip rectangle and optional rounded corner radii.
+    pub fn parse_clip_path_inset(
+        raw: &str,
+        rect: egui::Rect,
+        font: f32,
+        viewport: [f32; 2],
+    ) -> Option<(egui::Rect, Option<egui::CornerRadius>)> {
+        let v = strip_important(raw);
+        let args = func_ci(v, "inset")?.trim();
+        if args.is_empty() {
+            return None;
+        }
+        let mut lengths: Vec<&str> = Vec::new();
+        let mut round_parts: Vec<&str> = Vec::new();
+        let mut in_round = false;
+        for tok in words_iter(args) {
+            if tok.eq_ignore_ascii_case("round") {
+                in_round = true;
+                continue;
+            }
+            if in_round {
+                round_parts.push(tok);
+            } else {
+                lengths.push(tok);
+            }
+        }
+        if lengths.is_empty() || lengths.len() > 4 {
+            return None;
+        }
+        let dim = |tok: &str, of: f32| length(tok, font, of, viewport).filter(|n| n.is_finite());
+        let (t, r, b, l) = match lengths.as_slice() {
+            [a] => {
+                let v = dim(a, rect.height())?;
+                let h = dim(a, rect.width())?;
+                (v, h, v, h)
+            }
+            [vert, horiz] => {
+                let v = dim(vert, rect.height())?;
+                let h = dim(horiz, rect.width())?;
+                (v, h, v, h)
+            }
+            [top, horiz, bottom] => (
+                dim(top, rect.height())?,
+                dim(horiz, rect.width())?,
+                dim(bottom, rect.height())?,
+                dim(horiz, rect.width())?,
+            ),
+            [top, right, bottom, left] => (
+                dim(top, rect.height())?,
+                dim(right, rect.width())?,
+                dim(bottom, rect.height())?,
+                dim(left, rect.width())?,
+            ),
+            _ => return None,
+        };
+        let min_x = rect.min.x + l;
+        let max_x = rect.max.x - r;
+        let min_y = rect.min.y + t;
+        let max_y = rect.max.y - b;
+        let clipped = if min_x >= max_x || min_y >= max_y {
+            egui::Rect::NOTHING
+        } else {
+            egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y))
+        };
+        let corners = if round_parts.is_empty() {
+            None
+        } else {
+            let ref_side = clipped.width().min(clipped.height()).max(0.0);
+            let mut vals = Vec::new();
+            for part in round_parts {
+                if part == "/" {
+                    break;
+                }
+                if let Some(n) = length(part, font, ref_side, viewport).filter(|n| n.is_finite()) {
+                    vals.push(n.max(0.0).round().clamp(0.0, 255.0) as u8);
+                }
+            }
+            match vals.as_slice() {
+                [a] => Some(egui::CornerRadius::same(*a)),
+                [tl_br, tr_bl] => Some(egui::CornerRadius {
+                    nw: *tl_br,
+                    ne: *tr_bl,
+                    se: *tl_br,
+                    sw: *tr_bl,
+                }),
+                [tl, tr_bl, br] => Some(egui::CornerRadius {
+                    nw: *tl,
+                    ne: *tr_bl,
+                    se: *br,
+                    sw: *tr_bl,
+                }),
+                [tl, tr, br, bl, ..] => Some(egui::CornerRadius {
+                    nw: *tl,
+                    ne: *tr,
+                    se: *br,
+                    sw: *bl,
+                }),
+                _ => None,
+            }
+        };
+        Some((clipped, corners))
     }
 
     fn named(v: &str) -> Option<Color32> {
@@ -3390,8 +3891,12 @@ fn moved(
             .unwrap_or(Color32::TRANSPARENT)
     };
     let from = node.from.as_ref();
-    let anims = if style.animation.is_some() && !cx.keyframes.is_empty() {
+    let anims: Vec<css_motion::Animation> = if style.animation.is_some() && !cx.keyframes.is_empty()
+    {
         css_motion::animations(style)
+            .into_iter()
+            .filter(|a| cx.keyframes.get(&a.name).is_some_and(|f| !f.is_empty()))
+            .collect()
     } else {
         Vec::new()
     };
@@ -3451,7 +3956,7 @@ fn moved(
             out.get_or_insert_with(|| style.clone()).background_color = Some(rgba(b));
         }
         if !anims.is_empty() {
-            let moments = css_motion::moments_with(ctx, &mut m.clock, &anims);
+            let entries = css_motion::moments_without_wake(ctx, &mut m.clock, &anims);
             let base = out.clone().unwrap_or_else(|| style.clone());
             let own_opacity = opacity_of(&base);
             let own_xf = xf_of(&base);
@@ -3465,8 +3970,11 @@ fn moved(
                     x: (0.0, false),
                     y: (0.0, false),
                 });
-            for (a, moment) in anims.iter().zip(moments) {
+            for (a, (moment, base_wake, is_reverse)) in anims.iter().zip(entries) {
                 let Some(moment) = moment else {
+                    if let Some(bw) = base_wake {
+                        wake = Some(wake.map_or(bw, |w: f64| w.min(bw)));
+                    }
                     continue;
                 };
                 let Some(frames) = cx.keyframes.get(&a.name).filter(|f| !f.is_empty()) else {
@@ -3474,18 +3982,23 @@ fn moved(
                 };
                 let p = moment.progress;
                 let s = out.get_or_insert_with(|| base.clone());
+                let mut activity = css_motion::TrackActivity::Constant;
                 if let Some(t) = track(frames, |f| f.opacity.as_deref().and_then(css::opacity)) {
+                    activity = activity.merge(t.activity(p, &own_opacity, is_reverse));
                     s.opacity = Some(t.at(p, &own_opacity, &a.timing).to_string());
                 }
                 if let Some(t) = track(frames, |f| {
                     f.transform.as_deref().map(|v| Xf::parse(v, font))
                 }) {
+                    activity = activity.merge(t.activity(p, &own_xf, is_reverse));
                     s.transform = Some(t.at(p, &own_xf, &a.timing).css());
                 }
                 if let Some(t) = track(frames, |f| cx.color(&f.color)) {
+                    activity = activity.merge(t.activity(p, &own_color, is_reverse));
                     s.color = Some(rgba(t.at(p, &own_color, &a.timing)));
                 }
                 if let Some(t) = track(frames, |f| cx.color(&f.background_color)) {
+                    activity = activity.merge(t.activity(p, &own_back, is_reverse));
                     s.background_color = Some(rgba(t.at(p, &own_back, &a.timing)));
                 }
                 if let Some(t) = track(frames, |f| {
@@ -3493,16 +4006,31 @@ fn moved(
                         .as_deref()
                         .and_then(|v| BgPos::parse(v, font, cx.viewport))
                 }) {
+                    activity = activity.merge(t.activity(p, &own_pos, is_reverse));
                     s.background_position = Some(t.at(p, &own_pos, &a.timing).css());
                 } else if let Some(t) = track(frames, |f| f.background_position.clone().map(BgList))
                 {
                     // One position per layer (a list): blended entry by entry.
                     let own = BgList(base.background_position.clone().unwrap_or_default());
+                    activity = activity.merge(t.activity(p, &own, is_reverse));
                     s.background_position = Some(t.at(p, &own, &a.timing).0);
                 }
                 if let Some(t) = track(frames, |f| f.background_size.clone().map(BgList)) {
                     let own = BgList(base.background_size.clone().unwrap_or_default());
+                    activity = activity.merge(t.activity(p, &own, is_reverse));
                     s.background_size = Some(t.at(p, &own, &a.timing).0);
+                }
+                if let Some(bw) = base_wake {
+                    let next = match activity {
+                        css_motion::TrackActivity::Constant => None,
+                        css_motion::TrackActivity::Holding(delta) => {
+                            Some((f64::from(delta) * a.seconds).max(bw))
+                        }
+                        css_motion::TrackActivity::Moving => Some(bw),
+                    };
+                    if let Some(d) = next {
+                        wake = Some(wake.map_or(d, |w: f64| w.min(d)));
+                    }
                 }
             }
         }
@@ -7500,19 +8028,32 @@ fn draw_box(
             ),
         )
     };
-    let clips_self = clips_overflow(style);
+    let clip_path_resolved = style
+        .clip_path
+        .as_deref()
+        .map(|v| css::resolve_vars(v, cx.vars));
+    let clips_self = clips_overflow(style) || clip_path_resolved.is_some();
     let clip_for_box = |box_r: Rect| -> (Rect, CornerRadius) {
-        let pb = padding_box(box_r);
+        let mut pb = padding_box(box_r);
         let eff_r = radius_resolved.as_deref().map_or(init_radii, |s| {
             parse_corners_f32(s, box_r.width(), box_r.height(), font, cx.viewport)
         });
         let inset_r = |r: f32, side: f32| (r - side).max(0.0).round().clamp(0.0, 255.0) as u8;
-        let cc = CornerRadius {
+        let mut cc = CornerRadius {
             nw: inset_r(eff_r[0], bw[0].max(bw[3])),
             ne: inset_r(eff_r[1], bw[0].max(bw[1])),
             se: inset_r(eff_r[2], bw[2].max(bw[1])),
             sw: inset_r(eff_r[3], bw[2].max(bw[3])),
         };
+        if let Some(cp) = clip_path_resolved.as_deref()
+            && let Some((inset_rect, inset_corners)) =
+                css::parse_clip_path_inset(cp, box_r, font, cx.viewport)
+        {
+            pb = pb.intersect(inset_rect);
+            if let Some(ic) = inset_corners {
+                cc = ic;
+            }
+        }
         if let Some((outer_r, outer_c)) = OVERFLOW_CLIP.with(|c| c.get()) {
             let inter = pb.intersect(outer_r);
             let merged_c = if inter == pb { cc } else { outer_c };
@@ -18944,5 +19485,84 @@ unloads.add(() => {
             parse_bg_repeat(Some("no-repeat !important")),
             (false, false)
         );
+    }
+
+    #[test]
+    fn relative_colors_support_percentages_calc_and_all_color5_spaces() {
+        // rgb(from ...) with percentage alpha and calc() channels.
+        let c1 = css::color("rgb(from #336699 r g b / 50%)").expect("rgb pct alpha");
+        assert_eq!(c1, Color32::from_rgba_unmultiplied(0x33, 0x66, 0x99, 128));
+
+        let c2 = css::color(
+            "rgb(from rgba(200, 100, 50, 0.8) calc(r * 0.5) 10% calc(b + 10) / calc(alpha * 0.5))",
+        )
+        .expect("rgb calc + pct");
+        assert_eq!(c2, Color32::from_rgba_unmultiplied(100, 26, 60, 102));
+
+        // hsl(from ...) hue shift by 120deg turns pure red into pure green.
+        let c3 = css::color("hsl(from #ff0000 calc(h + 120deg) s l)").expect("hsl hue rotate");
+        let [r, g, b, a] = c3.to_srgba_unmultiplied();
+        assert!(r <= 2 && g >= 253 && b <= 2 && a == 255, "{c3:?}");
+
+        // hwb(from ...) percentage whiteness/blackness.
+        let c4 = css::color("hwb(from #ff0000 h 0% 50% / 50%)").expect("hwb pct");
+        let [r, g, b, a] = c4.to_srgba_unmultiplied();
+        assert!(
+            (r as i32 - 128).abs() <= 2 && g <= 2 && b <= 2 && (a as i32 - 128).abs() <= 1,
+            "{c4:?}"
+        );
+
+        // oklch(from ...) with calc() lightness/chroma/hue and percentage alpha.
+        let base = css::color("#4488cc").unwrap();
+        let lighter = css::color("oklch(from #4488cc calc(l + 0.15) c h / 80%)").expect("oklch");
+        assert_eq!(lighter.a(), 204);
+        assert!(
+            lighter.r() > base.r() && lighter.g() > base.g(),
+            "oklch +0.15 lightness must brighten color: base={base:?}, lighter={lighter:?}"
+        );
+
+        // oklab(from ...) with none channel and clamp().
+        let lab = css::color("oklab(from #4488cc clamp(0.2, calc(l + 0.1), 0.9) none b / 50%)")
+            .expect("oklab clamp + none");
+        assert_eq!(lab.a(), 128);
+
+        // Nested origin expression (color-mix inside relative rgb).
+        let nested = css::color("rgb(from color-mix(in srgb, #ff0000, #0000ff) r g b / 25%)")
+            .expect("nested color-mix origin");
+        assert_eq!(nested, Color32::from_rgba_unmultiplied(128, 0, 128, 64));
+    }
+
+    #[test]
+    fn clip_path_inset_parses_1_to_4_sides_and_round_corners() {
+        let host = Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(200.0, 100.0));
+        let (r0, c0) =
+            css::parse_clip_path_inset("inset(0)", host, 14.0, [1280.0, 800.0]).expect("inset(0)");
+        assert_eq!(r0, host);
+        assert_eq!(c0, None);
+
+        let (r1, c1) = css::parse_clip_path_inset(
+            "inset(10% 20px 15px 5% round 12px 6px)",
+            host,
+            14.0,
+            [1280.0, 800.0],
+        )
+        .expect("4-side inset + round");
+        assert_eq!(
+            r1,
+            Rect::from_min_max(egui::pos2(110.0, 210.0), egui::pos2(280.0, 285.0))
+        );
+        assert_eq!(
+            c1,
+            Some(CornerRadius {
+                nw: 12,
+                ne: 6,
+                se: 12,
+                sw: 6
+            })
+        );
+
+        let (empty, _) = css::parse_clip_path_inset("inset(60%)", host, 14.0, [1280.0, 800.0])
+            .expect("collapsing inset");
+        assert_eq!(empty, Rect::NOTHING);
     }
 }

@@ -3832,28 +3832,10 @@ msgstr ""
 msgid "Listening in Tidalfast"
 msgstr ""
 
-#: src/ui/activity.rs:887
-msgid ""
-"Counted on this computer by Tidalfast only. TIDAL's numbers above include "
-"every app you listen with."
-msgstr ""
-
-#: src/ui/activity.rs:916
-msgid "Nothing played in Tidalfast this month yet."
-msgstr ""
-
 #. Translators: A listening time like "12 h 5 min". Keep {hours} and {minutes}.
 #: src/ui/activity.rs:924
 #, rust-format
 msgid "{hours} h {minutes} min"
-msgstr ""
-
-#: src/ui/activity.rs:929
-msgid "Listening time this month"
-msgstr ""
-
-#: src/ui/activity.rs:932
-msgid "Streams this month"
 msgstr ""
 
 #: src/ui/activity.rs:1065
@@ -4512,3 +4494,195 @@ msgstr ""
 #: src/ui/settings.rs
 msgid "{count} queued"
 msgstr ""
+
+msgid "Active days"
+msgstr ""
+
+msgid "Activity"
+msgstr ""
+
+msgid "Day of week"
+msgstr ""
+
+msgid "Listening time"
+msgstr ""
+
+msgid "Longest: {days}"
+msgstr ""
+
+msgid "No items yet."
+msgstr ""
+
+msgid "No recent plays."
+msgstr ""
+
+msgid "No streams counted in this month."
+msgstr ""
+
+msgid "Nothing played in Tidalfast in this period yet."
+msgstr ""
+
+msgid "Streak"
+msgstr ""
+
+msgid "Streams"
+msgstr ""
+
+msgid "Time of day"
+msgstr ""
+
+msgid "Unique tracks"
+msgstr ""
+
+msgid "{minutes} min"
+msgstr ""
+
+msgid "{seconds} s"
+msgstr ""
+
+msgctxt "activity range"
+msgid "Today"
+msgstr ""
+
+msgctxt "activity range"
+msgid "7 Days"
+msgstr ""
+
+msgctxt "activity range"
+msgid "This Month"
+msgstr ""
+
+msgctxt "activity range"
+msgid "This Year"
+msgstr ""
+
+msgctxt "activity range"
+msgid "All Time"
+msgstr ""
+
+msgctxt "activity list"
+msgid "Tracks"
+msgstr ""
+
+msgctxt "activity list"
+msgid "Artists"
+msgstr ""
+
+msgctxt "activity list"
+msgid "Albums"
+msgstr ""
+
+msgctxt "activity list"
+msgid "Recent"
+msgstr ""
+
+msgctxt "activity sort"
+msgid "Streams"
+msgstr ""
+
+msgctxt "activity sort"
+msgid "Time"
+msgstr ""
+
+
+msgctxt "weekday short"
+msgid "Mon"
+msgstr ""
+
+msgctxt "weekday short"
+msgid "Tue"
+msgstr ""
+
+msgctxt "weekday short"
+msgid "Wed"
+msgstr ""
+
+msgctxt "weekday short"
+msgid "Thu"
+msgstr ""
+
+msgctxt "weekday short"
+msgid "Fri"
+msgstr ""
+
+msgctxt "weekday short"
+msgid "Sat"
+msgstr ""
+
+msgctxt "weekday short"
+msgid "Sun"
+msgstr ""
+
+msgid "{count} day"
+msgid_plural "{count} days"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "{count} listen"
+msgid_plural "{count} listens"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "{count} artist"
+msgid_plural "{count} artists"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "{count} album"
+msgid_plural "{count} albums"
+msgstr[0] ""
+msgstr[1] ""
+
+msgctxt "activity history"
+msgid "Import"
+msgstr ""
+
+msgctxt "activity history"
+msgid "Export"
+msgstr ""
+
+msgctxt "activity history"
+msgid "Clear"
+msgstr ""
+
+msgid "Import and merge listening history (.jsonl, .csv, .json)"
+msgstr ""
+
+msgid "Export listening history (.jsonl, .csv, .json)"
+msgstr ""
+
+msgid "Clear local listening history"
+msgstr ""
+
+msgid "Export listening history"
+msgstr ""
+
+msgid "Import listening history"
+msgstr ""
+
+msgid "Clear listening history?"
+msgstr ""
+
+msgid "This removes all locally tracked plays in Tidalfast on this device. Your TIDAL My Activity is not affected."
+msgstr ""
+
+msgid "Listening history cleared"
+msgstr ""
+
+msgid "No new listens to import"
+msgstr ""
+
+msgid "Exported {count} listen"
+msgid_plural "Exported {count} listens"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "Imported {count} listen"
+msgid_plural "Imported {count} listens"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "{count} duplicate skipped"
+msgid_plural "{count} duplicates skipped"
+msgstr[0] ""
+msgstr[1] ""

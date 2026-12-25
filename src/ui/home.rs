@@ -144,9 +144,9 @@ fn tabs(app: &mut App, ui: &mut egui::Ui) {
         .unwrap_or(usize::MAX);
     // TIDAL's names for the tabs (`div[data-test=vibe-tab-<name>]`).
     let names: Vec<&str> = feeds.iter().map(|tab| tab.unwrap_or("static")).collect();
-    if let Some(index) =
-        super::widgets::underline_tabs_named(ui, &palette, "home-tab", &labels, active, &names)
-    {
+    if let Some(index) = super::widgets::underline_tabs_named(
+        ui, &palette, app.locale, "home-tab", &labels, active, &names,
+    ) {
         app.home_tab = feeds[index];
     }
 }

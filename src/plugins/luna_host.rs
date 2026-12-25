@@ -622,12 +622,22 @@ impl AppHost {
 
     /// Wake the window for a change plugins made, now or after
     /// [`AppHost::change_delay`].
+    ///
+    /// Pure visual/style updates (`!boxes`, no urgent prompt) pass a 1 us
+    /// delay to `wake_after` rather than `Duration::ZERO`: `egui` subtracts
+    /// `predicted_frame_time` so the frame still paints immediately with zero
+    /// added latency, but skips egui's automatic second settle frame (`outstanding = 1`)
+    /// that otherwise doubles GPU repaints on every sprite/style tick.
     fn wake_for_change(&self, boxes: bool) {
         let Some(waker) = &self.waker else {
             return;
         };
+        let urgent = self
+            .urgent_prompts
+            .load(std::sync::atomic::Ordering::Acquire);
         match self.change_delay(std::time::Instant::now(), boxes) {
             Some(delay) if !delay.is_zero() => waker.wake_after(delay),
+            _ if !boxes && !urgent => waker.wake_after(std::time::Duration::from_micros(1)),
             _ => waker.wake(),
         }
     }
@@ -1313,11 +1323,10 @@ impl LunaHost for AppHost {
             return;
         };
         if let Some(waker) = &self.waker {
-            if delay.is_zero() {
-                waker.wake();
-            } else {
-                waker.wake_after(delay);
-            }
+            // A non-zero sub-frame delay paints immediately (egui subtracts
+            // `predicted_frame_time`) without scheduling a redundant second
+            // settle frame on every canvas/video swap.
+            waker.wake_after(delay.max(std::time::Duration::from_micros(1)));
         }
     }
 
@@ -2972,5 +2981,66 @@ mod tests {
             "playlists/abc-123/items"
         );
         assert_eq!(redact_user_path_for_log("tracks/555"), "tracks/555");
+    }
+
+    #[test]
+    fn visual_and_frame_wakes_avoid_egui_double_pass_while_boxes_keep_settle() {
+        use std::time::Duration;
+        let ctx = egui::Context::default();
+        // Run startup frames until egui settles idle and populates `predicted_dt`.
+        for _ in 0..3 {
+            let mut seed = ctx.run_ui(egui::RawInput::default(), |_| {});
+            seed.textures_delta.clear();
+        }
+        assert!(!ctx.has_requested_repaint(), "context should start idle");
+
+        let waker = fastframe_shell::Waker::default();
+        waker.attach(&ctx);
+        let host = AppHost::new(None, Some(waker));
+        host.set_window(WindowState {
+            focused: true,
+            ..Default::default()
+        });
+        host.set_hidden(false);
+
+        // 1. Style/visual-only `changed()`: wakes immediately (delay 0) and
+        // paints ONCE (no second settle frame requested after the pass).
+        let delays = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        let delays_cb = std::sync::Arc::clone(&delays);
+        ctx.set_request_repaint_callback(move |info| {
+            delays_cb.lock().unwrap().push(info.delay);
+        });
+        host.changed();
+        assert_eq!(
+            *delays.lock().unwrap(),
+            vec![Duration::ZERO],
+            "visual-only wake must still fire immediately with zero added latency"
+        );
+        let mut pass1 = ctx.run_ui(egui::RawInput::default(), |_| {});
+        pass1.textures_delta.clear();
+        assert!(
+            !ctx.has_requested_repaint(),
+            "visual-only wake must not schedule a redundant second settle frame"
+        );
+
+        // 2. Canvas/video `frame_changed()`: same immediate single-pass wake.
+        delays.lock().unwrap().clear();
+        host.frame_changed();
+        assert_eq!(*delays.lock().unwrap(), vec![Duration::ZERO]);
+        let mut pass2 = ctx.run_ui(egui::RawInput::default(), |_| {});
+        pass2.textures_delta.clear();
+        assert!(
+            !ctx.has_requested_repaint(),
+            "frame_changed wake must not schedule a redundant second settle frame"
+        );
+
+        // 3. Layout-moving `boxes_changed()`: keeps egui's 2-pass settle.
+        host.boxes_changed();
+        let mut pass3 = ctx.run_ui(egui::RawInput::default(), |_| {});
+        pass3.textures_delta.clear();
+        assert!(
+            ctx.has_requested_repaint(),
+            "boxes_changed keeps egui's settle pass for newly laid-out plugin elements"
+        );
     }
 }

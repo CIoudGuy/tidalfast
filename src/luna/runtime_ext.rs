@@ -404,11 +404,18 @@ impl Engine {
             )
         };
         self.spawn_fetch(move |c| {
-            let mut result = fetch_text(&c, &u);
+            let mut result = fetch_text(&c, &u).map(|css| {
+                super::super::themes::expand_imports(&u, &css, &mut |imp| fetch_text(&c, imp).ok())
+            });
             let base = match (&result, known_base) {
                 (Err(_), _) => None,
                 (Ok(_), Some(b)) => match fetch_text(&c, &b) {
-                    Ok(css) => Some((b, css)),
+                    Ok(css) => {
+                        let css = super::super::themes::expand_imports(&b, &css, &mut |imp| {
+                            fetch_text(&c, imp).ok()
+                        });
+                        Some((b, css))
+                    }
                     // The saved copy stays; without one the colourway alone
                     // would show uncoloured, so the theme does not load.
                     Err(_) if has_base => None,
@@ -417,7 +424,12 @@ impl Engine {
                         None
                     }
                 },
-                (Ok(css), None) if !has_base => find_base(&c, &u, css),
+                (Ok(css), None) if !has_base => find_base(&c, &u, css).map(|(b, bcss)| {
+                    let bcss = super::super::themes::expand_imports(&b, &bcss, &mut |imp| {
+                        fetch_text(&c, imp).ok()
+                    });
+                    (b, bcss)
+                }),
                 _ => None,
             };
             Fetched::Theme {

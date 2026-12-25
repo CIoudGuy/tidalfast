@@ -368,7 +368,8 @@ fn image_override_lookup_accepts_https_and_data_and_rejects_file_urls() {
             "99999999-8888-7777-6666-555555555555".into(),
             "file:///C:/secret.png".into(),
         ),
-    ]);
+    ])
+    .into();
     let scope = crate::ui::plugin_dom::PageScope {
         overlay: Arc::new(ov),
         ..Default::default()

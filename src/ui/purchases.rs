@@ -43,6 +43,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let Some(index) = widgets::underline_tabs(
         ui,
         &palette,
+        locale,
         "purchases-tab",
         &labels,
         usize::from(tracks_tab),

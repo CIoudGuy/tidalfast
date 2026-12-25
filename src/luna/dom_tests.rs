@@ -8731,3 +8731,397 @@ setTimeout(() => {
     assert_eq!(r["afterClose"], json!([]), "{r}");
     finish(luna, dir);
 }
+
+#[test]
+fn fast_selector_parser_and_attr_lookup_preserve_svg_case_escapes_and_flags() {
+    let (luna, _host, dir) = start(
+        r##"
+const host = document.createElement("div");
+host.className = "  alpha\t beta\nfoo:bar  ";
+host.setAttribute("data-Role", "HeroCard");
+host.setAttribute("data-list", "one two three");
+const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+svg.setAttribute("viewBox", "0 0 24 24");
+svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+host.appendChild(svg);
+document.body.appendChild(host);
+
+R.results = {
+	htmlCaseInsensitiveAttr: host.matches('[data-role="herocard" i]'),
+	htmlCaseSensitiveAttrMiss: host.matches('[data-role="herocard" s]'),
+	htmlCaseSensitiveAttrHit: host.matches('[data-role="HeroCard" s]'),
+	htmlTokenAttr: host.matches('[data-list~="two"]'),
+	escapedClass: host.matches('.foo\\:bar.alpha.beta'),
+	classAttrMatch: host.matches('[class*="beta"]'),
+	svgCamelViewBox: svg.matches('svg[viewBox="0 0 24 24"]'),
+	svgLowerViewBox: svg.matches('svg[viewbox="0 0 24 24"]'),
+	svgCamelPreserve: svg.matches('svg[preserveAspectRatio^="xMid"]'),
+	svgAttrRemoved: (() => {
+		svg.removeAttribute("viewBox");
+		return svg.matches('svg[viewBox]');
+	})(),
+};
+"##,
+    );
+    let r = results_until(&luna, &dir, 10, |r| !r["results"].is_null());
+    assert_eq!(
+        r["results"],
+        json!({
+            "htmlCaseInsensitiveAttr": true,
+            "htmlCaseSensitiveAttrMiss": false,
+            "htmlCaseSensitiveAttrHit": true,
+            "htmlTokenAttr": true,
+            "escapedClass": true,
+            "classAttrMatch": true,
+            "svgCamelViewBox": true,
+            "svgLowerViewBox": true,
+            "svgCamelPreserve": true,
+            "svgAttrRemoved": false,
+        }),
+        "{r}"
+    );
+    finish(luna, dir);
+}
+
+#[test]
+fn scrollbar_pseudo_elements_and_clip_path_reach_dom_overlay() {
+    let body = r##"
+const s = document.createElement("style");
+s.textContent = `
+::-webkit-scrollbar { width: 6px; background: transparent; }
+.enable-scrollbar-styles ::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 10px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.3); }
+main { scrollbar-width: thin; clip-path: inset(0); }
+`;
+document.head.appendChild(s);
+R.ready = true;
+"##;
+    let (luna, _host, dir) = start(body);
+    results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
+    luna.sync_dom(tree());
+    let o = overlay_until(&luna, 10, |o| {
+        o.host(keys::MAIN)
+            .and_then(|h| h.style.clip_path.as_deref())
+            .is_some()
+    });
+    let sb = o.scrollbar.as_ref().expect("scrollbar overlay");
+    assert_eq!(sb.width.as_deref(), Some("thin"), "{sb:?}");
+    assert_eq!(
+        sb.bar.as_ref().and_then(|s| s.width.as_deref()),
+        Some("6px"),
+        "{sb:?}"
+    );
+    assert_eq!(
+        sb.track
+            .as_ref()
+            .and_then(|s| s.background_color.as_deref()),
+        Some("transparent"),
+        "{sb:?}"
+    );
+    assert!(
+        sb.thumb
+            .as_ref()
+            .and_then(|s| s.background_color.as_deref())
+            .is_some_and(|c| c.contains("0.12")),
+        "{sb:?}"
+    );
+    assert!(
+        sb.thumb_hover
+            .as_ref()
+            .and_then(|s| s.background_color.as_deref())
+            .is_some_and(|c| c.contains("0.3")),
+        "{sb:?}"
+    );
+    assert_eq!(
+        o.host(keys::MAIN)
+            .and_then(|h| h.style.clip_path.as_deref()),
+        Some("inset(0)"),
+        "main clip-path must reach DomOverlay"
+    );
+    finish(luna, dir);
+}
+
+/// Inline `.style` mutations (such as sprite/animation ticks) must not
+/// invalidate cached `querySelector` results whose selectors do not test the
+/// `style` attribute, while `[style]` queries and non-style mutations must
+/// still invalidate accurately.
+#[test]
+fn inline_style_edits_keep_non_style_qsa_cache_and_invalidate_style_queries() {
+    let (luna, _host, dir) = start(
+        r##"
+const D = globalThis.__lunaTestDom;
+const go = () => {
+	const q = '[data-test="footer-track-title"]';
+	if (!document.querySelector(q)) return setTimeout(go, 20);
+	const sprite = document.createElement("div");
+	sprite.id = "sprite";
+	sprite.style.backgroundPosition = "0px 0px";
+	document.body.appendChild(sprite);
+
+	const qs = '[style*="background-position"]';
+
+	const firstPlain = document.querySelector(q);
+	const afterPlain1 = D.qsaRuns ?? 0;
+	const secondPlain = document.querySelector(q);
+	const afterPlain2 = D.qsaRuns ?? 0;
+
+	// Pure inline style mutation: non-[style] query stays cached; [style] query updates.
+	sprite.style.backgroundPosition = "-32px 0px";
+	const thirdPlain = document.querySelector(q);
+	const afterStyleEditPlain = D.qsaRuns ?? 0;
+
+	const firstStyled = document.querySelector(qs);
+	const afterStyled1 = D.qsaRuns ?? 0;
+	sprite.style.backgroundPosition = "-64px 0px";
+	const secondStyled = document.querySelector('[style*="-64px"]');
+	const afterStyled2 = D.qsaRuns ?? 0;
+
+	// Non-style attribute mutation must invalidate the non-[style] cache.
+	sprite.setAttribute("data-state", "awake");
+	const fourthPlain = document.querySelector(q);
+	const afterAttrEditPlain = D.qsaRuns ?? 0;
+
+	R.found = Boolean(firstPlain && secondPlain === firstPlain && thirdPlain === firstPlain && fourthPlain === firstPlain);
+	R.styledFound = Boolean(firstStyled === sprite && secondStyled === sprite);
+	R.plainCachedAcrossStyle = afterPlain2 === afterPlain1 && afterStyleEditPlain === afterPlain1;
+	R.styleQueryInvalidated = afterStyled2 > afterStyled1;
+	R.attrInvalidatedPlain = afterAttrEditPlain > afterStyled2;
+	R.done = true;
+};
+go();
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 10, |r| r["done"] == json!(true));
+    assert_eq!(r["found"], json!(true), "{r}");
+    assert_eq!(r["styledFound"], json!(true), "{r}");
+    assert_eq!(r["plainCachedAcrossStyle"], json!(true), "{r}");
+    assert_eq!(r["styleQueryInvalidated"], json!(true), "{r}");
+    assert_eq!(r["attrInvalidatedPlain"], json!(true), "{r}");
+    finish(luna, dir);
+}
+
+/// Style-only ticks (`dom.overlay_styles` -> `patch_overlay`) and injected-only
+/// `dom.overlay_patch` updates must share `hosts`, `vars`, `fonts`,
+/// `keyframes`, and `image_overrides` via O(1) `Arc::clone` instead of
+/// deep-cloning the overlay's maps on every sprite or counter tick.
+#[test]
+fn overlay_style_and_injected_patches_share_unchanged_collections() {
+    use super::dom::Shared;
+
+    let (luna, _host, dir) = start(
+        r##"
+const st = document.createElement("style");
+st.textContent = `
+:root { --cow-accent: #3d6fd9; }
+@keyframes cowSpin { from { opacity: 0.5; } to { opacity: 1; } }
+[data-test="footer-track-title"] { color: var(--cow-accent); animation: cowSpin 2s linear infinite; }
+#cow-sprite { position: fixed; left: 0; top: 0; width: 32px; height: 32px; }
+`;
+document.head.appendChild(st);
+const sprite = document.createElement("div");
+sprite.id = "cow-sprite";
+sprite.style.backgroundPosition = "0px 0px";
+document.body.appendChild(sprite);
+const counter = document.createElement("span");
+counter.id = "cow-counter";
+counter.textContent = "0";
+document.body.appendChild(counter);
+const btn = document.createElement("button");
+btn.id = "cow-btn";
+let step = 0;
+btn.addEventListener("click", () => {
+	step += 1;
+	if (step === 1) {
+		sprite.style.backgroundPosition = "-32px 0px";
+	} else if (step === 2) {
+		counter.textContent = "1";
+	} else if (step === 3) {
+		st.textContent += '\n[data-test="footer-track-title"] { background: #112233; }\n';
+	}
+});
+document.body.appendChild(btn);
+R.ready = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
+    let base = overlay_until(&luna, 10, |o| {
+        !o.hosts.is_empty()
+            && o.vars.contains_key("--cow-accent")
+            && o.keyframes.contains_key("cowSpin")
+            && o.injected
+                .iter()
+                .flat_map(|g| &g.nodes)
+                .any(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "cow-btn"))
+    });
+    let btn_id = base
+        .injected
+        .iter()
+        .flat_map(|g| &g.nodes)
+        .find(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "cow-btn"))
+        .expect("cow-btn")
+        .id;
+    let trigger = || {
+        luna.dom_event(DomEvent {
+            target: DomTarget::Node(btn_id),
+            kind: "click".into(),
+            data: json!({}),
+        });
+    };
+
+    // Step 1: pure style-only sprite tick (`patch_overlay`).
+    trigger();
+    let after_style = overlay_until(&luna, 10, |o| {
+        o.version > base.version
+            && o.injected.iter().flat_map(|g| &g.nodes).any(|n| {
+                n.attrs.iter().any(|(k, v)| k == "id" && v == "cow-sprite")
+                    && n.style.background_position.as_deref() == Some("-32px 0px")
+            })
+    });
+    assert_eq!(after_style.theme_version, base.theme_version);
+    assert_eq!(after_style.root_theme_version, base.root_theme_version);
+    assert!(
+        Shared::ptr_eq(&base.hosts, &after_style.hosts),
+        "style-only patch_overlay must share hosts via Arc"
+    );
+    assert!(Shared::ptr_eq(&base.vars, &after_style.vars));
+    assert!(Shared::ptr_eq(&base.fonts, &after_style.fonts));
+    assert!(Shared::ptr_eq(&base.keyframes, &after_style.keyframes));
+    assert!(Shared::ptr_eq(
+        &base.image_overrides,
+        &after_style.image_overrides
+    ));
+
+    // Step 2: injected-only text mutation (`patch_overlay_parts`).
+    trigger();
+    let after_text = overlay_until(&luna, 10, |o| {
+        o.version > after_style.version
+            && o.injected.iter().flat_map(|g| &g.nodes).any(|n| {
+                n.attrs.iter().any(|(k, v)| k == "id" && v == "cow-counter")
+                    && n.children.first().and_then(|c| c.text.as_deref()) == Some("1")
+            })
+    });
+    assert_eq!(after_text.theme_version, base.theme_version);
+    assert!(
+        Shared::ptr_eq(&base.hosts, &after_text.hosts),
+        "injected-only OverlayPatch must share hosts via Arc"
+    );
+    assert!(Shared::ptr_eq(&base.vars, &after_text.vars));
+    assert!(Shared::ptr_eq(&base.fonts, &after_text.fonts));
+    assert!(Shared::ptr_eq(&base.keyframes, &after_text.keyframes));
+    assert!(Shared::ptr_eq(
+        &base.image_overrides,
+        &after_text.image_overrides
+    ));
+
+    // Step 3: host rule mutation detaches `hosts` via CoW while keeping `base`
+    // intact and keeping unchanged `vars`/`keyframes` shared.
+    trigger();
+    let after_host = overlay_until(&luna, 10, |o| {
+        o.version > after_text.version
+            && o.host(keys::TITLE)
+                .and_then(|h| h.style.background_color.as_deref())
+                .is_some()
+    });
+    assert!(!Shared::ptr_eq(&base.hosts, &after_host.hosts));
+    assert!(
+        base.host(keys::TITLE)
+            .and_then(|h| h.style.background_color.as_deref())
+            .is_none(),
+        "prior snapshot must remain immutable after CoW host mutation"
+    );
+    assert!(Shared::ptr_eq(&base.vars, &after_host.vars));
+    assert!(Shared::ptr_eq(&base.keyframes, &after_host.keyframes));
+    finish(luna, dir);
+}
+
+/// Dynamically adding and removing a CSS scrollbar rule after the initial
+/// overlay must succeed through `dom.overlay_patch` (`OverlayPatch::apply`)
+/// without throwing `overlay: no field scrollbar`.
+#[test]
+fn overlay_patch_applies_and_clears_scrollbar_rules() {
+    let (luna, _host, dir) = start(
+        r##"
+const btn = document.createElement("button");
+btn.id = "sb-btn";
+const st = document.createElement("style");
+let step = 0;
+btn.addEventListener("click", () => {
+	step += 1;
+	if (step === 1) {
+		st.textContent = `
+:root { scrollbar-width: thin; scrollbar-color: #3d6fd9 transparent; }
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-thumb { background: #3d6fd9; }
+`;
+		document.head.appendChild(st);
+	} else if (step === 2) {
+		st.remove();
+	}
+});
+document.body.appendChild(btn);
+R.ready = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
+    let base = overlay_until(&luna, 10, |o| {
+        o.injected
+            .iter()
+            .flat_map(|g| &g.nodes)
+            .any(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "sb-btn"))
+    });
+    assert!(base.scrollbar.is_none());
+    let btn_id = base
+        .injected
+        .iter()
+        .flat_map(|g| &g.nodes)
+        .find(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "sb-btn"))
+        .expect("sb-btn")
+        .id;
+    let trigger = || {
+        luna.dom_event(DomEvent {
+            target: DomTarget::Node(btn_id),
+            kind: "click".into(),
+            data: json!({}),
+        });
+    };
+
+    // Step 1: set `scrollbar` through `dom.overlay_patch` (must not error or
+    // fall back to sending a whole `dom.overlay`).
+    trigger();
+    let with_sb = overlay_until(&luna, 10, |o| {
+        o.version > base.version && o.scrollbar.is_some()
+    });
+    assert_eq!(
+        with_sb.scrollbar.as_ref().and_then(|s| s.width.as_deref()),
+        Some("thin")
+    );
+    assert!(
+        super::dom::Shared::ptr_eq(&base.hosts, &with_sb.hosts),
+        "setting scrollbar must apply via dom.overlay_patch without whole-overlay fallback"
+    );
+
+    // Step 2: unset `scrollbar` through `dom.overlay_patch`.
+    trigger();
+    let cleared = overlay_until(&luna, 10, |o| {
+        o.version > with_sb.version && o.scrollbar.is_none()
+    });
+    assert!(cleared.scrollbar.is_none());
+    assert!(
+        super::dom::Shared::ptr_eq(&base.hosts, &cleared.hosts),
+        "unsetting scrollbar must apply via dom.overlay_patch without whole-overlay fallback"
+    );
+    let snap = luna.snapshot();
+    assert!(
+        !snap
+            .runtime_log
+            .iter()
+            .any(|line| line.message.contains("no field scrollbar")),
+        "overlay patch must not log scrollbar error: {:?}",
+        snap.runtime_log
+    );
+    finish(luna, dir);
+}

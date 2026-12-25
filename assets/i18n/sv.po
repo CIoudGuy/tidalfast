@@ -3951,31 +3951,11 @@ msgstr "Ditt lyssnande stöttar artister"
 msgid "Listening in Tidalfast"
 msgstr "Lyssnat i Tidalfast"
 
-#: src/ui/activity.rs:887
-msgid ""
-"Counted on this computer by Tidalfast only. TIDAL's numbers above include "
-"every app you listen with."
-msgstr ""
-"Räknat enbart av Tidalfast på den här datorn. TIDAL:s siffror ovan omfattar "
-"alla appar du lyssnar med."
-
-#: src/ui/activity.rs:916
-msgid "Nothing played in Tidalfast this month yet."
-msgstr "Inget har spelats i Tidalfast än den här månaden."
-
 #. Translators: A listening time like "12 h 5 min". Keep {hours} and {minutes}.
 #: src/ui/activity.rs:924
 #, rust-format
 msgid "{hours} h {minutes} min"
 msgstr "{hours} tim {minutes} min"
-
-#: src/ui/activity.rs:929
-msgid "Listening time this month"
-msgstr "Lyssningstid den här månaden"
-
-#: src/ui/activity.rs:932
-msgid "Streams this month"
-msgstr "Strömningar den här månaden"
 
 #: src/ui/activity.rs:1065
 msgctxt "activity tab"
@@ -4658,3 +4638,195 @@ msgstr "Ogiltig token"
 #: src/ui/settings.rs
 msgid "{count} queued"
 msgstr "{count} i kö"
+
+msgid "Active days"
+msgstr "Aktiva dagar"
+
+msgid "Activity"
+msgstr "Aktivitet"
+
+msgid "Day of week"
+msgstr "Veckodag"
+
+msgid "Listening time"
+msgstr "Lyssningstid"
+
+msgid "Longest: {days}"
+msgstr "Längsta: {days}"
+
+msgid "No items yet."
+msgstr "Inga objekt än."
+
+msgid "No recent plays."
+msgstr "Inga senaste uppspelningar."
+
+msgid "No streams counted in this month."
+msgstr "Inga uppspelningar räknade denna månad."
+
+msgid "Nothing played in Tidalfast in this period yet."
+msgstr "Inget har spelats i Tidalfast under den här perioden än."
+
+msgid "Streak"
+msgstr "Svit"
+
+msgid "Streams"
+msgstr "Uppspelningar"
+
+msgid "Time of day"
+msgstr "Tid på dygnet"
+
+msgid "Unique tracks"
+msgstr "Unika låtar"
+
+msgid "{minutes} min"
+msgstr "{minutes} min"
+
+msgid "{seconds} s"
+msgstr "{seconds} s"
+
+msgctxt "activity range"
+msgid "Today"
+msgstr "Idag"
+
+msgctxt "activity range"
+msgid "7 Days"
+msgstr "7 dagar"
+
+msgctxt "activity range"
+msgid "This Month"
+msgstr "Denna månad"
+
+msgctxt "activity range"
+msgid "This Year"
+msgstr "Detta år"
+
+msgctxt "activity range"
+msgid "All Time"
+msgstr "Hela tiden"
+
+msgctxt "activity list"
+msgid "Tracks"
+msgstr "Låtar"
+
+msgctxt "activity list"
+msgid "Artists"
+msgstr "Artister"
+
+msgctxt "activity list"
+msgid "Albums"
+msgstr "Album"
+
+msgctxt "activity list"
+msgid "Recent"
+msgstr "Senaste"
+
+msgctxt "activity sort"
+msgid "Streams"
+msgstr "Uppspelningar"
+
+msgctxt "activity sort"
+msgid "Time"
+msgstr "Tid"
+
+
+msgctxt "weekday short"
+msgid "Mon"
+msgstr "Mån"
+
+msgctxt "weekday short"
+msgid "Tue"
+msgstr "Tis"
+
+msgctxt "weekday short"
+msgid "Wed"
+msgstr "Ons"
+
+msgctxt "weekday short"
+msgid "Thu"
+msgstr "Tor"
+
+msgctxt "weekday short"
+msgid "Fri"
+msgstr "Fre"
+
+msgctxt "weekday short"
+msgid "Sat"
+msgstr "Lör"
+
+msgctxt "weekday short"
+msgid "Sun"
+msgstr "Sön"
+
+msgid "{count} day"
+msgid_plural "{count} days"
+msgstr[0] "{count} dag"
+msgstr[1] "{count} dagar"
+
+msgid "{count} listen"
+msgid_plural "{count} listens"
+msgstr[0] "{count} spelning"
+msgstr[1] "{count} spelningar"
+
+msgid "{count} artist"
+msgid_plural "{count} artists"
+msgstr[0] "{count} artist"
+msgstr[1] "{count} artister"
+
+msgid "{count} album"
+msgid_plural "{count} albums"
+msgstr[0] "{count} album"
+msgstr[1] "{count} album"
+
+msgctxt "activity history"
+msgid "Import"
+msgstr "Importera"
+
+msgctxt "activity history"
+msgid "Export"
+msgstr "Exportera"
+
+msgctxt "activity history"
+msgid "Clear"
+msgstr "Rensa"
+
+msgid "Import and merge listening history (.jsonl, .csv, .json)"
+msgstr "Importera och slå ihop lyssningshistorik (.jsonl, .csv, .json)"
+
+msgid "Export listening history (.jsonl, .csv, .json)"
+msgstr "Exportera lyssningshistorik (.jsonl, .csv, .json)"
+
+msgid "Clear local listening history"
+msgstr "Rensa lokal lyssningshistorik"
+
+msgid "Export listening history"
+msgstr "Exportera lyssningshistorik"
+
+msgid "Import listening history"
+msgstr "Importera lyssningshistorik"
+
+msgid "Clear listening history?"
+msgstr "Rensa lyssningshistorik?"
+
+msgid "This removes all locally tracked plays in Tidalfast on this device. Your TIDAL My Activity is not affected."
+msgstr "Detta tar bort alla lokalt sparade uppspelningar i Tidalfast på den här enheten. Din TIDAL-aktivitet påverkas inte."
+
+msgid "Listening history cleared"
+msgstr "Lyssningshistorik rensad"
+
+msgid "No new listens to import"
+msgstr "Inga nya lyssningar att importera"
+
+msgid "Exported {count} listen"
+msgid_plural "Exported {count} listens"
+msgstr[0] "Exporterade {count} lyssning"
+msgstr[1] "Exporterade {count} lyssningar"
+
+msgid "Imported {count} listen"
+msgid_plural "Imported {count} listens"
+msgstr[0] "Importerade {count} lyssning"
+msgstr[1] "Importerade {count} lyssningar"
+
+msgid "{count} duplicate skipped"
+msgid_plural "{count} duplicates skipped"
+msgstr[0] "{count} dubblett överhoppad"
+msgstr[1] "{count} dubbletter överhoppade"

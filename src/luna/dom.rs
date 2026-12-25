@@ -24,8 +24,118 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Copy-on-write shared value (`Arc<T>`) for large read-mostly collections in
+/// [`DomOverlay`].
+///
+/// Cloning is O(1) (an atomic reference-count bump), equality short-circuits
+/// via [`Arc::ptr_eq`] when two snapshots share the same backing allocation,
+/// and mutable access clones lazily through [`Arc::make_mut`]. Style-only and
+/// injected-only overlay updates therefore share unchanged `hosts`, `vars`,
+/// `fonts`, `keyframes`, and `image_overrides` instead of deep-cloning them on
+/// every tick.
+#[derive(Debug)]
+pub struct Shared<T>(Arc<T>);
+
+impl<T> Shared<T> {
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Arc::ptr_eq(&a.0, &b.0)
+    }
+
+    pub fn clone_arc(&self) -> Arc<T> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: Default> Default for Shared<T> {
+    fn default() -> Self {
+        Self(Arc::new(T::default()))
+    }
+}
+
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl<T: Eq> Eq for Shared<T> {}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Clone> DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> AsRef<T> for Shared<T> {
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
+impl<T> From<Arc<T>> for Shared<T> {
+    fn from(value: Arc<T>) -> Self {
+        Self(value)
+    }
+}
+
+impl<A, T: FromIterator<A>> FromIterator<A> for Shared<T> {
+    fn from_iter<I: IntoIterator<Item = A>>(iter: I) -> Self {
+        Self::new(T::from_iter(iter))
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Shared<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (&*self.0).into_iter()
+    }
+}
+
+impl<T: Serialize> Serialize for Shared<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Self::new)
+    }
+}
 
 /// A screen rectangle in logical pixels (`x`, `y`, `width`, `height`), as
 /// `getBoundingClientRect` reports it.
@@ -281,6 +391,10 @@ pub struct Style {
     pub overflow_y: Option<String>,
     /// `none` hides a scroll box's bar (it still scrolls).
     pub scrollbar_width: Option<String>,
+    /// `scrollbar-color` (`<thumb> <track>` or `auto`), inherited.
+    pub scrollbar_color: Option<String>,
+    /// `clip-path` (`inset(...)`), clipping painted shapes to an inset box.
+    pub clip_path: Option<String>,
     /// The marker list items draw (`disc` unless set; `none` draws none),
     /// inherited from their list.
     pub list_style_type: Option<String>,
@@ -570,6 +684,26 @@ pub struct NodeScroll {
     pub seq: u64,
 }
 
+/// Global scrollbar styling resolved from the main scroll container / root
+/// (`scrollbar-width`, `scrollbar-color`, and `::-webkit-scrollbar` / `-track`
+/// / `-thumb` / `-thumb:hover`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrollbarOverlay {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar: Option<Style>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track: Option<Style>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<Style>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb_hover: Option<Style>,
+}
+
 /// Everything plugins changed, for the UI to render. Rebuilt by the runtime
 /// after plugin code runs; [`DomOverlay::version`] changes with it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -591,7 +725,7 @@ pub struct DomOverlay {
     pub root_theme_version: u64,
     /// CSS custom properties set on `:root`, `html`, `body` or `#wimp`
     /// (`--wave-color-solid-accent-fill` -> `#ff0000`).
-    pub vars: BTreeMap<String, String>,
+    pub vars: Shared<BTreeMap<String, String>>,
     /// Style of the page itself (`html`, `body`, `#wimp`, main container):
     /// background, text colour, font family.
     pub page: Style,
@@ -600,14 +734,18 @@ pub struct DomOverlay {
     /// the page (negative `z-index`), as every box inside `#wimp` does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wimp_fill: Option<String>,
+    /// Global scrollbar look (`scrollbar-width`, `scrollbar-color`,
+    /// `::-webkit-scrollbar*`) for native scroll containers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollbar: Option<ScrollbarOverlay>,
     /// Overrides per host key. The `""` entry only carries `listens`: event
     /// types with listeners on `window`, `document`, `html` or `body`
     /// (forward window `keydown`/`keyup` to `DomTarget::Host("")` when listed).
     /// Each host's own `listens` already includes everything up the tree,
     /// window included.
-    pub hosts: BTreeMap<String, HostOverride>,
+    pub hosts: Shared<BTreeMap<String, HostOverride>>,
     pub injected: Vec<Injected>,
-    pub fonts: Vec<FontSource>,
+    pub fonts: Shared<Vec<FontSource>>,
     /// Host key a plugin called `scrollIntoView` on, with a sequence number
     /// so the same row can be asked twice.
     pub scroll_to: Option<(String, u64)>,
@@ -634,7 +772,7 @@ pub struct DomOverlay {
     /// `@keyframes` used by styled elements: name -> `(offset 0..1, style)`
     /// in offset order; the UI interpolates them ([`Style::animation`]).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub keyframes: BTreeMap<String, Vec<(f32, Style)>>,
+    pub keyframes: Shared<BTreeMap<String, Vec<(f32, Style)>>>,
     /// Some plugin rule uses `:hover`, or a listener waits for the pointer
     /// to cross into or out of an element (`mouseover`, `mouseenter`, ...):
     /// the UI reports the element under the pointer (`hover` events).
@@ -659,7 +797,7 @@ pub struct DomOverlay {
     pub measure: Vec<u64>,
     /// Active `ImageOverrides` replacements: lowercase TIDAL image UUID -> URL.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub image_overrides: BTreeMap<String, String>,
+    pub image_overrides: Shared<BTreeMap<String, String>>,
 }
 
 impl Style {
@@ -730,6 +868,7 @@ impl DomOverlay {
         self.vars == new.vars
             && self.page == new.page
             && self.wimp_fill == new.wimp_fill
+            && self.scrollbar == new.scrollbar
             && self.keyframes == new.keyframes
     }
 
@@ -749,14 +888,15 @@ impl DomOverlay {
     /// it, so such an overlay is drawn, and its boxes sent back, without
     /// waiting.
     pub fn may_move_boxes(&self, new: &DomOverlay) -> bool {
-        let hosts = self.hosts.len() != new.hosts.len()
-            || self.hosts.iter().zip(&new.hosts).any(|((ka, a), (kb, b))| {
-                ka != kb
-                    || !a.style.same_layout(&b.style)
-                    || a.text != b.text
-                    || a.before != b.before
-                    || a.after != b.after
-            });
+        let hosts = !Shared::ptr_eq(&self.hosts, &new.hosts)
+            && (self.hosts.len() != new.hosts.len()
+                || self.hosts.iter().zip(&new.hosts).any(|((ka, a), (kb, b))| {
+                    ka != kb
+                        || !a.style.same_layout(&b.style)
+                        || a.text != b.text
+                        || a.before != b.before
+                        || a.after != b.after
+                }));
         hosts || self.may_move_non_host_boxes(new)
     }
 
@@ -823,6 +963,7 @@ impl DomOverlay {
             vars: _,
             page,
             wimp_fill,
+            scrollbar,
             hosts,
             injected,
             fonts,
@@ -845,6 +986,7 @@ impl DomOverlay {
             || !fonts.is_empty()
             || !keyframes.is_empty()
             || wimp_fill.is_some()
+            || scrollbar.is_some()
             || !image_overrides.is_empty()
             || *hover
             || *active
@@ -919,5 +1061,76 @@ mod tests {
         let empty: Style = serde_json::from_str("{}").unwrap();
         assert_eq!(empty.mix_blend_mode, None);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn dom_overlay_cow_shares_unchanged_collections_and_detaches_on_write() {
+        let mut first = DomOverlay::default();
+        first.vars.insert("--accent".into(), "#3d6fd9".into());
+        first.hosts.insert(
+            "main".into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("#111".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        first.fonts.push(FontSource {
+            family: "TestFont".into(),
+            src: "url(https://example.invalid/font.woff2)".into(),
+            weight: None,
+        });
+        first
+            .keyframes
+            .insert("pulse".into(), vec![(0.0, Style::default())]);
+        first.image_overrides.insert(
+            "11111111-2222-3333-4444-555555555555".into(),
+            "https://example.invalid/a.jpg".into(),
+        );
+
+        let mut cloned = first.clone();
+        assert!(Shared::ptr_eq(&first.hosts, &cloned.hosts));
+        assert!(Shared::ptr_eq(&first.vars, &cloned.vars));
+        assert!(Shared::ptr_eq(&first.fonts, &cloned.fonts));
+        assert!(Shared::ptr_eq(&first.keyframes, &cloned.keyframes));
+        assert!(Shared::ptr_eq(
+            &first.image_overrides,
+            &cloned.image_overrides
+        ));
+        assert!(!first.may_move_boxes(&cloned));
+
+        // Mutating only `hosts` must detach `hosts` via CoW without touching
+        // `first` or cloning the other collections.
+        cloned.hosts.insert(
+            "sidebar".into(),
+            HostOverride {
+                style: Style {
+                    width: Some("260px".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        assert!(!Shared::ptr_eq(&first.hosts, &cloned.hosts));
+        assert_eq!(first.hosts.len(), 1);
+        assert_eq!(cloned.hosts.len(), 2);
+        assert!(Shared::ptr_eq(&first.vars, &cloned.vars));
+        assert!(Shared::ptr_eq(&first.fonts, &cloned.fonts));
+        assert!(Shared::ptr_eq(&first.keyframes, &cloned.keyframes));
+        assert!(Shared::ptr_eq(
+            &first.image_overrides,
+            &cloned.image_overrides
+        ));
+        assert!(first.may_move_boxes(&cloned));
+
+        // Wire format matches plain maps/vecs, including `skip_serializing_if`.
+        let empty_json = serde_json::to_string(&DomOverlay::default()).unwrap();
+        assert!(!empty_json.contains("keyframes"), "{empty_json}");
+        assert!(!empty_json.contains("image_overrides"), "{empty_json}");
+        let roundtrip: DomOverlay =
+            serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
+        assert_eq!(roundtrip, first);
     }
 }

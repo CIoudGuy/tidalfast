@@ -3844,31 +3844,11 @@ msgstr "你的收聽在支持藝人"
 msgid "Listening in Tidalfast"
 msgstr "在 Tidalfast 中收聽"
 
-#: src/ui/activity.rs:887
-msgid ""
-"Counted on this computer by Tidalfast only. TIDAL's numbers above include "
-"every app you listen with."
-msgstr ""
-"僅由這台電腦上的 Tidalfast 統計。上方 TIDAL 的數字包含你用來收聽的所有應用程"
-"式。"
-
-#: src/ui/activity.rs:916
-msgid "Nothing played in Tidalfast this month yet."
-msgstr "本月還沒有在 Tidalfast 中播放過。"
-
 #. Translators: A listening time like "12 h 5 min". Keep {hours} and {minutes}.
 #: src/ui/activity.rs:924
 #, rust-format
 msgid "{hours} h {minutes} min"
 msgstr "{hours} 小時 {minutes} 分鐘"
-
-#: src/ui/activity.rs:929
-msgid "Listening time this month"
-msgstr "本月收聽時長"
-
-#: src/ui/activity.rs:932
-msgid "Streams this month"
-msgstr "本月播放次數"
 
 #: src/ui/activity.rs:1065
 msgctxt "activity tab"
@@ -4528,3 +4508,188 @@ msgstr "無效權杖"
 #: src/ui/settings.rs
 msgid "{count} queued"
 msgstr "{count} 首待同步"
+
+msgid "Active days"
+msgstr "活躍天數"
+
+msgid "Activity"
+msgstr "活動"
+
+msgid "Day of week"
+msgstr "星期分布"
+
+msgid "Listening time"
+msgstr "收聽時長"
+
+msgid "Longest: {days}"
+msgstr "最長：{days}"
+
+msgid "No items yet."
+msgstr "尚無內容。"
+
+msgid "No recent plays."
+msgstr "尚無最近播放。"
+
+msgid "No streams counted in this month."
+msgstr "本月尚無統計播放。"
+
+msgid "Nothing played in Tidalfast in this period yet."
+msgstr "此期間尚未在 Tidalfast 中播放任何內容。"
+
+msgid "Streak"
+msgstr "連續收聽"
+
+msgid "Streams"
+msgstr "播放次數"
+
+msgid "Time of day"
+msgstr "時段分布"
+
+msgid "Unique tracks"
+msgstr "不同曲目"
+
+msgid "{minutes} min"
+msgstr "{minutes} 分鐘"
+
+msgid "{seconds} s"
+msgstr "{seconds} 秒"
+
+msgctxt "activity range"
+msgid "Today"
+msgstr "今天"
+
+msgctxt "activity range"
+msgid "7 Days"
+msgstr "近 7 天"
+
+msgctxt "activity range"
+msgid "This Month"
+msgstr "本月"
+
+msgctxt "activity range"
+msgid "This Year"
+msgstr "今年"
+
+msgctxt "activity range"
+msgid "All Time"
+msgstr "全部"
+
+msgctxt "activity list"
+msgid "Tracks"
+msgstr "曲目"
+
+msgctxt "activity list"
+msgid "Artists"
+msgstr "藝人"
+
+msgctxt "activity list"
+msgid "Albums"
+msgstr "專輯"
+
+msgctxt "activity list"
+msgid "Recent"
+msgstr "最近"
+
+msgctxt "activity sort"
+msgid "Streams"
+msgstr "按次數"
+
+msgctxt "activity sort"
+msgid "Time"
+msgstr "按時長"
+
+
+msgctxt "weekday short"
+msgid "Mon"
+msgstr "週一"
+
+msgctxt "weekday short"
+msgid "Tue"
+msgstr "週二"
+
+msgctxt "weekday short"
+msgid "Wed"
+msgstr "週三"
+
+msgctxt "weekday short"
+msgid "Thu"
+msgstr "週四"
+
+msgctxt "weekday short"
+msgid "Fri"
+msgstr "週五"
+
+msgctxt "weekday short"
+msgid "Sat"
+msgstr "週六"
+
+msgctxt "weekday short"
+msgid "Sun"
+msgstr "週日"
+
+msgid "{count} day"
+msgid_plural "{count} days"
+msgstr[0] "{count} 天"
+
+msgid "{count} listen"
+msgid_plural "{count} listens"
+msgstr[0] "{count} 次收聽"
+
+msgid "{count} artist"
+msgid_plural "{count} artists"
+msgstr[0] "{count} 位藝人"
+
+msgid "{count} album"
+msgid_plural "{count} albums"
+msgstr[0] "{count} 張專輯"
+
+msgctxt "activity history"
+msgid "Import"
+msgstr "匯入"
+
+msgctxt "activity history"
+msgid "Export"
+msgstr "匯出"
+
+msgctxt "activity history"
+msgid "Clear"
+msgstr "清除"
+
+msgid "Import and merge listening history (.jsonl, .csv, .json)"
+msgstr "匯入並合併收聽紀錄 (.jsonl, .csv, .json)"
+
+msgid "Export listening history (.jsonl, .csv, .json)"
+msgstr "匯出收聽紀錄 (.jsonl, .csv, .json)"
+
+msgid "Clear local listening history"
+msgstr "清除本機收聽紀錄"
+
+msgid "Export listening history"
+msgstr "匯出收聽紀錄"
+
+msgid "Import listening history"
+msgstr "匯入收聽紀錄"
+
+msgid "Clear listening history?"
+msgstr "清除收聽紀錄？"
+
+msgid "This removes all locally tracked plays in Tidalfast on this device. Your TIDAL My Activity is not affected."
+msgstr "這將刪除此裝置上 Tidalfast 本機記錄的所有播放紀錄。您的 TIDAL 我的活動不受影響。"
+
+msgid "Listening history cleared"
+msgstr "已清除收聽紀錄"
+
+msgid "No new listens to import"
+msgstr "沒有可匯入的新播放紀錄"
+
+msgid "Exported {count} listen"
+msgid_plural "Exported {count} listens"
+msgstr[0] "已匯出 {count} 筆播放紀錄"
+
+msgid "Imported {count} listen"
+msgid_plural "Imported {count} listens"
+msgstr[0] "已匯入 {count} 筆播放紀錄"
+
+msgid "{count} duplicate skipped"
+msgid_plural "{count} duplicates skipped"
+msgstr[0] "已略過 {count} 筆重複紀錄"

@@ -12,6 +12,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, vec2};
@@ -172,6 +174,36 @@ pub fn keep_spin(value: &str, vars: &std::collections::BTreeMap<String, String>)
 }
 
 const GRADIENT_CACHE_CAP: usize = 64;
+const MESH_CACHE_CAP: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AngledMeshKey {
+    rect: [u32; 4],
+    corners: Option<CornerRadius>,
+    angle: u32,
+    position: [u32; 2],
+    grad_hash: u64,
+}
+
+fn hash_angled(g: &Angled) -> u64 {
+    let mut h = DefaultHasher::new();
+    g.size[0].to_bits().hash(&mut h);
+    g.size[1].to_bits().hash(&mut h);
+    g.oklab.hash(&mut h);
+    g.stops.len().hash(&mut h);
+    for (at, c) in &g.stops {
+        at.to_bits().hash(&mut h);
+        c.to_array().hash(&mut h);
+    }
+    if let Some(lengths) = &g.lengths {
+        lengths.len().hash(&mut h);
+        for (at, c) in lengths {
+            at.map(|[a, b]| [a.to_bits(), b.to_bits()]).hash(&mut h);
+            c.to_array().hash(&mut h);
+        }
+    }
+    h.finish()
+}
 
 thread_local! {
     static PARSE_CACHE: RefCell<Vec<(String, Option<Arc<Angled>>)>> =
@@ -180,6 +212,13 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static MESH_SCRATCH: RefCell<(Vec<Pos2>, Vec<Pos2>, Vec<f32>)> =
         const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    static ANGLED_MESH_CACHE: RefCell<Vec<(AngledMeshKey, Angled, Arc<egui::Mesh>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Drops cached static angled-gradient meshes when the active theme/overlay resets.
+pub fn clear_mesh_cache() {
+    ANGLED_MESH_CACHE.with(|c| c.borrow_mut().clear());
 }
 
 /// Extracts `(inner_args, repeating, webkit)` from a linear gradient function.
@@ -669,6 +708,10 @@ pub fn size_of(value: Option<&str>) -> [f32; 2] {
 
 /// Paints `g` in `rect` (inside its rounded `corners` when it has them)
 /// at `angle` degrees, its image placed by `position`.
+///
+/// Static gradients (not actively spinning or drifting) reuse a bounded
+/// `Arc<egui::Mesh>` cache so animated theme repaints skip redundant
+/// polygon clipping and vertex allocation on unchanged boxes.
 pub fn paint(
     painter: &Painter,
     rect: Rect,
@@ -677,6 +720,56 @@ pub fn paint(
     angle: f32,
     position: [f32; 2],
 ) {
+    let static_grad = g.spin.is_none()
+        && (angle - g.angle).abs() < 1e-4
+        && (position[0] - g.position[0]).abs() < 1e-4
+        && (position[1] - g.position[1]).abs() < 1e-4;
+    if static_grad {
+        let key = AngledMeshKey {
+            rect: [
+                rect.min.x.to_bits(),
+                rect.min.y.to_bits(),
+                rect.max.x.to_bits(),
+                rect.max.y.to_bits(),
+            ],
+            corners,
+            angle: angle.to_bits(),
+            position: [position[0].to_bits(), position[1].to_bits()],
+            grad_hash: hash_angled(g),
+        };
+        let hit = ANGLED_MESH_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(idx) = cache.iter().position(|(k, cached_g, _)| {
+                *k == key
+                    && cached_g.size == g.size
+                    && cached_g.oklab == g.oklab
+                    && cached_g.stops == g.stops
+                    && cached_g.lengths == g.lengths
+            }) {
+                let entry = cache.remove(idx);
+                let mesh = Arc::clone(&entry.2);
+                cache.push(entry);
+                return Some(mesh);
+            }
+            None
+        });
+        if let Some(mesh) = hit {
+            painter.add(egui::Shape::Mesh(mesh));
+            return;
+        }
+        if let Some(built) = mesh(rect, corners, g, angle, position) {
+            let arc = Arc::new(built);
+            ANGLED_MESH_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.len() >= MESH_CACHE_CAP {
+                    cache.remove(0);
+                }
+                cache.push((key, g.clone(), Arc::clone(&arc)));
+            });
+            painter.add(egui::Shape::Mesh(arc));
+        }
+        return;
+    }
     if let Some(mesh) = mesh(rect, corners, g, angle, position) {
         painter.add(mesh);
     }
@@ -1163,6 +1256,43 @@ mod tests {
         assert!(
             opaque_verts >= 48,
             "expected smooth rounded interior, got {opaque_verts}"
+        );
+    }
+
+    #[test]
+    fn angled_mesh_cache_reuses_arc_and_clears() {
+        clear_mesh_cache();
+        let g = parse("linear-gradient(125deg, #ff0000 0%, #0000ff 100%)").unwrap();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(160.0, 90.0));
+        let ctx = egui::Context::default();
+        let paint_once = || {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint(
+                    ui.painter(),
+                    rect,
+                    Some(CornerRadius::same(12)),
+                    &g,
+                    g.angle,
+                    g.position,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    egui::Shape::Mesh(m) => Some(m),
+                    _ => None,
+                })
+                .expect("painted angled mesh")
+        };
+        let m1 = paint_once();
+        let m2 = paint_once();
+        assert!(Arc::ptr_eq(&m1, &m2), "static angled mesh must reuse Arc");
+        clear_mesh_cache();
+        let m3 = paint_once();
+        assert!(
+            !Arc::ptr_eq(&m2, &m3),
+            "clear_mesh_cache must evict entries"
         );
     }
 }

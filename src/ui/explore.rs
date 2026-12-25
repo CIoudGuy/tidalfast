@@ -357,106 +357,52 @@ fn data_page(app: &mut App, ui: &mut egui::Ui, path: &str, shelves: &[Shelf], ti
 fn pill_row(app: &mut App, ui: &mut egui::Ui, links: &[PageLink]) {
     let palette = app.palette;
     let width = ui.available_width();
-    let offset_id = ui.id().with("pill-offset");
-    let extent_id = ui.id().with("pill-extent");
-    let offset = ui
-        .ctx()
-        .data(|data| data.get_temp::<f32>(offset_id))
-        .unwrap_or(0.0);
-    let extent = ui
-        .ctx()
-        .data(|data| data.get_temp::<f32>(extent_id))
-        .unwrap_or(0.0);
-    let max_offset = (extent - width).max(0.0);
     let top = ui.cursor().top();
     let row = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(width, PILL_HEIGHT));
-    let mut area = egui::ScrollArea::horizontal()
-        .id_salt("pills")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-    // The buttons' presses from the frame before, applied now.
     let target_id = ui.id().with("pill-target");
-    if let Some(target) = ui.ctx().data_mut(|data| data.remove_temp::<f32>(target_id)) {
-        area = area.horizontal_scroll_offset(target);
-    }
     super::plugin_dom::cloud_row(row);
-    let output = crate::autoscroll::show(ui, area, egui::Vec2b::new(true, false), |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = PILL_GAP;
-            for link in links {
-                if pill(ui, &palette, &link.title).clicked() {
-                    open(app, &link.path, &link.title);
-                }
+    let output = ui
+        .scope(|ui| {
+            ui.style_mut().always_scroll_the_only_direction = true;
+            let mut area = egui::ScrollArea::horizontal()
+                .id_salt("pills")
+                .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            // The buttons' presses from the frame before, applied now.
+            if let Some(target) = ui.ctx().data_mut(|data| data.remove_temp::<f32>(target_id)) {
+                area = area.horizontal_scroll_offset(target);
             }
-        });
-    });
-    ui.ctx().data_mut(|data| {
-        data.insert_temp(offset_id, output.state.offset.x);
-        data.insert_temp(extent_id, output.content_size.x);
-    });
-    let page = (width * 0.8).max(200.0);
-    for (left, visible) in [(true, offset > 0.5), (false, offset < max_offset - 0.5)] {
-        if !visible {
-            continue;
-        }
-        // A fade into the page over the last pills, the chevron on top.
-        let fade = 96.0;
-        let band = if left {
-            Rect::from_min_size(row.min, vec2(fade, PILL_HEIGHT))
-        } else {
-            Rect::from_min_size(
-                pos2(row.right() - fade, row.top()),
-                vec2(fade + 2.0, PILL_HEIGHT),
-            )
-        };
-        if !super::plugin_dom::page_see_through() {
-            let (from, to) = if left {
-                (palette.window, Color32::TRANSPARENT)
-            } else {
-                (Color32::TRANSPARENT, palette.window)
-            };
-            paint_horizontal_gradient(ui, band, from, to);
-        }
-        let button = if left {
-            Rect::from_min_size(row.min, vec2(32.0, PILL_HEIGHT))
-        } else {
-            Rect::from_min_size(pos2(row.right() - 32.0, row.top()), vec2(32.0, PILL_HEIGHT))
-        };
-        let response = ui
-            .interact(button, ui.id().with(("pill-page", left)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let label = gettext(app.locale, if left { "Previous" } else { "Next" });
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref())
-        });
-        theme::paint_icon(
-            ui,
-            if left {
-                Icon::ChevronLeft
-            } else {
-                Icon::ChevronRight
-            },
-            button,
-            24.0,
-            palette.text,
-        );
-        if response.clicked() {
-            let target = (offset + if left { -page } else { page }).clamp(0.0, max_offset);
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(target_id, target));
-            ui.ctx().request_repaint();
-        }
+            crate::autoscroll::show(ui, area, egui::Vec2b::new(true, false), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = PILL_GAP;
+                    for link in links {
+                        if pill(ui, &palette, &link.title).clicked() {
+                            open(app, &link.path, &link.title);
+                        }
+                    }
+                });
+            })
+        })
+        .inner;
+    let max_offset = (output.content_size.x - output.inner_rect.width()).max(0.0);
+    if let Some(target) = widgets::horizontal_scroll_arrows(
+        ui,
+        &palette,
+        &gettext(app.locale, "Previous"),
+        &gettext(app.locale, "Next"),
+        "explore-pills",
+        Rect::from_min_size(
+            pos2(output.inner_rect.left(), top),
+            vec2(output.inner_rect.width(), PILL_HEIGHT),
+        ),
+        output.state.offset.x,
+        max_offset,
+        96.0,
+    ) {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(target_id, target));
+        ui.ctx().request_repaint();
     }
-}
-
-fn paint_horizontal_gradient(ui: &egui::Ui, rect: Rect, left: Color32, right: Color32) {
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), left);
-    mesh.colored_vertex(rect.right_top(), right);
-    mesh.colored_vertex(rect.right_bottom(), right);
-    mesh.colored_vertex(rect.left_bottom(), left);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    ui.painter().add(mesh);
 }
 
 /// One of Explore's grey pills: 15-point semibold, 20 in from each side.

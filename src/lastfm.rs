@@ -1215,10 +1215,21 @@ impl Actor {
                     self.consecutive_failures = 0;
                     self.retry_after_ms = 0;
                 }
-                Err(error) => {
-                    self.handle_api_failure(&error, now);
-                    break;
-                }
+                Err(error) => match error {
+                    LastFmError::Api { .. } | LastFmError::Http(_) => {
+                        log::warn!(
+                            "Last.fm love/unlove rejected for {} - {}; dropping: {}",
+                            next.artist,
+                            next.track,
+                            error.user_message()
+                        );
+                        self.pending_loves.remove(0);
+                    }
+                    other => {
+                        self.handle_api_failure(&other, now);
+                        break;
+                    }
+                },
             }
         }
     }
@@ -2128,6 +2139,119 @@ mod tests {
             }
         }
         assert!(got_url);
+        scrobbler.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn permanent_love_rejection_does_not_block_subsequent_loves_or_scrobbles() {
+        let server = spawn_mock(|_, form, _| match form.get("method").map(String::as_str) {
+            Some("track.love") => {
+                if form.get("track").map(String::as_str) == Some("Bad Track") {
+                    (200, r#"{"error":6,"message":"Invalid parameters"}"#.into())
+                } else {
+                    (200, r#"{}"#.into())
+                }
+            }
+            Some("track.scrobble") => (
+                200,
+                r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.into(),
+            ),
+            _ => (200, r#"{}"#.into()),
+        })
+        .await;
+
+        let dir = crate::paths::unique_test_dir("lastfm-love-reject-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let queue_path = dir.join("lastfm_queue.json");
+        let mut seed = ScrobbleQueue::load(&queue_path);
+        seed.push(QueuedScrobble {
+            artist: "Artist C".into(),
+            track: "Song C".into(),
+            album: String::new(),
+            album_artist: String::new(),
+            track_number: None,
+            isrc: None,
+            timestamp: crate::scrobble::now_ms() / 1000 - 30,
+            duration_secs: 180,
+        });
+        seed.save();
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let scrobbler = LastFmScrobbler::spawn_with(
+            queue_path.clone(),
+            Http::new(reqwest::Client::new()),
+            format!("{}/2.0/", server.url),
+            None,
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            true,
+            "k".into(),
+            ScrobbleOptions {
+                sync_loved: true,
+                ..ScrobbleOptions::default()
+            },
+            true,
+            move |event| {
+                let _ = ev_tx.send(event);
+            },
+        );
+        scrobbler.set_secret(Some("s".into()));
+        scrobbler.set_session(Some(LastFmSession {
+            username: "u".into(),
+            key: "sk".into(),
+        }));
+
+        // Queue a permanently rejected love first, followed by a valid love.
+        scrobbler.sync_love(
+            vec![ArtistRef {
+                name: "Artist A".into(),
+                ..Default::default()
+            }],
+            "Bad Track".into(),
+            true,
+        );
+        scrobbler.sync_love(
+            vec![ArtistRef {
+                name: "Artist B".into(),
+                ..Default::default()
+            }],
+            "Good Track".into(),
+            true,
+        );
+        scrobbler.flush();
+
+        let mut got_scrobble = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let reqs = server.requests.lock().unwrap().clone();
+            let loved_good = reqs.iter().any(|(_, f)| {
+                f.get("method").map(String::as_str) == Some("track.love")
+                    && f.get("track").map(String::as_str) == Some("Good Track")
+            });
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, ScrobblerEvent::LastScrobbled(_)) {
+                    got_scrobble = true;
+                }
+            }
+            if loved_good && got_scrobble {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let reqs = server.requests.lock().unwrap().clone();
+        assert!(
+            reqs.iter().any(|(_, f)| {
+                f.get("method").map(String::as_str) == Some("track.love")
+                    && f.get("track").map(String::as_str) == Some("Good Track")
+            }),
+            "valid track.love after a permanent API error must still flush; reqs={reqs:?}"
+        );
+        assert!(
+            got_scrobble,
+            "queued scrobble must not be stalled by a permanent track.love rejection"
+        );
         scrobbler.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1752,7 +1752,11 @@ impl App {
                     && self.plugins.pending_message_box().is_none()
                     && !matches!(
                         self.dialog,
-                        Some(Dialog::ConfirmSignOut | Dialog::ConfirmDeletePlaylist { .. })
+                        Some(
+                            Dialog::ConfirmSignOut
+                                | Dialog::ConfirmDeletePlaylist { .. }
+                                | Dialog::ConfirmClearActivityStats,
+                        )
                     )
                 {
                     self.apply_cleared(Action::CloseDialog, ctx);

@@ -568,8 +568,9 @@ struct State {
     /// each texture holds: freed when Luna stops, counted in the budget.
     gl_buffers: std::collections::HashSet<u64>,
     gl_textures: HashMap<u64, u64>,
-    /// WebGL canvases that published frames.
-    gl_frames: std::collections::HashSet<u64>,
+    /// WebGL canvases that published frames -> last referenced buffer/texture
+    /// dependency signature (used to skip republishing identical WebGL frames).
+    gl_frames: HashMap<u64, u64>,
 }
 
 /// Pixels canvases, images and WebGL textures may hold together, per
@@ -1929,12 +1930,24 @@ fn measure_js(
         .collect()
 }
 
+/// Fast scan for premultiplied RGBA buffers whose pixels are all zero.
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let (prefix, middle, suffix) = unsafe { bytes.align_to::<u128>() };
+    prefix.iter().all(|&b| b == 0)
+        && middle.iter().all(|&v| v == 0)
+        && suffix.iter().all(|&b| b == 0)
+}
+
 /// Publishes a 2D canvas's pixels when they changed since the last time.
 /// Returns `true` when a new frame was published, or `false` when nothing
-/// changed (including repeated clears of an already-blank canvas).
+/// changed (including repeated blank frames or pixel-identical redraws).
 fn publish(id: f64) -> bool {
     let id = id as u64;
-    let (frame, notify) = with(|s| {
+    // Inspect the last published frame before entering `with(...)` so locks
+    // are never nested, and drop it before `set_frame` so `Arc::try_unwrap`
+    // can recycle the replaced RGBA buffer.
+    let prev = frame(id);
+    let (next_frame, notify) = with(|s| {
         let notify = s.notify.clone();
         let Some(sur) = s.surfaces.get_mut(&id) else {
             return (None, None);
@@ -1942,7 +1955,25 @@ fn publish(id: f64) -> bool {
         if sur.published == sur.version {
             return (None, None);
         }
+        if !sur.blank && sur.pix.as_ref().is_none_or(|p| is_all_zero(p.data())) {
+            sur.blank = true;
+        }
         if sur.blank && sur.published_blank && sur.published > 0 {
+            sur.published = sur.version;
+            return (None, None);
+        }
+        if !sur.blank
+            && !sur.published_blank
+            && sur.published > 0
+            && let Some(Frame::Pixels(last)) = &prev
+            && last.w == sur.w
+            && last.h == sur.h
+            && !last.blank
+            && sur
+                .pix
+                .as_ref()
+                .is_some_and(|p| p.data() == last.rgba.as_slice())
+        {
             sur.published = sur.version;
             return (None, None);
         }
@@ -1968,7 +1999,8 @@ fn publish(id: f64) -> bool {
         };
         (Some(Frame::Pixels(Arc::new(px))), notify)
     });
-    if let Some(f) = frame {
+    drop(prev);
+    if let Some(f) = next_frame {
         if let Some(Frame::Pixels(old)) = set_frame(id, Some(f))
             && let Ok(old_px) = Arc::try_unwrap(old)
             && !old_px.rgba.is_empty()
@@ -2184,12 +2216,102 @@ pub fn carry(last: Option<&Arc<GlFrame>>, next: &GlFrame) -> Vec<Arc<GlFrame>> {
     out
 }
 
+/// Hashes the current buffer and texture versions referenced by `cmds` so
+/// identical WebGL2 redraws with unchanged GPU resources skip republishing.
+fn gl_dep_signature(w: u32, h: u32, cmds: &[GlCmd]) -> u64 {
+    let mut hsh = std::collections::hash_map::DefaultHasher::new();
+    w.hash(&mut hsh);
+    h.hash(&mut hsh);
+    let bufs = BUFFERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let texs = TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    for c in cmds {
+        match c {
+            GlCmd::Tex { tex, version, .. } => {
+                0u8.hash(&mut hsh);
+                tex.hash(&mut hsh);
+                version.hash(&mut hsh);
+                texs.get(tex).map(|t| t.version).hash(&mut hsh);
+            }
+            GlCmd::Draw(d) => {
+                1u8.hash(&mut hsh);
+                d.prog.hash(&mut hsh);
+                for a in &d.attribs {
+                    a.buffer.hash(&mut hsh);
+                    bufs.get(&a.buffer).map(|(v, _)| *v).hash(&mut hsh);
+                }
+                if let Some([buf, ..]) = d.elements {
+                    buf.hash(&mut hsh);
+                    bufs.get(&buf).map(|(v, _)| *v).hash(&mut hsh);
+                }
+                for t in &d.tex {
+                    t.tex.hash(&mut hsh);
+                    texs.get(&t.tex).map(|td| td.version).hash(&mut hsh);
+                }
+            }
+            GlCmd::Clear { .. } | GlCmd::Mip { .. } => {}
+        }
+    }
+    hsh.finish()
+}
+
+/// Whether `next` is a provably stateless redraw identical to `prev`.
+///
+/// Rejects frames that:
+/// - blend onto a target without clearing or replacing it first in `next.cmds`
+///   (incremental trail/fade accumulation), or
+/// - sample/mipmap an offscreen texture written by `prev` before `next.cmds`
+///   overwrites that texture (ping-pong / temporal feedback shaders).
+fn is_stateless_gl_redraw(prev: &GlFrame, next: &GlFrame) -> bool {
+    let prev_writes = prev.writes();
+    let mut cleared: std::collections::HashSet<Option<u64>> = std::collections::HashSet::new();
+    let mut written: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for cmd in &next.cmds {
+        match cmd {
+            GlCmd::Tex { tex, .. } => {
+                cleared.insert(Some(*tex));
+                written.insert(*tex);
+            }
+            GlCmd::Clear { fb, .. } => {
+                cleared.insert(*fb);
+                if let Some(t) = fb {
+                    written.insert(*t);
+                }
+            }
+            GlCmd::Mip { tex } => {
+                if prev_writes.contains(tex) && !written.contains(tex) {
+                    return false;
+                }
+                written.insert(*tex);
+            }
+            GlCmd::Draw(d) => {
+                if d.blend.is_some() && !cleared.contains(&d.fb) {
+                    return false;
+                }
+                if d.tex
+                    .iter()
+                    .any(|t| prev_writes.contains(&t.tex) && !written.contains(&t.tex))
+                {
+                    return false;
+                }
+                if let Some(t) = d.fb {
+                    written.insert(t);
+                    if d.blend.is_none() {
+                        cleared.insert(Some(t));
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Publishes one WebGL2 frame (`cmds` is the JSON draw list). Commands
 /// WebGL would refuse are left out; the first one's error code is returned
-/// for the context's `getError` (0 when all were fine).
-fn gl_publish<'js>(ctx: Ctx<'js>, id: f64, w: f64, h: f64, cmds: String) -> rquickjs::Result<u32> {
+/// for the context's `getError` (`0` when all were fine and the frame changed,
+/// `-1` when all were fine and the frame was identical to the previous one).
+fn gl_publish<'js>(ctx: Ctx<'js>, id: f64, w: f64, h: f64, cmds: String) -> rquickjs::Result<i32> {
     let mut cmds: Vec<GlCmd> = serde_json::from_str(&cmds).map_err(|e| throw(&ctx, e))?;
-    let mut error = 0;
+    let mut error = 0u32;
     cmds.retain(|c| match cmd_error(c) {
         Some(e) => {
             if error == 0 {
@@ -2200,12 +2322,13 @@ fn gl_publish<'js>(ctx: Ctx<'js>, id: f64, w: f64, h: f64, cmds: String) -> rqui
         None => true,
     });
     let id = id as u64;
-    with(|s| s.gl_frames.insert(id));
+    let w_u32 = w.max(0.0) as u32;
+    let h_u32 = h.max(0.0) as u32;
     let last = frame(id);
     let version = last.as_ref().map_or(1, |f| f.version() + 1);
     let mut next = GlFrame {
-        w: w.max(0.0) as u32,
-        h: h.max(0.0) as u32,
+        w: w_u32,
+        h: h_u32,
         version,
         cmds,
         prior: Vec::new(),
@@ -2219,11 +2342,30 @@ fn gl_publish<'js>(ctx: Ctx<'js>, id: f64, w: f64, h: f64, cmds: String) -> rqui
                 .extend(last.cmds.iter().filter(|c| c.target().is_none()).cloned());
         }
     }
+    let dep_sig = gl_dep_signature(w_u32, h_u32, &next.cmds);
+    if let Some(Frame::Gl(prev)) = &last {
+        let prev_sig = with(|s| s.gl_frames.get(&id).copied());
+        if prev_sig == Some(dep_sig)
+            && prev.w == next.w
+            && prev.h == next.h
+            && prev.cmds == next.cmds
+            && prev.prior.len() == next.prior.len()
+            && prev
+                .prior
+                .iter()
+                .zip(&next.prior)
+                .all(|(a, b)| a.version == b.version)
+            && is_stateless_gl_redraw(prev, &next)
+        {
+            return Ok(if error == 0 { -1 } else { error as i32 });
+        }
+    }
+    with(|s| s.gl_frames.insert(id, dep_sig));
     set_frame(id, Some(Frame::Gl(Arc::new(next))));
     if let Some(n) = with(|s| s.notify.clone()) {
         n();
     }
-    Ok(error)
+    Ok(error as i32)
 }
 
 // ------------------------------------------------------------------ audio
@@ -2493,7 +2635,7 @@ pub(super) fn shutdown() {
     let (ids, buffers, textures) = with(|s| {
         s.notify = None;
         let mut ids: Vec<u64> = s.surfaces.drain().map(|(k, _)| k).collect();
-        ids.extend(s.gl_frames.drain());
+        ids.extend(s.gl_frames.drain().map(|(k, _)| k));
         let buffers: Vec<u64> = s.gl_buffers.drain().collect();
         let textures: Vec<u64> = s.gl_textures.drain().map(|(k, _)| k).collect();
         (ids, buffers, textures)
@@ -2834,5 +2976,140 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn publish_skips_pixel_identical_and_transparent_redraws() {
+        std::thread::spawn(move || {
+            let notifies = Arc::new(AtomicU64::new(0));
+            let n = Arc::clone(&notifies);
+            with(|s| {
+                s.notify = Some(Arc::new(move || {
+                    n.fetch_add(1, Ordering::Relaxed);
+                }));
+            });
+            let id = create(32.0, 32.0);
+
+            // Non-blank draw publishes once.
+            with(|s| {
+                let sur = s.surfaces.get_mut(&(id as u64)).unwrap();
+                sur.pix.as_mut().unwrap().fill(Color::WHITE);
+                sur.blank = false;
+                sur.version += 1;
+            });
+            assert!(publish(id));
+            let v1 = frame(id as u64).unwrap().version();
+            assert_eq!(notifies.load(Ordering::Relaxed), 1);
+
+            // Redrawing identical pixels bumps surface version but skips publish & notify.
+            with(|s| {
+                let sur = s.surfaces.get_mut(&(id as u64)).unwrap();
+                sur.pix.as_mut().unwrap().fill(Color::WHITE);
+                sur.blank = false;
+                sur.version += 1;
+            });
+            assert!(
+                !publish(id),
+                "pixel-identical redraw must not republish or wake UI"
+            );
+            assert_eq!(frame(id as u64).unwrap().version(), v1);
+            assert_eq!(notifies.load(Ordering::Relaxed), 1);
+
+            // Transitioning to transparent via draw (without clear_all) marks blank and publishes once.
+            with(|s| {
+                let sur = s.surfaces.get_mut(&(id as u64)).unwrap();
+                sur.pix.as_mut().unwrap().fill(Color::TRANSPARENT);
+                sur.blank = false;
+                sur.version += 1;
+            });
+            assert!(publish(id));
+            match frame(id as u64).unwrap() {
+                Frame::Pixels(px) => assert!(px.blank, "all-zero draw must set blank=true"),
+                Frame::Gl(_) => panic!("expected Pixels"),
+            }
+            assert_eq!(notifies.load(Ordering::Relaxed), 2);
+
+            // Repeating an all-zero draw without clear_all must skip republish.
+            with(|s| {
+                let sur = s.surfaces.get_mut(&(id as u64)).unwrap();
+                sur.pix.as_mut().unwrap().fill(Color::TRANSPARENT);
+                sur.blank = false;
+                sur.version += 1;
+            });
+            assert!(
+                !publish(id),
+                "repeated all-zero draw must skip republish and wake"
+            );
+            assert_eq!(notifies.load(Ordering::Relaxed), 2);
+            shutdown();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn stateless_gl_redraw_rejects_ping_pong_feedback_and_uncleared_blends() {
+        let draw = |fb: Option<u64>, blend: Option<[u32; 4]>, tex: &[u64]| {
+            GlCmd::Draw(GlDraw {
+                prog: 1,
+                mode: 4,
+                first: 0,
+                count: 6,
+                uniforms: Vec::new(),
+                attribs: Vec::new(),
+                blend,
+                fb,
+                vp: None,
+                tex: tex
+                    .iter()
+                    .enumerate()
+                    .map(|(u, &t)| GlTexBind {
+                        unit: u as u32,
+                        tex: t,
+                        params: [0; 4],
+                    })
+                    .collect(),
+                elements: None,
+            })
+        };
+        let mk = |cmds: Vec<GlCmd>| GlFrame {
+            w: 64,
+            h: 64,
+            version: 1,
+            cmds,
+            prior: Vec::new(),
+        };
+
+        // Ping-pong feedback: pass 1 reads FBO 2 -> writes FBO 1, pass 2 reads FBO 1 -> writes FBO 2.
+        let ping_pong = mk(vec![
+            draw(Some(1), None, &[2]),
+            draw(Some(2), None, &[1]),
+            draw(None, None, &[2]),
+        ]);
+        assert!(
+            !is_stateless_gl_redraw(&ping_pong, &ping_pong),
+            "ping-pong FBO feedback shader must not be deduplicated"
+        );
+
+        // Blended accumulation without Clear on canvas must not be deduplicated.
+        let trail = mk(vec![draw(None, Some([770, 771, 770, 771]), &[])]);
+        assert!(
+            !is_stateless_gl_redraw(&trail, &trail),
+            "uncleared blended draw must not be deduplicated"
+        );
+
+        // Blended draw AFTER Clear on canvas IS stateless and safe to deduplicate.
+        let cleared_blend = mk(vec![
+            GlCmd::Clear {
+                color: [0.0, 0.0, 0.0, 0.0],
+                fb: None,
+            },
+            draw(None, Some([770, 771, 770, 771]), &[]),
+        ]);
+        assert!(is_stateless_gl_redraw(&cleared_blend, &cleared_blend));
+
+        // Opaque canvas draw sampling an unchanged read-only FBO (prev did not write it) IS stateless.
+        let readonly_fbo = mk(vec![draw(None, None, &[99])]);
+        assert!(is_stateless_gl_redraw(&readonly_fbo, &readonly_fbo));
     }
 }

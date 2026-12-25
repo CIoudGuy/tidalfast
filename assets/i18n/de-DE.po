@@ -4007,31 +4007,11 @@ msgstr "Dein Hören unterstützt Künstler"
 msgid "Listening in Tidalfast"
 msgstr "Gehört in Tidalfast"
 
-#: src/ui/activity.rs:887
-msgid ""
-"Counted on this computer by Tidalfast only. TIDAL's numbers above include "
-"every app you listen with."
-msgstr ""
-"Nur von Tidalfast auf diesem Computer gezählt. Die Zahlen von TIDAL oben "
-"umfassen jede App, mit der du hörst."
-
-#: src/ui/activity.rs:916
-msgid "Nothing played in Tidalfast this month yet."
-msgstr "Diesen Monat wurde in Tidalfast noch nichts gespielt."
-
 #. Translators: A listening time like "12 h 5 min". Keep {hours} and {minutes}.
 #: src/ui/activity.rs:924
 #, rust-format
 msgid "{hours} h {minutes} min"
 msgstr "{hours} Std. {minutes} Min."
-
-#: src/ui/activity.rs:929
-msgid "Listening time this month"
-msgstr "Hörzeit diesen Monat"
-
-#: src/ui/activity.rs:932
-msgid "Streams this month"
-msgstr "Streams diesen Monat"
 
 #: src/ui/activity.rs:1065
 msgctxt "activity tab"
@@ -4723,3 +4703,195 @@ msgstr "Ungültiges Token"
 #: src/ui/settings.rs
 msgid "{count} queued"
 msgstr "{count} in Warteschlange"
+
+msgid "Active days"
+msgstr "Aktive Tage"
+
+msgid "Activity"
+msgstr "Aktivität"
+
+msgid "Day of week"
+msgstr "Wochentag"
+
+msgid "Listening time"
+msgstr "Hörzeit"
+
+msgid "Longest: {days}"
+msgstr "Längste: {days}"
+
+msgid "No items yet."
+msgstr "Noch keine Einträge."
+
+msgid "No recent plays."
+msgstr "Keine kürzlichen Wiedergaben."
+
+msgid "No streams counted in this month."
+msgstr "In diesem Monat wurden keine Streams gezählt."
+
+msgid "Nothing played in Tidalfast in this period yet."
+msgstr "In diesem Zeitraum wurde in Tidalfast noch nichts abgespielt."
+
+msgid "Streak"
+msgstr "Serie"
+
+msgid "Streams"
+msgstr "Streams"
+
+msgid "Time of day"
+msgstr "Tageszeit"
+
+msgid "Unique tracks"
+msgstr "Verschiedene Titel"
+
+msgid "{minutes} min"
+msgstr "{minutes} Min."
+
+msgid "{seconds} s"
+msgstr "{seconds} s"
+
+msgctxt "activity range"
+msgid "Today"
+msgstr "Heute"
+
+msgctxt "activity range"
+msgid "7 Days"
+msgstr "7 Tage"
+
+msgctxt "activity range"
+msgid "This Month"
+msgstr "Diesen Monat"
+
+msgctxt "activity range"
+msgid "This Year"
+msgstr "Dieses Jahr"
+
+msgctxt "activity range"
+msgid "All Time"
+msgstr "Gesamt"
+
+msgctxt "activity list"
+msgid "Tracks"
+msgstr "Titel"
+
+msgctxt "activity list"
+msgid "Artists"
+msgstr "Künstler"
+
+msgctxt "activity list"
+msgid "Albums"
+msgstr "Alben"
+
+msgctxt "activity list"
+msgid "Recent"
+msgstr "Verlauf"
+
+msgctxt "activity sort"
+msgid "Streams"
+msgstr "Streams"
+
+msgctxt "activity sort"
+msgid "Time"
+msgstr "Zeit"
+
+
+msgctxt "weekday short"
+msgid "Mon"
+msgstr "Mo"
+
+msgctxt "weekday short"
+msgid "Tue"
+msgstr "Di"
+
+msgctxt "weekday short"
+msgid "Wed"
+msgstr "Mi"
+
+msgctxt "weekday short"
+msgid "Thu"
+msgstr "Do"
+
+msgctxt "weekday short"
+msgid "Fri"
+msgstr "Fr"
+
+msgctxt "weekday short"
+msgid "Sat"
+msgstr "Sa"
+
+msgctxt "weekday short"
+msgid "Sun"
+msgstr "So"
+
+msgid "{count} day"
+msgid_plural "{count} days"
+msgstr[0] "{count} Tag"
+msgstr[1] "{count} Tage"
+
+msgid "{count} listen"
+msgid_plural "{count} listens"
+msgstr[0] "{count} Wiedergabe"
+msgstr[1] "{count} Wiedergaben"
+
+msgid "{count} artist"
+msgid_plural "{count} artists"
+msgstr[0] "{count} Künstler"
+msgstr[1] "{count} Künstler"
+
+msgid "{count} album"
+msgid_plural "{count} albums"
+msgstr[0] "{count} Album"
+msgstr[1] "{count} Alben"
+
+msgctxt "activity history"
+msgid "Import"
+msgstr "Importieren"
+
+msgctxt "activity history"
+msgid "Export"
+msgstr "Exportieren"
+
+msgctxt "activity history"
+msgid "Clear"
+msgstr "Leeren"
+
+msgid "Import and merge listening history (.jsonl, .csv, .json)"
+msgstr "Hörverlauf importieren und zusammenführen (.jsonl, .csv, .json)"
+
+msgid "Export listening history (.jsonl, .csv, .json)"
+msgstr "Hörverlauf exportieren (.jsonl, .csv, .json)"
+
+msgid "Clear local listening history"
+msgstr "Lokalen Hörverlauf leeren"
+
+msgid "Export listening history"
+msgstr "Hörverlauf exportieren"
+
+msgid "Import listening history"
+msgstr "Hörverlauf importieren"
+
+msgid "Clear listening history?"
+msgstr "Hörverlauf leeren?"
+
+msgid "This removes all locally tracked plays in Tidalfast on this device. Your TIDAL My Activity is not affected."
+msgstr "Dadurch werden alle lokal in Tidalfast auf diesem Gerät erfassten Wiedergaben entfernt. Deine TIDAL-Aktivität bleibt unberührt."
+
+msgid "Listening history cleared"
+msgstr "Hörverlauf geleert"
+
+msgid "No new listens to import"
+msgstr "Keine neuen Wiedergaben zum Importieren"
+
+msgid "Exported {count} listen"
+msgid_plural "Exported {count} listens"
+msgstr[0] "{count} Wiedergabe exportiert"
+msgstr[1] "{count} Wiedergaben exportiert"
+
+msgid "Imported {count} listen"
+msgid_plural "Imported {count} listens"
+msgstr[0] "{count} Wiedergabe importiert"
+msgstr[1] "{count} Wiedergaben importiert"
+
+msgid "{count} duplicate skipped"
+msgid_plural "{count} duplicates skipped"
+msgstr[0] "{count} Duplikat übersprungen"
+msgstr[1] "{count} Duplikate übersprungen"

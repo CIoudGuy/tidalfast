@@ -3925,7 +3925,7 @@ mod narrow_tests {
         );
         crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
             version: 4,
-            hosts,
+            hosts: hosts.into(),
             ..DomOverlay::default()
         }));
         assert!(page_runs_under(&ctx));
@@ -3984,7 +3984,7 @@ mod narrow_tests {
         );
         crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
             version: 5,
-            hosts,
+            hosts: hosts.into(),
             ..DomOverlay::default()
         }));
         let under = page_bottom(&ctx, &mut app);
@@ -4021,7 +4021,7 @@ mod narrow_tests {
         );
         crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
             version: 5,
-            hosts,
+            hosts: hosts.into(),
             ..DomOverlay::default()
         }));
         let under = page_bottom(&ctx, &mut app);

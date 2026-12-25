@@ -185,6 +185,12 @@ impl AppDirs {
         self.cache.join("user-names.json")
     }
 
+    /// Resolved artwork URLs for local My Activity rows. See
+    /// [`crate::activity::ActivityArtCache`].
+    pub fn activity_art_file(&self) -> PathBuf {
+        self.cache.join("activity-art.json")
+    }
+
     pub fn credentials_dir(&self) -> PathBuf {
         self.state.join("credentials")
     }

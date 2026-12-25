@@ -3971,31 +3971,11 @@ msgstr "Dinlediklerin sanatçılara destek oluyor"
 msgid "Listening in Tidalfast"
 msgstr "Tidalfast'ta dinlenenler"
 
-#: src/ui/activity.rs:887
-msgid ""
-"Counted on this computer by Tidalfast only. TIDAL's numbers above include "
-"every app you listen with."
-msgstr ""
-"Yalnızca bu bilgisayardaki Tidalfast tarafından sayıldı. Yukarıdaki TIDAL "
-"rakamları dinlediğin tüm uygulamaları kapsar."
-
-#: src/ui/activity.rs:916
-msgid "Nothing played in Tidalfast this month yet."
-msgstr "Bu ay Tidalfast'ta henüz bir şey çalınmadı."
-
 #. Translators: A listening time like "12 h 5 min". Keep {hours} and {minutes}.
 #: src/ui/activity.rs:924
 #, rust-format
 msgid "{hours} h {minutes} min"
 msgstr "{hours} sa {minutes} dk"
-
-#: src/ui/activity.rs:929
-msgid "Listening time this month"
-msgstr "Bu ayki dinleme süresi"
-
-#: src/ui/activity.rs:932
-msgid "Streams this month"
-msgstr "Bu ayki dinlenmeler"
 
 #: src/ui/activity.rs:1065
 msgctxt "activity tab"
@@ -4674,3 +4654,195 @@ msgstr "Geçersiz belirteç"
 #: src/ui/settings.rs
 msgid "{count} queued"
 msgstr "{count} sırada"
+
+msgid "Active days"
+msgstr "Aktif gün"
+
+msgid "Activity"
+msgstr "Etkinlik"
+
+msgid "Day of week"
+msgstr "Haftanın günü"
+
+msgid "Listening time"
+msgstr "Dinleme süresi"
+
+msgid "Longest: {days}"
+msgstr "En uzun: {days}"
+
+msgid "No items yet."
+msgstr "Henüz öğe yok."
+
+msgid "No recent plays."
+msgstr "Son çalınan yok."
+
+msgid "No streams counted in this month."
+msgstr "Bu ayda sayılan dinleme yok."
+
+msgid "Nothing played in Tidalfast in this period yet."
+msgstr "Bu dönemde Tidalfast'te henüz bir şey çalınmadı."
+
+msgid "Streak"
+msgstr "Seri"
+
+msgid "Streams"
+msgstr "Dinlemeler"
+
+msgid "Time of day"
+msgstr "Günün saati"
+
+msgid "Unique tracks"
+msgstr "Benzersiz parça"
+
+msgid "{minutes} min"
+msgstr "{minutes} dk"
+
+msgid "{seconds} s"
+msgstr "{seconds} sn"
+
+msgctxt "activity range"
+msgid "Today"
+msgstr "Bugün"
+
+msgctxt "activity range"
+msgid "7 Days"
+msgstr "7 Gün"
+
+msgctxt "activity range"
+msgid "This Month"
+msgstr "Bu Ay"
+
+msgctxt "activity range"
+msgid "This Year"
+msgstr "Bu Yıl"
+
+msgctxt "activity range"
+msgid "All Time"
+msgstr "Tüm Zamanlar"
+
+msgctxt "activity list"
+msgid "Tracks"
+msgstr "Parçalar"
+
+msgctxt "activity list"
+msgid "Artists"
+msgstr "Sanatçılar"
+
+msgctxt "activity list"
+msgid "Albums"
+msgstr "Albümler"
+
+msgctxt "activity list"
+msgid "Recent"
+msgstr "Son"
+
+msgctxt "activity sort"
+msgid "Streams"
+msgstr "Dinleme"
+
+msgctxt "activity sort"
+msgid "Time"
+msgstr "Süre"
+
+
+msgctxt "weekday short"
+msgid "Mon"
+msgstr "Pzt"
+
+msgctxt "weekday short"
+msgid "Tue"
+msgstr "Sal"
+
+msgctxt "weekday short"
+msgid "Wed"
+msgstr "Çar"
+
+msgctxt "weekday short"
+msgid "Thu"
+msgstr "Per"
+
+msgctxt "weekday short"
+msgid "Fri"
+msgstr "Cum"
+
+msgctxt "weekday short"
+msgid "Sat"
+msgstr "Cmt"
+
+msgctxt "weekday short"
+msgid "Sun"
+msgstr "Paz"
+
+msgid "{count} day"
+msgid_plural "{count} days"
+msgstr[0] "{count} gün"
+msgstr[1] "{count} gün"
+
+msgid "{count} listen"
+msgid_plural "{count} listens"
+msgstr[0] "{count} dinleme"
+msgstr[1] "{count} dinleme"
+
+msgid "{count} artist"
+msgid_plural "{count} artists"
+msgstr[0] "{count} sanatçı"
+msgstr[1] "{count} sanatçı"
+
+msgid "{count} album"
+msgid_plural "{count} albums"
+msgstr[0] "{count} albüm"
+msgstr[1] "{count} albüm"
+
+msgctxt "activity history"
+msgid "Import"
+msgstr "İçe aktar"
+
+msgctxt "activity history"
+msgid "Export"
+msgstr "Dışa aktar"
+
+msgctxt "activity history"
+msgid "Clear"
+msgstr "Temizle"
+
+msgid "Import and merge listening history (.jsonl, .csv, .json)"
+msgstr "Dinleme geçmişini içe aktar ve birleştir (.jsonl, .csv, .json)"
+
+msgid "Export listening history (.jsonl, .csv, .json)"
+msgstr "Dinleme geçmişini dışa aktar (.jsonl, .csv, .json)"
+
+msgid "Clear local listening history"
+msgstr "Yerel dinleme geçmişini temizle"
+
+msgid "Export listening history"
+msgstr "Dinleme geçmişini dışa aktar"
+
+msgid "Import listening history"
+msgstr "Dinleme geçmişini içe aktar"
+
+msgid "Clear listening history?"
+msgstr "Dinleme geçmişi temizlensin mi?"
+
+msgid "This removes all locally tracked plays in Tidalfast on this device. Your TIDAL My Activity is not affected."
+msgstr "Bu işlem, bu cihazda Tidalfast tarafından yerel olarak izlenen tüm dinlemeleri kaldırır. TIDAL Etkinliğiniz etkilenmez."
+
+msgid "Listening history cleared"
+msgstr "Dinleme geçmişi temizlendi"
+
+msgid "No new listens to import"
+msgstr "İçe aktarılacak yeni dinleme yok"
+
+msgid "Exported {count} listen"
+msgid_plural "Exported {count} listens"
+msgstr[0] "{count} dinleme dışa aktarıldı"
+msgstr[1] "{count} dinleme dışa aktarıldı"
+
+msgid "Imported {count} listen"
+msgid_plural "Imported {count} listens"
+msgstr[0] "{count} dinleme içe aktarıldı"
+msgstr[1] "{count} dinleme içe aktarıldı"
+
+msgid "{count} duplicate skipped"
+msgid_plural "{count} duplicates skipped"
+msgstr[0] "{count} yinelenen atlandı"
+msgstr[1] "{count} yinelenen atlandı"

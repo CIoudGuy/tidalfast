@@ -701,8 +701,31 @@ pub fn moments_with(
     clock: &mut Clock,
     list: &[Animation],
 ) -> Vec<Option<Moment>> {
+    let entries = moments_without_wake(ctx, clock, list);
+    let mut wake_in: Option<f64> = None;
+    let mut out = Vec::with_capacity(entries.len());
+    for (moment, delay, _) in entries {
+        if let Some(s) = delay {
+            wake_in = Some(wake_in.map_or(s, |w| w.min(s)));
+        }
+        out.push(moment);
+    }
+    wake(ctx, wake_in);
+    out
+}
+
+/// Evaluates [`Animation`] moments and their base wake delays without asking
+/// `ctx` for a repaint yet, allowing callers that inspect keyframe tracks to
+/// suppress wakes for constant animations or sleep across flat keyframe holds.
+///
+/// Each element is `(moment, base_wake_secs, is_reverse)`.
+pub fn moments_without_wake(
+    ctx: &egui::Context,
+    clock: &mut Clock,
+    list: &[Animation],
+) -> Vec<(Option<Moment>, Option<f64>, bool)> {
     if crate::motion::still() {
-        return list.iter().map(Animation::settled).collect();
+        return list.iter().map(|a| (a.settled(), None, false)).collect();
     }
     let now = ctx.input(|i| i.time);
     let pass = ctx.cumulative_pass_nr();
@@ -710,8 +733,6 @@ pub fn moments_with(
     let away = clock.pass > 0 && pass > clock.pass + 1;
     clock.pass = pass.max(1);
     let elapsed = clock.elapsed(list, now, away);
-    let mut wake_in: Option<f64> = None;
-    let mut soonest = |s: f64| wake_in = Some(wake_in.map_or(s, |w: f64| w.min(s)));
     // An endless animation (spinny-cover's turning cover, a twinkling sky)
     // is an endless decoration: drawn as the app's own are, thirty times a
     // second, fifteen out of focus and not at all while nobody sees the
@@ -721,44 +742,75 @@ pub fn moments_with(
         crate::power::Budget::Saver => Some(2.0 * crate::theme::AMBIENT_FRAME.as_secs_f64()),
         crate::power::Budget::Background => None,
     };
-    let out = list
-        .iter()
+    list.iter()
         .zip(elapsed)
         .map(|(a, e)| {
             if reduced {
-                return a.at_rest();
+                return (a.at_rest(), None, false);
             }
             let m = a.at(e);
             if a.paused {
-                return m;
+                return (m, None, false);
             }
             let local = e - a.delay;
-            if local < 0.0 {
-                soonest(-local);
+            let iter_idx = if local > 0.0 && a.seconds > 0.0 {
+                (local / a.seconds).floor() as u64
+            } else {
+                0
+            };
+            let is_reverse = match a.direction {
+                Direction::Normal => false,
+                Direction::Reverse => true,
+                Direction::Alternate => iter_idx % 2 == 1,
+                Direction::AlternateReverse => iter_idx % 2 == 0,
+            };
+            let delay = if local < 0.0 {
+                Some(-local)
             } else if m.is_some_and(|m| m.running) {
                 let into = (local / a.seconds.max(1e-9)).fract() as f32;
                 match (a.timing.next_step(into), a.count.is_infinite()) {
                     (Some(share), true) => {
-                        if let Some(frame) = endless_frame {
-                            soonest((f64::from(share) * a.seconds).max(frame));
-                        }
+                        endless_frame.map(|frame| (f64::from(share) * a.seconds).max(frame))
                     }
-                    (Some(share), false) => soonest(f64::from(share) * a.seconds),
-                    (None, true) => {
-                        if let Some(frame) = endless_frame {
-                            soonest(frame);
-                        }
-                    }
-                    (None, false) => soonest(0.0),
+                    (Some(share), false) => Some(f64::from(share) * a.seconds),
+                    (None, true) => endless_frame,
+                    (None, false) => Some(0.0),
                 }
             } else if local < a.seconds * a.count {
-                soonest(0.0);
-            }
-            m
+                Some(0.0)
+            } else {
+                None
+            };
+            (m, delay, is_reverse)
         })
-        .collect();
-    wake(ctx, wake_in);
-    out
+        .collect()
+}
+
+/// Motion state of a keyframe track at a given progress `p` (0..=1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrackActivity {
+    /// Every keyframe resolves to the same value: this track never changes.
+    Constant,
+    /// Currently inside a flat hold where start and end keyframes are equal;
+    /// holds the progress distance `delta` (0..=1) until the hold ends.
+    Holding(f32),
+    /// Actively interpolating between two differing keyframes right now.
+    Moving,
+}
+
+impl TrackActivity {
+    /// Combines activity across multiple tracks of the same animation:
+    /// moving beats holding (taking the soonest hold end) beats constant.
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Moving, _) | (_, Self::Moving) => Self::Moving,
+            (Self::Holding(a), Self::Holding(b)) => Self::Holding(a.min(b)),
+            (Self::Holding(a), Self::Constant) | (Self::Constant, Self::Holding(a)) => {
+                Self::Holding(a)
+            }
+            (Self::Constant, Self::Constant) => Self::Constant,
+        }
+    }
 }
 
 /// The keyframes of one property: `(offset, value)` in offset order, with
@@ -797,6 +849,56 @@ impl<V: Lerp> Track<V> {
         let t = (p - a.0) / span;
         let t = a.2.unwrap_or(timing).at(t);
         a.1.lerp(b.1, t)
+    }
+}
+
+impl<V: Lerp + PartialEq> Track<V> {
+    /// Whether this track is constant, currently holding on a flat keyframe
+    /// segment (returning progress distance to the next moving boundary), or
+    /// actively interpolating at progress `p`.
+    pub fn activity(&self, p: f32, own: &V, reverse: bool) -> TrackActivity {
+        let mut frames: Vec<(f32, &V)> = self.frames.iter().map(|(o, v, _)| (*o, v)).collect();
+        if frames.first().is_none_or(|f| f.0 > 0.0) {
+            frames.insert(0, (0.0, own));
+        }
+        if frames.last().is_none_or(|f| f.0 < 1.0) {
+            frames.push((1.0, own));
+        }
+        if frames.windows(2).all(|w| w[0].1 == w[1].1) {
+            return TrackActivity::Constant;
+        }
+        let p = p.clamp(0.0, 1.0);
+        let i = frames.iter().rposition(|f| f.0 <= p).unwrap_or(0);
+        if i + 1 >= frames.len() {
+            // At the exact boundary (p == 1.0): moving immediately when forward
+            // wraps or reverse steps into the trailing segment.
+            return TrackActivity::Moving;
+        }
+        let (a, b) = (frames[i], frames[i + 1]);
+        if a.1 != b.1 {
+            return TrackActivity::Moving;
+        }
+        // Flat hold segment `[a.0, b.0]` where `a.1 == b.1`. Walk in playback
+        // direction to find the next offset where the value starts changing.
+        let delta = if !reverse {
+            let mut j = i + 1;
+            while j + 1 < frames.len() && frames[j].1 == frames[j + 1].1 {
+                j += 1;
+            }
+            // Hold stays flat through `frames[j].0` (clamped at 1.0).
+            (frames[j].0 - p).max(0.0)
+        } else {
+            let mut j = i;
+            while j > 0 && frames[j - 1].1 == frames[j].1 {
+                j -= 1;
+            }
+            (p - frames[j].0).max(0.0)
+        };
+        if delta <= 1e-4 {
+            TrackActivity::Moving
+        } else {
+            TrackActivity::Holding(delta)
+        }
     }
 }
 
@@ -1176,5 +1278,45 @@ mod tests {
             ],
         };
         assert_eq!(stepped.at(0.9, &own, &linear), 0.0);
+    }
+
+    #[test]
+    fn track_activity_detects_constant_tracks_and_flat_holds() {
+        // Constant track (e.g. marquee with 0px overflow): never moves.
+        let flat = Track {
+            frames: vec![
+                (0.0, 0.0_f32, None),
+                (0.2, 0.0, None),
+                (0.8, 0.0, None),
+                (1.0, 0.0, None),
+            ],
+        };
+        assert_eq!(flat.activity(0.1, &0.0, false), TrackActivity::Constant);
+        assert_eq!(flat.activity(0.5, &0.0, false), TrackActivity::Constant);
+
+        // Marquee with 20% leading hold and 20% trailing hold:
+        // sleeps during holds, moves between 20% and 80%.
+        let marquee = Track {
+            frames: vec![
+                (0.0, 0.0_f32, None),
+                (0.2, 0.0, None),
+                (0.8, -80.0, None),
+                (1.0, -80.0, None),
+            ],
+        };
+        match marquee.activity(0.05, &0.0, false) {
+            TrackActivity::Holding(d) => assert!(close(d, 0.15), "got {d}"),
+            other => panic!("expected Holding(0.15), got {other:?}"),
+        }
+        assert_eq!(marquee.activity(0.5, &0.0, false), TrackActivity::Moving);
+        match marquee.activity(0.85, &0.0, false) {
+            TrackActivity::Holding(d) => assert!(close(d, 0.15), "got {d}"),
+            other => panic!("expected Holding(0.15), got {other:?}"),
+        }
+        // Reverse direction walks backward to 0.80 from 0.85.
+        match marquee.activity(0.85, &0.0, true) {
+            TrackActivity::Holding(d) => assert!(close(d, 0.05), "got {d}"),
+            other => panic!("expected Holding(0.05) in reverse, got {other:?}"),
+        }
     }
 }

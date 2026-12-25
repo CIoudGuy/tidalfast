@@ -3998,31 +3998,11 @@ msgstr "Ваші прослуховування підтримують арти�
 msgid "Listening in Tidalfast"
 msgstr "Прослуховування в Tidalfast"
 
-#: src/ui/activity.rs:887
-msgid ""
-"Counted on this computer by Tidalfast only. TIDAL's numbers above include "
-"every app you listen with."
-msgstr ""
-"Пораховано лише Tidalfast на цьому комп’ютері. Цифри TIDAL вище охоплюють "
-"усі застосунки, в яких ви слухаєте."
-
-#: src/ui/activity.rs:916
-msgid "Nothing played in Tidalfast this month yet."
-msgstr "Цього місяця в Tidalfast ще нічого не грало."
-
 #. Translators: A listening time like "12 h 5 min". Keep {hours} and {minutes}.
 #: src/ui/activity.rs:924
 #, rust-format
 msgid "{hours} h {minutes} min"
 msgstr "{hours} год {minutes} хв"
-
-#: src/ui/activity.rs:929
-msgid "Listening time this month"
-msgstr "Час прослуховування цього місяця"
-
-#: src/ui/activity.rs:932
-msgid "Streams this month"
-msgstr "Прослуховувань цього місяця"
 
 #: src/ui/activity.rs:1065
 msgctxt "activity tab"
@@ -4709,3 +4689,202 @@ msgstr "Недійсний токен"
 #: src/ui/settings.rs
 msgid "{count} queued"
 msgstr "У черзі: {count}"
+
+msgid "Active days"
+msgstr "Активні дні"
+
+msgid "Activity"
+msgstr "Активність"
+
+msgid "Day of week"
+msgstr "День тижня"
+
+msgid "Listening time"
+msgstr "Час прослуховування"
+
+msgid "Longest: {days}"
+msgstr "Найдовша: {days}"
+
+msgid "No items yet."
+msgstr "Поки що немає елементів."
+
+msgid "No recent plays."
+msgstr "Немає останніх прослуховувань."
+
+msgid "No streams counted in this month."
+msgstr "У цьому місяці прослуховувань не враховано."
+
+msgid "Nothing played in Tidalfast in this period yet."
+msgstr "За цей період у Tidalfast ще нічого не відтворювалося."
+
+msgid "Streak"
+msgstr "Серія"
+
+msgid "Streams"
+msgstr "Прослуховування"
+
+msgid "Time of day"
+msgstr "Час доби"
+
+msgid "Unique tracks"
+msgstr "Унікальні треки"
+
+msgid "{minutes} min"
+msgstr "{minutes} хв"
+
+msgid "{seconds} s"
+msgstr "{seconds} с"
+
+msgctxt "activity range"
+msgid "Today"
+msgstr "Сьогодні"
+
+msgctxt "activity range"
+msgid "7 Days"
+msgstr "7 днів"
+
+msgctxt "activity range"
+msgid "This Month"
+msgstr "Цей місяць"
+
+msgctxt "activity range"
+msgid "This Year"
+msgstr "Цей рік"
+
+msgctxt "activity range"
+msgid "All Time"
+msgstr "За весь час"
+
+msgctxt "activity list"
+msgid "Tracks"
+msgstr "Треки"
+
+msgctxt "activity list"
+msgid "Artists"
+msgstr "Виконавці"
+
+msgctxt "activity list"
+msgid "Albums"
+msgstr "Альбоми"
+
+msgctxt "activity list"
+msgid "Recent"
+msgstr "Останні"
+
+msgctxt "activity sort"
+msgid "Streams"
+msgstr "Прослуховування"
+
+msgctxt "activity sort"
+msgid "Time"
+msgstr "Час"
+
+
+msgctxt "weekday short"
+msgid "Mon"
+msgstr "Пн"
+
+msgctxt "weekday short"
+msgid "Tue"
+msgstr "Вт"
+
+msgctxt "weekday short"
+msgid "Wed"
+msgstr "Ср"
+
+msgctxt "weekday short"
+msgid "Thu"
+msgstr "Чт"
+
+msgctxt "weekday short"
+msgid "Fri"
+msgstr "Пт"
+
+msgctxt "weekday short"
+msgid "Sat"
+msgstr "Сб"
+
+msgctxt "weekday short"
+msgid "Sun"
+msgstr "Нд"
+
+msgid "{count} day"
+msgid_plural "{count} days"
+msgstr[0] "{count} день"
+msgstr[1] "{count} дні"
+msgstr[2] "{count} днів"
+
+msgid "{count} listen"
+msgid_plural "{count} listens"
+msgstr[0] "{count} прослуховування"
+msgstr[1] "{count} прослуховування"
+msgstr[2] "{count} прослуховувань"
+
+msgid "{count} artist"
+msgid_plural "{count} artists"
+msgstr[0] "{count} виконавець"
+msgstr[1] "{count} виконавці"
+msgstr[2] "{count} виконавців"
+
+msgid "{count} album"
+msgid_plural "{count} albums"
+msgstr[0] "{count} альбом"
+msgstr[1] "{count} альбоми"
+msgstr[2] "{count} альбомів"
+
+msgctxt "activity history"
+msgid "Import"
+msgstr "Імпортувати"
+
+msgctxt "activity history"
+msgid "Export"
+msgstr "Експортувати"
+
+msgctxt "activity history"
+msgid "Clear"
+msgstr "Очистити"
+
+msgid "Import and merge listening history (.jsonl, .csv, .json)"
+msgstr "Імпортувати та об'єднати історію прослуховування (.jsonl, .csv, .json)"
+
+msgid "Export listening history (.jsonl, .csv, .json)"
+msgstr "Експортувати історію прослуховування (.jsonl, .csv, .json)"
+
+msgid "Clear local listening history"
+msgstr "Очистити локальну історію прослуховування"
+
+msgid "Export listening history"
+msgstr "Експортувати історію прослуховування"
+
+msgid "Import listening history"
+msgstr "Імпортувати історію прослуховування"
+
+msgid "Clear listening history?"
+msgstr "Очистити історію прослуховування?"
+
+msgid "This removes all locally tracked plays in Tidalfast on this device. Your TIDAL My Activity is not affected."
+msgstr "Це видалить усі локально збережені прослуховування в Tidalfast на цьому пристрої. Ваша активність у TIDAL не зміниться."
+
+msgid "Listening history cleared"
+msgstr "Історію прослуховування очищено"
+
+msgid "No new listens to import"
+msgstr "Немає нових прослуховувань для імпорту"
+
+msgid "Exported {count} listen"
+msgid_plural "Exported {count} listens"
+msgstr[0] "Експортовано {count} прослуховування"
+msgstr[1] "Експортовано {count} прослуховування"
+msgstr[2] "Експортовано {count} прослуховувань"
+
+msgid "Imported {count} listen"
+msgid_plural "Imported {count} listens"
+msgstr[0] "Імпортовано {count} прослуховування"
+msgstr[1] "Імпортовано {count} прослуховування"
+msgstr[2] "Імпортовано {count} прослуховувань"
+
+msgid "{count} duplicate skipped"
+msgid_plural "{count} duplicates skipped"
+msgstr[0] "пропущено {count} дублікат"
+msgstr[1] "пропущено {count} дублікати"
+msgstr[2] "пропущено {count} дублікатів"

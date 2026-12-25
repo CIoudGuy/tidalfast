@@ -8,8 +8,12 @@
 //! show; the app sends [`ActivityState::take_commands`] after drawing.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
 
 use crate::api::models::Image;
 use crate::api::tidal::activity::{ActivityMonth, TopArtistsReport};
@@ -18,8 +22,78 @@ use crate::model::Loadable;
 
 /// How many artists TIDAL's list shows.
 pub const TOP_ARTISTS: usize = 25;
-/// How many songs the Tidalfast section lists.
+/// How many items each Tidalfast local top list shows.
 pub const LOCAL_TOP_TRACKS: usize = 20;
+
+/// Time range selector for Tidalfast's local listening stats.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalRange {
+    Today,
+    Last7Days,
+    #[default]
+    ThisMonth,
+    ThisYear,
+    AllTime,
+}
+
+impl LocalRange {
+    pub const ALL: [Self; 5] = [
+        Self::Today,
+        Self::Last7Days,
+        Self::ThisMonth,
+        Self::ThisYear,
+        Self::AllTime,
+    ];
+
+    pub fn stats_range(self) -> StatsRange {
+        match self {
+            Self::Today => StatsRange::Today,
+            Self::Last7Days => StatsRange::LastDays(7),
+            Self::ThisMonth => StatsRange::ThisMonth,
+            Self::ThisYear => StatsRange::ThisYear,
+            Self::AllTime => StatsRange::AllTime,
+        }
+    }
+
+    pub fn granularity(self) -> crate::backend::StatsGranularity {
+        match self {
+            Self::Today | Self::Last7Days | Self::ThisMonth => {
+                crate::backend::StatsGranularity::Day
+            }
+            Self::ThisYear | Self::AllTime => crate::backend::StatsGranularity::Month,
+        }
+    }
+
+    pub fn query(self, top: usize) -> StatsQuery {
+        StatsQuery {
+            range: self.stats_range(),
+            granularity: self.granularity(),
+            top,
+        }
+    }
+}
+
+/// Active list tab under Tidalfast's local listening section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalTab {
+    #[default]
+    Tracks,
+    Artists,
+    Albums,
+    Recent,
+}
+
+impl LocalTab {
+    pub const ALL: [Self; 4] = [Self::Tracks, Self::Artists, Self::Albums, Self::Recent];
+}
+
+/// Sort order for Tidalfast's local top lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalSort {
+    #[default]
+    Streams,
+    Time,
+}
 
 /// A calendar month.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -228,6 +302,315 @@ pub fn crop(
     Some(egui::ColorImage::new([right - left, bottom - top], pixels))
 }
 
+/// Maximum resolved artwork entries retained per entity kind in [`ActivityArtCache`].
+const MAX_ART_CACHE: usize = 2048;
+/// Cooldown after a transient artwork lookup error (429, 5xx, network blip)
+/// before retrying uncached rows automatically.
+const TRANSIENT_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+const ART_CACHE_VERSION: u32 = 1;
+
+/// Outcome of one background artwork lookup for local My Activity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArtLookup {
+    /// Found a usable image URL.
+    Found(String),
+    /// Confirmed absent on TIDAL (404/400/410 or item carries no artwork).
+    Missing,
+    /// Temporary error (network, 429, 5xx, auth not ready): never cached as missing.
+    Transient,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PersistedArtCache {
+    #[serde(default)]
+    v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(default)]
+    tracks: HashMap<String, String>,
+    #[serde(default)]
+    albums: HashMap<String, String>,
+    #[serde(default)]
+    artists: HashMap<String, String>,
+}
+
+/// Session + disk cache of resolved artwork URLs for local My Activity rows
+/// (`Tracks`, `Artists`, `Albums`, `Recent`), populated from disk and already-loaded
+/// local caches first and filled by deduplicated background TIDAL lookups.
+#[derive(Debug, Default)]
+pub struct ActivityArtCache {
+    /// TIDAL account ID that populated this cache (`None` for legacy v1 files
+    /// written before account tagging).
+    pub account: Option<String>,
+    /// Monotonic generation bumped whenever the cache is wiped or reconnected so
+    /// stale background `Event::ActivityArt` responses cannot repopulate it.
+    pub generation: u64,
+    pub tracks: HashMap<String, Option<String>>,
+    pub albums: HashMap<String, Option<String>>,
+    pub artists: HashMap<String, Option<String>>,
+    pub tracks_in_flight: HashSet<String>,
+    pub albums_in_flight: HashSet<String>,
+    pub artists_in_flight: HashSet<String>,
+    /// Cooldown deadline after a transient backend failure so retries never spam.
+    pub retry_after: Option<Instant>,
+    /// Fingerprint of the last in-memory cache seed so offline/disconnected frames
+    /// skip O(N) rescans.
+    pub seed_stamp: u64,
+}
+
+impl ActivityArtCache {
+    /// Loads previously resolved artwork URLs from disk (ignoring missing or
+    /// corrupt cache files).
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(saved) = serde_json::from_str::<PersistedArtCache>(&raw) else {
+            return Self::default();
+        };
+        if saved.v != ART_CACHE_VERSION {
+            return Self::default();
+        }
+        let mut cache = Self {
+            account: saved.account.filter(|s| !s.is_empty()),
+            tracks: saved
+                .tracks
+                .into_iter()
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .take(MAX_ART_CACHE)
+                .map(|(k, v)| (k, Some(v)))
+                .collect(),
+            albums: saved
+                .albums
+                .into_iter()
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .take(MAX_ART_CACHE)
+                .map(|(k, v)| (k, Some(v)))
+                .collect(),
+            artists: saved
+                .artists
+                .into_iter()
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .take(MAX_ART_CACHE)
+                .map(|(k, v)| (k, Some(v)))
+                .collect(),
+            ..Self::default()
+        };
+        cache.trim_to_cap();
+        cache
+    }
+
+    /// Saves resolved (`Some(url)`) entries atomically to disk so restarts render
+    /// local My Activity artwork immediately without redundant TIDAL lookups.
+    pub fn save(&self, path: &Path) {
+        let payload = PersistedArtCache {
+            v: ART_CACHE_VERSION,
+            account: self.account.clone().filter(|s| !s.is_empty()),
+            tracks: self
+                .tracks
+                .iter()
+                .filter_map(|(k, v)| v.as_ref().map(|url| (k.clone(), url.clone())))
+                .collect(),
+            albums: self
+                .albums
+                .iter()
+                .filter_map(|(k, v)| v.as_ref().map(|url| (k.clone(), url.clone())))
+                .collect(),
+            artists: self
+                .artists
+                .iter()
+                .filter_map(|(k, v)| v.as_ref().map(|url| (k.clone(), url.clone())))
+                .collect(),
+        };
+        if let Ok(json) = serde_json::to_string(&payload)
+            && let Err(error) = fastframe_file::write(path, json)
+        {
+            log::debug!("unable to save activity art cache: {error}");
+        }
+    }
+
+    /// Clears transient in-flight markers and retry state (for example on
+    /// reconnect) while keeping resolved URLs and advancing `generation`.
+    pub fn reset_in_flight(&mut self) {
+        self.tracks_in_flight.clear();
+        self.albums_in_flight.clear();
+        self.artists_in_flight.clear();
+        self.retry_after = None;
+        self.seed_stamp = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Clears all cached artwork while advancing `generation` so any in-flight
+    /// `Event::ActivityArt` from an earlier session or cleared history is ignored.
+    pub fn clear_all(&mut self) {
+        let generation = self.generation.wrapping_add(1);
+        *self = Self {
+            generation,
+            ..Self::default()
+        };
+    }
+
+    pub fn can_fetch_now(&self) -> bool {
+        self.retry_after.is_none_or(|at| Instant::now() >= at)
+    }
+
+    pub fn track_url(&self, track_id: &str, album_id: &str) -> Option<&str> {
+        if !track_id.is_empty()
+            && let Some(url) = self.tracks.get(track_id).and_then(Option::as_deref)
+        {
+            return Some(url);
+        }
+        if !album_id.is_empty() {
+            return self.albums.get(album_id).and_then(Option::as_deref);
+        }
+        None
+    }
+
+    pub fn album_url(&self, album_id: &str) -> Option<&str> {
+        (!album_id.is_empty())
+            .then(|| self.albums.get(album_id).and_then(Option::as_deref))
+            .flatten()
+    }
+
+    pub fn artist_url(&self, artist_id: &str) -> Option<&str> {
+        (!artist_id.is_empty())
+            .then(|| self.artists.get(artist_id).and_then(Option::as_deref))
+            .flatten()
+    }
+
+    /// Count of resolved (`Some(url)`) entries across tracks, albums, and artists.
+    pub fn resolved_count(&self) -> usize {
+        self.tracks.values().filter(|v| v.is_some()).count()
+            + self.albums.values().filter(|v| v.is_some()).count()
+            + self.artists.values().filter(|v| v.is_some()).count()
+    }
+
+    pub fn seed_track(&mut self, id: &str, url: String) {
+        if id.is_empty() || url.is_empty() {
+            return;
+        }
+        if self.tracks.get(id).is_some_and(Option::is_some) {
+            return;
+        }
+        self.tracks.insert(id.to_string(), Some(url));
+    }
+
+    pub fn seed_album(&mut self, id: &str, url: String) {
+        if id.is_empty() || url.is_empty() {
+            return;
+        }
+        if self.albums.get(id).is_some_and(Option::is_some) {
+            return;
+        }
+        self.albums.insert(id.to_string(), Some(url));
+    }
+
+    pub fn seed_artist(&mut self, id: &str, url: String) {
+        if id.is_empty() || url.is_empty() {
+            return;
+        }
+        if self.artists.get(id).is_some_and(Option::is_some) {
+            return;
+        }
+        self.artists.insert(id.to_string(), Some(url));
+    }
+
+    /// Merges background lookup results. Returns `true` if any new positive URL
+    /// was added (caller should persist to disk).
+    pub fn receive(
+        &mut self,
+        tracks: Vec<(String, ArtLookup)>,
+        albums: Vec<(String, ArtLookup)>,
+        artists: Vec<(String, ArtLookup)>,
+    ) -> bool {
+        fn apply(
+            map: &mut HashMap<String, Option<String>>,
+            in_flight: &mut HashSet<String>,
+            items: Vec<(String, ArtLookup)>,
+            saw_transient: &mut bool,
+            added_url: &mut bool,
+        ) {
+            for (id, outcome) in items {
+                in_flight.remove(&id);
+                match outcome {
+                    ArtLookup::Found(url) => {
+                        if !url.is_empty()
+                            && map.get(&id).and_then(Option::as_deref) != Some(url.as_str())
+                        {
+                            map.insert(id, Some(url));
+                            *added_url = true;
+                        }
+                    }
+                    ArtLookup::Missing => {
+                        if !map.get(&id).is_some_and(Option::is_some) {
+                            map.insert(id, None);
+                        }
+                    }
+                    ArtLookup::Transient => {
+                        *saw_transient = true;
+                    }
+                }
+            }
+        }
+        let mut saw_transient = false;
+        let mut added_url = false;
+        apply(
+            &mut self.tracks,
+            &mut self.tracks_in_flight,
+            tracks,
+            &mut saw_transient,
+            &mut added_url,
+        );
+        apply(
+            &mut self.albums,
+            &mut self.albums_in_flight,
+            albums,
+            &mut saw_transient,
+            &mut added_url,
+        );
+        apply(
+            &mut self.artists,
+            &mut self.artists_in_flight,
+            artists,
+            &mut saw_transient,
+            &mut added_url,
+        );
+        if saw_transient {
+            self.retry_after = Some(Instant::now() + TRANSIENT_RETRY_COOLDOWN);
+        } else if added_url {
+            self.retry_after = None;
+        }
+        self.trim_to_cap();
+        added_url
+    }
+
+    /// Drops negative (`None`) entries and retry cooldown on manual refresh so
+    /// transient failures and previously missing artwork can retry while
+    /// preserving already-resolved image URLs.
+    pub fn clear_missing(&mut self) {
+        self.tracks.retain(|_, v| v.is_some());
+        self.albums.retain(|_, v| v.is_some());
+        self.artists.retain(|_, v| v.is_some());
+        self.retry_after = None;
+        self.seed_stamp = 0;
+    }
+
+    pub fn trim_to_cap(&mut self) {
+        fn trim(map: &mut HashMap<String, Option<String>>) {
+            if map.len() > MAX_ART_CACHE {
+                let drop_n = map.len() - MAX_ART_CACHE;
+                let keys: Vec<String> = map.keys().take(drop_n).cloned().collect();
+                for key in keys {
+                    map.remove(&key);
+                }
+            }
+        }
+        trim(&mut self.tracks);
+        trim(&mut self.albums);
+        trim(&mut self.artists);
+    }
+}
+
 /// Marks the screenshot this module asked for.
 #[derive(Debug)]
 pub struct ShareShot;
@@ -241,14 +624,24 @@ pub struct ActivityState {
     /// Past months that have a report, newest first.
     pub timeline: Loadable<Vec<MonthKey>>,
     pub reports: HashMap<MonthKey, Loadable<MonthReport>>,
-    /// This month's listening counted by Tidalfast.
-    pub local: Loadable<StatsReport>,
+    /// This month's listening counted by Tidalfast (shared via `Arc` so UI
+    /// frames never deep-clone the report).
+    pub local: Loadable<Arc<StatsReport>>,
+    /// Resolved artwork URLs for local My Activity lists.
+    pub art: ActivityArtCache,
     /// The Top Artists page's tab; `None` is This Month.
     pub selected: Option<MonthKey>,
+    /// Selected range, tab, and sort order for Tidalfast's local stats.
+    pub local_range: LocalRange,
+    pub local_tab: LocalTab,
+    pub local_sort: LocalSort,
     pub share: Share,
     wanted: HashSet<MonthKey>,
+    force_months: HashSet<MonthKey>,
     want_timeline: bool,
+    force_timeline: bool,
     want_local: bool,
+    in_flight: HashSet<u64>,
     next_request: u64,
     /// Answers to requests below this belong to an earlier account or day.
     first_request: u64,
@@ -256,36 +649,140 @@ pub struct ActivityState {
 }
 
 impl ActivityState {
+    /// Whether any TIDAL My Activity request is currently running.
+    pub fn is_refreshing(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
     /// Clears all account-scoped activity state while advancing `first_request`
-    /// past any in-flight request from the signed-out session.
+    /// and `art.generation` past any in-flight requests from the signed-out session.
     pub fn reset(&mut self) {
         let next_request = self.next_request;
+        let art_generation = self.art.generation.wrapping_add(1);
         *self = Self {
             next_request,
             first_request: next_request + 1,
+            art: ActivityArtCache {
+                generation: art_generation,
+                ..ActivityArtCache::default()
+            },
             ..Self::default()
         };
     }
 
+    /// Clears account-scoped activity reports and in-flight requests while
+    /// preserving the persisted artwork cache and last known account across
+    /// normal sign-in/reconnect. Account changes drop stale artwork in
+    /// [`Self::bind_account`] and `Self::keep_for`.
+    pub fn reset_keeping_art(&mut self) {
+        let next_request = self.next_request;
+        let account = self.account.clone();
+        let mut art = std::mem::take(&mut self.art);
+        art.reset_in_flight();
+        *self = Self {
+            account,
+            next_request,
+            first_request: next_request + 1,
+            art,
+            ..Self::default()
+        };
+    }
+
+    /// Associates the loaded artwork cache with the active TIDAL `account`.
+    /// Returns `true` if cached artwork belonged to a different account and was
+    /// cleared (caller should also remove the on-disk cache file).
+    pub fn bind_account(&mut self, account: &str) -> bool {
+        if account.is_empty() {
+            return false;
+        }
+        let prev = self.account.as_deref().or(self.art.account.as_deref());
+        let switched = prev.is_some_and(|old| old != account);
+        if switched {
+            self.art.clear_all();
+            self.account = Some(account.to_string());
+        }
+        self.art.account = Some(account.to_string());
+        switched
+    }
+
     /// Forgets everything read for another account or on another day.
     fn keep_for(&mut self, account: Option<&str>, today: Date) {
-        if self.account.as_deref() != account || self.day != Some(today) {
+        let prev_account = self.account.as_deref().or(self.art.account.as_deref());
+        let same_account = match (prev_account, account) {
+            (Some(prev), Some(next)) => prev == next,
+            _ => true,
+        };
+        let next_account = match (prev_account, account) {
+            (Some(prev), None) => Some(prev),
+            (_, next) => next,
+        };
+        if !same_account || self.account.as_deref() != next_account || self.day != Some(today) {
             let next_request = self.next_request;
             let selected = self.selected;
+            let local_range = self.local_range;
+            let local_tab = self.local_tab;
+            let local_sort = self.local_sort;
+            let next_account_owned = next_account.map(str::to_string);
+            let mut art = if same_account {
+                std::mem::take(&mut self.art)
+            } else {
+                ActivityArtCache {
+                    generation: self.art.generation.wrapping_add(1),
+                    ..ActivityArtCache::default()
+                }
+            };
+            if art.account.is_none() || !same_account {
+                art.account = next_account_owned.clone();
+            }
             *self = Self {
-                account: account.map(str::to_string),
+                account: next_account_owned,
                 day: Some(today),
                 next_request,
                 // Every request sent so far is someone else's.
                 first_request: next_request + 1,
-                selected: if self.account.as_deref() == account {
-                    selected
-                } else {
-                    None
-                },
+                selected: if same_account { selected } else { None },
+                local_range,
+                local_tab,
+                local_sort,
+                art,
                 ..Self::default()
             };
         }
+    }
+
+    /// Re-fetches TIDAL's timeline, the visible month(s), and local stats
+    /// while keeping already-loaded data visible until fresh answers land.
+    pub fn refresh(&mut self, account: Option<&str>, today: Date) {
+        self.keep_for(account, today);
+        self.art.clear_missing();
+        self.want_timeline = true;
+        self.force_timeline = true;
+        let current = MonthKey::of(today);
+        let focus = self.selected.unwrap_or(current);
+        self.wanted.insert(current);
+        self.force_months.insert(current);
+        self.wanted.insert(focus);
+        self.force_months.insert(focus);
+        if let Some(previous) = self.previous_month(today) {
+            self.wanted.insert(previous);
+            self.force_months.insert(previous);
+        }
+        self.want_local = true;
+    }
+
+    /// Switches the local stats range and schedules a fresh local query
+    /// without blanking out the currently displayed stats.
+    pub fn set_local_range(&mut self, range: LocalRange) {
+        if self.local_range != range {
+            self.local_range = range;
+            self.want_local = true;
+        }
+    }
+
+    /// Schedules a fresh read of the local listening stats (for example after
+    /// importing or clearing history).
+    pub fn reload_local(&mut self) {
+        self.want_local = true;
     }
 
     /// The My Activity page opened: this month, the timeline (for the
@@ -308,15 +805,15 @@ impl ActivityState {
     pub fn open_top_artists(&mut self, account: Option<&str>, today: Date) {
         self.keep_for(account, today);
         self.want_timeline = true;
-        self.wanted
-            .insert(self.selected.unwrap_or_else(|| MonthKey::of(today)));
+        let active = self.selected.unwrap_or_else(|| MonthKey::of(today));
+        self.wanted.insert(active);
     }
 
     /// Shows `month` (`None`: This Month) on the Top Artists page.
     pub fn select(&mut self, month: Option<MonthKey>, today: Date) {
         self.selected = month.filter(|month| *month < MonthKey::of(today));
-        self.wanted
-            .insert(self.selected.unwrap_or_else(|| MonthKey::of(today)));
+        let active = self.selected.unwrap_or_else(|| MonthKey::of(today));
+        self.wanted.insert(active);
     }
 
     /// The newest past month with a report.
@@ -364,9 +861,14 @@ impl ActivityState {
     /// The requests to send for what the pages want and is not read yet.
     pub fn take_commands(&mut self) -> Vec<Command> {
         let mut commands = Vec::new();
-        if std::mem::take(&mut self.want_timeline) && self.timeline.needs_load() {
-            self.timeline = Loadable::Loading;
+        let force_timeline = std::mem::take(&mut self.force_timeline);
+        if std::mem::take(&mut self.want_timeline) && (force_timeline || self.timeline.needs_load())
+        {
+            if !matches!(self.timeline, Loadable::Loaded(_)) {
+                self.timeline = Loadable::Loading;
+            }
             let request = self.request();
+            self.in_flight.insert(request);
             commands.push(Command::MyActivity {
                 request,
                 query: ActivityQuery::Timeline,
@@ -375,12 +877,16 @@ impl ActivityState {
         let mut wanted: Vec<MonthKey> = self.wanted.drain().collect();
         wanted.sort_unstable_by(|a, b| b.cmp(a));
         for month in wanted {
+            let forced = self.force_months.remove(&month);
             let report = self.reports.entry(month).or_default();
-            if !report.needs_load() {
+            if !forced && !report.needs_load() {
                 continue;
             }
-            *report = Loadable::Loading;
+            if !matches!(report, Loadable::Loaded(_)) {
+                *report = Loadable::Loading;
+            }
             let request = self.request();
+            self.in_flight.insert(request);
             commands.push(Command::MyActivity {
                 request,
                 query: ActivityQuery::TopArtists {
@@ -394,11 +900,7 @@ impl ActivityState {
             self.local_request = Some(request);
             commands.push(Command::Stats {
                 request,
-                query: StatsQuery {
-                    range: StatsRange::ThisMonth,
-                    granularity: crate::backend::StatsGranularity::Day,
-                    top: LOCAL_TOP_TRACKS,
-                },
+                query: self.local_range.query(LOCAL_TOP_TRACKS),
             });
         }
         commands
@@ -422,6 +924,7 @@ impl ActivityState {
         result: Result<ActivityReply, String>,
         today: Date,
     ) {
+        self.in_flight.remove(&request);
         if request < self.first_request {
             return;
         }
@@ -445,19 +948,24 @@ impl ActivityState {
                 let Some(key) = MonthKey::new(year, month) else {
                     return;
                 };
-                let loaded = match result {
+                match result {
                     Ok(ActivityReply::TopArtists(report)) => {
                         if !report.metadata.timeline.is_empty()
                             && !matches!(self.timeline, Loadable::Loaded(_))
                         {
                             self.merge_timeline(&report.metadata.timeline, false);
                         }
-                        Loadable::Loaded(MonthReport::from_tidal(&report))
+                        self.reports
+                            .insert(key, Loadable::Loaded(MonthReport::from_tidal(&report)));
                     }
-                    Ok(ActivityReply::Timeline(_)) => return,
-                    Err(error) => Loadable::Failed(error),
-                };
-                self.reports.insert(key, loaded);
+                    Ok(ActivityReply::Timeline(_)) => {}
+                    Err(error) => {
+                        // Preserve already-loaded data when a background refresh fails.
+                        if self.reports.get(&key).and_then(Loadable::get).is_none() {
+                            self.reports.insert(key, Loadable::Failed(error));
+                        }
+                    }
+                }
             }
             (ActivityQuery::Timeline, Ok(ActivityReply::TopArtists(_))) => {}
         }
@@ -470,7 +978,7 @@ impl ActivityState {
         }
         self.local_request = None;
         self.local = match result {
-            Ok(report) => Loadable::Loaded(*report),
+            Ok(report) => Loadable::Loaded(Arc::new(*report)),
             Err(error) => Loadable::Failed(error),
         };
     }
@@ -503,7 +1011,7 @@ impl ActivityState {
         for (month, report) in reports {
             self.reports.insert(month, Loadable::Loaded(report));
         }
-        self.local = Loadable::Loaded(local);
+        self.local = Loadable::Loaded(Arc::new(local));
     }
 }
 
@@ -856,5 +1364,177 @@ mod tests {
                 _ => None,
             });
         assert_eq!(top, Some(20));
+    }
+
+    #[test]
+    fn refresh_keeps_loaded_reports_visible_and_local_range_queries_match() {
+        let today = day("2026-10-14");
+        let oct = MonthKey {
+            year: 2026,
+            month: 10,
+        };
+        let sep = MonthKey {
+            year: 2026,
+            month: 9,
+        };
+        let mut state = ActivityState::default();
+        state.fill(
+            Some("u1"),
+            today,
+            vec![sep],
+            vec![
+                (
+                    oct,
+                    MonthReport {
+                        artists: vec![RankedArtist {
+                            id: "a2".into(),
+                            name: "B".into(),
+                            streams: 20,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    sep,
+                    MonthReport {
+                        artists: vec![
+                            RankedArtist {
+                                id: "a1".into(),
+                                name: "A".into(),
+                                streams: 30,
+                                ..Default::default()
+                            },
+                            RankedArtist {
+                                id: "a2".into(),
+                                name: "B".into(),
+                                streams: 15,
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ),
+            ],
+            StatsReport::default(),
+        );
+
+        state.refresh(Some("u1"), today);
+        let cmds = state.take_commands();
+        assert!(state.is_refreshing());
+        assert!(
+            state.report(oct).get().is_some(),
+            "stale-while-revalidate keeps existing report visible"
+        );
+        // A failing refresh preserves already-loaded report.
+        for cmd in cmds {
+            if let Command::MyActivity { request, query } = cmd {
+                state.receive(request, query, Err("offline".into()), today);
+            }
+        }
+        assert!(!state.is_refreshing());
+        assert!(state.report(oct).get().is_some());
+
+        // Switching local range sends a query with matching range & granularity.
+        state.set_local_range(LocalRange::AllTime);
+        let range_cmd = state.take_commands();
+        assert!(range_cmd.iter().any(|c| matches!(
+            c,
+            Command::Stats { query, .. }
+                if query.range == StatsRange::AllTime
+                    && query.granularity == crate::backend::StatsGranularity::Month
+        )));
+    }
+
+    #[test]
+    fn past_month_selection_only_fetches_selected_month() {
+        let today = day("2026-10-14");
+        let jul = MonthKey {
+            year: 2026,
+            month: 7,
+        };
+        let mut state = ActivityState::default();
+        // Select July before timeline has loaded, then open Top Artists.
+        state.select(Some(jul), today);
+        state.open_top_artists(Some("u1"), today);
+        let cmds = state.take_commands();
+        let timeline_req = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::MyActivity {
+                    request,
+                    query: ActivityQuery::Timeline,
+                } => Some(*request),
+                _ => None,
+            })
+            .unwrap();
+        let timeline: ActivityTimeline = serde_json::from_str(
+            r#"{"timeline":[{"year":2026,"month":9},{"year":2026,"month":7},{"year":2026,"month":6}]}"#,
+        )
+        .unwrap();
+        state.receive(
+            timeline_req,
+            ActivityQuery::Timeline,
+            Ok(ActivityReply::Timeline(timeline)),
+            today,
+        );
+        let follow = top_artists(&state.take_commands());
+        assert!(
+            !follow.contains(&(2026, 6)),
+            "timeline arrival must not issue an extra fetch for the month before the selected tab: {follow:?}"
+        );
+        // Refresh while viewing July refreshes July without also forcing June.
+        state.refresh(Some("u1"), today);
+        let refreshed = top_artists(&state.take_commands());
+        assert!(
+            refreshed.contains(&(2026, 7)) && !refreshed.contains(&(2026, 6)),
+            "refresh on past month must refresh July without extra June fetch: {refreshed:?}"
+        );
+    }
+
+    #[test]
+    fn persisted_art_survives_pre_me_open_and_scrubs_on_cross_restart_account_change() {
+        let dir = crate::paths::unique_test_dir("activity-art-cross-restart");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("activity-art.json");
+        let today = day("2026-10-14");
+
+        let mut alice_art = ActivityArtCache {
+            account: Some("alice".into()),
+            ..ActivityArtCache::default()
+        };
+        alice_art.seed_artist("art-1", "https://img/alice-1.jpg".into());
+        alice_art.save(&path);
+
+        // Cold restart on restored Page::MyActivity before `Me` arrives (`account: None`).
+        let mut restarted = ActivityState {
+            art: ActivityArtCache::load(&path),
+            ..ActivityState::default()
+        };
+        restarted.open_overview(None, today);
+        assert_eq!(
+            restarted.art.artist_url("art-1"),
+            Some("https://img/alice-1.jpg"),
+            "pre-Me My Activity open must not wipe persisted artwork"
+        );
+        // Same account arriving via `Me` preserves it.
+        assert!(!restarted.bind_account("alice"));
+        assert_eq!(
+            restarted.art.artist_url("art-1"),
+            Some("https://img/alice-1.jpg")
+        );
+
+        // Different account arriving after cold restart scrubs it and bumps generation.
+        let mut bob_restart = ActivityState {
+            art: ActivityArtCache::load(&path),
+            ..ActivityState::default()
+        };
+        let gen_before = bob_restart.art.generation;
+        assert!(bob_restart.bind_account("bob"));
+        assert_eq!(bob_restart.art.artist_url("art-1"), None);
+        assert_ne!(bob_restart.art.generation, gen_before);
+        assert_eq!(bob_restart.art.account.as_deref(), Some("bob"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

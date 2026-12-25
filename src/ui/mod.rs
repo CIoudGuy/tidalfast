@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 pub mod activity;
+mod activity_local;
 pub mod album_credits;
 pub mod album_extras;
 pub mod artist;

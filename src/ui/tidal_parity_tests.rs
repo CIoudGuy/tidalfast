@@ -1521,7 +1521,7 @@ fn overlay_with(pairs: &[(&str, crate::luna::dom::Style)]) -> crate::luna::dom::
         );
     }
     crate::luna::dom::DomOverlay {
-        hosts,
+        hosts: hosts.into(),
         ..Default::default()
     }
 }

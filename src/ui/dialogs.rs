@@ -70,6 +70,7 @@ fn is_tidal_card(dialog: &Dialog) -> bool {
             | Dialog::FolderName { .. }
             | Dialog::ConfirmDeletePlaylist { .. }
             | Dialog::ConfirmSignOut
+            | Dialog::ConfirmClearActivityStats
             | Dialog::TrackCredits { .. }
             | Dialog::Collaborators { .. }
             | Dialog::Upload(_)
@@ -369,6 +370,45 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.spacing_mut().item_spacing.x = 16.0;
                         if confirm_pill(ui, &palette, &gettext(locale, "Log out"), true).clicked() {
                             app.actions.push(Action::SignOut);
+                        }
+                        let cancel =
+                            confirm_pill(ui, &palette, &gettext(locale, "Cancel"), false);
+                        if take_initial_focus(ui) || ui.ctx().memory(|m| m.focused().is_none()) {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
+                            app.actions.push(Action::CloseDialog);
+                        }
+                    });
+                }
+                Dialog::ConfirmClearActivityStats => {
+                    if card_header(
+                        ui,
+                        &palette,
+                        locale,
+                        &gettext(locale, "Clear listening history?"),
+                        true,
+                        true,
+                    ) {
+                        app.actions.push(Action::CloseDialog);
+                    }
+                    let body = gettext(
+                        locale,
+                        "This removes all locally tracked plays in Tidalfast on this device. Your TIDAL My Activity is not affected.",
+                    );
+                    let line = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(body)
+                                .font(theme::regular(14.0))
+                                .color(palette.text.gamma_multiply(0.55)),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space((22.0 - line.rect.height()).max(0.0) + 24.0);
+                    buttons(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        if confirm_pill(ui, &palette, &gettext(locale, "Clear"), true).clicked() {
+                            app.actions.push(Action::ClearActivityStats);
                         }
                         let cancel =
                             confirm_pill(ui, &palette, &gettext(locale, "Cancel"), false);

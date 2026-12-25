@@ -920,22 +920,134 @@ fn activity(app: &mut App) {
             month_report(index + 1, 258 - 30 * index as u64, None),
         ));
     }
+    let top_tracks: Vec<crate::play_stats::TopEntry> = (0..crate::activity::LOCAL_TOP_TRACKS)
+        .map(|index| {
+            let plays = 40 - 2 * index as u64;
+            crate::play_stats::TopEntry {
+                uri: format!("tidal:track:trk{index}"),
+                name: TRACKS[index].into(),
+                subtitle: ARTISTS[index % ARTISTS.len()].into(),
+                plays,
+                listened_ms: plays * 210_000,
+                image: String::new(),
+                album_uri: format!("tidal:album:alb{}", index % ALBUMS.len()),
+            }
+        })
+        .collect();
+    let top_artists: Vec<crate::play_stats::TopEntry> = (0..ARTISTS.len().min(10))
+        .map(|index| {
+            let plays = 60u64.saturating_sub(5 * index as u64).max(4);
+            crate::play_stats::TopEntry {
+                uri: format!("tidal:artist:art{index}"),
+                name: ARTISTS[index].into(),
+                subtitle: String::new(),
+                plays,
+                listened_ms: plays * 215_000,
+                image: String::new(),
+                album_uri: String::new(),
+            }
+        })
+        .collect();
+    let top_albums: Vec<crate::play_stats::TopEntry> = (0..ALBUMS.len().min(10))
+        .map(|index| {
+            let plays = 48u64.saturating_sub(4 * index as u64).max(3);
+            crate::play_stats::TopEntry {
+                uri: format!("tidal:album:alb{index}"),
+                name: ALBUMS[index].0.into(),
+                subtitle: ARTISTS[ALBUMS[index].1 % ARTISTS.len()].into(),
+                plays,
+                listened_ms: plays * 220_000,
+                image: String::new(),
+                album_uri: String::new(),
+            }
+        })
+        .collect();
+    let mut hours = [crate::play_stats::Totals::default(); 24];
+    for (h, slot) in hours.iter_mut().enumerate() {
+        let streams = match h {
+            8..=11 => 12,
+            12..=17 => 16,
+            18..=22 => 22,
+            _ => 2,
+        };
+        slot.streams = streams;
+        slot.listens = streams + 1;
+        slot.listened_ms = streams * 200_000;
+    }
+    let mut weekdays = [crate::play_stats::Totals::default(); 7];
+    for (d, slot) in weekdays.iter_mut().enumerate() {
+        let streams = [28, 32, 30, 35, 44, 41, 31][d];
+        slot.streams = streams;
+        slot.listens = streams + 2;
+        slot.listened_ms = streams * 205_000;
+    }
+    let periods: Vec<crate::play_stats::PeriodTotals> = (0..14i64)
+        .rev()
+        .map(|back| {
+            let start = today
+                .checked_sub(jiff::Span::new().days(back))
+                .unwrap_or(today);
+            let streams = 10 + ((back as u64 * 7) % 18);
+            crate::play_stats::PeriodTotals {
+                start,
+                totals: crate::play_stats::Totals {
+                    listened_ms: streams * 205_000,
+                    streams,
+                    listens: streams + 1,
+                    skips: 1,
+                },
+            }
+        })
+        .collect();
+    let recent_base_ms = today
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .ok()
+        .map_or(1_791_763_200_000, |z| z.timestamp().as_millisecond())
+        + 19 * 3_600_000;
+    let recent: Vec<crate::play_stats::RecentListen> = (0..12usize)
+        .map(|index| crate::play_stats::RecentListen {
+            start_ms: recent_base_ms - index as i64 * 260_000,
+            listened_ms: 210_000,
+            duration_ms: 210_000,
+            completed: true,
+            track_id: format!("trk{index}"),
+            track_name: TRACKS[index].into(),
+            album_id: format!("alb{}", index % ALBUMS.len()),
+            album_name: ALBUMS[index % ALBUMS.len()].0.into(),
+            artists: vec![(
+                format!("art{}", index % ARTISTS.len()),
+                ARTISTS[index % ARTISTS.len()].into(),
+            )],
+            context_uri: Some(format!("tidal:album:alb{}", index % ALBUMS.len())),
+            image: String::new(),
+            artist_images: Vec::new(),
+        })
+        .collect();
     let local = crate::backend::StatsReport {
+        total_records: 248,
         totals: crate::play_stats::Totals {
             listened_ms: 14 * 3_600_000 + 25 * 60_000,
             streams: 241,
             listens: 263,
             skips: 22,
         },
-        top_tracks_by_plays: (0..crate::activity::LOCAL_TOP_TRACKS)
-            .map(|index| crate::play_stats::TopEntry {
-                uri: format!("tidal:track:trk{index}"),
-                name: TRACKS[index].into(),
-                subtitle: ARTISTS[index % ARTISTS.len()].into(),
-                plays: 40 - 2 * index as u64,
-                listened_ms: 0,
-            })
-            .collect(),
+        periods,
+        top_tracks_by_plays: top_tracks.clone(),
+        top_tracks_by_time: top_tracks,
+        top_artists_by_plays: top_artists.clone(),
+        top_artists_by_time: top_artists,
+        top_albums_by_plays: top_albums.clone(),
+        top_albums_by_time: top_albums,
+        hours,
+        weekdays,
+        current_streak_days: 6,
+        longest_streak_days: 14,
+        active_days: 12,
+        unique_tracks: 94,
+        unique_artists: 38,
+        unique_albums: 47,
+        completed_listens: 241,
+        recent,
         ..Default::default()
     };
     app.activity.fill(Some("demo"), today, past, reports, local);

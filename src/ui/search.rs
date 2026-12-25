@@ -355,16 +355,18 @@ fn filter_pills(
     current: SearchFilter,
 ) -> Option<SearchFilter> {
     let mut chosen = None;
-    // The wheel turns the row whichever way it spins, until it is at its
-    // end; the page takes it from there.
-    ui.style_mut().always_scroll_the_only_direction = true;
     let page = ui.clip_rect();
-    egui::ScrollArea::horizontal()
-        .id_salt("search-pills")
-        .auto_shrink([false, true])
-        // A drag moves it with a mouse too, not only on a touch screen.
-        .scroll_source(egui::scroll_area::ScrollSource::ALL)
-        .show(ui, |ui| {
+    ui.scope(|ui| {
+        // The wheel turns the row whichever way it spins, until it is at its
+        // end; the page takes it from there. Scoped so it never leaks to the
+        // rest of the search page.
+        ui.style_mut().always_scroll_the_only_direction = true;
+        let area = egui::ScrollArea::horizontal()
+            .id_salt("search-pills")
+            .auto_shrink([false, true])
+            // A drag moves it with a mouse too, not only on a touch screen.
+            .scroll_source(egui::scroll_area::ScrollSource::ALL);
+        crate::autoscroll::show(ui, area, egui::Vec2b::new(true, false), |ui| {
             // The focus ring is drawn outside the pill: the row's clip is
             // the page's up and down, and the page's padding sideways.
             ui.set_clip_rect(Rect::from_x_y_ranges(
@@ -399,6 +401,7 @@ fn filter_pills(
             });
             ui.add_space(PILLS_ROOM);
         });
+    });
     chosen
 }
 

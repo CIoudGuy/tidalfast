@@ -599,6 +599,236 @@ pub fn name_from_url(url: &str) -> (String, Option<String>) {
     (title, owner)
 }
 
+const MAX_IMPORT_DEPTH: usize = 3;
+const MAX_IMPORT_COUNT: usize = 12;
+const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Resolves leading CSS `@import` rules (`@import "path.css";`,
+/// `@import url("https://...");`, `@import url(...) screen and (...);`)
+/// recursively up to `MAX_IMPORT_DEPTH` levels, enforcing HTTPS/loopback
+/// security rules (an HTTPS stylesheet may never import loopback/private URLs),
+/// preventing cycles, and capping total expanded size.
+pub fn expand_imports(
+    base_url: &str,
+    css: &str,
+    fetch: &mut impl FnMut(&str) -> Option<String>,
+) -> String {
+    if !css.contains("@import") && !css.contains("@IMPORT") {
+        return css.to_string();
+    }
+    let mut visited = HashSet::new();
+    visited.insert(identity(base_url));
+    let mut remaining_imports = MAX_IMPORT_COUNT;
+    let mut remaining_bytes = MAX_IMPORT_BYTES.saturating_sub(css.len());
+    expand_imports_rec(
+        base_url,
+        css,
+        0,
+        &mut visited,
+        &mut remaining_imports,
+        &mut remaining_bytes,
+        fetch,
+    )
+}
+
+fn import_url_allowed(parent_url: &str, target_url: &str) -> bool {
+    let Ok(target) = url::Url::parse(target_url) else {
+        return false;
+    };
+    if !target.username().is_empty() || target.password().is_some() {
+        return false;
+    }
+    let Some(host) = target.host_str() else {
+        return false;
+    };
+    let is_loopback = |u: &str| {
+        url::Url::parse(u).is_ok_and(|p| {
+            matches!(p.scheme(), "http" | "https")
+                && matches!(
+                    p.host_str().map(str::to_ascii_lowercase).as_deref(),
+                    Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+                )
+        })
+    };
+    let target_loopback = is_loopback(target_url);
+    let parent_loopback = is_loopback(parent_url);
+    if target.scheme() == "https" {
+        if target_loopback && !parent_loopback {
+            return false;
+        }
+        // Reject private/link-local literal IPs when parent is remote HTTPS.
+        if !parent_loopback
+            && let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+        {
+            let non_public = match ip {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+                }
+                std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+            };
+            if non_public {
+                return false;
+            }
+        }
+        return !host.is_empty();
+    }
+    target.scheme() == "http" && target_loopback && parent_loopback
+}
+
+fn parse_import_statement(stmt: &str) -> Option<(String, Option<String>)> {
+    let rest = stmt.trim();
+    if rest.len() < 7 || !rest[..7].eq_ignore_ascii_case("@import") {
+        return None;
+    }
+    let after = rest[7..].trim_start();
+    let (raw_url, tail) = if let Some(q) = after.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let body = &after[1..];
+        let end = body.find(q)?;
+        (&body[..end], &body[end + 1..])
+    } else if after.len() >= 4 && after[..4].eq_ignore_ascii_case("url(") {
+        let inner_start = &after[4..];
+        let close = inner_start.find(')')?;
+        let raw = inner_start[..close].trim();
+        let unquoted = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(raw);
+        (unquoted.trim(), &inner_start[close + 1..])
+    } else {
+        return None;
+    };
+    if raw_url.is_empty() {
+        return None;
+    }
+    let media = tail.trim();
+    let media = (!media.is_empty()).then(|| media.to_string());
+    Some((raw_url.to_string(), media))
+}
+
+fn expand_imports_rec(
+    base_url: &str,
+    css: &str,
+    depth: usize,
+    visited: &mut HashSet<String>,
+    remaining_imports: &mut usize,
+    remaining_bytes: &mut usize,
+    fetch: &mut impl FnMut(&str) -> Option<String>,
+) -> String {
+    if depth >= MAX_IMPORT_DEPTH || *remaining_imports == 0 {
+        return css.to_string();
+    }
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(css.len());
+    let mut changed = false;
+
+    while i < len {
+        // Preserve whitespace and comments between leading rules.
+        if bytes[i].is_ascii_whitespace() {
+            let start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&css[start..i]);
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push_str(&css[start..i]);
+            continue;
+        }
+        // Only leading `@charset`, `@layer` statement, and `@import` statements
+        // are valid before the first normal rule block.
+        if bytes[i] == b'@' {
+            let rest = &css[i..];
+            let is_charset = rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("@charset");
+            let is_import = rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("@import");
+            if is_charset || is_import {
+                let start = i;
+                let mut quote: Option<u8> = None;
+                while i < len {
+                    let b = bytes[i];
+                    if let Some(q) = quote {
+                        if b == b'\\' && i + 1 < len {
+                            i += 2;
+                            continue;
+                        }
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if b == b';' {
+                        i += 1;
+                        break;
+                    } else if b == b'{' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let stmt = css[start..i].trim_end_matches(';');
+                if is_charset {
+                    out.push_str(&css[start..i]);
+                    continue;
+                }
+                if let Some((raw_target, media)) = parse_import_statement(stmt) {
+                    let resolved = url::Url::parse(base_url)
+                        .ok()
+                        .and_then(|base| base.join(&raw_target).ok())
+                        .map(|u| canonical_url(u.as_str()));
+                    if let Some(target_url) = resolved
+                        && *remaining_imports > 0
+                        && import_url_allowed(base_url, &target_url)
+                        && visited.insert(identity(&target_url))
+                    {
+                        *remaining_imports -= 1;
+                        if let Some(imported) = fetch(&target_url)
+                            && imported.len() <= *remaining_bytes
+                        {
+                            *remaining_bytes -= imported.len();
+                            let expanded = expand_imports_rec(
+                                &target_url,
+                                &imported,
+                                depth + 1,
+                                visited,
+                                remaining_imports,
+                                remaining_bytes,
+                                fetch,
+                            );
+                            if let Some(m) = media {
+                                out.push_str("@media ");
+                                out.push_str(&m);
+                                out.push_str(" {\n");
+                                out.push_str(&expanded);
+                                out.push_str("\n}\n");
+                            } else {
+                                out.push_str(&expanded);
+                                out.push('\n');
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(&css[start..i]);
+                continue;
+            }
+        }
+        // First non-@import/@charset rule reached: append the remainder untouched.
+        out.push_str(&css[i..]);
+        break;
+    }
+
+    if changed { out } else { css.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,5 +1159,54 @@ mod tests {
         };
         assert_eq!(none(url, &base_css(false)), None);
         assert_eq!(none("https://example.com/pink.css", &colourway), None);
+    }
+
+    #[test]
+    fn expand_imports_resolves_relative_media_cycles_and_blocks_ssrf() {
+        let base = "https://raw.githubusercontent.com/o/r/main/theme.css";
+        let root_css = r#"
+/* header comment */
+@import "tokens.css";
+@import url("https://raw.githubusercontent.com/o/r/main/dark.css") (prefers-color-scheme: dark);
+@import url("http://127.0.0.1:9999/local.css");
+@import url("https://192.168.1.5/lan.css");
+@import url("file:///etc/passwd");
+body { color: var(--fg); }
+"#;
+        let mut fetched = Vec::new();
+        let expanded = expand_imports(base, root_css, &mut |u| {
+            fetched.push(u.to_string());
+            match u {
+                "https://raw.githubusercontent.com/o/r/main/tokens.css" => {
+                    // Includes a cycle back to root and a nested relative import.
+                    Some("@import \"theme.css\";\n@import \"sub/accent.css\";\n:root { --fg: #fff; }".into())
+                }
+                "https://raw.githubusercontent.com/o/r/main/sub/accent.css" => {
+                    Some(":root { --accent: #3d6fd9; }".into())
+                }
+                "https://raw.githubusercontent.com/o/r/main/dark.css" => {
+                    Some(":root { --bg: #0e0e0f; }".into())
+                }
+                other => panic!("unexpected import fetch: {other}"),
+            }
+        });
+        assert_eq!(
+            fetched,
+            vec![
+                "https://raw.githubusercontent.com/o/r/main/tokens.css",
+                "https://raw.githubusercontent.com/o/r/main/sub/accent.css",
+                "https://raw.githubusercontent.com/o/r/main/dark.css",
+            ]
+        );
+        assert!(expanded.contains("--accent: #3d6fd9;"), "{expanded}");
+        assert!(expanded.contains("--fg: #fff;"), "{expanded}");
+        assert!(
+            expanded.contains("@media (prefers-color-scheme: dark) {\n:root { --bg: #0e0e0f; }\n}"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("body { color: var(--fg); }"),
+            "{expanded}"
+        );
     }
 }

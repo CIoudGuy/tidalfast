@@ -11,19 +11,189 @@
 //! With less motion asked for by the desktop the box stays at the start of
 //! its animation.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::css_motion;
 use crate::luna::dom::Style;
 
 const ANIM_CACHE_CAP: usize = 64;
+const TRACK_CACHE_CAP: usize = 128;
+
+enum CustomTrackKind {
+    Number {
+        unit: String,
+        initial: f32,
+        track: css_motion::Track<f32>,
+    },
+    Color {
+        initial: egui::Color32,
+        track: css_motion::Track<egui::Color32>,
+    },
+}
+
+struct CompiledKeyframes {
+    bg_pos: Option<(css_motion::Track<f32>, css_motion::Track<f32>)>,
+    angles: HashMap<String, Option<css_motion::Track<f32>>>,
+    scale_prop: bool,
+    scale_track: Option<css_motion::Track<f32>>,
+    custom_names: Vec<String>,
+    custom_tracks: HashMap<(String, String), Option<CustomTrackKind>>,
+}
+
+impl CompiledKeyframes {
+    fn from_frames(frames: &[(f32, Style)]) -> Self {
+        let axis = |pick: fn(Position) -> f32| {
+            let list: Vec<_> = frames
+                .iter()
+                .filter_map(|(offset, s)| {
+                    let at = parse_position(s.background_position.as_deref()?)?;
+                    Some((*offset, pick(at), css_motion::keyframe_timing(s)))
+                })
+                .collect();
+            (!list.is_empty()).then_some(css_motion::Track { frames: list })
+        };
+        let bg_pos = axis(|p| p.0).zip(axis(|p| p.1));
+        let scale_prop = frames
+            .iter()
+            .any(|(_, s)| s.custom.as_ref().is_some_and(|c| c.contains_key("scale")));
+        let scale_frames: Vec<_> = frames
+            .iter()
+            .filter_map(|(offset, s)| {
+                let k = if scale_prop {
+                    s.custom
+                        .as_ref()?
+                        .get("scale")
+                        .and_then(|v| scale_property(v))?
+                } else {
+                    s.transform.as_deref().and_then(transform_scale)?
+                };
+                Some((*offset, k, css_motion::keyframe_timing(s)))
+            })
+            .collect();
+        let scale_track = (!scale_frames.is_empty()).then_some(css_motion::Track {
+            frames: scale_frames,
+        });
+        let mut custom_names: Vec<String> = frames
+            .iter()
+            .filter_map(|(_, s)| s.custom.as_ref())
+            .flat_map(|c| c.keys())
+            .filter(|n| n.starts_with("--"))
+            .cloned()
+            .collect();
+        custom_names.sort_unstable();
+        custom_names.dedup();
+        Self {
+            bg_pos,
+            angles: HashMap::new(),
+            scale_prop,
+            scale_track,
+            custom_names,
+            custom_tracks: HashMap::new(),
+        }
+    }
+
+    fn angle_track(
+        &mut self,
+        frames: &[(f32, Style)],
+        name: &str,
+    ) -> Option<&css_motion::Track<f32>> {
+        if !self.angles.contains_key(name) {
+            let list: Vec<_> = frames
+                .iter()
+                .filter_map(|(offset, s)| {
+                    let value = s.custom.as_ref()?.get(name)?;
+                    Some((
+                        *offset,
+                        super::theme_gradient::angle(value)?,
+                        css_motion::keyframe_timing(s),
+                    ))
+                })
+                .collect();
+            self.angles.insert(
+                name.to_string(),
+                (!list.is_empty()).then_some(css_motion::Track { frames: list }),
+            );
+        }
+        self.angles.get(name).and_then(Option::as_ref)
+    }
+
+    fn custom_track(
+        &mut self,
+        frames: &[(f32, Style)],
+        name: &str,
+        initial: &str,
+    ) -> Option<&CustomTrackKind> {
+        let key = (name.to_string(), initial.to_string());
+        if !self.custom_tracks.contains_key(&key) {
+            let values = frames.iter().filter_map(|(offset, s)| {
+                let v = s.custom.as_ref()?.get(name)?;
+                Some((*offset, v.as_str(), css_motion::keyframe_timing(s)))
+            });
+            let parsed = if let Some((own, unit)) = number(initial) {
+                let list: Option<Vec<_>> = values
+                    .map(|(o, v, t)| match number(v) {
+                        Some((n, u)) if u == unit => Some((o, n, t)),
+                        _ => None,
+                    })
+                    .collect();
+                list.filter(|f| !f.is_empty())
+                    .map(|list| CustomTrackKind::Number {
+                        unit: unit.to_string(),
+                        initial: own,
+                        track: css_motion::Track { frames: list },
+                    })
+            } else if let Some(own) = super::plugin_slots::css::color(initial) {
+                let list: Option<Vec<_>> = values
+                    .map(|(o, v, t)| Some((o, super::plugin_slots::css::color(v)?, t)))
+                    .collect();
+                list.filter(|f| !f.is_empty())
+                    .map(|list| CustomTrackKind::Color {
+                        initial: own,
+                        track: css_motion::Track { frames: list },
+                    })
+            } else {
+                None
+            };
+            self.custom_tracks.insert(key.clone(), parsed);
+        }
+        self.custom_tracks.get(&key).and_then(Option::as_ref)
+    }
+}
 
 thread_local! {
     static ANIM_CACHE: RefCell<Vec<(String, Arc<Vec<css_motion::Animation>>)>> =
         const { RefCell::new(Vec::new()) };
     static PROP_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+    static TRACK_CACHE_VER: Cell<u64> = const { Cell::new(0) };
+    static TRACK_CACHE: RefCell<HashMap<(usize, usize), CompiledKeyframes>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Clears pre-compiled keyframe tracks whenever the active overlay changes so
+/// stale pointers from previous overlays are never reused.
+pub fn sync_overlay_version(version: u64) {
+    TRACK_CACHE_VER.with(|v| {
+        if v.get() != version {
+            v.set(version);
+            TRACK_CACHE.with(|c| c.borrow_mut().clear());
+        }
+    });
+}
+
+fn with_compiled<R>(frames: &[(f32, Style)], f: impl FnOnce(&mut CompiledKeyframes) -> R) -> R {
+    let key = (frames.as_ptr() as usize, frames.len());
+    TRACK_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= TRACK_CACHE_CAP && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        let entry = cache
+            .entry(key)
+            .or_insert_with(|| CompiledKeyframes::from_frames(frames));
+        f(entry)
+    })
 }
 
 fn animations_cached(style: &Style) -> Option<Arc<Vec<css_motion::Animation>>> {
@@ -197,21 +367,13 @@ pub fn background_position_at(
         anim_gen,
         |dur| ((dur * 10.0) as u64).clamp(33, 250),
         |frames, a, p| {
-            let axis = |pick: fn(Position) -> f32| {
-                let frames: Vec<_> = frames
-                    .iter()
-                    .filter_map(|(offset, s)| {
-                        let at = parse_position(s.background_position.as_deref()?)?;
-                        Some((*offset, pick(at), css_motion::keyframe_timing(s)))
-                    })
-                    .collect();
-                (!frames.is_empty()).then_some(css_motion::Track { frames })
-            };
-            let (Some(x), Some(y)) = (axis(|p| p.0), axis(|p| p.1)) else {
-                return false;
-            };
-            found = Some((x.at(p, &own.0, &a.timing), y.at(p, &own.1, &a.timing)));
-            true
+            with_compiled(frames, |compiled| {
+                let Some((x, y)) = &compiled.bg_pos else {
+                    return false;
+                };
+                found = Some((x.at(p, &own.0, &a.timing), y.at(p, &own.1, &a.timing)));
+                true
+            })
         },
     );
     found
@@ -251,22 +413,13 @@ pub fn angle_at(
         anim_gen,
         |dur| ((dur * 1000.0 / 60.0) as u64).clamp(33, 250),
         |frames, a, p| {
-            let frames: Vec<_> = frames
-                .iter()
-                .filter_map(|(offset, s)| {
-                    let value = s.custom.as_ref()?.get(name)?;
-                    Some((
-                        *offset,
-                        super::theme_gradient::angle(value)?,
-                        css_motion::keyframe_timing(s),
-                    ))
-                })
-                .collect();
-            if frames.is_empty() {
-                return false;
-            }
-            found = Some(css_motion::Track { frames }.at(p, &initial, &a.timing));
-            true
+            with_compiled(frames, |compiled| {
+                let Some(track) = compiled.angle_track(frames, name) else {
+                    return false;
+                };
+                found = Some(track.at(p, &initial, &a.timing));
+                true
+            })
         },
     );
     found
@@ -307,30 +460,16 @@ pub fn scale_at(
         anim_gen,
         |dur| ((dur * 1000.0 / 60.0) as u64).clamp(16, 250),
         |frames, a, p| {
-            let property = frames
-                .iter()
-                .any(|(_, s)| s.custom.as_ref().is_some_and(|c| c.contains_key("scale")));
-            let frames: Vec<_> = frames
-                .iter()
-                .filter_map(|(offset, s)| {
-                    let k = if property {
-                        s.custom
-                            .as_ref()?
-                            .get("scale")
-                            .and_then(|v| scale_property(v))?
-                    } else {
-                        s.transform.as_deref().and_then(transform_scale)?
-                    };
-                    Some((*offset, k, css_motion::keyframe_timing(s)))
-                })
-                .collect();
-            if frames.is_empty() {
-                return false;
-            }
-            let base = if property { 1.0 } else { own };
-            let k = css_motion::Track { frames }.at(p, &base, &a.timing);
-            found = Some(if property { k * own } else { k });
-            true
+            with_compiled(frames, |compiled| {
+                let Some(track) = &compiled.scale_track else {
+                    return false;
+                };
+                let property = compiled.scale_prop;
+                let base = if property { 1.0 } else { own };
+                let k = track.at(p, &base, &a.timing);
+                found = Some(if property { k * own } else { k });
+                true
+            })
         },
     );
     found
@@ -423,62 +562,51 @@ pub fn custom_values_at(
         anim_gen,
         |dur| ((dur * 20.0) as u64).clamp(33, 250),
         |frames, a, p| {
-            let mut names: Vec<&str> = frames
-                .iter()
-                .filter_map(|(_, s)| s.custom.as_ref())
-                .flat_map(|c| c.keys())
-                .map(String::as_str)
-                .filter(|n| n.starts_with("--"))
-                .collect();
-            names.sort_unstable();
-            names.dedup();
-            let mut moved = false;
-            for name in names {
-                let initial = PROP_SCRATCH.with(|buf| {
-                    let mut buf = buf.borrow_mut();
-                    buf.clear();
-                    buf.push_str("@property ");
-                    buf.push_str(name);
-                    vars.get(buf.as_str()).map(String::as_str)
-                });
-                let Some(initial) = initial else {
-                    continue;
-                };
-                let values = frames.iter().filter_map(|(offset, s)| {
-                    let v = s.custom.as_ref()?.get(name)?;
-                    Some((*offset, v.as_str(), css_motion::keyframe_timing(s)))
-                });
-                let value = if let Some((own, unit)) = number(initial) {
-                    let frames: Option<Vec<_>> = values
-                        .map(|(o, v, t)| match number(v) {
-                            Some((n, u)) if u == unit => Some((o, n, t)),
-                            _ => None,
-                        })
-                        .collect();
-                    let Some(frames) = frames.filter(|f| !f.is_empty()) else {
+            with_compiled(frames, |compiled| {
+                let mut moved = false;
+                let count = compiled.custom_names.len();
+                for idx in 0..count {
+                    let name = compiled.custom_names[idx].clone();
+                    let initial = PROP_SCRATCH.with(|buf| {
+                        let mut buf = buf.borrow_mut();
+                        buf.clear();
+                        buf.push_str("@property ");
+                        buf.push_str(&name);
+                        vars.get(buf.as_str()).map(String::as_str)
+                    });
+                    let Some(initial) = initial else {
                         continue;
                     };
-                    let n = css_motion::Track { frames }.at(p, &own, &a.timing);
-                    format!("{}{unit}", (n * 1000.0).round() / 1000.0)
-                } else if let Some(own) = super::plugin_slots::css::color(initial) {
-                    let frames: Option<Vec<_>> = values
-                        .map(|(o, v, t)| Some((o, super::plugin_slots::css::color(v)?, t)))
-                        .collect();
-                    let Some(frames) = frames.filter(|f| !f.is_empty()) else {
+                    let Some(kind) = compiled.custom_track(frames, &name, initial) else {
                         continue;
                     };
-                    let [r, g, b, alpha] = css_motion::Track { frames }
-                        .at(p, &own, &a.timing)
-                        .to_srgba_unmultiplied();
-                    format!("rgba({r}, {g}, {b}, {:.3})", f32::from(alpha) / 255.0)
-                } else {
-                    continue;
-                };
-                out.retain(|(n, _)| n != name);
-                out.push((name.to_string(), value));
-                moved = true;
-            }
-            moved
+                    let value = match kind {
+                        CustomTrackKind::Number {
+                            unit,
+                            initial: own,
+                            track,
+                        } => {
+                            let n = track.at(p, own, &a.timing);
+                            format!("{}{unit}", (n * 1000.0).round() / 1000.0)
+                        }
+                        CustomTrackKind::Color {
+                            initial: own,
+                            track,
+                        } => {
+                            let [r, g, b, alpha] =
+                                track.at(p, own, &a.timing).to_srgba_unmultiplied();
+                            format!("rgba({r}, {g}, {b}, {:.3})", f32::from(alpha) / 255.0)
+                        }
+                    };
+                    if let Some((_, slot)) = out.iter_mut().find(|(n, _)| *n == name) {
+                        *slot = value;
+                    } else {
+                        out.push((name, value));
+                    }
+                    moved = true;
+                }
+                moved
+            })
         },
     );
     out
@@ -993,5 +1121,26 @@ mod tests {
         let a = animations_cached(&s).expect("parsed animations");
         let b = animations_cached(&s).expect("cached animations");
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn compiled_keyframes_track_cache_reuses_and_clears_on_overlay_change() {
+        sync_overlay_version(9001);
+        let kf = frames();
+        let has_bg = with_compiled(&kf["gradient"], |c| c.bg_pos.is_some());
+        assert!(has_bg);
+        assert_eq!(TRACK_CACHE.with(|c| c.borrow().len()), 1);
+        let _ = with_compiled(&kf["gradient"], |c| c.bg_pos.is_some());
+        assert_eq!(
+            TRACK_CACHE.with(|c| c.borrow().len()),
+            1,
+            "same overlay version must reuse cached compiled tracks"
+        );
+        sync_overlay_version(9002);
+        assert_eq!(
+            TRACK_CACHE.with(|c| c.borrow().len()),
+            0,
+            "new overlay version must drop stale compiled tracks"
+        );
     }
 }

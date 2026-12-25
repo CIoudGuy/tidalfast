@@ -39,6 +39,7 @@ src/ui/plugins_store.rs
 src/luna/mod.rs
 src/app/plugins.rs
 src/ui/activity.rs
+src/ui/activity_local.rs
 src/ui/now_playing.rs
 src/ui/now_playing_video.rs
 src/ui/plugins.rs

@@ -38,8 +38,11 @@
 	D.domGen = () => domGen;
 	// Bumped by every change to the document a script can see (each
 	// mutation record, made or not) and every restyle: what `qsa` keeps
-	// holds until it moves.
+	// holds until it moves. `nonStyleTreeVer` ignores pure inline `style`
+	// attribute edits so sprite/animation ticks never wipe non-`[style]`
+	// querySelector caches.
 	let treeVer = 0;
+	let nonStyleTreeVer = 0;
 	// Bumped by anything a frame changes (see animation frames).
 	let frameWork = 0;
 	// What has to go out next is more than `stylePatch` below: the whole
@@ -68,6 +71,7 @@
 		hostMutGen++;
 		domGen++;
 		treeVer++;
+		nonStyleTreeVer++;
 		frameWork++;
 		dirty = true;
 		wholeDue = true;
@@ -93,6 +97,7 @@
 	};
 	const contentDirty = () => {
 		treeVer++;
+		nonStyleTreeVer++;
 		wholeDue = true;
 		flushDue();
 	};
@@ -785,6 +790,7 @@
 	};
 	const record = (type, target, extra) => {
 		treeVer++;
+		if (type !== "attributes" || extra?.attributeName !== "style") nonStyleTreeVer++;
 		if (!observers.size) return;
 		for (const o of observers)
 			for (const r of o._regs) {
@@ -1965,6 +1971,7 @@
 		_cloneSelf() {
 			const c = createEl(this.localName, this.namespaceURI);
 			for (const [k, v] of this._attrs) c._attrs.set(k, v);
+			if (this._hasUpperAttr) c._hasUpperAttr = true;
 			if (this._attrs.has("style")) (c._style = new CSSStyleDeclaration(c))._setSilently(this._attrs.get("style"));
 			if (this._attrs.has("src")) c._load?.();
 			if (this._value !== undefined) c._value = this._value;
@@ -2001,6 +2008,7 @@
 			const old = this._attrs.get(k) ?? null;
 			if (old === v && k !== "style") return;
 			this._attrs.set(k, v);
+			if (this.namespaceURI !== HTML_NS && k !== k.toLowerCase()) this._hasUpperAttr = true;
 			if (k === "class") {
 				this._clsList = null;
 				this._canon = null;
@@ -2965,6 +2973,7 @@
 				}
 				const an = svg ? am[0] : am[0].toLowerCase();
 				el._attrs.set(an, decode(val));
+				if (svg && an !== an.toLowerCase()) el._hasUpperAttr = true;
 			}
 			if (el._attrs.has("style")) (el._style = new CSSStyleDeclaration(el))._setSilently(el._attrs.get("style"));
 			if (el._attrs.has("src")) el._load?.();
@@ -3019,7 +3028,10 @@
 	// [attr op value i], pseudo-classes (:not/:is/:where/:has/:nth-*/...),
 	// pseudo-elements, and the four combinators. Dynamic states (:hover,
 	// :focus, ...) and pseudo-elements never match.
-	const unesc = (s) => s.replace(/\\([0-9a-fA-F]{1,6}\s?|[\s\S])/g, (_, e) => (/^[0-9a-fA-F]/.test(e) ? String.fromCodePoint(parseInt(e, 16)) : e));
+	const unesc = (s) => (s.includes("\\") ? s.replace(/\\([0-9a-fA-F]{1,6}\s?|[\s\S])/g, (_, e) => (/^[0-9a-fA-F]/.test(e) ? String.fromCodePoint(parseInt(e, 16)) : e)) : s);
+	const IDENT_Y = /(?:--|-?(?:[_a-zA-Z\u00a0-\uffff]|\\[\s\S]))(?:[\w\-\u00a0-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\[\s\S])*/y;
+	const ATTR_OP_Y = /([~|^$*]?=)/y;
+	const ATTR_FLAG_Y = /([iIsS])(?![\w-])/y;
 	class SelErr extends Error {}
 	const splitSelList = (src) => {
 		const out = [];
@@ -3053,9 +3065,10 @@
 			while (i < s.length && /\s/.test(s[i])) i++;
 		};
 		const ident = () => {
-			const m = /^(?:--|-?(?:[_a-zA-Z -￿]|\\[\s\S]))(?:[\w\- -￿]|\\[0-9a-fA-F]{1,6}\s?|\\[\s\S])*/.exec(s.slice(i));
+			IDENT_Y.lastIndex = i;
+			const m = IDENT_Y.exec(s);
 			if (!m) throw new SelErr(`bad identifier at ${i} in ${s}`);
-			i += m[0].length;
+			i = IDENT_Y.lastIndex;
 			return unesc(m[0]);
 		};
 		const balanced = () => {
@@ -3138,10 +3151,11 @@
 					let op = null,
 						val = "",
 						flag = "";
-					const om = /^([~|^$*]?=)/.exec(s.slice(i));
+					ATTR_OP_Y.lastIndex = i;
+					const om = ATTR_OP_Y.exec(s);
 					if (om) {
 						op = om[1];
-						i += op.length;
+						i = ATTR_OP_Y.lastIndex;
 						ws();
 						const q = s[i];
 						if (q === '"' || q === "'") {
@@ -3157,10 +3171,11 @@
 							i = j + 1;
 						} else val = ident();
 						ws();
-						const fm = /^([iIsS])(?![\w-])/.exec(s.slice(i));
+						ATTR_FLAG_Y.lastIndex = i;
+						const fm = ATTR_FLAG_Y.exec(s);
 						if (fm) {
 							flag = fm[1].toLowerCase();
-							i++;
+							i = ATTR_FLAG_Y.lastIndex;
 							ws();
 						}
 					}
@@ -3192,6 +3207,9 @@
 							// Firefox name them (HorizontalVolumeSlider's bar).
 							else if (name === "-webkit-slider-runnable-track" || name === "-moz-range-track") c.peName = "track";
 							else if (name === "-webkit-slider-thumb" || name === "-moz-range-thumb") c.peName = "thumb";
+							else if (name === "-webkit-scrollbar") c.peName = "scrollbar";
+							else if (name === "-webkit-scrollbar-track") c.peName = "scrollbar-track";
+							else if (name === "-webkit-scrollbar-thumb") c.peName = "scrollbar-thumb";
 							// A shadow tree's sheet styling the nodes its slots
 							// show, and an outer sheet styling the elements a
 							// shadow tree names as its parts.
@@ -3231,6 +3249,10 @@
 				} else break;
 			}
 			if (!any) throw new SelErr(`empty compound in ${s}`);
+			if (c.peName === "scrollbar-thumb" && c.pseudos.some((p) => p.name === "hover")) {
+				c.peName = "scrollbar-thumb-hover";
+				c.pseudos = c.pseudos.filter((p) => p.name !== "hover");
+			}
 			return c;
 		};
 		const complex = () => {
@@ -3386,7 +3408,7 @@
 		if (!exact.length) return true;
 		const cc = elClasses(e);
 		if (!cc.raw) {
-			cc.raw = new Set(cc.src.split(/\s+/).filter(Boolean));
+			cc.raw = new Set(elClassList(e));
 			// Modules the element has a stand-in of: a class whose hash is
 			// not one of TIDAL's current build.
 			cc.stand = new Set();
@@ -3418,9 +3440,23 @@
 			const list = elClassList(e);
 			const set = new Set();
 			for (let i = 0; i < list.length; i++) set.add(canonClass(list[i]));
-			cc = e._canon = { src, set, str: list.map(canonClass).join(" ") };
+			cc = e._canon = { src, set, str: null };
 		}
 		return cc;
+	};
+	const elClassStr = (e) => {
+		const cc = elClasses(e);
+		if (cc.str === null) {
+			const list = elClassList(e);
+			if (!list.length) cc.str = "";
+			else if (list.length === 1) cc.str = canonClass(list[0]);
+			else {
+				let s = canonClass(list[0]);
+				for (let i = 1; i < list.length; i++) s += " " + canonClass(list[i]);
+				cc.str = s;
+			}
+		}
+		return cc.str;
 	};
 	D.canonClass = canonClass;
 	D.elClassList = elClassList;
@@ -3474,7 +3510,11 @@
 			const id = x._attrs.get("id");
 			if (id) bloomAdd(bits, `#${id}`);
 			for (const k of elClasses(x).set) bloomAdd(bits, `.${k}`);
-			for (const k of x._attrs.keys()) bloomAdd(bits, `@${k.toLowerCase()}`);
+			if (x._hasUpperAttr) {
+				for (const k of x._attrs.keys()) bloomAdd(bits, `@${k.toLowerCase()}`);
+			} else {
+				for (const k of x._attrs.keys()) bloomAdd(bits, `@${k}`);
+			}
 			x._af = { d: domGen, s: structGen, bits };
 			base = bits;
 		}
@@ -3514,8 +3554,8 @@
 		if (name === "class" || name === "id" || name === "style") return e.getAttribute(name);
 		const v = e._attrs.get(name);
 		if (v !== undefined) return v;
-		// SVG's camelCase names (`viewBox`); without copying the names, as
-		// this runs for every candidate rule and ancestor.
+		if (!e._hasUpperAttr) return null;
+		// SVG/XML camelCase names (`viewBox`) only when this element carries one.
 		for (const k of e._attrs.keys()) if (k.toLowerCase() === name) return e._attrs.get(k);
 		return null;
 	};
@@ -3555,7 +3595,7 @@
 					}
 				}
 			}
-			a = elClasses(e).str;
+			a = elClassStr(e);
 			const exact = (t.exact ??= exactOf(String(v).split(/\s+/).filter(Boolean)));
 			v = t.cval ??= canonClasses(v) + (/\s$/.test(v) ? " " : "");
 			return valueTest(a, v, t) && exactHolds(e, exact);
@@ -3983,25 +4023,41 @@
 	};
 	let qsaMemo = new Map();
 	let qsaMemoVer = -1;
+	let qsaStyleMemo = new Map();
+	let qsaStyleMemoVer = -1;
 	const plainList = (list) => (list._plain ??= list.every((x) => x.steps.every((st) => !st.c.pseudos.length && !st.c.scope && !st.c.nest && !st.c.pe)));
+	const readsStyleAttr = (list) => (list._readsStyle ??= list.some((x) => x.steps.some((st) => st.c.attrs.some((a) => a.name === "style"))));
 	const qsa = (root, sel, first) => {
 		touch();
 		const list = compileList(sel);
 		const topMask = topLayerMask(list);
 		if (topMask) return qsaTopLayer(root, topMask, first);
 		if (!plainList(list) || !(root === g.document || (root instanceof Element && root.isConnected))) return qsaRun(root, sel, list, first);
-		if (qsaMemoVer !== treeVer) {
-			qsaMemo = new Map();
-			qsaMemoVer = treeVer;
+		const usesStyle = readsStyleAttr(list);
+		const curVer = usesStyle ? treeVer : nonStyleTreeVer;
+		let memo;
+		if (usesStyle) {
+			if (qsaStyleMemoVer !== curVer) {
+				qsaStyleMemo = new Map();
+				qsaStyleMemoVer = curVer;
+			}
+			memo = qsaStyleMemo;
+		} else {
+			if (qsaMemoVer !== curVer) {
+				qsaMemo = new Map();
+				qsaMemoVer = curVer;
+			}
+			memo = qsaMemo;
 		}
-		let byRoot = qsaMemo.get(root);
-		if (!byRoot) qsaMemo.set(root, (byRoot = new Map()));
+		let byRoot = memo.get(root);
+		if (!byRoot) memo.set(root, (byRoot = new Map()));
 		const key = first ? list : sel;
 		let hit = byRoot.get(key);
 		if (hit === undefined) {
 			hit = qsaRun(root, sel, list, first);
 			if (byRoot.size > 64) byRoot.clear();
-			if (qsaMemoVer === treeVer) byRoot.set(key, hit);
+			const afterVer = usesStyle ? treeVer : nonStyleTreeVer;
+			if (afterVer === curVer) byRoot.set(key, hit);
 			// D.qsaRuns counts the walks, for the tests.
 			D.qsaRuns = (D.qsaRuns ?? 0) + 1;
 		}
@@ -4517,6 +4573,7 @@
 			const symbol = createEl("symbol", SVG_NS);
 			symbol._attrs.set("id", id);
 			symbol._attrs.set("viewBox", "0 0 24 24");
+			symbol._hasUpperAttr = true;
 			const path = createEl("path", SVG_NS);
 			path._attrs.set("d", glyph.stroke ?? glyph);
 			path._attrs.set("fill", glyph.stroke ? "none" : "currentColor");
@@ -4786,16 +4843,25 @@
 	D.wakeFrames = () => {
 		idleFrames = 0;
 	};
-	if (g.__canvas)
-		for (const k of ["publish", "glPublish"]) {
-			const f = g.__canvas[k];
-			if (typeof f === "function")
-				g.__canvas[k] = (...a) => {
-					const r = f(...a);
-					if (r !== false) frameWork++;
-					return r;
-				};
+	if (g.__canvas) {
+		if (typeof g.__canvas.publish === "function") {
+			const f = g.__canvas.publish;
+			g.__canvas.publish = (...a) => {
+				const r = f(...a);
+				if (r !== false) frameWork++;
+				return r;
+			};
 		}
+		if (typeof g.__canvas.glPublish === "function") {
+			const f = g.__canvas.glPublish;
+			g.__canvas.glPublish = (...a) => {
+				const r = f(...a);
+				if (r === -1) return 0;
+				frameWork++;
+				return r;
+			};
+		}
+	}
 	const armFrame = () => {
 		if (rafArmed || L.hidden || !rafQ.size) return;
 		rafArmed = true;
@@ -4833,8 +4899,13 @@
 		// canvas draws publish inside the frame and count toward frameWork.
 		if (fresh.size) D.styleTick();
 		L.media?.flush?.();
-		idleFrames = frameWork === work ? idleFrames + 1 : 0;
-		busyFrames = frameWork === work ? 0 : busyFrames + 1;
+		// A single isolated change from an already-idle loop (such as a slow
+		// sleeping sprite flip) probes one 60 Hz frame: if the next frame also
+		// changes something it enters full-rate cadence, otherwise it returns
+		// straight to idle instead of burning IDLE_AFTER empty frames at 60 Hz.
+		const worked = frameWork !== work;
+		busyFrames = worked ? busyFrames + 1 : 0;
+		idleFrames = worked ? (idleFrames >= IDLE_AFTER ? IDLE_AFTER - 1 : 0) : idleFrames + 1;
 		armFrame();
 	};
 	let inFrame = false;
@@ -6221,6 +6292,7 @@
 		if (L.stat) L.stat("overlay hosts", th);
 		const ov = { vars: css.vars, page: css.page, hosts: hostsOut, injected, fonts: [...css.fonts, ...fontFaces()], scroll_to: scrollTo, css_bytes: css.bytes };
 		if (css.wimpFill) ov.wimp_fill = css.wimpFill;
+		if (css.scrollbar) ov.scrollbar = css.scrollbar;
 		if (scrollTop) ov.scroll_top = scrollTop;
 		const ns = D.nodeScrolls();
 		if (ns.length) ov.node_scrolls = ns;
@@ -7687,6 +7759,7 @@
 				const val = decode(s.slice(i + 1, end));
 				i = end + 1;
 				el._attrs.set(an, val);
+				if (an !== an.toLowerCase()) el._hasUpperAttr = true;
 			}
 			if (!closed) return fail(`Unterminated tag <${qname}>`);
 			if (stack.length === 0) {

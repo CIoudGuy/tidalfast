@@ -616,7 +616,7 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
         w.drawing_boxes(overlay.version);
     }
     let scope = PageScope {
-        vars: Arc::new(overlay.vars.clone()),
+        vars: overlay.vars.clone_arc(),
         overlay: overlay.clone(),
         viewport: [rect.width(), rect.height()],
         hovered,

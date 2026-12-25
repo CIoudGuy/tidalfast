@@ -106,6 +106,9 @@ impl From<reqwest::Client> for Http {
 
 pub fn build_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
     client_builder(proxy)?
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.without_url().to_string())
@@ -116,6 +119,9 @@ pub fn build_blocking(
     timeout: Duration,
 ) -> Result<reqwest::blocking::Client, String> {
     blocking_builder(proxy)?
+        .connect_timeout(timeout.min(Duration::from_secs(10)))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Duration::from_secs(60))
         .timeout(timeout)
         .build()
         .map_err(|error| error.without_url().to_string())

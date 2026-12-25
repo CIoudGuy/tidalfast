@@ -34,7 +34,9 @@ use crate::runtime_gate::RuntimeGate;
 use crate::settings::ProxyConfig;
 
 pub use crate::api::tidal::activity::{ActivityTimeline, TopArtistsReport};
-pub use crate::play_stats::{Granularity as StatsGranularity, StatsQuery, StatsRange, StatsReport};
+pub use crate::play_stats::{
+    Granularity as StatsGranularity, ImportSummary, StatsQuery, StatsRange, StatsReport,
+};
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
@@ -997,10 +999,30 @@ pub enum Command {
         request: u64,
         query: StatsQuery,
     },
+    /// Exports local listening history (opens a save dialog when `path` is `None`).
+    ExportListens {
+        path: Option<std::path::PathBuf>,
+        title: String,
+    },
+    /// Imports and merges local listening history (opens a file picker when `path` is `None`).
+    ImportListens {
+        path: Option<std::path::PathBuf>,
+        title: String,
+    },
+    /// Removes all locally tracked listening history on this device.
+    ClearListens,
     /// TIDAL's My Activity; answered by [`Event::MyActivity`].
     MyActivity {
         request: u64,
         query: ActivityQuery,
+    },
+    /// Batch-resolves missing artwork URLs for local My Activity rows; answered
+    /// by [`Event::ActivityArt`].
+    ResolveActivityArt {
+        generation: u64,
+        tracks: Vec<String>,
+        albums: Vec<String>,
+        artists: Vec<String>,
     },
     /// Keep songs for offline listening, from `context` (an album, playlist
     /// or mix) in that order when given; progress comes as
@@ -1146,11 +1168,24 @@ pub enum Event {
         request: u64,
         result: Result<Box<StatsReport>, String>,
     },
+    /// Result of [`Command::ExportListens`] (`None` when the file dialog was cancelled).
+    ListensExported(Option<Result<usize, String>>),
+    /// Result of [`Command::ImportListens`] (`None` when the file dialog was cancelled).
+    ListensImported(Option<Result<ImportSummary, String>>),
+    /// Result of [`Command::ClearListens`].
+    ListensCleared(Result<usize, String>),
     /// The answer to [`Command::MyActivity`].
     MyActivity {
         request: u64,
         query: ActivityQuery,
         result: Result<ActivityReply, String>,
+    },
+    /// Resolved artwork URLs for [`Command::ResolveActivityArt`].
+    ActivityArt {
+        generation: u64,
+        tracks: Vec<(String, crate::activity::ArtLookup)>,
+        albums: Vec<(String, crate::activity::ArtLookup)>,
+        artists: Vec<(String, crate::activity::ArtLookup)>,
     },
     /// How an offline download is getting on.
     Offline(crate::tidal_engine::OfflineEvent),
@@ -2155,7 +2190,16 @@ impl Worker {
                 }
                 Command::SetPlayReporting(enabled) => self.plays.set_enabled(enabled),
                 Command::Stats { request, query } => self.stats(request, query),
+                Command::ExportListens { path, title } => self.export_listens(path, title),
+                Command::ImportListens { path, title } => self.import_listens(path, title),
+                Command::ClearListens => self.clear_listens(),
                 Command::MyActivity { request, query } => self.my_activity(request, query),
+                Command::ResolveActivityArt {
+                    generation,
+                    tracks,
+                    albums,
+                    artists,
+                } => self.resolve_activity_art(generation, tracks, albums, artists),
                 Command::SignIn {
                     request,
                     config,
@@ -3404,6 +3448,54 @@ impl Worker {
         });
     }
 
+    fn export_listens(&self, path: Option<std::path::PathBuf>, title: String) {
+        let plays = self.plays.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::task::spawn_blocking(move || {
+            let chosen = path.or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title(&title)
+                    .set_file_name("tidalfast-listening-history.jsonl")
+                    .add_filter("Tidalfast history (JSONL)", &["jsonl"])
+                    .add_filter("Spreadsheet (CSV)", &["csv"])
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+            });
+            let outcome = chosen.map(|dest| plays.export_listens_blocking(&dest));
+            let _ = events.send(Event::ListensExported(outcome));
+            waker.wake();
+        });
+    }
+
+    fn import_listens(&self, path: Option<std::path::PathBuf>, title: String) {
+        let plays = self.plays.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::task::spawn_blocking(move || {
+            let chosen = path.or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title(&title)
+                    .add_filter("Listening history", &["jsonl", "json", "csv"])
+                    .pick_file()
+            });
+            let outcome = chosen.map(|src| plays.import_listens_blocking(&src));
+            let _ = events.send(Event::ListensImported(outcome));
+            waker.wake();
+        });
+    }
+
+    fn clear_listens(&self) {
+        let plays = self.plays.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = plays.clear_listens_blocking();
+            let _ = events.send(Event::ListensCleared(result));
+            waker.wake();
+        });
+    }
+
     fn my_activity(&self, request: u64, query: ActivityQuery) {
         let api = self.api.clone();
         let events = self.events.clone();
@@ -3426,6 +3518,207 @@ impl Worker {
                 request,
                 query,
                 result,
+            });
+            waker.wake();
+        });
+    }
+
+    fn resolve_activity_art(
+        &self,
+        generation: u64,
+        tracks: Vec<String>,
+        albums: Vec<String>,
+        artists: Vec<String>,
+    ) {
+        use crate::activity::ArtLookup;
+        if tracks.is_empty() && albums.is_empty() && artists.is_empty() {
+            return;
+        }
+        fn classify_error(err: &crate::api::ApiError) -> (ArtLookup, bool) {
+            match err {
+                crate::api::ApiError::Status {
+                    status: 400 | 404 | 410,
+                    ..
+                } => (ArtLookup::Missing, false),
+                crate::api::ApiError::RateLimited
+                | crate::api::ApiError::Status { status: 429, .. } => (ArtLookup::Transient, true),
+                _ => (ArtLookup::Transient, false),
+            }
+        }
+        let api = self.api.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            const CONCURRENCY: usize = 4;
+            let Ok(client) = api.tidal_ready().await else {
+                let _ = events.send(Event::ActivityArt {
+                    generation,
+                    tracks: tracks
+                        .into_iter()
+                        .map(|id| (id, ArtLookup::Transient))
+                        .collect(),
+                    albums: albums
+                        .into_iter()
+                        .map(|id| (id, ArtLookup::Transient))
+                        .collect(),
+                    artists: artists
+                        .into_iter()
+                        .map(|id| (id, ArtLookup::Transient))
+                        .collect(),
+                });
+                waker.wake();
+                return;
+            };
+
+            let mut out_tracks: Vec<(String, ArtLookup)> = Vec::with_capacity(tracks.len());
+            let mut out_albums: Vec<(String, ArtLookup)> = Vec::with_capacity(albums.len());
+            let mut out_artists: Vec<(String, ArtLookup)> = Vec::with_capacity(artists.len());
+            let mut rate_limited = false;
+
+            for chunk in tracks.chunks(CONCURRENCY) {
+                if rate_limited {
+                    out_tracks.extend(chunk.iter().map(|id| (id.clone(), ArtLookup::Transient)));
+                    continue;
+                }
+                let jobs: Vec<_> = chunk
+                    .iter()
+                    .map(|id| {
+                        let client = client.clone();
+                        let id = id.clone();
+                        Box::pin(async move {
+                            match client.track(&id).await {
+                                Ok(track) => {
+                                    let url = track
+                                        .album
+                                        .as_ref()
+                                        .and_then(|album| {
+                                            crate::api::models::pick_image(&album.images, 160)
+                                        })
+                                        .map(str::to_string);
+                                    let album_pair = track.album.as_ref().and_then(|album| {
+                                        (!album.id.is_empty())
+                                            .then(|| (album.id.clone(), url.clone()))
+                                    });
+                                    let bonus_artists: Vec<(String, ArtLookup)> = track
+                                        .album
+                                        .as_ref()
+                                        .into_iter()
+                                        .flat_map(|album| &album.artists)
+                                        .filter_map(|artist| {
+                                            let aid = artist.id.as_deref()?;
+                                            let pic = artist.picture.as_deref()?;
+                                            (!aid.is_empty() && !pic.is_empty()).then(|| {
+                                                (aid.to_string(), ArtLookup::Found(pic.to_string()))
+                                            })
+                                        })
+                                        .collect();
+                                    let outcome = url.map_or(ArtLookup::Missing, ArtLookup::Found);
+                                    (id, outcome, false, album_pair, bonus_artists)
+                                }
+                                Err(err) => {
+                                    let (outcome, limited) = classify_error(&err);
+                                    (id, outcome, limited, None, Vec::new())
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                for (id, outcome, limited, album_pair, bonus_artists) in
+                    crate::api::tidal::join_all(jobs).await
+                {
+                    rate_limited |= limited;
+                    out_tracks.push((id, outcome));
+                    if let Some((album_id, Some(album_url))) = album_pair {
+                        out_albums.push((album_id, ArtLookup::Found(album_url)));
+                    }
+                    out_artists.extend(bonus_artists);
+                }
+            }
+
+            for chunk in albums.chunks(CONCURRENCY) {
+                if rate_limited {
+                    out_albums.extend(chunk.iter().map(|id| (id.clone(), ArtLookup::Transient)));
+                    continue;
+                }
+                let jobs: Vec<_> = chunk
+                    .iter()
+                    .map(|id| {
+                        let client = client.clone();
+                        let id = id.clone();
+                        Box::pin(async move {
+                            match client.album_meta(&id).await {
+                                Ok(album) => {
+                                    let outcome =
+                                        crate::api::models::pick_image(&album.images, 160)
+                                            .map(|u| ArtLookup::Found(u.to_string()))
+                                            .unwrap_or(ArtLookup::Missing);
+                                    let bonus_artists: Vec<(String, ArtLookup)> = album
+                                        .artists
+                                        .iter()
+                                        .filter_map(|artist| {
+                                            let aid = artist.id.as_deref()?;
+                                            let pic = artist.picture.as_deref()?;
+                                            (!aid.is_empty() && !pic.is_empty()).then(|| {
+                                                (aid.to_string(), ArtLookup::Found(pic.to_string()))
+                                            })
+                                        })
+                                        .collect();
+                                    (id, outcome, false, bonus_artists)
+                                }
+                                Err(err) => {
+                                    let (outcome, limited) = classify_error(&err);
+                                    (id, outcome, limited, Vec::new())
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                for (id, outcome, limited, bonus_artists) in crate::api::tidal::join_all(jobs).await
+                {
+                    rate_limited |= limited;
+                    out_albums.push((id, outcome));
+                    out_artists.extend(bonus_artists);
+                }
+            }
+
+            for chunk in artists.chunks(CONCURRENCY) {
+                if rate_limited {
+                    out_artists.extend(chunk.iter().map(|id| (id.clone(), ArtLookup::Transient)));
+                    continue;
+                }
+                let jobs: Vec<_> = chunk
+                    .iter()
+                    .map(|id| {
+                        let client = client.clone();
+                        let id = id.clone();
+                        Box::pin(async move {
+                            match client.artist(&id).await {
+                                Ok(artist) => {
+                                    let outcome =
+                                        crate::api::models::pick_image(&artist.images, 160)
+                                            .map(|u| ArtLookup::Found(u.to_string()))
+                                            .unwrap_or(ArtLookup::Missing);
+                                    (id, outcome, false)
+                                }
+                                Err(err) => {
+                                    let (outcome, limited) = classify_error(&err);
+                                    (id, outcome, limited)
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                for (id, outcome, limited) in crate::api::tidal::join_all(jobs).await {
+                    rate_limited |= limited;
+                    out_artists.push((id, outcome));
+                }
+            }
+
+            let _ = events.send(Event::ActivityArt {
+                generation,
+                tracks: out_tracks,
+                albums: out_albums,
+                artists: out_artists,
             });
             waker.wake();
         });

@@ -14,6 +14,7 @@
 //! ([`OfflineStore`]) keeps everything until it is removed, and is filled
 //! by [`OfflineStore::download`].
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -243,9 +244,14 @@ impl Shelf {
     /// Removes what an interrupted write or download left behind: temp `.part`
     /// and `.spill` files, plus orphan `.bin` files whose `.json` metadata is
     /// missing, corrupt, or disagrees on size.
-    fn sweep(&self) {
+    /// Sweeps leftover `.part`/`.spill` files and invalid/orphan `.bin` files
+    /// in a single pass, returning an in-memory `(size, modified)` index of
+    /// every valid cached stream and its total byte count.
+    fn sweep_and_index(&self) -> (HashMap<String, (u64, SystemTime)>, u64) {
+        let mut entries = HashMap::new();
+        let mut total = 0u64;
         let Ok(read) = fs::read_dir(&self.dir) else {
-            return;
+            return (entries, total);
         };
         for item in read.filter_map(Result::ok) {
             let path = item.path();
@@ -258,15 +264,27 @@ impl Shelf {
                 let Some(key) = path.file_stem().and_then(|stem| stem.to_str()) else {
                     continue;
                 };
-                let valid = self.entry(key).is_some_and(|entry| {
-                    fs::metadata(&path).is_ok_and(|audio| audio.len() == entry.size)
+                let valid = self.entry(key).and_then(|entry| {
+                    let meta = fs::metadata(&path).ok()?;
+                    (meta.len() == entry.size).then_some((
+                        meta.len(),
+                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    ))
                 });
-                if !valid {
+                if let Some((size, used)) = valid {
+                    total = total.saturating_add(size);
+                    entries.insert(key.to_string(), (size, used));
+                } else {
                     let _ = fs::remove_file(&path);
                     let _ = fs::remove_file(self.meta(key));
                 }
             }
         }
+        (entries, total)
+    }
+
+    fn sweep(&self) {
+        let _ = self.sweep_and_index();
     }
 
     fn remove(&self, key: &str) {
@@ -303,28 +321,56 @@ impl Shelf {
     }
 }
 
+#[derive(Debug, Default)]
+struct CacheIndex {
+    entries: HashMap<String, (u64, SystemTime)>,
+    total: u64,
+}
+
+impl CacheIndex {
+    fn upsert(&mut self, key: String, size: u64, used: SystemTime) {
+        if let Some((old_size, _)) = self.entries.insert(key, (size, used)) {
+            self.total = self.total.saturating_sub(old_size);
+        }
+        self.total = self.total.saturating_add(size);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some((old_size, _)) = self.entries.remove(key) {
+            self.total = self.total.saturating_sub(old_size);
+        }
+    }
+}
+
 /// Played tracks, kept up to a size and dropped least recently used first.
 #[derive(Debug)]
 pub struct ContentCache {
     shelf: Shelf,
     limit: Option<u64>,
-    /// One eviction at a time.
-    evicting: Mutex<()>,
+    /// Synchronized LRU size/mtime index (populated by [`Self::new`], `None`
+    /// for read-only [`Self::peek`] views so external writes remain visible).
+    index: Mutex<Option<CacheIndex>>,
 }
 
 impl ContentCache {
     pub fn new(dir: PathBuf, limit: Option<u64>) -> Self {
-        let cache = Self::unswept(dir, limit);
-        cache.shelf.sweep();
+        let shelf = Shelf { dir };
+        let (entries, total) = shelf.sweep_and_index();
+        let cache = Self {
+            shelf,
+            limit,
+            index: Mutex::new(Some(CacheIndex { entries, total })),
+        };
         cache.evict(None);
         cache
     }
 
+    #[cfg(test)]
     fn unswept(dir: PathBuf, limit: Option<u64>) -> Self {
         Self {
             shelf: Shelf { dir },
             limit,
-            evicting: Mutex::new(()),
+            index: Mutex::new(None),
         }
     }
 
@@ -358,18 +404,45 @@ impl ContentCache {
     /// stream that falls short of a lossless request is dropped instead.
     pub fn get(&self, uri: &str, quality: Quality) -> Option<(Entry, PathBuf)> {
         let key = Self::key(uri, quality);
-        let found = self.shelf.get(&key)?;
+        let Some(found) = self.shelf.get(&key) else {
+            if let Some(idx) = self
+                .index
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+            {
+                idx.remove(&key);
+            }
+            return None;
+        };
         if !Self::serves(quality, &found.0) {
             log::debug!("dropping a lossy cached stream kept for a lossless request");
             self.shelf.remove(&key);
+            if let Some(idx) = self
+                .index
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+            {
+                idx.remove(&key);
+            }
             return None;
         }
         // The audio file's time is its last use, which eviction goes by.
+        let now = SystemTime::now();
         if let Ok(file) = fs::File::options()
             .append(true)
             .open(self.shelf.audio(&key))
         {
-            let _ = file.set_modified(SystemTime::now());
+            let _ = file.set_modified(now);
+        }
+        if let Some(idx) = self
+            .index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            idx.upsert(key, found.0.size, now);
         }
         Some(found)
     }
@@ -390,10 +463,31 @@ impl ContentCache {
             return;
         }
         let key = Self::key(&entry.uri, quality);
+        let size = stream.len();
         if let Err(error) = self.shelf.put(&key, entry, stream) {
             log::warn!("unable to cache a track: {error}");
             self.shelf.remove(&key);
+            if let Some(idx) = self
+                .index
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+            {
+                idx.remove(&key);
+            }
             return;
+        }
+        let used = fs::metadata(self.shelf.audio(&key))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or_else(SystemTime::now);
+        if let Some(idx) = self
+            .index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            idx.upsert(key.clone(), size, used);
         }
         self.evict(Some(&key));
     }
@@ -404,7 +498,26 @@ impl ContentCache {
         let Some(limit) = self.limit else {
             return;
         };
-        let _one = self.evicting.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(idx) = guard.as_mut() {
+            if idx.total <= limit {
+                return;
+            }
+            let mut order: Vec<(String, u64, SystemTime)> = idx
+                .entries
+                .iter()
+                .map(|(k, &(size, used))| (k.clone(), size, used))
+                .collect();
+            order.sort_by_key(|(key, _, used)| (Some(key.as_str()) == keep, *used));
+            for (key, _, _) in order {
+                if idx.total <= limit {
+                    break;
+                }
+                self.shelf.remove(&key);
+                idx.remove(&key);
+            }
+            return;
+        }
         let mut entries = self.shelf.entries();
         let mut total: u64 = entries.iter().map(|(_, _, size, _)| size).sum();
         entries.sort_by_key(|(key, _, _, used)| (Some(key.as_str()) == keep, *used));
@@ -419,6 +532,11 @@ impl ContentCache {
 
     /// Bytes the cache holds.
     pub fn size(&self) -> u64 {
+        let guard = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(idx) = guard.as_ref() {
+            return idx.total;
+        }
+        drop(guard);
         self.shelf
             .entries()
             .iter()
@@ -1360,6 +1478,32 @@ mod tests {
             .unwrap();
         assert!(final_entry.contexts.is_empty());
         assert!(final_entry.single);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn content_cache_index_stays_exact_across_overwrites_evictions_and_damaged_reads() {
+        let dir = scratch("index-exact");
+        let cache = ContentCache::new(dir.clone(), Some(250));
+        cache.put(
+            Quality::Lossless,
+            entry("tidal:track:a"),
+            &finished(&[1; 100]),
+        );
+        assert_eq!(cache.size(), 100);
+        // Overwriting the same track with a different size updates total accurately.
+        cache.put(
+            Quality::Lossless,
+            entry("tidal:track:a"),
+            &finished(&[2; 140]),
+        );
+        assert_eq!(cache.size(), 140);
+        // Corrupting the file on disk and reading it removes it from the index.
+        let key_a = ContentCache::key("tidal:track:a", Quality::Lossless);
+        fs::write(cache.shelf.audio(&key_a), [9; 10]).unwrap();
+        assert!(cache.get("tidal:track:a", Quality::Lossless).is_none());
+        assert_eq!(cache.size(), 0);
+        assert_eq!(ContentCache::peek(dir.clone(), Some(250)).size(), 0);
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::api::client::ApiError;
 use crate::api::tidal::TidalClient;
 use crate::api::tidal::events::EVENT_BATCH_URL;
-use crate::play_stats::{ListenLog, ListenRecord, StatsQuery, StatsReport};
+use crate::play_stats::{ImportSummary, ListenLog, ListenRecord, StatsQuery, StatsReport};
 use crate::tidal_engine::LocalState;
 use listen::{Listen, ListenTracker};
 use queue::{EventQueue, Pending};
@@ -174,6 +174,33 @@ impl PlayReporting {
         crate::play_stats::query(&mut log, query).map_err(|error| {
             log::warn!("unable to read the listening statistics: {error}");
             format!("Couldn't read the listening statistics: {error}")
+        })
+    }
+
+    /// Exports all locally tracked listens to `dest`. Blocking file work.
+    pub fn export_listens_blocking(&self, dest: &std::path::Path) -> Result<usize, String> {
+        let mut log = self.log.lock().unwrap_or_else(|lock| lock.into_inner());
+        log.export_to(dest).map_err(|error| {
+            log::warn!("unable to export listening history: {error}");
+            format!("Couldn't export listening history: {error}")
+        })
+    }
+
+    /// Imports and deduplicates listens from `src`. Blocking file work.
+    pub fn import_listens_blocking(&self, src: &std::path::Path) -> Result<ImportSummary, String> {
+        let mut log = self.log.lock().unwrap_or_else(|lock| lock.into_inner());
+        log.import_from(src).map_err(|error| {
+            log::warn!("unable to import listening history: {error}");
+            format!("Couldn't import listening history: {error}")
+        })
+    }
+
+    /// Clears all locally tracked listens on this device. Blocking file work.
+    pub fn clear_listens_blocking(&self) -> Result<usize, String> {
+        let mut log = self.log.lock().unwrap_or_else(|lock| lock.into_inner());
+        log.clear().map_err(|error| {
+            log::warn!("unable to clear listening history: {error}");
+            format!("Couldn't clear listening history: {error}")
         })
     }
 }

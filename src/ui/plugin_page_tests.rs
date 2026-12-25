@@ -93,7 +93,7 @@ pub(super) fn boxes(html: &str, size: [f32; 2]) -> HashMap<String, [f32; 4]> {
         let mut out = ctx.run_ui(input, |ui| {
             let scope = PageScope {
                 overlay: o.clone(),
-                vars: Arc::new(o.vars.clone()),
+                vars: o.vars.clone_arc(),
                 viewport: [size.x, size.y],
                 ..PageScope::default()
             };
@@ -250,7 +250,8 @@ fn a_pages_web_font_draws_its_text() {
             family: "Page Icons".into(),
             src: format!("url(data:font/ttf;base64,{inter})"),
             weight: Some("900".into()),
-        }],
+        }]
+        .into(),
         injected: vec![Injected {
             anchor: String::new(),
             position: Position::Append,

@@ -3951,31 +3951,11 @@ msgstr "あなたのリスニングがアーティストを支えています"
 msgid "Listening in Tidalfast"
 msgstr "Tidalfast での再生"
 
-#: src/ui/activity.rs:887
-msgid ""
-"Counted on this computer by Tidalfast only. TIDAL's numbers above include "
-"every app you listen with."
-msgstr ""
-"この PC の Tidalfast だけで集計しています。上の TIDAL の数値には、再生に使っ"
-"たすべてのアプリが含まれます。"
-
-#: src/ui/activity.rs:916
-msgid "Nothing played in Tidalfast this month yet."
-msgstr "今月はまだ Tidalfast で何も再生していません。"
-
 #. Translators: A listening time like "12 h 5 min". Keep {hours} and {minutes}.
 #: src/ui/activity.rs:924
 #, rust-format
 msgid "{hours} h {minutes} min"
 msgstr "{hours}時間{minutes}分"
-
-#: src/ui/activity.rs:929
-msgid "Listening time this month"
-msgstr "今月の再生時間"
-
-#: src/ui/activity.rs:932
-msgid "Streams this month"
-msgstr "今月の再生回数"
 
 #: src/ui/activity.rs:1065
 msgctxt "activity tab"
@@ -4659,3 +4639,188 @@ msgstr "無効なトークン"
 #: src/ui/settings.rs
 msgid "{count} queued"
 msgstr "{count}件待機中"
+
+msgid "Active days"
+msgstr "再生日数"
+
+msgid "Activity"
+msgstr "アクティビティ"
+
+msgid "Day of week"
+msgstr "曜日別"
+
+msgid "Listening time"
+msgstr "再生時間"
+
+msgid "Longest: {days}"
+msgstr "最長: {days}"
+
+msgid "No items yet."
+msgstr "まだ項目がありません。"
+
+msgid "No recent plays."
+msgstr "最近の再生はありません。"
+
+msgid "No streams counted in this month."
+msgstr "この月の再生数はありません。"
+
+msgid "Nothing played in Tidalfast in this period yet."
+msgstr "この期間にTidalfastで再生された曲はまだありません。"
+
+msgid "Streak"
+msgstr "連続日数"
+
+msgid "Streams"
+msgstr "再生数"
+
+msgid "Time of day"
+msgstr "時間帯別"
+
+msgid "Unique tracks"
+msgstr "ユニーク曲数"
+
+msgid "{minutes} min"
+msgstr "{minutes} 分"
+
+msgid "{seconds} s"
+msgstr "{seconds} 秒"
+
+msgctxt "activity range"
+msgid "Today"
+msgstr "今日"
+
+msgctxt "activity range"
+msgid "7 Days"
+msgstr "7日間"
+
+msgctxt "activity range"
+msgid "This Month"
+msgstr "今月"
+
+msgctxt "activity range"
+msgid "This Year"
+msgstr "今年"
+
+msgctxt "activity range"
+msgid "All Time"
+msgstr "全期間"
+
+msgctxt "activity list"
+msgid "Tracks"
+msgstr "トラック"
+
+msgctxt "activity list"
+msgid "Artists"
+msgstr "アーティスト"
+
+msgctxt "activity list"
+msgid "Albums"
+msgstr "アルバム"
+
+msgctxt "activity list"
+msgid "Recent"
+msgstr "最近"
+
+msgctxt "activity sort"
+msgid "Streams"
+msgstr "再生数"
+
+msgctxt "activity sort"
+msgid "Time"
+msgstr "時間"
+
+
+msgctxt "weekday short"
+msgid "Mon"
+msgstr "月"
+
+msgctxt "weekday short"
+msgid "Tue"
+msgstr "火"
+
+msgctxt "weekday short"
+msgid "Wed"
+msgstr "水"
+
+msgctxt "weekday short"
+msgid "Thu"
+msgstr "木"
+
+msgctxt "weekday short"
+msgid "Fri"
+msgstr "金"
+
+msgctxt "weekday short"
+msgid "Sat"
+msgstr "土"
+
+msgctxt "weekday short"
+msgid "Sun"
+msgstr "日"
+
+msgid "{count} day"
+msgid_plural "{count} days"
+msgstr[0] "{count} 日"
+
+msgid "{count} listen"
+msgid_plural "{count} listens"
+msgstr[0] "{count} 回再生"
+
+msgid "{count} artist"
+msgid_plural "{count} artists"
+msgstr[0] "{count} 組のアーティスト"
+
+msgid "{count} album"
+msgid_plural "{count} albums"
+msgstr[0] "{count} 枚のアルバム"
+
+msgctxt "activity history"
+msgid "Import"
+msgstr "インポート"
+
+msgctxt "activity history"
+msgid "Export"
+msgstr "エクスポート"
+
+msgctxt "activity history"
+msgid "Clear"
+msgstr "消去"
+
+msgid "Import and merge listening history (.jsonl, .csv, .json)"
+msgstr "再生履歴をインポートして統合 (.jsonl, .csv, .json)"
+
+msgid "Export listening history (.jsonl, .csv, .json)"
+msgstr "再生履歴をエクスポート (.jsonl, .csv, .json)"
+
+msgid "Clear local listening history"
+msgstr "ローカルの再生履歴を消去"
+
+msgid "Export listening history"
+msgstr "再生履歴をエクスポート"
+
+msgid "Import listening history"
+msgstr "再生履歴をインポート"
+
+msgid "Clear listening history?"
+msgstr "再生履歴を消去しますか？"
+
+msgid "This removes all locally tracked plays in Tidalfast on this device. Your TIDAL My Activity is not affected."
+msgstr "このデバイス上のTidalfastにローカル記録された再生履歴をすべて削除します。TIDALのマイアクティビティには影響しません。"
+
+msgid "Listening history cleared"
+msgstr "再生履歴を消去しました"
+
+msgid "No new listens to import"
+msgstr "インポートする新しい再生履歴はありません"
+
+msgid "Exported {count} listen"
+msgid_plural "Exported {count} listens"
+msgstr[0] "{count} 件の再生履歴をエクスポートしました"
+
+msgid "Imported {count} listen"
+msgid_plural "Imported {count} listens"
+msgstr[0] "{count} 件の再生履歴をインポートしました"
+
+msgid "{count} duplicate skipped"
+msgid_plural "{count} duplicates skipped"
+msgstr[0] "{count} 件の重複をスキップ"

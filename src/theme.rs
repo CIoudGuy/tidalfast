@@ -519,7 +519,17 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
     style.spacing.interact_size = Vec2::new(40.0, 28.0);
     style.spacing.menu_margin = egui::Margin::same(6);
     style.spacing.window_margin = egui::Margin::same(16);
-    style.spacing.scroll = egui::style::ScrollStyle {
+    style.spacing.scroll = default_scroll_style();
+    style.interaction.selectable_labels = false;
+    style.interaction.tooltip_delay = 0.4;
+    style.animation_time = crate::motion::ANIMATION_TIME;
+    style.url_in_tooltip = false;
+}
+
+/// Tidalfast's native floating scrollbar look before any Luna CSS theme
+/// overrides `scrollbar-width`, `scrollbar-color`, or `::-webkit-scrollbar*`.
+pub fn default_scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
         bar_width: 8.0,
         floating_width: 6.0,
         floating_allocated_width: 0.0,
@@ -533,11 +543,7 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
         interact_handle_opacity: 0.85,
         foreground_color: true,
         ..egui::style::ScrollStyle::floating()
-    };
-    style.interaction.selectable_labels = false;
-    style.interaction.tooltip_delay = 0.4;
-    style.animation_time = crate::motion::ANIMATION_TIME;
-    style.url_in_tooltip = false;
+    }
 }
 
 /// Hanken Grotesk at its four weights with the monochrome emoji face right behind it

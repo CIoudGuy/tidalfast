@@ -435,8 +435,11 @@ try {
     let end = Instant::now() + Duration::from_secs(5);
     let f = loop {
         luna.sync(Duration::from_secs(5));
+        // Frame 1 fills the FBO + draws once; frame 2 draws the canvas-only pass
+        // carrying frame 1 in `prior`; frame 3 is pixel-identical and deduplicated.
         if let Some(Frame::Gl(f)) = canvas::frame(id)
-            && f.version >= 3
+            && f.version >= 2
+            && !f.prior.is_empty()
         {
             break f;
         }

@@ -260,7 +260,90 @@ fn uri_id<'a>(uri: &'a str, kind: &str) -> Option<&'a str> {
 }
 
 fn backoff(attempt: u32) -> Duration {
-    FIRST_BACKOFF * 2u32.pow(attempt.saturating_sub(1))
+    static JITTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let base_ms = (FIRST_BACKOFF * 2u32.pow(attempt.saturating_sub(1))).as_millis() as u64;
+    // Bounded +/-15% jitter via fast xorshift mix to avoid thundering-herd retries.
+    let mut x = JITTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    let pct = 85 + (x % 31); // 85..=115%
+    Duration::from_millis((base_ms.saturating_mul(pct)) / 100)
+}
+
+/// Parses an HTTP `Retry-After` header value: non-negative integer/fractional
+/// seconds (`"5"`, `"1.5"`) or an RFC 7231 IMF-fixdate (`"Wed, 21 Oct 2015
+/// 07:28:00 GMT"`). Past dates clamp to `Duration::ZERO`.
+fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+    }
+    if let Ok(secs) = trimmed.parse::<f64>()
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return Some(Duration::from_secs_f64(
+            secs.min(MAX_RETRY_AFTER.as_secs_f64()),
+        ));
+    }
+    let target = parse_imf_fixdate(trimmed)?;
+    let wait = target.duration_since(now).unwrap_or(Duration::ZERO);
+    Some(wait.min(MAX_RETRY_AFTER))
+}
+
+/// Parses RFC 7231 IMF-fixdate (`"Wed, 21 Oct 2015 07:28:00 GMT"`) into `SystemTime`.
+fn parse_imf_fixdate(s: &str) -> Option<std::time::SystemTime> {
+    let (_, rest) = s.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let mon_str = parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() || !tz.eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let month: u32 = match mon_str.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let mut t = time_str.split(':');
+    let hour: u32 = t.next()?.parse().ok()?;
+    let min: u32 = t.next()?.parse().ok()?;
+    let sec: u32 = t.next()?.parse().ok()?;
+    if t.next().is_some() || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (UTC days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?;
+    if secs < 0 {
+        return None;
+    }
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(secs as u64))
 }
 
 #[derive(Clone)]
@@ -830,12 +913,15 @@ impl TidalClient {
     /// tokens are still refreshed, and rate limits still waited out.
     async fn send_keeping(&self, call: Call, keep_errors: bool) -> Result<Reply> {
         let tokens = self.tokens()?;
-        let http = self.http.client().map_err(ApiError::Network)?;
         let _activity = ActivityGuard::begin(&self.activity);
         let mut refreshed = false;
         let mut attempt = 0;
         loop {
+            // Check before and after cooldown so enabling offline mode or
+            // switching proxies during a 429/5xx backoff takes effect immediately.
+            let _ = self.http.client().map_err(ApiError::Network)?;
             self.wait_cooldown().await;
+            let http = self.http.client().map_err(ApiError::Network)?;
             let permit = if call.priority {
                 None
             } else {
@@ -954,8 +1040,7 @@ impl TidalClient {
                     let wait = headers
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.trim().parse::<u64>().ok())
-                        .map(Duration::from_secs)
+                        .and_then(|value| parse_retry_after(value, std::time::SystemTime::now()))
                         .unwrap_or_else(|| backoff(attempt))
                         .min(MAX_RETRY_AFTER);
                     log::debug!("TIDAL rate limited {path}; waiting {wait:?}");
@@ -964,7 +1049,19 @@ impl TidalClient {
                 }
                 500..=599 if call.idempotent() && attempt < RETRIES => {
                     attempt += 1;
-                    tokio::time::sleep(backoff(attempt)).await;
+                    let _ = self.http.client().map_err(ApiError::Network)?;
+                    let wait = if status == 503 {
+                        headers
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| {
+                                parse_retry_after(value, std::time::SystemTime::now())
+                            })
+                            .unwrap_or_else(|| backoff(attempt))
+                    } else {
+                        backoff(attempt)
+                    };
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
                 _ => {
@@ -2561,6 +2658,14 @@ impl TidalClient {
             .get(Call::new(Method::GET, self.v1(&format!("tracks/{id}"))))
             .await?;
         Ok(convert::track(raw))
+    }
+
+    /// An album's metadata only (no tracks fetch), used for lightweight cover resolution.
+    pub async fn album_meta(&self, id: &str) -> Result<Album> {
+        let raw: RawAlbum = self
+            .get(Call::new(Method::GET, self.v1(&format!("albums/{id}"))))
+            .await?;
+        Ok(convert::album(raw))
     }
 
     /// An album with its first page of tracks in `tracks`.
@@ -4918,5 +5023,39 @@ mod video_api_tests {
                 .any(|r| r.contains("limit=1&") || r.contains("limit=1 ")),
             "must never probe a module with limit=1: {reqs2:?}"
         );
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_floats_and_imf_fixdate_and_backoff_is_jittered() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(parse_retry_after("7", now), Some(Duration::from_secs(7)));
+        assert_eq!(
+            parse_retry_after("1.5", now),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(parse_retry_after("999", now), Some(MAX_RETRY_AFTER));
+        assert_eq!(parse_retry_after("-5", now), None);
+        assert_eq!(parse_retry_after("NaN", now), None);
+        // 2023-11-14 22:13:20 GMT == 1_700_000_000; +12s => 22:13:32 GMT.
+        assert_eq!(
+            parse_retry_after("Tue, 14 Nov 2023 22:13:32 GMT", now),
+            Some(Duration::from_secs(12))
+        );
+        // Past HTTP-date clamps to zero wait.
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("garbage date", now), None);
+
+        // Jittered backoff stays within +/-15% of exponential base.
+        for attempt in 1..=3 {
+            let base = (FIRST_BACKOFF * 2u32.pow(attempt - 1)).as_millis();
+            let got = backoff(attempt).as_millis();
+            assert!(
+                got >= base * 85 / 100 && got <= base * 115 / 100 + 1,
+                "attempt {attempt} backoff {got}ms out of jitter band around {base}ms"
+            );
+        }
     }
 }

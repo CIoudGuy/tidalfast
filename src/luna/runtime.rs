@@ -1599,6 +1599,25 @@ fn publish_overlay(inner: &S, mut ov: DomOverlay) -> Result<Value, String> {
 /// element (the runtime then has nothing to parse but those styles).
 /// `"missing"` when one is not in it: dom.js then sends the whole overlay.
 fn patch_overlay(inner: &S, styles: Vec<(u64, Style)>) -> Result<Value, String> {
+    fn inspect(
+        nodes: &[VNode],
+        styles: &HashMap<u64, Style>,
+        found: &mut usize,
+        changed: &mut bool,
+    ) {
+        for n in nodes {
+            if let Some(s) = styles.get(&n.id) {
+                *found += 1;
+                if n.style != *s {
+                    *changed = true;
+                }
+            }
+            if n.from.is_some() {
+                *changed = true;
+            }
+            inspect(&n.children, styles, found, changed);
+        }
+    }
     fn restyle(nodes: &mut [VNode], styles: &mut HashMap<u64, Style>) {
         for n in nodes {
             if let Some(s) = styles.remove(&n.id) {
@@ -1609,24 +1628,61 @@ fn patch_overlay(inner: &S, styles: Vec<(u64, Style)>) -> Result<Value, String> 
             restyle(&mut n.children, styles);
         }
     }
+    let (cell, host) = {
+        let i = inner.borrow();
+        (i.overlay.clone(), i.host.clone())
+    };
+    let mut styles: HashMap<u64, Style> = styles.into_iter().collect();
+    let expected = styles.len();
     let cur = {
-        let cell = inner.borrow().overlay.clone();
         let Ok(cur) = cell.lock() else {
             return Ok(Value::Null);
         };
         cur.clone()
     };
-    let mut ov = (*cur).clone();
-    let mut styles: HashMap<u64, Style> = styles.into_iter().collect();
-    for at in &mut ov.injected {
-        restyle(&mut at.nodes, &mut styles);
+    let mut found = 0usize;
+    let mut changed = false;
+    for at in &cur.injected {
+        inspect(&at.nodes, &styles, &mut found, &mut changed);
     }
-    if styles.is_empty() {
-        inner.borrow_mut().overlay_taken += 1;
-        publish_overlay(inner, ov)
+    if found < expected {
+        return Ok(json!("missing"));
+    }
+    let published = if !changed {
+        false
     } else {
-        Ok(json!("missing"))
+        // `hosts`, `vars`, `fonts`, `keyframes`, and `image_overrides` are
+        // copy-on-write `Shared<T>`, so this shares them via O(1) `Arc::clone`
+        // and only clones `injected` to apply the style patch.
+        let mut ov = (*cur).clone();
+        for at in &mut ov.injected {
+            restyle(&mut at.nodes, &mut styles);
+        }
+        if !styles.is_empty() {
+            return Ok(json!("missing"));
+        }
+        // Style-only patches leave root theme, host overrides, and box
+        // topology untouched, so theme versions carry forward and
+        // `may_move_boxes` is guaranteed false without scanning the full
+        // overlay again.
+        ov.root_theme_version = cur.root_theme_version;
+        ov.theme_version = cur.theme_version;
+        ov.version = cur.version + 1;
+        drop(cur);
+        let Ok(mut slot) = cell.lock() else {
+            return Ok(Value::Null);
+        };
+        *slot = Arc::new(ov);
+        true
+    };
+    inner.borrow_mut().overlay_taken += 1;
+    if !published {
+        return Ok(Value::Null);
     }
+    inner.borrow().sync_active_content();
+    REPAINTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    host.changed();
+    Ok(Value::Bool(false))
 }
 
 /// `dom.overlay_patch`: what changed since the overlay dom.js sent last,
@@ -1681,6 +1737,7 @@ impl OverlayPatch {
                 vars,
                 page,
                 wimp_fill,
+                scrollbar,
                 fonts,
                 scroll_to,
                 scroll_top,
@@ -1696,9 +1753,13 @@ impl OverlayPatch {
             );
         }
         for key in &self.hosts_removed {
-            ov.hosts.remove(key);
+            if ov.hosts.contains_key(key) {
+                ov.hosts.remove(key);
+            }
         }
-        ov.hosts.extend(self.hosts);
+        if !self.hosts.is_empty() {
+            ov.hosts.extend(self.hosts);
+        }
         if let Some(n) = self.injected_len {
             ov.injected.truncate(n);
             ov.injected.resize_with(n, || super::dom::Injected {

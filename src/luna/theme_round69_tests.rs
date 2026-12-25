@@ -5,7 +5,6 @@
 //! `#main`/page gradient palette detection, and `mix-blend-mode` on anchors.
 //! All tests use synthetic made-up themes with zero per-theme runtime hooks.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -584,7 +583,6 @@ fn palette_detects_main_and_page_gradients_and_mix_blend_mode() {
     );
     let mut o_blend = DomOverlay {
         version: 695,
-        vars: BTreeMap::new(),
         ..DomOverlay::default()
     };
     o_blend.hosts.insert(

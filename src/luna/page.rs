@@ -1067,22 +1067,28 @@ pub(crate) fn stylesheet(url: &str) -> Result<String, String> {
     if let Some(hit) = FETCHED.lock().ok().and_then(|c| c.get(url).cloned()) {
         return hit;
     }
+    static CLIENT: std::sync::LazyLock<Result<reqwest::blocking::Client, String>> =
+        std::sync::LazyLock::new(|| {
+            reqwest::blocking::Client::builder()
+                .user_agent(concat!("Tidalfast-Luna/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(15))
+                .tcp_keepalive(Some(Duration::from_secs(30)))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 10 {
+                        attempt.error("too many redirects")
+                    } else if super::runtime::is_secure_source(attempt.url().as_str()) {
+                        attempt.follow()
+                    } else {
+                        attempt.error("not https")
+                    }
+                }))
+                .build()
+                .map_err(|e| e.to_string())
+        });
     let fetched = (|| {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(concat!("Tidalfast-Luna/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    attempt.error("too many redirects")
-                } else if super::runtime::is_secure_source(attempt.url().as_str()) {
-                    attempt.follow()
-                } else {
-                    attempt.error("not https")
-                }
-            }))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = CLIENT.as_ref().map_err(Clone::clone)?;
         let response = client
             .get(url)
             .send()

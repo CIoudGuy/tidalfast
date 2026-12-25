@@ -465,6 +465,7 @@ pub struct App {
     pub demo_compact: bool,
     applied_dark: Option<bool>,
     applied_theme_key: Option<(bool, Option<u64>, Palette)>,
+    applied_scroll_style: Option<egui::style::ScrollStyle>,
     media_controls_dirty: bool,
     media_controls_last: Option<MediaSyncSnapshot>,
     /// Reveals new colours from the middle of the window outwards.
@@ -502,6 +503,8 @@ pub struct App {
     pub activity: crate::activity::ActivityState,
     /// The demo's fixed day for My Activity; its data is never asked for.
     pub activity_fixed_day: Option<jiff::civil::Date>,
+    /// True while a native Export or Import listening-history dialog/task runs.
+    pub activity_io_busy: bool,
     /// TIDAL's Feed page.
     pub feed: Loadable<crate::api::models::Feed>,
     /// The sidebar's Feed counter and its polling.
@@ -1089,6 +1092,8 @@ impl App {
         // Creator names seen before show at once; the app asks again only
         // once an answer has expired.
         let user_name_cache = crate::user_names::NameCache::load(&dirs.user_names_file());
+        let mut activity = crate::activity::ActivityState::default();
+        activity.art = crate::activity::ActivityArtCache::load(&dirs.activity_art_file());
         let mut user_names = HashMap::new();
         let mut user_names_missing = HashSet::new();
         for (id, name) in user_name_cache.fresh(crate::user_names::now_secs()) {
@@ -1247,6 +1252,7 @@ impl App {
             demo_compact: false,
             applied_dark: None,
             applied_theme_key: None,
+            applied_scroll_style: None,
             media_controls_dirty: true,
             media_controls_last: None,
             theme_transition: fastframe_theme::Transition::default(),
@@ -1265,8 +1271,9 @@ impl App {
             shelf_pages: HashMap::new(),
             page_titles: HashMap::new(),
             profiles: HashMap::new(),
-            activity: Default::default(),
+            activity,
             activity_fixed_day: None,
+            activity_io_busy: false,
             feed: Loadable::NotLoaded,
             feed_badge: Default::default(),
             home_tab: None,
@@ -1550,6 +1557,7 @@ impl App {
         ctx.set_theme(self.theme_preference());
         self.applied_dark = None;
         self.applied_theme_key = None;
+        self.applied_scroll_style = None;
         self.window_hidden = false;
         self.hide_intent = false;
         self.wants_show = false;
@@ -2490,6 +2498,544 @@ impl App {
             .map(|artist| artist.name.clone())
     }
 
+    /// Lightweight fingerprint of in-memory artwork caches so offline or
+    /// disconnected frames do not re-scan thousands of library entries at 60 Hz.
+    fn local_activity_art_seed_stamp(
+        &self,
+        report: Option<&crate::play_stats::StatsReport>,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.activity.reports.len().hash(&mut h);
+        for (k, r) in &self.activity.reports {
+            k.year.hash(&mut h);
+            k.month.hash(&mut h);
+            r.get().map_or(0usize, |m| m.artists.len()).hash(&mut h);
+        }
+        self.track_cache.len().hash(&mut h);
+        self.library.liked.items.len().hash(&mut h);
+        self.library.albums.items.len().hash(&mut h);
+        self.library.artists.items.len().hash(&mut h);
+        self.album_pages.len().hash(&mut h);
+        self.artist_pages.len().hash(&mut h);
+        self.playlist_pages.len().hash(&mut h);
+        self.mix_pages.len().hash(&mut h);
+        self.home
+            .top_artists
+            .get()
+            .map_or(0usize, |a| a.len())
+            .hash(&mut h);
+        self.search
+            .results
+            .get()
+            .map_or(0usize, |r| {
+                r.tracks.as_ref().map_or(0, |p| p.items.len())
+                    + r.albums.as_ref().map_or(0, |p| p.items.len())
+                    + r.artists.as_ref().map_or(0, |p| p.items.len())
+            })
+            .hash(&mut h);
+        if let Some(track) = &self.local.track {
+            track.uri.hash(&mut h);
+        }
+        if let Some(rep) = report {
+            rep.total_records.hash(&mut h);
+            rep.totals.listens.hash(&mut h);
+            rep.recent.len().hash(&mut h);
+        }
+        h.finish().max(1)
+    }
+
+    /// Populates [`crate::activity::ActivityState::art`] from artwork already in memory
+    /// (loaded TIDAL My Activity reports, track/liked caches, album/artist/
+    /// playlist/mix pages, search results, library, active playback, and home
+    /// top artists) with zero network requests.
+    pub fn seed_local_activity_art(&mut self) {
+        self.seed_local_activity_art_with(None);
+    }
+
+    fn seed_local_activity_art_with(&mut self, report: Option<&crate::play_stats::StatsReport>) {
+        let mut artists: Vec<(String, String)> = Vec::new();
+        for month_report in self.activity.reports.values() {
+            if let Some(month) = month_report.get() {
+                for artist in &month.artists {
+                    if artist.id.is_empty() {
+                        continue;
+                    }
+                    let url = crate::api::models::pick_image(&artist.thumbnail, 160)
+                        .or_else(|| crate::api::models::pick_image(&artist.picture, 160));
+                    if let Some(url) = url {
+                        artists.push((artist.id.clone(), url.to_string()));
+                    }
+                }
+            }
+        }
+        for (id, url) in artists {
+            self.activity.art.seed_artist(&id, url);
+        }
+        let seed_album_artists =
+            |art: &mut crate::activity::ActivityArtCache, album: &crate::api::models::Album| {
+                for artist in &album.artists {
+                    if let Some(id) = artist.id.as_deref()
+                        && let Some(pic) = artist.picture.as_deref()
+                    {
+                        art.seed_artist(id, pic.to_string());
+                    }
+                }
+            };
+        let seed_track_obj = |art: &mut crate::activity::ActivityArtCache,
+                              track: &crate::api::models::Track| {
+            if let Some(album) = &track.album {
+                if let Some(url) = crate::api::models::pick_image(&album.images, 160) {
+                    if let Some(id) = track
+                        .id
+                        .as_deref()
+                        .or_else(|| crate::util::uri_id(&track.uri))
+                    {
+                        art.seed_track(id, url.to_string());
+                    }
+                    if !album.id.is_empty() {
+                        art.seed_album(&album.id, url.to_string());
+                    }
+                }
+                seed_album_artists(art, album);
+            }
+        };
+        if let Some(rep) = report {
+            for entry in rep
+                .top_tracks_by_plays
+                .iter()
+                .chain(&rep.top_tracks_by_time)
+            {
+                if entry.image.is_empty() {
+                    continue;
+                }
+                if let Some(id) = crate::util::uri_id(&entry.uri) {
+                    self.activity.art.seed_track(id, entry.image.clone());
+                }
+                if let Some(album_id) = crate::util::uri_id(&entry.album_uri) {
+                    self.activity.art.seed_album(album_id, entry.image.clone());
+                }
+            }
+            for entry in rep
+                .top_albums_by_plays
+                .iter()
+                .chain(&rep.top_albums_by_time)
+            {
+                if !entry.image.is_empty()
+                    && let Some(id) = crate::util::uri_id(&entry.uri)
+                {
+                    self.activity.art.seed_album(id, entry.image.clone());
+                }
+            }
+            for entry in rep
+                .top_artists_by_plays
+                .iter()
+                .chain(&rep.top_artists_by_time)
+            {
+                if !entry.image.is_empty()
+                    && let Some(id) = crate::util::uri_id(&entry.uri)
+                {
+                    self.activity.art.seed_artist(id, entry.image.clone());
+                }
+            }
+            for item in &rep.recent {
+                if !item.image.is_empty() {
+                    self.activity
+                        .art
+                        .seed_track(&item.track_id, item.image.clone());
+                    self.activity
+                        .art
+                        .seed_album(&item.album_id, item.image.clone());
+                }
+                for ((aid, _), img) in item.artists.iter().zip(&item.artist_images) {
+                    if !aid.is_empty() && !img.is_empty() {
+                        self.activity.art.seed_artist(aid, img.clone());
+                    }
+                }
+            }
+        }
+        for (id, track) in &self.track_cache {
+            if let Some(album) = &track.album {
+                if let Some(url) = crate::api::models::pick_image(&album.images, 160) {
+                    self.activity.art.seed_track(id, url.to_string());
+                    if !album.id.is_empty() {
+                        self.activity.art.seed_album(&album.id, url.to_string());
+                    }
+                }
+                seed_album_artists(&mut self.activity.art, album);
+            }
+        }
+        for saved in &self.library.liked.items {
+            seed_track_obj(&mut self.activity.art, &saved.track);
+        }
+        for saved in &self.library.albums.items {
+            if !saved.album.id.is_empty()
+                && let Some(url) = crate::api::models::pick_image(&saved.album.images, 160)
+            {
+                self.activity
+                    .art
+                    .seed_album(&saved.album.id, url.to_string());
+            }
+            seed_album_artists(&mut self.activity.art, &saved.album);
+        }
+        for (id, page) in &self.album_pages {
+            if let Some(album) = page.album.get() {
+                if let Some(url) = crate::api::models::pick_image(&album.images, 160) {
+                    self.activity.art.seed_album(id, url.to_string());
+                }
+                seed_album_artists(&mut self.activity.art, album);
+            }
+        }
+        for page in self.playlist_pages.values() {
+            for item in &page.items.items {
+                if let Some(crate::api::models::PlayableItem::Track(track)) = &item.track {
+                    seed_track_obj(&mut self.activity.art, track);
+                }
+            }
+        }
+        for page in self.mix_pages.values() {
+            for track in &page.tracks.items {
+                seed_track_obj(&mut self.activity.art, track);
+            }
+        }
+        for artist in &self.library.artists.items {
+            if !artist.id.is_empty()
+                && let Some(url) = crate::api::models::pick_image(&artist.images, 160)
+            {
+                self.activity.art.seed_artist(&artist.id, url.to_string());
+            }
+        }
+        for (id, page) in &self.artist_pages {
+            if let Some(artist) = page.artist.get()
+                && let Some(url) = crate::api::models::pick_image(&artist.images, 160)
+            {
+                self.activity.art.seed_artist(id, url.to_string());
+            }
+            if let Some(related) = page.related.get() {
+                for artist in related {
+                    if !artist.id.is_empty()
+                        && let Some(url) = crate::api::models::pick_image(&artist.images, 160)
+                    {
+                        self.activity.art.seed_artist(&artist.id, url.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(top) = self.home.top_artists.get() {
+            for artist in top.iter() {
+                if !artist.id.is_empty()
+                    && let Some(url) = crate::api::models::pick_image(&artist.images, 160)
+                {
+                    self.activity.art.seed_artist(&artist.id, url.to_string());
+                }
+            }
+        }
+        if let Some(results) = self.search.results.get() {
+            if let Some(tracks) = &results.tracks {
+                for track in &tracks.items {
+                    seed_track_obj(&mut self.activity.art, track);
+                }
+            }
+            if let Some(albums) = &results.albums {
+                for album in &albums.items {
+                    if !album.id.is_empty()
+                        && let Some(url) = crate::api::models::pick_image(&album.images, 160)
+                    {
+                        self.activity.art.seed_album(&album.id, url.to_string());
+                    }
+                    seed_album_artists(&mut self.activity.art, album);
+                }
+            }
+            if let Some(artists) = &results.artists {
+                for artist in &artists.items {
+                    if !artist.id.is_empty()
+                        && let Some(url) = crate::api::models::pick_image(&artist.images, 160)
+                    {
+                        self.activity.art.seed_artist(&artist.id, url.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(track) = &self.local.track {
+            if let Some(url) = track
+                .art_small_url
+                .as_deref()
+                .or(track.art_url.as_deref())
+                .filter(|u| !u.is_empty())
+            {
+                if let Some(id) = crate::util::uri_id(&track.uri) {
+                    self.activity.art.seed_track(id, url.to_string());
+                }
+                if let Some(aid) = track.album_uri.as_deref().and_then(crate::util::uri_id) {
+                    self.activity.art.seed_album(aid, url.to_string());
+                }
+            }
+            for artist in &track.artists {
+                if let Some(id) = artist.id.as_deref()
+                    && let Some(pic) = artist.picture.as_deref()
+                {
+                    self.activity.art.seed_artist(id, pic.to_string());
+                }
+            }
+        }
+        self.activity.art.trim_to_cap();
+    }
+
+    /// Resolves missing artwork for the rows currently visible in the local
+    /// My Activity tab: first from in-memory caches, then via one deduplicated
+    /// background batch request to TIDAL.
+    pub fn resolve_local_activity_art(&mut self, report: &crate::play_stats::StatsReport) {
+        use crate::activity::{LOCAL_TOP_TRACKS, LocalSort, LocalTab};
+
+        let mut want_tracks: Vec<String> = Vec::new();
+        let mut want_albums: Vec<String> = Vec::new();
+        let mut want_artists: Vec<String> = Vec::new();
+        let mut saw_miss = false;
+
+        let tab = self.activity.local_tab;
+        let sort = self.activity.local_sort;
+
+        // A track row wants an album lookup first; if the album is confirmed
+        // absent (`Some(None)`) or empty, fall back to looking up the track ID.
+        let track_needs_seed =
+            |art: &crate::activity::ActivityArtCache, track_id: &str, album_id: &str| {
+                if art.track_url(track_id, album_id).is_some() {
+                    return false;
+                }
+                if !album_id.is_empty() && !art.albums.contains_key(album_id) {
+                    return !art.albums_in_flight.contains(album_id);
+                }
+                !track_id.is_empty()
+                    && !art.tracks.contains_key(track_id)
+                    && !art.tracks_in_flight.contains(track_id)
+            };
+
+        // First check if any visible row still needs seeding or lookup (O(20) steady-state).
+        match tab {
+            LocalTab::Tracks => {
+                let items = if sort == LocalSort::Time {
+                    &report.top_tracks_by_time
+                } else {
+                    &report.top_tracks_by_plays
+                };
+                for entry in items.iter().take(LOCAL_TOP_TRACKS) {
+                    if !entry.image.is_empty() {
+                        continue;
+                    }
+                    let track_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    let album_id = crate::util::uri_id(&entry.album_uri).unwrap_or_default();
+                    if track_needs_seed(&self.activity.art, track_id, album_id) {
+                        saw_miss = true;
+                        break;
+                    }
+                }
+            }
+            LocalTab::Artists => {
+                let items = if sort == LocalSort::Time {
+                    &report.top_artists_by_time
+                } else {
+                    &report.top_artists_by_plays
+                };
+                for entry in items.iter().take(LOCAL_TOP_TRACKS) {
+                    if !entry.image.is_empty() {
+                        continue;
+                    }
+                    let artist_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    if !artist_id.is_empty()
+                        && !self.activity.art.artists.contains_key(artist_id)
+                        && !self.activity.art.artists_in_flight.contains(artist_id)
+                    {
+                        saw_miss = true;
+                        break;
+                    }
+                }
+            }
+            LocalTab::Albums => {
+                let items = if sort == LocalSort::Time {
+                    &report.top_albums_by_time
+                } else {
+                    &report.top_albums_by_plays
+                };
+                for entry in items.iter().take(LOCAL_TOP_TRACKS) {
+                    if !entry.image.is_empty() {
+                        continue;
+                    }
+                    let album_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    if !album_id.is_empty()
+                        && !self.activity.art.albums.contains_key(album_id)
+                        && !self.activity.art.albums_in_flight.contains(album_id)
+                    {
+                        saw_miss = true;
+                        break;
+                    }
+                }
+            }
+            LocalTab::Recent => {
+                for item in &report.recent {
+                    if !item.image.is_empty() {
+                        continue;
+                    }
+                    if track_needs_seed(&self.activity.art, &item.track_id, &item.album_id) {
+                        saw_miss = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !saw_miss {
+            return;
+        }
+
+        // Pull anything already known in App caches only when those caches changed
+        // (prevents O(N_library) rescans at 60 FPS while offline or disconnected).
+        let stamp = self.local_activity_art_seed_stamp(Some(report));
+        if self.activity.art.seed_stamp != stamp {
+            let before = self.activity.art.resolved_count();
+            self.seed_local_activity_art_with(Some(report));
+            self.activity.art.seed_stamp = stamp;
+            if self.activity.art.resolved_count() > before {
+                self.save_activity_art();
+            }
+        }
+
+        if self.offline
+            || !self.is_connected()
+            || self.activity_fixed_day.is_some()
+            || !self.activity.art.can_fetch_now()
+        {
+            return;
+        }
+
+        let queue_track = |art: &mut crate::activity::ActivityArtCache,
+                           track_id: &str,
+                           album_id: &str,
+                           want_albums: &mut Vec<String>,
+                           want_tracks: &mut Vec<String>| {
+            if art.track_url(track_id, album_id).is_some() {
+                return;
+            }
+            if !album_id.is_empty() && !art.albums.contains_key(album_id) {
+                if art.albums_in_flight.insert(album_id.to_string()) {
+                    want_albums.push(album_id.to_string());
+                }
+                return;
+            }
+            // Either no album_id or album lookup returned confirmed Missing (`Some(None)`):
+            // fall back to looking up the track itself.
+            if !track_id.is_empty()
+                && !art.tracks.contains_key(track_id)
+                && art.tracks_in_flight.insert(track_id.to_string())
+            {
+                want_tracks.push(track_id.to_string());
+            }
+        };
+
+        match tab {
+            LocalTab::Tracks => {
+                let items = if sort == LocalSort::Time {
+                    &report.top_tracks_by_time
+                } else {
+                    &report.top_tracks_by_plays
+                };
+                for entry in items.iter().take(LOCAL_TOP_TRACKS) {
+                    if !entry.image.is_empty() {
+                        continue;
+                    }
+                    let track_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    let album_id = crate::util::uri_id(&entry.album_uri).unwrap_or_default();
+                    queue_track(
+                        &mut self.activity.art,
+                        track_id,
+                        album_id,
+                        &mut want_albums,
+                        &mut want_tracks,
+                    );
+                }
+            }
+            LocalTab::Artists => {
+                let items = if sort == LocalSort::Time {
+                    &report.top_artists_by_time
+                } else {
+                    &report.top_artists_by_plays
+                };
+                for entry in items.iter().take(LOCAL_TOP_TRACKS) {
+                    if !entry.image.is_empty() {
+                        continue;
+                    }
+                    let artist_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    if artist_id.is_empty()
+                        || self.activity.art.artists.contains_key(artist_id)
+                        || !self
+                            .activity
+                            .art
+                            .artists_in_flight
+                            .insert(artist_id.to_string())
+                    {
+                        continue;
+                    }
+                    want_artists.push(artist_id.to_string());
+                }
+            }
+            LocalTab::Albums => {
+                let items = if sort == LocalSort::Time {
+                    &report.top_albums_by_time
+                } else {
+                    &report.top_albums_by_plays
+                };
+                for entry in items.iter().take(LOCAL_TOP_TRACKS) {
+                    if !entry.image.is_empty() {
+                        continue;
+                    }
+                    let album_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    if album_id.is_empty()
+                        || self.activity.art.albums.contains_key(album_id)
+                        || !self
+                            .activity
+                            .art
+                            .albums_in_flight
+                            .insert(album_id.to_string())
+                    {
+                        continue;
+                    }
+                    want_albums.push(album_id.to_string());
+                }
+            }
+            LocalTab::Recent => {
+                for item in &report.recent {
+                    if !item.image.is_empty() {
+                        continue;
+                    }
+                    queue_track(
+                        &mut self.activity.art,
+                        &item.track_id,
+                        &item.album_id,
+                        &mut want_albums,
+                        &mut want_tracks,
+                    );
+                }
+            }
+        }
+
+        if !want_tracks.is_empty() || !want_albums.is_empty() || !want_artists.is_empty() {
+            self.backend.send(Command::ResolveActivityArt {
+                generation: self.activity.art.generation,
+                tracks: want_tracks,
+                albums: want_albums,
+                artists: want_artists,
+            });
+        }
+    }
+
+    fn save_activity_art(&mut self) {
+        if self.offline || self.activity_fixed_day.is_some() {
+            return;
+        }
+        if let Some(id) = self.user_id() {
+            self.activity.art.account = Some(id.to_string());
+        }
+        self.activity.art.save(&self.dirs.activity_art_file());
+    }
+
     pub fn known_artist(&self, id: &str) -> Option<&Artist> {
         self.library
             .artists
@@ -2731,7 +3277,82 @@ impl App {
                 }
                 Event::Stats { request, result } => {
                     self.activity.receive_stats(request, result);
+                    let before = self.activity.art.resolved_count();
+                    self.seed_local_activity_art();
+                    if self.activity.art.resolved_count() > before {
+                        self.save_activity_art();
+                    }
                 }
+                Event::ListensExported(outcome) => {
+                    self.activity_io_busy = false;
+                    if let Some(result) = outcome {
+                        match result {
+                            Ok(count) => {
+                                let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+                                self.toast(
+                                    ngettext(
+                                        self.locale,
+                                        "Exported {count} listen",
+                                        "Exported {count} listens",
+                                        count_u32,
+                                    )
+                                    .replace("{count}", &count.to_string()),
+                                );
+                            }
+                            Err(error) => self.toast(error),
+                        }
+                    }
+                }
+                Event::ListensImported(outcome) => {
+                    self.activity_io_busy = false;
+                    if let Some(result) = outcome {
+                        match result {
+                            Ok(summary) => {
+                                self.activity.reload_local();
+                                self.send_activity_commands();
+                                let msg = if summary.added == 0 {
+                                    gettext(self.locale, "No new listens to import").into_owned()
+                                } else {
+                                    let added_u32 =
+                                        u32::try_from(summary.added).unwrap_or(u32::MAX);
+                                    let base = ngettext(
+                                        self.locale,
+                                        "Imported {count} listen",
+                                        "Imported {count} listens",
+                                        added_u32,
+                                    )
+                                    .replace("{count}", &summary.added.to_string());
+                                    if summary.duplicates > 0 {
+                                        let dups_u32 =
+                                            u32::try_from(summary.duplicates).unwrap_or(u32::MAX);
+                                        let dup = ngettext(
+                                            self.locale,
+                                            "{count} duplicate skipped",
+                                            "{count} duplicates skipped",
+                                            dups_u32,
+                                        )
+                                        .replace("{count}", &summary.duplicates.to_string());
+                                        format!("{base} ({dup})")
+                                    } else {
+                                        base
+                                    }
+                                };
+                                self.toast(msg);
+                            }
+                            Err(error) => self.toast(error),
+                        }
+                    }
+                }
+                Event::ListensCleared(result) => match result {
+                    Ok(_) => {
+                        self.activity.art.clear_all();
+                        let _ = std::fs::remove_file(self.dirs.activity_art_file());
+                        self.activity.reload_local();
+                        self.send_activity_commands();
+                        self.toast(gettext(self.locale, "Listening history cleared"));
+                    }
+                    Err(error) => self.toast(error),
+                },
                 Event::MyActivity {
                     request,
                     query,
@@ -2739,7 +3360,25 @@ impl App {
                 } => {
                     let today = self.activity_today();
                     self.activity.receive(request, query, result, today);
+                    let before = self.activity.art.resolved_count();
+                    self.seed_local_activity_art();
+                    if self.activity.art.resolved_count() > before {
+                        self.save_activity_art();
+                    }
                     self.send_activity_commands();
+                }
+                Event::ActivityArt {
+                    generation,
+                    tracks,
+                    albums,
+                    artists,
+                } => {
+                    if generation == self.activity.art.generation && self.is_connected() {
+                        let changed = self.activity.art.receive(tracks, albums, artists);
+                        if changed {
+                            self.save_activity_art();
+                        }
+                    }
                 }
                 Event::Offline(event) => self.receive_offline(event),
                 Event::OfflineList(items) => {
@@ -2913,6 +3552,8 @@ impl App {
                 self.history_since = None;
                 self.session_dirty = true;
                 self.reset_data();
+                self.activity.reset();
+                let _ = std::fs::remove_file(self.dirs.activity_art_file());
             }
             AuthStatus::Failed(message) => {
                 self.sign_in_url = None;
@@ -3244,7 +3885,7 @@ impl App {
         self.shelf_pages.clear();
         self.page_titles.clear();
         self.uploads.reset();
-        self.activity.reset();
+        self.activity.reset_keeping_art();
         self.user_names.clear();
         self.user_names_missing.clear();
         self.user_images.clear();
@@ -4543,6 +5184,7 @@ impl App {
         };
         // Luna theme plugins recolour it; unchanged while Luna is off.
         let palette = crate::ui::plugin_dom::themed_palette(palette);
+        let mut theme_reapplied = false;
         if self.applied_dark != Some(dark) || self.palette != palette {
             // The first colours need no reveal.
             if self.reveal_theme_changes && !self.motion.reduced() && self.applied_dark.is_some() {
@@ -4557,6 +5199,14 @@ impl App {
             self.applied_dark = Some(dark);
             self.accents.clear();
             self.accent_pending.clear();
+            theme_reapplied = true;
+        }
+        let scroll = crate::ui::plugin_dom::themed_scroll_style(theme::default_scroll_style());
+        if theme_reapplied || self.applied_scroll_style != Some(scroll) {
+            let mut style = (*ctx.global_style()).clone();
+            style.spacing.scroll = scroll;
+            ctx.set_global_style(style);
+            self.applied_scroll_style = Some(scroll);
         }
         self.applied_theme_key = Some((dark, overlay_ver, self.palette));
     }
@@ -7358,6 +8008,9 @@ impl App {
                 Ok(user) => {
                     let due = std::mem::take(&mut self.account_caches_due);
                     let changed = self.user_id() != Some(user.id.as_str());
+                    if self.activity.bind_account(&user.id) {
+                        let _ = std::fs::remove_file(self.dirs.activity_art_file());
+                    }
                     if changed || due {
                         self.request_account_caches();
                     }
@@ -9654,6 +10307,7 @@ impl App {
         }
         if self.user_names.len() > MAX_SESSION_CACHE
             || self.user_names_missing.len() > MAX_SESSION_CACHE
+            || self.user_images.len() > MAX_SESSION_CACHE
         {
             let mut protected: HashSet<String> = self.profiles.keys().cloned().collect();
             if let Some(id) = self.user_id() {
@@ -9683,7 +10337,9 @@ impl App {
             }
             cap_map(&mut self.user_names, &protected, MAX_SESSION_CACHE);
             cap_set(&mut self.user_names_missing, &protected, MAX_SESSION_CACHE);
+            cap_map(&mut self.user_images, &protected, MAX_SESSION_CACHE);
         }
+        self.activity.art.trim_to_cap();
     }
 
     // ---- playback --------------------------------------------------------------
@@ -12866,6 +13522,60 @@ impl App {
                 let today = self.activity_today();
                 self.activity.select(month, today);
                 self.send_activity_commands();
+            }
+            Action::RefreshActivity => {
+                if self.offline || self.activity_fixed_day.is_some() {
+                    return;
+                }
+                let today = self.activity_today();
+                let account = self.user_id().map(str::to_string);
+                self.activity.refresh(account.as_deref(), today);
+                self.send_activity_commands();
+            }
+            Action::SetActivityLocalRange(range) => {
+                self.activity.set_local_range(range);
+                self.send_activity_commands();
+            }
+            Action::SetActivityLocalTab(tab) => {
+                self.activity.local_tab = tab;
+            }
+            Action::SetActivityLocalSort(sort) => {
+                self.activity.local_sort = sort;
+            }
+            Action::ExportActivityStats(path) => {
+                if self.activity_io_busy
+                    || ((self.offline || self.activity_fixed_day.is_some()) && path.is_none())
+                {
+                    return;
+                }
+                self.activity_io_busy = true;
+                self.backend.send(Command::ExportListens {
+                    path,
+                    title: gettext(self.locale, "Export listening history").into_owned(),
+                });
+            }
+            Action::ImportActivityStats(path) => {
+                if self.activity_io_busy
+                    || ((self.offline || self.activity_fixed_day.is_some()) && path.is_none())
+                {
+                    return;
+                }
+                self.activity_io_busy = true;
+                self.backend.send(Command::ImportListens {
+                    path,
+                    title: gettext(self.locale, "Import listening history").into_owned(),
+                });
+            }
+            Action::ClearActivityStats => {
+                self.dialog = None;
+                if self.offline || self.activity_fixed_day.is_some() {
+                    self.activity.local = Loadable::Loaded(std::sync::Arc::new(
+                        crate::play_stats::StatsReport::default(),
+                    ));
+                    self.toast(gettext(self.locale, "Listening history cleared"));
+                    return;
+                }
+                self.backend.send(Command::ClearListens);
             }
             Action::ShareActivity => {
                 if self.activity.share == crate::activity::Share::Idle {
@@ -31750,6 +32460,8 @@ mod equalizer_tests {
             app.user_names
                 .insert(format!("user{i}"), Some(format!("User {i}")));
             app.user_names_missing.insert(format!("missing{i}"));
+            app.user_images
+                .insert(format!("user{i}"), Some(format!("https://img/u{i}.jpg")));
         }
         app.evict_stale_pages();
 
@@ -31761,6 +32473,7 @@ mod equalizer_tests {
         assert!(app.details_refused.len() <= 2048);
         assert!(app.user_names.len() <= 2048);
         assert!(app.user_names_missing.len() <= 2048);
+        assert!(app.user_images.len() <= 2048);
         // Bijection invariant between track_recordings and recording_uris stays intact.
         for (uri, key) in &app.track_recordings {
             assert!(
@@ -32046,6 +32759,522 @@ mod equalizer_tests {
             .items;
         let uris: Vec<&str> = items.iter().map(|t| t.uri.as_str()).collect();
         assert_eq!(uris, vec!["tidal:track:1", "tidal:track:2"]);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn activity_actions_guard_demo_mode_and_prevent_duplicate_file_dialogs() {
+        let mut app = app("activity-actions-guard");
+        app.backend.set_offline(true);
+        let ctx = egui::Context::default();
+        let today = jiff::civil::date(2026, 12, 24);
+        app.activity.fill(
+            Some("demo"),
+            today,
+            vec![crate::activity::MonthKey::new(2026, 11).unwrap()],
+            Vec::new(),
+            crate::play_stats::StatsReport {
+                total_records: 5,
+                totals: crate::play_stats::Totals {
+                    listens: 5,
+                    streams: 5,
+                    listened_ms: 200_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        app.activity_fixed_day = Some(today);
+
+        // Demo refresh must not leave is_refreshing() stuck on.
+        app.actions.push(Action::RefreshActivity);
+        app.apply_actions(&ctx);
+        assert!(!app.activity.is_refreshing());
+
+        // Tab & sort actions update state cleanly.
+        app.actions.push(Action::SetActivityLocalTab(
+            crate::activity::LocalTab::Albums,
+        ));
+        app.actions.push(Action::SetActivityLocalSort(
+            crate::activity::LocalSort::Time,
+        ));
+        app.apply_actions(&ctx);
+        assert_eq!(app.activity.local_tab, crate::activity::LocalTab::Albums);
+        assert_eq!(app.activity.local_sort, crate::activity::LocalSort::Time);
+
+        // Demo Clear wipes in-memory local stats and closes dialog.
+        app.dialog = Some(Dialog::ConfirmClearActivityStats);
+        app.actions.push(Action::ClearActivityStats);
+        app.apply_actions(&ctx);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.activity
+                .local
+                .get()
+                .map(|r| (r.total_records, r.totals.listens)),
+            Some((0, 0))
+        );
+
+        // Real-mode export/import sets activity_io_busy until reply arrives.
+        app.activity_fixed_day = None;
+        app.backend.set_offline(false);
+        let dir = crate::paths::unique_test_dir("app-activity-io");
+        let _ = std::fs::remove_dir_all(&dir);
+        let export_path = dir.join("history.jsonl");
+        app.actions
+            .push(Action::ExportActivityStats(Some(export_path.clone())));
+        app.apply_actions(&ctx);
+        assert!(app.activity_io_busy);
+        // Duplicate click while busy is ignored without spawning another command.
+        app.actions.push(Action::ExportActivityStats(None));
+        app.apply_actions(&ctx);
+        assert!(app.activity_io_busy);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.activity_io_busy && std::time::Instant::now() < deadline {
+            let events = app.backend.poll();
+            app.handle_backend_events(events);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            !app.activity_io_busy,
+            "Event::ListensExported must clear activity_io_busy"
+        );
+        assert!(export_path.exists());
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_activity_art_resolves_from_caches_and_deduplicates_backend_fetches() {
+        use crate::activity::{LocalTab, MonthKey, MonthReport, RankedArtist};
+        use crate::api::models::{Album, Artist, Image, SavedAlbum, Track};
+        use crate::play_stats::{RecentListen, StatsReport, TopEntry};
+
+        let mut app = app("local-activity-art");
+        app.offline = false;
+        app.activity_fixed_day = None;
+        app.auth = crate::backend::AuthStatus::Connected {
+            username: "alice".into(),
+        };
+
+        // Seed diverse local caches: TIDAL activity report, track_cache, library.albums, library.artists.
+        let img = |url: &str| Image {
+            url: url.into(),
+            width: Some(160),
+            height: Some(160),
+        };
+        app.activity.reports.insert(
+            MonthKey::new(2026, 12).unwrap(),
+            Loadable::Loaded(MonthReport {
+                artists: vec![RankedArtist {
+                    id: "art-from-report".into(),
+                    name: "Report Artist".into(),
+                    thumbnail: vec![img("https://img/report-artist.jpg")],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        app.library.artists.items.push(Artist {
+            id: "art-from-lib".into(),
+            name: "Lib Artist".into(),
+            images: vec![img("https://img/lib-artist.jpg")],
+            ..Default::default()
+        });
+        app.library.albums.items.push(SavedAlbum {
+            added_at: None,
+            album: Album {
+                id: "alb-from-lib".into(),
+                name: "Lib Album".into(),
+                images: vec![img("https://img/lib-album.jpg")],
+                ..Default::default()
+            },
+        });
+        app.track_cache.insert(
+            "trk-from-cache".into(),
+            Track {
+                id: Some("trk-from-cache".into()),
+                uri: "tidal:track:trk-from-cache".into(),
+                album: Some(Album {
+                    id: "alb-from-track".into(),
+                    images: vec![img("https://img/track-cover.jpg")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+
+        let report = StatsReport {
+            top_tracks_by_plays: vec![
+                TopEntry {
+                    uri: "tidal:track:trk-from-cache".into(),
+                    album_uri: "tidal:album:alb-from-track".into(),
+                    name: "Cached Track".into(),
+                    ..Default::default()
+                },
+                TopEntry {
+                    uri: "tidal:track:trk-miss-album".into(),
+                    album_uri: "tidal:album:alb-miss-1".into(),
+                    name: "Missing Album Track".into(),
+                    ..Default::default()
+                },
+                TopEntry {
+                    uri: "tidal:track:trk-miss-no-album".into(),
+                    name: "Missing Bare Track".into(),
+                    ..Default::default()
+                },
+            ],
+            top_artists_by_plays: vec![
+                TopEntry {
+                    uri: "tidal:artist:art-from-report".into(),
+                    name: "Report Artist".into(),
+                    ..Default::default()
+                },
+                TopEntry {
+                    uri: "tidal:artist:art-from-lib".into(),
+                    name: "Lib Artist".into(),
+                    ..Default::default()
+                },
+                TopEntry {
+                    uri: "tidal:artist:art-miss-1".into(),
+                    name: "Missing Artist".into(),
+                    ..Default::default()
+                },
+            ],
+            top_albums_by_plays: vec![
+                TopEntry {
+                    uri: "tidal:album:alb-from-lib".into(),
+                    name: "Lib Album".into(),
+                    ..Default::default()
+                },
+                TopEntry {
+                    uri: "tidal:album:alb-miss-2".into(),
+                    name: "Missing Album 2".into(),
+                    ..Default::default()
+                },
+            ],
+            recent: vec![
+                RecentListen {
+                    track_id: "trk-from-cache".into(),
+                    album_id: "alb-from-track".into(),
+                    ..Default::default()
+                },
+                RecentListen {
+                    track_id: "trk-recent-miss".into(),
+                    album_id: "alb-miss-1".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Tracks tab: resolves trk-from-cache from local cache; marks alb-miss-1 & trk-miss-no-album in-flight.
+        app.activity.local_tab = LocalTab::Tracks;
+        app.resolve_local_activity_art(&report);
+        assert_eq!(
+            app.activity
+                .art
+                .track_url("trk-from-cache", "alb-from-track"),
+            Some("https://img/track-cover.jpg")
+        );
+        assert!(app.activity.art.albums_in_flight.contains("alb-miss-1"));
+        assert!(
+            app.activity
+                .art
+                .tracks_in_flight
+                .contains("trk-miss-no-album")
+        );
+        // Second call while in-flight is a no-op.
+        app.resolve_local_activity_art(&report);
+        assert_eq!(app.activity.art.albums_in_flight.len(), 1);
+        assert_eq!(app.activity.art.tracks_in_flight.len(), 1);
+
+        // Artists tab: resolves report & library artists locally, queues only art-miss-1.
+        app.activity.local_tab = LocalTab::Artists;
+        app.resolve_local_activity_art(&report);
+        assert_eq!(
+            app.activity.art.artist_url("art-from-report"),
+            Some("https://img/report-artist.jpg")
+        );
+        assert_eq!(
+            app.activity.art.artist_url("art-from-lib"),
+            Some("https://img/lib-artist.jpg")
+        );
+        assert!(app.activity.art.artists_in_flight.contains("art-miss-1"));
+
+        // Albums tab: resolves alb-from-lib locally, queues only alb-miss-2.
+        app.activity.local_tab = LocalTab::Albums;
+        app.resolve_local_activity_art(&report);
+        assert_eq!(
+            app.activity.art.album_url("alb-from-lib"),
+            Some("https://img/lib-album.jpg")
+        );
+        assert!(app.activity.art.albums_in_flight.contains("alb-miss-2"));
+
+        // Receive Event::ActivityArt: populates resolved URLs, caches confirmed
+        // Missing, and NEVER poisons cache on Transient failures.
+        use crate::activity::ArtLookup;
+        app.handle_backend_events(vec![Event::ActivityArt {
+            generation: app.activity.art.generation,
+            tracks: vec![("trk-miss-no-album".into(), ArtLookup::Missing)],
+            albums: vec![
+                (
+                    "alb-miss-1".into(),
+                    ArtLookup::Found("https://img/alb1.jpg".into()),
+                ),
+                ("alb-miss-2".into(), ArtLookup::Transient),
+            ],
+            artists: vec![(
+                "art-miss-1".into(),
+                ArtLookup::Found("https://img/art1.jpg".into()),
+            )],
+        }]);
+        assert!(app.activity.art.tracks_in_flight.is_empty());
+        assert!(app.activity.art.albums_in_flight.is_empty());
+        assert!(app.activity.art.artists_in_flight.is_empty());
+        assert_eq!(
+            app.activity.art.track_url("trk-recent-miss", "alb-miss-1"),
+            Some("https://img/alb1.jpg")
+        );
+        assert_eq!(
+            app.activity.art.artist_url("art-miss-1"),
+            Some("https://img/art1.jpg")
+        );
+        // Transient failure must NOT cache None (and sets cooldown).
+        assert!(
+            !app.activity.art.albums.contains_key("alb-miss-2"),
+            "transient error must not permanently cache None"
+        );
+        assert!(app.activity.art.retry_after.is_some());
+        // Disk persistence round-trips positive URLs only (never Missing).
+        let reloaded = crate::activity::ActivityArtCache::load(&app.dirs.activity_art_file());
+        assert_eq!(
+            reloaded.album_url("alb-miss-1"),
+            Some("https://img/alb1.jpg")
+        );
+        assert_eq!(
+            reloaded.artist_url("art-miss-1"),
+            Some("https://img/art1.jpg")
+        );
+        assert!(!reloaded.tracks.contains_key("trk-miss-no-album"));
+
+        // Album returning confirmed Missing falls back to track lookup on Tracks tab.
+        app.activity.art.retry_after = None;
+        app.activity.art.albums.insert("alb-dead".into(), None);
+        let fallback_report = StatsReport {
+            top_tracks_by_plays: vec![TopEntry {
+                uri: "tidal:track:trk-fallback".into(),
+                album_uri: "tidal:album:alb-dead".into(),
+                name: "Fallback Track".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.activity.local_tab = LocalTab::Tracks;
+        app.resolve_local_activity_art(&fallback_report);
+        assert!(
+            app.activity.art.tracks_in_flight.contains("trk-fallback"),
+            "missing album cover must fall back to track lookup"
+        );
+
+        // Confirmed Missing is NOT re-queued until manual Refresh.
+        app.activity.local_tab = LocalTab::Tracks;
+        app.resolve_local_activity_art(&report);
+        assert!(
+            !app.activity
+                .art
+                .tracks_in_flight
+                .contains("trk-miss-no-album")
+        );
+        app.activity.art.clear_missing();
+        assert!(!app.activity.art.tracks.contains_key("trk-miss-no-album"));
+        assert!(app.activity.art.retry_after.is_none());
+        assert_eq!(
+            app.activity.art.album_url("alb-miss-1"),
+            Some("https://img/alb1.jpg")
+        );
+
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn activity_art_cache_survives_connected_auth_and_clears_on_sign_out() {
+        let mut app = app("activity-art-reconnect");
+        app.activity
+            .art
+            .seed_album("alb-persisted", "https://img/persisted-album.jpg".into());
+        app.activity
+            .art
+            .seed_artist("art-persisted", "https://img/persisted-artist.jpg".into());
+        let art_file = app.dirs.activity_art_file();
+        app.activity.art.save(&art_file);
+        assert!(art_file.exists());
+
+        // Normal launch / reconnect fires `AuthStatus::Connected`, which runs
+        // `reset_data()`. Persisted artwork must remain in memory AND on disk.
+        app.handle_auth(crate::backend::AuthStatus::Connected {
+            username: "listener".into(),
+        });
+        assert_eq!(
+            app.activity.art.album_url("alb-persisted"),
+            Some("https://img/persisted-album.jpg")
+        );
+        assert_eq!(
+            app.activity.art.artist_url("art-persisted"),
+            Some("https://img/persisted-artist.jpg")
+        );
+        assert!(
+            art_file.exists(),
+            "AuthStatus::Connected must not delete cache/activity-art.json"
+        );
+
+        // Explicit sign-out must scrub both in-memory artwork and the disk file.
+        let gen_before_sign_out = app.activity.art.generation;
+        app.handle_auth(crate::backend::AuthStatus::SignedOut);
+        assert_eq!(app.activity.art.album_url("alb-persisted"), None);
+        assert_eq!(app.activity.art.artist_url("art-persisted"), None);
+        assert!(
+            !art_file.exists(),
+            "AuthStatus::SignedOut must delete cache/activity-art.json"
+        );
+
+        // A late Event::ActivityArt from before sign-out must NOT repopulate
+        // memory or resurrect cache/activity-art.json on disk.
+        app.handle_backend_events(vec![Event::ActivityArt {
+            generation: gen_before_sign_out,
+            tracks: vec![],
+            albums: vec![(
+                "alb-late".into(),
+                crate::activity::ArtLookup::Found("https://img/late.jpg".into()),
+            )],
+            artists: vec![],
+        }]);
+        assert_eq!(app.activity.art.album_url("alb-late"), None);
+        assert!(
+            !art_file.exists(),
+            "stale Event::ActivityArt after sign-out must not recreate cache/activity-art.json"
+        );
+
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn activity_art_cache_isolates_account_switches_and_persists_seeded_art() {
+        let mut app = app("activity-art-account-switch");
+        app.auth = crate::backend::AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.handle_api(crate::backend::ApiResponse::Me(Ok(
+            crate::api::models::User {
+                id: "alice".into(),
+                display_name: Some("Alice".into()),
+                ..Default::default()
+            },
+        )));
+        app.open(crate::model::Page::MyActivity);
+
+        // Cache-seeded artwork from local library must persist to disk even
+        // when no Event::ActivityArt network response is needed.
+        app.library.artists.items.push(crate::api::models::Artist {
+            id: "art-alice".into(),
+            name: "Alice Artist".into(),
+            images: vec![crate::api::models::Image {
+                url: "https://img/alice-artist.jpg".into(),
+                width: Some(160),
+                height: Some(160),
+            }],
+            ..Default::default()
+        });
+        let report = crate::play_stats::StatsReport {
+            top_artists_by_plays: vec![crate::play_stats::TopEntry {
+                uri: "tidal:artist:art-alice".into(),
+                name: "Alice Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.activity.local_tab = crate::activity::LocalTab::Artists;
+        app.resolve_local_activity_art(&report);
+        let art_file = app.dirs.activity_art_file();
+        assert!(
+            art_file.exists(),
+            "cache-seeded artwork should persist to cache/activity-art.json"
+        );
+        let loaded = crate::activity::ActivityArtCache::load(&art_file);
+        assert_eq!(loaded.account.as_deref(), Some("alice"));
+        assert_eq!(
+            loaded.artist_url("art-alice"),
+            Some("https://img/alice-artist.jpg")
+        );
+
+        // Pre-Me MyActivity open on same account after reconnect preserves Alice's art.
+        let gen_alice = app.activity.art.generation;
+        app.activity.art.artists_in_flight.insert("stuck-id".into());
+        app.handle_auth(crate::backend::AuthStatus::Connected {
+            username: "alice".into(),
+        });
+        assert!(
+            app.activity.art.artists_in_flight.is_empty(),
+            "reconnect must clear stale in-flight artwork markers"
+        );
+        assert_ne!(app.activity.art.generation, gen_alice);
+        assert_eq!(
+            app.activity.art.artist_url("art-alice"),
+            Some("https://img/alice-artist.jpg")
+        );
+
+        // In-process account switch (Alice -> Bob without SignedOut) must drop
+        // Alice's artwork from memory AND remove cache/activity-art.json on disk.
+        app.handle_auth(crate::backend::AuthStatus::Connected {
+            username: "bob".into(),
+        });
+        app.handle_api(crate::backend::ApiResponse::Me(Ok(
+            crate::api::models::User {
+                id: "bob".into(),
+                display_name: Some("Bob".into()),
+                ..Default::default()
+            },
+        )));
+        assert_eq!(
+            app.activity.art.artist_url("art-alice"),
+            None,
+            "switching accounts must drop the previous account's artwork"
+        );
+        assert!(
+            !art_file.exists(),
+            "switching accounts must remove the previous account's cache/activity-art.json"
+        );
+
+        // Stale Event::ActivityArt from Alice arriving after Bob signed in is dropped.
+        app.handle_backend_events(vec![Event::ActivityArt {
+            generation: gen_alice,
+            tracks: vec![],
+            albums: vec![],
+            artists: vec![(
+                "art-alice-late".into(),
+                crate::activity::ArtLookup::Found("https://img/alice-late.jpg".into()),
+            )],
+        }]);
+        assert_eq!(app.activity.art.artist_url("art-alice-late"), None);
+        assert!(!art_file.exists());
+
+        // Stale Event::ActivityArt arriving after ListensCleared is also dropped.
+        let gen_before_clear = app.activity.art.generation;
+        app.handle_backend_events(vec![Event::ListensCleared(Ok(1))]);
+        app.handle_backend_events(vec![Event::ActivityArt {
+            generation: gen_before_clear,
+            tracks: vec![],
+            albums: vec![],
+            artists: vec![(
+                "art-after-clear".into(),
+                crate::activity::ArtLookup::Found("https://img/after-clear.jpg".into()),
+            )],
+        }]);
+        assert_eq!(app.activity.art.artist_url("art-after-clear"), None);
+        assert!(!art_file.exists());
+
         app.backend.shutdown();
     }
 }

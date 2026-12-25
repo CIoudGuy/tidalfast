@@ -7346,11 +7346,118 @@ pub fn chips<T: PartialEq + Copy>(
 pub fn underline_tabs(
     ui: &mut Ui,
     palette: &Palette,
+    locale: Locale,
     id_key: &str,
     labels: &[String],
     active: usize,
 ) -> Option<usize> {
-    underline_tabs_named(ui, palette, id_key, labels, active, &[])
+    underline_tabs_named(ui, palette, locale, id_key, labels, active, &[])
+}
+
+/// Paints a horizontal gradient quad from `left` to `right` across `rect`.
+pub(super) fn paint_horizontal_gradient(ui: &Ui, rect: Rect, left: Color32, right: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), left);
+    mesh.colored_vertex(rect.right_top(), right);
+    mesh.colored_vertex(rect.right_bottom(), right);
+    mesh.colored_vertex(rect.left_bottom(), left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(mesh);
+}
+
+/// Paints subtle edge fades and clickable `<` / `>` paging buttons over an
+/// overflowing horizontal `ScrollArea`. Returns the new target X offset when
+/// either arrow is clicked.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn horizontal_scroll_arrows(
+    ui: &mut Ui,
+    palette: &Palette,
+    prev_label: &str,
+    next_label: &str,
+    id_key: impl std::hash::Hash + std::fmt::Debug,
+    row: Rect,
+    offset: f32,
+    max_offset: f32,
+    fade_width: f32,
+) -> Option<f32> {
+    if max_offset <= 0.5 || row.width() <= 64.0 {
+        return None;
+    }
+    let mut next_target = None;
+    let fade = fade_width.min(row.width() * 0.35);
+    let page = (row.width() * 0.75).max(200.0);
+    let base_id = ui.id().with(id_key);
+    for (left, visible) in [(true, offset > 0.5), (false, offset < max_offset - 0.5)] {
+        if !visible {
+            continue;
+        }
+        let band = if left {
+            Rect::from_min_size(row.min, vec2(fade, row.height()))
+        } else {
+            Rect::from_min_size(
+                pos2(row.right() - fade, row.top()),
+                vec2(fade + 2.0, row.height()),
+            )
+        };
+        if !super::plugin_dom::page_see_through() {
+            let (from, to) = if left {
+                (palette.window, Color32::TRANSPARENT)
+            } else {
+                (Color32::TRANSPARENT, palette.window)
+            };
+            paint_horizontal_gradient(ui, band, from, to);
+        }
+        let button = if left {
+            Rect::from_min_size(row.min, vec2(32.0, row.height()))
+        } else {
+            Rect::from_min_size(
+                pos2(row.right() - 32.0, row.top()),
+                vec2(32.0, row.height()),
+            )
+        };
+        // Sense drag as well as click so pressing on the arrow shields the
+        // ScrollArea's background drag beneath it from stealing pointer motion.
+        let response = ui
+            .interact(
+                button,
+                base_id.with(("hscroll-arrow", left)),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let label = if left { prev_label } else { next_label };
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        let pill = Rect::from_center_size(
+            button.center(),
+            vec2(28.0, (row.height() - 6.0).clamp(24.0, 32.0)),
+        );
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(pill, CornerRadius::same(8), palette.surface_hover);
+        } else if super::plugin_dom::page_see_through() {
+            ui.painter().rect_filled(
+                pill,
+                CornerRadius::same(8),
+                palette.window.gamma_multiply(0.55),
+            );
+        }
+        theme::paint_icon(
+            ui,
+            if left {
+                Icon::ChevronLeft
+            } else {
+                Icon::ChevronRight
+            },
+            button,
+            20.0,
+            palette.text,
+        );
+        theme::focus_ring(ui, &response);
+        if response.clicked() {
+            next_target = Some((offset + if left { -page } else { page }).clamp(0.0, max_offset));
+        }
+    }
+    next_target
 }
 
 /// [`underline_tabs`] whose tabs are Home's vibe tabs, `names[i]` (TIDAL's
@@ -7361,6 +7468,7 @@ pub fn underline_tabs(
 pub fn underline_tabs_named(
     ui: &mut Ui,
     palette: &Palette,
+    locale: Locale,
     id_key: &str,
     labels: &[String],
     active: usize,
@@ -7375,19 +7483,29 @@ pub fn underline_tabs_named(
         egui::Stroke::new(1.0, palette.hairline()),
     );
     let mut clicked = None;
-    // A narrow window can leave the tabs wider than the row: the wheel moves
-    // them sideways (the selected one is brought into view when it changes).
+    // A narrow window can leave the tabs wider than the row: wheel, drag,
+    // middle-click autoscroll, and edge arrows all move them sideways (and the
+    // selected tab is brought into view when it changes).
     let strip_id = ui.id().with((id_key, "strip"));
     let seen_id = strip_id.with("seen");
+    let target_id = strip_id.with("target");
     let seen = ui.data(|data| data.get_temp::<usize>(seen_id));
     ui.data_mut(|data| data.insert_temp(seen_id, active));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        ui.style_mut().always_scroll_the_only_direction = true;
-        egui::ScrollArea::horizontal()
-            .id_salt(strip_id)
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
+    let mut selected_tab_x: Option<(f32, f32)> = None;
+    let mut tabs_origin_x: f32 = 0.0;
+    let output = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.style_mut().always_scroll_the_only_direction = true;
+            let mut area = egui::ScrollArea::horizontal()
+                .id_salt(strip_id)
+                .auto_shrink([false, false])
+                .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            if let Some(target) = ui.ctx().data_mut(|data| data.remove_temp::<f32>(target_id)) {
+                area = area.horizontal_scroll_offset(target);
+            }
+            crate::autoscroll::show(ui, area, egui::Vec2b::new(true, false), |ui| {
+                tabs_origin_x = ui.min_rect().left();
                 ui.spacing_mut().item_spacing.x = 16.0;
                 ui.horizontal(|ui| {
                     for (index, label) in labels.iter().enumerate() {
@@ -7456,17 +7574,54 @@ pub fn underline_tabs_named(
                                 0.0,
                                 palette.text,
                             );
-                            if seen != Some(active) {
-                                response.scroll_to_me(None);
-                            }
+                            selected_tab_x = Some((hit.left(), hit.right()));
                         }
                         if response.clicked() {
                             clicked = Some(index);
                         }
                     }
                 });
-            });
-    });
+            })
+        })
+        .inner;
+    let viewport_w = output.inner_rect.width().max(1.0);
+    let max_offset = (output.content_size.x - viewport_w).max(0.0);
+    // Bring a newly selected tab into view horizontally without touching
+    // any outer vertical page scroll area.
+    if seen != Some(active)
+        && let Some((tab_left, tab_right)) = selected_tab_x
+    {
+        let rel_left = (tab_left - tabs_origin_x).max(0.0);
+        let rel_right = (tab_right - tabs_origin_x).max(rel_left);
+        let cur = output.state.offset.x;
+        let next = if rel_left < cur {
+            Some(rel_left.clamp(0.0, max_offset))
+        } else if rel_right > cur + viewport_w {
+            Some((rel_right - viewport_w).clamp(0.0, max_offset))
+        } else {
+            None
+        };
+        if let Some(target) = next {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(target_id, target));
+            ui.ctx().request_repaint();
+        }
+    }
+    if let Some(target) = horizontal_scroll_arrows(
+        ui,
+        palette,
+        &gettext(locale, "Previous"),
+        &gettext(locale, "Next"),
+        strip_id,
+        Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 2.0)),
+        output.state.offset.x,
+        max_offset,
+        52.0,
+    ) {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(target_id, target));
+        ui.ctx().request_repaint();
+    }
     clicked
 }
 
@@ -10632,6 +10787,107 @@ mod tests {
                 (0, 0, 0),
                 "Light-mode shelf paging circle must use dark alpha, got {circle:?}"
             );
+        }
+    }
+
+    #[test]
+    fn underline_tabs_named_scrolls_horizontally_without_shifting_outer_vertical_scroll() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let palette = Palette::dark();
+        let labels: Vec<String> = (1..=12).map(|i| format!("Category Tab {i}")).collect();
+        let mut active = 0usize;
+        let mut outer_y = 0.0f32;
+        let mut initial_y = 0.0f32;
+
+        // Frame 1: seed outer vertical scroll to 120 px with tab 0 active.
+        let mut init_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 180.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let out = egui::ScrollArea::vertical()
+                    .id_salt("outer-vertical-scroll")
+                    .vertical_scroll_offset(120.0)
+                    .show(ui, |ui| {
+                        ui.add_space(160.0);
+                        let _ = underline_tabs_named(
+                            ui,
+                            &palette,
+                            Locale::English,
+                            "tabs-test",
+                            &labels,
+                            active,
+                            &[],
+                        );
+                        ui.add_space(320.0);
+                    });
+                initial_y = out.state.offset.y;
+            },
+        );
+        init_out.textures_delta.clear();
+
+        // Frames 2-5: jump active tab to the far right (index 11) and back to 0,
+        // confirming horizontal reveal works while outer vertical scroll stays fixed.
+        let mut last_underline_left = None;
+        for (step, next_active) in [11usize, 11, 0, 0].into_iter().enumerate() {
+            active = next_active;
+            let mut full = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 180.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let out = egui::ScrollArea::vertical()
+                        .id_salt("outer-vertical-scroll")
+                        .show(ui, |ui| {
+                            ui.add_space(160.0);
+                            let _ = underline_tabs_named(
+                                ui,
+                                &palette,
+                                Locale::English,
+                                "tabs-test",
+                                &labels,
+                                active,
+                                &[],
+                            );
+                            ui.add_space(320.0);
+                        });
+                    outer_y = out.state.offset.y;
+                },
+            );
+            full.textures_delta.clear();
+            assert!(
+                (outer_y - initial_y).abs() < 0.5,
+                "changing horizontal tab to {active} shifted outer vertical scroll from {initial_y} to {outer_y}"
+            );
+            let underline_x = full.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == palette.text && (r.rect.height() - 2.0).abs() < 0.25 =>
+                {
+                    Some((r.rect.left(), r.rect.right()))
+                }
+                _ => None,
+            });
+            if step == 1 {
+                let (l, r) = underline_x.expect("tab 11 underline painted");
+                assert!(
+                    l >= -1.0 && r <= 261.0,
+                    "tab 11 underline ({l}..{r}) should be scrolled into horizontal viewport"
+                );
+                last_underline_left = Some(l);
+            } else if step == 3 {
+                let (l, r) = underline_x.expect("tab 0 underline painted");
+                assert!(
+                    (-1.0..=16.0).contains(&l) && r <= 261.0,
+                    "tab 0 underline ({l}..{r}) should scroll back to left edge"
+                );
+                assert!(
+                    last_underline_left.is_some_and(|prev| prev > l + 20.0),
+                    "horizontal scroll should move between tab 11 and tab 0"
+                );
+            }
         }
     }
 }

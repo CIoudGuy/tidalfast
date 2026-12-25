@@ -910,7 +910,7 @@
 					[...(p.list ?? []), ...(p.nth?.of ?? [])].some((x) => hasReadsSiblings(x.steps)),
 			);
 		});
-	const PSEUDO_KINDS = new Set(["before", "after", "track", "thumb", "selection"]);
+	const PSEUDO_KINDS = new Set(["before", "after", "track", "thumb", "selection", "scrollbar", "scrollbar-track", "scrollbar-thumb", "scrollbar-thumb-hover"]);
 	const sheetSize = (sh) => (sh._szVer === sh._ver ? sh._sz : ((sh._szVer = sh._ver), (sh._sz = (sh._src ?? "").length || sh.cssRules.reduce((n, r) => n + (r.cssText?.length ?? 0), 0))));
 	let tidalHoverItems = null;
 	const compileSheet = (sh, tree, own, pluginOnly, sizeKey, themeDefault = false) => {
@@ -1184,7 +1184,17 @@
 			any = [],
 			root = [];
 		const pseudoIx = () => ({ byId: new Map(), byClass: new Map(), byTag: new Map(), byAttr: new Map(), any: [], root: [], size: 0 });
-		const pseudo = { before: pseudoIx(), after: pseudoIx(), track: pseudoIx(), thumb: pseudoIx(), selection: pseudoIx() };
+		const pseudo = {
+			before: pseudoIx(),
+			after: pseudoIx(),
+			track: pseudoIx(),
+			thumb: pseudoIx(),
+			selection: pseudoIx(),
+			scrollbar: pseudoIx(),
+			"scrollbar-track": pseudoIx(),
+			"scrollbar-thumb": pseudoIx(),
+			"scrollbar-thumb-hover": pseudoIx(),
+		};
 		const fonts = [];
 		const keyframes = new Map();
 		const initials = new Map();
@@ -2574,7 +2584,7 @@
 	// the playing playlist's name the other names' colour, not the accent).
 	const UNSET_INHERITED = { "font-size": "14px", "font-weight": "500", "line-height": "20px", color: "inherit" };
 	const UNSET_INITIAL = { "background-color": "transparent", "background-image": "none", "border-radius": "0px", "box-shadow": "none" };
-	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "background-clip", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "overflow-y", "list-style-type", "scrollbar-width", "border-image", "mask-image", "box-sizing", "mix-blend-mode"]);
+	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "background-clip", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "overflow-y", "list-style-type", "scrollbar-width", "scrollbar-color", "clip-path", "border-image", "mask-image", "box-sizing", "mix-blend-mode"]);
 	const ANIM_LONG = ["animation-name", "animation-duration", "animation-delay", "animation-iteration-count", "animation-direction", "animation-timing-function", "animation-play-state", "animation-fill-mode"];
 	const seconds = (t) => (/ms$/i.test(t) ? parseFloat(t) / 1000 : parseFloat(t));
 	// A timing function as one word for the lists below: lower case, no spaces
@@ -2692,7 +2702,7 @@
 	// Chromium's initial values (its default font is Times New Roman, 16px),
 	// for `all: initial`; `color` is CanvasText of the element's scheme.
 	const ALL_INITIAL = { display: "inline", "font-family": "Times New Roman", "font-size": "16px", "font-weight": "400", "font-style": "normal", "line-height": "normal", "letter-spacing": "normal", "text-align": "start", "text-transform": "none", "white-space": "normal", cursor: "auto", visibility: "visible" };
-	const INHERITED = new Set(["color", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "text-shadow", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type"]);
+	const INHERITED = new Set(["color", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "text-shadow", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type", "scrollbar-color"]);
 	const isImage = (v) => /(?:^|[\s,])(?:(?:-webkit-)?(?:repeating-)?(?:linear|radial|conic)-gradient|url|(?:-webkit-)?image-set|cross-fade)\(/i.test(String(v));
 	const BG_WORDS = /^(top|bottom|left|right|center|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|cover|contain|auto|none|border-box|padding-box|content-box|text|\/)$/i;
 	const BG_REPEAT = /^(repeat-x|repeat-y|repeat|space|round|no-repeat)$/i;
@@ -2836,6 +2846,9 @@
 		filter: "none",
 		"backdrop-filter": "none",
 		"mask-image": "none",
+		"clip-path": "none",
+		"scrollbar-width": "auto",
+		"scrollbar-color": "auto",
 		"mix-blend-mode": "normal",
 		width: "auto",
 		height: "auto",
@@ -3051,6 +3064,7 @@
 				if (as) set("align-self", as);
 			} else if (name === "text-decoration-line") set("text-decoration", v);
 			else if (name === "-webkit-filter") set("filter", v);
+			else if (name === "-webkit-clip-path") set("clip-path", v);
 			// Chromium reads `-webkit-mask-image`, `mask`, and `-webkit-mask`
 			// shorthands into `mask-image`.
 			else if (name === "-webkit-mask-image") set("mask-image", v);
@@ -3965,7 +3979,7 @@
 				computed.styles = styles;
 				computed.injStyles = injStyles;
 				computed.boxes = injBoxes;
-				return { ix, styles, vars: computed.hostVars, page: computed.hostPage, wimpFill: computed.wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo: computed.hostPseudo, boxes: injBoxes, selectable: computed.hostSelectable, fastInj: true };
+				return { ix, styles, vars: computed.hostVars, page: computed.hostPage, wimpFill: computed.wimpFill, scrollbar: computed.hostScrollbar, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo: computed.hostPseudo, boxes: injBoxes, selectable: computed.hostSelectable, fastInj: true };
 			}
 		}
 		const hostStyles = new Map();
@@ -4146,12 +4160,46 @@
 				nextAnimated.add(el);
 			}
 		for (const [el, st] of injStyles) if (st.animation && !hasGoneAncestor(el, styles)) nextAnimated.add(el);
-		computed = { ix, styles, hostStyles, injStyles, boxes, hostMutGen: D.hostMutGen(), hostForgetSeq, rootVars, hostVars: vars, hostPage: page, wimpFill, hostKeyframes: { ...keyframes }, hostPseudo: pseudo, hostSelectable: selectable, hostAnimatedEls };
+		// Global native scrollbar look (`scrollbar-width`, `scrollbar-color`,
+		// and `::-webkit-scrollbar` / `-track` / `-thumb` / `-thumb:hover`)
+		// sampled once from the main scroll host or document root.
+		let scrollbar = null;
+		const scrollHosts = [D.hosts?.get("main-content"), D.hosts?.get("main"), D.hosts?.get("main-container"), g.document?.body, html].filter((e) => e?.isConnected);
+		if (scrollHosts.length) {
+			const sb = {};
+			for (const el of scrollHosts) {
+				const st = hostStyles.get(el);
+				if (!sb.width && st?.["scrollbar-width"]) sb.width = st["scrollbar-width"];
+				if (!sb.color && st?.["scrollbar-color"]) sb.color = st["scrollbar-color"];
+			}
+			if (!sb.width && page["scrollbar-width"]) sb.width = page["scrollbar-width"];
+			if (!sb.color && page["scrollbar-color"]) sb.color = page["scrollbar-color"];
+			for (const [kind, field] of [
+				["scrollbar", "bar"],
+				["scrollbar-track", "track"],
+				["scrollbar-thumb", "thumb"],
+				["scrollbar-thumb-hover", "thumb_hover"],
+			]) {
+				const px = ix.pseudo[kind];
+				if (!px.size) continue;
+				for (const el of scrollHosts) {
+					const decls = pseudoCascade(px, el);
+					if (!decls) continue;
+					const st = toStyle(decls, el._cc?.myVars ?? rootVars, null);
+					if (st) {
+						sb[field] = st;
+						break;
+					}
+				}
+			}
+			if (Object.keys(sb).length) scrollbar = sb;
+		}
+		computed = { ix, styles, hostStyles, injStyles, boxes, hostMutGen: D.hostMutGen(), hostForgetSeq, rootVars, hostVars: vars, hostPage: page, wimpFill, hostScrollbar: scrollbar, hostKeyframes: { ...keyframes }, hostPseudo: pseudo, hostSelectable: selectable, hostAnimatedEls };
 		animatedEls = nextAnimated;
 		animCheckedAt = D.genSum();
 		L.css._animOn = animatedEls.size > 0;
 		L.css._animAt = animCheckedAt;
-		return { ix, styles, vars, page, wimpFill, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo, boxes, selectable, fastInj: false };
+		return { ix, styles, vars, page, wimpFill, scrollbar, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo, boxes, selectable, fastInj: false };
 	};
 	// For the tests that count what a build works out again.
 	D.computeOverlayStyles = compute;
