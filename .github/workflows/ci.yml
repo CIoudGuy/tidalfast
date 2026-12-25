@@ -221,7 +221,7 @@ jobs:
   nix:
     name: Nix package
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       - uses: wimpysworld/nothing-but-nix@v9
