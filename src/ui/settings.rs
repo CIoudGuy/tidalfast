@@ -2039,7 +2039,15 @@ fn draw_account_tab(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<
                     ),
                 );
                 let tex = quality_glow_texture(ui.ctx());
-                let tint = Color32::from_rgba_unmultiplied(185, 165, 155, 22);
+                let (r, g, b) = app
+                    .studio
+                    .home
+                    .get()
+                    .and_then(|h| h.background_color.as_deref())
+                    .and_then(crate::api::tidal::studio::parse_hex_rgb)
+                    .map(|(r, g, b)| (r.max(150), g.max(140), b.max(145)))
+                    .unwrap_or((195, 180, 185));
+                let tint = Color32::from_rgba_unmultiplied(r, g, b, 48);
                 ui.painter().set(
                     glow_slot,
                     egui::Shape::Rect(
@@ -2655,13 +2663,12 @@ fn draw_playback_shared_section(
             40.0
         };
         card_gap(ui, &palette, gap, |ui| {
-            let view = gettext(locale, "View");
             if clickable_row(
                 ui,
                 &palette,
                 &card3_rows[0].title,
                 &card3_rows[0].description,
-                Some(&view),
+                None,
                 Icon::ChevronRight,
             )
             .clicked()
@@ -3028,8 +3035,8 @@ fn draw_lastfm_badge(ui: &mut egui::Ui) {
         ui.painter().text(
             rect.center() - Vec2::new(0.0, 0.5),
             egui::Align2::CENTER_CENTER,
-            "as",
-            theme::bold(17.0),
+            "fm",
+            theme::bold(15.5),
             Color32::from_rgb(17, 17, 19),
         );
     }
@@ -3113,7 +3120,7 @@ fn draw_connect_section(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsSt
                         crate::lastfm::LastFmStatus::Authorizing => {
                             gettext(locale, "Waiting for Last.fm...").into_owned()
                         }
-                        _ => "Connect your account to enable scrobbling.".to_string(),
+                        _ => "Share what music you're enjoying on TIDAL.".to_string(),
                     };
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;

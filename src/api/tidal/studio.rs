@@ -514,6 +514,45 @@ fn parse_folder_items_doc(root: &Value) -> FolderListing {
     listing
 }
 
+fn merge_artist_profile(home: &mut StudioHome, profile: StudioHome) {
+    if profile.artist_id != 0 {
+        home.artist_id = profile.artist_id;
+    }
+    if !profile.display_name.is_empty() {
+        home.display_name = profile.display_name;
+    }
+    if profile.handle.is_some() {
+        home.handle = profile.handle;
+    }
+    if profile.avatar_url.is_some() {
+        home.avatar_url = profile.avatar_url;
+    }
+    if profile.banner_url.is_some() {
+        home.banner_url = profile.banner_url;
+    }
+    if profile.logo_url.is_some() {
+        home.logo_url = profile.logo_url;
+    }
+    if profile.followers > 0 {
+        home.followers = profile.followers;
+    }
+    if profile.following > 0 {
+        home.following = profile.following;
+    }
+    if profile.background_color.is_some() {
+        home.background_color = profile.background_color;
+    }
+    if profile.foreground_color.is_some() {
+        home.foreground_color = profile.foreground_color;
+    }
+    if !profile.bio.is_empty() {
+        home.bio = profile.bio;
+    }
+    if !profile.external_links.is_empty() {
+        home.external_links = profile.external_links;
+    }
+}
+
 impl TidalClient {
     async fn studio_write(
         &self,
@@ -600,20 +639,12 @@ impl TidalClient {
                 .flatten()
                 .and_then(|a| a.id.parse().ok())
         };
-        if let Some(aid) = aid {
+        if let Some(aid) = aid
+            && aid != 0
+        {
             home.artist_id = aid;
-            if (home.display_name.is_empty() || home.bio.is_empty())
-                && let Ok(mut p) = self.studio_profile(aid).await
-            {
-                p.artist_id = aid;
-                p.avatar_url = p.avatar_url.or(home.avatar_url);
-                p.banner_url = p.banner_url.or(home.banner_url);
-                p.logo_url = p.logo_url.or(home.logo_url);
-                p.upload_album_count = home.upload_album_count;
-                p.upload_preview_covers = home.upload_preview_covers;
-                p.streams_28d = home.streams_28d;
-                p.streams_28d_series = home.streams_28d_series;
-                home = p;
+            if let Ok(profile) = self.studio_profile(aid).await {
+                merge_artist_profile(&mut home, profile);
             }
             if home.streams_28d_series.is_empty()
                 && let Ok(reports) = self.artist_insights(aid).await
@@ -983,5 +1014,42 @@ mod tests {
         let serialized = bare_links.to_external_links_json();
         assert_eq!(serialized.len(), 1);
         assert_eq!(serialized[0]["href"], "https://artist.example.com");
+    }
+
+    #[test]
+    fn studio_home_merges_artist_profile_counts_and_theme() {
+        let mut home = StudioHome {
+            artist_id: 59434693,
+            display_name: "Cloud Guy".into(),
+            avatar_url: Some("https://img/from-dynamic.jpg".into()),
+            followers: 0,
+            following: 0,
+            upload_album_count: 8,
+            upload_preview_covers: vec!["https://img/c1.jpg".into()],
+            streams_28d: 42,
+            streams_28d_series: vec![InsightPoint {
+                date: "2026-12-25".into(),
+                plays: 42,
+            }],
+            ..StudioHome::default()
+        };
+        let raw: Value = serde_json::from_str(r##"{"data":{"id":"59434693","type":"artists","attributes":{"name":"Cloud Guy","handle":"cloud_guy","numberOfFollowers":2,"numberOfFollowing":21,"backgroundColor":"#584752","foregroundColor":"#FFFFFF","externalLinks":[{"href":"https://instagram.com/cloud","meta":{"type":"INSTAGRAM"}}]}}}"##).unwrap();
+        let doc = Document::new(&raw);
+        let profile = parse_artist(&doc, doc.data()[0]);
+        merge_artist_profile(&mut home, profile);
+
+        assert_eq!(home.followers, 2);
+        assert_eq!(home.following, 21);
+        assert_eq!(home.handle.as_deref(), Some("cloud_guy"));
+        assert_eq!(home.background_color.as_deref(), Some("#584752"));
+        assert_eq!(home.foreground_color.as_deref(), Some("#FFFFFF"));
+        assert_eq!(home.external_links.instagram, "cloud");
+        assert_eq!(
+            home.avatar_url.as_deref(),
+            Some("https://img/from-dynamic.jpg")
+        );
+        assert_eq!(home.upload_album_count, 8);
+        assert_eq!(home.streams_28d, 42);
+        assert_eq!(home.streams_28d_series.len(), 1);
     }
 }

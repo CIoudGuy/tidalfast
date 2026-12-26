@@ -370,9 +370,16 @@ fn show_open_folder(
         name_galley,
         palette.text,
     );
+    let fallback_owner;
+    let owner_name = if folder.owner_name.trim().is_empty() {
+        fallback_owner = app.user_display_name();
+        fallback_owner.as_str()
+    } else {
+        folder.owner_name.as_str()
+    };
     let owner_galley = widgets::ellipsized(
         ui,
-        &folder.owner_name,
+        owner_name,
         theme::semibold(13.5),
         secondary,
         text_room,
@@ -840,6 +847,13 @@ fn folder_card(
 ) {
     let palette = app.palette;
     let locale = app.locale;
+    let fallback_owner;
+    let owner_name = if folder.owner_name.trim().is_empty() {
+        fallback_owner = app.user_display_name();
+        fallback_owner.as_str()
+    } else {
+        folder.owner_name.as_str()
+    };
     let width = widgets::card_width(ui);
     let (rect, response) =
         ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click());
@@ -847,7 +861,7 @@ fn folder_card(
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             true,
-            format!("{}, {}", folder.name, folder.owner_name),
+            format!("{}, {}", folder.name, owner_name),
         )
     });
     let mut title_rect_noted = None;
@@ -878,14 +892,7 @@ fn folder_card(
         title_rect_noted = super::plugin_dom::rect(Rect::from_min_size(title_pos, title.size()));
         ui.painter().galley(title_pos, title, palette.text);
         top += 21.0;
-        let owner = widgets::ellipsized(
-            ui,
-            &folder.owner_name,
-            theme::semibold(14.0),
-            secondary,
-            width,
-            1,
-        );
+        let owner = widgets::ellipsized(ui, owner_name, theme::semibold(14.0), secondary, width, 1);
         let owner_pos = pos2(rect.left(), top + 1.0);
         owner_rect_noted = super::plugin_dom::rect(Rect::from_min_size(owner_pos, owner.size()));
         ui.painter().galley(owner_pos, owner, secondary);
@@ -929,7 +936,7 @@ fn folder_card(
                 rect: noted_folder_card,
                 title: folder.name.clone(),
                 title_rect: title_rect_noted,
-                subtitle: Some((folder.owner_name.clone(), owner_rect_noted)),
+                subtitle: Some((owner_name.to_string(), owner_rect_noted)),
             });
         }
     });

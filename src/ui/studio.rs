@@ -386,9 +386,12 @@ fn upload_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Studi
 
         let tile_gap = 10.0;
         let inner_w = (rect.width() - CARD_PAD * 2.0).max(80.0);
-        let tile = ((inner_w - tile_gap * 3.0) / 4.0).clamp(48.0, 96.0);
+        let max_tiles: usize = if inner_w < 400.0 { 3 } else { 4 };
+        let max_tile = if max_tiles == 3 { 112.0 } else { 96.0 };
+        let tile = ((inner_w - tile_gap * (max_tiles - 1) as f32) / max_tiles as f32)
+            .clamp(48.0, max_tile);
         let row_y = rect.bottom() - CARD_PAD - tile;
-        for (i, cover) in covers.iter().take(4).enumerate() {
+        for (i, cover) in covers.iter().take(max_tiles).enumerate() {
             let x = rect.left() + CARD_PAD + i as f32 * (tile + tile_gap);
             let tile_rect = Rect::from_min_size(pos2(x, row_y), Vec2::splat(tile));
             match cover.as_deref() {

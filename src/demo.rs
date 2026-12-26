@@ -16094,17 +16094,17 @@ mod tests {
                 .iter()
                 .any(|(text, _)| text == "View and edit your blocked content.")
         );
-        let view = painted
+        let blocked = painted
             .iter()
-            .find(|(text, _)| text == "View")
-            .expect("the View button")
+            .find(|(text, _)| text == "Blocked")
+            .expect("the Blocked row")
             .1
             .center();
         app.actions.clear();
         view_frame(
             &ctx,
             &mut app,
-            pointer_click(view, egui::PointerButton::Primary),
+            pointer_click(blocked, egui::PointerButton::Primary),
             crate::ui::settings::show,
         );
         assert!(
