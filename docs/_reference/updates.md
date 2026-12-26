@@ -1,35 +1,33 @@
 ---
 title: Updates
-description: How signed self-updates work, release channels, and package-managed builds.
+description: Signed self-updates, channels, and package-managed builds.
 nav_order: 21
 ---
 
-## How self-updates work
+## Self-updates
 
-Official Windows installers, portable Windows `.zip`, portable Linux `.tar.gz`, and writable Linux `.AppImage` builds update themselves inside Tidalfast:
+Windows installers/MSI, portable archives (`.zip`, `.tar.gz`), writable Linux `.AppImage`, and macOS `.app` bundles update in place:
 
-1. Tidalfast fetches the selected channel's `latest.json` and `latest.json.sig` from `files.devalt.cloud` and verifies the Ed25519 signature against the public key compiled into the app (`assets/update-public-key.hex`).
-2. Every downloaded package is verified against both `checksums.txt.sig` and its SHA-256 hash before staging.
-3. Restarting always waits for your click, and a failed startup rolls back to the previous installation automatically.
+1. Fetches `channels/<channel>/latest.json` and `latest.json.sig` from `files.devalt.cloud` and verifies the Ed25519 signature against the embedded public key (`assets/update-public-key.hex`).
+2. Verifies `checksums.txt.sig`, file size, and SHA-256 before staging.
+3. Restarts only when you click; failed startups roll back automatically.
 
-Package-managed installs (Flatpak, apt, dnf, pacman, Nix, Homebrew, Cargo) and read-only AppImages announce new versions and let your package manager handle installation.
+Package-managed installs (Flatpak, apt, dnf, pacman, Nix, Homebrew, Cargo) and read-only AppImages notify you and let your package manager update.
 
-## Channels and settings
+## Channels
 
-Change channels under **Settings > About > Updates** (or in `settings.json`):
+Configure under **Settings > About > Updates** (or `settings.json`):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `check_for_updates` | `true` | Check about once a day (paused when offline or metered) |
-| `download_updates_automatically` | `false` | Download found releases in the background |
+| `check_for_updates` | `true` | Daily check (paused offline or on metered networks) |
+| `download_updates_automatically` | `false` | Background download when an update is found |
 | `update_channel` | `"stable"` | `stable`, `beta`, or `dev` |
 
-`dev` also reads `beta` and `stable` feeds (and `beta` reads `stable`), taking whichever version is newest so testers automatically pick up final releases.
+`dev` also follows `beta` and `stable` (and `beta` follows `stable`), picking whichever version is newest so testers automatically receive stable releases.
 
 ## Anonymous install count
 
-Update checks to `files.devalt.cloud` send `X-Client` (`windows`, `linux`, `macos`) and a random per-install `X-Install-Id` (stored as `install-id`, hashed server-side to count active installs). Opt out by setting `"anonymous_install_id": false` in `settings.json` or `TIDALFAST_NO_INSTALL_ID=1`. These headers are never sent to any other host.
+Update checks send `X-Client` (`windows`, `linux`, `macos`) and a random per-install `X-Install-Id` (hashed server-side). Opt out via `"anonymous_install_id": false` in `settings.json` or `TIDALFAST_NO_INSTALL_ID=1`. Never sent to any other host.
 
-## Publishing (maintainers)
-
-See `PACKAGING.md` and `scripts/release.py` in the repository for signing, packaging, and manifest upload commands.
+Maintainer publishing commands are in `PACKAGING.md` and `scripts/release.py`.

@@ -1,32 +1,28 @@
 ---
 title: Privacy
-description: What Tidalfast stores locally, which external services it contacts, and what it never collects.
+description: Local storage, external hosts, and opt-outs.
 nav_order: 4
 ---
 
-Tidalfast runs locally on your computer with no Tidalfast account, no telemetry, no analytics, and no ads.
+Tidalfast has no accounts, ads, telemetry, or analytics.
 
-## Stored locally
+## Local data
 
-- **Credentials:** TIDAL OAuth tokens, manual proxy passwords, optional Last.fm secret/session key, and optional ListenBrainz tokens stay in your OS credential store (Windows Credential Manager or Linux Secret Service).
-- **Settings and state:** preferences (`settings.json`), session queue (`session.json`), history (`history.json`), and local listening log (`listens.jsonl`) stay on disk and are never sent to Tidalfast's author.
-- **Caches and logs:** audio, artwork, lyrics, and library metadata caches can be deleted anytime. `tidalfast.log` never contains credentials. Signing out deletes your TIDAL grant and account-scoped library caches.
+- **Credentials:** TIDAL OAuth tokens, manual proxy password, Last.fm secret/session key, and ListenBrainz token live in Windows Credential Manager, macOS Keychain, or Linux Secret Service.
+- **Settings and state:** `settings.json`, `session.json`, `history.json`, and `listens.jsonl` stay on disk.
+- **Caches and logs:** safely deletable anytime. `tidalfast.log` never contains credentials. Signing out removes the TIDAL grant and account-scoped library caches.
 
-See [Settings & Files]({{ '/settings-and-files/' | relative_url }}) for exact folder paths.
+See [Settings & Files]({{ '/settings-and-files/' | relative_url }}) for paths.
 
-## External services
+## External hosts
 
-Tidalfast only contacts the services below:
+- **TIDAL (`*.tidal.com`):** sign-in, catalog, library, artwork, and streams.
+- **TIDAL play log (`ec.tidal.com`, on by default):** reports plays for TIDAL history and My Activity; disable via **Report plays to TIDAL** in Settings.
+- **Last.fm / ListenBrainz (off by default):** contacts `ws.audioscrobbler.com` or `api.listenbrainz.org` (or your custom server) only when enabled under **Settings > Playback > Scrobbling** and online.
+- **LRCLIB (`lrclib.net`):** queried only when opening lyrics that TIDAL lacks (sends artist, title, album, duration).
+- **Cisco OpenH264 (Linux/macOS, one-time):** downloads Cisco's SHA-256 verified binary from `ciscobinary.openh264.org` only if no local OpenH264 is installed when playing animated covers or videos.
+- **AutoEQ (on request):** fetches from `raw.githubusercontent.com` only when clicking **Find your headphones** in Equalizer.
+- **Update host (`files.devalt.cloud`):** daily signed update checks (can be disabled). Sends `X-Client` (`windows`/`linux`/`macos`) and random per-install `X-Install-Id` (opt out via `"anonymous_install_id": false` or `TIDALFAST_NO_INSTALL_ID=1`). Never sends TIDAL data.
+- **TidaLuna plugins (off by default):** run only when enabled; sensitive capabilities require explicit approval.
 
-- **TIDAL (`*.tidal.com`):** sign-in, catalog, library, artwork, and audio/video streams under your TIDAL account.
-- **TIDAL play log (`ec.tidal.com`, on by default):** reports listens to TIDAL for your history, My Activity, and recommendations. Turn off **Report plays to TIDAL** in Settings to disable it.
-- **Last.fm and ListenBrainz (optional, off by default):** only when enabled and connected under **Settings > Playback > Scrobbling**, Tidalfast sends Now Playing, scrobbles, and optional liked-track status to `ws.audioscrobbler.com` or `api.listenbrainz.org` (or your configured ListenBrainz-compatible server). Nothing is sent while off or in Offline mode.
-- **LRCLIB (`lrclib.net`):** queried only when you open lyrics and TIDAL has none, sending only artist, title, album, and duration.
-- **Cisco OpenH264 (Linux, one-time):** if no system/Flatpak OpenH264 library is installed and you play animated covers or music videos, Tidalfast downloads Cisco's verified binary once from `ciscobinary.openh264.org`.
-- **AutoEQ (on request):** downloaded from `raw.githubusercontent.com` only when you click **Find your headphones** in the Equalizer.
-- **Update host (`files.devalt.cloud`):** builds with self-updates check about once a day for signed releases (can be disabled in Settings). Requests include `X-Client` (`windows`, `linux`, or `macos`) and a random per-install `X-Install-Id` (stored as `install-id`, hashed server-side to count active installs). Opt out with `"anonymous_install_id": false` in `settings.json` or `TIDALFAST_NO_INSTALL_ID=1`. No TIDAL data is ever sent.
-- **TidaLuna plugins (optional, off by default):** installed plugins only run if you turn on **Enable TidaLuna plugins** and may contact their own services. Sensitive capabilities require your explicit permission prompt.
-
-## This website
-
-This website uses no cookies and no analytics. Questions or bug reports can be opened on [GitHub](https://github.com/CIoudGuy/tidalfast/issues).
+This website uses no cookies or analytics. Report issues on [GitHub](https://github.com/CIoudGuy/tidalfast/issues).

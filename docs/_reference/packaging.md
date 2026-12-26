@@ -1,24 +1,23 @@
 ---
 title: Release Packaging
-description: Installer formats, uninstall behavior, and Linux H.264 runtime loading.
+description: Package formats across Windows, Linux, and macOS, plus Linux/macOS H.264 runtime loading.
 nav_order: 20
 ---
 
-Release packaging configs live in `native-packages.yaml` and `packaging/`.
+Packaging configs live in `native-packages.yaml` and `packaging/`. See [PACKAGING.md](https://github.com/CIoudGuy/tidalfast/blob/main/PACKAGING.md) for maintainer build commands.
 
 ## Formats
 
-- **Windows:** per-user Inno Setup installer (`-setup.exe`, no admin rights needed) and portable `.zip`.
-- **Linux:** `.AppImage`, `.deb`, `.rpm`, and portable `.tar.gz`, plus community Flatpak and Nix flake support.
+- **Windows (`x86_64` and `aarch64`):** per-user Inno Setup installer (`-setup.exe`), WiX Windows Installer (`.msi`), and portable `.zip`. No admin rights needed; uninstall/update closes only the installed copy.
+- **Linux (`x86_64` and `aarch64`):** `.AppImage`, `.deb`, `.rpm`, and portable `.tar.gz`, plus Flatpak and Nix flake support.
+- **macOS (Universal `arm64` + `x86_64`):** signed/ad-hoc `.dmg` bundle (`Tidalfast.app`).
 
-If Tidalfast is running when you uninstall on Windows, the uninstaller prompts to close it before removing files; portable copies elsewhere are untouched. See [PACKAGING.md](https://github.com/CIoudGuy/tidalfast/blob/main/PACKAGING.md) in the repository for maintainer build commands.
+## H.264 for animated covers and music videos (Linux and macOS)
 
-## H.264 for animated covers and music videos (Linux)
+Windows uses Media Foundation. Linux and macOS never bundle OpenH264; Tidalfast loads Cisco's runtime library in order:
 
-Windows decodes H.264 via Media Foundation. On Linux, Tidalfast never bundles OpenH264 directly; instead it loads Cisco's runtime library in this order:
-
-1. System or Flatpak OpenH264 (`libopenh264.so.8`/`.7`/`.so`, Flatpak's `org.freedesktop.Platform.openh264`, or `TIDALFAST_OPENH264`).
-2. Previously cached Cisco OpenH264 2.6.0.
-3. One-time download of Cisco's published 2.6.0 build (verified by SHA-256) into the cache.
-4. Installed `ffmpeg` or `gst-launch-1.0`.
-5. Fallback to the static cover image.
+1. System/Flatpak/Homebrew OpenH264 (`libopenh264`, Flatpak's `org.freedesktop.Platform.openh264`, or `TIDALFAST_OPENH264`).
+2. Cached Cisco OpenH264 2.6.0.
+3. One-time download of Cisco's 2.6.0 build (SHA-256 verified) into the cache.
+4. System `ffmpeg` or `gst-launch-1.0`.
+5. Fallback to static cover art.
