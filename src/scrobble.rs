@@ -368,7 +368,7 @@ pub fn format_artist(
 }
 
 /// Normalized track metadata eligible for scrobbling.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrobbleTrack {
     pub artist: String,
     pub track: String,
@@ -379,7 +379,13 @@ pub struct ScrobbleTrack {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_number: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isrc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artist_names: Vec<String>,
     pub duration_ms: u32,
 }
 
@@ -427,13 +433,23 @@ impl ScrobbleTrack {
             .map(str::trim)
             .filter(|code| !code.is_empty())
             .map(str::to_ascii_uppercase);
+        let artist_names: Vec<String> = track
+            .artists
+            .iter()
+            .map(|a| a.name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
         Some(Self {
             artist,
             track: title,
             album,
             album_artist,
             track_number: track.track_number.filter(|&n| n > 0),
+            disc_number: track.disc_number.filter(|&n| n > 0),
             isrc,
+            origin_url: crate::util::open_tidal_url(&track.uri),
+            artist_names,
             duration_ms: track.duration_ms,
         })
     }
@@ -444,7 +460,7 @@ impl ScrobbleTrack {
 }
 
 /// One queued scrobble awaiting delivery.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedScrobble {
     pub artist: String,
     pub track: String,
@@ -455,11 +471,21 @@ pub struct QueuedScrobble {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_number: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isrc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artist_names: Vec<String>,
     /// Unix timestamp (seconds) when playback of this track started.
     pub timestamp: i64,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub duration_secs: u32,
+    /// Exact track duration in milliseconds, preserved for ListenBrainz
+    /// `additional_info.duration_ms` without losing sub-second precision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -474,10 +500,22 @@ impl QueuedScrobble {
             album: track.album.clone(),
             album_artist: track.album_artist.clone(),
             track_number: track.track_number,
+            disc_number: track.disc_number,
             isrc: track.isrc.clone(),
+            origin_url: track.origin_url.clone(),
+            artist_names: track.artist_names.clone(),
             timestamp: started_at_secs,
             duration_secs: track.duration_secs(),
+            duration_ms: (track.duration_ms > 0).then_some(track.duration_ms),
         }
+    }
+
+    /// Exact track duration in milliseconds, falling back to `duration_secs * 1000`
+    /// for queued items written before `duration_ms` was stored.
+    pub fn effective_duration_ms(&self) -> u32 {
+        self.duration_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or_else(|| self.duration_secs.saturating_mul(1_000))
     }
 
     pub fn summary(&self) -> ScrobbleSummary {
@@ -1092,26 +1130,50 @@ mod tests {
         q.push(QueuedScrobble {
             artist: "Old".into(),
             track: "Expired".into(),
-            album: String::new(),
-            album_artist: String::new(),
-            track_number: None,
-            isrc: None,
             timestamp: now - 15 * 86_400,
             duration_secs: 180,
+            ..QueuedScrobble::default()
         });
         q.push(QueuedScrobble {
             artist: "Fresh".into(),
             track: "Recent".into(),
-            album: String::new(),
-            album_artist: String::new(),
-            track_number: None,
-            isrc: None,
             timestamp: now - 3_600,
             duration_secs: 180,
+            ..QueuedScrobble::default()
         });
         let dropped = q.prune_older_than(now, 14 * 86_400);
         assert_eq!(dropped, 1);
         assert_eq!(q.len(), 1);
         assert_eq!(q.items()[0].track, "Recent");
+    }
+
+    #[test]
+    fn queued_scrobble_round_trips_extended_fields_and_reads_legacy_json() {
+        let mut local = song("42", 214_678, &["Daft Punk", "Pharrell Williams"], "RAM");
+        local.disc_number = Some(2);
+        let track = ScrobbleTrack::from_local(&local).unwrap();
+        assert_eq!(track.disc_number, Some(2));
+        assert_eq!(
+            track.origin_url.as_deref(),
+            Some("https://tidal.com/browse/track/42")
+        );
+        assert_eq!(track.artist_names, vec!["Daft Punk", "Pharrell Williams"]);
+
+        let queued = QueuedScrobble::from_track(&track, 1_760_000_123);
+        assert_eq!(queued.duration_secs, 214);
+        assert_eq!(queued.duration_ms, Some(214_678));
+        assert_eq!(queued.effective_duration_ms(), 214_678);
+
+        let encoded = serde_json::to_string(&queued).unwrap();
+        let decoded: QueuedScrobble = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, queued);
+
+        let legacy = r#"{"artist":"Daft Punk","track":"Aerodynamic","album":"Discovery","timestamp":1760000000,"duration_secs":207}"#;
+        let parsed: QueuedScrobble = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.disc_number, None);
+        assert_eq!(parsed.origin_url, None);
+        assert!(parsed.artist_names.is_empty());
+        assert_eq!(parsed.duration_ms, None);
+        assert_eq!(parsed.effective_duration_ms(), 207_000);
     }
 }

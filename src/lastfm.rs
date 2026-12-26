@@ -157,7 +157,9 @@ pub enum LastFmError {
     InvalidSession,
     /// Errors 10 or 26: invalid or suspended API key.
     InvalidApiKey,
-    /// Errors 8, 11, 16, 29 or HTTP 429/5xx: temporary; retry with backoff.
+    /// HTTP 429 or API error 29 (rate limit), carrying parsed `Retry-After` if present.
+    RateLimited(Option<Duration>),
+    /// Errors 8, 11, 16 or HTTP 5xx: temporary; retry with backoff.
     Transient(u32),
     /// Authorization poll timed out before approval.
     AuthTimeout,
@@ -176,6 +178,7 @@ impl LastFmError {
             Self::InvalidApiKey | Self::AuthFailed => "Invalid Last.fm API key or secret.".into(),
             Self::AuthTimeout => "Last.fm authorization timed out.".into(),
             Self::TokenNotAuthorized => "Waiting for Last.fm...".into(),
+            Self::RateLimited(_) => "Last.fm rate limit reached. Retrying shortly.".into(),
             Self::Transient(_) | Self::Network => "Could not reach Last.fm.".into(),
             Self::Http(status) => format!("Last.fm returned HTTP {status}."),
             Self::Api { code, message } => {
@@ -207,7 +210,8 @@ fn classify_api_error(code: u32, message: &str) -> LastFmError {
         4 => LastFmError::AuthFailed,
         9 => LastFmError::InvalidSession,
         10 | 26 => LastFmError::InvalidApiKey,
-        8 | 11 | 16 | 29 => LastFmError::Transient(code),
+        29 => LastFmError::RateLimited(None),
+        8 | 11 | 16 => LastFmError::Transient(code),
         _ => LastFmError::Api {
             code,
             message: sanitize_message(message),
@@ -308,6 +312,14 @@ impl LastFmClient {
         }
     }
 
+    fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+        headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|secs| Duration::from_secs(secs.clamp(1, 3_600)))
+    }
+
     async fn post_signed(
         &self,
         proxy_path: &str,
@@ -346,6 +358,7 @@ impl LastFmClient {
             }
         };
         let status = response.status();
+        let retry_after = Self::parse_retry_after(response.headers());
         let body = response.text().await.map_err(|_| LastFmError::Network)?;
 
         // Always inspect the JSON body BEFORE checking the HTTP status code:
@@ -353,6 +366,9 @@ impl LastFmClient {
         // unauthorized tokens and `{"error":9,...}` for expired sessions.
         if let Ok(json) = serde_json::from_str::<Value>(&body) {
             if let Some(code) = json.get("error").and_then(Value::as_u64) {
+                if code == 29 {
+                    return Err(LastFmError::RateLimited(retry_after));
+                }
                 let message = json.get("message").and_then(Value::as_str).unwrap_or("");
                 return Err(classify_api_error(code as u32, message));
             }
@@ -360,7 +376,9 @@ impl LastFmClient {
                 return Ok(json);
             }
         }
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            Err(LastFmError::RateLimited(retry_after))
+        } else if status.is_server_error() {
             Err(LastFmError::Transient(u32::from(status.as_u16())))
         } else if status.is_client_error() {
             Err(LastFmError::Http(status.as_u16()))
@@ -1116,6 +1134,7 @@ impl Actor {
                     Ok(session) => break Ok(session),
                     Err(
                         LastFmError::TokenNotAuthorized
+                        | LastFmError::RateLimited(_)
                         | LastFmError::Transient(_)
                         | LastFmError::Network,
                     ) => {
@@ -1142,7 +1161,8 @@ impl Actor {
             match error {
                 LastFmError::InvalidSession
                 | LastFmError::InvalidApiKey
-                | LastFmError::AuthFailed => self.handle_api_failure(&error, now),
+                | LastFmError::AuthFailed
+                | LastFmError::RateLimited(_) => self.handle_api_failure(&error, now),
                 other => log::debug!("Last.fm updateNowPlaying skipped: {}", other.user_message()),
             }
         }
@@ -1286,7 +1306,18 @@ impl Actor {
                     error.user_message(),
                 )));
             }
-            LastFmError::Transient(_) | LastFmError::Network => {
+            LastFmError::RateLimited(Some(wait)) => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                let ms = i64::try_from(wait.as_millis())
+                    .unwrap_or(FIRST_BACKOFF_MS)
+                    .max(1_000);
+                self.retry_after_ms = now + ms;
+                log::debug!(
+                    "Last.fm rate limited; honoring Retry-After ({} s)",
+                    ms / 1000
+                );
+            }
+            LastFmError::RateLimited(None) | LastFmError::Transient(_) | LastFmError::Network => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 self.retry_after_ms = now + backoff_ms(self.consecutive_failures);
                 log::debug!(
@@ -1595,12 +1626,9 @@ mod tests {
             q.push(QueuedScrobble {
                 artist: "Artist".into(),
                 track: format!("Track {i}"),
-                album: String::new(),
-                album_artist: String::new(),
-                track_number: None,
-                isrc: None,
                 timestamp: 1_700_000_000 + i,
                 duration_secs: 200,
+                ..QueuedScrobble::default()
             });
         }
         assert_eq!(q.len(), MAX_QUEUE);
@@ -1912,11 +1940,9 @@ mod tests {
             artist: "Daft Punk".into(),
             track: "Aerodynamic".into(),
             album: "Discovery".into(),
-            album_artist: String::new(),
-            track_number: None,
-            isrc: None,
             timestamp: crate::scrobble::now_ms() / 1000 - 60,
             duration_secs: 207,
+            ..QueuedScrobble::default()
         });
         seed.save();
 
@@ -1975,12 +2001,9 @@ mod tests {
             seed.push(QueuedScrobble {
                 artist: "Artist".into(),
                 track: "Track".into(),
-                album: String::new(),
-                album_artist: String::new(),
-                track_number: None,
-                isrc: None,
                 timestamp: crate::scrobble::now_ms() / 1000 - 60,
                 duration_secs: 180,
+                ..QueuedScrobble::default()
             });
             seed.save();
 
@@ -2121,12 +2144,9 @@ mod tests {
         seed.push(QueuedScrobble {
             artist: "A".into(),
             track: "B".into(),
-            album: String::new(),
-            album_artist: String::new(),
-            track_number: None,
-            isrc: None,
             timestamp: crate::scrobble::now_ms() / 1000 - 60,
             duration_secs: 180,
+            ..QueuedScrobble::default()
         });
         seed.save();
         assert!(queue_path.exists());
@@ -2204,12 +2224,9 @@ mod tests {
         seed.push(QueuedScrobble {
             artist: "Artist C".into(),
             track: "Song C".into(),
-            album: String::new(),
-            album_artist: String::new(),
-            track_number: None,
-            isrc: None,
             timestamp: crate::scrobble::now_ms() / 1000 - 30,
             duration_secs: 180,
+            ..QueuedScrobble::default()
         });
         seed.save();
 
@@ -2334,12 +2351,9 @@ mod tests {
             seed.push(QueuedScrobble {
                 artist: "Artist".into(),
                 track: title.into(),
-                album: String::new(),
-                album_artist: String::new(),
-                track_number: None,
-                isrc: None,
                 timestamp: base_ts + (i as i64) * 30,
                 duration_secs: 180,
+                ..QueuedScrobble::default()
             });
         }
         seed.save();
@@ -2381,6 +2395,123 @@ mod tests {
         assert_eq!(
             *accepted_tracks.lock().unwrap(),
             vec!["Good 1".to_string(), "Good 2".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lastfm_429_retry_after_header_sets_backoff_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(Mutex::new(Vec::<std::time::Instant>::new()));
+        let attempts_server = Arc::clone(&attempts);
+        let server_task = tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                attempts_server
+                    .lock()
+                    .unwrap()
+                    .push(std::time::Instant::now());
+                let reply = match idx {
+                    0 => {
+                        let body = r#"{"error":29,"message":"Rate limit exceeded"}"#;
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    1 => {
+                        let body = "rate limited";
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => {
+                        let body = r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                idx += 1;
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        // Direct client check: parses Retry-After seconds on HTTP 429 / error 29.
+        let client = LastFmClient::with_base_url(
+            Http::new(reqwest::Client::new()),
+            format!("http://{addr}/2.0/"),
+            "k".into(),
+            "s".into(),
+        );
+        let session = LastFmSession {
+            username: "u".into(),
+            key: "sk".into(),
+        };
+        let sample = QueuedScrobble {
+            artist: "Artist".into(),
+            track: "Track".into(),
+            timestamp: crate::scrobble::now_ms() / 1000 - 30,
+            duration_secs: 180,
+            ..QueuedScrobble::default()
+        };
+        let err = client
+            .scrobble_batch(&session, std::slice::from_ref(&sample))
+            .await
+            .unwrap_err();
+        assert_eq!(err, LastFmError::RateLimited(Some(Duration::from_secs(7))));
+
+        // End-to-end actor check: Retry-After: 1 overrides the 60 s default backoff
+        // so the queued scrobble retries after ~1 s and drains cleanly.
+        let dir = crate::paths::unique_test_dir("lastfm-429-retry-after");
+        let _ = std::fs::remove_dir_all(&dir);
+        let queue_path = dir.join("lastfm_queue.json");
+        let mut seed = ScrobbleQueue::load(&queue_path);
+        seed.push(sample);
+        seed.save();
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let scrobbler = LastFmScrobbler::spawn_with(
+            queue_path.clone(),
+            Http::new(reqwest::Client::new()),
+            format!("http://{addr}/2.0/"),
+            None,
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            true,
+            "k".into(),
+            ScrobbleOptions::default(),
+            true,
+            move |event| {
+                let _ = ev_tx.send(event);
+            },
+        );
+        scrobbler.set_secret(Some("s".into()));
+        scrobbler.set_session(Some(session));
+        scrobbler.set_credentials_loaded();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while queue_path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        scrobbler.shutdown().await;
+        server_task.abort();
+
+        assert!(
+            !queue_path.exists(),
+            "scrobble must retry and drain after Retry-After: 1 rather than waiting 60 s"
+        );
+        let times = attempts.lock().unwrap();
+        assert_eq!(times.len(), 3);
+        assert!(
+            times[2].duration_since(times[1]) >= Duration::from_millis(800),
+            "retry must honor Retry-After: 1s, gap={:?}",
+            times[2].duration_since(times[1])
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

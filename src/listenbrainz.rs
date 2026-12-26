@@ -20,7 +20,7 @@ use url::Url;
 use crate::http::Http;
 use crate::scrobble::{
     MAX_BATCH, PlayTracker, QueuedScrobble, ScrobbleOptions, ScrobbleQueue, ScrobbleSummary,
-    ScrobbleTrack, backoff_ms, format_artist, format_title, now_ms,
+    ScrobbleTrack, backoff_ms, clean_remaster_tag, format_artist, format_title, now_ms,
 };
 use crate::tidal_engine::LocalState;
 
@@ -167,6 +167,20 @@ impl fmt::Debug for ListenBrainzClient {
     }
 }
 
+/// Borrowed metadata payload passed into [`ListenBrainzClient::build_track_metadata`].
+struct TrackMetadataInput<'a> {
+    artist: &'a str,
+    track: &'a str,
+    album: &'a str,
+    album_artist: &'a str,
+    track_number: Option<u32>,
+    disc_number: Option<u32>,
+    isrc: Option<&'a str>,
+    origin_url: Option<&'a str>,
+    artist_names: &'a [String],
+    duration_ms: u32,
+}
+
 impl ListenBrainzClient {
     pub fn new(http: Http, base_url: String, token: String) -> Self {
         Self {
@@ -191,6 +205,20 @@ impl ListenBrainzClient {
             }
         }
         None
+    }
+
+    /// Parses proactive ListenBrainz rate-limit headers (`X-RateLimit-Remaining: 0`
+    /// with `X-RateLimit-Reset-In`) on successful responses so callers pause
+    /// before tripping HTTP 429.
+    fn parse_proactive_rate_limit(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+        let remaining = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())?;
+        if remaining > 0 {
+            return None;
+        }
+        Self::parse_rate_limit(headers).or(Some(Duration::from_secs(1)))
     }
 
     /// Validates the token (`GET /1/validate-token`) and returns the username.
@@ -235,15 +263,7 @@ impl ListenBrainzClient {
         Ok(username.to_string())
     }
 
-    fn build_track_metadata(
-        artist: &str,
-        track: &str,
-        album: &str,
-        album_artist: &str,
-        track_number: Option<u32>,
-        isrc: Option<&str>,
-        duration_ms: u32,
-    ) -> Value {
+    fn build_track_metadata(input: TrackMetadataInput<'_>) -> Value {
         let mut info = Map::new();
         info.insert("media_player".into(), json!("Tidalfast"));
         info.insert(
@@ -256,29 +276,42 @@ impl ListenBrainzClient {
             json!(env!("CARGO_PKG_VERSION")),
         );
         info.insert("music_service".into(), json!("tidal.com"));
-        if duration_ms > 0 {
-            info.insert("duration_ms".into(), json!(duration_ms));
+        if input.duration_ms > 0 {
+            info.insert("duration_ms".into(), json!(input.duration_ms));
         }
-        if let Some(num) = track_number.filter(|&n| n > 0) {
+        if let Some(num) = input.track_number.filter(|&n| n > 0) {
             info.insert("tracknumber".into(), json!(num));
         }
-        if let Some(code) = isrc.filter(|s| !s.is_empty()) {
+        if let Some(disc) = input.disc_number.filter(|&n| n > 0) {
+            info.insert("discnumber".into(), json!(disc));
+        }
+        if let Some(code) = input.isrc.filter(|s| !s.is_empty()) {
             info.insert("isrc".into(), json!(code));
         }
-        if !album_artist.is_empty() {
-            info.insert("release_artist_name".into(), json!(album_artist));
+        if let Some(url) = input.origin_url.filter(|s| !s.is_empty()) {
+            info.insert("origin_url".into(), json!(url));
+        }
+        if !input.album_artist.is_empty() {
+            info.insert("release_artist_name".into(), json!(input.album_artist));
+        }
+        if !input.artist_names.is_empty() {
+            info.insert("artist_names".into(), json!(input.artist_names));
         }
         let mut meta = Map::new();
-        meta.insert("artist_name".into(), json!(artist));
-        meta.insert("track_name".into(), json!(track));
-        if !album.is_empty() {
-            meta.insert("release_name".into(), json!(album));
+        meta.insert("artist_name".into(), json!(input.artist));
+        meta.insert("track_name".into(), json!(input.track));
+        if !input.album.is_empty() {
+            meta.insert("release_name".into(), json!(input.album));
         }
         meta.insert("additional_info".into(), Value::Object(info));
         Value::Object(meta)
     }
 
-    async fn post_json(&self, path: &str, body: &Value) -> Result<Value, ListenBrainzError> {
+    async fn post_json(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<(Value, Option<Duration>), ListenBrainzError> {
         let client = self.http.client().map_err(|_| ListenBrainzError::Network)?;
         let url = format!("{}{path}", self.base_url);
         let response = client
@@ -290,6 +323,7 @@ impl ListenBrainzClient {
             .map_err(|_| ListenBrainzError::Network)?;
         let status = response.status();
         let retry = Self::parse_rate_limit(response.headers());
+        let pace_after = Self::parse_proactive_rate_limit(response.headers());
         let text = response.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(ListenBrainzError::InvalidToken);
@@ -308,47 +342,70 @@ impl ListenBrainzClient {
         if !status.is_success() {
             return Err(ListenBrainzError::Http(status.as_u16()));
         }
-        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+        Ok((
+            serde_json::from_str(&text).unwrap_or(Value::Null),
+            pace_after,
+        ))
     }
 
     /// Sends a `playing_now` notification (`POST /1/submit-listens`).
     pub async fn playing_now(&self, track: &ScrobbleTrack) -> Result<(), ListenBrainzError> {
-        let meta = Self::build_track_metadata(
-            &track.artist,
-            &track.track,
-            &track.album,
-            &track.album_artist,
-            track.track_number,
-            track.isrc.as_deref(),
-            track.duration_ms,
-        );
+        self.playing_now_paced(track).await.map(|_| ())
+    }
+
+    async fn playing_now_paced(
+        &self,
+        track: &ScrobbleTrack,
+    ) -> Result<Option<Duration>, ListenBrainzError> {
+        let meta = Self::build_track_metadata(TrackMetadataInput {
+            artist: &track.artist,
+            track: &track.track,
+            album: &track.album,
+            album_artist: &track.album_artist,
+            track_number: track.track_number,
+            disc_number: track.disc_number,
+            isrc: track.isrc.as_deref(),
+            origin_url: track.origin_url.as_deref(),
+            artist_names: &track.artist_names,
+            duration_ms: track.duration_ms,
+        });
         let body = json!({
             "listen_type": "playing_now",
             "payload": [{ "track_metadata": meta }],
         });
-        self.post_json("/1/submit-listens", &body).await?;
-        Ok(())
+        let (_, pace) = self.post_json("/1/submit-listens", &body).await?;
+        Ok(pace)
     }
 
     /// Submits 1 listen (`single`) or 2..=50 listens (`import`) via `POST /1/submit-listens`.
     pub async fn submit_batch(&self, batch: &[QueuedScrobble]) -> Result<(), ListenBrainzError> {
+        self.submit_batch_paced(batch).await.map(|_| ())
+    }
+
+    async fn submit_batch_paced(
+        &self,
+        batch: &[QueuedScrobble],
+    ) -> Result<Option<Duration>, ListenBrainzError> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let slice = &batch[..batch.len().min(MAX_BATCH)];
         let listen_type = if slice.len() == 1 { "single" } else { "import" };
         let payload: Vec<Value> = slice
             .iter()
             .map(|item| {
-                let meta = Self::build_track_metadata(
-                    &item.artist,
-                    &item.track,
-                    &item.album,
-                    &item.album_artist,
-                    item.track_number,
-                    item.isrc.as_deref(),
-                    item.duration_secs.saturating_mul(1_000),
-                );
+                let meta = Self::build_track_metadata(TrackMetadataInput {
+                    artist: &item.artist,
+                    track: &item.track,
+                    album: &item.album,
+                    album_artist: &item.album_artist,
+                    track_number: item.track_number,
+                    disc_number: item.disc_number,
+                    isrc: item.isrc.as_deref(),
+                    origin_url: item.origin_url.as_deref(),
+                    artist_names: &item.artist_names,
+                    duration_ms: item.effective_duration_ms(),
+                });
                 json!({
                     "listened_at": item.timestamp,
                     "track_metadata": meta,
@@ -359,8 +416,8 @@ impl ListenBrainzClient {
             "listen_type": listen_type,
             "payload": payload,
         });
-        self.post_json("/1/submit-listens", &body).await?;
-        Ok(())
+        let (_, pace) = self.post_json("/1/submit-listens", &body).await?;
+        Ok(pace)
     }
 
     /// Looks up a MusicBrainz `recording_mbid` via `GET /1/metadata/lookup/`.
@@ -369,13 +426,40 @@ impl ListenBrainzClient {
         artist: &str,
         track: &str,
     ) -> Result<Option<String>, ListenBrainzError> {
+        self.lookup_recording_mbid_with_release(artist, track, None)
+            .await
+    }
+
+    /// Looks up a MusicBrainz `recording_mbid`, passing `release_name` when
+    /// known and falling back to an artist+recording lookup if that misses.
+    pub async fn lookup_recording_mbid_with_release(
+        &self,
+        artist: &str,
+        track: &str,
+        release: Option<&str>,
+    ) -> Result<Option<String>, ListenBrainzError> {
+        self.lookup_recording_mbid_paced(artist, track, release)
+            .await
+            .map(|(mbid, _)| mbid)
+    }
+
+    async fn lookup_recording_mbid_once(
+        &self,
+        artist: &str,
+        track: &str,
+        release: Option<&str>,
+    ) -> Result<(Option<String>, Option<Duration>), ListenBrainzError> {
         let client = self.http.client().map_err(|_| ListenBrainzError::Network)?;
-        let url = format!(
+        let mut url = format!(
             "{}/1/metadata/lookup/?artist_name={}&recording_name={}",
             self.base_url,
             urlencoding::encode(artist),
             urlencoding::encode(track),
         );
+        if let Some(release) = release.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("&release_name=");
+            url.push_str(&urlencoding::encode(release));
+        }
         let response = client
             .get(&url)
             .header(reqwest::header::AUTHORIZATION, self.auth_header())
@@ -384,6 +468,7 @@ impl ListenBrainzClient {
             .map_err(|_| ListenBrainzError::Network)?;
         let status = response.status();
         let retry = Self::parse_rate_limit(response.headers());
+        let pace_after = Self::parse_proactive_rate_limit(response.headers());
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(ListenBrainzError::InvalidToken);
         }
@@ -399,7 +484,7 @@ impl ListenBrainzClient {
             return Err(ListenBrainzError::Transient(status.as_u16()));
         }
         if !status.is_success() {
-            return Ok(None);
+            return Ok((None, pace_after));
         }
         let body = response
             .text()
@@ -412,7 +497,28 @@ impl ListenBrainzClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        Ok(mbid)
+        Ok((mbid, pace_after))
+    }
+
+    async fn lookup_recording_mbid_paced(
+        &self,
+        artist: &str,
+        track: &str,
+        release: Option<&str>,
+    ) -> Result<(Option<String>, Option<Duration>), ListenBrainzError> {
+        let release = release.map(str::trim).filter(|s| !s.is_empty());
+        let (found, pace) = self
+            .lookup_recording_mbid_once(artist, track, release)
+            .await?;
+        if found.is_some() || release.is_none() {
+            return Ok((found, pace));
+        }
+        if let Some(wait) = pace {
+            // Quota hit zero before we could run the fallback without release_name;
+            // retry after the reset window rather than caching a false negative.
+            return Err(ListenBrainzError::RateLimited(Some(wait)));
+        }
+        self.lookup_recording_mbid_once(artist, track, None).await
     }
 
     /// Submits love (`score = 1`) or remove-love (`score = 0`) recording feedback.
@@ -421,13 +527,22 @@ impl ListenBrainzClient {
         recording_mbid: &str,
         loved: bool,
     ) -> Result<(), ListenBrainzError> {
+        self.set_love_paced(recording_mbid, loved).await.map(|_| ())
+    }
+
+    async fn set_love_paced(
+        &self,
+        recording_mbid: &str,
+        loved: bool,
+    ) -> Result<Option<Duration>, ListenBrainzError> {
         let body = json!({
             "recording_mbid": recording_mbid,
             "score": if loved { 1 } else { 0 },
         });
-        self.post_json("/1/feedback/recording-feedback", &body)
+        let (_, pace) = self
+            .post_json("/1/feedback/recording-feedback", &body)
             .await?;
-        Ok(())
+        Ok(pace)
     }
 }
 
@@ -437,6 +552,7 @@ impl ListenBrainzClient {
 struct PendingLove {
     artist: String,
     track: String,
+    album: Option<String>,
     loved: bool,
 }
 
@@ -459,6 +575,7 @@ enum Msg {
     SyncLove {
         artists: Vec<crate::api::models::ArtistRef>,
         title: String,
+        album: Option<String>,
         loved: bool,
     },
     Disconnect,
@@ -507,6 +624,7 @@ impl ListenBrainzScrobbler {
             awaiting_creds: Vec::new(),
             pending_loves: Vec::new(),
             mbid_cache: HashMap::new(),
+            album_cache: HashMap::new(),
             last_reported_pending: initial_pending,
             consecutive_failures: 0,
             retry_after_ms: 0,
@@ -558,9 +676,20 @@ impl ListenBrainzScrobbler {
         title: String,
         loved: bool,
     ) {
+        self.sync_love_with_album(artists, title, None, loved);
+    }
+
+    pub fn sync_love_with_album(
+        &self,
+        artists: Vec<crate::api::models::ArtistRef>,
+        title: String,
+        album: Option<String>,
+        loved: bool,
+    ) {
         let _ = self.sender.send(Msg::SyncLove {
             artists,
             title,
+            album,
             loved,
         });
     }
@@ -596,7 +725,8 @@ struct Actor {
     credentials_loaded: bool,
     awaiting_creds: Vec<QueuedScrobble>,
     pending_loves: Vec<PendingLove>,
-    mbid_cache: HashMap<(String, String), Option<String>>,
+    mbid_cache: HashMap<(String, String, String), Option<String>>,
+    album_cache: HashMap<(String, String), String>,
     last_reported_pending: usize,
     consecutive_failures: u32,
     retry_after_ms: i64,
@@ -604,6 +734,51 @@ struct Actor {
 }
 
 impl Actor {
+    fn apply_proactive_rate_limit(&mut self, wait: Option<Duration>, now: i64) -> bool {
+        let Some(wait) = wait else {
+            return false;
+        };
+        let ms = i64::try_from(wait.as_millis()).unwrap_or(1_000).max(1_000);
+        self.retry_after_ms = self.retry_after_ms.max(now + ms);
+        true
+    }
+
+    fn remember_observed_album(&mut self, state: &LocalState) {
+        let Some(track) = state.track.as_ref() else {
+            return;
+        };
+        let raw_album = track.album.trim();
+        if raw_album.is_empty() {
+            return;
+        }
+        let Some(artist) = format_artist(&track.artists, self.options.all_artists) else {
+            return;
+        };
+        let title = format_title(
+            &track.title,
+            self.options.strip_remaster_tags,
+            self.options.strip_feat_tags,
+        );
+        if title.is_empty() {
+            return;
+        }
+        let album = if self.options.strip_remaster_tags {
+            clean_remaster_tag(raw_album)
+        } else {
+            raw_album.to_string()
+        };
+        if album.is_empty() {
+            return;
+        }
+        if self.album_cache.len() >= MAX_MBID_CACHE {
+            self.album_cache.clear();
+        }
+        self.album_cache.insert(
+            (artist.to_ascii_lowercase(), title.to_ascii_lowercase()),
+            album,
+        );
+    }
+
     fn emit(&self, event: ListenBrainzEvent) {
         (self.on_event)(event);
     }
@@ -720,6 +895,7 @@ impl Actor {
                 self.sync_pending_count();
             }
             Msg::Observe(state) => {
+                self.remember_observed_album(&state);
                 if let Some(finished) = self.tracker.observe(&state, now) {
                     if self.ready() {
                         self.queue.push(finished);
@@ -823,6 +999,7 @@ impl Actor {
             Msg::SyncLove {
                 artists,
                 title,
+                album,
                 loved,
             } => {
                 if !self.enabled || !self.options.sync_loved {
@@ -839,6 +1016,23 @@ impl Actor {
                 if track.is_empty() {
                     return;
                 }
+                let album = album
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| {
+                        if self.options.strip_remaster_tags {
+                            clean_remaster_tag(raw)
+                        } else {
+                            raw.to_string()
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        self.album_cache
+                            .get(&(artist.to_ascii_lowercase(), track.to_ascii_lowercase()))
+                            .cloned()
+                    });
                 self.pending_loves.retain(|entry| {
                     !(entry.artist.eq_ignore_ascii_case(&artist)
                         && entry.track.eq_ignore_ascii_case(&track))
@@ -846,6 +1040,7 @@ impl Actor {
                 self.pending_loves.push(PendingLove {
                     artist,
                     track,
+                    album,
                     loved,
                 });
                 if self.pending_loves.len() > MAX_PENDING_LOVES {
@@ -863,6 +1058,7 @@ impl Actor {
                 self.awaiting_creds.clear();
                 self.pending_loves.clear();
                 self.mbid_cache.clear();
+                self.album_cache.clear();
                 self.consecutive_failures = 0;
                 self.retry_after_ms = 0;
                 self.queue.clear();
@@ -930,11 +1126,19 @@ impl Actor {
         }
         if let Some(track) = self.tracker.take_now_playing_at(now)
             && let Some(client) = self.client()
-            && let Err(error) = client.playing_now(&track).await
         {
-            match error {
-                ListenBrainzError::InvalidToken => self.handle_api_failure(&error, now),
-                other => log::debug!("ListenBrainz playing_now skipped: {}", other.user_message()),
+            match client.playing_now_paced(&track).await {
+                Ok(pace) => {
+                    self.apply_proactive_rate_limit(pace, now);
+                }
+                Err(
+                    error @ (ListenBrainzError::InvalidToken | ListenBrainzError::RateLimited(_)),
+                ) => {
+                    self.handle_api_failure(&error, now_ms());
+                }
+                Err(other) => {
+                    log::debug!("ListenBrainz playing_now skipped: {}", other.user_message());
+                }
             }
         }
         if self.ready()
@@ -965,8 +1169,8 @@ impl Actor {
             let count = next.len().min(max_batch);
             let batch: Vec<QueuedScrobble> = next[..count].to_vec();
             let last_summary = batch.last().map(QueuedScrobble::summary);
-            match client.submit_batch(&batch).await {
-                Ok(()) => {
+            match client.submit_batch_paced(&batch).await {
+                Ok(pace) => {
                     self.consecutive_failures = 0;
                     self.retry_after_ms = 0;
                     self.queue.ack_batch(count);
@@ -976,6 +1180,9 @@ impl Actor {
                         self.emit(ListenBrainzEvent::LastScrobbled(summary));
                     }
                     max_batch = MAX_BATCH;
+                    if self.apply_proactive_rate_limit(pace, now_ms()) {
+                        break;
+                    }
                 }
                 Err(error) if error.is_permanent_client_error() => {
                     if count > 1 {
@@ -1022,19 +1229,34 @@ impl Actor {
             let key = (
                 next.artist.to_ascii_lowercase(),
                 next.track.to_ascii_lowercase(),
+                next.album
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default(),
             );
             let mbid = if let Some(cached) = self.mbid_cache.get(&key) {
                 cached.clone()
             } else {
                 match client
-                    .lookup_recording_mbid(&next.artist, &next.track)
+                    .lookup_recording_mbid_paced(&next.artist, &next.track, next.album.as_deref())
                     .await
                 {
-                    Ok(found) => {
+                    Ok((found, pace)) => {
                         if self.mbid_cache.len() >= MAX_MBID_CACHE {
                             self.mbid_cache.clear();
                         }
                         self.mbid_cache.insert(key, found.clone());
+                        let paused = self.apply_proactive_rate_limit(pace, now_ms());
+                        if found.is_none() {
+                            self.pending_loves.remove(0);
+                            if paused {
+                                break;
+                            }
+                            continue;
+                        }
+                        if paused {
+                            break;
+                        }
                         found
                     }
                     Err(ListenBrainzError::Unsupported) => {
@@ -1053,8 +1275,16 @@ impl Actor {
                 self.pending_loves.remove(0);
                 continue;
             };
-            match client.set_love(&mbid, next.loved).await {
-                Ok(()) | Err(ListenBrainzError::Unsupported) => {
+            match client.set_love_paced(&mbid, next.loved).await {
+                Ok(pace) => {
+                    self.pending_loves.remove(0);
+                    self.consecutive_failures = 0;
+                    self.retry_after_ms = 0;
+                    if self.apply_proactive_rate_limit(pace, now_ms()) {
+                        break;
+                    }
+                }
+                Err(ListenBrainzError::Unsupported) => {
                     self.pending_loves.remove(0);
                     self.consecutive_failures = 0;
                     self.retry_after_ms = 0;
@@ -1422,12 +1652,9 @@ mod tests {
             seed.push(QueuedScrobble {
                 artist: "Artist".into(),
                 track: format!("Queued {i}"),
-                album: String::new(),
-                album_artist: String::new(),
-                track_number: None,
-                isrc: None,
                 timestamp: 1_760_000_000 + i * 200,
                 duration_secs: 180,
+                ..QueuedScrobble::default()
             });
         }
         seed.save();
@@ -1672,12 +1899,9 @@ mod tests {
             seed.push(QueuedScrobble {
                 artist: "Artist".into(),
                 track: title.into(),
-                album: String::new(),
-                album_artist: String::new(),
-                track_number: None,
-                isrc: None,
                 timestamp: 1_760_000_000 + (i as i64) * 200,
                 duration_secs: 180,
+                ..QueuedScrobble::default()
             });
         }
         seed.save();
@@ -1711,6 +1935,260 @@ mod tests {
         assert_eq!(
             *accepted.lock().unwrap(),
             vec!["Good 1".to_string(), "Good 2".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn listenbrainz_submits_extended_additional_info_and_honors_remaining_zero_rate_limit() {
+        let submit_times = Arc::new(Mutex::new(Vec::<std::time::Instant>::new()));
+        let submit_times_clone = Arc::clone(&submit_times);
+        let server = spawn_mock(move |req, _| match req.path.as_str() {
+            "/1/validate-token" => (200, r#"{"valid":true,"user_name":"alice"}"#.into(), vec![]),
+            "/1/submit-listens" => {
+                let mut times = submit_times_clone.lock().unwrap();
+                let call_idx = times.len();
+                times.push(std::time::Instant::now());
+                let headers = if call_idx == 0 {
+                    vec![
+                        ("X-RateLimit-Remaining".into(), "0".into()),
+                        ("X-RateLimit-Reset-In".into(), "1".into()),
+                    ]
+                } else {
+                    vec![("X-RateLimit-Remaining".into(), "10".into())]
+                };
+                (200, r#"{"status":"ok"}"#.into(), headers)
+            }
+            _ => (404, "{}".into(), vec![]),
+        })
+        .await;
+
+        let dir = crate::paths::unique_test_dir("lb-ext-meta-ratelimit");
+        let _ = std::fs::remove_dir_all(&dir);
+        let queue_path = dir.join("lb_queue.json");
+        let mut seed = ScrobbleQueue::load(&queue_path);
+        // 51 items forces two batches (50 + 1) so we verify proactive pausing
+        // between batch 1 (`X-RateLimit-Remaining: 0`, `Reset-In: 1`) and batch 2.
+        for i in 0..51u32 {
+            let local = LocalTrack {
+                uri: format!("tidal:track:{}", 500 + i),
+                title: format!("Track {i}"),
+                artists: vec![
+                    ArtistRef {
+                        name: "Daft Punk".into(),
+                        ..ArtistRef::default()
+                    },
+                    ArtistRef {
+                        name: "Pharrell Williams".into(),
+                        ..ArtistRef::default()
+                    },
+                ],
+                album: "Random Access Memories".into(),
+                album_artist: Some("Daft Punk".into()),
+                track_number: Some(i + 1),
+                disc_number: Some(2),
+                isrc: Some("USQX91300108".into()),
+                duration_ms: 41_234,
+                ..LocalTrack::default()
+            };
+            let track = ScrobbleTrack::from_local(&local).unwrap();
+            seed.push(QueuedScrobble::from_track(
+                &track,
+                1_760_000_000 + i64::from(i) * 60,
+            ));
+        }
+        seed.save();
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let scrobbler = ListenBrainzScrobbler::spawn(
+            queue_path.clone(),
+            Http::new(reqwest::Client::new()),
+            true,
+            server.url.clone(),
+            ScrobbleOptions::default(),
+            true,
+            move |event| {
+                let _ = ev_tx.send(event);
+            },
+        );
+        scrobbler.set_token(Some("good-token".into()));
+        scrobbler.set_credentials_loaded();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while queue_path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        scrobbler.shutdown().await;
+
+        assert!(
+            !queue_path.exists(),
+            "both batches must drain after reset window"
+        );
+        let times = submit_times.lock().unwrap();
+        assert_eq!(times.len(), 2, "expected 2 batches (50 + 1)");
+        assert!(
+            times[1].duration_since(times[0]) >= Duration::from_millis(800),
+            "batch 2 must pause for X-RateLimit-Reset-In after Remaining: 0, gap={:?}",
+            times[1].duration_since(times[0])
+        );
+
+        let reqs = server.requests.lock().unwrap();
+        let first_submit: Value = serde_json::from_str(
+            &reqs
+                .iter()
+                .find(|r| r.path == "/1/submit-listens")
+                .unwrap()
+                .body,
+        )
+        .unwrap();
+        let info = &first_submit["payload"][0]["track_metadata"]["additional_info"];
+        assert_eq!(info["duration_ms"], 41_234);
+        assert_eq!(info["discnumber"], 2);
+        assert_eq!(info["origin_url"], "https://tidal.com/browse/track/500");
+        assert_eq!(
+            info["artist_names"],
+            json!(["Daft Punk", "Pharrell Williams"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn listenbrainz_love_lookup_passes_release_name_and_falls_back_without_it() {
+        let server = spawn_mock(|req, _| match req.path.as_str() {
+            "/1/validate-token" => (200, r#"{"valid":true,"user_name":"alice"}"#.into(), vec![]),
+            p if p.starts_with("/1/metadata/lookup/") => {
+                if p.contains("recording_name=Exact%20Album%20Hit") {
+                    if p.contains("release_name=Observed%20Album") {
+                        return (
+                            200,
+                            r#"{"recording_mbid":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}"#.into(),
+                            vec![],
+                        );
+                    }
+                    return (200, "{}".into(), vec![]);
+                }
+                if p.contains("recording_name=Fallback%20Track") {
+                    if p.contains("release_name=") {
+                        return (200, "{}".into(), vec![]);
+                    }
+                    return (
+                        200,
+                        r#"{"recording_mbid":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}"#.into(),
+                        vec![],
+                    );
+                }
+                (200, "{}".into(), vec![])
+            }
+            "/1/feedback/recording-feedback" => (200, r#"{"status":"ok"}"#.into(), vec![]),
+            _ => (404, "{}".into(), vec![]),
+        })
+        .await;
+
+        let dir = crate::paths::unique_test_dir("lb-love-release-fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let scrobbler = ListenBrainzScrobbler::spawn(
+            dir.join("lb_queue.json"),
+            Http::new(reqwest::Client::new()),
+            true,
+            server.url.clone(),
+            ScrobbleOptions {
+                sync_loved: true,
+                ..ScrobbleOptions::default()
+            },
+            false,
+            move |event| {
+                let _ = ev_tx.send(event);
+            },
+        );
+        scrobbler.set_token(Some("good-token".into()));
+
+        // Observe a track so album_cache supplies release_name even via the
+        // existing 3-arg `sync_love(artists, title, loved)` API.
+        let observed = LocalTrack {
+            uri: "tidal:track:701".into(),
+            title: "Exact Album Hit".into(),
+            artists: vec![ArtistRef {
+                name: "Artist One".into(),
+                ..ArtistRef::default()
+            }],
+            album: "Observed Album".into(),
+            duration_ms: 180_000,
+            ..LocalTrack::default()
+        };
+        scrobbler.observe(&LocalState {
+            track: Some(observed.clone()),
+            track_sequence: 1,
+            playback: Playback::Paused,
+            ..LocalState::default()
+        });
+        scrobbler.sync_love(observed.artists.clone(), observed.title.clone(), true);
+
+        // Explicit album lookup misses with release_name and falls back to without it.
+        scrobbler.sync_love_with_album(
+            vec![ArtistRef {
+                name: "Artist Two".into(),
+                ..ArtistRef::default()
+            }],
+            "Fallback Track".into(),
+            Some("Rare Compilation".into()),
+            true,
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let fb_count = server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/1/feedback/recording-feedback")
+                .count();
+            if fb_count >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        scrobbler.shutdown().await;
+
+        let reqs = server.requests.lock().unwrap();
+        let lookups: Vec<&str> = reqs
+            .iter()
+            .filter(|r| r.path.starts_with("/1/metadata/lookup/"))
+            .map(|r| r.path.as_str())
+            .collect();
+        assert!(
+            lookups.iter().any(|p| p.contains("Exact%20Album%20Hit")
+                && p.contains("release_name=Observed%20Album")),
+            "expected album_cache to supply release_name; lookups={lookups:?}"
+        );
+        assert!(
+            lookups
+                .iter()
+                .any(|p| p.contains("Fallback%20Track")
+                    && p.contains("release_name=Rare%20Compilation")),
+            "expected first fallback attempt with release_name; lookups={lookups:?}"
+        );
+        assert!(
+            lookups
+                .iter()
+                .any(|p| p.contains("Fallback%20Track") && !p.contains("release_name=")),
+            "expected fallback retry without release_name; lookups={lookups:?}"
+        );
+        let feedback_bodies: Vec<&str> = reqs
+            .iter()
+            .filter(|r| r.path == "/1/feedback/recording-feedback")
+            .map(|r| r.body.as_str())
+            .collect();
+        assert!(
+            feedback_bodies
+                .iter()
+                .any(|b| b.contains("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+        );
+        assert!(
+            feedback_bodies
+                .iter()
+                .any(|b| b.contains("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
