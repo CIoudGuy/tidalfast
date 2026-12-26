@@ -637,6 +637,8 @@ pub struct App {
     pub save_later: crate::save_later::SaveLater,
     /// TIDAL Upload: the Upload page and the uploads under way.
     pub uploads: crate::uploads::Uploads,
+    /// TIDAL 2.49.0 Studio, Edit Profile, Insights, and Upload folders.
+    pub studio: crate::studio::StudioState,
     /// Collection > Purchases.
     pub purchases: Loadable<std::sync::Arc<crate::api::tidal::save_later::Purchases>>,
     pub accents: HashMap<String, Color32>,
@@ -1406,6 +1408,7 @@ impl App {
             blocked_fetched: false,
             save_later: Default::default(),
             uploads: Default::default(),
+            studio: Default::default(),
             purchases: Loadable::NotLoaded,
             accents: HashMap::new(),
             accent_pending: HashSet::new(),
@@ -3815,7 +3818,10 @@ impl App {
                 }
                 self.ensure_purchases();
             }
-            Page::Uploads => self.ensure_uploads(),
+            Page::Uploads => self.ensure_upload_folders(None),
+            Page::Studio => self.ensure_studio(),
+            Page::Insights => self.ensure_insights(),
+            Page::UploadFolder(id) => self.ensure_upload_folders(Some(&id)),
             Page::SaveForLater => {
                 if self.save_later.error.is_some() {
                     self.reload_save_later();
@@ -3978,6 +3984,7 @@ impl App {
         self.shelf_pages.clear();
         self.page_titles.clear();
         self.uploads.reset();
+        self.studio.reset();
         self.activity.reset_keeping_art();
         self.user_names.clear();
         self.user_names_missing.clear();
@@ -6237,7 +6244,22 @@ impl App {
             }
             Page::Uploads => {
                 if self.network_reachable {
-                    self.ensure_uploads();
+                    self.ensure_upload_folders(None);
+                }
+            }
+            Page::Studio => {
+                if self.network_reachable {
+                    self.ensure_studio();
+                }
+            }
+            Page::Insights => {
+                if self.network_reachable {
+                    self.ensure_insights();
+                }
+            }
+            Page::UploadFolder(id) => {
+                if self.network_reachable {
+                    self.ensure_upload_folders(Some(&id));
                 }
             }
             Page::SaveForLater => {
@@ -7206,6 +7228,26 @@ impl App {
             }
             Page::Uploads => {
                 self.reload_uploads();
+                self.load_upload_folder_items(self.studio.upload_filter, None);
+                return;
+            }
+            Page::Studio => {
+                self.studio.home = Loadable::NotLoaded;
+                self.studio.root_listing = Loadable::NotLoaded;
+                self.ensure_studio();
+                return;
+            }
+            Page::Insights => {
+                self.studio.insights = Loadable::NotLoaded;
+                self.ensure_insights();
+                return;
+            }
+            Page::UploadFolder(id) => {
+                let id = id.clone();
+                self.load_upload_folder_items(
+                    crate::api::tidal::studio::UploadFilter::All,
+                    Some(id),
+                );
                 return;
             }
             Page::Playlists => {
@@ -8234,6 +8276,7 @@ impl App {
     pub(crate) fn handle_api(&mut self, response: ApiResponse) {
         match response {
             ApiResponse::Upload(response) => self.handle_upload_response(response),
+            ApiResponse::Studio(response) => self.handle_studio_response(response),
             ApiResponse::Me(result) => match result {
                 Ok(user) => {
                     let due = std::mem::take(&mut self.account_caches_due);
@@ -12668,6 +12711,7 @@ impl App {
     fn apply_actions(&mut self, ctx: &egui::Context) {
         self.request_wanted_user_names();
         self.poll_uploads(ctx);
+        self.poll_studio(ctx);
         if self.actions.is_empty() {
             return;
         }
@@ -13203,6 +13247,10 @@ impl App {
             Action::ToggleSaveLater { uri, entry } => self.toggle_save_later(uri, entry),
             Action::LoadSaveLater => self.ensure_save_later(),
             Action::Upload(action) => self.handle_upload_action(action, ctx),
+            Action::OpenEditProfile => self.open_edit_profile(),
+            Action::OpenStudio => self.open(Page::Studio),
+            Action::OpenInsights => self.open(Page::Insights),
+            Action::Studio(action) => self.handle_studio_action(action, ctx),
             Action::CheckUploadArtist => self.check_upload_artist(),
             Action::OpenUploads => {
                 self.home_tab = Some("uploads");
@@ -14790,6 +14838,15 @@ impl App {
             Page::SaveForLater => !self.save_later.loaded,
             Page::Purchases => self.purchases.get().is_none(),
             Page::Uploads => !self.uploads.loaded,
+            Page::Studio => self.studio.home.get().is_none() && !self.uploads.loaded,
+            Page::Insights => {
+                self.studio.insights.get().is_none() && self.studio.home.get().is_none()
+            }
+            Page::UploadFolder(id) => self
+                .studio
+                .folder_listings
+                .get(id)
+                .is_none_or(|listing| listing.get().is_none()),
             _ => false,
         }
     }
@@ -16705,6 +16762,7 @@ mod plugins;
 mod radio;
 mod repaint_trace;
 mod save_later;
+mod studio;
 mod uploads;
 
 #[cfg(test)]

@@ -75,6 +75,8 @@ fn is_tidal_card(dialog: &Dialog) -> bool {
             | Dialog::Collaborators { .. }
             | Dialog::Upload(_)
             | Dialog::UploadArtistOnboarding { .. }
+            | Dialog::EditProfile
+            | Dialog::ReportProfile
     )
 }
 
@@ -82,6 +84,10 @@ fn modal_width(dialog: &Dialog, viewport_width: f32) -> f32 {
     let max_width = (viewport_width - 80.0).max(280.0);
     let target = if let Dialog::Upload(upload) = dialog {
         super::uploads::dialog_width(upload, viewport_width)
+    } else if matches!(dialog, Dialog::EditProfile) {
+        480.0
+    } else if matches!(dialog, Dialog::ReportProfile) {
+        440.0
     } else if matches!(dialog, Dialog::ArtistBio { .. } | Dialog::Blocked) || is_tidal_card(dialog)
     {
         570.0
@@ -297,6 +303,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::UploadArtistOnboarding { .. } => {
                     super::uploads::artist_onboarding_dialog(app, ui);
                 }
+                Dialog::EditProfile => super::profile_edit::dialog(app, ui),
+                Dialog::ReportProfile => super::profile_edit::report_dialog(app, ui),
                 Dialog::ConfirmDeletePlaylist { id, name, owned } => {
                     // TIDAL's confirmation: a 25-point title with its close
                     // button, the question, and Cancel beside a red Delete.

@@ -22,6 +22,7 @@ pub mod explore;
 pub mod feed;
 pub mod home;
 mod home_feeds;
+pub mod insights;
 mod keys;
 pub mod library;
 pub mod login;
@@ -34,6 +35,7 @@ pub mod menus;
 mod motion_events;
 pub(crate) mod now_playing;
 mod now_playing_video;
+pub mod own_profile;
 pub mod page_options;
 
 /// Whether a music video's picture-in-picture window is open (tests).
@@ -49,6 +51,7 @@ pub mod plugin_slots;
 pub mod plugin_windows;
 pub mod plugins;
 pub mod profile;
+pub mod profile_edit;
 pub mod purchases;
 pub(crate) mod quality_pill;
 pub mod queue;
@@ -62,6 +65,7 @@ pub mod shadow_shader;
 pub mod sidebar;
 pub mod skeleton;
 pub mod sticky;
+pub mod studio;
 pub mod theme_gradient;
 pub mod theme_layout;
 pub mod theme_motion;
@@ -71,6 +75,7 @@ mod tidal_parity_tests;
 pub mod titlebar;
 pub mod topbar;
 mod update;
+pub mod upload_record;
 pub mod uploads;
 pub mod videos;
 pub mod widgets;
@@ -295,6 +300,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     title_bar_shadow(ctx);
     plugins::editor_window(app, ctx);
     dialogs::show(app, ctx);
+    let record_result = upload_record::draw_record_overlay(ctx, &mut app.studio.record);
+    app.handle_record_overlay_result(record_result);
     if app.plugins.pending_program().is_some() {
         dialogs::program_prompt(app, ctx);
     } else if app.plugins.pending_permission().is_some() {
@@ -817,6 +824,40 @@ fn central(app: &mut App, ui: &mut egui::Ui, under: f32, pad: f32) {
     page_panel(app, &mut page, under);
 }
 
+fn show_uploads_with_folders(app: &mut App, ui: &mut egui::Ui, folder_id: Option<&str>) {
+    let filter = app.studio.upload_filter;
+    let (open_folder, folders, filtered_album_ids) = match folder_id {
+        None => {
+            let listing = app.studio.root_listing.get();
+            let folders = listing.map(|l| l.folders.clone()).unwrap_or_default();
+            let filtered = if filter != crate::api::tidal::studio::UploadFilter::All {
+                listing.map(|l| l.album_ids.clone())
+            } else {
+                None
+            };
+            (None, folders, filtered)
+        }
+        Some(id) => {
+            let listing = app.studio.folder_listings.get(id).and_then(|l| l.get());
+            let folders = listing.map(|l| l.folders.clone()).unwrap_or_default();
+            let filtered = Some(listing.map(|l| l.album_ids.clone()).unwrap_or_default());
+            let open_folder = app.studio.folder_meta(id).cloned();
+            (open_folder, folders, filtered)
+        }
+    };
+    let toast = app.studio.folder_toast.clone();
+    let mut folder_actions = Vec::new();
+    let view = uploads::UploadsFolderView {
+        filter,
+        open_folder: open_folder.as_ref(),
+        folders: &folders,
+        filtered_album_ids: filtered_album_ids.as_deref(),
+        toast: toast.as_deref(),
+    };
+    uploads::show_with_folders(app, ui, Some(view), &mut folder_actions);
+    app.handle_upload_folder_actions(folder_actions);
+}
+
 fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
     let palette = app.palette;
     // Where `#main`'s padding box starts: the content's own panel clips at
@@ -1003,7 +1044,20 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
                                     widgets::page_column(ui, |ui| purchases::show(app, ui));
                                 }
                                 Page::Uploads => {
-                                    widgets::page_column(ui, |ui| uploads::show(app, ui));
+                                    widgets::page_column(ui, |ui| {
+                                        show_uploads_with_folders(app, ui, None);
+                                    });
+                                }
+                                Page::Studio => {
+                                    widgets::page_column(ui, |ui| studio::show(app, ui));
+                                }
+                                Page::Insights => {
+                                    widgets::page_column(ui, |ui| insights::show(app, ui));
+                                }
+                                Page::UploadFolder(id) => {
+                                    widgets::page_column(ui, |ui| {
+                                        show_uploads_with_folders(app, ui, Some(&id));
+                                    });
                                 }
                                 Page::SaveForLater => {
                                     widgets::page_column(ui, |ui| save_later::show(app, ui));

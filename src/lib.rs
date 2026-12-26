@@ -73,6 +73,8 @@ pub mod scrobble;
 pub mod settings;
 pub mod single_instance;
 pub mod sink;
+pub mod studio;
+pub mod studio_record;
 pub mod texture_fit;
 pub mod theme;
 pub mod thumbbar;

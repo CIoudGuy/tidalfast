@@ -121,6 +121,8 @@ pub enum ApiRequest {
     Me,
     /// TIDAL Upload: the Upload page's reads and writes (`upload_jobs.rs`).
     Upload(crate::upload_jobs::UploadRequest),
+    /// TIDAL 2.49.0 Studio, Edit Profile, Insights, and Upload folder requests.
+    Studio(crate::studio::StudioRequest),
     PlaybackState {
         seq: u64,
     },
@@ -459,6 +461,7 @@ pub enum ApiRequest {
 pub enum ApiResponse {
     Me(ApiResult<User>),
     Upload(crate::upload_jobs::UploadResponse),
+    Studio(crate::studio::StudioResponse),
     PlaybackState {
         seq: u64,
         result: ApiResult<Option<PlaybackState>>,
@@ -4644,6 +4647,7 @@ fn response_expired(response: &ApiResponse) -> bool {
             UploadResponse::Suggested { result, .. } => expired(result),
             UploadResponse::Written { result, .. } => expired(result),
         },
+        ApiResponse::Studio(studio) => studio.is_expired(),
         ApiResponse::PlaybackState { result, .. } => expired(result),
         ApiResponse::Queue { result, .. } => expired(result),
         ApiResponse::RecentlyPlayed { result, .. } => expired(result),
@@ -4748,6 +4752,91 @@ async fn tidal_lyrics(
     }
 }
 
+async fn handle_studio(
+    client: &TidalClient,
+    request: crate::studio::StudioRequest,
+) -> crate::studio::StudioResponse {
+    use crate::studio::{StudioRequest, StudioResponse};
+
+    match request {
+        StudioRequest::LoadHome { user_id, artist_id } => {
+            StudioResponse::Home(client.studio_home(user_id, artist_id).await)
+        }
+        StudioRequest::LoadProfile { artist_id } => {
+            StudioResponse::Profile(client.studio_profile(artist_id).await)
+        }
+        StudioRequest::PatchProfile { artist_id, patch } => {
+            StudioResponse::ProfilePatched(client.patch_artist_profile(artist_id, &patch).await)
+        }
+        StudioRequest::SetMedia {
+            artist_id,
+            kind,
+            media,
+        } => StudioResponse::MediaUpdated {
+            kind,
+            result: client.set_artist_media(artist_id, kind, media).await,
+        },
+        StudioRequest::ReportEntity {
+            entity_type,
+            entity_id,
+            reason,
+            description,
+        } => StudioResponse::EntityReported(
+            client
+                .report_entity(&entity_type, &entity_id, &reason, &description)
+                .await,
+        ),
+        StudioRequest::LoadInsights { artist_id } => {
+            StudioResponse::Insights(client.artist_insights(artist_id).await)
+        }
+        StudioRequest::LoadFolderItems {
+            filter,
+            parent_folder_id,
+        } => {
+            let result = client
+                .upload_folder_items(filter, parent_folder_id.as_deref())
+                .await;
+            StudioResponse::FolderItems {
+                filter,
+                parent_folder_id,
+                result,
+            }
+        }
+        StudioRequest::CreateFolder {
+            name,
+            parent_folder_id,
+        } => {
+            let result = client
+                .create_upload_folder(&name, parent_folder_id.as_deref())
+                .await;
+            StudioResponse::FolderCreated {
+                parent_folder_id,
+                result,
+            }
+        }
+        StudioRequest::RenameFolder { folder_id, name } => {
+            let result = client.rename_upload_folder(&folder_id, &name).await;
+            StudioResponse::FolderRenamed {
+                folder_id,
+                name,
+                result,
+            }
+        }
+        StudioRequest::DeleteFolder { folder_id } => {
+            let result = client.delete_upload_folder(&folder_id).await;
+            StudioResponse::FolderDeleted { folder_id, result }
+        }
+        StudioRequest::MoveFolderItem {
+            folder_item_id,
+            target_folder_id,
+        } => StudioResponse::FolderItemMoved(
+            client
+                .move_folder_item(&folder_item_id, &target_folder_id)
+                .await,
+        ),
+    }
+}
+
 async fn handle(api: &ApiGateway, request: ApiRequest) -> ApiResponse {
     let selected = api.tidal_ready().await;
     macro_rules! call {
@@ -4763,6 +4852,10 @@ async fn handle(api: &ApiGateway, request: ApiRequest) -> ApiResponse {
         ApiRequest::Upload(request) => ApiResponse::Upload(match &selected {
             Ok(client) => crate::upload_jobs::handle(client, request).await,
             Err(error) => crate::upload_jobs::UploadResponse::failed(request, error.clone()),
+        }),
+        ApiRequest::Studio(request) => ApiResponse::Studio(match &selected {
+            Ok(client) => handle_studio(client, request).await,
+            Err(error) => crate::studio::StudioResponse::failed(request, error.clone()),
         }),
         ApiRequest::RecentlyPlayed {
             who,

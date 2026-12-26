@@ -129,6 +129,12 @@ pub enum Page {
     Purchases,
     /// TIDAL Upload: the account's uploaded albums and singles.
     Uploads,
+    /// TIDAL 2.49.0 Studio creator hub (Profile, Upload, Insights).
+    Studio,
+    /// TIDAL 2.49.0 Studio Insights analytics page.
+    Insights,
+    /// An opened folder inside TIDAL Upload, by its folder id.
+    UploadFolder(String),
     /// The page behind a shelf's "View all", by TIDAL's page path.
     Shelf(String),
     Playlist(String),
@@ -182,6 +188,9 @@ impl Page {
             Page::SaveForLater => "save-for-later".into(),
             Page::Purchases => "purchases".into(),
             Page::Uploads => "uploads".into(),
+            Page::Studio => "studio".into(),
+            Page::Insights => "insights".into(),
+            Page::UploadFolder(id) => format!("uploadfolder:{id}"),
             Page::Shelf(path) => format!("shelf:{path}"),
             Page::Playlist(id) => format!("playlist:{id}"),
             Page::Album(id) => format!("album:{id}"),
@@ -219,6 +228,8 @@ impl Page {
             "save-for-later" => Page::SaveForLater,
             "purchases" => Page::Purchases,
             "uploads" => Page::Uploads,
+            "studio" => Page::Studio,
+            "insights" => Page::Insights,
             "queue" => Page::Queue,
             "settings" => Page::Settings,
             "plugins" => Page::Plugins,
@@ -240,6 +251,7 @@ impl Page {
                     "shelf" => Page::Shelf(id.into()),
                     "profile" => Page::Profile(id.into()),
                     "pluginpage" => Page::PluginPage(id.into()),
+                    "uploadfolder" => Page::UploadFolder(id.into()),
                     "radio" if crate::util::station_uri(id).is_some() => Page::Radio(id.into()),
                     _ => return None,
                 }
@@ -273,6 +285,8 @@ impl Page {
             "page" => match tail {
                 "explore" => Page::Shelf("pages/explore".into()),
                 "feed" => Page::Feed,
+                "studio" => Page::Studio,
+                "insights" => Page::Insights,
                 _ => return None,
             },
             "collection" => match tail {
@@ -1458,6 +1472,10 @@ pub enum Dialog {
         pending_album: Option<String>,
         checking: bool,
     },
+    /// TIDAL 2.49.0 Edit profile modal (Main, Color theme, Social media).
+    EditProfile,
+    /// TIDAL 2.49.0 Report profile modal.
+    ReportProfile,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1527,6 +1545,14 @@ pub enum Action {
     Open(Page),
     /// TIDAL Upload (`app::uploads`).
     Upload(crate::uploads::UploadAction),
+    /// Opens the native Edit profile dialog (`Dialog::EditProfile`).
+    OpenEditProfile,
+    /// Opens the TIDAL 2.49.0 Studio hub (`Page::Studio`).
+    OpenStudio,
+    /// Opens the TIDAL 2.49.0 Insights page (`Page::Insights`).
+    OpenInsights,
+    /// Studio, Profile editing, Insights, and Upload recording actions.
+    Studio(crate::studio::StudioAction),
     /// Re-checks whether the account's TIDAL Upload artist profile is ready.
     CheckUploadArtist,
     /// Shows a month on My Activity's Top Artists page; `None` is This Month.

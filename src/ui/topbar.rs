@@ -16,8 +16,9 @@ use crate::theme::{self, Icon, Palette};
 /// The field's widening on focus: quicker than a tab switch.
 const SEARCH_GROW_SECONDS: f32 = 0.1;
 const ITEM_SPACING: f32 = 8.0;
-/// The account avatar, and the icon in each of the three buttons beside it.
-const AVATAR_SIZE: f32 = 32.0;
+/// The top-right settings gear chip (`36x36` in TIDAL 2.49.0), and the icon in
+/// each of the controls beside it.
+const AVATAR_SIZE: f32 = 36.0;
 const ICON_BUTTON_ICON: f32 = 19.0;
 /// `theme::icon_button` pads its icon by 12 px.
 const ICON_BUTTON_SIZE: f32 = ICON_BUTTON_ICON + 12.0;
@@ -822,65 +823,43 @@ fn nav_arrows(
     (clicked[0], clicked[1])
 }
 
-/// The 32-point avatar at the right end, and TIDAL's account menu.
+/// The 36-point circular settings gear button at the right end, and TIDAL 2.49.0's
+/// top-right account/settings menu.
 fn account_button(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let name = app.user_display_name();
+    let label = gettext(app.locale, "Settings");
     let avatar = app
         .user
         .as_ref()
         .and_then(|user| pick_image(&user.images, app.art_px(AVATAR_SIZE)).map(str::to_string));
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(AVATAR_SIZE), Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &name)
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label.as_ref())
     });
-    // Luna: TIDAL's `button[data-test=header-profile-menu-button] > img`.
+    // Luna: TIDAL's `button[data-test=header-profile-menu-button]`.
     super::plugin_dom::profile(rect, avatar.as_deref());
     super::plugin_dom::host_clicks(ui, keys::PROFILE, &response);
-    // The picture is the button's `img`, over the button's own background:
-    // a picture a plugin puts in it is the one shown, and one it hides
-    // leaves only what the button's background shows.
-    let inner = super::plugin_dom::shown(keys::PROFILE_IMG) == super::plugin_dom::Shown::Drawn;
     let background = super::plugin_dom::background_url(keys::PROFILE);
-    let painted = inner || background.is_some();
-    let avatar = if inner {
-        super::plugin_dom::picture(|| keys::PROFILE_IMG)
-            .or(avatar)
-            .or(background)
-    } else {
-        background
-    };
-    if ui.is_rect_visible(rect) && painted {
-        match avatar.as_deref() {
-            Some(url) => super::widgets::paint_cover(
+    if ui.is_rect_visible(rect) {
+        if let Some(bg_url) = background.as_deref() {
+            super::widgets::paint_cover(
                 ui,
                 &palette,
-                Some(url),
+                Some(bg_url),
                 rect,
                 AVATAR_SIZE / 2.0,
-                Icon::User,
+                Icon::Settings,
                 Some(app.backend.art()),
-            ),
-            None => {
-                let initial = name
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_uppercase()
-                    .to_string();
-                ui.painter().circle_filled(
-                    rect.center(),
-                    AVATAR_SIZE / 2.0,
-                    palette.surface_active,
-                );
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    initial,
-                    theme::bold(13.0),
-                    palette.text,
-                );
-            }
+            );
+        } else {
+            let chip_fill = if palette.dark {
+                egui::Color32::from_rgb(0x1E, 0x1E, 0x1E)
+            } else {
+                palette.surface_active
+            };
+            ui.painter()
+                .circle_filled(rect.center(), AVATAR_SIZE / 2.0, chip_fill);
+            theme::paint_icon(ui, Icon::Settings, rect, 18.0, palette.text);
         }
         let hover = crate::motion::progress(
             ui.ctx(),
@@ -901,11 +880,11 @@ fn account_button(app: &mut App, ui: &mut egui::Ui) {
             );
         }
     }
-    let response = response.on_hover_text(&name);
+    let response = response.on_hover_text(label.as_ref());
     crate::ui::widgets::menu_popup(&response)
         .frame(super::widgets::menu_frame(&palette))
         .align(egui::RectAlign::BOTTOM_END)
-        // TIDAL's menu hangs from the bar's lower edge, 10 under the avatar.
+        // TIDAL's menu hangs from the bar's lower edge, 10 under the button.
         .gap(10.0)
         .show(|ui| {
             account_menu(app, ui);
@@ -919,25 +898,15 @@ fn menu_link(app: &mut App, ui: &mut egui::Ui, label: &str, url: &str) {
     }
 }
 
-/// TIDAL's avatar menu (240 wide): Profile, Manage subscription, Settings,
-/// Help and Legal submenus, a red Log out, and TidaLuna's cyan Luna
-/// Settings entry while Luna is on.
+/// TIDAL 2.49.0's top-right settings menu (240 wide): Manage subscription,
+/// Settings, My Activity, TidaLuna plugins (when Luna is on), Help and Legal
+/// submenus, and red Log out.
 fn account_menu(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     ui.set_width(232.0);
     // Its rows follow one another, 42 apart.
     ui.spacing_mut().item_spacing.y = 0.0;
-    if let Some(id) = app.user_id().map(str::to_string)
-        && super::widgets::menu_item(ui, &palette, None, &gettext(locale, "Profile"))
-    {
-        app.actions.push(Action::Open(Page::Profile(id)));
-    }
-    if app.user_id().is_some()
-        && super::widgets::menu_item(ui, &palette, None, &gettext(locale, "My Activity"))
-    {
-        app.actions.push(Action::Open(Page::MyActivity));
-    }
     menu_link(
         app,
         ui,
@@ -946,6 +915,26 @@ fn account_menu(app: &mut App, ui: &mut egui::Ui) {
     );
     if super::widgets::menu_item(ui, &palette, None, &gettext(locale, "Settings")) {
         app.actions.push(Action::Open(Page::Settings));
+    }
+    if app.user_id().is_some()
+        && super::widgets::menu_item(ui, &palette, None, &gettext(locale, "My Activity"))
+    {
+        app.actions.push(Action::Open(Page::MyActivity));
+    }
+    if app.settings.plugins.luna_enabled
+        && super::widgets::menu_row_tinted(
+            ui,
+            &palette,
+            None,
+            "TidaLuna plugins",
+            true,
+            false,
+            true,
+            Some(LUNA_COLOR),
+        )
+        .1
+    {
+        app.actions.push(Action::Open(Page::Plugins));
     }
     super::widgets::menu_submenu(ui, &palette, None, &gettext(locale, "Help"), |ui| {
         if super::widgets::menu_item(ui, &palette, None, &gettext(locale, "Check for updates")) {
@@ -981,21 +970,6 @@ fn account_menu(app: &mut App, ui: &mut egui::Ui) {
     {
         app.actions
             .push(Action::ShowDialog(crate::model::Dialog::ConfirmSignOut));
-    }
-    if app.settings.plugins.luna_enabled
-        && super::widgets::menu_row_tinted(
-            ui,
-            &palette,
-            None,
-            &gettext(locale, "Luna Settings"),
-            true,
-            false,
-            true,
-            Some(LUNA_COLOR),
-        )
-        .1
-    {
-        app.actions.push(Action::Open(Page::Plugins));
     }
     super::menus::plugin_entries(ui, app, Some(crate::luna::ContextTarget::UserProfile));
 }
