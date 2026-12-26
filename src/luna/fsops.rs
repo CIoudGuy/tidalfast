@@ -67,14 +67,20 @@ fn temp_dirs() -> Vec<PathBuf> {
 }
 
 /// Where sandboxed Discord builds put their IPC sockets, under the
-/// runtime directory: Flatpak Discord and Discord Canary, the Snap, and
-/// Vesktop's Flatpak.
-const DISCORD_SANDBOX_DIRS: [&str; 5] = [
+/// runtime directory: Flatpak Discord / PTB / Canary, Snap Discord / PTB /
+/// Canary, Vesktop (both Flatpak layouts), Equibop, and Legcord.
+const DISCORD_SANDBOX_DIRS: [&str; 11] = [
     "app/com.discordapp.Discord",
     "app/com.discordapp.DiscordCanary",
+    "app/com.discordapp.DiscordPTB",
     "snap.discord",
     "snap.discord-canary",
+    "snap.discord-ptb",
+    "app/dev.vencord.Vesktop",
     ".flatpak/dev.vencord.Vesktop/xdg-run",
+    "app/io.github.equicord.equibop",
+    ".flatpak/io.github.equicord.equibop/xdg-run",
+    "app/dev.kiosk.Legcord",
 ];
 
 /// Where a Discord IPC socket may be (Unix): the runtime/temp directories
@@ -1214,6 +1220,60 @@ mod tests {
             assert_eq!(granted_path(&picks, &ads_dir), None);
 
             let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn discord_sandbox_dirs_cover_modern_flatpak_and_snap_clients() {
+        for expected in [
+            "app/com.discordapp.Discord",
+            "app/com.discordapp.DiscordCanary",
+            "app/com.discordapp.DiscordPTB",
+            "snap.discord",
+            "snap.discord-canary",
+            "snap.discord-ptb",
+            "app/dev.vencord.Vesktop",
+            ".flatpak/dev.vencord.Vesktop/xdg-run",
+            "app/io.github.equicord.equibop",
+            ".flatpak/io.github.equicord.equibop/xdg-run",
+            "app/dev.kiosk.Legcord",
+        ] {
+            assert!(
+                DISCORD_SANDBOX_DIRS.contains(&expected),
+                "missing Discord IPC sandbox dir {expected}"
+            );
+        }
+        // `readdir` allows read-only Discord IPC discovery under each sandbox subdir.
+        let home = std::env::temp_dir().join(format!("luna-fs-ipc-{}", std::process::id()));
+        for sub in [
+            "app/dev.vencord.Vesktop",
+            "app/com.discordapp.DiscordPTB",
+            "snap.discord-ptb",
+            "app/io.github.equicord.equibop",
+            ".flatpak/io.github.equicord.equibop/xdg-run",
+            "app/dev.kiosk.Legcord",
+        ] {
+            let candidate = std::env::temp_dir().join(sub);
+            let res = fs_op(
+                &home,
+                &json!({ "op": "readdir", "path": candidate.to_string_lossy() }),
+            );
+            assert!(
+                res.is_ok(),
+                "expected Discord IPC readdir allowed for {sub}: {res:?}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let dirs = ipc_dirs();
+            let tmp = normalize(&std::env::temp_dir());
+            for sub in DISCORD_SANDBOX_DIRS {
+                assert!(
+                    dirs.contains(&tmp.join(sub)),
+                    "ipc_dirs missing {}",
+                    tmp.join(sub).display()
+                );
+            }
         }
     }
 }
