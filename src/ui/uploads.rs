@@ -3,8 +3,9 @@
 //! Organize, Add to an existing album, the release's details and tracks,
 //! Edit name, a track's details and the delete confirmations.
 
-use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, vec2};
+use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, pos2, vec2};
 
+use crate::api::tidal::studio::{UploadFilter, UploadFolder};
 use crate::app::App;
 use crate::i18n::{gettext, ngettext};
 use crate::model::{Action, Dialog, Page};
@@ -23,19 +24,70 @@ const COVER_COLUMN: f32 = 142.0;
 const COLUMN_GAP: f32 = 20.0;
 const PLACEHOLDER: Color32 = Color32::from_rgb(0x37, 0x37, 0x37);
 const PLACEHOLDER_DISC: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
+const RECORD_RED: Color32 = Color32::from_rgb(0xe5, 0x39, 0x35);
+const FOLDER_DARK: Color32 = Color32::from_rgb(0x76, 0x76, 0x78);
+const FOLDER_BACK_DARK: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2d);
+const FOLDER_LIGHT: Color32 = Color32::from_rgb(0xc6, 0xc6, 0xca);
+const FOLDER_BACK_LIGHT: Color32 = Color32::from_rgb(0xa4, 0xa4, 0xaa);
+const TOAST_BG: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x22);
+const TOAST_CLOSE_BG: Color32 = Color32::from_rgb(0x2e, 0x2e, 0x33);
+const TOAST_CLOSE_HOVER: Color32 = Color32::from_rgb(0x3c, 0x3c, 0x42);
+
+/// Folder and filter state supplied to the TIDAL 2.49.0 Upload view.
+pub struct UploadsFolderView<'a> {
+    pub filter: UploadFilter,
+    pub open_folder: Option<&'a UploadFolder>,
+    pub folders: &'a [UploadFolder],
+    pub filtered_album_ids: Option<&'a [String]>,
+    pub toast: Option<&'a str>,
+}
+
+/// Folder, filter, recording, and toast actions emitted by the Upload view.
+#[derive(Debug, Clone)]
+pub enum UploadFolderAction {
+    SetFilter(UploadFilter),
+    CreateFolder,
+    OpenFolder(UploadFolder),
+    BackToRoot,
+    RenameFolder(String, String),
+    DeleteFolder(String),
+    OpenRecord,
+    DismissToast,
+}
+
+#[derive(Debug, Clone)]
+struct RenameFolderDraft {
+    folder_id: String,
+    name: String,
+    focus_requested: bool,
+}
+
+fn rename_draft_id() -> egui::Id {
+    egui::Id::new("uploads-folder-rename-draft")
+}
 
 fn push(app: &mut App, action: UploadAction) {
     app.actions.push(Action::Upload(action));
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let mut actions = Vec::new();
+    show_with_folders(app, ui, None, &mut actions);
+}
+
+pub fn show_with_folders(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    folder_view: Option<UploadsFolderView<'_>>,
+    folder_actions: &mut Vec<UploadFolderAction>,
+) {
     let palette = app.palette;
     let locale = app.locale;
     // Covers picked in a dialog: handed to the window once.
     for (uri, bytes) in std::mem::take(&mut app.uploads.cover_bytes) {
         ui.ctx().include_bytes(uri, bytes);
     }
-    // Files dropped on the page go as "+ Upload" would take them.
+    // Files dropped on the page go as "+ Add -> Upload" would take them.
     let dropped: Vec<std::path::PathBuf> = ui.ctx().input(|input| {
         input
             .raw
@@ -48,6 +100,29 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !dropped.is_empty() && app.dialog.is_none() {
         push(app, UploadAction::Chosen(dropped));
     }
+
+    if let Some(fv) = folder_view.as_ref()
+        && let Some(open) = fv.open_folder
+    {
+        show_open_folder(app, ui, open, fv, folder_actions);
+    } else {
+        show_root(app, ui, folder_view.as_ref(), folder_actions);
+    }
+
+    draw_rename_folder_modal(ui, &palette, locale, folder_actions);
+    if let Some(msg) = folder_view.as_ref().and_then(|v| v.toast) {
+        draw_folder_toast(ui, &palette, locale, msg, folder_actions);
+    }
+}
+
+fn show_root(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    folder_view: Option<&UploadsFolderView<'_>>,
+    folder_actions: &mut Vec<UploadFolderAction>,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
     ui.add_space(super::collection::HERO_TOP);
     let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
     let title = gettext(locale, "Upload");
@@ -62,30 +137,58 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.painter()
         .galley(title_rect.min, title_galley, title_color);
     super::plugin_dom::page_title(ui, title.as_ref(), title_rect, true);
-    let cards = app.uploads.cards();
-    // TIDAL shows the pill once there is something listed; the empty page
-    // has its own Upload button.
-    if !cards.is_empty() {
-        let mut right = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(heading)
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        if upload_pill(
-            &mut right,
-            &palette,
-            &gettext(locale, "Upload"),
-            app.uploads.picking,
-        )
-        .clicked()
-        {
-            push(app, UploadAction::Pick);
-        }
+
+    // Header right (always visible in TIDAL 2.49.0): dark "Record" pill beside white "+ Add" dropdown.
+    let mut right = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(heading)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right.spacing_mut().item_spacing.x = 10.0;
+    add_menu_pill(
+        app,
+        &mut right,
+        true,
+        40.0,
+        "upload-root-add-menu",
+        folder_actions,
+    );
+    if record_pill(&mut right, &palette).clicked() {
+        folder_actions.push(UploadFolderAction::OpenRecord);
     }
-    ui.add_space(32.0);
-    if !cards.is_empty() {
-        widgets::virtual_collection_cards(ui, cards.len(), CARD_TEXT, |ui, index| {
-            card(app, ui, &cards[index]);
+
+    // Filter pill strip: All | Yours | Shared with you | Published.
+    let active_filter = folder_view.map_or(UploadFilter::All, |v| v.filter);
+    ui.add_space(16.0);
+    let all_label = gettext(locale, "All");
+    let filter_options: [(UploadFilter, &str); 4] = [
+        (UploadFilter::All, all_label.as_ref()),
+        (UploadFilter::Yours, "Yours"),
+        (UploadFilter::SharedWithYou, "Shared with you"),
+        (UploadFilter::Published, "Published"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (filter, label) in filter_options {
+            if filter_pill(ui, &palette, label, filter == active_filter).clicked()
+                && filter != active_filter
+            {
+                folder_actions.push(UploadFolderAction::SetFilter(filter));
+            }
+        }
+    });
+
+    ui.add_space(24.0);
+    let folders: &[UploadFolder] = folder_view.map_or(&[], |v| v.folders);
+    let cards = filtered_cards(app, folder_view, active_filter, false);
+    let total = folders.len() + cards.len();
+    if total > 0 {
+        widgets::virtual_collection_cards(ui, total, CARD_TEXT, |ui, index| {
+            if index < folders.len() {
+                folder_card(app, ui, &folders[index], folder_actions);
+            } else {
+                card(app, ui, &cards[index - folders.len()]);
+            }
         });
         return;
     }
@@ -102,6 +205,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     } else if !app.uploads.loaded {
         skeleton::collection_grid(ui, &palette, 1, CARD_TEXT, false);
+    } else if active_filter != UploadFilter::All {
+        ui.add_space(48.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new("No uploads in this filter")
+                    .font(theme::bold(16.0))
+                    .color(palette.text),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Try switching filters or upload new tracks.")
+                    .font(theme::regular(13.5))
+                    .color(palette.secondary),
+            );
+        });
     } else {
         widgets::empty_state(
             ui,
@@ -134,6 +252,835 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             );
         });
     }
+}
+
+fn show_open_folder(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    folder: &UploadFolder,
+    folder_view: &UploadsFolderView<'_>,
+    folder_actions: &mut Vec<UploadFolderAction>,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    ui.add_space(super::collection::HERO_TOP);
+
+    // Clickable "Upload" breadcrumb back to root.
+    let crumb_label = gettext(locale, "Upload");
+    let crumb_size = ui
+        .painter()
+        .layout_no_wrap(
+            crumb_label.as_ref().to_string(),
+            theme::semibold(13.0),
+            palette.secondary,
+        )
+        .size();
+    let (crumb_rect, crumb_resp) =
+        ui.allocate_exact_size(crumb_size + vec2(4.0, 4.0), Sense::click());
+    crumb_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crumb_label.as_ref())
+    });
+    let crumb_color = if crumb_resp.hovered() {
+        palette.text
+    } else {
+        palette.secondary
+    };
+    let crumb_galley = ui.painter().layout_no_wrap(
+        crumb_label.as_ref().to_string(),
+        theme::semibold(13.0),
+        crumb_color,
+    );
+    ui.painter()
+        .galley(crumb_rect.min, crumb_galley, crumb_color);
+    theme::focus_ring(ui, &crumb_resp);
+    if crumb_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        folder_actions.push(UploadFolderAction::BackToRoot);
+    }
+
+    ui.add_space(14.0);
+    // Folder header: grey folder icon + name/owner/privacy left, "+ Add" / "Share" / "..." right.
+    let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());
+    let icon_rect = Rect::from_min_size(header_rect.min, vec2(84.0, 84.0));
+    paint_folder_cover(app, ui, &palette, folder, icon_rect);
+
+    let secondary = if palette.dark {
+        Color32::from_rgb(0xaf, 0xaf, 0xb6)
+    } else {
+        palette.secondary
+    };
+    let text_left = icon_rect.right() + 18.0;
+    let text_room = (header_rect.width() - 360.0).max(120.0);
+    let name_galley = widgets::ellipsized(
+        ui,
+        &folder.name,
+        theme::bold(20.0),
+        palette.text,
+        text_room,
+        1,
+    );
+    ui.painter().galley(
+        pos2(text_left, header_rect.top() + 8.0),
+        name_galley,
+        palette.text,
+    );
+    let owner_galley = widgets::ellipsized(
+        ui,
+        &folder.owner_name,
+        theme::semibold(13.5),
+        secondary,
+        text_room,
+        1,
+    );
+    ui.painter().galley(
+        pos2(text_left, header_rect.top() + 36.0),
+        owner_galley,
+        secondary,
+    );
+    let priv_icon = if folder.private {
+        Icon::Lock
+    } else {
+        Icon::Globe
+    };
+    let priv_text = if folder.private {
+        "PRIVATE TO YOU"
+    } else {
+        "PUBLIC"
+    };
+    let priv_y = header_rect.top() + 60.0;
+    priv_icon.image(secondary, 11.0).paint_at(
+        ui,
+        Rect::from_min_size(pos2(text_left, priv_y + 1.0), vec2(11.0, 11.0)),
+    );
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        priv_text,
+        0.0,
+        egui::TextFormat {
+            font_id: theme::semibold(10.0),
+            color: secondary,
+            extra_letter_spacing: 1.1,
+            ..Default::default()
+        },
+    );
+    let priv_galley = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(pos2(text_left + 16.0, priv_y), priv_galley, secondary);
+
+    let mut right = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(header_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right.spacing_mut().item_spacing.x = 8.0;
+
+    // "..." folder menu: Rename / Delete.
+    let more_resp = folder_circle_btn(&mut right, &palette, Icon::Ellipsis, "More");
+    let more_id = egui::Id::new(("upload-open-folder-more", &folder.id));
+    widgets::menu_popup(&more_resp)
+        .id(more_id)
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| {
+            if widgets::menu_item(ui, &palette, Some(Icon::Pencil), &gettext(locale, "Rename")) {
+                open_rename_folder_modal(ui.ctx(), folder);
+            }
+            let (_, delete) = widgets::menu_row_tinted(
+                ui,
+                &palette,
+                Some(Icon::Trash),
+                &gettext(locale, "Delete"),
+                true,
+                false,
+                true,
+                Some(palette.danger),
+            );
+            if delete {
+                folder_actions.push(UploadFolderAction::DeleteFolder(folder.id.clone()));
+            }
+        });
+
+    // "Share" pill with Copy link action.
+    let share_label = gettext(locale, "Share");
+    let share_resp = dark_icon_pill(
+        &mut right,
+        &palette,
+        Icon::Share,
+        share_label.as_ref(),
+        36.0,
+    );
+    let share_id = egui::Id::new(("upload-open-folder-share", &folder.id));
+    widgets::menu_popup(&share_resp)
+        .id(share_id)
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| {
+            if super::menus::icon_row(
+                ui,
+                &palette,
+                Icon::Link,
+                &gettext(locale, "Copy link"),
+                false,
+            ) {
+                ui.ctx()
+                    .copy_text(format!("https://tidal.com/upload/folder/{}", folder.id));
+            }
+        });
+
+    // Dark "+ Add" pill dropdown.
+    add_menu_pill(
+        app,
+        &mut right,
+        false,
+        36.0,
+        "upload-folder-add-menu",
+        folder_actions,
+    );
+
+    ui.add_space(32.0);
+    let sub_folders = folder_view.folders;
+    let cards = filtered_cards(app, Some(folder_view), UploadFilter::All, true);
+    let total = sub_folders.len() + cards.len();
+    if total > 0 {
+        widgets::virtual_collection_cards(ui, total, CARD_TEXT, |ui, index| {
+            if index < sub_folders.len() {
+                folder_card(app, ui, &sub_folders[index], folder_actions);
+            } else {
+                card(app, ui, &cards[index - sub_folders.len()]);
+            }
+        });
+    } else {
+        let top_pad = ((ui.available_height() - 120.0) * 0.35).clamp(40.0, 140.0);
+        ui.add_space(top_pad);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new("This folder is empty")
+                    .font(theme::bold(16.0))
+                    .color(palette.text),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Upload tracks or create a folder to keep them here.")
+                    .font(theme::regular(13.5))
+                    .color(palette.secondary),
+            );
+        });
+    }
+}
+
+fn filtered_cards(
+    app: &App,
+    folder_view: Option<&UploadsFolderView<'_>>,
+    filter: UploadFilter,
+    in_folder: bool,
+) -> Vec<Card> {
+    let cards = app.uploads.cards();
+    if let Some(ids) = folder_view.and_then(|v| v.filtered_album_ids) {
+        return cards
+            .into_iter()
+            .filter(|c| {
+                app.uploads
+                    .album_id(&c.key)
+                    .is_some_and(|id| ids.contains(&id))
+                    || (!in_folder
+                        && c.uploading
+                        && matches!(filter, UploadFilter::All | UploadFilter::Yours))
+            })
+            .collect();
+    }
+    if in_folder {
+        return Vec::new();
+    }
+    match filter {
+        UploadFilter::All | UploadFilter::Yours => cards,
+        UploadFilter::Published => cards
+            .into_iter()
+            .filter(|c| c.access == Access::Public)
+            .collect(),
+        UploadFilter::SharedWithYou => Vec::new(),
+    }
+}
+
+fn record_pill(ui: &mut egui::Ui, palette: &Palette) -> egui::Response {
+    let label = "Record";
+    let color = palette.text;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::semibold(14.0), color);
+    let size = vec2(galley.size().x + 18.0 + 10.0 + 8.0 + 20.0, 40.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if ui.is_rect_visible(rect) {
+        let fill = if palette.dark {
+            if response.hovered() {
+                Color32::from_rgb(0x28, 0x28, 0x2c)
+            } else {
+                Color32::from_rgb(0x1a, 0x1a, 0x1d)
+            }
+        } else if response.hovered() {
+            palette.surface_hover
+        } else {
+            palette.surface
+        };
+        ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+        let dot_center = pos2(rect.left() + 20.0, rect.center().y);
+        ui.painter().circle_filled(dot_center, 4.5, RECORD_RED);
+        ui.painter().galley(
+            pos2(dot_center.x + 12.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+    }
+    theme::focus_ring(ui, &response);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn add_menu_pill(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    primary: bool,
+    height: f32,
+    popup_salt: &str,
+    folder_actions: &mut Vec<UploadFolderAction>,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let label = gettext(locale, "Add");
+    let resp = if primary {
+        upload_pill(ui, &palette, label.as_ref(), app.uploads.picking)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        dark_icon_pill(ui, &palette, Icon::Plus, label.as_ref(), height)
+    };
+    let popup_id = egui::Id::new(popup_salt);
+    let mut create_folder = false;
+    let mut pick_files = false;
+    widgets::menu_popup(&resp)
+        .id(popup_id)
+        .width(204.0)
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| {
+            ui.set_width(196.0);
+            if super::menus::icon_row(
+                ui,
+                &palette,
+                Icon::FolderPlus,
+                &gettext(locale, "Create folder"),
+                false,
+            ) {
+                create_folder = true;
+            }
+            if super::menus::icon_row(
+                ui,
+                &palette,
+                Icon::Upload,
+                &gettext(locale, "Upload"),
+                false,
+            ) {
+                pick_files = true;
+            }
+        });
+    if create_folder {
+        folder_actions.push(UploadFolderAction::CreateFolder);
+    }
+    if pick_files {
+        push(app, UploadAction::Pick);
+    }
+}
+
+fn dark_icon_pill(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    icon: Icon,
+    label: &str,
+    height: f32,
+) -> egui::Response {
+    let color = palette.text;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::semibold(13.5), color);
+    let size = vec2(galley.size().x + 16.0 + 15.0 + 7.0 + 18.0, height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if ui.is_rect_visible(rect) {
+        let fill = if palette.dark {
+            if response.hovered() {
+                Color32::from_rgb(0x28, 0x28, 0x2c)
+            } else {
+                Color32::from_rgb(0x1c, 0x1c, 0x1e)
+            }
+        } else if response.hovered() {
+            palette.surface_hover
+        } else {
+            palette.surface
+        };
+        ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.left() + 16.0 + 7.5, rect.center().y),
+            vec2(15.0, 15.0),
+        );
+        icon.image(color, 15.0).paint_at(ui, icon_rect);
+        ui.painter().galley(
+            pos2(
+                icon_rect.right() + 7.0,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            color,
+        );
+    }
+    theme::focus_ring(ui, &response);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn folder_circle_btn(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    icon: Icon,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+    });
+    if ui.is_rect_visible(rect) {
+        let fill = if palette.dark {
+            if response.hovered() {
+                Color32::from_rgb(0x28, 0x28, 0x2c)
+            } else {
+                Color32::from_rgb(0x1c, 0x1c, 0x1e)
+            }
+        } else if response.hovered() {
+            palette.surface_hover
+        } else {
+            palette.surface
+        };
+        ui.painter().circle_filled(rect.center(), 18.0, fill);
+        theme::paint_icon(ui, icon, rect, 16.0, palette.text);
+    }
+    theme::focus_ring(ui, &response);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn filter_pill(ui: &mut egui::Ui, palette: &Palette, label: &str, active: bool) -> egui::Response {
+    let measure =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), theme::semibold(13.0), palette.text);
+    let size = vec2(measure.size().x + 32.0, 34.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
+    if ui.is_rect_visible(rect) {
+        let (fill, fg) = widgets::pill_colors(
+            palette.dark,
+            if response.hovered() { 1.0 } else { 0.0 },
+            if active { 1.0 } else { 0.0 },
+        );
+        ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), theme::semibold(13.0), fg);
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x / 2.0,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            fg,
+        );
+    }
+    theme::focus_ring(ui, &response);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_folder_cover(
+    app: &App,
+    ui: &egui::Ui,
+    palette: &Palette,
+    folder: &UploadFolder,
+    rect: Rect,
+) {
+    let painter = ui.painter();
+    let w = rect.width();
+    let h = rect.height();
+    let body_color = if palette.dark {
+        FOLDER_DARK
+    } else {
+        FOLDER_LIGHT
+    };
+    let back_color = if palette.dark {
+        FOLDER_BACK_DARK
+    } else {
+        FOLDER_BACK_LIGHT
+    };
+    let tab_h = (h * 0.11).clamp(7.0, 22.0);
+    let shoulder = (w * 0.07).clamp(5.0, 16.0);
+    let tab_end = rect.left() + w * 0.34;
+    let body_top = rect.top() + tab_h;
+
+    // Subtle dark back recess visible along the upper-right of the folder.
+    let recess = Rect::from_min_max(
+        pos2(rect.left() + 2.0, rect.top() + tab_h * 0.45),
+        pos2(rect.right(), body_top + 6.0),
+    );
+    painter.rect_filled(recess, CornerRadius::same(4), back_color);
+
+    // Top-left folder tab with sloped right shoulder.
+    let tab_pts = vec![
+        pos2(rect.left(), body_top + 2.0),
+        pos2(rect.left(), rect.top() + 3.0),
+        pos2(rect.left() + 3.0, rect.top()),
+        pos2(tab_end, rect.top()),
+        pos2(tab_end + shoulder, body_top + 2.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        tab_pts,
+        body_color,
+        Stroke::NONE,
+    ));
+
+    // Main front folder body.
+    let body_rect = Rect::from_min_max(pos2(rect.left(), body_top), rect.max);
+    painter.rect_filled(body_rect, CornerRadius::same(4), body_color);
+
+    // Optional 2x2 preview covers inside the folder body when populated.
+    if !folder.preview_covers.is_empty() && w >= 100.0 {
+        let inset = body_rect.shrink2(vec2(w * 0.10, h * 0.10));
+        let gap = 6.0;
+        let cell_w = ((inset.width() - gap) / 2.0).max(12.0);
+        let cell_h = ((inset.height() - gap) / 2.0).max(12.0);
+        let side = cell_w.min(cell_h);
+        let total_w = side * 2.0 + gap;
+        let total_h = side * 2.0 + gap;
+        let origin = pos2(
+            inset.center().x - total_w / 2.0,
+            inset.center().y - total_h / 2.0,
+        );
+        for (i, url) in folder.preview_covers.iter().take(4).enumerate() {
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            let cell = Rect::from_min_size(
+                origin + vec2(col * (side + gap), row * (side + gap)),
+                vec2(side, side),
+            );
+            widgets::paint_cover(
+                ui,
+                palette,
+                Some(url),
+                cell,
+                3.0,
+                Icon::Disc,
+                Some(app.backend.art()),
+            );
+        }
+    }
+}
+
+pub(crate) fn folder_meta_text(item_count: u64) -> String {
+    if item_count == 1 {
+        "1 ITEM ·".to_string()
+    } else {
+        format!("{item_count} ITEMS ·")
+    }
+}
+
+fn folder_card(
+    app: &App,
+    ui: &mut egui::Ui,
+    folder: &UploadFolder,
+    folder_actions: &mut Vec<UploadFolderAction>,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let width = widgets::card_width(ui);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("{}, {}", folder.name, folder.owner_name),
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        let cover = Rect::from_min_size(rect.min, vec2(width, width));
+        paint_folder_cover(app, ui, &palette, folder, cover);
+        let hover = widgets::card_overlay(ui, &response, response.hovered());
+        if hover > 0.0 {
+            ui.painter()
+                .rect_filled(cover, 4.0, Color32::from_white_alpha((18.0 * hover) as u8));
+        }
+        let secondary = if palette.dark {
+            Color32::from_rgb(0xaf, 0xaf, 0xb6)
+        } else {
+            palette.secondary
+        };
+        let mut top = cover.bottom() + 14.0;
+        let title = widgets::ellipsized(
+            ui,
+            &folder.name,
+            theme::semibold(14.0),
+            palette.text,
+            width,
+            1,
+        );
+        ui.painter().galley(
+            pos2(rect.left(), top + (20.0 - title.size().y) / 2.0),
+            title,
+            palette.text,
+        );
+        top += 21.0;
+        let owner = widgets::ellipsized(
+            ui,
+            &folder.owner_name,
+            theme::semibold(14.0),
+            secondary,
+            width,
+            1,
+        );
+        ui.painter()
+            .galley(pos2(rect.left(), top + 1.0), owner, secondary);
+        top += 23.0;
+
+        let meta = folder_meta_text(folder.item_count);
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &meta,
+            0.0,
+            egui::TextFormat {
+                font_id: theme::semibold(10.0),
+                color: secondary,
+                extra_letter_spacing: 1.2,
+                ..Default::default()
+            },
+        );
+        let galley = ui.painter().layout_job(job);
+        let text_w = galley.size().x;
+        let text_h = galley.size().y;
+        ui.painter().galley(
+            pos2(rect.left(), top + (16.0 - text_h) / 2.0),
+            galley,
+            secondary,
+        );
+        let icon = if folder.private {
+            Icon::Lock
+        } else {
+            Icon::Globe
+        };
+        let icon_rect = Rect::from_min_size(
+            pos2(rect.left() + text_w + 6.0, top + 2.0),
+            vec2(12.0, 12.0),
+        );
+        icon.image(secondary, 12.0).paint_at(ui, icon_rect);
+    }
+    theme::focus_ring(ui, &response);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        folder_actions.push(UploadFolderAction::OpenFolder(folder.clone()));
+    }
+    egui::Popup::context_menu(&response)
+        .id(egui::Id::new(("upload-folder-card-menu", &folder.id)))
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| {
+            if widgets::menu_item(ui, &palette, Some(Icon::Pencil), &gettext(locale, "Rename")) {
+                open_rename_folder_modal(ui.ctx(), folder);
+            }
+            let (_, delete) = widgets::menu_row_tinted(
+                ui,
+                &palette,
+                Some(Icon::Trash),
+                &gettext(locale, "Delete"),
+                true,
+                false,
+                true,
+                Some(palette.danger),
+            );
+            if delete {
+                folder_actions.push(UploadFolderAction::DeleteFolder(folder.id.clone()));
+            }
+        });
+}
+
+fn open_rename_folder_modal(ctx: &egui::Context, folder: &UploadFolder) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            rename_draft_id(),
+            RenameFolderDraft {
+                folder_id: folder.id.clone(),
+                name: folder.name.clone(),
+                focus_requested: true,
+            },
+        );
+    });
+}
+
+fn draw_rename_folder_modal(
+    ui: &egui::Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+    folder_actions: &mut Vec<UploadFolderAction>,
+) {
+    let ctx = ui.ctx();
+    let Some(mut draft) = ctx.data(|d| d.get_temp::<RenameFolderDraft>(rename_draft_id())) else {
+        return;
+    };
+    let screen = ctx.content_rect();
+    let mut keep = true;
+    let mut submit = false;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        keep = false;
+    }
+    egui::Area::new(egui::Id::new("uploads-rename-folder-modal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (bg, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(bg, 0.0, Color32::from_black_alpha(150));
+            let card_w = (screen.width() - 48.0).clamp(280.0, 420.0);
+            let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, 176.0));
+            let card_fill = if palette.dark {
+                Color32::from_rgb(0x1c, 0x1c, 0x1f)
+            } else {
+                palette.surface
+            };
+            ui.painter()
+                .rect_filled(card_rect, CornerRadius::same(14), card_fill);
+            let inner = card_rect.shrink2(vec2(22.0, 20.0));
+            let mut body = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner)
+                    .layout(Layout::top_down(Align::LEFT)),
+            );
+            body.label(
+                egui::RichText::new("Rename folder")
+                    .font(theme::bold(16.0))
+                    .color(palette.text),
+            );
+            body.add_space(12.0);
+            let edit_resp = body.add(
+                egui::TextEdit::singleline(&mut draft.name)
+                    .desired_width(inner.width())
+                    .char_limit(120)
+                    .font(theme::regular(14.0)),
+            );
+            if draft.focus_requested {
+                edit_resp.request_focus();
+                draft.focus_requested = false;
+            }
+            if edit_resp.lost_focus() && body.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            body.add_space(18.0);
+            let can_save = !draft.name.trim().is_empty();
+            let (save_clicked, cancel_clicked) = save_cancel(&mut body, palette, locale, can_save);
+            if save_clicked && can_save {
+                submit = true;
+            } else if cancel_clicked {
+                keep = false;
+            }
+            if bg_resp.clicked()
+                && !card_rect.contains(bg_resp.interact_pointer_pos().unwrap_or_default())
+            {
+                keep = false;
+            }
+        });
+    if submit {
+        let trimmed = draft.name.trim().to_string();
+        if !trimmed.is_empty() {
+            folder_actions.push(UploadFolderAction::RenameFolder(draft.folder_id, trimmed));
+        }
+        ctx.data_mut(|d| d.remove::<RenameFolderDraft>(rename_draft_id()));
+    } else if keep {
+        ctx.data_mut(|d| d.insert_temp(rename_draft_id(), draft));
+    } else {
+        ctx.data_mut(|d| d.remove::<RenameFolderDraft>(rename_draft_id()));
+    }
+}
+
+fn draw_folder_toast(
+    ui: &egui::Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+    msg: &str,
+    folder_actions: &mut Vec<UploadFolderAction>,
+) {
+    let ctx = ui.ctx();
+    let screen = ctx.content_rect();
+    let toast_w = (screen.width() - 48.0).clamp(260.0, 340.0);
+    let toast_h = 48.0;
+    let center_x = screen.center().x;
+    let bottom_y = (screen.bottom() - 104.0).max(screen.top() + toast_h + 16.0);
+    let rect = Rect::from_min_size(
+        pos2(center_x - toast_w / 2.0, bottom_y - toast_h),
+        vec2(toast_w, toast_h),
+    );
+    egui::Area::new(egui::Id::new("uploads-folder-toast"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (box_rect, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+            let bg = if palette.dark {
+                TOAST_BG
+            } else {
+                Color32::from_rgb(0x22, 0x22, 0x26)
+            };
+            ui.painter()
+                .rect_filled(box_rect, CornerRadius::same(12), bg);
+            let close_label = gettext(locale, "Close");
+            let close_galley = ui.painter().layout_no_wrap(
+                close_label.as_ref().to_string(),
+                theme::semibold(12.5),
+                Color32::WHITE,
+            );
+            let btn_w = close_galley.size().x + 24.0;
+            let btn_rect = Rect::from_min_size(
+                pos2(box_rect.right() - btn_w - 10.0, box_rect.center().y - 15.0),
+                vec2(btn_w, 30.0),
+            );
+            let btn_resp = ui
+                .interact(
+                    btn_rect,
+                    egui::Id::new("uploads-toast-close"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let btn_fill = if btn_resp.hovered() {
+                TOAST_CLOSE_HOVER
+            } else {
+                TOAST_CLOSE_BG
+            };
+            ui.painter()
+                .rect_filled(btn_rect, CornerRadius::same(8), btn_fill);
+            ui.painter().galley(
+                pos2(
+                    btn_rect.center().x - close_galley.size().x / 2.0,
+                    btn_rect.center().y - close_galley.size().y / 2.0,
+                ),
+                close_galley,
+                Color32::WHITE,
+            );
+            let msg_room = (btn_rect.left() - box_rect.left() - 28.0).max(40.0);
+            let msg_galley =
+                widgets::ellipsized(ui, msg, theme::semibold(13.5), Color32::WHITE, msg_room, 1);
+            ui.painter().galley(
+                pos2(
+                    box_rect.left() + 16.0,
+                    box_rect.center().y - msg_galley.size().y / 2.0,
+                ),
+                msg_galley,
+                Color32::WHITE,
+            );
+            if btn_resp.clicked() {
+                folder_actions.push(UploadFolderAction::DismissToast);
+            }
+        });
 }
 
 /// TIDAL's primary pill with a plus: white on Dark, black on Light.
@@ -251,7 +1198,7 @@ pub(crate) fn card_meta(locale: crate::i18n::Locale, card: &Card) -> (Option<Ico
             Some(Icon::Globe),
             format!("{} · {}", gettext(locale, "Public"), count).to_uppercase(),
         ),
-        _ => (Some(Icon::Lock), format!("· {count}").to_uppercase()),
+        _ => (Some(Icon::Lock), format!("{count} ·").to_uppercase()),
     }
 }
 
@@ -343,8 +1290,11 @@ fn card(app: &mut App, ui: &mut egui::Ui, card: &Card) {
             .galley(egui::pos2(rect.left(), top + 1.0), artist, secondary);
         top += 23.0;
         let (icon, meta) = card_meta(app.locale, card);
+        let trailing_lock = matches!(icon, Some(Icon::Lock));
         let mut x = rect.left();
-        if let Some(icon) = icon {
+        if let Some(icon) = icon
+            && !trailing_lock
+        {
             let r = Rect::from_min_size(egui::pos2(x, top + 2.0), vec2(12.0, 12.0));
             icon.image(secondary, 12.0).paint_at(ui, r);
             x += 16.0;
@@ -361,12 +1311,17 @@ fn card(app: &mut App, ui: &mut egui::Ui, card: &Card) {
             },
         );
         let galley = ui.painter().layout_job(job);
+        let text_w = galley.size().x;
         let height = galley.size().y;
         ui.painter().galley(
             egui::pos2(x, top + (16.0 - height) / 2.0),
             galley,
             secondary,
         );
+        if trailing_lock {
+            let r = Rect::from_min_size(egui::pos2(x + text_w + 6.0, top + 2.0), vec2(12.0, 12.0));
+            Icon::Lock.image(secondary, 12.0).paint_at(ui, r);
+        }
     }
     theme::focus_ring(ui, &response);
     if play_clicked {
@@ -2146,7 +3101,11 @@ mod tests {
     fn cards_say_what_tidal_says_under_them() {
         assert_eq!(
             card_meta(Locale::English, &card(Access::Unlisted, 1, false)),
-            (Some(Icon::Lock), "· 1 TRACK".to_string())
+            (Some(Icon::Lock), "1 TRACK ·".to_string())
+        );
+        assert_eq!(
+            card_meta(Locale::English, &card(Access::Unlisted, 7, false)),
+            (Some(Icon::Lock), "7 TRACKS ·".to_string())
         );
         assert_eq!(
             card_meta(Locale::English, &card(Access::Public, 3, false)),
@@ -2156,6 +3115,9 @@ mod tests {
             card_meta(Locale::English, &card(Access::Public, 3, true)),
             (None, "UPLOADING...".to_string())
         );
+        assert_eq!(folder_meta_text(0), "0 ITEMS ·");
+        assert_eq!(folder_meta_text(1), "1 ITEM ·");
+        assert_eq!(folder_meta_text(4), "4 ITEMS ·");
     }
 
     #[test]
