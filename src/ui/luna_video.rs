@@ -156,7 +156,7 @@ pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<
         let due = Duration::from_secs_f64(((next - time) / rate).clamp(0.0, 10.0));
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let floor = if focused { FRAME } else { UNFOCUSED_FRAME };
-        ctx.request_repaint_after(due.max(floor));
+        crate::theme::repaint_after(&ctx, due.max(floor));
     }
     true
 }
