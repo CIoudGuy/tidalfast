@@ -24,6 +24,7 @@ pub mod pages;
 mod playlist_v2;
 pub mod save_later;
 pub mod search;
+pub mod studio;
 pub mod uploads;
 
 use std::collections::HashSet;

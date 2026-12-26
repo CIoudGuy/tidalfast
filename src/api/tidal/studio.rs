@@ -1,0 +1,863 @@
+//! TIDAL 2.49.0 Studio, Profile, Insights, and Upload Folders JSON:API client.
+
+use std::fmt::Write as _;
+
+use reqwest::Method;
+use serde_json::{Map, Value, json};
+
+use super::jsonapi::{Document, artwork_href, id_of, identifiers};
+use super::{Call, Result, TidalClient};
+use crate::api::ApiError;
+
+const MAX_MEDIA_BYTES: usize = 8 * 1024 * 1024;
+const FOLDER_INCLUDE: &str = "sharingSummary,subject.albums:artists,subject.albums:coverArt,subject.albums:usageRules,subject.folders:preview.subject.albums:coverArt";
+const HOME_INCLUDE: &str = "modules.items.studioHomeInsightTiles:items,subject.artist,subject.artist.profileArt,subject.artist.bannerArt,subject.artist.logoArt";
+const HOME_MUSIC_INCLUDE: &str = "modules.items.studioHomeMusicTiles:items.albums:coverArt";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StudioHome {
+    pub artist_id: u64,
+    pub display_name: String,
+    pub handle: Option<String>,
+    pub avatar_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub logo_url: Option<String>,
+    pub followers: u64,
+    pub following: u64,
+    pub background_color: Option<String>,
+    pub foreground_color: Option<String>,
+    pub bio: String,
+    pub external_links: SocialLinks,
+    pub upload_album_count: u64,
+    pub upload_preview_covers: Vec<String>,
+    pub streams_28d: u64,
+    pub streams_28d_series: Vec<InsightPoint>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SocialLinks {
+    pub official_homepage: String,
+    pub instagram: String,
+    pub tiktok: String,
+    pub facebook: String,
+    pub twitter: String,
+    pub snapchat: String,
+}
+
+impl SocialLinks {
+    pub fn is_empty(&self) -> bool {
+        [
+            &self.official_homepage,
+            &self.instagram,
+            &self.tiktok,
+            &self.facebook,
+            &self.twitter,
+            &self.snapchat,
+        ]
+        .iter()
+        .all(|s| s.trim().is_empty())
+    }
+
+    pub fn from_external_links(links: &[Value]) -> Self {
+        let mut out = Self::default();
+        for link in links {
+            let Some(href) = opt_str(&link["href"]) else {
+                continue;
+            };
+            let h = href.trim();
+            match link["meta"]["type"].as_str().unwrap_or_default() {
+                "OFFICIAL_HOMEPAGE" => out.official_homepage = h.to_string(),
+                "INSTAGRAM" => out.instagram = extract_handle(h, &["instagram.com/"]),
+                "TIKTOK" => out.tiktok = extract_handle(h, &["tiktok.com/"]),
+                "FACEBOOK" => out.facebook = extract_handle(h, &["facebook.com/"]),
+                "TWITTER" => out.twitter = extract_handle(h, &["twitter.com/", "x.com/"]),
+                "SNAPCHAT" => out.snapchat = extract_handle(h, &["snapchat.com/add/"]),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn to_external_links_json(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let home = self.official_homepage.trim();
+        if !home.is_empty() {
+            out.push(json!({"href": home, "meta": {"type": "OFFICIAL_HOMEPAGE"}}));
+        }
+        let specs: [(&str, &str, &[&str], &str); 5] = [
+            (
+                "INSTAGRAM",
+                "https://www.instagram.com/",
+                &["instagram.com/"],
+                &self.instagram,
+            ),
+            (
+                "TIKTOK",
+                "https://www.tiktok.com/@",
+                &["tiktok.com/"],
+                &self.tiktok,
+            ),
+            (
+                "FACEBOOK",
+                "https://www.facebook.com/",
+                &["facebook.com/"],
+                &self.facebook,
+            ),
+            (
+                "TWITTER",
+                "https://twitter.com/",
+                &["twitter.com/", "x.com/"],
+                &self.twitter,
+            ),
+            (
+                "SNAPCHAT",
+                "https://www.snapchat.com/add/",
+                &["snapchat.com/add/"],
+                &self.snapchat,
+            ),
+        ];
+        for (kind, base, markers, raw) in specs {
+            let handle = extract_handle(raw, markers);
+            if !handle.is_empty() {
+                out.push(json!({"href": format!("{base}{handle}"), "meta": {"type": kind}}));
+            }
+        }
+        out
+    }
+}
+
+fn extract_handle(raw: &str, host_markers: &[&str]) -> String {
+    let trimmed = raw.trim();
+    let tail = host_markers
+        .iter()
+        .find_map(|marker| trimmed.split_once(marker).map(|(_, rest)| rest))
+        .unwrap_or(trimmed);
+    tail.trim_matches('/').trim_start_matches('@').to_string()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfilePatch {
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    pub external_links: Option<SocialLinks>,
+    pub background_color: Option<String>,
+    pub foreground_color: Option<String>,
+    pub bio: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileMediaKind {
+    Avatar,
+    Banner,
+    Logo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InsightsRange {
+    Days7,
+    #[default]
+    Days28,
+    Months12,
+}
+
+impl InsightsRange {
+    pub fn window_period(self) -> &'static str {
+        match self {
+            Self::Days7 => "P7D",
+            Self::Days28 => "P28D",
+            Self::Months12 => "P12M",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Days7 => "Last 7 days",
+            Self::Days28 => "Last 28 days",
+            Self::Months12 => "Last 12 months",
+        }
+    }
+
+    pub fn pill_label(self) -> &'static str {
+        match self {
+            Self::Days7 => "7 days",
+            Self::Days28 => "28 days",
+            Self::Months12 => "12 months",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InsightPoint {
+    pub date: String,
+    pub plays: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InsightsReport {
+    pub range: InsightsRange,
+    pub start_date: String,
+    pub end_date: String,
+    pub total_streams: u64,
+    pub listeners: u64,
+    pub new_followers: u64,
+    pub collection_adds: u64,
+    pub series: Vec<InsightPoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UploadFilter {
+    #[default]
+    All,
+    Yours,
+    SharedWithYou,
+    Published,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UploadFolder {
+    pub id: String,
+    pub name: String,
+    pub owner_name: String,
+    pub item_count: u64,
+    pub private: bool,
+    pub preview_covers: Vec<String>,
+    pub parent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderListing {
+    pub folder: Option<UploadFolder>,
+    pub folders: Vec<UploadFolder>,
+    pub album_ids: Vec<String>,
+}
+
+pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let trimmed = hex.trim();
+    let raw = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+pub fn contrast_ratio(bg_hex: &str, fg_hex: &str) -> Option<f32> {
+    let lum = |(r, g, b): (u8, u8, u8)| {
+        let lin = |ch: u8| {
+            let c = f32::from(ch) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    };
+    let (l1, l2) = (lum(parse_hex_rgb(bg_hex)?), lum(parse_hex_rgb(fg_hex)?));
+    Some((l1.max(l2) + 0.05) / (l1.min(l2) + 0.05))
+}
+
+fn format_folder_date(date: jiff::civil::Date) -> String {
+    const M: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = usize::try_from(date.month() - 1)
+        .ok()
+        .and_then(|i| M.get(i))
+        .copied()
+        .unwrap_or("Jan");
+    format!("Folder {:04}-{mon}-{:02}", date.year(), date.day())
+}
+
+pub fn default_folder_name_today() -> String {
+    format_folder_date(jiff::Zoned::now().date())
+}
+
+pub fn validate_media_bytes(
+    kind: ProfileMediaKind,
+    bytes: &[u8],
+) -> std::result::Result<&'static str, String> {
+    if bytes.is_empty() {
+        return Err("Image file is empty.".into());
+    }
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return Err("Image must be 8 MB or smaller.".into());
+    }
+    let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    match (kind, is_png, is_jpeg) {
+        (_, true, _) => Ok("image/png"),
+        (ProfileMediaKind::Logo, false, _) => Err("Logo must be a PNG image.".into()),
+        (_, false, true) => Ok("image/jpeg"),
+        _ => Err("Image must be a JPEG or PNG file.".into()),
+    }
+}
+
+fn opt_str(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn wide_href(art: &Value, width: u64) -> Option<String> {
+    let files = art["attributes"]["files"].as_array()?;
+    let pick = files.iter().filter_map(|f| {
+        let w = f["meta"]["width"].as_u64().unwrap_or(0);
+        Some((w.abs_diff(width), f["href"].as_str()?))
+    });
+    pick.min_by_key(|(d, _)| *d).map(|(_, h)| h.to_string())
+}
+
+fn parse_artist(doc: &Document<'_>, artist: &Value) -> StudioHome {
+    let a = &artist["attributes"];
+    let art = |k, w, wide| {
+        let first = doc.related(artist, k).into_iter().next()?;
+        if wide {
+            wide_href(first, w)
+        } else {
+            artwork_href(first, w)
+        }
+    };
+    let bio = doc
+        .related(artist, "biography")
+        .first()
+        .and_then(|e| opt_str(&e["attributes"]["text"]));
+    let links = a["externalLinks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .map(SocialLinks::from_external_links);
+    StudioHome {
+        artist_id: id_of(artist).and_then(|id| id.parse().ok()).unwrap_or(0),
+        display_name: opt_str(&a["name"]).unwrap_or_default(),
+        handle: opt_str(&a["handle"]),
+        avatar_url: art("profileArt", 640, false),
+        banner_url: art("bannerArt", 1600, true),
+        logo_url: art("logoArt", 800, true),
+        followers: a["numberOfFollowers"].as_u64().unwrap_or(0),
+        following: a["numberOfFollowing"].as_u64().unwrap_or(0),
+        background_color: opt_str(&a["backgroundColor"]),
+        foreground_color: opt_str(&a["foregroundColor"]),
+        bio: bio.unwrap_or_default(),
+        external_links: links.unwrap_or_default(),
+        ..StudioHome::default()
+    }
+}
+
+fn parse_insight(entry: &Value) -> Option<InsightsReport> {
+    if entry["type"].as_str() != Some("artistStreamsStatistics") {
+        return None;
+    }
+    let a = &entry["attributes"];
+    let range = match a["windowPeriod"].as_str()? {
+        "P7D" => InsightsRange::Days7,
+        "P28D" => InsightsRange::Days28,
+        "P12M" => InsightsRange::Months12,
+        _ => return None,
+    };
+    let pts = a["series"]["points"].as_array().into_iter().flatten();
+    let series = pts
+        .filter_map(|p| {
+            let date = p["date"].as_str()?.to_string();
+            Some(InsightPoint {
+                date,
+                plays: p["plays"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect();
+    Some(InsightsReport {
+        range,
+        start_date: opt_str(&a["startDate"]).unwrap_or_default(),
+        end_date: opt_str(&a["endDate"]).unwrap_or_default(),
+        total_streams: a["plays"]["value"].as_u64().unwrap_or(0),
+        listeners: a["listeners"]["value"].as_u64().unwrap_or(0),
+        new_followers: a["newFollowers"]["value"].as_u64().unwrap_or(0),
+        collection_adds: a["saves"]["value"].as_u64().unwrap_or(0),
+        series,
+    })
+}
+
+fn parse_insights_doc(root: &Value) -> Vec<InsightsReport> {
+    let mut out: Vec<_> = Document::new(root)
+        .data()
+        .into_iter()
+        .filter_map(parse_insight)
+        .collect();
+    out.sort_by_key(|r| r.range as u8);
+    out
+}
+
+fn parse_folder(
+    doc: &Document<'_>,
+    entry: &Value,
+    private_hint: Option<bool>,
+) -> Option<UploadFolder> {
+    let id = id_of(entry)?;
+    let a = &entry["attributes"];
+    let owner_name = doc
+        .related(entry, "owners")
+        .into_iter()
+        .find_map(|o| {
+            let oa = &o["attributes"];
+            opt_str(&oa["name"])
+                .or_else(|| opt_str(&oa["username"]))
+                .or_else(|| {
+                    doc.related(o, "artist")
+                        .first()
+                        .and_then(|v| opt_str(&v["attributes"]["name"]))
+                })
+        })
+        .unwrap_or_default();
+    let mut preview_covers = Vec::new();
+    for p in doc.related(entry, "preview") {
+        for s in doc.related(p, "subject") {
+            if preview_covers.len() < 4
+                && let Some(art) = doc.related(s, "coverArt").first()
+                && let Some(url) = artwork_href(art, 320)
+            {
+                preview_covers.push(url);
+            }
+        }
+    }
+    let count = a["numberOfChildren"]
+        .as_u64()
+        .or_else(|| a["itemCount"].as_u64())
+        .or_else(|| a["numberOfItems"].as_u64());
+    let is_public = a["accessType"]
+        .as_str()
+        .is_some_and(|v| v.eq_ignore_ascii_case("PUBLIC"));
+    Some(UploadFolder {
+        id,
+        name: opt_str(&a["name"]).unwrap_or_default(),
+        owner_name,
+        item_count: count.unwrap_or(0),
+        private: private_hint.unwrap_or(!is_public),
+        preview_covers,
+        parent_id: identifiers(entry, "location")
+            .first()
+            .copied()
+            .and_then(id_of),
+    })
+}
+
+fn parse_folder_items_doc(root: &Value) -> FolderListing {
+    let doc = Document::new(root);
+    let mut listing = FolderListing::default();
+    for item in doc.data() {
+        let shared = doc
+            .related(item, "sharingSummary")
+            .first()
+            .and_then(|s| s["attributes"]["isShared"].as_bool())
+            .unwrap_or(false);
+        for subj in identifiers(item, "subject") {
+            match subj["type"].as_str() {
+                Some("folders") => {
+                    if let Some(res) = doc.resource(subj)
+                        && let Some(folder) = parse_folder(&doc, res, Some(!shared))
+                    {
+                        listing.folders.push(folder);
+                    }
+                }
+                Some("albums") => {
+                    if let Some(id) = id_of(subj) {
+                        listing.album_ids.push(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    listing
+}
+
+impl TidalClient {
+    async fn studio_write(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<String> {
+        let mut call = Call::new(method, self.openapi(path));
+        call.headers
+            .push(("Idempotency-Key".into(), crate::play_report::uuid_v4()));
+        if let Some(body) = body {
+            call = call.json_api(body);
+        }
+        Ok(self.send(call).await?.body)
+    }
+
+    fn studio_home_call(&self, subject: &str, include: &str) -> Call {
+        Call::new(Method::GET, self.openapi("dynamicPages"))
+            .query("filter[pageType]", "STUDIO_HOME")
+            .query("filter[subject]", subject)
+            .query("deviceType", "DESKTOP")
+            .query("systemType", "DESKTOP")
+            .query("locale", "en-us")
+            .query("include", include)
+    }
+
+    pub async fn studio_home(&self, user_id: u64, artist_id: Option<u64>) -> Result<StudioHome> {
+        let subject = format!("users:{user_id}");
+        let raw: Value = self
+            .get(self.studio_home_call(&subject, HOME_INCLUDE))
+            .await?;
+        let doc = Document::new(&raw);
+        let inc = raw["included"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let mut home = inc
+            .iter()
+            .find(|e| e["type"].as_str() == Some("artists"))
+            .map(|a| parse_artist(&doc, a))
+            .unwrap_or_default();
+        if let Some(stat) = inc
+            .iter()
+            .filter_map(parse_insight)
+            .find(|r| r.range == InsightsRange::Days28)
+        {
+            home.streams_28d = stat.total_streams;
+            home.streams_28d_series = stat.series;
+        }
+        let mcall = self
+            .studio_home_call(&subject, HOME_MUSIC_INCLUDE)
+            .query("includeLinkage", "subject");
+        if let Ok(music) = self.get::<Value>(mcall).await {
+            let mdoc = Document::new(&music);
+            for e in music["included"].as_array().into_iter().flatten() {
+                if e["type"].as_str() != Some("albums") {
+                    continue;
+                }
+                home.upload_album_count += 1;
+                if home.upload_preview_covers.len() < 4
+                    && let Some(art) = mdoc.related(e, "coverArt").first()
+                    && let Some(url) = artwork_href(art, 320)
+                {
+                    home.upload_preview_covers.push(url);
+                }
+            }
+        }
+        if home.upload_album_count == 0
+            && let Ok(page) = self.upload_albums(None).await
+        {
+            home.upload_album_count = page.items.len() as u64;
+            home.upload_preview_covers = page
+                .items
+                .into_iter()
+                .filter_map(|a| a.cover)
+                .take(4)
+                .collect();
+        }
+        let aid = if home.artist_id != 0 {
+            Some(home.artist_id)
+        } else if artist_id.is_some() {
+            artist_id
+        } else {
+            self.upload_artist()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|a| a.id.parse().ok())
+        };
+        if let Some(aid) = aid {
+            home.artist_id = aid;
+            if (home.display_name.is_empty() || home.bio.is_empty())
+                && let Ok(mut p) = self.studio_profile(aid).await
+            {
+                p.artist_id = aid;
+                p.avatar_url = p.avatar_url.or(home.avatar_url);
+                p.banner_url = p.banner_url.or(home.banner_url);
+                p.logo_url = p.logo_url.or(home.logo_url);
+                p.upload_album_count = home.upload_album_count;
+                p.upload_preview_covers = home.upload_preview_covers;
+                p.streams_28d = home.streams_28d;
+                p.streams_28d_series = home.streams_28d_series;
+                home = p;
+            }
+            if home.streams_28d_series.is_empty()
+                && let Ok(reports) = self.artist_insights(aid).await
+                && let Some(r28) = reports
+                    .into_iter()
+                    .find(|r| r.range == InsightsRange::Days28)
+            {
+                home.streams_28d = r28.total_streams;
+                home.streams_28d_series = r28.series;
+            }
+        }
+        Ok(home)
+    }
+
+    pub async fn studio_profile(&self, artist_id: u64) -> Result<StudioHome> {
+        let call = Call::new(Method::GET, self.openapi(&format!("artists/{artist_id}")))
+            .query("include", "profileArt,biography,bannerArt,logoArt");
+        let root: Value = self.get(call).await?;
+        let doc = Document::new(&root);
+        Ok(doc
+            .data()
+            .first()
+            .map(|e| parse_artist(&doc, e))
+            .unwrap_or_default())
+    }
+
+    pub async fn patch_artist_profile(&self, artist_id: u64, patch: &ProfilePatch) -> Result<()> {
+        let id = artist_id.to_string();
+        if let Some(bio) = &patch.bio {
+            let body = json!({"data": {"id": id, "type": "artistBiographies", "attributes": {"text": bio}}});
+            self.studio_write(
+                Method::PATCH,
+                &format!("artistBiographies/{artist_id}"),
+                Some(&body),
+            )
+            .await?;
+        }
+        let mut attrs = Map::new();
+        if let Some(name) = &patch.name {
+            attrs.insert("name".into(), json!(name));
+        }
+        if let Some(handle) = &patch.handle {
+            attrs.insert("handle".into(), json!(handle));
+        }
+        if let Some(links) = &patch.external_links {
+            attrs.insert(
+                "externalLinks".into(),
+                json!(links.to_external_links_json()),
+            );
+        }
+        if let Some(bg) = &patch.background_color {
+            attrs.insert("backgroundColor".into(), json!(bg));
+        }
+        if let Some(fg) = &patch.foreground_color {
+            attrs.insert("foregroundColor".into(), json!(fg));
+        }
+        if !attrs.is_empty() {
+            let body = json!({"data": {"id": id, "type": "artists", "attributes": attrs}});
+            self.studio_write(Method::PATCH, &format!("artists/{artist_id}"), Some(&body))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_artist_media(
+        &self,
+        artist_id: u64,
+        kind: ProfileMediaKind,
+        media: Option<(Vec<u8>, String)>,
+    ) -> Result<Option<String>> {
+        let rel = match kind {
+            ProfileMediaKind::Avatar => "profileArt",
+            ProfileMediaKind::Banner => "bannerArt",
+            ProfileMediaKind::Logo => "logoArt",
+        };
+        let path = format!("artists/{artist_id}/relationships/{rel}");
+        let Some((bytes, _)) = media else {
+            self.studio_write(Method::PATCH, &path, Some(&json!({"data": []})))
+                .await?;
+            return Ok(None);
+        };
+        let mime = validate_media_bytes(kind, &bytes).map_err(ApiError::Decode)?;
+        use md5::Digest;
+        let mut hash = String::with_capacity(32);
+        for b in md5::Md5::digest(&bytes) {
+            let _ = write!(&mut hash, "{b:02x}");
+        }
+        let (artwork_id, link) = self.create_artwork(&hash, bytes.len() as u64).await?;
+        self.put_upload(&link, bytes, mime).await?;
+        let body = json!({"data": [{"id": artwork_id, "type": "artworks"}]});
+        self.studio_write(Method::PATCH, &path, Some(&body)).await?;
+        Ok(Some(artwork_id))
+    }
+
+    pub async fn report_entity(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        reason: &str,
+        description: &str,
+    ) -> Result<()> {
+        let body = json!({"data": {
+            "type": "userReports",
+            "attributes": {"description": description, "reason": reason},
+            "relationships": {"reportedResources": {"data": [{"id": entity_id, "type": entity_type}]}}
+        }});
+        self.studio_write(Method::POST, "userReports", Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn artist_insights(&self, artist_id: u64) -> Result<Vec<InsightsReport>> {
+        let call = Call::new(Method::GET, self.openapi("artistStreamsStatistics"))
+            .query("filter[artist.id]", artist_id)
+            .query("include", "topTracks.albums.coverArt,topTracks.artists");
+        Ok(parse_insights_doc(&self.get::<Value>(call).await?))
+    }
+
+    pub async fn upload_folder_items(
+        &self,
+        filter: UploadFilter,
+        parent_folder_id: Option<&str>,
+    ) -> Result<FolderListing> {
+        let mut call =
+            Call::new(Method::GET, self.openapi("folderItems")).query("include", FOLDER_INCLUDE);
+        let folder = if let Some(pid) = parent_folder_id {
+            call = call.query("filter[parent.id]", pid);
+            let fcall = Call::new(Method::GET, self.openapi(&format!("folders/{pid}")))
+                .query(
+                    "include",
+                    "location,owners.artist,preview.subject.albums:coverArt",
+                )
+                .query("includeLinkage", "owners");
+            self.get::<Value>(fcall).await.ok().and_then(|v| {
+                let doc = Document::new(&v);
+                doc.data().first().and_then(|e| parse_folder(&doc, e, None))
+            })
+        } else {
+            call = call.query("filter[parent.owners.id]", "me");
+            if filter != UploadFilter::Published {
+                call = call.query("filter[parent.isRoot]", "true");
+            }
+            call = match filter {
+                UploadFilter::All => call,
+                UploadFilter::Yours => call.query("filter[subject.owners.id]", "me"),
+                UploadFilter::SharedWithYou => call.query("filter[subject.owners.id][ne]", "me"),
+                UploadFilter::Published => call
+                    .query("filter[subject.albums:published]", "true")
+                    .query("filter[subject.owners.id]", "me"),
+            };
+            None
+        };
+        let mut listing = parse_folder_items_doc(&self.get::<Value>(call).await?);
+        listing.folder = folder;
+        Ok(listing)
+    }
+
+    pub async fn create_upload_folder(
+        &self,
+        name: &str,
+        parent_folder_id: Option<&str>,
+    ) -> Result<UploadFolder> {
+        let mut data = json!({"type": "folders", "attributes": {"name": name}});
+        if let Some(pid) = parent_folder_id {
+            data["relationships"] = json!({"location": {"data": {"id": pid, "type": "folders"}}});
+        }
+        let raw = self
+            .studio_write(Method::POST, "folders", Some(&json!({"data": data})))
+            .await?;
+        let val: Value = serde_json::from_str(&raw).map_err(|e| ApiError::Decode(e.to_string()))?;
+        let doc = Document::new(&val);
+        let mut folder = doc
+            .data()
+            .first()
+            .and_then(|e| parse_folder(&doc, e, Some(true)))
+            .ok_or_else(|| ApiError::Decode("TIDAL answered without a folder id".into()))?;
+        if folder.name.is_empty() {
+            folder.name = name.to_string();
+        }
+        folder.parent_id = folder
+            .parent_id
+            .or_else(|| parent_folder_id.map(str::to_string));
+        Ok(folder)
+    }
+
+    pub async fn rename_upload_folder(&self, folder_id: &str, name: &str) -> Result<()> {
+        let body =
+            json!({"data": {"id": folder_id, "type": "folders", "attributes": {"name": name}}});
+        self.studio_write(Method::PATCH, &format!("folders/{folder_id}"), Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_upload_folder(&self, folder_id: &str) -> Result<()> {
+        self.studio_write(Method::DELETE, &format!("folders/{folder_id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn move_folder_item(
+        &self,
+        folder_item_id: &str,
+        target_folder_id: &str,
+    ) -> Result<()> {
+        let body = json!({"data": {"id": target_folder_id, "type": "folders"}});
+        let path = format!("folderItems/{folder_item_id}/relationships/parent");
+        self.studio_write(Method::PATCH, &path, Some(&body)).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn social_links_contrast_media_and_folder_date() {
+        let links = SocialLinks {
+            official_homepage: "https://example.com".into(),
+            instagram: "@ig_user".into(),
+            tiktok: "@tt_user".into(),
+            facebook: "fb.user".into(),
+            twitter: "@x_user".into(),
+            snapchat: "sc_user".into(),
+        };
+        let parsed = SocialLinks::from_external_links(&links.to_external_links_json());
+        assert_eq!(parsed.instagram, "ig_user");
+        assert_eq!(parsed.tiktok, "tt_user");
+        assert_eq!(parsed.twitter, "x_user");
+        assert_eq!(parsed.snapchat, "sc_user");
+        let x_parsed = SocialLinks::from_external_links(&[
+            json!({"href": "https://x.com/handle_x/", "meta": {"type": "TWITTER"}}),
+        ]);
+        assert_eq!(x_parsed.twitter, "handle_x");
+        assert!(SocialLinks::default().is_empty());
+        assert!((contrast_ratio("#000000", "#FFFFFF").unwrap() - 21.0).abs() < 0.01);
+        assert!(contrast_ratio("#584752", "#FFFFFF").unwrap() >= 3.0);
+        assert_eq!(contrast_ratio("bad", "#FFFFFF"), None);
+        assert_eq!(
+            format_folder_date(jiff::civil::date(2026, 12, 26)),
+            "Folder 2026-Dec-26"
+        );
+        assert!(default_folder_name_today().starts_with("Folder "));
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0];
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0];
+        assert_eq!(
+            validate_media_bytes(ProfileMediaKind::Avatar, &png),
+            Ok("image/png")
+        );
+        assert_eq!(
+            validate_media_bytes(ProfileMediaKind::Banner, &jpg),
+            Ok("image/jpeg")
+        );
+        assert!(validate_media_bytes(ProfileMediaKind::Logo, &jpg).is_err());
+        let oversized = vec![0x89u8; MAX_MEDIA_BYTES + 1];
+        assert!(validate_media_bytes(ProfileMediaKind::Avatar, &oversized).is_err());
+    }
+
+    #[test]
+    fn parses_insights_folders_and_artist_jsonapi() {
+        let iv: Value = serde_json::from_str(r#"{"data":[{"id":"s1","type":"artistStreamsStatistics","attributes":{"windowPeriod":"P28D","startDate":"2026-11-28","endDate":"2026-12-25","plays":{"value":42},"listeners":{"status":"SUPPRESSED"},"newFollowers":{"value":3},"saves":{"value":7},"series":{"points":[{"date":"2026-12-25","plays":30}]}}}]}"#).unwrap();
+        let ins = parse_insights_doc(&iv);
+        assert_eq!(
+            (ins.len(), ins[0].total_streams, ins[0].collection_adds),
+            (1, 42, 7)
+        );
+
+        let fv: Value = serde_json::from_str(r#"{"data":[{"id":"fi1","type":"folderItems","relationships":{"subject":{"data":{"id":"f1","type":"folders"}}}},{"id":"fi2","type":"folderItems","relationships":{"subject":{"data":{"id":"a9","type":"albums"}}}}],"included":[{"id":"f1","type":"folders","attributes":{"name":"Folder 2026-Dec-26","numberOfChildren":2},"relationships":{"owners":{"data":[{"id":"u1","type":"users"}]}}},{"id":"u1","type":"users","attributes":{"username":"Cloud"}}]}"#).unwrap();
+        let list = parse_folder_items_doc(&fv);
+        assert_eq!(
+            (
+                list.folders.len(),
+                list.folders[0].owner_name.as_str(),
+                list.folders[0].item_count
+            ),
+            (1, "Cloud", 2)
+        );
+        assert_eq!(list.album_ids, vec!["a9"]);
+
+        let av: Value = serde_json::from_str(r##"{"data":{"id":"59434693","type":"artists","attributes":{"name":"Cloud","handle":"cloud_music","numberOfFollowers":15,"backgroundColor":"#584752","foregroundColor":"#FFFFFF","externalLinks":[{"href":"https://twitter.com/cloud","meta":{"type":"TWITTER"}}]},"relationships":{"biography":{"data":{"id":"59434693","type":"artistBiographies"}},"profileArt":{"data":[{"id":"art1","type":"artworks"}]}}},"included":[{"id":"59434693","type":"artistBiographies","attributes":{"text":"Hello studio"}},{"id":"art1","type":"artworks","attributes":{"files":[{"href":"https://img/640.jpg","meta":{"width":640,"height":640}}]}}]}"##).unwrap();
+        let doc = Document::new(&av);
+        let p = parse_artist(&doc, doc.data()[0]);
+        assert_eq!(
+            (
+                p.artist_id,
+                p.bio.as_str(),
+                p.external_links.twitter.as_str()
+            ),
+            (59434693, "Hello studio", "cloud")
+        );
+    }
+}

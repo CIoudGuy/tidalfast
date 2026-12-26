@@ -72,6 +72,9 @@ fastframe-power = { git = "https://github.com/crmne/fastframe", tag = "v0.5.1" }
 # The audio device stream: it pauses, so a paused player costs no CPU (#636),
 # follows the default output and reopens after a failure.
 fastframe-audio = { git = "https://github.com/crmne/fastframe", tag = "v0.5.1" }
+# Studio microphone capture (src/studio_record.rs). Already compiled under
+# fastframe-audio above, so this adds no crate to the tree.
+cpal = "0.18"
 # The wheel step, the Linux touchpad scale and glide, and the axis a scroll
 # gesture holds.
 fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.5.1" }
