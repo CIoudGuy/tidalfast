@@ -2602,11 +2602,15 @@ impl App {
                               track: &crate::api::models::Track| {
             if let Some(album) = &track.album {
                 if let Some(url) = crate::api::models::pick_image(&album.images, 160) {
-                    if let Some(id) = track
-                        .id
-                        .as_deref()
-                        .or_else(|| crate::util::uri_id(&track.uri))
-                    {
+                    let key = if track.uri.starts_with("tidal:video:") {
+                        Some(track.uri.as_str())
+                    } else {
+                        track
+                            .id
+                            .as_deref()
+                            .or_else(|| crate::util::uri_id(&track.uri))
+                    };
+                    if let Some(id) = key {
                         art.seed_track(id, url.to_string());
                     }
                     if !album.id.is_empty() {
@@ -2625,8 +2629,9 @@ impl App {
                 if entry.image.is_empty() {
                     continue;
                 }
-                if let Some(id) = crate::util::uri_id(&entry.uri) {
-                    self.activity.art.seed_track(id, entry.image.clone());
+                let key = Self::activity_track_art_key(&entry.uri);
+                if !key.is_empty() {
+                    self.activity.art.seed_track(key, entry.image.clone());
                 }
                 if let Some(album_id) = crate::util::uri_id(&entry.album_uri) {
                     self.activity.art.seed_album(album_id, entry.image.clone());
@@ -2673,7 +2678,12 @@ impl App {
         for (id, track) in &self.track_cache {
             if let Some(album) = &track.album {
                 if let Some(url) = crate::api::models::pick_image(&album.images, 160) {
-                    self.activity.art.seed_track(id, url.to_string());
+                    let key = if track.uri.starts_with("tidal:video:") {
+                        track.uri.as_str()
+                    } else {
+                        id.as_str()
+                    };
+                    self.activity.art.seed_track(key, url.to_string());
                     if !album.id.is_empty() {
                         self.activity.art.seed_album(&album.id, url.to_string());
                     }
@@ -2779,8 +2789,9 @@ impl App {
                 .or(track.art_url.as_deref())
                 .filter(|u| !u.is_empty())
             {
-                if let Some(id) = crate::util::uri_id(&track.uri) {
-                    self.activity.art.seed_track(id, url.to_string());
+                let key = Self::activity_track_art_key(&track.uri);
+                if !key.is_empty() {
+                    self.activity.art.seed_track(key, url.to_string());
                 }
                 if let Some(aid) = track.album_uri.as_deref().and_then(crate::util::uri_id) {
                     self.activity.art.seed_album(aid, url.to_string());
@@ -2795,6 +2806,18 @@ impl App {
             }
         }
         self.activity.art.trim_to_cap();
+    }
+
+    /// Cache and lookup key for local My Activity media rows: music videos keep
+    /// their `tidal:video:<id>` URI so the backend hits `/videos/{id}` and never
+    /// collides with track IDs, while audio tracks keep bare IDs for existing
+    /// cache compatibility.
+    fn activity_track_art_key(uri: &str) -> &str {
+        if uri.starts_with("tidal:video:") {
+            uri
+        } else {
+            crate::util::uri_id(uri).unwrap_or_default()
+        }
     }
 
     /// Resolves missing artwork for the rows currently visible in the local
@@ -2838,7 +2861,7 @@ impl App {
                     if !entry.image.is_empty() {
                         continue;
                     }
-                    let track_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    let track_id = Self::activity_track_art_key(&entry.uri);
                     let album_id = crate::util::uri_id(&entry.album_uri).unwrap_or_default();
                     if track_needs_seed(&self.activity.art, track_id, album_id) {
                         saw_miss = true;
@@ -2957,7 +2980,7 @@ impl App {
                     if !entry.image.is_empty() {
                         continue;
                     }
-                    let track_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    let track_id = Self::activity_track_art_key(&entry.uri);
                     let album_id = crate::util::uri_id(&entry.album_uri).unwrap_or_default();
                     queue_track(
                         &mut self.activity.art,
@@ -33912,6 +33935,65 @@ mod equalizer_tests {
             app.update_checking,
             "manual update check must work right after channel switch"
         );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn activity_video_rows_queue_and_seed_under_video_uri() {
+        use crate::activity::{ArtLookup, LocalTab};
+        use crate::play_stats::{StatsReport, TopEntry};
+
+        let mut app = app("activity-video-art");
+        app.offline = false;
+        app.activity_fixed_day = None;
+        app.auth = crate::backend::AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.activity.local_tab = LocalTab::Tracks;
+
+        let report = StatsReport {
+            top_tracks_by_plays: vec![
+                TopEntry {
+                    uri: "tidal:video:42".into(),
+                    name: "Clip".into(),
+                    ..Default::default()
+                },
+                TopEntry {
+                    uri: "tidal:track:7".into(),
+                    name: "Song".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.resolve_local_activity_art(&report);
+        assert!(
+            app.activity.art.tracks_in_flight.contains("tidal:video:42"),
+            "video rows must queue under tidal:video:<id>"
+        );
+        assert!(
+            !app.activity.art.tracks_in_flight.contains("42"),
+            "video rows must not strip tidal:video: prefix"
+        );
+        assert!(
+            app.activity.art.tracks_in_flight.contains("7"),
+            "audio track rows keep bare track id keys"
+        );
+
+        app.handle_backend_events(vec![Event::ActivityArt {
+            generation: app.activity.art.generation,
+            tracks: vec![(
+                "tidal:video:42".into(),
+                ArtLookup::Found("https://img/video42.jpg".into()),
+            )],
+            albums: Vec::new(),
+            artists: Vec::new(),
+        }]);
+        assert_eq!(
+            app.activity.art.track_url("tidal:video:42", ""),
+            Some("https://img/video42.jpg")
+        );
+        assert_eq!(app.activity.art.track_url("42", ""), None);
         app.backend.shutdown();
     }
 }

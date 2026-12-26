@@ -1781,6 +1781,82 @@ impl Drop for Backend {
     }
 }
 
+/// Serves [`crate::tidal_engine::Catalog`] through [`ApiGateway::tidal`] so
+/// the engine and offline downloads always follow the live [`TidalClient`]
+/// across offline-to-online re-verification or token rotation.
+struct GatewayCatalog {
+    api: Arc<ApiGateway>,
+    runtime: RuntimeGate,
+}
+
+impl GatewayCatalog {
+    fn new(api: Arc<ApiGateway>, runtime: RuntimeGate) -> Self {
+        Self { api, runtime }
+    }
+
+    fn current(&self) -> TidalCatalog {
+        TidalCatalog::new(self.api.tidal(), self.runtime.clone())
+    }
+}
+
+impl crate::tidal_engine::Catalog for GatewayCatalog {
+    fn context_tracks(&self, context_uri: &str) -> anyhow::Result<Vec<LocalTrack>> {
+        crate::tidal_engine::Catalog::context_tracks(&self.current(), context_uri)
+    }
+
+    fn context_pages(
+        &self,
+        context_uri: &str,
+        deliver: &mut (dyn FnMut(Vec<LocalTrack>) -> bool + Send),
+    ) -> anyhow::Result<()> {
+        crate::tidal_engine::Catalog::context_pages(&self.current(), context_uri, deliver)
+    }
+
+    fn context_rows(
+        &self,
+        context_uri: &str,
+        deliver: &mut (dyn FnMut(Vec<(u32, LocalTrack)>) -> bool + Send),
+    ) -> anyhow::Result<()> {
+        crate::tidal_engine::Catalog::context_rows(&self.current(), context_uri, deliver)
+    }
+
+    fn tracks(&self, uris: &[String]) -> anyhow::Result<Vec<LocalTrack>> {
+        crate::tidal_engine::Catalog::tracks(&self.current(), uris)
+    }
+
+    fn stream(
+        &self,
+        track_id: &str,
+        quality: crate::tidal_engine::Quality,
+    ) -> anyhow::Result<crate::tidal_engine::StreamInfo> {
+        crate::tidal_engine::Catalog::stream(&self.current(), track_id, quality)
+    }
+
+    fn video_stream(&self, video_id: &str) -> anyhow::Result<crate::tidal_engine::StreamInfo> {
+        crate::tidal_engine::Catalog::video_stream(&self.current(), video_id)
+    }
+
+    fn autoplay(&self, seed_track_id: &str) -> anyhow::Result<Vec<LocalTrack>> {
+        crate::tidal_engine::Catalog::autoplay(&self.current(), seed_track_id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivityMediaKey<'a> {
+    Track(&'a str),
+    Video(&'a str),
+}
+
+fn parse_activity_media_key(key: &str) -> ActivityMediaKey<'_> {
+    if let Some(id) = key.strip_prefix("tidal:video:") {
+        ActivityMediaKey::Video(id)
+    } else if let Some(id) = key.strip_prefix("tidal:track:") {
+        ActivityMediaKey::Track(id)
+    } else {
+        ActivityMediaKey::Track(key)
+    }
+}
+
 struct Worker {
     /// The runtime this worker runs on, for the threads outside it that
     /// block on it (the engine's catalogue).
@@ -3056,13 +3132,31 @@ impl Worker {
 
     /// Install the grant on the client and ask TIDAL who it belongs to.
     fn begin(&mut self, grant: TidalGrant, lease: CredentialLease) {
-        let tokens = TidalTokens::with_http(
-            self.http.clone(),
-            grant.clone(),
-            Some(lease.clone()),
-            self.storage_notice(lease.clone()),
-        );
-        self.api.begin_tidal(Arc::clone(&tokens));
+        // When re-verifying an offline session that already started with this
+        // account's tokens, reuse the live `TidalTokens` and `TidalClient` so
+        // the engine, play reporter, and API share one refresh lock.
+        let existing = if self.signed_in {
+            self.api
+                .tidal()
+                .tokens()
+                .ok()
+                .filter(|tokens| tokens.user_id() == grant.user_id)
+        } else {
+            None
+        };
+        let tokens = match existing {
+            Some(tokens) => tokens,
+            None => {
+                let tokens = TidalTokens::with_http(
+                    self.http.clone(),
+                    grant.clone(),
+                    Some(lease.clone()),
+                    self.storage_notice(lease.clone()),
+                );
+                self.api.begin_tidal(Arc::clone(&tokens));
+                tokens
+            }
+        };
         if crate::http::offline_mode() {
             // Offline mode: nothing is asked of TIDAL. The kept sign-in is
             // taken as it is, with no name or picture, and is verified when
@@ -3136,12 +3230,7 @@ impl Worker {
             ApiError::SignInExpired { .. } | ApiError::NotSignedIn
         );
         if expired {
-            self.api.clear();
-            self.forget_grant();
-            self.emit(Event::Auth(AuthStatus::Failed(
-                "Your TIDAL sign-in expired. Please sign in again.".into(),
-            )));
-            self.emit(Event::Auth(AuthStatus::SignedOut));
+            self.expire_sign_in();
         } else {
             // TIDAL could not be reached. Keep the grant and try again once
             // the network is back.
@@ -3254,7 +3343,10 @@ impl Worker {
             return;
         }
         self.carry_volume();
-        let catalog = Arc::new(TidalCatalog::new(self.api.tidal(), self.runtime.clone()));
+        let catalog = Arc::new(GatewayCatalog::new(
+            Arc::clone(&self.api),
+            self.runtime.clone(),
+        ));
         self.emit(Event::Playback(LocalPlayback::Connecting));
         match Engine::new(self.engine_config.clone(), catalog, self.engine_notify()) {
             Ok(engine) => {
@@ -3340,7 +3432,10 @@ impl Worker {
                 return;
             }
         };
-        let catalog = Arc::new(TidalCatalog::new(self.api.tidal(), self.runtime.clone()));
+        let catalog = Arc::new(GatewayCatalog::new(
+            Arc::clone(&self.api),
+            self.runtime.clone(),
+        ));
         let events = self.events.clone();
         let waker = self.waker.clone();
         let job = store.download_from(
@@ -3553,6 +3648,17 @@ impl Worker {
                 _ => (ArtLookup::Transient, false),
             }
         }
+        fn artist_portraits(artists: &[ArtistRef]) -> Vec<(String, ArtLookup)> {
+            artists
+                .iter()
+                .filter_map(|artist| {
+                    let aid = artist.id.as_deref()?;
+                    let pic = artist.picture.as_deref()?;
+                    (!aid.is_empty() && !pic.is_empty())
+                        .then(|| (aid.to_string(), ArtLookup::Found(pic.to_string())))
+                })
+                .collect()
+        }
         let api = self.api.clone();
         let events = self.events.clone();
         let waker = self.waker.clone();
@@ -3594,40 +3700,64 @@ impl Worker {
                         let client = client.clone();
                         let id = id.clone();
                         Box::pin(async move {
-                            match client.track(&id).await {
-                                Ok(track) => {
-                                    let url = track
-                                        .album
-                                        .as_ref()
-                                        .and_then(|album| {
-                                            crate::api::models::pick_image(&album.images, 160)
-                                        })
-                                        .map(str::to_string);
-                                    let album_pair = track.album.as_ref().and_then(|album| {
-                                        (!album.id.is_empty())
-                                            .then(|| (album.id.clone(), url.clone()))
-                                    });
-                                    let bonus_artists: Vec<(String, ArtLookup)> = track
-                                        .album
-                                        .as_ref()
-                                        .into_iter()
-                                        .flat_map(|album| &album.artists)
-                                        .filter_map(|artist| {
-                                            let aid = artist.id.as_deref()?;
-                                            let pic = artist.picture.as_deref()?;
-                                            (!aid.is_empty() && !pic.is_empty()).then(|| {
-                                                (aid.to_string(), ArtLookup::Found(pic.to_string()))
-                                            })
-                                        })
-                                        .collect();
-                                    let outcome = url.map_or(ArtLookup::Missing, ArtLookup::Found);
-                                    (id, outcome, false, album_pair, bonus_artists)
-                                }
-                                Err(err) => {
-                                    let (outcome, limited) = classify_error(&err);
-                                    (id, outcome, limited, None, Vec::new())
-                                }
-                            }
+                            let (outcome, limited, album_pair, bonus_artists) =
+                                match parse_activity_media_key(&id) {
+                                    ActivityMediaKey::Video(video_id) => {
+                                        match client.video(video_id).await {
+                                            Ok(video) => {
+                                                let url = crate::api::models::pick_image(
+                                                    &video.images,
+                                                    160,
+                                                )
+                                                .map(str::to_string);
+                                                let bonus_artists =
+                                                    artist_portraits(&video.artists);
+                                                let outcome = url
+                                                    .map_or(ArtLookup::Missing, ArtLookup::Found);
+                                                (outcome, false, None, bonus_artists)
+                                            }
+                                            Err(err) => {
+                                                let (outcome, limited) = classify_error(&err);
+                                                (outcome, limited, None, Vec::new())
+                                            }
+                                        }
+                                    }
+                                    ActivityMediaKey::Track(track_id) => {
+                                        match client.track(track_id).await {
+                                            Ok(track) => {
+                                                let url = track
+                                                    .album
+                                                    .as_ref()
+                                                    .and_then(|album| {
+                                                        crate::api::models::pick_image(
+                                                            &album.images,
+                                                            160,
+                                                        )
+                                                    })
+                                                    .map(str::to_string);
+                                                let album_pair =
+                                                    track.album.as_ref().and_then(|album| {
+                                                        (!album.id.is_empty()).then(|| {
+                                                            (album.id.clone(), url.clone())
+                                                        })
+                                                    });
+                                                let bonus_artists = track
+                                                    .album
+                                                    .as_ref()
+                                                    .map(|album| artist_portraits(&album.artists))
+                                                    .unwrap_or_default();
+                                                let outcome = url
+                                                    .map_or(ArtLookup::Missing, ArtLookup::Found);
+                                                (outcome, false, album_pair, bonus_artists)
+                                            }
+                                            Err(err) => {
+                                                let (outcome, limited) = classify_error(&err);
+                                                (outcome, limited, None, Vec::new())
+                                            }
+                                        }
+                                    }
+                                };
+                            (id, outcome, limited, album_pair, bonus_artists)
                         })
                     })
                     .collect();
@@ -6686,6 +6816,392 @@ mod backend_regression_tests {
                     .grant
                     .is_some()
             );
+            worker.plays.shutdown().await;
+            worker.lastfm.shutdown().await;
+            worker.listenbrainz.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct IdleCatalog;
+
+    impl Catalog for IdleCatalog {
+        fn context_tracks(&self, _context_uri: &str) -> anyhow::Result<Vec<LocalTrack>> {
+            Ok(Vec::new())
+        }
+
+        fn tracks(&self, _uris: &[String]) -> anyhow::Result<Vec<LocalTrack>> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _track_id: &str, _quality: Quality) -> anyhow::Result<StreamInfo> {
+            anyhow::bail!("no stream")
+        }
+
+        fn autoplay(&self, _seed_track_id: &str) -> anyhow::Result<Vec<LocalTrack>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn expired_verification_ends_session_and_shuts_down_engine() {
+        let root = crate::paths::unique_test_dir("backend-expired-verify-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let config = crate::app::engine_config(
+            &dirs,
+            &crate::settings::Settings::default(),
+            ProxyConfig::Off,
+            Arc::default(),
+        );
+        let engine =
+            Arc::new(Engine::new(config.clone(), Arc::new(IdleCatalog), Arc::new(|_| {})).unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let gate = RuntimeGate::new(tokio::runtime::Handle::current());
+            let http = Http::unavailable("test".into());
+            let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+            let activity = Arc::new(NetActivity::default());
+            let (event_tx, event_rx) = std::sync::mpsc::channel();
+            let (command_tx, _command_rx) = mpsc::unbounded_channel();
+            let mut worker = Worker::new(
+                gate,
+                dirs.clone(),
+                config,
+                http,
+                art,
+                activity,
+                event_tx,
+                command_tx,
+                Waker::default(),
+            );
+            let grant = crate::auth::tidal::tests::grant("tok", u64::MAX);
+            let lease = worker.credentials.lease(CredentialSlot::Tidal);
+            let tokens = TidalTokens::with_http(
+                worker.http.clone(),
+                grant.clone(),
+                Some(lease.clone()),
+                worker.storage_notice(lease.clone()),
+            );
+            worker.api.begin_tidal(tokens);
+            worker.api.install(AccountId::new("42"));
+            worker.signed_in = true;
+            worker.engine = Some(engine);
+            worker.unverified = Some((grant.clone(), lease.clone()));
+
+            worker.on_verification_failed(grant, lease, ApiError::NotSignedIn);
+
+            assert!(!worker.signed_in);
+            assert!(worker.engine.is_none());
+            assert!(worker.unverified.is_none());
+            assert!(worker.api.tidal().tokens().is_err());
+
+            let events: Vec<_> = event_rx.try_iter().collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::Playback(LocalPlayback::Unavailable))),
+                "expired offline verification must emit LocalPlayback::Unavailable"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::Auth(AuthStatus::Failed(_))))
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::Auth(AuthStatus::SignedOut)))
+            );
+
+            worker.plays.shutdown().await;
+            worker.lastfm.shutdown().await;
+            worker.listenbrainz.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_to_online_reverify_reuses_live_tokens_and_gateway_catalog_tracks_client() {
+        let root = crate::paths::unique_test_dir("backend-reverify-tokens-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let config = crate::app::engine_config(
+            &dirs,
+            &crate::settings::Settings::default(),
+            ProxyConfig::Off,
+            Arc::default(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let gate = RuntimeGate::new(tokio::runtime::Handle::current());
+            let http = Http::unavailable("test".into());
+            let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+            let activity = Arc::new(NetActivity::default());
+            let (event_tx, _event_rx) = std::sync::mpsc::channel();
+            let (command_tx, _command_rx) = mpsc::unbounded_channel();
+            let mut worker = Worker::new(
+                gate,
+                dirs.clone(),
+                config,
+                http,
+                art,
+                activity,
+                event_tx,
+                command_tx,
+                Waker::default(),
+            );
+            let grant = crate::auth::tidal::tests::grant("tok-offline", u64::MAX);
+            let lease = worker.credentials.lease(CredentialSlot::Tidal);
+            let initial_tokens = TidalTokens::with_http(
+                worker.http.clone(),
+                grant.clone(),
+                Some(lease.clone()),
+                worker.storage_notice(lease.clone()),
+            );
+            worker.api.begin_tidal(Arc::clone(&initial_tokens));
+            worker.api.install(AccountId::new("42"));
+            worker.signed_in = true;
+            let initial_client = worker.api.tidal();
+            let catalog = GatewayCatalog::new(Arc::clone(&worker.api), worker.runtime.clone());
+
+            // Re-verifying the signed-in offline account keeps the exact same client and tokens.
+            worker.begin(grant.clone(), lease.clone());
+            assert!(Arc::ptr_eq(&worker.api.tidal(), &initial_client));
+            assert!(Arc::ptr_eq(
+                &worker.api.tidal().tokens().unwrap(),
+                &initial_tokens
+            ));
+            assert_eq!(
+                worker.api.state(),
+                crate::api::SessionState::Ready {
+                    account: AccountId::new("42"),
+                }
+            );
+
+            // When a new sign-in replaces the gateway client, GatewayCatalog follows the live one.
+            worker.signed_in = false;
+            worker.begin(grant, lease);
+            let rotated_client = worker.api.tidal();
+            assert!(!Arc::ptr_eq(&rotated_client, &initial_client));
+            assert!(Arc::ptr_eq(&catalog.api.tidal(), &rotated_client));
+
+            worker.plays.shutdown().await;
+            worker.lastfm.shutdown().await;
+            worker.listenbrainz.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_activity_art_fetches_videos_and_tracks_from_mock_api() {
+        use crate::activity::ArtLookup;
+        use std::sync::atomic::AtomicUsize;
+
+        assert_eq!(
+            parse_activity_media_key("tidal:video:42"),
+            ActivityMediaKey::Video("42")
+        );
+        assert_eq!(
+            parse_activity_media_key("tidal:track:7"),
+            ActivityMediaKey::Track("7")
+        );
+        assert_eq!(parse_activity_media_key("8"), ActivityMediaKey::Track("8"));
+
+        let root = crate::paths::unique_test_dir("backend-activity-video-art-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let config = crate::app::engine_config(
+            &dirs,
+            &crate::settings::Settings::default(),
+            ProxyConfig::Off,
+            Arc::default(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen_paths_task = Arc::clone(&seen_paths);
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let seen_paths = Arc::clone(&seen_paths_task);
+                    tokio::spawn(async move {
+                        let mut req = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            let Ok(n) = socket.read(&mut buf).await else {
+                                return;
+                            };
+                            req.extend_from_slice(&buf[..n]);
+                            if n == 0 || req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let line = String::from_utf8_lossy(&req)
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                        let path = line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .split('?')
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                        seen_paths.lock().unwrap().push(path.clone());
+                        let (status, body) = match path.as_str() {
+                            "/videos/42" => (
+                                "200 OK",
+                                r#"{"id":42,"title":"Clip","imageId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#,
+                            ),
+                            "/tracks/7" => (
+                                "200 OK",
+                                r#"{"id":7,"title":"Song","album":{"id":55,"title":"LP","cover":"dddddddd-eeee-ffff-0000-111111111111"}}"#,
+                            ),
+                            "/tracks/8" => (
+                                "200 OK",
+                                r#"{"id":8,"title":"Bare","album":{"id":56,"title":"LP2","cover":"22222222-3333-4444-5555-666666666666"}}"#,
+                            ),
+                            _ => ("404 Not Found", "{}"),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+
+            let gate = RuntimeGate::new(tokio::runtime::Handle::current());
+            let reqwest_client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let activity = Arc::new(NetActivity::default());
+            let client = TidalClient::with_bases(
+                reqwest_client,
+                Arc::clone(&activity),
+                &base,
+                &base,
+                &base,
+            );
+            let far = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600;
+            let refresher = Arc::new(crate::auth::tidal::tests::FakeRefresher {
+                calls: AtomicUsize::new(0),
+                fail: false,
+            });
+            client.set_tokens(Some(TidalTokens::new(
+                crate::auth::tidal::tests::grant("tok", far),
+                refresher,
+                None,
+            )));
+            let http = Http::unavailable("test".into());
+            let art = ArtLoader::new(http.clone(), gate.clone(), dirs.art_cache_dir());
+            let (event_tx, event_rx) = std::sync::mpsc::channel();
+            let (command_tx, _command_rx) = mpsc::unbounded_channel();
+            let mut worker = Worker::new(
+                gate,
+                dirs.clone(),
+                config,
+                http,
+                art,
+                activity,
+                event_tx,
+                command_tx,
+                Waker::default(),
+            );
+            worker.api = Arc::new(ApiGateway::with_client(client));
+            worker.api.install(AccountId::new("42"));
+
+            worker.resolve_activity_art(
+                9,
+                vec!["tidal:video:42".into(), "tidal:track:7".into(), "8".into()],
+                Vec::new(),
+                Vec::new(),
+            );
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let resolved = loop {
+                if let Ok(Event::ActivityArt {
+                    generation,
+                    tracks,
+                    albums,
+                    ..
+                }) = event_rx.try_recv()
+                {
+                    break (generation, tracks, albums);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for Event::ActivityArt"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            server.abort();
+
+            let (generation, tracks, albums) = resolved;
+            assert_eq!(generation, 9);
+            let paths = seen_paths.lock().unwrap().clone();
+            assert!(paths.iter().any(|p| p == "/videos/42"), "paths={paths:?}");
+            assert!(paths.iter().any(|p| p == "/tracks/7"), "paths={paths:?}");
+            assert!(paths.iter().any(|p| p == "/tracks/8"), "paths={paths:?}");
+            assert!(
+                !paths.iter().any(|p| p == "/tracks/42"),
+                "video key must not hit /tracks: paths={paths:?}"
+            );
+
+            let find_track = |key: &str| {
+                tracks
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            };
+            assert!(matches!(
+                find_track("tidal:video:42"),
+                Some(ArtLookup::Found(url)) if url.contains("aaaaaaaa/bbbb/cccc/dddd/eeeeeeeeeeee")
+            ));
+            assert!(matches!(
+                find_track("tidal:track:7"),
+                Some(ArtLookup::Found(url)) if url.contains("dddddddd/eeee/ffff/0000/111111111111")
+            ));
+            assert!(matches!(
+                find_track("8"),
+                Some(ArtLookup::Found(url)) if url.contains("22222222/3333/4444/5555/666666666666")
+            ));
+            assert!(albums.iter().any(|(id, v)| id == "55" && matches!(v, ArtLookup::Found(_))));
+            assert!(albums.iter().any(|(id, v)| id == "56" && matches!(v, ArtLookup::Found(_))));
+
             worker.plays.shutdown().await;
             worker.lastfm.shutdown().await;
             worker.listenbrainz.shutdown().await;
