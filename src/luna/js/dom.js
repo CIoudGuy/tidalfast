@@ -6983,6 +6983,111 @@
 		"box-sizing": /^(content-box|border-box|revert|revert-layer|initial|inherit|unset)$/i,
 		"pointer-events": /^(auto|none|visiblepainted|visiblefill|visiblestroke|visible|painted|fill|stroke|all|bounding-box|revert|revert-layer|initial|inherit|unset)$/i,
 	};
+	const COLOR_PROPS = new Set([
+		"color",
+		"background-color",
+		"border-top-color",
+		"border-right-color",
+		"border-bottom-color",
+		"border-left-color",
+		"outline-color",
+		"text-decoration-color",
+		"caret-color",
+		"column-rule-color",
+		"accent-color",
+		"fill",
+		"stroke",
+	]);
+	const SYSTEM_COLORS = /^(canvas|canvastext|linktext|visitedtext|activetext|buttonface|buttontext|buttonborder|field|fieldtext|highlight|highlighttext|selecteditem|selecteditemtext|mark|marktext|graytext|accentcolor|accentcolortext)$/i;
+	const REL_COLOR_RE = /^(rgba?|hsla?|hwba?|oklab|oklch|lab|lch|color)\(\s*from\s+([\s\S]+)\)$/i;
+	const COLOR_SPACES_RE = /^(srgb|srgb-linear|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d65|xyz-d50)$/i;
+	const splitTopCommaCss = (s) => {
+		const out = [];
+		let depth = 0,
+			q = null,
+			start = 0;
+		for (let i = 0; i < s.length; i++) {
+			const ch = s[i];
+			if (q) {
+				if (ch === "\\") i++;
+				else if (ch === q) q = null;
+			} else if (ch === '"' || ch === "'") q = ch;
+			else if (ch === "(") depth++;
+			else if (ch === ")") depth--;
+			else if (ch === "," && depth === 0) {
+				out.push(s.slice(start, i).trim());
+				start = i + 1;
+			}
+		}
+		out.push(s.slice(start).trim());
+		return out;
+	};
+	const replaceValidLightDark = (s, depth) => {
+		if (!/light-dark\s*\(/i.test(s)) return s;
+		let out = "";
+		let i = 0;
+		const re = /light-dark\s*\(/gi;
+		for (;;) {
+			re.lastIndex = i;
+			const m = re.exec(s);
+			if (!m) break;
+			if (m.index > 0 && /[\w-]/.test(s[m.index - 1])) {
+				out += s.slice(i, re.lastIndex);
+				i = re.lastIndex;
+				continue;
+			}
+			out += s.slice(i, m.index);
+			let pd = 1,
+				j = re.lastIndex;
+			for (; j < s.length && pd > 0; j++) {
+				if (s[j] === "(") pd++;
+				else if (s[j] === ")") pd--;
+			}
+			if (pd !== 0) return null;
+			const parts = splitTopCommaCss(s.slice(re.lastIndex, j - 1));
+			if (parts.length !== 2 || !isSupportedColor(parts[0], depth + 1) || !isSupportedColor(parts[1], depth + 1)) return null;
+			out += "#000000";
+			i = j;
+		}
+		return out + s.slice(i);
+	};
+	const isSupportedColor = (raw, depth = 0) => {
+		if (depth > 8) return false;
+		const v = String(raw ?? "").trim();
+		if (!v) return false;
+		if (/^(transparent|currentcolor)$/i.test(v) || SYSTEM_COLORS.test(v)) return true;
+		if (/\bvar\(/i.test(v)) return balancedCssValue(v);
+		if (/^light-dark\s*\(/i.test(v) && v.endsWith(")")) {
+			const parts = splitTopCommaCss(v.slice(v.indexOf("(") + 1, -1));
+			return parts.length === 2 && isSupportedColor(parts[0], depth + 1) && isSupportedColor(parts[1], depth + 1);
+		}
+		const rm = REL_COLOR_RE.exec(v);
+		if (rm) {
+			const body = rm[2].trim();
+			if (!body) return false;
+			let end = 0,
+				pd = 0;
+			while (end < body.length) {
+				const ch = body[end];
+				if (ch === "(") pd++;
+				else if (ch === ")") pd = Math.max(0, pd - 1);
+				else if (pd === 0 && /\s/.test(ch)) break;
+				end++;
+			}
+			const origin = body.slice(0, end);
+			const rest = body.slice(end).trim();
+			if (!rest || !isSupportedColor(origin, depth + 1)) return false;
+			if (rm[1].toLowerCase() === "color") {
+				const sp = /^([a-z0-9-]+)\s+\S/i.exec(rest);
+				if (!sp || !COLOR_SPACES_RE.test(sp[1])) return false;
+			}
+			return true;
+		}
+		const flat = replaceValidLightDark(v, depth);
+		if (flat === null) return false;
+		if (L.media?.parseColor) return L.media.parseColor(flat) !== null;
+		return true;
+	};
 	const supportsDecl = (prop, val) => {
 		const p = String(prop ?? "").trim().toLowerCase();
 		const v = String(val ?? "").replace(/\/\*[\s\S]*?\*\//g, "").trim();
@@ -6995,6 +7100,11 @@
 		if (p in SUPPORTS_ENUMS) return SUPPORTS_ENUMS[p].test(v);
 		if (p === "filter" || p === "-webkit-filter" || p === "backdrop-filter" || p === "-webkit-backdrop-filter") {
 			return /^none$/i.test(v) || /(blur|brightness|contrast|drop-shadow|grayscale|hue-rotate|invert|opacity|saturate|sepia|url)\s*\(/i.test(v);
+		}
+		if (COLOR_PROPS.has(p)) {
+			if ((p === "fill" || p === "stroke") && /^(none|context-fill|context-stroke|url\([\s\S]+\))$/i.test(v)) return true;
+			if ((p === "caret-color" || p === "accent-color") && /^auto$/i.test(v)) return true;
+			return isSupportedColor(v, 0);
 		}
 		return true;
 	};

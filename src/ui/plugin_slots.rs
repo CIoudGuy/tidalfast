@@ -325,7 +325,7 @@ pub(crate) mod css {
             return hex_color(hex);
         }
         for f in [
-            "rgba", "rgb", "hsla", "hsl", "hwba", "hwb", "oklab", "oklch", "lab", "lch",
+            "rgba", "rgb", "hsla", "hsl", "hwba", "hwb", "oklab", "oklch", "lab", "lch", "color",
         ] {
             if let Some(args) = func_ci(v, f)
                 && starts_with_ignore_ascii_case(args.trim_start(), "from")
@@ -813,17 +813,25 @@ pub(crate) mod css {
 
     /// Evaluates CSS Color 5 relative color syntax (`rgb(from ...)`,
     /// `hsl(from ...)`, `hwb(from ...)`, `oklab(from ...)`, `oklch(from ...)`,
-    /// `lab(from ...)`, `lch(from ...)`), including channel variables,
-    /// percentages, angle units, `none`, and `calc(...)` / `min()` / `max()` /
-    /// `clamp()` expressions.
+    /// `lab(from ...)`, `lch(from ...)`, `color(from ...)`), including channel
+    /// variables, percentages, angle units, `none`, and `calc(...)` / `min()` /
+    /// `max()` / `clamp()` expressions.
     fn relative_color(fn_name: &str, args: &str) -> Option<Color32> {
         use csscolorparser::Color;
         let rest = strip_prefix_ignore_ascii_case(args.trim_start(), "from")?.trim_start();
         let mut iter = words_iter(rest);
         let origin_tok = iter.next()?;
         let origin = color(origin_tok)?;
-        // Remaining channel syntax after `<origin>`: split top-level `/` for optional alpha.
-        let tail = rest[origin_tok.len()..].trim();
+        // Remaining channel syntax after `<origin>` (and `<space>` for `color()`):
+        // split top-level `/` for optional alpha.
+        let mut tail = rest.get(origin_tok.len()..)?.trim();
+        let color_space = if fn_name == "color" {
+            let space_tok = words_iter(tail).next()?;
+            tail = tail.get(space_tok.len()..)?.trim();
+            Some(space_tok)
+        } else {
+            None
+        };
         let (chan_part, alpha_part) = split_top_once(tail, '/');
         let mut chans = [""; 3];
         let mut count = 0usize;
@@ -948,8 +956,314 @@ pub(crate) mod css {
                 let [r, g, b, al] = Color::from_lcha(l, c, h.to_radians(), a).clamp().to_rgba8();
                 Some(Color32::from_rgba_unmultiplied(r, g, b, al))
             }
+            "color" => {
+                let space = ascii_cow_lower(color_space?);
+                let (origin_ch, is_xyz) = match space.as_ref() {
+                    "srgb" => (
+                        [
+                            f32::from(or) / 255.0,
+                            f32::from(og) / 255.0,
+                            f32::from(ob) / 255.0,
+                        ],
+                        false,
+                    ),
+                    "srgb-linear" => {
+                        let [lr, lg, lb, _] = oc.to_linear_rgba();
+                        ([lr, lg, lb], false)
+                    }
+                    "xyz" | "xyz-d65" => {
+                        let [x, y, z, _] = oc.to_xyz_d65();
+                        ([x, y, z], true)
+                    }
+                    "xyz-d50" => {
+                        let [x, y, z, _] = oc.to_xyz_d50();
+                        ([x, y, z], true)
+                    }
+                    "display-p3" => {
+                        let [x, y, z, _] = oc.to_xyz_d65();
+                        (xyz65_to_display_p3([x, y, z]), false)
+                    }
+                    "a98-rgb" => {
+                        let [x, y, z, _] = oc.to_xyz_d65();
+                        (xyz65_to_a98_rgb([x, y, z]), false)
+                    }
+                    "prophoto-rgb" => {
+                        let [x, y, z, _] = oc.to_xyz_d50();
+                        (xyz50_to_prophoto_rgb([x, y, z]), false)
+                    }
+                    "rec2020" => {
+                        let [x, y, z, _] = oc.to_xyz_d65();
+                        (xyz65_to_rec2020([x, y, z]), false)
+                    }
+                    _ => return None,
+                };
+                let vars = if is_xyz {
+                    [
+                        ("x", origin_ch[0]),
+                        ("y", origin_ch[1]),
+                        ("z", origin_ch[2]),
+                        ("alpha", orig_a),
+                    ]
+                } else {
+                    [
+                        ("r", origin_ch[0]),
+                        ("g", origin_ch[1]),
+                        ("b", origin_ch[2]),
+                        ("alpha", orig_a),
+                    ]
+                };
+                let c0 = eval_rel_expr(chans[0], &vars, 1.0, false)?;
+                let c1 = eval_rel_expr(chans[1], &vars, 1.0, false)?;
+                let c2 = eval_rel_expr(chans[2], &vars, 1.0, false)?;
+                let a = eval_alpha(&vars)?;
+                let [r, g, b, al] = match space.as_ref() {
+                    "srgb" => [
+                        (c0 * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (c1 * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (c2 * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (a * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ],
+                    "srgb-linear" => Color::from_linear_rgba(c0, c1, c2, a).clamp().to_rgba8(),
+                    "xyz" | "xyz-d65" => Color::from_xyz_d65(c0, c1, c2, a).clamp().to_rgba8(),
+                    "xyz-d50" => Color::from_xyz_d50(c0, c1, c2, a).clamp().to_rgba8(),
+                    "display-p3" => {
+                        let [x, y, z] = display_p3_to_xyz65([c0, c1, c2]);
+                        Color::from_xyz_d65(x, y, z, a).clamp().to_rgba8()
+                    }
+                    "a98-rgb" => {
+                        let [x, y, z] = a98_rgb_to_xyz65([c0, c1, c2]);
+                        Color::from_xyz_d65(x, y, z, a).clamp().to_rgba8()
+                    }
+                    "prophoto-rgb" => {
+                        let [x, y, z] = prophoto_rgb_to_xyz50([c0, c1, c2]);
+                        Color::from_xyz_d50(x, y, z, a).clamp().to_rgba8()
+                    }
+                    "rec2020" => {
+                        let [x, y, z] = rec2020_to_xyz65([c0, c1, c2]);
+                        Color::from_xyz_d65(x, y, z, a).clamp().to_rgba8()
+                    }
+                    _ => return None,
+                };
+                Some(Color32::from_rgba_unmultiplied(r, g, b, al))
+            }
             _ => None,
         }
+    }
+
+    fn mat3_mul(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+        [
+            m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+            m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+            m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+        ]
+    }
+
+    fn srgb_to_lin_f64(c: f64) -> f64 {
+        let a = c.abs();
+        if a <= 0.04045 {
+            c / 12.92
+        } else {
+            c.signum() * ((a + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn lin_to_srgb_f64(c: f64) -> f64 {
+        let a = c.abs();
+        if a <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            c.signum() * (1.055 * a.powf(1.0 / 2.4) - 0.055)
+        }
+    }
+
+    fn xyz65_to_display_p3(xyz: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            2.493_496_911_941_43,
+            -0.931_383_617_919_124,
+            -0.402_710_784_450_717,
+            -0.829_488_969_561_575,
+            1.762_664_060_318_35,
+            0.023_624_685_841_943_6,
+            0.035_845_830_243_784_5,
+            -0.076_172_389_268_041_8,
+            0.956_884_524_007_687,
+        ];
+        let lin = mat3_mul(M, xyz.map(f64::from));
+        [
+            lin_to_srgb_f64(lin[0]) as f32,
+            lin_to_srgb_f64(lin[1]) as f32,
+            lin_to_srgb_f64(lin[2]) as f32,
+        ]
+    }
+
+    fn display_p3_to_xyz65(rgb: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            0.486_570_948_648_216,
+            0.265_667_693_169_093,
+            0.198_217_285_234_363,
+            0.228_974_564_069_749,
+            0.691_738_521_836_506,
+            0.079_286_914_093_745,
+            0.0,
+            0.045_113_381_858_902_6,
+            1.043_944_368_900_98,
+        ];
+        let lin = [
+            srgb_to_lin_f64(f64::from(rgb[0])),
+            srgb_to_lin_f64(f64::from(rgb[1])),
+            srgb_to_lin_f64(f64::from(rgb[2])),
+        ];
+        let xyz = mat3_mul(M, lin);
+        [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]
+    }
+
+    fn xyz65_to_a98_rgb(xyz: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            2.041_587_903_810_75,
+            -0.565_006_974_278_86,
+            -0.344_731_350_778_33,
+            -0.969_243_636_280_88,
+            1.875_967_501_507_72,
+            0.041_555_057_407_175_6,
+            0.013_444_280_632_031_1,
+            -0.118_362_392_231_018,
+            1.015_174_994_391_21,
+        ];
+        let enc = |c: f64| c.signum() * c.abs().powf(256.0 / 563.0);
+        let lin = mat3_mul(M, xyz.map(f64::from));
+        [enc(lin[0]) as f32, enc(lin[1]) as f32, enc(lin[2]) as f32]
+    }
+
+    fn a98_rgb_to_xyz65(rgb: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            0.576_669_042_910_131,
+            0.185_558_237_906_546,
+            0.188_228_646_234_995,
+            0.297_344_975_250_536,
+            0.627_363_566_255_466,
+            0.075_291_458_493_997_9,
+            0.027_031_361_386_412_3,
+            0.070_688_852_535_827_2,
+            0.991_337_536_837_639,
+        ];
+        let dec = |c: f64| c.signum() * c.abs().powf(563.0 / 256.0);
+        let lin = [
+            dec(f64::from(rgb[0])),
+            dec(f64::from(rgb[1])),
+            dec(f64::from(rgb[2])),
+        ];
+        let xyz = mat3_mul(M, lin);
+        [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]
+    }
+
+    fn xyz50_to_prophoto_rgb(xyz: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            1.345_798_973_102_83,
+            -0.255_580_100_079_975,
+            -0.051_106_285_067_534,
+            -0.544_622_493_902_835,
+            1.508_232_741_313_28,
+            0.020_536_032_391_479_7,
+            0.0,
+            0.0,
+            1.211_967_545_638_95,
+        ];
+        let enc = |c: f64| {
+            let a = c.abs();
+            if a < 1.0 / 512.0 {
+                16.0 * c
+            } else {
+                c.signum() * a.powf(1.0 / 1.8)
+            }
+        };
+        let lin = mat3_mul(M, xyz.map(f64::from));
+        [enc(lin[0]) as f32, enc(lin[1]) as f32, enc(lin[2]) as f32]
+    }
+
+    fn prophoto_rgb_to_xyz50(rgb: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            0.797_760_489_672_303,
+            0.135_185_837_175_74,
+            0.031_349_349_581_524_8,
+            0.288_071_128_229_293,
+            0.711_843_217_810_101,
+            8.565_396_060_525_9e-5,
+            0.0,
+            0.0,
+            0.825_104_602_510_46,
+        ];
+        let dec = |c: f64| {
+            let a = c.abs();
+            if a <= 16.0 / 512.0 {
+                c / 16.0
+            } else {
+                c.signum() * a.powf(1.8)
+            }
+        };
+        let lin = [
+            dec(f64::from(rgb[0])),
+            dec(f64::from(rgb[1])),
+            dec(f64::from(rgb[2])),
+        ];
+        let xyz = mat3_mul(M, lin);
+        [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]
+    }
+
+    fn xyz65_to_rec2020(xyz: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            1.716_651_187_971_27,
+            -0.355_670_783_776_392,
+            -0.253_366_281_373_66,
+            -0.666_684_351_832_489,
+            1.616_481_236_634_94,
+            0.015_768_545_813_911_1,
+            0.017_639_857_445_310_8,
+            -0.042_770_613_257_808_5,
+            0.942_103_121_235_474,
+        ];
+        const ALPHA: f64 = 1.099_296_826_809_44;
+        const BETA: f64 = 0.018_053_968_510_807;
+        let enc = |c: f64| {
+            let a = c.abs();
+            if a >= BETA {
+                c.signum() * (ALPHA * a.powf(0.45) - (ALPHA - 1.0))
+            } else {
+                4.5 * c
+            }
+        };
+        let lin = mat3_mul(M, xyz.map(f64::from));
+        [enc(lin[0]) as f32, enc(lin[1]) as f32, enc(lin[2]) as f32]
+    }
+
+    fn rec2020_to_xyz65(rgb: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            0.636_958_048_301_291,
+            0.144_616_903_586_208,
+            0.168_880_975_164_172,
+            0.262_700_212_011_267,
+            0.677_998_071_518_871,
+            0.059_301_716_469_862,
+            0.0,
+            0.028_072_693_049_087_4,
+            1.060_985_057_710_79,
+        ];
+        const ALPHA: f64 = 1.099_296_826_809_44;
+        const BETA: f64 = 0.018_053_968_510_807;
+        let dec = |c: f64| {
+            let a = c.abs();
+            if a < BETA * 4.5 {
+                c / 4.5
+            } else {
+                c.signum() * ((a + ALPHA - 1.0) / ALPHA).powf(1.0 / 0.45)
+            }
+        };
+        let lin = [
+            dec(f64::from(rgb[0])),
+            dec(f64::from(rgb[1])),
+            dec(f64::from(rgb[2])),
+        ];
+        let xyz = mat3_mul(M, lin);
+        [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]
     }
 
     fn split_top_once(s: &str, sep: char) -> (&str, Option<&str>) {
@@ -19530,6 +19844,63 @@ unloads.add(() => {
         let nested = css::color("rgb(from color-mix(in srgb, #ff0000, #0000ff) r g b / 25%)")
             .expect("nested color-mix origin");
         assert_eq!(nested, Color32::from_rgba_unmultiplied(128, 0, 128, 64));
+
+        // `color(from ...)` across srgb, srgb-linear, display-p3, a98-rgb,
+        // prophoto-rgb, rec2020, xyz-d65, and xyz-d50.
+        let srgb_rel = css::color("color(from #336699 srgb r g b / 50%)").expect("color srgb");
+        assert_eq!(
+            srgb_rel,
+            Color32::from_rgba_unmultiplied(0x33, 0x66, 0x99, 128)
+        );
+
+        let srgb_calc =
+            css::color("color(from #ff8000 srgb calc(r * 0.5) g 0.25 / calc(alpha * 0.5))")
+                .expect("color srgb calc");
+        assert_eq!(
+            srgb_calc,
+            Color32::from_rgba_unmultiplied(128, 128, 64, 128)
+        );
+
+        let lin_rel = css::color("color(from #336699 srgb-linear r g b)").expect("srgb-linear");
+        let [lr, lg, lb, la] = lin_rel.to_srgba_unmultiplied();
+        assert!(
+            (lr as i32 - 0x33).abs() <= 1
+                && (lg as i32 - 0x66).abs() <= 1
+                && (lb as i32 - 0x99).abs() <= 1
+                && la == 255,
+            "{lin_rel:?}"
+        );
+
+        for space in ["display-p3", "a98-rgb", "prophoto-rgb", "rec2020"] {
+            let expr = format!("color(from #336699 {space} r g b / 75%)");
+            let rt =
+                css::color(&expr).unwrap_or_else(|| panic!("color(from ...) failed for {space}"));
+            let [r, g, b, a] = rt.to_srgba_unmultiplied();
+            assert!(
+                (r as i32 - 0x33).abs() <= 2
+                    && (g as i32 - 0x66).abs() <= 2
+                    && (b as i32 - 0x99).abs() <= 2
+                    && (a as i32 - 191).abs() <= 1,
+                "round-trip mismatch for {space}: got {rt:?}"
+            );
+        }
+
+        for space in ["xyz", "xyz-d65", "xyz-d50"] {
+            let expr = format!("color(from #336699 {space} x y z)");
+            let rt =
+                css::color(&expr).unwrap_or_else(|| panic!("color(from ...) failed for {space}"));
+            let [r, g, b, a] = rt.to_srgba_unmultiplied();
+            assert!(
+                (r as i32 - 0x33).abs() <= 2
+                    && (g as i32 - 0x66).abs() <= 2
+                    && (b as i32 - 0x99).abs() <= 2
+                    && a == 255,
+                "round-trip mismatch for {space}: got {rt:?}"
+            );
+        }
+
+        // Unknown space in `color(from ...)` must fail cleanly.
+        assert_eq!(css::color("color(from #ff0000 bogus-space r g b)"), None);
     }
 
     #[test]

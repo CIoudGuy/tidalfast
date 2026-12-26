@@ -27,25 +27,45 @@
 
 	// ---------------------------------------------------------------- colours
 	const NAMED = {
-		black: "000000", white: "ffffff", red: "ff0000", green: "008000", lime: "00ff00", blue: "0000ff", yellow: "ffff00", cyan: "00ffff", aqua: "00ffff", magenta: "ff00ff", fuchsia: "ff00ff",
-		gray: "808080", grey: "808080", silver: "c0c0c0", maroon: "800000", olive: "808000", purple: "800080", teal: "008080", navy: "000080", orange: "ffa500", pink: "ffc0cb", hotpink: "ff69b4",
-		deeppink: "ff1493", gold: "ffd700", brown: "a52a2a", violet: "ee82ee", indigo: "4b0082", coral: "ff7f50", tomato: "ff6347", salmon: "fa8072", khaki: "f0e68c", crimson: "dc143c", orchid: "da70d6",
-		plum: "dda0dd", turquoise: "40e0d0", skyblue: "87ceeb", steelblue: "4682b4", royalblue: "4169e1", dodgerblue: "1e90ff", deepskyblue: "00bfff", lightblue: "add8e6", darkblue: "00008b",
-		darkgreen: "006400", lightgreen: "90ee90", limegreen: "32cd32", seagreen: "2e8b57", springgreen: "00ff7f", darkred: "8b0000", darkorange: "ff8c00", lightgray: "d3d3d3", lightgrey: "d3d3d3",
-		darkgray: "a9a9a9", darkgrey: "a9a9a9", dimgray: "696969", dimgrey: "696969", whitesmoke: "f5f5f5", gainsboro: "dcdcdc", beige: "f5f5dc", ivory: "fffff0", lavender: "e6e6fa", slategray: "708090",
-		chartreuse: "7fff00", tan: "d2b48c", chocolate: "d2691e", firebrick: "b22222", mediumpurple: "9370db", rebeccapurple: "663399", lightpink: "ffb6c1", aquamarine: "7fffd4", midnightblue: "191970",
+		aliceblue: "f0f8ff", antiquewhite: "faebd7", aqua: "00ffff", aquamarine: "7fffd4", azure: "f0ffff", beige: "f5f5dc", bisque: "ffe4c4", black: "000000", blanchedalmond: "ffebcd", blue: "0000ff", blueviolet: "8a2be2", brown: "a52a2a", burlywood: "deb887", cadetblue: "5f9ea0", chartreuse: "7fff00", chocolate: "d2691e",
+		coral: "ff7f50", cornflowerblue: "6495ed", cornsilk: "fff8dc", crimson: "dc143c", cyan: "00ffff", darkblue: "00008b", darkcyan: "008b8b", darkgoldenrod: "b8860b", darkgray: "a9a9a9", darkgreen: "006400", darkgrey: "a9a9a9", darkkhaki: "bdb76b", darkmagenta: "8b008b", darkolivegreen: "556b2f", darkorange: "ff8c00", darkorchid: "9932cc",
+		darkred: "8b0000", darksalmon: "e9967a", darkseagreen: "8fbc8f", darkslateblue: "483d8b", darkslategray: "2f4f4f", darkslategrey: "2f4f4f", darkturquoise: "00ced1", darkviolet: "9400d3", deeppink: "ff1493", deepskyblue: "00bfff", dimgray: "696969", dimgrey: "696969", dodgerblue: "1e90ff", firebrick: "b22222", floralwhite: "fffaf0", forestgreen: "228b22",
+		fuchsia: "ff00ff", gainsboro: "dcdcdc", ghostwhite: "f8f8ff", gold: "ffd700", goldenrod: "daa520", gray: "808080", green: "008000", greenyellow: "adff2f", grey: "808080", honeydew: "f0fff0", hotpink: "ff69b4", indianred: "cd5c5c", indigo: "4b0082", ivory: "fffff0", khaki: "f0e68c", lavender: "e6e6fa",
+		lavenderblush: "fff0f5", lawngreen: "7cfc00", lemonchiffon: "fffacd", lightblue: "add8e6", lightcoral: "f08080", lightcyan: "e0ffff", lightgoldenrodyellow: "fafad2", lightgray: "d3d3d3", lightgreen: "90ee90", lightgrey: "d3d3d3", lightpink: "ffb6c1", lightsalmon: "ffa07a", lightseagreen: "20b2aa", lightskyblue: "87cefa", lightslategray: "778899", lightslategrey: "778899",
+		lightsteelblue: "b0c4de", lightyellow: "ffffe0", lime: "00ff00", limegreen: "32cd32", linen: "faf0e6", magenta: "ff00ff", maroon: "800000", mediumaquamarine: "66cdaa", mediumblue: "0000cd", mediumorchid: "ba55d3", mediumpurple: "9370db", mediumseagreen: "3cb371", mediumslateblue: "7b68ee", mediumspringgreen: "00fa9a", mediumturquoise: "48d1cc", mediumvioletred: "c71585",
+		midnightblue: "191970", mintcream: "f5fffa", mistyrose: "ffe4e1", moccasin: "ffe4b5", navajowhite: "ffdead", navy: "000080", oldlace: "fdf5e6", olive: "808000", olivedrab: "6b8e23", orange: "ffa500", orangered: "ff4500", orchid: "da70d6", palegoldenrod: "eee8aa", palegreen: "98fb98", paleturquoise: "afeeee", palevioletred: "db7093",
+		papayawhip: "ffefd5", peachpuff: "ffdab9", peru: "cd853f", pink: "ffc0cb", plum: "dda0dd", powderblue: "b0e0e6", purple: "800080", rebeccapurple: "663399", red: "ff0000", rosybrown: "bc8f8f", royalblue: "4169e1", saddlebrown: "8b4513", salmon: "fa8072", sandybrown: "f4a460", seagreen: "2e8b57", seashell: "fff5ee",
+		sienna: "a0522d", silver: "c0c0c0", skyblue: "87ceeb", slateblue: "6a5acd", slategray: "708090", slategrey: "708090", snow: "fffafa", springgreen: "00ff7f", steelblue: "4682b4", tan: "d2b48c", teal: "008080", thistle: "d8bfd8", tomato: "ff6347", turquoise: "40e0d0", violet: "ee82ee", wheat: "f5deb3",
+		white: "ffffff", whitesmoke: "f5f5f5", yellow: "ffff00", yellowgreen: "9acd32",
 	};
+	const CSS_NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
+	const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
 	const num = (s, max) => {
 		s = s.trim();
-		if (s.endsWith("%")) return (parseFloat(s) / 100) * max;
-		return parseFloat(s);
+		if (s === "none") return 0;
+		if (s.endsWith("%")) {
+			const n = s.slice(0, -1);
+			return CSS_NUM_RE.test(n) ? (parseFloat(n) / 100) * max : NaN;
+		}
+		return CSS_NUM_RE.test(s) ? parseFloat(s) : NaN;
 	};
 	const hue = (s) => {
 		s = s.trim();
-		const v = parseFloat(s);
-		if (s.endsWith("turn")) return v * 360;
-		if (s.endsWith("rad")) return (v * 180) / Math.PI;
-		return v;
+		if (s === "none") return 0;
+		let mul = 1;
+		if (s.endsWith("turn")) {
+			mul = 360;
+			s = s.slice(0, -4);
+		} else if (s.endsWith("grad")) {
+			mul = 0.9;
+			s = s.slice(0, -4);
+		} else if (s.endsWith("rad")) {
+			mul = 180 / Math.PI;
+			s = s.slice(0, -3);
+		} else if (s.endsWith("deg")) {
+			s = s.slice(0, -3);
+		}
+		return CSS_NUM_RE.test(s) ? parseFloat(s) * mul : NaN;
 	};
 	const hsl = (h, s, l) => {
 		h = (((h % 360) + 360) % 360) / 360;
@@ -54,6 +74,377 @@
 			return l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
 		};
 		return [f(0), f(8), f(4)];
+	};
+	const hwbToRgb = (h, w, b) => {
+		if (w + b >= 1) {
+			const gr = w / (w + b);
+			return [gr, gr, gr];
+		}
+		const rgb = hsl(h, 1, 0.5);
+		const f = 1 - w - b;
+		return [rgb[0] * f + w, rgb[1] * f + w, rgb[2] * f + w];
+	};
+	const rgbToHsl = (r, g, b) => {
+		const max = Math.max(r, g, b);
+		const min = Math.min(r, g, b);
+		const d = max - min;
+		const l = (max + min) / 2;
+		if (d === 0) return [NaN, 0, l];
+		const s = d / (1 - Math.abs(2 * l - 1));
+		const h = max === r ? (g - b) / d + (g < b ? 6 : 0) : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+		return [h * 60, s, l];
+	};
+	const rgbToHwb = (r, g, b) => {
+		const max = Math.max(r, g, b);
+		const min = Math.min(r, g, b);
+		const d = max - min;
+		const w = min;
+		const bl = 1 - max;
+		if (d === 0) return [NaN, w, bl];
+		const h = max === r ? (g - b) / d + (g < b ? 6 : 0) : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+		return [h * 60, w, bl];
+	};
+	const srgbToLin = (c) => {
+		const a = Math.abs(c);
+		return a <= 0.04045 ? c / 12.92 : Math.sign(c) * Math.pow((a + 0.055) / 1.055, 2.4);
+	};
+	const linToSrgb = (c) => {
+		const a = Math.abs(c);
+		return a <= 0.0031308 ? 12.92 * c : Math.sign(c) * (1.055 * Math.pow(a, 1 / 2.4) - 0.055);
+	};
+	const a98ToLin = (c) => Math.sign(c) * Math.pow(Math.abs(c), 563 / 256);
+	const prophotoToLin = (c) => {
+		const a = Math.abs(c);
+		return a <= 16 / 512 ? c / 16 : Math.sign(c) * Math.pow(a, 1.8);
+	};
+	const REC2020_A = 1.09929682680944;
+	const REC2020_B = 0.018053968510807;
+	const rec2020ToLin = (c) => {
+		const a = Math.abs(c);
+		return a < REC2020_B * 4.5 ? c / 4.5 : Math.sign(c) * Math.pow((a + REC2020_A - 1) / REC2020_A, 1 / 0.45);
+	};
+	const mat3 = (m, v) => [
+		m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+		m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+		m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+	];
+	// CSS Color 4 exact color-space conversion matrices (Bradford D50/D65).
+	const M_D50_TO_D65 = [
+		0.9554734527042182, -0.023098536874261423, 0.0632593086610217,
+		-0.028369706963208136, 1.0099954580058226, 0.021041398966943008,
+		0.012314001688319899, -0.020507696433477912, 1.3303659366080753,
+	];
+	const M_D65_TO_D50 = [
+		1.0479298208405488, 0.022946793341019088, -0.05019222954313557,
+		0.029627815688159344, 0.990434484573249, -0.01707382502938514,
+		-0.009243058152591178, 0.015055144896577895, 0.7518742899580008,
+	];
+	const M_XYZ65_TO_LIN_SRGB = [
+		3.2409699419045226, -1.537383177570094, -0.4986107602930034,
+		-0.9692436362808796, 1.8759675015077202, 0.04155505740717559,
+		0.05563007969699366, -0.20397695888897652, 1.0569715142428786,
+	];
+	const M_LIN_SRGB_TO_XYZ65 = [
+		0.41239079926595934, 0.357584339383878, 0.1804807884018343,
+		0.21263900587151027, 0.715168678767756, 0.07219231536073371,
+		0.01933081871559182, 0.11919477979462598, 0.9505321522496607,
+	];
+	const M_LIN_P3_TO_XYZ65 = [
+		0.4865709486482162, 0.26566769316909306, 0.1982172852343625,
+		0.2289745640697488, 0.6917385218365064, 0.079286914093745,
+		0.0, 0.04511338185890264, 1.043944368900976,
+	];
+	const M_LIN_A98_TO_XYZ65 = [
+		0.5766690429101305, 0.1855582379065463, 0.1882286462349947,
+		0.29734497525053605, 0.6273635662554661, 0.07529145849399788,
+		0.02703136138641234, 0.07068885253582723, 0.9913375368376388,
+	];
+	const M_LIN_PROPHOTO_TO_XYZ50 = [
+		0.7977604896723027, 0.13518583717574031, 0.0313493495815248,
+		0.2880711282292934, 0.7118432178101014, 0.00008565396060525902,
+		0.0, 0.0, 0.8251046025104601,
+	];
+	const M_LIN_REC2020_TO_XYZ65 = [
+		0.6369580483012914, 0.14461690358620832, 0.1688809751641721,
+		0.2627002120112671, 0.6779980715188708, 0.05930171646986196,
+		0.0, 0.028072693049087428, 1.060985057710791,
+	];
+	const LAB_E = 216 / 24389;
+	const LAB_K = 24389 / 27;
+	const D50 = [0.3457 / 0.3585, 1.0, (1 - 0.3457 - 0.3585) / 0.3585];
+	const oklabToLinSrgb = (L, a, b) => {
+		const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+		const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+		const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+		const l = l_ * l_ * l_;
+		const m = m_ * m_ * m_;
+		const s = s_ * s_ * s_;
+		return [
+			4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+			-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+			-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+		];
+	};
+	const linSrgbToOklab = (r, g, b) => {
+		const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+		const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+		const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+		return [
+			0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+			1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+			0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+		];
+	};
+	const labToXyz50 = (L, a, b) => {
+		const f1 = (L + 16) / 116;
+		const f0 = a / 500 + f1;
+		const f2 = f1 - b / 200;
+		const f0c = f0 * f0 * f0;
+		const f2c = f2 * f2 * f2;
+		const x = f0c > LAB_E ? f0c : (116 * f0 - 16) / LAB_K;
+		const y = L > LAB_K * LAB_E ? Math.pow((L + 16) / 116, 3) : L / LAB_K;
+		const z = f2c > LAB_E ? f2c : (116 * f2 - 16) / LAB_K;
+		return [x * D50[0], y * D50[1], z * D50[2]];
+	};
+	const xyz50ToLab = (X, Y, Z) => {
+		const f = (t) => (t > LAB_E ? Math.cbrt(t) : (LAB_K * t + 16) / 116);
+		const fx = f(X / D50[0]);
+		const fy = f(Y / D50[1]);
+		const fz = f(Z / D50[2]);
+		return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+	};
+	const linSrgbToSrgb = (v) => [clamp01(linToSrgb(v[0])), clamp01(linToSrgb(v[1])), clamp01(linToSrgb(v[2]))];
+	const xyz65ToSrgb = (xyz) => linSrgbToSrgb(mat3(M_XYZ65_TO_LIN_SRGB, xyz));
+	const xyz50ToSrgb = (xyz) => xyz65ToSrgb(mat3(M_D50_TO_D65, xyz));
+	const srgbToXyz65 = (r, g, b) => mat3(M_LIN_SRGB_TO_XYZ65, [srgbToLin(r), srgbToLin(g), srgbToLin(b)]);
+	const srgbToXyz50 = (r, g, b) => mat3(M_D65_TO_D50, srgbToXyz65(r, g, b));
+	const splitColorArgs = (inner, allowComma) => {
+		const slashParts = inner.split("/");
+		if (slashParts.length > 2) return null;
+		const left = slashParts[0].trim();
+		const alphaStr = slashParts.length === 2 ? slashParts[1].trim() : null;
+		if (slashParts.length === 2 && !alphaStr) return null;
+		let chans;
+		if (left.includes(",")) {
+			if (!allowComma || alphaStr !== null) return null;
+			chans = left.split(",").map((x) => x.trim());
+			if (chans.some((x) => !x) || (chans.length !== 3 && chans.length !== 4)) return null;
+			if (chans.length === 4) return { chans: chans.slice(0, 3), alpha: chans[3] };
+			return { chans, alpha: null };
+		}
+		chans = left.split(/\s+/).filter(Boolean);
+		return { chans, alpha: alphaStr };
+	};
+	const splitTopLevel = (s, sep) => {
+		const out = [];
+		let depth = 0;
+		let start = 0;
+		for (let i = 0; i < s.length; i++) {
+			const ch = s[i];
+			if (ch === "(") depth++;
+			else if (ch === ")") depth--;
+			else if (ch === sep && depth === 0) {
+				out.push(s.slice(start, i).trim());
+				start = i + 1;
+			}
+		}
+		if (depth !== 0) return null;
+		out.push(s.slice(start).trim());
+		return out;
+	};
+	// Tokenise a `color-mix()` component (`rgb(0, 0, 0)87%` splits at `)`).
+	const mixTokens = (s) => {
+		const out = [];
+		let i = 0;
+		while (i < s.length) {
+			while (i < s.length && /\s/.test(s[i])) i++;
+			if (i >= s.length) break;
+			const start = i;
+			let depth = 0;
+			while (i < s.length) {
+				const ch = s[i];
+				if (ch === "(") {
+					depth++;
+					i++;
+				} else if (ch === ")") {
+					depth--;
+					i++;
+					if (depth === 0) break;
+				} else if (depth === 0 && /\s/.test(ch)) {
+					break;
+				} else {
+					i++;
+				}
+			}
+			out.push(s.slice(start, i));
+		}
+		return out;
+	};
+	const parseMixSide = (part, depth) => {
+		const toks = mixTokens(part);
+		if (!toks.length || toks.length > 2) return null;
+		let pct = null;
+		let colStr = null;
+		for (const tok of toks) {
+			if (tok.endsWith("%") && CSS_NUM_RE.test(tok.slice(0, -1))) {
+				if (pct !== null) return null;
+				pct = parseFloat(tok.slice(0, -1));
+			} else if (colStr === null) {
+				colStr = tok;
+			} else {
+				return null;
+			}
+		}
+		if (!colStr) return null;
+		const c = parseColorUncached(colStr, depth + 1);
+		if (!c) return null;
+		return { c, pct };
+	};
+	const MIX_SPACES = {
+		srgb: {
+			to: (r, g, b) => [r, g, b],
+			from: (v) => [clamp01(v[0]), clamp01(v[1]), clamp01(v[2])],
+			hueAt: -1,
+		},
+		"srgb-linear": {
+			to: (r, g, b) => [srgbToLin(r), srgbToLin(g), srgbToLin(b)],
+			from: linSrgbToSrgb,
+			hueAt: -1,
+		},
+		lab: {
+			to: (r, g, b) => xyz50ToLab(...srgbToXyz50(r, g, b)),
+			from: (v) => xyz50ToSrgb(labToXyz50(v[0], v[1], v[2])),
+			hueAt: -1,
+		},
+		oklab: {
+			to: (r, g, b) => linSrgbToOklab(srgbToLin(r), srgbToLin(g), srgbToLin(b)),
+			from: (v) => linSrgbToSrgb(oklabToLinSrgb(v[0], v[1], v[2])),
+			hueAt: -1,
+		},
+		xyz: {
+			to: srgbToXyz65,
+			from: xyz65ToSrgb,
+			hueAt: -1,
+		},
+		"xyz-d65": {
+			to: srgbToXyz65,
+			from: xyz65ToSrgb,
+			hueAt: -1,
+		},
+		"xyz-d50": {
+			to: srgbToXyz50,
+			from: xyz50ToSrgb,
+			hueAt: -1,
+		},
+		hsl: {
+			to: rgbToHsl,
+			from: (v) => hsl(v[0], clamp01(v[1]), clamp01(v[2])),
+			hueAt: 0,
+		},
+		hwb: {
+			to: rgbToHwb,
+			from: (v) => hwbToRgb(v[0], v[1], v[2]),
+			hueAt: 0,
+		},
+		lch: {
+			to: (r, g, b) => {
+				const [L, a, bb] = xyz50ToLab(...srgbToXyz50(r, g, b));
+				const C = Math.hypot(a, bb);
+				return [L, C, C < 1e-4 ? NaN : (((Math.atan2(bb, a) * 180) / Math.PI) + 360) % 360];
+			},
+			from: (v) => {
+				const rad = (v[2] * Math.PI) / 180;
+				return xyz50ToSrgb(labToXyz50(v[0], v[1] * Math.cos(rad), v[1] * Math.sin(rad)));
+			},
+			hueAt: 2,
+		},
+		oklch: {
+			to: (r, g, b) => {
+				const [L, a, bb] = linSrgbToOklab(srgbToLin(r), srgbToLin(g), srgbToLin(b));
+				const C = Math.hypot(a, bb);
+				return [L, C, C < 1e-6 ? NaN : (((Math.atan2(bb, a) * 180) / Math.PI) + 360) % 360];
+			},
+			from: (v) => {
+				const rad = (v[2] * Math.PI) / 180;
+				return linSrgbToSrgb(oklabToLinSrgb(v[0], v[1] * Math.cos(rad), v[1] * Math.sin(rad)));
+			},
+			hueAt: 2,
+		},
+	};
+	const parseColorMix = (inner, depth) => {
+		if (depth > 8) return null;
+		const parts = splitTopLevel(inner, ",");
+		if (!parts || parts.length !== 3) return null;
+		const head = parts[0].split(/\s+/).filter(Boolean);
+		if (head[0] !== "in" || head.length < 2) return null;
+		const spaceName = head[1];
+		const spec = MIX_SPACES[spaceName];
+		if (!spec) return null;
+		let hueMethod = "shorter";
+		if (head.length === 4 && head[3] === "hue") {
+			if (spec.hueAt < 0) return null;
+			if (!/^(shorter|longer|increasing|decreasing)$/.test(head[2])) return null;
+			hueMethod = head[2];
+		} else if (head.length !== 2) {
+			return null;
+		}
+		const sa = parseMixSide(parts[1], depth);
+		const sb = parseMixSide(parts[2], depth);
+		if (!sa || !sb) return null;
+		let p1 = sa.pct;
+		let p2 = sb.pct;
+		if (p1 === null && p2 === null) {
+			p1 = 50;
+			p2 = 50;
+		} else if (p1 === null) {
+			p1 = 100 - p2;
+		} else if (p2 === null) {
+			p2 = 100 - p1;
+		}
+		if (p1 < 0 || p2 < 0 || p1 > 100 || p2 > 100) return null;
+		const sum = p1 + p2;
+		if (sum <= 0) return null;
+		const alphaMult = sum < 100 ? sum / 100 : 1;
+		const wa = p1 / sum;
+		const wb = p2 / sum;
+		const aA = sa.c[3];
+		const aB = sb.c[3];
+		const a = aA * wa + aB * wb;
+		if (a <= 0) return [0, 0, 0, 0];
+		const x = spec.to(sa.c[0], sa.c[1], sa.c[2]);
+		const y = spec.to(sb.c[0], sb.c[1], sb.c[2]);
+		const out = [0, 0, 0];
+		const hi = spec.hueAt;
+		if (hi >= 0) {
+			let h1 = x[hi];
+			let h2 = y[hi];
+			if (Number.isNaN(h1) && Number.isNaN(h2)) out[hi] = 0;
+			else if (Number.isNaN(h1)) out[hi] = h2;
+			else if (Number.isNaN(h2)) out[hi] = h1;
+			else {
+				h1 = ((h1 % 360) + 360) % 360;
+				h2 = ((h2 % 360) + 360) % 360;
+				const diff = h2 - h1;
+				if (hueMethod === "shorter") {
+					if (diff > 180) h1 += 360;
+					else if (diff < -180) h2 += 360;
+				} else if (hueMethod === "longer") {
+					if (diff > 0 && diff < 180) h1 += 360;
+					else if (diff > -180 && diff <= 0) h2 += 360;
+				} else if (hueMethod === "increasing") {
+					if (h2 < h1) h2 += 360;
+				} else if (hueMethod === "decreasing") {
+					if (h1 < h2) h1 += 360;
+				}
+				out[hi] = h1 * wa + h2 * wb;
+			}
+		}
+		for (let i = 0; i < 3; i++) {
+			if (i === hi) continue;
+			out[i] = (x[i] * aA * wa + y[i] * aB * wb) / a;
+		}
+		const rgb = spec.from(out);
+		return [clamp01(rgb[0]), clamp01(rgb[1]), clamp01(rgb[2]), clamp01(a * alphaMult)];
 	};
 	const colorCache = new Map();
 	// Fast path for comma-separated `rgba(r,g,b,a)` / `rgb(r,g,b)` without
@@ -100,12 +491,12 @@
 		if (fast !== undefined) return fast;
 		let c = colorCache.get(key);
 		if (c !== undefined) return c;
-		c = parseColorUncached(key.trim().toLowerCase());
+		c = parseColorUncached(key.trim().toLowerCase(), 0);
 		if (colorCache.size > 512) colorCache.clear();
 		colorCache.set(key, c);
 		return c;
 	};
-	const parseColorUncached = (s) => {
+	const parseColorUncached = (s, depth = 0) => {
 		if (s === "transparent") return [0, 0, 0, 0];
 		if (s === "currentcolor") return [0, 0, 0, 1];
 		if (NAMED[s]) s = "#" + NAMED[s];
@@ -117,17 +508,95 @@
 			const p = (i) => parseInt(h.slice(i, i + 2), 16) / 255;
 			return [p(0), p(2), p(4), h.length === 8 ? p(6) : 1];
 		}
-		const m = /^(rgba?|hsla?)\((.*)\)$/.exec(s);
+		const m = /^(rgba?|hsla?|hwba?|oklab|oklch|lab|lch|color-mix|color)\(([\s\S]*)\)$/.exec(s);
 		if (!m) return null;
-		const parts = m[2].split(/[\s,/]+/).filter(Boolean);
-		if (parts.length < 3) return null;
-		const a = parts.length > 3 ? Math.max(0, Math.min(1, num(parts[3], 1))) : 1;
-		if (m[1].startsWith("rgb")) {
-			const [r, gg, b] = parts.slice(0, 3).map((x) => Math.max(0, Math.min(255, num(x, 255))) / 255);
-			return [r, gg, b, a].some(Number.isNaN) ? null : [r, gg, b, a];
+		const fn = m[1];
+		const inner = m[2].trim();
+		if (fn === "color-mix") return parseColorMix(inner, depth);
+		if (fn === "color") {
+			const sp = splitColorArgs(inner, false);
+			if (!sp || sp.chans.length !== 4) return null;
+			const space = sp.chans[0];
+			const c0 = num(sp.chans[1], 1);
+			const c1 = num(sp.chans[2], 1);
+			const c2 = num(sp.chans[3], 1);
+			const a = sp.alpha !== null ? clamp01(num(sp.alpha, 1)) : 1;
+			if ([c0, c1, c2, a].some(Number.isNaN)) return null;
+			let rgb;
+			if (space === "srgb") rgb = [clamp01(c0), clamp01(c1), clamp01(c2)];
+			else if (space === "srgb-linear") rgb = linSrgbToSrgb([c0, c1, c2]);
+			else if (space === "display-p3") rgb = xyz65ToSrgb(mat3(M_LIN_P3_TO_XYZ65, [srgbToLin(c0), srgbToLin(c1), srgbToLin(c2)]));
+			else if (space === "a98-rgb") rgb = xyz65ToSrgb(mat3(M_LIN_A98_TO_XYZ65, [a98ToLin(c0), a98ToLin(c1), a98ToLin(c2)]));
+			else if (space === "prophoto-rgb") rgb = xyz50ToSrgb(mat3(M_LIN_PROPHOTO_TO_XYZ50, [prophotoToLin(c0), prophotoToLin(c1), prophotoToLin(c2)]));
+			else if (space === "rec2020") rgb = xyz65ToSrgb(mat3(M_LIN_REC2020_TO_XYZ65, [rec2020ToLin(c0), rec2020ToLin(c1), rec2020ToLin(c2)]));
+			else if (space === "xyz" || space === "xyz-d65") rgb = xyz65ToSrgb([c0, c1, c2]);
+			else if (space === "xyz-d50") rgb = xyz50ToSrgb([c0, c1, c2]);
+			else return null;
+			return [rgb[0], rgb[1], rgb[2], a];
 		}
-		const rgb = hsl(hue(parts[0]), num(parts[1], 1) / (parts[1].endsWith("%") ? 1 : 100), num(parts[2], 1) / (parts[2].endsWith("%") ? 1 : 100));
-		return [...rgb, a].some(Number.isNaN) ? null : [...rgb, a];
+		const allowComma = fn === "rgb" || fn === "rgba" || fn === "hsl" || fn === "hsla";
+		const sp = splitColorArgs(inner, allowComma);
+		if (!sp || sp.chans.length !== 3) return null;
+		const a = sp.alpha !== null ? clamp01(num(sp.alpha, 1)) : 1;
+		if (Number.isNaN(a)) return null;
+		const p = sp.chans;
+		if (fn === "rgb" || fn === "rgba") {
+			const r = clamp01(num(p[0], 255) / 255);
+			const gg = clamp01(num(p[1], 255) / 255);
+			const b = clamp01(num(p[2], 255) / 255);
+			return [r, gg, b].some(Number.isNaN) ? null : [r, gg, b, a];
+		}
+		if (fn === "hsl" || fn === "hsla") {
+			const h = hue(p[0]);
+			const sat = clamp01(num(p[1], 100) / 100);
+			const lig = clamp01(num(p[2], 100) / 100);
+			if ([h, sat, lig].some(Number.isNaN)) return null;
+			const rgb = hsl(h, sat, lig);
+			return [clamp01(rgb[0]), clamp01(rgb[1]), clamp01(rgb[2]), a];
+		}
+		if (fn === "hwb" || fn === "hwba") {
+			const h = hue(p[0]);
+			const w = clamp01(num(p[1], 100) / 100);
+			const bl = clamp01(num(p[2], 100) / 100);
+			if ([h, w, bl].some(Number.isNaN)) return null;
+			const rgb = hwbToRgb(h, w, bl);
+			return [clamp01(rgb[0]), clamp01(rgb[1]), clamp01(rgb[2]), a];
+		}
+		if (fn === "oklab") {
+			const L = clamp01(num(p[0], 1));
+			const ca = num(p[1], 0.4);
+			const cb = num(p[2], 0.4);
+			if ([L, ca, cb].some(Number.isNaN)) return null;
+			const rgb = linSrgbToSrgb(oklabToLinSrgb(L, ca, cb));
+			return [rgb[0], rgb[1], rgb[2], a];
+		}
+		if (fn === "oklch") {
+			const L = clamp01(num(p[0], 1));
+			const C = Math.max(0, num(p[1], 0.4));
+			const H = hue(p[2]);
+			if ([L, C, H].some(Number.isNaN)) return null;
+			const rad = (H * Math.PI) / 180;
+			const rgb = linSrgbToSrgb(oklabToLinSrgb(L, C * Math.cos(rad), C * Math.sin(rad)));
+			return [rgb[0], rgb[1], rgb[2], a];
+		}
+		if (fn === "lab") {
+			const L = Math.max(0, Math.min(100, num(p[0], 100)));
+			const ca = num(p[1], 125);
+			const cb = num(p[2], 125);
+			if ([L, ca, cb].some(Number.isNaN)) return null;
+			const rgb = xyz50ToSrgb(labToXyz50(L, ca, cb));
+			return [rgb[0], rgb[1], rgb[2], a];
+		}
+		if (fn === "lch") {
+			const L = Math.max(0, Math.min(100, num(p[0], 100)));
+			const C = Math.max(0, num(p[1], 150));
+			const H = hue(p[2]);
+			if ([L, C, H].some(Number.isNaN)) return null;
+			const rad = (H * Math.PI) / 180;
+			const rgb = xyz50ToSrgb(labToXyz50(L, C * Math.cos(rad), C * Math.sin(rad)));
+			return [rgb[0], rgb[1], rgb[2], a];
+		}
+		return null;
 	};
 	M.parseColor = parseColor;
 	const colorString = (c) => {
