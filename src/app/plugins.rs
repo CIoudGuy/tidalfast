@@ -17,6 +17,13 @@ use crate::plugins::gate::{self, GateEnv, Outcome};
 use crate::plugins::luna_host::HostRequest;
 use crate::tidal_engine::{AudioOrigin, SourceUrl};
 
+/// Per-frame cache keeping `luna_sync` allocation-free when nothing changed.
+#[derive(Default)]
+pub(super) struct LunaSyncCache {
+    /// Fingerprint of the last snapshot handed to `host.replace_snapshot`.
+    pub(super) snapshot_sig: Option<u64>,
+}
+
 /// How long after the user's queue edit the rows it makes are taken for it.
 const QUEUE_EDIT_WINDOW: Duration = Duration::from_secs(5);
 
@@ -129,6 +136,8 @@ thread_local! {
     /// Times the favourites were made for plugins on this thread
     /// (`App::luna_favorites`).
     static FAVORITE_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Times `luna_sync` rebuilt and replaced the host snapshot on this thread.
+    static SNAPSHOT_REPLACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A TIDAL v1-shaped track for plugins, from what the app already knows.
@@ -317,16 +326,18 @@ impl App {
                 Outcome::Go(action) => {
                     // A track is about to start: plugins that swap it (a
                     // better version) get to see it first.
-                    if let (Some(id), Some(luna)) = (
-                        gate::starts_track(&action, &GateEnv::default()),
-                        &self.plugins.luna,
-                    ) {
-                        luna.event(LunaEvent::Action {
-                            kind: "playbackControls/PREFILL_MEDIA_PRODUCT_TRANSITION".into(),
-                            payload: json!({
-                                "mediaProduct": { "productId": id, "productType": "track" },
-                            }),
-                        });
+                    if self.plugins.luna.is_some() {
+                        let env = self.gate_env(&action);
+                        if let Some(id) = gate::starts_track(&action, &env)
+                            && let Some(luna) = &self.plugins.luna
+                        {
+                            luna.event(LunaEvent::Action {
+                                kind: "playbackControls/PREFILL_MEDIA_PRODUCT_TRANSITION".into(),
+                                payload: json!({
+                                    "mediaProduct": { "productId": id, "productType": "track" },
+                                }),
+                            });
+                        }
                     }
                     if let (
                         Action::AddToPlaylist {
@@ -764,8 +775,14 @@ impl App {
         let artists = &self.library.artists.items;
         self.library.artists.after.hash(&mut h);
         artists.len().hash(&mut h);
-        for artist in artists {
-            artist.id.hash(&mut h);
+        if artists.len() <= 8 {
+            for artist in artists {
+                artist.id.hash(&mut h);
+            }
+        } else {
+            artists.as_ptr().hash(&mut h);
+            artists[0].id.hash(&mut h);
+            artists[artists.len() - 1].id.hash(&mut h);
         }
         self.library.videos.revision.hash(&mut h);
         let videos = &self.library.videos.items;
@@ -855,6 +872,7 @@ impl App {
             let now = self.now_playing();
             let snap = self.luna_playback(now.as_ref());
             self.plugins.host.replace_snapshot(snap);
+            self.luna_sync_cache.snapshot_sig = None;
             self.plugins.start_luna(self.dirs.luna_dir());
             if let (Some(luna), Some(urls)) = (&self.plugins.luna, demo_luna()) {
                 // Installed ones load from disk; installing again would reload them.
@@ -878,6 +896,7 @@ impl App {
             }
         } else if !wanted && self.plugins.luna.is_some() {
             self.plugins.stop_luna();
+            self.luna_sync_cache.snapshot_sig = None;
         }
         // The demo's themes (at start, and a dev script's `theme` control).
         #[cfg(any(test, feature = "demo"))]
@@ -914,40 +933,43 @@ impl App {
         }
         self.draw_plugin_media_menu(ctx);
 
-        let now = self.now_playing();
-
-        if self.plugins.luna.is_some() {
-            let window = ctx.input(|i| {
-                let v = i.viewport();
-                WindowState {
-                    fullscreen: v.fullscreen.unwrap_or(false)
-                        || crate::ui::plugin_dom::fullscreen_emulated(),
-                    maximized: v.maximized.unwrap_or(false),
-                    minimized: v.minimized.unwrap_or(false),
-                    focused: v.focused.unwrap_or(true),
+        if let Some(luna) = self.plugins.luna.as_ref() {
+            let active = luna.has_active_content();
+            let version_changed = luna.snapshot_version() != self.plugins.seen.snapshot_version;
+            if active || version_changed {
+                let now = self.now_playing();
+                let window = ctx.input(|i| {
+                    let v = i.viewport();
+                    WindowState {
+                        fullscreen: v.fullscreen.unwrap_or(false)
+                            || crate::ui::plugin_dom::fullscreen_emulated(),
+                        maximized: v.maximized.unwrap_or(false),
+                        minimized: v.minimized.unwrap_or(false),
+                        focused: v.focused.unwrap_or(true),
+                    }
+                });
+                self.plugins.host.set_window(window);
+                self.plugins
+                    .host
+                    .set_next_pass(self.next_pass().map(|due| std::time::Instant::now() + due));
+                let hidden = self.luna_hidden(ctx, window);
+                self.plugins.host.set_hidden(hidden);
+                self.luna_visibility(hidden);
+                let screens = crate::luna::screen::changes();
+                if self.plugins.seen.screens != screens {
+                    self.plugins.seen.screens = screens;
+                    if let Some(luna) = &self.plugins.luna {
+                        luna.screens_changed();
+                    }
                 }
-            });
-            self.plugins.host.set_window(window);
-            self.plugins
-                .host
-                .set_next_pass(self.next_pass().map(|due| std::time::Instant::now() + due));
-            let hidden = self.luna_hidden(ctx, window);
-            self.plugins.host.set_hidden(hidden);
-            self.luna_visibility(hidden);
-            let screens = crate::luna::screen::changes();
-            if self.plugins.seen.screens != screens {
-                self.plugins.seen.screens = screens;
-                if let Some(luna) = &self.plugins.luna {
-                    luna.screens_changed();
+                if self.plugins.seen.focused != Some(window.focused) {
+                    self.plugins.seen.focused = Some(window.focused);
+                    if let Some(luna) = &self.plugins.luna {
+                        luna.set_focused(window.focused);
+                    }
                 }
+                self.luna_sync(now.as_ref(), window);
             }
-            if self.plugins.seen.focused != Some(window.focused) {
-                self.plugins.seen.focused = Some(window.focused);
-                if let Some(luna) = &self.plugins.luna {
-                    luna.set_focused(window.focused);
-                }
-            }
-            self.luna_sync(now.as_ref(), window);
             self.luna_background(ctx);
             #[cfg(feature = "demo")]
             if demo_luna().is_some() || std::env::var_os("TIDALFAST_LUNA_DUMP").is_some() {
@@ -1243,9 +1265,126 @@ impl App {
         snap
     }
 
+    /// Lightweight fingerprint of every input that affects `PlaybackSnapshot`
+    /// or `luna_sync` events, avoiding `serde_json::Value` clones and
+    /// `replace_snapshot` swaps on steady frames.
+    fn luna_sync_fingerprint(&self, now: Option<&NowPlaying>, window: WindowState) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.user_id().hash(&mut h);
+        self.user
+            .as_ref()
+            .and_then(|u| u.country.as_deref())
+            .hash(&mut h);
+        self.user
+            .as_ref()
+            .and_then(|u| u.display_name.as_deref())
+            .hash(&mut h);
+        self.settings.bit_perfect.hash(&mut h);
+        self.settings.quality().hash(&mut h);
+        self.plugins.seen.queue_made.hash(&mut h);
+        self.plugins.seen.items_key.hash(&mut h);
+        self.plugins.seen.favorites_key.hash(&mut h);
+        self.plugins.seen.page_list.hash(&mut h);
+        let fav_videos = self.plugins.host.favorite_videos();
+        Arc::as_ptr(&fav_videos).hash(&mut h);
+        fav_videos.len().hash(&mut h);
+        self.page().hash(&mut h);
+        self.now_playing_view.hash(&mut h);
+        std::mem::discriminant(&self.now_playing_tab).hash(&mut h);
+        window.fullscreen.hash(&mut h);
+        self.lyrics_uri.hash(&mut h);
+        let lyrics_kind: u8 = match &self.lyrics {
+            Loadable::NotLoaded => 0,
+            Loadable::Loading => 1,
+            Loadable::Loaded(Some(l)) if !l.lines.is_empty() => 2,
+            Loadable::Loaded(_) => 3,
+            Loadable::Failed(_) => 4,
+        };
+        lyrics_kind.hash(&mut h);
+        self.local.track_sequence.hash(&mut h);
+        self.local.seek_sequence.hash(&mut h);
+        self.local.preload_sequence.hash(&mut h);
+        self.local.position_ms.hash(&mut h);
+        self.local.volume.hash(&mut h);
+        self.local
+            .track
+            .as_ref()
+            .map(|t| t.uri.as_str())
+            .hash(&mut h);
+        self.local.replace_ended.hash(&mut h);
+        self.local.replace_failed.hash(&mut h);
+        self.local.source_ms.hash(&mut h);
+        if let Some(format) = &self.local.format {
+            1u8.hash(&mut h);
+            format.codec.hash(&mut h);
+            format.sample_rate.hash(&mut h);
+            format.bit_depth.hash(&mut h);
+            format.quality.hash(&mut h);
+            format.bitrate.hash(&mut h);
+            (format.origin == AudioOrigin::Plugin).hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        self.plugins
+            .luna
+            .as_ref()
+            .map(crate::luna::Luna::snapshot_version)
+            .hash(&mut h);
+        if let Some(now) = now {
+            1u8.hash(&mut h);
+            now.uri.hash(&mut h);
+            now.id.hash(&mut h);
+            now.playing.hash(&mut h);
+            now.loading.hash(&mut h);
+            now.resuming.hash(&mut h);
+            now.local.hash(&mut h);
+            now.duration_ms.hash(&mut h);
+            now.volume_percent.hash(&mut h);
+            now.shuffle.hash(&mut h);
+            std::mem::discriminant(&now.repeat).hash(&mut h);
+            self.lyrics_position_ms(now).hash(&mut h);
+            self.playing_context_borrowed().hash(&mut h);
+            self.queue_locally_reorderable().hash(&mut h);
+            self.queued_rows_len().hash(&mut h);
+            let cached_track = if tidal_id_str(&now.uri, "video").is_some() {
+                now.id
+                    .as_ref()
+                    .and_then(|id| self.track_cache.get(&format!("video:{id}")))
+            } else {
+                now.id.as_ref().and_then(|id| self.track_cache.get(id))
+            };
+            if let Some(t) = cached_track {
+                1u8.hash(&mut h);
+                t.id.hash(&mut h);
+                t.name.hash(&mut h);
+                t.duration_ms.hash(&mut h);
+                t.audio_quality.hash(&mut h);
+                t.quality_tags.len().hash(&mut h);
+                t.artists.len().hash(&mut h);
+                t.album
+                    .as_ref()
+                    .map(|a| (a.id.as_str(), a.images.len()))
+                    .hash(&mut h);
+            } else {
+                0u8.hash(&mut h);
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// Refresh what plugins read and tell them what changed.
     pub(super) fn luna_sync(&mut self, now: Option<&NowPlaying>, window: WindowState) {
         let _sync_timer = crate::luna::ui_stats::time_luna_sync();
+        // Keep shared queue/favorites/page-list caches current before dirty-checking.
+        self.luna_shared(now);
+        self.luna_page_list();
+        let sync_sig = self.luna_sync_fingerprint(now, window);
+        if self.luna_sync_cache.snapshot_sig == Some(sync_sig) && self.plugins.seen.page.is_some() {
+            return;
+        }
         // The queue, its songs and the favourites are the ones plugins have
         // until they change ([`Self::luna_shared`]).
         let snap = self.luna_playback(now);
@@ -1291,7 +1430,6 @@ impl App {
             }
             _ => None,
         };
-        self.luna_page_list();
         let page = crate::plugins::gate::page_path(self.page());
         let search = crate::plugins::gate::page_search(self.page());
         let track_sequence = self.local.track_sequence;
@@ -1303,20 +1441,29 @@ impl App {
             .and_then(|n| media_id_kind(&n.uri))
             .map(|(id, _)| id.to_string());
         let route = format!("{page}{search}");
-        let route_payload = match &self.plugins.seen.route_cache {
-            Some((cached_route, payload)) if *cached_route == route => payload.clone(),
-            _ => {
-                let payload = json!({
-                    "pathname": page,
-                    "path": page,
-                    "params": route_params(&page),
-                    "search": search,
-                    "hash": ""
-                });
-                self.plugins.seen.route_cache = Some((route.clone(), payload.clone()));
-                payload
-            }
-        };
+        let route_changed = self.plugins.seen.page.as_deref() != Some(route.as_str());
+        let version_changed = self
+            .plugins
+            .luna
+            .as_ref()
+            .is_some_and(|luna| luna.snapshot_version() != self.plugins.seen.snapshot_version);
+        // Only build or clone the route JSON when the route actually changed or
+        // a newly loaded plugin may need hydration.
+        let route_payload =
+            (route_changed || version_changed).then(|| match &self.plugins.seen.route_cache {
+                Some((cached_route, payload)) if *cached_route == route => payload.clone(),
+                _ => {
+                    let payload = json!({
+                        "pathname": page,
+                        "path": page,
+                        "params": route_params(&page),
+                        "search": search,
+                        "hash": ""
+                    });
+                    self.plugins.seen.route_cache = Some((route.clone(), payload.clone()));
+                    payload
+                }
+            });
         let mut emitted_track = false;
         let mut emitted_state = false;
         let mut emitted_route = false;
@@ -1436,10 +1583,10 @@ impl App {
             }
             seen.favorites = Some(favorites);
         }
-        if seen.page.as_deref() != Some(route.as_str()) {
+        if route_changed {
             events.push(LunaEvent::Action {
                 kind: "router/NAVIGATED".into(),
-                payload: route_payload.clone(),
+                payload: route_payload.clone().unwrap_or(Value::Null),
             });
             events.push(LunaEvent::Action {
                 kind: "page/SET_PAGE_ID".into(),
@@ -1506,7 +1653,10 @@ impl App {
             }
             seen.exclusive = snap.exclusive_mode;
         }
+        #[cfg(test)]
+        SNAPSHOT_REPLACES.with(|n| n.set(n.get() + 1));
         self.plugins.host.replace_snapshot(snap);
+        self.luna_sync_cache.snapshot_sig = Some(sync_sig);
         if let Some(luna) = &self.plugins.luna {
             for event in events {
                 luna.event(event);
@@ -1521,6 +1671,8 @@ impl App {
                         .iter()
                         .any(|p| p.name == *name && p.enabled)
                 });
+                let fallback_route = Value::Null;
+                let hydrate_route = route_payload.as_ref().unwrap_or(&fallback_route);
                 for (plugin_name, seq) in &luna_snap.loaded_seqs {
                     let already_hydrated = self
                         .plugins
@@ -1534,7 +1686,7 @@ impl App {
                     let missed = mid_session_initial_events(
                         current_track_id.as_deref(),
                         current_state,
-                        &route_payload,
+                        hydrate_route,
                         emitted_track,
                         emitted_state,
                         emitted_route,
@@ -3981,5 +4133,84 @@ for (const t of ["playbackControls/SET_PLAYBACK_STATE", "playbackControls/SEEK",
             &without_track[1],
             LunaEvent::Action { kind, .. } if kind == "router/NAVIGATED"
         ));
+    }
+
+    #[test]
+    fn luna_sync_skips_snapshot_replace_when_inputs_are_unchanged() {
+        let mut app = app("luna-sync-dirty-check");
+        let window = WindowState::default();
+        let now = NowPlaying {
+            local: true,
+            device_name: None,
+            device_kind: None,
+            uri: "tidal:track:42".into(),
+            id: Some("42".into()),
+            title: "Track".into(),
+            artists: Vec::new(),
+            subtitle: String::new(),
+            album_name: String::new(),
+            album_id: None,
+            art_url: None,
+            art_small: None,
+            duration_ms: 180_000,
+            position_ms: 5_000,
+            playing: false,
+            loading: false,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume_percent: 50,
+            can_control: true,
+            can_set_volume: true,
+            resuming: false,
+        };
+        app.luna_sync(Some(&now), window);
+        let before = SNAPSHOT_REPLACES.with(std::cell::Cell::get);
+        app.luna_sync(Some(&now), window);
+        app.luna_sync(Some(&now), window);
+        assert_eq!(
+            SNAPSHOT_REPLACES.with(std::cell::Cell::get),
+            before,
+            "steady frames must skip rebuilding and replacing the host snapshot"
+        );
+
+        let mut moved = now.clone();
+        moved.position_ms = 6_000;
+        app.luna_sync(Some(&moved), window);
+        assert_eq!(
+            SNAPSHOT_REPLACES.with(std::cell::Cell::get),
+            before + 1,
+            "a playback position change must update the snapshot"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn play_context_prefill_resolves_first_loaded_track_via_gate_env() {
+        let mut app = app("play-context-prefill");
+        let mut page = AlbumPage::default();
+        page.tracks.items.push(Track {
+            id: Some("999".into()),
+            uri: "tidal:track:999".into(),
+            name: "First".into(),
+            ..Default::default()
+        });
+        app.album_pages.insert("alb1".into(), page);
+        let action = Action::PlayContext {
+            uri: "tidal:album:alb1".into(),
+            offset_uri: None,
+            offset_index: None,
+        };
+        let (ids, _) = app
+            .context_list("tidal:album:alb1")
+            .expect("album context list loaded");
+        let mut env = GateEnv::default();
+        env.lists.insert("tidal:album:alb1".into(), ids);
+        assert_eq!(gate::starts_track(&action, &env).as_deref(), Some("999"));
+        assert_eq!(
+            gate::starts_track(&action, &GateEnv::default()),
+            None,
+            "empty GateEnv would miss PlayContext prefill"
+        );
+        app.backend.shutdown();
     }
 }

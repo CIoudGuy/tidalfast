@@ -883,6 +883,8 @@ pub struct App {
     pub pixels_per_point: f32,
     /// Native plugin ports and the Luna plugin runtime.
     pub plugins: crate::plugins::Plugins,
+    /// Per-frame dirty-check and route cache for `luna_sync`.
+    luna_sync_cache: plugins::LunaSyncCache,
     /// Track to highlight and scroll to once its album page loads from a track deep link.
     pub highlight_track: Option<(String, String)>,
     /// Playlist or mix URIs requested via `ContextQueueSongs` to append to the
@@ -1501,6 +1503,7 @@ impl App {
             eq_ui: crate::ui::equalizer::EqUi::default(),
             pixels_per_point: 1.0,
             plugins,
+            luna_sync_cache: plugins::LunaSyncCache::default(),
             highlight_track: None,
             pending_context_queue_append: HashSet::new(),
             thumbbar_refresh: false,
@@ -3895,6 +3898,7 @@ impl App {
         self.artist_pages.clear();
         self.mix_pages.clear();
         self.offline_hydrated.clear();
+        self.luna_sync_cache.snapshot_sig = None;
         self.artist_top_pages.clear();
         self.radio_pages.clear();
         self.profiles.clear();
