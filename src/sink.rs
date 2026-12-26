@@ -1201,6 +1201,13 @@ impl AudioSink for RodioSink {
             output.sample_rate as rodio::SampleRate,
             samples,
         );
+        // What is queued, then the device's own buffer, before this
+        // starts to be heard.
+        let queued = Duration::from_secs_f64(
+            output.queued.frames() as f64 / f64::from(output.sample_rate.max(1)),
+        );
+        self.control
+            .set_output_delay(queued + output.device.clock().latency());
         output
             .queued
             .appended
@@ -1214,12 +1221,6 @@ impl AudioSink for RodioSink {
         ));
         output.fed = true;
         output.last_write = Some(now);
-        // What is queued, then the device's own buffer, before this is heard.
-        let queued = Duration::from_secs_f64(
-            output.queued.frames() as f64 / f64::from(output.sample_rate.max(1)),
-        );
-        self.control
-            .set_output_delay(queued + output.device.clock().latency());
         // Let rodio drain a little; without this the whole track would be
         // decoded into memory at once. A full queue sleeps until rodio has
         // played `REFILL` of it, then is topped up in one go.
