@@ -1555,6 +1555,9 @@ impl Core {
         let Some(stream) = &mut self.current else {
             return;
         };
+        // The position is where the packet starts, and the output says how long
+        // that waits from now: writing it can take the packet's whole length.
+        let handed_over = Instant::now();
         match stream.poll() {
             Poll::Pcm { rate, samples, .. } => self.write(rate, samples),
             Poll::Pending => {}
@@ -1568,7 +1571,7 @@ impl Core {
             {
                 let mut state = lock(&self.state);
                 state.position_ms = position_ms;
-                state.position_at = Some(Instant::now());
+                state.position_at = Some(handed_over);
             }
             self.report();
         }
@@ -3463,6 +3466,99 @@ mod video_safety_tests {
         });
         assert_eq!(replayed.track.unwrap().uri, "tidal:track:9");
         engine2.shutdown();
+    }
+
+    /// The output says how long a packet waits from when it is handed over, so
+    /// the position's clock starts there too, however long writing it took.
+    #[test]
+    fn the_position_is_timed_from_when_its_sound_is_handed_over() {
+        const WRITE: Duration = Duration::from_millis(150);
+
+        /// When each packet came, and how much sound came before it.
+        type Handed = Arc<Mutex<Vec<(Instant, f64)>>>;
+        struct SlowSink(Handed, f64);
+        impl AudioSink for SlowSink {
+            fn start(&mut self) -> crate::sink::OutputResult<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> crate::sink::OutputResult<()> {
+                Ok(())
+            }
+            fn write(&mut self, packet: Packet) -> crate::sink::OutputResult<()> {
+                lock(&self.0).push((Instant::now(), self.1));
+                self.1 += packet.frames() as f64 * 1_000.0 / f64::from(packet.rate.max(1));
+                thread::sleep(WRITE);
+                Ok(())
+            }
+        }
+
+        let song = tests::serve(wav(decode::RATE, 4.0), None);
+        let catalog = Arc::new(MixedAutoplayCatalog {
+            song_url: song.url.clone(),
+            playlist_url: String::new(),
+            autoplay_seeds: Mutex::new(Vec::new()),
+        });
+        let (sender, states) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let notify: Notify = Arc::new(move |event| {
+            if let EngineEvent::State(state) = event {
+                let _ = lock(&sender).send(state);
+            }
+        });
+        let handed = Handed::default();
+        let sink_handed = Arc::clone(&handed);
+        let engine = Engine::with_outputs(
+            EngineConfig {
+                device_name: "Tidalfast".into(),
+                quality: Quality::Lossless,
+                adaptive: false,
+                normalisation: true,
+                autoplay: false,
+                gapless: true,
+                audio_device: None,
+                initial_volume: u16::MAX / 2,
+                volume_dir: std::path::PathBuf::new(),
+                audio_cache_dir: None,
+                audio_cache_limit: None,
+                crossfade_ms: 0,
+                offline_dir: None,
+                buffer_ms: crate::sink::DEFAULT_BUFFER_MS,
+                eq: crate::eq::shared(),
+                proxy: crate::settings::ProxyConfig::Off,
+                bit_perfect: false,
+                release_device_when_paused: true,
+                video: Default::default(),
+            },
+            catalog,
+            notify,
+            exclusive::platform_opener(),
+            Some(Arc::new(move || {
+                Box::new(SlowSink(Arc::clone(&sink_handed), 0.0)) as Box<dyn AudioSink>
+            })),
+        )
+        .unwrap();
+        wait_state(&states, |s| s.connected);
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:track:1".into()],
+                play: true,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        // Past the report that the song plays, which comes before any sound.
+        let state = wait_state(&states, |s| {
+            s.playback == Playback::Playing && s.position_ms > 0
+        });
+        let at = state.position_at.expect("a playing song's clock runs");
+        let handed = lock(&handed);
+        let (came, _) = handed
+            .iter()
+            .find(|(_, before)| (before - f64::from(state.position_ms)).abs() < 2.0)
+            .expect("the position is where a packet starts");
+        let late = at.saturating_duration_since(*came);
+        assert!(late < WRITE / 2, "timed {late:?} after it was handed over");
+        drop(handed);
+        engine.shutdown();
     }
 
     #[test]
