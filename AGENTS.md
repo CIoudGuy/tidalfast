@@ -1,261 +1,50 @@
 # Tidalfast agent guide
 
-Follow `CONTRIBUTING.md`; it is the canonical product and contribution policy.
-These instructions add implementation constraints for coding agents.
+Follow `CONTRIBUTING.md` for product boundaries and checks. Constraints below apply to automated changes.
 
 ## Product boundaries
 
-- Keep Tidalfast a small native TIDAL client. Do not add a browser engine,
-  telemetry, a hosted backend, or alternate sources for TIDAL audio. One
-  exception, the maintainer's decision: a Luna plugin the user installs may play
-  the user's own files from the user's own media server instead of TIDAL's
-  stream (AltPlay with Jellyfin). Tidalfast itself ships no other source.
-- Playback is always local, through `src/tidal_engine/`. Only unencrypted
-  streams are played; never attempt to decrypt DRM-protected streams
-  (Dolby Atmos included) or advertise a capability the engine does not have.
-  TIDAL OAuth client ids and secrets come from settings and are never
-  hard-coded or logged.
-- Do not broaden a task into adjacent features or a general refactor. Preserve
-  existing user behaviour unless the task explicitly changes it.
+- Small native TIDAL client only: no embedded browser, telemetry, hosted backend, or alternate music catalogues (exception: user-installed Luna plugins may play the user's own local/media-server files).
+- Local unencrypted playback via `src/tidal_engine/` only. Never decrypt DRM/Dolby Atmos or log OAuth secrets/tokens.
+- Keep tasks scoped; preserve existing user behaviour unless explicitly asked to change it.
 
 ## Architecture
 
-- `src/ui/` draws views and emits `Action`s. Apply actions after drawing in
-  `src/app.rs`; do not mutate application state from inside a borrowed view.
-- Network and playback work belongs on the runtime in `src/backend.rs` or in
-  the playback engine in `src/tidal_engine/` (driven through `src/player.rs`), never as blocking work on the UI
-  thread.
-- Keep platform integrations behind target-specific modules or `cfg` blocks.
-  A fix for one platform must keep the other two targets compiling.
-- Settings and state files must remain readable, backward compatible, and
-  atomically written. Never log credentials or authorization responses.
-- Prefer existing dependencies. Explain any new crate in `Cargo.toml` next to
-  the dependency when the reason is not obvious.
-- For dependency fixes, use a fork under `github.com/crmne/` or this
-  repository's own owner, pinned to a commit. Only the maintainer creates
-  those forks; in a contributor's pull request, send the fix upstream and ask
-  for it to be carried. Use the fork until a release includes the fix; do not
-  copy dependency source into this repository. Never point a dependency at any
-  other fork or source (see Pull requests below):
-  `.github/scripts/check-dependency-sources.py` fails CI on one.
-- egui comes from the maintainer's fork CIoudGuy/egui (branch `tidalfast`, on
-  crmne/egui apps-0.36.2, which ZapFast, RekordFlash and TonePush share), and
-  winit from crmne/winit apps-0.30; move all egui crates to a new revision
-  together, and bring crmne's and egui's newer changes into the fork when
-  they appear. On Wayland, eframe from that fork paces frames by the
-  compositor's frame callbacks instead of a vsync swap, so a hidden window
-  cannot freeze the app (#266). Do not add a vsync decision of our own.
-  On Windows text coverage becomes ink per text colour as Chromium draws
-  it (`FontColorTransferFunction::PerColor`, applied in egui_glow's
-  shader) and glyphs are antialiased across only, as DirectWrite draws
-  TIDAL's text (`GlyphRasterization::HorizontalOnly`); keep both when
-  visuals are replaced (`theme::apply_to_style`). The fork blurs a shadow
-  (`Shadow::blur`, a fill's `RectShape::blur_width`) as CSS blurs a
-  box-shadow, so give it the theme's or TIDAL's CSS blur radius as it is.
-- The egui fork shapes right-to-left runs in their own direction, wraps them
-  from their logical start, keeps the caret, arrow keys and selection right in
-  them, but leaves the runs of a laid-out row in logical order. Pass logical
-  text to `crate::bidi`, which reorders the laid-out runs and cuts its own rows
-  (whole words, a mark at the cut); never reorder the string before layout.
+- `src/ui/` renders views and emits `Action`s; apply state mutations in `src/app.rs`.
+- Keep network, disk, and decode work on `src/backend.rs` or `src/tidal_engine/`, never blocking the UI thread.
+- Isolate platform code behind target modules/`cfg` blocks so Linux, Windows, and macOS all compile.
+- Keep settings/state backward compatible and atomically written; never log credentials.
+- Dependency policy: crates from `crates.io`, `github.com/crmne/`, or this repository's owner only (`.github/scripts/check-dependency-sources.py`).
+- Fork pins: `CIoudGuy/egui` (`tidalfast` branch, on `crmne/egui apps-0.36.2`) and `crmne/winit` (`apps-0.30`). Move all egui crates together. Preserve `FontColorTransferFunction::PerColor`, `GlyphRasterization::HorizontalOnly` (`theme::apply_to_style`), and CSS shadow blur values. Pass logical text to `crate::bidi` (never pre-reorder RTL strings).
+- Read relevant reference docs before changing subsystems: `docs/_reference/how-it-connects.md` and `tidal-api.md` (API/auth/network), `queue.md` (queue contract), `luna-compat.md` and `luna-plugins.md` (`src/luna/` and `src/plugins/`).
+- **No per-plugin code in `src/luna/`:** fix the generic translation layer (DOM, CSS, Luna API, Redux) and add synthetic tests; never branch on plugin/theme names, hashes, URLs, or private classes. Unsupported plugins get honest labels in `COMPAT`.
+- **Optimistic UI:** show user actions immediately and ignore stale lagging API responses so UI state never flickers back.
 
-Read `docs/_reference/how-it-connects.md` and
-`docs/_reference/tidal-api.md` before changing authentication, TIDAL requests,
-stream handling, credential storage, or network behaviour. Read
-`docs/_reference/queue.md` before touching the queue: its rules are the
-contract, and the queue tests in `src/app.rs` enforce them. Read
-`docs/_reference/luna-compat.md` and `docs/_reference/luna-plugins.md` before
-touching `src/luna/` or `src/plugins/`. Read the nearby module tests before
-changing a state machine or API fallback.
+## Communication and interface reviews
 
-No per-plugin code in the Luna runtime. The project's policy: do not fix
-individual plugins; fix the translation layer, so that when a plugin's or
-theme's author publishes an update it keeps working, and the same holds for
-all themes. Plugins and themes work through
-the generic layer only (TIDAL's DOM, classes and anchors, the `luna.lib`,
-redux and native APIs, Chromium's CSS and events). Never key runtime
-behaviour to a plugin's or theme's name, file name, package, hash or URL, or
-to its own private classes, ids or variables: fix the API, selector or CSS
-feature it uses, and prove it with a synthetic plugin or theme in the test.
-If the generic layer cannot reach the result, label the plugin honestly in
-`COMPAT` instead. Store labels, permission and refusal lists by name, the
-store catalogue, test fixtures, sweep lists and docs are descriptions, not
-patches, and stay. Details under "No per-plugin code" in
-`docs/_reference/luna-plugins.md`.
+- Keep public replies, release notes, and docs short, direct, and plain. Never use em dashes or en dashes.
+- Never post two maintainer comments in a row on the same issue/PR (edit the prior one instead).
+- UI redesigns (layout, chrome, navigation, spacing, hierarchy changes) need explicit visual review approval with Before/After captures in the PR, never committed to the repo (`.github/scripts/check-review-evidence.py`).
 
-TIDAL's client API is undocumented for these clients and can change. Before
-promising a TIDAL-facing feature, and before answering an issue that asks for
-one, check `tidal-api.md` for what is known to work; if a limit there has
-lapsed, update the page in the same change.
+## Branches and disk use
 
-The interface is optimistic, always. A control shows its result the
-moment it is used: a double-clicked song is the playing song, Next pops
-the queue's head, an added song has its row. The backend then makes it
-true and TIDAL's state catches up behind; an answer that still tells
-the story from before the user's action is stale, so hold the shown
-state and ask again rather than let the lagging answer undo what the
-user just did. Nothing the user did may ever flicker away and come back.
-
-## Issue communication
-
-- Write public replies for the reporter, not as an engineering investigation
-  log. Keep them short, direct, and in plain language.
-- A reply should move the issue forward: make the maintainer's decision, say
-  that a fix is planned or in progress, or ask for one specific thing needed
-  next. Include technical detail only when the reporter needs it to act.
-- When a valid issue has a clear, bounded fix that can be implemented now,
-  implement it instead of posting the proposed design in the issue. Do not use
-  public comments as notes to yourself or as a substitute for doing the work.
-- Close a bug once its fix is on `main` and the relevant checks pass. State
-  which commit fixes it and whether it is released. Reporter confirmation is
-  welcome, but is not a routine requirement for closure; reopen if the problem
-  persists after updating. Keep an issue open when the fix is still uncertain
-  or only part of the report has been addressed.
-- Never post two maintainer comments in a row on the same issue or pull
-  request. If nobody has replied since the last maintainer comment, edit that
-  comment instead.
-- Keep private investigation notes out of the public thread. Do not post a
-  second comment merely to document more analysis.
-- Never use em dashes. Use a full stop, comma, colon, or parentheses instead.
-
-## Interface review
-
-- Distinguish an internal UI refactor from an interface redesign. Moving
-  navigation or controls, regrouping menus, changing the application shell,
-  window chrome, panel ownership or sizing, responsive breakpoints, spacing,
-  or visual hierarchy is a redesign even when behavior still works.
-- Call out every user-visible interface change at the top of a pull request
-  review. Correct code and green CI do not make a redesign merge-ready.
-- Require explicit maintainer approval of the visual scope before merging an
-  interface redesign. Conditional approval to assess code quality is not
-  approval of changed appearance or interaction.
-- Inspect before-and-after evidence at representative window sizes and in both
-  light and dark themes. If that evidence is missing, request it.
-- Keep visual evidence in the pull request, in the format under "Visual
-  reviews" in `CONTRIBUTING.md`: matching captures attached to the description
-  or a comment, Before and After side by side for both themes at narrow and
-  normal sizes, and relevant interaction states. Attach an interactive
-  comparison, or the index for a batch (PR numbers, a selector, Previous/Next
-  controls and links to individual comparisons), as a self-contained HTML
-  file, or publish it outside the repository, and link it. Never commit
-  captures, comparison pages or recordings:
-  `.github/scripts/check-review-evidence.py` fails CI on them.
-- Keep visual approval separate from outstanding implementation or test gates.
-  Do not ask again for unchanged approved scope after a rebase. A concrete
-  requested adjustment is authorization to make that adjustment and update its
-  evidence; ask again only for scope beyond the approval or request.
-
-## Pull requests
-
-Review evidence stays out of the repository. Before-and-after screenshots,
-captures, comparison pages, recordings, and anything else made to show
-reviewers a change go in the pull request description or its comments: attach
-the files there, or link a page published elsewhere. Only media the project
-itself uses, such as documentation figures, release-note images, and app
-assets, belongs in the repository.
-
-Dependencies come from their package registry, such as crates.io, RubyGems, or
-npm, or from repositories the maintainer controls, under `github.com/crmne/`
-or this repository's own organization. A git dependency, or a patch, override,
-or replace entry, may point only at such a repository, and adding or changing
-one needs the maintainer's explicit approval. Never point a dependency at a
-contributor's fork or any other source the maintainer does not control. When a
-dependency needs a fix, send it upstream and ask the maintainer to carry it in
-a fork they control until a release includes it.
-
-Reviewers treat either problem in a pull request as a blocker.
-
-## Branches
-
-Work on `main`. Commit there directly, one topic per commit, each
-compiling and passing the checks on its own. Feature branches and pull
-requests are for outside contributors; the maintainer's own work, and
-work done with the maintainer, does not go through them.
-
-Keep `main` linear. Squash outside pull requests into one focused commit,
-preserving contributor credit. Never create or push merge commits, including
-local `git merge --no-ff` commits that bypass GitHub's squash-only setting.
-When updating a local checkout, use fast-forward-only pulls; rebase unpublished
-local commits if needed. Before pushing, verify that the commits being added
-contain no merge commits. Rewriting published history requires explicit
-maintainer approval and an exact force-with-lease guard; keep a recovery ref.
-
-## Disk use
-
-Builds go through [mbx](https://mr-boxington.jdx.dev), enabled for mise users
-by `mise.toml` (run `mise trust` once in each new checkout or worktree, or
-mise refuses to run `cargo` there). It keeps compiled work in one shared
-store, places each checkout's `target/` under a disk budget, and collects old
-outputs on its own. Plain `cargo` still works for contributors who do not use
-mise or mbx.
-
-- Give each worktree and each parallel agent its own target directory. A
-  worktree's own `target/` is enough, and mbx manages it; a second build in
-  the same checkout uses `CARGO_TARGET_DIR=target/<name>`, which stays inside
-  the managed target. Never point builds at a shared target directory: Cargo's
-  lock serializes them, one worktree's test run can execute another's binary,
-  and the store already shares compiled outputs.
-- Never vary `codegen-units` or other compiler flags per agent. Each variant
-  is a separate cache entry and fills the disk.
-- Do not `cargo clean` to save space. `mbx gc --dry-run` previews collection
-  and `mbx gc` runs it now; `mbx cache stats` shows what is held.
-- When a build is colder than expected, `mbx explain --last` says what missed
-  the cache and why.
-- Never put build output or large scratch files in `/tmp`. It is a small
-  in-memory filesystem with a per-user quota, and filling it breaks every
-  shell on the machine.
-- Delete one-off QA, packaging, and release-validation directories (under
-  `.cache/` or `~/.cache/`) once their result is recorded.
+- Keep `main` linear (squash external PRs preserving contributor credit; no merge commits).
+- Give each worktree its own target dir (or shared `mbx` store via `mise.toml`). Never put build output in `/tmp`. Remove temporary QA folders when done.
 
 ## Definition of done
 
-- Add focused regression tests for changed behaviour. Use the `demo` feature
-  for deterministic UI coverage and screenshots.
-- Update the README and docs when user-visible behaviour, settings, files, or
-  network access changes.
-- Run the full checks from `CONTRIBUTING.md`. Do not weaken a lint, delete a
-  test, or add an `allow` merely to make CI green without explaining why the
-  underlying rule does not apply.
-- Report platform coverage honestly. Do not claim a platform was tested when
-  it was only compiled or reasoned about.
+- Add focused regression tests (use `--features demo` for deterministic UI tests).
+- Update `README.md` and `docs/` when user-visible behaviour, settings, files, or network hosts change.
+- Run checks from `CONTRIBUTING.md`; report platform coverage honestly.
 
 ## Releases
 
-A release is not the tag alone. Do these in order:
+Do these in order:
 
-1. Change the `Cargo.toml` version, add the matching release to the Flatpak
-   metainfo, and update the lockfile with a build.
-   Refresh the `flake.nix` vendor hash when the lockfile changes, even when
-   only the package version changed. Verify `nix build .#default` locally or
-   in CI. Wait for every required CI job on the release commit before tagging.
-   Commit and push this before the tag so the binaries report the right
-   version. Include written notes in `packaging/release-notes/vVERSION.md`
-   so the release publishes the real description immediately.
-2. Push the `v*` tag, which triggers the release workflow. Wait for every
-   required artifact and `checksums.txt`, then verify the published written
-   notes, screenshot and download links. Never publish generated placeholder notes.
-3. A prerelease stops here. Keep the stable version current on the website,
-   Homebrew, and AUR. The prerelease remains available from GitHub's releases
-   page.
-4. For a stable release, only after the GitHub release exists, update
-   `docs/_config.yml` `tidalfast_version` and
-   `docs/_data/versions.yml`. The selector carries only the latest stable
-   version: replace its version entry, make it `current`, and point it at
-   `/download/`. Do not retain older version entries; they remain available
-   through the Changelog link. Never make the download page point at files
-   that do not exist yet.
-5. Update the Homebrew cask in the maintainer's tap and the AUR package from
-   the release's `checksums.txt`. The packaging workflow handles configured
-   destinations when `PUBLISH_HOMEBREW` and `PUBLISH_AUR` are enabled. Otherwise
-   use the in-repository packaging CLI to prepare, review and publish them;
-   see `PACKAGING.md`. Native package validation remains required.
+1. Bump `Cargo.toml`, add the `<release>` entry to `packaging/flatpak/rocks.tidalfast.Tidalfast.metainfo.xml`, write `packaging/release-notes/vVERSION.md`, update `Cargo.lock`, and refresh `flake.nix` vendor hash (even version-only lockfile changes alter it). Wait for all required CI jobs (including Nix) before tagging.
+2. Push the `v*` tag (or publish verified release assets and `checksums.txt`). Verify written notes and download links.
+3. Prereleases stop here.
+4. For stable releases, only after GitHub release assets exist, bump `docs/_config.yml` (`tidalfast_version`) and `docs/_data/versions.yml` (keep only the latest stable entry pointing to `/download/`).
+5. Publish update manifests and configured downstream packages (AUR, etc.); see `PACKAGING.md`.
 
-Before writing release notes, read the previous two stable releases and match
-their style. Start with a short plain-language summary, use `New` and `Fixed`
-sections as applicable, lead each item with a bold user-facing result, credit
-contributors and reporters with the relevant issue or pull request numbers,
-include a `Thanks` section, and end with the full changelog link. Do not leave
-the generated notes in place or introduce a different section scheme for
-ordinary improvements.
-
-Skipping an applicable step ships a release that lies somewhere; the dropdown
-was forgotten once already.
+Release notes style: ultra-short and plain (zero bloat, no `Thanks` section), short summary line, `Performance`/`New`/`Fixed`/`Changed` bullets with inline PR numbers like `(#14)`, ending with the full changelog compare link.

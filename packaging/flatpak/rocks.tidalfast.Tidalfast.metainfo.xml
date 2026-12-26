@@ -10,16 +10,10 @@
   <project_license>MIT</project_license>
   <description>
     <p>
-      A TIDAL client written in Rust with no browser engine. It starts
-      in well under a second, plays music on this computer, and runs
-      TidaLuna plugins and themes.
-    </p>
-    <p>
-      Browse your library, search TIDAL, edit playlists, manage the queue,
-      and view lyrics. It also has keyboard shortcuts, media-key support,
-      background playback, and a now-playing view with similar tracks,
-      credits, and lyrics.
-      Playback needs a TIDAL subscription.
+      Fast native TIDAL desktop client written in Rust with no browser engine.
+      Plays 16-bit Lossless and 24-bit Max audio, supports bit-perfect output,
+      offline downloads, music videos, native scrobbling, My Activity, and
+      optional TidaLuna plugins and themes. Requires a TIDAL subscription.
     </p>
   </description>
   <launchable type="desktop-id">rocks.tidalfast.Tidalfast.desktop</launchable>
