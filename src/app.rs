@@ -46,7 +46,7 @@ const REMOTE_POLL_UNSEEN: Duration = Duration::from_secs(30);
 const REMOTE_FRESH: Duration = Duration::from_secs(60);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 /// How old the saved resume point may grow while music plays.
-const SESSION_REFRESH: Duration = Duration::from_secs(10);
+const SESSION_REFRESH: Duration = Duration::from_secs(45);
 /// Changed settings and session state are written this long after the
 /// last write, so a run of changes is written once.
 const SAVE_DELAY: Duration = Duration::from_secs(2);
@@ -419,6 +419,8 @@ pub struct App {
     /// Whether the desktop asks for less motion.
     pub motion: crate::motion::Motion,
     pub window_hidden: bool,
+    /// Window is hidden, minimised, or fully covered by other windows.
+    window_unseen: bool,
     /// Identifier of the `egui::Context` currently attached to this app, so
     /// stale video textures and decoder threads are stopped on hide/recreate.
     attached_ctx_id: Option<u64>,
@@ -517,6 +519,9 @@ pub struct App {
     pub remote: Option<RemoteSnapshot>,
     remote_polled_at: Instant,
     remote_poll_pending: bool,
+    /// A one-shot remote poll was explicitly asked for (for example, local
+    /// playback stopped and another device may have taken over).
+    remote_poll_requested: bool,
     /// When a poll last went out early for the end of a song on another
     /// device.
     remote_end_polled_at: Option<Instant>,
@@ -1226,6 +1231,7 @@ impl App {
             budget: crate::power::Budget::default(),
             motion: crate::motion::Motion::default(),
             window_hidden: false,
+            window_unseen: false,
             attached_ctx_id: None,
             hide_intent: false,
             wants_show: false,
@@ -1281,6 +1287,7 @@ impl App {
             remote: None,
             remote_polled_at: Instant::now() - REMOTE_POLL_UNSEEN,
             remote_poll_pending: false,
+            remote_poll_requested: false,
             remote_end_polled_at: None,
             remote_command_at: None,
             remote_poll_seq: 0,
@@ -4052,7 +4059,10 @@ impl App {
         {
             controls.seeked(Duration::from_millis(u64::from(state.position_ms)));
         }
-        if same_uri_replay {
+        if state.seek_sequence != self.local.seek_sequence
+            || same_uri_replay
+            || state.loading != self.local.loading
+        {
             self.media_controls_dirty = true;
         }
         if let Some(error) = &state.error
@@ -4838,11 +4848,14 @@ impl App {
                 self.remote_recheck_at = None;
                 self.poll_remote(true);
             }
+            let local = matches!(self.target(), Target::Local);
             if (self.show_queue_panel || matches!(self.page(), Page::Queue))
                 && !self.queue.is_loading()
-                && self
-                    .queue_fetched_at
-                    .is_none_or(|at| at.elapsed() > Duration::from_secs(20))
+                && (self.queue_fetched_at.is_none()
+                    || (!local
+                        && self
+                            .queue_fetched_at
+                            .is_some_and(|at| at.elapsed() > Duration::from_secs(20))))
             {
                 self.refresh_queue(false);
             }
@@ -4898,11 +4911,14 @@ impl App {
         {
             self.session_dirty = true;
             // The shuffled order saved is the queue's; keep that fresh.
+            let local = matches!(self.target(), Target::Local);
             if self.is_connected()
                 && !self.queue.is_loading()
-                && self
-                    .queue_fetched_at
-                    .is_none_or(|at| at.elapsed() > Duration::from_secs(60))
+                && (self.queue_fetched_at.is_none()
+                    || (!local
+                        && self
+                            .queue_fetched_at
+                            .is_some_and(|at| at.elapsed() > Duration::from_secs(60))))
             {
                 self.refresh_queue(false);
             }
@@ -5426,6 +5442,43 @@ impl App {
         }
     }
 
+    fn media_controls_need_update(&self, has_art_file: bool) -> bool {
+        self.media_controls_dirty
+            || match (&self.media_controls_last, self.now_playing_shared()) {
+                (None, _) => true,
+                (Some(last), None) => last.has_track,
+                (Some(last), Some(now)) => {
+                    let same_core = last.has_track
+                        && last.playing == now.playing
+                        && last.uri == now.uri
+                        && last.title == now.title
+                        && last.album == now.album_name
+                        && last.duration_ms == now.duration_ms
+                        && last.art_url.as_deref() == now.art_url.as_deref()
+                        && last.has_art_file == has_art_file
+                        && last.volume_percent == now.volume_percent
+                        && last.shuffle == now.shuffle
+                        && last.repeat == now.repeat
+                        && last.artists.len() == now.artists.len()
+                        && last
+                            .artists
+                            .iter()
+                            .zip(&now.artists)
+                            .all(|(a, b)| a == &b.name);
+                    let pos_due = if !now.playing {
+                        last.position_ms != now.position_ms
+                    } else {
+                        let elapsed_ms =
+                            u32::try_from(last.last_position_sent.elapsed().as_millis())
+                                .unwrap_or(u32::MAX);
+                        let expected = last.position_ms.saturating_add(elapsed_ms);
+                        expected.abs_diff(now.position_ms) > 1_500
+                    };
+                    !same_core || pos_due
+                }
+            }
+    }
+
     fn sync_media_controls(&mut self, ctx: &egui::Context) {
         if self.media_controls.is_some() {
             let uncached_url = self.now_playing_shared().and_then(|now| {
@@ -5444,34 +5497,7 @@ impl App {
                     .and_then(|(known, file)| (known == url).then_some(file))
             });
             let has_art_file = art_file.is_some();
-            let needs_update = self.media_controls_dirty
-                || match (&self.media_controls_last, self.now_playing_shared()) {
-                    (None, _) => true,
-                    (Some(last), None) => last.has_track,
-                    (Some(last), Some(now)) => {
-                        let same_core = last.has_track
-                            && last.playing == now.playing
-                            && last.uri == now.uri
-                            && last.title == now.title
-                            && last.album == now.album_name
-                            && last.duration_ms == now.duration_ms
-                            && last.art_url.as_deref() == now.art_url.as_deref()
-                            && last.has_art_file == has_art_file
-                            && last.volume_percent == now.volume_percent
-                            && last.shuffle == now.shuffle
-                            && last.repeat == now.repeat
-                            && last.artists.len() == now.artists.len()
-                            && last
-                                .artists
-                                .iter()
-                                .zip(&now.artists)
-                                .all(|(a, b)| a == &b.name);
-                        let pos_due = last.position_ms != now.position_ms
-                            && (!now.playing
-                                || last.last_position_sent.elapsed() >= Duration::from_secs(1));
-                        !same_core || pos_due
-                    }
-                };
+            let needs_update = self.media_controls_need_update(has_art_file);
             if needs_update {
                 let art_file_owned = art_file.cloned();
                 let (state, snapshot) = match self.now_playing_shared() {
@@ -7057,6 +7083,7 @@ impl App {
         if !self.is_connected() {
             return;
         }
+        self.remote_poll_requested = false;
         self.remote_poll_pending = true;
         self.remote_polled_at = Instant::now();
         self.remote_poll_seq += 1;
@@ -9888,6 +9915,7 @@ impl App {
     /// counts back from the longest one, so a window hidden meanwhile does
     /// not put a follow-up poll off.
     fn poll_remote_soon(&mut self) {
+        self.remote_poll_requested = true;
         self.remote_polled_at = Instant::now() - REMOTE_POLL_UNSEEN + Duration::from_millis(700);
     }
 
@@ -15195,7 +15223,9 @@ impl App {
         // A window other windows fully cover draws for nobody: widgets get
         // the drawing budget of a hidden one, while polling, power and
         // playback keep the window's own.
-        let drawing = if crate::occlusion::covered(ctx) {
+        let covered = crate::occlusion::covered(ctx);
+        self.window_unseen = !shown || covered;
+        let drawing = if covered {
             crate::power::Budget::Background
         } else {
             budget
@@ -15247,58 +15277,120 @@ impl App {
 
     /// [`Self::next_pass`], with which of them asked for it.
     fn next_pass_why(&self) -> Option<(Duration, &'static str)> {
+        self.next_pass_why_for(self.window_hidden || self.window_unseen)
+    }
+
+    fn next_pass_why_for(&self, unseen: bool) -> Option<(Duration, &'static str)> {
         let playing = self
             .now_playing_shared()
             .filter(|now| now.playing)
-            .map(|now| (next_clock_tick(now.position_ms), "playing"));
+            .map(|now| {
+                if unseen && !self.mac_notch_active() {
+                    (self.background_playback_due(&now), "playing-background")
+                } else {
+                    (next_clock_tick(now.position_ms), "playing")
+                }
+            });
         let pending = self
             .any_play_pending()
             .then_some((Duration::from_millis(120), "pending play"));
         let polling = self
             .is_connected()
-            .then(|| (self.polling_pass_due(), "polling"));
+            .then(|| self.polling_pass_due())
+            .flatten()
+            .map(|due| (due, "polling"));
         [playing, pending, polling]
             .into_iter()
             .flatten()
             .min_by_key(|(due, _)| *due)
     }
 
+    #[cfg(target_os = "macos")]
+    fn mac_notch_active(&self) -> bool {
+        self.settings.mac_notch_widget && crate::notch::is_active()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn mac_notch_active(&self) -> bool {
+        false
+    }
+
+    /// Next background deadline while playing unseen (minimised, hidden, or
+    /// covered): either the active listening threshold or the periodic session
+    /// refresh, replacing 1 Hz UI clock ticks.
+    fn background_playback_due(&self, now: &NowPlaying) -> Duration {
+        let mut due = (self.last_session_save + SESSION_REFRESH)
+            .saturating_duration_since(Instant::now())
+            + Duration::from_millis(50);
+        let counts_after = crate::history::counts_after(now.duration_ms);
+        match &self.listening {
+            Some(listening) if listening.uri == now.uri => {
+                if !listening.recorded {
+                    let listened = listening.listened
+                        + listening
+                            .playing_since
+                            .map(|since| since.elapsed())
+                            .unwrap_or_default();
+                    let left = counts_after.saturating_sub(listened) + Duration::from_millis(50);
+                    due = due.min(left);
+                }
+            }
+            _ => {
+                due = due.min(counts_after + Duration::from_millis(50));
+            }
+        }
+        due.max(Duration::from_millis(50))
+    }
+
     /// How soon a signed-in window's logic must run again for what `tick`
-    /// does on its own clock: the next playback poll (no sooner than
-    /// `regular_poll_interval` after the last, or the end of a song on
-    /// another device), a recheck asked for, the queue panel's refresh, and
-    /// settings or the session waiting to be saved. Passes ran every
-    /// `connected_repaint_interval` (4 seconds) before, three of four of them
-    /// doing nothing while polls go out every 15.
-    fn polling_pass_due(&self) -> Duration {
+    /// does on its own clock: remote playback/queue polls (skipped when
+    /// playing locally with no pending recheck), retry timers, and settings or
+    /// session saves. Returns `None` when nothing is armed so an idle local
+    /// window sleeps without periodic wakeups.
+    fn polling_pass_due(&self) -> Option<Duration> {
         let now = Instant::now();
         // Just after the moment `tick` checks for, which it compares with
         // `>`, so the pass finds the timer due.
         let after = |at: Instant| at.saturating_duration_since(now) + Duration::from_millis(10);
-        let cadence = self.regular_poll_interval();
-        let mut due = cadence;
-        if !self.offline && !self.remote_poll_pending {
-            let (interval, _) = self.remote_poll_interval();
-            due = due.min(interval.saturating_sub(self.remote_polled_at.elapsed()));
-        }
+        let mut due: Option<Duration> = None;
+        let mut arm = |wait: Duration| {
+            due = Some(due.map_or(wait, |cur| cur.min(wait)));
+        };
+        let local = matches!(self.target(), Target::Local);
         if !self.offline {
-            if let Some(at) = self.remote_recheck_at {
-                due = due.min(after(at));
+            let poll_remote = !local
+                || self.remote_poll_requested
+                || self
+                    .remote_command_at
+                    .is_some_and(|at| at.elapsed() < REMOTE_COMMAND_WINDOW);
+            if poll_remote && !self.remote_poll_pending {
+                let (interval, _) = self.remote_poll_interval();
+                arm(interval.saturating_sub(self.remote_polled_at.elapsed()));
             }
-            if (self.show_queue_panel || matches!(self.page(), Page::Queue))
+            if let Some(at) = self.remote_recheck_at {
+                arm(after(at));
+            }
+            if !local
+                && (self.show_queue_panel || matches!(self.page(), Page::Queue))
                 && !self.queue.is_loading()
                 && let Some(at) = self.queue_fetched_at
             {
-                due = due.min(after(at + Duration::from_secs(20)));
+                arm(after(at + Duration::from_secs(20)));
+            }
+            if let Some(at) = self.liked_recheck_at {
+                arm(after(at));
+            }
+            if let Some(at) = self.queue_recheck_at {
+                arm(after(at));
             }
         }
         if self.settings_dirty {
-            due = due.min(after(self.last_settings_save + SAVE_DELAY));
+            arm(after(self.last_settings_save + SAVE_DELAY));
         }
         if self.session_dirty {
-            due = due.min(after(self.last_session_save + SAVE_DELAY));
+            arm(after(self.last_session_save + SAVE_DELAY));
         }
-        due.max(Duration::from_millis(20))
+        due.map(|wait| wait.max(Duration::from_millis(20)))
     }
 
     /// How long the headless loop may sleep after this tick: until the next
@@ -15308,7 +15400,8 @@ impl App {
     fn headless_wait(&self) -> fastframe_shell::Headless {
         use fastframe_shell::{HEADLESS_TICK, Headless};
         let wait = self
-            .next_pass()
+            .next_pass_why_for(true)
+            .map(|(due, _)| due)
             .map_or(HEADLESS_SLEEP, |due| due.min(HEADLESS_SLEEP));
         if wait <= HEADLESS_TICK {
             Headless::Wait
@@ -15647,6 +15740,14 @@ impl App {
     }
 
     fn poll_remote_if_due(&mut self) {
+        if matches!(self.target(), Target::Local)
+            && !self.remote_poll_requested
+            && !self
+                .remote_command_at
+                .is_some_and(|at| at.elapsed() < REMOTE_COMMAND_WINDOW)
+        {
+            return;
+        }
         let (interval, song_end) = self.remote_poll_interval();
         let elapsed = self.remote_polled_at.elapsed();
         if self.remote_poll_pending || elapsed < interval {
@@ -23618,8 +23719,8 @@ mod tests {
         assert_eq!(app.closed(), Closed::Quit, "Quit from the tray wins");
     }
 
-    /// In the tray the app sleeps as long as nothing is due: until the next
-    /// progress update while music plays, and a short tick while a play is
+    /// In the tray the app sleeps as long as nothing is due: no 1 Hz UI clock
+    /// wakeups while a song plays unseen, and a short tick while a play is
     /// pending.
     #[test]
     fn the_tray_sleeps_until_something_is_due() {
@@ -23629,13 +23730,15 @@ mod tests {
 
         app.local.track = Some(crate::player::LocalTrack {
             uri: "tidal:track:a".into(),
+            duration_ms: 180_000,
             ..Default::default()
         });
         app.local.playback = Playback::Playing;
+        app.last_session_save = Instant::now();
         assert_eq!(
             app.headless_wait(),
-            Headless::WaitFor(Duration::from_millis(1030)),
-            "just after the clock's next second"
+            Headless::WaitFor(HEADLESS_SLEEP),
+            "unseen tray playback waits for real background deadlines, not 1 Hz ticks"
         );
     }
 
@@ -25826,6 +25929,7 @@ mod tests {
         app.motion.force(false);
         app.local.track = Some(crate::player::LocalTrack {
             uri: "tidal:track:a".into(),
+            duration_ms: 180_000,
             ..Default::default()
         });
         app.local.playback = Playback::Playing;
@@ -25856,8 +25960,9 @@ mod tests {
         let budget = app.budget;
         let covered = pass(&mut app, 4.0, true).unwrap();
         assert!(
-            covered > Duration::from_millis(40) && covered <= Duration::from_millis(1030),
-            "covered: only the logic's next pass, asked for {covered:?}"
+            covered > Duration::from_secs(2)
+                && covered <= SESSION_REFRESH + Duration::from_millis(100),
+            "covered: waits for background deadline instead of 1 Hz ticks, asked for {covered:?}"
         );
         assert!(crate::theme::unseen(&ctx));
         assert_eq!(app.budget, budget, "polling and power keep their budget");
@@ -25919,6 +26024,7 @@ mod tests {
     #[test]
     fn an_idle_window_wakes_when_the_poll_is_due_not_every_four_seconds() {
         let mut app = headless_app();
+        app.local_ready = false;
         app.auth = AuthStatus::Connected {
             username: "alice".into(),
         };
@@ -33276,6 +33382,148 @@ mod equalizer_tests {
         assert_eq!(app.activity.art.artist_url("art-after-clear"), None);
         assert!(!art_file.exists());
 
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn idle_local_player_skips_remote_and_queue_polling_when_nothing_is_armed() {
+        let mut app = app("idle-local-polling");
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.local_ready = true;
+        app.settings_dirty = false;
+        app.session_dirty = false;
+        app.show_queue_panel = true;
+        app.queue_fetched_at = Some(Instant::now() - Duration::from_secs(60));
+        app.remote_polled_at = Instant::now() - Duration::from_secs(60);
+
+        assert!(matches!(app.target(), Target::Local));
+        assert_eq!(app.next_pass(), None, "idle local player must not poll");
+
+        app.poll_remote_if_due();
+        assert!(
+            !app.remote_poll_pending,
+            "local player must skip dead PlaybackState polling"
+        );
+
+        // A dirty setting still arms a wakeup on time.
+        app.settings_dirty = true;
+        app.last_settings_save = Instant::now();
+        let due = app.next_pass().expect("dirty setting wakes to save");
+        assert!(due > SAVE_DELAY && due < SAVE_DELAY + Duration::from_millis(100));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn unseen_playing_window_waits_for_listening_or_session_deadline() {
+        let mut app = app("unseen-playing-deadline");
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "tidal:track:bg".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.last_session_save = Instant::now();
+        app.window_hidden = true;
+        app.listening = Some(Listening {
+            uri: "tidal:track:bg".into(),
+            listened: Duration::from_secs(20),
+            playing_since: Some(Instant::now()),
+            recorded: false,
+        });
+
+        // 10 s remain until the 30 s listening mark (< SESSION_REFRESH).
+        let (due, why) = app.next_pass_why().expect("background deadline armed");
+        assert_eq!(why, "playing-background");
+        assert!(
+            due >= Duration::from_secs(9) && due <= Duration::from_secs(11),
+            "expected ~10s until listening record, got {due:?}"
+        );
+
+        // Once the play is recorded, sleep until SESSION_REFRESH.
+        app.listening.as_mut().unwrap().recorded = true;
+        let (due, why) = app.next_pass_why().expect("session refresh armed");
+        assert_eq!(why, "playing-background");
+        assert!(
+            due >= SESSION_REFRESH - Duration::from_secs(1)
+                && due <= SESSION_REFRESH + Duration::from_millis(100),
+            "expected ~SESSION_REFRESH, got {due:?}"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn media_controls_skip_one_second_ticks_and_wake_on_state_or_seek_changes() {
+        let mut app = app("media-controls-ipc");
+        let started = Instant::now() - Duration::from_secs(2);
+        app.local_ready = true;
+        app.local = LocalState {
+            connected: true,
+            playback: Playback::Playing,
+            track: Some(crate::player::LocalTrack {
+                uri: "tidal:track:mc".into(),
+                title: "Song".into(),
+                artists: vec![ArtistRef {
+                    name: "Artist".into(),
+                    ..Default::default()
+                }],
+                album: "Album".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            }),
+            position_ms: 12_000,
+            position_at: Some(Instant::now()),
+            volume: u16::MAX,
+            ..Default::default()
+        };
+        app.media_controls_dirty = false;
+        app.media_controls_last = Some(MediaSyncSnapshot {
+            has_track: true,
+            playing: true,
+            uri: "tidal:track:mc".into(),
+            title: "Song".into(),
+            artists: vec!["Artist".into()],
+            album: "Album".into(),
+            duration_ms: 180_000,
+            art_url: None,
+            has_art_file: false,
+            position_ms: 10_000,
+            volume_percent: 100,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            last_position_sent: started,
+        });
+
+        assert!(
+            !app.media_controls_need_update(false),
+            "steady 1 Hz playback must not send redundant OS IPC"
+        );
+
+        // A seek marks media controls dirty immediately.
+        let mut sought = app.local.clone();
+        sought.seek_sequence += 1;
+        sought.position_ms = 60_000;
+        app.handle_local(sought);
+        assert!(app.media_controls_dirty);
+        assert!(app.media_controls_need_update(false));
+
+        // A stall transition (loading toggle) also marks media controls dirty.
+        app.media_controls_dirty = false;
+        app.media_controls_last.as_mut().unwrap().position_ms = 58_000;
+        let mut stalled = app.local.clone();
+        stalled.loading = true;
+        app.handle_local(stalled);
+        assert!(app.media_controls_dirty);
+
+        // While paused, a position change still pushes an update.
+        app.media_controls_dirty = false;
+        app.local.playback = Playback::Paused;
+        app.local.position_at = None;
+        app.media_controls_last.as_mut().unwrap().playing = false;
+        app.media_controls_last.as_mut().unwrap().position_ms = 30_000;
+        assert!(app.media_controls_need_update(false));
         app.backend.shutdown();
     }
 }
