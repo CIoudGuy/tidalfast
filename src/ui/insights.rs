@@ -37,12 +37,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.painter()
         .galley(title_rect.min, title_galley, title_color);
     super::plugin_dom::page_title(ui, title, title_rect, true);
+    let noted_title = super::plugin_dom::rect(title_rect);
+    super::plugin_dom::note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.studio_stats = Some(crate::luna::dom_anchors::StudioStatsPage {
+                title: Some((title.to_string(), noted_title)),
+                ..Default::default()
+            });
+        }
+    });
     ui.add_space(16.0);
 
     // Right-aligned timeframe pill (`28 days v`) matching TIDAL 2.49.0.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let pill = range_pill(ui, &palette, selected.pill_label());
+            let noted_range = super::plugin_dom::rect(pill.rect);
+            let range_text = selected.pill_label().to_string();
+            super::plugin_dom::note(|f| {
+                if let Some(s) = f.page.as_mut().and_then(|p| p.studio_stats.as_mut()) {
+                    s.range_label = Some((range_text, noted_range));
+                }
+            });
             widgets::menu_popup(&pill)
                 .frame(widgets::menu_frame(&palette))
                 .align(egui::RectAlign::BOTTOM_END)
@@ -90,17 +106,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .unwrap_or_else(|| fallback_report(app, selected));
 
     // Primary Streams KPI.
-    theme::text(
+    let kpi_val = theme::text(
         ui,
         util::format_compact_count(report.total_streams),
         theme::bold(36.0),
         palette.text,
-    );
-    theme::text(ui, "Streams", theme::regular(13.0), palette.secondary);
+    )
+    .rect;
+    let kpi_lbl = theme::text(ui, "Streams", theme::regular(13.0), palette.secondary).rect;
+    let noted_streams = super::plugin_dom::rect(kpi_val.union(kpi_lbl));
     ui.add_space(28.0);
 
     // Full-width Streams chart + hover tooltip + 3 X-axis date labels.
-    streams_chart(ui, &palette, &report);
+    let chart_rect = streams_chart(ui, &palette, &report);
+    let noted_chart = super::plugin_dom::rect(chart_rect);
     ui.add_space(28.0);
 
     // Secondary KPIs: New followers and Collection adds.
@@ -108,6 +127,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 32.0;
         kpi_block(ui, &palette, "New followers", report.new_followers);
         kpi_block(ui, &palette, "Collection adds", report.collection_adds);
+    });
+    let page_rect = Rect::from_min_max(heading.min, pos2(heading.right(), ui.cursor().top()));
+    let noted_page = super::plugin_dom::rect(page_rect);
+    super::plugin_dom::note(|f| {
+        if let Some(s) = f.page.as_mut().and_then(|p| p.studio_stats.as_mut()) {
+            s.rect = noted_page;
+            s.streams_rect = noted_streams;
+            s.streams_chart_rect = noted_chart;
+        }
     });
 }
 
@@ -200,11 +228,11 @@ fn kpi_block(ui: &mut egui::Ui, palette: &Palette, label: &str, value: u64) {
     });
 }
 
-fn streams_chart(ui: &mut egui::Ui, palette: &Palette, report: &InsightsReport) {
+fn streams_chart(ui: &mut egui::Ui, palette: &Palette, report: &InsightsReport) -> Rect {
     let width = ui.available_width().max(200.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, CHART_HEIGHT + 24.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
-        return;
+        return rect;
     }
     let plot = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 24.0));
     let painter = ui.painter();
@@ -283,6 +311,7 @@ fn streams_chart(ui: &mut egui::Ui, palette: &Palette, report: &InsightsReport) 
             color,
         );
     }
+    rect
 }
 
 fn paint_chart_tooltip(

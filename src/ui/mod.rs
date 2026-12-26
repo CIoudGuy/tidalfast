@@ -968,8 +968,12 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
             if let Some(top) = plugin_dom::take_scroll_top(crate::luna::dom_anchors::keys::MAIN) {
                 area = area.vertical_scroll_offset(top);
             }
+            let prev_scroll_style = apply_scrollbar_theme(&mut host);
             let scroll =
                 crate::autoscroll::show(&mut host, area, egui::Vec2b::new(false, true), |ui| {
+                    if let Some(prev) = &prev_scroll_style {
+                        *ui.style_mut() = (**prev).clone();
+                    }
                     scroll_anchor::content_start(ui);
                     // A plugin's own page (AltPlay's library) goes first in
                     // `main`, across its width; while it hides the page it
@@ -1916,6 +1920,55 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
         app.toasts.remove(index);
         app.actions.push(action);
     }
+}
+
+/// Applies the active Luna theme's resolved [`plugin_dom::ScrollbarTheme`] RGB
+/// colours and corner radius to `ui`'s style for a `ScrollArea`, returning the
+/// original `Style` so callers restore it inside the scroll area's content
+/// closure (keeping descendant widgets completely untouched). Returns `None`
+/// while Luna is off or no theme overrides scrollbar visuals.
+pub(crate) fn apply_scrollbar_theme(ui: &mut egui::Ui) -> Option<std::sync::Arc<egui::Style>> {
+    let sb = plugin_dom::scrollbar_theme()?;
+    if sb.hidden
+        || (sb.thumb.is_none()
+            && sb.thumb_hover.is_none()
+            && sb.track.is_none()
+            && sb.corner_radius.is_none())
+    {
+        return None;
+    }
+    let prev = std::sync::Arc::clone(ui.style());
+    let style = ui.style_mut();
+    let floating = style.spacing.scroll.floating;
+    let color_for = |c: egui::Color32| {
+        if floating {
+            egui::Color32::from_rgb(c.r(), c.g(), c.b())
+        } else {
+            c
+        }
+    };
+    if let Some(thumb) = sb.thumb {
+        let c = color_for(thumb);
+        style.visuals.widgets.inactive.fg_stroke.color = c;
+        if sb.thumb_hover.is_none() {
+            style.visuals.widgets.hovered.fg_stroke.color = c;
+            style.visuals.widgets.active.fg_stroke.color = c;
+        }
+    }
+    if let Some(hover) = sb.thumb_hover {
+        let c = color_for(hover);
+        style.visuals.widgets.hovered.fg_stroke.color = c;
+        style.visuals.widgets.active.fg_stroke.color = c;
+    }
+    if let Some(track) = sb.track {
+        style.visuals.extreme_bg_color = color_for(track);
+    }
+    if let Some(radius) = sb.corner_radius {
+        style.visuals.widgets.inactive.corner_radius = radius;
+        style.visuals.widgets.hovered.corner_radius = radius;
+        style.visuals.widgets.active.corner_radius = radius;
+    }
+    Some(prev)
 }
 
 #[cfg(test)]

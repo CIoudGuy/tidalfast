@@ -1418,33 +1418,74 @@ fn now_playing_block(
     // A theme's fill for the heart's sprite (Cotton Candy Twilight's
     // `._button_c372e89 svg { fill }`, dark on its light bar).
     let themed_heart = plugin_dom::on()
-        .then(|| plugin_dom::icon_fill(keys::FAVORITE_ICON, keys::FAVORITE_ICON_USE))
+        .then(|| {
+            plugin_dom::icon_fill(keys::FAVORITE_ICON, keys::FAVORITE_ICON_USE)
+                .or_else(|| {
+                    plugin_dom::anchor_look(keys::FAVORITE_ICON)
+                        .and_then(|l| l.icon.or(l.text))
+                        .filter(|c| c.a() > 0)
+                })
+                .or_else(|| {
+                    plugin_dom::anchor_look(keys::FAVORITE)
+                        .and_then(|l| l.icon.or(l.text))
+                        .filter(|c| c.a() > 0)
+                })
+        })
         .flatten();
+    if themed_heart.is_some() {
+        plugin_dom::claim_words_of(keys::FAVORITE_ICON);
+        plugin_dom::claim_words_of(keys::FAVORITE);
+    }
     let (color, hover) = themed_heart.map_or((color, hover), |c| (c, c));
-    if !plugin_dom::hidden(keys::FAVORITE)
-        && theme::player_icon_button(&mut heart_ui, icon, 14.0, color, hover, &tooltip).clicked()
-    {
-        app.actions.push(Action::ToggleSaved(now.uri.clone()));
+    if !plugin_dom::hidden(keys::FAVORITE) {
+        let heart_resp =
+            theme::player_icon_button(&mut heart_ui, icon, 14.0, color, hover, &tooltip);
+        plugin_dom::note_focus_widget(heart_resp.id, keys::FAVORITE, false);
+        if heart_resp.clicked() {
+            app.actions.push(Action::ToggleSaved(now.uri.clone()));
+        }
     }
     plugin_dom::player_part(PlayerPart::Favorite, heart_rect);
     if block {
         let block_rect = heart_rect.translate(vec2(28.0, 0.0));
-        let mut block_ui = ui.new_child(
-            UiBuilder::new()
-                .max_rect(block_rect)
-                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-        );
-        if theme::player_icon_button(
-            &mut block_ui,
-            Icon::Ban,
-            14.0,
-            rest_ink(&palette),
-            palette.text,
-            &gettext(app.locale, "Don't play this"),
-        )
-        .clicked()
-        {
-            app.actions.push(Action::BlockTrack(now.uri.clone()));
+        let noted_block = plugin_dom::rect(block_rect);
+        plugin_dom::note(|f| {
+            if let Some(bar) = f.player.as_mut() {
+                bar.block_rect = noted_block;
+            }
+        });
+        if !plugin_dom::hidden(keys::BLOCK) {
+            let mut block_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(block_rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            );
+            let themed_block = plugin_dom::on()
+                .then(|| {
+                    plugin_dom::bar_icon(keys::BLOCK)
+                        .or_else(|| plugin_dom::color(keys::BLOCK))
+                        .or_else(|| {
+                            plugin_dom::anchor_look(keys::BLOCK)
+                                .and_then(|l| l.icon.or(l.words()))
+                                .filter(|c| c.a() > 0)
+                        })
+                })
+                .flatten();
+            if themed_block.is_some() {
+                plugin_dom::claim_words_of(keys::BLOCK);
+            }
+            let block_resp = theme::player_icon_button(
+                &mut block_ui,
+                Icon::Ban,
+                14.0,
+                themed_block.unwrap_or(rest_ink(&palette)),
+                themed_block.unwrap_or(palette.text),
+                &gettext(app.locale, "Don't play this"),
+            );
+            plugin_dom::note_focus_widget(block_resp.id, keys::BLOCK, false);
+            if block_resp.clicked() {
+                app.actions.push(Action::BlockTrack(now.uri.clone()));
+            }
         }
     }
     // star-ratings: before the heart; up-next and the like: the end of
@@ -1511,8 +1552,9 @@ fn now_playing_block(
         // `._contextMenuButton_9741d3a { color }`).
         let themed_more = plugin_dom::on()
             .then(|| {
-                plugin_dom::color(keys::TRACK_MORE)
-                    .or_else(|| plugin_dom::anchor_look(keys::TRACK_MORE).and_then(|l| l.words()))
+                plugin_dom::color(keys::TRACK_MORE).or_else(|| {
+                    plugin_dom::anchor_look(keys::TRACK_MORE).and_then(|l| l.icon.or(l.words()))
+                })
             })
             .flatten();
         let more = theme::player_icon_button(
@@ -1523,6 +1565,7 @@ fn now_playing_block(
             themed_more.unwrap_or(palette.text),
             &gettext(app.locale, "More"),
         );
+        plugin_dom::note_focus_widget(more.id, keys::TRACK_MORE, false);
         plugin_dom::player_part(PlayerPart::TrackMore, more.rect);
         // A plugin's `click()` on it opens its menu, as in TIDAL
         // (right-click-context-menu clicks it on a right-click of the
@@ -1750,7 +1793,7 @@ fn transport(
             .then(|| {
                 plugin_dom::bar_icon(key)
                     .or_else(|| plugin_dom::color(key))
-                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.words()))
+                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.icon.or(l.words())))
             })
             .flatten()
     };
@@ -1809,6 +1852,7 @@ fn transport(
         });
         button
     });
+    plugin_dom::note_focus_widget(shuffle_button.id, keys::SHUFFLE, false);
     if enabled && shuffle_button.clicked() {
         app.actions.push(Action::ToggleShuffle);
     }
@@ -1820,7 +1864,7 @@ fn transport(
             .then(|| {
                 plugin_dom::bar_icon(key)
                     .or_else(|| plugin_dom::color(key))
-                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.words()))
+                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.icon.or(l.words())))
             })
             .flatten()
     };
@@ -1828,15 +1872,16 @@ fn transport(
     plugin_dom::player_part(PlayerPart::Previous, previous_slot);
     let mut cell = centered(ui, previous_slot, 1);
     let previous_color = skip_glyph(keys::PREVIOUS);
-    let previous_clicked = theme::player_icon_button(
+    let previous_resp = theme::player_icon_button(
         &mut cell,
         Icon::PlayerPrevious,
         16.0,
         previous_color.unwrap_or(bright),
         previous_color.unwrap_or(market),
         &gettext(app.locale, "Previous"),
-    )
-    .clicked();
+    );
+    plugin_dom::note_focus_widget(previous_resp.id, keys::PREVIOUS, false);
+    let previous_clicked = previous_resp.clicked();
     // A plugin's `button.click()` on a transport button is a click.
     let previous_plugin = plugin_dom::take_click(keys::PREVIOUS);
     if enabled && (previous_clicked || previous_plugin) {
@@ -1874,7 +1919,7 @@ fn transport(
             }
             _ => (ink.unwrap_or(bright), ink.unwrap_or(market)),
         };
-        let play_clicked = theme::player_icon_button(
+        let play_resp = theme::player_icon_button(
             &mut cell,
             icon,
             22.0,
@@ -1885,8 +1930,9 @@ fn transport(
             } else {
                 gettext(app.locale, "Play")
             },
-        )
-        .clicked();
+        );
+        plugin_dom::note_focus_widget(play_resp.id, keys::PLAY, false);
+        let play_clicked = play_resp.clicked();
         let play_plugin = plugin_dom::take_click(keys::PLAY);
         if enabled && (play_clicked || play_plugin) {
             app.actions.push(Action::TogglePlay);
@@ -1907,15 +1953,16 @@ fn transport(
     plugin_dom::player_part(PlayerPart::Next, next_slot);
     let mut cell = centered(ui, next_slot, 3);
     let next_color = skip_glyph(keys::NEXT);
-    let next_clicked = theme::player_icon_button(
+    let next_resp = theme::player_icon_button(
         &mut cell,
         Icon::PlayerNext,
         16.0,
         next_color.unwrap_or(bright),
         next_color.unwrap_or(market),
         &gettext(app.locale, "Next"),
-    )
-    .clicked();
+    );
+    plugin_dom::note_focus_widget(next_resp.id, keys::NEXT, false);
+    let next_clicked = next_resp.clicked();
     let next_plugin = plugin_dom::take_click(keys::NEXT);
     if enabled && (next_clicked || next_plugin) {
         app.actions.push(Action::Next);
@@ -1977,6 +2024,7 @@ fn transport(
             &tooltip,
         )
     });
+    plugin_dom::note_focus_widget(repeat_button.id, keys::REPEAT, false);
     if enabled && repeat_button.clicked() {
         app.actions.push(Action::CycleRepeat);
     }
@@ -2511,6 +2559,7 @@ fn extras(
         app.actions.push(Action::ToggleCompactMode);
     }
     if let Some(compact) = &compact {
+        plugin_dom::note_focus_widget(compact.id, keys::MINI_PLAYER, false);
         plugin_dom::player_part(PlayerPart::MiniPlayer, compact.rect);
     }
     run.slot(ui, 5, keys::SLIDER, Position::After);
@@ -2623,6 +2672,7 @@ fn extras(
         })
     });
     if let Some(queue_button) = queue_button {
+        plugin_dom::note_focus_widget(queue_button.id, keys::QUEUE, false);
         // A theme's background for the button (Tidal TUI's `[data-test=
         // play-queue-button] { background: transparent }`) replaces the disc.
         if queue_open {
@@ -2635,12 +2685,14 @@ fn extras(
                 // box, the glyph drawn again over it.
                 let r = egui::Rect::from_center_size(queue_button.rect.center(), boxes.queue);
                 plugin_dom::paint_themed_box(ui, keys::QUEUE, r, egui::CornerRadius::same(16));
-                Icon::PlayerQueue
-                    .image(queue_color.unwrap_or(palette.text), 16.0)
-                    .paint_at(
-                        ui,
-                        egui::Rect::from_center_size(r.center(), egui::Vec2::splat(16.0)),
-                    );
+                plugin_dom::paint_themed_icon(
+                    ui,
+                    keys::QUEUE,
+                    Icon::PlayerQueue,
+                    r,
+                    16.0,
+                    queue_color.unwrap_or(palette.text),
+                );
             } else if disc_fill.is_none_or(|c| c.a() > 0) {
                 ui.painter().set(
                     disc,
@@ -2723,7 +2775,11 @@ fn extras(
 /// `._playButton_ button { color }`).
 pub(crate) fn play_ink() -> Option<Color32> {
     plugin_dom::on()
-        .then(|| plugin_dom::bar_icon(keys::PLAY).or_else(|| plugin_dom::color(keys::PLAY)))
+        .then(|| {
+            plugin_dom::bar_icon(keys::PLAY)
+                .or_else(|| plugin_dom::color(keys::PLAY))
+                .or_else(|| plugin_dom::anchor_look(keys::PLAY).and_then(|l| l.icon.or(l.words())))
+        })
         .flatten()
 }
 
@@ -2803,6 +2859,7 @@ pub(crate) fn utility_glyph(key: &str) -> Option<Color32> {
         .then(|| {
             plugin_dom::bar_icon(key)
                 .or_else(|| plugin_dom::color(key))
+                .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.icon.or(l.words())))
                 .or_else(|| plugin_dom::color(keys::MINI_PLAYER))
         })
         .flatten()

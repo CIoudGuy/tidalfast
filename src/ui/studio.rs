@@ -38,6 +38,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.painter()
         .galley(title_rect.min, title_galley, title_color);
     super::plugin_dom::page_title(ui, title, title_rect, true);
+    let noted_title = super::plugin_dom::rect(title_rect);
+    super::plugin_dom::note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.studio = Some(crate::luna::dom_anchors::StudioPage {
+                title: Some((title.to_string(), noted_title)),
+                ..Default::default()
+            });
+        }
+    });
     ui.add_space(20.0);
 
     let home = app.studio.home.get().cloned();
@@ -57,6 +66,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         upload_card(app, ui, avail, home.as_ref());
         insights_card(app, ui, avail, home.as_ref());
     }
+    let page_rect = Rect::from_min_max(heading.min, pos2(heading.right(), ui.cursor().top()));
+    let noted_page = super::plugin_dom::rect(page_rect);
+    super::plugin_dom::note(|f| {
+        if let Some(s) = f.page.as_mut().and_then(|p| p.studio.as_mut()) {
+            s.rect = noted_page;
+        }
+    });
 }
 
 fn card_surface(palette: &Palette) -> Color32 {
@@ -157,6 +173,30 @@ fn profile_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stud
         Vec2::splat(CIRCLE_BTN),
     );
 
+    let avatar_rect = Rect::from_min_size(
+        pos2(rect.left() + CARD_PAD, rect.top() + CARD_PAD),
+        Vec2::splat(AVATAR_SIZE),
+    );
+    let avatar_url = home.and_then(|h| h.avatar_url.clone()).or_else(|| {
+        app.user
+            .as_ref()
+            .and_then(|u| pick_image(&u.images, app.art_px(AVATAR_SIZE)).map(str::to_string))
+    });
+    let name = home
+        .map(|h| h.display_name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| app.user_display_name());
+    let noted_theme = super::plugin_dom::rect(rect);
+    let noted_avatar = super::plugin_dom::rect(avatar_rect);
+    let noted_open = super::plugin_dom::rect(open_rect);
+    super::plugin_dom::note(|f| {
+        if let Some(s) = f.page.as_mut().and_then(|p| p.studio.as_mut()) {
+            s.theme_rect = noted_theme;
+            s.avatar = Some((avatar_url.clone(), noted_avatar));
+            s.view_profile = Some((name.clone(), noted_open));
+        }
+    });
+
     if ui.is_rect_visible(rect) {
         let hover_bg = if card_resp.hovered() {
             crate::motion::blend(bg, fg, 0.05)
@@ -166,15 +206,6 @@ fn profile_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stud
         ui.painter()
             .rect_filled(rect, CornerRadius::same(CARD_RADIUS as u8), hover_bg);
 
-        let avatar_rect = Rect::from_min_size(
-            pos2(rect.left() + CARD_PAD, rect.top() + CARD_PAD),
-            Vec2::splat(AVATAR_SIZE),
-        );
-        let avatar_url = home.and_then(|h| h.avatar_url.clone()).or_else(|| {
-            app.user
-                .as_ref()
-                .and_then(|u| pick_image(&u.images, app.art_px(AVATAR_SIZE)).map(str::to_string))
-        });
         widgets::paint_cover(
             ui,
             &palette,
@@ -185,10 +216,6 @@ fn profile_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stud
             Some(app.backend.art()),
         );
 
-        let name = home
-            .map(|h| h.display_name.clone())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| app.user_display_name());
         let (followers, following) = home
             .map(|h| (h.followers, h.following))
             .or_else(|| {
@@ -264,6 +291,12 @@ fn upload_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Studi
     let bg = card_surface(&palette);
     let (rect, card_resp) = ui.allocate_exact_size(vec2(width, CARD_HEIGHT), Sense::click());
     card_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Upload"));
+    let noted_uploads = super::plugin_dom::rect(rect);
+    super::plugin_dom::note(|f| {
+        if let Some(s) = f.page.as_mut().and_then(|p| p.studio.as_mut()) {
+            s.uploads_tile = noted_uploads;
+        }
+    });
 
     let rec_rect = Rect::from_min_size(
         pos2(
@@ -432,6 +465,12 @@ fn insights_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stu
     let bg = card_surface(&palette);
     let (rect, card_resp) = ui.allocate_exact_size(vec2(width, CARD_HEIGHT), Sense::click());
     card_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Insights"));
+    let noted_stats = super::plugin_dom::rect(rect);
+    super::plugin_dom::note(|f| {
+        if let Some(s) = f.page.as_mut().and_then(|p| p.studio.as_mut()) {
+            s.stats_card = noted_stats;
+        }
+    });
 
     let open_rect = Rect::from_min_size(
         pos2(rect.right() - CARD_PAD - CIRCLE_BTN, rect.top() + CARD_PAD),

@@ -16009,6 +16009,11 @@ impl App {
         }
         self.luna_settings_view();
         self.show_plugin_install_confirm(ctx);
+        crate::ui::plugin_dom::sync_native_focus(
+            ctx,
+            &self.plugins.luna,
+            crate::ui::widgets::keyboard_driven(ctx),
+        );
         crate::ui::plugin_dom::end_frame(ctx);
         crate::ui::plugin_windows::show(ctx, self.plugins.luna.as_ref());
         self.apply_actions(ctx);

@@ -1491,6 +1491,7 @@ pub(super) fn filter_field(
     let height = 40.0 + super::plugin_dom::filter_box_borders().unwrap_or(2.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let id = egui::Id::new(("collection-filter", name));
+    super::plugin_dom::note_focus_widget(id, crate::luna::dom_anchors::keys::PAGE_FILTER, true);
     let focused = ui.memory(|memory| memory.has_focus(id));
     // Room under the field for a theme's panel round it and the list.
     super::plugin_dom::filter_panel_slot(ui, rect);
@@ -1506,8 +1507,9 @@ pub(super) fn filter_field(
             egui::StrokeKind::Inside,
         );
     }
-    theme::paint_icon(
+    super::plugin_dom::paint_themed_icon(
         ui,
+        crate::luna::dom_anchors::keys::PAGE_FILTER_BOX,
         Icon::Search,
         Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), Vec2::splat(16.0)),
         16.0,

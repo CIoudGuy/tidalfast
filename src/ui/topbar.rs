@@ -225,7 +225,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<super::theme_layout::Hea
     let flow = super::plugin_dom::theme_layout(ui.ctx()).map(|l| l.flow);
     let shift = flow.map_or(0.0, |f| f.header);
     let page_under = flow.is_some_and(|f| f.page_under_header(f32::INFINITY) > 0.0);
-    if shift == 0.0 && !page_under {
+    let has_glass = super::plugin_dom::has_backdrop(keys::HEADER);
+    if shift == 0.0 && !page_under && !has_glass {
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(bar)
@@ -453,6 +454,9 @@ fn bar_contents(
             }
             super::plugin_dom::Shown::Gone => ui.allocate_exact_size(Vec2::ZERO, Sense::hover()).1,
         };
+        if search_shown != super::plugin_dom::Shown::Gone {
+            super::plugin_dom::note_focus_widget(id, keys::SEARCH_INPUT, true);
+        }
         // The field's box is its pill (TIDAL's `div._container_f1be359`,
         // 280 x 36), not the text box inside it.
         let pill = super::widgets::search_pill(ui.ctx(), id).unwrap_or(response.rect);
@@ -779,6 +783,7 @@ fn nav_arrows(
         );
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        super::plugin_dom::note_focus_widget(response.id, key, false);
         // TIDAL's back/forward buttons: `background-color .2s, color .2s`.
         let hover = crate::motion::progress(
             ui.ctx(),
@@ -814,7 +819,7 @@ fn nav_arrows(
             None => palette.text.gamma_multiply(0.15),
         };
         if super::plugin_dom::shown(icon_key) == super::plugin_dom::Shown::Drawn {
-            theme::paint_icon(ui, icon, button, 16.0, color);
+            super::plugin_dom::paint_themed_icon(ui, icon_key, icon, button, 16.0, color);
         }
         if enabled {
             clicked[index] = response.on_hover_text(label).clicked();
@@ -836,9 +841,11 @@ fn account_button(app: &mut App, ui: &mut egui::Ui) {
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label.as_ref())
     });
-    // Luna: TIDAL's `button[data-test=header-profile-menu-button]`.
+    // Luna: TIDAL's top-right settings gear (`button[data-test=header-settings-menu-button]`).
     super::plugin_dom::profile(rect, avatar.as_deref());
+    super::plugin_dom::note(|f| f.shell.settings_menu_button = true);
     super::plugin_dom::host_clicks(ui, keys::PROFILE, &response);
+    super::plugin_dom::note_focus_widget(response.id, keys::PROFILE, false);
     let inner = super::plugin_dom::shown(keys::PROFILE_IMG) == super::plugin_dom::Shown::Drawn;
     let background = super::plugin_dom::background_url(keys::PROFILE);
     let plugin_img = if inner {
@@ -865,7 +872,14 @@ fn account_button(app: &mut App, ui: &mut egui::Ui) {
             };
             ui.painter()
                 .circle_filled(rect.center(), AVATAR_SIZE / 2.0, chip_fill);
-            theme::paint_icon(ui, Icon::Settings, rect, 18.0, palette.text);
+            super::plugin_dom::paint_themed_icon(
+                ui,
+                keys::PROFILE,
+                Icon::Settings,
+                rect,
+                18.0,
+                palette.text,
+            );
         }
         let hover = crate::motion::progress(
             ui.ctx(),

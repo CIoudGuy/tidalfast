@@ -804,12 +804,16 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                 });
                 let drop_hover = drop_target == Some(index);
                 if ui.is_rect_visible(rect) {
+                    let active = entry.page == page;
+                    let playing = context_playing
+                        && entry_is_playing_context(entry, playing_context.as_deref());
                     let hover = crate::motion::progress(
                         ui.ctx(),
                         response.id.with("hover"),
                         response.hovered(),
                         crate::motion::tidal::HOVER,
                     );
+                    let _ = super::plugin_dom::library_row(rect, active, playing);
                     if drop_hover {
                         ui.painter().rect_filled(
                             rect,
@@ -822,17 +826,20 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                             egui::Stroke::new(1.5, palette.accent),
                             egui::StrokeKind::Inside,
                         );
-                    } else if entry.page == page {
-                        ui.painter().rect_filled(
+                    } else {
+                        let (hover_fill, selected_fill) = row_fills(&palette);
+                        let fill = if active {
+                            selected_fill
+                        } else if hover > 0.0 {
+                            hover_fill.gamma_multiply(hover)
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        super::plugin_dom::paint_library_row(
+                            ui,
                             rect,
                             CornerRadius::same(12),
-                            palette.nav_selected(),
-                        );
-                    } else if hover > 0.0 {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(12),
-                            palette.nav_hover().gamma_multiply(hover),
+                            fill,
                         );
                     }
                     let cover = Rect::from_center_size(rect.center(), Vec2::splat(ROW_ART));
@@ -845,9 +852,7 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                         Icon::Music,
                         Some(app.backend.art()),
                     );
-                    if context_playing
-                        && entry_is_playing_context(entry, playing_context.as_deref())
-                    {
+                    if playing {
                         ui.painter().rect_filled(
                             cover,
                             CornerRadius::same(2),
@@ -982,24 +987,25 @@ fn slide(ctx: &egui::Context, width: f32) -> Option<f32> {
 fn panel_fill(ctx: &egui::Context, palette: &theme::Palette) -> egui::Color32 {
     let key = crate::luna::dom_anchors::keys::SIDEBAR;
     let fill = super::plugin_dom::surface(key, palette.window);
+    if let Some(look) = glass(ctx) {
+        return look.fill_or(fill);
+    }
     if !over_page(ctx) {
         return fill;
     }
-    match glass(ctx) {
-        Some(look) => look.fill_or(fill),
-        None => super::plugin_dom::frosted(key, fill, palette.window),
-    }
+    super::plugin_dom::frosted(key, fill, palette.window)
 }
 
-/// The sidebar's look when a theme lays it over the page as glass whose
-/// backdrop filter is drawn (Lunallena's `backdrop-filter: blur(35px)
-/// saturate(2.5)` card over the header art).
+/// The sidebar's look when a theme lays it over the page or a see-through
+/// wallpaper as glass whose backdrop filter is drawn.
 fn glass(ctx: &egui::Context) -> Option<std::sync::Arc<super::plugin_dom::AnchorLook>> {
-    if !over_page(ctx) {
+    let key = crate::luna::dom_anchors::keys::SIDEBAR;
+    if !(over_page(ctx) || super::plugin_dom::page_see_through())
+        || !super::plugin_dom::has_backdrop(key)
+    {
         return None;
     }
-    super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR)
-        .filter(|l| l.backdrop.is_some())
+    super::plugin_dom::anchor_look(key).filter(|l| l.backdrop.is_some())
 }
 
 /// The glass's backdrop filter in the slot reserved under the panel: the
@@ -1179,26 +1185,29 @@ fn edge_line(ui: &egui::Ui, palette: &theme::Palette, edge: Rect, card: bool, sh
         .as_ref()
         .and_then(|l| l.sides)
         .map_or(0.0, |(widths, _)| widths[1].max(0.0));
-    // The navigation's own right border (the Catppuccin flavours'
-    // `[aria-label="Navigation sidebar"] { border-right: 1px solid }`) paints
-    // natively and replaces the default 1 px divider.
+    // The navigation's own borders (single-side or multi-side solid/styled)
+    // paint natively and replace the default 1 px divider.
     let mut nav_border_painted = false;
     if let Some(look) = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR_NAV)
-        && let Some((widths, color)) = look.sides
         && look.glow.is_none()
-        && widths[0] == 0.0
-        && widths[2] == 0.0
-        && widths[3] == 0.0
-        && widths[1] > 0.0
     {
-        super::plugin_dom::claim_border_of(crate::luna::dom_anchors::keys::SIDEBAR_NAV);
-        let right = edge.right() - border;
-        ui.painter().rect_filled(
-            Rect::from_x_y_ranges((right - widths[1])..=right, edge.y_range()),
-            0.0,
-            color,
-        );
-        nav_border_painted = true;
+        let nav_rect = Rect::from_min_max(edge.min, pos2(edge.right() - border, edge.bottom()));
+        if let Some(styled) = look.sides_styled.filter(|s| s.has_visible_side()) {
+            super::plugin_dom::claim_border_of(crate::luna::dom_anchors::keys::SIDEBAR_NAV);
+            super::plugin_dom::paint_sides_styled(
+                ui.painter(),
+                nav_rect,
+                CornerRadius::ZERO,
+                &styled,
+            );
+            nav_border_painted = true;
+        } else if let Some((widths, color)) = look.sides
+            && widths.iter().any(|w| *w > 0.0)
+        {
+            super::plugin_dom::claim_border_of(crate::luna::dom_anchors::keys::SIDEBAR_NAV);
+            super::plugin_dom::paint_sides(ui.painter(), nav_rect, widths, color);
+            nav_border_painted = true;
+        }
     }
     let themed_border_override = nav_border_painted
         || (super::plugin_dom::on()
@@ -2217,6 +2226,7 @@ fn nav_row(
     if shown != super::plugin_dom::Shown::Drawn {
         return response;
     }
+    super::plugin_dom::note_focus_widget(response.id, &key, false);
     // A plugin that took the row's `_selected_` class (AltPlay showing its
     // own page over this one) unselects it.
     let active = active
@@ -2256,16 +2266,14 @@ fn nav_row(
                 pos2(rect.left() + 20.0, rect.center().y),
                 Vec2::splat(18.0),
             );
+            let icon_key = crate::luna::dom_anchors::keys::sidebar_item_icon(test);
             // A theme's colour for the row's `svg` (TidalCustomTheme's dark
             // red), else the row's.
-            let ink = super::plugin_dom::sidebar_icon(
-                &crate::luna::dom_anchors::keys::sidebar_item_icon(test),
-            )
-            .unwrap_or(color);
+            let ink = super::plugin_dom::sidebar_icon(&icon_key).unwrap_or(color);
             let shows =
                 |key: &str| super::plugin_dom::shown(key) == super::plugin_dom::Shown::Drawn;
-            if shows(&crate::luna::dom_anchors::keys::sidebar_item_icon(test)) {
-                icon.image(ink, 18.0).paint_at(ui, icon_rect);
+            if shows(&icon_key) {
+                super::plugin_dom::paint_themed_icon(ui, &icon_key, icon, icon_rect, 18.0, ink);
             }
             // A theme's colour for the row's words themselves.
             let label_key = crate::luna::dom_anchors::keys::sidebar_item_label(test);
@@ -2283,20 +2291,23 @@ fn nav_row(
                     words,
                 );
             }
-            if chevron && shows(&crate::luna::dom_anchors::keys::sidebar_item_arrow(test)) {
+            let arrow_key = crate::luna::dom_anchors::keys::sidebar_item_arrow(test);
+            if chevron && shows(&arrow_key) {
                 // A theme's colour for TIDAL's `svg._arrowRight_` (Tidal
                 // Light's black): its `fill`, else its `color`, as for the
                 // row's icon.
-                let ink = super::plugin_dom::sidebar_icon(
-                    &crate::luna::dom_anchors::keys::sidebar_item_arrow(test),
-                )
-                .unwrap_or(palette.tertiary());
-                Icon::ChevronRight.image(ink, 16.0).paint_at(
+                let ink = super::plugin_dom::sidebar_icon(&arrow_key)
+                    .unwrap_or_else(|| palette.tertiary());
+                super::plugin_dom::paint_themed_icon(
                     ui,
+                    &arrow_key,
+                    Icon::ChevronRight,
                     Rect::from_center_size(
                         pos2(rect.right() - 16.0, rect.center().y),
                         Vec2::splat(16.0),
                     ),
+                    16.0,
+                    ink,
                 );
             }
         });
@@ -2368,6 +2379,8 @@ fn rail_button(
         return ui.interact(rect, id, Sense::hover());
     }
     let response = ui.interact(rect, id, Sense::click());
+    super::plugin_dom::note_focus_widget(response.id, &key, false);
+    let active = active && !super::plugin_dom::class_removed(&key, "_selected_");
     if ui.is_rect_visible(rect) {
         let hover = crate::motion::progress(
             ui.ctx(),
@@ -2383,12 +2396,25 @@ fn rail_button(
         );
         let (hover_fill, selected_fill) = row_fills(palette);
         let fill = crate::motion::blend(hover_fill.gamma_multiply(hover), selected_fill, selected);
-        if fill.a() > 0 {
-            ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
-        }
-        let color = crate::motion::blend(palette.secondary, palette.text, hover.max(selected));
-        icon.image(color, 18.0)
-            .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(18.0)));
+        let dark_root = ui.ctx().theme() == egui::Theme::Dark;
+        let color = crate::motion::blend(idle_nav_ink(palette, dark_root), palette.text, hover);
+        let color = crate::motion::blend(color, selected_nav_ink(palette, dark_root), selected);
+        super::plugin_dom::scaled(ui, &key, rect, |ui| {
+            let look = super::plugin_dom::paint_part(ui, &key, rect, CornerRadius::same(12), fill);
+            let color = super::plugin_dom::look_text(&key, look.as_deref(), color);
+            let icon_key = crate::luna::dom_anchors::keys::sidebar_item_icon(test);
+            if super::plugin_dom::shown(&icon_key) == super::plugin_dom::Shown::Drawn {
+                let ink = super::plugin_dom::sidebar_icon(&icon_key).unwrap_or(color);
+                super::plugin_dom::paint_themed_icon(
+                    ui,
+                    &icon_key,
+                    icon,
+                    Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+                    18.0,
+                    ink,
+                );
+            }
+        });
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label)
@@ -3212,6 +3238,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     let playing_name = palette.playing_name(super::player_bar::playing_quality(app));
     let current_page = app.page().clone();
 
+    let prev_scroll_style = super::apply_scrollbar_theme(ui);
     crate::autoscroll::show(
         ui,
         egui::ScrollArea::vertical()
@@ -3219,6 +3246,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             .auto_shrink([false, false]),
         egui::Vec2b::new(false, true),
         |ui| {
+            if let Some(prev) = &prev_scroll_style {
+                *ui.style_mut() = (**prev).clone();
+            }
             if scrolls_with_list {
                 navigation_moved(app, ui);
                 list_header(app, ui, filter, sort);
@@ -3605,6 +3635,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             }
         },
     );
+    if let Some(prev) = prev_scroll_style {
+        *ui.style_mut() = (*prev).clone();
+    }
 }
 
 const EXPANDED_ART_GAP: f32 = 10.0;

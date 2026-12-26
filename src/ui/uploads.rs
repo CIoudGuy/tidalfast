@@ -137,6 +137,11 @@ fn show_root(
     ui.painter()
         .galley(title_rect.min, title_galley, title_color);
     super::plugin_dom::page_title(ui, title.as_ref(), title_rect, true);
+    super::plugin_dom::note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.uploads = Some(crate::luna::dom_anchors::UploadsPage::default());
+        }
+    });
 
     // Header right (always visible in TIDAL 2.49.0): dark "Record" pill beside white "+ Add" dropdown.
     let mut right = ui.new_child(
@@ -167,7 +172,7 @@ fn show_root(
         (UploadFilter::SharedWithYou, "Shared with you"),
         (UploadFilter::Published, "Published"),
     ];
-    ui.horizontal_wrapped(|ui| {
+    let filter_row = ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for (filter, label) in filter_options {
             if filter_pill(ui, &palette, label, filter == active_filter).clicked()
@@ -183,6 +188,7 @@ fn show_root(
     let cards = filtered_cards(app, folder_view, active_filter, false);
     let total = folders.len() + cards.len();
     if total > 0 {
+        let grid_top = ui.cursor().top();
         widgets::virtual_collection_cards(ui, total, CARD_TEXT, |ui, index| {
             if index < folders.len() {
                 folder_card(app, ui, &folders[index], folder_actions);
@@ -190,8 +196,35 @@ fn show_root(
                 card(app, ui, &cards[index - folders.len()]);
             }
         });
+        let bottom = ui.cursor().top();
+        let grid_rect = Rect::from_min_max(
+            pos2(heading.left(), grid_top),
+            pos2(heading.right(), bottom),
+        );
+        let browser_rect = filter_row.response.rect.union(grid_rect);
+        let page_rect = heading.union(browser_rect);
+        let noted_page = super::plugin_dom::rect(page_rect);
+        let noted_browser = super::plugin_dom::rect(browser_rect);
+        let noted_grid = super::plugin_dom::rect(grid_rect);
+        super::plugin_dom::note(|f| {
+            if let Some(u) = f.page.as_mut().and_then(|p| p.uploads.as_mut()) {
+                u.rect = noted_page;
+                u.browser_rect = noted_browser;
+                u.grid_rect = noted_grid;
+            }
+        });
         return;
     }
+    let browser_rect = filter_row.response.rect;
+    let page_rect = heading.union(browser_rect);
+    let noted_page = super::plugin_dom::rect(page_rect);
+    let noted_browser = super::plugin_dom::rect(browser_rect);
+    super::plugin_dom::note(|f| {
+        if let Some(u) = f.page.as_mut().and_then(|p| p.uploads.as_mut()) {
+            u.rect = noted_page;
+            u.browser_rect = noted_browser;
+        }
+    });
     if let Some(error) = app.uploads.error.clone() {
         log::debug!("uploads: {error}");
         widgets::error_row(
@@ -303,6 +336,17 @@ fn show_open_folder(
     ui.add_space(14.0);
     // Folder header: grey folder icon + name/owner/privacy left, "+ Add" / "Share" / "..." right.
     let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());
+    let noted_folder_page = super::plugin_dom::rect(crumb_rect.union(header_rect));
+    let noted_folder_header = super::plugin_dom::rect(header_rect);
+    super::plugin_dom::note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.uploads = Some(crate::luna::dom_anchors::UploadsPage {
+                rect: noted_folder_page,
+                browser_rect: noted_folder_header,
+                ..Default::default()
+            });
+        }
+    });
     let icon_rect = Rect::from_min_size(header_rect.min, vec2(84.0, 84.0));
     paint_folder_cover(app, ui, &palette, folder, icon_rect);
 
@@ -806,6 +850,8 @@ fn folder_card(
             format!("{}, {}", folder.name, folder.owner_name),
         )
     });
+    let mut title_rect_noted = None;
+    let mut owner_rect_noted = None;
     if ui.is_rect_visible(rect) {
         let cover = Rect::from_min_size(rect.min, vec2(width, width));
         paint_folder_cover(app, ui, &palette, folder, cover);
@@ -828,11 +874,9 @@ fn folder_card(
             width,
             1,
         );
-        ui.painter().galley(
-            pos2(rect.left(), top + (20.0 - title.size().y) / 2.0),
-            title,
-            palette.text,
-        );
+        let title_pos = pos2(rect.left(), top + (20.0 - title.size().y) / 2.0);
+        title_rect_noted = super::plugin_dom::rect(Rect::from_min_size(title_pos, title.size()));
+        ui.painter().galley(title_pos, title, palette.text);
         top += 21.0;
         let owner = widgets::ellipsized(
             ui,
@@ -842,8 +886,9 @@ fn folder_card(
             width,
             1,
         );
-        ui.painter()
-            .galley(pos2(rect.left(), top + 1.0), owner, secondary);
+        let owner_pos = pos2(rect.left(), top + 1.0);
+        owner_rect_noted = super::plugin_dom::rect(Rect::from_min_size(owner_pos, owner.size()));
+        ui.painter().galley(owner_pos, owner, secondary);
         top += 23.0;
 
         let meta = folder_meta_text(folder.item_count);
@@ -877,6 +922,17 @@ fn folder_card(
         );
         icon.image(secondary, 12.0).paint_at(ui, icon_rect);
     }
+    let noted_folder_card = super::plugin_dom::rect(rect);
+    super::plugin_dom::note(|f| {
+        if let Some(u) = f.page.as_mut().and_then(|p| p.uploads.as_mut()) {
+            u.folders.push(crate::luna::dom_anchors::FolderCard {
+                rect: noted_folder_card,
+                title: folder.name.clone(),
+                title_rect: title_rect_noted,
+                subtitle: Some((folder.owner_name.clone(), owner_rect_noted)),
+            });
+        }
+    });
     theme::focus_ring(ui, &response);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {

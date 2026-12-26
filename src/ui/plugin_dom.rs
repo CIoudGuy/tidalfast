@@ -38,8 +38,9 @@ pub use anchor_look::{
     AnchorLook, MENU_BOX_MARK, SUBMENU_BOX_MARK, anchor_look, box_transform, card_inset,
     card_surface_fill, context_menu_line, look_text, mark_opacity, menu_box_looks,
     menu_see_through, paint_anchor_box, paint_box_in, paint_card, paint_card_into, paint_look,
-    paint_look_with_fill, paint_part, paint_sides, paint_words_box, paints_beyond_fill, part_card,
-    positioned_box_in, scale_shapes, scaled, shapes_mark, submenu_box_look,
+    paint_look_with_fill, paint_part, paint_sides, paint_sides_styled, paint_words_box,
+    paints_beyond_fill, part_card, positioned_box_in, scale_shapes, scaled, shapes_mark,
+    submenu_box_look,
 };
 #[path = "css_blend.rs"]
 mod css_blend;
@@ -92,6 +93,61 @@ pub fn next_settings_select_painted() -> Option<Color32> {
                 .and_then(|l| l.fill)
                 .filter(|c| c.a() > 0)
         })
+}
+
+/// Anchor key of the settings card currently being built (`settings:section:N:card`),
+/// or `None` while Luna is off or outside a settings section.
+pub fn current_settings_card_key() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    with(|s| {
+        let settings = s.frame.settings()?;
+        let sec_idx = settings.sections.len().checked_sub(1)?;
+        Some(format!(
+            "{}:card",
+            dom_anchors::keys::settings_section(sec_idx)
+        ))
+    })
+}
+
+/// Anchor key of the settings row currently open (`settings:row:N:M`),
+/// or `None` while Luna is off or no settings row is open.
+pub fn current_settings_row_key() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    with(|s| {
+        let settings = s.frame.settings()?;
+        if !settings.open_row {
+            return None;
+        }
+        let sec_idx = settings.sections.len().checked_sub(1)?;
+        let row_idx = settings.sections[sec_idx].rows.len().checked_sub(1)?;
+        Some(dom_anchors::keys::settings_row_key(sec_idx, row_idx))
+    })
+}
+
+/// Anchor key of the next switch control in the open settings row
+/// (`settings:row:N:M:control:K`), or `None` while Luna is off or outside a row.
+pub fn current_settings_switch_key() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    with(|s| {
+        let settings = s.frame.settings()?;
+        if !settings.open_row {
+            return None;
+        }
+        let sec_idx = settings.sections.len().checked_sub(1)?;
+        let sec = &settings.sections[sec_idx];
+        let row_idx = sec.rows.len().checked_sub(1)?;
+        let ctrl_idx = sec.rows[row_idx].controls.len();
+        Some(format!(
+            "{}:control:{ctrl_idx}",
+            dom_anchors::keys::settings_row_key(sec_idx, row_idx)
+        ))
+    })
 }
 
 pub fn note_menu_fill(fill: Color32) {

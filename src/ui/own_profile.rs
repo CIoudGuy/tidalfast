@@ -120,6 +120,12 @@ pub(super) fn show(
     let followers =
         followers_count(page, artist).or_else(|| app.studio.home.get().map(|home| home.followers));
     artist_hero_own(app, ui, artist, followers, true);
+    super::plugin_dom::note(|f| {
+        if let Some(p) = f.page.as_mut() {
+            p.profile_poster = p.artist_header.or(p.profile_picture);
+            p.profile_sections.clear();
+        }
+    });
     let used = own_bio(app, ui, id, page);
     own_actions(app, ui, artist, used, &content, page);
     profile_tabs(app, ui);
@@ -422,9 +428,13 @@ fn profile_tabs(app: &mut App, ui: &mut egui::Ui) {
         Stroke::new(1.0, palette.outline),
     );
     let mut x = bar_rect.left();
-    for (tab, label) in [
-        (ProfileTab::All, gettext(app.locale, "All").into_owned()),
-        (ProfileTab::About, "About".to_string()),
+    for (tab, tab_slug, label) in [
+        (
+            ProfileTab::All,
+            "all",
+            gettext(app.locale, "All").into_owned(),
+        ),
+        (ProfileTab::About, "about", "About".to_string()),
     ] {
         let selected = tab == active;
         let galley =
@@ -432,6 +442,13 @@ fn profile_tabs(app: &mut App, ui: &mut egui::Ui) {
                 .layout_no_wrap(label.clone(), theme::semibold(14.0), palette.text);
         let tab_w = galley.size().x + 4.0;
         let rect = Rect::from_min_size(pos2(x, bar_rect.top()), vec2(tab_w, bar_rect.height()));
+        let noted_tab = super::plugin_dom::rect(rect);
+        super::plugin_dom::note(|f| {
+            if let Some(p) = f.page.as_mut() {
+                p.profile_sections
+                    .push((tab_slug.to_string(), label.clone(), selected, noted_tab));
+            }
+        });
         let resp = ui
             .interact(
                 rect,
@@ -442,6 +459,11 @@ fn profile_tabs(app: &mut App, ui: &mut egui::Ui) {
         resp.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &label)
         });
+        super::plugin_dom::note_focus_widget(
+            resp.id,
+            &crate::luna::dom_anchors::keys::profile_section_tab(tab_slug),
+            false,
+        );
         let ink = if selected || resp.hovered() {
             palette.text
         } else {

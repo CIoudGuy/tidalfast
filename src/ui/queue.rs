@@ -1056,7 +1056,11 @@ fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
     if let Some(top) = put_at {
         area = area.vertical_scroll_offset(top);
     }
+    let prev_scroll_style = super::apply_scrollbar_theme(ui);
     let output = area.show(ui, |ui| {
+        if let Some(prev) = &prev_scroll_style {
+            *ui.style_mut() = (**prev).clone();
+        }
         // A heading whose row was not drawn last frame is no row's.
         take_heading(ui);
         floating_history(app, ui);
@@ -1065,6 +1069,9 @@ fn floating_contents(app: &mut App, ui: &mut egui::Ui) {
         contents(app, ui, true);
         top
     });
+    if let Some(prev) = prev_scroll_style {
+        *ui.style_mut() = (*prev).clone();
+    }
     if let Some(put_at) = put_at {
         // The area ended up somewhere else than where it was put: the user
         // scrolled (wheel, scrollbar, or a drag at the edge), so stop.

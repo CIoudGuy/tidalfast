@@ -84,6 +84,7 @@ pub(super) fn volume(
             )
         })
         .inner;
+    super::plugin_dom::note_focus_widget(button.id, crate::luna::dom_anchors::keys::MUTE, false);
     let ctx = ui.ctx().clone();
     let state_id = Id::new("volume-popup");
     let slider_id = Id::new("volume-slider");
@@ -426,6 +427,11 @@ pub(super) fn sound_output(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
         }),
         glyph.unwrap_or(palette.text),
         &gettext(app.locale, "Sound output"),
+    );
+    super::plugin_dom::note_focus_widget(
+        button.id,
+        crate::luna::dom_anchors::keys::SOUND_OUTPUT,
+        false,
     );
     let devices = super::settings::DeviceList::current(ui.ctx());
     if button.clicked() {

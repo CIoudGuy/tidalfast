@@ -1951,7 +1951,7 @@ fn columns(width: f32, row: &TrackRow<'_>) -> Columns {
 
 /// Whether the latest input was a key press rather than a mouse press, which
 /// decides if a focused row shows its highlight.
-fn keyboard_driven(ctx: &egui::Context) -> bool {
+pub(crate) fn keyboard_driven(ctx: &egui::Context) -> bool {
     let id = egui::Id::new("keyboard-driven");
     let latest = ctx.input(|input| {
         let keyed = input
@@ -2376,24 +2376,26 @@ fn classic_row_cells(
     let palette = app.palette;
     let playing_ink = super::player_bar::title_ink(app, is_current);
     let width = rect.width();
-    if row.picked {
+    let list = super::plugin_dom::on().then(|| super::plugin_dom::row_list(row.context, row.index));
+    let row_fill = if row.picked {
         // Keep the existing translucent selection, using a neutral palette
         // color so selecting a song does not mark it as playing.
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(6),
-            palette
-                .secondary
-                .gamma_multiply(if hovered { 0.30 } else { 0.20 }),
-        );
+        palette
+            .secondary
+            .gamma_multiply(if hovered { 0.30 } else { 0.20 })
     } else if hovered {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(6),
-            palette
-                .surface_hover
-                .gamma_multiply(if palette.dark { 0.7 } else { 1.0 }),
-        );
+        palette
+            .surface_hover
+            .gamma_multiply(if palette.dark { 0.7 } else { 1.0 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    if let Some(l) = list.as_deref() {
+        let row_key = crate::luna::dom_anchors::keys::row(l, row.index);
+        super::plugin_dom::paint_part(ui, &row_key, rect, CornerRadius::same(6), row_fill);
+    } else if row_fill.a() > 0 {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), row_fill);
     }
     // The row highlight also shows keyboard focus. Do not add an outline
     // when a mouse click gives the row focus for arrow-key navigation.
@@ -2417,19 +2419,37 @@ fn classic_row_cells(
             } else {
                 Icon::PlayFilled
             };
-            theme::paint_icon(ui, icon, cell, 14.0, palette.text);
+            if let Some(l) = list.as_deref() {
+                super::plugin_dom::with_row_cell_key(l, row.index, "play", |key| {
+                    super::plugin_dom::paint_themed_icon(ui, key, icon, cell, 14.0, palette.text);
+                });
+            } else {
+                theme::paint_icon(ui, icon, cell, 14.0, palette.text);
+            }
         } else if playing {
-            theme::paint_icon(ui, Icon::AudioLines, cell, 16.0, playing_ink);
+            if let Some(l) = list.as_deref() {
+                super::plugin_dom::with_row_cell_key(l, row.index, "play", |key| {
+                    super::plugin_dom::paint_themed_icon(
+                        ui,
+                        key,
+                        Icon::AudioLines,
+                        cell,
+                        16.0,
+                        playing_ink,
+                    );
+                });
+            } else {
+                theme::paint_icon(ui, Icon::AudioLines, cell, 16.0, playing_ink);
+            }
         } else {
             let default_color = if is_current {
                 playing_ink
             } else {
                 palette.secondary
             };
-            let color = if super::plugin_dom::on() {
-                let list = super::plugin_dom::row_list(row.context, row.index);
+            let color = if let Some(l) = list.as_deref() {
                 let num_key =
-                    crate::luna::dom_anchors::keys::row_cell(&list, row.index, "index-number");
+                    crate::luna::dom_anchors::keys::row_cell(l, row.index, "index-number");
                 let num_look = super::plugin_dom::anchor_look(&num_key);
                 super::plugin_dom::look_text(&num_key, num_look.as_deref(), default_color)
             } else {
@@ -2455,12 +2475,11 @@ fn classic_row_cells(
         );
         // A theme's rules for the thumbnail (TIDAL's `._imageContainer_`):
         // corners, filters, opacity.
-        let (themed, plugin_image) = if super::plugin_dom::on() {
-            let list = &super::plugin_dom::row_list(row.context, row.index);
+        let (themed, plugin_image) = if let Some(l) = list.as_deref() {
             (
-                super::plugin_dom::row_image(list, row.index, cover_rect),
+                super::plugin_dom::row_image(l, row.index, cover_rect),
                 super::plugin_dom::picture(|| {
-                    crate::luna::dom_anchors::keys::row_cell(list, row.index, "image-img")
+                    crate::luna::dom_anchors::keys::row_cell(l, row.index, "image-img")
                 }),
             )
         } else {
@@ -2506,16 +2525,37 @@ fn classic_row_cells(
                 } else {
                     Icon::PlayFilled
                 };
-                theme::paint_icon(ui, icon, cover_rect, 16.0, Color32::WHITE);
+                if let Some(l) = list.as_deref() {
+                    super::plugin_dom::with_row_cell_key(l, row.index, "play", |key| {
+                        super::plugin_dom::paint_themed_icon(
+                            ui,
+                            key,
+                            icon,
+                            cover_rect,
+                            16.0,
+                            Color32::WHITE,
+                        );
+                    });
+                } else {
+                    theme::paint_icon(ui, icon, cover_rect, 16.0, Color32::WHITE);
+                }
             } else if playing {
                 scrim(110);
-                theme::paint_icon(
-                    ui,
-                    Icon::AudioLines,
-                    cover_rect,
-                    16.0,
-                    palette.on_cover(playing_ink),
-                );
+                let eq_color = palette.on_cover(playing_ink);
+                if let Some(l) = list.as_deref() {
+                    super::plugin_dom::with_row_cell_key(l, row.index, "play", |key| {
+                        super::plugin_dom::paint_themed_icon(
+                            ui,
+                            key,
+                            Icon::AudioLines,
+                            cover_rect,
+                            16.0,
+                            eq_color,
+                        );
+                    });
+                } else {
+                    theme::paint_icon(ui, Icon::AudioLines, cover_rect, 16.0, eq_color);
+                }
             }
         }
         x += cols.cover;
@@ -2528,15 +2568,31 @@ fn classic_row_cells(
     );
 
     // Title and artists.
-    let title_color = if is_current && !unavailable {
+    let base_title_color = if is_current && !unavailable {
         playing_ink
     } else {
         palette.text
     };
-    let subtitle_color = if hovered {
+    let base_subtitle_color = if hovered {
         palette.text
     } else {
         palette.secondary
+    };
+    let title_color = if let Some(l) = list.as_deref() {
+        super::plugin_dom::with_row_cell_key(l, row.index, "title-text", |key| {
+            let look = super::plugin_dom::anchor_look(key);
+            super::plugin_dom::look_text(key, look.as_deref(), base_title_color)
+        })
+    } else {
+        base_title_color
+    };
+    let subtitle_color = if let Some(l) = list.as_deref() {
+        super::plugin_dom::with_row_cell_key(l, row.index, "artist", |key| {
+            let look = super::plugin_dom::anchor_look(key);
+            super::plugin_dom::look_text(key, look.as_deref(), base_subtitle_color)
+        })
+    } else {
+        base_subtitle_color
     };
     let mut child = ui.new_child(
         UiBuilder::new()
@@ -2686,6 +2742,14 @@ fn classic_row_cells(
         } else {
             (Icon::Heart, palette.secondary, palette.text)
         };
+        let (color, hover) = match list.as_deref() {
+            Some(l) => match super::plugin_dom::row_glyph_cached(l, row.index, "favorite") {
+                (Some(c), _) => (c, c),
+                (None, Some(c)) => (c, hover),
+                (None, None) => (color, hover),
+            },
+            None => (color, hover),
+        };
         let tooltip = if saved == Some(true) {
             gettext(app.locale, "Remove from My Collection")
         } else {
@@ -2700,12 +2764,20 @@ fn classic_row_cells(
 
     // Duration.
     let duration_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(cols.duration, row_height));
+    let duration_color = if let Some(l) = list.as_deref() {
+        super::plugin_dom::with_row_cell_key(l, row.index, "duration", |key| {
+            let look = super::plugin_dom::anchor_look(key);
+            super::plugin_dom::look_text(key, look.as_deref(), palette.secondary)
+        })
+    } else {
+        palette.secondary
+    };
     painter.text(
         pos2(duration_rect.right() - 6.0, duration_rect.center().y),
         egui::Align2::RIGHT_CENTER,
         util::format_duration_ms(row.item.duration_ms()),
         theme::regular(13.0),
-        palette.secondary,
+        duration_color,
     );
     x += cols.duration;
 
@@ -2727,12 +2799,20 @@ fn classic_row_cells(
         {
             child.set_opacity(0.0);
         }
+        let (more_color, more_hover) = match list.as_deref() {
+            Some(l) => match super::plugin_dom::row_glyph_cached(l, row.index, "menu") {
+                (Some(c), _) => (c, c),
+                (None, Some(c)) => (c, palette.text),
+                (None, None) => (palette.secondary, palette.text),
+            },
+            None => (palette.secondary, palette.text),
+        };
         let more = theme::icon_button(
             &mut child,
             Icon::Ellipsis,
             18.0,
-            palette.secondary,
-            palette.text,
+            more_color,
+            more_hover,
             &gettext(app.locale, "More"),
         );
         show_menu_popup(&more, Some(menu_id), palette, |ui| {
@@ -4094,14 +4174,35 @@ fn tidal_row_cells(
             Some(l) => {
                 super::plugin_dom::with_row_cell_key(l, row.index, "play", |key| {
                     super::plugin_dom::scaled(ui, key, number, |ui| {
-                        theme::paint_icon(ui, icon, number, 16.0, palette.text);
+                        super::plugin_dom::paint_themed_icon(
+                            ui,
+                            key,
+                            icon,
+                            number,
+                            16.0,
+                            palette.text,
+                        );
                     });
                 });
             }
             None => theme::paint_icon(ui, icon, number, 16.0, palette.text),
         }
     } else if playing {
-        theme::paint_icon(ui, Icon::AudioLines, number, 16.0, playing_ink);
+        match list {
+            Some(l) => {
+                super::plugin_dom::with_row_cell_key(l, row.index, "play", |key| {
+                    super::plugin_dom::paint_themed_icon(
+                        ui,
+                        key,
+                        Icon::AudioLines,
+                        number,
+                        16.0,
+                        playing_ink,
+                    );
+                });
+            }
+            None => theme::paint_icon(ui, Icon::AudioLines, number, 16.0, playing_ink),
+        }
     } else if drawn("index-number") {
         let base_num = if is_current { playing_ink } else { palette.dim };
         let num_color = list
@@ -4192,15 +4293,36 @@ fn tidal_row_cells(
                 } else {
                     Icon::PlayFilled
                 };
-                theme::paint_icon(ui, icon, cover, 16.0, Color32::WHITE);
+                if let Some(l) = list {
+                    super::plugin_dom::with_row_cell_key(l, row.index, "play", |key| {
+                        super::plugin_dom::paint_themed_icon(
+                            ui,
+                            key,
+                            icon,
+                            cover,
+                            16.0,
+                            Color32::WHITE,
+                        );
+                    });
+                } else {
+                    theme::paint_icon(ui, icon, cover, 16.0, Color32::WHITE);
+                }
             } else if playing {
-                theme::paint_icon(
-                    ui,
-                    Icon::AudioLines,
-                    cover,
-                    16.0,
-                    palette.on_cover(playing_ink),
-                );
+                let eq_color = palette.on_cover(playing_ink);
+                if let Some(l) = list {
+                    super::plugin_dom::with_row_cell_key(l, row.index, "play", |key| {
+                        super::plugin_dom::paint_themed_icon(
+                            ui,
+                            key,
+                            Icon::AudioLines,
+                            cover,
+                            16.0,
+                            eq_color,
+                        );
+                    });
+                } else {
+                    theme::paint_icon(ui, Icon::AudioLines, cover, 16.0, eq_color);
+                }
             }
         }
         x += cols.cover;
@@ -4773,12 +4895,15 @@ fn tidal_row_cells(
             child.set_opacity(0.0);
         }
         let (color, hover) = glyph("menu", quiet, palette.text);
-        let more = row_icon_button(
+        let more = row_icon_button_keyed(
             &mut child,
             Icon::Ellipsis,
             color,
             hover,
             &gettext(app.locale, "More"),
+            list,
+            row.index,
+            "menu",
         );
         show_menu_popup(&more, Some(menu_id), palette, |ui| {
             super::menus::item_menu_at(
@@ -4802,12 +4927,15 @@ fn tidal_row_cells(
                 .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
         );
         let (color, hover) = glyph("add", quiet, palette.text);
-        let add = row_icon_button(
+        let add = row_icon_button_keyed(
             &mut child,
             ROW_ADD,
             color,
             hover,
             &gettext(app.locale, "Add to playlist"),
+            list,
+            row.index,
+            "add",
         );
         show_menu_popup(&add, Some(add_id), palette, |ui| {
             super::menus::add_to_playlist_menu(ui, app, std::slice::from_ref(row.item));
@@ -4836,7 +4964,11 @@ fn tidal_row_cells(
         )
     };
     let (color, hover) = glyph("favorite", color, palette.text);
-    if row_icon_button(&mut child, icon, color, hover, &tooltip).clicked() {
+    if row_icon_button_keyed(
+        &mut child, icon, color, hover, &tooltip, list, row.index, "favorite",
+    )
+    .clicked()
+    {
         app.actions
             .push(Action::ToggleSaved(row.item.uri().to_string()));
     }
@@ -4885,6 +5017,20 @@ pub(crate) fn row_icon_button(
     hover: Color32,
     tooltip: &str,
 ) -> egui::Response {
+    row_icon_button_keyed(ui, icon, color, hover, tooltip, None, 0, "")
+}
+
+#[expect(clippy::too_many_arguments)]
+fn row_icon_button_keyed(
+    ui: &mut Ui,
+    icon: Icon,
+    color: Color32,
+    hover: Color32,
+    tooltip: &str,
+    list: Option<&str>,
+    index: usize,
+    name: &str,
+) -> egui::Response {
     thread_local! {
         static ACTIVE_ROW_TINTS: std::cell::RefCell<std::collections::HashSet<egui::Id>> =
             std::cell::RefCell::new(std::collections::HashSet::new());
@@ -4893,6 +5039,13 @@ pub(crate) fn row_icon_button(
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
     });
+    if let Some(l) = list
+        && !name.is_empty()
+    {
+        super::plugin_dom::with_row_cell_key(l, index, name, |key| {
+            super::plugin_dom::note_focus_widget(response.id, key, false);
+        });
+    }
     // TIDAL's row buttons: `color .15s`. Skip `animate_bool_with_time` for
     // non-hovered rows at rest so scrolling thousands of rows never bloats
     // egui's `AnimationManager`.
@@ -4916,7 +5069,22 @@ pub(crate) fn row_icon_button(
     } else {
         color
     };
-    theme::paint_icon(ui, icon, rect, row_glyph(icon), color);
+    let size = row_glyph(icon);
+    if let Some(l) = list
+        && !name.is_empty()
+    {
+        let icon_cell = match name {
+            "menu" => "menu-icon",
+            "add" => "add-icon",
+            "favorite" => "favorite-icon",
+            _ => name,
+        };
+        super::plugin_dom::with_row_cell_key(l, index, icon_cell, |key| {
+            super::plugin_dom::paint_themed_icon(ui, key, icon, rect, size, color);
+        });
+    } else {
+        theme::paint_icon(ui, icon, rect, size, color);
+    }
     theme::focus_ring(ui, &response);
     response.on_hover_text(tooltip)
 }
@@ -5284,7 +5452,21 @@ pub fn card(
         let overlay = card_overlay(ui, &response, hovered);
         if overlay > 0.0 {
             let foot = Rect::from_min_max(pos2(drawn.left(), drawn.center().y), drawn.max);
-            if round && drawn_radius >= drawn.width() / 2.0 - 0.5 {
+            if let Some(scrim) = card_overlay_fill(card_key.as_deref()) {
+                if scrim.a() > 0 {
+                    let color = scrim.gamma_multiply(overlay);
+                    if round && drawn_radius >= drawn.width() / 2.0 - 0.5 {
+                        ui.painter()
+                            .circle_filled(drawn.center(), drawn.width() / 2.0, color);
+                    } else {
+                        ui.painter().rect_filled(
+                            drawn,
+                            CornerRadius::same(drawn_radius.clamp(0.0, 255.0).round() as u8),
+                            color,
+                        );
+                    }
+                }
+            } else if round && drawn_radius >= drawn.width() / 2.0 - 0.5 {
                 ui.painter().circle_filled(
                     drawn.center(),
                     drawn.width() / 2.0,
@@ -5498,6 +5680,20 @@ pub fn card(
     }
 }
 
+/// Returns a theme's explicit `card-overlay:<idx>` scrim fill (claiming it
+/// from `underlay`), or `None` while Luna is off or no theme overrides it.
+fn card_overlay_fill(card_key: Option<&str>) -> Option<Color32> {
+    if !super::plugin_dom::on() {
+        return None;
+    }
+    let idx = card_key?.strip_prefix("card:")?.parse::<usize>().ok()?;
+    let key = crate::luna::dom_anchors::keys::card_overlay(idx);
+    let look = super::plugin_dom::anchor_look(&key)?;
+    let fill = look.fill?;
+    super::plugin_dom::claim_fill_of(&key);
+    Some(fill)
+}
+
 /// A theme's box behind a card (Meteor Night's glass, the cotton candy
 /// family's gradient cards), painted under it; its padding insets the
 /// cover and the words inside the same cell. Returns the card's content
@@ -5506,16 +5702,17 @@ fn themed_card(ui: &Ui, rect: Rect, width: f32, artist: bool) -> (Rect, f32, Opt
     let Some(key) = super::plugin_dom::grid_card(rect, artist) else {
         return (rect, width, None);
     };
-    let Some(style) = super::plugin_dom::grid_card_style(&key) else {
+    let style = super::plugin_dom::grid_card_style(&key);
+    let paints =
+        style.is_some() || super::plugin_dom::anchor_look(&key).is_some_and(|l| l.paints_box());
+    if !paints {
         return (rect, width, Some(key));
-    };
-    let radius = CornerRadius::same(style.radius.clamp(0.0, 255.0).round() as u8);
-    if let Some(fill) = style.fill {
-        super::plugin_dom::claim_fill_of(&key);
-        ui.painter().rect_filled(rect, radius, fill);
     }
-    super::plugin_dom::paint_host_layers(ui, &key, rect);
-    let [top, right, _, left] = style.padding;
+    let radius = style.map_or(CornerRadius::same(4), |s| {
+        CornerRadius::same(s.radius.clamp(0.0, 255.0).round() as u8)
+    });
+    super::plugin_dom::paint_card_layers(ui, &key, rect, radius);
+    let [top, right, _, left] = style.map_or([0.0; 4], |s| s.padding);
     let inner = Rect::from_min_max(
         rect.min + vec2(left, top),
         pos2(rect.right() - right, rect.bottom()),
@@ -5982,12 +6179,14 @@ pub fn collection_card(
         if let Some(key) = &card_key {
             super::plugin_dom::grid_card_box(key, card_box);
         }
-        if let (Some(style), Some(key)) = (style, &card_key) {
-            let radius = CornerRadius::same(style.radius.clamp(0.0, 255.0).round() as u8);
-            if let Some(fill) = style.fill {
-                ui.painter().rect_filled(card_box, radius, fill);
-            }
-            super::plugin_dom::paint_host_layers(ui, key, card_box);
+        if let Some(key) = &card_key
+            && (style.is_some()
+                || super::plugin_dom::anchor_look(key).is_some_and(|l| l.paints_box()))
+        {
+            let radius = style.map_or(CornerRadius::same(4), |s| {
+                CornerRadius::same(s.radius.clamp(0.0, 255.0).round() as u8)
+            });
+            super::plugin_dom::paint_card_layers(ui, key, card_box, radius);
         }
         let rect = Rect::from_min_max(
             card_box.min + vec2(pad_left, pad_top),
@@ -6008,7 +6207,18 @@ pub fn collection_card(
         );
         let overlay = card_overlay(ui, &response, hovered);
         if overlay > 0.0 {
-            if circular {
+            if let Some(scrim) = card_overlay_fill(card_key.as_deref()) {
+                if scrim.a() > 0 {
+                    let color = scrim.gamma_multiply(overlay);
+                    if circular {
+                        ui.painter()
+                            .circle_filled(drawn.center(), drawn.width() / 2.0, color);
+                    } else {
+                        ui.painter()
+                            .rect_filled(drawn, CornerRadius::same(3), color);
+                    }
+                }
+            } else if circular {
                 ui.painter().circle_filled(
                     drawn.center(),
                     drawn.width() / 2.0,
@@ -8047,8 +8257,39 @@ pub(crate) fn search_field_in(
             }
         }
     }
-    // TIDAL desktop rings the field in solid white while it has focus.
-    if has_focus {
+    let input = match look {
+        SearchLook::Header => Some(crate::luna::dom_anchors::keys::SEARCH_INPUT),
+        SearchLook::Own(_, input) => Some(input),
+        SearchLook::Pill => None,
+    };
+    if let Some(input_key) = input {
+        super::plugin_dom::note_focus_widget(id, input_key, true);
+    }
+    // TIDAL desktop rings the field in solid white while it has focus, unless
+    // a theme draws its own border or box-shadow around the field.
+    let themed_focus_frame = super::plugin_dom::on() && {
+        let has_frame = |k: &str| {
+            super::plugin_dom::anchor_look(k).is_some_and(|l| {
+                l.sides.is_some()
+                    || l.sides_styled
+                        .as_ref()
+                        .is_some_and(|s| s.has_visible_side())
+                    || l.border_image.is_some()
+                    || l.has_outer_shadow()
+                    || l.has_inset_shadow()
+            })
+        };
+        match look {
+            SearchLook::Header => {
+                has_frame(crate::luna::dom_anchors::keys::SEARCH)
+                    || has_frame(crate::luna::dom_anchors::keys::SEARCH_FIELD)
+                    || has_frame(crate::luna::dom_anchors::keys::SEARCH_INPUT)
+            }
+            SearchLook::Own(field, inp) => has_frame(field) || has_frame(inp),
+            SearchLook::Pill => false,
+        }
+    };
+    if has_focus && !themed_focus_frame {
         ui.painter().rect_stroke(
             rect,
             corner,
@@ -8063,9 +8304,25 @@ pub(crate) fn search_field_in(
         secondary: themed.and_then(|s| s.color).unwrap_or(palette.secondary),
         ..*palette
     };
-    Icon::Search
-        .image(palette.secondary, 14.0)
-        .paint_at(ui, icon_rect);
+    let icon_key = match look {
+        SearchLook::Header => Some(crate::luna::dom_anchors::keys::SEARCH_ICON),
+        SearchLook::Own(field, _) => Some(field),
+        SearchLook::Pill => None,
+    };
+    if let Some(k) = icon_key {
+        super::plugin_dom::paint_themed_icon(
+            ui,
+            k,
+            Icon::Search,
+            icon_rect,
+            14.0,
+            palette.secondary,
+        );
+    } else {
+        Icon::Search
+            .image(palette.secondary, 14.0)
+            .paint_at(ui, icon_rect);
+    }
     let field_rect = Rect::from_min_max(
         pos2(rect.left() + 44.0, rect.top() + 1.0),
         pos2(rect.right() - 36.0, rect.bottom() - 1.0),
@@ -8079,11 +8336,6 @@ pub(crate) fn search_field_in(
     child.visuals_mut().weak_text_color = Some(palette.secondary);
     // The text box is TIDAL's `input`: one a plugin hid shows no words and
     // takes no typing, the pill round it stays.
-    let input = match look {
-        SearchLook::Header => Some(crate::luna::dom_anchors::keys::SEARCH_INPUT),
-        SearchLook::Own(_, input) => Some(input),
-        SearchLook::Pill => None,
-    };
     if input.is_some_and(|key| super::plugin_dom::shown(key) != super::plugin_dom::Shown::Drawn) {
         child.set_invisible();
     }
@@ -8170,6 +8422,10 @@ pub fn switch(ui: &mut Ui, palette: &Palette, label: &str, on: &mut bool) -> egu
         *on = !*on;
         response.mark_changed();
     }
+    let switch_key = super::plugin_dom::current_settings_switch_key();
+    if let Some(key) = &switch_key {
+        super::plugin_dom::note_focus_widget(response.id, key, false);
+    }
     if ui.is_rect_visible(rect) {
         let t = ui.ctx().animate_bool(response.id, *on);
         let on_fill = if palette.dark {
@@ -8183,15 +8439,29 @@ pub fn switch(ui: &mut Ui, palette: &Palette, label: &str, on: &mut bool) -> egu
             palette.surface_active
         };
         let fill = egui::lerp(egui::Rgba::from(off_fill)..=egui::Rgba::from(on_fill), t);
-        let fill = if ui.is_enabled() {
+        let base_fill = if ui.is_enabled() {
             Color32::from(fill)
         } else {
             Color32::from(fill).gamma_multiply(0.4)
         };
-        ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+        let pill_corners = CornerRadius::same((rect.height() / 2.0).round() as u8);
+        let mut knob_color = palette.window;
+        if let Some(key) = &switch_key
+            && let Some(look) = super::plugin_dom::anchor_look(key)
+            && look.paints_box()
+        {
+            let fill = look.fill.filter(|c| c.a() > 0).unwrap_or(base_fill);
+            super::plugin_dom::paint_look_with_fill(ui, key, &look, rect, pill_corners, fill);
+            if let Some(c) = look.icon.or(look.text).filter(|c| c.a() > 0) {
+                knob_color = c;
+            }
+        } else {
+            ui.painter()
+                .rect_filled(rect, rect.height() / 2.0, base_fill);
+        }
         let knob_x = egui::lerp(rect.left() + 12.0..=rect.right() - 13.0, t);
         ui.painter()
-            .circle_filled(pos2(knob_x, rect.center().y), 9.0, palette.window);
+            .circle_filled(pos2(knob_x, rect.center().y), 9.0, knob_color);
     }
     let noted = super::plugin_dom::rect(rect);
     let state = *on;
@@ -8249,15 +8519,30 @@ pub fn setting_row_sized(
             s.row(None);
         }
     });
+    let row_key = super::plugin_dom::current_settings_row_key();
     let top = ui.cursor().top();
-    let description_color = if palette.dark {
+    let base_description_color = if palette.dark {
         Color32::from_rgb(175, 175, 182)
     } else {
         palette.secondary
     };
+    let (title_color, description_color) = if let Some(rk) = &row_key {
+        let row_look = super::plugin_dom::anchor_look(rk);
+        let row_ink = super::plugin_dom::look_text(rk, row_look.as_deref(), palette.text);
+        let title_key = format!("{rk}:title");
+        let title_look = super::plugin_dom::anchor_look(&title_key);
+        let title_ink = super::plugin_dom::look_text(&title_key, title_look.as_deref(), row_ink);
+        let desc_key = format!("{rk}:description");
+        let desc_look = super::plugin_dom::anchor_look(&desc_key);
+        let desc_ink =
+            super::plugin_dom::look_text(&desc_key, desc_look.as_deref(), base_description_color);
+        (title_ink, desc_ink)
+    } else {
+        (palette.text, base_description_color)
+    };
     let text = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        let title = theme::text(ui, label, theme::semibold(14.0), palette.text).rect;
+        let title = theme::text(ui, label, theme::semibold(14.0), title_color).rect;
         let title = (label.to_string(), super::plugin_dom::rect(title));
         note_settings(|s| {
             if let Some(row) = s.open() {

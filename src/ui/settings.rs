@@ -235,10 +235,20 @@ fn card_with_gap(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     note(SettingsPage::card);
-    let card = Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, widgets::setting_card_line(palette)))
-        .corner_radius(CornerRadius::same(16))
+    let card_key = super::plugin_dom::current_settings_card_key();
+    let themed_card = card_key
+        .as_deref()
+        .filter(|k| super::plugin_dom::anchor_look(k).is_some_and(|l| l.paints_box()));
+    let stroke = Stroke::new(1.0, widgets::setting_card_line(palette));
+    let corners = CornerRadius::same(16);
+    let bg_slot = themed_card.map(|_| ui.painter().add(egui::Shape::Noop));
+    let frame = if themed_card.is_some() {
+        Frame::new().fill(Color32::TRANSPARENT).stroke(Stroke::NONE)
+    } else {
+        Frame::new().fill(fill).stroke(stroke)
+    };
+    let card = frame
+        .corner_radius(corners)
         .inner_margin(Margin::symmetric(
             widgets::SETTING_CARD_MARGIN_X as i8,
             widgets::SETTING_ROW_PADDING as i8,
@@ -250,6 +260,18 @@ fn card_with_gap(
         })
         .response
         .rect;
+    if let (Some(slot), Some(key)) = (bg_slot, themed_card) {
+        super::plugin_dom::paint_card_into(
+            ui,
+            slot,
+            key,
+            card,
+            corners,
+            fill,
+            stroke,
+            egui::epaint::Shadow::NONE,
+        );
+    }
     let noted = super::plugin_dom::rect(card);
     note(|s| s.card_rect(noted));
     ui.add_space(gap_after);
@@ -391,6 +413,12 @@ fn clickable_row(
     trailing_icon: Icon,
 ) -> egui::Response {
     widgets::setting_row_separator(ui, palette);
+    note(|s| {
+        if !s.open_row {
+            s.row(None);
+        }
+    });
+    let row_key = super::plugin_dom::current_settings_row_key();
     let top = ui.cursor().top();
     let has_desc = !description.is_empty();
     let row_height = if has_desc { 42.0 } else { 24.0 };
@@ -398,35 +426,59 @@ fn clickable_row(
         Vec2::new(ui.available_width(), row_height),
         egui::Sense::click(),
     );
+    if let Some(rk) = &row_key {
+        super::plugin_dom::note_focus_widget(response.id, rk, false);
+    }
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        if response.hovered() {
-            let hover_fill = if palette.dark {
+        let hover_fill = if response.hovered() {
+            if palette.dark {
                 Color32::from_white_alpha(10)
             } else {
                 palette.surface.gamma_multiply(0.7)
-            };
-            painter.rect_filled(
-                rect.expand2(Vec2::new(widgets::SETTING_CARD_MARGIN_X - 4.0, 10.0)),
-                CornerRadius::same(10),
-                hover_fill,
-            );
-        }
-        let desc_color = if palette.tidal_dark() {
+            }
+        } else {
+            Color32::TRANSPARENT
+        };
+        let box_rect = rect.expand2(Vec2::new(widgets::SETTING_CARD_MARGIN_X - 4.0, 10.0));
+        let row_look = if let Some(rk) = &row_key {
+            super::plugin_dom::paint_part(ui, rk, box_rect, CornerRadius::same(10), hover_fill)
+        } else {
+            if hover_fill.a() > 0 {
+                ui.painter()
+                    .rect_filled(box_rect, CornerRadius::same(10), hover_fill);
+            }
+            None
+        };
+        let base_desc_color = if palette.tidal_dark() {
             Color32::from_rgb(175, 175, 182)
         } else {
             palette.secondary
         };
+        let (title_color, desc_color) = if let Some(rk) = &row_key {
+            let row_ink = super::plugin_dom::look_text(rk, row_look.as_deref(), palette.text);
+            let title_key = format!("{rk}:title");
+            let title_look = super::plugin_dom::anchor_look(&title_key);
+            let title_ink =
+                super::plugin_dom::look_text(&title_key, title_look.as_deref(), row_ink);
+            let desc_key = format!("{rk}:description");
+            let desc_look = super::plugin_dom::anchor_look(&desc_key);
+            let desc_ink =
+                super::plugin_dom::look_text(&desc_key, desc_look.as_deref(), base_desc_color);
+            (title_ink, desc_ink)
+        } else {
+            (palette.text, base_desc_color)
+        };
+        let painter = ui.painter();
         if has_desc {
             painter.text(
                 egui::pos2(rect.left(), rect.top() + 1.0),
                 egui::Align2::LEFT_TOP,
                 title,
                 theme::semibold(14.0),
-                palette.text,
+                title_color,
             );
             painter.text(
                 egui::pos2(rect.left(), rect.top() + 23.0),
@@ -441,11 +493,11 @@ fn clickable_row(
                 egui::Align2::LEFT_CENTER,
                 title,
                 theme::semibold(14.0),
-                palette.text,
+                title_color,
             );
         }
         let icon_color = if response.hovered() {
-            palette.text
+            title_color
         } else {
             palette.secondary
         };
@@ -453,14 +505,19 @@ fn clickable_row(
             egui::pos2(rect.right() - 8.0, rect.center().y),
             Vec2::splat(16.0),
         );
-        theme::paint_icon(ui, trailing_icon, icon_rect, 15.0, icon_color);
+        let trailing_color = if let Some(rk) = &row_key {
+            super::plugin_dom::paint_themed_icon(ui, rk, trailing_icon, icon_rect, 15.0, icon_color)
+        } else {
+            theme::paint_icon(ui, trailing_icon, icon_rect, 15.0, icon_color);
+            icon_color
+        };
         if let Some(trailing) = trailing_label {
-            painter.text(
+            ui.painter().text(
                 egui::pos2(icon_rect.left() - 8.0, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 trailing,
                 theme::medium(13.0),
-                icon_color,
+                trailing_color,
             );
         }
     }
@@ -581,13 +638,16 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
     let search_hint = gettext(locale, "Search settings").into_owned();
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 24.0;
-        for (choice, label) in [
+        for (tab_idx, (choice, label)) in [
             (SettingsTab::General, gettext(locale, "General")),
             (SettingsTab::Playback, gettext(locale, "Playback")),
             (SettingsTab::Downloads, gettext(locale, "Downloads")),
             (SettingsTab::Account, gettext(locale, "Account")),
             (SettingsTab::About, gettext(locale, "About")),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let name = choice.name();
             let selected = tab == choice && filter.trim().is_empty();
             // Laid out without a colour, so the tab's own (grey at rest)
@@ -599,6 +659,8 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
             );
             let (rect, response) =
                 ui.allocate_exact_size(Vec2::new(galley.size().x, 35.0), egui::Sense::click());
+            let tab_key = crate::luna::dom_anchors::keys::settings_tab(tab_idx);
+            super::plugin_dom::note_focus_widget(response.id, &tab_key, false);
             tabs_bottom = Some(rect.bottom());
             // TIDAL's paging tabs: `color .1s` on the enter curve, and the
             // underline grows in (`height .1s`).
@@ -621,7 +683,23 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
             );
             // TIDAL desktop's resting tabs read about #8f8f95 on black.
             let rest = palette.secondary;
-            let color = crate::motion::blend(rest, palette.text, lit);
+            let mut color = crate::motion::blend(rest, palette.text, lit);
+            let mut line_color = palette.text;
+            if super::plugin_dom::on() {
+                let tab_look = super::plugin_dom::anchor_look(&tab_key);
+                if let Some(look) = tab_look.as_deref()
+                    && look.paints_box()
+                {
+                    super::plugin_dom::paint_look(ui, &tab_key, look, rect, CornerRadius::same(6));
+                }
+                let text_key = format!("{tab_key}:text");
+                let text_look = super::plugin_dom::anchor_look(&text_key);
+                let after_tab = super::plugin_dom::look_text(&tab_key, tab_look.as_deref(), color);
+                color = super::plugin_dom::look_text(&text_key, text_look.as_deref(), after_tab);
+                if selected {
+                    line_color = color;
+                }
+            }
             ui.painter()
                 .galley(egui::pos2(rect.left(), rect.top() + 6.0), galley, color);
             let line =
@@ -633,7 +711,7 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
                         rect.right_bottom(),
                     ),
                     1.0,
-                    palette.text,
+                    line_color,
                 );
             }
             response.widget_info(|| {
@@ -651,7 +729,7 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             search_rect = Some(
-                widgets::search_field(
+                widgets::search_field_as(
                     ui,
                     &palette,
                     locale,
@@ -659,6 +737,10 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
                     &mut filter,
                     &search_hint,
                     ui.available_width().min(240.0),
+                    widgets::SearchLook::Own(
+                        crate::luna::dom_anchors::keys::SETTINGS_SEARCH,
+                        crate::luna::dom_anchors::keys::SETTINGS_SEARCH,
+                    ),
                 )
                 .rect,
             );
