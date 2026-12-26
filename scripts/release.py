@@ -2,16 +2,19 @@
 """Build, package and sign a Tidalfast release for the update host.
 
     python -I scripts/release.py --channel stable [--notes NOTES.md]
+    python -I scripts/release.py --channel stable --artifacts-dir ci-dist [--notes NOTES.md]
 
 Builds `cargo build --release` for this computer (or --target), packages it
 the way fastframe-update expects (`tidalfast-v<version>-<target>.zip` on
 Windows, `.tar.gz` on Linux, each holding `tidalfast-v<version>-<target>/`
 with the executable and the portable marker), adds the Inno Setup program
 when ISCC is available (--installer), and any prebuilt files passed with
---extra PLATFORM=PATH (an AppImage, an .msi, a macOS disk image). The Linux
-downloads built in WSL by scripts/release-linux.sh (portable archive,
-AppImage, .deb, .rpm) join the same release with --linux-dir DIR, so one
-signed manifest lists Windows and Linux. It then writes, in dist/<version>/:
+--extra PLATFORM=PATH (an AppImage, an .msi, a macOS disk image). Linux
+downloads (x86_64 and/or aarch64 portable archive, AppImage, .deb, .rpm)
+join the same release with --linux-dir DIR, or pass --artifacts-dir DIR to
+assemble and sign a full multi-architecture release from prebuilt CI
+downloads (Windows x86_64/aarch64, Linux x86_64/aarch64, macOS universal)
+without building locally. It writes, in dist/<version>/:
 
     the downloads
     checksums.txt, checksums.txt.sig   sha256sum list + raw Ed25519 signature
@@ -37,6 +40,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -46,13 +50,23 @@ ROOT = Path(__file__).resolve().parent.parent
 SLUG = "tidalfast"
 CHANNELS = ("stable", "beta", "dev")
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?")
-# Rust target triple -> manifest platform prefix.
+# Rust target triple (or macOS universal) -> manifest platform prefix.
 PLATFORMS = {
     "x86_64-pc-windows-msvc": "windows-x86_64",
     "aarch64-pc-windows-msvc": "windows-aarch64",
     "x86_64-unknown-linux-gnu": "linux-x86_64",
     "aarch64-unknown-linux-gnu": "linux-aarch64",
+    "macos-universal": "macos-universal",
 }
+PE_MACHINES = {"x86_64": 0x8664, "aarch64": 0xAA64}
+ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
+IGNORED_ARTIFACT_FILES = frozenset({
+    "checksums.txt",
+    "checksums.txt.sig",
+    "latest.json",
+    "latest.json.sig",
+    "UPLOAD.txt",
+})
 
 
 HISTORY_LIMIT = 30
@@ -252,11 +266,160 @@ def package(binary, version, target, out):
     return archive
 
 
+def _pe_machine_bytes(data):
+    """PE machine type from a Windows executable header, or None if not PE."""
+    if len(data) < 64 or data[:2] != b"MZ":
+        return None
+    offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if offset + 6 > len(data) or data[offset:offset + 4] != b"PE\0\0":
+        return None
+    return struct.unpack_from("<H", data, offset + 4)[0]
+
+
+def _elf_machine_bytes(data):
+    """ELF e_machine from a Linux binary header, or None if not ELF."""
+    if len(data) < 20 or data[:4] != b"\x7fELF":
+        return None
+    endian = "<" if data[5] == 1 else ">"
+    return struct.unpack_from(f"{endian}H", data, 18)[0]
+
+
+def _validate_linux_tar(path, version, arch):
+    expected = f"{SLUG}-v{version}-{arch}-unknown-linux-gnu"
+    if path.name != expected + ".tar.gz":
+        fail(f"{path.name} should be called {expected}.tar.gz")
+    with tarfile.open(path) as tarred:
+        try:
+            member = tarred.getmember(f"{expected}/{SLUG}")
+        except KeyError:
+            fail(f"{path.name}: missing {expected}/{SLUG}")
+        if not member.isfile() or not member.mode & 0o111:
+            fail(f"{path.name}: {SLUG} is not an executable file")
+        extracted = tarred.extractfile(member)
+        head = extracted.read(64) if extracted else b""
+        machine = _elf_machine_bytes(head)
+        if machine is not None and machine != ELF_MACHINES[arch]:
+            fail(f"{path.name}: ELF machine {machine} does not match {arch}")
+
+
+def _validate_windows_zip(path, version, arch):
+    expected = f"{SLUG}-v{version}-{arch}-pc-windows-msvc"
+    if path.name != expected + ".zip":
+        fail(f"{path.name} should be called {expected}.zip")
+    with zipfile.ZipFile(path) as zipped:
+        names = set(zipped.namelist())
+        exe_member = f"{expected}/{SLUG}.exe"
+        marker_member = f"{expected}/{SLUG}-portable.txt"
+        if exe_member not in names:
+            fail(f"{path.name}: missing {exe_member}")
+        if marker_member not in names:
+            fail(f"{path.name}: missing {marker_member}")
+        head = zipped.read(exe_member)[:4096]
+        machine = _pe_machine_bytes(head)
+        if machine is not None and machine != PE_MACHINES[arch]:
+            fail(f"{path.name}: PE machine 0x{machine:04x} does not match {arch}")
+
+
+def _validate_appimage(path, arch):
+    with path.open("rb") as stream:
+        head = stream.read(64)
+    machine = _elf_machine_bytes(head)
+    if machine is not None and machine != ELF_MACHINES[arch]:
+        fail(f"{path.name}: ELF machine {machine} does not match {arch}")
+
+
+def _linux_arch_of(filename):
+    """Infers `x86_64` or `aarch64` from a Linux download file name."""
+    if re.search(r"(?:^|[-_.])(aarch64|arm64)(?:$|[-_.])", filename):
+        return "aarch64"
+    if re.search(r"(?:^|[-_.])(x86_64|amd64)(?:$|[-_.])", filename):
+        return "x86_64"
+    return None
+
+
+def classify_artifact(path, version):
+    """Maps a prebuilt download file for `version` to `(platform_tag, canonical_name)`.
+
+    Returns `None` for non-download files (checksums, manifests, source/recipe
+    archives) and fails on wrong-version or unrecognized release downloads.
+    """
+    name = path.name
+    if name in IGNORED_ARTIFACT_FILES or name.endswith((".sig", ".sha256", ".sha256sum")):
+        return None
+    stem = f"{SLUG}-v{version}-"
+    if name == f"{stem}source.tar.gz" or "-recipes." in name or name.endswith("-recipes.tar.gz"):
+        return None
+
+    # Exact canonical release download names.
+    for arch in ("x86_64", "aarch64"):
+        windows_stem = f"{stem}{arch}-pc-windows-msvc"
+        if name == f"{windows_stem}.zip":
+            return (f"windows-{arch}", name)
+        if name == f"{windows_stem}-setup.exe":
+            return (f"windows-{arch}-installer", name)
+        if name == f"{windows_stem}.msi":
+            return (f"windows-{arch}-msi", name)
+        if name == f"{stem}{arch}-unknown-linux-gnu.tar.gz":
+            return (f"linux-{arch}-tar", name)
+        if name == f"{stem}{arch}.AppImage":
+            return (f"linux-{arch}-appimage", name)
+        if name == f"{stem}{arch}.deb":
+            return (f"linux-{arch}-deb", name)
+        if name == f"{stem}{arch}.rpm":
+            return (f"linux-{arch}-rpm", name)
+        if name == f"{stem}{arch}.flatpak":
+            return (f"linux-{arch}-flatpak", name)
+
+    if name == f"{stem}macos-universal.dmg":
+        return ("macos-universal", name)
+
+    # Native-packages / nFPM package filenames for the exact version.
+    nfpm_patterns = (
+        (rf"^{re.escape(SLUG)}[_-](?:v)?{re.escape(version)}[_-](amd64|x86_64)\.deb$", "linux-x86_64-deb", f"{stem}x86_64.deb"),
+        (rf"^{re.escape(SLUG)}[_-](?:v)?{re.escape(version)}[_-](arm64|aarch64)\.deb$", "linux-aarch64-deb", f"{stem}aarch64.deb"),
+        (rf"^{re.escape(SLUG)}-{re.escape(version)}-\d+\.(x86_64|amd64)\.rpm$", "linux-x86_64-rpm", f"{stem}x86_64.rpm"),
+        (rf"^{re.escape(SLUG)}-{re.escape(version)}-\d+\.(aarch64|arm64)\.rpm$", "linux-aarch64-rpm", f"{stem}aarch64.rpm"),
+        (rf"^{re.escape(stem)}amd64\.AppImage$", "linux-x86_64-appimage", f"{stem}x86_64.AppImage"),
+        (rf"^{re.escape(stem)}arm64\.AppImage$", "linux-aarch64-appimage", f"{stem}aarch64.AppImage"),
+    )
+    for pattern, tag, canonical in nfpm_patterns:
+        if re.fullmatch(pattern, name):
+            return (tag, canonical)
+
+    if name.startswith(f"{SLUG}-v") and not name.startswith(stem):
+        fail(f"{name} does not start with {stem}; it is for another version")
+    if name.endswith((".zip", ".tar.gz", ".exe", ".msi", ".AppImage", ".deb", ".rpm", ".flatpak", ".dmg")):
+        fail(f"{name}: unrecognized release download for version {version}")
+    return None
+
+
+def validate_artifact(platform, path, version):
+    """Sanity-checks a prebuilt download before it enters a signed manifest."""
+    if path.is_symlink() or not path.is_file():
+        fail(f"{path.name} is not a regular file")
+    if path.stat().st_size == 0:
+        fail(f"{path.name} is empty")
+    for arch in ("x86_64", "aarch64"):
+        if platform == f"linux-{arch}-tar":
+            _validate_linux_tar(path, version, arch)
+        elif platform == f"windows-{arch}":
+            _validate_windows_zip(path, version, arch)
+        elif platform == f"linux-{arch}-appimage":
+            _validate_appimage(path, arch)
+
+
 def linux_downloads(directory, version):
-    """The Linux files in `directory`: (platform tag, path), checked."""
+    """The Linux files in `directory`: (platform tag, path), checked.
+
+    Accepts `x86_64` alone, `aarch64` alone, or both together. Each
+    architecture present must supply all four formats (tar, AppImage, deb, rpm).
+    """
     found = []
     stem = f"{SLUG}-v{version}-"
+    arches_seen = set()
     for path in sorted(directory.iterdir()):
+        if not path.is_file():
+            continue
         for suffix, kind in LINUX_DOWNLOADS.items():
             if path.name.endswith(suffix):
                 break
@@ -264,22 +427,47 @@ def linux_downloads(directory, version):
             continue
         if not path.name.startswith(stem):
             fail(f"{path.name} does not start with {stem}; it is for another version")
-        if "-aarch64" in path.name or "arm64" in path.name:
-            fail(f"{path.name}: only x86_64 Linux downloads are supported here")
-        found.append((f"linux-x86_64-{kind}", path))
+        arch = _linux_arch_of(path.name[len(stem):])
+        if arch is None:
+            fail(f"{path.name}: could not determine Linux architecture (expected x86_64 or aarch64)")
+        arches_seen.add(arch)
+        found.append((f"linux-{arch}-{kind}", path))
+    if not arches_seen:
+        fail(f"{directory} has no Linux downloads for version {version}")
     tags = [tag for tag, _ in found]
-    for kind in LINUX_DOWNLOADS.values():
-        if tags.count(f"linux-x86_64-{kind}") != 1:
-            fail(f"{directory} needs exactly one linux-x86_64-{kind} download")
+    for arch in sorted(arches_seen):
+        for kind in LINUX_DOWNLOADS.values():
+            expected_tag = f"linux-{arch}-{kind}"
+            if tags.count(expected_tag) != 1:
+                fail(f"{directory} needs exactly one {expected_tag} download")
     for tag, path in found:
-        if tag == "linux-x86_64-tar":
-            expected = f"{stem}x86_64-unknown-linux-gnu"
-            if path.name != expected + ".tar.gz":
-                fail(f"{path.name} should be called {expected}.tar.gz")
-            with tarfile.open(path) as tarred:
-                member = tarred.getmember(f"{expected}/{SLUG}")
-                if not member.isfile() or not member.mode & 0o111:
-                    fail(f"{path.name}: {SLUG} is not an executable file")
+        validate_artifact(tag, path, version)
+    return found
+
+
+def artifacts_downloads(directory, version):
+    """Finds and validates prebuilt downloads inside `directory` (flat or nested)."""
+    found = []
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file() and not path.is_symlink():
+            continue
+        classified = classify_artifact(path, version)
+        if classified is None:
+            continue
+        platform, canonical = classified
+        validate_artifact(platform, path, version)
+        found.append((platform, canonical, path))
+    if not found:
+        fail(f"{directory} has no release downloads for version {version}")
+    seen_tags = {}
+    seen_names = {}
+    for platform, canonical, path in found:
+        if platform in seen_tags:
+            fail(f"duplicate download for {platform}: {seen_tags[platform]} and {path}")
+        if canonical in seen_names:
+            fail(f"two downloads share file name {canonical}: {seen_names[canonical]} and {path}")
+        seen_tags[platform] = path
+        seen_names[canonical] = path
     return found
 
 
@@ -306,6 +494,71 @@ def installer(binary, version, target, out, iscc):
     return path
 
 
+def write_signed_release(assets, version, channel, notes_text, out, private):
+    """Writes checksums.txt(.sig), latest.json(.sig) and UPLOAD.txt into `out`."""
+    names = [path.name for _, path in assets]
+    if len(set(names)) != len(names):
+        fail("two downloads share a file name")
+    tags = [name for name, _ in assets]
+    if len(set(tags)) != len(tags):
+        fail("two downloads share a platform tag")
+
+    checksums = out / "checksums.txt"
+    checksums.write_bytes(
+        "".join(f"{sha256(path)}  {path.name}\n" for _, path in sorted(assets, key=lambda a: a[1].name)).encode("ascii")
+    )
+    signature = out / "checksums.txt.sig"
+    signature.write_bytes(private.sign(checksums.read_bytes()))
+    assets = [*assets, ("checksums", checksums), ("checksums-signature", signature)]
+
+    manifest = {
+        "version": version,
+        "channel": channel,
+        "notes": notes_text,
+        # Older apps ignore this; newer ones show every release they skipped.
+        "history": release_history(version),
+        "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "assets": [
+            {
+                "platform": name,
+                "filename": path.name,
+                "url": f"v/{version}/{path.name}",
+                "size": path.stat().st_size,
+                "sha256": sha256(path),
+            }
+            for name, path in assets
+        ],
+    }
+    # UTF-8 without escapes and with no trailing newline: the host serves the
+    # exact text it is given (its upload decodes escapes, which would change
+    # the bytes), and the signature covers exactly these bytes.
+    latest = out / "latest.json"
+    latest.write_bytes(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    latest_signature = base64.b64encode(private.sign(latest.read_bytes())).decode("ascii")
+    (out / "latest.json.sig").write_text(latest_signature, encoding="ascii", newline="")
+    private.public_key().verify(base64.b64decode(latest_signature), latest.read_bytes())
+
+    lines = [
+        f"Tidalfast {version} for the {channel} channel",
+        "",
+        f"1. Create version {version} (channel: {channel}) on the tidalfast resource",
+        "   and attach these files to it (served at v/<version>/<filename>):",
+        *[f"     {path.name}  ({path.stat().st_size} bytes, platform {name})" for name, path in assets],
+        "",
+        f"2. Set the signed manifest for channel '{channel}':",
+        "     manifest_json = the exact contents of latest.json (no edits, no added newline)",
+        "     signature     = the contents of latest.json.sig (base64)",
+        "",
+        "3. Save (publish) the draft, then check with the updater key that",
+        f"   channels/{channel}/latest.json and latest.json.sig answer 200.",
+        "",
+        "Files are only offered once both steps are live: the app downloads",
+        "nothing the signed manifest does not list with this size and digest.",
+    ]
+    (out / "UPLOAD.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return lines, manifest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--channel", choices=CHANNELS, default="stable")
@@ -328,7 +581,12 @@ def main():
     parser.add_argument(
         "--linux-dir",
         type=Path,
-        help="folder from scripts/release-linux.sh: the x86_64 Linux archive, AppImage, .deb and .rpm",
+        help="folder holding Linux downloads (x86_64 and/or aarch64 archive, AppImage, .deb and .rpm)",
+    )
+    parser.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        help="folder of prebuilt CI downloads (flat or nested) to validate and sign without building locally",
     )
     parser.add_argument(
         "--package-only",
@@ -340,6 +598,8 @@ def main():
     args = parser.parse_args()
 
     if args.package_only:
+        if args.artifacts_dir:
+            fail("--package-only cannot be combined with --artifacts-dir")
         target = args.target or host_target()
         version = cargo_version()
         binary = args.binary.resolve() if args.binary else executable(target)
@@ -361,36 +621,50 @@ def main():
     if args.channel == "stable" and match.group(4):
         fail(f"{version} is a pre-release; publish it on beta or dev")
 
-    target = args.target or host_target()
-    if target not in PLATFORMS:
-        fail(f"no update platform for {target}")
-    platform = PLATFORMS[target]
-
     out = args.out / version
     if out.exists() and any(out.iterdir()):
         fail(f"{out} is not empty; remove it first")
     out.mkdir(parents=True, exist_ok=True)
 
-    if not args.skip_build and not args.binary:
-        key = update_key(args)
-        if not key and not args.allow_no_key:
-            fail("no updater key (TIDALFAST_UPDATE_KEY / TIDALFAST_UPDATE_KEY_FILE); "
-                 "pass --allow-no-key for a build without updates")
-        build(args, target, key)
-    binary = args.binary.resolve() if args.binary else executable(target)
-    check_reported_version(binary, version, target)
-
     assets = []
-    archive = package(binary, version, target, out)
-    assets.append((platform if "windows" in target else f"{platform}-tar", archive))
-    if args.installer:
-        if "windows" not in target:
-            fail("--installer is for Windows targets")
-        assets.append((f"{platform}-installer", installer(binary, version, target, out, args.iscc)))
+    target = None
+    if args.artifacts_dir:
+        if args.binary or args.installer:
+            fail("--artifacts-dir cannot be combined with --binary or --installer")
+        if not args.artifacts_dir.is_dir():
+            fail(f"--artifacts-dir {args.artifacts_dir} is not a folder")
+        for name, canonical, source in artifacts_downloads(args.artifacts_dir, version):
+            destination = out / canonical
+            shutil.copyfile(source, destination)
+            if canonical.endswith(".AppImage"):
+                os.chmod(destination, 0o755)
+            assets.append((name, destination))
+    else:
+        target = args.target or host_target()
+        if target not in PLATFORMS:
+            fail(f"no update platform for {target}")
+        platform = PLATFORMS[target]
+
+        if not args.skip_build and not args.binary:
+            key = update_key(args)
+            if not key and not args.allow_no_key:
+                fail("no updater key (TIDALFAST_UPDATE_KEY / TIDALFAST_UPDATE_KEY_FILE); "
+                     "pass --allow-no-key for a build without updates")
+            build(args, target, key)
+        binary = args.binary.resolve() if args.binary else executable(target)
+        check_reported_version(binary, version, target)
+
+        archive = package(binary, version, target, out)
+        assets.append((platform if "windows" in target else f"{platform}-tar", archive))
+        if args.installer:
+            if "windows" not in target:
+                fail("--installer is for Windows targets")
+            assets.append((f"{platform}-installer", installer(binary, version, target, out, args.iscc)))
+
     for extra in args.extra:
         name, _, source = extra.partition("=")
         source = Path(source)
-        if not re.fullmatch(r"[a-z0-9-]+", name) or not source.is_file():
+        if not re.fullmatch(r"[a-z0-9_-]+", name) or not source.is_file():
             fail(f"--extra needs PLATFORM=PATH to an existing file: {extra}")
         destination = out / source.name
         if not destination.name.startswith(f"{SLUG}-v{version}-"):
@@ -399,7 +673,7 @@ def main():
         assets.append((name, destination))
 
     if args.linux_dir:
-        if "linux" in target:
+        if target and "linux" in target:
             fail("--linux-dir adds Linux downloads to a Windows release; this target is Linux")
         if not args.linux_dir.is_dir():
             fail(f"--linux-dir {args.linux_dir} is not a folder")
@@ -408,67 +682,8 @@ def main():
             shutil.copyfile(source, destination)
             assets.append((name, destination))
 
-    names = [path.name for _, path in assets]
-    if len(set(names)) != len(names):
-        fail("two downloads share a file name")
-    tags = [name for name, _ in assets]
-    if len(set(tags)) != len(tags):
-        fail("two downloads share a platform tag")
-
-    checksums = out / "checksums.txt"
-    checksums.write_bytes(
-        "".join(f"{sha256(path)}  {path.name}\n" for _, path in sorted(assets, key=lambda a: a[1].name)).encode("ascii")
-    )
-    signature = out / "checksums.txt.sig"
-    signature.write_bytes(private.sign(checksums.read_bytes()))
-    assets += [("checksums", checksums), ("checksums-signature", signature)]
-
     notes = args.notes.read_text(encoding="utf-8").strip() if args.notes else ""
-    manifest = {
-        "version": version,
-        "channel": args.channel,
-        "notes": notes,
-        # Older apps ignore this; newer ones show every release they skipped.
-        "history": release_history(version),
-        "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "assets": [
-            {
-                "platform": name,
-                "filename": path.name,
-                "url": f"v/{version}/{path.name}",
-                "size": path.stat().st_size,
-                "sha256": sha256(path),
-            }
-            for name, path in assets
-        ],
-    }
-    # UTF-8 without escapes and with no trailing newline: the host serves the
-    # exact text it is given (its upload decodes escapes, which would change
-    # the bytes), and the signature covers exactly these bytes.
-    latest = (out / "latest.json")
-    latest.write_bytes(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    latest_signature = base64.b64encode(private.sign(latest.read_bytes())).decode("ascii")
-    (out / "latest.json.sig").write_text(latest_signature, encoding="ascii", newline="")
-    private.public_key().verify(base64.b64decode(latest_signature), latest.read_bytes())
-
-    lines = [
-        f"Tidalfast {version} for the {args.channel} channel",
-        "",
-        f"1. Create version {version} (channel: {args.channel}) on the tidalfast resource",
-        "   and attach these files to it (served at v/<version>/<filename>):",
-        *[f"     {path.name}  ({path.stat().st_size} bytes, platform {name})" for name, path in assets],
-        "",
-        f"2. Set the signed manifest for channel '{args.channel}':",
-        "     manifest_json = the exact contents of latest.json (no edits, no added newline)",
-        "     signature     = the contents of latest.json.sig (base64)",
-        "",
-        "3. Save (publish) the draft, then check with the updater key that",
-        f"   channels/{args.channel}/latest.json and latest.json.sig answer 200.",
-        "",
-        "Files are only offered once both steps are live: the app downloads",
-        "nothing the signed manifest does not list with this size and digest.",
-    ]
-    (out / "UPLOAD.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    lines, _ = write_signed_release(assets, version, args.channel, notes, out, private)
     print("\n".join(lines))
     print(f"\nrelease: wrote {out}")
 
