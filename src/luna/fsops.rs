@@ -323,6 +323,92 @@ fn real_path(runtime: RuntimeId, plugin: &str, p: &str) -> String {
     unalias(runtime, plugin, p).map_or_else(|| p.to_string(), |r| r.to_string_lossy().into_owned())
 }
 
+fn same_component(a: Component<'_>, b: Component<'_>, fold_case: bool) -> bool {
+    if !fold_case {
+        return a == b;
+    }
+    match (a, b) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => pa
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy()),
+        (Component::RootDir, Component::RootDir)
+        | (Component::CurDir, Component::CurDir)
+        | (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(na), Component::Normal(nb)) => {
+            na.to_string_lossy().to_lowercase() == nb.to_string_lossy().to_lowercase()
+        }
+        _ => false,
+    }
+}
+
+fn path_eq_folded(a: &Path, b: &Path, fold_case: bool) -> bool {
+    let mut ca = a.components();
+    let mut cb = b.components();
+    loop {
+        match (ca.next(), cb.next()) {
+            (Some(x), Some(y)) if same_component(x, y, fold_case) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn path_starts_with_folded(path: &Path, base: &Path, fold_case: bool) -> bool {
+    let mut cp = path.components();
+    for b in base.components() {
+        let Some(p) = cp.next() else {
+            return false;
+        };
+        if !same_component(p, b, fold_case) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn has_ntfs_ads(p: &Path) -> bool {
+    p.components()
+        .any(|c| matches!(c, Component::Normal(seg) if seg.to_string_lossy().contains(':')))
+}
+
+fn matches_granted_pick(wanted: &Path, base: &Path, folder: bool) -> bool {
+    let fold = cfg!(windows);
+    let lexical_ok = path_eq_folded(wanted, base, fold)
+        || (folder && path_starts_with_folded(wanted, base, fold));
+    if !lexical_ok {
+        return false;
+    }
+    // Walk up from `wanted` to the deepest existing entry (including dangling
+    // symlinks and broken junctions, which `Path::exists()` would skip over).
+    let mut probe = wanted.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&probe) {
+            Ok(_) => {
+                let Ok(canon_probe) = std::fs::canonicalize(&probe) else {
+                    return false;
+                };
+                if !folder {
+                    return true;
+                }
+                if let Ok(canon_base) = std::fs::canonicalize(base) {
+                    return path_starts_with_folded(&canon_probe, &canon_base, fold);
+                }
+                // `base` itself does not exist on disk yet: allow only when
+                // `probe` walked strictly above `base` (nothing under `base` exists).
+                return !path_eq_folded(base, &probe, fold)
+                    && path_starts_with_folded(base, &probe, fold);
+            }
+            Err(_) => {
+                if !probe.pop() {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
 /// The path a plugin named when a dialog pick covers it.
 fn granted_path(granted: &[Pick], p: &str) -> Option<PathBuf> {
     let raw = Path::new(p);
@@ -330,9 +416,15 @@ fn granted_path(granted: &[Pick], p: &str) -> Option<PathBuf> {
         return None;
     }
     let wanted = normalize(raw);
+    // Reject NTFS alternate data streams (`file.txt:name`, `dir:stream`) just
+    // like `resolve()` does for plugin home folders.
+    #[cfg(windows)]
+    if has_ntfs_ads(&wanted) {
+        return None;
+    }
     granted
         .iter()
-        .any(|(path, folder)| wanted == *path || (*folder && wanted.starts_with(path)))
+        .any(|(path, folder)| matches_granted_pick(&wanted, path, *folder))
         .then_some(wanted)
 }
 
@@ -344,9 +436,12 @@ fn ancestor_of_pick(granted: &[Pick], p: &str) -> Option<PathBuf> {
         return None;
     }
     let wanted = normalize(raw);
+    let fold = cfg!(windows);
     granted
         .iter()
-        .any(|(path, _)| *path != wanted && path.starts_with(&wanted))
+        .any(|(path, _)| {
+            !path_eq_folded(path, &wanted, fold) && path_starts_with_folded(path, &wanted, fold)
+        })
         .then_some(wanted)
 }
 
@@ -1023,5 +1118,102 @@ mod tests {
         );
         forget_plugin(rt, plugin, &home);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn granted_path_blocks_symlink_escape_from_picked_folder() {
+        let base = std::env::temp_dir().join(format!("luna-fs-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let chosen = base.join("chosen");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&chosen).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        let link = chosen.join("escape");
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &link).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .is_ok_and(|o| o.status.success());
+
+        assert!(linked, "failed to create test symlink/junction");
+        let picks = vec![(normalize(&chosen), true)];
+        // Existing file reached through symlink outside the picked folder is refused.
+        let escaped_existing = link.join("secret.txt");
+        assert_eq!(
+            granted_path(&picks, &escaped_existing.to_string_lossy()),
+            None
+        );
+        // Non-existent file under symlink pointing outside the picked folder is refused.
+        let escaped_new = link.join("new.txt");
+        assert_eq!(granted_path(&picks, &escaped_new.to_string_lossy()), None);
+        // Normal file directly inside the picked folder is still allowed.
+        let inside = chosen.join("ok.txt");
+        assert_eq!(
+            granted_path(&picks, &inside.to_string_lossy()),
+            Some(normalize(&inside))
+        );
+
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&link);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn granted_path_case_folded_prefix_and_windows_ads_checks() {
+        // Component-wise case-folded prefix check works across platforms when enabled
+        // and never falsely matches a sibling directory sharing a string prefix.
+        assert!(path_starts_with_folded(
+            Path::new("/Users/Alice/Music/Track.flac"),
+            Path::new("/users/alice/music"),
+            true
+        ));
+        assert!(!path_starts_with_folded(
+            Path::new("/Users/Alice/Music2/Track.flac"),
+            Path::new("/users/alice/music"),
+            true
+        ));
+        assert!(path_eq_folded(
+            Path::new("/Users/Alice/Song.flac"),
+            Path::new("/users/alice/song.flac"),
+            true
+        ));
+
+        #[cfg(windows)]
+        {
+            let base = std::env::temp_dir().join(format!("luna-fs-win-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let chosen = base.join("PickedFolder");
+            std::fs::create_dir_all(&chosen).unwrap();
+            let picks = vec![(normalize(&chosen), true)];
+
+            // Differently-cased subpath on Windows is accepted.
+            let sub_upper = chosen
+                .join("SubDir")
+                .join("Song.flac")
+                .to_string_lossy()
+                .to_uppercase();
+            assert!(
+                granted_path(&picks, &sub_upper).is_some(),
+                "expected case-folded match for {sub_upper}"
+            );
+
+            // NTFS alternate data streams under a picked folder are rejected.
+            let ads_file = format!("{}:hidden", chosen.join("song.flac").to_string_lossy());
+            let ads_dir = format!("{}:stream", chosen.to_string_lossy());
+            assert_eq!(granted_path(&picks, &ads_file), None);
+            assert_eq!(granted_path(&picks, &ads_dir), None);
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

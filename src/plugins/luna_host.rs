@@ -1828,6 +1828,42 @@ fn stream_info(answer: &Value) -> Value {
 /// Why a plugin's call to openapi as the account is refused.
 const OPEN_API_REFUSED: &str = "TIDAL's streams stay behind the save-audio permission, and plugins use TIDAL's API with GET, POST, PATCH, PUT and DELETE only";
 
+/// Returns true if `path` contains literal or percent-encoded `..` traversal
+/// (including mixed-case `%2e%2e`, `.%2e`, `%2e.`, or double-encoded `%252e%252e`).
+fn has_dotdot_path(path: &str) -> bool {
+    let cleaned: std::borrow::Cow<'_, str> =
+        if path.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+            std::borrow::Cow::Owned(
+                path.chars()
+                    .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
+    if cleaned.contains("..") {
+        return true;
+    }
+    let decoded = percent_encoding::percent_decode_str(&cleaned).decode_utf8_lossy();
+    decoded.contains("..")
+        || (decoded.contains('%')
+            && percent_encoding::percent_decode_str(&decoded)
+                .decode_utf8_lossy()
+                .contains(".."))
+}
+
+/// The raw path slice of `url` before `?query` / `#fragment`, used to catch
+/// dot-segment traversals (`%2e%2e`) before `url::Url::parse` normalizes them.
+fn raw_url_path(url: &str) -> &str {
+    let without_qf = url.split(['?', '#']).next().unwrap_or(url);
+    let Some((_, after_scheme)) = without_qf.split_once("://") else {
+        return "";
+    };
+    after_scheme
+        .find(['/', '\\'])
+        .map_or("", |idx| &after_scheme[idx..])
+}
+
 /// What follows `/v2/` in a call to TIDAL's openapi, query included: only
 /// `https://openapi.tidal.com/v2/...`, on its own port, whatever else the
 /// address names. The app's session goes nowhere else.
@@ -1840,7 +1876,7 @@ fn open_api_target(url: &str) -> Option<String> {
         return None;
     }
     let path = parsed.path().strip_prefix("/v2/")?;
-    if path.is_empty() || path.contains("..") {
+    if path.is_empty() || has_dotdot_path(path) || has_dotdot_path(raw_url_path(url)) {
         return None;
     }
     Some(match parsed.query() {
@@ -1915,7 +1951,7 @@ fn tidal_path(url: &str, version: &str) -> Option<(String, Vec<(String, String)>
         return None;
     }
     let path = parsed.path().strip_prefix(version)?.to_string();
-    if path.is_empty() || path.contains("..") {
+    if path.is_empty() || has_dotdot_path(&path) || has_dotdot_path(raw_url_path(url)) {
         return None;
     }
     let query = parsed
@@ -2088,10 +2124,35 @@ mod tests {
             "https://openapi.tidal.com/v2/",
             "https://openapi.tidal.com/v2/%2e%2e/%2e%2e/admin",
             "https://openapi.tidal.com/v2/a/..%2f..%2fb",
+            "https://openapi.tidal.com/v2/tracks/%2e%2e%2fsecret",
+            "https://openapi.tidal.com/v2/tracks/%2E%2e%2Fsecret",
+            "https://openapi.tidal.com/v2/tracks/.%2E%2fsecret",
+            "https://openapi.tidal.com/v2/tracks/%2E%2e/playlists",
+            "https://openapi.tidal.com/v2/tracks/%252e%252e/playlists",
             "not an address",
         ] {
             assert_eq!(open_api_target(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn tidal_path_rejects_percent_encoded_dotdot_traversal() {
+        for bad in [
+            "https://api.tidal.com/v1/tracks/1/%2e%2e%2fsecret",
+            "https://api.tidal.com/v1/tracks/1/%2E%2e%2Fsecret",
+            "https://api.tidal.com/v1/tracks/1/.%2e%2fsecret",
+            "https://api.tidal.com/v1/tracks/1/%2e.%2fsecret",
+            "https://api.tidal.com/v1/tracks/1/%2E%2E/users/1",
+            "https://api.tidal.com/v1/tracks/1/%252e%252e/users/1",
+            "https://desktop.tidal.com/v1/users/1/..%2ffavorites",
+        ] {
+            assert_eq!(tidal_path(bad, "/v1/"), None, "{bad}");
+        }
+        // Legitimate paths (including `..` inside query values) remain allowed.
+        let (path, query) = tidal_path("https://api.tidal.com/v1/search/tracks?query=a..b", "/v1/")
+            .expect("valid v1 path");
+        assert_eq!(path, "search/tracks");
+        assert_eq!(query, vec![("query".into(), "a..b".into())]);
     }
 
     #[test]

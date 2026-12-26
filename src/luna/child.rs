@@ -510,6 +510,31 @@ pub enum Ctl {
     Kill(String),
 }
 
+/// Environment variables a plugin must never inject or override on a child
+/// process: dynamic-linker hooks, interpreter preloads, shell startup hooks,
+/// and executable search paths. Checked ASCII case-insensitively so Windows
+/// mixed-case names (`Path`, `ComSpec`, `SystemRoot`) are always caught.
+fn is_blocked_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("PYTHON")
+        || matches!(
+            upper.as_str(),
+            "NODE_OPTIONS"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "BASH_ENV"
+                | "ENV"
+                | "PATH"
+                | "PATHEXT"
+                | "COMSPEC"
+                | "SYSTEMROOT"
+        )
+}
+
 fn command(spec: &Spec) -> Command {
     let mut cmd = Command::new(&spec.exe);
     cmd.args(&spec.args);
@@ -532,7 +557,11 @@ fn command(spec: &Spec) -> Command {
         // only sees a few variables of its own, and a program without PATH
         // or SystemRoot does not start.
         for (k, v) in env {
-            if !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0') {
+            if !k.is_empty()
+                && !k.contains(['=', '\0'])
+                && !v.contains('\0')
+                && !is_blocked_env_key(k)
+            {
                 cmd.env(k, v);
             }
         }
@@ -1280,5 +1309,82 @@ mod sync_ask_tests {
         hub.clear_denied("P1");
         hub.ask_for_later("P1", &prog);
         assert_eq!(hub.requests().len(), 1);
+    }
+
+    #[test]
+    fn command_strips_dangerous_env_vars_case_insensitively() {
+        let blocked = [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "ld_audit",
+            "DYLD_INSERT_LIBRARIES",
+            "dyld_library_path",
+            "NODE_OPTIONS",
+            "node_options",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "PythonHome",
+            "PERL5OPT",
+            "PERL5LIB",
+            "RUBYOPT",
+            "RUBYLIB",
+            "BASH_ENV",
+            "ENV",
+            "env",
+            "PATH",
+            "Path",
+            "PATHEXT",
+            "pathext",
+            "COMSPEC",
+            "ComSpec",
+            "SYSTEMROOT",
+            "SystemRoot",
+        ];
+        let allowed = [
+            ("NODE_ENV", "production"),
+            ("LANG", "C.UTF-8"),
+            ("MPV_HOME", "/tmp/mpv"),
+            ("CUSTOM_PLUGIN_FLAG", "1"),
+        ];
+        let mut env: Vec<(String, String)> = blocked
+            .iter()
+            .map(|k| ((*k).to_string(), "evil".to_string()))
+            .collect();
+        env.extend(
+            allowed
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        );
+        let spec = Spec {
+            exe: PathBuf::from("ffmpeg"),
+            args: Vec::new(),
+            raw_tail: None,
+            cwd: None,
+            env: Some(env),
+            pipes: [false, false, false],
+        };
+        let cmd = command(&spec);
+        let kept: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for key in blocked {
+            assert!(
+                !kept.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)),
+                "blocked env var {key} leaked into Command: {kept:?}"
+            );
+        }
+        for (key, val) in allowed {
+            assert!(
+                kept.iter()
+                    .any(|(k, v)| k == key && v.as_deref() == Some(val)),
+                "allowed env var {key}={val} missing from Command: {kept:?}"
+            );
+        }
     }
 }
