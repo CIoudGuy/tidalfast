@@ -573,12 +573,52 @@ fn card_response(ui: &mut egui::Ui, rect: Rect, id: &str) -> egui::Response {
 
 // ---- My Activity --------------------------------------------------------------
 
+/// Auto-triggers `Action::RefreshActivity` once per calendar day when the page
+/// stays open past midnight (or when the current month's report has not loaded
+/// yet while online and signed in), preventing permanent loading skeletons
+/// after a month rollover.
+fn maybe_auto_refresh(app: &mut App, ui: &egui::Ui, today: jiff::civil::Date, current: MonthKey) {
+    let seen_day_id = egui::Id::new("activity-seen-day");
+    let prev_day = ui
+        .ctx()
+        .data(|d| d.get_temp::<jiff::civil::Date>(seen_day_id));
+    ui.ctx().data_mut(|d| d.insert_temp(seen_day_id, today));
+
+    if app.offline
+        || !app.is_connected()
+        || !app.network_reachable
+        || app.activity_fixed_day.is_some()
+        || app.activity.is_refreshing()
+    {
+        return;
+    }
+
+    let day_rolled_over = prev_day.is_some_and(|prev| prev != today);
+    let current_missing = matches!(app.activity.report(current), Loadable::NotLoaded);
+    if !day_rolled_over && !current_missing {
+        return;
+    }
+
+    let refreshed_day_id = egui::Id::new("activity-auto-refreshed-day");
+    if ui
+        .ctx()
+        .data(|d| d.get_temp::<jiff::civil::Date>(refreshed_day_id))
+        == Some(today)
+    {
+        return;
+    }
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(refreshed_day_id, today));
+    app.actions.push(Action::RefreshActivity);
+}
+
 /// The My Activity page.
 pub fn overview(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     let today = app.activity_today();
     let current = MonthKey::of(today);
+    maybe_auto_refresh(app, ui, today, current);
     ui.add_space(super::collection::HERO_TOP.min(24.0));
     let header_w = ui.available_width();
     let title_size = if header_w < 320.0 { 26.0 } else { 32.0 };
@@ -712,17 +752,14 @@ fn top_artists_card(
     let palette = app.palette;
     let locale = app.locale;
     let current = MonthKey::of(today);
-    let report = match app.activity.report(current) {
-        Loadable::Loaded(report) => report.clone(),
-        _ => {
-            match rect {
-                Some(rect) => skeleton::paint(ui, &palette, rect, CARD_RADIUS),
-                None => {
-                    skeleton::block(ui, &palette, vec2(width, 480.0), CARD_RADIUS);
-                }
+    let Loadable::Loaded(report) = app.activity.report(current) else {
+        match rect {
+            Some(rect) => skeleton::paint(ui, &palette, rect, CARD_RADIUS),
+            None => {
+                skeleton::block(ui, &palette, vec2(width, 480.0), CARD_RADIUS);
             }
-            return;
         }
+        return;
     };
     let inner = width - 2.0 * CARD_PAD;
     let sentence = trophy_text(
@@ -818,17 +855,14 @@ fn previous_card(
 ) {
     let palette = app.palette;
     let locale = app.locale;
-    let report = match app.activity.report(month) {
-        Loadable::Loaded(report) => report.clone(),
-        _ => {
-            match rect {
-                Some(rect) => skeleton::paint(ui, &palette, rect, CARD_RADIUS),
-                None => {
-                    skeleton::block(ui, &palette, vec2(width, 480.0), CARD_RADIUS);
-                }
+    let Loadable::Loaded(report) = app.activity.report(month) else {
+        match rect {
+            Some(rect) => skeleton::paint(ui, &palette, rect, CARD_RADIUS),
+            None => {
+                skeleton::block(ui, &palette, vec2(width, 480.0), CARD_RADIUS);
             }
-            return;
         }
+        return;
     };
     let Some(top) = report.artists.first() else {
         let rect =
@@ -978,6 +1012,8 @@ pub fn top_artists(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     let today = app.activity_today();
+    let current = MonthKey::of(today);
+    maybe_auto_refresh(app, ui, today, current);
     let width = ui.available_width();
     ui.add_space(24.0);
 
@@ -1140,9 +1176,9 @@ pub fn top_artists(app: &mut App, ui: &mut egui::Ui) {
     );
     ui.add_space(16.0);
 
-    let month = selected.unwrap_or_else(|| MonthKey::of(today));
-    let report = match app.activity.report(month) {
-        Loadable::Loaded(report) => report.clone(),
+    let month = selected.unwrap_or(current);
+    match app.activity.report(month) {
+        Loadable::Loaded(_) => {}
         Loadable::Failed(error) => {
             let error = error.clone();
             widgets::error_row(ui, app, &error, Some(Page::TopArtists));
@@ -1155,75 +1191,96 @@ pub fn top_artists(app: &mut App, ui: &mut egui::Ui) {
             skeleton::list_rows(ui, &palette, 6, ROW_HEIGHT, ROW_PICTURE, true);
             return;
         }
-    };
+    }
     skeleton::fade_in(ui, ("activity", month.year, month.month));
-    if report.artists.is_empty() {
-        widgets::empty_state(
-            ui,
-            &palette,
-            Icon::Mic,
-            &gettext(locale, "No streams counted yet this month."),
-            &gettext(locale, "Updated once a day"),
-        );
-        return;
-    }
-    let hero = if selected.is_none() {
-        current_hero(app, ui, &report, width, today)
-    } else {
-        past_hero(app, ui, &report, width)
-    };
-    share_capture(app, ui, hero);
-    ui.add_space(20.0);
 
-    let shown_artists: Vec<RankedArtist> =
-        report.artists.iter().take(TOP_ARTISTS).cloned().collect();
-    let max_streams = shown_artists
-        .iter()
-        .map(|artist| artist.streams)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-
-    for (index, artist) in shown_artists.iter().enumerate() {
-        ranked_row(app, ui, index + 1, artist, width, max_streams);
-    }
-
-    // TIDAL's note under the list.
-    ui.add_space(24.0);
-    let (text, url) = report.disclaimer.clone().unwrap_or_else(|| {
-        (
-            gettext(
-                locale,
-                "We do our best to calculate your listening activity.",
-            )
-            .into_owned(),
-            String::new(),
-        )
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            egui::RichText::new(text)
-                .font(theme::regular(14.0))
-                .color(palette.secondary),
-        );
-        if !url.is_empty() {
-            let link = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(gettext(locale, "Learn more"))
-                        .font(theme::semibold(14.0))
-                        .color(palette.text),
-                )
-                .sense(Sense::click()),
+    let mut pending_actions: Vec<Action> = Vec::new();
+    let mut open_menu: Option<OpenArtistMenu> = None;
+    let hero = {
+        let Loadable::Loaded(report) = app.activity.report(month) else {
+            return;
+        };
+        if report.artists.is_empty() {
+            widgets::empty_state(
+                ui,
+                &palette,
+                Icon::Mic,
+                &gettext(locale, "No streams counted yet this month."),
+                &gettext(locale, "Updated once a day"),
             );
-            if link.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if link.clicked() {
-                app.actions.push(Action::OpenUrl(url.clone()));
+            return;
+        }
+        let hero = if selected.is_none() {
+            current_hero(app, ui, report, width, today, &mut pending_actions)
+        } else {
+            past_hero_into(app, ui, report, width, &mut pending_actions)
+        };
+        ui.add_space(20.0);
+
+        let max_streams = report
+            .artists
+            .iter()
+            .take(TOP_ARTISTS)
+            .map(|artist| artist.streams)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        for (index, artist) in report.artists.iter().take(TOP_ARTISTS).enumerate() {
+            if let Some(menu) = ranked_row_into(
+                app,
+                ui,
+                index + 1,
+                artist,
+                width,
+                max_streams,
+                &mut pending_actions,
+            ) {
+                open_menu = Some(menu);
             }
         }
-    });
+
+        // TIDAL's note under the list.
+        ui.add_space(24.0);
+        let default_note = gettext(
+            locale,
+            "We do our best to calculate your listening activity.",
+        );
+        let (text, url): (&str, &str) = match &report.disclaimer {
+            Some((text, url)) => (text.as_str(), url.as_str()),
+            None => (default_note.as_ref(), ""),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                egui::RichText::new(text)
+                    .font(theme::regular(14.0))
+                    .color(palette.secondary),
+            );
+            if !url.is_empty() {
+                let link = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(gettext(locale, "Learn more"))
+                            .font(theme::semibold(14.0))
+                            .color(palette.text),
+                    )
+                    .sense(Sense::click()),
+                );
+                if link.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if link.clicked() {
+                    pending_actions.push(Action::OpenUrl(url.to_string()));
+                }
+            }
+        });
+        hero
+    };
+    app.actions.extend(pending_actions);
+    share_capture(app, ui, hero);
+    if let Some(menu) = open_menu {
+        show_artist_menu(app, menu);
+    }
 }
 
 /// A month tab: the chosen one bright and underlined.
@@ -1281,7 +1338,7 @@ fn capturing(app: &App) -> bool {
 }
 
 /// TIDAL's Share pill. Hidden while the picture is taken.
-fn share_pill(app: &mut App, ui: &mut egui::Ui, centre: Pos2) -> Rect {
+fn share_pill_into(app: &App, ui: &mut egui::Ui, centre: Pos2, actions: &mut Vec<Action>) -> Rect {
     let palette = app.palette;
     let share_label = gettext(app.locale, "Share");
     let label = caps(ui, &share_label, 13.0, palette.text);
@@ -1329,19 +1386,28 @@ fn share_pill(app: &mut App, ui: &mut egui::Ui, centre: Pos2) -> Rect {
     }
     theme::focus_ring(ui, &response);
     if response.clicked() {
-        app.actions.push(Action::ShareActivity);
+        actions.push(Action::ShareActivity);
     }
+    rect
+}
+
+#[cfg(test)]
+fn share_pill(app: &mut App, ui: &mut egui::Ui, centre: Pos2) -> Rect {
+    let mut pending = Vec::new();
+    let rect = share_pill_into(app, ui, centre, &mut pending);
+    app.actions.extend(pending);
     rect
 }
 
 /// This month's hero: the two leaders, their names, how far the month has
 /// run, and Share.
 fn current_hero(
-    app: &mut App,
+    app: &App,
     ui: &mut egui::Ui,
     report: &MonthReport,
     width: f32,
     today: jiff::civil::Date,
+    actions: &mut Vec<Action>,
 ) -> Rect {
     let palette = app.palette;
     let locale = app.locale;
@@ -1408,8 +1474,7 @@ fn current_hero(
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if hit.clicked() {
-                    app.actions
-                        .push(Action::Open(Page::Artist(artist.id.clone())));
+                    actions.push(Action::Open(Page::Artist(artist.id.clone())));
                 }
             }
         }
@@ -1448,12 +1513,18 @@ fn current_hero(
         palette.secondary,
     );
     y += 16.0 + 32.0;
-    share_pill(app, ui, pos2(rect.center().x, y + 24.0));
+    share_pill_into(app, ui, pos2(rect.center().x, y + 24.0), actions);
     rect
 }
 
 /// A past month's hero: its most played artist in the spotlight.
-fn past_hero(app: &mut App, ui: &mut egui::Ui, report: &MonthReport, width: f32) -> Rect {
+fn past_hero_into(
+    app: &App,
+    ui: &mut egui::Ui,
+    report: &MonthReport,
+    width: f32,
+    actions: &mut Vec<Action>,
+) -> Rect {
     let palette = app.palette;
     let locale = app.locale;
     let Some(top) = report.artists.first() else {
@@ -1487,7 +1558,7 @@ fn past_hero(app: &mut App, ui: &mut egui::Ui, report: &MonthReport, width: f32)
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if hit.clicked() {
-            app.actions.push(Action::Open(Page::Artist(top.id.clone())));
+            actions.push(Action::Open(Page::Artist(top.id.clone())));
         }
     }
     let name_max_w = if stacked {
@@ -1533,7 +1604,15 @@ fn past_hero(app: &mut App, ui: &mut egui::Ui, report: &MonthReport, width: f32)
     } else {
         pos2(rect.right() - pad - 70.0, bottom - name_height / 2.0 - 10.0)
     };
-    share_pill(app, ui, pill_centre);
+    share_pill_into(app, ui, pill_centre, actions);
+    rect
+}
+
+#[cfg(test)]
+fn past_hero(app: &mut App, ui: &mut egui::Ui, report: &MonthReport, width: f32) -> Rect {
+    let mut pending = Vec::new();
+    let rect = past_hero_into(app, ui, report, width, &mut pending);
+    app.actions.extend(pending);
     rect
 }
 
@@ -1594,21 +1673,48 @@ fn share_capture(app: &mut App, ui: &mut egui::Ui, hero: Rect) {
     }
 }
 
+struct OpenArtistMenu {
+    id: egui::Id,
+    response: egui::Response,
+    uri: String,
+    name: String,
+    image: Option<String>,
+}
+
+fn show_artist_menu(app: &mut App, menu: OpenArtistMenu) {
+    let palette = app.palette;
+    let locale = app.locale;
+    egui::Popup::context_menu(&menu.response)
+        .id(menu.id)
+        .frame(super::widgets::menu_frame(&palette))
+        .show(|ui| {
+            let head = super::menus::MenuHead {
+                image: menu.image,
+                title: menu.name.clone(),
+                subtitle: crate::i18n::pgettext(locale, "menu head", "Artist").into_owned(),
+                artists: Vec::new(),
+                round: true,
+            };
+            super::menus::context_menu_with_head(ui, app, &menu.uri, &menu.name, None, Some(head));
+        });
+}
+
 /// One artist of the ranking: rank, round picture with hover play button,
 /// name, stream count, and bar relative to the #1 artist.
-fn ranked_row(
-    app: &mut App,
+fn ranked_row_into(
+    app: &App,
     ui: &mut egui::Ui,
     rank: usize,
     artist: &RankedArtist,
     width: f32,
     max_streams: u64,
-) {
+    actions: &mut Vec<Action>,
+) -> Option<OpenArtistMenu> {
     let palette = app.palette;
     let locale = app.locale;
     let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
     if !ui.is_rect_visible(rect) {
-        return;
+        return None;
     }
     let hover = crate::motion::progress(
         ui.ctx(),
@@ -1666,7 +1772,7 @@ fn ranked_row(
         }
         if play_hit.clicked() {
             play_clicked = true;
-            app.actions.push(Action::PlayContext {
+            actions.push(Action::PlayContext {
                 uri: artist.uri(),
                 offset_uri: None,
                 offset_index: None,
@@ -1728,25 +1834,39 @@ fn ranked_row(
     }
     theme::focus_ring(ui, &response);
     if response.clicked() && !play_clicked && !artist.id.is_empty() {
-        app.actions
-            .push(Action::Open(Page::Artist(artist.id.clone())));
+        actions.push(Action::Open(Page::Artist(artist.id.clone())));
     }
     if !artist.id.is_empty() {
-        let uri = format!("tidal:artist:{}", artist.id);
-        let image = pick_image(&artist.thumbnail, app.art_px(38.0)).map(str::to_string);
-        egui::Popup::context_menu(&response)
-            .id(ui.make_persistent_id(("activity-artist-menu", &artist.id)))
-            .frame(super::widgets::menu_frame(&palette))
-            .show(|ui| {
-                let head = super::menus::MenuHead {
-                    image,
-                    title: artist.name.clone(),
-                    subtitle: crate::i18n::pgettext(locale, "menu head", "Artist").into_owned(),
-                    artists: Vec::new(),
-                    round: true,
-                };
-                super::menus::context_menu_with_head(ui, app, &uri, &artist.name, None, Some(head));
+        let menu_id = ui.make_persistent_id(("activity-artist-menu", &artist.id));
+        if response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), menu_id) {
+            let uri = format!("tidal:artist:{}", artist.id);
+            let image = pick_image(&artist.thumbnail, app.art_px(38.0)).map(str::to_string);
+            return Some(OpenArtistMenu {
+                id: menu_id,
+                response,
+                uri,
+                name: artist.name.clone(),
+                image,
             });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn ranked_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    rank: usize,
+    artist: &RankedArtist,
+    width: f32,
+    max_streams: u64,
+) {
+    let mut pending = Vec::new();
+    let open_menu = ranked_row_into(app, ui, rank, artist, width, max_streams, &mut pending);
+    app.actions.extend(pending);
+    if let Some(menu) = open_menu {
+        show_artist_menu(app, menu);
     }
 }
 
@@ -2902,6 +3022,438 @@ mod tests {
             name.bottom() <= share.top(),
             "narrow past_hero must stack SHARE ({share:?}) below artist name ({name:?})"
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn midnight_rollover_auto_refreshes_once_when_online() {
+        let root = crate::paths::unique_test_dir("activity-midnight-rollover");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app.offline = false;
+        app.network_reachable = true;
+        app.auth = crate::backend::AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        app.activity_fixed_day = None;
+
+        // 1. Direct midnight rollover Oct 31 -> Nov 1 emits RefreshActivity once.
+        let oct = MonthKey::new(2026, 10).unwrap();
+        let nov = MonthKey::new(2026, 11).unwrap();
+        app.activity.fill(
+            Some("user"),
+            jiff::civil::date(2026, 10, 31),
+            vec![],
+            vec![(oct, MonthReport::default())],
+            Default::default(),
+        );
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            maybe_auto_refresh(&mut app, ui, jiff::civil::date(2026, 10, 31), oct);
+        });
+        out.textures_delta.clear();
+        assert!(
+            app.actions.is_empty(),
+            "already-loaded current month must not auto-refresh: {:?}",
+            app.actions
+        );
+
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            maybe_auto_refresh(&mut app, ui, jiff::civil::date(2026, 11, 1), nov);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            app.actions
+                .iter()
+                .filter(|a| matches!(a, Action::RefreshActivity))
+                .count(),
+            1,
+            "crossing into a new month must emit RefreshActivity once"
+        );
+        app.actions.clear();
+
+        // Next frame on the same day must not re-fire RefreshActivity.
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            maybe_auto_refresh(&mut app, ui, jiff::civil::date(2026, 11, 1), nov);
+        });
+        out.textures_delta.clear();
+        assert!(
+            app.actions.is_empty(),
+            "auto-refresh must be guarded to once per day: {:?}",
+            app.actions
+        );
+
+        // 2. Full overview() and top_artists() trigger once when current month is NotLoaded,
+        // and stay silent when offline or fixed-day.
+        let today = app.activity_today();
+        let prev_month = MonthKey::of(today).previous();
+        app.activity.fill(
+            Some("user"),
+            today,
+            vec![prev_month],
+            vec![(prev_month, MonthReport::default())],
+            Default::default(),
+        );
+        let size = vec2(900.0, 640.0);
+
+        let ctx_overview = egui::Context::default();
+        theme::install(&ctx_overview);
+        let mut out = ctx_overview.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| overview(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            app.actions
+                .iter()
+                .filter(|a| matches!(a, Action::RefreshActivity))
+                .count(),
+            1,
+            "overview() must auto-refresh missing current month"
+        );
+        app.actions.clear();
+        let mut out = ctx_overview.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| overview(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        assert!(
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, Action::RefreshActivity)),
+            "overview() must not spam RefreshActivity every frame"
+        );
+
+        let ctx_top = egui::Context::default();
+        theme::install(&ctx_top);
+        let mut out = ctx_top.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| top_artists(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            app.actions
+                .iter()
+                .filter(|a| matches!(a, Action::RefreshActivity))
+                .count(),
+            1,
+            "top_artists() must auto-refresh missing current month"
+        );
+        app.actions.clear();
+
+        // Offline must never auto-refresh.
+        app.offline = true;
+        let ctx_offline = egui::Context::default();
+        theme::install(&ctx_offline);
+        let mut out = ctx_offline.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| overview(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        assert!(
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, Action::RefreshActivity)),
+            "offline mode must not emit RefreshActivity"
+        );
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_activity_video_playback_and_full_track_context_menus() {
+        use egui::accesskit::Role;
+        let root = crate::paths::unique_test_dir("activity-video-and-menus");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app.activity.local = Loadable::Loaded(Arc::new(crate::play_stats::StatsReport {
+            total_records: 2,
+            totals: crate::play_stats::Totals {
+                listens: 2,
+                streams: 2,
+                listened_ms: 400_000,
+                ..Default::default()
+            },
+            top_tracks_by_plays: vec![crate::play_stats::TopEntry {
+                uri: "tidal:track:1001".into(),
+                name: "Aerodynamic".into(),
+                subtitle: "Daft Punk".into(),
+                plays: 3,
+                listened_ms: 210_000,
+                album_uri: "tidal:album:2002".into(),
+                album_name: "Discovery".into(),
+                artists: vec![("3003".into(), "Daft Punk".into())],
+                duration_ms: 207_000,
+                ..Default::default()
+            }],
+            recent: vec![crate::play_stats::ListenRecord {
+                start_ms: 1_791_763_260_000,
+                listened_ms: 190_000,
+                duration_ms: 200_000,
+                completed: true,
+                track_id: "9009".into(),
+                track_name: "Robot Rock Video".into(),
+                artists: vec![("3003".into(), "Daft Punk".into())],
+                video: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        let size = vec2(760.0, 1200.0);
+        let find_btn = |tree: &egui::accesskit::TreeUpdate, label: &str| -> Option<Rect> {
+            tree.nodes.iter().find_map(|(_, node)| {
+                (node.role() == Role::Button && node.label() == Some(label))
+                    .then(|| node.bounds())
+                    .flatten()
+                    .map(|b| {
+                        Rect::from_min_max(
+                            pos2(b.x0 as f32, b.y0 as f32),
+                            pos2(b.x1 as f32, b.y1 as f32),
+                        )
+                    })
+            })
+        };
+        let collect_text = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        // 1. Right-clicking a Tracks row opens full menus::item_menu (Play next, Add to queue, Go to album, Go to artist).
+        app.activity.local_tab = crate::activity::LocalTab::Tracks;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| local_section(&mut app, ui, 700.0),
+        );
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let track_rect = find_btn(&tree, "Aerodynamic, Daft Punk").expect("Tracks row");
+        let p = track_rect.center();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events: vec![
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| local_section(&mut app, ui, 700.0),
+        );
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events: vec![
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| local_section(&mut app, ui, 700.0),
+        );
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| local_section(&mut app, ui, 700.0),
+        );
+        out.textures_delta.clear();
+        let menu_texts = collect_text(&out.shapes);
+        for expected in [
+            "Play next",
+            "Add to queue",
+            "Go to album",
+            "Credits",
+            "Go to artist",
+        ] {
+            assert!(
+                menu_texts.iter().any(|t| t == expected),
+                "Tracks context menu must include {expected:?}: {menu_texts:?}"
+            );
+        }
+
+        // 2. Clicking a music video row in Recent emits tidal:video:9009 (not tidal:track:9009),
+        // and right-clicking opens full item_menu (Play next, Add to queue, Go to artist).
+        app.activity.local_tab = crate::activity::LocalTab::Recent;
+        let ctx_recent = egui::Context::default();
+        ctx_recent.enable_accesskit();
+        theme::install(&ctx_recent);
+        let mut out = ctx_recent.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| local_section(&mut app, ui, 700.0),
+        );
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let vid_rect = find_btn(&tree, "Robot Rock Video, Daft Punk").expect("Recent video row");
+        let vp = vid_rect.center();
+        let mut out = ctx_recent.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events: vec![
+                    egui::Event::PointerMoved(vp),
+                    egui::Event::PointerButton {
+                        pos: vp,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: vp,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| local_section(&mut app, ui, 700.0),
+        );
+        out.textures_delta.clear();
+        assert!(
+            app.actions.iter().any(|a| matches!(
+                a,
+                Action::PlayUris { uris, index }
+                    if uris == &["tidal:video:9009"] && *index == 0
+            )),
+            "clicking music video in Recent must play tidal:video: URI: {:?}",
+            app.actions
+        );
+
+        let mut out = ctx_recent.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events: vec![
+                    egui::Event::PointerMoved(vp),
+                    egui::Event::PointerButton {
+                        pos: vp,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| local_section(&mut app, ui, 700.0),
+        );
+        out.textures_delta.clear();
+        let mut out = ctx_recent.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events: vec![
+                    egui::Event::PointerMoved(vp),
+                    egui::Event::PointerButton {
+                        pos: vp,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| local_section(&mut app, ui, 700.0),
+        );
+        out.textures_delta.clear();
+        let mut out = ctx_recent.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| local_section(&mut app, ui, 700.0),
+        );
+        out.textures_delta.clear();
+        let vid_menu_texts = collect_text(&out.shapes);
+        for expected in ["Play next", "Add to queue", "Go to artist"] {
+            assert!(
+                vid_menu_texts.iter().any(|t| t == expected),
+                "Recent video context menu must include {expected:?}: {vid_menu_texts:?}"
+            );
+        }
+        for unexpected in ["Credits", "Go to album", "Go to track radio"] {
+            assert!(
+                !vid_menu_texts.iter().any(|t| t == unexpected),
+                "Recent video context menu must omit track-only {unexpected:?}: {vid_menu_texts:?}"
+            );
+        }
+
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
