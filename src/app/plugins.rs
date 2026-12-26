@@ -17,6 +17,119 @@ use crate::plugins::gate::{self, GateEnv, Outcome};
 use crate::plugins::luna_host::HostRequest;
 use crate::tidal_engine::{AudioOrigin, SourceUrl};
 
+/// Deterministic fingerprint covering every field serialized by [`track_json`].
+/// Shared between [`App::luna_playback`] and [`App::luna_sync_fingerprint`] so
+/// metadata enrichments (ISRC, album/artist names, quality tags, numbers) always
+/// invalidate both the cached item JSON and the sync dirty-check.
+fn track_fingerprint(t: &crate::api::models::Track) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.id.hash(&mut h);
+    t.uri.hash(&mut h);
+    t.name.hash(&mut h);
+    t.duration_ms.hash(&mut h);
+    t.explicit.hash(&mut h);
+    t.track_number.hash(&mut h);
+    t.disc_number.hash(&mut h);
+    t.external_ids.isrc.hash(&mut h);
+    t.audio_quality.hash(&mut h);
+    t.quality_tags.hash(&mut h);
+    t.artists.len().hash(&mut h);
+    for a in &t.artists {
+        a.id.hash(&mut h);
+        a.name.hash(&mut h);
+    }
+    if let Some(a) = &t.album {
+        1u8.hash(&mut h);
+        a.id.hash(&mut h);
+        a.name.hash(&mut h);
+        pick_image(&a.images, 640).hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn build_route_payload(page: &str, search: &str) -> Value {
+    json!({
+        "pathname": page,
+        "path": page,
+        "params": route_params(page),
+        "search": search,
+        "hash": ""
+    })
+}
+
+fn cached_route_payload(
+    route_cache: &mut Option<(String, Value)>,
+    route: &str,
+    page: &str,
+    search: &str,
+) -> Value {
+    match route_cache {
+        Some((cached_route, payload)) if cached_route == route => payload.clone(),
+        _ => {
+            let payload = build_route_payload(page, search);
+            *route_cache = Some((route.to_string(), payload.clone()));
+            payload
+        }
+    }
+}
+
+/// Parses a TidaLuna store install deep link
+/// (`tidaluna://settings/store?installFromURL=<https-url>`), returning the
+/// validated HTTPS plugin URL to show in a confirmation prompt.
+pub(super) fn is_luna_store_install_link(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed
+        .get(..11)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("tidaluna://"))
+        .map(|_| &trimmed[11..])
+    else {
+        return false;
+    };
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    path.trim_matches('/')
+        .eq_ignore_ascii_case("settings/store")
+}
+
+pub(super) fn parse_luna_store_install_url(raw: &str) -> Option<String> {
+    if !is_luna_store_install_link(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    let rest = &trimmed[11..];
+    let (_, rest_query) = rest.split_once('?')?;
+    let query = rest_query.split('#').next().unwrap_or_default();
+    let raw_target = query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        k.eq_ignore_ascii_case("installfromurl")
+            .then_some(v)
+            .filter(|v| !v.is_empty())
+    })?;
+    let decoded = percent_encoding::percent_decode_str(raw_target)
+        .decode_utf8()
+        .ok()?;
+    let candidate = decoded.trim();
+    if candidate.is_empty()
+        || candidate.len() > crate::link::PLUGIN_LINK_MAX
+        || candidate
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(candidate).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(crate::luna::normalize_plugin_url(parsed.as_str()))
+}
+
 /// Per-frame cache keeping `luna_sync` allocation-free when nothing changed.
 #[derive(Default)]
 pub(super) struct LunaSyncCache {
@@ -916,6 +1029,7 @@ impl App {
         if !wanted {
             self.plugins.luna_error = None;
             self.pending_plugin_links.clear();
+            self.pending_plugin_install_confirm = None;
         }
         if let Some(luna) = self.plugins.luna.as_ref()
             && !self.pending_plugin_links.is_empty()
@@ -1182,31 +1296,7 @@ impl App {
         } else {
             now.id.as_ref().and_then(|id| self.track_cache.get(id))
         };
-        let track_sig = cached_track.map_or(0usize, |t| {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            t.id.hash(&mut h);
-            t.uri.hash(&mut h);
-            t.name.hash(&mut h);
-            t.duration_ms.hash(&mut h);
-            t.explicit.hash(&mut h);
-            t.track_number.hash(&mut h);
-            t.disc_number.hash(&mut h);
-            t.external_ids.isrc.hash(&mut h);
-            t.audio_quality.hash(&mut h);
-            t.quality_tags.hash(&mut h);
-            t.artists.len().hash(&mut h);
-            for a in &t.artists {
-                a.id.hash(&mut h);
-                a.name.hash(&mut h);
-            }
-            if let Some(a) = &t.album {
-                a.id.hash(&mut h);
-                a.name.hash(&mut h);
-                pick_image(&a.images, 640).hash(&mut h);
-            }
-            (h.finish() as usize).max(1)
-        });
+        let track_sig = cached_track.map_or(0usize, |t| (track_fingerprint(t) as usize).max(1));
         let reuse_current = self
             .plugins
             .seen
@@ -1349,7 +1439,12 @@ impl App {
             now.shuffle.hash(&mut h);
             std::mem::discriminant(&now.repeat).hash(&mut h);
             self.lyrics_position_ms(now).hash(&mut h);
-            self.playing_context_borrowed().hash(&mut h);
+            let context_uri = self.playing_context_uri();
+            context_uri.hash(&mut h);
+            context_uri
+                .as_deref()
+                .and_then(|uri| Page::from_uri(uri).and_then(|_| self.station_name(uri)))
+                .hash(&mut h);
             self.queue_locally_reorderable().hash(&mut h);
             self.queued_rows_len().hash(&mut h);
             let cached_track = if tidal_id_str(&now.uri, "video").is_some() {
@@ -1359,21 +1454,7 @@ impl App {
             } else {
                 now.id.as_ref().and_then(|id| self.track_cache.get(id))
             };
-            if let Some(t) = cached_track {
-                1u8.hash(&mut h);
-                t.id.hash(&mut h);
-                t.name.hash(&mut h);
-                t.duration_ms.hash(&mut h);
-                t.audio_quality.hash(&mut h);
-                t.quality_tags.len().hash(&mut h);
-                t.artists.len().hash(&mut h);
-                t.album
-                    .as_ref()
-                    .map(|a| (a.id.as_str(), a.images.len()))
-                    .hash(&mut h);
-            } else {
-                0u8.hash(&mut h);
-            }
+            cached_track.map(track_fingerprint).hash(&mut h);
         } else {
             0u8.hash(&mut h);
         }
@@ -1449,28 +1530,12 @@ impl App {
             .map(|(id, _)| id.to_string());
         let route = format!("{page}{search}");
         let route_changed = self.plugins.seen.page.as_deref() != Some(route.as_str());
-        let version_changed = self
-            .plugins
-            .luna
-            .as_ref()
-            .is_some_and(|luna| luna.snapshot_version() != self.plugins.seen.snapshot_version);
-        // Only build or clone the route JSON when the route actually changed or
-        // a newly loaded plugin may need hydration.
-        let route_payload =
-            (route_changed || version_changed).then(|| match &self.plugins.seen.route_cache {
-                Some((cached_route, payload)) if *cached_route == route => payload.clone(),
-                _ => {
-                    let payload = json!({
-                        "pathname": page,
-                        "path": page,
-                        "params": route_params(&page),
-                        "search": search,
-                        "hash": ""
-                    });
-                    self.plugins.seen.route_cache = Some((route.clone(), payload.clone()));
-                    payload
-                }
-            });
+        // Only build or clone the route JSON when the route actually changed;
+        // mid-session plugin hydration below resolves it lazily so a concurrent
+        // `snapshot_version` bump can never hand a plugin `Value::Null`.
+        let mut route_payload = route_changed.then(|| {
+            cached_route_payload(&mut self.plugins.seen.route_cache, &route, &page, &search)
+        });
         let mut emitted_track = false;
         let mut emitted_state = false;
         let mut emitted_route = false;
@@ -1603,7 +1668,7 @@ impl App {
                 kind: "page/SET_PAGE_ID".into(),
                 payload: json!({ "pageId": page.trim_start_matches('/').replace('/', ".") }),
             });
-            seen.page = Some(route);
+            seen.page = Some(route.clone());
             emitted_route = true;
         }
         if seen.now_playing_view != Some(now_playing_view) {
@@ -1682,8 +1747,9 @@ impl App {
                         .iter()
                         .any(|p| p.name == *name && p.enabled)
                 });
-                let fallback_route = Value::Null;
-                let hydrate_route = route_payload.as_ref().unwrap_or(&fallback_route);
+                let hydrate_route = route_payload.get_or_insert_with(|| {
+                    cached_route_payload(&mut self.plugins.seen.route_cache, &route, &page, &search)
+                });
                 for (plugin_name, seq) in &luna_snap.loaded_seqs {
                     let already_hydrated = self
                         .plugins
@@ -1705,6 +1771,100 @@ impl App {
                     luna.deliver_events_to_plugin(plugin_name, missed);
                 }
             }
+        }
+    }
+
+    /// Shows the user-confirmation modal for a `tidaluna://settings/store?installFromURL=...`
+    /// deep link so external links never install plugin code silently.
+    pub(super) fn show_plugin_install_confirm(&mut self, ctx: &egui::Context) {
+        let Some(url) = self.pending_plugin_install_confirm.clone() else {
+            return;
+        };
+        let fill = self.palette.overlay;
+        let palette = crate::ui::dialogs::overlay_palette(&self.palette, fill);
+        let locale = self.locale;
+        let title = gettext(locale, "Install plugin?");
+        let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let mut confirm = false;
+        let frame = egui::Frame::new()
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, palette.outline))
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS + 4))
+            .inner_margin(egui::Margin::same(24))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 10],
+                blur: 40,
+                spread: 0,
+                color: palette.shadow,
+            });
+        egui::Window::new(title.as_ref())
+            .id(egui::Id::new("tidalfast-plugin-install-confirm"))
+            .title_bar(false)
+            .resizable(false)
+            .auto_sized()
+            .frame(frame)
+            .default_width(480.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                theme::apply_local(ui, &palette);
+                ui.set_width(480.0_f32.min((ctx.content_rect().width() - 64.0).max(240.0)));
+                theme::text(ui, title.as_ref(), theme::bold(20.0), palette.text);
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(gettext(
+                            locale,
+                            "A link asked to install a TidaLuna plugin from:",
+                        ))
+                        .font(theme::regular(14.0))
+                        .color(palette.secondary),
+                    )
+                    .wrap()
+                    .selectable(false),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&url)
+                            .font(theme::medium(13.0))
+                            .color(palette.text),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ready = self.plugins.luna.is_some();
+                        if ui
+                            .add_enabled_ui(ready, |ui| {
+                                theme::pill_button(ui, &palette, &gettext(locale, "Install"), true)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        ui.add_space(8.0);
+                        if theme::link(
+                            ui,
+                            gettext(locale, "Cancel"),
+                            theme::medium(14.0),
+                            palette.secondary,
+                        )
+                        .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if confirm {
+            if let Some(luna) = self.plugins.luna.as_ref() {
+                luna.install(&url);
+                self.pending_plugin_install_confirm = None;
+            }
+        } else if close {
+            self.pending_plugin_install_confirm = None;
         }
     }
 
@@ -4222,6 +4382,125 @@ for (const t of ["playbackControls/SET_PLAYBACK_STATE", "playbackControls/SEEK",
             None,
             "empty GateEnv would miss PlayContext prefill"
         );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn luna_sync_hydration_builds_non_null_route_payload_on_lazy_version_bump() {
+        let mut cache: Option<(String, Value)> = None;
+        let mut route_payload: Option<Value> = None;
+        let resolved = route_payload
+            .get_or_insert_with(|| cached_route_payload(&mut cache, "/album/42", "/album/42", ""));
+        assert_eq!(resolved["pathname"], json!("/album/42"));
+        assert_eq!(resolved["params"]["id"], json!("42"));
+        assert!(!resolved.is_null());
+
+        let events = mid_session_initial_events(
+            Some("9"),
+            LunaState::Playing,
+            resolved,
+            false,
+            false,
+            false,
+        );
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            LunaEvent::Action { kind, payload }
+                if kind == "router/NAVIGATED" && payload["pathname"] == json!("/album/42")
+        )));
+    }
+
+    #[test]
+    fn luna_sync_fingerprint_detects_station_name_and_track_metadata_changes() {
+        let mut app = app("luna-sync-fp-coverage");
+        let window = WindowState::default();
+        app.local_ready = true;
+        app.frame_context = Some(Some("tidal:station:playlist:pl-fp".into()));
+        let now = NowPlaying {
+            local: true,
+            device_name: None,
+            device_kind: None,
+            uri: "tidal:track:42".into(),
+            id: Some("42".into()),
+            title: "Track".into(),
+            artists: Vec::new(),
+            subtitle: String::new(),
+            album_name: String::new(),
+            album_id: None,
+            art_url: None,
+            art_small: None,
+            duration_ms: 180_000,
+            position_ms: 5_000,
+            playing: false,
+            loading: false,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume_percent: 50,
+            can_control: true,
+            can_set_volume: true,
+            resuming: false,
+        };
+        app.track_cache.insert(
+            "42".into(),
+            Track {
+                id: Some("42".into()),
+                uri: "tidal:track:42".into(),
+                name: "Track".into(),
+                duration_ms: 180_000,
+                quality_tags: vec!["LOSSLESS".into()],
+                artists: vec![ArtistRef {
+                    id: Some("1".into()),
+                    name: "Alpha".into(),
+                    ..Default::default()
+                }],
+                album: Some(Album {
+                    id: "alb-1".into(),
+                    name: "Old Album".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let base = app.luna_sync_fingerprint(Some(&now), window);
+
+        // Resolving playlist metadata changes station_name(&uri) without changing URI.
+        let pl = PlaylistPage {
+            playlist: Loadable::Loaded(Playlist {
+                id: "pl-fp".into(),
+                name: "Late Night Mix".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.playlist_pages.insert("pl-fp".into(), pl);
+        let with_station = app.luna_sync_fingerprint(Some(&now), window);
+        assert_ne!(
+            base, with_station,
+            "station_name resolution must invalidate luna_sync_fingerprint"
+        );
+
+        // Enriching track_cache fields without changing Vec lengths must also invalidate.
+        app.track_cache.get_mut("42").unwrap().external_ids.isrc = Some("USRC17607839".into());
+        let with_isrc = app.luna_sync_fingerprint(Some(&now), window);
+        assert_ne!(with_station, with_isrc);
+
+        app.track_cache
+            .get_mut("42")
+            .unwrap()
+            .album
+            .as_mut()
+            .unwrap()
+            .name = "New Album".into();
+        let with_album_name = app.luna_sync_fingerprint(Some(&now), window);
+        assert_ne!(with_isrc, with_album_name);
+
+        app.track_cache.get_mut("42").unwrap().quality_tags = vec!["HIRES_LOSSLESS".into()];
+        let with_quality_tag = app.luna_sync_fingerprint(Some(&now), window);
+        assert_ne!(with_album_name, with_quality_tag);
+
+        app.track_cache.get_mut("42").unwrap().artists[0].name = "Beta".into();
+        let with_artist_name = app.luna_sync_fingerprint(Some(&now), window);
+        assert_ne!(with_quality_tag, with_artist_name);
         app.backend.shutdown();
     }
 }

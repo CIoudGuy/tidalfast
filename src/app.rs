@@ -846,8 +846,13 @@ pub struct App {
     pending_link: Option<String>,
     /// `tidaluna://` links received before Luna started, delivered once it is up.
     pending_plugin_links: Vec<String>,
+    /// Validated HTTPS plugin URL from a `tidaluna://settings/store?installFromURL=...`
+    /// deep link awaiting explicit user confirmation before installation.
+    pending_plugin_install_confirm: Option<String>,
     /// Pages hydrated from offline download stubs that should refetch once online.
     offline_hydrated: HashSet<Page>,
+    /// Subset of `offline_hydrated` currently awaiting a refetch response.
+    offline_refetching: HashSet<Page>,
     /// The songs behind the links last copied from a track table, so a
     /// paste of those links adds rows with their names straight away.
     copied_songs: Vec<PlayableItem>,
@@ -908,10 +913,9 @@ fn media_app() -> fastframe_now_playing::App {
     app
 }
 
-/// Builds the OS media-controls snapshot (Windows SMTC, Linux MPRIS, macOS Now
-/// Playing) from the current [`NowPlaying`] state so external scrobblers and
-/// system overlays receive complete, accurate track metadata.
-fn build_media_state(now: &NowPlaying, art_file: Option<PathBuf>) -> (MediaState, Vec<String>) {
+/// Trimmed non-empty artist names published to OS media controls, falling back
+/// to the subtitle when the structured artist list is empty.
+fn normalized_media_artists(now: &NowPlaying) -> Vec<String> {
     let mut artists: Vec<String> = now
         .artists
         .iter()
@@ -925,6 +929,41 @@ fn build_media_state(now: &NowPlaying, art_file: Option<PathBuf>) -> (MediaState
             artists.push(fallback.to_string());
         }
     }
+    artists
+}
+
+/// Allocation-free check matching `last` against [`normalized_media_artists`].
+fn media_artists_match(last: &[String], now: &NowPlaying) -> bool {
+    let mut expected = now
+        .artists
+        .iter()
+        .map(|artist| artist.name.trim())
+        .filter(|name| !name.is_empty());
+    let Some(first) = expected.next() else {
+        let fallback = now.subtitle.trim();
+        return if fallback.is_empty() {
+            last.is_empty()
+        } else {
+            last.len() == 1 && last[0] == fallback
+        };
+    };
+    let mut last_iter = last.iter();
+    if last_iter.next().map(String::as_str) != Some(first) {
+        return false;
+    }
+    for name in expected {
+        if last_iter.next().map(String::as_str) != Some(name) {
+            return false;
+        }
+    }
+    last_iter.next().is_none()
+}
+
+/// Builds the OS media-controls snapshot (Windows SMTC, Linux MPRIS, macOS Now
+/// Playing) from the current [`NowPlaying`] state so external scrobblers and
+/// system overlays receive complete, accurate track metadata.
+fn build_media_state(now: &NowPlaying, art_file: Option<PathBuf>) -> (MediaState, Vec<String>) {
+    let artists = normalized_media_artists(now);
     let track = (!now.title.trim().is_empty()).then(|| MediaTrack {
         id: now.uri.clone(),
         title: now.title.clone(),
@@ -1482,7 +1521,9 @@ impl App {
             account_caches_due: false,
             pending_link: None,
             pending_plugin_links: Vec::new(),
+            pending_plugin_install_confirm: None,
             offline_hydrated: HashSet::new(),
+            offline_refetching: HashSet::new(),
             copied_songs: Vec::new(),
             pending_pastes: Vec::new(),
             update: None,
@@ -3144,6 +3185,9 @@ impl App {
                     let reachable = reachable && !self.settings.offline_mode;
                     let became_reachable = !self.network_reachable && reachable;
                     self.network_reachable = reachable;
+                    if !reachable {
+                        self.offline_refetching.clear();
+                    }
                     if became_reachable {
                         self.on_network_restored();
                         self.pump_downloads();
@@ -3925,6 +3969,7 @@ impl App {
         self.artist_pages.clear();
         self.mix_pages.clear();
         self.offline_hydrated.clear();
+        self.offline_refetching.clear();
         self.luna_sync_cache.snapshot_sig = None;
         self.artist_top_pages.clear();
         self.radio_pages.clear();
@@ -5500,12 +5545,7 @@ impl App {
                         && last.volume_percent == now.volume_percent
                         && last.shuffle == now.shuffle
                         && last.repeat == now.repeat
-                        && last.artists.len() == now.artists.len()
-                        && last
-                            .artists
-                            .iter()
-                            .zip(&now.artists)
-                            .all(|(a, b)| a == &b.name);
+                        && media_artists_match(&last.artists, &now);
                     let pos_due = if !now.playing {
                         last.position_ms != now.position_ms
                     } else {
@@ -6226,8 +6266,10 @@ impl App {
                 if !self.network_reachable {
                     self.hydrate_offline_playlist(&id);
                 }
+                let page_key = Page::Playlist(id.clone());
                 let refetch_offline = self.network_reachable
-                    && self.offline_hydrated.remove(&Page::Playlist(id.clone()));
+                    && self.offline_hydrated.contains(&page_key)
+                    && self.offline_refetching.insert(page_key);
                 let page = self.playlist_pages.entry(id.clone()).or_default();
                 let generation = page.generation;
                 if (page.playlist.needs_load() || refetch_offline) && self.network_reachable {
@@ -6281,8 +6323,10 @@ impl App {
                 if !self.network_reachable {
                     self.hydrate_offline_album(&id);
                 }
+                let page_key = Page::Album(id.clone());
                 let refetch_offline = self.network_reachable
-                    && self.offline_hydrated.remove(&Page::Album(id.clone()));
+                    && self.offline_hydrated.contains(&page_key)
+                    && self.offline_refetching.insert(page_key);
                 let page = self.album_pages.entry(id.clone()).or_default();
                 if (page.album.needs_load() || refetch_offline) && self.network_reachable {
                     if refetch_offline {
@@ -6372,8 +6416,10 @@ impl App {
                 if !self.network_reachable {
                     self.hydrate_offline_mix(&id);
                 }
-                let refetch_offline =
-                    self.network_reachable && self.offline_hydrated.remove(&Page::Mix(id.clone()));
+                let page_key = Page::Mix(id.clone());
+                let refetch_offline = self.network_reachable
+                    && self.offline_hydrated.contains(&page_key)
+                    && self.offline_refetching.insert(page_key);
                 let page = self.mix_pages.entry(id.clone()).or_default();
                 if self.network_reachable {
                     if page.mix.needs_load() || refetch_offline {
@@ -8649,8 +8695,10 @@ impl App {
                 if stale_write_snapshot {
                     return;
                 }
+                let page_key = Page::Playlist(id.clone());
+                self.offline_refetching.remove(&page_key);
                 if let Ok(playlist) = &mut result {
-                    self.offline_hydrated.remove(&Page::Playlist(id.clone()));
+                    self.offline_hydrated.remove(&page_key);
                     // A header read over the streaming session lacks what
                     // the Web API gave: the account's own name, and the
                     // library list's public flag, owner name, and cover.
@@ -9291,14 +9339,19 @@ impl App {
                     .fail(friendly_api_error(self.locale, &error)),
             },
             ApiResponse::Mix { id, result } => {
+                let page_key = Page::Mix(id.clone());
+                self.offline_refetching.remove(&page_key);
                 if result.is_ok() {
-                    self.offline_hydrated.remove(&Page::Mix(id.clone()));
+                    self.offline_hydrated.remove(&page_key);
                 }
                 if let Some(page) = self.mix_pages.get_mut(&id) {
-                    page.mix = match result {
-                        Ok(mix) => Loadable::Loaded(mix),
-                        Err(error) => Loadable::Failed(friendly_page_error(self.locale, &error)),
-                    };
+                    match result {
+                        Ok(mix) => page.mix = Loadable::Loaded(mix),
+                        Err(error) if !self.offline_hydrated.contains(&page_key) => {
+                            page.mix = Loadable::Failed(friendly_page_error(self.locale, &error));
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
             ApiResponse::MixTracks {
@@ -9850,8 +9903,10 @@ impl App {
                 }
             }
             ApiResponse::Album { id, result } => {
+                let page_key = Page::Album(id.clone());
+                self.offline_refetching.remove(&page_key);
                 if result.is_ok() {
-                    self.offline_hydrated.remove(&Page::Album(id.clone()));
+                    self.offline_hydrated.remove(&page_key);
                 }
                 let mut uris = Vec::new();
                 if let Ok(album) = &result
@@ -9876,9 +9931,10 @@ impl App {
                                 });
                             }
                         }
-                        Err(error) => {
+                        Err(error) if !self.offline_hydrated.contains(&page_key) => {
                             page.album = Loadable::Failed(friendly_api_error(self.locale, &error))
                         }
+                        Err(_) => {}
                     }
                 }
                 self.request_contains(uris);
@@ -10118,6 +10174,27 @@ impl App {
     /// logged (its query can carry a sign-in code). The window comes forward
     /// so the user lands back in the app. Without Luna the link is dropped.
     pub fn deliver_plugin_link(&mut self, url: String) {
+        if plugins::is_luna_store_install_link(&url) {
+            match plugins::parse_luna_store_install_url(&url) {
+                Some(install_url) => {
+                    if self.settings.plugins.luna_enabled {
+                        self.pending_plugin_install_confirm = Some(install_url);
+                        self.open(Page::Plugins);
+                    } else {
+                        self.toast(gettext(
+                            self.locale,
+                            "Enable TidaLuna plugins in Settings to install plugins",
+                        ));
+                        self.open(Page::Settings);
+                    }
+                }
+                None => {
+                    self.toast_error(gettext(self.locale, "Invalid plugin install link"));
+                }
+            }
+            self.actions.push(Action::ShowWindow);
+            return;
+        }
         if let Some(luna) = self.plugins.luna.as_ref() {
             luna.event(crate::luna::LunaEvent::OpenUrl(url));
         } else if self.settings.plugins.luna_enabled {
@@ -10408,6 +10485,8 @@ impl App {
             Page::Mix(id) => self.mix_pages.contains_key(id),
             _ => false,
         });
+        self.offline_refetching
+            .retain(|page| self.offline_hydrated.contains(page));
         if self.track_cache.len() > MAX_TRACK_CACHE {
             let playing = self.now_playing().and_then(|now| now.id);
             let overflow = self.track_cache.len() - MAX_TRACK_CACHE;
@@ -15448,8 +15527,20 @@ impl App {
                     self.save_state();
                     ack.done();
                 }
-                Event::Resumed => {}
+                Event::Resumed => self.on_system_resumed(),
             }
+        }
+    }
+
+    /// Recovers stale retry timers, media controls, and backend network state
+    /// after the system wakes from sleep/hibernation.
+    fn on_system_resumed(&mut self) {
+        self.library.playlists_retry_at = None;
+        self.update_retry_not_before = None;
+        self.activity.art.retry_after = None;
+        self.media_controls_dirty = true;
+        if self.is_connected() && !self.offline && self.network_reachable {
+            self.backend.network_status(true);
         }
     }
 
@@ -15851,6 +15942,7 @@ impl App {
             crate::ui::show(self, ui);
         }
         self.luna_settings_view();
+        self.show_plugin_install_confirm(ctx);
         crate::ui::plugin_dom::end_frame(ctx);
         crate::ui::plugin_windows::show(ctx, self.plugins.luna.as_ref());
         self.apply_actions(ctx);
@@ -33853,7 +33945,9 @@ mod equalizer_tests {
         assert!(app.offline_hydrated.contains(&Page::Album("al-off".into())));
         assert!(app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
 
-        // Returning online must refetch full pages instead of staying on offline stubs.
+        // Returning online must refetch full pages instead of staying on offline stubs,
+        // and must keep `offline_hydrated` armed until an `Ok` response lands so a
+        // transient error does not leave the page stuck on its offline stub forever.
         app.offline = false;
         app.settings.offline_mode = false;
         app.network_reachable = true;
@@ -33861,29 +33955,130 @@ mod equalizer_tests {
         let _ = app.backend.take_playlist_item_requests();
         app.on_network_restored();
         assert!(
-            !app.offline_hydrated
-                .contains(&Page::Playlist("pl-off".into()))
+            app.offline_hydrated
+                .contains(&Page::Playlist("pl-off".into())),
+            "offline_hydrated must remain set while refetch is in flight"
         );
         assert!(
-            app.backend
-                .take_playlist_requests()
-                .iter()
-                .any(|(id, _)| id == "pl-off")
+            app.offline_refetching
+                .contains(&Page::Playlist("pl-off".into()))
         );
+        let first_pl_reqs = app.backend.take_playlist_requests();
+        assert!(first_pl_reqs.iter().any(|(id, _)| id == "pl-off"));
         assert!(
             app.backend
                 .take_playlist_item_requests()
                 .iter()
                 .any(|(id, offset, _)| id == "pl-off" && *offset == 0)
         );
+        // Duplicate ensure_loaded while refetch is in flight must not duplicate requests.
+        app.ensure_loaded(Page::Playlist("pl-off".into()));
+        assert!(app.backend.take_playlist_requests().is_empty());
+
+        // Transient error clears in-flight marker, keeps stub visible, and allows retry.
+        let pl_gen = app.playlist_pages["pl-off"].generation;
+        app.handle_api(ApiResponse::Playlist {
+            id: "pl-off".into(),
+            generation: pl_gen,
+            result: Err(crate::api::ApiError::Network("timeout".into())),
+        });
+        assert!(
+            !app.offline_refetching
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+        assert!(
+            app.offline_hydrated
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+        assert_eq!(
+            app.playlist_pages["pl-off"]
+                .playlist
+                .get()
+                .map(|p| p.name.as_str()),
+            Some("Offline Playlist")
+        );
+        app.ensure_loaded(Page::Playlist("pl-off".into()));
+        assert!(
+            app.backend
+                .take_playlist_requests()
+                .iter()
+                .any(|(id, _)| id == "pl-off")
+        );
+        app.handle_api(ApiResponse::Playlist {
+            id: "pl-off".into(),
+            generation: pl_gen,
+            result: Ok(Playlist {
+                id: "pl-off".into(),
+                name: "Online Playlist".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(
+            !app.offline_hydrated
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+        assert!(
+            !app.offline_refetching
+                .contains(&Page::Playlist("pl-off".into()))
+        );
 
         app.ensure_loaded(Page::Album("al-off".into()));
-        assert!(!app.offline_hydrated.contains(&Page::Album("al-off".into())));
+        assert!(app.offline_hydrated.contains(&Page::Album("al-off".into())));
+        assert!(
+            app.offline_refetching
+                .contains(&Page::Album("al-off".into()))
+        );
         assert!(!app.album_pages["al-off"].tracks.loaded_once);
+        app.handle_api(ApiResponse::Album {
+            id: "al-off".into(),
+            result: Err(crate::api::ApiError::Network("timeout".into())),
+        });
+        assert!(app.offline_hydrated.contains(&Page::Album("al-off".into())));
+        assert!(
+            !app.offline_refetching
+                .contains(&Page::Album("al-off".into()))
+        );
+        assert_eq!(
+            app.album_pages["al-off"]
+                .album
+                .get()
+                .map(|a| a.name.as_str()),
+            Some("Offline Album")
+        );
+        app.handle_api(ApiResponse::Album {
+            id: "al-off".into(),
+            result: Ok(Album {
+                id: "al-off".into(),
+                name: "Online Album".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(!app.offline_hydrated.contains(&Page::Album("al-off".into())));
 
         app.ensure_loaded(Page::Mix("mx-off".into()));
-        assert!(!app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
+        assert!(app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
+        assert!(app.offline_refetching.contains(&Page::Mix("mx-off".into())));
         assert!(app.mix_pages["mx-off"].tracks.loading);
+        app.handle_api(ApiResponse::Mix {
+            id: "mx-off".into(),
+            result: Err(crate::api::ApiError::Network("timeout".into())),
+        });
+        assert!(app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
+        assert!(!app.offline_refetching.contains(&Page::Mix("mx-off".into())));
+        assert_eq!(
+            app.mix_pages["mx-off"].mix.get().map(|m| m.name.as_str()),
+            Some("Offline Mix")
+        );
+        app.handle_api(ApiResponse::Mix {
+            id: "mx-off".into(),
+            result: Ok(crate::api::models::Mix {
+                id: "mx-off".into(),
+                name: "Online Mix".into(),
+                uri: "tidal:mix:mx-off".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(!app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
         app.backend.shutdown();
     }
 
@@ -34017,6 +34212,144 @@ mod equalizer_tests {
         assert!(
             !app.activity.art.tracks_in_flight.contains("99"),
             "recent video rows must not strip tidal:video: prefix"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn media_controls_artist_matching_shares_normalization_and_subtitle_fallback() {
+        let now_fallback = NowPlaying {
+            local: true,
+            device_name: None,
+            device_kind: None,
+            uri: "tidal:track:77".into(),
+            id: Some("77".into()),
+            title: "Track".into(),
+            artists: vec![ArtistRef {
+                name: "   ".into(),
+                ..Default::default()
+            }],
+            subtitle: "  Daft Punk  ".into(),
+            album_name: "Discovery".into(),
+            album_id: None,
+            art_url: None,
+            art_small: None,
+            duration_ms: 200_000,
+            position_ms: 5_000,
+            playing: true,
+            loading: false,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume_percent: 100,
+            can_control: true,
+            can_set_volume: true,
+            resuming: false,
+        };
+        let (_, published_fallback) = build_media_state(&now_fallback, None);
+        assert_eq!(published_fallback, vec!["Daft Punk"]);
+        assert!(media_artists_match(&published_fallback, &now_fallback));
+        assert!(!media_artists_match(&[], &now_fallback));
+
+        let now_trimmed = NowPlaying {
+            artists: vec![
+                ArtistRef {
+                    name: "  Alpha ".into(),
+                    ..Default::default()
+                },
+                ArtistRef {
+                    name: "".into(),
+                    ..Default::default()
+                },
+                ArtistRef {
+                    name: "Beta ".into(),
+                    ..Default::default()
+                },
+            ],
+            subtitle: String::new(),
+            ..now_fallback
+        };
+        let (_, published_trimmed) = build_media_state(&now_trimmed, None);
+        assert_eq!(published_trimmed, vec!["Alpha", "Beta"]);
+        assert!(media_artists_match(&published_trimmed, &now_trimmed));
+        assert!(!media_artists_match(&["Alpha".into()], &now_trimmed));
+        assert!(!media_artists_match(
+            &["Alpha".into(), "Beta".into(), "Gamma".into()],
+            &now_trimmed
+        ));
+    }
+
+    #[test]
+    fn system_resume_clears_retry_timers_marks_media_dirty_and_wakes_online_backend() {
+        let mut app = app("system-resume-recovery");
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.offline = false;
+        app.network_reachable = true;
+        app.library.playlists_retry_at = Some(Instant::now() + Duration::from_secs(60));
+        app.update_retry_not_before = Some(Instant::now() + Duration::from_secs(60));
+        app.activity.art.retry_after = Some(Instant::now() + Duration::from_secs(60));
+        app.media_controls_dirty = false;
+        let _ = app.backend.take_network_statuses();
+
+        app.on_system_resumed();
+        assert!(app.library.playlists_retry_at.is_none());
+        assert!(app.update_retry_not_before.is_none());
+        assert!(app.activity.art.retry_after.is_none());
+        assert!(app.media_controls_dirty);
+        assert_eq!(app.backend.take_network_statuses(), vec![true]);
+
+        // Offline mode must not wake the backend with reachable=true.
+        app.offline = true;
+        app.media_controls_dirty = false;
+        app.on_system_resumed();
+        assert!(app.media_controls_dirty);
+        assert!(app.backend.take_network_statuses().is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn luna_store_install_deep_link_requires_confirmation_and_keeps_oauth_callbacks() {
+        let mut app = app("luna-store-install-confirm");
+        app.settings.plugins.luna_enabled = true;
+        app.deliver_plugin_link(
+            "tidaluna://settings/store?installFromURL=https%3A%2F%2Fexample.com%2Fplugin%2Fstore"
+                .into(),
+        );
+        assert_eq!(
+            app.pending_plugin_install_confirm.as_deref(),
+            Some("https://example.com/plugin/store")
+        );
+        assert!(app.pending_plugin_links.is_empty());
+        assert_eq!(app.page(), &Page::Plugins);
+
+        // Non-HTTPS URLs must be rejected and never forwarded to plugin OpenUrl.
+        app.pending_plugin_install_confirm = None;
+        app.deliver_plugin_link(
+            "tidaluna://settings/store?installFromURL=http%3A%2F%2Fexample.com%2Fevil".into(),
+        );
+        assert!(app.pending_plugin_install_confirm.is_none());
+        assert!(app.pending_plugin_links.is_empty());
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| matches!(t.kind, crate::model::ToastKind::Error))
+        );
+
+        // Disabled Luna opens Settings with guidance and does not stage confirmation.
+        app.settings.plugins.luna_enabled = false;
+        app.deliver_plugin_link(
+            "tidaluna://settings/store?installFromURL=https%3A%2F%2Fexample.com%2Fplugin".into(),
+        );
+        assert!(app.pending_plugin_install_confirm.is_none());
+        assert_eq!(app.page(), &Page::Settings);
+
+        // Regular OAuth/plugin callbacks still queue untouched when Luna is enabled.
+        app.settings.plugins.luna_enabled = true;
+        app.deliver_plugin_link("tidaluna://auth?code=abc123".into());
+        assert_eq!(
+            app.pending_plugin_links,
+            vec!["tidaluna://auth?code=abc123"]
         );
         app.backend.shutdown();
     }
