@@ -677,7 +677,11 @@ fn import_url_allowed(parent_url: &str, target_url: &str) -> bool {
 
 fn parse_import_statement(stmt: &str) -> Option<(String, Option<String>)> {
     let rest = stmt.trim();
-    if rest.len() < 7 || !rest[..7].eq_ignore_ascii_case("@import") {
+    if !rest
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"@import"))
+    {
         return None;
     }
     let after = rest[7..].trim_start();
@@ -685,7 +689,11 @@ fn parse_import_statement(stmt: &str) -> Option<(String, Option<String>)> {
         let body = &after[1..];
         let end = body.find(q)?;
         (&body[..end], &body[end + 1..])
-    } else if after.len() >= 4 && after[..4].eq_ignore_ascii_case("url(") {
+    } else if after
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"url("))
+    {
         let inner_start = &after[4..];
         let close = inner_start.find(')')?;
         let raw = inner_start[..close].trim();
@@ -748,8 +756,14 @@ fn expand_imports_rec(
         // are valid before the first normal rule block.
         if bytes[i] == b'@' {
             let rest = &css[i..];
-            let is_charset = rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("@charset");
-            let is_import = rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("@import");
+            let is_charset = rest
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"@charset"));
+            let is_import = rest
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"@import"));
             if is_charset || is_import {
                 let start = i;
                 let mut quote: Option<u8> = None;
@@ -1208,5 +1222,18 @@ body { color: var(--fg); }
             expanded.contains("body { color: var(--fg); }"),
             "{expanded}"
         );
+    }
+
+    #[test]
+    fn expand_imports_handles_multibyte_utf8_at_rules_without_panicking() {
+        let base = "https://raw.githubusercontent.com/o/r/main/theme.css";
+        let layer_css = "@layer é {}\n@import \"tokens.css\";";
+        assert_eq!(expand_imports(base, layer_css, &mut |_| None), layer_css);
+
+        let cjk_import = "@import 日本;\nbody { color: red; }";
+        assert_eq!(expand_imports(base, cjk_import, &mut |_| None), cjk_import);
+
+        assert_eq!(parse_import_statement("@imporé"), None);
+        assert_eq!(parse_import_statement("@import 日本"), None);
     }
 }

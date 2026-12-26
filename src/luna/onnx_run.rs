@@ -220,6 +220,26 @@ impl Plan {
 
 // ------------------------------------------------------------ helpers
 
+/// Cap on single-tensor and scratch buffer element counts (~512 MiB of `f32`)
+/// so corrupt or adversarial ONNX dimensions return `Err` instead of aborting
+/// the process on OOM.
+const MAX_TENSOR_ELEMS: usize = 128 * 1024 * 1024;
+
+fn checked_elems(dims: &[usize]) -> Result<usize> {
+    let mut total = 1usize;
+    for &d in dims {
+        total = total
+            .checked_mul(d)
+            .ok_or_else(|| Error(format!("tensor dimensions {dims:?} overflow")))?;
+        if total > MAX_TENSOR_ELEMS {
+            return err(format!(
+                "tensor dimensions {dims:?} exceed maximum size ({MAX_TENSOR_ELEMS} elements)"
+            ));
+        }
+    }
+    Ok(total)
+}
+
 fn need(inputs: &[Option<Arc<Tensor>>], i: usize) -> Result<&Tensor> {
     inputs
         .get(i)
@@ -602,10 +622,24 @@ fn run_node(op: Op, n: &Node, inputs: &[Option<Arc<Tensor>>]) -> Result<Vec<Tens
         Op::Identity => one(need(inputs, 0)?.clone()),
         Op::Clip => {
             let t = need(inputs, 0)?;
-            let lo = opt(inputs, 1).map(|t| f32s(t).map(|v| v[0])).transpose()?;
-            let hi = opt(inputs, 2).map(|t| f32s(t).map(|v| v[0])).transpose()?;
-            let lo = lo.unwrap_or_else(|| n.float("min", f32::NEG_INFINITY));
-            let hi = hi.unwrap_or_else(|| n.float("max", f32::INFINITY));
+            let scalar = |bound: &Tensor, name: &str| -> Result<f32> {
+                let v = f32s(bound)?;
+                if v.len() != 1 {
+                    return err(format!(
+                        "Clip {name} must be a scalar, got {} values",
+                        v.len()
+                    ));
+                }
+                Ok(v[0])
+            };
+            let lo = opt(inputs, 1)
+                .map(|b| scalar(b, "min"))
+                .transpose()?
+                .unwrap_or_else(|| n.float("min", f32::NEG_INFINITY));
+            let hi = opt(inputs, 2)
+                .map(|b| scalar(b, "max"))
+                .transpose()?
+                .unwrap_or_else(|| n.float("max", f32::INFINITY));
             one(unary(t, |x| x.max(lo).min(hi))?)
         }
         Op::DynamicQuantizeLinear => dynamic_quantize(need(inputs, 0)?),
@@ -720,6 +754,9 @@ fn reduce_mean(n: &Node, inputs: &[Option<Arc<Tensor>>]) -> Result<Tensor> {
     let t = need(inputs, 0)?;
     let v = f32s(t)?;
     let rank = t.shape.len();
+    if rank == 0 {
+        return err("ReduceMean requires a tensor of rank >= 1");
+    }
     let axes: Vec<i64> = match opt(inputs, 1) {
         Some(a) => ints(a)?,
         None => n.ints("axes").map(<[i64]>::to_vec).unwrap_or_default(),
@@ -733,14 +770,19 @@ fn reduce_mean(n: &Node, inputs: &[Option<Arc<Tensor>>]) -> Result<Tensor> {
     ax.dedup();
     let keep = n.int("keepdims", 1) != 0;
     // Only trailing axes are reduced here (LayerNorm's last axis).
-    let first = ax[0];
-    if ax.iter().enumerate().any(|(i, &a)| a != first + i) || ax[ax.len() - 1] != rank - 1 {
+    let (Some(&first), Some(&last)) = (ax.first(), ax.last()) else {
+        return err("ReduceMean requires at least one axis");
+    };
+    if ax.iter().enumerate().any(|(i, &a)| a != first + i) || last != rank - 1 {
         return err(format!(
             "ReduceMean over axes {ax:?} of rank {rank} is not supported"
         ));
     }
     let inner: usize = t.shape[first..].iter().product();
-    let outer = v.len() / inner.max(1);
+    if inner == 0 {
+        return err("ReduceMean over an empty dimension is not supported");
+    }
+    let outer = v.len() / inner;
     let out: Vec<f32> = (0..outer)
         .map(|o| {
             let row = &v[o * inner..(o + 1) * inner];
@@ -1057,9 +1099,22 @@ fn u8_or_i8(t: &Tensor) -> Result<Vec<f32>> {
 /// Integer weights `[O, ...]` less their zero point (one, or one per row).
 fn dequant_rows(w: &Tensor, zp: &[f32]) -> Result<Vec<f32>> {
     let mut v = u8_or_i8(w)?;
-    let rows = w.shape.first().copied().unwrap_or(1).max(1);
+    let rows = w.shape.first().copied().unwrap_or(1);
+    if zp.len() > 1 && zp.len() != rows {
+        return err(format!(
+            "weight zero points length {} does not match {} rows",
+            zp.len(),
+            rows
+        ));
+    }
+    if v.is_empty() || rows == 0 {
+        return Ok(v);
+    }
     let per = v.len() / rows;
-    for (r, row) in v.chunks_mut(per.max(1)).enumerate() {
+    if per == 0 {
+        return Ok(v);
+    }
+    for (r, row) in v.chunks_mut(per).enumerate() {
         let z = if zp.len() > 1 {
             zp[r]
         } else {
@@ -1120,6 +1175,9 @@ fn batched_matmul(
     bsh: &[usize],
     b: &[f32],
 ) -> Result<(Vec<usize>, Vec<f32>)> {
+    if ash.is_empty() || bsh.is_empty() {
+        return err("MatMul inputs must have rank >= 1");
+    }
     let (mut ash, mut bsh) = (ash.to_vec(), bsh.to_vec());
     let a1 = ash.len() == 1;
     let b1 = bsh.len() == 1;
@@ -1137,8 +1195,17 @@ fn batched_matmul(
     let batch = broadcast_shape(&ash[..ash.len() - 2], &bsh[..bsh.len() - 2])?;
     let sa = broadcast_strides(&ash[..ash.len() - 2], &batch);
     let sb = broadcast_strides(&bsh[..bsh.len() - 2], &batch);
-    let count: usize = batch.iter().product();
-    let mut out = vec![0.0f32; count * m * n];
+    let count = checked_elems(&batch)?;
+    let mk = checked_elems(&[m, k])?;
+    let kn = checked_elems(&[k, n])?;
+    let mn = checked_elems(&[m, n])?;
+    let out_len = checked_elems(&[count, mn])?;
+    let a_needed = checked_elems(&ash)?;
+    let b_needed = checked_elems(&bsh)?;
+    if a.len() < a_needed || b.len() < b_needed {
+        return err("MatMul input buffer is smaller than its shape");
+    }
+    let mut out = vec![0.0f32; out_len];
     let bst = strides(&batch);
     for i in 0..count {
         let (mut oa, mut ob) = (0, 0);
@@ -1147,17 +1214,17 @@ fn batched_matmul(
             oa += x * sa[d];
             ob += x * sb[d];
         }
-        let a_off = oa * m * k;
-        let b_off = ob * k * n;
+        let a_off = oa * mk;
+        let b_off = ob * kn;
         gemm(
             m,
             k,
             n,
-            &a[a_off..a_off + m * k],
+            &a[a_off..a_off + mk],
             (k, 1),
-            &b[b_off..b_off + k * n],
+            &b[b_off..b_off + kn],
             (n, 1),
-            &mut out[i * m * n..(i + 1) * m * n],
+            &mut out[i * mn..(i + 1) * mn],
             (n, 1),
         );
     }
@@ -1243,6 +1310,9 @@ fn conv_geom(n: &Node, x: &[usize], w: &[usize]) -> Result<ConvGeom> {
     if n.int("group", 1) != 1 || ci != c {
         return err("grouped convolutions are not supported");
     }
+    if *kh == 0 || *kw == 0 {
+        return err("convolution kernel dimensions must be non-zero");
+    }
     let s = n.ints("strides").map_or(vec![1, 1], <[i64]>::to_vec);
     let d = n.ints("dilations").map_or(vec![1, 1], <[i64]>::to_vec);
     let p = n.ints("pads").map_or(vec![0, 0, 0, 0], <[i64]>::to_vec);
@@ -1257,9 +1327,23 @@ fn conv_geom(n: &Node, x: &[usize], w: &[usize]) -> Result<ConvGeom> {
         u(&d, 1).max(1),
     );
     let (pt, pl, pb, pr) = (u(&p, 0), u(&p, 1), u(&p, 2), u(&p, 3));
-    let span_h = dh * (kh - 1) + 1;
-    let span_w = dw * (kw - 1) + 1;
-    if h + pt + pb < span_h || wd + pl + pr < span_w {
+    let span_h = dh
+        .checked_mul(*kh - 1)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| Error("convolution kernel span overflow".into()))?;
+    let span_w = dw
+        .checked_mul(*kw - 1)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| Error("convolution kernel span overflow".into()))?;
+    let padded_h = h
+        .checked_add(pt)
+        .and_then(|v| v.checked_add(pb))
+        .ok_or_else(|| Error("convolution pad overflow".into()))?;
+    let padded_w = wd
+        .checked_add(pl)
+        .and_then(|v| v.checked_add(pr))
+        .ok_or_else(|| Error("convolution pad overflow".into()))?;
+    if padded_h < span_h || padded_w < span_w {
         return err("the kernel is larger than the input");
     }
     Ok(ConvGeom {
@@ -1275,8 +1359,8 @@ fn conv_geom(n: &Node, x: &[usize], w: &[usize]) -> Result<ConvGeom> {
         dw,
         pt,
         pl,
-        oh: (h + pt + pb - span_h) / sh + 1,
-        ow: (wd + pl + pr - span_w) / sw + 1,
+        oh: (padded_h - span_h) / sh + 1,
+        ow: (padded_w - span_w) / sw + 1,
     })
 }
 
@@ -1285,15 +1369,16 @@ fn conv_geom(n: &Node, x: &[usize], w: &[usize]) -> Result<ConvGeom> {
 fn conv(n: &Node, xsh: &[usize], x: &[f32], wsh: &[usize], w: &[f32]) -> Result<Tensor> {
     let g = conv_geom(n, xsh, wsh)?;
     let batch = xsh[0];
-    let r = g.c * g.kh * g.kw;
-    let plane = g.oh * g.ow;
-    let mut out = vec![0.0f32; batch * g.o * plane];
+    let r = checked_elems(&[g.c, g.kh, g.kw])?;
+    let plane = checked_elems(&[g.oh, g.ow])?;
+    let out_len = checked_elems(&[batch, g.o, plane])?;
+    let mut out = vec![0.0f32; out_len];
     let pointwise = g.kh == 1 && g.kw == 1 && g.sh == 1 && g.sw == 1 && g.pt == 0 && g.pl == 0;
     const TILE: usize = 4096;
     let mut col = if pointwise {
         Vec::new()
     } else {
-        vec![0.0f32; r * TILE.min(plane)]
+        vec![0.0f32; checked_elems(&[r, TILE.min(plane)])?]
     };
     for bi in 0..batch {
         let xb = &x[bi * g.c * g.h * g.w..(bi + 1) * g.c * g.h * g.w];
@@ -1346,12 +1431,17 @@ fn add_channel_bias(t: &mut Tensor, b: &[f32]) -> Result<()> {
     let Data::F32(v) = &mut t.data else {
         return err("bias on a non-float tensor");
     };
-    let o = t.shape[1];
+    let Some(&o) = t.shape.get(1) else {
+        return err("bias requires a tensor of rank >= 2");
+    };
     if b.len() != o {
         return err("the bias does not match the channels");
     }
     let plane: usize = t.shape[2..].iter().product();
-    for (i, chunk) in v.chunks_mut(plane.max(1)).enumerate() {
+    if o == 0 || plane == 0 {
+        return Ok(());
+    }
+    for (i, chunk) in v.chunks_mut(plane).enumerate() {
         let bias = b[i % o];
         for x in chunk {
             *x += bias;
@@ -1370,6 +1460,9 @@ fn conv_transpose(n: &Node, inputs: &[Option<Arc<Tensor>>]) -> Result<Tensor> {
     if n.int("group", 1) != 1 || ci != c {
         return err("grouped transposed convolutions are not supported");
     }
+    if *h == 0 || *wd == 0 || *kh == 0 || *kw == 0 {
+        return err("ConvTranspose spatial and kernel dimensions must be non-zero");
+    }
     if n.ints("dilations")
         .is_some_and(|d| d.iter().any(|&v| v != 1))
         || n.ints("output_shape").is_some()
@@ -1382,17 +1475,28 @@ fn conv_transpose(n: &Node, inputs: &[Option<Arc<Tensor>>]) -> Result<Tensor> {
     let u = |v: &[i64], i: usize| v.get(i).copied().unwrap_or(0).max(0) as usize;
     let (sh, sw) = (u(&s, 0).max(1), u(&s, 1).max(1));
     let (pt, pl, pb, pr) = (u(&p, 0), u(&p, 1), u(&p, 2), u(&p, 3));
-    let oh = ((h - 1) * sh + kh + u(&op, 0))
-        .checked_sub(pt + pb)
-        .ok_or_else(|| Error("bad pads".into()))?;
-    let ow = ((wd - 1) * sw + kw + u(&op, 1))
-        .checked_sub(pl + pr)
-        .ok_or_else(|| Error("bad pads".into()))?;
+    let (oph, opw) = (u(&op, 0), u(&op, 1));
+    let oh = h
+        .checked_sub(1)
+        .and_then(|v| v.checked_mul(sh))
+        .and_then(|v| v.checked_add(*kh))
+        .and_then(|v| v.checked_add(oph))
+        .and_then(|v| v.checked_sub(pt.checked_add(pb)?))
+        .ok_or_else(|| Error("bad pads or overflow in ConvTranspose".into()))?;
+    let ow = wd
+        .checked_sub(1)
+        .and_then(|v| v.checked_mul(sw))
+        .and_then(|v| v.checked_add(*kw))
+        .and_then(|v| v.checked_add(opw))
+        .and_then(|v| v.checked_sub(pl.checked_add(pr)?))
+        .ok_or_else(|| Error("bad pads or overflow in ConvTranspose".into()))?;
     let (xv, wv) = (f32s(x)?, f32s(wt)?);
-    let rows = o * kh * kw;
-    let hw = h * wd;
-    let mut col = vec![0.0f32; rows * hw];
-    let mut out = vec![0.0f32; batch * o * oh * ow];
+    let rows = checked_elems(&[*o, *kh, *kw])?;
+    let hw = checked_elems(&[*h, *wd])?;
+    let col_len = checked_elems(&[rows, hw])?;
+    let out_len = checked_elems(&[*batch, *o, oh, ow])?;
+    let mut col = vec![0.0f32; col_len];
+    let mut out = vec![0.0f32; out_len];
     for bi in 0..*batch {
         // col[(o, ky, kx), pixel] = Σ_c W[c, (o, ky, kx)] · X[c, pixel]
         gemm(
@@ -1444,7 +1548,16 @@ fn resize_taps(
     coord: &str,
     a: f32,
 ) -> Result<Vec<([usize; 4], [f32; 4])>> {
-    let last = n_in.saturating_sub(1);
+    if n_out == 0 {
+        return Ok(Vec::new());
+    }
+    if n_in == 0 {
+        return err("Resize input spatial dimension must be non-zero");
+    }
+    if coord != "align_corners" && (!scale.is_finite() || scale <= 0.0) {
+        return err(format!("Resize scale {scale} must be finite and positive"));
+    }
+    let last = n_in - 1;
     (0..n_out)
         .map(|x| {
             let xf = x as f32;
@@ -1470,7 +1583,7 @@ fn resize_taps(
             Ok(match mode {
                 "linear" => {
                     let o = orig.clamp(0.0, last as f32);
-                    let i0 = o.floor() as usize;
+                    let i0 = (o.floor() as usize).min(last);
                     let i1 = (i0 + 1).min(last);
                     let t = o - i0 as f32;
                     ([i0, i1, i1, i1], [1.0 - t, t, 0.0, 0.0])
@@ -1485,7 +1598,7 @@ fn resize_taps(
                         ((a + 2.0) * (1.0 - t) - (a + 3.0)) * (1.0 - t) * (1.0 - t) + 1.0,
                         ((a * (2.0 - t) - 5.0 * a) * (2.0 - t) + 8.0 * a) * (2.0 - t) - 4.0 * a,
                     ];
-                    let idx = |d: isize| (base + d).clamp(0, last as isize) as usize;
+                    let idx = |d: isize| base.saturating_add(d).clamp(0, last as isize) as usize;
                     ([idx(-1), idx(0), idx(1), idx(2)], w)
                 }
                 "nearest" => {
@@ -1509,11 +1622,16 @@ fn resize(n: &Node, inputs: &[Option<Arc<Tensor>>]) -> Result<Tensor> {
         let [sb, sc, sh, sw] = s.as_slice() else {
             return err("sizes must have four values");
         };
-        if *sb as usize != b || *sc as usize != c {
+        let sb = usize::try_from(*sb).map_err(|_| Error("negative resize size".into()))?;
+        let sc = usize::try_from(*sc).map_err(|_| Error("negative resize size".into()))?;
+        let sh = usize::try_from(*sh).map_err(|_| Error("negative resize size".into()))?;
+        let sw = usize::try_from(*sw).map_err(|_| Error("negative resize size".into()))?;
+        if sb != b || sc != c {
             return err("only the spatial axes may be resized");
         }
-        let (sh, sw) = (*sh as usize, *sw as usize);
-        (sh, sw, sh as f32 / h as f32, sw as f32 / w as f32)
+        let sy = if h > 0 { sh as f32 / h as f32 } else { 0.0 };
+        let sx = if w > 0 { sw as f32 / w as f32 } else { 0.0 };
+        (sh, sw, sy, sx)
     } else if let Some(scales) = opt(inputs, 2).filter(|t| t.len() > 0) {
         let s = f32s(scales)?;
         let [s0, s1, s2, s3] = s else {
@@ -1522,12 +1640,19 @@ fn resize(n: &Node, inputs: &[Option<Arc<Tensor>>]) -> Result<Tensor> {
         if *s0 != 1.0 || *s1 != 1.0 {
             return err("only the spatial axes may be resized");
         }
-        (
-            (h as f32 * s2).floor() as usize,
-            (w as f32 * s3).floor() as usize,
-            *s2,
-            *s3,
-        )
+        if !s2.is_finite() || !s3.is_finite() || *s2 < 0.0 || *s3 < 0.0 {
+            return err("resize scales must be finite and non-negative");
+        }
+        let oh_f = (h as f32 * *s2).floor();
+        let ow_f = (w as f32 * *s3).floor();
+        if !oh_f.is_finite()
+            || !ow_f.is_finite()
+            || oh_f > MAX_TENSOR_ELEMS as f32
+            || ow_f > MAX_TENSOR_ELEMS as f32
+        {
+            return err("resize output dimensions exceed maximum size");
+        }
+        (oh_f as usize, ow_f as usize, *s2, *s3)
     } else {
         return err("neither scales nor sizes");
     };
@@ -1539,16 +1664,26 @@ fn resize(n: &Node, inputs: &[Option<Arc<Tensor>>]) -> Result<Tensor> {
     if n.int("exclude_outside", 0) != 0 || n.int("antialias", 0) != 0 {
         return err("exclude_outside and antialias are not supported");
     }
+    let planes = checked_elems(&[b, c])?;
+    let out_len = checked_elems(&[b, c, oh, ow])?;
+    let horiz_len = checked_elems(&[h, ow])?;
+    let row_len = checked_elems(&[ow])?;
+    if oh == 0 || ow == 0 {
+        return Tensor::f32(vec![b, c, oh, ow], Vec::new());
+    }
+    if h == 0 || w == 0 {
+        return err("Resize input spatial dimensions must be non-zero");
+    }
     let ty = resize_taps(h, oh, sy, mode, coord, a)?;
     let tx = resize_taps(w, ow, sx, mode, coord, a)?;
     let v = f32s(x)?;
-    let mut out = vec![0.0f32; b * c * oh * ow];
-    let mut row = vec![0.0f32; ow];
-    for plane in 0..b * c {
+    let mut out = vec![0.0f32; out_len];
+    let mut row = vec![0.0f32; row_len];
+    let mut horiz = vec![0.0f32; horiz_len];
+    for plane in 0..planes {
         let src = &v[plane * h * w..(plane + 1) * h * w];
         let dst = &mut out[plane * oh * ow..(plane + 1) * oh * ow];
         // Horizontal pass per source row, then the vertical blend.
-        let mut horiz = vec![0.0f32; h * ow];
         for y in 0..h {
             let srow = &src[y * w..(y + 1) * w];
             for (xo, (idx, wt)) in tx.iter().enumerate() {
@@ -1573,4 +1708,112 @@ fn resize(n: &Node, inputs: &[Option<Arc<Tensor>>]) -> Result<Tensor> {
         }
     }
     Tensor::f32(vec![b, c, oh, ow], out)
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    fn test_node(op: &str, attrs: Vec<(&str, Attr)>) -> Node {
+        Node {
+            op: op.into(),
+            domain: String::new(),
+            name: format!("test_{op}"),
+            inputs: Vec::new(),
+            outputs: vec!["y".into()],
+            attrs: attrs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        }
+    }
+
+    #[test]
+    fn clip_rejects_empty_and_non_scalar_bounds() {
+        let n = test_node("Clip", Vec::new());
+        let x = Arc::new(Tensor::f32(vec![2], vec![1.0, 2.0]).unwrap());
+        let empty = Arc::new(Tensor::f32(vec![0], Vec::new()).unwrap());
+        let two = Arc::new(Tensor::f32(vec![2], vec![0.0, 1.0]).unwrap());
+
+        assert!(run_node(Op::Clip, &n, &[Some(x.clone()), Some(empty.clone()), None]).is_err());
+        assert!(run_node(Op::Clip, &n, &[Some(x.clone()), None, Some(empty)]).is_err());
+        assert!(run_node(Op::Clip, &n, &[Some(x), Some(two), None]).is_err());
+    }
+
+    #[test]
+    fn reduce_mean_rejects_scalar_and_empty_dimensions() {
+        let n = test_node("ReduceMean", Vec::new());
+        let scalar = Arc::new(Tensor::f32(Vec::new(), vec![42.0]).unwrap());
+        assert!(reduce_mean(&n, &[Some(scalar)]).is_err());
+
+        let n_last = test_node("ReduceMean", vec![("axes", Attr::Ints(vec![-1]))]);
+        let empty_trailing = Arc::new(Tensor::f32(vec![2, 0], Vec::new()).unwrap());
+        assert!(reduce_mean(&n_last, &[Some(empty_trailing)]).is_err());
+    }
+
+    #[test]
+    fn dequant_rows_rejects_mismatched_zero_points_length() {
+        let w = Tensor::new(vec![4, 2], Data::U8(vec![10; 8])).unwrap();
+        assert!(dequant_rows(&w, &[1.0, 2.0]).is_err());
+        assert!(dequant_rows(&w, &[1.0, 2.0, 3.0, 4.0]).is_ok());
+        assert!(dequant_rows(&w, &[1.0]).is_ok());
+    }
+
+    #[test]
+    fn batched_matmul_rejects_scalar_rank_and_overflowing_sizes() {
+        assert!(batched_matmul(&[], &[1.0], &[1, 1], &[1.0]).is_err());
+        assert!(batched_matmul(&[1, 1], &[1.0], &[], &[1.0]).is_err());
+        assert!(batched_matmul(&[100_000, 1], &[], &[1, 100_000], &[]).is_err());
+    }
+
+    #[test]
+    fn add_channel_bias_validates_rank_and_zero_channels() {
+        let mut rank1 = Tensor::f32(vec![4], vec![1.0; 4]).unwrap();
+        assert!(add_channel_bias(&mut rank1, &[1.0]).is_err());
+
+        let mut zero_ch = Tensor::f32(vec![1, 0, 2, 2], Vec::new()).unwrap();
+        assert!(add_channel_bias(&mut zero_ch, &[]).is_ok());
+    }
+
+    #[test]
+    fn conv_transpose_rejects_zero_dims_and_size_overflow() {
+        let n = test_node("ConvTranspose", Vec::new());
+        let w = Arc::new(Tensor::f32(vec![1, 1, 2, 2], vec![1.0; 4]).unwrap());
+        let zero_h = Arc::new(Tensor::f32(vec![1, 1, 0, 2], Vec::new()).unwrap());
+        let zero_w = Arc::new(Tensor::f32(vec![1, 1, 2, 0], Vec::new()).unwrap());
+        assert!(conv_transpose(&n, &[Some(zero_h), Some(w.clone())]).is_err());
+        assert!(conv_transpose(&n, &[Some(zero_w), Some(w)]).is_err());
+
+        let zero_k = Arc::new(Tensor::f32(vec![1, 1, 0, 2], Vec::new()).unwrap());
+        let ok_x = Arc::new(Tensor::f32(vec![1, 1, 2, 2], vec![1.0; 4]).unwrap());
+        assert!(conv_transpose(&n, &[Some(ok_x.clone()), Some(zero_k)]).is_err());
+
+        let huge_stride = test_node(
+            "ConvTranspose",
+            vec![("strides", Attr::Ints(vec![1_000_000, 1_000_000]))],
+        );
+        let ok_w = Arc::new(Tensor::f32(vec![1, 1, 2, 2], vec![1.0; 4]).unwrap());
+        assert!(conv_transpose(&huge_stride, &[Some(ok_x), Some(ok_w)]).is_err());
+    }
+
+    #[test]
+    fn resize_rejects_negative_sizes_invalid_scales_and_empty_inputs() {
+        let n = test_node("Resize", vec![("mode", Attr::Str("linear".into()))]);
+        let x = Arc::new(Tensor::f32(vec![1, 1, 2, 2], vec![1.0; 4]).unwrap());
+
+        let neg_sizes = Arc::new(Tensor::i64(vec![4], vec![1, 1, -1, 4]).unwrap());
+        assert!(resize(&n, &[Some(x.clone()), None, None, Some(neg_sizes)]).is_err());
+
+        let huge_sizes = Arc::new(Tensor::i64(vec![4], vec![1, 1, 100_000, 100_000]).unwrap());
+        assert!(resize(&n, &[Some(x.clone()), None, None, Some(huge_sizes)]).is_err());
+
+        let neg_scales = Arc::new(Tensor::f32(vec![4], vec![1.0, 1.0, -2.0, 1.0]).unwrap());
+        assert!(resize(&n, &[Some(x.clone()), None, Some(neg_scales), None]).is_err());
+
+        let nan_scales = Arc::new(Tensor::f32(vec![4], vec![1.0, 1.0, f32::NAN, 1.0]).unwrap());
+        assert!(resize(&n, &[Some(x), None, Some(nan_scales), None]).is_err());
+
+        let empty_h = Arc::new(Tensor::f32(vec![1, 1, 0, 2], Vec::new()).unwrap());
+        let empty_w = Arc::new(Tensor::f32(vec![1, 1, 2, 0], Vec::new()).unwrap());
+        let target = Arc::new(Tensor::i64(vec![4], vec![1, 1, 2, 2]).unwrap());
+        assert!(resize(&n, &[Some(empty_h), None, None, Some(target.clone())]).is_err());
+        assert!(resize(&n, &[Some(empty_w), None, None, Some(target)]).is_err());
+    }
 }

@@ -122,9 +122,14 @@ pub fn keep_spin_cow<'a>(
             cursor += 1;
         }
         // `conic-gradient(from var(--spin), ...)`
-        if hay[cursor..].len() >= 5
-            && hay[cursor..cursor + 4].eq_ignore_ascii_case("from")
-            && hay.as_bytes()[cursor + 4].is_ascii_whitespace()
+        if hay
+            .as_bytes()
+            .get(cursor..cursor + 4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"from"))
+            && hay
+                .as_bytes()
+                .get(cursor + 4)
+                .is_some_and(u8::is_ascii_whitespace)
         {
             cursor += 5;
             while hay
@@ -1188,6 +1193,21 @@ mod tests {
         assert_eq!(
             keep_spin_cow(css, &with_prop),
             "conic-gradient(from __spin(--spin), #33ffee 0%, #ff4499 50%, #33ffee 100%)"
+        );
+    }
+
+    #[test]
+    fn keep_spin_cow_handles_multibyte_utf8_without_panicking() {
+        let empty = std::collections::BTreeMap::new();
+        let degree_css = "linear-gradient(180°, var(--accent))";
+        let kept = keep_spin_cow(degree_css, &empty);
+        assert!(matches!(kept, Cow::Borrowed(_)));
+        assert_eq!(kept, degree_css);
+
+        let mixed = "linear-gradient(180°, var(--accent)), linear-gradient(var(--rot), red, blue)";
+        assert_eq!(
+            keep_spin_cow(mixed, &empty),
+            "linear-gradient(180°, var(--accent)), linear-gradient(__spin(--rot), red, blue)"
         );
     }
 
