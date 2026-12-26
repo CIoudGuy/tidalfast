@@ -110,8 +110,14 @@ pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<
                 e.handle.clone()
             }
             Some(e) => {
-                e.handle
-                    .set(image.as_ref().clone(), egui::TextureOptions::LINEAR);
+                let same_size = e.handle.size() == image.size;
+                let data = egui::ImageData::Color(image);
+                if same_size {
+                    e.handle
+                        .set_partial([0, 0], data, egui::TextureOptions::LINEAR);
+                } else {
+                    e.handle.set(data, egui::TextureOptions::LINEAR);
+                }
                 e.decoded = decoded;
                 e.index = index;
                 e.pass = pass;
@@ -120,7 +126,7 @@ pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<
             None => {
                 let handle = ctx.load_texture(
                     format!("luna-video-{id}"),
-                    image.as_ref().clone(),
+                    egui::ImageData::Color(image),
                     egui::TextureOptions::LINEAR,
                 );
                 t.insert(

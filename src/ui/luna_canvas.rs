@@ -235,7 +235,12 @@ pub fn show(ui: &mut egui::Ui, node: &VNode, width: Option<f32>, height: Option<
                         );
                         match other {
                             Some(e) => {
-                                e.handle.set(img, egui::TextureOptions::LINEAR);
+                                if e.handle.size() == img.size {
+                                    e.handle
+                                        .set_partial([0, 0], img, egui::TextureOptions::LINEAR);
+                                } else {
+                                    e.handle.set(img, egui::TextureOptions::LINEAR);
+                                }
                                 e.version = p.version;
                                 e.pass = pass;
                                 e.handle.clone()

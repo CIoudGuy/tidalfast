@@ -29,15 +29,21 @@ const HIDDEN_AFTER: Duration = Duration::from_millis(400);
 /// A decoder this far behind the sound starts again where the sound is.
 const BEHIND_MS: u32 = 1_500;
 
+/// Sentinel `painted` timestamp before the video has ever been drawn.
+const NEVER_PAINTED: u64 = u64::MAX;
+
 struct Shared {
     /// The sound's position, which the picture follows.
     clock: AtomicU32,
-    /// Milliseconds since `epoch` when the video was last painted.
+    /// Milliseconds since `epoch` when the video was last painted, or
+    /// `NEVER_PAINTED` before the first visible paint.
     painted: AtomicU64,
     /// The width painted in pixels, which frames are scaled to.
     target: AtomicU32,
     /// Whether playback is currently advancing.
     playing: AtomicBool,
+    /// Whether the decoder thread is parked waiting for the video to become visible.
+    hidden_wait: AtomicBool,
     stop: AtomicBool,
     frames: Mutex<VecDeque<(u32, Frame)>>,
     room: Condvar,
@@ -47,9 +53,10 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             clock: AtomicU32::new(0),
-            painted: AtomicU64::new(0),
+            painted: AtomicU64::new(NEVER_PAINTED),
             target: AtomicU32::new(0),
             playing: AtomicBool::new(true),
+            hidden_wait: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             frames: Mutex::default(),
             room: Condvar::new(),
@@ -72,8 +79,9 @@ impl Shared {
     }
 
     fn hidden(&self) -> bool {
-        now_ms().saturating_sub(self.painted.load(Ordering::Relaxed))
-            > HIDDEN_AFTER.as_millis() as u64
+        let painted = self.painted.load(Ordering::SeqCst);
+        painted == NEVER_PAINTED
+            || now_ms().saturating_sub(painted) > HIDDEN_AFTER.as_millis() as u64
     }
 }
 
@@ -89,6 +97,9 @@ struct Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        // Synchronize with `frames` so `wait_while_hidden` cannot observe
+        // `stop == false` right before parking on `room`.
+        let _frames = self.shared.frames();
         self.shared.room.notify_all();
     }
 }
@@ -160,11 +171,15 @@ fn paint_from(
         return false;
     };
     let ctx_id = crate::video_cover::context_id(ui.ctx());
+    let unseen = crate::theme::unseen(ui.ctx());
     if slot
         .as_ref()
         .is_none_or(|player| player.uri != uri || player.ctx_id != ctx_id)
     {
         let shared = Arc::new(Shared::default());
+        if !unseen {
+            shared.painted.store(now_ms(), Ordering::SeqCst);
+        }
         start(
             ui.ctx().clone(),
             Arc::clone(hub),
@@ -184,12 +199,11 @@ fn paint_from(
         return false;
     };
     let shared = &player.shared;
-    let unseen = crate::theme::unseen(ui.ctx());
     let playing = hub.is_playing();
     shared.playing.store(playing, Ordering::Relaxed);
     shared.clock.store(clock_ms, Ordering::Relaxed);
     if !unseen {
-        shared.painted.store(now_ms(), Ordering::Relaxed);
+        shared.painted.store(now_ms(), Ordering::SeqCst);
     }
     let pixels = (rect.width() * ui.ctx().pixels_per_point()).round() as u32;
     shared.target.store(pixels.max(16), Ordering::Relaxed);
@@ -213,11 +227,14 @@ fn paint_from(
         for _ in 0..take {
             latest = frames.pop_front();
         }
-        if take > 0 {
+        if take > 0 || (!unseen && shared.hidden_wait.load(Ordering::SeqCst)) {
             shared.room.notify_all();
         }
         if let Some((time, frame)) = latest {
             match &mut player.texture {
+                Some(texture) if texture.size() == frame.size => {
+                    texture.set_partial([0, 0], frame, TextureOptions::LINEAR);
+                }
                 Some(texture) => texture.set(frame, TextureOptions::LINEAR),
                 None => {
                     player.texture = Some(ui.ctx().load_texture(
@@ -394,10 +411,29 @@ fn push_frame(
     if !valid() {
         return false;
     }
+    let was_empty = frames.is_empty();
+    let clock = shared.clock.load(Ordering::Relaxed);
     frames.push_back((at, frame));
     drop(frames);
-    ctx.request_repaint();
+    // Only request an immediate UI pass when the queue just became non-empty
+    // or the pushed frame is already due; future buffered frames are picked up
+    // by the timer `paint_from` already scheduled.
+    if was_empty || at <= clock {
+        ctx.request_repaint();
+    }
     true
+}
+
+fn wait_while_hidden(shared: &Shared) {
+    let mut frames = shared.frames();
+    shared.hidden_wait.store(true, Ordering::SeqCst);
+    while !shared.stop.load(Ordering::SeqCst) && shared.hidden() {
+        frames = shared
+            .room
+            .wait(frames)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    shared.hidden_wait.store(false, Ordering::SeqCst);
 }
 
 fn run(
@@ -413,9 +449,10 @@ fn run(
     let mut logged = false;
     while !shared.stop.load(Ordering::SeqCst) {
         if shared.hidden() {
-            // Nothing shows the video: decode nothing.
+            // Nothing shows the video: park without polling until painted again
+            // or stopped.
             current = None;
-            std::thread::sleep(Duration::from_millis(50));
+            wait_while_hidden(shared);
             continue;
         }
         let Some(info) = hub.info(uri) else {
@@ -853,5 +890,134 @@ mod tests {
         stop_uri("tidal:video:leave");
         assert!(shared3.stop.load(Ordering::SeqCst));
         assert!(player().lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn push_frame_skips_immediate_repaint_for_buffered_future_frames() {
+        let ctx = egui::Context::default();
+        let hub = Arc::new(VideoHub::default());
+        let _handle = hub.open("tidal:video:repaint");
+        let segment = VideoSegment {
+            index: 0,
+            first_frame_ms: 0,
+            end_ms: 4_000,
+            fps: 25.0,
+            bytes: Arc::new(Vec::new()),
+        };
+        let key = hub.info("tidal:video:repaint").map(|info| info.key);
+        let shared = Arc::new(Shared::default());
+        shared.painted.store(now_ms(), Ordering::SeqCst);
+        shared.clock.store(1_000, Ordering::Relaxed);
+
+        for _ in 0..3 {
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+        }
+
+        // Empty queue: pushing a future frame wakes the UI to schedule its timer.
+        let mut first_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(push_frame(
+                ui.ctx(),
+                &hub,
+                "tidal:video:repaint",
+                key,
+                &segment,
+                &shared,
+                1_040,
+                Frame::filled([2, 2], Color32::WHITE),
+            ));
+        });
+        first_out.textures_delta.clear();
+        assert_eq!(
+            first_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO
+        );
+
+        // Drain any follow-up pass scheduled by the first repaint before
+        // checking the non-empty future-frame push.
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+        }
+
+        // Non-empty queue with a future frame: no immediate repaint needed.
+        let mut future_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(push_frame(
+                ui.ctx(),
+                &hub,
+                "tidal:video:repaint",
+                key,
+                &segment,
+                &shared,
+                1_080,
+                Frame::filled([2, 2], Color32::WHITE),
+            ));
+        });
+        future_out.textures_delta.clear();
+        assert!(
+            future_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                > Duration::from_secs(1)
+        );
+
+        // Non-empty queue with a frame already due: wakes immediately.
+        let mut due_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(push_frame(
+                ui.ctx(),
+                &hub,
+                "tidal:video:repaint",
+                key,
+                &segment,
+                &shared,
+                1_000,
+                Frame::filled([2, 2], Color32::WHITE),
+            ));
+        });
+        due_out.textures_delta.clear();
+        assert_eq!(
+            due_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn hidden_wait_parks_and_wakes_on_paint_or_stop() {
+        let shared = Arc::new(Shared::default());
+        assert!(shared.hidden());
+        let shared_w = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || wait_while_hidden(&shared_w));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shared.hidden_wait.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "waiter did not park");
+            std::thread::yield_now();
+        }
+
+        // Making the video visible and notifying wakes the parked thread.
+        shared.painted.store(now_ms(), Ordering::SeqCst);
+        {
+            let _frames = shared.frames();
+            shared.room.notify_all();
+        }
+        handle.join().unwrap();
+        assert!(!shared.hidden_wait.load(Ordering::SeqCst));
+
+        // Stopping also wakes a parked waiter cleanly.
+        let shared2 = Arc::new(Shared::default());
+        let shared2_w = Arc::clone(&shared2);
+        let handle2 = std::thread::spawn(move || wait_while_hidden(&shared2_w));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shared2.hidden_wait.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "second waiter did not park");
+            std::thread::yield_now();
+        }
+        shared2.stop.store(true, Ordering::SeqCst);
+        {
+            let _frames = shared2.frames();
+            shared2.room.notify_all();
+        }
+        handle2.join().unwrap();
+        assert!(!shared2.hidden_wait.load(Ordering::SeqCst));
     }
 }
