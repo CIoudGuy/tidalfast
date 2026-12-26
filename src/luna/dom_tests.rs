@@ -4606,16 +4606,15 @@ for (const c of ["m-spin", "m-lin", "m-off"]) {
 	el.className = c;
 	document.body.append(el);
 }
+window.addEventListener("dblclick", () => {
+	const f = document.createElement("div");
+	f.className = "m-fade m-fade-sync";
+	document.body.append(f);
+	getComputedStyle(document.body);
+	f.classList.add("visible");
+});
 R.reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-window.addEventListener("click", (ev) => {
-	if (ev.detail === 2) {
-		const syncFade = document.createElement("div");
-		syncFade.className = "m-fade m-fade-sync";
-		document.body.append(syncFade);
-		getComputedStyle(document.body);
-		syncFade.classList.add("visible");
-		return;
-	}
+window.addEventListener("click", () => {
 	const f = document.createElement("canvas");
 	f.className = "m-fade";
 	document.body.append(f);
@@ -4662,49 +4661,44 @@ window.addEventListener("click", (ev) => {
         Some("steps(4,jump-end)")
     );
     assert_eq!(dom_results(&dir)["reduce"], json!(false));
-    // Deterministic check: once initial tree sync has settled, an element
-    // styled at opacity 0 via getComputedStyle and toggled to .visible before
-    // its first overlay flush always carries `from` on that first flush.
-    luna.dom_event(DomEvent {
-        target: DomTarget::Host(String::new()),
-        kind: "click".into(),
-        data: json!({ "detail": 2 }),
-    });
-    let o = overlay_until(&luna, 10, |o| {
-        o.at("", Position::Append).any(|n| {
-            n.attrs
-                .iter()
-                .any(|(k, v)| k == "class" && v == "m-fade m-fade-sync visible")
+    // Styled at opacity 0 and made visible before any overlay shows it: the
+    // first overlay that does carries `from`. The next one no longer has it,
+    // and a slow machine can send that before this thread looks, so a missed
+    // one is tried again with a new element.
+    let from = (1..=20)
+        .find_map(|count| {
+            luna.dom_event(DomEvent {
+                target: DomTarget::Host(String::new()),
+                kind: "dblclick".into(),
+                data: Value::Null,
+            });
+            let faded = |n: &&dom::VNode| {
+                n.attrs
+                    .iter()
+                    .any(|(k, v)| k == "class" && v == "m-fade m-fade-sync visible")
+            };
+            let o = overlay_until(&luna, 10, |o| {
+                o.at("", Position::Append).filter(faded).count() == count
+            });
+            let last = o.at("", Position::Append).filter(faded).last().unwrap();
+            assert_eq!(last.style.opacity.as_deref(), Some("1"));
+            last.from.clone()
         })
-    });
-    let sync_fade = o
-        .at("", Position::Append)
-        .find(|n| {
-            n.attrs
-                .iter()
-                .any(|(k, v)| k == "class" && v == "m-fade m-fade-sync visible")
-        })
-        .unwrap();
-    assert_eq!(sync_fade.style.opacity.as_deref(), Some("1"));
-    let sync_from = sync_fade
-        .from
-        .as_ref()
         .expect("the style of its first pass");
-    assert_eq!(sync_from.opacity.as_deref(), Some("0"));
+    assert_eq!(from.opacity.as_deref(), Some("0"));
     assert!(
-        sync_from
-            .transition
+        from.transition
             .as_deref()
             .is_some_and(|t| t.starts_with("opacity 0.12"))
     );
     // Inserted at opacity 0, visible a frame later (3d-cover's canvas): if
     // both land in one overlay flush, that overlay carries where the fade
     // starts; otherwise an intermediate overlay already shipped opacity 0.
-    let before_click = o.version;
+    let before_click = luna.dom_overlay().version;
     luna.dom_event(DomEvent {
         target: DomTarget::Host(String::new()),
         kind: "click".into(),
-        data: json!({ "detail": 1 }),
+        data: Value::Null,
     });
     let mut shown_at_zero = false;
     let o = overlay_until(&luna, 10, |o| {

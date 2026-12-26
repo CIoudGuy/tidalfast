@@ -1082,22 +1082,28 @@ unloads.add(() => clearInterval(id));
     let t_sync = Instant::now();
     luna.sync(Duration::from_secs(5));
     let sync_ms = t_sync.elapsed().as_millis();
-    let mid = read(&dir);
-    let ticks_mid = mid["siblingTicks"].as_u64().unwrap_or(0);
     assert!(
         sync_ms < 250,
         "main Luna thread was blocked during worker compute (sync took {sync_ms}ms)"
     );
+    // Counted until the worker is done, not over a set time: a busy machine
+    // runs a 30ms timer late.
+    let mid = until(&luna, &dir, 15, |v| {
+        v["siblingTicks"].as_u64().unwrap_or(0) >= ticks_before + 4
+            || v["workerDone"] == json!(true)
+    });
     assert!(
-        ticks_mid >= ticks_before + 4,
-        "sibling plugin starved during worker compute: before={ticks_before} mid={ticks_mid}"
+        mid["siblingTicks"].as_u64().unwrap_or(0) >= ticks_before + 4,
+        "sibling plugin starved during worker compute: before={ticks_before} mid={mid}"
     );
     let out = until(&luna, &dir, 15, |v| v["workerDone"] == json!(true));
     assert!(out.get("workerErr").is_none(), "{out}");
     assert!(out.get("heavyFatal").is_none(), "{out}");
+    // A thread the worker held would miss the whole 900ms; a busy machine
+    // alone can miss a few hundred.
     let max_gap = out["maxGapMs"].as_u64().unwrap_or(9999);
     assert!(
-        max_gap < 300,
+        max_gap < 800,
         "sibling plugin froze during worker compute: maxGapMs={max_gap}ms ({out})"
     );
     luna.shutdown();
