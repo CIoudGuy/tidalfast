@@ -1375,12 +1375,20 @@ impl SoftenedCovers {
         let ready_uri = uri.to_string();
         let ctx = ctx.clone();
         let inner = Arc::clone(&loader.inner);
+        // A preview is blurred past any detail, so half the side shows it as
+        // well in a quarter of the memory. A theme gives its blur for
+        // [`SOFT_SIDE`], and it can be slight.
+        let half = !uri.starts_with(BLUR_PREFIX);
         loader.inner.runtime.handle().spawn(async move {
             let result = match inner.fetch(&source).await {
                 Ok(bytes) => inner
                     .runtime
                     .handle()
-                    .spawn_blocking(move || blurred_background(&bytes, sigma))
+                    .spawn_blocking(move || {
+                        let part = if half { 0.5 } else { 1.0 };
+                        let image = decode(&bytes).ok()?;
+                        Some(blurred_image(image, SOFT_SIDE * part, sigma * part))
+                    })
                     .await
                     .map_err(|error| error.to_string()),
                 Err(error) => Err(error),
@@ -1393,11 +1401,11 @@ impl SoftenedCovers {
 }
 
 fn blurred_background(bytes: &[u8], sigma: f32) -> Option<egui::ColorImage> {
-    Some(blurred_image(decode(bytes).ok()?, sigma))
+    Some(blurred_image(decode(bytes).ok()?, SOFT_SIDE, sigma))
 }
 
-fn blurred_image(image: image::DynamicImage, sigma: f32) -> egui::ColorImage {
-    let side = SOFT_SIDE as u32;
+fn blurred_image(image: image::DynamicImage, side: f32, sigma: f32) -> egui::ColorImage {
+    let side = side as u32;
     let image = image.thumbnail(side, side).blur(sigma).to_rgba8();
     egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
@@ -2096,7 +2104,7 @@ mod tests {
                         "softening must not restart the byte loader"
                     );
                     if let Some(texture) = texture {
-                        assert_eq!(texture.size(), [256, 256]);
+                        assert_eq!(texture.size(), [128, 128], "a preview at half the side");
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;
