@@ -9169,3 +9169,394 @@ R.ready = true;
     );
     finish(luna, dir);
 }
+
+/// A spooled response (> 8 MiB) read through `Response.prototype.body`
+/// streams all bytes, marks `bodyUsed = true`, refuses a second read, and
+/// cleans up its spool file; `cancel()` drops an unread spool file cleanly.
+#[test]
+fn spooled_response_body_streams_full_bytes_and_sets_body_used() {
+    let size = super::downloads::SPOOL_AT + (64 << 10);
+    let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let files: Files = Arc::default();
+    files.lock().unwrap().insert("/big.bin".into(), payload);
+    let base = serve(files);
+    let body = r##"
+const url = "__BASE__/big.bin";
+(async () => {
+	const r1 = await fetch(url);
+	const hadBody = !!r1.body;
+	const usedBeforeRead = r1.bodyUsed;
+	const reader = r1.body.getReader();
+	let total = 0;
+	let first = -1;
+	let at251 = -1;
+	let last = -1;
+	for (;;) {
+		const { value, done } = await reader.read();
+		if (done) break;
+		if (first < 0 && value.length > 0) first = value[0];
+		if (at251 < 0 && total + value.length > 251) at251 = value[251 - total];
+		if (value.length > 0) last = value[value.length - 1];
+		total += value.length;
+	}
+	const usedAfterRead = r1.bodyUsed;
+	const secondRead = await r1.text().then(() => "ok", () => "refused");
+
+	const r2 = await fetch(url);
+	const body2 = r2.body;
+	const usedAfterInspect = r2.bodyUsed;
+	await body2.cancel();
+	const usedAfterCancel = r2.bodyUsed;
+
+	R.out = {
+		hadBody,
+		usedBeforeRead,
+		total,
+		first,
+		at251,
+		last,
+		usedAfterRead,
+		secondRead,
+		usedAfterInspect,
+		usedAfterCancel,
+	};
+	R.done = true;
+})().catch((e) => {
+	R.err = String(e?.stack ?? e);
+	R.done = true;
+});
+"##
+    .replace("__BASE__", &base);
+    let (luna, _host, dir) = start(&body);
+    let r = results_until(&luna, &dir, 20, |r| r["done"] == json!(true));
+    assert!(r["err"].is_null(), "unexpected error: {r}");
+    let expected_last = ((size - 1) % 251) as u64;
+    assert_eq!(r["out"]["hadBody"], json!(true), "{r}");
+    assert_eq!(r["out"]["usedBeforeRead"], json!(false), "{r}");
+    assert_eq!(r["out"]["total"], json!(size), "{r}");
+    assert_eq!(r["out"]["first"], json!(0), "{r}");
+    assert_eq!(r["out"]["at251"], json!(0), "{r}");
+    assert_eq!(r["out"]["last"], json!(expected_last), "{r}");
+    assert_eq!(r["out"]["usedAfterRead"], json!(true), "{r}");
+    assert_eq!(r["out"]["secondRead"], json!("refused"), "{r}");
+    assert_eq!(r["out"]["usedAfterInspect"], json!(false), "{r}");
+    assert_eq!(r["out"]["usedAfterCancel"], json!(true), "{r}");
+    let spool = dir.join("spool");
+    assert_eq!(
+        std::fs::read_dir(&spool).map(|d| d.count()).unwrap_or(0),
+        0,
+        "spooled bodies must be deleted after streaming or cancel"
+    );
+    finish(luna, dir);
+}
+
+/// Pure-JS CSS Color 4/5 (`oklch`, `oklab`, `hwb`, `lab`, `lch`, `color()`,
+/// `color-mix()`) resolves in `getComputedStyle`, Canvas2D `fillStyle`, and
+/// `CSS.supports` while rejecting invalid color syntax.
+#[test]
+fn css_color_4_and_5_parse_in_computed_style_canvas_and_supports() {
+    let (luna, _host, dir) = start(
+        r##"
+const st = document.createElement("style");
+st.textContent = `
+	.c-oklch { color: oklch(70% 0.15 200 / 50%); }
+	.c-oklab { color: oklab(0.6 0.1 -0.1); }
+	.c-hwb { color: hwb(120 0% 50%); }
+	.c-lab { color: lab(50 40 -30); }
+	.c-lch { color: lch(60 50 300); }
+	.c-srgb { color: color(srgb 1 0.5 0); }
+	.c-mix { color: color-mix(in oklab, red, blue); }
+	.c-mix-long { color: color-mix(in oklch longer hue, oklch(0.7 0.1 350), oklch(0.7 0.1 30)); }
+`;
+document.head.appendChild(st);
+const computed = {};
+for (const cls of ["c-oklch", "c-oklab", "c-hwb", "c-lab", "c-lch", "c-srgb", "c-mix", "c-mix-long"]) {
+	const el = document.createElement("div");
+	el.className = cls;
+	document.body.appendChild(el);
+	computed[cls] = getComputedStyle(el).color;
+}
+const canvas = document.createElement("canvas");
+const c2d = canvas.getContext("2d");
+c2d.fillStyle = "oklch(70% 0.15 200 / 50%)";
+const canvasOklch = c2d.fillStyle;
+c2d.fillStyle = "color-mix(in oklab, red, blue)";
+const canvasMix = c2d.fillStyle;
+c2d.fillStyle = "bogus(1, 2)";
+const canvasAfterInvalid = c2d.fillStyle;
+
+R.computed = computed;
+R.canvas = { canvasOklch, canvasMix, canvasAfterInvalid };
+R.supports = {
+	oklch: CSS.supports("color", "oklch(0.7 0.15 200)"),
+	colorMix: CSS.supports("color", "color-mix(in oklch, red, blue)"),
+	lightDark: CSS.supports("color", "light-dark(#111, #eee)"),
+	relP3: CSS.supports("color", "color(from #ff0000 display-p3 r g b / 50%)"),
+	condLightDark: CSS.supports("(color: light-dark(white, black))"),
+	badFn: CSS.supports("color", "bogus(1, 2)"),
+	badLightDark: CSS.supports("color", "light-dark(red)"),
+	badSpace: CSS.supports("color", "color(from #ff0000 bogus-space r g b)"),
+};
+R.done = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 10, |r| r["done"] == json!(true));
+    assert_eq!(
+        r["computed"]["c-oklch"],
+        json!("rgba(0, 185, 195, 0.5)"),
+        "{r}"
+    );
+    assert_eq!(r["computed"]["c-oklab"], json!("rgb(159, 99, 186)"), "{r}");
+    assert_eq!(r["computed"]["c-hwb"], json!("rgb(0, 128, 0)"), "{r}");
+    assert_eq!(r["computed"]["c-lab"], json!("rgb(165, 91, 171)"), "{r}");
+    assert_eq!(r["computed"]["c-lch"], json!("rgb(157, 131, 222)"), "{r}");
+    assert_eq!(r["computed"]["c-srgb"], json!("rgb(255, 128, 0)"), "{r}");
+    assert_eq!(r["computed"]["c-mix"], json!("rgb(140, 83, 162)"), "{r}");
+    assert_eq!(
+        r["computed"]["c-mix-long"],
+        json!("rgb(67, 178, 172)"),
+        "{r}"
+    );
+    assert_eq!(
+        r["canvas"]["canvasOklch"],
+        json!("rgba(0, 185, 195, 0.5)"),
+        "{r}"
+    );
+    assert_eq!(r["canvas"]["canvasMix"], json!("#8c53a2"), "{r}");
+    assert_eq!(r["canvas"]["canvasAfterInvalid"], json!("#8c53a2"), "{r}");
+    assert_eq!(
+        r["supports"],
+        json!({
+            "oklch": true,
+            "colorMix": true,
+            "lightDark": true,
+            "relP3": true,
+            "condLightDark": true,
+            "badFn": false,
+            "badLightDark": false,
+            "badSpace": false,
+        }),
+        "{r}"
+    );
+    finish(luna, dir);
+}
+
+/// `light-dark(<light>, <dark>)` resolves against the app's color scheme and
+/// inherited/element `color-scheme` overrides in both `getComputedStyle` and
+/// the rendered `DomOverlay`, updating immediately when the app switches
+/// between dark and light mode.
+#[test]
+fn light_dark_follows_system_and_element_color_scheme() {
+    let (luna, _host, dir) = start(
+        r##"
+const st = document.createElement("style");
+st.textContent = `
+	:root { --ld-tok: light-dark(#112233, #ddeeff); }
+	.ld-box { color: light-dark(#111111, #eeeeee); border: 1px solid light-dark(#222222, #dddddd); background-color: var(--ld-tok); }
+	.force-light { color-scheme: light; }
+	.force-dark { color-scheme: dark; }
+`;
+document.head.appendChild(st);
+
+const sys = document.createElement("div");
+sys.id = "ld-sys";
+sys.className = "ld-box";
+document.body.appendChild(sys);
+
+const lightWrap = document.createElement("div");
+lightWrap.className = "force-light";
+const inLight = document.createElement("div");
+inLight.id = "ld-light";
+inLight.className = "ld-box";
+lightWrap.appendChild(inLight);
+
+const darkInner = document.createElement("div");
+darkInner.className = "force-dark";
+const inDark = document.createElement("div");
+inDark.id = "ld-dark";
+inDark.className = "ld-box";
+darkInner.appendChild(inDark);
+lightWrap.appendChild(darkInner);
+document.body.appendChild(lightWrap);
+
+const probe = document.createElement("button");
+probe.id = "ld-probe";
+const snapshot = () => ({
+	sysColor: getComputedStyle(sys).color,
+	sysBg: getComputedStyle(sys).backgroundColor,
+	lightColor: getComputedStyle(inLight).color,
+	lightBg: getComputedStyle(inLight).backgroundColor,
+	darkColor: getComputedStyle(inDark).color,
+});
+probe.addEventListener("click", () => {
+	R.lightSnap = snapshot();
+});
+document.body.appendChild(probe);
+R.darkSnap = snapshot();
+R.ready = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 10, |r| r["ready"] == json!(true));
+    assert_eq!(
+        r["darkSnap"],
+        json!({
+            "sysColor": "rgb(238, 238, 238)",
+            "sysBg": "rgb(221, 238, 255)",
+            "lightColor": "rgb(17, 17, 17)",
+            "lightBg": "rgb(17, 34, 51)",
+            "darkColor": "rgb(238, 238, 238)",
+        }),
+        "{r}"
+    );
+    let o_dark = overlay_until(&luna, 10, |o| {
+        o.var("--ld-tok").is_some()
+            && o.at("", Position::Append)
+                .any(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "ld-probe"))
+    });
+    assert_eq!(o_dark.var("--ld-tok"), Some("#ddeeff"));
+    let sys_node = o_dark
+        .at("", Position::Append)
+        .find(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "ld-sys"))
+        .unwrap();
+    assert_eq!(sys_node.style.color.as_deref(), Some("rgb(238, 238, 238)"));
+    assert_eq!(
+        sys_node.style.border.as_deref(),
+        Some("1px solid rgb(221, 221, 221)")
+    );
+    let probe_id = o_dark
+        .at("", Position::Append)
+        .find(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "ld-probe"))
+        .unwrap()
+        .id;
+
+    // Flip system scheme to light mode and verify both overlay and computed style update.
+    let mut light_tree = tree();
+    light_tree.light = true;
+    luna.sync_dom(light_tree);
+    let o_light = overlay_until(&luna, 10, |o| o.var("--ld-tok") == Some("#112233"));
+    let sys_light = o_light
+        .at("", Position::Append)
+        .find(|n| n.attrs.iter().any(|(k, v)| k == "id" && v == "ld-sys"))
+        .unwrap();
+    assert_eq!(sys_light.style.color.as_deref(), Some("rgb(17, 17, 17)"));
+    assert_eq!(
+        sys_light.style.border.as_deref(),
+        Some("1px solid rgb(34, 34, 34)")
+    );
+
+    luna.dom_event(DomEvent {
+        target: DomTarget::Node(probe_id),
+        kind: "click".into(),
+        data: json!({}),
+    });
+    let r2 = results_until(&luna, &dir, 10, |r| r["lightSnap"].is_object());
+    assert_eq!(
+        r2["lightSnap"],
+        json!({
+            "sysColor": "rgb(17, 17, 17)",
+            "sysBg": "rgb(17, 34, 51)",
+            "lightColor": "rgb(17, 17, 17)",
+            "lightBg": "rgb(17, 34, 51)",
+            "darkColor": "rgb(238, 238, 238)",
+        }),
+        "{r2}"
+    );
+    finish(luna, dir);
+}
+
+/// CSS Cascade 5 `@layer`: statement pre-declaration, later layer winning
+/// over earlier layer regardless of specificity, unlayered beating layered,
+/// inverted layer priority for `!important`, nested sublayers, anonymous
+/// layers, `revert-layer`, and dynamic `@layer` reorder invalidation.
+#[test]
+fn css_cascade_5_layers_order_normal_important_sublayers_and_revert_layer() {
+    let (luna, _host, dir) = start(
+        r##"
+const st = document.createElement("style");
+st.textContent = `
+	@layer reset, base, theme;
+	@layer theme { .card { color: rgb(0, 0, 255); } }
+	@layer base { #hero.card { color: rgb(255, 0, 0); } }
+	@layer reset { .imp { color: rgb(10, 20, 30) !important; } }
+	@layer theme { #imp.imp { color: rgb(40, 50, 60) !important; } }
+	.imp { color: rgb(70, 80, 90) !important; }
+	.unlay { color: rgb(0, 128, 0); }
+	@layer theme { #unlay.unlay { color: rgb(255, 0, 0); } }
+	@layer nested {
+		.sub { color: rgb(11, 22, 33); }
+		.sub-imp { color: rgb(100, 0, 0) !important; }
+		@layer inner {
+			#sub.sub { color: rgb(44, 55, 66); }
+			.sub-imp { color: rgb(0, 100, 0) !important; }
+		}
+	}
+	@layer anon-a { .anon { color: rgb(1, 1, 1); } }
+	@layer { #anon.anon { color: rgb(2, 2, 2); } }
+	@layer anon-b { .anon { color: rgb(3, 3, 3); } }
+	@layer rev-a { .rev { color: rgb(12, 34, 56); } }
+	@layer rev-b {
+		.rev { color: rgb(99, 99, 99); }
+		.rev.back { color: revert-layer; }
+	}
+`;
+document.head.appendChild(st);
+const mk = (id, cls) => {
+	const el = document.createElement("div");
+	el.id = id;
+	el.className = cls;
+	document.body.appendChild(el);
+	return el;
+};
+const hero = mk("hero", "card");
+const imp = mk("imp", "imp");
+const unlay = mk("unlay", "unlay");
+const sub = mk("sub", "sub");
+const subImp = mk("sub-imp", "sub-imp");
+const anon = mk("anon", "anon");
+const rev = mk("rev", "rev back");
+
+const before = {
+	hero: getComputedStyle(hero).color,
+	imp: getComputedStyle(imp).color,
+	unlay: getComputedStyle(unlay).color,
+	sub: getComputedStyle(sub).color,
+	subImp: getComputedStyle(subImp).color,
+	anon: getComputedStyle(anon).color,
+	rev: getComputedStyle(rev).color,
+};
+
+// Prepending `@layer theme, base;` flips `base` above `theme` and invalidates cache.
+const reorder = document.createElement("style");
+reorder.textContent = "@layer theme, base;";
+document.head.insertBefore(reorder, st);
+const afterReorder = getComputedStyle(hero).color;
+reorder.remove();
+const afterRemove = getComputedStyle(hero).color;
+
+R.before = before;
+R.afterReorder = afterReorder;
+R.afterRemove = afterRemove;
+R.done = true;
+"##,
+    );
+    luna.sync_dom(tree());
+    let r = results_until(&luna, &dir, 10, |r| r["done"] == json!(true));
+    assert_eq!(
+        r["before"],
+        json!({
+            "hero": "rgb(0, 0, 255)",
+            "imp": "rgb(10, 20, 30)",
+            "unlay": "rgb(0, 128, 0)",
+            "sub": "rgb(11, 22, 33)",
+            "subImp": "rgb(0, 100, 0)",
+            "anon": "rgb(3, 3, 3)",
+            "rev": "rgb(12, 34, 56)",
+        }),
+        "{r}"
+    );
+    assert_eq!(r["afterReorder"], json!("rgb(255, 0, 0)"), "{r}");
+    assert_eq!(r["afterRemove"], json!("rgb(0, 0, 255)"), "{r}");
+    finish(luna, dir);
+}

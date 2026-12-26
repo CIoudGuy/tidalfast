@@ -309,11 +309,29 @@
 		get type() {
 			return 0;
 		}
+		get name() {
+			return this.conditionText;
+		}
 		get active() {
 			return true;
 		}
 		get cssText() {
-			return `@layer ${this.conditionText} { ${this.cssRules.map((r) => r.cssText).join(" ")} }`;
+			return this.conditionText ? `@layer ${this.conditionText} { ${this.cssRules.map((r) => r.cssText).join(" ")} }` : `@layer { ${this.cssRules.map((r) => r.cssText).join(" ")} }`;
+		}
+	}
+	class CSSTransparentGroupRule extends CSSGroupingRule {
+		constructor(name, cond, body, sheet, parent) {
+			super(cond, body, sheet, parent);
+			this._name = name;
+		}
+		get type() {
+			return 0;
+		}
+		get active() {
+			return true;
+		}
+		get cssText() {
+			return `@${this._name}${this.conditionText ? ` ${this.conditionText}` : ""} { ${this.cssRules.map((r) => r.cssText).join(" ")} }`;
 		}
 	}
 	class CSSOtherRule extends CSSRule {
@@ -466,7 +484,8 @@
 				if (name === "media") out.push(new CSSMediaRule(cond, body, sheet, parent));
 				else if (name === "supports") out.push(new CSSSupportsRule(cond, body, sheet, parent));
 				else if (name === "container") out.push(new CSSContainerRule(cond, body, sheet, parent));
-				else if (name === "layer" || name === "scope" || name === "document" || name === "-moz-document") out.push(new CSSLayerBlockRule(cond, body, sheet, parent));
+				else if (name === "layer") out.push(new CSSLayerBlockRule(cond, body, sheet, parent));
+				else if (name === "scope" || name === "document" || name === "-moz-document") out.push(new CSSTransparentGroupRule(name, cond, body, sheet, parent));
 				else if (name === "font-face") out.push(new CSSFontFaceRule(body, sheet, parent));
 				else out.push(new CSSOtherRule(name, cond, body, sheet, parent));
 			} else if (prelude) styleRule(prelude, body, sheet, parent, out);
@@ -946,6 +965,16 @@
 		if (prev && prev.ver === (sh._ver ?? 1) && prev.own === own && prev.pluginOnly === pluginOnly && prev.themeDefault === themeDefault && (!prev.hasMedia || prev.sizeKey === sizeKey)) return prev;
 		let hasMedia = false;
 		const rules = [];
+		const layerOps = [];
+		let anonLayerIdx = 0;
+		const normalizeLayerName = (raw) => {
+			const parts = String(raw ?? "")
+				.trim()
+				.split(".")
+				.map((s) => s.trim());
+			if (!parts.length || parts.some((s) => !s || /\s/.test(s))) return null;
+			return parts.join(".");
+		};
 		const fonts = [];
 		const keyframes = [];
 		const initials = [];
@@ -1031,7 +1060,7 @@
 				for (const p of c.pseudos) for (const x of [...(p.list ?? []), ...(p.nth?.of ?? [])]) siblingSubjectsOf(x.steps, bare(c));
 			}
 		};
-		const walk = (listRules, containers = null) => {
+		const walk = (listRules, containers = null, layerPath = null) => {
 			for (const r of listRules) {
 				if (r instanceof CSSStyleRule) {
 					const list = r.selectors;
@@ -1059,6 +1088,7 @@
 					if (!decls.length) continue;
 					for (const d of decls) readsVars(String(d.value));
 					if (!userSelect && decls.some((d) => /^(-webkit-)?user-select$/.test(d.name))) userSelect = true;
+					const hasRevertLayer = decls.some((d) => /^\s*revert-layer\s*$/i.test(String(d.value)));
 					if (r._sel.includes(":has(")) {
 						hasSigs.push(r._sel);
 						for (const sel of list)
@@ -1074,21 +1104,22 @@
 								}
 					}
 					const baseSig = (r._ruleSig ??= `${r._sel}\0${r._decl.cssText}`);
+					const layerSuffix = layerPath ?? "";
 					for (let si = 0; si < list.length; si++) {
 						const sel = list[si];
-						const sig = `${baseSig}\0${si}`;
+						const sig = `${baseSig}\0${si}\0${layerSuffix}`;
 						const last = sel.steps.at(-1).c;
 						let steps = sel.steps;
 						if (last.peName === "slotted" || last.peName === "part") {
 							if (last.peName === "slotted" && !tree) continue;
 							const at = [...steps.slice(0, -1), { ...steps.at(-1), c: { ...last, pe: false, peName: undefined, slotted: undefined, parts: undefined } }];
-							const entry = { steps: at, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, slotted: last.slotted, parts: last.parts, containers };
+							const entry = { steps: at, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, slotted: last.slotted, parts: last.parts, containers, layerPath, hasRevertLayer };
 							author = true;
 							rules.push({ sig, kind: last.peName, targetKey: null, entry });
 							continue;
 						}
 						if (tree && last.pseudos.some((p) => p.name === "host" || p.name === "host-context")) {
-							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, containers };
+							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, containers, layerPath, hasRevertLayer };
 							author = true;
 							rules.push({ sig, kind: "host", targetKey: null, entry });
 							continue;
@@ -1096,7 +1127,7 @@
 						if (last.pe) {
 							if (!last.peName || !PSEUDO_KINDS.has(last.peName)) continue;
 							steps = [...steps.slice(0, -1), { ...steps.at(-1), c: { ...last, pe: false, peName: undefined } }];
-							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree, containers };
+							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree, containers, layerPath, hasRevertLayer };
 							const pkey = keyOf(last);
 							const targetKey = [last.peName, pkey];
 							rules.push({ sig, kind: "pseudo", targetKey, scope: pkey ? null : scopeOf(steps, last), entry });
@@ -1105,19 +1136,39 @@
 						}
 						const usesVar = decls.some((d) => String(d.value).includes("var("));
 						if (!own && decls.some((d) => d.name.startsWith("--"))) authorVars = true;
-						const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, themeDefault, usesVar, tree, containers };
+						const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, themeDefault, usesVar, tree, containers, layerPath, hasRevertLayer };
 						if (!own) author = true;
 						ownReads(steps.at(-1).c);
 						const tkey = keyOf(last);
 						rules.push({ sig, kind: "reg", targetKey: tkey, scope: tkey ? null : scopeOf(steps, last), entry });
 					}
+				} else if (r instanceof CSSLayerBlockRule) {
+					const rawName = r.conditionText.trim();
+					if (rawName.includes(",")) continue;
+					let nextLayer;
+					if (!rawName) {
+						const seg = `\0a${sh._id}_${anonLayerIdx++}`;
+						nextLayer = layerPath ? `${layerPath}.${seg}` : seg;
+					} else {
+						const clean = normalizeLayerName(rawName);
+						if (!clean) continue;
+						nextLayer = layerPath ? `${layerPath}.${clean}` : clean;
+					}
+					layerOps.push(nextLayer);
+					walk(r.cssRules, containers, nextLayer);
 				} else if (r instanceof CSSContainerRule) {
 					hasMedia = true;
 					const nextContainers = containers ? [...containers, { name: r.containerName, query: r.containerQuery }] : [{ name: r.containerName, query: r.containerQuery }];
-					walk(r.cssRules, nextContainers);
+					walk(r.cssRules, nextContainers, layerPath);
 				} else if (r instanceof CSSGroupingRule) {
 					if (r instanceof CSSMediaRule) hasMedia = true;
-					if (r.active) walk(r.cssRules, containers);
+					if (r.active) walk(r.cssRules, containers, layerPath);
+				} else if (r instanceof CSSOtherRule && r.name === "layer" && r._body === null) {
+					for (const part of String(r._prelude ?? "").split(",")) {
+						const clean = normalizeLayerName(part);
+						if (!clean) continue;
+						layerOps.push(layerPath ? `${layerPath}.${clean}` : clean);
+					}
 				} else if (r instanceof CSSFontFaceRule) {
 					const fam = r._decl.getPropertyValue("font-family").replace(/^["']|["']$/g, "").trim();
 					const src = r._decl.getPropertyValue("src");
@@ -1164,6 +1215,7 @@
 			sizeKey,
 			localOrder,
 			rules,
+			layerOps,
 			fonts,
 			keyframes,
 			initials,
@@ -1288,6 +1340,17 @@
 			if (!a) m.set(k, (a = []));
 			a.push(r);
 		};
+		const UNLAYERED_RANK = 0x3fffffff;
+		const layerRoot = new Map();
+		const registerLayer = (path) => {
+			let cur = layerRoot;
+			for (const seg of path.split(".")) {
+				if (!seg) return;
+				let next = cur.get(seg);
+				if (!next) cur.set(seg, (next = new Map()));
+				cur = next;
+			}
+		};
 		const compiledList = [];
 		let skipped = 0;
 		for (const sh of sheets) {
@@ -1307,10 +1370,29 @@
 			const themeDefault = sh === themedTidal;
 			const cs = compileSheet(sh, tree, own, pluginOnly, size, themeDefault);
 			compiledList.push({ sh, cs, tree, own, pluginOnly });
+			for (const path of cs.layerOps) registerLayer(path);
+		}
+		const layerRanks = new Map();
+		if (layerRoot.size) {
+			let nextRank = 0;
+			const assignRanks = (map, prefix) => {
+				for (const [seg, children] of map) {
+					const full = prefix ? `${prefix}.${seg}` : seg;
+					if (children.size) assignRanks(children, full);
+					layerRanks.set(full, nextRank++);
+				}
+			};
+			assignRanks(layerRoot, "");
+		}
+		const hasLayers = layerRanks.size > 0;
+		const layerSig = hasLayers ? [...layerRanks.entries()].map(([k, v]) => `${k}=${v}`).join("\0") : "";
+		for (const { sh, cs } of compiledList) {
+			const isUa = sh === userAgentSheet;
 			const baseOrder = order;
 			order += cs.localOrder;
 			for (const item of cs.rules) {
-				const e = { ...item.entry, order: baseOrder + item.entry.localOrder };
+				const layerRank = item.entry.layerPath !== null ? (layerRanks.get(item.entry.layerPath) ?? UNLAYERED_RANK) : isUa ? -1 : UNLAYERED_RANK;
+				const e = { ...item.entry, order: baseOrder + item.entry.localOrder, layerRank };
 				if (item.kind === "reg") {
 					const k = item.targetKey;
 					if (!k) any.push(e);
@@ -1397,7 +1479,7 @@
 		const regSig = registered.size || initials.size ? `${[...registered].sort().join("\0")}\u0001${[...initials].map(([k, v]) => `${k}=${v}`).sort().join("\0")}` : "";
 		const pseudoSig = compiledList.filter((s) => s.cs.pseudoSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.pseudoSig}`).join("\u0003");
 		const hasSig = compiledList.filter((s) => s.cs.hasSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.hasSig}`).join("\u0003");
-		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], active, activeHas, activeReach: [...activeReach.values()], activeSubjects: [...new Map([...activeReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, authorVars, regSig, pseudoSig, hasSig, sheets: compiledList };
+		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], active, activeHas, activeReach: [...activeReach.values()], activeSubjects: [...new Map([...activeReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, authorVars, regSig, pseudoSig, hasSig, hasLayers, layerSig, sheets: compiledList };
 		return index;
 	};
 	// `@keyframes` body -> [[offset 0..1, Map name -> value]], sorted.
@@ -1718,6 +1800,43 @@
 	// Writes a declaration so the map's order is the cascade's: a property
 	// written again moves to the end (a Map keeps a key's first place), and
 	// shorthands reset their longhands, as in CSS.
+	const LONGHANDS_OF = {
+		animation: ["animation-name", "animation-duration", "animation-delay", "animation-iteration-count", "animation-direction", "animation-timing-function", "animation-play-state", "animation-fill-mode"],
+		transition: TRANS_LONG,
+		background: BG_LONG,
+		border: BORDER_LONG,
+		outline: OUTLINE_LONG,
+		"border-radius": RADIUS_LONG,
+		margin: ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+		padding: ["padding-top", "padding-right", "padding-bottom", "padding-left"],
+		"border-top": ["border-top-width", "border-top-style", "border-top-color"],
+		"border-right": ["border-right-width", "border-right-style", "border-right-color"],
+		"border-bottom": ["border-bottom-width", "border-bottom-style", "border-bottom-color"],
+		"border-left": ["border-left-width", "border-left-style", "border-left-color"],
+		"border-width": ["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
+		"border-style": ["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"],
+		"border-color": ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
+	};
+	const isRevertLayer = (v) => /^\s*revert-layer\s*$/i.test(String(v));
+	const applyRevertLayer = (dst, prev, name, keepForHost) => {
+		if (name === "all") {
+			for (const k of [...dst.keys()]) if (!k.startsWith("--") && k !== "direction" && k !== "unicode-bidi") dst.delete(k);
+			if (prev) for (const [k, v] of prev) if (!k.startsWith("--") && k !== "direction" && k !== "unicode-bidi") dst.set(k, v);
+			return;
+		}
+		const keys = LONGHANDS_OF[name] ? [name, ...LONGHANDS_OF[name]] : [name];
+		let restored = false;
+		for (const k of keys) dst.delete(k);
+		if (prev) {
+			for (const k of keys) {
+				if (prev.has(k)) {
+					dst.set(k, prev.get(k));
+					restored = true;
+				}
+			}
+		}
+		if (!restored && keepForHost) dst.set(name, "revert-layer");
+	};
 	const put = (m, name, value) => {
 		// `all` takes the place of every property said before it (custom
 		// properties, `direction` and `unicode-bidi` stay).
@@ -2286,7 +2405,7 @@
 		// `:active` with it is handed over with the state changes (below).
 		D.loseHover(ix.hover && !ix.hoverHas ? ix.hoverSubjects : null);
 		D.loseActive(ix.active && !ix.activeHas ? ix.activeSubjects : null);
-		const mustReset = !memoIx || memoGen !== D.domGen() || (memoStructGen !== D.structGen() && (ix.hasSiblings || memoIx.hasSiblings)) || (memoIx !== ix && (memoIx.regSig !== ix.regSig || memoIx.tidalRules !== ix.tidalRules || !invalidateRuleDiff(memoIx, ix)));
+		const mustReset = !memoIx || memoGen !== D.domGen() || (memoStructGen !== D.structGen() && (ix.hasSiblings || memoIx.hasSiblings)) || (memoIx !== ix && (memoIx.regSig !== ix.regSig || memoIx.layerSig !== ix.layerSig || memoIx.tidalRules !== ix.tidalRules || !invalidateRuleDiff(memoIx, ix)));
 		if (mustReset) {
 			hostForgetSeq++;
 			if (L.stat) L.stat(memoIx !== ix ? "recascade: css" : memoGen !== D.domGen() ? "recascade: dom" : "recascade: structure", Date.now());
@@ -2498,37 +2617,86 @@
 		if (ix.shadow) {
 			const reach = reachingRules(ix, el, tree);
 			if (reach) {
-				const out = shadowCascade(matched, reach, inline);
+				const out = shadowCascade(matched, reach, inline, ix.hasLayers);
 				out._author = true;
 				if (el._hostKey !== undefined && !out.has("margin") && !(out.has("margin-top") && out.has("margin-right") && out.has("margin-bottom") && out.has("margin-left"))) out._partialMargin = true;
 				return out;
 			}
 		}
 		if (!matched.length && !inline?.size) return null;
-		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
 		const normal = new Map();
 		const imp = new Map();
 		let tidalOwn;
-		for (const r of matched)
-			for (const d of r.decls) {
-				if (ix.tidalRules && !r.own) {
-					tidalOwn ??= tidalRulesOf(el);
-					const lost = loses(tidalOwn, d, r.spec);
-					if (lost) {
-						const dst = lost.imp ? imp : normal;
-						if (lost.sides) {
-							for (const [k, v] of lost.sides) put(dst, k, v);
-							if (lost.partial) dst._partialMargin = true;
-						} else if (lost.put) put(dst, lost.name, lost.value);
-						continue;
-					}
+		const isHost = el._hostKey !== undefined;
+		const trackRevert = ix.hasLayers && (matched.some((r) => r.hasRevertLayer) || (inline && [...inline.values()].some((d) => isRevertLayer(d.value))));
+		const applyDecl = (dst, prev, r, d, keepForHost) => {
+			if (ix.tidalRules && !r.own) {
+				tidalOwn ??= tidalRulesOf(el);
+				const lost = loses(tidalOwn, d, r.spec);
+				if (lost) {
+					const ld = lost.imp ? imp : normal;
+					if (lost.sides) {
+						for (const [k, v] of lost.sides) put(ld, k, v);
+						if (lost.partial) ld._partialMargin = true;
+					} else if (lost.put) put(ld, lost.name, lost.value);
+					return;
 				}
-				if (d.name === "margin") (d.important ? imp : normal)._partialMargin = false;
-				put(d.important ? imp : normal, d.name, d.value);
 			}
-		if (inline) for (const [k, d] of inline) {
-			if (k === "margin") (d.important ? imp : normal)._partialMargin = false;
-			put(d.important ? imp : normal, k, d.value);
+			if (trackRevert && isRevertLayer(d.value)) {
+				applyRevertLayer(dst, prev, d.name, keepForHost);
+				return;
+			}
+			if (d.name === "margin") dst._partialMargin = false;
+			put(dst, d.name, d.value);
+		};
+		if (!ix.hasLayers) {
+			matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+			for (const r of matched)
+				for (const d of r.decls) applyDecl(d.important ? imp : normal, null, r, d, isHost && !d.important);
+		} else {
+			// CSS Cascade 5: normal declarations sort by ascending layer rank;
+			// `!important` declarations invert layer priority (earlier layers win).
+			matched.sort((a, b) => a.layerRank - b.layerRank || D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+			let curRank = null;
+			let prevNormal = null;
+			let impRules = null;
+			for (const r of matched) {
+				if (trackRevert && r.layerRank !== curRank) {
+					prevNormal = new Map(normal);
+					curRank = r.layerRank;
+				}
+				let hasImp = false;
+				for (const d of r.decls) {
+					if (d.important) hasImp = true;
+					else applyDecl(normal, prevNormal, r, d, isHost);
+				}
+				if (hasImp) (impRules ??= []).push(r);
+			}
+			if (impRules) {
+				impRules.sort((a, b) => b.layerRank - a.layerRank || D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+				let curImpRank = null;
+				let prevImp = null;
+				for (const r of impRules) {
+					if (trackRevert && r.layerRank !== curImpRank) {
+						prevImp = new Map(imp);
+						curImpRank = r.layerRank;
+					}
+					for (const d of r.decls) if (d.important) applyDecl(imp, prevImp, r, d, false);
+				}
+			}
+		}
+		if (inline) {
+			const prevInlineNormal = trackRevert ? new Map(normal) : null;
+			const prevInlineImp = trackRevert ? new Map(imp) : null;
+			for (const [k, d] of inline) {
+				const dst = d.important ? imp : normal;
+				if (trackRevert && isRevertLayer(d.value)) {
+					applyRevertLayer(dst, d.important ? prevInlineImp : prevInlineNormal, k, isHost && !d.important);
+					continue;
+				}
+				if (k === "margin") dst._partialMargin = false;
+				put(dst, k, d.value);
+			}
 		}
 		if (imp._partialMargin !== undefined) normal._partialMargin = imp._partialMargin;
 		for (const [k, v] of imp) put(normal, k, v);
@@ -2580,14 +2748,17 @@
 		}
 		return out;
 	};
-	const shadowCascade = (matched, { inner, outer }, inline) => {
+	const shadowCascade = (matched, { inner, outer }, inline, hasLayers = false) => {
 		const all = [...inner.map((r) => [r, 0]), ...matched.map((r) => [r, 1]), ...outer];
-		if (inline?.size) all.push([{ spec: [1e9, 0, 0], order: 0, decls: [...inline].map(([name, d]) => ({ name, value: d.value, important: d.important })) }, 1]);
+		if (inline?.size) all.push([{ spec: [1e9, 0, 0], order: 0, layerRank: 0x40000000, isInline: true, decls: [...inline].map(([name, d]) => ({ name, value: d.value, important: d.important })) }, 1]);
 		const bySpec = (a, b) => D.sel.cmpSpec(a[0].spec, b[0].spec) || a[0].order - b[0].order;
 		const normal = new Map();
 		const imp = new Map();
-		for (const [r] of [...all].sort((a, b) => a[1] - b[1] || bySpec(a, b))) for (const d of r.decls) if (!d.important) put(normal, d.name, d.value);
-		for (const [r] of [...all].sort((a, b) => b[1] - a[1] || bySpec(a, b))) for (const d of r.decls) if (d.important) put(imp, d.name, d.value);
+		for (const [r] of [...all].sort((a, b) => a[1] - b[1] || (hasLayers ? (a[0].layerRank ?? 0x3fffffff) - (b[0].layerRank ?? 0x3fffffff) : 0) || bySpec(a, b)))
+			for (const d of r.decls) if (!d.important) put(normal, d.name, d.value);
+		const impRank = (r) => (r.isInline ? -2 : (r.layerRank ?? 0x3fffffff));
+		for (const [r] of [...all].sort((a, b) => b[1] - a[1] || (hasLayers ? impRank(b[0]) - impRank(a[0]) : 0) || bySpec(a, b)))
+			for (const d of r.decls) if (d.important) put(imp, d.name, d.value);
 		for (const [k, v] of imp) put(normal, k, v);
 		return normal;
 	};
@@ -2597,13 +2768,51 @@
 	// The winning declarations of an element's `::before`/`::after` (no
 	// inline style: that is the element's own).
 	const pseudoCascade = (px, el) => {
-		const tree = buildIndex().shadow ? D.treeOf(el) : null;
+		const ix = buildIndex();
+		const tree = ix.shadow ? D.treeOf(el) : null;
 		const matched = candidates(px, el).filter((r) => r.tree === tree && (!r.containers || matchesContainers(el, r.containers)) && D.sel.matchSteps(el, r.steps, null, true));
 		if (!matched.length) return null;
-		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
 		const normal = new Map();
 		const imp = new Map();
-		for (const r of matched) for (const d of r.decls) put(d.important ? imp : normal, d.name, d.value);
+		if (!ix.hasLayers) {
+			matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+			for (const r of matched) for (const d of r.decls) put(d.important ? imp : normal, d.name, d.value);
+		} else {
+			const trackRevert = matched.some((r) => r.hasRevertLayer);
+			matched.sort((a, b) => a.layerRank - b.layerRank || D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+			let curRank = null;
+			let prevNormal = null;
+			let impRules = null;
+			for (const r of matched) {
+				if (trackRevert && r.layerRank !== curRank) {
+					prevNormal = new Map(normal);
+					curRank = r.layerRank;
+				}
+				let hasImp = false;
+				for (const d of r.decls) {
+					if (d.important) hasImp = true;
+					else if (trackRevert && isRevertLayer(d.value)) applyRevertLayer(normal, prevNormal, d.name, false);
+					else put(normal, d.name, d.value);
+				}
+				if (hasImp) (impRules ??= []).push(r);
+			}
+			if (impRules) {
+				impRules.sort((a, b) => b.layerRank - a.layerRank || D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+				let curImpRank = null;
+				let prevImp = null;
+				for (const r of impRules) {
+					if (trackRevert && r.layerRank !== curImpRank) {
+						prevImp = new Map(imp);
+						curImpRank = r.layerRank;
+					}
+					for (const d of r.decls) {
+						if (!d.important) continue;
+						if (trackRevert && isRevertLayer(d.value)) applyRevertLayer(imp, prevImp, d.name, false);
+						else put(imp, d.name, d.value);
+					}
+				}
+			}
+		}
 		for (const [k, v] of imp) put(normal, k, v);
 		return normal;
 	};
@@ -2797,7 +3006,7 @@
 	// Chromium's initial values (its default font is Times New Roman, 16px),
 	// for `all: initial`; `color` is CanvasText of the element's scheme.
 	const ALL_INITIAL = { display: "inline", "font-family": "Times New Roman", "font-size": "16px", "font-weight": "400", "font-style": "normal", "line-height": "normal", "letter-spacing": "normal", "text-align": "start", "text-transform": "none", "white-space": "normal", cursor: "auto", visibility: "visible" };
-	const INHERITED = new Set(["color", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "text-shadow", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type", "scrollbar-color"]);
+	const INHERITED = new Set(["color", "color-scheme", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "text-shadow", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type", "scrollbar-color"]);
 	const isImage = (v) => /(?:^|[\s,])(?:(?:-webkit-)?(?:repeating-)?(?:linear|radial|conic)-gradient|url|(?:-webkit-)?image-set|cross-fade)\(/i.test(String(v));
 	const BG_WORDS = /^(top|bottom|left|right|center|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|cover|contain|auto|none|border-box|padding-box|content-box|text|\/)$/i;
 	const BG_REPEAT = /^(repeat-x|repeat-y|repeat|space|round|no-repeat)$/i;
@@ -2971,6 +3180,67 @@
 	const BORDER_SIDE_COLOR_RE = /^border-(top|right|bottom|left)(-color)?$/;
 	const BORDER_SIDE_WIDTH_RE = /^border-(top|right|bottom|left)(-width)?$/;
 	const fastResolve = (raw, vars) => (typeof raw === "string" && !raw.includes("var(") ? raw : resolveVars(raw, vars));
+	const effectiveColorScheme = (cs) => {
+		const raw = String(cs ?? "").trim().toLowerCase();
+		if (raw && raw !== "normal") {
+			const toks = raw.split(/\s+/).filter((t) => t && t !== "only");
+			const hasLight = toks.includes("light");
+			const hasDark = toks.includes("dark");
+			if (hasLight && !hasDark) return "light";
+			if (hasDark && !hasLight) return "dark";
+		}
+		return D.colorScheme === "light" ? "light" : "dark";
+	};
+	const resolveColorSchemeDecl = (decls, vars, parentCs) => {
+		const raw = decls?.get("color-scheme");
+		if (raw === undefined) return parentCs;
+		const v = fastResolve(raw, vars).trim();
+		if (!v || /^inherit$/i.test(v)) return parentCs;
+		if (/^(initial|unset|revert|revert-layer)$/i.test(v)) return "normal";
+		return v;
+	};
+	const splitTopRaw = (s) => {
+		const out = [];
+		let i = 0;
+		while (i <= s.length) {
+			const [p, j] = readUntil(s, i, ",");
+			out.push(p.trim());
+			i = j + 1;
+		}
+		return out;
+	};
+	const resolveLightDark = (value, scheme, depth = 0) => {
+		if (typeof value !== "string" || depth > 12 || !/light-dark\s*\(/i.test(value)) return value;
+		let out = "";
+		let i = 0;
+		const re = /light-dark\s*\(/gi;
+		for (;;) {
+			re.lastIndex = i;
+			const m = re.exec(value);
+			if (!m) break;
+			if (m.index > 0 && /[\w-]/.test(value[m.index - 1])) {
+				out += value.slice(i, re.lastIndex);
+				i = re.lastIndex;
+				continue;
+			}
+			out += value.slice(i, m.index);
+			const [inner, end] = readUntil(value, re.lastIndex, ")");
+			if (end >= value.length) {
+				out += value.slice(m.index);
+				i = value.length;
+				break;
+			}
+			const parts = splitTopRaw(inner);
+			if (parts.length !== 2 || !parts[0] || !parts[1]) {
+				out += value.slice(m.index, end + 1);
+			} else {
+				const chosen = scheme === "light" ? parts[0] : parts[1];
+				out += resolveLightDark(chosen, scheme, depth + 1);
+			}
+			i = end + 1;
+		}
+		return out + value.slice(i);
+	};
 	const hasKeyPrefix = (map, prefix) => {
 		for (const k of map.keys()) if (k.startsWith(prefix)) return true;
 		return false;
@@ -2990,7 +3260,7 @@
 		if (cur) out.push(cur);
 		return out;
 	};
-	const isCssColour = (w) => /^(#|rgb|hsl|hwb|lab|lch|oklab|oklch|color|var\()/i.test(w) || (/^[a-z]+$/i.test(w) && !/^(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset|thin|medium|thick)$/i.test(w));
+	const isCssColour = (w) => /^(#|rgb|hsl|hwb|lab|lch|oklab|oklch|color|light-dark|var\()/i.test(w) || (/^[a-z]+$/i.test(w) && !/^(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset|thin|medium|thick)$/i.test(w));
 	const cssWidthOf = (v) => {
 		let w = null;
 		let none = false;
@@ -3010,8 +3280,10 @@
 	const cssLineStyle = (v) => /(^|\s)(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset)(\s|$)/i.test(v);
 	const cssOutlineStyle = (v) => /(^|\s)(none|hidden|auto|solid|dashed|dotted|double|groove|ridge|inset|outset)(\s|$)/i.test(v);
 	// Winning declarations -> the overlay's Style (only what the renderer knows).
-	const toStyle = (decls, vars, parentStyle) => {
+	const toStyle = (decls, vars, parentStyle, schemeOverride) => {
 		const st = {};
+		const scheme = schemeOverride ?? effectiveColorScheme(resolveColorSchemeDecl(decls, vars, parentStyle?.["color-scheme"]));
+		const resolveVal = (raw) => resolveLightDark(fastResolve(raw, vars), scheme);
 		const set = (k, v) => {
 			v = String(v).trim();
 			if (!v || /^(initial|unset|revert|revert-layer)$/i.test(v)) return;
@@ -3031,7 +3303,7 @@
 		let textFill;
 		for (const [name, raw] of decls) {
 			if (name.startsWith("--")) continue;
-			const v = fastResolve(raw, vars);
+			const v = resolveVal(raw);
 			if (name === "all") {
 				// `all: initial` (a shadow tree's `:host` reset): the inherited
 				// properties start again from their initial values, as do the
@@ -3221,7 +3493,7 @@
 			const [t, r = t, b = t, l = r] = (st.margin ?? "0").trim().split(/\s+/);
 			const takeSide = (k, pos, cur, sideIdx) => {
 				if (pos < 0 || pos < short) return cur;
-				const v = fastResolve(decls.get(k), vars).trim();
+				const v = resolveVal(decls.get(k)).trim();
 				if (!v || /^(initial|unset|revert|revert-layer)$/i.test(v)) return cur;
 				if (/^inherit$/i.test(v)) {
 					if (parentStyle?.[k] !== undefined) return parentStyle[k];
@@ -3252,7 +3524,7 @@
 			}
 			const getO = (k) => {
 				if (!decls.has(k)) return "";
-				const rv = fastResolve(decls.get(k), vars).trim();
+				const rv = resolveVal(decls.get(k)).trim();
 				return !rv || undefinedVar(rv) ? "" : rv;
 			};
 			const rawShort = st.outline !== undefined && decls.has("outline") ? getO("outline") : "";
@@ -3290,7 +3562,7 @@
 			}
 		}
 		if (decls.has("border-style")) {
-			const get = (k) => (decls.has(k) ? fastResolve(decls.get(k), vars).trim() : "");
+			const get = (k) => (decls.has(k) ? resolveVal(decls.get(k)).trim() : "");
 			const style = get("border-style");
 			if (style && iBorderStylePos > iBorderPos && !undefinedVar(style)) {
 				// One to four sides' styles, top right bottom left.
@@ -3345,9 +3617,9 @@
 			const words = cssWords(st.border);
 			const hasColor = words.some(isCssColour);
 			const anchor = Math.max(iBorder, iStyle);
-			const rawColor = iColor > anchor ? fastResolve(decls.get("border-color"), vars).trim() : "";
+			const rawColor = iColor > anchor ? resolveVal(decls.get("border-color")).trim() : "";
 			const overColor = rawColor && !undefinedVar(rawColor) ? (cssWords(rawColor)[0] ?? "") : "";
-			const rawWidth = iWidth > anchor ? fastResolve(decls.get("border-width"), vars).trim() : "";
+			const rawWidth = iWidth > anchor ? resolveVal(decls.get("border-width")).trim() : "";
 			const overWidth = rawWidth && !undefinedVar(rawWidth) ? (cssWidthOf(cssWords(rawWidth)[0] ?? "") ?? "") : "";
 			if (overColor || overWidth || !hasColor) {
 				const styleWord = words.find((w) => /^(solid|dashed|dotted|double|groove|ridge|inset|outset)$/i.test(w)) ?? "solid";
@@ -3379,7 +3651,7 @@
 			// In the order they were written, the later winning.
 			for (const [k, raw] of decls) {
 				if (k === "border-color") {
-					const v = fastResolve(raw, vars).trim();
+					const v = resolveVal(raw).trim();
 					if (v && !undefinedVar(v)) {
 						const [ct, cr = ct, cb = ct, cl = cr] = cssWords(v);
 						if (ct) four.splice(0, 4, ct, cr, cb, cl);
@@ -3388,7 +3660,7 @@
 				}
 				const m = BORDER_SIDE_COLOR_RE.exec(k);
 				if (!m) continue;
-				const v = fastResolve(raw, vars).trim();
+				const v = resolveVal(raw).trim();
 				const i = BOX_SIDES.indexOf(m[1]);
 				if (m[2]) four[i] = v;
 				else {
@@ -3419,11 +3691,11 @@
 			noBox &&
 			BOX_SIDES.find((s) => {
 				if (!decls.has(`border-${s}`) || sidePos(`border-${s}`) < borderAnchor) return false;
-				const v = fastResolve(decls.get(`border-${s}`), vars);
+				const v = resolveVal(decls.get(`border-${s}`));
 				return cssLined(v) && cssWidthOf(v) !== "0px";
 			});
 		if (lineSide) {
-			const v = fastResolve(decls.get(`border-${lineSide}`), vars).trim();
+			const v = resolveVal(decls.get(`border-${lineSide}`)).trim();
 			const colour = String(st["border-color"]).split(/\s+(?![^(]*\))/)[BOX_SIDES.indexOf(lineSide)];
 			st.border = `${cssWidthOf(v) ?? "3px"} solid ${colour}`;
 		}
@@ -3440,7 +3712,7 @@
 		if (hasBw) {
 			const four = Array(4).fill(lineSide ? "0px" : (cssWidthOf(st.border) ?? "3px"));
 			for (const [k, raw] of decls) {
-				const v = fastResolve(raw, vars);
+				const v = resolveVal(raw);
 				if (k === "border") four.fill(lineSide ? "0px" : (cssWidthOf(v) ?? "3px"));
 				else if (k === "border-width") {
 					const p = v.trim().split(/\s+/);
@@ -3477,7 +3749,7 @@
 			let any = st["border-radius"] !== undefined;
 			for (let i = 0; i < 4; i++) {
 				if (pos[i] < 0 || pos[i] < short) continue;
-				const resolved = fastResolve(decls.get(RADIUS_LONG[i]), vars).trim();
+				const resolved = resolveVal(decls.get(RADIUS_LONG[i])).trim();
 				if (!resolved || undefinedVar(resolved)) continue;
 				if (/^(initial|unset|revert|revert-layer)$/i.test(resolved)) {
 					four[i] = "0px";
@@ -3514,13 +3786,13 @@
 		if (parts.length) st.transform = [...parts, st.transform && !/^none$/i.test(st.transform) ? st.transform : ""].join(" ").trim();
 		if (hasKeyPrefix(decls, "transition")) {
 			const m = new Map();
-			for (const [k, raw] of decls) if (k.startsWith("transition")) m.set(k, fastResolve(raw, vars));
+			for (const [k, raw] of decls) if (k.startsWith("transition")) m.set(k, resolveVal(raw));
 			const t = transition(m);
 			if (t) st.transition = t;
 		}
 		if (hasKeyPrefix(decls, "animation")) {
 			const m = new Map();
-			for (const [k, raw] of decls) if (k.startsWith("animation")) m.set(k, fastResolve(raw, vars));
+			for (const [k, raw] of decls) if (k.startsWith("animation")) m.set(k, resolveVal(raw));
 			const a = animation(m);
 			if (a) st.animation = a;
 		}
@@ -3816,7 +4088,7 @@
 		}
 		const parentOwn = needsOwn ? (D.flatParent(el)?._cc?.st ?? null) : null;
 		const cc = el._cc;
-		if (cc && cc.decls === decls && cc.vars === vars && cc.parent === parentStyle && cc.parentOwn === parentOwn && cc.cls === el._attrs?.get("class")) return cc;
+		if (cc && cc.decls === decls && cc.vars === vars && cc.parent === parentStyle && cc.parentOwn === parentOwn && cc.cls === el._attrs?.get("class") && cc.sysScheme === D.colorScheme) return cc;
 		let myVars = vars;
 		if (decls) {
 			let own = null;
@@ -3827,10 +4099,12 @@
 				}
 			if (own) myVars = own;
 		}
+		const ownCs = resolveColorSchemeDecl(decls, myVars, parentStyle?.["color-scheme"]);
 		const parentForStyle = parentOwn ? { ...(parentStyle ?? {}), ...parentOwn } : parentStyle;
 		const skipHostDefault = el._hostKey !== undefined && decls && decls._author === false;
 		let st = decls && !skipHostDefault ? toStyle(decls, myVars, parentForStyle) : null;
 		let inh = st ? { ...(parentStyle ?? {}), ...pickInherited(st) } : parentStyle;
+		if (ownCs !== undefined && ownCs !== inh?.["color-scheme"]) inh = { ...(inh ?? {}), "color-scheme": ownCs };
 		if (st?.["-webkit-text-fill-color"] === null) {
 			delete st["-webkit-text-fill-color"];
 			if (inh && "-webkit-text-fill-color" in inh) {
@@ -3865,7 +4139,7 @@
 			}
 		}
 		if (cc !== undefined && el._hostKey === undefined) D.bumpInjVer?.(el);
-		return (el._cc = { decls, vars, parent: parentStyle, parentOwn, cls: el._attrs?.get("class"), myVars, st, inh });
+		return (el._cc = { decls, vars, parent: parentStyle, parentOwn, cls: el._attrs?.get("class"), sysScheme: D.colorScheme, myVars, st, inh });
 	};
 	// The last `compute`'s index and what `restyle` keeps up to date in it.
 	let computed = null;
@@ -4161,20 +4435,21 @@
 			pseudo.set(el, { ...o, before: { ...(o.before ?? {}), "background-image": "none" } });
 		}
 		const t3 = L.stat ? Date.now() : 0;
+		const rootScheme = effectiveColorScheme(g.document?.documentElement?._cc?.inh?.["color-scheme"]);
 		let vars;
 		const last = rootMemo;
-		let same = last !== null && last.ix === ix && last.src.size === rootVars.size;
+		let same = last !== null && last.ix === ix && last.scheme === rootScheme && last.src.size === rootVars.size;
 		if (same) for (const [k, v] of rootVars) if (last.src.get(k) !== v) { same = false; break; }
 		if (same) vars = last.vars;
 		else {
 			D.rootResolves = (D.rootResolves ?? 0) + 1;
 			vars = {};
-			for (const [k, v] of rootVars) vars[k] = fastResolve(v, rootVars).trim();
+			for (const [k, v] of rootVars) vars[k] = resolveLightDark(fastResolve(v, rootVars), rootScheme).trim();
 			// `@property` initial values, under a key no custom property can
 			// have: the painter's `var()` falls back to them (see
 			// `plugin_slots::css::resolve_vars`).
-			for (const [k, v] of ix.initials) vars[`@property ${k}`] = v;
-			rootMemo = { src: rootVars, vars, keyframes: new Map(), ix };
+			for (const [k, v] of ix.initials) vars[`@property ${k}`] = resolveLightDark(v, rootScheme).trim();
+			rootMemo = { src: rootVars, vars, scheme: rootScheme, keyframes: new Map(), ix };
 		}
 		if (L.stat) L.stat("css: root vars", t3);
 		// The @keyframes the styled elements use, as [offset, style] lists
@@ -4590,7 +4865,7 @@
 		const up = p instanceof g.Element ? cascadedOf(ix, tok, p) : ROOT_CS;
 		const d = cascade(ix, el);
 		const look = lookOf(el);
-		if (m !== undefined && m.d === d && m.up === up && m.look === look) {
+		if (m !== undefined && m.d === d && m.up === up && m.look === look && m.scheme === D.colorScheme) {
 			m.tok = tok;
 			return m.res;
 		}
@@ -4606,16 +4881,22 @@
 					if (vars === up.vars) vars = new Map(vars);
 					vars.set(k, v);
 				}
+			if (d.has("color-scheme")) {
+				const rcs = fastResolve(d.get("color-scheme"), vars).trim();
+				if (/^(initial|unset)$/i.test(rcs)) props.set("color-scheme", "normal");
+				else if (rcs && !/^(inherit|revert|revert-layer)$/i.test(rcs)) props.set("color-scheme", rcs);
+			}
+			const scheme = effectiveColorScheme(props.get("color-scheme"));
 			for (const [k, v] of d) {
-				if (k.startsWith("--")) continue;
-				const r = fastResolve(v, vars);
+				if (k.startsWith("--") || k === "color-scheme") continue;
+				const r = resolveLightDark(fastResolve(v, vars), scheme);
 				// `revert` (TIDAL's own value, which Tidalfast draws) keeps
 				// what the element inherits or TIDAL's look gives it.
 				if (r !== "inherit" && !/^\s*revert(-layer)?\s*$/i.test(r)) props.set(k, r);
 			}
 		}
 		const res = { props, vars, base: null, look };
-		el._cs = { tok, d, up, look, res };
+		el._cs = { tok, d, up, look, scheme: D.colorScheme, res };
 		return res;
 	};
 	const cascaded = (el) => {
@@ -4645,8 +4926,10 @@
 					}
 				if (mine) vars = mine;
 			}
+			const ownCs = resolveColorSchemeDecl(d, vars, parent?.["color-scheme"]);
 			st = d ? toStyle(d, vars, parent) : null;
 			parent = st ? { ...(parent ?? {}), ...pickInherited(st) } : parent;
+			if (ownCs !== undefined && ownCs !== parent?.["color-scheme"]) parent = { ...(parent ?? {}), "color-scheme": ownCs };
 		}
 		return st;
 	};
