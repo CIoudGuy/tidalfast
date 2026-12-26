@@ -339,7 +339,7 @@ impl App {
                 self.shelf_pages
                     .values()
                     .chain(self.home_tabs.values())
-                    .flat_map(|page| shelves(page.get().map(Vec::as_slice))),
+                    .flat_map(|page| shelves(page.get().map(|shelves| shelves.as_slice()))),
             );
         let liked = paged(&self.library.liked).map(|saved| &saved.track);
         // TIDAL's plays, and the list on show with the plays made here.
@@ -419,7 +419,7 @@ impl App {
                 self.shelf_pages
                     .values()
                     .chain(self.home_tabs.values())
-                    .flat_map(|page| shelves(page.get().map(Vec::as_slice))),
+                    .flat_map(|page| shelves(page.get().map(|shelves| shelves.as_slice()))),
             )
             .chain(
                 self.save_later

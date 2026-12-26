@@ -567,7 +567,7 @@ fn demo_album_shelves(app: &mut App) -> Vec<AlbumShelf> {
     for entry in &shelves {
         if let Some(path) = &entry.shelf.more {
             app.shelf_pages
-                .insert(path.clone(), Loadable::Loaded(vec![entry.shelf.clone()]));
+                .insert(path.clone(), loaded(vec![entry.shelf.clone()]));
         }
     }
     shelves
@@ -735,6 +735,11 @@ pub fn bench_playlist(app: &mut App, index: usize) -> Page {
     Page::Playlist(id)
 }
 
+/// A page of shelves, as the app keeps one.
+fn loaded(shelves: Vec<Shelf>) -> Loadable<std::sync::Arc<Vec<Shelf>>> {
+    Loadable::Loaded(shelves.into())
+}
+
 /// Populates the offline app with cards for screenshots and UI tests.
 /// My Activity with made-up counts: this month and three before it, the
 /// leader of this month without a picture (TIDAL's microphone disc).
@@ -856,10 +861,8 @@ fn home_feed_tabs(app: &mut App, tracks: &[Track]) {
         },
         albums("Uploads for purchase", vec![purchase; ALBUMS.len()]),
     ];
-    app.home_tabs
-        .insert("editorial".into(), Loadable::Loaded(editorial));
-    app.home_tabs
-        .insert("uploads".into(), Loadable::Loaded(uploads));
+    app.home_tabs.insert("editorial".into(), loaded(editorial));
+    app.home_tabs.insert("uploads".into(), loaded(uploads));
 }
 
 fn activity(app: &mut App) {
@@ -1446,7 +1449,7 @@ pub fn populate(app: &mut App) {
     };
     app.shelf_pages.insert(
         crate::ui::explore::PATH.into(),
-        Loadable::Loaded(vec![
+        loaded(vec![
             // TIDAL 2.47.0's Explore leads with Featured: an album, a TIDAL
             // Magazine article and a TIDAL page (2026-10-29).
             Shelf {
@@ -1548,7 +1551,7 @@ pub fn populate(app: &mut App) {
         .insert("pages/genre_hip-hop".into(), "Hip-Hop".into());
     app.shelf_pages.insert(
         "pages/genre_hip-hop".into(),
-        Loadable::Loaded(vec![
+        loaded(vec![
             Shelf {
                 title: "Playlists".into(),
                 items: (0..PLAYLISTS.len())
@@ -5666,6 +5669,50 @@ mod tests {
         let texts = painted_texts(&ctx, &mut app);
         assert_eq!(texts.iter().filter(|(text, _)| *text == twice).count(), 2);
         assert!(!texts.iter().any(|(text, _)| *text == live));
+        app.backend.shutdown();
+    }
+
+    /// A card's menu is built only while it is open: a right-click opens it,
+    /// it stays for the frames after, and a click elsewhere closes it.
+    #[test]
+    fn a_home_cards_menu_opens_stays_and_closes() {
+        fn view(app: &mut App, ui: &mut egui::Ui) {
+            app.frame_ui(ui);
+        }
+        let shown = |ctx: &egui::Context, app: &mut App, events| {
+            view_frame(ctx, app, events, view).iter().any(|(text, _)| {
+                text == "Go to album radio" || text == "Copy link" || text == "Share"
+            })
+        };
+        let (ctx, mut app) = accessible_app("home-card-menu");
+        app.open(Page::Home);
+        view_frame(&ctx, &mut app, vec![], view);
+        // Its name is in the sidebar and among the shortcuts above, too.
+        let card = view_frame(&ctx, &mut app, vec![], view)
+            .iter()
+            .filter(|(text, _)| text == "Sunday morning")
+            .map(|(_, rect)| rect.center())
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("the playlist's card")
+            - egui::vec2(0.0, 60.0);
+        assert!(!shown(&ctx, &mut app, vec![]));
+        shown(
+            &ctx,
+            &mut app,
+            pointer_click(card, egui::PointerButton::Secondary),
+        );
+        assert!(shown(&ctx, &mut app, vec![]), "a right-click opens it");
+        assert!(shown(&ctx, &mut app, vec![]), "it stays open");
+        shown(
+            &ctx,
+            &mut app,
+            pointer_click(egui::pos2(700.0, 8.0), egui::PointerButton::Primary),
+        );
+        shown(&ctx, &mut app, vec![]);
+        assert!(
+            !shown(&ctx, &mut app, vec![]),
+            "a click elsewhere closes it"
+        );
         app.backend.shutdown();
     }
 

@@ -1601,11 +1601,6 @@ fn shelf_data_hash(app: &App, filter: Filter, sort: LibrarySort, grid: bool, rai
         Filter::Albums => {
             app.library.albums.revision.hash(&mut h);
             app.library.albums.items.len().hash(&mut h);
-            for saved in &app.library.albums.items {
-                saved.album.id.hash(&mut h);
-                saved.album.name.hash(&mut h);
-                saved.added_at.hash(&mut h);
-            }
         }
         Filter::Artists => {
             app.library.artists.items.len().hash(&mut h);
@@ -1622,11 +1617,6 @@ fn shelf_data_hash(app: &App, filter: Filter, sort: LibrarySort, grid: bool, rai
         Filter::Mixes => {
             app.library.mixes.revision.hash(&mut h);
             app.library.mixes.items.len().hash(&mut h);
-            for mix in &app.library.mixes.items {
-                mix.id.hash(&mut h);
-                mix.name.hash(&mut h);
-                mix.subtitle.hash(&mut h);
-            }
         }
     }
     h.finish()
