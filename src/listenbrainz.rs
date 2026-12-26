@@ -138,6 +138,16 @@ impl ListenBrainzError {
             Self::Unsupported => "Endpoint not supported by this server.".into(),
         }
     }
+
+    /// Whether the server permanently rejected the submitted payload (4xx
+    /// other than auth, rate-limit, or request timeout).
+    fn is_permanent_client_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Http(status)
+                if (400..500).contains(status) && !matches!(status, 401 | 403 | 408 | 429)
+        )
+    }
 }
 
 /// ListenBrainz API 1.0 HTTP client.
@@ -946,12 +956,14 @@ impl Actor {
         if !self.ready() || self.queue.is_empty() || now < self.retry_after_ms {
             return;
         }
+        let mut max_batch = MAX_BATCH;
         while self.ready() && !self.queue.is_empty() {
             let Some(client) = self.client() else {
                 return;
             };
-            let batch: Vec<QueuedScrobble> = self.queue.next_batch().to_vec();
-            let count = batch.len();
+            let next = self.queue.next_batch();
+            let count = next.len().min(max_batch);
+            let batch: Vec<QueuedScrobble> = next[..count].to_vec();
             let last_summary = batch.last().map(QueuedScrobble::summary);
             match client.submit_batch(&batch).await {
                 Ok(()) => {
@@ -963,6 +975,28 @@ impl Actor {
                     if let Some(summary) = last_summary {
                         self.emit(ListenBrainzEvent::LastScrobbled(summary));
                     }
+                    max_batch = MAX_BATCH;
+                }
+                Err(error) if error.is_permanent_client_error() => {
+                    if count > 1 {
+                        // Bisect the failing batch so valid scrobbles still
+                        // succeed and only rejected entries are dropped.
+                        max_batch = count / 2;
+                        continue;
+                    }
+                    let rejected = &batch[0];
+                    log::warn!(
+                        "ListenBrainz permanently rejected scrobble {} - {}; dropping: {}",
+                        rejected.artist,
+                        rejected.track,
+                        error.user_message()
+                    );
+                    self.consecutive_failures = 0;
+                    self.retry_after_ms = 0;
+                    self.queue.ack_batch(1);
+                    self.queue.save();
+                    self.sync_pending_count();
+                    max_batch = MAX_BATCH;
                 }
                 Err(error) => {
                     self.handle_api_failure(&error, now);
@@ -1024,6 +1058,15 @@ impl Actor {
                     self.pending_loves.remove(0);
                     self.consecutive_failures = 0;
                     self.retry_after_ms = 0;
+                }
+                Err(error) if error.is_permanent_client_error() => {
+                    log::warn!(
+                        "ListenBrainz love/unlove rejected for {} - {}; dropping: {}",
+                        next.artist,
+                        next.track,
+                        error.user_message()
+                    );
+                    self.pending_loves.remove(0);
                 }
                 Err(error) => {
                     self.handle_api_failure(&error, now);
@@ -1492,6 +1535,182 @@ mod tests {
         assert!(
             saw_disconnected,
             "SetConfig changing token/url must emit Disconnected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn permanent_love_400_is_dropped_without_stalling_subsequent_loves() {
+        let server = spawn_mock(|req, _| {
+            if req.path == "/1/validate-token" {
+                return (200, r#"{"valid":true,"user_name":"alice"}"#.into(), vec![]);
+            }
+            if req.path.starts_with("/1/metadata/lookup/") {
+                if req.path.contains("Bad%20Love") {
+                    return (
+                        200,
+                        r#"{"recording_mbid":"11111111-1111-1111-1111-111111111111"}"#.into(),
+                        vec![],
+                    );
+                }
+                return (
+                    200,
+                    r#"{"recording_mbid":"22222222-2222-2222-2222-222222222222"}"#.into(),
+                    vec![],
+                );
+            }
+            if req.path == "/1/feedback/recording-feedback" {
+                let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if body["recording_mbid"] == "11111111-1111-1111-1111-111111111111" {
+                    return (
+                        400,
+                        r#"{"code":400,"error":"Invalid recording MBID"}"#.into(),
+                        vec![],
+                    );
+                }
+                return (200, r#"{"status":"ok"}"#.into(), vec![]);
+            }
+            (404, "{}".into(), vec![])
+        })
+        .await;
+
+        let dir = crate::paths::unique_test_dir("lb-love-400-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let scrobbler = ListenBrainzScrobbler::spawn(
+            dir.join("lb_queue.json"),
+            Http::new(reqwest::Client::new()),
+            true,
+            server.url.clone(),
+            ScrobbleOptions {
+                sync_loved: true,
+                ..ScrobbleOptions::default()
+            },
+            true,
+            move |event| {
+                let _ = ev_tx.send(event);
+            },
+        );
+        scrobbler.set_token(Some("good-token".into()));
+        scrobbler.set_credentials_loaded();
+
+        scrobbler.sync_love(
+            vec![ArtistRef {
+                name: "Artist A".into(),
+                ..Default::default()
+            }],
+            "Bad Love".into(),
+            true,
+        );
+        scrobbler.sync_love(
+            vec![ArtistRef {
+                name: "Artist B".into(),
+                ..Default::default()
+            }],
+            "Good Love".into(),
+            true,
+        );
+        scrobbler.flush();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut loved_good = false;
+        while tokio::time::Instant::now() < deadline {
+            loved_good = server.requests.lock().unwrap().iter().any(|r| {
+                r.path == "/1/feedback/recording-feedback"
+                    && r.body.contains("22222222-2222-2222-2222-222222222222")
+            });
+            if loved_good {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        scrobbler.shutdown().await;
+        assert!(
+            loved_good,
+            "valid love after a 400 recording-feedback rejection must still flush"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn permanent_scrobble_400_bisects_batch_and_drops_only_rejected_entry() {
+        let accepted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let accepted_clone = Arc::clone(&accepted);
+        let server = spawn_mock(move |req, _| match req.path.as_str() {
+            "/1/validate-token" => (200, r#"{"valid":true,"user_name":"alice"}"#.into(), vec![]),
+            "/1/submit-listens" => {
+                let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                let tracks: Vec<String> = body["payload"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| {
+                        entry["track_metadata"]["track_name"]
+                            .as_str()
+                            .map(str::to_string)
+                    })
+                    .collect();
+                if tracks.iter().any(|t| t == "Bad Track") {
+                    return (
+                        400,
+                        r#"{"code":400,"error":"Invalid listen metadata"}"#.into(),
+                        vec![],
+                    );
+                }
+                accepted_clone.lock().unwrap().extend(tracks);
+                (200, r#"{"status":"ok"}"#.into(), vec![])
+            }
+            _ => (404, "{}".into(), vec![]),
+        })
+        .await;
+
+        let dir = crate::paths::unique_test_dir("lb-scrobble-400-bisect-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let queue_path = dir.join("lb_queue.json");
+        let mut seed = ScrobbleQueue::load(&queue_path);
+        for (i, title) in ["Good 1", "Bad Track", "Good 2"].into_iter().enumerate() {
+            seed.push(QueuedScrobble {
+                artist: "Artist".into(),
+                track: title.into(),
+                album: String::new(),
+                album_artist: String::new(),
+                track_number: None,
+                isrc: None,
+                timestamp: 1_760_000_000 + (i as i64) * 200,
+                duration_secs: 180,
+            });
+        }
+        seed.save();
+        assert!(queue_path.exists());
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let scrobbler = ListenBrainzScrobbler::spawn(
+            queue_path.clone(),
+            Http::new(reqwest::Client::new()),
+            true,
+            server.url.clone(),
+            ScrobbleOptions::default(),
+            true,
+            move |event| {
+                let _ = ev_tx.send(event);
+            },
+        );
+        scrobbler.set_token(Some("good-token".into()));
+        scrobbler.set_credentials_loaded();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while queue_path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        scrobbler.shutdown().await;
+
+        assert!(
+            !queue_path.exists(),
+            "queue must drain after bisecting and dropping the rejected listen"
+        );
+        assert_eq!(
+            *accepted.lock().unwrap(),
+            vec!["Good 1".to_string(), "Good 2".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

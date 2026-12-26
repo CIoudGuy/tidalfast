@@ -187,6 +187,18 @@ impl LastFmError {
             }
         }
     }
+
+    /// Whether Last.fm permanently rejected the submitted payload (as opposed
+    /// to an auth, rate-limit, timeout, or transient server/network error).
+    fn is_permanent_submission_error(&self) -> bool {
+        match self {
+            Self::Http(status) => {
+                (400..500).contains(status) && !matches!(status, 401 | 403 | 408 | 429)
+            }
+            Self::Api { code, .. } => matches!(code, 6 | 7),
+            _ => false,
+        }
+    }
 }
 
 fn classify_api_error(code: u32, message: &str) -> LastFmError {
@@ -1161,6 +1173,7 @@ impl Actor {
             self.queue.save();
             self.sync_pending_count();
         }
+        let mut max_batch = MAX_BATCH;
         while self.ready() && !self.queue.is_empty() {
             let Some(client) = self.client() else {
                 return;
@@ -1168,8 +1181,9 @@ impl Actor {
             let Some(session) = self.session.clone() else {
                 return;
             };
-            let batch: Vec<QueuedScrobble> = self.queue.next_batch().to_vec();
-            let count = batch.len();
+            let next = self.queue.next_batch();
+            let count = next.len().min(max_batch);
+            let batch: Vec<QueuedScrobble> = next[..count].to_vec();
             let last_summary = batch.last().map(QueuedScrobble::summary);
             match client.scrobble_batch(&session, &batch).await {
                 Ok(()) => {
@@ -1181,6 +1195,28 @@ impl Actor {
                     if let Some(summary) = last_summary {
                         self.emit(ScrobblerEvent::LastScrobbled(summary));
                     }
+                    max_batch = MAX_BATCH;
+                }
+                Err(error) if error.is_permanent_submission_error() => {
+                    if count > 1 {
+                        // Bisect the failing batch so valid scrobbles still
+                        // succeed and only rejected entries are dropped.
+                        max_batch = count / 2;
+                        continue;
+                    }
+                    let rejected = &batch[0];
+                    log::warn!(
+                        "Last.fm permanently rejected scrobble {} - {}; dropping: {}",
+                        rejected.artist,
+                        rejected.track,
+                        error.user_message()
+                    );
+                    self.consecutive_failures = 0;
+                    self.retry_after_ms = 0;
+                    self.queue.ack_batch(1);
+                    self.queue.save();
+                    self.sync_pending_count();
+                    max_batch = MAX_BATCH;
                 }
                 Err(error) => {
                     self.handle_api_failure(&error, now);
@@ -2253,6 +2289,99 @@ mod tests {
             "queued scrobble must not be stalled by a permanent track.love rejection"
         );
         scrobbler.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn permanent_scrobble_4xx_bisects_batch_and_drops_only_rejected_entries() {
+        let accepted_tracks = Arc::new(Mutex::new(Vec::<String>::new()));
+        let accepted_clone = Arc::clone(&accepted_tracks);
+        let server = spawn_mock(
+            move |_, form, _| match form.get("method").map(String::as_str) {
+                Some("track.scrobble") => {
+                    let mut tracks = Vec::new();
+                    let mut i = 0usize;
+                    while let Some(track) = form.get(&format!("track[{i}]")) {
+                        tracks.push(track.clone());
+                        i += 1;
+                    }
+                    if tracks.iter().any(|t| t == "Bad Http") {
+                        return (400, "Bad Request".into());
+                    }
+                    if tracks.iter().any(|t| t == "Bad Api") {
+                        return (400, r#"{"error":6,"message":"Invalid parameters"}"#.into());
+                    }
+                    accepted_clone.lock().unwrap().extend(tracks);
+                    (
+                        200,
+                        r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.into(),
+                    )
+                }
+                _ => (200, r#"{}"#.into()),
+            },
+        )
+        .await;
+
+        let dir = crate::paths::unique_test_dir("lastfm-4xx-bisect-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let queue_path = dir.join("lastfm_queue.json");
+        let base_ts = crate::scrobble::now_ms() / 1000 - 300;
+        let mut seed = ScrobbleQueue::load(&queue_path);
+        for (i, title) in ["Good 1", "Bad Http", "Bad Api", "Good 2"]
+            .into_iter()
+            .enumerate()
+        {
+            seed.push(QueuedScrobble {
+                artist: "Artist".into(),
+                track: title.into(),
+                album: String::new(),
+                album_artist: String::new(),
+                track_number: None,
+                isrc: None,
+                timestamp: base_ts + (i as i64) * 30,
+                duration_secs: 180,
+            });
+        }
+        seed.save();
+        assert!(queue_path.exists());
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let scrobbler = LastFmScrobbler::spawn_with(
+            queue_path.clone(),
+            Http::new(reqwest::Client::new()),
+            format!("{}/2.0/", server.url),
+            None,
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            true,
+            "k".into(),
+            ScrobbleOptions::default(),
+            true,
+            move |event| {
+                let _ = ev_tx.send(event);
+            },
+        );
+        scrobbler.set_secret(Some("s".into()));
+        scrobbler.set_session(Some(LastFmSession {
+            username: "u".into(),
+            key: "sk".into(),
+        }));
+        scrobbler.flush();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while queue_path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        scrobbler.shutdown().await;
+
+        assert!(
+            !queue_path.exists(),
+            "queue must drain after bisecting and dropping permanently rejected entries"
+        );
+        assert_eq!(
+            *accepted_tracks.lock().unwrap(),
+            vec!["Good 1".to_string(), "Good 2".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
