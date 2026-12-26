@@ -1164,6 +1164,8 @@
 	const unreadBodies = typeof g.FinalizationRegistry === "function" ? new g.FinalizationRegistry((token) => native.fetchDrop?.(token)) : null;
 	const spooled = Symbol("spooled");
 	const internalResponse = Symbol("internal");
+	const takeBody = Symbol("takeBody");
+	const dropBody = Symbol("dropBody");
 	class Response {
 		#unread;
 		constructor(body, init = {}) {
@@ -1193,9 +1195,28 @@
 			return this.status >= 200 && this.status < 300;
 		}
 		#use() {
+			if (this.bodyUsed || this._stream?.locked) throw new TypeError("Body has already been consumed.");
+			this.bodyUsed = true;
+			return this.#load();
+		}
+		#drop() {
+			this.bodyUsed = true;
+			if (this._file !== undefined) {
+				const token = this._file;
+				this._file = undefined;
+				if (this.#unread) unreadBodies.unregister(this.#unread);
+				this.#unread = undefined;
+				native.fetchDrop?.(token);
+			}
+			this._bytes = new Uint8Array(0);
+		}
+		[takeBody]() {
 			if (this.bodyUsed) throw new TypeError("Body has already been consumed.");
 			this.bodyUsed = true;
 			return this.#load();
+		}
+		[dropBody]() {
+			this.#drop();
 		}
 		#load() {
 			if (this._file !== undefined) {
@@ -1225,7 +1246,7 @@
 			return new Blob([this.#use()], { type: this.headers.get("content-type") ?? "" });
 		}
 		clone() {
-			if (this.bodyUsed) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+			if (this.bodyUsed || this._stream?.locked) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
 			return new Response(this._null ? null : this.#load().slice(), { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, [internalResponse]: this.type });
 		}
 		static json(data, init = {}) {
@@ -1729,16 +1750,37 @@
 			this.writable = new WritableStream();
 		}
 	}
-	// Response bodies are fully buffered; `body` streams them as one chunk.
+	// Response bodies are fully buffered (or spooled on disk until read);
+	// `body` lazily pulls them as one chunk so reading a spooled body takes
+	// its bytes and marks `bodyUsed`, while merely inspecting `res.body` does
+	// not prematurely consume the response.
 	Object.defineProperty(Response.prototype, "body", {
 		get() {
 			if (this._null || this.status === 204 || this.status === 304) return null;
 			if (!this._stream) {
-				const bytes = this._bytes;
+				const self = this;
+				let pulled = false;
 				this._stream = new ReadableStream({
-					start(c) {
-						if (bytes.length) c.enqueue(bytes);
-						c.close();
+					pull(c) {
+						if (pulled) {
+							c.close();
+							return;
+						}
+						pulled = true;
+						if (self.bodyUsed) {
+							c.close();
+							return;
+						}
+						try {
+							const bytes = self[takeBody]();
+							if (bytes.length) c.enqueue(bytes);
+							c.close();
+						} catch (e) {
+							c.error(e);
+						}
+					},
+					cancel() {
+						if (!pulled && !self.bodyUsed) self[dropBody]();
 					},
 				});
 			}
