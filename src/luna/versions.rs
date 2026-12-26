@@ -13,18 +13,21 @@ use serde_json::json;
 /// `@luna/lib.native`'s `pkg.version`.
 pub const LUNA_API: &str = "1.25.0-beta";
 
-/// What `process.versions` reports: the Node and Electron TidaLuna 1.17 ran
-/// on inside TIDAL 2.43. Plugins check these for feature support.
-pub const NODE: &str = "20.15.0";
-pub const V8: &str = "12.4";
-pub const UV: &str = "1.48.0";
-pub const NODE_MODULES: &str = "115";
-pub const ELECTRON: &str = "31.0.0";
-pub const CHROME: &str = "126.0.0";
+/// What `process.versions` reports: the Node and Electron versions TIDAL
+/// 2.49.0 runs on (Electron 43.8.13, Chromium 150.0.7871.250, V8 15.0.245.31,
+/// Node 24.22.3, libuv 1.52.1, ABI 148). Plugins check these for feature
+/// support.
+pub const NODE: &str = "24.22.3";
+pub const V8: &str = "15.0.245.31";
+pub const UV: &str = "1.52.1";
+pub const NODE_MODULES: &str = "148";
+pub const ELECTRON: &str = "43.8.13";
+pub const CHROME: &str = "150.0.7871.250";
+pub const WEBKIT: &str = "537.36";
 
-/// `electron.app.getVersion()`: TIDAL's own app version. Tidalfast is not
-/// TIDAL, so it reports none.
-pub const TIDAL_APP: &str = "0.0.0";
+/// `electron.app.getVersion()` and the app version carried in the default user
+/// agent (`TIDAL/2.49.0` compatibility target).
+pub const TIDAL_APP: &str = "2.49.0";
 
 /// The object the shim reads as `globalThis.__lunaVersions`.
 pub(crate) fn js_object() -> String {
@@ -36,7 +39,27 @@ pub(crate) fn js_object() -> String {
         "modules": NODE_MODULES,
         "electron": ELECTRON,
         "chrome": CHROME,
+        "webkit": WEBKIT,
         "tidal": TIDAL_APP,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_object_reports_tidal_249_runtime_versions() {
+        let v: serde_json::Value = serde_json::from_str(&js_object()).unwrap();
+        assert_eq!(v["tidal"], "2.49.0");
+        assert_eq!(v["electron"], "43.8.13");
+        assert_eq!(v["chrome"], "150.0.7871.250");
+        assert_eq!(v["v8"], "15.0.245.31");
+        assert_eq!(v["webkit"], "537.36");
+        assert_eq!(v["node"], "24.22.3");
+        assert_eq!(v["uv"], "1.52.1");
+        assert_eq!(v["modules"], "148");
+        assert_eq!(v["luna"], LUNA_API);
+    }
 }

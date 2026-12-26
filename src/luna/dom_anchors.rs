@@ -1073,6 +1073,113 @@ pub mod keys {
     pub fn modal_button(index: usize) -> String {
         format!("confirm-modal:button:{index}")
     }
+
+    // ---- TIDAL 2.49.0 anchors & data-test keys ----------------------------
+
+    /// Header settings gear button (`button[data-test=header-settings-menu-button]`).
+    pub const HEADER_SETTINGS_MENU_BUTTON: &str = "header-settings-menu-button";
+    /// Sidebar Studio navigation link (`a[data-test=sidebar-studio]`).
+    pub const SIDEBAR_STUDIO: &str = "sidebar:sidebar-studio";
+    /// Narrow-layout tab bar Studio link (`a[data-test=tab-bar-studio]`).
+    pub const TAB_BAR_STUDIO: &str = "tab-bar:studio";
+    /// Player bar / track action block button (`button[data-test=block]`).
+    pub const BLOCK: &str = "footer-block-button";
+    /// Alias of [`SEARCH`] (`div[data-test=search-popover-container]`).
+    pub const SEARCH_POPOVER_CONTAINER: &str = SEARCH;
+    /// Alias of [`SEARCH_INPUT`] (`input[data-test=search-popover-search-field]`).
+    pub const SEARCH_POPOVER_SEARCH_FIELD: &str = SEARCH_INPUT;
+
+    /// Studio landing page (`section[data-test=studio-page]`).
+    pub const STUDIO_PAGE: &str = "studio-page";
+    pub const STUDIO_HEADER: &str = "studio-header";
+    pub const STUDIO_TITLE: &str = "studio-title";
+    pub const STUDIO_THEME: &str = "studio-theme";
+    pub const STUDIO_PROFILE_CARD: &str = "studio-profile-card";
+    pub const STUDIO_AVATAR: &str = "studio-avatar";
+    pub const STUDIO_VIEW_PROFILE: &str = "studio-view-profile";
+    pub const STUDIO_UPLOADS_TILE: &str = "studio-uploads-tile";
+    pub const STUDIO_STATS_CARD: &str = "studio-stats-card";
+
+    /// Studio Insights / Stats page (`section[data-test=studio-stats-page]`).
+    pub const STUDIO_STATS_PAGE: &str = "studio-stats-page";
+    pub const STUDIO_STATS_CONTROLS: &str = "studio-stats-controls";
+    pub const STUDIO_STATS_RANGE: &str = "studio-stats-range";
+    pub const STUDIO_STATS_STREAMS: &str = "studio-stats-streams";
+    pub const STUDIO_STATS_STREAMS_CHART: &str = "studio-stats-streams-chart";
+
+    /// Profile and Edit Profile anchors.
+    pub const PROFILE_BACKDROP: &str = ARTIST_BACKDROP;
+    pub const PROFILE_NAME: &str = "profile-name";
+    pub const PROFILE_POSTER: &str = "profile-poster";
+    pub const PROFILE_SECTIONS: &str = "profile-sections";
+    pub fn profile_section_tab(id: &str) -> String {
+        format!("profile-sections:tab:{id}")
+    }
+    pub const EDIT_PROFILE_SECTION: &str = "edit-profile-section";
+    pub const EDIT_PROFILE_COLORS_BUTTON: &str = "edit-profile-colors-button";
+    pub const PROFILE_COLORS_EDITOR: &str = "profile-colors-editor";
+    pub const SAVE_PROFILE_COLORS: &str = "save-profile-colors";
+
+    /// Your Uploads browser and folder cards.
+    pub const YOUR_UPLOADS_PAGE: &str = "your-uploads-page";
+    pub const UPLOADS_BROWSER: &str = "uploads-browser";
+    pub const UPLOADS_GRID: &str = "uploads-grid";
+    pub fn folder_card(index: usize) -> String {
+        format!("folder-card:{index}")
+    }
+    pub fn folder_card_title(index: usize) -> String {
+        format!("folder-card:{index}:title")
+    }
+    pub fn folder_card_subtitle(index: usize) -> String {
+        format!("folder-card:{index}:subtitle")
+    }
+
+    /// Track row BPM, Key and Block cells.
+    pub fn track_row_bpm(list: &str, index: usize) -> String {
+        row_cell(list, index, "bpm")
+    }
+    pub fn track_row_key(list: &str, index: usize) -> String {
+        row_cell(list, index, "key")
+    }
+    pub fn track_row_block(list: &str, index: usize) -> String {
+        row_cell(list, index, "block")
+    }
+
+    /// Settings & Blocked content `data-test` identifiers and anchors.
+    pub const SETTINGS_PAGE_GENERAL: &str = "settings-page-general";
+    pub const SETTINGS_PAGE_ACCOUNT: &str = "settings-page-account";
+    pub const SETTINGS_PAGE_ABOUT: &str = "settings-page-about";
+    pub const SETTINGS_TAB_GENERAL: &str = "settings-tab--general";
+    pub const SETTINGS_TAB_ACCOUNT: &str = "settings-tab--account";
+    pub const SETTINGS_TAB_ABOUT: &str = "settings-tab--about";
+    pub const AUDIO_QUALITY_LOW: &str = "audio-quality-low";
+    pub const AUDIO_QUALITY_HIGH: &str = "audio-quality-high";
+    pub const AUDIO_QUALITY_MAX: &str = "audio-quality-max";
+    pub const AUDIO_QUALITY_LOW_SELECT: &str = "audio-quality-low-select";
+    pub const APPEARANCE_COLOR: &str = "appearance-color";
+    pub const APPEARANCE_BLUR: &str = "appearance-blur";
+    pub const SWITCH_VOLUME_NORMALIZATION: &str = "switch-volume-normalization";
+    pub const SWITCH_AUTOPLAY: &str = "switch-autoplay";
+    pub const SWITCH_EXPLICIT_CONTENT: &str = "switch-explicit-content";
+    pub const SWITCH_AI_CONTENT: &str = "switch-ai-content";
+    pub const SWITCH_DJ_METADATA: &str = "switch-dj-metadata";
+    pub const SWITCH_DJ_METADATA_KEY_CAMELOT: &str = "switch-dj-metadata-key-camelot";
+    pub const SWITCH_HIDE_UPLOAD_TAB: &str = "switch-hide-upload-tab";
+    pub const SWITCH_PIN_COLLECTION_TO_SIDEBAR: &str = "switch-pin-collection-to-sidebar";
+    pub const SWITCH_STARTUP: &str = "switch-startup";
+    pub const SWITCH_CLOSE_TO_TRAY: &str = "switch-close-to-tray";
+    pub const LINK_BLOCKED_CONTENT: &str = "link-blocked-content";
+    pub const BLOCKS_PAGE: &str = "blocks-page";
+    pub const BLOCKS_TABS: &str = "blocks-tabs";
+    pub const BLOCKS_TRACKS: &str = "blocks--tracks";
+    pub const BLOCKS_VIDEOS: &str = "blocks--videos";
+    pub const BLOCKS_ARTISTS: &str = "blocks--artists";
+    pub const BUTTON_LASTFM: &str = "button-lastfm";
+    pub const BUTTON_MANAGE_PROFILE: &str = "button-manage-profile";
+    pub const BUTTON_MANAGE_SUBSCRIPTION: &str = "button-manage-subscription";
+    pub const BUTTON_PRIVACY_PREFERENCES: &str = "button-privacy-preferences";
+    pub const BUTTON_DESKTOP_RELEASE_NOTES: &str = "button-desktop-release-notes";
+    pub const BUTTON_RELEASE_NOTES: &str = "button-release-notes";
 }
 
 /// How high TIDAL 2.47.0 paints the element `key` and what it holds over
@@ -1280,12 +1387,13 @@ fn header_markup(page_id: Option<&str>) -> HeaderMarkup {
             overflow: "_overflowButtons_aee4e69",
         },
         // The Tracks page's Play and Shuffle sit in `div._headerButtons_
-        // 8292d93`, no `data-test` (TIDAL 2.47.0, captured).
+        // 303231d` (2.49.0; legacy 2.47.0 `_headerButtons_8292d93` kept
+        // alongside so both theme generations match), no `data-test`.
         Some("mycollection_tracks") => HeaderMarkup {
             controls_test: "",
             small_test: None,
             artist: false,
-            controls: Some("_headerButtons_8292d93"),
+            controls: Some("_headerButtons_303231d _headerButtons_8292d93"),
             primary: None,
             pills: None,
             pill: None,
@@ -1362,7 +1470,7 @@ fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
     );
     out.push(
         el(part("tabs-box"), Some(&part("wrap")), "div")
-            .class("_tabs_4428a34")
+            .class("_tabs_961bc10 _tabs_4428a34")
             .at(whole),
     );
     out.push(
@@ -1373,7 +1481,7 @@ fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
     out.push(
         el(part("tablist"), Some(&part("react-tabs")), "ul")
             .attr("role", "tablist")
-            .class("_tabs_4428a34 _tabs_bd5998e _subtitle_9a4d361")
+            .class("_tabs_961bc10 _tabs_4428a34 _tabs_bd5998e _subtitle_9a4d361")
             .at(credits.tabs),
     );
     let tests = ["album-info-tab-credits", "album-info-tab-info"];
@@ -1382,9 +1490,9 @@ fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
             .attr("role", "tab")
             .attr("aria-selected", if *open { "true" } else { "false" })
             .test(test)
-            .class("_tab_de655ff");
+            .class("_tab_0605277 _tab_de655ff");
         if *open {
-            tab = tab.class("_tabActive_a5f6bf0");
+            tab = tab.class("_tabActive_efeaad7 _tabActive_a5f6bf0");
         }
         out.push(tab.text(words.clone()).at(*rect));
     }
@@ -1418,7 +1526,7 @@ fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
         out.push(
             el(part("item"), Some(&grid), "div")
                 .test("album-info-item")
-                .class("_item_e08d6d4")
+                .class("_item_235a32d _item_e08d6d4")
                 .at(card.rect),
         );
         out.push(el(part("outer"), Some(&part("item")), "div").at(card.rect));
@@ -1430,12 +1538,12 @@ fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
         );
         out.push(
             el(part("header"), Some(&part("credits")), "div")
-                .class("_header_08270d6")
+                .class("_header_b63e4d1 _header_08270d6")
                 .at(card.band),
         );
         out.push(
             el(part("number"), Some(&part("header")), "div")
-                .class("_trackNumber_fdb61dc")
+                .class("_trackNumber_8146bfc _trackNumber_fdb61dc")
                 .text(card.number.0.clone())
                 .at(card.number.1),
         );
@@ -1457,7 +1565,7 @@ fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
         );
         out.push(
             el(part("title"), Some(&part("text")), "div")
-                .class("_title_46662dc")
+                .class("_title_3b8740e _title_46662dc")
                 .at(card.title_line),
         );
         out.push(
@@ -1473,7 +1581,7 @@ fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
         );
         out.push(
             el(part("artists"), Some(&part("names")), "div")
-                .class("_artistName_a1d1fe6 _clipText_2333e9d")
+                .class("_artistName_9eba5aa _artistName_a1d1fe6 _clipText_2333e9d")
                 .text(card.artists.0.clone())
                 .at(card.artists.1),
         );
@@ -1526,12 +1634,12 @@ fn credits_nodes(out: &mut Vec<HostNode>, credits: &CreditsPage) {
                 let divider = format!("{key}:divider");
                 out.push(
                     el(divider.clone(), Some(&key), "ul")
-                        .class("_container_e7f3ee2")
+                        .class("_container_f828f44 _container_e7f3ee2")
                         .at(cell.divider),
                 );
                 out.push(
                     el(format!("{divider}:li"), Some(&divider), "li")
-                        .class("_divider_244b269")
+                        .class("_divider_6f8a95c _divider_244b269")
                         .at(cell.divider),
                 );
             }
@@ -1661,11 +1769,16 @@ fn page_test_name(id: &str) -> Option<&str> {
         Some("my-collection")
     } else if matches!(
         id,
-        "playlist" | "album" | "artist" | "mix" | "home" | "feed" | "explore"
+        "playlist" | "album" | "artist" | "mix" | "home" | "feed" | "explore" | "studio"
     ) {
         Some(id)
     } else {
-        None
+        match id {
+            "studio_stats" => Some("studio-stats"),
+            "your_uploads" => Some("your-uploads"),
+            "settings_blocks" => Some("settings-blocks"),
+            _ => None,
+        }
     }
 }
 
@@ -2541,6 +2654,9 @@ pub struct Shell {
     pub profile: Option<Rect>,
     /// The account picture's address, the `img`'s `src`.
     pub profile_src: Option<String>,
+    /// TIDAL 2.49.0 replaces the top-right avatar button with a settings gear
+    /// (`button[data-test=header-settings-menu-button]._settingsMenuButton_eeb5de2`).
+    pub settings_menu_button: bool,
     /// Window fullscreen (`#wimp > div.is-fullscreen`).
     pub fullscreen: bool,
 }
@@ -2754,6 +2870,81 @@ pub struct Page {
     pub credits: Option<CreditsPage>,
     /// An artist page's modules box (`div._moduleContainer_c7ad3d9`), as drawn.
     pub artist_modules_rect: Option<Rect>,
+    /// TIDAL 2.49.0 profile poster image (`img[data-test=profile-poster]`).
+    pub profile_poster: Option<Rect>,
+    /// TIDAL 2.49.0 profile section tabs (`div[data-test=profile-sections]`),
+    /// each `(id, label, selected, rect)`.
+    pub profile_sections: Vec<(String, String, bool, Option<Rect>)>,
+    /// TIDAL 2.49.0 Studio page, as drawn.
+    pub studio: Option<StudioPage>,
+    /// TIDAL 2.49.0 Studio Insights / Stats page, as drawn.
+    pub studio_stats: Option<StudioStatsPage>,
+    /// TIDAL 2.49.0 Edit Profile & colors editor, when open.
+    pub profile_editor: Option<ProfileEditor>,
+    /// TIDAL 2.49.0 Your Uploads browser and folder grid, as drawn.
+    pub uploads: Option<UploadsPage>,
+    /// TIDAL 2.49.0 Settings Blocked Content page, as drawn.
+    pub blocked: Option<BlockedPage>,
+}
+
+/// TIDAL 2.49.0 Studio landing page (`section[data-test=studio-page]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StudioPage {
+    pub rect: Option<Rect>,
+    pub title: Option<(String, Option<Rect>)>,
+    pub theme_rect: Option<Rect>,
+    pub avatar: Option<(Option<String>, Option<Rect>)>,
+    pub view_profile: Option<(String, Option<Rect>)>,
+    pub uploads_tile: Option<Rect>,
+    pub stats_card: Option<Rect>,
+}
+
+/// TIDAL 2.49.0 Studio Insights / Stats page (`section[data-test=studio-stats-page]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StudioStatsPage {
+    pub rect: Option<Rect>,
+    pub title: Option<(String, Option<Rect>)>,
+    pub range_label: Option<(String, Option<Rect>)>,
+    pub streams_rect: Option<Rect>,
+    pub streams_chart_rect: Option<Rect>,
+}
+
+/// TIDAL 2.49.0 Edit Profile section and theme color editor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProfileEditor {
+    pub rect: Option<Rect>,
+    pub edit_colors_button: Option<Rect>,
+    pub colors_editor: Option<Rect>,
+    pub save_colors_button: Option<Rect>,
+}
+
+/// A folder card on TIDAL 2.49.0's Your Uploads grid (`div[data-test=folder-card]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FolderCard {
+    pub rect: Option<Rect>,
+    pub title: String,
+    pub title_rect: Option<Rect>,
+    pub subtitle: Option<(String, Option<Rect>)>,
+}
+
+/// TIDAL 2.49.0 Your Uploads page (`div[data-test=your-uploads-page]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UploadsPage {
+    pub rect: Option<Rect>,
+    pub browser_rect: Option<Rect>,
+    pub grid_rect: Option<Rect>,
+    pub folders: Vec<FolderCard>,
+}
+
+/// TIDAL 2.49.0 Settings Blocked Content page (`/settings/blocks/{tracks|videos|artists}`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlockedPage {
+    pub rect: Option<Rect>,
+    pub title: Option<(String, Option<Rect>)>,
+    pub tab_row: Option<Rect>,
+    /// Active tab name: `"tracks"`, `"videos"`, or `"artists"`.
+    pub active_tab: &'static str,
+    pub tab_rects: [Option<Rect>; 3],
 }
 
 /// An album's credits page below its header, which the tree marks up as
@@ -2827,6 +3018,8 @@ pub struct SettingsPage {
     pub tabs: Vec<SettingsTab>,
     /// The open tab's name (`general`, `account`, ...).
     pub panel: &'static str,
+    /// Optional profile display name on the Account settings tab (`span[data-test=profile-name]`).
+    pub profile_name: Option<(String, Option<Rect>)>,
     pub sections: Vec<SettingsSection>,
     /// A row is being drawn: what its control draws is noted in it.
     pub open_row: bool,
@@ -3393,6 +3586,9 @@ pub struct TrackRow {
     pub explicit: bool,
     /// Where the row's "…", add to playlist and heart buttons are drawn.
     pub buttons: [Option<Rect>; 3],
+    /// Optional TIDAL 2.49.0 block button (`button[data-test=block]`) when
+    /// shown in track row actions.
+    pub block_rect: Option<Rect>,
     /// The boxes TIDAL holds the row in, when a theme's border makes them
     /// larger than the row (`div._nativeRowWrapper_` round
     /// `div[data-type=mediaItem]` round `div._tableRow_`): the outer box
@@ -3509,6 +3705,10 @@ pub struct PlayerBar {
     pub artist_links: Vec<Option<Rect>>,
     /// What plays from (a playlist's or album's name) and its address.
     pub playing_from: Option<(String, Option<String>)>,
+    /// TIDAL 2.49.0 narrow tab bar Studio link (`a[data-test=tab-bar-studio]`).
+    pub studio_tab: bool,
+    /// Optional player bar block button (`button[data-test=block]`).
+    pub block_rect: Option<Rect>,
 }
 
 impl PlayerBar {
@@ -4596,15 +4796,21 @@ pub fn shell(out: &mut Vec<HostNode>, frame: &Frame) {
             .class("_buttonContainer_d207640")
             .at(s.profile),
     );
-    out.push(
-        el(PROFILE, Some(PROFILE_CONTAINER), "button")
-            .class("_headerButton_6ea2754")
-            .class("_profileMenuButton_c237480")
-            .class("_enabled_d9eea2a")
+    let mut profile_btn = el(PROFILE, Some(PROFILE_CONTAINER), "button")
+        .class("_headerButton_6ea2754")
+        .class("_profileMenuButton_c237480")
+        .class("_enabled_d9eea2a");
+    if s.settings_menu_button {
+        profile_btn = profile_btn
+            .class("_settingsMenuButton_eeb5de2")
+            .test("header-settings-menu-button")
+            .attr("aria-label", "Settings");
+    } else {
+        profile_btn = profile_btn
             .test("header-profile-menu-button")
-            .attr("aria-label", "Show options")
-            .at(s.profile),
-    );
+            .attr("aria-label", "Show options");
+    }
+    out.push(profile_btn.at(s.profile));
     let mut picture = el(PROFILE_IMG, Some(PROFILE), "img")
         .class("_artworkImage_5bde5a4")
         .class("_profilePicture_1786ea0")
@@ -5196,6 +5402,9 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         Some("album" | "mix" | "explore" | "view") => node = node.attr("data-type", "page"),
         Some("playlist") if page.test.is_none() => node = node.test("playlist-page"),
         Some("home") if page.test.is_none() => node = node.test("home-page-feed"),
+        Some("your_uploads") if page.test.is_none() => node = node.test("your-uploads-page"),
+        Some("studio") if page.test.is_none() => node = node.test("studio-page"),
+        Some("studio_stats") if page.test.is_none() => node = node.test("studio-stats-page"),
         _ => {}
     }
     if page.feed {
@@ -5221,6 +5430,28 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 .at(settings.column.or(page.rect)),
         );
         settings_nodes(out, settings);
+        if let Some(editor) = &page.profile_editor {
+            profile_editor_nodes(out, PAGE, editor);
+        }
+        return;
+    }
+    if let Some(studio) = &page.studio {
+        studio_nodes(out, studio, page.rect);
+        if let Some(editor) = &page.profile_editor {
+            profile_editor_nodes(out, STUDIO_PAGE, editor);
+        }
+        return;
+    }
+    if let Some(stats) = &page.studio_stats {
+        studio_stats_nodes(out, stats, page.rect);
+        return;
+    }
+    if let Some(uploads) = &page.uploads {
+        uploads_nodes(out, uploads, page.rect);
+        return;
+    }
+    if let Some(blocked) = &page.blocked {
+        blocked_nodes(out, blocked, page.rect);
         return;
     }
     out.push(node);
@@ -5378,17 +5609,46 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
                 .class("_sectionHeadings_40f4027")
                 .at(page.artist_modules_rect),
         );
+        if !page.profile_sections.is_empty() {
+            let tabs_rect = page
+                .profile_sections
+                .iter()
+                .filter_map(|(_, _, _, r)| *r)
+                .reduce(union);
+            out.push(
+                el(keys::PROFILE_SECTIONS, Some(keys::ARTIST_MODULES), "div")
+                    .class("_tabs_996af98")
+                    .test("profile-sections")
+                    .attr("role", "tablist")
+                    .at(tabs_rect),
+            );
+            for (id, label, selected, rect) in &page.profile_sections {
+                out.push(
+                    el(
+                        keys::profile_section_tab(id),
+                        Some(keys::PROFILE_SECTIONS),
+                        "button",
+                    )
+                    .class("_marketPagingTab_wl3o7_1 _button_wl3o7_17")
+                    .attr("role", "tab")
+                    .attr("aria-selected", if *selected { "true" } else { "false" })
+                    .attr("type", "button")
+                    .text(label.clone())
+                    .at(*rect),
+                );
+            }
+        }
     }
     section_heading_nodes(out, page);
     search_nodes(out, page);
-    // Shelves: `._feed_ > div > ._cardContainer_092d53a` on the home page
-    // (`_cardContainer_8d57d95` elsewhere), the row themes space with
-    // `column-gap`, `margin-bottom` and `padding-top` and dim the covers of
-    // (`[class*="cardContainer"] [class*="_imageContainer_"]`). The cards of
-    // a grid sit in one such container.
+    // Shelves: `._feed_ > div > ._cardContainer_fac0dca` (2.49.0; keeps
+    // `_cardContainer_8d57d95` and legacy `_cardContainer_092d53a` alongside
+    // so both legacy and 2.49.0 theme selectors match), the row themes space
+    // with `column-gap`, `margin-bottom` and `padding-top` and dim the covers
+    // of (`[class*="cardContainer"] [class*="_imageContainer_"]`).
     let container = |feed: bool| {
         if feed {
-            "_cardContainer_092d53a"
+            "_cardContainer_fac0dca _cardContainer_8d57d95 _cardContainer_092d53a"
         } else {
             "_cardContainer_8d57d95"
         }
@@ -6496,6 +6756,271 @@ pub fn page_root(out: &mut Vec<HostNode>, page: &Page) {
         move_before(out, keys::HERO_COVER, keys::PAGE_DETAIL);
         move_before(out, keys::PAGE_BYLINE, keys::PAGE_META_BOX);
     }
+    if let Some(editor) = &page.profile_editor {
+        profile_editor_nodes(out, PAGE, editor);
+    }
+}
+
+/// TIDAL 2.49.0 Studio page (`section[data-test=studio-page]._page_d6229f8`).
+fn studio_nodes(out: &mut Vec<HostNode>, studio: &StudioPage, fallback: Option<Rect>) {
+    use keys::*;
+    let rect = studio.rect.or(fallback);
+    out.push(
+        el(STUDIO_PAGE, Some(MAIN_CONTENT), "section")
+            .class("_page_d6229f8")
+            .test("studio-page")
+            .attr("data-track--page-id", "studio")
+            .at(rect),
+    );
+    if let Some((title, title_rect)) = &studio.title {
+        out.push(
+            el(STUDIO_HEADER, Some(STUDIO_PAGE), "header")
+                .class("_header_5efa0f6")
+                .at(*title_rect),
+        );
+        out.push(
+            el(STUDIO_TITLE, Some(STUDIO_HEADER), "h1")
+                .class("_marketText_1lyag_1 _heading30_1lyag_57")
+                .text(title.clone())
+                .at(*title_rect),
+        );
+    }
+    out.push(
+        el(STUDIO_THEME, Some(STUDIO_PAGE), "div")
+            .test("studio-theme")
+            .at(studio.theme_rect.or(rect)),
+    );
+    out.push(
+        el(STUDIO_PROFILE_CARD, Some(STUDIO_THEME), "article")
+            .class("_cardContainer_fac0dca _card_9079956 _profile_f61007c")
+            .at(studio.theme_rect),
+    );
+    if let Some((src, avatar_rect)) = &studio.avatar {
+        let mut img = el(STUDIO_AVATAR, Some(STUDIO_PROFILE_CARD), "img")
+            .class("_avatar_03a06ab _artworkImage_5bde5a4")
+            .test("studio-avatar")
+            .at(*avatar_rect);
+        if let Some(src) = src {
+            img = img.attr("src", src.clone());
+        }
+        out.push(img);
+    }
+    if let Some((href, view_rect)) = &studio.view_profile {
+        out.push(
+            el(STUDIO_VIEW_PROFILE, Some(STUDIO_PROFILE_CARD), "a")
+                .class("_action_406c676")
+                .test("studio-view-profile")
+                .attr("href", href.clone())
+                .attr("aria-label", "View profile")
+                .at(*view_rect),
+        );
+    }
+    if studio.uploads_tile.is_some() {
+        out.push(
+            el(STUDIO_UPLOADS_TILE, Some(STUDIO_PAGE), "article")
+                .class("_card_9079956 _card_3c9452f")
+                .test("studio-uploads-tile")
+                .at(studio.uploads_tile),
+        );
+    }
+    if studio.stats_card.is_some() {
+        out.push(
+            el(STUDIO_STATS_CARD, Some(STUDIO_PAGE), "article")
+                .class("_card_9079956")
+                .test("studio-stats-card")
+                .at(studio.stats_card),
+        );
+    }
+}
+
+/// TIDAL 2.49.0 Studio Insights / Stats page (`section[data-test=studio-stats-page]`).
+fn studio_stats_nodes(out: &mut Vec<HostNode>, stats: &StudioStatsPage, fallback: Option<Rect>) {
+    use keys::*;
+    let rect = stats.rect.or(fallback);
+    out.push(
+        el(STUDIO_STATS_PAGE, Some(MAIN_CONTENT), "section")
+            .class("_page_d6229f8")
+            .test("studio-stats-page")
+            .attr("data-track--page-id", "studio_stats")
+            .at(rect),
+    );
+    if let Some((title, title_rect)) = &stats.title {
+        out.push(
+            el(STUDIO_TITLE, Some(STUDIO_STATS_PAGE), "h1")
+                .class("_marketText_1lyag_1 _heading30_1lyag_57")
+                .text(title.clone())
+                .at(*title_rect),
+        );
+    }
+    if let Some((range_label, range_rect)) = &stats.range_label {
+        out.push(
+            el(STUDIO_STATS_CONTROLS, Some(STUDIO_STATS_PAGE), "div")
+                .class("_controls_7836eb2 _tabs_c410f8d")
+                .at(*range_rect),
+        );
+        out.push(
+            el(STUDIO_STATS_RANGE, Some(STUDIO_STATS_CONTROLS), "button")
+                .class("_chip_5623bcf _range_30fc584")
+                .test("studio-stats-range")
+                .attr("type", "button")
+                .text(range_label.clone())
+                .at(*range_rect),
+        );
+    }
+    if stats.streams_rect.is_some() || stats.streams_chart_rect.is_some() {
+        out.push(
+            el(STUDIO_STATS_STREAMS, Some(STUDIO_STATS_PAGE), "div")
+                .class("_chart_7d6727c")
+                .test("studio-stats-streams")
+                .at(stats.streams_rect.or(stats.streams_chart_rect)),
+        );
+        out.push(
+            el(
+                STUDIO_STATS_STREAMS_CHART,
+                Some(STUDIO_STATS_STREAMS),
+                "svg",
+            )
+            .test("studio-stats-streams-chart")
+            .attr("role", "slider")
+            .at(stats.streams_chart_rect.or(stats.streams_rect)),
+        );
+    }
+}
+
+/// TIDAL 2.49.0 Edit Profile modal/section and profile colors editor.
+fn profile_editor_nodes(out: &mut Vec<HostNode>, parent: &str, editor: &ProfileEditor) {
+    use keys::*;
+    out.push(
+        el(EDIT_PROFILE_SECTION, Some(parent), "section")
+            .test("edit-profile-section")
+            .at(editor.rect),
+    );
+    if editor.edit_colors_button.is_some() {
+        out.push(
+            el(
+                EDIT_PROFILE_COLORS_BUTTON,
+                Some(EDIT_PROFILE_SECTION),
+                "button",
+            )
+            .class("_editButton_7e1beb1")
+            .test("edit-profile-colors-button")
+            .attr("type", "button")
+            .at(editor.edit_colors_button),
+        );
+    }
+    if editor.colors_editor.is_some() || editor.save_colors_button.is_some() {
+        out.push(
+            el(PROFILE_COLORS_EDITOR, Some(EDIT_PROFILE_SECTION), "div")
+                .class("_colors_40a1d8a")
+                .test("profile-colors-editor")
+                .at(editor.colors_editor),
+        );
+        if editor.save_colors_button.is_some() {
+            out.push(
+                el(SAVE_PROFILE_COLORS, Some(PROFILE_COLORS_EDITOR), "button")
+                    .class("_save_acbd367")
+                    .test("save-profile-colors")
+                    .attr("type", "button")
+                    .at(editor.save_colors_button),
+            );
+        }
+    }
+}
+
+/// TIDAL 2.49.0 Your Uploads browser and folder cards.
+fn uploads_nodes(out: &mut Vec<HostNode>, uploads: &UploadsPage, fallback: Option<Rect>) {
+    use keys::*;
+    let rect = uploads.rect.or(fallback);
+    out.push(
+        el(YOUR_UPLOADS_PAGE, Some(MAIN_CONTENT), "div")
+            .class("_container_714e4d3")
+            .test("your-uploads-page")
+            .attr("data-track--page-id", "your_uploads")
+            .at(rect),
+    );
+    out.push(
+        el(UPLOADS_BROWSER, Some(YOUR_UPLOADS_PAGE), "div")
+            .class("_container_4a0f509")
+            .test("uploads-browser")
+            .at(uploads.browser_rect.or(rect)),
+    );
+    out.push(
+        el(UPLOADS_GRID, Some(UPLOADS_BROWSER), "div")
+            .test("uploads-grid")
+            .at(uploads.grid_rect.or(uploads.browser_rect)),
+    );
+    for (i, folder) in uploads.folders.iter().enumerate() {
+        let card = folder_card(i);
+        out.push(
+            el(card.clone(), Some(UPLOADS_GRID), "div")
+                .class("_container_1ed2a8c")
+                .test("folder-card")
+                .at(folder.rect),
+        );
+        out.push(
+            el(folder_card_title(i), Some(&card), "span")
+                .class("wave-text-description-demi")
+                .test("folder-card-title")
+                .text(folder.title.clone())
+                .at(folder.title_rect),
+        );
+        if let Some((subtitle, sub_rect)) = &folder.subtitle {
+            out.push(
+                el(folder_card_subtitle(i), Some(&card), "span")
+                    .class("wave-text-description-demi _subtitle_f49edee")
+                    .test("folder-card-subtitle")
+                    .text(subtitle.clone())
+                    .at(*sub_rect),
+            );
+        }
+    }
+}
+
+/// TIDAL 2.49.0 Settings Blocked Content page (`blocks--{tracks|videos|artists}`).
+fn blocked_nodes(out: &mut Vec<HostNode>, blocked: &BlockedPage, fallback: Option<Rect>) {
+    use keys::*;
+    let rect = blocked.rect.or(fallback);
+    out.push(
+        el(BLOCKS_PAGE, Some(MAIN_CONTENT), "div")
+            .class("_container_8a51650")
+            .attr("data-track--page-id", "settings_blocks")
+            .at(rect),
+    );
+    if let Some((title, title_rect)) = &blocked.title {
+        out.push(
+            el(PAGE_TITLE, Some(BLOCKS_PAGE), "h1")
+                .class("wave-text-body-medium _titleSmallBold_7a76b65 _spacer_bb4815c")
+                .text(title.clone())
+                .at(*title_rect),
+        );
+    }
+    out.push(
+        el(BLOCKS_TABS, Some(BLOCKS_PAGE), "div")
+            .class("_container_f0930d0")
+            .at(blocked.tab_row),
+    );
+    for (i, (name, key, label)) in [
+        ("tracks", BLOCKS_TRACKS, "Tracks"),
+        ("videos", BLOCKS_VIDEOS, "Videos"),
+        ("artists", BLOCKS_ARTISTS, "Profiles"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let active = blocked.active_tab == name;
+        let mut a = el(key, Some(BLOCKS_TABS), "a")
+            .class("_tab_8819e3e")
+            .test(format!("blocks--{name}"))
+            .attr("href", format!("/settings/blocks/{name}"));
+        let mut span = el(format!("{key}:text"), Some(key), "span")
+            .class("wave-text-description-demi _text_f3f8751");
+        if active {
+            a = a.class("_active_669b28d");
+            span = span.class("_active_669b28d");
+        }
+        out.push(a.class("_link_6a45a19").at(blocked.tab_rects[i]));
+        out.push(span.text(label).at(blocked.tab_rects[i]));
+    }
 }
 
 /// The settings page in TIDAL 2.47.0's markup (captured, General tab):
@@ -6572,6 +7097,16 @@ fn settings_nodes(out: &mut Vec<HostNode>, s: &SettingsPage) {
             .test(format!("settings-page-{}", s.panel))
             .at(panel_rect),
     );
+    if let Some((name, name_rect)) = &s.profile_name {
+        out.push(
+            el(PROFILE_NAME, Some(SETTINGS_PANEL), "span")
+                .class("_profileName_1dccbfb")
+                .attr("data-wave-color", "textDefault")
+                .test("profile-name")
+                .text(name.clone())
+                .at(*name_rect),
+        );
+    }
     for (i, sec) in s.sections.iter().enumerate() {
         let key = settings_section(i);
         let parent = if sec.scroll_target {
@@ -6724,6 +7259,32 @@ fn settings_row(
             &["wave-text-description-demi"],
             &["wave-text-body-medium", "_footnoteThin_fa61f81"],
         );
+        for (k, c) in row.controls.iter().enumerate().skip(1) {
+            if matches!(c.kind, SettingsControlKind::Select) {
+                let control = format!("{key}:control:{k}");
+                out.push(
+                    el(control.clone(), Some(key), "div")
+                        .class("_container_9a0abb9")
+                        .at(c.rect),
+                );
+                let mut select = el(
+                    format!("{control}:select"),
+                    Some(control.as_str()),
+                    "select",
+                )
+                .class("_select_ef84104");
+                if let Some(test) = row.test {
+                    select = select.test(format!("{test}-select"));
+                }
+                out.push(select.at(c.rect));
+                out.push(
+                    el(format!("{control}:icon"), Some(control.as_str()), "svg")
+                        .class("_icon_77f3f89")
+                        .class("_icon_ca2e100")
+                        .at(c.glyph),
+                );
+            }
+        }
         return;
     }
     // The player background's picker: TIDAL's appearance row.
@@ -6817,6 +7378,32 @@ fn settings_row(
             .class("_container_9fe9c00")
             .at(rect),
     );
+    if row.controls.is_empty()
+        && let Some(test) = row.test.filter(|t| t.starts_with("link-"))
+    {
+        let link = format!("{key}:link");
+        let href = if test == "link-blocked-content" {
+            "/settings/blocks"
+        } else {
+            "#"
+        };
+        out.push(
+            el(link.clone(), Some(key), "a")
+                .class("_link_6a45a19")
+                .test(test)
+                .attr("href", href)
+                .at(rect),
+        );
+        let text = format!("{key}:text");
+        out.push(el(text.clone(), Some(&link), "div").at(words_box));
+        words(
+            out,
+            &text,
+            &["wave-text-description-demi"],
+            &["wave-text-body-medium", "_footnoteThin_fa61f81"],
+        );
+        return;
+    }
     let text = format!("{key}:text");
     out.push(el(text.clone(), Some(key), "div").at(words_box));
     words(
@@ -6873,27 +7460,40 @@ fn settings_row(
                         .at(c.glyph),
                 );
             }
-            // TIDAL 2.47.0 (captured, its Last.fm row): `button._button_94c5125
-            // ._medium_c24bed2._secondary_ff6dcd8._customButton_e043d7d >
-            // span.wave-text-body-medium`.
+            // TIDAL 2.47.0 / 2.49.0: Account external actions (`button-manage-
+            // profile`, `button-manage-subscription`) are `a._linkButton_92c2b5e`;
+            // settings buttons (`button-lastfm`, `button-privacy-preferences`,
+            // `button-desktop-release-notes`, `button-release-notes`) are
+            // `button._button_94c5125._medium_c24bed2._secondary_ff6dcd8._customButton_e043d7d`.
             SettingsControlKind::Button(primary) => {
-                let mut button = el(control.clone(), Some(key), "button")
-                    .class("_button_94c5125")
-                    .class("_medium_c24bed2");
-                if primary {
-                    button = button.class("_primary_7ac4b44");
+                if let Some(test @ ("button-manage-profile" | "button-manage-subscription")) =
+                    row.test
+                {
+                    out.push(
+                        el(control.clone(), Some(key), "a")
+                            .class("_linkButton_92c2b5e")
+                            .test(test)
+                            .at(c.rect),
+                    );
                 } else {
-                    button = button.class("_secondary_ff6dcd8");
+                    let mut button = el(control.clone(), Some(key), "button")
+                        .class("_button_94c5125")
+                        .class("_medium_c24bed2");
+                    if primary {
+                        button = button.class("_primary_7ac4b44");
+                    } else {
+                        button = button.class("_secondary_ff6dcd8");
+                    }
+                    if let Some(test) = row.test.filter(|t| t.starts_with("button-")) {
+                        button = button.test(test);
+                    }
+                    out.push(
+                        button
+                            .class("_customButton_e043d7d")
+                            .attr("type", "button")
+                            .at(c.rect),
+                    );
                 }
-                if let Some(test) = row.test.filter(|t| t.starts_with("button-")) {
-                    button = button.test(test);
-                }
-                out.push(
-                    button
-                        .class("_customButton_e043d7d")
-                        .attr("type", "button")
-                        .at(c.rect),
-                );
                 if let Some((text, rect)) = &c.words {
                     out.push(
                         el(format!("{control}:text"), Some(control.as_str()), "span")
@@ -7364,6 +7964,14 @@ fn artist_header_nodes(out: &mut Vec<HostNode>, page: &Page, rect: Rect) {
             .class("_artworkImage_5bde5a4 _artwork_1c05848 _profilePoster_95d5b58 _profileBackdrop_1f536e8")
             .at(Some(rect)),
     );
+    if let Some(poster) = page.profile_poster {
+        out.push(
+            el(PROFILE_POSTER, Some(ARTIST_BACKGROUND), "img")
+                .test("profile-poster")
+                .class("_artworkImage_5bde5a4 _profilePoster_95d5b58")
+                .at(Some(poster)),
+        );
+    }
     out.push(
         el(ARTIST_DATA, Some(ARTIST_HEADER_BOX), "div")
             .class("_dataContainer_108ce86")
@@ -7830,7 +8438,9 @@ fn search_hit_detail(out: &mut Vec<HostNode>, hit: &SearchHit) {
     }
     out.push(grid);
     if hit.kind == "artist" {
-        out.push(description(&part("kind")).class("_artistCellDetail_cc0ea7c"));
+        out.push(
+            description(&part("kind")).class("_artistCellDetail_27a99eb _artistCellDetail_cc0ea7c"),
+        );
         return;
     }
     out.push(description(&part("kind")));
@@ -8930,6 +9540,23 @@ fn track_row_with_quality(
             .at(heart),
     );
     row_button_icons(out, &cell, [menu.or(row.actions_rect), add, heart]);
+    if row.block_rect.is_some() {
+        let block = cell("block");
+        out.push(
+            el(block.clone(), Some(&cell("actions")), "button")
+                .class("_blockButton_2e4f184")
+                .test("block")
+                .attr("aria-label", "Block")
+                .attr("title", "Block")
+                .attr("type", "button")
+                .at(row.block_rect),
+        );
+        out.push(
+            el(cell("block-icon"), Some(&block), "svg")
+                .modules(&["icon"])
+                .at(centered_icon_rect(row.block_rect, 16.0)),
+        );
+    }
 }
 
 /// The modules on the player's quality badge for a TIDAL quality. As
@@ -9230,6 +9857,7 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .class("_text20_1lyag_291")
             .class("_artist_20c7124")
             .modules(&["artistName"])
+            .class("_artistName_9eba5aa")
             .at(p.rect(P::Artist)),
     );
     // Each artist's link as TIDAL 2.47.0's (captured).
@@ -9336,6 +9964,17 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .attr("data-type", "contextmenu-open")
             .at(p.rect(P::TrackMore)),
     );
+    if p.block_rect.is_some() {
+        out.push(
+            el(BLOCK, Some(ACTIONS), "button")
+                .class("_blockButton_2e4f184")
+                .test("block")
+                .attr("aria-label", "Block")
+                .attr("title", "Block")
+                .attr("type", "button")
+                .at(p.block_rect),
+        );
+    }
 
     // Centre: transport and progress, in TIDAL 2.47.0's centre section
     // (captured: `div._centerSection_d198fed > div#playbackControlBar,
@@ -9802,21 +10441,33 @@ pub fn player_bar(out: &mut Vec<HostNode>, p: &PlayerBar, fullscreen: bool) {
             .test("tab-bar"),
     );
     // Its links, which TIDAL shows only in a narrow window (captured: Home,
-    // Upload, Search, each `a._link_ce56174[aria-label]`).
-    for (i, (label, href)) in [
-        ("Home", "/"),
-        ("Upload", "/your-uploads"),
-        ("Search", "/view/pages/explore"),
+    // Upload/Studio, Search, each `a._link_ce56174[aria-label]`).
+    let middle = if p.studio_tab {
+        (
+            "Studio",
+            "/studio",
+            Some((TAB_BAR_STUDIO, "tab-bar-studio")),
+        )
+    } else {
+        ("Upload", "/your-uploads", None)
+    };
+    for (i, (label, href, studio)) in [
+        ("Home", "/", None),
+        middle,
+        ("Search", "/view/pages/explore", None),
     ]
     .into_iter()
     .enumerate()
     {
-        out.push(
-            el(format!("{TAB_BAR}:{i}"), Some(TAB_BAR), "a")
-                .class("_link_ce56174")
-                .attr("aria-label", label)
-                .attr("href", href),
-        );
+        let key = studio.map_or_else(|| format!("{TAB_BAR}:{i}"), |(k, _)| k.to_string());
+        let mut link = el(key, Some(TAB_BAR), "a")
+            .class("_link_ce56174")
+            .attr("aria-label", label)
+            .attr("href", href);
+        if let Some((_, test)) = studio {
+            link = link.test(test);
+        }
+        out.push(link);
     }
 }
 
@@ -12417,6 +13068,7 @@ mod tests {
                     tab("about", 663.0, false),
                 ],
                 panel: "general",
+                profile_name: None,
                 sections: vec![
                     section(
                         "Audio quality",
@@ -13280,5 +13932,412 @@ mod tests {
         assert!(!queue_low.contains("_textMax_") && !queue_low.contains("_textHigh_"));
         let icon_low = classes(&lossy, &q_icon);
         assert!(!icon_low.contains("_iconMax_") && !icon_low.contains("_iconHigh_"));
+    }
+
+    #[test]
+    fn tidal_249_dual_hash_backwards_compatibility_matches_old_and_new() {
+        let mut frame = sample_frame();
+        let mut page = fixture_page("mycollection_tracks");
+        page.feed = true;
+        page.shelves = vec![Some([288.0, 380.0, 1200.0, 220.0])];
+        page.search_hits = vec![SearchHit {
+            index: 0,
+            kind: "artist",
+            detail_rect: Some([300.0, 200.0, 200.0, 20.0]),
+            ..SearchHit::default()
+        }];
+        page.credits = Some(CreditsPage {
+            tabs: Some([280.0, 320.0, 1280.0, 40.0]),
+            tab: [
+                ("Credits".into(), Some([280.0, 320.0, 80.0, 40.0]), true),
+                ("Info".into(), Some([370.0, 320.0, 60.0, 40.0]), false),
+            ],
+            grid: Some([280.0, 380.0, 1280.0, 300.0]),
+            cards: vec![CreditsCard {
+                index: 0,
+                rect: Some([280.0, 380.0, 600.0, 180.0]),
+                band: Some([280.0, 380.0, 600.0, 48.0]),
+                number: ("1".into(), Some([292.0, 394.0, 16.0, 20.0])),
+                title_line: Some([320.0, 386.0, 200.0, 18.0]),
+                title: ("Track One".into(), Some([320.0, 386.0, 80.0, 18.0])),
+                artists: ("Artist".into(), Some([320.0, 406.0, 60.0, 16.0])),
+                cells: vec![CreditsCell {
+                    rect: Some([280.0, 440.0, 600.0, 40.0]),
+                    role: ("Producer".into(), Some([292.0, 444.0, 80.0, 16.0])),
+                    names: Some([292.0, 462.0, 180.0, 16.0]),
+                    artists: vec![],
+                    divider: Some([280.0, 480.0, 600.0, 1.0]),
+                }],
+                ..CreditsCard::default()
+            }],
+        });
+        frame.page = Some(page);
+        let tree = build(&frame);
+        let cls = |key: &str| attr(find(&tree, key), "class").unwrap_or("");
+
+        for (key, new_hash, old_hash) in [
+            (
+                keys::PAGE_HEADER_CONTROLS,
+                "_headerButtons_303231d",
+                "_headerButtons_8292d93",
+            ),
+            (
+                "shelf:0",
+                "_cardContainer_fac0dca",
+                "_cardContainer_092d53a",
+            ),
+            (
+                "search-hit:0:description",
+                "_artistCellDetail_27a99eb",
+                "_artistCellDetail_cc0ea7c",
+            ),
+            ("credits:tabs-box", "_tabs_961bc10", "_tabs_4428a34"),
+            ("credits:tablist", "_tabs_961bc10", "_tabs_bd5998e"),
+            ("credits:tab:0", "_tab_0605277", "_tab_de655ff"),
+            ("credits:tab:0", "_tabActive_efeaad7", "_tabActive_a5f6bf0"),
+            ("credits:0:item", "_item_235a32d", "_item_e08d6d4"),
+            ("credits:0:header", "_header_b63e4d1", "_header_08270d6"),
+            (
+                "credits:0:number",
+                "_trackNumber_8146bfc",
+                "_trackNumber_fdb61dc",
+            ),
+            ("credits:0:title", "_title_3b8740e", "_title_46662dc"),
+            (
+                "credits:0:artists",
+                "_artistName_9eba5aa",
+                "_artistName_a1d1fe6",
+            ),
+            (
+                "credits:0:cell:0:divider",
+                "_container_f828f44",
+                "_container_e7f3ee2",
+            ),
+            (
+                "credits:0:cell:0:divider:li",
+                "_divider_6f8a95c",
+                "_divider_244b269",
+            ),
+            (keys::COVER, "_artwork_633cf14", "_artwork_941d1cf"),
+            (keys::ARTIST, "_artistName_9eba5aa", "_artistName_a1d1fe6"),
+        ] {
+            let c = cls(key);
+            assert!(
+                c.contains(new_hash) && c.contains(old_hash),
+                "{key} expected both {new_hash} and {old_hash}, got: {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn tidal_249_shell_studio_uploads_profile_settings_and_blocked_anchors() {
+        let r = |x: f32, y: f32, w: f32, h: f32| Some([x, y, w, h]);
+        let has_test = |tree: &HostTree, test: &str| {
+            tree.nodes
+                .iter()
+                .any(|n| attr(n, "data-test") == Some(test))
+        };
+
+        // Shell + sidebar + player bar + track row BPM/Key/Block
+        let mut frame = sample_frame();
+        frame.shell.settings_menu_button = true;
+        frame.sidebar.items.push(SidebarItem {
+            test: "sidebar-studio".into(),
+            label: "Studio".into(),
+            href: Some("/studio".into()),
+            selected: false,
+            rect: r(8.0, 140.0, 224.0, 36.0),
+        });
+        if let Some(p) = frame.player.as_mut() {
+            p.studio_tab = true;
+            p.block_rect = r(250.0, 840.0, 24.0, 24.0);
+        }
+        frame.lists[0].rows[0].bpm_rect = r(800.0, 400.0, 48.0, 20.0);
+        frame.lists[0].rows[0].key_rect = r(856.0, 400.0, 48.0, 20.0);
+        frame.lists[0].rows[0].block_rect = r(920.0, 400.0, 24.0, 24.0);
+        let shell_tree = build(&frame);
+        for dt in [
+            "header-settings-menu-button",
+            "sidebar-studio",
+            "tab-bar-studio",
+            "block",
+            "search-popover-search-field",
+            "search-popover-container",
+            "track-row-bpm",
+            "track-row-key",
+        ] {
+            assert!(has_test(&shell_tree, dt), "missing shell anchor {dt}");
+        }
+        assert_eq!(
+            attr(
+                find(&shell_tree, &keys::track_row_block("album:55", 0)),
+                "data-test"
+            ),
+            Some("block")
+        );
+
+        // Studio + Edit Profile
+        let mut studio_frame = sample_frame();
+        studio_frame.page = Some(Page {
+            page_id: Some("studio".into()),
+            studio: Some(StudioPage {
+                rect: r(240.0, 64.0, 1200.0, 700.0),
+                title: Some(("Studio".into(), r(280.0, 96.0, 200.0, 36.0))),
+                theme_rect: r(280.0, 150.0, 800.0, 240.0),
+                avatar: Some((None, r(300.0, 170.0, 64.0, 64.0))),
+                view_profile: Some(("/artist/1".into(), r(960.0, 170.0, 40.0, 40.0))),
+                uploads_tile: r(280.0, 410.0, 380.0, 200.0),
+                stats_card: r(680.0, 410.0, 380.0, 200.0),
+            }),
+            profile_editor: Some(ProfileEditor {
+                rect: r(400.0, 120.0, 600.0, 500.0),
+                edit_colors_button: r(420.0, 200.0, 120.0, 32.0),
+                colors_editor: r(420.0, 240.0, 560.0, 240.0),
+                save_colors_button: r(420.0, 500.0, 120.0, 36.0),
+            }),
+            ..Page::default()
+        });
+        let studio_tree = build(&studio_frame);
+        for dt in [
+            "studio-page",
+            "studio-avatar",
+            "studio-theme",
+            "studio-view-profile",
+            "studio-uploads-tile",
+            "studio-stats-card",
+            "edit-profile-section",
+            "edit-profile-colors-button",
+            "profile-colors-editor",
+            "save-profile-colors",
+        ] {
+            assert!(has_test(&studio_tree, dt), "missing studio anchor {dt}");
+        }
+
+        // Studio Stats
+        let mut stats_frame = sample_frame();
+        stats_frame.page = Some(Page {
+            page_id: Some("studio_stats".into()),
+            studio_stats: Some(StudioStatsPage {
+                rect: r(240.0, 64.0, 1200.0, 700.0),
+                title: Some(("Insights".into(), r(280.0, 96.0, 200.0, 36.0))),
+                range_label: Some(("Last 30 days".into(), r(280.0, 150.0, 140.0, 34.0))),
+                streams_rect: r(280.0, 200.0, 900.0, 320.0),
+                streams_chart_rect: r(280.0, 220.0, 900.0, 280.0),
+            }),
+            ..Page::default()
+        });
+        let stats_tree = build(&stats_frame);
+        for dt in [
+            "studio-stats-page",
+            "studio-stats-range",
+            "studio-stats-streams",
+            "studio-stats-streams-chart",
+        ] {
+            assert!(has_test(&stats_tree, dt), "missing stats anchor {dt}");
+        }
+
+        // Artist / Profile poster & sections
+        let mut profile_frame = sample_frame();
+        profile_frame.page = Some(Page {
+            page_id: Some("artist".into()),
+            artist_header: r(240.0, 30.0, 1360.0, 500.0),
+            profile_poster: r(240.0, 30.0, 1360.0, 500.0),
+            profile_sections: vec![
+                (
+                    "ALL".into(),
+                    "All".into(),
+                    true,
+                    r(280.0, 550.0, 60.0, 32.0),
+                ),
+                (
+                    "MUSIC".into(),
+                    "Music".into(),
+                    false,
+                    r(350.0, 550.0, 70.0, 32.0),
+                ),
+            ],
+            ..Page::default()
+        });
+        let profile_tree = build(&profile_frame);
+        for dt in ["profile-backdrop", "profile-poster", "profile-sections"] {
+            assert!(has_test(&profile_tree, dt), "missing profile anchor {dt}");
+        }
+
+        // Your Uploads + Folder Cards
+        let mut uploads_frame = sample_frame();
+        uploads_frame.page = Some(Page {
+            page_id: Some("your_uploads".into()),
+            uploads: Some(UploadsPage {
+                rect: r(240.0, 64.0, 1200.0, 700.0),
+                browser_rect: r(260.0, 120.0, 1160.0, 620.0),
+                grid_rect: r(260.0, 160.0, 1160.0, 560.0),
+                folders: vec![FolderCard {
+                    rect: r(260.0, 160.0, 200.0, 240.0),
+                    title: "Demos".into(),
+                    title_rect: r(260.0, 368.0, 200.0, 20.0),
+                    subtitle: Some(("3 tracks".into(), r(260.0, 390.0, 200.0, 16.0))),
+                }],
+            }),
+            ..Page::default()
+        });
+        let uploads_tree = build(&uploads_frame);
+        for dt in [
+            "your-uploads-page",
+            "uploads-browser",
+            "uploads-grid",
+            "folder-card",
+            "folder-card-title",
+            "folder-card-subtitle",
+        ] {
+            assert!(has_test(&uploads_tree, dt), "missing uploads anchor {dt}");
+        }
+
+        // Settings rows (quality select, switches, links, account/about buttons, profile-name)
+        let mut settings_page = fixture_settings();
+        if let Some(s) = settings_page.settings.as_mut() {
+            s.profile_name = Some(("Cloud Guy".into(), r(530.0, 220.0, 160.0, 24.0)));
+            // Add audio-quality-low-select to the Low quality radio row.
+            s.sections[0].rows[0].controls.push(SettingsControl {
+                kind: SettingsControlKind::Select,
+                rect: r(1050.0, 315.0, 140.0, 32.0),
+                glyph: r(1170.0, 323.0, 14.0, 14.0),
+                words: None,
+            });
+            for (test, level) in [
+                (keys::AUDIO_QUALITY_HIGH, "High"),
+                (keys::AUDIO_QUALITY_MAX, "Max"),
+            ] {
+                s.sections[0].rows.push(SettingsRow {
+                    rect: r(513.0, 370.0, 814.0, 74.0),
+                    test: Some(test),
+                    controls: vec![SettingsControl {
+                        kind: SettingsControlKind::Radio(false, level),
+                        rect: r(534.0, 395.0, 20.0, 20.0),
+                        glyph: None,
+                        words: None,
+                    }],
+                    ..SettingsRow::default()
+                });
+            }
+            for test in [
+                keys::SWITCH_AUTOPLAY,
+                keys::SWITCH_EXPLICIT_CONTENT,
+                keys::SWITCH_AI_CONTENT,
+                keys::SWITCH_DJ_METADATA,
+                keys::SWITCH_DJ_METADATA_KEY_CAMELOT,
+                keys::SWITCH_HIDE_UPLOAD_TAB,
+                keys::SWITCH_PIN_COLLECTION_TO_SIDEBAR,
+                keys::SWITCH_STARTUP,
+                keys::SWITCH_CLOSE_TO_TRAY,
+            ] {
+                s.sections[1].rows.push(SettingsRow {
+                    rect: r(513.0, 760.0, 814.0, 64.0),
+                    test: Some(test),
+                    controls: vec![SettingsControl {
+                        kind: SettingsControlKind::Switch(true),
+                        rect: r(1270.0, 780.0, 42.0, 26.0),
+                        glyph: None,
+                        words: None,
+                    }],
+                    ..SettingsRow::default()
+                });
+            }
+            s.sections[1].rows.push(SettingsRow {
+                rect: r(513.0, 830.0, 814.0, 64.0),
+                title: Some(("Blocked".into(), r(530.0, 845.0, 120.0, 20.0))),
+                test: Some(keys::LINK_BLOCKED_CONTENT),
+                ..SettingsRow::default()
+            });
+            for test in [
+                keys::BUTTON_LASTFM,
+                keys::BUTTON_MANAGE_PROFILE,
+                keys::BUTTON_MANAGE_SUBSCRIPTION,
+                keys::BUTTON_PRIVACY_PREFERENCES,
+                keys::BUTTON_DESKTOP_RELEASE_NOTES,
+                keys::BUTTON_RELEASE_NOTES,
+            ] {
+                s.sections[1].rows.push(SettingsRow {
+                    rect: r(513.0, 900.0, 814.0, 64.0),
+                    test: Some(test),
+                    controls: vec![SettingsControl {
+                        kind: SettingsControlKind::Button(false),
+                        rect: r(1150.0, 916.0, 140.0, 32.0),
+                        glyph: None,
+                        words: Some(("Action".into(), r(1170.0, 922.0, 100.0, 20.0))),
+                    }],
+                    ..SettingsRow::default()
+                });
+            }
+        }
+        let mut settings_frame = sample_frame();
+        settings_frame.page = Some(settings_page);
+        let settings_tree = build(&settings_frame);
+        for panel_name in ["account", "about"] {
+            let mut f = sample_frame();
+            let mut p = fixture_settings();
+            if let Some(s) = p.settings.as_mut() {
+                s.panel = panel_name;
+            }
+            f.page = Some(p);
+            let t = build(&f);
+            assert!(
+                has_test(&t, &format!("settings-page-{panel_name}")),
+                "missing settings-page-{panel_name}"
+            );
+        }
+        for dt in [
+            "settings-page-general",
+            "settings-tab--general",
+            "settings-tab--account",
+            "settings-tab--about",
+            "profile-name",
+            "audio-quality-low",
+            "audio-quality-high",
+            "audio-quality-max",
+            "audio-quality-low-select",
+            "appearance-color",
+            "appearance-blur",
+            "switch-volume-normalization",
+            "switch-autoplay",
+            "switch-explicit-content",
+            "switch-ai-content",
+            "switch-dj-metadata",
+            "switch-dj-metadata-key-camelot",
+            "switch-hide-upload-tab",
+            "switch-pin-collection-to-sidebar",
+            "switch-startup",
+            "switch-close-to-tray",
+            "link-blocked-content",
+            "button-lastfm",
+            "button-manage-profile",
+            "button-manage-subscription",
+            "button-privacy-preferences",
+            "button-desktop-release-notes",
+            "button-release-notes",
+        ] {
+            assert!(has_test(&settings_tree, dt), "missing settings anchor {dt}");
+        }
+
+        // Blocked content page
+        let mut blocked_frame = sample_frame();
+        blocked_frame.page = Some(Page {
+            page_id: Some("settings_blocks".into()),
+            blocked: Some(BlockedPage {
+                rect: r(240.0, 64.0, 870.0, 700.0),
+                title: Some(("Blocked".into(), r(268.0, 92.0, 120.0, 32.0))),
+                tab_row: r(268.0, 140.0, 814.0, 36.0),
+                active_tab: "tracks",
+                tab_rects: [
+                    r(268.0, 140.0, 60.0, 35.0),
+                    r(340.0, 140.0, 60.0, 35.0),
+                    r(412.0, 140.0, 70.0, 35.0),
+                ],
+            }),
+            ..Page::default()
+        });
+        let blocked_tree = build(&blocked_frame);
+        for dt in ["blocks--tracks", "blocks--videos", "blocks--artists"] {
+            assert!(has_test(&blocked_tree, dt), "missing blocked anchor {dt}");
+        }
     }
 }
