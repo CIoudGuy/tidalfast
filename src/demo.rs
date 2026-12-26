@@ -16851,7 +16851,15 @@ mod tests {
                     egui::Shape::Text(text)
                         if text.galley.job.text == "Somewhere past the county line" =>
                     {
-                        text.galley.job.sections.first().map(|s| s.format.color)
+                        Some(text.override_text_color.unwrap_or_else(|| {
+                            text.galley
+                                .job
+                                .sections
+                                .iter()
+                                .map(|s| s.format.color)
+                                .find(|c| *c != egui::Color32::PLACEHOLDER)
+                                .unwrap_or(text.fallback_color)
+                        }))
                     }
                     _ => None,
                 });

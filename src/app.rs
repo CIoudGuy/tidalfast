@@ -2914,7 +2914,9 @@ impl App {
                     if !item.image.is_empty() {
                         continue;
                     }
-                    if track_needs_seed(&self.activity.art, &item.track_id, &item.album_id) {
+                    let uri = item.uri();
+                    let key = Self::activity_track_art_key(&uri);
+                    if track_needs_seed(&self.activity.art, key, &item.album_id) {
                         saw_miss = true;
                         break;
                     }
@@ -3044,9 +3046,11 @@ impl App {
                     if !item.image.is_empty() {
                         continue;
                     }
+                    let uri = item.uri();
+                    let key = Self::activity_track_art_key(&uri);
                     queue_track(
                         &mut self.activity.art,
-                        &item.track_id,
+                        key,
                         &item.album_id,
                         &mut want_albums,
                         &mut want_tracks,
@@ -33994,6 +33998,26 @@ mod equalizer_tests {
             Some("https://img/video42.jpg")
         );
         assert_eq!(app.activity.art.track_url("42", ""), None);
+
+        app.activity.local_tab = LocalTab::Recent;
+        let recent_report = StatsReport {
+            recent: vec![crate::play_stats::RecentListen {
+                track_id: "99".into(),
+                track_name: "Recent Clip".into(),
+                video: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.resolve_local_activity_art(&recent_report);
+        assert!(
+            app.activity.art.tracks_in_flight.contains("tidal:video:99"),
+            "recent video rows must queue under tidal:video:<id>"
+        );
+        assert!(
+            !app.activity.art.tracks_in_flight.contains("99"),
+            "recent video rows must not strip tidal:video: prefix"
+        );
         app.backend.shutdown();
     }
 }
