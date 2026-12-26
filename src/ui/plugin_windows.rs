@@ -508,6 +508,56 @@ fn note_pass(window: u32, took: std::time::Duration) {
     });
 }
 
+fn pointer_target(pointer_node_id: Option<u64>) -> DomTarget {
+    pointer_node_id.map_or(DomTarget::Host(String::new()), DomTarget::Node)
+}
+
+/// `:active` events for a plugin window: the primary button's press on the
+/// element under the pointer and its release (matching `plugin_dom::end`).
+fn active_events(
+    ctx: &egui::Context,
+    overlay: &DomOverlay,
+    pointer_node_id: Option<u64>,
+) -> Vec<DomEvent> {
+    if !overlay.active {
+        return Vec::new();
+    }
+    let (pressed, released) =
+        ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
+    let mut out = Vec::new();
+    for (down, happened) in [(true, pressed), (false, released)] {
+        if happened {
+            let target = if down {
+                pointer_target(pointer_node_id)
+            } else {
+                DomTarget::Host(String::new())
+            };
+            out.push(DomEvent {
+                target,
+                kind: "active".into(),
+                data: serde_json::json!({ "down": down }),
+            });
+        }
+    }
+    out
+}
+
+fn page_host_tree(
+    ctx: &egui::Context,
+    rect: Rect,
+    laid_out: u64,
+    node_rects: Vec<(u64, [f32; 4])>,
+) -> HostTree {
+    HostTree {
+        viewport: [rect.width(), rect.height()],
+        light: ctx.theme() == egui::Theme::Light,
+        reduced_motion: crate::motion::reduced(ctx),
+        laid_out,
+        node_rects,
+        ..HostTree::default()
+    }
+}
+
 /// One pass of a plugin window.
 fn draw(ui: &mut egui::Ui, w: &PageWindow) {
     #[cfg(feature = "demo")]
@@ -635,22 +685,11 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
     {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
+    let pointer_id = scope.pointer_node.map(|(id, _, _)| id);
     // `:hover` follows the element under the pointer.
-    let hover = overlay.hover.then(|| {
-        scope
-            .pointer_node
-            .map_or(DomTarget::Host(String::new()), |(id, _, _)| {
-                DomTarget::Node(id)
-            })
-    });
-    let tree = HostTree {
-        viewport: [rect.width(), rect.height()],
-        light: ctx.system_theme() == Some(egui::Theme::Light),
-        reduced_motion: crate::motion::reduced(&ctx),
-        laid_out: overlay.version,
-        node_rects: scope.node_rects,
-        ..HostTree::default()
-    };
+    let hover = overlay.hover.then(|| pointer_target(pointer_id));
+    let active = active_events(&ctx, &overlay, pointer_id);
+    let tree = page_host_tree(&ctx, rect, overlay.version, scope.node_rects);
     WINDOWS.with(|m| {
         let mut m = m.borrow_mut();
         let win = m.entry(w.id).or_default();
@@ -665,7 +704,7 @@ fn draw_pass(ui: &mut egui::Ui, w: &PageWindow) {
                 data: serde_json::Value::Null,
             });
         }
-        for e in scope.events.into_iter().chain(keys) {
+        for e in active.into_iter().chain(scope.events).chain(keys) {
             w.dom_event(e);
         }
         if win.sent.as_deref() != Some(&tree) {
@@ -1632,5 +1671,93 @@ mod tests {
         spec.visible = true;
         spec.always_on_top = false;
         assert!(!should_watch_taskbar(&spec, true));
+    }
+
+    #[test]
+    fn plugin_window_dispatches_active_events_and_uses_app_theme() {
+        let mut o = page_overlay();
+        o.active = true;
+        let o = Arc::new(o);
+        let (root, canvas) = prepare(&o).unwrap();
+        let ctx = egui::Context::default();
+        let size = vec2(300.0, 160.0);
+        let at = Pos2::new(30.0, 20.0);
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..egui::RawInput::default()
+        };
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // `page_host_tree` follows the app's configured theme (`ctx.theme()`),
+        // even when `ctx.system_theme()` is unset.
+        ctx.set_theme(egui::ThemePreference::Light);
+        let mut light_flag = false;
+        let mut out = ctx.run_ui(input(Vec::new()), |ui| {
+            light_flag = page_host_tree(ui.ctx(), ui.max_rect(), 1, Vec::new()).light;
+        });
+        out.textures_delta.clear();
+        assert!(light_flag, "expected light=true when app theme is Light");
+
+        ctx.set_theme(egui::ThemePreference::Dark);
+        let mut dark_flag = true;
+        let mut out = ctx.run_ui(input(Vec::new()), |ui| {
+            dark_flag = page_host_tree(ui.ctx(), ui.max_rect(), 1, Vec::new()).light;
+        });
+        out.textures_delta.clear();
+        assert!(!dark_flag, "expected light=false when app theme is Dark");
+
+        // Pressing and releasing on node 103 emits `:active` down/up events.
+        let mut active_seen = Vec::new();
+        for frame in [
+            vec![],
+            vec![egui::Event::PointerMoved(at)],
+            vec![press(true)],
+            vec![press(false)],
+        ] {
+            let mut out = ctx.run_ui(input(frame), |ui| {
+                let scope = PageScope {
+                    overlay: o.clone(),
+                    viewport: [size.x, size.y],
+                    ..PageScope::default()
+                };
+                let rect = ui.max_rect();
+                let ((), scope) = plugin_dom::with_page(scope, || {
+                    plugin_slots::page(ui, &root, &canvas, rect);
+                });
+                let pid = scope.pointer_node.map(|(id, _, _)| id);
+                active_seen.extend(active_events(ui.ctx(), &o, pid));
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            active_seen,
+            vec![
+                DomEvent {
+                    target: DomTarget::Node(103),
+                    kind: "active".into(),
+                    data: serde_json::json!({ "down": true }),
+                },
+                DomEvent {
+                    target: DomTarget::Host(String::new()),
+                    kind: "active".into(),
+                    data: serde_json::json!({ "down": false }),
+                },
+            ]
+        );
+
+        // When `overlay.active` is false, no `"active"` events are emitted.
+        let inactive = Arc::new(page_overlay());
+        let mut none_seen = Vec::new();
+        let mut out = ctx.run_ui(input(vec![press(true)]), |ui| {
+            none_seen = active_events(ui.ctx(), &inactive, Some(103));
+        });
+        out.textures_delta.clear();
+        assert!(none_seen.is_empty());
     }
 }

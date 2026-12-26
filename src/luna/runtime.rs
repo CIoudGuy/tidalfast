@@ -8409,17 +8409,22 @@ fn route_msg(m: Msg, fg: &mut VecDeque<Msg>, bg: &mut VecDeque<Msg>, dom_sync: &
         }
         Msg::DomEvent(ref ev, _, None) if ev.kind == "mousemove" || ev.kind == "pointermove" => {
             // Coalesce back-to-back fire-and-forget move pairs (`pointermove`
-            // + `mousemove`) while keeping strictly monotonic event numbers.
-            for slot in fg.iter_mut().rev() {
+            // + `mousemove`) by removing the superseded move and pushing the
+            // new one at the back so event numbers and coordinates stay monotonic.
+            let mut superseded = None;
+            for (idx, slot) in fg.iter().enumerate().rev() {
                 match slot {
                     Msg::DomEvent(prev, _, None) if prev.kind == ev.kind => {
-                        *slot = m;
-                        return;
+                        superseded = Some(idx);
+                        break;
                     }
                     Msg::DomEvent(prev, _, None)
                         if prev.kind == "mousemove" || prev.kind == "pointermove" => {}
                     _ => break,
                 }
+            }
+            if let Some(idx) = superseded {
+                fg.remove(idx);
             }
             fg.push_back(m);
         }
@@ -9323,5 +9328,56 @@ mod setup_tests {
             &mut dom_sync,
         );
         assert_eq!(fg.len(), 5);
+    }
+
+    #[test]
+    fn route_msg_move_coalescing_preserves_monotonic_event_numbers_and_coords() {
+        let mut fg = VecDeque::new();
+        let mut bg = VecDeque::new();
+        let mut dom_sync = false;
+
+        let mv = |kind: &str, x: i32, num: u64| {
+            Msg::DomEvent(
+                DomEvent {
+                    target: crate::luna::dom::DomTarget::Host(String::new()),
+                    kind: kind.into(),
+                    data: json!({ "clientX": x }),
+                },
+                num,
+                None,
+            )
+        };
+
+        route_msg(mv("pointermove", 10, 1), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("mousemove", 10, 2), &mut fg, &mut bg, &mut dom_sync);
+        // Coalescing pointermove #3 must remove slot 0 and push #3 at the back
+        // so mousemove #2 (x=10) still drains before pointermove #3 (x=20).
+        route_msg(mv("pointermove", 20, 3), &mut fg, &mut bg, &mut dom_sync);
+        assert_eq!(fg.len(), 2);
+        assert!(
+            matches!(&fg[0], Msg::DomEvent(e, 2, None) if e.kind == "mousemove" && e.data["clientX"] == 10)
+        );
+        assert!(
+            matches!(&fg[1], Msg::DomEvent(e, 3, None) if e.kind == "pointermove" && e.data["clientX"] == 20)
+        );
+
+        // Next mousemove #4 (x=20) removes mousemove #2 and pushes at the back: [#3, #4].
+        route_msg(mv("mousemove", 20, 4), &mut fg, &mut bg, &mut dom_sync);
+        assert_eq!(fg.len(), 2);
+        assert!(
+            matches!(&fg[0], Msg::DomEvent(e, 3, None) if e.kind == "pointermove" && e.data["clientX"] == 20)
+        );
+        assert!(
+            matches!(&fg[1], Msg::DomEvent(e, 4, None) if e.kind == "mousemove" && e.data["clientX"] == 20)
+        );
+
+        // A non-move event acts as a barrier and stops coalescing across it.
+        route_msg(mv("click", 20, 5), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("pointermove", 30, 6), &mut fg, &mut bg, &mut dom_sync);
+        assert_eq!(fg.len(), 4);
+        assert!(matches!(&fg[2], Msg::DomEvent(e, 5, None) if e.kind == "click"));
+        assert!(
+            matches!(&fg[3], Msg::DomEvent(e, 6, None) if e.kind == "pointermove" && e.data["clientX"] == 30)
+        );
     }
 }
