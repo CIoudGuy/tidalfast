@@ -893,6 +893,14 @@ impl App {
         }
         if !wanted {
             self.plugins.luna_error = None;
+            self.pending_plugin_links.clear();
+        }
+        if let Some(luna) = self.plugins.luna.as_ref()
+            && !self.pending_plugin_links.is_empty()
+        {
+            for url in std::mem::take(&mut self.pending_plugin_links) {
+                luna.event(LunaEvent::OpenUrl(url));
+            }
         }
 
         let outcomes = self.plugins.gate.poll();

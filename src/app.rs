@@ -844,6 +844,10 @@ pub struct App {
     /// A TIDAL link handed over from outside, waiting for the account
     /// to be signed in and, for a song, for its album to be known.
     pending_link: Option<String>,
+    /// `tidaluna://` links received before Luna started, delivered once it is up.
+    pending_plugin_links: Vec<String>,
+    /// Pages hydrated from offline download stubs that should refetch once online.
+    offline_hydrated: HashSet<Page>,
     /// The songs behind the links last copied from a track table, so a
     /// paste of those links adds rows with their names straight away.
     copied_songs: Vec<PlayableItem>,
@@ -1475,6 +1479,8 @@ impl App {
             account_caches_generation: 0,
             account_caches_due: false,
             pending_link: None,
+            pending_plugin_links: Vec::new(),
+            offline_hydrated: HashSet::new(),
             copied_songs: Vec::new(),
             pending_pastes: Vec::new(),
             update: None,
@@ -3744,14 +3750,15 @@ impl App {
                 }
             }
             Page::Playlist(id) => {
-                let incomplete = match self.playlist_pages.get(&id) {
-                    None => true,
-                    Some(page) => {
-                        page.playlist.needs_load()
-                            || !page.items.loaded_once
-                            || page.items.error.is_some()
-                    }
-                };
+                let incomplete = self.offline_hydrated.contains(&Page::Playlist(id.clone()))
+                    || match self.playlist_pages.get(&id) {
+                        None => true,
+                        Some(page) => {
+                            page.playlist.needs_load()
+                                || !page.items.loaded_once
+                                || page.items.error.is_some()
+                        }
+                    };
                 if incomplete {
                     if let Some(page) = self.playlist_pages.get_mut(&id) {
                         page.items.error = None;
@@ -3760,14 +3767,15 @@ impl App {
                 }
             }
             Page::Album(id) => {
-                let incomplete = match self.album_pages.get(&id) {
-                    None => true,
-                    Some(page) => {
-                        page.album.needs_load()
-                            || !page.tracks.loaded_once
-                            || page.tracks.error.is_some()
-                    }
-                };
+                let incomplete = self.offline_hydrated.contains(&Page::Album(id.clone()))
+                    || match self.album_pages.get(&id) {
+                        None => true,
+                        Some(page) => {
+                            page.album.needs_load()
+                                || !page.tracks.loaded_once
+                                || page.tracks.error.is_some()
+                        }
+                    };
                 if incomplete {
                     if let Some(page) = self.album_pages.get_mut(&id) {
                         page.tracks.error = None;
@@ -3806,14 +3814,15 @@ impl App {
                 }
             }
             Page::Mix(id) => {
-                let incomplete = match self.mix_pages.get(&id) {
-                    None => true,
-                    Some(page) => {
-                        page.mix.needs_load()
-                            || !page.tracks.loaded_once
-                            || page.tracks.error.is_some()
-                    }
-                };
+                let incomplete = self.offline_hydrated.contains(&Page::Mix(id.clone()))
+                    || match self.mix_pages.get(&id) {
+                        None => true,
+                        Some(page) => {
+                            page.mix.needs_load()
+                                || !page.tracks.loaded_once
+                                || page.tracks.error.is_some()
+                        }
+                    };
                 if incomplete {
                     if let Some(page) = self.mix_pages.get_mut(&id) {
                         page.tracks.error = None;
@@ -3885,6 +3894,7 @@ impl App {
         self.album_pages.clear();
         self.artist_pages.clear();
         self.mix_pages.clear();
+        self.offline_hydrated.clear();
         self.artist_top_pages.clear();
         self.radio_pages.clear();
         self.profiles.clear();
@@ -6182,16 +6192,31 @@ impl App {
                         .or_default()
                         .generation = self.load_generation;
                 }
+                if !self.network_reachable {
+                    self.hydrate_offline_playlist(&id);
+                }
+                let refetch_offline = self.network_reachable
+                    && self.offline_hydrated.remove(&Page::Playlist(id.clone()));
                 let page = self.playlist_pages.entry(id.clone()).or_default();
                 let generation = page.generation;
-                if page.playlist.needs_load() && self.network_reachable {
-                    page.playlist = Loadable::Loading;
+                if (page.playlist.needs_load() || refetch_offline) && self.network_reachable {
+                    if !refetch_offline {
+                        page.playlist = Loadable::Loading;
+                    }
                     self.backend.api(ApiRequest::Playlist {
                         id: id.clone(),
                         generation,
                     });
                 }
-                if !page.items.loaded_once && page.items.can_load_more() {
+                if refetch_offline {
+                    page.items.next_offset = Some(0);
+                    page.items.loading = true;
+                    self.backend.api(ApiRequest::PlaylistItems {
+                        id: id.clone(),
+                        offset: 0,
+                        generation,
+                    });
+                } else if !page.items.loaded_once && page.items.can_load_more() {
                     if self.network_reachable {
                         page.items.loading = true;
                         self.backend.api(ApiRequest::PlaylistItems {
@@ -6225,9 +6250,16 @@ impl App {
                 if !self.network_reachable {
                     self.hydrate_offline_album(&id);
                 }
+                let refetch_offline = self.network_reachable
+                    && self.offline_hydrated.remove(&Page::Album(id.clone()));
                 let page = self.album_pages.entry(id.clone()).or_default();
-                if page.album.needs_load() && self.network_reachable {
-                    page.album = Loadable::Loading;
+                if (page.album.needs_load() || refetch_offline) && self.network_reachable {
+                    if refetch_offline {
+                        page.tracks.loaded_once = false;
+                        page.tracks.next_offset = Some(0);
+                    } else {
+                        page.album = Loadable::Loading;
+                    }
                     self.backend.api(ApiRequest::Album { id: id.clone() });
                 }
                 if self.network_reachable && page.review.needs_load() {
@@ -6309,13 +6341,25 @@ impl App {
                 if !self.network_reachable {
                     self.hydrate_offline_mix(&id);
                 }
+                let refetch_offline =
+                    self.network_reachable && self.offline_hydrated.remove(&Page::Mix(id.clone()));
                 let page = self.mix_pages.entry(id.clone()).or_default();
                 if self.network_reachable {
-                    if page.mix.needs_load() {
-                        page.mix = Loadable::Loading;
+                    if page.mix.needs_load() || refetch_offline {
+                        if !refetch_offline {
+                            page.mix = Loadable::Loading;
+                        }
                         self.backend.api(ApiRequest::Mix { id: id.clone() });
                     }
-                    if !page.tracks.loaded_once && page.tracks.can_load_more() {
+                    if refetch_offline {
+                        page.tracks.next_offset = Some(0);
+                        page.tracks.loading = true;
+                        self.backend.api(ApiRequest::MixTracks {
+                            id: id.clone(),
+                            offset: 0,
+                            generation: page.generation,
+                        });
+                    } else if !page.tracks.loaded_once && page.tracks.can_load_more() {
                         page.tracks.loading = true;
                         self.backend.api(ApiRequest::MixTracks {
                             id: id.clone(),
@@ -6445,14 +6489,89 @@ impl App {
             ..Default::default()
         };
         let page = self.album_pages.entry(id.to_string()).or_default();
+        let mut hydrated = false;
         if page.album.get().is_none() {
             page.album = Loadable::Loaded(album);
+            hydrated = true;
         }
         if (!page.tracks.loaded_once || page.tracks.items.is_empty())
             && (!tracks.is_empty() || kept.tracks.is_empty())
         {
             let total = tracks.len() as u32;
             page.tracks.restore_cached(tracks, total, None);
+            hydrated = true;
+        }
+        if hydrated {
+            self.offline_hydrated.insert(Page::Album(id.to_string()));
+        }
+    }
+
+    /// Hydrates a downloaded Playlist page from local downloads metadata offline.
+    fn hydrate_offline_playlist(&mut self, id: &str) {
+        if !self.downloads.synced {
+            self.load_kept_collections();
+        }
+        let uri = format!("tidal:playlist:{id}");
+        let Some(kept) = self.downloads.collection(&uri).cloned() else {
+            return;
+        };
+        let tracks = self.hydrate_offline_tracks(&kept.tracks);
+        let images = kept
+            .head
+            .image
+            .as_ref()
+            .map(|url| {
+                vec![crate::api::models::Image {
+                    url: url.clone(),
+                    width: None,
+                    height: None,
+                }]
+            })
+            .or_else(|| {
+                tracks
+                    .first()
+                    .and_then(|t| t.album.as_ref())
+                    .filter(|a| !a.images.is_empty())
+                    .map(|a| a.images.clone())
+            })
+            .unwrap_or_default();
+        let total_tracks = kept.tracks.len().max(tracks.len()) as u32;
+        let playlist = Playlist {
+            id: id.to_string(),
+            name: kept.head.name.clone(),
+            uri,
+            images,
+            owner: crate::api::models::Owner {
+                display_name: (!kept.head.subtitle.is_empty()).then(|| kept.head.subtitle.clone()),
+                ..Default::default()
+            },
+            tracks: Some(crate::api::models::TrackCount {
+                total: total_tracks,
+            }),
+            ..Default::default()
+        };
+        let items: Vec<crate::api::models::PlaylistItem> = tracks
+            .into_iter()
+            .map(|track| crate::api::models::PlaylistItem {
+                item: Some(PlayableItem::Track(track)),
+                ..Default::default()
+            })
+            .collect();
+        let page = self.playlist_pages.entry(id.to_string()).or_default();
+        let mut hydrated = false;
+        if page.playlist.get().is_none() {
+            page.playlist = Loadable::Loaded(playlist);
+            hydrated = true;
+        }
+        if (!page.items.loaded_once || page.items.items.is_empty())
+            && (!items.is_empty() || kept.tracks.is_empty())
+        {
+            let total = items.len() as u32;
+            page.items.restore_cached(items, total, None);
+            hydrated = true;
+        }
+        if hydrated {
+            self.offline_hydrated.insert(Page::Playlist(id.to_string()));
         }
     }
 
@@ -6487,20 +6606,27 @@ impl App {
             ..Default::default()
         };
         let page = self.mix_pages.entry(id.to_string()).or_default();
+        let mut hydrated = false;
         if page.mix.get().is_none() {
             page.mix = Loadable::Loaded(mix);
+            hydrated = true;
         }
         if (!page.tracks.loaded_once || page.tracks.items.is_empty())
             && (!tracks.is_empty() || kept.tracks.is_empty())
         {
             let total = tracks.len() as u32;
             page.tracks.restore_cached(tracks, total, None);
+            hydrated = true;
+        }
+        if hydrated {
+            self.offline_hydrated.insert(Page::Mix(id.to_string()));
         }
     }
 
-    /// Hydrates the open Album or Mix page once the offline list arrives.
+    /// Hydrates the open Playlist, Album, or Mix page once the offline list arrives.
     fn hydrate_offline_current_page(&mut self) {
         match self.page().clone() {
+            Page::Playlist(id) => self.hydrate_offline_playlist(&id),
             Page::Album(id) | Page::AlbumCredits(id) => self.hydrate_offline_album(&id),
             Page::Mix(id) => self.hydrate_offline_mix(&id),
             _ => {}
@@ -8493,6 +8619,7 @@ impl App {
                     return;
                 }
                 if let Ok(playlist) = &mut result {
+                    self.offline_hydrated.remove(&Page::Playlist(id.clone()));
                     // A header read over the streaming session lacks what
                     // the Web API gave: the account's own name, and the
                     // library list's public flag, owner name, and cover.
@@ -9133,6 +9260,9 @@ impl App {
                     .fail(friendly_api_error(self.locale, &error)),
             },
             ApiResponse::Mix { id, result } => {
+                if result.is_ok() {
+                    self.offline_hydrated.remove(&Page::Mix(id.clone()));
+                }
                 if let Some(page) = self.mix_pages.get_mut(&id) {
                     page.mix = match result {
                         Ok(mix) => Loadable::Loaded(mix),
@@ -9689,6 +9819,9 @@ impl App {
                 }
             }
             ApiResponse::Album { id, result } => {
+                if result.is_ok() {
+                    self.offline_hydrated.remove(&Page::Album(id.clone()));
+                }
                 let mut uris = Vec::new();
                 if let Ok(album) = &result
                     && let Some(image) = pick_image(&album.images, 64)
@@ -9956,6 +10089,11 @@ impl App {
     pub fn deliver_plugin_link(&mut self, url: String) {
         if let Some(luna) = self.plugins.luna.as_ref() {
             luna.event(crate::luna::LunaEvent::OpenUrl(url));
+        } else if self.settings.plugins.luna_enabled {
+            if self.pending_plugin_links.len() >= 16 {
+                self.pending_plugin_links.remove(0);
+            }
+            self.pending_plugin_links.push(url);
         }
         self.actions.push(Action::ShowWindow);
     }
@@ -10232,6 +10370,12 @@ impl App {
             Page::Shelf(path) => self.shelf_pages.contains_key(path),
             Page::Profile(id) => self.profiles.contains_key(id),
             _ => true,
+        });
+        self.offline_hydrated.retain(|page| match page {
+            Page::Playlist(id) => self.playlist_pages.contains_key(id),
+            Page::Album(id) => self.album_pages.contains_key(id),
+            Page::Mix(id) => self.mix_pages.contains_key(id),
+            _ => false,
         });
         if self.track_cache.len() > MAX_TRACK_CACHE {
             let playing = self.now_playing().and_then(|now| now.id);
@@ -12320,20 +12464,13 @@ impl App {
         }
     }
 
-    fn sync_scrobble_love(&self, uri: &str, loved: bool) {
-        if !uri.starts_with("tidal:track:")
-            || !self.settings.lastfm_sync_loved
-            || (!self.settings.lastfm_enabled && !self.settings.listenbrainz_enabled)
-        {
-            return;
-        }
-        let resolved = self
-            .local
+    fn resolve_scrobble_love(&self, uri: &str) -> Option<(Vec<ArtistRef>, String)> {
+        self.local
             .track
             .as_ref()
             .filter(|t| t.uri == uri)
             .map(|t| (t.artists.clone(), t.title.clone()))
-            .or_else(|| self.known_track(uri).map(|t| (t.artists, t.name)))
+            .or_else(|| self.known_item(uri).map(|t| (t.artists, t.name)))
             .or_else(|| {
                 self.library
                     .liked
@@ -12341,8 +12478,17 @@ impl App {
                     .iter()
                     .find(|s| s.track.uri == uri)
                     .map(|s| (s.track.artists.clone(), s.track.name.clone()))
-            });
-        if let Some((artists, title)) = resolved
+            })
+    }
+
+    fn sync_scrobble_love(&self, uri: &str, loved: bool) {
+        if !uri.starts_with("tidal:track:")
+            || !self.settings.lastfm_sync_loved
+            || (!self.settings.lastfm_enabled && !self.settings.listenbrainz_enabled)
+        {
+            return;
+        }
+        if let Some((artists, title)) = self.resolve_scrobble_love(uri)
             && !title.trim().is_empty()
             && !artists.is_empty()
         {
@@ -13730,7 +13876,8 @@ impl App {
             }
             Action::SetOutputDevice(device) => {
                 if device != self.settings.audio_device {
-                    self.settings.audio_device = device;
+                    let previous = std::mem::replace(&mut self.settings.audio_device, device);
+                    self.output_device_changed(previous);
                     self.actions.push(Action::RestartEngine);
                 }
             }
@@ -13847,15 +13994,28 @@ impl App {
                     self.settings_dirty = true;
                     crate::updates::set_channel(channel);
                     // An offer from the old channel no longer applies unless
-                    // it is already downloading or installing.
-                    if matches!(
-                        self.update_download,
-                        crate::updates::DownloadState::Idle
-                            | crate::updates::DownloadState::Failed(_)
+                    // it is currently downloading or installing.
+                    let reset = match std::mem::replace(
+                        &mut self.update_download,
+                        crate::updates::DownloadState::Idle,
                     ) {
+                        crate::updates::DownloadState::Idle
+                        | crate::updates::DownloadState::Failed(_) => true,
+                        crate::updates::DownloadState::Ready(prepared) => {
+                            let _ = std::thread::Builder::new()
+                                .name("update-discard".into())
+                                .spawn(move || prepared.discard());
+                            true
+                        }
+                        other => {
+                            self.update_download = other;
+                            false
+                        }
+                    };
+                    if reset {
                         self.update = None;
-                        self.update_download = crate::updates::DownloadState::Idle;
                         self.last_update_check = None;
+                        self.update_retry_not_before = None;
                     }
                 }
             }
@@ -14456,10 +14616,15 @@ impl App {
                     && self.shelf_pages.get(path).is_none_or(|p| p.get().is_none())
             }
             Page::Profile(id) => self.profiles.get(id).is_none_or(|p| p.get().is_none()),
-            Page::Playlist(id) => self
-                .playlist_pages
-                .get(id)
-                .is_none_or(|p| p.playlist.get().is_none() && !p.items.loaded_once),
+            Page::Playlist(id) => {
+                self.playlist_pages
+                    .get(id)
+                    .is_none_or(|p| p.playlist.get().is_none() && !p.items.loaded_once)
+                    && self
+                        .downloads
+                        .collection(&format!("tidal:playlist:{id}"))
+                        .is_none()
+            }
             Page::Album(id) | Page::AlbumCredits(id) => {
                 self.album_pages
                     .get(id)
@@ -33524,6 +33689,225 @@ mod equalizer_tests {
         app.media_controls_last.as_mut().unwrap().playing = false;
         app.media_controls_last.as_mut().unwrap().position_ms = 30_000;
         assert!(app.media_controls_need_update(false));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn scrobble_love_resolves_non_playing_tracks_from_known_item() {
+        let mut app = app("scrobble-love-known-item");
+        app.track_cache.insert(
+            "777".into(),
+            Track {
+                id: Some("777".into()),
+                uri: "tidal:track:777".into(),
+                name: "Cached Song".into(),
+                artists: vec![ArtistRef {
+                    name: "Cached Artist".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let (artists, title) = app
+            .resolve_scrobble_love("tidal:track:777")
+            .expect("non-playing track must resolve via known_item");
+        assert_eq!(title, "Cached Song");
+        assert_eq!(artists[0].name, "Cached Artist");
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn player_bar_output_device_switch_preserves_per_device_eq_and_bit_perfect() {
+        let mut app = app("player-bar-output-device");
+        let ctx = egui::Context::default();
+        app.actions.push(Action::SetEqPerDevice(true));
+        app.actions.push(Action::ApplyParametricPreset(1));
+        app.apply_actions(&ctx);
+        let speakers = crate::eq::PARAMETRIC_PRESETS[1].bands();
+
+        app.actions
+            .push(Action::SetOutputDevice(Some("DAC".into())));
+        app.apply_actions(&ctx);
+        app.actions.push(Action::ApplyParametricPreset(4));
+        app.apply_actions(&ctx);
+        app.settings.bit_perfect = true;
+        let dac = crate::eq::PARAMETRIC_PRESETS[4].bands();
+
+        app.actions.push(Action::SetOutputDevice(None));
+        app.apply_actions(&ctx);
+        assert_eq!(app.settings.eq_bands, speakers);
+        assert!(!app.settings.bit_perfect);
+        assert_eq!(app.eq.lock().unwrap().bands, speakers);
+
+        app.actions
+            .push(Action::SetOutputDevice(Some("DAC".into())));
+        app.apply_actions(&ctx);
+        assert_eq!(app.settings.eq_bands, dac);
+        assert!(app.settings.bit_perfect);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn offline_downloaded_playlist_hydrates_and_refetches_when_online() {
+        let mut app = app("offline-playlist-refetch");
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.offline = true;
+        app.settings.offline_mode = true;
+        app.network_reachable = false;
+        app.downloads.synced = true;
+        let track = Track {
+            id: Some("101".into()),
+            uri: "tidal:track:101".into(),
+            name: "Offline Track".into(),
+            artists: vec![ArtistRef {
+                name: "Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.downloads
+            .items
+            .push((PlayableItem::Track(track), 1_024));
+        app.downloads.collections.push(KeptCollection {
+            head: CollectionHead {
+                uri: "tidal:playlist:pl-off".into(),
+                name: "Offline Playlist".into(),
+                subtitle: "Owner".into(),
+                image: None,
+            },
+            tracks: vec!["tidal:track:101".into()],
+            ..Default::default()
+        });
+        app.downloads.collections.push(KeptCollection {
+            head: CollectionHead {
+                uri: "tidal:album:al-off".into(),
+                name: "Offline Album".into(),
+                subtitle: "Artist".into(),
+                image: None,
+            },
+            tracks: vec!["tidal:track:101".into()],
+            ..Default::default()
+        });
+        app.downloads.collections.push(KeptCollection {
+            head: CollectionHead {
+                uri: "tidal:mix:mx-off".into(),
+                name: "Offline Mix".into(),
+                subtitle: "Daily".into(),
+                image: None,
+            },
+            tracks: vec!["tidal:track:101".into()],
+            ..Default::default()
+        });
+
+        assert!(
+            !app.offline_blank(&Page::Playlist("pl-off".into())),
+            "downloaded playlist must be openable offline"
+        );
+        app.open(Page::Playlist("pl-off".into()));
+        let pl = &app.playlist_pages["pl-off"];
+        assert_eq!(
+            pl.playlist.get().map(|p| p.name.as_str()),
+            Some("Offline Playlist")
+        );
+        assert_eq!(pl.items.items.len(), 1);
+        assert!(
+            app.offline_hydrated
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+
+        app.ensure_loaded(Page::Album("al-off".into()));
+        app.ensure_loaded(Page::Mix("mx-off".into()));
+        assert!(app.offline_hydrated.contains(&Page::Album("al-off".into())));
+        assert!(app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
+
+        // Returning online must refetch full pages instead of staying on offline stubs.
+        app.offline = false;
+        app.settings.offline_mode = false;
+        app.network_reachable = true;
+        let _ = app.backend.take_playlist_requests();
+        let _ = app.backend.take_playlist_item_requests();
+        app.on_network_restored();
+        assert!(
+            !app.offline_hydrated
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+        assert!(
+            app.backend
+                .take_playlist_requests()
+                .iter()
+                .any(|(id, _)| id == "pl-off")
+        );
+        assert!(
+            app.backend
+                .take_playlist_item_requests()
+                .iter()
+                .any(|(id, offset, _)| id == "pl-off" && *offset == 0)
+        );
+
+        app.ensure_loaded(Page::Album("al-off".into()));
+        assert!(!app.offline_hydrated.contains(&Page::Album("al-off".into())));
+        assert!(!app.album_pages["al-off"].tracks.loaded_once);
+
+        app.ensure_loaded(Page::Mix("mx-off".into()));
+        assert!(!app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
+        assert!(app.mix_pages["mx-off"].tracks.loading);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn plugin_links_queue_until_luna_starts_and_drop_when_disabled() {
+        let mut app = app("plugin-link-queue");
+        let ctx = egui::Context::default();
+        app.settings.plugins.luna_enabled = false;
+        app.deliver_plugin_link("tidaluna://auth?code=drop".into());
+        assert!(app.pending_plugin_links.is_empty());
+
+        app.settings.plugins.luna_enabled = true;
+        app.deliver_plugin_link("tidaluna://auth?code=keep".into());
+        assert_eq!(app.pending_plugin_links, vec!["tidaluna://auth?code=keep"]);
+
+        app.settings.plugins.luna_enabled = false;
+        app.plugins_tick(&ctx);
+        assert!(app.pending_plugin_links.is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn switching_update_channel_discards_ready_update_and_allows_recheck() {
+        use crate::updates::{DownloadState, Installation, Kind, Prepared, Release, UpdateChannel};
+        let mut app = app("update-channel-ready");
+        let ctx = egui::Context::default();
+        app.settings.update_channel = UpdateChannel::Stable;
+        app.update = Some(Release {
+            version: "1.5.9".into(),
+            url: "https://example.invalid/v1.5.9".into(),
+        });
+        app.update_download = DownloadState::Ready(Box::new(Prepared::sample(
+            Installation {
+                executable: PathBuf::from("tidalfast"),
+                kind: Kind::Portable,
+            },
+            "1.5.9",
+        )));
+        app.last_update_check = Some(Instant::now());
+        app.update_retry_not_before = Some(Instant::now() + Duration::from_secs(60));
+
+        app.actions
+            .push(Action::SetUpdateChannel(UpdateChannel::Beta));
+        app.apply_actions(&ctx);
+
+        assert!(matches!(app.update_download, DownloadState::Idle));
+        assert!(app.update.is_none());
+        assert!(app.last_update_check.is_none());
+        assert!(app.update_retry_not_before.is_none());
+
+        app.check_for_updates(true);
+        assert!(
+            app.update_checking,
+            "manual update check must work right after channel switch"
+        );
         app.backend.shutdown();
     }
 }
