@@ -3274,6 +3274,39 @@ fn bpm_label(bpm: Option<u32>) -> String {
     bpm.map_or_else(|| "-".to_owned(), |bpm| bpm.to_string())
 }
 
+/// Standard musical key label for TIDAL's `key` and `key_scale` when
+/// "Alphanumeric keys" (Camelot notation) is turned off (e.g. `"CSharp"` +
+/// `"MINOR"` -> `"C#m"`, `"A"` + `"MAJOR"` -> `"A"`). Returns `"-"` for
+/// unknown values.
+fn musical_key_label(key: &str, scale: &str) -> String {
+    let root = match key {
+        "A" => "A",
+        "Ab" => "Ab",
+        "ASharp" | "A#" => "A#",
+        "B" => "B",
+        "Bb" => "Bb",
+        "C" => "C",
+        "Cb" => "Cb",
+        "CSharp" | "C#" => "C#",
+        "D" => "D",
+        "Db" => "Db",
+        "DSharp" | "D#" => "D#",
+        "E" => "E",
+        "Eb" => "Eb",
+        "F" => "F",
+        "FSharp" | "F#" => "F#",
+        "G" => "G",
+        "Gb" => "Gb",
+        "GSharp" | "G#" => "G#",
+        _ => return "-".to_owned(),
+    };
+    match scale.to_ascii_uppercase().as_str() {
+        "MAJOR" => root.to_owned(),
+        "MINOR" => format!("{root}m"),
+        _ => "-".to_owned(),
+    }
+}
+
 fn camelot_colors(code: &str, dark: bool) -> (Color32, Color32) {
     let number: u32 = code
         .trim_end_matches(['A', 'B'])
@@ -4640,15 +4673,24 @@ fn tidal_row_cells(
             if let Some(analysis) = keyed {
                 let code = analysis.camelot();
                 let (fill, ink) = camelot_colors(code, palette.dark);
+                let label: std::borrow::Cow<'_, str> = if app.settings.alphanumeric_keys {
+                    std::borrow::Cow::Borrowed(code)
+                } else {
+                    std::borrow::Cow::Owned(musical_key_label(
+                        analysis.key.as_deref().unwrap_or(""),
+                        analysis.key_scale.as_deref().unwrap_or(""),
+                    ))
+                };
+                let badge_w = if label.len() >= 3 { 34.0 } else { 30.0 };
                 let badge = Rect::from_min_size(
                     pos2(x + cols.bpm, rect.center().y - 10.0),
-                    vec2(30.0, 20.0),
+                    vec2(badge_w, 20.0),
                 );
                 painter.rect_filled(badge, CornerRadius::same(10), fill);
                 painter.text(
                     badge.center(),
                     egui::Align2::CENTER_CENTER,
-                    code,
+                    label.as_ref(),
                     theme::semibold(12.0),
                     ink,
                 );
@@ -7310,7 +7352,9 @@ pub fn styled_railed_slider(
             || dragging_value.is_some();
         let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), thickness));
         // TIDAL desktop: a #404040 rail on its #1e1e1e bar.
-        let track_color = if palette.dark {
+        let track_color = if palette.tidal_dark() {
+            Color32::from_gray(0x40)
+        } else if palette.dark {
             Color32::from_white_alpha(38)
         } else {
             Color32::from_black_alpha(40)
@@ -7329,8 +7373,15 @@ pub fn styled_railed_slider(
             active,
             crate::motion::tidal::KNOB,
         );
-        // TIDAL desktop fills the played part in its accent, pointer or not.
-        ui.painter().rect_filled(filled, corner, palette.accent);
+        // TIDAL 2.49.0 desktop fills the played bar in pure white (#ffffff)
+        // on dark mode; light and themed palettes use their accent (or Luna's
+        // tinted override, which sets both `palette.text` and `palette.accent`).
+        let fill_color = if palette.tidal_dark() {
+            palette.text
+        } else {
+            palette.accent
+        };
+        ui.painter().rect_filled(filled, corner, fill_color);
         if knob > 0.0 {
             ui.painter().circle_filled(
                 pos2(filled.right(), bar.center().y),
@@ -8410,10 +8461,14 @@ pub fn combo_chevron(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, 
     theme::paint_icon(ui, icon, glyph, 14.0, visuals.fg_stroke.color);
 }
 
-/// A settings card's fill: TIDAL desktop's #0e0e10 under its rows.
+/// A settings card's fill: TIDAL desktop's #0e0e10 under its rows in Dark,
+/// white panel in Light, transparent under custom Luna themes so their
+/// backdrop shows through.
 pub fn setting_card_fill(palette: &Palette) -> Color32 {
     if palette.tidal_dark() {
         Color32::from_rgb(14, 14, 16)
+    } else if !palette.dark && !palette.themed {
+        palette.panel
     } else {
         Color32::TRANSPARENT
     }
@@ -10911,5 +10966,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn musical_key_label_formats_standard_keys_and_setting_card_fill_supports_light() {
+        assert_eq!(musical_key_label("A", "MAJOR"), "A");
+        assert_eq!(musical_key_label("A", "MINOR"), "Am");
+        assert_eq!(musical_key_label("CSharp", "MINOR"), "C#m");
+        assert_eq!(musical_key_label("FSharp", "MAJOR"), "F#");
+        assert_eq!(musical_key_label("Eb", "minor"), "Ebm");
+        assert_eq!(musical_key_label("UNKNOWN", "MAJOR"), "-");
+        assert_eq!(musical_key_label("C", "DORIAN"), "-");
+
+        let dark = Palette::dark();
+        let light = Palette::light();
+        let themed_light = Palette {
+            themed: true,
+            ..light
+        };
+        assert_eq!(setting_card_fill(&dark), Color32::from_rgb(14, 14, 16));
+        assert_eq!(setting_card_fill(&light), light.panel);
+        assert_eq!(setting_card_fill(&themed_light), Color32::TRANSPARENT);
     }
 }

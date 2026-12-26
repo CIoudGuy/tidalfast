@@ -1,6 +1,6 @@
 //! The Settings page.
 
-use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke, Vec2};
+use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Stroke, Vec2};
 
 use crate::api::models::pick_image;
 use crate::app::App;
@@ -190,16 +190,11 @@ fn setting_slider<N: egui::emath::Numeric>(
 }
 
 const PROXY_DIRTY_ID: &str = "proxy-settings-dirty";
+const LOW_BITRATE_320_ID: &str = "settings-low-quality-320";
 
-/// A settings section as TIDAL draws it: a 16/24 w600 heading 16 in from
-/// the card's edge, then its rows in a card with a 1-point #18181b border
-/// and 16-point corners, 48 points before the next heading.
-pub(crate) fn section(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    title: &str,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) {
+/// Draws a TIDAL settings section heading (16/24 w600, inset 16px from card
+/// edge) and notes it for Luna DOM anchors.
+fn section_heading(ui: &mut egui::Ui, palette: &Palette, title: &str) {
     let heading = ui
         .horizontal(|ui| {
             ui.add_space(16.0);
@@ -216,14 +211,32 @@ pub(crate) fn section(
     let words = title.to_string();
     note(|s| s.section(words, noted));
     ui.add_space(17.0);
+}
+
+/// A settings section as TIDAL draws it: a 16/24 w600 heading 16 in from
+/// the card's edge, then its rows in a card with a 1-point #18181b border
+/// and 16-point corners, 40 points before the next heading.
+pub(crate) fn section(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    section_heading(ui, palette, title);
     card(ui, palette, add_contents);
 }
 
-/// [`section`]'s card, for rows that sit under a heading drawn elsewhere.
-fn card(ui: &mut egui::Ui, palette: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
+/// Draws a settings card with explicit surface fill and trailing gap.
+fn card_with_gap(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    fill: Color32,
+    gap_after: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     note(SettingsPage::card);
     let card = Frame::new()
-        .fill(widgets::setting_card_fill(palette))
+        .fill(fill)
         .stroke(Stroke::new(1.0, widgets::setting_card_line(palette)))
         .corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::symmetric(
@@ -239,7 +252,224 @@ fn card(ui: &mut egui::Ui, palette: &Palette, add_contents: impl FnOnce(&mut egu
         .rect;
     let noted = super::plugin_dom::rect(card);
     note(|s| s.card_rect(noted));
-    ui.add_space(48.0);
+    ui.add_space(gap_after);
+}
+
+/// [`section`]'s card, for rows that sit under a heading drawn elsewhere.
+fn card(ui: &mut egui::Ui, palette: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
+    card_gap(ui, palette, 40.0, add_contents);
+}
+
+/// A settings card with an explicit trailing gap (16pt between sibling
+/// sub-cards under one heading, 40pt after the last card of a section).
+fn card_gap(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    gap_after: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    card_with_gap(
+        ui,
+        palette,
+        widgets::setting_card_fill(palette),
+        gap_after,
+        add_contents,
+    );
+}
+
+/// TIDAL 2.49.0's outlined pure-black card (#000000 fill, 1px #18181b border,
+/// 16px corners) used for the Account profile banner and About license box.
+fn outlined_card(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    gap_after: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let fill = if palette.tidal_dark() {
+        Color32::BLACK
+    } else {
+        widgets::setting_card_fill(palette)
+    };
+    card_with_gap(ui, palette, fill, gap_after, add_contents);
+}
+
+/// TIDAL 2.49.0's secondary settings action button: #242429 fill (#2e2e35
+/// hover), 8-point corners, semibold 13.5 label, optional leading or trailing
+/// icon.
+fn settings_icon_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    icon: Option<Icon>,
+    icon_right: bool,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let font = theme::semibold(13.5);
+    let color = if active { palette.window } else { palette.text };
+    let galley = crate::bidi::layout_line(ui.painter(), label, font, color);
+    let icon_size = 14.0;
+    let icon_gap = 6.0;
+    let icon_width = if icon.is_some() {
+        icon_size + icon_gap
+    } else {
+        0.0
+    };
+    let padding = Vec2::new(16.0, 8.0);
+    let size = Vec2::new(galley.size().x + icon_width, galley.size().y.max(18.0)) + padding * 2.0;
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let text_x = if icon.is_some() && !icon_right {
+        rect.left() + padding.x + icon_width
+    } else {
+        rect.left() + padding.x
+    };
+    let words_rect = egui::Rect::from_min_size(
+        egui::pos2(text_x, rect.center().y - galley.size().y / 2.0),
+        galley.size(),
+    );
+    widgets::note_settings_button(rect, words_rect, label, active);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let (idle_fill, hover_fill) = if palette.tidal_dark() {
+            (Color32::from_rgb(36, 36, 41), Color32::from_rgb(46, 46, 53))
+        } else {
+            (palette.surface, palette.surface_hover)
+        };
+        let fill = if active {
+            palette.text
+        } else {
+            crate::motion::color(
+                ui.ctx(),
+                response.id.with("fill"),
+                response.hovered(),
+                idle_fill,
+                hover_fill,
+                crate::motion::tidal::HOVER,
+            )
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        ui.painter().galley(words_rect.min, galley, color);
+        if let Some(icon) = icon {
+            let icon_cx = if icon_right {
+                words_rect.right() + icon_gap + icon_size / 2.0
+            } else {
+                rect.left() + padding.x + icon_size / 2.0
+            };
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(icon_cx, rect.center().y),
+                Vec2::splat(icon_size),
+            );
+            theme::paint_icon(ui, icon, icon_rect, icon_size, color);
+        }
+    }
+    theme::focus_ring(ui, &response);
+    response
+}
+
+fn settings_button(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Response {
+    settings_icon_button(ui, palette, None, false, label, false)
+}
+
+fn settings_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let galley =
+        crate::bidi::layout_line(ui.painter(), label, theme::semibold(13.5), Color32::WHITE);
+    galley.size().x + 32.0
+}
+
+/// A full-row clickable link or drill-in row inside a settings card, with an
+/// optional subtle trailing label and right-aligned chevron / external-link icon.
+fn clickable_row(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    title: &str,
+    description: &str,
+    trailing_label: Option<&str>,
+    trailing_icon: Icon,
+) -> egui::Response {
+    widgets::setting_row_separator(ui, palette);
+    let top = ui.cursor().top();
+    let has_desc = !description.is_empty();
+    let row_height = if has_desc { 42.0 } else { 24.0 };
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_height),
+        egui::Sense::click(),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() {
+            let hover_fill = if palette.dark {
+                Color32::from_white_alpha(10)
+            } else {
+                palette.surface.gamma_multiply(0.7)
+            };
+            painter.rect_filled(
+                rect.expand2(Vec2::new(widgets::SETTING_CARD_MARGIN_X - 4.0, 10.0)),
+                CornerRadius::same(10),
+                hover_fill,
+            );
+        }
+        let desc_color = if palette.tidal_dark() {
+            Color32::from_rgb(175, 175, 182)
+        } else {
+            palette.secondary
+        };
+        if has_desc {
+            painter.text(
+                egui::pos2(rect.left(), rect.top() + 1.0),
+                egui::Align2::LEFT_TOP,
+                title,
+                theme::semibold(14.0),
+                palette.text,
+            );
+            painter.text(
+                egui::pos2(rect.left(), rect.top() + 23.0),
+                egui::Align2::LEFT_TOP,
+                description,
+                theme::medium(12.0),
+                desc_color,
+            );
+        } else {
+            painter.text(
+                egui::pos2(rect.left(), rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                title,
+                theme::semibold(14.0),
+                palette.text,
+            );
+        }
+        let icon_color = if response.hovered() {
+            palette.text
+        } else {
+            palette.secondary
+        };
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 8.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        theme::paint_icon(ui, trailing_icon, icon_rect, 15.0, icon_color);
+        if let Some(trailing) = trailing_label {
+            painter.text(
+                egui::pos2(icon_rect.left() - 8.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                trailing,
+                theme::medium(13.0),
+                icon_color,
+            );
+        }
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), title)
+    });
+    widgets::end_setting_row_note(ui, top);
+    theme::focus_ring(ui, &response);
+    response
 }
 
 /// TIDAL's settings column: 816 wide, centred in the page.
@@ -448,7 +678,7 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
             egui::Shape::hline(
                 row.response.rect.x_range(),
                 bottom - 0.5,
-                Stroke::new(1.0, palette.hairline()),
+                Stroke::new(1.0, widgets::setting_card_line(&palette)),
             ),
         );
     }
@@ -487,194 +717,26 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
     let about_tab = !needle.is_empty() || tab == SettingsTab::About;
     ui.add_space(44.0);
     let dirty_id = egui::Id::new(PLAYBACK_DIRTY_ID);
-    let mut playback_dirty = ui
+    let playback_dirty = ui
         .data(|data| data.get_temp::<bool>(dirty_id))
         .unwrap_or(false);
     let proxy_dirty_id = egui::Id::new(PROXY_DIRTY_ID);
     let mut proxy_dirty = ui
         .data(|data| data.get_temp::<bool>(proxy_dirty_id))
         .unwrap_or(false);
-    let mut changed = false;
-    let mut any_visible = false;
+    let mut state = SettingsState {
+        needle: &needle,
+        changed: false,
+        playback_dirty,
+        any_visible: false,
+    };
 
-    let account = gettext(locale, "Account");
-    let sign_out = gettext(locale, "Sign out");
-    let quality = gettext(locale, "Streaming quality");
-    let account_rows = [RowText::new(sign_out.clone(), account.clone())];
-    if account_tab && section_matches(&needle, &account, &account_rows) {
-        any_visible = true;
-        section(ui, &palette, &account, |ui| {
-            if row_matches(&needle, &format!("{sign_out} {account}"), "") {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let avatar = app.user.as_ref().and_then(|user| {
-                        pick_image(&user.images, app.art_px(56.0)).map(str::to_string)
-                    });
-                    widgets::cover(ui, &palette, avatar.as_deref(), 56.0, 28.0, Icon::User);
-                    ui.vertical(|ui| {
-                        let name = app.user_display_name();
-                        theme::text(ui, name, theme::semibold(16.0), palette.text);
-                        let plan = app
-                            .subscription
-                            .as_deref()
-                            .map(|plan| match plan {
-                                "HIFI" => "TIDAL HiFi".to_string(),
-                                "HIFI_PLUS" => "TIDAL HiFi Plus".to_string(),
-                                "PREMIUM" => "TIDAL Premium".to_string(),
-                                "FREE" => {
-                                    gettext(locale, "TIDAL Free, playback needs a subscription")
-                                        .into_owned()
-                                }
-                                other => format!("TIDAL {other}"),
-                            })
-                            .unwrap_or_default();
-                        theme::text(ui, plan, theme::regular(13.0), palette.secondary);
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::pill_button(ui, &palette, &sign_out, false).clicked() {
-                            app.actions
-                                .push(Action::ShowDialog(crate::model::Dialog::ConfirmSignOut));
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-            }
-        });
+    if account_tab {
+        draw_account_tab(app, ui, &mut state);
     }
 
-    let audio_quality = gettext(locale, "Audio quality");
-    let bit_perfect = gettext(locale, "Bit-perfect (exclusive mode)");
-    let adaptive = gettext(locale, "Adaptive streaming");
-    let quality_choices = [
-        (
-            "LOW",
-            pgettext(locale, "streaming quality", "Low"),
-            gettext(locale, "AAC 96 kbps, the least data"),
-        ),
-        (
-            "HIGH",
-            pgettext(locale, "streaming quality", "High"),
-            gettext(locale, "AAC 320 kbps"),
-        ),
-        (
-            "LOSSLESS",
-            pgettext(locale, "streaming quality", "Lossless"),
-            gettext(locale, "16-bit, 44.1 kHz"),
-        ),
-        (
-            "HI_RES_LOSSLESS",
-            pgettext(locale, "streaming quality", "Max"),
-            gettext(locale, "Up to 24-bit, 192 kHz"),
-        ),
-    ];
-    let quality_rows = [
-        RowText::new(
-            quality.clone(),
-            gettext(
-                locale,
-                "Max plays hi-res FLAC when you signed in with “Log in with Max (hi-res)” and TIDAL has it.",
-            ),
-        ),
-        RowText::new(
-            adaptive.clone(),
-            gettext(
-                locale,
-                "Automatically adjust audio quality based on your network conditions",
-            ),
-        ),
-        RowText::new(
-            bit_perfect.clone(),
-            gettext(
-                locale,
-                "Holds the audio device and sends each track at its own format, untouched. Equalizer, normalisation and crossfade are off while it is on; volume moves the device's own control when it has one.",
-            ),
-        ),
-    ];
-    if playback_tab && section_matches(&needle, &audio_quality, &quality_rows) {
-        any_visible = true;
-        section(ui, &palette, &audio_quality, |ui| {
-            if quality_rows[0].matches(&needle, &audio_quality) {
-                for (name, label, detail) in &quality_choices {
-                    let selected = app.settings.tidal_quality == *name;
-                    if quality_choice(ui, &palette, label, detail, selected, tidal_quality(name))
-                        && !selected
-                    {
-                        app.settings.tidal_quality = (*name).to_string();
-                        changed = true;
-                        app.actions.push(Action::RestartEngine);
-                    }
-                }
-            }
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &audio_quality,
-                &quality_rows[1],
-                |ui| {
-                    if widgets::switch(
-                        ui,
-                        &palette,
-                        &adaptive,
-                        &mut app.settings.adaptive_streaming,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                        app.actions.push(Action::RestartEngine);
-                    }
-                },
-            );
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &audio_quality,
-                &quality_rows[2],
-                |ui| {
-                    if widgets::switch(ui, &palette, &bit_perfect, &mut app.settings.bit_perfect)
-                        .changed()
-                    {
-                        changed = true;
-                        app.actions.push(Action::RestartEngine);
-                    }
-                },
-            );
-            if quality_rows[2].matches(&needle, &audio_quality) {
-                super::audio_output::details(app, ui, &mut changed);
-            }
-        });
-    }
-
-    let video_quality = gettext(locale, "Video quality");
-    let video_rows = [RowText::new(
-        video_quality.clone(),
-        gettext(
-            locale,
-            "Music videos play at this resolution or the closest below. Auto picks the best that fits the window.",
-        ),
-    )];
-    if playback_tab && section_matches(&needle, &video_quality, &video_rows) {
-        any_visible = true;
-        section(ui, &palette, &video_quality, |ui| {
-            use crate::tidal_engine::hls::VideoQuality;
-            for choice in VideoQuality::ALL {
-                let (label, detail) = match choice {
-                    VideoQuality::Auto => (
-                        pgettext(locale, "video quality", "Auto"),
-                        gettext(locale, "The best that fits the window"),
-                    ),
-                    other => (other.label().into(), std::borrow::Cow::Borrowed("")),
-                };
-                let selected = app.settings.video_quality == choice;
-                if quality_choice(ui, &palette, &label, &detail, selected, (None, "")) && !selected
-                {
-                    app.settings.video_quality = choice;
-                    changed = true;
-                    app.actions.push(Action::RestartEngine);
-                }
-            }
-        });
+    if general || playback_tab {
+        draw_audio_quality_section(app, ui, &mut state, playback_tab);
     }
 
     let (status, detail, action) = match &app.local_playback {
@@ -699,28 +761,18 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
             None,
         ),
     };
-    let playback = gettext(locale, "Playback on this computer");
-    let normalize_volume = gettext(locale, "Normalize volume");
-    let autoplay = gettext(locale, "Autoplay");
+    let playback_computer = gettext(locale, "Playback on this computer");
     let gapless = gettext(locale, "Gapless playback");
     let apply_playback = gettext(locale, "Apply and restart playback");
     let apply_playback_note = gettext(locale, "Restart local playback to apply these settings.");
     let crossfade = gettext(locale, "Crossfade");
     let report_plays = gettext(locale, "Report plays to TIDAL");
-    let allow_explicit = gettext(locale, "Allow explicit content");
-    let allow_ai = gettext(locale, "Allow AI content");
-    let output_device = gettext(locale, "Output device");
-    let playback_rows = [
+    let playback_computer_rows = [
         RowText::new(
             // Translators: {status} is a playback state such as Ready or Not set up.
             gettext(locale, "Status: {status}").replace("{status}", &status),
             detail,
         ),
-        RowText::new(
-            normalize_volume.clone(),
-            gettext(locale, "Set the same volume level for all tracks."),
-        )
-        .test("switch-volume-normalization"),
         RowText::new(
             crossfade.clone(),
             gettext(
@@ -729,22 +781,12 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
             ),
         ),
         RowText::new(
-            output_device.clone(),
-            gettext(locale, "The speakers or headphones to play on."),
-        )
-        .test("select-sound-output"),
-        RowText::new(
             report_plays.clone(),
             gettext(
                 locale,
                 "Tell TIDAL what you listen to, as its own apps do, for your history and recommendations.",
             ),
         ),
-        RowText::new(
-            autoplay.clone(),
-            gettext(locale, "Keep playing similar content when your queue ends."),
-        )
-        .test("switch-autoplay"),
         RowText::new(
             gapless.clone(),
             gettext(locale, "Play tracks without silence between them."),
@@ -757,65 +799,52 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
             ),
         )
         .when(cfg!(windows)),
-        RowText::new(apply_playback.clone(), apply_playback_note.clone()).when(playback_dirty),
-        RowText::new(gettext(locale, "Playback settings applied"), "").when(!playback_dirty),
-        RowText::new(
-            allow_explicit.clone(),
-            gettext(
-                locale,
-                "When on, music labeled with the E badge will be playable. To prevent explicit music from playing, switch this off. Videos aren't included. (Tracks will appear greyed out.)",
-            ),
-        )
-        .test("switch-explicit-content"),
-        RowText::new(
-            allow_ai.clone(),
-            gettext(
-                locale,
-                "When on, music labeled with the AI badge will be playable. To prevent AI-labeled music from playing, switch this off. (Tracks will appear greyed out.)",
-            ),
-        )
-        .test("switch-ai-content"),
+        RowText::new(apply_playback.clone(), apply_playback_note.clone())
+            .when(state.playback_dirty),
+        RowText::new(gettext(locale, "Playback settings applied"), "").when(!state.playback_dirty),
     ];
-    if playback_tab && section_matches(&needle, &playback, &playback_rows) {
-        any_visible = true;
-        section(ui, &palette, &playback, |ui| {
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[0], |ui| {
-                if let Some(label) = action {
-                    if theme::pill_button(ui, &palette, &label, true).clicked() {
+    let playback_computer_shown =
+        playback_tab && section_matches(&needle, &playback_computer, &playback_computer_rows);
+
+    if general || playback_tab {
+        draw_playback_shared_section(app, ui, &mut state, !playback_computer_shown);
+    }
+
+    if playback_computer_shown {
+        state.any_visible = true;
+        section(ui, &palette, &playback_computer, |ui| {
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &playback_computer,
+                &playback_computer_rows[0],
+                |ui| {
+                    if let Some(label) = action {
+                        if theme::pill_button(ui, &palette, &label, true).clicked() {
+                            app.actions.push(Action::RestartEngine);
+                        }
+                    } else if app.local_ready
+                        && settings_icon_button(
+                            ui,
+                            &palette,
+                            Some(Icon::Refresh),
+                            false,
+                            &gettext(locale, "Reconnect"),
+                            false,
+                        )
+                        .clicked()
+                    {
                         app.actions.push(Action::RestartEngine);
                     }
-                } else if app.local_ready
-                    && theme::soft_button(
-                        ui,
-                        &palette,
-                        Some(Icon::Refresh),
-                        &gettext(locale, "Reconnect"),
-                        false,
-                    )
-                    .clicked()
-                {
-                    app.actions.push(Action::RestartEngine);
-                }
-            });
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[1], |ui| {
-                if widgets::switch(
-                    ui,
-                    &palette,
-                    &normalize_volume,
-                    &mut app.settings.normalisation,
-                )
-                .changed()
-                {
-                    changed = true;
-                    playback_dirty = true;
-                }
-            });
+                },
+            );
             filtered_row_sized(
                 ui,
                 &palette,
                 &needle,
-                &playback,
-                &playback_rows[2],
+                &playback_computer,
+                &playback_computer_rows[1],
                 300.0,
                 |ui| {
                     ui.add_enabled_ui(!app.settings.bit_perfect, |ui| {
@@ -838,81 +867,85 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                         );
                         if response.changed() {
                             app.settings.crossfade_ms = (seconds * 1000.0).round() as u32;
-                            changed = true;
-                            playback_dirty = true;
+                            state.changed = true;
+                            state.playback_dirty = true;
                         }
                     });
                 },
             );
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[3], |ui| {
-                output_device_picker(app, ui, &mut changed, &mut playback_dirty);
-            });
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[4], |ui| {
-                if widgets::switch(ui, &palette, &report_plays, &mut app.settings.report_plays)
-                    .changed()
-                {
-                    changed = true;
-                    app.backend.send(crate::backend::Command::SetPlayReporting(
-                        app.settings.report_plays,
-                    ));
-                }
-            });
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[5], |ui| {
-                if widgets::switch(ui, &palette, &autoplay, &mut app.settings.autoplay).changed() {
-                    changed = true;
-                    playback_dirty = true;
-                }
-            });
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[6], |ui| {
-                if widgets::switch(ui, &palette, &gapless, &mut app.settings.gapless).changed() {
-                    changed = true;
-                    playback_dirty = true;
-                }
-            });
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[10], |ui| {
-                if widgets::switch(
-                    ui,
-                    &palette,
-                    &allow_explicit,
-                    &mut app.settings.allow_explicit,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
-            });
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[11], |ui| {
-                if widgets::switch(ui, &palette, &allow_ai, &mut app.settings.allow_ai).changed() {
-                    changed = true;
-                }
-            });
-            #[cfg(windows)]
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[7], |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let current = app.settings.audio_buffer_ms;
-                    for ms in [50u32, 100, 200] {
-                        let label = format!("{ms} ms");
-                        if theme::soft_button(ui, &palette, None, &label, current == ms).clicked()
-                            && current != ms
-                        {
-                            app.settings.audio_buffer_ms = ms;
-                            changed = true;
-                            playback_dirty = true;
-                        }
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &playback_computer,
+                &playback_computer_rows[2],
+                |ui| {
+                    if widgets::switch(ui, &palette, &report_plays, &mut app.settings.report_plays)
+                        .changed()
+                    {
+                        state.changed = true;
+                        app.backend.send(crate::backend::Command::SetPlayReporting(
+                            app.settings.report_plays,
+                        ));
                     }
-                });
-            });
+                },
+            );
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &playback_computer,
+                &playback_computer_rows[3],
+                |ui| {
+                    if widgets::switch(ui, &palette, &gapless, &mut app.settings.gapless).changed()
+                    {
+                        state.changed = true;
+                        state.playback_dirty = true;
+                    }
+                },
+            );
+            #[cfg(windows)]
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &playback_computer,
+                &playback_computer_rows[4],
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let current = app.settings.audio_buffer_ms;
+                        for ms in [50u32, 100, 200] {
+                            let label = format!("{ms} ms");
+                            if settings_icon_button(
+                                ui,
+                                &palette,
+                                None,
+                                false,
+                                &label,
+                                current == ms,
+                            )
+                            .clicked()
+                                && current != ms
+                            {
+                                app.settings.audio_buffer_ms = ms;
+                                state.changed = true;
+                                state.playback_dirty = true;
+                            }
+                        }
+                    });
+                },
+            );
             ui.add_space(4.0);
-            if playback_dirty
-                || playback_rows[8].matches(&needle, &playback)
-                || playback_rows[9].matches(&needle, &playback)
+            if state.playback_dirty
+                || playback_computer_rows[5].matches(&needle, &playback_computer)
+                || playback_computer_rows[6].matches(&needle, &playback_computer)
             {
                 ui.horizontal(|ui| {
-                    if playback_dirty {
+                    if state.playback_dirty {
                         if theme::pill_button(ui, &palette, &apply_playback, true).clicked() {
                             app.actions.push(Action::RestartEngine);
-                            playback_dirty = false;
+                            state.playback_dirty = false;
                         }
                         theme::subtle(ui, &palette, &apply_playback_note);
                     } else {
@@ -921,1062 +954,44 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 });
             }
         });
-        // TIDAL's Playback section is a scroll target (its links scroll to it).
-        note(|s| {
-            if let Some(section) = s.sections.last_mut() {
-                section.scroll_target = true;
-            }
-        });
     }
 
-    // TIDAL's Settings has "Blocked: View and edit your blocked content."
-    // under Playback.
-    let blocked = gettext(locale, "Blocked");
-    let blocked_rows = [RowText::new(
-        blocked.clone(),
-        gettext(locale, "View and edit your blocked content."),
-    )];
-    if playback_tab && section_matches(&needle, &blocked, &blocked_rows) {
-        any_visible = true;
-        section(ui, &palette, &blocked, |ui| {
-            filtered_row(ui, &palette, &needle, &blocked, &blocked_rows[0], |ui| {
-                if theme::soft_button(ui, &palette, None, &gettext(locale, "View"), false).clicked()
-                {
-                    app.actions.push(Action::ShowBlocked);
-                }
-            });
-        });
-    }
-
-    let scrobbling_section = gettext(locale, "Scrobbling");
-    let lastfm_toggle = gettext(locale, "Scrobble to Last.fm");
-    let listenbrainz_toggle = gettext(locale, "Scrobble to ListenBrainz");
-    let now_playing_toggle = gettext(locale, "Send Now Playing");
-    let sync_loved_toggle = gettext(locale, "Sync liked tracks");
-    let scrobble_after_title = gettext(locale, "Scrobble after");
-    let all_artists_toggle = gettext(locale, "Include all artists");
-    let strip_remaster_toggle = gettext(locale, "Strip remaster tags");
-    let strip_feat_toggle = gettext(locale, "Strip featuring tags");
-    let scrobble_videos_toggle = gettext(locale, "Scrobble music videos");
-    let any_scrobbler = app.settings.lastfm_enabled || app.settings.listenbrainz_enabled;
-    let scrobbling_rows = [
-        RowText::new(lastfm_toggle.clone(), ""),
-        RowText::new(listenbrainz_toggle.clone(), ""),
-        RowText::new(now_playing_toggle.clone(), "").when(any_scrobbler),
-        RowText::new(sync_loved_toggle.clone(), "").when(any_scrobbler),
-        RowText::new(scrobble_after_title.clone(), "").when(any_scrobbler),
-        RowText::new(all_artists_toggle.clone(), "").when(any_scrobbler),
-        RowText::new(strip_remaster_toggle.clone(), "").when(any_scrobbler),
-        RowText::new(strip_feat_toggle.clone(), "").when(any_scrobbler),
-        RowText::new(scrobble_videos_toggle.clone(), "").when(any_scrobbler),
-    ];
-    if playback_tab && section_matches(&needle, &scrobbling_section, &scrobbling_rows) {
-        any_visible = true;
-        section(ui, &palette, &scrobbling_section, |ui| {
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &scrobbling_section,
-                &scrobbling_rows[0],
-                |ui| {
-                    if widgets::switch(
-                        ui,
-                        &palette,
-                        &lastfm_toggle,
-                        &mut app.settings.lastfm_enabled,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                        app.actions
-                            .push(Action::SetLastFmEnabled(app.settings.lastfm_enabled));
-                    }
-                },
-            );
-            if app.settings.lastfm_enabled
-                && scrobbling_rows[0].matches(&needle, &scrobbling_section)
-            {
-                ui.add_space(6.0);
-                let locked = matches!(
-                    app.lastfm_status,
-                    crate::lastfm::LastFmStatus::Connected { .. }
-                        | crate::lastfm::LastFmStatus::Authorizing
-                );
-                let proxy_ready = crate::lastfm::proxy_available();
-                let mut edited_now = false;
-                let mut commit = false;
-                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if !proxy_ready
-                    || !app.settings.lastfm_api_key.trim().is_empty()
-                    || !app.settings.lastfm_api_secret.trim().is_empty()
-                {
-                    ui.add_enabled_ui(!locked, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-                            let half = ((ui.available_width() - 12.0) / 2.0).max(80.0);
-                            ui.vertical(|ui| {
-                                ui.set_width(half);
-                                let label = gettext(locale, "API key");
-                                let response = widgets::labeled_field(
-                                    ui,
-                                    &palette,
-                                    locale,
-                                    &label,
-                                    &mut app.settings.lastfm_api_key,
-                                    &label,
-                                    false,
-                                );
-                                if response.changed() {
-                                    edited_now = true;
-                                    app.actions.push(Action::LastFmEdited);
-                                }
-                                if response.lost_focus() || (response.has_focus() && enter) {
-                                    commit = true;
-                                }
-                            });
-                            ui.vertical(|ui| {
-                                ui.set_width(half);
-                                let label = gettext(locale, "API secret");
-                                let response = widgets::labeled_field(
-                                    ui,
-                                    &palette,
-                                    locale,
-                                    &label,
-                                    &mut app.settings.lastfm_api_secret,
-                                    &label,
-                                    true,
-                                );
-                                if response.changed() {
-                                    edited_now = true;
-                                    app.actions.push(Action::LastFmEdited);
-                                }
-                                if response.lost_focus() || (response.has_focus() && enter) {
-                                    commit = true;
-                                }
-                            });
-                        });
-                    });
-                    if !locked && commit && (app.lastfm_credentials_dirty || edited_now) {
-                        changed = true;
-                        app.actions.push(Action::SaveLastFmCredentials);
-                    }
-                    ui.add_space(10.0);
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    match &app.lastfm_status {
-                        crate::lastfm::LastFmStatus::Connected { username } => {
-                            if theme::soft_button(
-                                ui,
-                                &palette,
-                                None,
-                                &gettext(locale, "Disconnect"),
-                                false,
-                            )
-                            .clicked()
-                            {
-                                app.actions.push(Action::DisconnectLastFm);
-                            }
-                            let label = gettext(locale, "Connected as {username}")
-                                .replace("{username}", username);
-                            if theme::soft_button(
-                                ui,
-                                &palette,
-                                Some(Icon::ExternalLink),
-                                &label,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                    crate::lastfm::profile_url(username),
-                                ));
-                            }
-                            if app.lastfm_pending > 0 {
-                                let queued = gettext(locale, "{count} queued")
-                                    .replace("{count}", &app.lastfm_pending.to_string());
-                                theme::subtle(ui, &palette, &queued);
-                                if theme::soft_button(
-                                    ui,
-                                    &palette,
-                                    None,
-                                    &gettext(locale, "Retry"),
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    app.actions.push(Action::FlushLastFm);
-                                }
-                            } else if let Some(last) = &app.lastfm_last_scrobbled {
-                                theme::subtle(
-                                    ui,
-                                    &palette,
-                                    &format!("{} - {}", last.artist, last.track),
-                                );
-                            }
-                        }
-                        crate::lastfm::LastFmStatus::Authorizing => {
-                            if theme::soft_button(
-                                ui,
-                                &palette,
-                                None,
-                                &gettext(locale, "Cancel"),
-                                false,
-                            )
-                            .clicked()
-                            {
-                                app.actions.push(Action::CancelLastFmConnect);
-                            }
-                            theme::subtle(ui, &palette, &gettext(locale, "Waiting for Last.fm..."));
-                        }
-                        status => {
-                            let ready = proxy_ready
-                                || (!app.settings.lastfm_api_key.trim().is_empty()
-                                    && !app.settings.lastfm_api_secret.trim().is_empty());
-                            if ui
-                                .add_enabled_ui(ready, |ui| {
-                                    theme::pill_button(
-                                        ui,
-                                        &palette,
-                                        &gettext(locale, "Connect"),
-                                        true,
-                                    )
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                changed = true;
-                                app.actions.push(Action::ConnectLastFm);
-                            }
-                            if !proxy_ready
-                                && theme::soft_button(
-                                    ui,
-                                    &palette,
-                                    Some(Icon::ExternalLink),
-                                    &gettext(locale, "Get API key"),
-                                    false,
-                                )
-                                .clicked()
-                            {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                    crate::lastfm::API_KEY_CREATE_URL,
-                                ));
-                            }
-                            match status {
-                                crate::lastfm::LastFmStatus::SessionExpired => {
-                                    theme::subtle(
-                                        ui,
-                                        &palette,
-                                        &gettext(locale, "Session expired"),
-                                    );
-                                }
-                                crate::lastfm::LastFmStatus::Error(message) => {
-                                    theme::subtle(ui, &palette, message);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                });
-            }
-
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &scrobbling_section,
-                &scrobbling_rows[1],
-                |ui| {
-                    if widgets::switch(
-                        ui,
-                        &palette,
-                        &listenbrainz_toggle,
-                        &mut app.settings.listenbrainz_enabled,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                        app.actions.push(Action::SetListenBrainzEnabled(
-                            app.settings.listenbrainz_enabled,
-                        ));
-                    }
-                },
-            );
-            if app.settings.listenbrainz_enabled
-                && scrobbling_rows[1].matches(&needle, &scrobbling_section)
-            {
-                ui.add_space(6.0);
-                let lb_locked = matches!(
-                    app.listenbrainz_status,
-                    crate::listenbrainz::ListenBrainzStatus::Connected { .. }
-                        | crate::listenbrainz::ListenBrainzStatus::Validating
-                );
-                let mut lb_edited = false;
-                let mut lb_commit = false;
-                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                ui.add_enabled_ui(!lb_locked, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        let half = ((ui.available_width() - 12.0) / 2.0).max(80.0);
-                        ui.vertical(|ui| {
-                            ui.set_width(half);
-                            let label = gettext(locale, "User token");
-                            let response = widgets::labeled_field(
-                                ui,
-                                &palette,
-                                locale,
-                                &label,
-                                &mut app.settings.listenbrainz_token,
-                                &label,
-                                true,
-                            );
-                            if response.changed() {
-                                lb_edited = true;
-                                app.actions.push(Action::ListenBrainzEdited);
-                            }
-                            if response.lost_focus() || (response.has_focus() && enter) {
-                                lb_commit = true;
-                            }
-                        });
-                        ui.vertical(|ui| {
-                            ui.set_width(half);
-                            let label = gettext(locale, "Server URL");
-                            let response = widgets::labeled_field(
-                                ui,
-                                &palette,
-                                locale,
-                                &label,
-                                &mut app.settings.listenbrainz_url,
-                                crate::listenbrainz::DEFAULT_API_URL,
-                                false,
-                            );
-                            if response.changed() {
-                                lb_edited = true;
-                                app.actions.push(Action::ListenBrainzEdited);
-                            }
-                            if response.lost_focus() || (response.has_focus() && enter) {
-                                lb_commit = true;
-                            }
-                        });
-                    });
-                });
-                if !lb_locked && lb_commit && (app.listenbrainz_credentials_dirty || lb_edited) {
-                    changed = true;
-                    app.actions.push(Action::SaveListenBrainzConfig);
-                }
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    match &app.listenbrainz_status {
-                        crate::listenbrainz::ListenBrainzStatus::Connected { username } => {
-                            if theme::soft_button(
-                                ui,
-                                &palette,
-                                None,
-                                &gettext(locale, "Disconnect"),
-                                false,
-                            )
-                            .clicked()
-                            {
-                                changed = true;
-                                app.actions.push(Action::DisconnectListenBrainz);
-                            }
-                            let label = gettext(locale, "Connected as {username}")
-                                .replace("{username}", username);
-                            if let Some(url) = crate::listenbrainz::profile_url(
-                                &app.settings.listenbrainz_url,
-                                username,
-                            ) {
-                                if theme::soft_button(
-                                    ui,
-                                    &palette,
-                                    Some(Icon::ExternalLink),
-                                    &label,
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                                }
-                            } else {
-                                theme::subtle(ui, &palette, &label);
-                            }
-                            if app.listenbrainz_pending > 0 {
-                                let queued = gettext(locale, "{count} queued")
-                                    .replace("{count}", &app.listenbrainz_pending.to_string());
-                                theme::subtle(ui, &palette, &queued);
-                                if theme::soft_button(
-                                    ui,
-                                    &palette,
-                                    None,
-                                    &gettext(locale, "Retry"),
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    app.actions.push(Action::FlushListenBrainz);
-                                }
-                            } else if let Some(last) = &app.listenbrainz_last_scrobbled {
-                                theme::subtle(
-                                    ui,
-                                    &palette,
-                                    &format!("{} - {}", last.artist, last.track),
-                                );
-                            }
-                        }
-                        crate::listenbrainz::ListenBrainzStatus::Validating => {
-                            theme::subtle(ui, &palette, &gettext(locale, "Checking token..."));
-                        }
-                        status => {
-                            let ready = !app.settings.listenbrainz_token.trim().is_empty();
-                            if ui
-                                .add_enabled_ui(ready, |ui| {
-                                    theme::pill_button(
-                                        ui,
-                                        &palette,
-                                        &gettext(locale, "Connect"),
-                                        true,
-                                    )
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                changed = true;
-                                app.actions.push(Action::ConnectListenBrainz);
-                            }
-                            if theme::soft_button(
-                                ui,
-                                &palette,
-                                Some(Icon::ExternalLink),
-                                &gettext(locale, "Get token"),
-                                false,
-                            )
-                            .clicked()
-                            {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                    crate::listenbrainz::TOKEN_SETTINGS_URL,
-                                ));
-                            }
-                            match status {
-                                crate::listenbrainz::ListenBrainzStatus::InvalidToken => {
-                                    theme::subtle(ui, &palette, &gettext(locale, "Invalid token"));
-                                }
-                                crate::listenbrainz::ListenBrainzStatus::Error(message) => {
-                                    theme::subtle(ui, &palette, message);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                });
-            }
-
-            if any_scrobbler {
-                let mut opts_changed = false;
-                filtered_row(
-                    ui,
-                    &palette,
-                    &needle,
-                    &scrobbling_section,
-                    &scrobbling_rows[2],
-                    |ui| {
-                        if widgets::switch(
-                            ui,
-                            &palette,
-                            &now_playing_toggle,
-                            &mut app.settings.lastfm_now_playing,
-                        )
-                        .changed()
-                        {
-                            opts_changed = true;
-                        }
-                    },
-                );
-                filtered_row(
-                    ui,
-                    &palette,
-                    &needle,
-                    &scrobbling_section,
-                    &scrobbling_rows[3],
-                    |ui| {
-                        if widgets::switch(
-                            ui,
-                            &palette,
-                            &sync_loved_toggle,
-                            &mut app.settings.lastfm_sync_loved,
-                        )
-                        .changed()
-                        {
-                            opts_changed = true;
-                        }
-                    },
-                );
-                filtered_row_sized(
-                    ui,
-                    &palette,
-                    &needle,
-                    &scrobbling_section,
-                    &scrobbling_rows[4],
-                    240.0,
-                    |ui| {
-                        let mut pct = app.settings.lastfm_scrobble_percent.clamp(
-                            crate::scrobble::MIN_SCROBBLE_PERCENT,
-                            crate::scrobble::MAX_SCROBBLE_PERCENT,
-                        );
-                        let resp = setting_slider(
-                            ui,
-                            &palette,
-                            &mut pct,
-                            crate::scrobble::MIN_SCROBBLE_PERCENT
-                                ..=crate::scrobble::MAX_SCROBBLE_PERCENT,
-                            |s| s.step_by(5.0),
-                            |v| v.speed(1.0).suffix("%"),
-                        );
-                        if resp.changed() {
-                            app.settings.lastfm_scrobble_percent = pct;
-                            opts_changed = true;
-                        }
-                    },
-                );
-                filtered_row(
-                    ui,
-                    &palette,
-                    &needle,
-                    &scrobbling_section,
-                    &scrobbling_rows[5],
-                    |ui| {
-                        if widgets::switch(
-                            ui,
-                            &palette,
-                            &all_artists_toggle,
-                            &mut app.settings.lastfm_all_artists,
-                        )
-                        .changed()
-                        {
-                            opts_changed = true;
-                        }
-                    },
-                );
-                filtered_row(
-                    ui,
-                    &palette,
-                    &needle,
-                    &scrobbling_section,
-                    &scrobbling_rows[6],
-                    |ui| {
-                        if widgets::switch(
-                            ui,
-                            &palette,
-                            &strip_remaster_toggle,
-                            &mut app.settings.lastfm_clean_tags,
-                        )
-                        .changed()
-                        {
-                            opts_changed = true;
-                        }
-                    },
-                );
-                filtered_row(
-                    ui,
-                    &palette,
-                    &needle,
-                    &scrobbling_section,
-                    &scrobbling_rows[7],
-                    |ui| {
-                        if widgets::switch(
-                            ui,
-                            &palette,
-                            &strip_feat_toggle,
-                            &mut app.settings.lastfm_strip_feat,
-                        )
-                        .changed()
-                        {
-                            opts_changed = true;
-                        }
-                    },
-                );
-                filtered_row(
-                    ui,
-                    &palette,
-                    &needle,
-                    &scrobbling_section,
-                    &scrobbling_rows[8],
-                    |ui| {
-                        if widgets::switch(
-                            ui,
-                            &palette,
-                            &scrobble_videos_toggle,
-                            &mut app.settings.lastfm_scrobble_videos,
-                        )
-                        .changed()
-                        {
-                            opts_changed = true;
-                        }
-                    },
-                );
-                if opts_changed {
-                    changed = true;
-                    app.actions.push(Action::UpdateScrobbleOptions);
-                }
-            }
-        });
-    }
-
-    let appearance = gettext(locale, "Appearance");
-    let theme_title = gettext(locale, "Theme");
-    let accent_from_art = gettext(locale, "Colour from album art");
-    let custom_titlebar = gettext(locale, "Use Tidalfast's title bar");
-    let animated_covers = gettext(locale, "Animated covers");
-    let audio_metadata = gettext(locale, "Audio metadata");
-    let hide_uploads = gettext(locale, "Hide Uploads tab");
-    let collection_in_sidebar = gettext(locale, "Show collection in sidebar");
-    let show_custom_titlebar = cfg!(target_os = "linux") || app.windows_controls_visible();
-    let appearance_rows = [
-        RowText::new(
-            theme_title.clone(),
-            gettext(
-                locale,
-                "Follow system uses your desktop's light or dark appearance.",
-            ),
-        ),
-        RowText::new(
-            gettext(locale, "Language"),
-            gettext(
-                locale,
-                "System follows your computer's language. Untranslated text stays in English.",
-            ),
-        )
-        .test("select-language"),
-        RowText::new(
-            accent_from_art.clone(),
-            gettext(
-                locale,
-                "Use the current cover's colour in the notch player.",
-            ),
-        )
-        .when(cfg!(target_os = "macos")),
-        RowText::new(
-            gettext(locale, "Interface zoom"),
-            super::keys::platform_shortcut(
-                &gettext(
-                    locale,
-                    "Ctrl+Plus and Ctrl+Minus work anywhere; Ctrl+0 resets.",
-                ),
-                &gettext(
-                    locale,
-                    "Cmd+Plus and Cmd+Minus work anywhere; Cmd+0 resets.",
-                ),
-            )
-            .to_owned(),
-        ),
-        RowText::new(
-            custom_titlebar.clone(),
-            gettext(
-                locale,
-                "Draw Tidalfast's own title bar and window buttons instead of the desktop's.",
-            ),
-        )
-        .when(show_custom_titlebar),
-        RowText::new(
-            animated_covers.clone(),
-            gettext(
-                locale,
-                "Play TIDAL's moving album covers, silently, where covers are shown large.",
-            ),
-        ),
-        RowText::new(
-            audio_metadata.clone(),
-            gettext(locale, "Show additional fields (e.g. BPM) in track lists."),
-        )
-        .test("switch-dj-metadata"),
-        RowText::new(
-            hide_uploads.clone(),
-            gettext(locale, "Hide the Uploads tab from the navigation."),
-        )
-        .test("switch-hide-upload-tab"),
-        RowText::new(
-            collection_in_sidebar.clone(),
-            gettext(
-                locale,
-                "Show all collection items directly in the sidebar instead of a submenu.",
-            ),
-        )
-        .test("switch-pin-collection-to-sidebar"),
-        RowText::new(
-            gettext(locale, "Player background"),
-            gettext(
-                locale,
-                "Choose your preferred look for the player background.",
-            ),
-        )
-        .test("appearance-settings"),
-    ];
-    if general && section_matches(&needle, &appearance, &appearance_rows) {
-        any_visible = true;
-        section(ui, &palette, &appearance, |ui| {
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &appearance,
-                &appearance_rows[0],
-                |ui| {
-                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                        let selected = app.settings.theme.label(locale);
-                        widgets::tidal_combo_style(ui, &palette);
-                        let response = egui::ComboBox::from_id_salt("appearance_theme")
-                            .icon(widgets::combo_chevron)
-                            .selected_text(selected.as_ref())
-                            .width(200.0_f32.min(ui.available_width()))
-                            .show_ui(ui, |ui| {
-                                for choice in ThemeChoice::ALL {
-                                    if ui
-                                        .selectable_label(
-                                            app.settings.theme == choice,
-                                            choice.label(locale).as_ref(),
-                                        )
-                                        .clicked()
-                                    {
-                                        app.actions.push(Action::SetTheme(choice));
-                                    }
-                                }
-                            });
-                        note_select(&response.response);
-                        response.response.widget_info(|| {
-                            let mut info = egui::WidgetInfo::labeled(
-                                egui::WidgetType::ComboBox,
-                                ui.is_enabled(),
-                                theme_title.as_ref(),
-                            );
-                            info.current_text_value = Some(selected.to_string());
-                            info
-                        });
-                    });
-                },
-            );
-            // TIDAL keeps it under Display, right after the theme.
-            filtered_row_sized(
-                ui,
-                &palette,
-                &needle,
-                &appearance,
-                // Last in the list, whichever rows this build has.
-                &appearance_rows[appearance_rows.len() - 1],
-                super::player_background::PICKER_WIDTH,
-                |ui| {
-                    let labels = [
-                        crate::i18n::pgettext(locale, "player background", "Color"),
-                        crate::i18n::pgettext(locale, "player background", "Blur"),
-                    ];
-                    if super::player_background::picker(
-                        ui,
-                        &palette,
-                        [&labels[0], &labels[1]],
-                        &mut app.settings.player_background,
-                    ) {
-                        changed = true;
-                    }
-                },
-            );
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &appearance,
-                &appearance_rows[1],
-                |ui| language_picker(app, ui),
-            );
-            // Only the notch player still takes the cover's colour; the
-            // bar and the pages stay plain, as TIDAL's do.
-            if cfg!(target_os = "macos") {
-                filtered_row(
-                    ui,
-                    &palette,
-                    &needle,
-                    &appearance,
-                    &appearance_rows[2],
-                    |ui| {
-                        if widgets::switch(
-                            ui,
-                            &palette,
-                            &accent_from_art,
-                            &mut app.settings.accent_from_art,
-                        )
-                        .changed()
-                        {
-                            changed = true;
-                        }
-                    },
-                );
-            }
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &appearance,
-                &appearance_rows[3],
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let mut zoom = app.settings.zoom;
-                        if theme::soft_button(ui, &palette, None, "+", false).clicked() {
-                            zoom = (zoom + 0.1).min(2.5);
-                        }
-                        theme::text(
-                            ui,
-                            format!("{:.0}%", zoom * 100.0),
-                            theme::medium(13.5),
-                            palette.text,
-                        );
-                        if theme::soft_button(ui, &palette, None, "-", false).clicked() {
-                            zoom = (zoom - 0.1).max(0.5);
-                        }
-                        if (zoom - app.settings.zoom).abs() > 0.001 {
-                            app.settings.zoom = zoom;
-                            ui.ctx().set_zoom_factor(zoom);
-                            app.mark_settings_dirty();
-                        }
-                    });
-                },
-            );
-            if show_custom_titlebar {
-                filtered_row(
-                    ui,
-                    &palette,
-                    &needle,
-                    &appearance,
-                    &appearance_rows[4],
-                    |ui| {
-                        let mut custom = app.settings.custom_titlebar;
-                        if widgets::switch(ui, &palette, &custom_titlebar, &mut custom).changed() {
-                            app.actions.push(Action::SetCustomTitlebar(custom));
-                        }
-                    },
-                );
-            }
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &appearance,
-                &appearance_rows[5],
-                |ui| {
-                    if widgets::switch(
-                        ui,
-                        &palette,
-                        &animated_covers,
-                        &mut app.settings.animated_covers,
-                    )
-                    .changed()
-                    {
-                        if !app.settings.animated_covers {
-                            crate::video_cover::stop_all();
-                        }
-                        changed = true;
-                    }
-                },
-            );
-            // TIDAL's Display rows, after the player background.
-            let first = appearance_rows.len() - 4;
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &appearance,
-                &appearance_rows[first],
-                |ui| {
-                    if widgets::switch(
-                        ui,
-                        &palette,
-                        &audio_metadata,
-                        &mut app.settings.audio_metadata,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                },
-            );
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &appearance,
-                &appearance_rows[first + 1],
-                |ui| {
-                    if widgets::switch(
-                        ui,
-                        &palette,
-                        &hide_uploads,
-                        &mut app.settings.hide_uploads_tab,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                },
-            );
-            filtered_row(
-                ui,
-                &palette,
-                &needle,
-                &appearance,
-                &appearance_rows[first + 2],
-                |ui| {
-                    if widgets::switch(
-                        ui,
-                        &palette,
-                        &collection_in_sidebar,
-                        &mut app.settings.collection_in_sidebar,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                },
-            );
-        });
-    }
-
-    let window = gettext(locale, "Window and tray");
-    let keep_playing = gettext(locale, "Keep music playing when the window closes");
-    let notch_widget = gettext(locale, "MacBook notch widget");
-    let launch_login = gettext(locale, "Launch at login");
-    let start_minimized = gettext(locale, "Start minimized");
-    let window_rows = [
-        RowText::new(
-            keep_playing.clone(),
-            super::keys::platform_shortcut(
-                &gettext(
-                    locale,
-                    "Tidalfast hides to the system tray. Quit from the tray menu or with Ctrl+Q.",
-                ),
-                &gettext(
-                    locale,
-                    "Tidalfast hides to the system tray. Quit from the tray menu or with Cmd+Q.",
-                ),
-            )
-            .to_owned(),
-        )
-        .test("switch-close-to-tray"),
-        RowText::new(
-            notch_widget.clone(),
-            gettext(
-                locale,
-                "Show interactive Now Playing widget when hovering over the notch.",
-            ),
-        )
-        .when(cfg!(target_os = "macos")),
-        RowText::new(
-            launch_login.clone(),
-            gettext(locale, "Open Tidalfast when you log in to this computer."),
-        )
-        .test("switch-startup")
-        .when(crate::autostart::supported()),
-        RowText::new(
-            start_minimized.clone(),
-            gettext(
-                locale,
-                "When Tidalfast opens at login, start with the window minimized.",
-            ),
-        )
-        .when(crate::autostart::supported()),
-    ];
-    if general && section_matches(&needle, &window, &window_rows) {
-        any_visible = true;
-        section(ui, &palette, &window, |ui| {
-            filtered_row(ui, &palette, &needle, &window, &window_rows[0], |ui| {
-                if widgets::switch(
-                    ui,
-                    &palette,
-                    &keep_playing,
-                    &mut app.settings.keep_playing_in_background,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
-            });
-            if crate::autostart::supported() {
-                filtered_row(ui, &palette, &needle, &window, &window_rows[2], |ui| {
-                    if widgets::switch(
-                        ui,
-                        &palette,
-                        &launch_login,
-                        &mut app.settings.launch_at_login,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                filtered_row(ui, &palette, &needle, &window, &window_rows[3], |ui| {
-                    if widgets::switch(
-                        ui,
-                        &palette,
-                        &start_minimized,
-                        &mut app.settings.start_minimized,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                });
-            }
-            #[cfg(target_os = "macos")]
-            filtered_row(ui, &palette, &needle, &window, &window_rows[1], |ui| {
-                if widgets::switch(
-                    ui,
-                    &palette,
-                    &notch_widget,
-                    &mut app.settings.mac_notch_widget,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
-            });
-        });
-    }
-
-    let plugins = gettext(locale, "Plugins (TidaLuna)");
-    let enable_luna = gettext(locale, "Enable TidaLuna plugins");
-    let plugins_rows = [RowText::new(
-        enable_luna.clone(),
+    let video_quality = gettext(locale, "Video quality");
+    let video_rows = [RowText::new(
+        video_quality.clone(),
         gettext(
             locale,
-            "Run TidaLuna plugins inside Tidalfast. Off by default; turning it off unloads them and keeps them installed.",
+            "Music videos play at this resolution or the closest below. Auto picks the best that fits the window.",
         ),
     )];
-    if general && section_matches(&needle, &plugins, &plugins_rows) {
-        any_visible = true;
-        section(ui, &palette, &plugins, |ui| {
-            filtered_row(ui, &palette, &needle, &plugins, &plugins_rows[0], |ui| {
-                if widgets::switch(
-                    ui,
-                    &palette,
-                    &enable_luna,
-                    &mut app.settings.plugins.luna_enabled,
-                )
-                .changed()
+    if playback_tab && section_matches(&needle, &video_quality, &video_rows) {
+        state.any_visible = true;
+        section(ui, &palette, &video_quality, |ui| {
+            use crate::tidal_engine::hls::VideoQuality;
+            for choice in VideoQuality::ALL {
+                let (label, detail) = match choice {
+                    VideoQuality::Auto => (
+                        pgettext(locale, "video quality", "Auto"),
+                        gettext(locale, "The best that fits the window"),
+                    ),
+                    other => (other.label().into(), std::borrow::Cow::Borrowed("")),
+                };
+                let selected = app.settings.video_quality == choice;
+                if quality_choice(ui, &palette, &label, &detail, selected, (None, "")) && !selected
                 {
-                    changed = true;
+                    app.settings.video_quality = choice;
+                    state.changed = true;
+                    app.actions.push(Action::RestartEngine);
                 }
-                if app.settings.plugins.luna_enabled
-                    && theme::soft_button(
-                        ui,
-                        &palette,
-                        Some(Icon::ChevronRight),
-                        &gettext(locale, "Manage"),
-                        false,
-                    )
-                    .clicked()
-                {
-                    app.actions.push(Action::Open(Page::Plugins));
-                }
-            });
+            }
         });
+    }
+
+    if general {
+        draw_display_section(app, ui, &mut state);
+        draw_appearance_section(app, ui, &mut state);
+        draw_connect_section(app, ui, &mut state);
+        draw_preferences_section(app, ui, &mut state);
     }
 
     let proxy = gettext(locale, "Proxy");
@@ -2024,16 +1039,16 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 Icon::ChevronRight
             };
-            if theme::soft_button(ui, &palette, Some(icon), &advanced, false).clicked() {
+            if settings_icon_button(ui, &palette, Some(icon), false, &advanced, false).clicked() {
                 advanced_open = !advanced_open;
             }
         });
-        ui.add_space(if advanced_open { 17.0 } else { 48.0 });
+        ui.add_space(if advanced_open { 17.0 } else { 40.0 });
     }
     ui.data_mut(|data| data.insert_temp(advanced_id, advanced_open));
     let show_advanced = advanced_any && (advanced_open || filtering);
     if show_advanced && section_matches(&needle, &advanced, &advanced_rows) {
-        any_visible = true;
+        state.any_visible = true;
         card(ui, &palette, |ui| {
             if cfg!(target_os = "linux") {
                 filtered_row(ui, &palette, &needle, &advanced, &advanced_rows[0], |ui| {
@@ -2045,7 +1060,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                     )
                     .changed()
                     {
-                        changed = true;
+                        state.changed = true;
                     }
                 });
             }
@@ -2087,7 +1102,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                                 )
                             })
                             .inner;
-                        changed |= response.changed();
+                        state.changed |= response.changed();
                     }
                 });
             });
@@ -2095,86 +1110,94 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if show_advanced && section_matches(&needle, &proxy, &proxy_rows) {
-        any_visible = true;
+        state.any_visible = true;
         ui.push_id("proxy-settings", |ui| {
-    section(ui, &palette, &proxy, |ui| {
-        widgets::setting_row(
-            ui,
-            &palette,
-            &pgettext(locale, "proxy", "Mode"),
-            &gettext(
-                locale,
-                "Off ignores environment variables. System uses them, and the OS proxy on macOS and Windows.",
-            ),
-            |_| {},
-        );
-        // The row's control slot is right-to-left and too narrow for four
-        // choices; they sit on this line so they read Off, System, HTTP, SOCKS5.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for choice in ProxyMode::ALL {
-                if theme::soft_button(
+            section(ui, &palette, &proxy, |ui| {
+                widgets::setting_row(
                     ui,
                     &palette,
-                    None,
-                    &choice.label(locale),
-                    app.settings.proxy_mode == choice,
-                )
-                .clicked()
-                    && app.settings.proxy_mode != choice
-                {
-                    app.settings.proxy_mode = choice;
-                    changed = true;
-                    app.actions.push(Action::ProxyEdited);
-                    if choice.is_manual() {
+                    &pgettext(locale, "proxy", "Mode"),
+                    &gettext(
+                        locale,
+                        "Off ignores environment variables. System uses them, and the OS proxy on macOS and Windows.",
+                    ),
+                    |_| {},
+                );
+                // The row's control slot is right-to-left and too narrow for four
+                // choices; they sit on this line so they read Off, System, HTTP, SOCKS5.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for choice in ProxyMode::ALL {
+                        if settings_icon_button(
+                            ui,
+                            &palette,
+                            None,
+                            false,
+                            &choice.label(locale),
+                            app.settings.proxy_mode == choice,
+                        )
+                        .clicked()
+                            && app.settings.proxy_mode != choice
+                        {
+                            app.settings.proxy_mode = choice;
+                            state.changed = true;
+                            app.actions.push(Action::ProxyEdited);
+                            if choice.is_manual() {
+                                proxy_dirty = true;
+                            } else {
+                                proxy_dirty = false;
+                                app.actions.push(Action::ApplyProxy);
+                            }
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                if app.settings.proxy_mode.is_manual() {
+                    if widgets::proxy_manual_form(
+                        ui,
+                        &palette,
+                        app.locale,
+                        &mut app.settings.proxy_host,
+                        &mut app.settings.proxy_port,
+                        &mut app.settings.proxy_username,
+                        &mut app.settings.proxy_password,
+                    ) {
+                        state.changed = true;
+                        app.actions.push(Action::ProxyEdited);
                         proxy_dirty = true;
-                    } else {
-                        proxy_dirty = false;
-                        app.actions.push(Action::ApplyProxy);
                     }
+                    ui.add_space(6.0);
+                    widgets::proxy_scope_note(ui, &palette, app.locale, app.settings.proxy_mode);
+                    ui.add_space(10.0);
                 }
-            }
-        });
-        ui.add_space(10.0);
-        if app.settings.proxy_mode.is_manual() {
-            if widgets::proxy_manual_form(
-                ui,
-                &palette,
-                app.locale,
-                &mut app.settings.proxy_host,
-                &mut app.settings.proxy_port,
-                &mut app.settings.proxy_username,
-                &mut app.settings.proxy_password,
-            ) {
-                changed = true;
-                app.actions.push(Action::ProxyEdited);
-                proxy_dirty = true;
-            }
-            ui.add_space(6.0);
-            widgets::proxy_scope_note(ui, &palette, app.locale, app.settings.proxy_mode);
-            ui.add_space(10.0);
-        }
-        if app.settings.proxy_mode.is_manual() {
-            ui.horizontal(|ui| {
-                if theme::pill_button(ui, &palette, &gettext(locale, "Apply settings"), true).clicked() {
-                    app.actions.push(Action::ApplyProxy);
-                    if app.settings.proxy_config().is_ok() {
-                        proxy_dirty = false;
-                    }
+                if app.settings.proxy_mode.is_manual() {
+                    ui.horizontal(|ui| {
+                        if theme::pill_button(
+                            ui,
+                            &palette,
+                            &gettext(locale, "Apply settings"),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.actions.push(Action::ApplyProxy);
+                            if app.settings.proxy_config().is_ok() {
+                                proxy_dirty = false;
+                            }
+                        }
+                    });
+                } else {
+                    theme::subtle(
+                        ui,
+                        &palette,
+                        &match app.settings.proxy_mode {
+                            ProxyMode::Off => gettext(locale, "Not using a proxy."),
+                            ProxyMode::System => gettext(locale, "Using the system proxy."),
+                            ProxyMode::Http | ProxyMode::Socks => "".into(),
+                        },
+                    );
                 }
             });
-        } else {
-            theme::subtle(
-                ui,
-                &palette,
-                &match app.settings.proxy_mode {
-                    ProxyMode::Off => gettext(locale, "Not using a proxy."),
-                    ProxyMode::System => gettext(locale, "Using the system proxy."),
-                    ProxyMode::Http | ProxyMode::Socks => "".into(),
-                },
-            );
-        }
-    });
         });
     }
 
@@ -2206,7 +1229,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         ),
     ];
     if playback_tab && section_matches(&needle, &equalizer, &equalizer_rows) {
-        any_visible = true;
+        state.any_visible = true;
         section(ui, &palette, &equalizer, |ui| {
             filtered_row(
                 ui,
@@ -2227,6 +1250,18 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         });
     }
 
+    let download_quality_choices = [
+        ("LOW", "Low (96 kbps)".to_string()),
+        ("HIGH", "Low (320 kbps)".to_string()),
+        (
+            "LOSSLESS",
+            pgettext(locale, "streaming quality", "High").into_owned(),
+        ),
+        (
+            "HI_RES_LOSSLESS",
+            pgettext(locale, "streaming quality", "Max").into_owned(),
+        ),
+    ];
     let downloads = gettext(locale, "Downloads");
     let downloads_rows = [
         RowText::new(
@@ -2260,7 +1295,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         ),
     ];
     if downloads_tab && section_matches(&needle, &downloads, &downloads_rows) {
-        any_visible = true;
+        state.any_visible = true;
         section(ui, &palette, &downloads, |ui| {
             filtered_row(
                 ui,
@@ -2273,7 +1308,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                     if widgets::switch(ui, &palette, &label, &mut app.settings.offline_mode)
                         .changed()
                     {
-                        changed = true;
+                        state.changed = true;
                     }
                 },
             );
@@ -2285,28 +1320,28 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 &downloads_rows[0],
                 |ui| {
                     let same = gettext(locale, "Same as streaming");
-                    let selected = quality_choices
+                    let selected = download_quality_choices
                         .iter()
-                        .find(|(name, _, _)| app.settings.download_quality == *name)
-                        .map_or(same.clone(), |(_, label, _)| label.clone());
+                        .find(|(name, _)| app.settings.download_quality == *name)
+                        .map_or(same.as_ref(), |(_, label)| label.as_str());
                     widgets::tidal_combo_style(ui, &palette);
                     let response = egui::ComboBox::from_id_salt("settings-download-quality")
                         .icon(widgets::combo_chevron)
-                        .selected_text(selected.as_ref())
+                        .selected_text(selected)
                         .width(200.0)
                         .show_ui(ui, |ui| {
                             let mut choice = app.settings.download_quality.clone();
                             ui.selectable_value(&mut choice, String::new(), same.as_ref());
-                            for (name, label, _) in &quality_choices {
+                            for (name, label) in &download_quality_choices {
                                 ui.selectable_value(
                                     &mut choice,
                                     (*name).to_string(),
-                                    label.as_ref(),
+                                    label.as_str(),
                                 );
                             }
                             if choice != app.settings.download_quality {
                                 app.settings.download_quality = choice;
-                                changed = true;
+                                state.changed = true;
                             }
                         });
                     note_select(&response.response);
@@ -2323,7 +1358,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                     if widgets::switch(ui, &palette, &label, &mut app.settings.download_metered)
                         .changed()
                     {
-                        changed = true;
+                        state.changed = true;
                     }
                 },
             );
@@ -2347,7 +1382,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                             }
                             if choice != current {
                                 app.settings.download_concurrency = choice as u8;
-                                changed = true;
+                                state.changed = true;
                             }
                         });
                     note_select(&response.response);
@@ -2360,10 +1395,11 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 &downloads,
                 &downloads_rows[3],
                 |ui| {
-                    if theme::soft_button(
+                    if settings_icon_button(
                         ui,
                         &palette,
                         Some(Icon::Trash),
+                        false,
                         &gettext(locale, "Remove all"),
                         false,
                     )
@@ -2410,16 +1446,17 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         ),
     ];
     if downloads_tab && section_matches(&needle, &storage, &storage_rows) {
-        any_visible = true;
+        state.any_visible = true;
         // The folders are measured on another thread: the page opens with
         // placeholders and the sizes drop in when they are known.
         let sizes = StorageSizes::current(ui.ctx(), &art_folder, &audio_folder);
         section(ui, &palette, &storage, |ui| {
             filtered_row(ui, &palette, &needle, &storage, &storage_rows[0], |ui| {
-                if theme::soft_button(
+                if settings_icon_button(
                     ui,
                     &palette,
                     Some(Icon::Trash),
+                    false,
                     &gettext(locale, "Clear artwork"),
                     false,
                 )
@@ -2436,7 +1473,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 &needle,
                 &storage,
                 &storage_rows[1],
-                340.0,
+                360.0,
                 |ui| {
                     // The control area lays out right-to-left: add the rightmost item first.
                     ui.horizontal(|ui| {
@@ -2449,17 +1486,18 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                         )
                         .changed()
                         {
-                            changed = true;
-                            playback_dirty = true;
+                            state.changed = true;
+                            state.playback_dirty = true;
                         }
                         if app.settings.audio_cache {
                             ui.add_space(6.0);
                             for (mb, label) in [(4096u64, "4 GB"), (1024, "1 GB"), (512, "512 MB")]
                             {
-                                if theme::soft_button(
+                                if settings_icon_button(
                                     ui,
                                     &palette,
                                     None,
+                                    false,
                                     label,
                                     app.settings.audio_cache_mb == mb,
                                 )
@@ -2467,8 +1505,8 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                                     && app.settings.audio_cache_mb != mb
                                 {
                                     app.settings.audio_cache_mb = mb;
-                                    changed = true;
-                                    playback_dirty = true;
+                                    state.changed = true;
+                                    state.playback_dirty = true;
                                 }
                             }
                         }
@@ -2477,10 +1515,11 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 },
             );
             filtered_row(ui, &palette, &needle, &storage, &storage_rows[2], |ui| {
-                if theme::soft_button(
+                if settings_icon_button(
                     ui,
                     &palette,
                     Some(Icon::Trash),
+                    false,
                     &gettext(locale, "Clear history"),
                     false,
                 )
@@ -2490,10 +1529,11 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             filtered_row(ui, &palette, &needle, &storage, &storage_rows[3], |ui| {
-                if theme::soft_button(
+                if settings_icon_button(
                     ui,
                     &palette,
                     Some(Icon::ChevronRight),
+                    true,
                     &super::collection::offline_usage(app),
                     false,
                 )
@@ -2503,7 +1543,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         });
-        if playback_dirty {
+        if state.playback_dirty {
             // The audio cache is read when playback starts.
             ui.horizontal(|ui| {
                 if theme::pill_button(
@@ -2515,7 +1555,7 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 .clicked()
                 {
                     app.actions.push(Action::RestartEngine);
-                    playback_dirty = false;
+                    state.playback_dirty = false;
                 }
                 theme::subtle(
                     ui,
@@ -2526,183 +1566,11 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 
-    let about = gettext(locale, "About");
-    let not_affiliated = gettext(locale, "Tidalfast is not affiliated with TIDAL.");
-    let check_for_updates = gettext(locale, "Check for updates");
-    let checking = gettext(locale, "Checking…");
-    let keyboard_shortcuts = gettext(locale, "Keyboard shortcuts");
-    let whats_new = gettext(locale, "What's new");
-    let source_code = gettext(locale, "Source code");
-    let licenses = gettext(locale, "Licenses");
-    let about_rows = [
-        RowText::new(
-            format!("Tidalfast {}", env!("CARGO_PKG_VERSION")),
-            not_affiliated.clone(),
-        ),
-        RowText::new(
-            format!("{check_for_updates} {checking}"),
-            format!("{whats_new} {keyboard_shortcuts} {source_code} {licenses}"),
-        ),
-    ];
-    if about_tab && section_matches(&needle, &about, &about_rows) {
-        any_visible = true;
-        section(ui, &palette, &about, |ui| {
-            ui.horizontal(|ui| {
-                let (logo, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
-                theme::logo(ui, logo.center(), 40.0, palette.text);
-                ui.vertical(|ui| {
-                    theme::text(
-                        ui,
-                        format!("Tidalfast {}", env!("CARGO_PKG_VERSION")),
-                        theme::semibold(15.0),
-                        palette.text,
-                    );
-                    theme::text(
-                        ui,
-                        not_affiliated.as_ref(),
-                        theme::regular(13.0),
-                        palette.secondary,
-                    );
-                    for credit in ABOUT_CREDITS {
-                        theme::text(ui, *credit, theme::regular(13.0), palette.secondary);
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let check_label = if app.update_checking {
-                    &checking
-                } else {
-                    &check_for_updates
-                };
-                if theme::soft_button(ui, &palette, Some(Icon::Refresh), check_label, false)
-                    .clicked()
-                    && !app.update_checking
-                {
-                    app.actions.push(Action::CheckForUpdates);
-                }
-                if theme::soft_button(ui, &palette, Some(Icon::Info), &whats_new, false).clicked() {
-                    app.actions
-                        .push(Action::ShowDialog(Dialog::WhatsNew { since: None }));
-                }
-                if theme::soft_button(ui, &palette, Some(Icon::Info), &keyboard_shortcuts, false)
-                    .clicked()
-                {
-                    app.actions.push(Action::ShowDialog(Dialog::Shortcuts));
-                }
-                if theme::soft_button(ui, &palette, Some(Icon::ExternalLink), &source_code, false)
-                    .clicked()
-                {
-                    ui.ctx()
-                        .open_url(egui::OpenUrl::new_tab(env!("CARGO_PKG_REPOSITORY")));
-                }
-                if theme::soft_button(ui, &palette, Some(Icon::ExternalLink), &licenses, false)
-                    .clicked()
-                {
-                    let repository = env!("CARGO_PKG_REPOSITORY").trim_end_matches('/');
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
-                        "{repository}/blob/main/LICENSE"
-                    )));
-                }
-            });
-        });
+    if about_tab {
+        draw_about_tab(app, ui, &mut state);
     }
 
-    let updates = gettext(locale, "Updates");
-    let update_checks = gettext(locale, "Automatic update checks");
-    let download_updates = gettext(locale, "Download updates automatically");
-    let update_channel = gettext(locale, "Update channel");
-    let channel_labels = [
-        pgettext(locale, "update channel", "Stable"),
-        pgettext(locale, "update channel", "Beta"),
-        pgettext(locale, "update channel", "Dev"),
-    ];
-    let updates_rows = [
-        RowText::new(
-            update_checks.clone(),
-            gettext(
-                locale,
-                "Checks for a new version once a day. No personal data is sent.",
-            ),
-        ),
-        RowText::new(
-            download_updates.clone(),
-            gettext(
-                locale,
-                "Downloads in the background. You choose when to restart.",
-            ),
-        ),
-        RowText::new(
-            update_channel.clone(),
-            gettext(
-                locale,
-                "Stable gets tested releases. Beta and Dev get new features earlier and may be rougher.",
-            ),
-        ),
-    ];
-    if about_tab && section_matches(&needle, &updates, &updates_rows) {
-        any_visible = true;
-        section(ui, &palette, &updates, |ui| {
-            filtered_row(ui, &palette, &needle, &updates, &updates_rows[0], |ui| {
-                if widgets::switch(
-                    ui,
-                    &palette,
-                    &update_checks,
-                    &mut app.settings.check_for_updates,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
-            });
-            filtered_row(ui, &palette, &needle, &updates, &updates_rows[1], |ui| {
-                if widgets::switch(
-                    ui,
-                    &palette,
-                    &download_updates,
-                    &mut app.settings.download_updates_automatically,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
-            });
-            let channels_width = channel_labels
-                .iter()
-                .map(|label| theme::soft_button_width(ui, label))
-                .sum::<f32>()
-                + 6.0 * 2.0;
-            filtered_row_sized(
-                ui,
-                &palette,
-                &needle,
-                &updates,
-                &updates_rows[2],
-                channels_width,
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        // Laid right to left, so the last channel goes first.
-                        for (channel, label) in crate::settings::UpdateChannel::ALL
-                            .iter()
-                            .zip(&channel_labels)
-                            .rev()
-                        {
-                            let active = app.settings.update_channel == *channel;
-                            if theme::soft_button(ui, &palette, None, label, active).clicked()
-                                && !active
-                            {
-                                app.actions.push(Action::SetUpdateChannel(*channel));
-                            }
-                        }
-                    });
-                },
-            );
-        });
-    }
-
-    if !needle.is_empty() && !any_visible {
+    if !needle.is_empty() && !state.any_visible {
         widgets::empty_state(
             ui,
             &palette,
@@ -2713,9 +1581,9 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
         );
     }
 
-    ui.data_mut(|data| data.insert_temp(dirty_id, playback_dirty));
+    ui.data_mut(|data| data.insert_temp(dirty_id, state.playback_dirty));
     ui.data_mut(|data| data.insert_temp(proxy_dirty_id, proxy_dirty));
-    if changed {
+    if state.changed {
         app.actions.push(Action::SettingsChanged);
     }
 }
@@ -2939,9 +1807,2280 @@ fn size_label(ui: &mut egui::Ui, palette: &Palette, bytes: Option<u64>) {
     }
 }
 
-/// One of TIDAL's audio quality choices: a radio circle, the name 14/20
-/// w600 and its format 12/18 w500 under it, 74 high with the row padding.
-/// Returns whether it was clicked.
+/// Mutable state threaded through each settings section during one frame.
+struct SettingsState<'a> {
+    needle: &'a str,
+    changed: bool,
+    playback_dirty: bool,
+    any_visible: bool,
+}
+
+/// Cached 64x24 white-alpha radial glow matching TIDAL 2.49.0's
+/// `radial-gradient(65% 240% at 4% 50%, tint, transparent)` behind the active
+/// audio-quality row and Account banner.
+fn quality_glow_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::new("settings-quality-radial-glow");
+    if let Some(tex) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return tex;
+    }
+    let (w, h) = (64usize, 24usize);
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let fy = y as f32 / (h - 1) as f32;
+        let dy = (fy - 0.50) / 2.40;
+        for x in 0..w {
+            let fx = x as f32 / (w - 1) as f32;
+            let dx = (fx - 0.04) / 0.65;
+            let d = (dx * dx + dy * dy).sqrt().clamp(0.0, 1.0);
+            let alpha = ((1.0 - d).powf(1.35) * 255.0).round() as u8;
+            pixels.push(Color32::from_rgba_unmultiplied(255, 255, 255, alpha));
+        }
+    }
+    let image = egui::ColorImage::new([w, h], pixels);
+    let tex = ctx.load_texture(
+        "settings-quality-radial-glow",
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|data| data.insert_temp(id, tex.clone()));
+    tex
+}
+
+/// TIDAL 2.49.0's glowing radio dot: a 10px solid dot inside a soft halo.
+fn paint_radio_dot(
+    painter: &egui::Painter,
+    palette: &Palette,
+    center: egui::Pos2,
+    selected: bool,
+    level: &str,
+) {
+    if selected {
+        let dot_color = if palette.tidal_dark() {
+            match level {
+                "Max" => Color32::from_rgb(0xff, 0xd4, 0x32),
+                "High" => Color32::from_rgb(0x33, 0xff, 0xee),
+                _ => Color32::WHITE,
+            }
+        } else {
+            let quality = match level {
+                "Max" => crate::tidal_engine::Quality::HiResLossless,
+                "High" => crate::tidal_engine::Quality::Lossless,
+                _ => crate::tidal_engine::Quality::Low,
+            };
+            palette.playing(quality)
+        };
+        painter.circle_filled(center, 11.0, dot_color.gamma_multiply(0.20));
+        painter.circle_filled(center, 5.0, dot_color);
+    } else {
+        let (halo, dot) = if palette.dark {
+            (
+                Color32::from_white_alpha(15),
+                Color32::from_rgb(0x6e, 0x6e, 0x76),
+            )
+        } else {
+            (Color32::from_black_alpha(15), palette.dim)
+        };
+        painter.circle_filled(center, 11.0, halo);
+        painter.circle_filled(center, 5.0, dot);
+    }
+}
+
+fn draw_account_tab(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<'_>) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let needle = state.needle;
+    let display_name = app.user_display_name();
+    let connected_user = match &app.auth {
+        crate::backend::AuthStatus::Connected { username } if !username.trim().is_empty() => {
+            Some(username.trim().to_string())
+        }
+        _ => None,
+    };
+    let email = connected_user
+        .as_deref()
+        .filter(|u| u.contains('@'))
+        .map(str::to_string);
+    let username_val = connected_user
+        .as_deref()
+        .filter(|u| !u.contains('@'))
+        .map(str::to_string)
+        .or_else(|| (!display_name.is_empty()).then(|| display_name.clone()));
+    let plan = app
+        .subscription
+        .as_deref()
+        .map(|plan| match plan {
+            "HIFI" => "TIDAL HiFi".to_string(),
+            "HIFI_PLUS" => "TIDAL HiFi Plus".to_string(),
+            "PREMIUM" => "TIDAL Premium".to_string(),
+            "FREE" => gettext(locale, "TIDAL Free, playback needs a subscription").into_owned(),
+            other => format!("TIDAL {other}"),
+        })
+        .unwrap_or_else(|| "TIDAL".to_string());
+
+    let banner_rows = [RowText::new("Edit profile", display_name.clone())];
+    if needle.is_empty() || section_matches(needle, "Account Profile", &banner_rows) {
+        state.any_visible = true;
+        outlined_card(ui, &palette, 40.0, |ui| {
+            let glow_slot = ui.painter().add(egui::Shape::Noop);
+            let row = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let avatar = app.user.as_ref().and_then(|user| {
+                    pick_image(&user.images, app.art_px(56.0)).map(str::to_string)
+                });
+                widgets::cover(ui, &palette, avatar.as_deref(), 56.0, 28.0, Icon::User);
+                let shown_name = if display_name.is_empty() {
+                    "TIDAL"
+                } else {
+                    display_name.as_str()
+                };
+                let edit_w = settings_button_width(ui, "Edit profile") + 16.0;
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - edit_w).max(80.0));
+                    ui.add_space(16.0);
+                    theme::text(ui, shown_name, theme::bold(20.0), palette.text);
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if settings_button(ui, &palette, "Edit profile").clicked() {
+                        app.actions.push(Action::OpenEditProfile);
+                    }
+                });
+            });
+            if palette.tidal_dark() {
+                let inner = egui::Rect::from_min_max(
+                    egui::pos2(
+                        ui.max_rect().left() - (widgets::SETTING_CARD_MARGIN_X - 1.0),
+                        row.response.rect.top() - (widgets::SETTING_ROW_PADDING - 1.0),
+                    ),
+                    egui::pos2(
+                        ui.max_rect().right() + (widgets::SETTING_CARD_MARGIN_X - 1.0),
+                        row.response.rect.bottom() + (widgets::SETTING_ROW_PADDING - 1.0),
+                    ),
+                );
+                let tex = quality_glow_texture(ui.ctx());
+                let tint = Color32::from_rgba_unmultiplied(185, 165, 155, 22);
+                ui.painter().set(
+                    glow_slot,
+                    egui::Shape::Rect(
+                        egui::epaint::RectShape::filled(inner, CornerRadius::same(15), tint)
+                            .with_texture(
+                                tex.id(),
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                            ),
+                    ),
+                );
+            }
+        });
+    }
+
+    let manage = gettext(locale, "Manage");
+    let personal_info = "Personal info";
+    let personal_rows = [
+        RowText::new(
+            "First name",
+            if display_name.is_empty() {
+                "-".to_string()
+            } else {
+                display_name.clone()
+            },
+        ),
+        RowText::new("Email", email.clone().unwrap_or_default()).when(email.is_some()),
+    ];
+    if section_matches(needle, personal_info, &personal_rows) {
+        state.any_visible = true;
+        section(ui, &palette, personal_info, |ui| {
+            filtered_row(
+                ui,
+                &palette,
+                needle,
+                personal_info,
+                &personal_rows[0],
+                |ui| {
+                    if settings_icon_button(
+                        ui,
+                        &palette,
+                        Some(Icon::ExternalLink),
+                        true,
+                        &manage,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx()
+                            .open_url(egui::OpenUrl::new_tab("https://account.tidal.com"));
+                    }
+                },
+            );
+            filtered_row(
+                ui,
+                &palette,
+                needle,
+                personal_info,
+                &personal_rows[1],
+                |_| {},
+            );
+        });
+    }
+
+    let account = gettext(locale, "Account");
+    let sign_out = gettext(locale, "Sign out");
+    let my_activity = gettext(locale, "My Activity");
+    let sub_rows = [
+        RowText::new("Current subscription", plan),
+        RowText::new("Username", username_val.clone().unwrap_or_default())
+            .when(username_val.is_some()),
+    ];
+    let action_rows = [
+        RowText::new("Notification settings", ""),
+        RowText::new("Change password", ""),
+        RowText::new(my_activity.clone(), ""),
+        RowText::new(sign_out.clone(), "Sign out of TIDAL on this computer."),
+    ];
+    let sub_any = section_matches(needle, &account, &sub_rows);
+    let action_any = section_matches(needle, &account, &action_rows);
+    if sub_any || action_any {
+        state.any_visible = true;
+        section_heading(ui, &palette, &account);
+        if sub_any {
+            let gap = if action_any { 16.0 } else { 40.0 };
+            card_gap(ui, &palette, gap, |ui| {
+                filtered_row(ui, &palette, needle, &account, &sub_rows[0], |ui| {
+                    if settings_icon_button(
+                        ui,
+                        &palette,
+                        Some(Icon::ExternalLink),
+                        true,
+                        &manage,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                            "https://account.tidal.com/subscription",
+                        ));
+                    }
+                });
+                filtered_row(ui, &palette, needle, &account, &sub_rows[1], |_| {});
+            });
+        }
+        if action_any {
+            card(ui, &palette, |ui| {
+                if action_rows[0].matches(needle, &account)
+                    && clickable_row(
+                        ui,
+                        &palette,
+                        &action_rows[0].title,
+                        "",
+                        None,
+                        Icon::ExternalLink,
+                    )
+                    .clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                        "https://account.tidal.com/notifications",
+                    ));
+                }
+                if action_rows[1].matches(needle, &account)
+                    && clickable_row(
+                        ui,
+                        &palette,
+                        &action_rows[1].title,
+                        "",
+                        None,
+                        Icon::ExternalLink,
+                    )
+                    .clicked()
+                {
+                    ui.ctx()
+                        .open_url(egui::OpenUrl::new_tab("https://account.tidal.com/security"));
+                }
+                if action_rows[2].matches(needle, &account)
+                    && clickable_row(
+                        ui,
+                        &palette,
+                        &action_rows[2].title,
+                        "",
+                        None,
+                        Icon::ChevronRight,
+                    )
+                    .clicked()
+                {
+                    app.actions.push(Action::Open(Page::MyActivity));
+                }
+                filtered_row(ui, &palette, needle, &account, &action_rows[3], |ui| {
+                    if settings_button(ui, &palette, &sign_out).clicked() {
+                        app.actions.push(Action::ShowDialog(Dialog::ConfirmSignOut));
+                    }
+                });
+            });
+        }
+    }
+}
+
+fn draw_audio_quality_section(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    state: &mut SettingsState<'_>,
+    show_audiophile: bool,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let needle = state.needle;
+    let audio_quality = gettext(locale, "Audio quality");
+    let low_title = pgettext(locale, "streaming quality", "Low");
+    let high_title = pgettext(locale, "streaming quality", "High");
+    let max_title = pgettext(locale, "streaming quality", "Max");
+    let tier_rows = [
+        RowText::new(low_title, "Balance audio quality and data consumption")
+            .test("audio-quality-low"),
+        RowText::new(high_title, gettext(locale, "16-bit, 44.1 kHz")).test("audio-quality-high"),
+        RowText::new(max_title, gettext(locale, "Up to 24-bit, 192 kHz")).test("audio-quality-max"),
+    ];
+    let low_matches = tier_rows[0].matches(needle, &audio_quality)
+        || (!needle.is_empty() && "320 kbps 96 kbps".contains(needle));
+    let visible_tiers: Vec<usize> = [
+        low_matches,
+        tier_rows[1].matches(needle, &audio_quality),
+        tier_rows[2].matches(needle, &audio_quality),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(i, matched)| matched.then_some(i))
+    .collect();
+
+    let adaptive = gettext(locale, "Adaptive streaming");
+    let bit_perfect = gettext(locale, "Bit-perfect (exclusive mode)");
+    let extra_rows = [
+        RowText::new(
+            adaptive.clone(),
+            gettext(
+                locale,
+                "Automatically adjust audio quality based on your network conditions",
+            ),
+        ),
+        RowText::new(
+            bit_perfect.clone(),
+            gettext(
+                locale,
+                "Holds the audio device and sends each track at its own format, untouched. Equalizer, normalisation and crossfade are off while it is on; volume moves the device's own control when it has one.",
+            ),
+        ),
+    ];
+    let extras_any = show_audiophile && section_matches(needle, &audio_quality, &extra_rows);
+    if visible_tiers.is_empty() && !extras_any {
+        return;
+    }
+
+    state.any_visible = true;
+    section_heading(ui, &palette, &audio_quality);
+
+    if !visible_tiers.is_empty() {
+        let low_id = egui::Id::new(LOW_BITRATE_320_ID);
+        let mut low_is_320 = ui
+            .data(|data| data.get_temp::<bool>(low_id))
+            .unwrap_or(true);
+        if app.settings.tidal_quality == "LOW" {
+            low_is_320 = false;
+        } else if app.settings.tidal_quality == "HIGH" {
+            low_is_320 = true;
+        }
+        ui.data_mut(|data| data.insert_temp(low_id, low_is_320));
+
+        let glow_tex = quality_glow_texture(ui.ctx());
+        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        note(SettingsPage::card);
+        let card_rect = Frame::new()
+            .fill(widgets::setting_card_fill(&palette))
+            .stroke(Stroke::new(1.0, widgets::setting_card_line(&palette)))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::ZERO)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let count = visible_tiers.len();
+                for (pos, &tier) in visible_tiers.iter().enumerate() {
+                    let is_first = pos == 0;
+                    let is_last = pos + 1 == count;
+                    let row_info = &tier_rows[tier];
+                    let (level, selected) = match tier {
+                        0 => (
+                            "Low",
+                            matches!(app.settings.tidal_quality.as_str(), "LOW" | "HIGH"),
+                        ),
+                        1 => (
+                            "High",
+                            !matches!(
+                                app.settings.tidal_quality.as_str(),
+                                "LOW" | "HIGH" | "HI_RES_LOSSLESS"
+                            ),
+                        ),
+                        _ => ("Max", app.settings.tidal_quality == "HI_RES_LOSSLESS"),
+                    };
+                    let (row_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 74.0),
+                        egui::Sense::hover(),
+                    );
+                    let click_rect = if tier == 0 {
+                        egui::Rect::from_min_max(
+                            row_rect.min,
+                            egui::pos2(
+                                (row_rect.right() - 134.0).max(row_rect.left()),
+                                row_rect.max.y,
+                            ),
+                        )
+                    } else {
+                        row_rect
+                    };
+                    let response = ui.interact(
+                        click_rect,
+                        ui.id().with(("audio-quality-tier", tier)),
+                        egui::Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let corners = CornerRadius {
+                        nw: if is_first { 15 } else { 0 },
+                        ne: if is_first { 15 } else { 0 },
+                        sw: if is_last { 15 } else { 0 },
+                        se: if is_last { 15 } else { 0 },
+                    };
+                    let circle = egui::Rect::from_center_size(
+                        egui::pos2(row_rect.left() + 28.0, row_rect.center().y),
+                        Vec2::splat(20.0),
+                    );
+                    let mut words = [None; 2];
+                    if ui.is_rect_visible(row_rect) {
+                        let painter = ui.painter();
+                        if selected {
+                            let glow_tint = if palette.tidal_dark() {
+                                match tier {
+                                    0 => Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                                    1 => Color32::from_rgba_unmultiplied(0x33, 0xff, 0xee, 30),
+                                    _ => Color32::from_rgba_unmultiplied(0xff, 0xd4, 0x32, 30),
+                                }
+                            } else {
+                                let q = match tier {
+                                    0 => crate::tidal_engine::Quality::Low,
+                                    1 => crate::tidal_engine::Quality::Lossless,
+                                    _ => crate::tidal_engine::Quality::HiResLossless,
+                                };
+                                palette.playing(q).gamma_multiply(0.11)
+                            };
+                            painter.add(
+                                egui::epaint::RectShape::filled(row_rect, corners, glow_tint)
+                                    .with_texture(glow_tex.id(), uv),
+                            );
+                        } else if response.hovered() {
+                            let hover_bg = if palette.dark {
+                                Color32::from_white_alpha(8)
+                            } else {
+                                palette.surface.gamma_multiply(0.55)
+                            };
+                            painter.rect_filled(row_rect, corners, hover_bg);
+                        }
+                        if !is_first {
+                            painter.hline(
+                                (row_rect.left() + 16.0)..=(row_rect.right() - 16.0),
+                                row_rect.top() + 0.5,
+                                Stroke::new(1.0, widgets::setting_card_line(&palette)),
+                            );
+                        }
+                        paint_radio_dot(painter, &palette, circle.center(), selected, level);
+                        let x = row_rect.left() + 56.0;
+                        words[0] = Some(painter.text(
+                            egui::pos2(x, row_rect.top() + 17.0),
+                            egui::Align2::LEFT_TOP,
+                            row_info.title.as_ref(),
+                            theme::semibold(14.0),
+                            palette.text,
+                        ));
+                        words[1] = Some(painter.text(
+                            egui::pos2(x, row_rect.top() + 39.0),
+                            egui::Align2::LEFT_TOP,
+                            row_info.description.as_ref(),
+                            theme::medium(12.0),
+                            if palette.tidal_dark() {
+                                Color32::from_rgb(175, 175, 182)
+                            } else {
+                                palette.secondary
+                            },
+                        ));
+                    }
+                    if super::plugin_dom::on() {
+                        let [title_rect, desc_rect] =
+                            words.map(|r| r.and_then(super::plugin_dom::rect));
+                        let title_s = row_info.title.to_string();
+                        let desc_s = row_info.description.to_string();
+                        let circle_r = super::plugin_dom::rect(circle);
+                        let row_r = super::plugin_dom::rect(row_rect);
+                        let test = row_info.test;
+                        note(|s| {
+                            s.row(test);
+                            s.control(SettingsControlKind::Radio(selected, level), circle_r);
+                            if let Some(row) = s.open() {
+                                row.rect = row_r;
+                                row.title = Some((title_s, title_rect));
+                                row.description = Some((desc_s, desc_rect));
+                            }
+                        });
+                    }
+                    if tier == 0 {
+                        let combo_rect = egui::Rect::from_min_max(
+                            egui::pos2(row_rect.right() - 126.0, row_rect.top()),
+                            egui::pos2(row_rect.right() - 16.0, row_rect.bottom()),
+                        );
+                        let mut combo_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(combo_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        widgets::tidal_combo_style(&mut combo_ui, &palette);
+                        let selected_label = if low_is_320 { "320 kbps" } else { "96 kbps" };
+                        let mut picked = low_is_320;
+                        let mut picked_now = false;
+                        let combo = egui::ComboBox::from_id_salt("audio-quality-low-select")
+                            .icon(widgets::combo_chevron)
+                            .selected_text(selected_label)
+                            .width(106.0)
+                            .show_ui(&mut combo_ui, |ui| {
+                                if ui.selectable_label(picked, "320 kbps").clicked() {
+                                    picked = true;
+                                    picked_now = true;
+                                }
+                                if ui.selectable_label(!picked, "96 kbps").clicked() {
+                                    picked = false;
+                                    picked_now = true;
+                                }
+                            });
+                        note_select(&combo.response);
+                        if picked_now {
+                            low_is_320 = picked;
+                            ui.data_mut(|data| data.insert_temp(low_id, low_is_320));
+                            let next = if picked { "HIGH" } else { "LOW" };
+                            if app.settings.tidal_quality != next {
+                                app.settings.tidal_quality = next.to_string();
+                                state.changed = true;
+                                app.actions.push(Action::RestartEngine);
+                            }
+                        }
+                    }
+                    if super::plugin_dom::on() {
+                        note(|s| s.open_row = false);
+                    }
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::RadioButton,
+                            true,
+                            selected,
+                            row_info.title.as_ref(),
+                        )
+                    });
+                    theme::focus_ring(ui, &response);
+                    if response.clicked() && !selected {
+                        let next = match tier {
+                            0 => {
+                                if low_is_320 {
+                                    "HIGH"
+                                } else {
+                                    "LOW"
+                                }
+                            }
+                            1 => "LOSSLESS",
+                            _ => "HI_RES_LOSSLESS",
+                        };
+                        app.settings.tidal_quality = next.to_string();
+                        state.changed = true;
+                        app.actions.push(Action::RestartEngine);
+                    }
+                }
+            })
+            .response
+            .rect;
+        let noted = super::plugin_dom::rect(card_rect);
+        note(|s| s.card_rect(noted));
+        ui.add_space(if extras_any { 16.0 } else { 40.0 });
+    }
+
+    if extras_any {
+        card(ui, &palette, |ui| {
+            filtered_row(ui, &palette, needle, &audio_quality, &extra_rows[0], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &adaptive,
+                    &mut app.settings.adaptive_streaming,
+                )
+                .changed()
+                {
+                    state.changed = true;
+                    app.actions.push(Action::RestartEngine);
+                }
+            });
+            filtered_row(ui, &palette, needle, &audio_quality, &extra_rows[1], |ui| {
+                if widgets::switch(ui, &palette, &bit_perfect, &mut app.settings.bit_perfect)
+                    .changed()
+                {
+                    state.changed = true;
+                    app.actions.push(Action::RestartEngine);
+                }
+            });
+            if extra_rows[1].matches(needle, &audio_quality) {
+                super::audio_output::details(app, ui, &mut state.changed);
+            }
+        });
+    }
+}
+
+fn draw_playback_shared_section(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    state: &mut SettingsState<'_>,
+    show_apply: bool,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let needle = state.needle;
+    let playback = gettext(locale, "Playback");
+    let normalize_volume = gettext(locale, "Normalize volume");
+    let autoplay = gettext(locale, "Autoplay");
+    let allow_explicit = gettext(locale, "Allow explicit content");
+    let allow_ai = gettext(locale, "Allow AI content");
+    let blocked = gettext(locale, "Blocked");
+
+    let card1_rows = [
+        RowText::new(
+            normalize_volume.clone(),
+            gettext(locale, "Set the same volume level for all tracks."),
+        )
+        .test("switch-volume-normalization"),
+        RowText::new(
+            "Sound output",
+            gettext(locale, "The speakers or headphones to play on."),
+        )
+        .test("select-sound-output"),
+    ];
+    let card2_rows = [
+        RowText::new(
+            autoplay.clone(),
+            gettext(locale, "Keep playing similar content when your queue ends."),
+        )
+        .test("switch-autoplay"),
+        RowText::new(
+            allow_explicit.clone(),
+            gettext(
+                locale,
+                "When on, music labeled with the E badge will be playable. To prevent explicit music from playing, switch this off. Videos aren't included. (Tracks will appear greyed out.)",
+            ),
+        )
+        .test("switch-explicit-content"),
+        RowText::new(
+            allow_ai.clone(),
+            gettext(
+                locale,
+                "When on, music labeled with the AI badge will be playable. To prevent AI-labeled music from playing, switch this off. (Tracks will appear greyed out.)",
+            ),
+        )
+        .test("switch-ai-content"),
+    ];
+    let card3_rows = [RowText::new(
+        blocked.clone(),
+        gettext(locale, "View and edit your blocked content."),
+    )];
+
+    let card1_any = section_matches(needle, &playback, &card1_rows);
+    let card2_any = section_matches(needle, &playback, &card2_rows);
+    let card3_any = section_matches(needle, &playback, &card3_rows);
+    if !(card1_any || card2_any || card3_any) {
+        return;
+    }
+
+    state.any_visible = true;
+    section_heading(ui, &palette, &playback);
+    // TIDAL's Playback section is a scroll target (its links scroll to it).
+    note(|s| {
+        if let Some(section) = s.sections.last_mut() {
+            section.scroll_target = true;
+        }
+    });
+
+    if card1_any {
+        let gap = if card2_any || card3_any {
+            16.0
+        } else if state.playback_dirty && show_apply {
+            12.0
+        } else {
+            40.0
+        };
+        card_gap(ui, &palette, gap, |ui| {
+            filtered_row(ui, &palette, needle, &playback, &card1_rows[0], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &normalize_volume,
+                    &mut app.settings.normalisation,
+                )
+                .changed()
+                {
+                    state.changed = true;
+                    state.playback_dirty = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, &playback, &card1_rows[1], |ui| {
+                output_device_picker(app, ui, &mut state.changed, &mut state.playback_dirty);
+            });
+        });
+    }
+
+    if card2_any {
+        let gap = if card3_any {
+            16.0
+        } else if state.playback_dirty && show_apply {
+            12.0
+        } else {
+            40.0
+        };
+        card_gap(ui, &palette, gap, |ui| {
+            filtered_row(ui, &palette, needle, &playback, &card2_rows[0], |ui| {
+                if widgets::switch(ui, &palette, &autoplay, &mut app.settings.autoplay).changed() {
+                    state.changed = true;
+                    state.playback_dirty = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, &playback, &card2_rows[1], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &allow_explicit,
+                    &mut app.settings.allow_explicit,
+                )
+                .changed()
+                {
+                    state.changed = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, &playback, &card2_rows[2], |ui| {
+                if widgets::switch(ui, &palette, &allow_ai, &mut app.settings.allow_ai).changed() {
+                    state.changed = true;
+                }
+            });
+        });
+    }
+
+    if card3_any {
+        let gap = if state.playback_dirty && show_apply {
+            12.0
+        } else {
+            40.0
+        };
+        card_gap(ui, &palette, gap, |ui| {
+            let view = gettext(locale, "View");
+            if clickable_row(
+                ui,
+                &palette,
+                &card3_rows[0].title,
+                &card3_rows[0].description,
+                Some(&view),
+                Icon::ChevronRight,
+            )
+            .clicked()
+            {
+                app.actions.push(Action::ShowBlocked);
+            }
+        });
+    }
+
+    if state.playback_dirty && show_apply {
+        let apply_playback = gettext(locale, "Apply and restart playback");
+        let apply_playback_note =
+            gettext(locale, "Restart local playback to apply these settings.");
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            if theme::pill_button(ui, &palette, &apply_playback, true).clicked() {
+                app.actions.push(Action::RestartEngine);
+                state.playback_dirty = false;
+            }
+            theme::subtle(ui, &palette, &apply_playback_note);
+        });
+        ui.add_space(32.0);
+    }
+}
+
+fn draw_display_section(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<'_>) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let needle = state.needle;
+    let display = "Display";
+    let audio_metadata = gettext(locale, "Audio metadata");
+    let hide_uploads = gettext(locale, "Hide Uploads tab");
+    let collection_in_sidebar = gettext(locale, "Show collection in sidebar");
+
+    let card1_rows = [RowText::new(
+        gettext(locale, "Player background"),
+        gettext(
+            locale,
+            "Choose your preferred look for the player background.",
+        ),
+    )
+    .test("appearance-settings")];
+    let card2_rows = [
+        RowText::new(
+            audio_metadata.clone(),
+            gettext(locale, "Show additional fields (e.g. BPM) in track lists."),
+        )
+        .test("switch-dj-metadata"),
+        RowText::new(
+            "Alphanumeric keys",
+            "Display musical keys as alphanumeric codes (e.g., 5A, 11B).",
+        )
+        .test("switch-dj-metadata-key-camelot"),
+    ];
+    let card3_rows = [
+        RowText::new(
+            hide_uploads.clone(),
+            gettext(locale, "Hide the Uploads tab from the navigation."),
+        )
+        .test("switch-hide-upload-tab"),
+        RowText::new(
+            collection_in_sidebar.clone(),
+            gettext(
+                locale,
+                "Show all collection items directly in the sidebar instead of a submenu.",
+            ),
+        )
+        .test("switch-pin-collection-to-sidebar"),
+    ];
+
+    let card1_any = section_matches(needle, display, &card1_rows);
+    let card2_any = section_matches(needle, display, &card2_rows);
+    let card3_any = section_matches(needle, display, &card3_rows);
+    if !(card1_any || card2_any || card3_any) {
+        return;
+    }
+
+    state.any_visible = true;
+    section_heading(ui, &palette, display);
+    if card1_any {
+        let gap = if card2_any || card3_any { 16.0 } else { 40.0 };
+        card_gap(ui, &palette, gap, |ui| {
+            filtered_row_sized(
+                ui,
+                &palette,
+                needle,
+                display,
+                &card1_rows[0],
+                super::player_background::PICKER_WIDTH,
+                |ui| {
+                    let labels = [
+                        pgettext(locale, "player background", "Color"),
+                        pgettext(locale, "player background", "Blur"),
+                    ];
+                    if super::player_background::picker(
+                        ui,
+                        &palette,
+                        [&labels[0], &labels[1]],
+                        &mut app.settings.player_background,
+                    ) {
+                        state.changed = true;
+                    }
+                },
+            );
+        });
+    }
+    if card2_any {
+        let gap = if card3_any { 16.0 } else { 40.0 };
+        card_gap(ui, &palette, gap, |ui| {
+            filtered_row(ui, &palette, needle, display, &card2_rows[0], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &audio_metadata,
+                    &mut app.settings.audio_metadata,
+                )
+                .changed()
+                {
+                    state.changed = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, display, &card2_rows[1], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    "Alphanumeric keys",
+                    &mut app.settings.alphanumeric_keys,
+                )
+                .changed()
+                {
+                    state.changed = true;
+                }
+            });
+        });
+    }
+    if card3_any {
+        card(ui, &palette, |ui| {
+            filtered_row(ui, &palette, needle, display, &card3_rows[0], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &hide_uploads,
+                    &mut app.settings.hide_uploads_tab,
+                )
+                .changed()
+                {
+                    state.changed = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, display, &card3_rows[1], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &collection_in_sidebar,
+                    &mut app.settings.collection_in_sidebar,
+                )
+                .changed()
+                {
+                    state.changed = true;
+                }
+            });
+        });
+    }
+}
+
+fn draw_appearance_section(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<'_>) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let needle = state.needle;
+    let appearance = gettext(locale, "Appearance");
+    let theme_title = gettext(locale, "Theme");
+    let accent_from_art = gettext(locale, "Colour from album art");
+    let custom_titlebar = gettext(locale, "Use Tidalfast's title bar");
+    let animated_covers = gettext(locale, "Animated covers");
+    let show_custom_titlebar = cfg!(target_os = "linux") || app.windows_controls_visible();
+    let appearance_rows = [
+        RowText::new(
+            theme_title.clone(),
+            gettext(
+                locale,
+                "Follow system uses your desktop's light or dark appearance.",
+            ),
+        ),
+        RowText::new(
+            accent_from_art.clone(),
+            gettext(
+                locale,
+                "Use the current cover's colour in the notch player.",
+            ),
+        )
+        .when(cfg!(target_os = "macos")),
+        RowText::new(
+            gettext(locale, "Interface zoom"),
+            super::keys::platform_shortcut(
+                &gettext(
+                    locale,
+                    "Ctrl+Plus and Ctrl+Minus work anywhere; Ctrl+0 resets.",
+                ),
+                &gettext(
+                    locale,
+                    "Cmd+Plus and Cmd+Minus work anywhere; Cmd+0 resets.",
+                ),
+            )
+            .to_owned(),
+        ),
+        RowText::new(
+            custom_titlebar.clone(),
+            gettext(
+                locale,
+                "Draw Tidalfast's own title bar and window buttons instead of the desktop's.",
+            ),
+        )
+        .when(show_custom_titlebar),
+        RowText::new(
+            animated_covers.clone(),
+            gettext(
+                locale,
+                "Play TIDAL's moving album covers, silently, where covers are shown large.",
+            ),
+        ),
+    ];
+    if !section_matches(needle, &appearance, &appearance_rows) {
+        return;
+    }
+
+    state.any_visible = true;
+    section(ui, &palette, &appearance, |ui| {
+        filtered_row(
+            ui,
+            &palette,
+            needle,
+            &appearance,
+            &appearance_rows[0],
+            |ui| {
+                ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                    let selected = app.settings.theme.label(locale);
+                    widgets::tidal_combo_style(ui, &palette);
+                    let response = egui::ComboBox::from_id_salt("appearance_theme")
+                        .icon(widgets::combo_chevron)
+                        .selected_text(selected.as_ref())
+                        .width(200.0_f32.min(ui.available_width()))
+                        .show_ui(ui, |ui| {
+                            for choice in ThemeChoice::ALL {
+                                if ui
+                                    .selectable_label(
+                                        app.settings.theme == choice,
+                                        choice.label(locale).as_ref(),
+                                    )
+                                    .clicked()
+                                {
+                                    app.actions.push(Action::SetTheme(choice));
+                                }
+                            }
+                        });
+                    note_select(&response.response);
+                    response.response.widget_info(|| {
+                        let mut info = egui::WidgetInfo::labeled(
+                            egui::WidgetType::ComboBox,
+                            ui.is_enabled(),
+                            theme_title.as_ref(),
+                        );
+                        info.current_text_value = Some(selected.to_string());
+                        info
+                    });
+                });
+            },
+        );
+        if cfg!(target_os = "macos") {
+            filtered_row(
+                ui,
+                &palette,
+                needle,
+                &appearance,
+                &appearance_rows[1],
+                |ui| {
+                    if widgets::switch(
+                        ui,
+                        &palette,
+                        &accent_from_art,
+                        &mut app.settings.accent_from_art,
+                    )
+                    .changed()
+                    {
+                        state.changed = true;
+                    }
+                },
+            );
+        }
+        filtered_row(
+            ui,
+            &palette,
+            needle,
+            &appearance,
+            &appearance_rows[2],
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut zoom = app.settings.zoom;
+                    if settings_button(ui, &palette, "+").clicked() {
+                        zoom = (zoom + 0.1).min(2.5);
+                    }
+                    theme::text(
+                        ui,
+                        format!("{:.0}%", zoom * 100.0),
+                        theme::medium(13.5),
+                        palette.text,
+                    );
+                    if settings_button(ui, &palette, "-").clicked() {
+                        zoom = (zoom - 0.1).max(0.5);
+                    }
+                    if (zoom - app.settings.zoom).abs() > 0.001 {
+                        app.settings.zoom = zoom;
+                        ui.ctx().set_zoom_factor(zoom);
+                        app.mark_settings_dirty();
+                    }
+                });
+            },
+        );
+        if show_custom_titlebar {
+            filtered_row(
+                ui,
+                &palette,
+                needle,
+                &appearance,
+                &appearance_rows[3],
+                |ui| {
+                    let mut custom = app.settings.custom_titlebar;
+                    if widgets::switch(ui, &palette, &custom_titlebar, &mut custom).changed() {
+                        app.actions.push(Action::SetCustomTitlebar(custom));
+                    }
+                },
+            );
+        }
+        filtered_row(
+            ui,
+            &palette,
+            needle,
+            &appearance,
+            &appearance_rows[4],
+            |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &animated_covers,
+                    &mut app.settings.animated_covers,
+                )
+                .changed()
+                {
+                    if !app.settings.animated_covers {
+                        crate::video_cover::stop_all();
+                    }
+                    state.changed = true;
+                }
+            },
+        );
+    });
+}
+
+fn draw_lastfm_badge(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .circle_filled(rect.center(), 20.0, Color32::WHITE);
+        ui.painter().text(
+            rect.center() - Vec2::new(0.0, 0.5),
+            egui::Align2::CENTER_CENTER,
+            "as",
+            theme::bold(17.0),
+            Color32::from_rgb(17, 17, 19),
+        );
+    }
+}
+
+fn draw_listenbrainz_badge(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .circle_filled(rect.center(), 20.0, Color32::from_rgb(53, 48, 112));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "LB",
+            theme::bold(14.0),
+            Color32::from_rgb(235, 116, 59),
+        );
+    }
+}
+
+fn draw_connect_section(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<'_>) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let needle = state.needle;
+    let connect_title = "Connect";
+    let search_scope = format!("Connect {}", gettext(locale, "Scrobbling"));
+    let lastfm_toggle = gettext(locale, "Scrobble to Last.fm");
+    let listenbrainz_toggle = gettext(locale, "Scrobble to ListenBrainz");
+    let now_playing_toggle = gettext(locale, "Send Now Playing");
+    let sync_loved_toggle = gettext(locale, "Sync liked tracks");
+    let scrobble_after_title = gettext(locale, "Scrobble after");
+    let all_artists_toggle = gettext(locale, "Include all artists");
+    let strip_remaster_toggle = gettext(locale, "Strip remaster tags");
+    let strip_feat_toggle = gettext(locale, "Strip featuring tags");
+    let scrobble_videos_toggle = gettext(locale, "Scrobble music videos");
+    let any_scrobbler = app.settings.lastfm_enabled || app.settings.listenbrainz_enabled;
+
+    let services_rows = [
+        RowText::new("Last.fm", lastfm_toggle.clone()),
+        RowText::new("ListenBrainz", listenbrainz_toggle.clone()),
+    ];
+    let option_rows = [
+        RowText::new(now_playing_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(sync_loved_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(scrobble_after_title.clone(), "").when(any_scrobbler),
+        RowText::new(all_artists_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(strip_remaster_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(strip_feat_toggle.clone(), "").when(any_scrobbler),
+        RowText::new(scrobble_videos_toggle.clone(), "").when(any_scrobbler),
+    ];
+    let services_any = section_matches(needle, &search_scope, &services_rows);
+    let options_any = any_scrobbler && section_matches(needle, &search_scope, &option_rows);
+    if !services_any && !options_any {
+        return;
+    }
+
+    state.any_visible = true;
+    section_heading(ui, &palette, connect_title);
+    let desc_color = if palette.tidal_dark() {
+        Color32::from_rgb(175, 175, 182)
+    } else {
+        palette.secondary
+    };
+
+    if services_any {
+        let gap = if options_any { 16.0 } else { 40.0 };
+        card_with_gap(
+            ui,
+            &palette,
+            widgets::setting_card_fill(&palette),
+            gap,
+            |ui| {
+                if services_rows[0].matches(needle, &search_scope) {
+                    widgets::setting_row_separator(ui, &palette);
+                    let proxy_ready = crate::lastfm::proxy_available();
+                    let subtitle = match &app.lastfm_status {
+                        crate::lastfm::LastFmStatus::Connected { username } => {
+                            gettext(locale, "Connected as {username}")
+                                .replace("{username}", username)
+                        }
+                        crate::lastfm::LastFmStatus::Authorizing => {
+                            gettext(locale, "Waiting for Last.fm...").into_owned()
+                        }
+                        _ => "Connect your account to enable scrobbling.".to_string(),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        draw_lastfm_badge(ui);
+                        let ctrl_w = if app.settings.lastfm_enabled {
+                            60.0
+                        } else {
+                            settings_button_width(ui, &gettext(locale, "Connect")) + 16.0
+                        };
+                        ui.vertical(|ui| {
+                            ui.set_max_width((ui.available_width() - ctrl_w).max(100.0));
+                            theme::text(ui, "Last.fm", theme::semibold(14.0), palette.text);
+                            theme::text(ui, subtitle, theme::medium(12.0), desc_color);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if app.settings.lastfm_enabled {
+                                if widgets::switch(
+                                    ui,
+                                    &palette,
+                                    &lastfm_toggle,
+                                    &mut app.settings.lastfm_enabled,
+                                )
+                                .changed()
+                                {
+                                    state.changed = true;
+                                    app.actions.push(Action::SetLastFmEnabled(
+                                        app.settings.lastfm_enabled,
+                                    ));
+                                }
+                            } else if settings_button(ui, &palette, &gettext(locale, "Connect"))
+                                .clicked()
+                            {
+                                app.settings.lastfm_enabled = true;
+                                state.changed = true;
+                                app.actions.push(Action::SetLastFmEnabled(true));
+                                if proxy_ready {
+                                    app.actions.push(Action::ConnectLastFm);
+                                }
+                            }
+                        });
+                    });
+                    if app.settings.lastfm_enabled {
+                        ui.add_space(10.0);
+                        let locked = matches!(
+                            app.lastfm_status,
+                            crate::lastfm::LastFmStatus::Connected { .. }
+                                | crate::lastfm::LastFmStatus::Authorizing
+                        );
+                        let mut edited_now = false;
+                        let mut commit = false;
+                        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if !proxy_ready
+                            || !app.settings.lastfm_api_key.trim().is_empty()
+                            || !app.settings.lastfm_api_secret.trim().is_empty()
+                        {
+                            ui.add_enabled_ui(!locked, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    let half = ((ui.available_width() - 12.0) / 2.0).max(80.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(half);
+                                        let label = gettext(locale, "API key");
+                                        let response = widgets::labeled_field(
+                                            ui,
+                                            &palette,
+                                            locale,
+                                            &label,
+                                            &mut app.settings.lastfm_api_key,
+                                            &label,
+                                            false,
+                                        );
+                                        if response.changed() {
+                                            edited_now = true;
+                                            app.actions.push(Action::LastFmEdited);
+                                        }
+                                        if response.lost_focus() || (response.has_focus() && enter)
+                                        {
+                                            commit = true;
+                                        }
+                                    });
+                                    ui.vertical(|ui| {
+                                        ui.set_width(half);
+                                        let label = gettext(locale, "API secret");
+                                        let response = widgets::labeled_field(
+                                            ui,
+                                            &palette,
+                                            locale,
+                                            &label,
+                                            &mut app.settings.lastfm_api_secret,
+                                            &label,
+                                            true,
+                                        );
+                                        if response.changed() {
+                                            edited_now = true;
+                                            app.actions.push(Action::LastFmEdited);
+                                        }
+                                        if response.lost_focus() || (response.has_focus() && enter)
+                                        {
+                                            commit = true;
+                                        }
+                                    });
+                                });
+                            });
+                            if !locked && commit && (app.lastfm_credentials_dirty || edited_now) {
+                                state.changed = true;
+                                app.actions.push(Action::SaveLastFmCredentials);
+                            }
+                            ui.add_space(10.0);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            match &app.lastfm_status {
+                                crate::lastfm::LastFmStatus::Connected { username } => {
+                                    if settings_button(ui, &palette, &gettext(locale, "Disconnect"))
+                                        .clicked()
+                                    {
+                                        app.actions.push(Action::DisconnectLastFm);
+                                    }
+                                    let label = gettext(locale, "Connected as {username}")
+                                        .replace("{username}", username);
+                                    if settings_icon_button(
+                                        ui,
+                                        &palette,
+                                        Some(Icon::ExternalLink),
+                                        true,
+                                        &label,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                            crate::lastfm::profile_url(username),
+                                        ));
+                                    }
+                                    if app.lastfm_pending > 0 {
+                                        let queued = gettext(locale, "{count} queued")
+                                            .replace("{count}", &app.lastfm_pending.to_string());
+                                        theme::subtle(ui, &palette, &queued);
+                                        if settings_button(ui, &palette, &gettext(locale, "Retry"))
+                                            .clicked()
+                                        {
+                                            app.actions.push(Action::FlushLastFm);
+                                        }
+                                    } else if let Some(last) = &app.lastfm_last_scrobbled {
+                                        theme::subtle(
+                                            ui,
+                                            &palette,
+                                            &format!("{} - {}", last.artist, last.track),
+                                        );
+                                    }
+                                }
+                                crate::lastfm::LastFmStatus::Authorizing => {
+                                    if settings_button(ui, &palette, &gettext(locale, "Cancel"))
+                                        .clicked()
+                                    {
+                                        app.actions.push(Action::CancelLastFmConnect);
+                                    }
+                                    theme::subtle(
+                                        ui,
+                                        &palette,
+                                        &gettext(locale, "Waiting for Last.fm..."),
+                                    );
+                                }
+                                status => {
+                                    let ready = proxy_ready
+                                        || (!app.settings.lastfm_api_key.trim().is_empty()
+                                            && !app.settings.lastfm_api_secret.trim().is_empty());
+                                    if ui
+                                        .add_enabled_ui(ready, |ui| {
+                                            theme::pill_button(
+                                                ui,
+                                                &palette,
+                                                &gettext(locale, "Connect"),
+                                                true,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        state.changed = true;
+                                        app.actions.push(Action::ConnectLastFm);
+                                    }
+                                    if !proxy_ready
+                                        && settings_icon_button(
+                                            ui,
+                                            &palette,
+                                            Some(Icon::ExternalLink),
+                                            true,
+                                            &gettext(locale, "Get API key"),
+                                            false,
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                            crate::lastfm::API_KEY_CREATE_URL,
+                                        ));
+                                    }
+                                    match status {
+                                        crate::lastfm::LastFmStatus::SessionExpired => {
+                                            theme::subtle(
+                                                ui,
+                                                &palette,
+                                                &gettext(locale, "Session expired"),
+                                            );
+                                        }
+                                        crate::lastfm::LastFmStatus::Error(message) => {
+                                            theme::subtle(ui, &palette, message);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+
+                if services_rows[1].matches(needle, &search_scope) {
+                    widgets::setting_row_separator(ui, &palette);
+                    let subtitle = match &app.listenbrainz_status {
+                        crate::listenbrainz::ListenBrainzStatus::Connected { username } => {
+                            gettext(locale, "Connected as {username}")
+                                .replace("{username}", username)
+                        }
+                        crate::listenbrainz::ListenBrainzStatus::Validating => {
+                            gettext(locale, "Checking token...").into_owned()
+                        }
+                        _ => listenbrainz_toggle.to_string(),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        draw_listenbrainz_badge(ui);
+                        let ctrl_w = if app.settings.listenbrainz_enabled {
+                            60.0
+                        } else {
+                            settings_button_width(ui, &gettext(locale, "Connect")) + 16.0
+                        };
+                        ui.vertical(|ui| {
+                            ui.set_max_width((ui.available_width() - ctrl_w).max(100.0));
+                            theme::text(ui, "ListenBrainz", theme::semibold(14.0), palette.text);
+                            theme::text(ui, subtitle, theme::medium(12.0), desc_color);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if app.settings.listenbrainz_enabled {
+                                if widgets::switch(
+                                    ui,
+                                    &palette,
+                                    &listenbrainz_toggle,
+                                    &mut app.settings.listenbrainz_enabled,
+                                )
+                                .changed()
+                                {
+                                    state.changed = true;
+                                    app.actions.push(Action::SetListenBrainzEnabled(
+                                        app.settings.listenbrainz_enabled,
+                                    ));
+                                }
+                            } else if settings_button(ui, &palette, &gettext(locale, "Connect"))
+                                .clicked()
+                            {
+                                app.settings.listenbrainz_enabled = true;
+                                state.changed = true;
+                                app.actions.push(Action::SetListenBrainzEnabled(true));
+                            }
+                        });
+                    });
+                    if app.settings.listenbrainz_enabled {
+                        ui.add_space(10.0);
+                        let lb_locked = matches!(
+                            app.listenbrainz_status,
+                            crate::listenbrainz::ListenBrainzStatus::Connected { .. }
+                                | crate::listenbrainz::ListenBrainzStatus::Validating
+                        );
+                        let mut lb_edited = false;
+                        let mut lb_commit = false;
+                        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        ui.add_enabled_ui(!lb_locked, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                let half = ((ui.available_width() - 12.0) / 2.0).max(80.0);
+                                ui.vertical(|ui| {
+                                    ui.set_width(half);
+                                    let label = gettext(locale, "User token");
+                                    let response = widgets::labeled_field(
+                                        ui,
+                                        &palette,
+                                        locale,
+                                        &label,
+                                        &mut app.settings.listenbrainz_token,
+                                        &label,
+                                        true,
+                                    );
+                                    if response.changed() {
+                                        lb_edited = true;
+                                        app.actions.push(Action::ListenBrainzEdited);
+                                    }
+                                    if response.lost_focus() || (response.has_focus() && enter) {
+                                        lb_commit = true;
+                                    }
+                                });
+                                ui.vertical(|ui| {
+                                    ui.set_width(half);
+                                    let label = gettext(locale, "Server URL");
+                                    let response = widgets::labeled_field(
+                                        ui,
+                                        &palette,
+                                        locale,
+                                        &label,
+                                        &mut app.settings.listenbrainz_url,
+                                        crate::listenbrainz::DEFAULT_API_URL,
+                                        false,
+                                    );
+                                    if response.changed() {
+                                        lb_edited = true;
+                                        app.actions.push(Action::ListenBrainzEdited);
+                                    }
+                                    if response.lost_focus() || (response.has_focus() && enter) {
+                                        lb_commit = true;
+                                    }
+                                });
+                            });
+                        });
+                        if !lb_locked
+                            && lb_commit
+                            && (app.listenbrainz_credentials_dirty || lb_edited)
+                        {
+                            state.changed = true;
+                            app.actions.push(Action::SaveListenBrainzConfig);
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            match &app.listenbrainz_status {
+                                crate::listenbrainz::ListenBrainzStatus::Connected { username } => {
+                                    if settings_button(ui, &palette, &gettext(locale, "Disconnect"))
+                                        .clicked()
+                                    {
+                                        state.changed = true;
+                                        app.actions.push(Action::DisconnectListenBrainz);
+                                    }
+                                    let label = gettext(locale, "Connected as {username}")
+                                        .replace("{username}", username);
+                                    if let Some(url) = crate::listenbrainz::profile_url(
+                                        &app.settings.listenbrainz_url,
+                                        username,
+                                    ) {
+                                        if settings_icon_button(
+                                            ui,
+                                            &palette,
+                                            Some(Icon::ExternalLink),
+                                            true,
+                                            &label,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                        }
+                                    } else {
+                                        theme::subtle(ui, &palette, &label);
+                                    }
+                                    if app.listenbrainz_pending > 0 {
+                                        let queued = gettext(locale, "{count} queued").replace(
+                                            "{count}",
+                                            &app.listenbrainz_pending.to_string(),
+                                        );
+                                        theme::subtle(ui, &palette, &queued);
+                                        if settings_button(ui, &palette, &gettext(locale, "Retry"))
+                                            .clicked()
+                                        {
+                                            app.actions.push(Action::FlushListenBrainz);
+                                        }
+                                    } else if let Some(last) = &app.listenbrainz_last_scrobbled {
+                                        theme::subtle(
+                                            ui,
+                                            &palette,
+                                            &format!("{} - {}", last.artist, last.track),
+                                        );
+                                    }
+                                }
+                                crate::listenbrainz::ListenBrainzStatus::Validating => {
+                                    theme::subtle(
+                                        ui,
+                                        &palette,
+                                        &gettext(locale, "Checking token..."),
+                                    );
+                                }
+                                status => {
+                                    let ready = !app.settings.listenbrainz_token.trim().is_empty();
+                                    if ui
+                                        .add_enabled_ui(ready, |ui| {
+                                            theme::pill_button(
+                                                ui,
+                                                &palette,
+                                                &gettext(locale, "Connect"),
+                                                true,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        state.changed = true;
+                                        app.actions.push(Action::ConnectListenBrainz);
+                                    }
+                                    if settings_icon_button(
+                                        ui,
+                                        &palette,
+                                        Some(Icon::ExternalLink),
+                                        true,
+                                        &gettext(locale, "Get token"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                            crate::listenbrainz::TOKEN_SETTINGS_URL,
+                                        ));
+                                    }
+                                    match status {
+                                        crate::listenbrainz::ListenBrainzStatus::InvalidToken => {
+                                            theme::subtle(
+                                                ui,
+                                                &palette,
+                                                &gettext(locale, "Invalid token"),
+                                            );
+                                        }
+                                        crate::listenbrainz::ListenBrainzStatus::Error(message) => {
+                                            theme::subtle(ui, &palette, message);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            },
+        );
+    }
+
+    if options_any {
+        card(ui, &palette, |ui| {
+            let mut opts_changed = false;
+            filtered_row(ui, &palette, needle, &search_scope, &option_rows[0], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &now_playing_toggle,
+                    &mut app.settings.lastfm_now_playing,
+                )
+                .changed()
+                {
+                    opts_changed = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, &search_scope, &option_rows[1], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &sync_loved_toggle,
+                    &mut app.settings.lastfm_sync_loved,
+                )
+                .changed()
+                {
+                    opts_changed = true;
+                }
+            });
+            filtered_row_sized(
+                ui,
+                &palette,
+                needle,
+                &search_scope,
+                &option_rows[2],
+                240.0,
+                |ui| {
+                    let mut pct = app.settings.lastfm_scrobble_percent.clamp(
+                        crate::scrobble::MIN_SCROBBLE_PERCENT,
+                        crate::scrobble::MAX_SCROBBLE_PERCENT,
+                    );
+                    let resp = setting_slider(
+                        ui,
+                        &palette,
+                        &mut pct,
+                        crate::scrobble::MIN_SCROBBLE_PERCENT
+                            ..=crate::scrobble::MAX_SCROBBLE_PERCENT,
+                        |s| s.step_by(5.0),
+                        |v| v.speed(1.0).suffix("%"),
+                    );
+                    if resp.changed() {
+                        app.settings.lastfm_scrobble_percent = pct;
+                        opts_changed = true;
+                    }
+                },
+            );
+            filtered_row(ui, &palette, needle, &search_scope, &option_rows[3], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &all_artists_toggle,
+                    &mut app.settings.lastfm_all_artists,
+                )
+                .changed()
+                {
+                    opts_changed = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, &search_scope, &option_rows[4], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &strip_remaster_toggle,
+                    &mut app.settings.lastfm_clean_tags,
+                )
+                .changed()
+                {
+                    opts_changed = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, &search_scope, &option_rows[5], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &strip_feat_toggle,
+                    &mut app.settings.lastfm_strip_feat,
+                )
+                .changed()
+                {
+                    opts_changed = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, &search_scope, &option_rows[6], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &scrobble_videos_toggle,
+                    &mut app.settings.lastfm_scrobble_videos,
+                )
+                .changed()
+                {
+                    opts_changed = true;
+                }
+            });
+            if opts_changed {
+                state.changed = true;
+                app.actions.push(Action::UpdateScrobbleOptions);
+            }
+        });
+    }
+}
+
+fn draw_preferences_section(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<'_>) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let needle = state.needle;
+    let preferences = "Preferences";
+    let keep_playing = gettext(locale, "Keep music playing when the window closes");
+    let notch_widget = gettext(locale, "MacBook notch widget");
+    let launch_login = gettext(locale, "Launch at login");
+    let start_minimized = gettext(locale, "Start minimized");
+    let enable_luna = gettext(locale, "Enable TidaLuna plugins");
+
+    let card1_rows = [
+        RowText::new(
+            gettext(locale, "Language"),
+            gettext(
+                locale,
+                "System follows your computer's language. Untranslated text stays in English.",
+            ),
+        )
+        .test("select-language"),
+        RowText::new(
+            launch_login.clone(),
+            gettext(locale, "Open Tidalfast when you log in to this computer."),
+        )
+        .test("switch-startup")
+        .when(crate::autostart::supported()),
+        RowText::new(
+            keep_playing.clone(),
+            super::keys::platform_shortcut(
+                &gettext(
+                    locale,
+                    "Tidalfast hides to the system tray. Quit from the tray menu or with Ctrl+Q.",
+                ),
+                &gettext(
+                    locale,
+                    "Tidalfast hides to the system tray. Quit from the tray menu or with Cmd+Q.",
+                ),
+            )
+            .to_owned(),
+        )
+        .test("switch-close-to-tray"),
+        RowText::new(
+            start_minimized.clone(),
+            gettext(
+                locale,
+                "When Tidalfast opens at login, start with the window minimized.",
+            ),
+        )
+        .when(crate::autostart::supported()),
+        RowText::new(
+            notch_widget.clone(),
+            gettext(
+                locale,
+                "Show interactive Now Playing widget when hovering over the notch.",
+            ),
+        )
+        .when(cfg!(target_os = "macos")),
+    ];
+    let card2_rows = [RowText::new(
+        enable_luna.clone(),
+        gettext(
+            locale,
+            "Run TidaLuna plugins inside Tidalfast. Off by default; turning it off unloads them and keeps them installed.",
+        ),
+    )];
+    let card3_rows = [
+        RowText::new("Terms & Conditions", ""),
+        RowText::new("Privacy Notice", ""),
+    ];
+
+    let card1_any = section_matches(needle, preferences, &card1_rows);
+    let card2_any = section_matches(needle, preferences, &card2_rows);
+    let card3_any = section_matches(needle, preferences, &card3_rows);
+    if !(card1_any || card2_any || card3_any) {
+        return;
+    }
+
+    state.any_visible = true;
+    section_heading(ui, &palette, preferences);
+    if card1_any {
+        let gap = if card2_any || card3_any { 16.0 } else { 40.0 };
+        card_with_gap(
+            ui,
+            &palette,
+            widgets::setting_card_fill(&palette),
+            gap,
+            |ui| {
+                filtered_row(ui, &palette, needle, preferences, &card1_rows[0], |ui| {
+                    language_picker(app, ui);
+                });
+                if crate::autostart::supported() {
+                    filtered_row(ui, &palette, needle, preferences, &card1_rows[1], |ui| {
+                        if widgets::switch(
+                            ui,
+                            &palette,
+                            &launch_login,
+                            &mut app.settings.launch_at_login,
+                        )
+                        .changed()
+                        {
+                            state.changed = true;
+                        }
+                    });
+                }
+                filtered_row(ui, &palette, needle, preferences, &card1_rows[2], |ui| {
+                    if widgets::switch(
+                        ui,
+                        &palette,
+                        &keep_playing,
+                        &mut app.settings.keep_playing_in_background,
+                    )
+                    .changed()
+                    {
+                        state.changed = true;
+                    }
+                });
+                if crate::autostart::supported() {
+                    filtered_row(ui, &palette, needle, preferences, &card1_rows[3], |ui| {
+                        if widgets::switch(
+                            ui,
+                            &palette,
+                            &start_minimized,
+                            &mut app.settings.start_minimized,
+                        )
+                        .changed()
+                        {
+                            state.changed = true;
+                        }
+                    });
+                }
+                #[cfg(target_os = "macos")]
+                filtered_row(ui, &palette, needle, preferences, &card1_rows[4], |ui| {
+                    if widgets::switch(
+                        ui,
+                        &palette,
+                        &notch_widget,
+                        &mut app.settings.mac_notch_widget,
+                    )
+                    .changed()
+                    {
+                        state.changed = true;
+                    }
+                });
+            },
+        );
+    }
+
+    if card2_any {
+        let gap = if card3_any { 16.0 } else { 40.0 };
+        card_with_gap(
+            ui,
+            &palette,
+            widgets::setting_card_fill(&palette),
+            gap,
+            |ui| {
+                filtered_row(ui, &palette, needle, preferences, &card2_rows[0], |ui| {
+                    if widgets::switch(
+                        ui,
+                        &palette,
+                        &enable_luna,
+                        &mut app.settings.plugins.luna_enabled,
+                    )
+                    .changed()
+                    {
+                        state.changed = true;
+                    }
+                    if app.settings.plugins.luna_enabled
+                        && settings_icon_button(
+                            ui,
+                            &palette,
+                            Some(Icon::ChevronRight),
+                            true,
+                            &gettext(locale, "Manage"),
+                            false,
+                        )
+                        .clicked()
+                    {
+                        app.actions.push(Action::Open(Page::Plugins));
+                    }
+                });
+            },
+        );
+    }
+
+    if card3_any {
+        card(ui, &palette, |ui| {
+            if card3_rows[0].matches(needle, preferences)
+                && clickable_row(
+                    ui,
+                    &palette,
+                    &card3_rows[0].title,
+                    "",
+                    None,
+                    Icon::ExternalLink,
+                )
+                .clicked()
+            {
+                ui.ctx()
+                    .open_url(egui::OpenUrl::new_tab("https://tidal.com/terms"));
+            }
+            if card3_rows[1].matches(needle, preferences)
+                && clickable_row(
+                    ui,
+                    &palette,
+                    &card3_rows[1].title,
+                    "",
+                    None,
+                    Icon::ExternalLink,
+                )
+                .clicked()
+            {
+                ui.ctx()
+                    .open_url(egui::OpenUrl::new_tab("https://tidal.com/privacy"));
+            }
+        });
+    }
+}
+
+fn draw_about_tab(app: &mut App, ui: &mut egui::Ui, state: &mut SettingsState<'_>) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let needle = state.needle;
+    let about = gettext(locale, "About");
+    let not_affiliated = gettext(locale, "Tidalfast is not affiliated with TIDAL.");
+    let check_for_updates = gettext(locale, "Check for updates");
+    let checking = gettext(locale, "Checking…");
+    let keyboard_shortcuts = gettext(locale, "Keyboard shortcuts");
+    let source_code = gettext(locale, "Source code");
+    let licenses = gettext(locale, "Licenses");
+    let about_rows = [
+        RowText::new(
+            format!("Version Tidalfast {}", env!("CARGO_PKG_VERSION")),
+            not_affiliated.clone(),
+        ),
+        RowText::new(
+            format!("Release notes {check_for_updates} {checking}"),
+            format!("{keyboard_shortcuts} {source_code} {licenses}"),
+        ),
+    ];
+    if section_matches(needle, &about, &about_rows) {
+        state.any_visible = true;
+        section(ui, &palette, &about, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let (tile, _) = ui.allocate_exact_size(Vec2::splat(72.0), egui::Sense::hover());
+                let tile_fill = if palette.tidal_dark() {
+                    Color32::BLACK
+                } else {
+                    palette.surface
+                };
+                ui.painter().rect(
+                    tile,
+                    CornerRadius::same(12),
+                    tile_fill,
+                    Stroke::new(1.0, widgets::setting_card_line(&palette)),
+                    egui::StrokeKind::Inside,
+                );
+                theme::logo(ui, tile.center(), 38.0, palette.text);
+                let check_label = if app.update_checking {
+                    &checking
+                } else {
+                    &check_for_updates
+                };
+                let buttons_w = settings_button_width(ui, "Release notes")
+                    + settings_button_width(ui, check_label)
+                    + 36.0;
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - buttons_w).max(140.0));
+                    ui.add_space(4.0);
+                    theme::text(ui, "Version", theme::semibold(15.0), palette.text);
+                    theme::text(
+                        ui,
+                        format!("Tidalfast {}", env!("CARGO_PKG_VERSION")),
+                        theme::medium(13.0),
+                        if palette.tidal_dark() {
+                            Color32::from_rgb(175, 175, 182)
+                        } else {
+                            palette.secondary
+                        },
+                    );
+                    ui.add_space(2.0);
+                    theme::text(
+                        ui,
+                        not_affiliated.as_ref(),
+                        theme::regular(12.5),
+                        palette.secondary,
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if settings_icon_button(
+                        ui,
+                        &palette,
+                        Some(Icon::Refresh),
+                        false,
+                        check_label,
+                        false,
+                    )
+                    .clicked()
+                        && !app.update_checking
+                    {
+                        app.actions.push(Action::CheckForUpdates);
+                    }
+                    if settings_button(ui, &palette, "Release notes").clicked() {
+                        app.actions
+                            .push(Action::ShowDialog(Dialog::WhatsNew { since: None }));
+                    }
+                });
+            });
+            ui.add_space(16.0);
+            let y = ui.cursor().top();
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                y,
+                Stroke::new(1.0, widgets::setting_card_line(&palette)),
+            );
+            ui.add_space(15.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if settings_icon_button(
+                    ui,
+                    &palette,
+                    Some(Icon::Info),
+                    false,
+                    &keyboard_shortcuts,
+                    false,
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::ShowDialog(Dialog::Shortcuts));
+                }
+                if settings_icon_button(
+                    ui,
+                    &palette,
+                    Some(Icon::ExternalLink),
+                    true,
+                    &source_code,
+                    false,
+                )
+                .clicked()
+                {
+                    ui.ctx()
+                        .open_url(egui::OpenUrl::new_tab(env!("CARGO_PKG_REPOSITORY")));
+                }
+                if settings_icon_button(
+                    ui,
+                    &palette,
+                    Some(Icon::ExternalLink),
+                    true,
+                    &licenses,
+                    false,
+                )
+                .clicked()
+                {
+                    let repository = env!("CARGO_PKG_REPOSITORY").trim_end_matches('/');
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                        "{repository}/blob/main/LICENSE"
+                    )));
+                }
+            });
+        });
+    }
+
+    let updates = gettext(locale, "Updates");
+    let update_checks = gettext(locale, "Automatic update checks");
+    let download_updates = gettext(locale, "Download updates automatically");
+    let update_channel = gettext(locale, "Update channel");
+    let channel_labels = [
+        pgettext(locale, "update channel", "Stable"),
+        pgettext(locale, "update channel", "Beta"),
+        pgettext(locale, "update channel", "Dev"),
+    ];
+    let updates_rows = [
+        RowText::new(
+            update_checks.clone(),
+            gettext(
+                locale,
+                "Checks for a new version once a day. No personal data is sent.",
+            ),
+        ),
+        RowText::new(
+            download_updates.clone(),
+            gettext(
+                locale,
+                "Downloads in the background. You choose when to restart.",
+            ),
+        ),
+        RowText::new(
+            update_channel.clone(),
+            gettext(
+                locale,
+                "Stable gets tested releases. Beta and Dev get new features earlier and may be rougher.",
+            ),
+        ),
+    ];
+    if section_matches(needle, &updates, &updates_rows) {
+        state.any_visible = true;
+        section(ui, &palette, &updates, |ui| {
+            filtered_row(ui, &palette, needle, &updates, &updates_rows[0], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &update_checks,
+                    &mut app.settings.check_for_updates,
+                )
+                .changed()
+                {
+                    state.changed = true;
+                }
+            });
+            filtered_row(ui, &palette, needle, &updates, &updates_rows[1], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &download_updates,
+                    &mut app.settings.download_updates_automatically,
+                )
+                .changed()
+                {
+                    state.changed = true;
+                }
+            });
+            let channels_width = channel_labels
+                .iter()
+                .map(|label| settings_button_width(ui, label))
+                .sum::<f32>()
+                + 6.0 * 2.0;
+            filtered_row_sized(
+                ui,
+                &palette,
+                needle,
+                &updates,
+                &updates_rows[2],
+                channels_width,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        // Laid right to left, so the last channel goes first.
+                        for (channel, label) in crate::settings::UpdateChannel::ALL
+                            .iter()
+                            .zip(&channel_labels)
+                            .rev()
+                        {
+                            let active = app.settings.update_channel == *channel;
+                            if settings_icon_button(ui, &palette, None, false, label, active)
+                                .clicked()
+                                && !active
+                            {
+                                app.actions.push(Action::SetUpdateChannel(*channel));
+                            }
+                        }
+                    });
+                },
+            );
+        });
+    }
+
+    let built_with = "Tidalfast is built using the following:";
+    let license_rows = [RowText::new(built_with, ABOUT_CREDITS.join(" "))];
+    if section_matches(needle, built_with, &license_rows) {
+        state.any_visible = true;
+        section_heading(ui, &palette, built_with);
+        outlined_card(ui, &palette, 40.0, |ui| {
+            let mono_color = if palette.tidal_dark() {
+                Color32::from_rgb(160, 160, 168)
+            } else {
+                palette.secondary
+            };
+            egui::ScrollArea::vertical()
+                .id_salt("about-licenses-scroll")
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for credit in ABOUT_CREDITS {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(*credit)
+                                    .font(egui::FontId::monospace(12.0))
+                                    .color(palette.text),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(ABOUT_LICENSES)
+                                .font(egui::FontId::monospace(11.5))
+                                .color(mono_color),
+                        )
+                        .wrap(),
+                    );
+                });
+        });
+    }
+}
+
+/// One of TIDAL's radio choices (used for Video quality): a radio dot, the
+/// name 14/20 w600 and its format 12/18 w500 under it. Returns whether it
+/// was clicked.
 fn quality_choice(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -2958,6 +4097,9 @@ fn quality_choice(
         Vec2::splat(20.0),
     );
     let mut words = [None; 2];
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() {
@@ -2967,18 +4109,7 @@ fn quality_choice(
                 palette.surface.gamma_multiply(0.6),
             );
         }
-        let center = egui::pos2(rect.left() + 10.0, rect.center().y);
-        if selected {
-            let quality = match level {
-                "Max" => crate::tidal_engine::Quality::HiResLossless,
-                "High" => crate::tidal_engine::Quality::Lossless,
-                _ => crate::tidal_engine::Quality::Low,
-            };
-            painter.circle_filled(center, 10.0, palette.playing(quality));
-            painter.circle_filled(center, 4.0, palette.window);
-        } else {
-            painter.circle_stroke(center, 9.0, Stroke::new(1.5, palette.secondary));
-        }
+        paint_radio_dot(painter, palette, circle.center(), selected, level);
         let x = rect.left() + 36.0;
         words[0] = Some(painter.text(
             egui::pos2(x, rect.top() + 1.0),
@@ -2993,7 +4124,7 @@ fn quality_choice(
             detail,
             theme::medium(12.0),
             if palette.tidal_dark() {
-                egui::Color32::from_rgb(175, 175, 182)
+                Color32::from_rgb(175, 175, 182)
             } else {
                 palette.secondary
             },
@@ -3020,18 +4151,6 @@ fn quality_choice(
     response.clicked()
 }
 
-/// TIDAL's `data-test` and level for a streaming quality: its Low covers
-/// AAC (96 and 320 kbps), High is 16-bit lossless and Max hi-res.
-fn tidal_quality(name: &str) -> (Option<&'static str>, &'static str) {
-    match name {
-        "LOW" => (Some("audio-quality-low"), "Low"),
-        "LOSSLESS" => (Some("audio-quality-high"), "High"),
-        "HI_RES_LOSSLESS" => (Some("audio-quality-max"), "Max"),
-        _ => (None, "Low"),
-    }
-}
-
-/// A band's frequency the short way: 60, 170, 1K, 16K.
 /// The interface language: System first, then each language by its own name,
 /// so a reader can find theirs whatever language the app is showing.
 fn language_picker(app: &mut App, ui: &mut egui::Ui) {
@@ -3082,6 +4201,29 @@ const ABOUT_CREDITS: &[&str] = &[
     "Based on Spotifast by Carmine Paolino (MIT)",
     "OpenH264 Video Codec provided by Cisco Systems, Inc.",
 ];
+
+/// Third-party open-source attribution displayed in About's scrollable
+/// license box, matching TIDAL 2.49.0's About layout.
+const ABOUT_LICENSES: &str = "\
+egui / eframe - MIT OR Apache-2.0
+Copyright (c) Emil Ernerfeldt
+
+Symphonia - MPL-2.0
+Copyright (c) The Project Symphonia Developers
+
+reqwest / tokio - MIT OR Apache-2.0
+Copyright (c) Sean McArthur & Tokio Contributors
+
+serde / serde_json - MIT OR Apache-2.0
+Copyright (c) Erick Tryzelaar & David Tolnay
+
+Lucide Icons - ISC License
+Copyright (c) Lucide Contributors
+
+Hanken Grotesk - SIL Open Font License 1.1
+Copyright (c) Hanken Design Co.
+
+TidaLuna compatibility layer - MIT";
 
 #[cfg(test)]
 mod tests {
@@ -3212,5 +4354,35 @@ mod tests {
             assert!(response.rect.width() > ui.spacing().slider_width);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn settings_249_helpers_render_cleanly_in_dark_and_light() {
+        for palette in [
+            crate::theme::Palette::dark(),
+            crate::theme::Palette::light(),
+        ] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            crate::theme::apply(&ctx, &palette);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let tex = super::quality_glow_texture(ui.ctx());
+                assert_eq!(tex.size(), [64, 24]);
+                let btn = super::settings_button(ui, &palette, "Edit profile");
+                assert!(btn.rect.height() >= 32.0);
+                super::outlined_card(ui, &palette, 16.0, |ui| {
+                    let row = super::clickable_row(
+                        ui,
+                        &palette,
+                        "Blocked",
+                        "View and edit your blocked content.",
+                        Some("View"),
+                        crate::theme::Icon::ChevronRight,
+                    );
+                    assert!(row.rect.height() >= 40.0);
+                });
+            });
+            output.textures_delta.clear();
+        }
     }
 }

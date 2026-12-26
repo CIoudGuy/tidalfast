@@ -640,36 +640,57 @@ pub fn picker(
     changed
 }
 
-/// The preview's picture, made once: a small gradient, drawn with rounded
-/// corners as a texture.
+/// The preview's picture, made once: TIDAL 2.49.0's gradients for Color
+/// (`180deg, #bc4a3c -> #92342e`) and Blur (`165deg, #40689c 0%, #965456 52%,
+/// #aa4234 80%, #762a2a 100%`, softened like `blur(8px) scale(1.2)`), drawn
+/// with rounded corners as a texture.
 fn preview(ctx: &egui::Context, choice: PlayerBackground) -> egui::TextureHandle {
     let id = egui::Id::new(("player-background-preview", choice));
     if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
         return texture;
     }
-    let (w, h) = (36usize, 24usize);
+    let (w, h) = (72usize, 48usize);
     let mut pixels = Vec::with_capacity(w * h);
     let mix = |a: [f32; 3], b: [f32; 3], t: f32| {
+        let t = t.clamp(0.0, 1.0);
         Color32::from_rgb(
-            (a[0] + (b[0] - a[0]) * t) as u8,
-            (a[1] + (b[1] - a[1]) * t) as u8,
-            (a[2] + (b[2] - a[2]) * t) as u8,
+            (a[0] + (b[0] - a[0]) * t).round() as u8,
+            (a[1] + (b[1] - a[1]) * t).round() as u8,
+            (a[2] + (b[2] - a[2]) * t).round() as u8,
         )
+    };
+    const BLUR_STOPS: [(f32, [f32; 3]); 4] = [
+        (0.00, [0x40 as f32, 0x68 as f32, 0x9c as f32]),
+        (0.52, [0x96 as f32, 0x54 as f32, 0x56 as f32]),
+        (0.80, [0xaa as f32, 0x42 as f32, 0x34 as f32]),
+        (1.00, [0x76 as f32, 0x2a as f32, 0x2a as f32]),
+    ];
+    let sample_blur = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        for window in BLUR_STOPS.windows(2) {
+            let (t0, c0) = window[0];
+            let (t1, c1) = window[1];
+            if t <= t1 {
+                let local = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+                return mix(c0, c1, local);
+            }
+        }
+        mix(BLUR_STOPS[3].1, BLUR_STOPS[3].1, 0.0)
     };
     for y in 0..h {
         for x in 0..w {
             let (fx, fy) = (x as f32 / (w - 1) as f32, y as f32 / (h - 1) as f32);
             pixels.push(match choice {
                 PlayerBackground::Color => mix(
-                    [0xbe as f32, 0x4a as f32, 0x3e as f32],
-                    [0x93 as f32, 0x37 as f32, 0x32 as f32],
+                    [0xbc as f32, 0x4a as f32, 0x3c as f32],
+                    [0x92 as f32, 0x34 as f32, 0x2e as f32],
                     fy,
                 ),
-                PlayerBackground::Blur => mix(
-                    [0x5a as f32, 0x5f as f32, 0x8c as f32],
-                    [0xb4 as f32, 0x48 as f32, 0x42 as f32],
-                    (fx * 0.35 + fy * 0.65).clamp(0.0, 1.0),
-                ),
+                PlayerBackground::Blur => {
+                    // 165 deg clockwise from top: unit vector (sin 165°, -cos 165°).
+                    let proj = (fx - 0.5) * 0.2588 + (fy - 0.5) * 0.9659;
+                    sample_blur(0.5 + proj * 0.72)
+                }
             });
         }
     }

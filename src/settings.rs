@@ -375,6 +375,10 @@ pub struct Settings {
     pub allow_ai: bool,
     /// TIDAL's "Audio metadata": BPM and key columns in the track lists.
     pub audio_metadata: bool,
+    /// TIDAL's "Alphanumeric keys": show track keys as Camelot wheel codes
+    /// (e.g. 5A, 11B) when on, or standard musical keys (e.g. Cm, A) when off.
+    #[serde(default = "default_true")]
+    pub alphanumeric_keys: bool,
     /// TIDAL's "Hide Uploads tab": Home without its Uploads tab.
     pub hide_uploads_tab: bool,
     /// TIDAL's "Show collection in sidebar": the collection's pages as
@@ -661,6 +665,7 @@ impl Default for Settings {
             allow_explicit: true,
             allow_ai: false,
             audio_metadata: false,
+            alphanumeric_keys: true,
             hide_uploads_tab: false,
             collection_in_sidebar: false,
             volume: u16::MAX,
@@ -2148,5 +2153,19 @@ mod session_tests {
         let read: super::Settings =
             serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(read.launch_at_login && read.start_minimized && read.offline_mode);
+    }
+
+    #[test]
+    fn alphanumeric_keys_defaults_to_true_and_roundtrips() {
+        assert!(super::Settings::default().alphanumeric_keys);
+        let old: super::Settings = serde_json::from_str(r#"{"audio_metadata": true}"#).unwrap();
+        assert!(old.alphanumeric_keys);
+        let off = super::Settings {
+            alphanumeric_keys: false,
+            ..super::Settings::default()
+        };
+        let read: super::Settings =
+            serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!read.alphanumeric_keys);
     }
 }

@@ -219,7 +219,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     egui::Stroke::new(
                         1.0,
                         if palette.tidal_dark() {
-                            Color32::from_white_alpha(20)
+                            // TIDAL 2.49.0's `0 -1px 0 0 rgba(255,255,255,0.08)` over #000000.
+                            Color32::from_rgb(20, 20, 20)
                         } else {
                             palette.outline
                         }
@@ -1094,10 +1095,15 @@ fn now_playing_block(
                     .or_else(|| plugin_dom::anchor_look(keys::TITLE_LINK).and_then(|l| l.words()))
             })?
         });
+    let native_footer_bg = if palette.tidal_dark() {
+        Color32::from_rgb(30, 30, 30)
+    } else {
+        palette.panel
+    };
     let title_color = title_color(
         title_look_color,
         card.is_some(),
-        || plugin_dom::surface(keys::FOOTER, palette.panel),
+        || plugin_dom::surface(keys::FOOTER, native_footer_bg),
         palette.window,
         palette.text,
     );
@@ -1123,8 +1129,20 @@ fn now_playing_block(
         )
     };
     plugin_dom::player_part(PlayerPart::Title, title_response.rect);
-    // An uploaded song carries TIDAL's upload badge after its title.
+    // Explicit tracks carry TIDAL's inline E badge right after the title,
+    // followed by the upload badge when applicable.
     let mut after_title = title_response.rect.right_center() + vec2(6.0, 0.0);
+    if matches!(&song, Some(crate::api::models::PlayableItem::Track(track)) if track.explicit)
+        && !title_hidden
+    {
+        let badge = Rect::from_min_size(after_title - vec2(0.0, 8.0), vec2(16.0, 16.0));
+        if badge.right() <= text_rect.right() {
+            super::widgets::paint_explicit(&text_ui, &palette, badge);
+            after_title.x = badge.right() + 6.0;
+            reach = reach.max(badge.right());
+            line_end = line_end.max(badge.right());
+        }
+    }
     if matches!(&song, Some(crate::api::models::PlayableItem::Track(track)) if track.upload)
         && !title_hidden
     {
@@ -1359,7 +1377,7 @@ fn now_playing_block(
     } else {
         (
             Icon::Heart,
-            palette.secondary,
+            rest_ink(&palette),
             palette.text,
             gettext(app.locale, "Add to My Collection"),
         )
@@ -1420,7 +1438,7 @@ fn now_playing_block(
             &mut block_ui,
             Icon::Ban,
             14.0,
-            palette.secondary,
+            rest_ink(&palette),
             palette.text,
             &gettext(app.locale, "Don't play this"),
         )
@@ -1602,7 +1620,13 @@ fn source_line(app: &mut App, ui: &mut egui::Ui, from: &crate::model::PlayingFro
         ui.spacing_mut().item_spacing.x = 4.0;
         let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
         let icon = Rect::from_center_size(icon_rect.center() + vec2(0.0, 1.0), Vec2::splat(12.0));
-        Icon::Link.image(color, 12.0).paint_at(ui, icon);
+        let source_icon = match page.as_ref() {
+            Some(Page::Mix(_) | Page::Radio(_)) => Icon::Radio,
+            Some(Page::Playlist(_)) => Icon::ListMusic,
+            Some(Page::Album(_)) => Icon::Disc,
+            _ => Icon::Link,
+        };
+        source_icon.image(color, 12.0).paint_at(ui, icon);
         let words = if page.is_some() {
             theme::link(ui, from.name.as_str(), theme::regular(12.0), color)
         } else {
@@ -2201,7 +2225,11 @@ fn transport(
         .unwrap_or(palette.surface);
     let footer_bg = plugin_dom::fill(keys::FOOTER)
         .filter(|c| c.a() == 255)
-        .unwrap_or(palette.panel);
+        .unwrap_or(if palette.tidal_dark() {
+            Color32::from_rgb(30, 30, 30)
+        } else {
+            palette.panel
+        });
     let clock_bg_at = |keys_pair: [&str; 2], fallback_at: egui::Pos2| -> Color32 {
         let probe = plugin_dom::positioned_box_in(keys_pair[1], time_row, vec2(32.0, 14.0))
             .or_else(|| plugin_dom::positioned_box_in(keys_pair[0], time_row, vec2(32.0, 14.0)))
