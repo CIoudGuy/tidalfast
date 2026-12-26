@@ -494,7 +494,7 @@ pub struct App {
     /// snapshot version from before their answer.
     pub luna_menu: Option<(crate::luna::ContextTarget, u64)>,
     /// The pages behind shelves' "View all", by TIDAL's page path.
-    pub shelf_pages: HashMap<String, Loadable<Vec<crate::api::models::Shelf>>>,
+    pub shelf_pages: HashMap<String, Loadable<std::sync::Arc<Vec<crate::api::models::Shelf>>>>,
     /// The names of those pages, from the link or shelf that opened them.
     pub page_titles: HashMap<String, String>,
     /// TIDAL profiles by user id, for the profile page.
@@ -513,7 +513,7 @@ pub struct App {
     /// (`editorial`) or Uploads (`uploads`).
     pub home_tab: Option<&'static str>,
     /// The shelves of Home's other tabs, by v2 feed.
-    pub home_tabs: HashMap<String, Loadable<Vec<crate::api::models::Shelf>>>,
+    pub home_tabs: HashMap<String, Loadable<std::sync::Arc<Vec<crate::api::models::Shelf>>>>,
     pub remote: Option<RemoteSnapshot>,
     remote_polled_at: Instant,
     remote_poll_pending: bool,
@@ -9557,7 +9557,7 @@ impl App {
             }
             ApiResponse::HomeTab { feed, result } => {
                 let loaded = match result {
-                    Ok(shelves) => Loadable::Loaded(shelves),
+                    Ok(shelves) => Loadable::Loaded(shelves.into()),
                     Err(_) if matches!(self.home_tabs.get(&feed), Some(Loadable::Loaded(_))) => {
                         return;
                     }
@@ -9609,7 +9609,7 @@ impl App {
                 self.shelf_pages.insert(
                     path,
                     match result {
-                        Ok(shelves) => Loadable::Loaded(shelves),
+                        Ok(shelves) => Loadable::Loaded(shelves.into()),
                         Err(error) => Loadable::Failed(friendly_api_error(self.locale, &error)),
                     },
                 );
@@ -17224,9 +17224,9 @@ mod tests {
             Loadable::Loaded(crate::api::models::Profile::default()),
         );
         app.home_tabs
-            .insert("for-you".into(), Loadable::Loaded(Vec::new()));
+            .insert("for-you".into(), Loadable::Loaded(Default::default()));
         app.shelf_pages
-            .insert("pages/x".into(), Loadable::Loaded(Vec::new()));
+            .insert("pages/x".into(), Loadable::Loaded(Default::default()));
         app.page_titles
             .insert("pages/x".into(), "Alice Shelf".into());
         app.radio_pages
@@ -26199,7 +26199,8 @@ mod tests {
         for i in 0..12 {
             let path = format!("pages/p{i}");
             app.touch_page(&Page::Shelf(path.clone()));
-            app.shelf_pages.insert(path, Loadable::Loaded(Vec::new()));
+            app.shelf_pages
+                .insert(path, Loadable::Loaded(Default::default()));
             let id = format!("u{i}");
             app.touch_page(&Page::Profile(id.clone()));
             app.profiles
