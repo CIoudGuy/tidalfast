@@ -17,6 +17,12 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
 const API: &str = "https://lrclib.net/api";
+/// Identifying User-Agent requested by LRCLIB's public API guidelines.
+const LRCLIB_USER_AGENT: &str = concat!(
+    "Tidalfast/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/CIoudGuy/tidalfast)"
+);
 /// Lyrics do not change; a cached answer is good for this long.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A candidate this far from the playing track's length is another
@@ -216,7 +222,7 @@ async fn lookup(http: &reqwest::Client, api: &str, query: &Query) -> Result<Opti
     if title.is_empty() || artist.is_empty() {
         return Ok(None);
     }
-    let duration = (query.duration_ms / 1000).to_string();
+    let duration = ((u64::from(query.duration_ms) + 500) / 1000).to_string();
     let mut exact = vec![
         ("artist_name", artist.as_str()),
         ("track_name", title.as_str()),
@@ -257,7 +263,8 @@ async fn get<T: DeserializeOwned>(
     let response = match http
         .get(format!("{api}{path}"))
         .query(params)
-        .header("Accept", "application/json")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, LRCLIB_USER_AGENT)
         .send()
         .await
     {
@@ -621,12 +628,18 @@ fn loose_match(left: &str, right: &str) -> bool {
 
 // ---- LRC ------------------------------------------------------------------
 
-/// Parses `[mm:ss.xx]` lines. A line may open with several stamps when the
-/// same words repeat; tags such as `[ar:...]` carry no digits and are
-/// skipped. The result is sorted by time.
+/// Parses `[mm:ss.xx]` lines, applying any `[offset:±ms]` tag and stripping
+/// inline Enhanced LRC word timestamps (`<mm:ss.xx>`). A line may open with
+/// several stamps when the same words repeat; tags such as `[ar:...]` carry no
+/// digits and are skipped. The result is sorted by time.
 pub fn parse_lrc(text: &str) -> Vec<Line> {
     let mut lines = Vec::new();
+    let mut offset_ms: i64 = 0;
     for raw in text.lines() {
+        if let Some(parsed_offset) = parse_offset_tag(raw) {
+            offset_ms = parsed_offset;
+            continue;
+        }
         let mut rest = raw.trim_start();
         let mut times = Vec::new();
         while let Some(stamp) = leading_stamp(rest) {
@@ -636,39 +649,111 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
         if times.is_empty() {
             continue;
         }
-        let body = rest.trim();
+        let body = strip_enhanced_timestamps(rest);
         for at_ms in times {
             lines.push(Line {
                 at_ms: Some(at_ms),
-                text: body.to_string(),
+                text: body.clone(),
             });
+        }
+    }
+    if offset_ms != 0 {
+        for line in &mut lines {
+            if let Some(at_ms) = line.at_ms {
+                line.at_ms = Some(apply_lrc_offset(at_ms, offset_ms));
+            }
         }
     }
     lines.sort_by_key(|line| line.at_ms);
     lines
 }
 
-/// A timestamp at the head of `text`: its milliseconds and its length.
-fn leading_stamp(text: &str) -> Option<(u32, usize)> {
-    let inner = text.strip_prefix('[')?;
-    let close = inner.find(']')?;
-    let stamp = &inner[..close];
+/// Parses a `[offset:±ms]` LRC metadata tag. Positive values shift lyrics
+/// earlier and negative values shift them later, per the LRC specification.
+fn parse_offset_tag(line: &str) -> Option<i64> {
+    let inner = line.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let (key, value) = inner.split_once(':')?;
+    if !key.trim().eq_ignore_ascii_case("offset") {
+        return None;
+    }
+    value.trim().parse::<i64>().ok()
+}
+
+fn apply_lrc_offset(at_ms: u32, offset_ms: i64) -> u32 {
+    i64::from(at_ms)
+        .saturating_sub(offset_ms)
+        .clamp(0, i64::from(u32::MAX)) as u32
+}
+
+/// Parses `mm:ss`, `mm:ss.xx`, `mm:ss.xxx`, or `mm:ss:xx` into milliseconds.
+fn parse_stamp_inner(stamp: &str) -> Option<u32> {
     let (minutes, seconds) = stamp.split_once(':')?;
     let (seconds, fraction) = match seconds.find(['.', ':']) {
         Some(dot) => (&seconds[..dot], Some(&seconds[dot + 1..])),
         None => (seconds, None),
     };
+    if minutes.is_empty()
+        || seconds.is_empty()
+        || !minutes.bytes().all(|b| b.is_ascii_digit())
+        || !seconds.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let minutes: u32 = minutes.parse().ok()?;
     let seconds: u32 = seconds.parse().ok()?;
     let fraction_ms = match fraction {
-        Some(digits) if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) => {
-            let value: u32 = digits.chars().take(3).collect::<String>().parse().ok()?;
-            value * 10u32.pow(3u32.saturating_sub(digits.len().min(3) as u32))
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            let mut value = 0u32;
+            let mut count = 0u32;
+            for b in digits.bytes().take(3) {
+                value = value * 10 + u32::from(b - b'0');
+                count += 1;
+            }
+            value * 10u32.pow(3 - count)
         }
         Some(_) => return None,
         None => 0,
     };
-    Some((minutes * 60_000 + seconds * 1_000 + fraction_ms, close + 2))
+    minutes
+        .checked_mul(60_000)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(fraction_ms)
+}
+
+/// Strips Enhanced LRC inline word/syllable timestamps (`<mm:ss.xx>`) while
+/// preserving literal angle brackets (such as `<3` or `<chorus>`) and spacing.
+fn strip_enhanced_timestamps(text: &str) -> String {
+    if !text.contains('<') {
+        return text.trim().to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let candidate = &after_open[..close];
+            if !candidate.contains('<') && parse_stamp_inner(candidate).is_some() {
+                rest = &after_open[close + 1..];
+                if out.ends_with(char::is_whitespace) {
+                    rest = rest.trim_start_matches(' ');
+                }
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// A timestamp at the head of `text`: its milliseconds and its length.
+fn leading_stamp(text: &str) -> Option<(u32, usize)> {
+    let inner = text.strip_prefix('[')?;
+    let close = inner.find(']')?;
+    let ms = parse_stamp_inner(&inner[..close])?;
+    Some((ms, close + 2))
 }
 
 // ---- cache ------------------------------------------------------------------
@@ -1028,6 +1113,81 @@ mod tests {
         let seen = hits.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(hits.load(Ordering::SeqCst), seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_lrc_strips_enhanced_word_timestamps_and_preserves_angle_brackets() {
+        let lrc = "\
+[00:12.00] <00:12.00>Hello <00:12.50>world <00:13.00>
+[00:15.00] <00:15.00>Hel<00:15.30>lo <00:15.60> there
+[00:18.00] I <3 <00:18.40>you <chorus> a < b > c
+";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[1].text, "Hello there");
+        assert_eq!(lines[2].text, "I <3 you <chorus> a < b > c");
+    }
+
+    #[test]
+    fn parse_lrc_applies_positive_and_negative_offset_tags_with_zero_clamp() {
+        let earlier = parse_lrc("[offset:+500]\n[00:00.20]Start\n[00:05.00]Next\n");
+        assert_eq!(earlier[0].at_ms, Some(0));
+        assert_eq!(earlier[1].at_ms, Some(4_500));
+
+        let later = parse_lrc("[OFFSET: -750]\n[00:05.00]Delayed\n");
+        assert_eq!(later[0].at_ms, Some(5_750));
+
+        let ignored = parse_lrc("[offset:invalid]\n[00:03.00]Unchanged\n");
+        assert_eq!(ignored[0].at_ms, Some(3_000));
+    }
+
+    #[tokio::test]
+    async fn lrclib_requests_send_identifying_user_agent_and_rounded_duration() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_server = Arc::clone(&captured);
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 4096];
+            let n = socket.read(&mut buffer).await.unwrap_or(0);
+            *captured_server.lock().await = String::from_utf8_lossy(&buffer[..n]).into_owned();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{FOUND}",
+                FOUND.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let dir = scratch("ua-duration");
+        let http = reqwest::Client::new();
+        let query = Query {
+            artist: "Artist".into(),
+            title: "Song".into(),
+            album: "Album".into(),
+            duration_ms: 214_600,
+        };
+        let found = fetch_from(&http, &api, &dir, &query, &FAST).await.unwrap();
+        assert!(found.is_some());
+        let request = captured.lock().await.clone();
+        let first_line = request.lines().next().unwrap_or_default();
+        assert!(
+            first_line.contains("duration=215"),
+            "expected rounded duration=215, got: {first_line}"
+        );
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains(&format!(
+                "user-agent: {}",
+                LRCLIB_USER_AGENT.to_ascii_lowercase()
+            )),
+            "expected LRCLIB User-Agent header, got:\n{request}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
