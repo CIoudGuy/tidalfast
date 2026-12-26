@@ -753,6 +753,10 @@
 			}
 			return ok;
 		}
+		if (ok && kind === "file" && el._hostKey === undefined && !el.hasAttribute("disabled")) {
+			el.showPicker?.();
+			return ok;
+		}
 		if (!ok || typeof el?.closest !== "function") return ok;
 		const label = el.closest("label");
 		if (!label) return ok;
@@ -5755,6 +5759,7 @@
 		shownNodes.set(el, v);
 		if (memoStack.length) memoStack.at(-1).shown.push([el, v]);
 	};
+	const isTopLayer = (n) => (!!n._popoverOpen && n.isConnected && n.hasAttribute("popover")) || (n.localName === "dialog" && !!n._modal && n.isConnected && n.hasAttribute("open"));
 	const buildVNode = (n, comp, anchor) => {
 		if (nodeBudget <= 0) {
 			overBudget = true;
@@ -5777,6 +5782,7 @@
 		const ver = n._injTreeVer ?? 0;
 		const stNow = comp.get(n);
 		const boxesNow = curBoxes?.get(n);
+		const topLayerNow = isTopLayer(n);
 		if (
 			memo &&
 			memo.ver === ver &&
@@ -5784,6 +5790,7 @@
 			memo.anchor === anchor &&
 			memo.st === stNow &&
 			memo.boxes === boxesNow &&
+			memo.topLayer === topLayerNow &&
 			(!memo.hasMedia || memo.mediaVer === mediaVer) &&
 			!n._before &&
 			!slotStyled.has(n) &&
@@ -5811,6 +5818,7 @@
 			v = { id: vidOf(n), tag: n.localName };
 			if (n === focused) v.focused = true;
 			if (n._animGen) v.anim_gen = n._animGen;
+			if (topLayerNow) v.top_layer = true;
 			regShown(n, v);
 			const attrs = [];
 			for (const k of n._attrs.keys()) if (k !== "style") attrs.push([k, n.getAttribute(k)]);
@@ -5944,7 +5952,7 @@
 				if (!frame.ok || overBudget) parentFrame.ok = false;
 			}
 			if (frame.ok && !overBudget && !slotStyled.has(n) && v) {
-				n._vMemo = { ver, lsVer, anchor, st: stNow, boxes: boxesNow, hasMedia: frame.hasMedia, mediaVer, count: startBudget - nodeBudget, vnodes: frame.vnodes, shown: frame.shown, v };
+				n._vMemo = { ver, lsVer, anchor, st: stNow, boxes: boxesNow, topLayer: topLayerNow, hasMedia: frame.hasMedia, mediaVer, count: startBudget - nodeBudget, vnodes: frame.vnodes, shown: frame.shown, v };
 			} else {
 				n._vMemo = null;
 			}
@@ -6055,16 +6063,33 @@
 			if (invisibleAt(parent) && (!(el instanceof Element) || ownVisibility(el) === undefined)) return { ...(style ?? {}), visibility: "hidden" };
 			return style;
 		};
-		// The boxes inside an unpositioned element in `body` whose box is
-		// the window's: `position: fixed` (no `transform` or `filter` on the
-		// way), and `absolute` with no positioned element on the way. The UI
-		// draws only positioned elements at the window's level, so these
-		// are taken out and drawn there, after their element, with what
-		// they inherit on the way (album-editions' "Versions" button, fixed
-		// inside a plain host).
-		const liftFixed = (v) => {
+		// Boxes whose containing block is the viewport: `top_layer` (open
+		// popovers and modal dialogs, escaping every ancestor clip/transform),
+		// `position: fixed` (when no ancestor sets `transform`/`filter`), and
+		// `position: absolute` directly under `body` with no positioned
+		// ancestor. Lifted out so the UI draws them at window level with the
+		// inherited properties collected along the way.
+		const trapsFixedBlock = (st) => !!(st?.transform && st.transform !== "none") || !!(st?.filter && st.filter !== "none");
+		const hostTrapsFixed = (el) => {
+			for (let p = el.parentElement; p && p !== body && p !== html; p = p.parentElement) {
+				if (trapsFixedBlock(comp.get(p))) return true;
+			}
+			return false;
+		};
+		const applyLiftInh = (node, inh) => {
+			const st = node.style ?? {};
+			const add = {};
+			let hasAdd = false;
+			for (const k of LIFT_INHERITED)
+				if (inh[k] !== undefined && st[k] === undefined) {
+					add[k] = inh[k];
+					hasAdd = true;
+				}
+			return hasAdd ? { ...node, style: { ...add, ...st } } : node;
+		};
+		const liftFixed = (v, allowAbsolute = true, allowFixed = true) => {
 			const out = [];
-			const walk = (node, inh, positionedAbove) => {
+			const walk = (node, inh, positionedAbove, fixedTrapped) => {
 				if (!node.children || String(node.style?.display ?? "").trim() === "none") return node;
 				let changed = false;
 				const nextKids = [];
@@ -6074,26 +6099,24 @@
 						continue;
 					}
 					const st = c.style ?? {};
+					const disp = String(st.display ?? "").trim();
 					const pos = String(st.position ?? "").trim();
-					if (pos === "fixed" || (pos === "absolute" && !positionedAbove)) {
-						const add = {};
-						let hasAdd = false;
-						for (const k of LIFT_INHERITED)
-							if (inh[k] !== undefined && st[k] === undefined) {
-								add[k] = inh[k];
-								hasAdd = true;
-							}
-						out.push(hasAdd ? { ...c, style: { ...add, ...st } } : c);
+					const next = { ...inh };
+					for (const k of LIFT_INHERITED) if (st[k] !== undefined) next[k] = st[k];
+					const cTraps = trapsFixedBlock(st);
+					if (c.top_layer && disp !== "none") {
+						const inner = walk(c, next, true, cTraps);
+						out.push(applyLiftInh(inner, inh));
 						changed = true;
 						continue;
 					}
-					if (st.transform || st.filter) {
-						nextKids.push(c);
+					if (disp !== "none" && ((!fixedTrapped && allowFixed && pos === "fixed") || (allowAbsolute && pos === "absolute" && !positionedAbove))) {
+						const inner = walk(c, next, true, cTraps);
+						out.push(applyLiftInh(inner, inh));
+						changed = true;
 						continue;
 					}
-					const next = { ...inh };
-					for (const k of LIFT_INHERITED) if (st[k] !== undefined) next[k] = st[k];
-					const c2 = walk(c, next, positionedAbove || POSITIONED.test(pos));
+					const c2 = walk(c, next, positionedAbove || POSITIONED.test(pos), fixedTrapped || cTraps);
 					if (c2 !== c) changed = true;
 					nextKids.push(c2);
 				}
@@ -6103,11 +6126,11 @@
 				else delete copy.children;
 				return copy;
 			};
-			if (!v.style?.transform && !v.style?.filter) {
-				const inh = {};
-				for (const k of LIFT_INHERITED) if (v.style?.[k] !== undefined) inh[k] = v.style[k];
-				v = walk(v, inh, String(v.style?.position ?? "").trim() === "relative");
-			}
+			const inh = {};
+			for (const k of LIFT_INHERITED) if (v.style?.[k] !== undefined) inh[k] = v.style[k];
+			const rootPos = String(v.style?.position ?? "").trim();
+			const rootTraps = trapsFixedBlock(v.style);
+			v = walk(v, inh, POSITIONED.test(rootPos), !allowFixed || rootTraps);
 			return { v, out };
 		};
 		let hostsOut = {};
@@ -6178,13 +6201,24 @@
 					v = { ...v, style };
 					shownNodes.delete(k);
 				}
-				if (anchor === "" && !/^(fixed|absolute|sticky)$/.test(String(v.style?.position ?? "").trim())) {
-					const lifted = liftFixed(v);
+				const posCss = String(v.style?.position ?? "").trim();
+				const dispCss = String(v.style?.display ?? "").trim();
+				const trappedFixed = anchor !== "" && hostTrapsFixed(k);
+				if (dispCss !== "none" && (v.top_layer || (anchor !== "" && posCss === "fixed" && !trappedFixed))) {
+					const lifted = liftFixed(v, false, true);
+					v = lifted.v;
+					push("", "append", v);
+					for (const f of lifted.out) push("", "append", f);
+				} else if (anchor === "" && !/^(fixed|absolute|sticky)$/.test(posCss)) {
+					const lifted = liftFixed(v, true, true);
 					v = lifted.v;
 					push(anchor, pos, v);
 					for (const f of lifted.out) push(anchor, pos, f);
 				} else {
+					const lifted = liftFixed(v, false, !trappedFixed);
+					v = lifted.v;
 					push(anchor, pos, v);
+					for (const f of lifted.out) push("", "append", f);
 				}
 			}
 		};

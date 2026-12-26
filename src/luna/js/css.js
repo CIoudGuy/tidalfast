@@ -140,7 +140,7 @@
 	};
 	const isSheetConnected = (sh) => {
 		if (!sh) return false;
-		if (sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet) return true;
+		if (sh === mainUa || sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet) return true;
 		if (sh.ownerNode) return !!sh.ownerNode.isConnected;
 		if (g.document._adopted?.includes(sh)) return true;
 		return (D.shadowRoots?.() ?? []).some((r) => r._adopted?.includes(sh));
@@ -277,12 +277,12 @@
 		return D.evalCondExpr(q, (tok) => {
 			if (tok.kind === "fn") {
 				const sm = /^style\(\s*([\s\S]+?)\s*\)$/i.exec(tok.raw);
-				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? NO_VARS);
+				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? baseVars());
 				return false;
 			}
 			if (tok.kind === "paren") {
 				const sm = /^style\(\s*([\s\S]+?)\s*\)$/i.exec(tok.inner);
-				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? NO_VARS);
+				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? baseVars());
 				return D.evalFeatureExpr(tok.inner, ctx);
 			}
 			return false;
@@ -762,6 +762,17 @@
 		// on (betterFullscreen lays its background at `--z-index-low` and its
 		// words at `--z-index-high` over a backdrop of the gradient).
 		":root { --user-profile-linear-gradient: linear-gradient(160deg, #50a581 1.22%, #2e4958 40.51%, #0c0c0c 79.07%); --z-index-low: 10; --z-index-header: 20; --z-index-sidebar: 50; --z-index-play-queue: 45; --z-index-floating-aside: 70; --z-index-player: 80; --z-index-floating-aside-over-player: 90; --z-index-play-queue-over-player: 91; --z-index-search-popup: 95; --z-index-modal: 500; --z-index-context-menu: 550; --z-index-drag-layer: 600; --z-index-notifications: 700; --z-index-overlay: 900; --z-index-high-backdrop: 950; --z-index-high: 1000; }\n";
+	let mainUa = null;
+	const mainUaSheet = () => {
+		if (!mainUa) {
+			mainUa = new CSSStyleSheet();
+			mainUa.replaceSync(
+				":where([popover]:not(:popover-open), dialog:not([open])) { display: none; }\n" +
+					":where([popover]:popover-open, dialog:modal) { position: fixed; }\n",
+			);
+		}
+		return mainUa;
+	};
 	let tidal = null;
 	const tidalSheet = () => {
 		if (!tidal) {
@@ -1258,7 +1269,7 @@
 		// app page's.
 		const themed = !L.page && els.some((el) => el.hasAttribute?.("data-luna-theme"));
 		const hasAuthor = !L.page && (els.length > 0 || (g.document.adoptedStyleSheets?.length ?? 0) > 0);
-		const sheets = [...(L.page ? [userAgentSheet].filter(Boolean) : [tidalSheet(), looksSheet()]), ...(hasAuthor ? [tidalAuthorSheet()] : []), ...(themed ? [themedTidalSheet()] : []), ...els.map(sheetOf), ...(g.document.adoptedStyleSheets ?? [])];
+		const sheets = [...(L.page ? [userAgentSheet].filter(Boolean) : [mainUaSheet(), tidalSheet(), looksSheet()]), ...(hasAuthor ? [tidalAuthorSheet()] : []), ...(themed ? [themedTidalSheet()] : []), ...els.map(sheetOf), ...(g.document.adoptedStyleSheets ?? [])];
 		// The sheets of each shadow tree in the document, whose rules match
 		// in that tree alone (and its host, slotted nodes and parts).
 		const treeOfSheet = new Map();
@@ -1358,8 +1369,8 @@
 			if (sh._media && !D.evalMedia(sh._media)) continue;
 			const pluginOnly = sh === looks;
 			const tree = treeOfSheet.get(sh) ?? null;
-			const own = sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet;
-			if (sh !== tidal && sh !== tidalAuthor && sh !== themedTidal && sh !== looks) {
+			const own = sh === mainUa || sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet;
+			if (sh !== mainUa && sh !== tidal && sh !== tidalAuthor && sh !== themedTidal && sh !== looks) {
 				const sz = sheetSize(sh);
 				if (bytes + sz > MAX_CSS_BYTES) {
 					skipped++;
@@ -1387,7 +1398,7 @@
 		const hasLayers = layerRanks.size > 0;
 		const layerSig = hasLayers ? [...layerRanks.entries()].map(([k, v]) => `${k}=${v}`).join("\0") : "";
 		for (const { sh, cs } of compiledList) {
-			const isUa = sh === userAgentSheet;
+			const isUa = sh === userAgentSheet || sh === mainUa;
 			const baseOrder = order;
 			order += cs.localOrder;
 			for (const item of cs.rules) {
@@ -1772,7 +1783,7 @@
 		if (which === "active") memoActiveGen = D.activeGen();
 		else memoHoverGen = D.hoverGen();
 	};
-	const BG_LONG = ["background-color", "background-image", "background-position", "background-size", "background-repeat"];
+	const BG_LONG = ["background-color", "background-image", "background-position", "background-size", "background-repeat", "background-attachment"];
 	const RADIUS_LONG = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
 	const TRANS_LONG = ["transition-property", "transition-duration", "transition-delay", "transition-timing-function", "transition-behavior"];
 	const OUTLINE_LONG = ["outline-width", "outline-style", "outline-color"];
@@ -2556,7 +2567,7 @@
 		return fallback;
 	};
 	const rootVarsForContainer = () => {
-		const out = new Map(NO_VARS);
+		const out = new Map(baseVars());
 		const root = g.document?.documentElement;
 		if (root?._cc?.myVars) for (const [k, v] of root._cc.myVars) out.set(k, v);
 		if (root?._style?._m) for (const [k, d] of root._style._m) if (k.startsWith("--")) out.set(k, d.value);
@@ -2816,17 +2827,68 @@
 		for (const [k, v] of imp) put(normal, k, v);
 		return normal;
 	};
-	// Resolve var(--x, fallback) against `vars` (Map of unresolved values).
+	const ENV_VARS = {
+		"safe-area-inset-top": "0px",
+		"safe-area-inset-right": "0px",
+		"safe-area-inset-bottom": "0px",
+		"safe-area-inset-left": "0px",
+		"keyboard-inset-top": "0px",
+		"keyboard-inset-right": "0px",
+		"keyboard-inset-bottom": "0px",
+		"keyboard-inset-left": "0px",
+		"keyboard-inset-width": "0px",
+		"keyboard-inset-height": "0px",
+	};
+	const resolveEnv = (value, vars, depth = 0) => {
+		if (typeof value !== "string" || depth > 16 || !/env\s*\(/i.test(value)) return value;
+		let out = "";
+		let i = 0;
+		const re = /env\s*\(/gi;
+		for (;;) {
+			re.lastIndex = i;
+			const m = re.exec(value);
+			if (!m) break;
+			if (m.index > 0 && /[\w-]/.test(value[m.index - 1])) {
+				out += value.slice(i, re.lastIndex);
+				i = re.lastIndex;
+				continue;
+			}
+			out += value.slice(i, m.index);
+			const [inner, end] = readUntil(value, re.lastIndex, ")");
+			if (end >= value.length) {
+				out += value.slice(m.index);
+				i = value.length;
+				break;
+			}
+			const comma = readUntil(inner, 0, ",")[1];
+			const name = inner.slice(0, comma).trim().toLowerCase();
+			const fb = comma < inner.length ? inner.slice(comma + 1).trim() : null;
+			if (Object.prototype.hasOwnProperty.call(ENV_VARS, name)) {
+				out += ENV_VARS[name];
+			} else if (fb !== null && fb !== "") {
+				out += resolveVars(fb, vars, depth + 1);
+			} else if (name === "titlebar-area-width") {
+				out += "100%";
+			} else {
+				out += "0px";
+			}
+			i = end + 1;
+		}
+		return out + value.slice(i);
+	};
+	// Resolve var(--x, fallback) and env(name, fallback) against `vars`.
 	// Unknown variables without a fallback stay as written, for the UI's theme.
 	const resolveVars = (value, vars, depth = 0) => {
-		if (!value.includes("var(") || depth > 16) return value;
+		if (typeof value !== "string" || depth > 16) return value;
+		let cur = /env\s*\(/i.test(value) ? resolveEnv(value, vars, depth) : value;
+		if (!cur.includes("var(")) return cur;
 		let out = "";
 		let i = 0;
 		for (;;) {
-			const at = value.indexOf("var(", i);
+			const at = cur.indexOf("var(", i);
 			if (at < 0) break;
-			out += value.slice(i, at);
-			const [inner, end] = readUntil(value, at + 4, ")");
+			out += cur.slice(i, at);
+			const [inner, end] = readUntil(cur, at + 4, ")");
 			const comma = readUntil(inner, 0, ",")[1];
 			const name = inner.slice(0, comma).trim();
 			const fb = comma < inner.length ? inner.slice(comma + 1).trim() : null;
@@ -2836,7 +2898,8 @@
 			else out += `var(${name})`;
 			i = end + 1;
 		}
-		return out + value.slice(i);
+		const res = out + cur.slice(i);
+		return /env\s*\(/i.test(res) ? resolveEnv(res, vars, depth + 1) : res;
 	};
 	D.resolveVars = resolveVars;
 	// The variables a `@keyframes` body names (kept with the parsed frames).
@@ -2888,7 +2951,7 @@
 	// the playing playlist's name the other names' colour, not the accent).
 	const UNSET_INHERITED = { "font-size": "14px", "font-weight": "500", "line-height": "20px", color: "inherit" };
 	const UNSET_INITIAL = { "background-color": "transparent", "background-image": "none", "border-radius": "0px", "box-shadow": "none" };
-	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "background-clip", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "overflow-y", "list-style-type", "scrollbar-width", "scrollbar-color", "clip-path", "border-image", "mask-image", "box-sizing", "mix-blend-mode"]);
+	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "background-clip", "background-blend-mode", "background-attachment", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "overflow-x", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-grow", "flex-shrink", "flex-basis", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "grid-column", "grid-row", "overflow-y", "list-style-type", "scrollbar-width", "scrollbar-color", "clip-path", "border-image", "mask-image", "mask-size", "mask-position", "mask-repeat", "mask-composite", "box-sizing", "mix-blend-mode"]);
 	const ANIM_LONG = ["animation-name", "animation-duration", "animation-delay", "animation-iteration-count", "animation-direction", "animation-timing-function", "animation-play-state", "animation-fill-mode"];
 	const seconds = (t) => (/ms$/i.test(t) ? parseFloat(t) / 1000 : parseFloat(t));
 	// A timing function as one word for the lists below: lower case, no spaces
@@ -3056,15 +3119,17 @@
 	// CSS Backgrounds 3 shorthand decomposition (single- and multi-layer).
 	const parseBackground = (raw) => {
 		const layers = splitTop(String(raw ?? ""));
-		if (!layers.length) return { color: "transparent", image: "none", position: "0% 0%", size: "auto", repeat: "repeat" };
+		if (!layers.length) return { color: "transparent", image: "none", position: "0% 0%", size: "auto", repeat: "repeat", attachment: "scroll" };
 		const images = [],
 			positions = [],
 			sizes = [],
-			repeats = [];
+			repeats = [],
+			attachments = [];
 		let color = "transparent";
 		for (let li = 0; li < layers.length; li++) {
 			const toks = bgTokens(layers[li]);
 			let img = "none";
+			let attach = "scroll";
 			const pos = [],
 				size = [],
 				rep = [];
@@ -3087,7 +3152,9 @@
 					img = "none";
 				} else if (BG_REPEAT.test(tok)) {
 					rep.push(tok.toLowerCase());
-				} else if (BG_ATTACH.test(tok) || BG_BOX.test(tok)) {
+				} else if (BG_ATTACH.test(tok)) {
+					attach = tok.toLowerCase();
+				} else if (BG_BOX.test(tok)) {
 					// Consumed by shorthand; not part of image/color/position.
 				} else if (BG_POS_WORD.test(tok) || BG_LEN.test(tok)) {
 					pos.push(tok);
@@ -3099,6 +3166,7 @@
 			positions.push(pos.length ? pos.join(" ") : "0% 0%");
 			sizes.push(size.length ? size.join(" ") : "auto");
 			repeats.push(rep.length ? rep.join(" ") : "repeat");
+			attachments.push(attach);
 		}
 		return {
 			color,
@@ -3106,6 +3174,7 @@
 			position: positions.join(", "),
 			size: sizes.join(", "),
 			repeat: repeats.join(", "),
+			attachment: attachments.join(", "),
 		};
 	};
 	const bgColor = (v) => parseBackground(v).color;
@@ -3179,7 +3248,7 @@
 	const BOX_SIDES = ["top", "right", "bottom", "left"];
 	const BORDER_SIDE_COLOR_RE = /^border-(top|right|bottom|left)(-color)?$/;
 	const BORDER_SIDE_WIDTH_RE = /^border-(top|right|bottom|left)(-width)?$/;
-	const fastResolve = (raw, vars) => (typeof raw === "string" && !raw.includes("var(") ? raw : resolveVars(raw, vars));
+	const fastResolve = (raw, vars) => (typeof raw === "string" && !raw.includes("var(") && !/env\s*\(/i.test(raw) ? raw : resolveVars(raw, vars));
 	const effectiveColorScheme = (cs) => {
 		const raw = String(cs ?? "").trim().toLowerCase();
 		if (raw && raw !== "normal") {
@@ -3352,6 +3421,7 @@
 						st["background-position"] = "0% 0%";
 						st["background-size"] = "auto";
 						st["background-repeat"] = "repeat";
+						st["background-attachment"] = "scroll";
 					}
 				}
 				continue;
@@ -3383,6 +3453,7 @@
 					st["background-position"] = "0% 0%";
 					st["background-size"] = "auto";
 					st["background-repeat"] = "repeat";
+					st["background-attachment"] = "scroll";
 				} else if (/^(inherit|revert|revert-layer)$/i.test(t)) {
 					for (const k of BG_LONG) {
 						delete st[k];
@@ -3395,6 +3466,7 @@
 					st["background-position"] = bg.position;
 					st["background-size"] = bg.size;
 					st["background-repeat"] = bg.repeat;
+					st["background-attachment"] = bg.attachment;
 				}
 			} else if (name === "font") {
 				// The shorthand: `inherit`, or [style] [weight] size[/line] family.
@@ -3432,9 +3504,13 @@
 			} else if (name === "text-decoration-line") set("text-decoration", v);
 			else if (name === "-webkit-filter") set("filter", v);
 			else if (name === "-webkit-clip-path") set("clip-path", v);
-			// Chromium reads `-webkit-mask-image`, `mask`, and `-webkit-mask`
-			// shorthands into `mask-image`.
+			// Chromium reads `-webkit-mask-*`, `mask`, and `-webkit-mask`
+			// shorthands into the unprefixed `mask-*` fields.
 			else if (name === "-webkit-mask-image") set("mask-image", v);
+			else if (name === "-webkit-mask-size") set("mask-size", v);
+			else if (name === "-webkit-mask-position") set("mask-position", v);
+			else if (name === "-webkit-mask-repeat") set("mask-repeat", v);
+			else if (name === "-webkit-mask-composite") set("mask-composite", v);
 			else if (name === "mask" || name === "-webkit-mask") {
 				const imgs = splitTop(v)
 					.map((layer) => {
@@ -3866,7 +3942,7 @@
 			const decls = pseudoCascade(px, el);
 			if (!decls) continue;
 			if (kind === "selection") {
-				const st = toStyle(decls, el._cc?.myVars ?? NO_VARS, null);
+				const st = toStyle(decls, el._cc?.myVars ?? baseVars(), null);
 				if (st) (o ??= {}).selection = st;
 				continue;
 			}
@@ -3876,10 +3952,11 @@
 			// where TIDAL makes none (the artist header, the shortcut tiles'
 			// `::after`) a rule without `content` draws no box, as in Chromium.
 			if (!hasContent(decls) && tidalMakesNone(el, kind)) continue;
-			let vars = el._cc?.myVars ?? NO_VARS;
+			const fallbackVars = el._cc?.myVars ?? baseVars();
+			let vars = fallbackVars;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					if (vars === (el._cc?.myVars ?? NO_VARS)) vars = new Map(vars);
+					if (vars === fallbackVars) vars = new Map(vars);
 					vars.set(k, v);
 				}
 			// The words and/or image URL it draws (`content: "Tabs"`,
@@ -3915,10 +3992,11 @@
 			if (!px.size) continue;
 			const decls = pseudoCascade(px, el);
 			if (!decls) continue;
-			let vars = el._cc?.myVars ?? NO_VARS;
+			const fallbackVars = el._cc?.myVars ?? baseVars();
+			let vars = fallbackVars;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					if (vars === (el._cc?.myVars ?? NO_VARS)) vars = new Map(vars);
+					if (vars === fallbackVars) vars = new Map(vars);
 					vars.set(k, v);
 				}
 			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
@@ -3975,10 +4053,11 @@
 			if (!px.size) continue;
 			const decls = pseudoCascade(px, el);
 			if (!decls || !hasContent(decls)) continue;
-			let vars = el._cc?.myVars ?? NO_VARS;
+			const fallbackVars = el._cc?.myVars ?? baseVars();
+			let vars = fallbackVars;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					if (vars === (el._cc?.myVars ?? NO_VARS)) vars = new Map(vars);
+					if (vars === fallbackVars) vars = new Map(vars);
 					vars.set(k, v);
 				}
 			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
@@ -4005,7 +4084,7 @@
 	// rules read it): Lunallena's and Giorgeous' `#main { max-height:
 	// calc(100svh - var(--os-title-bar-height)) }` keeps the page box
 	// above the window's foot.
-	const TIDAL_VARS = [
+	const TIDAL_COMMON_VARS = [
 		["--os-title-bar-height", "30px"],
 		["--wave-border-radius--none", "0"],
 		["--wave-border-radius--extra-small", "4px"],
@@ -4028,6 +4107,12 @@
 		["--market-core-radius-modals", "var(--market-core-radius-200)"],
 		["--market-core-fill-black-color", "#000000"],
 		["--market-core-fill-white-color", "#ffffff"],
+		["--market-core-type-regular-weight", "400"],
+		["--market-core-type-medium-weight", "500"],
+		["--market-core-type-semibold-weight", "600"],
+		["--market-core-type-bold-weight", "700"],
+	];
+	const TIDAL_DARK_VARS = [
 		["--market-core-fill-10-color", "#ffffff0d"],
 		["--market-core-fill-20-color", "#ffffff1a"],
 		["--market-core-fill-30-color", "#ffffff26"],
@@ -4041,12 +4126,27 @@
 		["--market-core-text-30-color", "#ffffff4d"],
 		["--market-core-teal-text-color", "#16d8a7"],
 		["--market-core-yellow-text-color", "#ffbf00"],
-		["--market-core-type-regular-weight", "400"],
-		["--market-core-type-medium-weight", "500"],
-		["--market-core-type-semibold-weight", "600"],
-		["--market-core-type-bold-weight", "700"],
 	];
-	const NO_VARS = new Map(TIDAL_VARS);
+	const TIDAL_LIGHT_VARS = [
+		["--market-core-fill-10-color", "#0000000d"],
+		["--market-core-fill-20-color", "#0000001a"],
+		["--market-core-fill-30-color", "#00000026"],
+		["--market-core-surface-10-color", "#ffffff"],
+		["--market-core-surface-20-color", "#f4f4f6"],
+		["--market-core-surface-30-color", "#e8e8ec"],
+		["--market-core-divider-10-dark-mode-color", "#0000000d"],
+		["--market-core-divider-20-dark-mode-color", "#00000014"],
+		["--market-core-divider-10-light-mode-color", "#0000000d"],
+		["--market-core-divider-20-light-mode-color", "#00000014"],
+		["--market-core-text-10-color", "#141414"],
+		["--market-core-text-20-color", "#14141499"],
+		["--market-core-text-30-color", "#14141459"],
+		["--market-core-teal-text-color", "#0d9f7b"],
+		["--market-core-yellow-text-color", "#b8860b"],
+	];
+	const NO_VARS_DARK = new Map([...TIDAL_COMMON_VARS, ...TIDAL_DARK_VARS]);
+	const NO_VARS_LIGHT = new Map([...TIDAL_COMMON_VARS, ...TIDAL_LIGHT_VARS]);
+	const baseVars = () => (D.colorScheme === "light" ? NO_VARS_LIGHT : NO_VARS_DARK);
 	let rootMemo = null;
 	// Same declarations, variables and inherited style as last time: the
 	// same result, and the same objects, so the children's cache holds too.
@@ -4057,7 +4157,8 @@
 	// is said here for the painter, which colours words by their element's
 	// own style. Where TIDAL colours the element itself (or a stand-in's
 	// `revert` keeps TIDAL's look), what is inside inherits that, not a
-	// theme's colour from further out. A name with no fact says neither.
+	// theme's colour from further out. Anchors absent from `tidal_cascade.js`
+	// default to standard CSS inheritance for `INKS`.
 	// An icon's parts are left as they are: the painter colours a glyph by
 	// its own and its `svg`'s `fill`, then `color`.
 	const inSvg = (el) => {
@@ -4068,7 +4169,12 @@
 		if (st?.[prop] !== undefined) return 0;
 		if (decls && /^\s*revert(-layer)?\s*$/i.test(String(decls.get(prop) ?? ""))) return -1;
 		const f = rules?.get(prop);
-		if (!f) return 0;
+		if (!f) {
+			if (el._hostKey !== undefined && !el._hostKey.startsWith("theme-roles")) {
+				return parentStyle?.[prop] !== undefined && !inSvg(el) ? 1 : 0;
+			}
+			return 0;
+		}
 		if (f.none || f.inherit) return parentStyle?.[prop] !== undefined && !inSvg(el) ? 1 : 0;
 		return -1;
 	};
@@ -4283,7 +4389,7 @@
 					else if (c._injCount > 0) walkInj(c, myVars, inh);
 				}
 			};
-			if (html && html._injCount > 0) walkInj(html, NO_VARS, null);
+			if (html && html._injCount > 0) walkInj(html, baseVars(), null);
 			if (sawHostInInj) {
 				hostForgetSeq++;
 			} else {
@@ -4411,7 +4517,7 @@
 			return !!(decls?._author) || childAuthor;
 		};
 		const t1 = L.stat ? Date.now() : 0;
-		if (html) walk(html, NO_VARS, null);
+		if (html) walk(html, baseVars(), null);
 		if (L.stat) L.stat("css: walk", t1);
 		const pseudo = new Map();
 		if (D.hosts && (ix.pseudo.before.size || ix.pseudo.after.size || ix.pseudo.selection.size)) {
@@ -4600,14 +4706,23 @@
 	// TIDAL's colour tokens on its root (TIDAL 2.47.0, measured), for
 	// `getComputedStyle` only: the overlay keeps them unresolved, for the
 	// UI's theme.
-	const TIDAL_COLOR_VARS = [
+	const TIDAL_COLOR_VARS_DARK = [
 		["--wave-color-solid-accent-fill", "#3fe"],
 		["--wave-color-solid-contrast-fill", "#fff"],
 		["--wave-color-solid-base-fill", "#000"],
 		["--wave-color-opacity-contrast-fill-thick", "#fff9"],
 		["--wave-color-opacity-contrast-fill-ultra-thick", "#fffc"],
 	];
-	const ROOT_CS = { props: new Map(), vars: new Map([...TIDAL_VARS, ...TIDAL_COLOR_VARS]) };
+	const TIDAL_COLOR_VARS_LIGHT = [
+		["--wave-color-solid-accent-fill", "#008074"],
+		["--wave-color-solid-contrast-fill", "#141414"],
+		["--wave-color-solid-base-fill", "#ffffff"],
+		["--wave-color-opacity-contrast-fill-thick", "#14141499"],
+		["--wave-color-opacity-contrast-fill-ultra-thick", "#141414cc"],
+	];
+	const ROOT_CS_DARK = { props: new Map(), vars: new Map([...TIDAL_COMMON_VARS, ...TIDAL_DARK_VARS, ...TIDAL_COLOR_VARS_DARK]) };
+	const ROOT_CS_LIGHT = { props: new Map(), vars: new Map([...TIDAL_COMMON_VARS, ...TIDAL_LIGHT_VARS, ...TIDAL_COLOR_VARS_LIGHT]) };
+	const rootCs = () => (D.colorScheme === "light" ? ROOT_CS_LIGHT : ROOT_CS_DARK);
 	let csTok = null;
 	let csIx = null;
 	let csGens = -1;
@@ -4862,7 +4977,7 @@
 		const m = el._cs;
 		if (m !== undefined && m.tok === tok) return m.res;
 		const p = D.flatParent(el);
-		const up = p instanceof g.Element ? cascadedOf(ix, tok, p) : ROOT_CS;
+		const up = p instanceof g.Element ? cascadedOf(ix, tok, p) : rootCs();
 		const d = cascade(ix, el);
 		const look = lookOf(el);
 		if (m !== undefined && m.d === d && m.up === up && m.look === look && m.scheme === D.colorScheme) {
@@ -4912,7 +5027,7 @@
 		if (!own || !hasKeyPrefix(own, "transition")) return null;
 		const chain = [];
 		for (let n = el; n instanceof g.Element; n = D.flatParent(n)) chain.unshift(n);
-		let vars = NO_VARS;
+		let vars = baseVars();
 		let parent = null;
 		let st = null;
 		for (const n of chain) {
@@ -5020,6 +5135,8 @@
 	const tagDisplay = (el) => {
 		const t = el.localName;
 		if (NONE.has(t) || el.hasAttribute?.("hidden")) return "none";
+		if (t === "dialog" && !el.hasAttribute?.("open")) return "none";
+		if (el.hasAttribute?.("popover") && !el._popoverOpen) return "none";
 		if (t === "audio" && !el.hasAttribute?.("controls")) return "none";
 		if (BLOCK.has(t)) return "block";
 		if (TAG_DISPLAY[t] !== undefined) return TAG_DISPLAY[t];
@@ -5037,8 +5154,9 @@
 	// children are that box's items.
 	const displayOf = (el) => {
 		const res = el._cs?.res;
-		// `hidden` on or off changes no rule: the cached answer is for one.
-		const hid = !!el.hasAttribute?.("hidden");
+		// `hidden`, `dialog[open]`, and `[popover]` open state change display
+		// without changing author rules: key the cached answer on all three.
+		const hid = (el.hasAttribute?.("hidden") ? 1 : 0) | (el.localName === "dialog" && !el.hasAttribute?.("open") ? 2 : 0) | (el.hasAttribute?.("popover") && !el._popoverOpen ? 4 : 0);
 		if (res?.display !== undefined && res.hid === hid) return res.display;
 		const props = res?.props;
 		const own = word(props?.get("display")) || tagDisplay(el);
@@ -5332,13 +5450,14 @@
 	const varsForEl = (ix, el) => {
 		const chain = [];
 		for (let p = D.flatParent(el); p instanceof g.Element; p = D.flatParent(p)) chain.unshift(p);
-		let vars = NO_VARS;
+		const bv = baseVars();
+		let vars = bv;
 		for (const p of chain) {
 			const d = cascade(ix, p);
 			if (d)
 				for (const [k, v] of d)
 					if (k.startsWith("--")) {
-						if (vars === NO_VARS) vars = new Map(vars);
+						if (vars === bv) vars = new Map(vars);
 						vars.set(k, v);
 					}
 		}

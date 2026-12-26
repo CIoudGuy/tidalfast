@@ -368,6 +368,10 @@ pub struct Style {
     /// `linear-gradient()` whose alpha fades what the box paints
     /// (`transparent 0%, #fff 10%`: a list fading in at its top edge).
     pub mask_image: Option<String>,
+    pub mask_size: Option<String>,
+    pub mask_position: Option<String>,
+    pub mask_repeat: Option<String>,
+    pub mask_composite: Option<String>,
     /// `fixed` elements under `body` float over the window.
     pub position: Option<String>,
     pub top: Option<String>,
@@ -386,6 +390,7 @@ pub struct Style {
     pub text_align: Option<String>,
     pub line_height: Option<String>,
     pub overflow: Option<String>,
+    pub overflow_x: Option<String>,
     /// `auto` or `scroll` makes a box of a definite height scroll what it
     /// holds (DownloadManager's About window body).
     pub overflow_y: Option<String>,
@@ -421,6 +426,9 @@ pub struct Style {
     pub stroke_linejoin: Option<String>,
     pub white_space: Option<String>,
     pub flex: Option<String>,
+    pub flex_grow: Option<String>,
+    pub flex_shrink: Option<String>,
+    pub flex_basis: Option<String>,
     /// `wrap` lets a flex row's items run onto more lines
     /// (DownloadManager's start menu tiles, two to a line in their column).
     pub flex_wrap: Option<String>,
@@ -430,6 +438,8 @@ pub struct Style {
     pub background_size: Option<String>,
     /// `no-repeat`, `repeat-x`: how a gradient smaller than its box tiles.
     pub background_repeat: Option<String>,
+    pub background_attachment: Option<String>,
+    pub background_blend_mode: Option<String>,
     /// `text`: the background shows only through the element's words
     /// (`-webkit-background-clip: text` with `color: transparent`, a
     /// gradient wiping across a sung word).
@@ -444,6 +454,8 @@ pub struct Style {
     pub grid_template_columns: Option<String>,
     /// `display: grid` explicit row tracks (`64px 1fr 0px 120px 72px`).
     pub grid_template_rows: Option<String>,
+    pub grid_column: Option<String>,
+    pub grid_row: Option<String>,
     /// Running CSS animations, normalised by the runtime: per animation
     /// `name duration_s delay_s count direction timing state fill`, comma
     /// separated (`count` is `infinite` or a number, `fill` is `none`,
@@ -552,6 +564,10 @@ pub struct VNode {
     /// being restored in the same JS task, so the UI restarts it from t=0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub anim_gen: u64,
+    /// Open popover (`:popover-open`) or modal `<dialog>` (`:modal`): promoted
+    /// to the top layer above all `z-index` values and ancestor clips.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub top_layer: bool,
 }
 
 /// Where an injected element sits relative to its host anchor.
@@ -847,16 +863,22 @@ impl Style {
             left,
             line_height,
             overflow,
+            overflow_x,
             overflow_y,
             list_style_type,
             letter_spacing,
             text_transform,
             white_space,
             flex,
+            flex_grow,
+            flex_shrink,
+            flex_basis,
             flex_wrap,
             order,
             grid_template_columns,
             grid_template_rows,
+            grid_column,
+            grid_row,
         )
     }
 }
@@ -1132,5 +1154,47 @@ mod tests {
         let roundtrip: DomOverlay =
             serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
         assert_eq!(roundtrip, first);
+    }
+
+    #[test]
+    fn style_and_vnode_parity_fields_roundtrip() {
+        let style: Style = serde_json::from_str(
+            r#"{
+                "flex-grow": "2",
+                "flex-shrink": "0",
+                "flex-basis": "160px",
+                "overflow-x": "auto",
+                "grid-column": "1 / -1",
+                "grid-row": "span 2",
+                "background-blend-mode": "multiply",
+                "background-attachment": "fixed",
+                "mask-size": "cover",
+                "mask-position": "center",
+                "mask-repeat": "no-repeat",
+                "mask-composite": "intersect"
+            }"#,
+        )
+        .expect("deserialize extended Style");
+        assert_eq!(style.flex_grow.as_deref(), Some("2"));
+        assert_eq!(style.flex_shrink.as_deref(), Some("0"));
+        assert_eq!(style.flex_basis.as_deref(), Some("160px"));
+        assert_eq!(style.overflow_x.as_deref(), Some("auto"));
+        assert_eq!(style.grid_column.as_deref(), Some("1 / -1"));
+        assert_eq!(style.grid_row.as_deref(), Some("span 2"));
+        assert_eq!(style.background_blend_mode.as_deref(), Some("multiply"));
+        assert_eq!(style.background_attachment.as_deref(), Some("fixed"));
+        assert_eq!(style.mask_size.as_deref(), Some("cover"));
+        assert_eq!(style.mask_position.as_deref(), Some("center"));
+        assert_eq!(style.mask_repeat.as_deref(), Some("no-repeat"));
+        assert_eq!(style.mask_composite.as_deref(), Some("intersect"));
+        assert!(!style.same_layout(&Style::default()));
+
+        let plain: VNode = serde_json::from_str(r#"{"id":1,"tag":"div"}"#).unwrap();
+        assert!(!plain.top_layer);
+        let modal: VNode =
+            serde_json::from_str(r#"{"id":2,"tag":"dialog","top_layer":true}"#).unwrap();
+        assert!(modal.top_layer);
+        let json = serde_json::to_string(&modal).unwrap();
+        assert!(json.contains("\"top_layer\":true"), "{json}");
     }
 }

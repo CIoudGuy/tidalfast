@@ -125,6 +125,40 @@ pub enum SettingsNode {
         meta: SettingsMeta,
         label: String,
     },
+    /// `<input type="file">`: triggers the native file picker and feeds chosen
+    /// `File` objects back into the plugin's change handler.
+    File {
+        id: String,
+        #[serde(flatten)]
+        meta: SettingsMeta,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        accept: Option<String>,
+        #[serde(default)]
+        multiple: Option<bool>,
+    },
+    /// `<input type="color">`: hex colour picker (`#rrggbb`).
+    Color {
+        id: String,
+        #[serde(flatten)]
+        meta: SettingsMeta,
+        #[serde(default)]
+        value: String,
+    },
+    /// Dual-handle range slider (e.g. MUI `<Slider value={[min, max]}>`).
+    Range {
+        id: String,
+        #[serde(flatten)]
+        meta: SettingsMeta,
+        values: [f64; 2],
+        #[serde(default)]
+        min: Option<f64>,
+        #[serde(default)]
+        max: Option<f64>,
+        #[serde(default)]
+        step: Option<f64>,
+    },
     /// A field that records a key combination: the plugin handles
     /// `keydown` itself (quickExclusiveMode's keybind). Send the combination
     /// as [`SettingValue::Json`] `{key, code, ctrlKey, shiftKey, altKey,
@@ -216,6 +250,9 @@ impl SettingsNode {
             | SettingsNode::Text { id, .. }
             | SettingsNode::Select { id, .. }
             | SettingsNode::Button { id, .. }
+            | SettingsNode::File { id, .. }
+            | SettingsNode::Color { id, .. }
+            | SettingsNode::Range { id, .. }
             | SettingsNode::KeyCapture { id, .. } => Some(id),
             _ => None,
         }
@@ -258,5 +295,57 @@ impl SettingValue {
             SettingValue::Json(v) => v.clone(),
             SettingValue::Click => Value::Null,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn settings_node_parses_file_color_and_range() {
+        let file = SettingsNode::from_json(&json!({
+            "kind": "file",
+            "id": "f1",
+            "title": "Preset",
+            "value": "preset.json",
+            "accept": ".json",
+            "multiple": false
+        }));
+        assert_eq!(file.id(), Some("f1"));
+        assert!(matches!(
+            file,
+            SettingsNode::File { ref value, ref accept, .. }
+                if value == "preset.json" && accept.as_deref() == Some(".json")
+        ));
+
+        let color = SettingsNode::from_json(&json!({
+            "kind": "color",
+            "id": "c1",
+            "title": "Accent",
+            "value": "#16d8a7"
+        }));
+        assert_eq!(color.id(), Some("c1"));
+        assert!(matches!(
+            color,
+            SettingsNode::Color { ref value, .. } if value == "#16d8a7"
+        ));
+
+        let range = SettingsNode::from_json(&json!({
+            "kind": "range",
+            "id": "r1",
+            "title": "Gain",
+            "values": [10.0, 80.0],
+            "min": 0.0,
+            "max": 100.0,
+            "step": 5.0
+        }));
+        assert_eq!(range.id(), Some("r1"));
+        assert!(matches!(
+            range,
+            SettingsNode::Range { values, min: Some(0.0), max: Some(100.0), step: Some(5.0), .. }
+                if values == [10.0, 80.0]
+        ));
     }
 }

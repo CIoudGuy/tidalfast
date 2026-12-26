@@ -136,6 +136,18 @@ fn describe(t: &SettingsNode) -> Vec<String> {
                     .join(",")
             )),
             SettingsNode::Button { label, .. } => out.push(format!("button:{label}")),
+            SettingsNode::File { meta, value, .. } => {
+                out.push(format!("file:{}={value}", title(meta)))
+            }
+            SettingsNode::Color { meta, value, .. } => {
+                out.push(format!("color:{}={value}", title(meta)))
+            }
+            SettingsNode::Range { meta, values, .. } => out.push(format!(
+                "range:{}={}..{}",
+                title(meta),
+                values[0],
+                values[1]
+            )),
             SettingsNode::Link { text, href } => out.push(format!("link:{text}>{href}")),
             SettingsNode::Label { text, title, .. } => out.push(format!(
                 "{}:{text}",
@@ -157,7 +169,10 @@ fn id_of(t: &SettingsNode, title: &str) -> String {
             SettingsNode::Switch { meta, id, .. }
             | SettingsNode::Number { meta, id, .. }
             | SettingsNode::Text { meta, id, .. }
-            | SettingsNode::Select { meta, id, .. } => (Some(meta), Some(id)),
+            | SettingsNode::Select { meta, id, .. }
+            | SettingsNode::File { meta, id, .. }
+            | SettingsNode::Color { meta, id, .. }
+            | SettingsNode::Range { meta, id, .. } => (Some(meta), Some(id)),
             SettingsNode::Button { label, id, meta } if meta.title.is_none() => {
                 if label == title {
                     found.get_or_insert(id.clone());

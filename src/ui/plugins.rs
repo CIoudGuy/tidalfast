@@ -2243,8 +2243,8 @@ pub(crate) fn settings_tree(
             meta,
             value,
             secure,
+            multiline,
             placeholder,
-            ..
         } => {
             let (title, desc) = meta_text(meta);
             let draft_id = egui::Id::new(("luna-setting-draft", plugin, id));
@@ -2257,30 +2257,30 @@ pub(crate) fn settings_tree(
                 widgets::setting_row(ui, palette, &title, &desc, |ui| {
                     // A box of its own, darker than the card it sits in: the
                     // field's default fill is the card's own colour with no
-                    // outline, so an empty field (AltPlay's Jellyfin sign-in)
-                    // could not be seen.
+                    // outline, so an empty field could not be seen.
+                    let hint = RichText::new(placeholder.clone().unwrap_or_else(|| title.clone()))
+                        .color(palette.dim);
                     let r = Frame::new()
                         .fill(palette.window)
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
-                            widgets::text_edit(
-                                ui,
-                                locale,
-                                egui::TextEdit::singleline(&mut draft)
-                                    .password(*secure)
-                                    // TidaLuna's field shows its title inside
-                                    // while empty (MUI's label).
-                                    .hint_text(
-                                        RichText::new(
-                                            placeholder.clone().unwrap_or_else(|| title.clone()),
-                                        )
-                                        .color(palette.dim),
-                                    )
+                            let edit = if *multiline == Some(true) {
+                                egui::TextEdit::multiline(&mut draft)
+                                    .desired_rows(3)
+                                    .hint_text(hint)
                                     .font(theme::regular(13.0))
                                     .frame(egui::Frame::NONE)
-                                    .desired_width(200.0),
-                            )
+                                    .desired_width(240.0)
+                            } else {
+                                egui::TextEdit::singleline(&mut draft)
+                                    .password(*secure)
+                                    .hint_text(hint)
+                                    .font(theme::regular(13.0))
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(200.0)
+                            };
+                            widgets::text_edit(ui, locale, edit)
                         })
                         .inner;
                     ui.ctx()
@@ -2368,6 +2368,7 @@ pub(crate) fn settings_tree(
             meta,
             value,
             options,
+            multiple,
             ..
         } => {
             let (title, desc) = meta_text(meta);
@@ -2375,6 +2376,18 @@ pub(crate) fn settings_tree(
             // counts among theirs and gets its line and spacing.
             ui.add_enabled_ui(meta.disabled != Some(true), |ui| {
                 widgets::setting_row(ui, palette, &title, &desc, |ui| {
+                    if *multiple == Some(true) {
+                        multi_select_ui(
+                            ui,
+                            egui::Id::new(("luna-select", plugin, id)),
+                            None,
+                            id,
+                            value,
+                            options,
+                            changes,
+                        );
+                        return;
+                    }
                     let shown = options
                         .iter()
                         .find(|o| o.value == *value)
@@ -2410,6 +2423,68 @@ pub(crate) fn settings_tree(
                 });
             });
         }
+        SettingsNode::File {
+            id,
+            meta,
+            value,
+            multiple,
+            ..
+        } => {
+            let (title, desc) = meta_text(meta);
+            let label = if !value.trim().is_empty() {
+                value.trim()
+            } else if *multiple == Some(true) {
+                "Choose files…"
+            } else {
+                "Choose file…"
+            };
+            ui.add_enabled_ui(meta.disabled != Some(true), |ui| {
+                widgets::setting_row(ui, palette, &title, &desc, |ui| {
+                    if theme::soft_button(ui, palette, None, label, false).clicked() {
+                        changes.push((id.clone(), SettingValue::Click));
+                    }
+                });
+            });
+        }
+        SettingsNode::Color { id, meta, value } => {
+            let (title, desc) = meta_text(meta);
+            let mut rgb = parse_hex_rgb(value);
+            let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+            ui.add_enabled_ui(meta.disabled != Some(true), |ui| {
+                widgets::setting_row(ui, palette, &title, &desc, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let r = egui::color_picker::color_edit_button_srgb(ui, &mut rgb);
+                        ui.label(
+                            RichText::new(&hex)
+                                .font(theme::regular(12.0))
+                                .color(palette.secondary),
+                        );
+                        if r.changed() {
+                            let next = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+                            changes.push((id.clone(), SettingValue::Text(next)));
+                        }
+                    });
+                });
+            });
+        }
+        SettingsNode::Range {
+            id,
+            meta,
+            values,
+            min,
+            max,
+            step,
+        } => {
+            let (title, desc) = meta_text(meta);
+            ui.add_enabled_ui(meta.disabled != Some(true), |ui| {
+                widgets::setting_row(ui, palette, &title, &desc, |ui| {
+                    range_slider_ui(
+                        ui, palette, plugin, id, &title, *values, *min, *max, *step, changes,
+                    );
+                });
+            });
+        }
         SettingsNode::Link { text, href } => {
             if theme::link(ui, text, theme::regular(13.0), palette.accent).clicked()
                 && (href.starts_with("https://") || href.starts_with("http://"))
@@ -2437,6 +2512,232 @@ pub(crate) fn settings_tree(
             }
         }
     }
+}
+
+fn parse_hex_rgb(raw: &str) -> [u8; 3] {
+    let s = raw.trim().trim_start_matches('#');
+    let bytes = s.as_bytes();
+    let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
+        let nibble = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        Some((nibble(hi)? << 4) | nibble(lo)?)
+    };
+    if bytes.len() == 3
+        && let (Some(r), Some(g), Some(b)) = (
+            hex_byte(bytes[0], bytes[0]),
+            hex_byte(bytes[1], bytes[1]),
+            hex_byte(bytes[2], bytes[2]),
+        )
+    {
+        return [r, g, b];
+    }
+    if bytes.len() >= 6
+        && let (Some(r), Some(g), Some(b)) = (
+            hex_byte(bytes[0], bytes[1]),
+            hex_byte(bytes[2], bytes[3]),
+            hex_byte(bytes[4], bytes[5]),
+        )
+    {
+        return [r, g, b];
+    }
+    [0, 0, 0]
+}
+
+fn multi_select_ui(
+    ui: &mut Ui,
+    id_salt: egui::Id,
+    width: Option<f32>,
+    id: &str,
+    value: &serde_json::Value,
+    options: &[crate::luna::SelectOption],
+    changes: &mut Vec<(String, SettingValue)>,
+) {
+    let selected: Vec<serde_json::Value> = value.as_array().cloned().unwrap_or_else(|| {
+        if value.is_null() {
+            Vec::new()
+        } else {
+            vec![value.clone()]
+        }
+    });
+    let shown = options
+        .iter()
+        .filter(|o| selected.iter().any(|v| v == &o.value))
+        .map(|o| o.label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut combo = egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(shown)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if let Some(w) = width {
+        combo = combo.width(w);
+    }
+    combo.show_ui(ui, |ui| {
+        for option in options {
+            let mut checked = selected.iter().any(|v| v == &option.value);
+            let r = ui.add_enabled(
+                option.disabled != Some(true),
+                egui::Checkbox::new(&mut checked, &option.label),
+            );
+            if r.changed() {
+                let mut next = selected.clone();
+                if checked {
+                    if !next.iter().any(|v| v == &option.value) {
+                        next.push(option.value.clone());
+                    }
+                } else {
+                    next.retain(|v| v != &option.value);
+                }
+                changes.push((
+                    id.to_string(),
+                    SettingValue::Json(serde_json::Value::Array(next)),
+                ));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn range_slider_ui(
+    ui: &mut Ui,
+    palette: &Palette,
+    plugin: &str,
+    id: &str,
+    title: &str,
+    values: [f64; 2],
+    min: Option<f64>,
+    max: Option<f64>,
+    step: Option<f64>,
+    changes: &mut Vec<(String, SettingValue)>,
+) {
+    let lo = min.unwrap_or(0.0);
+    let hi = max.unwrap_or(100.0).max(lo + 1e-6);
+    let span = hi - lo;
+    let step_v = step.filter(|s| s.is_finite() && *s > 0.0);
+    let state_id = egui::Id::new(("luna-range", plugin, id));
+    let drag_id = egui::Id::new(("luna-range-drag", plugin, id));
+    let mut cur: [f64; 2] = ui.data(|d| d.get_temp(state_id)).unwrap_or(values);
+    cur[0] = cur[0].clamp(lo, hi);
+    cur[1] = cur[1].clamp(cur[0], hi);
+    let snap = |v: f64| -> f64 {
+        let v = match step_v {
+            Some(s) => lo + ((v - lo) / s).round() * s,
+            None => v,
+        };
+        v.clamp(lo, hi)
+    };
+    let fmt = |v: f64| -> String {
+        if (v - v.round()).abs() < 1e-6 {
+            format!("{}", v.round() as i64)
+        } else {
+            format!("{v:.2}")
+        }
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(180.0, 24.0), Sense::click_and_drag());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Slider,
+                ui.is_enabled(),
+                format!("{title}: {} - {}", fmt(cur[0]), fmt(cur[1])),
+            )
+        });
+        let pad = 7.0;
+        let track_min = rect.left() + pad;
+        let track_max = (rect.right() - pad).max(track_min + 1.0);
+        let track_w = track_max - track_min;
+        let val_to_x = |v: f64| track_min + (((v - lo) / span) as f32).clamp(0.0, 1.0) * track_w;
+        let x_to_val =
+            |x: f32| snap(lo + (((x - track_min) / track_w).clamp(0.0, 1.0) as f64) * span);
+        let mut active: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+        let mut changed = false;
+        if (response.drag_started() || response.clicked())
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let x0 = val_to_x(cur[0]);
+            let x1 = val_to_x(cur[1]);
+            let pick = if (pos.x - x0).abs() <= (pos.x - x1).abs() {
+                if (x1 - x0).abs() < 1.0 && pos.x > x1 {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                1
+            };
+            active = Some(pick);
+            ui.data_mut(|d| d.insert_temp(drag_id, active));
+        }
+        if (response.dragged() || response.clicked())
+            && let (Some(idx), Some(pos)) = (active, response.interact_pointer_pos())
+        {
+            let v = x_to_val(pos.x);
+            let next = if idx == 0 {
+                [v.min(cur[1]), cur[1]]
+            } else {
+                [cur[0], v.max(cur[0])]
+            };
+            if (next[0] - cur[0]).abs() > 1e-9 || (next[1] - cur[1]).abs() > 1e-9 {
+                cur = next;
+                changed = true;
+            }
+        }
+        if response.dragged() {
+            ui.data_mut(|d| d.insert_temp(state_id, cur));
+        } else {
+            ui.data_mut(|d| {
+                d.remove_temp::<[f64; 2]>(state_id);
+                d.remove_temp::<Option<usize>>(drag_id);
+            });
+        }
+        if changed {
+            changes.push((
+                id.to_string(),
+                SettingValue::Json(serde_json::json!([cur[0], cur[1]])),
+            ));
+        }
+        let cy = rect.center().y;
+        let x0 = val_to_x(cur[0]);
+        let x1 = val_to_x(cur[1]);
+        let painter = ui.painter();
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(track_min, cy - 2.0),
+                egui::pos2(track_max, cy + 2.0),
+            ),
+            CornerRadius::same(2),
+            palette.surface,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, cy - 2.0), egui::pos2(x1, cy + 2.0)),
+            CornerRadius::same(2),
+            palette.accent,
+        );
+        for (i, x) in [(0, x0), (1, x1)] {
+            let r = if active == Some(i) && response.dragged() {
+                7.0
+            } else if response.hovered() {
+                6.5
+            } else {
+                6.0
+            };
+            let center = egui::pos2(x, cy);
+            painter.circle_filled(center, r, palette.text);
+            painter.circle_stroke(center, r, Stroke::new(1.5, palette.accent));
+        }
+        ui.label(
+            RichText::new(format!("{} – {}", fmt(cur[0]), fmt(cur[1])))
+                .font(theme::regular(12.0))
+                .color(palette.secondary),
+        );
+    });
 }
 
 /// The option a MUI `Select` shows for `value`, and its words: none for an
@@ -2541,8 +2842,8 @@ fn luna_look(
             meta,
             value,
             secure,
+            multiline,
             placeholder,
-            ..
         } if named(
             meta,
             &[
@@ -2562,17 +2863,45 @@ fn luna_look(
                 .data(|d| d.get_temp(draft_id))
                 .unwrap_or_else(|| value.clone());
             let hint = placeholder.clone().unwrap_or_default();
+            let is_multiline = *multiline == Some(true);
             ui.add_enabled_ui(enabled(meta), |ui| {
                 let mut field = |ui: &mut Ui, width: f32| {
-                    let label = match name {
-                        // `LunaTextSetting` and MUI's TextField: the title is
-                        // the field's label.
-                        "LunaTextSetting" | "TextField" => FieldLabel::Floating(&title),
-                        // `LunaSecureTextSetting`: the title as placeholder.
-                        "LunaSecureTextSetting" => FieldLabel::Placeholder(&title),
-                        _ => FieldLabel::Placeholder(&hint),
+                    let r = if is_multiline {
+                        let hint_text = if hint.is_empty() {
+                            title.clone()
+                        } else {
+                            hint.clone()
+                        };
+                        Frame::new()
+                            .fill(palette.window)
+                            .stroke(Stroke::new(1.0, palette.outline))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                widgets::text_edit(
+                                    ui,
+                                    locale,
+                                    egui::TextEdit::multiline(&mut draft)
+                                        .id(key)
+                                        .desired_rows(3)
+                                        .hint_text(RichText::new(hint_text).color(palette.dim))
+                                        .font(theme::regular(13.0))
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width((width - 20.0).max(120.0)),
+                                )
+                            })
+                            .inner
+                    } else {
+                        let label = match name {
+                            // `LunaTextSetting` and MUI's TextField: the title is
+                            // the field's label.
+                            "LunaTextSetting" | "TextField" => FieldLabel::Floating(&title),
+                            // `LunaSecureTextSetting`: the title as placeholder.
+                            "LunaSecureTextSetting" => FieldLabel::Placeholder(&title),
+                            _ => FieldLabel::Placeholder(&hint),
+                        };
+                        look::text_field(ui, &mui, key, &mut draft, label, *secure, width)
                     };
-                    let r = look::text_field(ui, &mui, key, &mut draft, label, *secure, width);
                     ui.ctx()
                         .accesskit_node_builder(r.id, |node| node.set_label(title.as_str()));
                     let commit = r.lost_focus();
@@ -2593,7 +2922,7 @@ fn luna_look(
                         &desc,
                         Place::Fill {
                             basis: 220.0,
-                            height: 37.0,
+                            height: if is_multiline { 84.0 } else { 37.0 },
                         },
                         |ui, w| field(ui, w),
                     );
@@ -2609,16 +2938,21 @@ fn luna_look(
             meta,
             value,
             options,
+            multiple,
             display_empty,
-            ..
         } if named(meta, &["LunaSelectSetting", "Select", "TextField"]) => {
             let (title, desc) = meta_text(meta);
             let key = egui::Id::new(("luna-select", plugin, id));
+            let is_multiple = *multiple == Some(true);
             let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
             let disabled: Vec<bool> = options.iter().map(|o| o.disabled == Some(true)).collect();
             let (chosen, shown) = shown_option(value, options, *display_empty == Some(true));
             ui.add_enabled_ui(enabled(meta), |ui| {
                 let mut field = |ui: &mut Ui, width: f32| {
+                    if is_multiple {
+                        multi_select_ui(ui, key, Some(width), id, value, options, changes);
+                        return;
+                    }
                     if let Some(i) = look::select(
                         ui,
                         &mui,

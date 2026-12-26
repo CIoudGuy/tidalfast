@@ -1898,7 +1898,12 @@
 				await new Promise((resolve) => L.internalTimeout(resolve, 40));
 				el = real();
 			}
-			return el ?? ContextMenu._current ?? null;
+			if (el) {
+				adoptMenuChildren(ContextMenu._current, el);
+				ContextMenu._current = el;
+				return el;
+			}
+			return ContextMenu._current ?? null;
 		}
 		static onOpen = registerEmitter((onOpen) => {
 			intercept("contextMenu/OPEN", unloads, async (event) => {
@@ -1926,10 +1931,48 @@
 			});
 		});
 	}
+	let menuAdoptStop = null;
+	const stopMenuAdopt = () => {
+		menuAdoptStop?.();
+		menuAdoptStop = null;
+	};
+	const adoptMenuChildren = (fake, real) => {
+		if (!fake || !real || fake === real) return;
+		while (fake.firstChild) real.appendChild(fake.firstChild);
+		if (fake._adoptedTo !== real) {
+			fake._adoptedTo = real;
+			for (const m of ["appendChild", "insertBefore", "append", "prepend"]) {
+				fake[m] = (...args) => real[m](...args);
+			}
+		}
+	};
 	// arg: { kind: "track" | "tracks" | "album" | "playlist" | "artist" | "mix" | "add_to" | "user_profile", ids: [...] }
 	L.contextMenuOpen = ({ kind, ids }) => {
+		stopMenuAdopt();
 		shown = [];
-		ContextMenu._current = fakeMenu();
+		const fake = fakeMenu();
+		ContextMenu._current = fake;
+		if (typeof MutationObserver === "function" && document.body) {
+			const tryAdopt = () => {
+				if (ContextMenu._current !== fake) return true;
+				const real = document.querySelector('[data-test="contextmenu"]');
+				if (!real) return false;
+				adoptMenuChildren(fake, real);
+				ContextMenu._current = real;
+				return true;
+			};
+			if (!tryAdopt()) {
+				const mo = new MutationObserver(() => {
+					if (tryAdopt()) stopMenuAdopt();
+				});
+				mo.observe(document.body, { childList: true, subtree: true });
+				const timer = L.internalTimeout(() => stopMenuAdopt(), 1500);
+				menuAdoptStop = () => {
+					mo.disconnect();
+					clearTimeout(timer);
+				};
+			}
+		}
 		callOp("context_menu.items", { items: shown });
 		const coerceId = (v) => (v !== undefined && v !== null && /^\d+$/.test(String(v)) ? Number(v) : v);
 		const id = ids?.[0];
@@ -1953,6 +1996,7 @@
 		} catch (err) {
 			L.reportError(err);
 		}
+		stopMenuAdopt();
 		ContextMenu._current = null;
 		L.hostDispatch("contextMenu/CLOSE", "null");
 	};

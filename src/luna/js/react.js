@@ -11,6 +11,7 @@
 
 	const ELEMENT = Symbol.for("react.element");
 	const TRANSITIONAL = Symbol.for("react.transitional.element");
+	const PORTAL = Symbol.for("react.portal");
 	const FRAGMENT = Symbol.for("react.fragment");
 	const MEMO = Symbol.for("react.memo");
 	const FORWARD = Symbol.for("react.forward_ref");
@@ -633,6 +634,7 @@
 			if (typeof node === "string" || typeof node === "number") return [{ kind: "text", text: String(node) }];
 			if (Array.isArray(node)) return this.renderChildren(node, path);
 			if (typeof node?.then === "function") return [];
+			if (node && typeof node === "object" && node.$$typeof === PORTAL) return this.renderChildren(node.children, `${path}.p`);
 			if (!isValidElement(node)) return [];
 			const { type, props } = node;
 			if (type === FRAGMENT || type === STRICT || type === SUSPENSE || type === PROFILER) return this.renderChildren(props.children, path);
@@ -732,6 +734,18 @@
 					const multiple = !!props.multiple;
 					const value = this.ctl(path, props.value, props.defaultValue ?? (multiple ? [] : (options[0]?.value ?? null)));
 					const id = this.handler(path, (v) => {
+						if (multiple && Array.isArray(v)) {
+							const next = v.map((item) => {
+								const idx = options.findIndex((o) => sameJson(o.value, item));
+								return idx >= 0 ? options[idx].value : item;
+							});
+							this.local.set(path, next);
+							const selectedOptions = next.map((x) => ({ value: String(x ?? "") }));
+							const ev = mkEvent({ value: next[0] ?? "", selectedOptions, name: props.name, id: props.id, type: "select-multiple" });
+							props.onChange?.(ev);
+							props.onInput?.(ev);
+							return;
+						}
 						this.local.set(path, v);
 						const ev = mkEvent({ value: v, name: props.name, id: props.id, type: "select-one" });
 						const i = options.findIndex((o) => sameJson(o.value, v));
@@ -883,7 +897,72 @@
 			const type = String(props.type ?? "text").toLowerCase();
 			const disabled = props.disabled || props.readOnly ? true : undefined;
 			const title = opt(props["aria-label"] ?? props.title);
-			if (type === "hidden" || type === "file" || type === "image") return [];
+			if (type === "hidden" || type === "image") return [];
+			if (type === "file") {
+				const accept = typeof props.accept === "string" && props.accept.trim() ? props.accept.trim() : undefined;
+				const multiple = !!props.multiple || undefined;
+				const value = String(this.local.get(path) ?? "");
+				const id = this.handler(path, () => {
+					if (typeof L.fileDialog !== "function") return;
+					const exts = [];
+					const push = (...xs) => {
+						for (const x of xs) if (!exts.includes(x)) exts.push(x);
+					};
+					if (accept) {
+						for (const raw of accept.split(",")) {
+							const tok = raw.trim().toLowerCase();
+							if (!tok) continue;
+							if (tok === "image/*") push("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "avif", "ico");
+							else if (tok === "audio/*") push("mp3", "flac", "wav", "ogg", "m4a", "aac", "opus");
+							else if (tok === "video/*") push("mp4", "webm", "mkv", "mov");
+							else if (tok.startsWith(".")) push(tok.slice(1));
+							else if (tok === "image/jpeg") push("jpg", "jpeg");
+							else if (tok === "image/png") push("png");
+							else if (tok === "image/webp") push("webp");
+							else if (tok === "image/gif") push("gif");
+							else if (tok === "image/svg+xml") push("svg");
+							else if (tok === "image/avif") push("avif");
+							else if (tok === "application/json") push("json");
+							else if (tok === "text/css") push("css");
+							else if (tok === "text/plain") push("txt");
+							else if (tok.includes("/")) {
+								const sub = tok.split("/")[1]?.replace(/^\w+\+/, "");
+								if (sub && sub !== "*") push(sub);
+							}
+						}
+					}
+					const filters = exts.length ? [{ name: "Accepted files", extensions: exts }] : [];
+					const properties = multiple ? ["openFile", "multiSelections"] : ["openFile"];
+					L.fileDialog("open", { filters, properties, __readFiles: true })
+						.then((res) => {
+							if (!res || res.canceled || !Array.isArray(res.files) || res.files.length === 0) return;
+							const picked = res.files.map((f) => new g.File([L.b64dec(f.data)], f.name, { type: f.type, lastModified: f.lastModified }));
+							const names = picked.map((f) => f.name).join(", ");
+							this.local.set(path, names);
+							const ev = mkEvent({ value: `C:\\fakepath\\${picked[0].name}`, files: picked, name: props.name, id: props.id, type: "file" });
+							props.onChange?.(ev);
+							props.onInput?.(ev);
+							if (!this.dead) this.invalidate();
+						})
+						.catch((err) => L.reportError?.(err));
+				});
+				const node = { kind: "file", id, title, disabled, value, accept, multiple };
+				if (props.id) this.byId.set(props.id, node);
+				return [node];
+			}
+			if (type === "color") {
+				const value = String(this.ctl(path, props.value, props.defaultValue ?? "#000000") ?? "#000000");
+				const id = this.handler(path, (v) => {
+					const s = String(v ?? "");
+					this.local.set(path, s);
+					const ev = mkEvent({ value: s, name: props.name, id: props.id, type: "color" });
+					props.onChange?.(ev);
+					props.onInput?.(ev);
+				});
+				const node = { kind: "color", id, title, disabled, value };
+				if (props.id) this.byId.set(props.id, node);
+				return [node];
+			}
 			if (type === "checkbox" || type === "radio") {
 				const checked = !!this.ctl(path, props.checked, !!props.defaultChecked);
 				const id = this.handler(path, (v) => {
@@ -973,9 +1052,27 @@
 					return [{ kind: "number", id, ...base, title: base.title ?? opt(p.placeholder), value, min, max, step: num(p.step ?? ip.step) }];
 				}
 				case "slider": {
-					if (Array.isArray(p.value ?? p.defaultValue)) return [{ kind: "text", text: `${base.title ?? "Range"}: ${(p.value ?? p.defaultValue).join(" - ")}` }];
 					const min = num(p.min) ?? 0;
 					const max = num(p.max) ?? 100;
+					const rawRange = p.value ?? p.defaultValue;
+					if (Array.isArray(rawRange)) {
+						const cur = this.ctl(path, Array.isArray(p.value) ? p.value : undefined, rawRange);
+						const lo = num(cur?.[0]) ?? min;
+						const hi = num(cur?.[1]) ?? max;
+						const values = lo <= hi ? [lo, hi] : [hi, lo];
+						const id = this.handler(path, (v) => {
+							if (!Array.isArray(v) || v.length < 2) return;
+							const a = Number(v[0]);
+							const b = Number(v[1]);
+							if (isNaN(a) || isNaN(b)) return;
+							const next = a <= b ? [a, b] : [b, a];
+							this.local.set(path, next);
+							const ev = mkEvent({ value: next, name: p.name });
+							p.onChange?.(ev, next, 0);
+							p.onChangeCommitted?.(ev, next);
+						});
+						return [{ kind: "range", id, ...base, title: base.title ?? opt(p["aria-label"]), values, min, max, step: num(p.step) ?? 1 }];
+					}
 					const value = num(this.ctl(path, num(p.value), num(p.defaultValue))) ?? min;
 					const id = this.handler(path, (v) => {
 						const n = Number(v);
@@ -993,6 +1090,17 @@
 					if (this.isCapture(p)) return this.captureNode(p, path, base);
 					const type = String(p.type ?? "text").toLowerCase();
 					if (type === "number") return this.renderLuna("number", { ...p, onChange: p.onChange, inputProps: p.inputProps ?? p.slotProps?.htmlInput, value: p.value === undefined || p.value === "" ? undefined : Number(p.value) }, path, name);
+					if (type === "color") {
+						const value = String(this.ctl(path, p.value, p.defaultValue ?? "#000000") ?? "#000000");
+						const id = this.handler(path, (v) => {
+							const s = String(v ?? "");
+							this.local.set(path, s);
+							const ev = mkEvent({ value: s, name: p.name, id: p.id, type: "color" });
+							p.onChange?.(ev);
+							p.onBlur?.(ev);
+						});
+						return [{ kind: "color", id, ...base, value }];
+					}
 					const value = String(this.ctl(path, p.value, p.defaultValue ?? "") ?? "");
 					const id = this.handler(path, (v) => {
 						const s = String(v ?? "");
@@ -1008,6 +1116,16 @@
 					const multiple = !!p.multiple;
 					const value = this.ctl(path, p.value, p.defaultValue ?? (multiple ? [] : null));
 					const id = this.handler(path, (v) => {
+						if (multiple && Array.isArray(v)) {
+							const next = [];
+							for (const item of v) {
+								const found = options.findIndex((o) => sameJson(o.value, item));
+								if (found >= 0 && options[found].disabled) continue;
+								next.push(found >= 0 ? options[found].value : item);
+							}
+							this.local.set(path, next);
+							return p.onChange?.(mkEvent({ value: next, name: p.name, id: p.id, type: "select-multiple" }));
+						}
 						const found = options.findIndex((o) => sameJson(o.value, v));
 						// A disabled item is never picked (MUI's and the browser's menus skip it).
 						if (found >= 0 && options[found].disabled) return;
@@ -1076,12 +1194,15 @@
 		}
 		return { ...style };
 	};
+	const handlerKey = (prop, tag) => `${eventName(prop, tag)}:${prop.endsWith("Capture") ? 1 : 0}`;
 	class DomRoot extends Root {
 		constructor(container) {
 			super("dom", null);
 			this.container = container;
 			this.element = null;
 			this.cache = new Map();
+			this.portalNodes = new Map();
+			this.nextPortals = null;
 			this.refs = [];
 		}
 		setElement(el) {
@@ -1094,6 +1215,7 @@
 			this.seen = new Set();
 			this.used = new Set();
 			this.refs = [];
+			this.nextPortals = new Map();
 			let nodes = [];
 			try {
 				nodes = this.build(this.element, "r", false);
@@ -1103,11 +1225,20 @@
 				this.rendering = false;
 			}
 			this.sync(this.container, nodes);
+			this.syncPortals(this.nextPortals);
+			this.nextPortals = null;
 			for (const k of [...this.cache.keys()]) if (!this.used.has(k)) this.cache.delete(k);
 			for (const [path, hooks] of this.hooks)
 				if (!this.seen.has(path)) {
 					for (const h of hooks) if (typeof h?.cleanup === "function") h.cleanup();
 					this.hooks.delete(path);
+				}
+			for (const [path, inst] of this.instances)
+				if (!this.seen.has(path)) {
+					try {
+						inst.componentWillUnmount?.();
+					} catch {}
+					this.instances.delete(path);
 				}
 			for (const [ref, el] of this.refs) {
 				if (typeof ref === "function") ref(el);
@@ -1127,7 +1258,26 @@
 		unmount() {
 			super.unmount();
 			this.sync(this.container, []);
+			this.syncPortals(new Map());
 			this.cache.clear();
+		}
+		syncPortals(nextMap) {
+			for (const [container, prevList] of this.portalNodes) {
+				const keep = new Set(nextMap.get(container) ?? []);
+				for (const n of prevList) if (!keep.has(n) && n.parentNode === container) container.removeChild(n);
+			}
+			for (const [container, nextList] of nextMap) {
+				for (let i = nextList.length - 1; i >= 0; i--) {
+					const n = nextList[i];
+					if (i === nextList.length - 1) {
+						if (n.parentNode !== container) container.appendChild(n);
+					} else {
+						const after = nextList[i + 1];
+						if (n.parentNode !== container || n.nextSibling !== after) container.insertBefore(n, after);
+					}
+				}
+			}
+			this.portalNodes = nextMap;
 		}
 		sync(parent, nodes) {
 			nodes.forEach((n, i) => {
@@ -1152,7 +1302,20 @@
 				node.forEach((c, i) => out.push(...this.build(c, `${path}.${c?.key ?? i}`, svg)));
 				return out;
 			}
-			if (typeof node?.then === "function" || !isValidElement(node)) return [];
+			if (typeof node?.then === "function") return [];
+			if (node && typeof node === "object" && node.$$typeof === PORTAL) {
+				const target = node.container;
+				if (isNode(target)) {
+					const built = this.build(node.children, `${path}.p${node.key ?? ""}`, target.namespaceURI === SVG_NS);
+					if (this.nextPortals) {
+						let list = this.nextPortals.get(target);
+						if (!list) this.nextPortals.set(target, (list = []));
+						for (const n of built) list.push(n);
+					}
+				}
+				return [];
+			}
+			if (!isValidElement(node)) return [];
 			const { type, props } = node;
 			if (type === FRAGMENT || type === STRICT || type === SUSPENSE || type === PROFILER) return this.build(props.children, path, svg);
 			if (type === ACTIVITY) return props.mode === "hidden" ? [] : this.build(props.children, path, svg);
@@ -1180,7 +1343,10 @@
 						this.instances.set(path, inst);
 						inst.componentDidMount && this.pendingEffects.push(() => inst.componentDidMount());
 					}
+					const prevProps = inst.props;
 					inst.props = props;
+					if (typeof type.getDerivedStateFromProps === "function") inst.state = { ...inst.state, ...(type.getDerivedStateFromProps(props, inst.state) ?? {}) };
+					if (prevProps !== props && inst.componentDidUpdate) this.pendingEffects.push(() => inst.componentDidUpdate(prevProps, inst.state));
 					return this.build(inst.render(), `${path}.0`, svg);
 				}
 				return this.build(this.callComponent(type, props, path), `${path}.0`, svg);
@@ -1192,7 +1358,8 @@
 			const svg = svgParent || type === "svg";
 			this.used.add(path);
 			let el = this.cache.get(path);
-			if (!el || el._lt !== type) {
+			const isNew = !el || el._lt !== type;
+			if (isNew) {
 				el = svg ? document.createElementNS(SVG_NS, type) : document.createElement(type);
 				el._lt = type;
 				el._lp = {};
@@ -1204,8 +1371,8 @@
 			for (const k of Object.keys(prev)) if (!(k in props) && k !== "children") this.unset(el, k);
 			for (const [k, v] of Object.entries(props)) {
 				if (k === "children" || k === "key" || k === "ref") continue;
-				if (prev[k] === v && k !== "style") continue;
-				this.set(el, k, v, svg, type);
+				if (prev[k] === v && k !== "style" && k !== "value" && k !== "checked") continue;
+				this.set(el, k, v, svg, type, isNew, props);
 			}
 			el._lp = { ...props };
 			if (props.dangerouslySetInnerHTML) {
@@ -1221,18 +1388,27 @@
 				const kids = Array.isArray(props.children) ? props.children : [props.children];
 				this.sync(el, this.build(kids, path, svg && type !== "foreignObject"));
 			}
+			if (type === "select") {
+				if ("value" in props) {
+					const want = props.value === null || props.value === undefined ? "" : String(props.value);
+					if (el.value !== want) el.value = want;
+				} else if (isNew && "defaultValue" in props) {
+					el.value = props.defaultValue === null || props.defaultValue === undefined ? "" : String(props.defaultValue);
+				}
+			}
 			if (node.ref) this.refs.push([node.ref, el]);
 			return el;
 		}
 		unset(el, k) {
 			if (k === "style") el._lst = toStyle(el, null, el._lst);
-			else if (/^on[A-Z]/.test(k)) delete el._lh[eventName(k, el._lt)];
+			else if (/^on[A-Z]/.test(k)) delete el._lh[handlerKey(k, el._lt)];
 			else if (k === "className") el.removeAttribute("class");
 			else if (k === "value") el.value = "";
 			else if (k === "checked") el.checked = false;
+			else if (k === "defaultValue" || k === "defaultChecked") return;
 			else el.removeAttribute(k === "htmlFor" ? "for" : k);
 		}
-		set(el, k, v, svg, tag) {
+		set(el, k, v, svg, tag, isNew, props) {
 			if (k === "style") {
 				el._lst = toStyle(el, v, el._lst);
 				return;
@@ -1240,10 +1416,11 @@
 			if (/^on[A-Z]/.test(k)) {
 				const name = eventName(k, tag);
 				const capture = k.endsWith("Capture");
+				const hk = `${name}:${capture ? 1 : 0}`;
 				if (typeof v === "function") {
-					if (!(name in el._lh)) el.addEventListener(name, (e) => el._lh[name]?.(e), capture);
-					el._lh[name] = v;
-				} else delete el._lh[name];
+					if (!(hk in el._lh)) el.addEventListener(name, (e) => el._lh[hk]?.(e), capture);
+					el._lh[hk] = v;
+				} else delete el._lh[hk];
 				return;
 			}
 			if (k === "className" || k === "class") {
@@ -1252,16 +1429,37 @@
 				return;
 			}
 			if (k === "value") {
-				el.value = v === null || v === undefined ? "" : String(v);
+				const want = v === null || v === undefined ? "" : String(v);
+				if (el.value !== want) el.value = want;
 				return;
 			}
-			if (k === "checked" || k === "disabled" || k === "selected") {
+			if (k === "defaultValue") {
+				if (isNew && !("value" in props)) el.value = v === null || v === undefined ? "" : String(v);
+				return;
+			}
+			if (k === "checked") {
+				const want = !!v;
+				if (el.checked !== want) el.checked = want;
+				if (want) el.setAttribute("checked", "");
+				else el.removeAttribute("checked");
+				return;
+			}
+			if (k === "defaultChecked") {
+				if (isNew && !("checked" in props)) {
+					const want = !!v;
+					el.checked = want;
+					if (want) el.setAttribute("checked", "");
+					else el.removeAttribute("checked");
+				}
+				return;
+			}
+			if (k === "disabled" || k === "selected") {
 				el[k] = !!v;
 				if (v) el.setAttribute(k, "");
 				else el.removeAttribute(k);
 				return;
 			}
-			if (k === "dangerouslySetInnerHTML" || k === "suppressContentEditableWarning" || k === "suppressHydrationWarning" || k === "defaultValue" || k === "defaultChecked") return;
+			if (k === "dangerouslySetInnerHTML" || k === "suppressContentEditableWarning" || k === "suppressHydrationWarning") return;
 			if (v === null || v === undefined || v === false) return void el.removeAttribute(k === "htmlFor" ? "for" : k);
 			let name = k === "htmlFor" ? "for" : k;
 			if (svg) {
@@ -1350,7 +1548,12 @@
 	reactDomClient.default = reactDomClient;
 	const legacy = new WeakMap();
 	const reactDom = {
-		createPortal: (children) => children,
+		createPortal: (children, container, key = null) => ({
+			$$typeof: PORTAL,
+			key: key == null ? null : String(key),
+			children,
+			container,
+		}),
 		flushSync: (fn) => fn?.(),
 		render(element, container) {
 			if (!isNode(container)) return;
