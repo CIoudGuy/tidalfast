@@ -107,7 +107,10 @@ impl From<reqwest::Client> for Http {
 pub fn build_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
     client_builder(proxy)?
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
         .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(30))
         .build()
@@ -149,6 +152,8 @@ pub fn blocking_download_client(
             blocking_builder(&proxy).and_then(|builder| {
                 builder
                     .connect_timeout(connect_timeout)
+                    .tcp_keepalive(Some(Duration::from_secs(30)))
+                    .pool_idle_timeout(Some(Duration::from_secs(60)))
                     .timeout(timeout)
                     .build()
                     .map_err(|error| error.without_url().to_string())
@@ -261,6 +266,7 @@ mod tests {
         let proxy = settings.proxy_config().unwrap();
         build_client(&proxy).unwrap();
         build_blocking(&proxy, Duration::from_secs(1)).unwrap();
+        blocking_download_client(&proxy, Duration::from_secs(1), Duration::from_secs(5)).unwrap();
     }
 
     #[test]

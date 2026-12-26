@@ -20,6 +20,8 @@ const LIGHT: u8 = 2;
 
 const NAMESPACE: &str = "org.freedesktop.appearance";
 const KEY: &str = "color-scheme";
+/// Standardised in xdg-desktop-portal 1.21 (0 = no preference, 1 = reduced motion).
+const REDUCED_MOTION_KEY: &str = "reduced-motion";
 
 const ANIMATIONS_NAMESPACE: &str = "org.gnome.desktop.interface";
 const ANIMATIONS_KEY: &str = "enable-animations";
@@ -29,25 +31,31 @@ const STILL: u8 = 2;
 /// The latest preferences the portal reported.
 pub struct SystemAppearance {
     scheme: Arc<AtomicU8>,
+    reduced_motion: Arc<AtomicU8>,
     animations: Arc<AtomicU8>,
 }
 
 impl SystemAppearance {
     pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
         let scheme = Arc::new(AtomicU8::new(UNKNOWN));
+        let reduced_motion = Arc::new(AtomicU8::new(UNKNOWN));
         let animations = Arc::new(AtomicU8::new(UNKNOWN));
-        let shared = (scheme.clone(), animations.clone());
+        let shared = (scheme.clone(), reduced_motion.clone(), animations.clone());
         let spawned = std::thread::Builder::new()
             .name("tidalfast-appearance".to_string())
             .spawn(move || {
-                if let Err(error) = watch(&shared.0, &shared.1, &wake) {
+                if let Err(error) = watch(&shared.0, &shared.1, &shared.2, &wake) {
                     log::debug!("the desktop's colour scheme is unavailable: {error}");
                 }
             });
         if let Err(error) = spawned {
             log::warn!("unable to watch the desktop's colour scheme: {error}");
         }
-        Self { scheme, animations }
+        Self {
+            scheme,
+            reduced_motion,
+            animations,
+        }
     }
 
     /// A desktop that always prefers `dark`, for tests elsewhere.
@@ -56,6 +64,7 @@ impl SystemAppearance {
         let scheme = Arc::new(AtomicU8::new(if dark { DARK } else { LIGHT }));
         Self {
             scheme,
+            reduced_motion: Arc::new(AtomicU8::new(UNKNOWN)),
             animations: Arc::new(AtomicU8::new(UNKNOWN)),
         }
     }
@@ -70,16 +79,35 @@ impl SystemAppearance {
     }
 
     /// Whether the desktop wants animations, once the portal has answered.
+    /// Prefers the standard `org.freedesktop.appearance` `reduced-motion` key
+    /// and falls back to GNOME's `enable-animations` when unavailable.
     pub fn animations(&self) -> Option<bool> {
-        match self.animations.load(Ordering::Relaxed) {
-            ANIMATED => Some(true),
-            STILL => Some(false),
-            _ => None,
-        }
+        effective_animations(
+            self.reduced_motion.load(Ordering::Relaxed),
+            self.animations.load(Ordering::Relaxed),
+        )
     }
 }
 
-fn watch(scheme: &AtomicU8, animations: &AtomicU8, wake: &dyn Fn()) -> zbus::Result<()> {
+fn effective_animations(reduced_motion: u8, gnome_animations: u8) -> Option<bool> {
+    let active = if reduced_motion != UNKNOWN {
+        reduced_motion
+    } else {
+        gnome_animations
+    };
+    match active {
+        ANIMATED => Some(true),
+        STILL => Some(false),
+        _ => None,
+    }
+}
+
+fn watch(
+    scheme: &AtomicU8,
+    reduced_motion: &AtomicU8,
+    animations: &AtomicU8,
+    wake: &dyn Fn(),
+) -> zbus::Result<()> {
     let connection = zbus::blocking::Connection::session()?;
     let proxy = zbus::blocking::Proxy::new(
         &connection,
@@ -91,17 +119,31 @@ fn watch(scheme: &AtomicU8, animations: &AtomicU8, wake: &dyn Fn()) -> zbus::Res
     let changes = proxy.receive_signal("SettingChanged")?;
     // `ReadOne` arrived in version 2 of the interface; `Read` wraps the
     // same answer in one more variant.
-    let current: zbus::Result<OwnedValue> = proxy
-        .call("ReadOne", &(NAMESPACE, KEY))
-        .or_else(|_| proxy.call("Read", &(NAMESPACE, KEY)));
-    if let Some(value) = current.ok().as_deref().and_then(color_scheme) {
+    let read_portal = |ns: &str, key: &str| -> zbus::Result<OwnedValue> {
+        proxy
+            .call("ReadOne", &(ns, key))
+            .or_else(|_| proxy.call("Read", &(ns, key)))
+    };
+    if let Some(value) = read_portal(NAMESPACE, KEY)
+        .ok()
+        .as_deref()
+        .and_then(color_scheme)
+    {
         publish(scheme, value, wake);
     }
-    let current: zbus::Result<OwnedValue> = proxy
-        .call("ReadOne", &(ANIMATIONS_NAMESPACE, ANIMATIONS_KEY))
-        .or_else(|_| proxy.call("Read", &(ANIMATIONS_NAMESPACE, ANIMATIONS_KEY)));
-    if let Some(enabled) = current.ok().as_deref().and_then(flag) {
-        publish_animations(animations, enabled, wake);
+    if let Some(value) = read_portal(NAMESPACE, REDUCED_MOTION_KEY)
+        .ok()
+        .as_deref()
+        .and_then(color_scheme)
+    {
+        publish_reduced_motion(reduced_motion, animations, value, wake);
+    }
+    if let Some(enabled) = read_portal(ANIMATIONS_NAMESPACE, ANIMATIONS_KEY)
+        .ok()
+        .as_deref()
+        .and_then(flag)
+    {
+        publish_animations(reduced_motion, animations, enabled, wake);
     }
     for message in changes {
         let Ok((namespace, key, value)) =
@@ -114,19 +156,45 @@ fn watch(scheme: &AtomicU8, animations: &AtomicU8, wake: &dyn Fn()) -> zbus::Res
             && let Some(value) = color_scheme(&value)
         {
             publish(scheme, value, wake);
+        } else if namespace == NAMESPACE
+            && key == REDUCED_MOTION_KEY
+            && let Some(value) = color_scheme(&value)
+        {
+            publish_reduced_motion(reduced_motion, animations, value, wake);
         } else if namespace == ANIMATIONS_NAMESPACE
             && key == ANIMATIONS_KEY
             && let Some(enabled) = flag(&value)
         {
-            publish_animations(animations, enabled, wake);
+            publish_animations(reduced_motion, animations, enabled, wake);
         }
     }
     Ok(())
 }
 
-fn publish_animations(animations: &AtomicU8, enabled: bool, wake: &dyn Fn()) {
+fn publish_reduced_motion(
+    reduced_motion: &AtomicU8,
+    animations: &AtomicU8,
+    value: u32,
+    wake: &dyn Fn(),
+) {
+    let gnome = animations.load(Ordering::Relaxed);
+    let next = if value == 1 { STILL } else { ANIMATED };
+    let prev = reduced_motion.swap(next, Ordering::Relaxed);
+    if effective_animations(prev, gnome) != effective_animations(next, gnome) {
+        wake();
+    }
+}
+
+fn publish_animations(
+    reduced_motion: &AtomicU8,
+    animations: &AtomicU8,
+    enabled: bool,
+    wake: &dyn Fn(),
+) {
+    let portal = reduced_motion.load(Ordering::Relaxed);
     let next = if enabled { ANIMATED } else { STILL };
-    if animations.swap(next, Ordering::Relaxed) != next {
+    let prev = animations.swap(next, Ordering::Relaxed);
+    if effective_animations(portal, prev) != effective_animations(portal, next) {
         wake();
     }
 }
@@ -210,6 +278,7 @@ mod tests {
         assert_eq!(woken.get(), 2);
         let appearance = SystemAppearance {
             scheme: Arc::new(AtomicU8::new(scheme.load(Ordering::Relaxed))),
+            reduced_motion: Arc::new(AtomicU8::new(UNKNOWN)),
             animations: Arc::new(AtomicU8::new(UNKNOWN)),
         };
         assert_eq!(appearance.dark(), Some(false));
@@ -220,16 +289,59 @@ mod tests {
         assert_eq!(flag(&Value::Bool(false)), Some(false));
         assert_eq!(flag(&Value::Value(Box::new(Value::Bool(true)))), Some(true));
         assert_eq!(flag(&Value::U32(1)), None);
+        let reduced_motion = AtomicU8::new(UNKNOWN);
         let animations = AtomicU8::new(UNKNOWN);
         let woken = std::cell::Cell::new(0);
         let wake = || woken.set(woken.get() + 1);
-        publish_animations(&animations, false, &wake);
-        publish_animations(&animations, false, &wake);
+        publish_animations(&reduced_motion, &animations, false, &wake);
+        publish_animations(&reduced_motion, &animations, false, &wake);
         assert_eq!(woken.get(), 1);
         let appearance = SystemAppearance {
             scheme: Arc::new(AtomicU8::new(UNKNOWN)),
+            reduced_motion: Arc::new(AtomicU8::new(reduced_motion.load(Ordering::Relaxed))),
             animations: Arc::new(AtomicU8::new(animations.load(Ordering::Relaxed))),
         };
         assert_eq!(appearance.animations(), Some(false));
+    }
+
+    #[test]
+    fn portal_reduced_motion_takes_precedence_over_gnome_animations() {
+        let reduced_motion = AtomicU8::new(UNKNOWN);
+        let animations = AtomicU8::new(UNKNOWN);
+        let woken = std::cell::Cell::new(0);
+        let wake = || woken.set(woken.get() + 1);
+
+        // Standard portal key sets reduced motion (1 => animations off, 0 => on).
+        publish_reduced_motion(&reduced_motion, &animations, 1, &wake);
+        assert_eq!(woken.get(), 1);
+        assert_eq!(
+            effective_animations(
+                reduced_motion.load(Ordering::Relaxed),
+                animations.load(Ordering::Relaxed),
+            ),
+            Some(false)
+        );
+
+        // GNOME's fallback key does not override an explicit portal preference.
+        publish_animations(&reduced_motion, &animations, true, &wake);
+        assert_eq!(woken.get(), 1);
+        assert_eq!(
+            effective_animations(
+                reduced_motion.load(Ordering::Relaxed),
+                animations.load(Ordering::Relaxed),
+            ),
+            Some(false)
+        );
+
+        // Switching portal reduced-motion back to 0 enables animations and wakes once.
+        publish_reduced_motion(&reduced_motion, &animations, 0, &wake);
+        assert_eq!(woken.get(), 2);
+        assert_eq!(
+            effective_animations(
+                reduced_motion.load(Ordering::Relaxed),
+                animations.load(Ordering::Relaxed),
+            ),
+            Some(true)
+        );
     }
 }

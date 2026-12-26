@@ -44,9 +44,8 @@ const UNFOCUSED_FPS: f64 = 15.0;
 const LIBRARY_LIMIT: u64 = 32 * 1024 * 1024;
 
 /// Reads Cisco's library out of its unpacking stream (Linux and macOS),
-/// no further than [`LIBRARY_LIMIT`]: the download comes over plain HTTP
-/// and its hash is checked only once it is unpacked, and a few bytes of
-/// bzip2 can unpack to more than the memory holds.
+/// no further than [`LIBRARY_LIMIT`]: its hash is checked only once it is
+/// unpacked, and a few bytes of bzip2 can unpack to more than memory holds.
 #[cfg_attr(windows, allow(dead_code))]
 fn unpack_library(unpacked: impl std::io::Read) -> Result<Vec<u8>, String> {
     use std::io::Read;
@@ -628,7 +627,12 @@ mod platform {
         }
         let mut held = GPU.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(gpu) = held.upgrade() {
-            return Some(gpu);
+            // SAFETY: COM call on this process's multithread-protected D3D11 device.
+            if unsafe { gpu._device.GetDeviceRemovedReason() }.is_ok() {
+                return Some(gpu);
+            }
+            log::info!("video GPU device was removed or reset; recreating D3D11 device");
+            *held = Weak::new();
         }
         if std::env::var_os("TIDALFAST_VIDEO_COVER_CPU").is_some() {
             NO_GPU.store(true, Ordering::Relaxed);
@@ -727,7 +731,18 @@ mod platform {
             if let Some(gpu) = gpu() {
                 match Self::reader(path, target, Some(&gpu.manager), content_type) {
                     Ok(reader) => return Ok(Self::with(reader, Some(gpu), session)),
-                    Err(error) => log::debug!("{content_type} on the GPU: {error}"),
+                    Err(error) => {
+                        log::debug!("{content_type} on the GPU: {error}");
+                        // Retry once if the device was lost mid-open (sleep/TDR/GPU switch).
+                        // SAFETY: COM call on this process's multithread-protected D3D11 device.
+                        if unsafe { gpu._device.GetDeviceRemovedReason() }.is_err()
+                            && let Some(fresh) = self::gpu()
+                            && let Ok(reader) =
+                                Self::reader(path, target, Some(&fresh.manager), content_type)
+                        {
+                            return Ok(Self::with(reader, Some(fresh), session));
+                        }
+                    }
                 }
             }
             let reader = Self::reader(path, target, None, content_type)?;
@@ -1349,20 +1364,33 @@ mod platform {
         let file = CISCO_FILE.ok_or("no Cisco build for this platform")?;
         let art = art.ok_or("no cache")?;
         // Cisco serves the library compressed; the cache keeps the
-        // download, and the library is unpacked next to it.
-        let url = format!("http://ciscobinary.openh264.org/{file}.bz2");
+        // download, and the library is unpacked next to it. Prefer HTTPS and
+        // fall back to HTTP only on transport failure (still SHA-256 checked).
+        let https_url = format!("https://ciscobinary.openh264.org/{file}.bz2");
+        let http_url = format!("http://ciscobinary.openh264.org/{file}.bz2");
         let unpacked =
             |packed: &Path| packed.with_extension(file.rsplit('.').next().unwrap_or("so"));
-        if let Some(packed) = art.cached_file(&url) {
-            let path = unpacked(&packed);
-            if openh264::OpenH264API::from_blob_path(&path).is_ok() {
-                return Ok(Library::Cisco(path));
+        for url in [https_url.as_str(), http_url.as_str()] {
+            if let Some(packed) = art.cached_file(url) {
+                let path = unpacked(&packed);
+                if openh264::OpenH264API::from_blob_path(&path).is_ok() {
+                    return Ok(Library::Cisco(path));
+                }
             }
         }
         log::info!("animated covers: downloading Cisco's OpenH264 ({file})");
-        let bytes = art.fetch_blocking(&url)?;
-        let packed = art.cached_file(&url).ok_or("not cached")?;
-        art.release_bytes(&url);
+        let (url, bytes) = match art.fetch_blocking(&https_url) {
+            Ok(bytes) => (https_url.as_str(), bytes),
+            Err(https_error) => {
+                log::debug!("OpenH264 HTTPS download failed ({https_error}); retrying over HTTP");
+                let bytes = art
+                    .fetch_blocking(&http_url)
+                    .map_err(|http_error| format!("{https_error}; {http_error}"))?;
+                (http_url.as_str(), bytes)
+            }
+        };
+        let packed = art.cached_file(url).ok_or("not cached")?;
+        art.release_bytes(url);
         let library = super::unpack_library(bzip2::read::BzDecoder::new(&bytes[..]))?;
         let path = unpacked(&packed);
         let partial = path.with_extension("part");
