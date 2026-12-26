@@ -235,16 +235,32 @@ fn target(want: [usize; 2], full: [usize; 2], frames: usize) -> [usize; 2] {
 }
 
 /// Puts the decoder thread behind everything else: a plugin's decoration
-/// can wait a moment, the music and the window cannot.
+/// can wait a moment, the music and the window cannot. Also opts the thread
+/// into power throttling (EcoQoS) so hybrid laptops keep background video
+/// and depth work on efficiency cores.
 #[cfg(windows)]
 pub(super) fn step_back() {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+        GetCurrentThread, SetThreadInformation, SetThreadPriority,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_LOWEST, ThreadPowerThrottling,
     };
-    // SAFETY: the current thread's pseudo-handle needs no closing, and the
-    // call takes nothing else.
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: the current thread's pseudo-handle needs no closing, and
+    // `state` is a valid structure of the size given, alive for the call.
     unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        let thread = GetCurrentThread();
+        SetThreadPriority(thread, THREAD_PRIORITY_LOWEST);
+        SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
     }
 }
 
@@ -258,7 +274,17 @@ pub(super) fn step_back() {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Steers background video and depth work toward Apple Silicon efficiency
+/// cores without competing with the UI or audio threads.
+#[cfg(target_os = "macos")]
+pub(super) fn step_back() {
+    // SAFETY: plain pthread QoS call on the calling thread; nothing is borrowed.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(super) fn step_back() {}
 
 /// The decoder thread: every frame once, then it ends.
@@ -676,6 +702,58 @@ mod tests {
             assert_eq!(s[out - 1].1, src);
             assert!(s.iter().all(|(a, b)| a < b && *b <= src));
         }
+    }
+
+    #[test]
+    fn step_back_lowers_thread_priority() {
+        std::thread::spawn(|| {
+            step_back();
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, GetThreadInformation, GetThreadPriority,
+                    THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+                    THREAD_PRIORITY_LOWEST, ThreadPowerThrottling,
+                };
+                // SAFETY: querying the calling thread's own priority and throttling state.
+                unsafe {
+                    let thread = GetCurrentThread();
+                    assert_eq!(GetThreadPriority(thread), THREAD_PRIORITY_LOWEST);
+                    let mut state = THREAD_POWER_THROTTLING_STATE {
+                        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                        ControlMask: 0,
+                        StateMask: 0,
+                    };
+                    if GetThreadInformation(
+                        thread,
+                        ThreadPowerThrottling,
+                        (&raw mut state).cast(),
+                        size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+                    ) != 0
+                    {
+                        assert_ne!(
+                            state.ControlMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                            0
+                        );
+                        assert_ne!(state.StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0);
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+                let mut relative = 0;
+                // SAFETY: querying the calling thread's own QoS class.
+                let rc = unsafe {
+                    libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut relative)
+                };
+                assert_eq!(rc, 0);
+                assert!(matches!(qos, libc::qos_class_t::QOS_CLASS_BACKGROUND));
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     /// Decodes a real clip: `TIDALFAST_LUNA_VIDEO_SAMPLE=<file.webm>`.

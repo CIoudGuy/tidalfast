@@ -723,7 +723,15 @@ fn step_back_worker() {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn step_back_worker() {
+    // SAFETY: plain pthread QoS call on the calling thread; nothing is borrowed.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn step_back_worker() {}
 
 fn worker_main(
@@ -1303,5 +1311,38 @@ mod tests {
             CpuPacer::REST_HIDDEN,
             t1.elapsed()
         );
+    }
+
+    #[test]
+    fn step_back_worker_lowers_thread_priority() {
+        std::thread::spawn(|| {
+            step_back_worker();
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: querying the calling thread's own priority.
+                unsafe {
+                    assert_eq!(
+                        GetThreadPriority(GetCurrentThread()),
+                        THREAD_PRIORITY_BELOW_NORMAL
+                    );
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+                let mut relative = 0;
+                // SAFETY: querying the calling thread's own QoS class.
+                let rc = unsafe {
+                    libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut relative)
+                };
+                assert_eq!(rc, 0);
+                assert!(matches!(qos, libc::qos_class_t::QOS_CLASS_UTILITY));
+            }
+        })
+        .join()
+        .unwrap();
     }
 }
