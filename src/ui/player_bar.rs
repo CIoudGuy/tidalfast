@@ -1984,6 +1984,18 @@ fn transport(
     } else {
         palette.dim
     };
+    // TIDAL lights them while the pointer is on the bar, or drags it.
+    let seek_id = egui::Id::new("seek-slider");
+    let held = ui.ctx().read_response(seek_id).is_some_and(|bar| {
+        bar.hovered() || bar.is_pointer_button_down_on() || bar.dragged() || bar.has_focus()
+    });
+    let lit = crate::motion::progress(
+        ui.ctx(),
+        seek_id.with("times"),
+        held && now.is_some(),
+        crate::motion::tidal::KNOB,
+    );
+    let time_color = time_color.lerp_to_gamma(palette.text, lit);
     // A theme's colour for the times (Cotton Candy Twilight's
     // `._scrubberTime_ { color }`).
     let clock_color = |key: &str, wrap: &str| -> Color32 {
@@ -2139,7 +2151,7 @@ fn transport(
         styled_railed_slider(
             &mut slider_ui,
             palette,
-            egui::Id::new("seek-slider"),
+            seek_id,
             &gettext(app.locale, "Playback position (%)"),
             fraction,
             slider_w,
@@ -2163,7 +2175,7 @@ fn transport(
     if !plugin_bar && duration > 0 {
         let hover_x = ui.ctx().input(|input| {
             input.pointer.hover_pos().and_then(|pos| {
-                let over = slider_rect.expand2(vec2(0.0, 4.0)).contains(pos);
+                let over = slider_rect.contains(pos);
                 (over || app.seek_preview.is_some()).then_some(pos.x)
             })
         });
@@ -3012,8 +3024,8 @@ mod quality_badge_tests {
     }
 }
 
-/// Paints a compact floating `mm:ss` timestamp pill centered above the
-/// hovered pointer position on a seek bar.
+/// Paints the time under the pointer above a seek bar, as TIDAL does: black
+/// on a white 28-point box with 4-point corners, 9 above the bar's middle.
 pub(super) fn paint_seek_hover_pill(
     ui: &egui::Ui,
     palette: &crate::theme::Palette,
@@ -3026,39 +3038,33 @@ pub(super) fn paint_seek_hover_pill(
         egui::Order::Tooltip,
         egui::Id::new("seek-hover-pill"),
     ));
-    let bg = if palette.dark {
-        Color32::from_rgb(24, 24, 26)
+    let (bg, fg) = if palette.tidal_dark() {
+        (Color32::WHITE, Color32::BLACK)
     } else {
-        palette.overlay
+        (palette.overlay, palette.text)
     };
-    let fg = if palette.dark {
-        Color32::WHITE
-    } else {
-        palette.text
-    };
-    let border = if palette.dark {
-        Color32::from_white_alpha(32)
-    } else {
-        palette.outline
-    };
-    let galley = painter.layout_no_wrap(text, theme::medium(11.0), fg);
-    let size = galley.size() + vec2(12.0, 6.0);
+    let galley = painter.layout_no_wrap(text, theme::medium(12.0), fg);
+    let size = vec2(galley.size().x + 12.0, 28.0);
     let bounds = ui.ctx().content_rect().shrink(4.0);
     let half_w = size.x * 0.5;
     let cx = clamped_x.clamp(
         bounds.left() + half_w,
         (bounds.right() - half_w).max(bounds.left() + half_w),
     );
-    let bottom = (bar_rect.top() - 6.0).max(bounds.top() + size.y);
+    let bottom = (bar_rect.center().y - 9.0).max(bounds.top() + size.y);
     let pill_rect = Rect::from_min_size(pos2(cx - half_w, bottom - size.y), size);
-    painter.rect_filled(pill_rect, egui::CornerRadius::same(6), bg);
-    painter.rect_stroke(
-        pill_rect,
-        egui::CornerRadius::same(6),
-        egui::Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(pill_rect.min + vec2(6.0, 3.0), galley, fg);
+    let corner = egui::CornerRadius::same(4);
+    painter.rect_filled(pill_rect, corner, bg);
+    if !palette.tidal_dark() {
+        painter.rect_stroke(
+            pill_rect,
+            corner,
+            egui::Stroke::new(1.0, palette.outline),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let at = pill_rect.center() - galley.size() / 2.0;
+    painter.galley(at, galley, fg);
 }
 
 /// Inline popover anchored above the quality pill: shows the active stream
