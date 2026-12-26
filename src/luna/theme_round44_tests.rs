@@ -257,8 +257,9 @@ fn the_search_fields_box_is_its_pill() {
     );
     app.backend.shutdown();
     let field = r41::boxes(&plain)[keys::SEARCH_FIELD];
+    // TIDAL 2.49.0's 36px top-right settings chip shifts the 280x36 search pill 4px left from 1797.
     assert!(
-        (field[0] - 1797.0).abs() < 0.5
+        (field[0] - 1793.0).abs() < 0.5
             && (field[2] - 280.0).abs() < 0.5
             && (field[3] - 36.0).abs() < 0.5,
         "the search field's box: {field:?}"

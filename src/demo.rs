@@ -3156,11 +3156,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {label} row"))
         };
         assert_eq!(
-            row("Music").toggled(),
+            row("Home").toggled(),
             Some(egui::accesskit::Toggled::False),
-            "Music lost its selected class"
+            "Home lost its selected class"
         );
-        let collection = row("Collection").bounds().unwrap();
+        let studio = row("Studio").bounds().unwrap();
         let plugin = output
             .shapes
             .iter()
@@ -3172,10 +3172,10 @@ mod tests {
             })
             .expect("the plugin's row");
         assert!(
-            (f64::from(plugin.top()) - collection.y1).abs() < 1.0,
-            "the plugin row starts at {} and Collection ends at {}",
+            (f64::from(plugin.top()) - studio.y1).abs() < 1.0,
+            "the plugin row starts at {} and Studio ends at {}",
             plugin.top(),
-            collection.y1
+            studio.y1
         );
     }
 
@@ -3629,8 +3629,9 @@ mod tests {
             app.locale = locale;
             accessible_frame(&ctx, &mut app, vec![]);
             let tree = accessible_frame(&ctx, &mut app, vec![]);
-            let music = accessible_node(&tree, &gettext(locale, "Music"), Role::Button);
-            let explore = accessible_node(&tree, &gettext(locale, "Explore"), Role::Button);
+            let home = accessible_node(&tree, &gettext(locale, "Home"), Role::Button);
+            let feed = accessible_node(&tree, &gettext(locale, "Feed"), Role::Button);
+            accessible_node(&tree, &gettext(locale, "Explore"), Role::Button);
             accessible_node(&tree, &gettext(locale, "Create a playlist"), Role::Button);
             accessible_node(&tree, &gettext(locale, "Sort playlists"), Role::Button);
             // The shortcut is named as the platform's keyboard writes it.
@@ -3644,14 +3645,14 @@ mod tests {
             accessible_frame(
                 &ctx,
                 &mut app,
-                vec![accessible_action(music, AccessibleAction::Focus, None)],
+                vec![accessible_action(home, AccessibleAction::Focus, None)],
             );
             let tree = accessible_frame(
                 &ctx,
                 &mut app,
                 vec![keyboard(egui::Key::Tab, egui::Modifiers::NONE)],
             );
-            assert_eq!(tree.focus, explore, "Tab order must survive translation");
+            assert_eq!(tree.focus, feed, "Tab order must survive translation");
             // Focusing Collection opens its flyout, and Enter opens the page.
             accessible_frame(
                 &ctx,
@@ -4519,17 +4520,27 @@ mod tests {
         assert_eq!(
             menu(false),
             [
-                "Profile",
-                // Not in TIDAL's own menu: Tidalfast adds it.
-                "My Activity",
                 "Manage subscription",
                 "Settings",
+                // Not in TIDAL's own menu: Tidalfast adds it.
+                "My Activity",
                 "Help",
                 "Legal",
                 "Log out"
             ]
         );
-        assert_eq!(menu(true).last().map(String::as_str), Some("Luna Settings"));
+        assert_eq!(
+            menu(true),
+            [
+                "Manage subscription",
+                "Settings",
+                "My Activity",
+                "TidaLuna plugins",
+                "Help",
+                "Legal",
+                "Log out"
+            ]
+        );
     }
 
     #[test]
@@ -5030,12 +5041,13 @@ mod tests {
                 .y0
         };
         assert_eq!(top("Settings") - top("Manage subscription"), 42.0);
-        assert_eq!(top("Help") - top("Settings"), 42.0);
+        assert_eq!(top("My Activity") - top("Settings"), 42.0);
+        assert_eq!(top("Help") - top("My Activity"), 42.0);
         // The menu starts at the bar's lower edge (56), its rows 4 inside.
         // On macOS the bar is taller by the traffic lights' row, and the
-        // avatar the menu hangs from sits half of that lower.
+        // control the menu hangs from sits half of that lower.
         assert_eq!(
-            top("Profile"),
+            top("Manage subscription"),
             60.0 + f64::from(crate::theme::titlebar_inset(&ctx)) / 2.0
         );
         app.backend.shutdown();
@@ -5916,18 +5928,18 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// TIDAL's Hide Uploads tab also hides the sidebar's Upload row.
+    /// In TIDAL 2.49.0, Studio stays in the sidebar when Hide Uploads tab is on.
     #[test]
-    fn hide_uploads_tab_hides_the_sidebar_upload_row_too() {
+    fn hide_uploads_tab_leaves_the_sidebar_studio_row_visible() {
         use egui::accesskit::Role;
         let (ctx, mut app) = accessible_app("hide-upload-row");
         app.open(Page::Home);
         accessible_frame(&ctx, &mut app, vec![]);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        assert!(has_node(&tree, "Upload", Role::Button));
+        assert!(has_node(&tree, "Studio", Role::Button));
         app.settings.hide_uploads_tab = true;
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        assert!(!has_node(&tree, "Upload", Role::Button));
+        assert!(has_node(&tree, "Studio", Role::Button));
         assert!(has_node(&tree, "Feed", Role::Button));
         app.backend.shutdown();
     }
@@ -5946,7 +5958,7 @@ mod tests {
             "Morning Take",
             "UPLOADING...",
             "Night Drive Sketches",
-            "· 4 TRACKS",
+            "4 TRACKS ·",
             "PUBLIC · 1 TRACK",
         ] {
             assert!(
@@ -6512,9 +6524,10 @@ mod tests {
             };
             let drawn: Vec<_> = [
                 "sidebar-music",
-                "sidebar-explore",
                 "sidebar-feed",
+                "sidebar-explore",
                 "sidebar-collection-menu",
+                "sidebar-studio",
             ]
             .iter()
             .map(|test| found(&keys::sidebar_item(test)).and_then(|n| n.rect))
@@ -6567,11 +6580,11 @@ mod tests {
                 ..DomOverlay::default()
             },
         );
-        assert!(hidden[1].is_none(), "{hidden:?}");
+        assert!(hidden[2].is_none(), "{hidden:?}");
         assert_eq!(
-            hidden[2].map(|r| r[1]),
-            drawn[1].map(|r| r[1]),
-            "Feed moved up"
+            hidden[3].map(|r| r[1]),
+            drawn[2].map(|r| r[1]),
+            "Collection moved up"
         );
         app.backend.shutdown();
     }
@@ -6980,7 +6993,7 @@ mod tests {
             app.settings.art_expanded = cover;
             frame(&ctx, &mut app, size, vec![]);
             let before = frame(&ctx, &mut app, size, vec![]);
-            let (music, _) = bounds(&before, "Music");
+            let (home, _) = bounds(&before, "Home");
             let mut tree = before;
             for _ in 0..4 {
                 frame(&ctx, &mut app, size, wheel(300.0));
@@ -6999,11 +7012,11 @@ mod tests {
                 downloaded <= floor,
                 "{size:?} cover {cover}: Downloaded ends at {downloaded}, past {floor}"
             );
-            let (moved, _) = bounds(&tree, "Music");
+            let (moved, _) = bounds(&tree, "Home");
             assert_eq!(
-                (moved - music).abs() < 0.5,
+                (moved - home).abs() < 0.5,
                 fits,
-                "{size:?} cover {cover}: Music at {music} then {moved}"
+                "{size:?} cover {cover}: Home at {home} then {moved}"
             );
             app.backend.shutdown();
         }
@@ -15127,7 +15140,7 @@ mod tests {
         ctx.data_mut(|data| data.remove::<String>(egui::Id::new("settings-filter")));
         accessible_frame(&ctx, &mut app, vec![]);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        accessible_node(&tree, &gettext(Locale::Spanish, "Music"), Role::Button);
+        accessible_node(&tree, &gettext(Locale::Spanish, "Home"), Role::Button);
         let id = accessible_node(&tree, &gettext(Locale::Spanish, "Language"), Role::ComboBox);
         let node = &tree
             .nodes
@@ -15141,7 +15154,7 @@ mod tests {
         assert_eq!(app.settings.language, LanguageChoice::System);
         assert_eq!(app.locale, Locale::English, "tests read an English system");
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        accessible_node(&tree, "Music", Role::Button);
+        accessible_node(&tree, "Home", Role::Button);
         app.backend.shutdown();
     }
 

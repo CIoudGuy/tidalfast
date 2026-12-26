@@ -324,10 +324,10 @@ fn a_navigation_rows_margin_spaces_the_rows() {
     let css = r#"/* {"name": "Row margins"} */
 [class*="_navigationItem_"] { margin-bottom: .6em; }
 "#;
-    let explore = keys::sidebar_item("sidebar-explore");
-    let (plain, spaced) = plain_and_themed("nav-margins.css", css, &explore);
+    let feed = keys::sidebar_item("sidebar-feed");
+    let (plain, spaced) = plain_and_themed("nav-margins.css", css, &feed);
     let music = keys::sidebar_item("sidebar-music");
-    let gap = |b: &BTreeMap<String, [f32; 4]>| top(b, &explore) - top(b, &music);
+    let gap = |b: &BTreeMap<String, [f32; 4]>| top(b, &feed) - top(b, &music);
     assert!(near(gap(&plain), 40.0), "plain {}", gap(&plain));
     assert!(near(gap(&spaced), 48.4), "spaced {}", gap(&spaced));
 }

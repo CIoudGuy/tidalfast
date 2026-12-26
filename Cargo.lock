@@ -5448,6 +5448,7 @@ dependencies = [
  "base64",
  "bzip2",
  "clap",
+ "cpal",
  "csscolorparser",
  "directories",
  "eframe",

@@ -14,9 +14,9 @@ use crate::util;
 use egui::{Rect, Sense, pos2, vec2};
 
 use super::collection::{
-    Actions, HERO_TOP, HeaderButtons, Table, actions_row, allocate_header, captioned_button,
-    clear_button_style, header_action, header_fit, header_pill_width, remember_table_items,
-    set_button_style, table, table_items_hit,
+    Actions, HERO_TOP, HeaderButtons, Table, actions_row, allocate_header, clear_button_style,
+    header_action, header_fit, header_pill_width, remember_table_items, set_button_style, table,
+    table_items_hit,
 };
 use super::skeleton;
 use super::widgets::{self, TrackRow};
@@ -2187,7 +2187,7 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
         let ui = &mut right;
         ui.spacing_mut().item_spacing.x = 0.0;
         super::collection::set_button_width(ui, fit.button_width, fit.labels);
-        own_buttons(app, ui, &artist, fit.share, true);
+        super::own_profile::own_buttons(app, ui, &artist, fit.share, true);
         if !content.tracks.is_empty() {
             let shuffle = super::collection::captioned_button(
                 ui,
@@ -2203,7 +2203,7 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
                 &gettext(locale, "Play"),
             )
             .clicked();
-            own_play(app, &artist, content, play, shuffle);
+            super::own_profile::own_play(app, &artist, content, play, shuffle);
         }
         super::collection::clear_button_style(ui);
     } else {

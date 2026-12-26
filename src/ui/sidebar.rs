@@ -2874,19 +2874,10 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
         );
         collection_flyout(app, ui, &row, row.rect.right() - 16.0 + 4.0, true);
     }
-    let studio_rect = studio_row(app, ui, &palette, &page, false);
     if super::plugin_dom::on() {
-        // The rows just drawn, top to bottom, end at the Studio row.
-        note_nav_items(app, &page, |i, last| {
-            studio_rect
-                .translate(vec2(0.0, -studio_rect.height() * (last - i) as f32))
-                .shrink2(vec2(16.0, 0.0))
-        });
-        // Plugin links after the Collection entry (AltPlay, after its
-        // wrapper), then at the end of the fixed navigation (miniplayer's
-        // button), then of the sidebar's content. They continue TIDAL's
-        // column of 40-point rows, with no gap of their own before them.
-        let slots = [
+        // Plugin links inserted directly after the Collection entry (e.g.
+        // AltPlay after its wrapper) sit right below Collection, before Studio.
+        let after_collection = [
             (
                 crate::luna::dom_anchors::keys::COLLECTION_WRAPPER.to_string(),
                 crate::luna::dom::Position::After,
@@ -2895,31 +2886,36 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
                 crate::luna::dom_anchors::keys::sidebar_item("sidebar-collection-menu"),
                 crate::luna::dom::Position::After,
             ),
-            // `div#sidebar-content._fixedNavigation_` (one element in
-            // TIDAL 2.46.0).
-            (
-                crate::luna::dom_anchors::keys::FIXED_NAV.to_string(),
-                crate::luna::dom::Position::Append,
-            ),
         ];
-        if slots
+        if after_collection
             .iter()
             .any(|(key, position)| super::plugin_slots::any_at(key, *position))
         {
             ui.add_space(-ui.spacing().item_spacing.y);
+            for (key, position) in after_collection {
+                super::plugin_slots::inline(ui, &key, position);
+            }
         }
-        for (key, position) in slots {
-            // TIDAL's fixed navigation lays its content 16 points in, where
-            // the nav rows start (miniplayer's button, with its own 8 point
-            // margin, sits at 24).
-            if key == crate::luna::dom_anchors::keys::FIXED_NAV && super::plugin_slots::any(&key) {
+    }
+    let studio_rect = studio_row(app, ui, &palette, &page, false);
+    if super::plugin_dom::on() {
+        // The rows just drawn, top to bottom, end at the Studio row.
+        note_nav_items(app, &page, |i, last| {
+            studio_rect
+                .translate(vec2(0.0, -studio_rect.height() * (last - i) as f32))
+                .shrink2(vec2(16.0, 0.0))
+        });
+        // `div#sidebar-content._fixedNavigation_` append slot (e.g.
+        // miniplayer's button at the end of fixed navigation).
+        let fixed_nav = crate::luna::dom_anchors::keys::FIXED_NAV;
+        if super::plugin_slots::any_at(fixed_nav, crate::luna::dom::Position::Append) {
+            ui.add_space(-ui.spacing().item_spacing.y);
+            if super::plugin_slots::any(fixed_nav) {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    super::plugin_slots::inline(ui, &key, position);
+                    super::plugin_slots::inline(ui, fixed_nav, crate::luna::dom::Position::Append);
                 });
-                continue;
             }
-            super::plugin_slots::inline(ui, &key, position);
         }
     }
 }

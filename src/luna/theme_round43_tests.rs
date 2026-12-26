@@ -748,12 +748,11 @@ fn a_margin_a_browser_cannot_read_leaves_the_one_before_it() {
     let css = r#"/* {"name": "Unreadable margin"} */
 [class*="_navigationItem_"] { margin-bottom: .15em; margin: a; padding: 3px nope; }
 "#;
-    let explore = dom_anchors::keys::sidebar_item("sidebar-explore");
+    let feed = dom_anchors::keys::sidebar_item("sidebar-feed");
     let music = dom_anchors::keys::sidebar_item("sidebar-music");
-    let (plain, themed) = r41::plain_and_themed("unreadable-margin.css", css, &explore);
-    let gap = |b: &std::collections::BTreeMap<String, [f32; 4]>| {
-        r41::top(b, &explore) - r41::top(b, &music)
-    };
+    let (plain, themed) = r41::plain_and_themed("unreadable-margin.css", css, &feed);
+    let gap =
+        |b: &std::collections::BTreeMap<String, [f32; 4]>| r41::top(b, &feed) - r41::top(b, &music);
     assert!((gap(&plain) - 40.0).abs() < 0.3, "plain {}", gap(&plain));
     assert!((gap(&themed) - 42.1).abs() < 0.3, "themed {}", gap(&themed));
 }

@@ -256,7 +256,7 @@ fn sample_track(id: &str, name: &str) -> Track {
 fn avatar_menu_logout_opens_confirmation_before_signout() {
     let mut h = Harness::new("parity-avatar-logout");
     h.full_frame(vec![]);
-    let avatar_pos = h.button_center("Demo").expect("avatar button");
+    let avatar_pos = h.button_center("Account").expect("account menu button");
     h.click_full(avatar_pos);
     let logout_pos = h
         .button_center("Log out")
@@ -281,6 +281,7 @@ fn avatar_menu_logout_opens_confirmation_before_signout() {
 #[test]
 fn settings_account_sign_out_opens_confirmation_before_signout() {
     let mut h = Harness::new("parity-settings-signout");
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0));
     h.app.open(Page::Settings);
     h.full_frame(vec![]);
     let account_tab = h.button_center("Account").expect("Account tab in Settings");
@@ -1086,6 +1087,7 @@ fn escape_does_not_close_confirm_sign_out_while_popup_is_open() {
 #[test]
 fn rapid_double_click_on_sign_out_does_not_dismiss_confirm_sign_out() {
     let mut h = Harness::new("parity-double-click-signout");
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0));
     h.app.open(Page::Settings);
     h.full_frame(vec![]);
     let account_tab = h.button_center("Account").expect("Account tab");

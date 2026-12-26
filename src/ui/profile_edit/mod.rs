@@ -320,7 +320,7 @@ fn basic_info_section(ui: &mut egui::Ui, palette: &Palette, draft: &mut ProfileE
                 egui::TextEdit::multiline(&mut draft.bio)
                     .desired_width(f32::INFINITY)
                     .desired_rows(4)
-                    .frame(false)
+                    .frame(Frame::NONE)
                     .font(theme::regular(13.5))
                     .text_color(palette.text)
                     .hint_text("Tell people about yourself"),
@@ -498,7 +498,7 @@ pub fn report_dialog(app: &mut App, ui: &mut egui::Ui) {
                 egui::TextEdit::multiline(&mut draft.description)
                     .desired_width(f32::INFINITY)
                     .desired_rows(3)
-                    .frame(false)
+                    .frame(Frame::NONE)
                     .font(theme::regular(13.5))
                     .text_color(palette.text)
                     .hint_text("Additional details (optional)"),
@@ -539,7 +539,7 @@ fn input_field(ui: &mut egui::Ui, palette: &Palette, label: &str, value: &mut St
             ui.add(
                 egui::TextEdit::singleline(value)
                     .desired_width(f32::INFINITY)
-                    .frame(false)
+                    .frame(Frame::NONE)
                     .font(theme::regular(13.5))
                     .text_color(palette.text)
                     .hint_text(hint),

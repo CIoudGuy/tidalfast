@@ -827,7 +827,7 @@ fn nav_arrows(
 /// top-right account/settings menu.
 fn account_button(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let label = gettext(app.locale, "Settings");
+    let label = gettext(app.locale, "Account");
     let avatar = app
         .user
         .as_ref()
@@ -839,13 +839,19 @@ fn account_button(app: &mut App, ui: &mut egui::Ui) {
     // Luna: TIDAL's `button[data-test=header-profile-menu-button]`.
     super::plugin_dom::profile(rect, avatar.as_deref());
     super::plugin_dom::host_clicks(ui, keys::PROFILE, &response);
+    let inner = super::plugin_dom::shown(keys::PROFILE_IMG) == super::plugin_dom::Shown::Drawn;
     let background = super::plugin_dom::background_url(keys::PROFILE);
+    let plugin_img = if inner {
+        super::plugin_dom::picture(|| keys::PROFILE_IMG).or(background)
+    } else {
+        background
+    };
     if ui.is_rect_visible(rect) {
-        if let Some(bg_url) = background.as_deref() {
+        if let Some(img_url) = plugin_img.as_deref() {
             super::widgets::paint_cover(
                 ui,
                 &palette,
-                Some(bg_url),
+                Some(img_url),
                 rect,
                 AVATAR_SIZE / 2.0,
                 Icon::Settings,
@@ -884,8 +890,8 @@ fn account_button(app: &mut App, ui: &mut egui::Ui) {
     crate::ui::widgets::menu_popup(&response)
         .frame(super::widgets::menu_frame(&palette))
         .align(egui::RectAlign::BOTTOM_END)
-        // TIDAL's menu hangs from the bar's lower edge, 10 under the button.
-        .gap(10.0)
+        // TIDAL's menu hangs from the bar's lower edge, 8 under the 36px button.
+        .gap(8.0)
         .show(|ui| {
             account_menu(app, ui);
         });

@@ -114,7 +114,7 @@ pub(super) fn view(app: &mut App, ui: &mut egui::Ui, draft: &mut ProfileEditDraf
                 let resp = ui.add(
                     egui::TextEdit::singleline(active_hex)
                         .desired_width(hex_w)
-                        .frame(false)
+                        .frame(Frame::NONE)
                         .font(theme::medium(13.5))
                         .text_color(palette.text),
                 );

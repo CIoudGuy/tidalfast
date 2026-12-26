@@ -103,14 +103,13 @@ fn circle_icon_button(
     id: egui::Id,
     icon: Icon,
     icon_color: Color32,
-    fill: Color32,
-    hover_fill: Color32,
+    fills: (Color32, Color32),
     label: &str,
 ) -> egui::Response {
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     if ui.is_rect_visible(rect) {
-        let bg = if response.hovered() { hover_fill } else { fill };
+        let bg = if response.hovered() { fills.1 } else { fills.0 };
         ui.painter()
             .circle_filled(rect.center(), rect.width() / 2.0, bg);
         theme::paint_icon(ui, icon, rect, 16.0, icon_color);
@@ -235,8 +234,7 @@ fn profile_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stud
         ui.id().with("studio-profile-edit"),
         Icon::Pencil,
         fg,
-        btn_fill,
-        btn_hover,
+        (btn_fill, btn_hover),
         "Edit profile",
     );
     let open_resp = circle_icon_button(
@@ -245,8 +243,7 @@ fn profile_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stud
         ui.id().with("studio-profile-open"),
         Icon::ArrowRight,
         fg,
-        btn_fill,
-        btn_hover,
+        (btn_fill, btn_hover),
         "View profile",
     );
 
@@ -399,8 +396,7 @@ fn upload_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Studi
         ui.id().with("studio-upload-add"),
         Icon::Plus,
         palette.text,
-        btn_fill,
-        btn_hover,
+        (btn_fill, btn_hover),
         "Add",
     );
 
@@ -497,8 +493,7 @@ fn insights_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stu
         ui.id().with("studio-insights-open"),
         Icon::ArrowRight,
         palette.text,
-        btn_fill,
-        btn_hover,
+        (btn_fill, btn_hover),
         "View insights",
     );
 

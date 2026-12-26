@@ -332,10 +332,65 @@ fn own_more_menu(app: &mut App, ui: &mut egui::Ui, artist: &Artist, has_bio: boo
     save_later_toggle(ui, app, &artist.uri, None);
     let opts = ShareOpts::for_uri(&artist.uri, false);
     share_submenu(ui, app, &artist.uri, opts);
-    super::menus::plugin_entries(ui, app, Some(crate::luna::ContextTarget::Artist));
+    super::menus::plugin_entries(
+        ui,
+        app,
+        Some(crate::luna::ContextTarget::Artist(artist.id.clone())),
+    );
 }
 
-fn own_play(app: &mut App, artist: &Artist, content: &OwnProfile, play: bool, shuffle: bool) {
+/// More, Share, and Edit buttons for the pinned scrolled-down bar on the user's own profile.
+pub(super) fn own_buttons(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    artist: &Artist,
+    share: bool,
+    more: bool,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    if more {
+        let has_bio = app
+            .studio
+            .home
+            .get()
+            .is_some_and(|h| !h.bio.trim().is_empty());
+        let more_btn = super::collection::captioned_button(
+            ui,
+            &palette,
+            Icon::Ellipsis,
+            &gettext(locale, "More"),
+        );
+        widgets::show_menu_popup(&more_btn, None, palette, |ui| {
+            own_more_menu(app, ui, artist, has_bio);
+        });
+    }
+    if share {
+        let share_btn = super::collection::captioned_button(
+            ui,
+            &palette,
+            Icon::Share,
+            &gettext(locale, "Share"),
+        );
+        widgets::show_menu_popup(&share_btn, None, palette, |ui| {
+            let opts = ShareOpts::for_uri(&artist.uri, false);
+            share_items(ui, app, &artist.uri, &opts);
+        });
+    }
+    if super::collection::captioned_button(ui, &palette, Icon::Pencil, &gettext(locale, "Edit"))
+        .clicked()
+    {
+        app.actions.push(Action::OpenEditProfile);
+    }
+}
+
+pub(super) fn own_play(
+    app: &mut App,
+    artist: &Artist,
+    content: &OwnProfile,
+    play: bool,
+    shuffle: bool,
+) {
     if !(play || shuffle) || content.tracks.is_empty() {
         return;
     }

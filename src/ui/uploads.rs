@@ -944,11 +944,7 @@ fn draw_rename_folder_modal(
                 .rect_filled(bg, 0.0, Color32::from_black_alpha(150));
             let card_w = (screen.width() - 48.0).clamp(280.0, 420.0);
             let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, 176.0));
-            let card_fill = if palette.dark {
-                Color32::from_rgb(0x1c, 0x1c, 0x1f)
-            } else {
-                palette.surface
-            };
+            let card_fill = palette.surface;
             ui.painter()
                 .rect_filled(card_rect, CornerRadius::same(14), card_fill);
             let inner = card_rect.shrink2(vec2(22.0, 20.0));
