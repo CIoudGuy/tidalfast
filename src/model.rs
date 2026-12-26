@@ -771,6 +771,7 @@ pub struct CursorList<T> {
     pub error: Option<String>,
     pub loaded_once: bool,
     pub complete: bool,
+    pub revision: u64,
 }
 
 impl<T> Default for CursorList<T> {
@@ -782,13 +783,18 @@ impl<T> Default for CursorList<T> {
             error: None,
             loaded_once: false,
             complete: false,
+            revision: 0,
         }
     }
 }
 
 impl<T> CursorList<T> {
     pub fn reset(&mut self) {
-        *self = Self::default();
+        let revision = self.revision.wrapping_add(1);
+        *self = Self {
+            revision,
+            ..Self::default()
+        };
     }
 
     pub fn can_load_more(&self) -> bool {

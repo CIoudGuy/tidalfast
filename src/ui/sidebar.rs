@@ -535,53 +535,51 @@ pub(crate) fn selected_sort(app: &App, shelf: Filter) -> LibrarySort {
 
 /// Offer only the sort modes supported by this shelf and queue the selected change.
 fn sort_menu(app: &mut App, response: &egui::Response, shelf: Filter, selected: LibrarySort) {
-    let locale = app.locale;
-    let labels = [
-        (LibrarySort::Library, gettext(locale, "Library order")),
-        (
-            LibrarySort::RecentlyPlayed,
-            gettext(locale, "Recently played"),
-        ),
-        (LibrarySort::Name, gettext(locale, "Name")),
-        (
-            LibrarySort::RecentlyAdded,
-            gettext(locale, "Recently added"),
-        ),
-        (LibrarySort::Local, gettext(locale, "Local custom order")),
-        (LibrarySort::Tidal, gettext(locale, "TIDAL order")),
-    ];
-    crate::ui::widgets::menu_popup(response)
-        .frame(super::widgets::menu_frame(&app.palette))
-        .show(|ui| {
-            let width = labels
-                .iter()
-                .map(|(_, label)| {
-                    ui.painter()
-                        .layout_no_wrap(label.to_string(), theme::regular(13.5), app.palette.text)
-                        .size()
-                        .x
-                })
-                .fold(140.0_f32, f32::max)
-                + 52.0;
-            ui.set_width(width.min(ui.ctx().content_rect().width() - 24.0));
-            for (sort, label) in &labels {
-                if !sort.supports(shelf)
-                    || (*sort == LibrarySort::Library && shelf == Filter::Playlists)
-                    || (*sort == LibrarySort::Local && app.settings.sidebar_order.is_empty())
-                {
-                    continue;
-                }
-                if super::widgets::menu_item(
-                    ui,
-                    &app.palette,
-                    (*sort == selected).then_some(Icon::Check),
-                    label,
-                ) {
-                    app.actions
-                        .push(Action::SetLibrarySort { shelf, sort: *sort });
-                }
+    super::widgets::show_menu_popup(response, None, app.palette, |ui| {
+        let locale = app.locale;
+        let labels = [
+            (LibrarySort::Library, gettext(locale, "Library order")),
+            (
+                LibrarySort::RecentlyPlayed,
+                gettext(locale, "Recently played"),
+            ),
+            (LibrarySort::Name, gettext(locale, "Name")),
+            (
+                LibrarySort::RecentlyAdded,
+                gettext(locale, "Recently added"),
+            ),
+            (LibrarySort::Local, gettext(locale, "Local custom order")),
+            (LibrarySort::Tidal, gettext(locale, "TIDAL order")),
+        ];
+        let width = labels
+            .iter()
+            .map(|(_, label)| {
+                ui.painter()
+                    .layout_no_wrap(label.to_string(), theme::regular(13.5), app.palette.text)
+                    .size()
+                    .x
+            })
+            .fold(140.0_f32, f32::max)
+            + 52.0;
+        ui.set_width(width.min(ui.ctx().content_rect().width() - 24.0));
+        for (sort, label) in &labels {
+            if !sort.supports(shelf)
+                || (*sort == LibrarySort::Library && shelf == Filter::Playlists)
+                || (*sort == LibrarySort::Local && app.settings.sidebar_order.is_empty())
+            {
+                continue;
             }
-        });
+            if super::widgets::menu_item(
+                ui,
+                &app.palette,
+                (*sort == selected).then_some(Icon::Check),
+                label,
+            ) {
+                app.actions
+                    .push(Action::SetLibrarySort { shelf, sort: *sort });
+            }
+        }
+    });
 }
 
 fn saved_time(value: Option<&str>) -> Option<i64> {
@@ -1603,15 +1601,25 @@ fn shelf_data_hash(app: &App, filter: Filter, sort: LibrarySort, grid: bool, rai
             app.library.albums.items.len().hash(&mut h);
         }
         Filter::Artists => {
-            app.library.artists.items.len().hash(&mut h);
-            for artist in &app.library.artists.items {
-                artist.id.hash(&mut h);
-                artist.name.hash(&mut h);
-                artist
-                    .images
-                    .first()
-                    .map(|img| img.url.as_str())
-                    .hash(&mut h);
+            app.library.artists.revision.hash(&mut h);
+            app.library.artists.after.hash(&mut h);
+            let artists = &app.library.artists.items;
+            artists.len().hash(&mut h);
+            (artists.as_ptr() as usize).hash(&mut h);
+            let hash_artist =
+                |artist: &crate::api::models::Artist,
+                 h: &mut std::collections::hash_map::DefaultHasher| {
+                    artist.id.hash(h);
+                    artist.name.hash(h);
+                    artist.images.first().map(|img| img.url.as_str()).hash(h);
+                };
+            if artists.len() <= 8 {
+                for artist in artists {
+                    hash_artist(artist, &mut h);
+                }
+            } else {
+                hash_artist(&artists[0], &mut h);
+                hash_artist(&artists[artists.len() - 1], &mut h);
             }
         }
         Filter::Mixes => {
@@ -2892,37 +2900,27 @@ fn list_header(app: &mut App, ui: &mut egui::Ui, filter: Filter, sort: LibrarySo
             )
         })
         .inner;
-    crate::ui::widgets::menu_popup(&create_button)
-        .frame(super::widgets::menu_frame(&palette))
-        .show(|ui| {
-            ui.set_min_width(super::menus::MENU_WIDTH);
-            ui.set_max_width(super::menus::MENU_WIDTH);
-            if super::widgets::menu_icon_row(
-                ui,
-                &palette,
-                Icon::NotePlus,
-                &gettext(locale, "Playlist"),
-            ) {
-                app.actions.push(Action::ShowDialog(Dialog::CreatePlaylist {
-                    name: String::new(),
-                    public: false,
-                    add_uris: Vec::new(),
-                    description: String::new(),
-                }));
-            }
-            if super::widgets::menu_icon_row(
-                ui,
-                &palette,
-                Icon::FolderPlus,
-                &gettext(locale, "Folder"),
-            ) {
-                app.actions.push(Action::ShowDialog(Dialog::FolderName {
-                    id: None,
-                    name: String::new(),
-                    move_playlist: None,
-                }));
-            }
-        });
+    super::widgets::show_menu_popup(&create_button, None, palette, |ui| {
+        ui.set_min_width(super::menus::MENU_WIDTH);
+        ui.set_max_width(super::menus::MENU_WIDTH);
+        if super::widgets::menu_icon_row(ui, &palette, Icon::NotePlus, &gettext(locale, "Playlist"))
+        {
+            app.actions.push(Action::ShowDialog(Dialog::CreatePlaylist {
+                name: String::new(),
+                public: false,
+                add_uris: Vec::new(),
+                description: String::new(),
+            }));
+        }
+        if super::widgets::menu_icon_row(ui, &palette, Icon::FolderPlus, &gettext(locale, "Folder"))
+        {
+            app.actions.push(Action::ShowDialog(Dialog::FolderName {
+                id: None,
+                name: String::new(),
+                move_playlist: None,
+            }));
+        }
+    });
     let sort_rect = Rect::from_center_size(pos2(sort_x, header.top() + 35.0), Vec2::splat(24.0));
     // The buttons' boxes as TIDAL's: their 16-point icons.
     let icon_box =
@@ -3805,92 +3803,86 @@ fn library_grid(
 
 fn entry_menu(app: &mut App, response: &egui::Response, entry: &Entry, custom_order: bool) {
     if !entry.uri.is_empty() {
-        let owned_playlist = entry
-            .owned
-            .then_some(entry.playlist_index)
-            .flatten()
-            .and_then(|index| {
-                app.library
-                    .playlists
-                    .get()
-                    .and_then(|list| list.get(index))
-                    .cloned()
-            });
-        egui::Popup::context_menu(response)
-            .frame(super::widgets::menu_frame(&app.palette))
-            .show(|ui| {
-                super::widgets::context_menu_items(
+        super::widgets::show_context_menu(response, None, app.palette, |ui| {
+            let owned_playlist = entry
+                .owned
+                .then_some(entry.playlist_index)
+                .flatten()
+                .and_then(|index| {
+                    app.library
+                        .playlists
+                        .get()
+                        .and_then(|list| list.get(index))
+                        .cloned()
+                });
+            super::widgets::context_menu_items(
+                ui,
+                app,
+                &entry.uri,
+                &entry.name,
+                owned_playlist.as_ref(),
+            );
+            pin_menu(app, ui, entry.ordering_key());
+            if custom_order
+                && super::widgets::menu_item(
                     ui,
-                    app,
-                    &entry.uri,
-                    &entry.name,
-                    owned_playlist.as_ref(),
-                );
-                pin_menu(app, ui, entry.ordering_key());
-                if custom_order
-                    && super::widgets::menu_item(
-                        ui,
-                        &app.palette,
-                        Some(Icon::Clock),
-                        &gettext(app.locale, "Sort by recently played"),
-                    )
-                {
-                    app.actions.push(Action::SetLibrarySort {
-                        shelf: Filter::Playlists,
-                        sort: LibrarySort::RecentlyPlayed,
-                    });
-                }
-            });
+                    &app.palette,
+                    Some(Icon::Clock),
+                    &gettext(app.locale, "Sort by recently played"),
+                )
+            {
+                app.actions.push(Action::SetLibrarySort {
+                    shelf: Filter::Playlists,
+                    sort: LibrarySort::RecentlyPlayed,
+                });
+            }
+        });
     } else if let Some((folder_id, _, _)) = &entry.folder {
-        egui::Popup::context_menu(response)
-            .frame(super::widgets::menu_frame(&app.palette))
-            .show(|ui| {
-                ui.set_min_width(super::menus::MENU_WIDTH);
-                ui.set_max_width(super::menus::MENU_WIDTH);
-                if super::widgets::menu_item(
-                    ui,
-                    &app.palette,
-                    Some(Icon::Pencil),
-                    &gettext(app.locale, "Rename"),
-                ) {
-                    app.actions.push(Action::ShowDialog(Dialog::FolderName {
-                        id: Some(folder_id.clone()),
-                        name: entry.name.clone(),
-                        move_playlist: None,
-                    }));
-                }
-                if super::widgets::menu_item(
-                    ui,
-                    &app.palette,
-                    Some(Icon::Trash),
-                    &gettext(app.locale, "Delete folder"),
-                ) {
-                    app.actions.push(Action::DeleteFolder(folder_id.clone()));
-                }
-            });
+        super::widgets::show_context_menu(response, None, app.palette, |ui| {
+            ui.set_min_width(super::menus::MENU_WIDTH);
+            ui.set_max_width(super::menus::MENU_WIDTH);
+            if super::widgets::menu_item(
+                ui,
+                &app.palette,
+                Some(Icon::Pencil),
+                &gettext(app.locale, "Rename"),
+            ) {
+                app.actions.push(Action::ShowDialog(Dialog::FolderName {
+                    id: Some(folder_id.clone()),
+                    name: entry.name.clone(),
+                    move_playlist: None,
+                }));
+            }
+            if super::widgets::menu_item(
+                ui,
+                &app.palette,
+                Some(Icon::Trash),
+                &gettext(app.locale, "Delete folder"),
+            ) {
+                app.actions.push(Action::DeleteFolder(folder_id.clone()));
+            }
+        });
     } else if entry.liked {
-        egui::Popup::context_menu(response)
-            .frame(super::widgets::menu_frame(&app.palette))
-            .show(|ui| {
-                // The same width as every other menu; without it the menu
-                // stretches as wide as the window.
-                ui.set_min_width(super::menus::MENU_WIDTH);
-                ui.set_max_width(super::menus::MENU_WIDTH);
-                if super::widgets::menu_item(
-                    ui,
-                    &app.palette,
-                    Some(Icon::Play),
-                    &gettext(app.locale, "Play now"),
-                ) && app.user.is_some()
-                {
-                    app.actions.push(Action::PlayContext {
-                        uri: crate::settings::LIKED_SONGS_KEY.to_string(),
-                        offset_uri: None,
-                        offset_index: None,
-                    });
-                }
-                pin_menu(app, ui, entry.ordering_key());
-            });
+        super::widgets::show_context_menu(response, None, app.palette, |ui| {
+            // The same width as every other menu; without it the menu
+            // stretches as wide as the window.
+            ui.set_min_width(super::menus::MENU_WIDTH);
+            ui.set_max_width(super::menus::MENU_WIDTH);
+            if super::widgets::menu_item(
+                ui,
+                &app.palette,
+                Some(Icon::Play),
+                &gettext(app.locale, "Play now"),
+            ) && app.user.is_some()
+            {
+                app.actions.push(Action::PlayContext {
+                    uri: crate::settings::LIKED_SONGS_KEY.to_string(),
+                    offset_uri: None,
+                    offset_index: None,
+                });
+            }
+            pin_menu(app, ui, entry.ordering_key());
+        });
     }
 }
 

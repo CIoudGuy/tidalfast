@@ -1228,6 +1228,42 @@ pub fn menu_popup(button: &egui::Response) -> egui::Popup<'_> {
     }
 }
 
+/// Show the popup menu of `button` only when the button was clicked or the
+/// menu is already open, skipping [`menu_frame`] work while closed.
+pub fn show_menu_popup(
+    button: &egui::Response,
+    id: Option<egui::Id>,
+    palette: Palette,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let popup_id = id.unwrap_or_else(|| egui::Popup::default_response_id(button));
+    if !button.clicked() && !egui::Popup::is_id_open(&button.ctx, popup_id) {
+        return;
+    }
+    menu_popup(button)
+        .id(popup_id)
+        .frame(menu_frame(&palette))
+        .show(add_contents);
+}
+
+/// Show a context menu for `response` only when secondary-clicked or already
+/// open, skipping [`menu_frame`] work while closed.
+pub fn show_context_menu(
+    response: &egui::Response,
+    id: Option<egui::Id>,
+    palette: Palette,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let popup_id = id.unwrap_or_else(|| egui::Popup::default_response_id(response));
+    if !response.secondary_clicked() && !egui::Popup::is_id_open(&response.ctx, popup_id) {
+        return;
+    }
+    egui::Popup::context_menu(response)
+        .id(popup_id)
+        .frame(menu_frame(&palette))
+        .show(add_contents);
+}
+
 /// How far inside a menu's edge its rows start (TIDAL's 4).
 pub const MENU_INSET: i8 = 4;
 
@@ -2287,48 +2323,37 @@ fn track_row_contents(
             });
         }
     }
-    let ctx_menu_id = egui::Popup::default_response_id(&response);
-    if response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), ctx_menu_id) {
-        egui::Popup::context_menu(&response)
-            .frame(menu_frame(&palette))
-            .show(|ui| {
-                // Right-clicking one of several picked rows acts on all of
-                // them; on anything else it is the ordinary single-song menu,
-                // including a picked row that is the only one picked.
-                if row.picked && row.picked_songs.len() > 1 {
-                    // Every picked row shares this table's context, so one
-                    // editable playlist covers the whole selection, including
-                    // a sorted or filtered view where removal stays URI-based.
-                    let editable = match row.context {
-                        RowContext::Context {
-                            editable_playlist: Some(playlist),
-                            ..
-                        }
-                        | RowContext::View {
-                            editable_playlist: Some(playlist),
-                            ..
-                        } => Some(playlist),
-                        _ => None,
-                    };
-                    super::menus::picked_menu_at(
-                        ui,
-                        app,
-                        row.picked_songs,
-                        editable,
-                        picked_indices,
-                    );
-                } else {
-                    super::menus::item_menu_at(
-                        ui,
-                        app,
-                        row.item,
-                        Some(row.context),
-                        Some(row.index),
-                        playlist_index,
-                    );
+    show_context_menu(&response, None, palette, |ui| {
+        // Right-clicking one of several picked rows acts on all of
+        // them; on anything else it is the ordinary single-song menu,
+        // including a picked row that is the only one picked.
+        if row.picked && row.picked_songs.len() > 1 {
+            // Every picked row shares this table's context, so one
+            // editable playlist covers the whole selection, including
+            // a sorted or filtered view where removal stays URI-based.
+            let editable = match row.context {
+                RowContext::Context {
+                    editable_playlist: Some(playlist),
+                    ..
                 }
-            });
-    }
+                | RowContext::View {
+                    editable_playlist: Some(playlist),
+                    ..
+                } => Some(playlist),
+                _ => None,
+            };
+            super::menus::picked_menu_at(ui, app, row.picked_songs, editable, picked_indices);
+        } else {
+            super::menus::item_menu_at(
+                ui,
+                app,
+                row.item,
+                Some(row.context),
+                Some(row.index),
+                playlist_index,
+            );
+        }
+    });
     crate::autoscroll::row(ui, &response);
     (response, pick)
 }
@@ -2710,19 +2735,16 @@ fn classic_row_cells(
             palette.text,
             &gettext(app.locale, "More"),
         );
-        crate::ui::widgets::menu_popup(&more)
-            .id(menu_id)
-            .frame(menu_frame(&palette))
-            .show(|ui| {
-                super::menus::item_menu_at(
-                    ui,
-                    app,
-                    row.item,
-                    Some(row.context),
-                    Some(row.index),
-                    playlist_index,
-                );
-            });
+        show_menu_popup(&more, Some(menu_id), palette, |ui| {
+            super::menus::item_menu_at(
+                ui,
+                app,
+                row.item,
+                Some(row.context),
+                Some(row.index),
+                playlist_index,
+            );
+        });
     }
 
     // The cell that holds the play control: the number column when there
@@ -4716,21 +4738,16 @@ fn tidal_row_cells(
             hover,
             &gettext(app.locale, "More"),
         );
-        if more.clicked() || egui::Popup::is_id_open(ui.ctx(), menu_id) {
-            crate::ui::widgets::menu_popup(&more)
-                .id(menu_id)
-                .frame(menu_frame(&palette))
-                .show(|ui| {
-                    super::menus::item_menu_at(
-                        ui,
-                        app,
-                        row.item,
-                        Some(row.context),
-                        Some(row.index),
-                        playlist_index,
-                    );
-                });
-        }
+        show_menu_popup(&more, Some(menu_id), palette, |ui| {
+            super::menus::item_menu_at(
+                ui,
+                app,
+                row.item,
+                Some(row.context),
+                Some(row.index),
+                playlist_index,
+            );
+        });
     }
     if !cols.buttons {
         return number;
@@ -4750,14 +4767,9 @@ fn tidal_row_cells(
             hover,
             &gettext(app.locale, "Add to playlist"),
         );
-        if add.clicked() || egui::Popup::is_id_open(ui.ctx(), add_id) {
-            crate::ui::widgets::menu_popup(&add)
-                .id(add_id)
-                .frame(menu_frame(&palette))
-                .show(|ui| {
-                    super::menus::add_to_playlist_menu(ui, app, std::slice::from_ref(row.item));
-                });
-        }
+        show_menu_popup(&add, Some(add_id), palette, |ui| {
+            super::menus::add_to_playlist_menu(ui, app, std::slice::from_ref(row.item));
+        });
     }
     if !drawn("favorite") {
         return number;
