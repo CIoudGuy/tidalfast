@@ -767,8 +767,10 @@
 		if (!mainUa) {
 			mainUa = new CSSStyleSheet();
 			mainUa.replaceSync(
-				":where([popover]:not(:popover-open), dialog:not([open])) { display: none; }\n" +
-					":where([popover]:popover-open, dialog:modal) { position: fixed; }\n",
+				":where([popover]:not(:popover-open)) { display: none; }\n" +
+					":where(dialog:not([open])) { display: none; }\n" +
+					":where([popover]:popover-open) { position: fixed; }\n" +
+					":where(dialog:modal) { position: fixed; }\n",
 			);
 		}
 		return mainUa;

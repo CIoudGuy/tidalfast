@@ -364,7 +364,7 @@ fn decode_url_mask_bytes(mime_svg: bool, bytes: &[u8]) -> Option<UrlMask> {
     let (rw, rh) = (rgba.width() as usize, rgba.height() as usize);
     let raw = rgba.as_raw();
     let mut alpha = Vec::with_capacity(rw * rh);
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         alpha.push(px[3]);
     }
     Some(UrlMask {
@@ -457,11 +457,11 @@ pub(super) fn parse_mask(
     let positions = split_list(mask_position, vars);
     let repeats = split_list(mask_repeat, vars);
     let composites = split_list(mask_composite, vars);
-    let cyclic = |list: &[String], i: usize| -> Option<&str> {
+    fn cyclic(list: &[String], i: usize) -> Option<&str> {
         (!list.is_empty())
             .then(|| list[i % list.len()].as_str())
             .filter(|s| !s.is_empty())
-    };
+    }
     let mut layers = Vec::with_capacity(raw_layers.len());
     for (idx, raw) in raw_layers.iter().enumerate() {
         let entry = strip_important(raw);

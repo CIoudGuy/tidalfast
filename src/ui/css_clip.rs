@@ -418,9 +418,17 @@ fn clip_mesh_by_shape(mesh: &egui::Mesh, clip: &ClipShape) -> egui::Mesh {
                 }
                 let base = merged.vertices.len() as u32;
                 merged.vertices.extend_from_slice(&part.vertices);
-                merged
-                    .indices
-                    .extend(part.indices.iter().map(|i| base + *i));
+                for idx in part.indices.as_chunks::<3>().0 {
+                    let a = part.vertices[idx[0] as usize].pos;
+                    let b = part.vertices[idx[1] as usize].pos;
+                    let c = part.vertices[idx[2] as usize].pos;
+                    let area2 = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs();
+                    if area2 > 1e-3 {
+                        merged.indices.push(base + idx[0]);
+                        merged.indices.push(base + idx[1]);
+                        merged.indices.push(base + idx[2]);
+                    }
+                }
             }
             merged
         }
@@ -521,12 +529,9 @@ fn clip_shape_geometry(shape: &mut egui::Shape, clip: &ClipShape) {
         }
         other => {
             let b = other.visual_bounding_rect();
-            if b.is_positive() && !b.intersects(clip.bounding_rect()) {
-                *other = egui::Shape::Noop;
-            } else if b.is_positive()
-                && b.width() <= 6.0
-                && b.height() <= 6.0
-                && !clip.contains(b.center())
+            if b.is_positive()
+                && (!b.intersects(clip.bounding_rect())
+                    || (b.width() <= 6.0 && b.height() <= 6.0 && !clip.contains(b.center())))
             {
                 *other = egui::Shape::Noop;
             }
@@ -544,6 +549,10 @@ mod tests {
             let a = mesh.vertices[tri[0] as usize].pos;
             let b = mesh.vertices[tri[1] as usize].pos;
             let c = mesh.vertices[tri[2] as usize].pos;
+            let area2 = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs();
+            if area2 <= 1e-3 {
+                continue;
+            }
             // Check both windings since clipped quads/fans may vary on boundary strips.
             let s1 = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
             let s2 = (c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x);

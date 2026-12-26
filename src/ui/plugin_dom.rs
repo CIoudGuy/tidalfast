@@ -13480,7 +13480,7 @@ fn paint_own_layers_filtered(
             BoxLayer::Corners(_) => {}
             BoxLayer::Tiled(tile) => paint_tiled(ui, rect, tile, corners),
             BoxLayer::Fixed(inner) => {
-                paint_fixed_box_layer(ui, rect, corners.map(|c| round(c)), inner, key, drift)
+                paint_fixed_box_layer(ui, rect, corners.map(&round), inner, key, drift)
             }
             BoxLayer::Paint(PageLayer::Angled(g)) => {
                 let angle = with(|s| {
@@ -14027,7 +14027,13 @@ fn paint_fixed_box_layer(
             }
         }
         BoxLayer::Image(style) => {
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(vp_rect));
+            let mut child = egui::Ui::new(
+                ui.ctx().clone(),
+                ui.id().with("fixed-bg").with(key),
+                egui::UiBuilder::new()
+                    .layer_id(ui.layer_id())
+                    .max_rect(vp_rect),
+            );
             child.set_clip_rect(clip);
             super::plugin_slots::paint_style_image_rounded(
                 &child,
@@ -25341,10 +25347,12 @@ mod tests {
             pressed: true,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = ctx.run_ui(raw_down, |ui| {
+        ctx.run_ui(raw_down, |ui| {
             pointer_over_node_flags(42, node_rect, false, true, true);
             with(|s| pointer_events(ui.ctx(), s, &[], false));
-        });
+        })
+        .textures_delta
+        .clear();
         let evs = take_test_events();
         assert!(evs.iter().any(|e| {
             e.kind == "pointerdown" && e.target == DomTarget::Node(42) && e.data["button"] == 0
@@ -25362,9 +25370,11 @@ mod tests {
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = ctx.run_ui(raw_up, |ui| {
+        ctx.run_ui(raw_up, |ui| {
             with(|s| pointer_events(ui.ctx(), s, &[], false));
-        });
+        })
+        .textures_delta
+        .clear();
         let evs = take_test_events();
         assert!(evs.iter().any(|e| {
             e.kind == "pointerup" && e.target == DomTarget::Node(42) && e.data["button"] == 0
@@ -25382,21 +25392,27 @@ mod tests {
             pressed: true,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = ctx.run_ui(raw_mid, |ui| {
+        ctx.run_ui(raw_mid, |ui| {
             pointer_over_node_flags(42, node_rect, false, true, true);
             with(|s| pointer_events(ui.ctx(), s, &[], false));
-        });
+        })
+        .textures_delta
+        .clear();
         let evs = take_test_events();
         assert!(evs.iter().any(|e| {
             e.kind == "pointerdown" && e.target == DomTarget::Node(42) && e.data["button"] == 1
         }));
 
-        let mut raw_blur = egui::RawInput::default();
-        raw_blur.focused = false;
-        raw_blur.events.push(egui::Event::WindowFocused(false));
-        let _ = ctx.run_ui(raw_blur, |ui| {
+        let raw_blur = egui::RawInput {
+            focused: false,
+            events: vec![egui::Event::WindowFocused(false)],
+            ..Default::default()
+        };
+        ctx.run_ui(raw_blur, |ui| {
             with(|s| pointer_events(ui.ctx(), s, &[], false));
-        });
+        })
+        .textures_delta
+        .clear();
         let evs = take_test_events();
         assert!(evs.iter().any(|e| {
             e.kind == "pointercancel" && e.target == DomTarget::Node(42) && e.data["button"] == 1
@@ -25407,7 +25423,7 @@ mod tests {
 
     #[test]
     fn translucent_box_with_backdrop_filter_emits_gpu_backdrop_and_has_backdrop() {
-        let _gpu = super::backdrop::force(true);
+        let _gpu = crate::ui::backdrop::force(true);
         let vars = BTreeMap::new();
         let vp = [1280.0, 800.0];
 
@@ -25709,7 +25725,7 @@ mod tests {
     #[test]
     fn underlay_applies_filter_blur_clip_path_circle_and_mask_composite() {
         use crate::luna::dom::{HostNode, HostTree};
-        let _gpu = super::backdrop::force(true);
+        let _gpu = crate::ui::backdrop::force(true);
         let mut o = DomOverlay {
             version: 305,
             ..DomOverlay::default()

@@ -791,8 +791,8 @@ body { background-color: var(--wave-color-solid-base-fill); background-image: li
 "#;
         let dark = resolve(css, false);
         assert_eq!(dark.window, Color32::from_rgb(0x10, 0x10, 0x18));
-        // TIDAL 2.43.2 keeps its accent whatever the token says.
-        assert_eq!(dark.accent, Palette::dark().accent);
+        // Painted dark themes apply their explicit `:root` accent token.
+        assert_eq!(dark.accent, Color32::from_rgb(0xff, 0x00, 0xaa));
         assert_eq!(
             dark.bar,
             Color32::from_rgb(0x22, 0x33, 0x44),

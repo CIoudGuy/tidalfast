@@ -6800,9 +6800,9 @@ fn draw_grid(
             };
             let eff_cs = col_span.min(n - col).max(1);
             ensure_rows(&mut occupied, row + row_span);
-            for rr in row..row + row_span {
-                for cc in col..col + eff_cs {
-                    occupied[rr][cc] = true;
+            for occ_row in &mut occupied[row..row + row_span] {
+                for cell in &mut occ_row[col..col + eff_cs] {
+                    *cell = true;
                 }
             }
             placements.push((row, col, row_span, eff_cs));
@@ -6828,8 +6828,8 @@ fn draw_grid(
                     row_content[row] = row_content[row].max(h);
                 } else {
                     let per = ((h - gaps[0] * (rs - 1) as f32).max(0.0)) / rs as f32;
-                    for rr in row..row + rs {
-                        row_content[rr] = row_content[rr].max(per);
+                    for cell in &mut row_content[row..row + rs] {
+                        *cell = cell.max(per);
                     }
                 }
             }
@@ -7249,6 +7249,48 @@ fn flex_shrink(style: &Style) -> f32 {
             1.0
         }
     }
+}
+
+/// Resolves `flex-basis` against an optionally definite container main size.
+/// Per CSS Flexbox §9.2.3.A, percentage bases (including `flex: <number>`'s
+/// `0%`) resolve to `content` (`None`) when the container's main size is
+/// indefinite.
+fn flex_basis_definite(
+    style: &Style,
+    font: f32,
+    definite_room: Option<f32>,
+    cx: &Cx,
+) -> Option<f32> {
+    if let Some(room) = definite_room {
+        return flex_basis(style, font, room, cx);
+    }
+    if let Some(fb) = style.flex_basis.as_deref() {
+        let t = fb.trim();
+        if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("content") || t.contains('%') {
+            return None;
+        }
+        return cx.len(&style.flex_basis, font, 0.0).map(|v| v.max(0.0));
+    }
+    let flex = style.flex.as_deref()?.trim();
+    if matches!(flex, "auto" | "none" | "initial") {
+        return None;
+    }
+    let toks: Vec<&str> = css::words(flex);
+    let basis_tok = match toks.as_slice() {
+        [only] if only.parse::<f32>().is_ok() => return None,
+        [only] => *only,
+        [_, last] if last.parse::<f32>().is_ok() => return None,
+        [_, last] => *last,
+        [_, _, basis, ..] => *basis,
+        [] => return None,
+    };
+    if basis_tok.eq_ignore_ascii_case("auto")
+        || basis_tok.eq_ignore_ascii_case("content")
+        || basis_tok.contains('%')
+    {
+        return None;
+    }
+    css::length(basis_tok, font, 0.0, cx.viewport).map(|v| v.max(0.0))
 }
 
 /// An element's definite `flex-basis` length, if specified (`flex-basis` longhand
@@ -10140,10 +10182,10 @@ fn draw_box(
                                                         && display.contains("flex")
                                                         && child.style.height.is_none())
                                                     .then(|| {
-                                                        flex_basis(
+                                                        flex_basis_definite(
                                                             &child.style,
                                                             font,
-                                                            height.unwrap_or(basis),
+                                                            height,
                                                             cx,
                                                         )
                                                     })

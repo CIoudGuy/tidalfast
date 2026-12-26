@@ -152,8 +152,13 @@ mod tests {
 
         let ctx = egui::Context::default();
         let search_id = egui::Id::new("search-input");
+        let box_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 24.0));
         ctx.memory_mut(|m| m.request_focus(search_id));
-        let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.interact(box_rect, search_id, egui::Sense::click());
+        })
+        .textures_delta
+        .clear();
 
         begin_frame();
         note_focus_widget(search_id, "search-input", true);
@@ -172,7 +177,11 @@ mod tests {
 
         // Surrender focus -> emits blur.
         ctx.memory_mut(|m| m.surrender_focus(search_id));
-        let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.interact(box_rect, search_id, egui::Sense::click());
+        })
+        .textures_delta
+        .clear();
         begin_frame();
         note_focus_widget(search_id, "search-input", true);
         sync_native_focus(&ctx, &None, false);
@@ -194,10 +203,17 @@ mod tests {
         let ctx = egui::Context::default();
         let btn_a = egui::Id::new("nav-home");
         let btn_b = egui::Id::new("nav-explore");
+        let rect_a = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 24.0));
+        let rect_b = egui::Rect::from_min_size(egui::pos2(0.0, 30.0), egui::vec2(100.0, 24.0));
 
         // Mouse click focus on non-text control does not emit focus.
         ctx.memory_mut(|m| m.request_focus(btn_a));
-        let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.interact(rect_a, btn_a, egui::Sense::click());
+            ui.interact(rect_b, btn_b, egui::Sense::click());
+        })
+        .textures_delta
+        .clear();
         begin_frame();
         note_focus_widget(btn_a, "sidebar:home", false);
         sync_native_focus(&ctx, &None, false);
@@ -220,7 +236,12 @@ mod tests {
 
         // Tabbing to button B emits blur(A) then focus(B).
         ctx.memory_mut(|m| m.request_focus(btn_b));
-        let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.interact(rect_a, btn_a, egui::Sense::click());
+            ui.interact(rect_b, btn_b, egui::Sense::click());
+        })
+        .textures_delta
+        .clear();
         begin_frame();
         note_focus_widget(btn_a, "sidebar:home", false);
         note_focus_widget(btn_b, "sidebar:explore", false);

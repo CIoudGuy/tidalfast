@@ -6203,8 +6203,15 @@
 				}
 				const posCss = String(v.style?.position ?? "").trim();
 				const dispCss = String(v.style?.display ?? "").trim();
-				const trappedFixed = anchor !== "" && hostTrapsFixed(k);
-				if (dispCss !== "none" && (v.top_layer || (anchor !== "" && posCss === "fixed" && !trappedFixed))) {
+				const atRoot =
+					anchor === "" ||
+					anchor === "shell" ||
+					anchor === "market" ||
+					(isHost(parent) && (parent._hostKey === "shell" || parent._hostKey === "market")) ||
+					parent === body ||
+					parent === html;
+				const trappedFixed = !atRoot && hostTrapsFixed(k);
+				if (dispCss !== "none" && (v.top_layer || (!atRoot && posCss === "fixed" && !trappedFixed))) {
 					const lifted = liftFixed(v, false, true);
 					v = lifted.v;
 					push("", "append", v);
