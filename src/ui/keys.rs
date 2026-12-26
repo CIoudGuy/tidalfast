@@ -188,12 +188,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         {
             ctx.data_mut(|data| data.insert_temp(egui::Id::new("sound-output-open"), false));
             ctx.request_repaint();
-        } else if ctx
-            .data(|data| data.get_temp::<bool>(egui::Id::new("quality-popover-open")))
-            .unwrap_or(false)
-        {
-            ctx.data_mut(|data| data.insert_temp(egui::Id::new("quality-popover-open"), false));
-            ctx.request_repaint();
         } else if egui::DragAndDrop::has_any_payload(ctx) {
             egui::DragAndDrop::clear_payload(ctx);
             ctx.request_repaint();

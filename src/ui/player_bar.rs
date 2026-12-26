@@ -5,7 +5,7 @@ use egui::{
 };
 
 use crate::app::{App, NowPlaying};
-use crate::i18n::{gettext, pgettext};
+use crate::i18n::gettext;
 use crate::model::{Action, DragTrack, Page};
 use crate::player::RepeatMode;
 use crate::theme::{self, Icon};
@@ -2390,24 +2390,10 @@ fn extras(
                 plugin_dom::player_part(PlayerPart::QualityLabel, label);
             }
         }
-        let quality_open_id = egui::Id::new("quality-popover-open");
         if show_pill && pill.clicked() {
-            let was_open = pill_ui
-                .data(|d| d.get_temp::<bool>(quality_open_id))
-                .unwrap_or(false);
-            pill_ui.data_mut(|d| {
-                d.insert_temp(quality_open_id, !was_open);
-                if !was_open {
-                    d.insert_temp(egui::Id::new("sound-output-open"), false);
-                }
-            });
-        }
-        if show_pill
-            && pill_ui
-                .data(|d| d.get_temp::<bool>(quality_open_id))
-                .unwrap_or(false)
-        {
-            quality_popover(app, pill_ui, &pill, &badge, quality_open_id);
+            pill_ui.data_mut(|d| d.insert_temp(egui::Id::new("sound-output-open"), false));
+            super::settings::open_on(pill_ui.ctx(), super::settings::SettingsTab::Playback);
+            app.actions.push(Action::Open(Page::Settings));
         }
         pill_ui.add_space(6.0);
         run.widths[PILL] = (pill_from - pill_ui.cursor().right()).max(0.0);
@@ -3059,278 +3045,6 @@ pub(super) fn paint_seek_hover_pill(
         egui::StrokeKind::Inside,
     );
     painter.galley(pill_rect.min + vec2(6.0, 3.0), galley, fg);
-}
-
-/// Inline popover anchored above the quality pill: shows the active stream
-/// specs, audio or video quality radio choices, and a link to Playback Settings.
-fn quality_popover(
-    app: &mut App,
-    ui: &egui::Ui,
-    pill: &egui::Response,
-    badge: &QualityBadge,
-    open_id: egui::Id,
-) {
-    let ctx = ui.ctx().clone();
-    let locale = app.locale;
-    let is_video = super::now_playing_video::playing(app);
-    let palette = bar_palette(app, &ctx);
-    let fill = if palette.unstyled_dark_menu() {
-        crate::theme::Palette::TIDAL_MENU
-    } else {
-        palette.overlay
-    };
-    let pop_palette = super::dialogs::overlay_palette(&palette, fill);
-    let primary_ink = pop_palette.text;
-    let secondary_ink = pop_palette.secondary;
-    let divider_ink = pop_palette.outline;
-    let width = 264.0_f32.min((ctx.content_rect().width() - 16.0).max(200.0));
-    let approx_rows = if is_video {
-        crate::tidal_engine::hls::VideoQuality::ALL.len()
-    } else {
-        4
-    };
-    let approx_height = 56.0 + approx_rows as f32 * 40.0 + 44.0;
-    let right = pill.rect.right().min(ctx.content_rect().right() - 8.0);
-    let left = (right - width).max(ctx.content_rect().left() + 8.0);
-    let top = (pill.rect.top() - 12.0 - approx_height).max(ctx.content_rect().top() + 8.0);
-
-    let mut close = false;
-    let area = egui::Area::new(egui::Id::new("quality-popover"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos2(left, top))
-        .constrain(true)
-        .show(&ctx, |ui| {
-            let frame = Frame::new()
-                .fill(fill)
-                .stroke(egui::Stroke::new(1.0, divider_ink))
-                .corner_radius(egui::CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(12, 12))
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 4],
-                    blur: 20,
-                    spread: 0,
-                    color: Color32::from_black_alpha(77),
-                });
-            frame.show(ui, |ui| {
-                ui.set_width(width - 24.0);
-                ui.spacing_mut().item_spacing.y = 4.0;
-                let badge_ink = if is_video {
-                    primary_ink
-                } else {
-                    pop_palette.playing(badge.quality)
-                };
-                theme::text(ui, &badge.label, theme::bold(14.0), badge_ink);
-                theme::text(ui, &badge.detail, theme::regular(12.0), secondary_ink);
-                ui.add_space(4.0);
-                let (sep_rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().hline(
-                    sep_rect.x_range(),
-                    sep_rect.center().y,
-                    egui::Stroke::new(1.0, divider_ink),
-                );
-                ui.add_space(4.0);
-
-                if is_video {
-                    use crate::tidal_engine::hls::VideoQuality;
-                    for choice in VideoQuality::ALL {
-                        let (label, detail) = match choice {
-                            VideoQuality::Auto => (
-                                pgettext(locale, "video quality", "Auto"),
-                                gettext(locale, "The best that fits the window"),
-                            ),
-                            other => (other.label().into(), std::borrow::Cow::Borrowed("")),
-                        };
-                        let selected = app.settings.video_quality == choice;
-                        if quality_popover_choice(
-                            ui,
-                            &pop_palette,
-                            &label,
-                            &detail,
-                            selected,
-                            pop_palette.accent,
-                            primary_ink,
-                            secondary_ink,
-                        ) {
-                            if !selected {
-                                app.settings.video_quality = choice;
-                                app.actions.push(Action::SettingsChanged);
-                                app.actions.push(Action::RestartEngine);
-                            }
-                            close = true;
-                        }
-                    }
-                } else {
-                    let choices = [
-                        (
-                            "HI_RES_LOSSLESS",
-                            crate::tidal_engine::Quality::HiResLossless,
-                            pgettext(locale, "streaming quality", "Max"),
-                            gettext(locale, "Up to 24-bit, 192 kHz"),
-                        ),
-                        (
-                            "LOSSLESS",
-                            crate::tidal_engine::Quality::Lossless,
-                            pgettext(locale, "streaming quality", "Lossless"),
-                            gettext(locale, "16-bit, 44.1 kHz"),
-                        ),
-                        (
-                            "HIGH",
-                            crate::tidal_engine::Quality::High,
-                            pgettext(locale, "streaming quality", "High"),
-                            gettext(locale, "AAC 320 kbps"),
-                        ),
-                        (
-                            "LOW",
-                            crate::tidal_engine::Quality::Low,
-                            pgettext(locale, "streaming quality", "Low"),
-                            gettext(locale, "AAC 96 kbps"),
-                        ),
-                    ];
-                    for (name, tier, label, detail) in &choices {
-                        let selected = app.settings.tidal_quality == *name;
-                        if quality_popover_choice(
-                            ui,
-                            &pop_palette,
-                            label,
-                            detail,
-                            selected,
-                            pop_palette.playing(*tier),
-                            primary_ink,
-                            secondary_ink,
-                        ) {
-                            if !selected {
-                                app.settings.tidal_quality = (*name).to_string();
-                                app.actions.push(Action::SettingsChanged);
-                                app.actions.push(Action::RestartEngine);
-                            }
-                            close = true;
-                        }
-                    }
-                }
-
-                ui.add_space(4.0);
-                let (sep2, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().hline(
-                    sep2.x_range(),
-                    sep2.center().y,
-                    egui::Stroke::new(1.0, divider_ink),
-                );
-                ui.add_space(4.0);
-
-                let (row_rect, row_resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-                if row_resp.hovered() {
-                    ui.painter().rect_filled(
-                        row_rect,
-                        egui::CornerRadius::same(6),
-                        pop_palette.surface_hover,
-                    );
-                }
-                let galley = ui.painter().layout_no_wrap(
-                    gettext(locale, "Playback settings").into_owned(),
-                    theme::medium(13.0),
-                    primary_ink,
-                );
-                ui.painter().galley(
-                    pos2(
-                        row_rect.left() + 8.0,
-                        row_rect.center().y - galley.size().y * 0.5,
-                    ),
-                    galley,
-                    primary_ink,
-                );
-                Icon::ChevronRight.image(secondary_ink, 14.0).paint_at(
-                    ui,
-                    Rect::from_center_size(
-                        pos2(row_rect.right() - 12.0, row_rect.center().y),
-                        Vec2::splat(14.0),
-                    ),
-                );
-                if row_resp.clicked() {
-                    super::settings::open_on(&ctx, super::settings::SettingsTab::Playback);
-                    app.actions.push(Action::Open(Page::Settings));
-                    close = true;
-                }
-            });
-        });
-
-    let clicked_away = ctx.input(|input| input.pointer.any_pressed())
-        && ctx
-            .input(|input| input.pointer.interact_pos())
-            .is_some_and(|pos| !area.response.rect.contains(pos) && !pill.rect.contains(pos));
-    if close || clicked_away {
-        ctx.data_mut(|data| data.insert_temp(open_id, false));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn quality_popover_choice(
-    ui: &mut egui::Ui,
-    palette: &crate::theme::Palette,
-    label: &str,
-    detail: &str,
-    selected: bool,
-    selected_ink: Color32,
-    primary_ink: Color32,
-    secondary_ink: Color32,
-) -> bool {
-    let height = if detail.is_empty() { 32.0 } else { 42.0 };
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), palette.surface_hover);
-    } else if selected {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), palette.surface);
-    }
-    let radio_center = pos2(rect.left() + 14.0, rect.center().y);
-    ui.painter().circle_stroke(
-        radio_center,
-        6.5,
-        egui::Stroke::new(
-            1.5,
-            if selected {
-                selected_ink
-            } else {
-                secondary_ink
-            },
-        ),
-    );
-    if selected {
-        ui.painter().circle_filled(radio_center, 3.2, selected_ink);
-    }
-    let text_x = rect.left() + 28.0;
-    let label_galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        if selected {
-            theme::semibold(13.0)
-        } else {
-            theme::medium(13.0)
-        },
-        primary_ink,
-    );
-    if detail.is_empty() {
-        ui.painter().galley(
-            pos2(text_x, rect.center().y - label_galley.size().y * 0.5),
-            label_galley,
-            primary_ink,
-        );
-    } else {
-        ui.painter()
-            .galley(pos2(text_x, rect.top() + 5.0), label_galley, primary_ink);
-        let detail_galley =
-            ui.painter()
-                .layout_no_wrap(detail.to_string(), theme::regular(11.0), secondary_ink);
-        ui.painter().galley(
-            pos2(text_x, rect.top() + 22.0),
-            detail_galley,
-            secondary_ink,
-        );
-    }
-    response.clicked()
 }
 
 /// How long until a playing progress bar `pixels` wide should be drawn
@@ -5365,6 +5079,147 @@ mod narrow_tests {
             "disabled transport must not emit actions on click, got {:?}",
             app.actions
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clicking_quality_pill_opens_playback_settings_directly() {
+        let root = crate::paths::unique_test_dir("player-bar-quality-pill-click");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app.local_ready = true;
+        app.local.playback = crate::player::Playback::Playing;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "tidal:track:1".into(),
+            title: "Track".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        });
+        app.local.format = Some(crate::tidal_engine::StreamFormat {
+            codec: "flac".into(),
+            sample_rate: 44_100,
+            bit_depth: Some(16),
+            channels: 2,
+            quality: Some(crate::tidal_engine::Quality::Lossless),
+            ..Default::default()
+        });
+        app.now_playing_view = true;
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0));
+
+        // Frame 1: lay out the bar and record the quality pill position.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                super::show(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+        let pill_center = ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::new("quality-pill-label")))
+            .expect("quality pill label rect")
+            .center();
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("sound-output-open"), true);
+            d.insert_temp(egui::Id::new("settings-filter"), "lastfm".to_string());
+        });
+        app.actions.clear();
+
+        // Frame 2: click the quality pill.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pill_center),
+                    egui::Event::PointerButton {
+                        pos: pill_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: pill_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                super::show(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::Open(Page::Settings))),
+            "clicking quality pill should open Settings, got {:?}",
+            app.actions
+        );
+        assert_eq!(
+            ctx.data(
+                |d| d.get_temp::<crate::ui::settings::SettingsTab>(egui::Id::new("settings-tab"))
+            ),
+            Some(crate::ui::settings::SettingsTab::Playback),
+            "clicking quality pill should target the Playback settings tab"
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<String>(egui::Id::new("settings-filter"))),
+            None,
+            "clicking quality pill should clear any stale Settings filter"
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<bool>(egui::Id::new("sound-output-open"))),
+            Some(false),
+            "clicking quality pill should close any open sound output popover"
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<bool>(egui::Id::new("quality-popover-open"))),
+            None,
+            "quality popover state must not be opened"
+        );
+        let popover_text = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == "Playback settings",
+            _ => false,
+        });
+        assert!(
+            !popover_text,
+            "clicking quality pill must not draw the removed quality popover"
+        );
+
+        let actions = std::mem::take(&mut app.actions);
+        for action in actions {
+            app.apply(action, &ctx);
+        }
+        assert_eq!(*app.page(), Page::Settings);
+        assert!(
+            !app.now_playing_view,
+            "opening Settings from Now Playing should close the Now Playing overlay"
+        );
+
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

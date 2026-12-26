@@ -277,7 +277,10 @@ const SETTINGS_TAB_ID: &str = "settings-tab";
 /// Settings opens on `tab` next: the quality pill opens Playback, where
 /// the audio quality is, as TIDAL's opens its audio settings.
 pub(crate) fn open_on(ctx: &egui::Context, tab: SettingsTab) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(SETTINGS_TAB_ID), tab));
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new(SETTINGS_TAB_ID), tab);
+        data.remove_temp::<String>(egui::Id::new(SETTINGS_FILTER_ID));
+    });
 }
 
 /// The tab Settings opens on. Demo builds take `TIDALFAST_SETTINGS_TAB`
