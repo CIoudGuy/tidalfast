@@ -4,17 +4,18 @@ description: How Tidalfast keeps startup, playback, scrolling, and plugins fast.
 nav_order: 6
 ---
 
-## Instant starts and gapless skips
+## Instant playback and accurate sync
 
-Tidalfast starts playback as soon as the first audio arrives instead of waiting for a full buffer, skips without waiting on fades, and preloads the next track early for gapless transitions. Playing from Liked Songs, search results, or far down a long playlist starts the clicked track immediately using metadata already on screen.
+Tracks start as soon as the first audio arrives, skips preload ahead, and clicking a song in Liked Songs, Search, or far down a playlist plays immediately from on-screen metadata. Synced lyrics follow actual audio output delivery rather than buffered decode time.
 
-## Light on CPU and memory
+## Low CPU, GPU, and battery use
 
-- **On-demand drawing.** The window only repaints when something changes, pauses animations while hidden or minimised, and follows your display's frame pacing.
-- **Fast large libraries.** Sidebar sorting indexes saved positions once instead of scanning repeatedly, and large track tables draw only visible rows.
-- **Zero-cost plugins when off.** The TidaLuna compatibility runtime stays completely unloaded until you turn on **Enable TidaLuna plugins** in **Settings > Plugins (TidaLuna)**, costing zero CPU and zero memory while off.
-- **Fast plugins when on.** Heavy plugin Web Workers run on dedicated background threads, DOM and CSS updates are batched and cached per frame, and animations pause automatically when the window is minimised or in the tray.
+- **Minimal wakeups:** Repaints only when visible state changes, stops animating when hidden or covered, and skips accessibility bookkeeping when no screen reader is active.
+- **Lighter pages and previews:** Virtualized track tables, O(1) sidebar sorting and audio cache indexing, cached font hinting, and half-resolution cover preview blurs keep scrolling around ~1 ms per frame.
+- **Hybrid-CPU aware:** Audio playback threads opt out of EcoQoS throttling while background video/worker threads steer to efficiency cores on Windows and macOS laptops.
+- **Zero-cost plugins when off:** The TidaLuna runtime stays unloaded until enabled in **Settings > Plugins (TidaLuna)**.
+- **Smooth plugins when on:** Clicks invalidate only `:active`-matched CSS rules, animation frames yield smoothly under input bursts, and Web Workers run on background threads.
 
-## Smooth over slow networks
+## Resilient over slow networks
 
-When TIDAL is slow to respond, Home, your playlists, and Liked Songs render immediately from local cache and refresh cleanly once the network replies.
+Home, playlists, and Liked Songs render immediately from local cache and refresh cleanly once TIDAL responds.

@@ -1,12 +1,12 @@
 ---
 layout: home
 title: Tidalfast
-description: A fast, lightweight, native TIDAL client for Linux and Windows.
+description: A fast, lightweight, native TIDAL client for Windows, Linux, and macOS.
 permalink: /
 hero:
   name: Tidalfast
   text: TIDAL, native and fast
-  tagline: Native Rust TIDAL client for Linux and Windows. Lossless & Max audio, scrobbling, music videos, offline mode, and TidaLuna plugins.
+  tagline: Native Rust TIDAL client for Windows, Linux, and macOS (x86_64 and ARM64). Lossless and Max audio, scrobbling, offline mode, music videos, and TidaLuna plugins.
   actions:
     - theme: brand
       text: Download
@@ -27,31 +27,31 @@ hero:
 features:
   - icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>'
     title: Fast and light
-    details: Starts in under a second, near 0% idle CPU, low memory. Written in Rust with no browser engine.
+    details: Starts in under a second, near 0% idle CPU, ~120 MB RAM, no browser engine.
   - icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>'
     title: Lossless and Max
-    details: Bit-exact 16-bit FLAC and 24-bit Max streams straight from TIDAL with instant starts and preloaded skips.
+    details: Bit-exact 16-bit FLAC and 24-bit Max streams with instant starts and preloaded skips.
   - icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>'
     title: Bit-perfect & EQ
-    details: Optional WASAPI/ALSA exclusive mode, ReplayGain, crossfeed, and graphic or parametric EQ.
+    details: Optional WASAPI/ALSA exclusive mode, ReplayGain, crossfeed, and graphic/parametric EQ.
   - icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 15c1.5-2 3-3 4-3s2.5 1 4 3"/><circle cx="12" cy="9" r="2"/></svg>'
     title: Native scrobbling
-    details: Built-in Last.fm and free ListenBrainz (plus custom servers) with Now Playing, loved-track sync, and an offline queue.
+    details: Built-in Last.fm and ListenBrainz (plus custom servers) with love sync and offline queue.
   - icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m10 9 5 3-5 3Z"/></svg>'
     title: Music videos & PiP
-    details: Play unprotected TIDAL music videos up to 1080p in your queue, Compact mode, or a resizable PiP window.
+    details: Unprotected TIDAL music videos up to 1080p in the queue, Compact mode, or PiP.
   - icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>'
     title: Offline downloads
-    details: Download albums, playlists, and mixes. Offline mode plays only downloads with zero network requests.
+    details: Download albums, playlists, and mixes. Offline mode uses zero network requests.
   - icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>'
     title: Lyrics, Upload & Activity
-    details: Synced and full-screen lyrics, credits, similar tracks, TIDAL Upload, and monthly My Activity stats.
+    details: Synced full-screen lyrics, album credits, TIDAL Upload, and monthly My Activity stats.
   - icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/></svg>'
-    title: Fast TidaLuna plugins
-    details: Optional plugin and 51-theme runtime with zero overhead when off or idle, background workers, and per-plugin permissions.
+    title: TidaLuna plugins
+    details: Optional runtime (off by default, zero idle overhead), 51 themes, and per-plugin permissions.
   - icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>'
     title: Open source
-    details: MIT licensed. Free to use, inspect, and contribute on GitHub.
+    details: MIT licensed. Inspect, build, and contribute on GitHub.
     link: https://github.com/CIoudGuy/tidalfast
     link_text: View on GitHub
 ---

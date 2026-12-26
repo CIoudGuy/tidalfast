@@ -1,43 +1,40 @@
 ---
 title: Download
-description: Download Tidalfast for Windows, Linux, or Nix.
+description: Download Tidalfast for Windows, Linux, macOS, or Nix.
 nav_order: 1
 ---
 
 {% assign v = site.tidalfast_version %}
 {% assign base = "https://github.com/CIoudGuy/tidalfast/releases/download/v" | append: v %}
 
-Current release: **v{{ v }}** ([all releases](https://github.com/CIoudGuy/tidalfast/releases)). Builds target 64-bit x86_64 PCs.
+Current release: **v{{ v }}** ([all releases](https://github.com/CIoudGuy/tidalfast/releases)). Requires a TIDAL subscription.
 
-## Windows
+## Windows (10 and 11)
 
-- **[Windows installer]({{ base }}/tidalfast-v{{ v }}-x86_64-pc-windows-msvc-setup.exe)** (adds Start menu shortcut, no admin password needed)
-- **[Windows portable ZIP]({{ base }}/tidalfast-v{{ v }}-x86_64-pc-windows-msvc.zip)** (extract and run `tidalfast.exe`)
+Per-user installers need no admin password. Needs OpenGL 2.0+ (on Snapdragon X PCs without native OpenGL, Tidalfast prompts to install Microsoft's Compatibility Pack). On SmartScreen warning: **More info > Run anyway**.
 
-If SmartScreen warns on first launch, choose **More info**, then **Run anyway**. Requires OpenGL 2.0 or newer. Windows releases are code-signed via [SignPath.io](https://about.signpath.io) ([policy](https://github.com/CIoudGuy/tidalfast#code-signing-policy)).
+- **x86_64 (Intel / AMD):** [Installer (.exe)]({{ base }}/tidalfast-v{{ v }}-x86_64-pc-windows-msvc-setup.exe) · [MSI]({{ base }}/tidalfast-v{{ v }}-x86_64-pc-windows-msvc.msi) · [Portable ZIP]({{ base }}/tidalfast-v{{ v }}-x86_64-pc-windows-msvc.zip)
+- **ARM64 (Snapdragon X / NVIDIA N1X):** [Installer (.exe)]({{ base }}/tidalfast-v{{ v }}-aarch64-pc-windows-msvc-setup.exe) · [MSI]({{ base }}/tidalfast-v{{ v }}-aarch64-pc-windows-msvc.msi) · [Portable ZIP]({{ base }}/tidalfast-v{{ v }}-aarch64-pc-windows-msvc.zip)
 
 ## Linux
 
-Requires glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 40 or newer), ALSA, PulseAudio or PipeWire, and Wayland or X11.
+Requires glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 41+), ALSA/PulseAudio/PipeWire, and Wayland or X11.
 
-- **[AppImage]({{ base }}/tidalfast-v{{ v }}-x86_64.AppImage)**: self-updating single file (`chmod +x` and run; use `--appimage-extract-and-run` without FUSE). Adds itself to your launcher on first run (disable with `"appimage_integration": false` in `settings.json`).
-- **[DEB package]({{ base }}/tidalfast-v{{ v }}-x86_64.deb)** (Debian, Ubuntu, Mint)
-- **[RPM package]({{ base }}/tidalfast-v{{ v }}-x86_64.rpm)** (Fedora, openSUSE, RHEL)
-- **[Portable tar.gz]({{ base }}/tidalfast-v{{ v }}-x86_64-unknown-linux-gnu.tar.gz)** (unpack and run `tidalfast`; desktop file and icons are in `packaging/`)
+- **x86_64:** [AppImage]({{ base }}/tidalfast-v{{ v }}-x86_64.AppImage) · [DEB]({{ base }}/tidalfast-v{{ v }}-x86_64.deb) · [RPM]({{ base }}/tidalfast-v{{ v }}-x86_64.rpm) · [tar.gz]({{ base }}/tidalfast-v{{ v }}-x86_64-unknown-linux-gnu.tar.gz)
+- **ARM64 (Asahi / ARM laptops):** [AppImage]({{ base }}/tidalfast-v{{ v }}-aarch64.AppImage) · [DEB]({{ base }}/tidalfast-v{{ v }}-aarch64.deb) · [RPM]({{ base }}/tidalfast-v{{ v }}-aarch64.rpm) · [tar.gz]({{ base }}/tidalfast-v{{ v }}-aarch64-unknown-linux-gnu.tar.gz)
+
+AppImages self-update in place (`chmod +x`; use `--appimage-extract-and-run` without FUSE) and register a launcher entry (disable with `"appimage_integration": false`).
+
+## macOS (Apple Silicon and Intel)
+
+- **Universal (macOS 11+):** [Disk image (.dmg)]({{ base }}/tidalfast-v{{ v }}-macos-universal.dmg)
+
+Ad-hoc signed. If Gatekeeper blocks first launch, open **System Settings > Privacy & Security** and click **Open Anyway**.
 
 ## Nix
-
-Run directly without installing:
 
 ```sh
 nix run github:CIoudGuy/tidalfast
 ```
 
-Or add the flake to your NixOS config:
-
-```nix
-inputs.tidalfast.url = "github:CIoudGuy/tidalfast";
-# environment.systemPackages = [ inputs.tidalfast.packages.${pkgs.stdenv.hostPlatform.system}.default ];
-```
-
-For development, `nix develop` provides the pinned Rust toolchain and system libraries. Or see [Build from source]({{ '/getting-started/#build-from-source' | relative_url }}).
+Flake input: `github:CIoudGuy/tidalfast`. Dev shell: `nix develop`. Or [build from source]({{ '/getting-started/#build-from-source' | relative_url }}).
