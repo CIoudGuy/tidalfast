@@ -4392,7 +4392,7 @@ for (const t of ["playbackControls/SET_PLAYBACK_STATE", "playbackControls/SEEK",
         let resolved = route_payload
             .get_or_insert_with(|| cached_route_payload(&mut cache, "/album/42", "/album/42", ""));
         assert_eq!(resolved["pathname"], json!("/album/42"));
-        assert_eq!(resolved["params"]["id"], json!("42"));
+        assert_eq!(resolved["params"]["albumId"], json!("42"));
         assert!(!resolved.is_null());
 
         let events = mid_session_initial_events(
