@@ -15,10 +15,41 @@ pub(super) const fn platform_shortcut<'a>(ctrl: &'a str, cmd: &'a str) -> &'a st
 pub(super) const SIDEBAR_SHORTCUT: &str = platform_shortcut("Ctrl+B", "Cmd+B");
 pub(super) const QUIT_SHORTCUT: &str = platform_shortcut("Ctrl+Q", "Cmd+Q");
 
-pub fn handle(app: &mut App, ctx: &egui::Context) {
+const LAST_TEXT_EDIT_FOCUS_KEY: &str = "keys-last-text-edit-focus";
+
+/// Records the focused `TextEdit` `Id` (if any) at the end of a UI pass.
+///
+/// egui's `Focus::begin_pass` clears focus on `Key::Escape` before `ui::show`
+/// and `keys::handle` run, so `ctx.text_edit_focused()` is already `false` on
+/// the Escape frame itself. Checking this recorded `Id` against
+/// `Memory::had_focus_last_frame` lets `handle` recognize that Escape just
+/// blurred a text field instead of targeting panels behind it.
+pub(crate) fn note_text_edit_focus(ctx: &egui::Context) {
+    let focused = ctx
+        .memory(|memory| memory.focused())
+        .filter(|&id| egui::TextEdit::load_state(ctx, id).is_some());
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(LAST_TEXT_EDIT_FOCUS_KEY), focused));
+}
+
+pub fn handle(app: &mut App, ctx: &egui::Context, signed_in: bool) {
     // A focused song row still takes shortcuts; only an active text field
     // claims single keys and arrow-based edits.
     let editing_text = ctx.text_edit_focused();
+    let escape_blurred_text_edit = !editing_text
+        && ctx
+            .data(|data| data.get_temp::<Option<egui::Id>>(egui::Id::new(LAST_TEXT_EDIT_FOCUS_KEY)))
+            .flatten()
+            .is_some_and(|id| {
+                ctx.memory(|memory| memory.had_focus_last_frame(id) && !memory.has_focus(id))
+                    && egui::TextEdit::load_state(ctx, id).is_some()
+            });
+    if editing_text {
+        note_text_edit_focus(ctx);
+    }
+    let modal_open = app.dialog.is_some()
+        || app.plugins.pending_program().is_some()
+        || app.plugins.pending_permission().is_some()
+        || app.plugins.pending_message_box().is_some();
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
         let mut key = |modifiers: Modifiers, key: Key, action: Action| {
@@ -26,6 +57,22 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
                 actions.push(action);
             }
         };
+        if !signed_in {
+            // While signed out, only window-level shortcuts apply.
+            if !cfg!(target_os = "macos") {
+                key(Modifiers::NONE, Key::F11, Action::ToggleWindowFullscreen);
+            }
+            key(Modifiers::COMMAND, Key::Q, Action::Quit);
+            key(Modifiers::COMMAND, Key::W, Action::CloseWindow);
+            return;
+        }
+        if modal_open {
+            // While a modal dialog or Luna prompt is open, allow only
+            // Quit / CloseWindow here (Escape is handled below).
+            key(Modifiers::COMMAND, Key::Q, Action::Quit);
+            key(Modifiers::COMMAND, Key::W, Action::CloseWindow);
+            return;
+        }
         // egui ignores an extra Shift when it matches, so a Shift shortcut
         // is looked for before the plain one it extends: Ctrl+B would
         // otherwise take Ctrl+Shift+B, and Ctrl+Q Ctrl+Shift+Q.
@@ -119,7 +166,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             key(Modifiers::NONE, Key::Slash, Action::FocusSearch);
         }
     });
-    if !editing_text
+    if signed_in
+        && !modal_open
+        && !editing_text
         && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::B))
         && let Some(now) = app.now_playing()
     {
@@ -146,18 +195,23 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             other => app.actions.push(other),
         }
     }
-    // Map mouse back and forward buttons to navigation.
-    let (back, forward) = ctx.input(|input| {
-        (
-            input.pointer.button_pressed(egui::PointerButton::Extra1),
-            input.pointer.button_pressed(egui::PointerButton::Extra2),
-        )
-    });
-    if back {
-        app.actions.push(Action::Back);
+    if !signed_in {
+        return;
     }
-    if forward {
-        app.actions.push(Action::Forward);
+    if !modal_open {
+        // Map mouse back and forward buttons to navigation.
+        let (back, forward) = ctx.input(|input| {
+            (
+                input.pointer.button_pressed(egui::PointerButton::Extra1),
+                input.pointer.button_pressed(egui::PointerButton::Extra2),
+            )
+        });
+        if back {
+            app.actions.push(Action::Back);
+        }
+        if forward {
+            app.actions.push(Action::Forward);
+        }
     }
     if ctx.input(|input| input.key_pressed(Key::Escape)) {
         if egui::Popup::is_any_open(ctx) {
@@ -182,6 +236,13 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             });
             ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::new("global-search")));
             ctx.request_repaint();
+        } else if editing_text
+            || escape_blurred_text_edit
+            || ctx
+                .data(|data| data.get_temp::<bool>(egui::Id::new("collection-flyout").with("open")))
+                .unwrap_or(false)
+        {
+            // Let the focused text field or sidebar collection flyout consume Escape.
         } else if ctx
             .data(|data| data.get_temp::<bool>(egui::Id::new("sound-output-open")))
             .unwrap_or(false)
@@ -388,7 +449,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    handle(app, ui.ctx());
+                    handle(app, ui.ctx(), true);
                     ui.add(egui::TextEdit::singleline(text).id(field));
                     if ui
                         .interact(
@@ -580,7 +641,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut output = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx));
+        let mut output = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx, true));
         output.textures_delta.clear();
         assert!(!crate::ui::plugin_dom::fullscreen_emulated());
         // The key ends the fullscreen only: the view stays open.
@@ -591,7 +652,7 @@ mod tests {
             "{:?}",
             app.actions
         );
-        let mut output = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx));
+        let mut output = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx, true));
         output.textures_delta.clear();
         assert!(
             app.actions
@@ -636,7 +697,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |_ui| handle(&mut app, &ctx));
+        let mut output = ctx.run_ui(input, |_ui| handle(&mut app, &ctx, true));
         output.textures_delta.clear();
 
         assert!(matches!(
@@ -694,7 +755,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| handle(app, ui.ctx()));
+            let mut output = ctx.run_ui(input, |ui| handle(app, ui.ctx(), true));
             output.textures_delta.clear();
             format!("{:?}", app.actions)
         };
@@ -766,7 +827,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |_ui| handle(&mut app, &ctx));
+        let mut output = ctx.run_ui(input, |_ui| handle(&mut app, &ctx, true));
         output.textures_delta.clear();
         assert!(
             matches!(app.actions.as_slice(), [Action::ToggleShuffle]),
@@ -821,7 +882,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut out = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(
             matches!(app.actions.as_slice(), [Action::ToggleQueuePanel]),
@@ -831,7 +892,7 @@ mod tests {
 
         app.show_queue_panel = false;
         app.actions.clear();
-        let mut out = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(), |_ui| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(
             matches!(app.actions.as_slice(), [Action::CloseNowPlaying]),
@@ -878,7 +939,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    handle(&mut app, ui.ctx());
+                    handle(&mut app, ui.ctx(), true);
                     let _ = ui.interact(
                         egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(200.0, 28.0)),
                         row,
@@ -962,14 +1023,14 @@ mod tests {
         };
 
         // 1. Search dropdown closes and surrenders focus.
-        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(!app.search.dropdown);
         assert!(!ctx.memory(|m| m.has_focus(egui::Id::new("global-search"))));
         assert!(app.actions.is_empty());
 
         // 2. Sound output popover closes.
-        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(!ctx.data(|d| {
             d.get_temp::<bool>(egui::Id::new("sound-output-open"))
@@ -979,19 +1040,19 @@ mod tests {
 
         // 3. Active drag clears (egui's DragAndDrop plugin also aborts on Escape).
         egui::DragAndDrop::set_payload(&ctx, 1u8);
-        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(!egui::DragAndDrop::has_any_payload(&ctx));
         assert!(app.actions.is_empty());
 
         // 4. Picked rows clear.
-        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(app.picked_rows(app.page()).is_none());
         assert!(app.actions.is_empty());
 
         // 5. Lyrics panel closes.
-        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(matches!(
             app.actions.as_slice(),
@@ -1001,21 +1062,21 @@ mod tests {
         app.actions.clear();
 
         // 6. Queue panel closes.
-        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(matches!(app.actions.as_slice(), [Action::ToggleQueuePanel]));
         app.show_queue_panel = false;
         app.actions.clear();
 
         // 7. Now Playing closes.
-        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(matches!(app.actions.as_slice(), [Action::CloseNowPlaying]));
         app.now_playing_view = false;
         app.actions.clear();
 
         // 8. Window fullscreen exits.
-        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx));
+        let mut out = ctx.run_ui(escape(true), |_| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(matches!(
             app.actions.as_slice(),
@@ -1061,7 +1122,7 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            |_| handle(&mut app, &ctx),
+            |_| handle(&mut app, &ctx, true),
         );
         out.textures_delta.clear();
         assert!(matches!(
@@ -1086,7 +1147,7 @@ mod tests {
                     }],
                     ..Default::default()
                 },
-                |_| handle(&mut app, &ctx),
+                |_| handle(&mut app, &ctx, true),
             );
             out.textures_delta.clear();
             assert!(matches!(
@@ -1095,6 +1156,290 @@ mod tests {
             ));
             assert!(list.iter().any(|(k, d)| k == "F11" && d == "Full screen"));
         }
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn signed_out_allows_only_window_shortcuts() {
+        let root = crate::paths::unique_test_dir("keys-signed-out");
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.now_playing_view = true;
+        app.show_queue_panel = true;
+        let ctx = egui::Context::default();
+        let command = if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        let mut send = |events: Vec<egui::Event>| {
+            app.actions.clear();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_| handle(&mut app, &ctx, false),
+            );
+            out.textures_delta.clear();
+            format!("{:?}", app.actions)
+        };
+        let key_event = |key: Key, modifiers: Modifiers| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        };
+
+        for (key, modifiers) in [
+            (Key::Space, Modifiers::NONE),
+            (Key::S, command),
+            (Key::F, command),
+            (Key::M, command | Modifiers::SHIFT),
+            (Key::Questionmark, Modifiers::NONE),
+            (Key::Slash, command),
+            (Key::ArrowLeft, Modifiers::ALT),
+            (Key::B, Modifiers::NONE),
+            (Key::Escape, Modifiers::NONE),
+        ] {
+            assert_eq!(
+                send(key_event(key, modifiers)),
+                "[]",
+                "signed-out shortcut {key:?} ({modifiers:?}) must be ignored"
+            );
+        }
+        assert_eq!(
+            send(vec![egui::Event::PointerButton {
+                pos: egui::Pos2::ZERO,
+                button: egui::PointerButton::Extra1,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]),
+            "[]",
+            "signed-out mouse Back must be ignored"
+        );
+        assert_eq!(
+            send(key_event(Key::Q, command)),
+            format!("{:?}", [Action::Quit])
+        );
+        assert_eq!(
+            send(key_event(Key::W, command)),
+            format!("{:?}", [Action::CloseWindow])
+        );
+        if !cfg!(target_os = "macos") {
+            assert_eq!(
+                send(key_event(Key::F11, Modifiers::NONE)),
+                format!("{:?}", [Action::ToggleWindowFullscreen])
+            );
+        }
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn modal_dialog_blocks_background_shortcuts_and_mouse_nav_but_keeps_quit_close_escape() {
+        let root = crate::paths::unique_test_dir("keys-modal-block");
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        crate::demo::populate(&mut app);
+        app.dialog = Some(Dialog::Shortcuts);
+
+        let ctx = egui::Context::default();
+        let command = if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        let mut send = |events: Vec<egui::Event>| {
+            app.actions.clear();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_| handle(&mut app, &ctx, true),
+            );
+            out.textures_delta.clear();
+            format!("{:?}", app.actions)
+        };
+        let key_event = |key: Key, modifiers: Modifiers| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        };
+
+        for (key, modifiers) in [
+            (Key::Space, Modifiers::NONE),
+            (Key::Questionmark, Modifiers::NONE),
+            (Key::Questionmark, Modifiers::SHIFT),
+            (Key::Slash, command),
+            (Key::M, command | Modifiers::SHIFT),
+            (Key::H, command),
+            (Key::ArrowLeft, Modifiers::ALT),
+            (Key::B, Modifiers::NONE),
+            (Key::F11, Modifiers::NONE),
+        ] {
+            assert_eq!(
+                send(key_event(key, modifiers)),
+                "[]",
+                "modal dialog must block {key:?} ({modifiers:?})"
+            );
+        }
+        for button in [egui::PointerButton::Extra1, egui::PointerButton::Extra2] {
+            assert_eq!(
+                send(vec![egui::Event::PointerButton {
+                    pos: egui::Pos2::ZERO,
+                    button,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }]),
+                "[]",
+                "modal dialog must block mouse {button:?}"
+            );
+        }
+        assert_eq!(
+            send(key_event(Key::Q, command)),
+            format!("{:?}", [Action::Quit])
+        );
+        assert_eq!(
+            send(key_event(Key::W, command)),
+            format!("{:?}", [Action::CloseWindow])
+        );
+        assert_eq!(
+            send(key_event(Key::Escape, Modifiers::NONE)),
+            format!("{:?}", [Action::CloseDialog])
+        );
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn escape_returns_early_while_editing_text_or_collection_flyout_open() {
+        let root = crate::paths::unique_test_dir("keys-escape-text-flyout");
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.show_queue_panel = true;
+        app.now_playing_view = true;
+
+        let ctx = egui::Context::default();
+        let field = egui::Id::new("escape-edit-field");
+        let mut text = String::from("filter");
+        let escape = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // Focus a TextEdit so `ctx.text_edit_focused()` is true on the next frame.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            note_text_edit_focus(ui.ctx());
+        });
+        out.textures_delta.clear();
+        ctx.memory_mut(|m| m.request_focus(field));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            handle(&mut app, ui.ctx(), true);
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            note_text_edit_focus(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(ctx.text_edit_focused());
+
+        // First Escape blurs the TextEdit and must not dismiss panels behind it.
+        let mut out = ctx.run_ui(escape(), |ui| {
+            handle(&mut app, ui.ctx(), true);
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            note_text_edit_focus(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(!ctx.text_edit_focused());
+        assert!(
+            app.actions.is_empty(),
+            "Escape while editing text must not close panels: {:?}",
+            app.actions
+        );
+
+        // Second Escape (now that the field is blurred) closes the queue panel.
+        let mut out = ctx.run_ui(escape(), |ui| {
+            handle(&mut app, ui.ctx(), true);
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            note_text_edit_focus(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(matches!(app.actions.as_slice(), [Action::ToggleQueuePanel]));
+        app.actions.clear();
+
+        // With the sidebar collection flyout open, Escape must not close panels.
+        let flyout_open = egui::Id::new("collection-flyout").with("open");
+        ctx.data_mut(|d| d.insert_temp(flyout_open, true));
+        let mut out = ctx.run_ui(escape(), |_| handle(&mut app, &ctx, true));
+        out.textures_delta.clear();
+        assert!(
+            app.actions.is_empty(),
+            "Escape while collection flyout is open must not close panels: {:?}",
+            app.actions
+        );
+
+        // Once the flyout closes, Escape resumes dismissing the queue panel.
+        ctx.data_mut(|d| d.insert_temp(flyout_open, false));
+        let mut out = ctx.run_ui(escape(), |_| handle(&mut app, &ctx, true));
+        out.textures_delta.clear();
+        assert!(matches!(app.actions.as_slice(), [Action::ToggleQueuePanel]));
 
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);

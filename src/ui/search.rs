@@ -289,13 +289,20 @@ pub(crate) fn search_next_offset(results: &SearchResults, filter: SearchFilter) 
         SearchFilter::Albums => results.albums.as_ref().and_then(|p| p.next_offset()),
         SearchFilter::Playlists => results.playlists.as_ref().and_then(|p| p.next_offset()),
         SearchFilter::Videos => results.videos.as_ref().and_then(|p| p.next_offset()),
-        SearchFilter::All => results
-            .tracks
-            .as_ref()
-            .and_then(|p| p.next_offset())
-            .or_else(|| results.albums.as_ref().and_then(|p| p.next_offset()))
-            .or_else(|| results.artists.as_ref().and_then(|p| p.next_offset()))
-            .or_else(|| results.playlists.as_ref().and_then(|p| p.next_offset())),
+        SearchFilter::All => {
+            // Ranked Top Results only renders `results.top_hits`; paginating
+            // category lists behind it would fetch items never displayed.
+            if !results.top_hits.is_empty() {
+                return None;
+            }
+            results
+                .tracks
+                .as_ref()
+                .and_then(|p| p.next_offset())
+                .or_else(|| results.albums.as_ref().and_then(|p| p.next_offset()))
+                .or_else(|| results.artists.as_ref().and_then(|p| p.next_offset()))
+                .or_else(|| results.playlists.as_ref().and_then(|p| p.next_offset()))
+        }
     }
 }
 
@@ -2398,6 +2405,9 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
         response.scroll_to_me(None);
     }
     if !ui.is_rect_visible(rect) {
+        if state.activate {
+            activate_hit(app, hit, open, blocked);
+        }
         return;
     }
     // A link of the row lies over it: the row stays lit under the pointer.
@@ -2559,22 +2569,26 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, index: usize, hit: &TopHit, state: 
     if artist_clicked {
         app.search.dropdown = false;
     } else if (response.clicked() && !more.clicked()) || state.activate {
-        // A hit taken from the dropdown is an opened item for Recent Searches.
-        let entry = recent_of_hit(app, hit);
-        app.actions.push(Action::RememberOpened(entry));
-        app.search.dropdown = false;
-        match open {
-            RowAction::Open(page) => app.actions.push(Action::Open(page)),
-            RowAction::Play(..) if blocked => {}
-            RowAction::Play(uris, index) => app.actions.push(Action::PlayUris { uris, index }),
-            RowAction::PlayVideo(video) => {
-                let uri = video.uri();
-                app.actions.push(Action::CacheVideos(vec![*video]));
-                app.actions.push(Action::PlayUris {
-                    uris: vec![uri],
-                    index: 0,
-                });
-            }
+        activate_hit(app, hit, open, blocked);
+    }
+}
+
+fn activate_hit(app: &mut App, hit: &TopHit, open: RowAction, blocked: bool) {
+    // A hit taken from the dropdown is an opened item for Recent Searches.
+    let entry = recent_of_hit(app, hit);
+    app.actions.push(Action::RememberOpened(entry));
+    app.search.dropdown = false;
+    match open {
+        RowAction::Open(page) => app.actions.push(Action::Open(page)),
+        RowAction::Play(..) if blocked => {}
+        RowAction::Play(uris, index) => app.actions.push(Action::PlayUris { uris, index }),
+        RowAction::PlayVideo(video) => {
+            let uri = video.uri();
+            app.actions.push(Action::CacheVideos(vec![*video]));
+            app.actions.push(Action::PlayUris {
+                uris: vec![uri],
+                index: 0,
+            });
         }
     }
 }
@@ -3165,6 +3179,100 @@ mod dropdown_tests {
             "recent_item_row must shape RTL titles with Align::RIGHT"
         );
 
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn top_results_with_top_hits_does_not_paginate_categories() {
+        let track = crate::api::models::Track {
+            id: Some("1".into()),
+            uri: "tidal:track:1".into(),
+            name: "Track One".into(),
+            ..Default::default()
+        };
+        let mut results = SearchResults {
+            tracks: Some(crate::api::models::Page {
+                items: vec![track.clone()],
+                total: 100,
+                limit: 20,
+                offset: 0,
+                next: Some("next".into()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(search_next_offset(&results, SearchFilter::All), Some(20));
+
+        results.top_hits = vec![TopHit::Track(track)];
+        assert_eq!(search_next_offset(&results, SearchFilter::All), None);
+        assert_eq!(search_next_offset(&results, SearchFilter::Songs), Some(20));
+    }
+
+    #[test]
+    fn scrolled_out_highlighted_hit_row_activates_on_enter() {
+        let root = crate::paths::unique_test_dir("search-hit-offscreen-enter");
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.search.dropdown = true;
+        let hit = TopHit::Album(crate::api::models::Album {
+            id: "alb-99".into(),
+            uri: "tidal:album:alb-99".into(),
+            name: "Offscreen Album".into(),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 80.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(clip),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_clip_rect(clip);
+                // Push the row far below the clip rect so `is_rect_visible` is false.
+                ui.add_space(400.0);
+                hit_row(
+                    &mut app,
+                    ui,
+                    5,
+                    &hit,
+                    RowState {
+                        selected: true,
+                        activate: true,
+                        scroll_to: false,
+                    },
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!app.search.dropdown);
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, Action::RememberOpened(_))),
+            "offscreen Enter must still record recent item: {:?}",
+            app.actions
+        );
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, Action::Open(Page::Album(id)) if id == "alb-99")),
+            "offscreen Enter must still open highlighted hit: {:?}",
+            app.actions
+        );
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

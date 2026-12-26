@@ -56,9 +56,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let bar_open = !super::now_playing::open(app);
-    // Now Playing paints over a dark backdrop even in Light mode, so keep
-    // the title bar text and menu icon on the dark palette while it is open.
-    let bar_palette = if !bar_open {
+    // Now Playing paints over a dark backdrop even in Light mode (unless a
+    // theme explicitly lightens it), so keep the title bar text and menu icon
+    // on the dark palette while it is open.
+    let bar_palette = if !bar_open
+        && (app.palette.dark || !super::plugin_dom::now_playing_is_light_themed(ui.ctx()))
+    {
         Palette::dark()
     } else {
         app.palette

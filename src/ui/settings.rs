@@ -281,6 +281,7 @@ pub(crate) fn open_on(ctx: &egui::Context, tab: SettingsTab) {
         data.insert_temp(egui::Id::new(SETTINGS_TAB_ID), tab);
         data.remove_temp::<String>(egui::Id::new(SETTINGS_FILTER_ID));
     });
+    ctx.request_repaint();
 }
 
 /// The tab Settings opens on. Demo builds take `TIDALFAST_SETTINGS_TAB`

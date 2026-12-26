@@ -107,10 +107,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let ctx = &ctx;
     dialogs::note_popup_open_before_ui(ctx);
-    keys::handle(app, ctx);
+    let signed_in = app.is_connected() && app.user.is_some();
+    keys::handle(app, ctx, signed_in);
     // Backgrounds Luna theme plugins set on the page, under everything.
     plugin_dom::paint_page(ui);
-    let signed_in = app.is_connected() && app.user.is_some();
     let connecting = matches!(app.auth, AuthStatus::Connecting | AuthStatus::Starting)
         || (app.is_connected() && app.user.is_none());
     // Over the page's own background, like the title bar it pushes down.
@@ -317,6 +317,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     window_controls(ui, &controls_palette, app.locale);
     window_resize(ui);
     cursor::apply(ctx);
+    keys::note_text_edit_focus(ctx);
 }
 
 /// The sidebar of a theme that lays the page under it (`#main` pulled left

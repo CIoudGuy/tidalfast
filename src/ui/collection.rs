@@ -3056,6 +3056,10 @@ pub struct TableCache {
     pub user_names_revision: u64,
     /// The explicit and AI settings the playback positions were made with.
     pub content: crate::content_filter::ContentFilter,
+    /// Whether the network was reachable when playback positions were built.
+    pub network_reachable: bool,
+    /// The downloads revision when offline playback positions were built.
+    pub downloads_revision: u64,
     pub visible: Arc<[usize]>,
     pub view_uris: Option<Arc<[String]>>,
     /// Playback positions for visible rows; unavailable rows have no position.
@@ -3173,6 +3177,8 @@ pub fn prepare_table_view(
     items_revision: u64,
 ) -> Arc<TableCache> {
     let content = crate::content_filter::ContentFilter::from_settings(&app.settings);
+    let network_reachable = app.network_reachable;
+    let downloads_revision = app.downloads.revision;
     let cache_id = egui::Id::new("table-view-cache").with(page);
     let cached = ui.data(|d| d.get_temp::<Arc<TableCache>>(cache_id));
 
@@ -3182,6 +3188,8 @@ pub fn prepare_table_view(
             && c.items_revision == items_revision
             && c.user_names_revision == app.user_names_revision
             && c.content == content
+            && c.network_reachable == network_reachable
+            && c.downloads_revision == downloads_revision
     });
 
     if let Some(entry) = cached.filter(|_| is_valid) {
@@ -3193,7 +3201,9 @@ pub fn prepare_table_view(
             let mut uris = Vec::new();
             for &index in &visible {
                 let item = &items[index].0;
-                view_positions.push(widgets::row_allowed(item, content).then(|| {
+                let playable = widgets::row_allowed(item, content)
+                    && (network_reachable || app.downloads.is_kept(item.uri()));
+                view_positions.push(playable.then(|| {
                     let position = uris.len();
                     uris.push(item.uri().to_string());
                     position
@@ -3207,6 +3217,8 @@ pub fn prepare_table_view(
             items_revision,
             user_names_revision: app.user_names_revision,
             content,
+            network_reachable,
+            downloads_revision,
             visible: visible.into(),
             view_uris,
             view_positions: view_positions.into(),
@@ -6674,6 +6686,8 @@ mod tests {
             items_revision: 5,
             user_names_revision: 2,
             content: Default::default(),
+            network_reachable: true,
+            downloads_revision: 0,
             visible: Arc::new([2]),
             view_uris: Some(Arc::new(["tidal:track:t_2".to_string()])),
             view_positions: Arc::new([Some(0)]),
@@ -9484,6 +9498,111 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second), "expected O(1) cache hit");
         assert!(first.contains("tidal:track:1"));
         assert!(!first.contains("tidal:track:2"));
+
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn offline_sorted_and_filtered_table_view_queues_only_downloaded_tracks() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.network_reachable = false;
+        app.downloads.revision = 1;
+
+        let make = |id: &str, name: &str| {
+            PlayableItem::Track(crate::api::models::Track {
+                id: Some(id.into()),
+                uri: format!("tidal:track:{id}"),
+                name: name.into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            })
+        };
+        let items: Vec<TableItem> = vec![
+            (make("b", "Bravo"), None, None),
+            (make("a", "Alpha"), None, None),
+            (make("c", "Charlie"), None, None),
+        ];
+        app.downloads.kept.insert("tidal:track:a".into());
+        app.downloads.kept.insert("tidal:track:c".into());
+
+        let page = Page::Playlist("offline-sort-test".into());
+        let sort = Some(TableSort {
+            column: SortColumn::Title,
+            ascending: true,
+        });
+
+        let mut cache = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            cache = Some(prepare_table_view(ui, &app, &page, &items, "", sort, 1));
+        });
+        out.textures_delta.clear();
+        let offline = cache.unwrap();
+        assert_eq!(offline.visible.as_ref(), &[1, 0, 2]);
+        assert_eq!(
+            offline.view_uris.as_deref(),
+            Some(&["tidal:track:a".to_string(), "tidal:track:c".to_string()][..]),
+            "offline sorted table view must queue only downloaded tracks"
+        );
+        assert_eq!(offline.view_positions.as_ref(), &[Some(0), None, Some(1)]);
+
+        // Downloading the missing track and bumping downloads.revision invalidates the cache.
+        app.downloads.kept.insert("tidal:track:b".into());
+        app.downloads.revision += 1;
+        let mut cache = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            cache = Some(prepare_table_view(ui, &app, &page, &items, "", sort, 1));
+        });
+        out.textures_delta.clear();
+        let after_download = cache.unwrap();
+        assert_eq!(
+            after_download.view_uris.as_deref(),
+            Some(
+                &[
+                    "tidal:track:a".to_string(),
+                    "tidal:track:b".to_string(),
+                    "tidal:track:c".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            after_download.view_positions.as_ref(),
+            &[Some(0), Some(1), Some(2)]
+        );
+
+        // Removing the download offline then returning online invalidates on `network_reachable`.
+        app.downloads.kept.remove("tidal:track:b");
+        app.downloads.revision += 1;
+        let mut cache = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            cache = Some(prepare_table_view(ui, &app, &page, &items, "a", None, 1));
+        });
+        out.textures_delta.clear();
+        let filtered_offline = cache.unwrap();
+        assert_eq!(
+            filtered_offline.view_uris.as_deref(),
+            Some(&["tidal:track:a".to_string(), "tidal:track:c".to_string()][..]),
+            "offline filtered view must exclude non-downloaded matches ('Bravo')"
+        );
+
+        app.network_reachable = true;
+        let mut cache = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            cache = Some(prepare_table_view(ui, &app, &page, &items, "a", None, 1));
+        });
+        out.textures_delta.clear();
+        let filtered_online = cache.unwrap();
+        assert_eq!(
+            filtered_online.view_uris.as_deref(),
+            Some(
+                &[
+                    "tidal:track:b".to_string(),
+                    "tidal:track:a".to_string(),
+                    "tidal:track:c".to_string()
+                ][..]
+            ),
+            "returning online must invalidate TableCache and include all matches"
+        );
 
         app.backend.shutdown();
     }
