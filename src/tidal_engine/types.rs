@@ -285,6 +285,12 @@ pub struct LocalState {
     /// How many times a plugin's own source ([`PlayerCommand::ReplaceAudio`]
     /// with `own`) played to its end.
     pub replace_ended: u64,
+    /// Incremented each time a track plays to its natural end, paired with
+    /// [`Self::ended_uri`]. Excluded from [`Self::only_ticked_since`] so
+    /// occluded or minimized windows always wake to deliver completion events.
+    pub track_ended_seq: u64,
+    /// URI of the track that most recently finished naturally (`track_ended_seq`).
+    pub ended_uri: Option<String>,
     /// The length of a plugin's own song while it plays ([`PlayerCommand::ReplaceAudio`]
     /// with `own`): the TIDAL song's length is not its.
     pub source_ms: Option<u32>,
@@ -547,7 +553,7 @@ mod tests {
             ..next.clone()
         };
         assert!(jitter.only_ticked_since(&was));
-        let changes: [fn(&mut LocalState); 8] = [
+        let changes: [fn(&mut LocalState); 10] = [
             |state| state.position_ms = 40_000,
             |state| state.position_ms = 10_000,
             |state| state.position_at = None,
@@ -556,6 +562,8 @@ mod tests {
             |state| state.volume += 1,
             |state| state.track_sequence += 1,
             |state| state.preload_sequence += 1,
+            |state| state.track_ended_seq += 1,
+            |state| state.ended_uri = Some("tidal:track:done".into()),
         ];
         for (index, change) in changes.into_iter().enumerate() {
             let mut changed = next.clone();

@@ -872,6 +872,9 @@ impl App {
             let now = self.now_playing();
             let snap = self.luna_playback(now.as_ref());
             self.plugins.host.replace_snapshot(snap);
+            self.plugins
+                .host
+                .sync_track_ended_baseline(self.local.track_ended_seq);
             self.luna_sync_cache.snapshot_sig = None;
             self.plugins.start_luna(self.dirs.luna_dir());
             if let (Some(luna), Some(urls)) = (&self.plugins.luna, demo_luna()) {
@@ -1313,6 +1316,8 @@ impl App {
             .map(|t| t.uri.as_str())
             .hash(&mut h);
         self.local.replace_ended.hash(&mut h);
+        self.local.track_ended_seq.hash(&mut h);
+        self.local.ended_uri.hash(&mut h);
         self.local.replace_failed.hash(&mut h);
         self.local.source_ms.hash(&mut h);
         if let Some(format) = &self.local.format {
@@ -1434,6 +1439,8 @@ impl App {
         let search = crate::plugins::gate::page_search(self.page());
         let track_sequence = self.local.track_sequence;
         let seek_sequence = self.local.seek_sequence;
+        let track_ended_seq = self.local.track_ended_seq;
+        let ended_uri = self.local.ended_uri.clone();
         let engine_position_ms = self.local.position_ms;
         let engine_uri = self.local.track.as_ref().map(|t| t.uri.clone());
         let current_state = snap.state;
@@ -1493,6 +1500,7 @@ impl App {
                     )
                 }),
                 snap.replace_ended,
+                (track_ended_seq, ended_uri.as_deref()),
                 opening,
             ) {
                 events.push(LunaEvent::Action {
@@ -1534,9 +1542,12 @@ impl App {
                 seen.position_s = Some(second);
                 events.push(LunaEvent::Position(snap.position));
             }
-        } else if let Some((ended_id, ended_kind)) =
-            host.observe_track_end(None, snap.replace_ended, false)
-        {
+        } else if let Some((ended_id, ended_kind)) = host.observe_track_end(
+            None,
+            snap.replace_ended,
+            (track_ended_seq, ended_uri.as_deref()),
+            false,
+        ) {
             events.push(LunaEvent::Action {
                 kind: "playbackControls/ENDED".into(),
                 payload: json!({ "productId": ended_id, "productType": ended_kind }),

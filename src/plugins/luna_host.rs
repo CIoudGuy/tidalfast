@@ -95,18 +95,33 @@ pub struct AppHost {
     track_end: Mutex<TrackEndTracker>,
 }
 
+fn ended_media_id_kind(uri: &str) -> Option<(&str, &'static str)> {
+    if let Some(id) = uri.strip_prefix("tidal:track:") {
+        Some((id.split(':').next().unwrap_or(id), "track"))
+    } else if let Some(id) = uri.strip_prefix("tidal:video:") {
+        Some((id.split(':').next().unwrap_or(id), "video"))
+    } else {
+        None
+    }
+}
+
 /// Tracks the last playing media item so natural completion (advancing near
-/// duration, stopping near duration, or a plugin-replaced stream finishing)
-/// emits `playbackControls/ENDED`.
+/// duration, stopping near duration, explicit engine `track_ended_seq`, or a
+/// plugin-replaced stream finishing) emits `playbackControls/ENDED`.
 #[derive(Default)]
 struct TrackEndTracker {
     /// `(uri, sequence, id, kind, position_s, duration_s)` of the last active
     /// playing occurrence.
     last_playing: Option<(String, u64, String, &'static str, f64, f64)>,
     last_replace_ended: u64,
+    last_track_ended: u64,
 }
 
 impl TrackEndTracker {
+    fn sync_baseline(&mut self, track_ended_seq: u64) {
+        self.last_track_ended = track_ended_seq;
+    }
+
     fn observe(
         &mut self,
         current: Option<(
@@ -119,6 +134,7 @@ impl TrackEndTracker {
             f64,
         )>,
         replace_ended: u64,
+        explicit_ended: (u64, Option<&str>),
         opening_provisional: bool,
     ) -> Option<(String, &'static str)> {
         let mut ended = None;
@@ -128,6 +144,20 @@ impl TrackEndTracker {
                 ended = Some((id.clone(), *kind));
             } else if let Some((_, _, id, kind, _, _, _)) = current {
                 ended = Some((id.to_string(), kind));
+            }
+        }
+        if explicit_ended.0 == 0 {
+            self.last_track_ended = 0;
+        } else if explicit_ended.0 != self.last_track_ended {
+            self.last_track_ended = explicit_ended.0;
+            if ended.is_none() {
+                if let Some(uri) = explicit_ended.1
+                    && let Some((id, kind)) = ended_media_id_kind(uri)
+                {
+                    ended = Some((id.to_string(), kind));
+                } else if let Some((_, _, id, kind, _, _)) = &self.last_playing {
+                    ended = Some((id.clone(), *kind));
+                }
             }
         }
         match current {
@@ -416,6 +446,13 @@ impl AppHost {
         )
     }
 
+    pub(crate) fn sync_track_ended_baseline(&self, track_ended_seq: u64) {
+        self.track_end
+            .lock()
+            .unwrap_or_else(|l| l.into_inner())
+            .sync_baseline(track_ended_seq);
+    }
+
     pub(crate) fn observe_track_end(
         &self,
         current: Option<(
@@ -428,12 +465,13 @@ impl AppHost {
             f64,
         )>,
         replace_ended: u64,
+        explicit_ended: (u64, Option<&str>),
         opening_provisional: bool,
     ) -> Option<(String, &'static str)> {
         self.track_end
             .lock()
             .unwrap_or_else(|l| l.into_inner())
-            .observe(current, replace_ended, opening_provisional)
+            .observe(current, replace_ended, explicit_ended, opening_provisional)
     }
 
     /// The words the app has for song `id`: `None` while it looks them up,
@@ -2936,6 +2974,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:1", 1, "1", "track", S::Playing, 30.0, 200.0)),
                 0,
+                (0, None),
                 false
             ),
             None
@@ -2944,6 +2983,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:2", 2, "2", "track", S::Playing, 0.0, 180.0)),
                 0,
+                (0, None),
                 false
             ),
             None
@@ -2953,6 +2993,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:2", 2, "2", "track", S::Playing, 178.5, 180.0)),
                 0,
+                (0, None),
                 false
             ),
             None
@@ -2961,6 +3002,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:3", 3, "3", "track", S::Playing, 0.0, 150.0)),
                 0,
+                (0, None),
                 false
             ),
             Some(("2".into(), "track"))
@@ -2970,6 +3012,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:3", 3, "3", "track", S::Playing, 149.0, 150.0)),
                 0,
+                (0, None),
                 false
             ),
             None
@@ -2978,6 +3021,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:3", 4, "3", "track", S::Playing, 0.0, 150.0)),
                 0,
+                (0, None),
                 false
             ),
             Some(("3".into(), "track"))
@@ -2987,12 +3031,59 @@ mod tests {
             t.observe(
                 Some(("tidal:video:9", 5, "9", "video", S::Playing, 119.0, 120.0)),
                 0,
+                (0, None),
                 false
             ),
             None
         );
-        assert_eq!(t.observe(None, 0, false), Some(("9".into(), "video")));
-        assert_eq!(t.observe(None, 0, false), None);
+        assert_eq!(
+            t.observe(None, 0, (0, None), false),
+            Some(("9".into(), "video"))
+        );
+        assert_eq!(t.observe(None, 0, (0, None), false), None);
+    }
+
+    #[test]
+    fn track_end_tracker_emits_from_explicit_engine_seq_even_after_long_sleep() {
+        use crate::luna::PlaybackState as S;
+        let mut t = TrackEndTracker::default();
+        // Last observed UI snapshot was 45 s before track end (occluded sleep).
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:10", 1, "10", "track", S::Playing, 30.0, 180.0)),
+                0,
+                (0, None),
+                false
+            ),
+            None
+        );
+        // Engine jumped straight to track 11 with explicit track_ended_seq = 1.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:11", 2, "11", "track", S::Playing, 0.0, 200.0)),
+                0,
+                (1, Some("tidal:track:10")),
+                false
+            ),
+            Some(("10".into(), "track"))
+        );
+        // Repeating the same sequence does not double-fire.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:11", 2, "11", "track", S::Playing, 1.0, 200.0)),
+                0,
+                (1, Some("tidal:track:10")),
+                false
+            ),
+            None
+        );
+        // Session reset (seq = 0) clears the baseline without emitting a fake ENDED,
+        // and the next session's first natural end (seq = 1) emits cleanly.
+        assert_eq!(t.observe(None, 0, (0, None), false), None);
+        assert_eq!(
+            t.observe(None, 0, (1, Some("tidal:video:77")), false),
+            Some(("77".into(), "video"))
+        );
     }
 
     #[test]
