@@ -1,12 +1,13 @@
 //! Studio, own-profile editing, Insights, and Upload-folder domain state.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::api::ApiError;
 use crate::api::tidal::studio::{
-    FolderListing, InsightsRange, InsightsReport, ProfileMediaKind, ProfilePatch, SocialLinks,
-    StudioHome, UploadFilter, UploadFolder, contrast_ratio,
+    FolderListing, InsightsRange, InsightsReport, MAX_MEDIA_BYTES, ProfileMediaKind, ProfilePatch,
+    SocialLinks, StudioHome, UploadFilter, UploadFolder, contrast_ratio, normalize_homepage_url,
 };
 use crate::backend::ApiResult;
 use crate::model::Loadable;
@@ -24,26 +25,29 @@ pub const MIN_PROFILE_CONTRAST: f32 = 3.0;
 
 /// Normalizes configured profile links into `(label, url)` pairs for display.
 pub fn social_link_urls(links: &SocialLinks) -> Vec<(&'static str, String)> {
-    [
-        ("Website", &links.official_homepage, "https://"),
+    let mut out = Vec::new();
+    if let Some(url) = normalize_homepage_url(&links.official_homepage) {
+        out.push(("Website", url));
+    }
+    for (label, v, prefix) in [
         ("Instagram", &links.instagram, "https://instagram.com/"),
         ("TikTok", &links.tiktok, "https://tiktok.com/@"),
         ("Facebook", &links.facebook, "https://facebook.com/"),
         ("X", &links.twitter, "https://x.com/"),
         ("Snapchat", &links.snapchat, "https://snapchat.com/add/"),
-    ]
-    .into_iter()
-    .filter(|(_, v, _)| !v.trim().is_empty())
-    .map(|(label, v, prefix)| {
+    ] {
         let t = v.trim();
+        if t.is_empty() {
+            continue;
+        }
         let url = if t.starts_with("http://") || t.starts_with("https://") {
             t.to_string()
         } else {
             format!("{prefix}{}", t.trim_start_matches('@'))
         };
-        (label, url)
-    })
-    .collect()
+        out.push((label, url));
+    }
+    out
 }
 
 /// Active tab on the redesigned own Profile page.
@@ -75,12 +79,34 @@ pub enum ColorTarget {
 ///
 /// `None` means unchanged; `Some(None)` means remove; `Some(Some((bytes, mime)))`
 /// means upload the chosen file.
-pub type PendingMediaChange = Option<Option<(Vec<u8>, String)>>;
+pub type PendingMediaChange = Option<Option<(Arc<[u8]>, String)>>;
 
 /// Result delivered from the background `rfd` image picker thread.
 pub struct PickedProfileMedia {
     pub kind: ProfileMediaKind,
-    pub payload: Result<Option<(Vec<u8>, String)>, String>,
+    pub payload: Result<Option<(Arc<[u8]>, String)>, String>,
+}
+
+fn read_bounded_media_file(
+    path: &Path,
+    kind: ProfileMediaKind,
+) -> Result<(Arc<[u8]>, String), String> {
+    use std::io::Read as _;
+
+    let meta = std::fs::metadata(path).map_err(|err| format!("Could not read file: {err}"))?;
+    if !meta.is_file() {
+        return Err("Selected path is not a regular image file.".into());
+    }
+    if meta.len() > MAX_MEDIA_BYTES as u64 {
+        return Err("Image must be 8 MB or smaller.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|err| format!("Could not read file: {err}"))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_MEDIA_BYTES));
+    file.take(MAX_MEDIA_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Could not read file: {err}"))?;
+    let mime = crate::api::tidal::studio::validate_media_bytes(kind, &bytes)?;
+    Ok((Arc::from(bytes), mime.to_string()))
 }
 
 pub fn pick_profile_media_on_thread(
@@ -104,15 +130,7 @@ pub fn pick_profile_media_on_thread(
             };
             let payload = match dialog.pick_file() {
                 None => Ok(None),
-                Some(path) => match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        match crate::api::tidal::studio::validate_media_bytes(kind, &bytes) {
-                            Ok(mime) => Ok(Some((bytes, mime.to_string()))),
-                            Err(err) => Err(err),
-                        }
-                    }
-                    Err(err) => Err(format!("Could not read file: {err}")),
-                },
+                Some(path) => read_bounded_media_file(&path, kind).map(Some),
             };
             *slot.lock().unwrap_or_else(|lock| lock.into_inner()) =
                 Some(PickedProfileMedia { kind, payload });
@@ -291,32 +309,43 @@ impl ProfileEditDraft {
     pub fn set_pending_media(
         &mut self,
         kind: ProfileMediaKind,
-        change: Option<(Vec<u8>, String)>,
+        change: Option<(Arc<[u8]>, String)>,
         preview_uri: Option<String>,
-    ) {
+    ) -> Option<String> {
         match kind {
             ProfileMediaKind::Avatar => {
                 if change.is_none() {
                     self.avatar_url = None;
                 }
-                self.preview_avatar_uri = preview_uri;
+                let prev = std::mem::replace(&mut self.preview_avatar_uri, preview_uri);
                 self.pending_avatar = Some(change);
+                prev
             }
             ProfileMediaKind::Banner => {
                 if change.is_none() {
                     self.banner_url = None;
                 }
-                self.preview_banner_uri = preview_uri;
+                let prev = std::mem::replace(&mut self.preview_banner_uri, preview_uri);
                 self.pending_banner = Some(change);
+                prev
             }
             ProfileMediaKind::Logo => {
                 if change.is_none() {
                     self.logo_url = None;
                 }
-                self.preview_logo_uri = preview_uri;
+                let prev = std::mem::replace(&mut self.preview_logo_uri, preview_uri);
                 self.pending_logo = Some(change);
+                prev
             }
         }
+    }
+
+    pub fn preview_uris(&self) -> [Option<&str>; 3] {
+        [
+            self.preview_avatar_uri.as_deref(),
+            self.preview_banner_uri.as_deref(),
+            self.preview_logo_uri.as_deref(),
+        ]
     }
 
     pub fn effective_media_url(&self, kind: ProfileMediaKind) -> Option<&str> {
@@ -366,7 +395,7 @@ pub enum StudioRequest {
     SetMedia {
         artist_id: u64,
         kind: ProfileMediaKind,
-        media: Option<(Vec<u8>, String)>,
+        media: Option<(Arc<[u8]>, String)>,
     },
     ReportEntity {
         entity_type: String,
@@ -521,6 +550,8 @@ pub struct StudioState {
     pub media_picking: Option<ProfileMediaKind>,
     pub media_picked: Arc<Mutex<Option<PickedProfileMedia>>>,
     pub preview_serial: u64,
+    pub registered_preview_uris: Vec<String>,
+    pub pending_recordings: Vec<PathBuf>,
     pub upload_filter: UploadFilter,
     pub root_listing: Loadable<FolderListing>,
     pub folder_listings: HashMap<String, Loadable<FolderListing>>,
@@ -532,9 +563,14 @@ pub struct StudioState {
 impl StudioState {
     pub fn reset(&mut self) {
         self.record.close();
+        for path in self.pending_recordings.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
         let preview_serial = self.preview_serial;
+        let registered_preview_uris = std::mem::take(&mut self.registered_preview_uris);
         *self = Self {
             preview_serial,
+            registered_preview_uris,
             ..Self::default()
         };
     }
@@ -562,6 +598,15 @@ impl StudioState {
             .and_then(|l| l.get())
             .and_then(|listing| listing.folder.as_ref())
             .or_else(|| self.known_folders.get(folder_id))
+    }
+}
+
+impl Drop for StudioState {
+    fn drop(&mut self) {
+        self.record.close();
+        for path in self.pending_recordings.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -593,5 +638,53 @@ mod tests {
         let links = patch.external_links.expect("external links patched");
         assert_eq!(links.official_homepage, "https://example.com");
         assert_eq!(links.instagram, "cloudguy");
+    }
+
+    #[test]
+    fn bounded_media_reader_enforces_regular_file_and_size_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "tidalfast-studio-media-test-{}",
+            crate::play_report::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Directories are not regular files.
+        assert!(read_bounded_media_file(&dir, ProfileMediaKind::Avatar).is_err());
+
+        // Valid small PNG succeeds.
+        let ok_path = dir.join("ok.png");
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0];
+        std::fs::write(&ok_path, png).unwrap();
+        let (bytes, mime) = read_bounded_media_file(&ok_path, ProfileMediaKind::Logo).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes.as_ref(), png.as_slice());
+
+        // Files larger than MAX_MEDIA_BYTES are rejected before reading into RAM.
+        let big_path = dir.join("big.png");
+        let big = std::fs::File::create(&big_path).unwrap();
+        big.set_len(MAX_MEDIA_BYTES as u64 + 1).unwrap();
+        assert!(read_bounded_media_file(&big_path, ProfileMediaKind::Avatar).is_err());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn studio_state_reset_unlinks_tracked_recordings_and_preserves_preview_cleanup() {
+        let rec = std::env::temp_dir().join(format!(
+            "tidalfast-studio-reset-test-{}.wav",
+            crate::play_report::uuid_v4()
+        ));
+        std::fs::write(&rec, b"RIFF").unwrap();
+        let mut state = StudioState::default();
+        state.pending_recordings.push(rec.clone());
+        state
+            .registered_preview_uris
+            .push("bytes://studio-avatar-1.png".into());
+        state.reset();
+        assert!(!rec.exists());
+        assert_eq!(
+            state.registered_preview_uris,
+            vec!["bytes://studio-avatar-1.png"]
+        );
     }
 }

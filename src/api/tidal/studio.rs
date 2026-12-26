@@ -9,7 +9,7 @@ use super::jsonapi::{Document, artwork_href, id_of, identifiers};
 use super::{Call, Result, TidalClient};
 use crate::api::ApiError;
 
-const MAX_MEDIA_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_MEDIA_BYTES: usize = 8 * 1024 * 1024;
 const FOLDER_INCLUDE: &str = "sharingSummary,subject.albums:artists,subject.albums:coverArt,subject.albums:usageRules,subject.folders:preview.subject.albums:coverArt";
 const HOME_INCLUDE: &str = "modules.items.studioHomeInsightTiles:items,subject.artist,subject.artist.profileArt,subject.artist.bannerArt,subject.artist.logoArt";
 const HOME_MUSIC_INCLUDE: &str = "modules.items.studioHomeMusicTiles:items.albums:coverArt";
@@ -80,8 +80,7 @@ impl SocialLinks {
 
     pub fn to_external_links_json(&self) -> Vec<Value> {
         let mut out = Vec::new();
-        let home = self.official_homepage.trim();
-        if !home.is_empty() {
+        if let Some(home) = normalize_homepage_url(&self.official_homepage) {
             out.push(json!({"href": home, "meta": {"type": "OFFICIAL_HOMEPAGE"}}));
         }
         let specs: [(&str, &str, &[&str], &str); 5] = [
@@ -133,6 +132,52 @@ fn extract_handle(raw: &str, host_markers: &[&str]) -> String {
         .find_map(|marker| trimmed.split_once(marker).map(|(_, rest)| rest))
         .unwrap_or(trimmed);
     tail.trim_matches('/').trim_start_matches('@').to_string()
+}
+
+pub(crate) fn normalize_homepage_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return url::Url::parse(trimmed)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+            .map(|u| u.as_str().trim_end_matches('/').to_string());
+    }
+    if let Some((prefix, _)) = trimmed.split_once(':') {
+        let looks_like_scheme = !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        let has_host_before_colon = prefix.contains('/') || prefix.contains('.');
+        if looks_like_scheme && !has_host_before_colon {
+            return None;
+        }
+    }
+    let candidate = format!("https://{trimmed}");
+    url::Url::parse(&candidate)
+        .ok()
+        .filter(|u| u.scheme() == "https" && u.has_host())
+        .map(|u| u.as_str().trim_end_matches('/').to_string())
+}
+
+fn validate_path_segment<'a>(label: &str, value: &'a str) -> Result<&'a str> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+        || value.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_control() || c.is_whitespace()
+        })
+    {
+        return Err(ApiError::Decode(format!("Invalid {label}")));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -637,7 +682,7 @@ impl TidalClient {
         &self,
         artist_id: u64,
         kind: ProfileMediaKind,
-        media: Option<(Vec<u8>, String)>,
+        media: Option<(std::sync::Arc<[u8]>, String)>,
     ) -> Result<Option<String>> {
         let rel = match kind {
             ProfileMediaKind::Avatar => "profileArt",
@@ -653,11 +698,11 @@ impl TidalClient {
         let mime = validate_media_bytes(kind, &bytes).map_err(ApiError::Decode)?;
         use md5::Digest;
         let mut hash = String::with_capacity(32);
-        for b in md5::Md5::digest(&bytes) {
+        for b in md5::Md5::digest(bytes.as_ref()) {
             let _ = write!(&mut hash, "{b:02x}");
         }
         let (artwork_id, link) = self.create_artwork(&hash, bytes.len() as u64).await?;
-        self.put_upload(&link, bytes, mime).await?;
+        self.put_upload(&link, bytes.to_vec(), mime).await?;
         let body = json!({"data": [{"id": artwork_id, "type": "artworks"}]});
         self.studio_write(Method::PATCH, &path, Some(&body)).await?;
         Ok(Some(artwork_id))
@@ -695,6 +740,7 @@ impl TidalClient {
         let mut call =
             Call::new(Method::GET, self.openapi("folderItems")).query("include", FOLDER_INCLUDE);
         let folder = if let Some(pid) = parent_folder_id {
+            let pid = validate_path_segment("folder id", pid)?;
             call = call.query("filter[parent.id]", pid);
             let fcall = Call::new(Method::GET, self.openapi(&format!("folders/{pid}")))
                 .query(
@@ -755,6 +801,7 @@ impl TidalClient {
     }
 
     pub async fn rename_upload_folder(&self, folder_id: &str, name: &str) -> Result<()> {
+        let folder_id = validate_path_segment("folder id", folder_id)?;
         let body =
             json!({"data": {"id": folder_id, "type": "folders", "attributes": {"name": name}}});
         self.studio_write(Method::PATCH, &format!("folders/{folder_id}"), Some(&body))
@@ -763,6 +810,7 @@ impl TidalClient {
     }
 
     pub async fn delete_upload_folder(&self, folder_id: &str) -> Result<()> {
+        let folder_id = validate_path_segment("folder id", folder_id)?;
         self.studio_write(Method::DELETE, &format!("folders/{folder_id}"), None)
             .await?;
         Ok(())
@@ -773,6 +821,8 @@ impl TidalClient {
         folder_item_id: &str,
         target_folder_id: &str,
     ) -> Result<()> {
+        let folder_item_id = validate_path_segment("folder item id", folder_item_id)?;
+        let target_folder_id = validate_path_segment("target folder id", target_folder_id)?;
         let body = json!({"data": {"id": target_folder_id, "type": "folders"}});
         let path = format!("folderItems/{folder_item_id}/relationships/parent");
         self.studio_write(Method::PATCH, &path, Some(&body)).await?;
@@ -859,5 +909,79 @@ mod tests {
             ),
             (59434693, "Hello studio", "cloud")
         );
+    }
+
+    #[test]
+    fn rejects_unsafe_path_segments_and_normalizes_homepage_urls() {
+        assert_eq!(
+            validate_path_segment("folder id", "550e8400-e29b-41d4-a716-446655440000").unwrap(),
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../users",
+            "a/b",
+            "a\\b",
+            "id?extra=1",
+            "id#frag",
+            "id%2f1",
+            "id\nnext",
+            "a b",
+        ] {
+            assert!(
+                validate_path_segment("folder id", bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            normalize_homepage_url("https://example.com").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            normalize_homepage_url("http://example.com/bio").as_deref(),
+            Some("http://example.com/bio")
+        );
+        assert_eq!(
+            normalize_homepage_url("example.com/music").as_deref(),
+            Some("https://example.com/music")
+        );
+        assert_eq!(
+            normalize_homepage_url("example.com:8443/live").as_deref(),
+            Some("https://example.com:8443/live")
+        );
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "file:///etc/passwd",
+            "vbscript:msgbox(1)",
+            "//evil.com/path",
+            "https://example.com/has space",
+        ] {
+            assert_eq!(
+                normalize_homepage_url(bad),
+                None,
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let bad_links = SocialLinks {
+            official_homepage: "javascript:alert(1)".into(),
+            ..SocialLinks::default()
+        };
+        assert!(bad_links.to_external_links_json().is_empty());
+
+        let bare_links = SocialLinks {
+            official_homepage: "artist.example.com".into(),
+            ..SocialLinks::default()
+        };
+        let serialized = bare_links.to_external_links_json();
+        assert_eq!(serialized.len(), 1);
+        assert_eq!(serialized[0]["href"], "https://artist.example.com");
     }
 }

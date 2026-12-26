@@ -1,5 +1,7 @@
 //! App-level Studio, Profile editing, Insights, and Upload-folder orchestration.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::api::tidal::studio::{ProfileMediaKind, UploadFilter, default_folder_name_today};
 use crate::studio::{
@@ -8,6 +10,9 @@ use crate::studio::{
 };
 use crate::ui::upload_record::RecordOverlayResult;
 use crate::ui::uploads::UploadFolderAction;
+use crate::uploads::{UploadAction, UploadDialog};
+
+static STALE_RECORDINGS_PRUNED: AtomicBool = AtomicBool::new(false);
 
 impl App {
     fn studio_user_id(&self) -> Option<u64> {
@@ -152,36 +157,127 @@ impl App {
     }
 
     pub(super) fn poll_studio(&mut self, ctx: &egui::Context) {
-        if self.studio.media_picking.is_none() {
-            return;
+        if !cfg!(test) && !STALE_RECORDINGS_PRUNED.swap(true, Ordering::Relaxed) {
+            std::thread::spawn(crate::studio_record::prune_stale_recordings);
         }
-        let picked = self
-            .studio
-            .media_picked
-            .lock()
-            .unwrap_or_else(|lock| lock.into_inner())
-            .take();
-        let Some(picked) = picked else {
-            return;
-        };
-        self.studio.media_picking = None;
-        match picked.payload {
-            Ok(Some((bytes, mime))) => {
-                let ext = if mime == "image/png" { "png" } else { "jpg" };
-                let uri = self.studio.next_preview_uri(picked.kind, ext);
-                ctx.include_bytes(uri.clone(), std::sync::Arc::<[u8]>::from(bytes.clone()));
-                if let Some(draft) = self.studio.edit_draft.as_mut() {
-                    draft.error = None;
-                    draft.set_pending_media(picked.kind, Some((bytes, mime)), Some(uri));
+        self.cleanup_pending_recordings();
+        if self.studio.media_picking.is_some()
+            && let Some(picked) = self
+                .studio
+                .media_picked
+                .lock()
+                .unwrap_or_else(|lock| lock.into_inner())
+                .take()
+        {
+            self.studio.media_picking = None;
+            match picked.payload {
+                Ok(Some((bytes, mime))) => {
+                    if self.studio.edit_draft.is_some() {
+                        let ext = if mime == "image/png" { "png" } else { "jpg" };
+                        let uri = self.studio.next_preview_uri(picked.kind, ext);
+                        ctx.include_bytes(uri.clone(), std::sync::Arc::clone(&bytes));
+                        self.studio.registered_preview_uris.push(uri.clone());
+                        if let Some(draft) = self.studio.edit_draft.as_mut() {
+                            draft.error = None;
+                            if let Some(old_uri) =
+                                draft.set_pending_media(picked.kind, Some((bytes, mime)), Some(uri))
+                            {
+                                ctx.forget_image(&old_uri);
+                                self.studio
+                                    .registered_preview_uris
+                                    .retain(|u| *u != old_uri);
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if let Some(draft) = self.studio.edit_draft.as_mut() {
+                        draft.error = Some(err);
+                    } else {
+                        self.toast_error(err);
+                    }
                 }
             }
-            Ok(None) => {}
-            Err(err) => {
-                if let Some(draft) = self.studio.edit_draft.as_mut() {
-                    draft.error = Some(err);
-                } else {
-                    self.toast_error(err);
+        }
+        self.forget_unused_studio_previews(ctx);
+    }
+
+    fn forget_unused_studio_previews(&mut self, ctx: &egui::Context) {
+        let dialog_open = matches!(self.dialog, Some(Dialog::EditProfile));
+        if !dialog_open
+            && self
+                .studio
+                .edit_draft
+                .as_ref()
+                .is_some_and(|draft| !draft.saving)
+        {
+            self.studio.edit_draft = None;
+        }
+        if self.studio.registered_preview_uris.is_empty() {
+            return;
+        }
+        let active = self
+            .studio
+            .edit_draft
+            .as_ref()
+            .filter(|draft| dialog_open || draft.saving)
+            .map(ProfileEditDraft::preview_uris)
+            .unwrap_or([None, None, None]);
+        self.studio.registered_preview_uris.retain(|uri| {
+            let keep = active.iter().flatten().any(|a| *a == uri.as_str());
+            if !keep {
+                ctx.forget_image(uri);
+            }
+            keep
+        });
+    }
+
+    fn recording_still_in_use(&self, path: &std::path::Path) -> bool {
+        let in_actions = self.actions.iter().any(|action| match action {
+            Action::Upload(
+                UploadAction::Chosen(files)
+                | UploadAction::AsSingle(files)
+                | UploadAction::ChooseExisting(files)
+                | UploadAction::AddTo { files, .. },
+            ) => files.iter().any(|f| f == path),
+            _ => false,
+        });
+        if in_actions {
+            return true;
+        }
+        let in_dialog = match &self.dialog {
+            Some(Dialog::Upload(upload_dialog)) => match upload_dialog.as_ref() {
+                UploadDialog::Organize { files } | UploadDialog::AddToExisting { files, .. } => {
+                    files.iter().any(|f| f == path)
                 }
+                _ => false,
+            },
+            Some(Dialog::UploadArtistOnboarding { pending_files, .. }) => {
+                pending_files.iter().any(|f| f == path)
+            }
+            _ => false,
+        };
+        if in_dialog {
+            return true;
+        }
+        self.uploads
+            .files
+            .iter()
+            .any(|file| file.path == path && file.busy())
+    }
+
+    fn cleanup_pending_recordings(&mut self) {
+        if self.studio.pending_recordings.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.studio.pending_recordings.len() {
+            if self.recording_still_in_use(&self.studio.pending_recordings[i]) {
+                i += 1;
+            } else {
+                let path = self.studio.pending_recordings.swap_remove(i);
+                let _ = std::fs::remove_file(path);
             }
         }
     }
@@ -222,8 +318,13 @@ impl App {
                 );
             }
             StudioAction::RemoveProfileMedia(kind) => {
-                if let Some(draft) = self.studio.edit_draft.as_mut() {
-                    draft.set_pending_media(kind, None, None);
+                if let Some(draft) = self.studio.edit_draft.as_mut()
+                    && let Some(old_uri) = draft.set_pending_media(kind, None, None)
+                {
+                    ctx.forget_image(&old_uri);
+                    self.studio
+                        .registered_preview_uris
+                        .retain(|u| *u != old_uri);
                 }
             }
             StudioAction::SaveProfile => self.save_profile_draft(),
@@ -368,10 +469,9 @@ impl App {
 
     pub fn handle_record_overlay_result(&mut self, result: RecordOverlayResult) {
         if let RecordOverlayResult::Recorded(path) = result {
+            self.studio.pending_recordings.push(path.clone());
             self.actions
-                .push(Action::Upload(crate::uploads::UploadAction::Chosen(vec![
-                    path,
-                ])));
+                .push(Action::Upload(UploadAction::Chosen(vec![path])));
         }
     }
 

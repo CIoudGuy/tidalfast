@@ -14,6 +14,7 @@
     <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Tidalfast uses your microphone to record audio tracks for TIDAL Upload.</string>
     <!-- TIDAL links (tidal:track:…) open in Tidalfast; src/mac_links.rs
          takes them. Launch Services notes this when the app is first opened. -->
     <key>CFBundleURLTypes</key>

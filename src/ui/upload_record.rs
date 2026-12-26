@@ -7,12 +7,12 @@ use std::time::Duration;
 use egui::CursorIcon::PointingHand;
 use egui::{Align, Color32, FontId, Id, Layout, Rect, RichText, Sense, pos2, vec2};
 
-use crate::studio_record::{MicDevice, WavRecorder, list_microphones};
+use crate::studio_record::{MAX_RECORDING_SECS, MicDevice, WavRecorder, list_microphones};
 use crate::theme::{self, Icon, Palette};
 
 use super::widgets;
 
-const MAX_SECS: f32 = 1800.0;
+const MAX_SECS: f32 = MAX_RECORDING_SECS as f32;
 const RED: Color32 = Color32::from_rgb(0xe5, 0x39, 0x35);
 const RED_H: Color32 = Color32::from_rgb(0xf0, 0x4c, 0x48);
 const MUTED: Color32 = Color32::from_rgb(0x8e, 0x8e, 0x93);
@@ -118,7 +118,7 @@ pub fn draw_record_overlay(
     if let Some(rec) = &state.recorder {
         theme::repaint_after(ctx, Duration::from_millis(33));
         state.peak = (state.peak * 0.86).max(rec.peak_level().clamp(0.0, 1.0));
-        auto_finish = rec.elapsed_secs() >= MAX_SECS;
+        auto_finish = rec.elapsed_secs() >= MAX_SECS || rec.has_error();
     }
     if auto_finish && let Some(res) = state.finish() {
         return res;
