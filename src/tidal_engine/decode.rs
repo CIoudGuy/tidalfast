@@ -172,11 +172,20 @@ pub enum Status {
     Failed(String),
 }
 
+#[derive(Clone, Copy)]
+struct SeekRequest {
+    generation: u64,
+    position_ms: u32,
+    /// Pause rewind: playback did not jump visually, so a video stream can
+    /// rewind buffered audio without restarting the picture decoder.
+    preserve_picture: bool,
+}
+
 /// A track being decoded. Dropping it stops its threads.
 pub struct TrackStream {
     pub track: LocalTrack,
     receiver: Receiver<Chunk>,
-    seek: Arc<Mutex<Option<(u64, u32)>>>,
+    seek: Arc<Mutex<Option<SeekRequest>>>,
     cancel: Arc<AtomicBool>,
     generation: u64,
     held: Option<(u32, u32, Vec<f64>)>,
@@ -327,9 +336,22 @@ impl TrackStream {
 
     /// Moves to `position_ms`. Every packet decoded before is dropped.
     pub fn seek(&mut self, position_ms: u32) {
+        self.request_seek(position_ms, false);
+    }
+
+    /// Rewinds to `position_ms` on pause without restarting a video's picture
+    /// decoder when the target is still buffered.
+    pub fn rewind(&mut self, position_ms: u32) {
+        self.request_seek(position_ms, true);
+    }
+
+    fn request_seek(&mut self, position_ms: u32, preserve_picture: bool) {
         self.generation += 1;
-        *self.seek.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((self.generation, position_ms));
+        *self.seek.lock().unwrap_or_else(PoisonError::into_inner) = Some(SeekRequest {
+            generation: self.generation,
+            position_ms,
+            preserve_picture,
+        });
         self.held = None;
         self.ended = false;
         self.failed = None;
@@ -566,7 +588,7 @@ struct Decoding {
 
 struct Worker {
     sender: SyncSender<Chunk>,
-    seek: Arc<Mutex<Option<(u64, u32)>>>,
+    seek: Arc<Mutex<Option<SeekRequest>>>,
     woken: Arc<Condvar>,
     cancel: Arc<AtomicBool>,
     generation: u64,
@@ -601,7 +623,7 @@ impl Worker {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    fn take_seek(&self) -> Option<(u64, u32)> {
+    fn take_seek(&self) -> Option<SeekRequest> {
         self.seek
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -667,9 +689,9 @@ impl Worker {
             if self.cancelled() {
                 return;
             }
-            if let Some((generation, position_ms)) = self.take_seek() {
-                self.generation = generation;
-                if let Err(error) = self.seek(&opened, &mut decoding, position_ms) {
+            if let Some(request) = self.take_seek() {
+                self.generation = request.generation;
+                if let Err(error) = self.seek(&opened, &mut decoding, request.position_ms) {
                     log::warn!("seek in {uri} failed: {error:#}");
                 }
                 continue;
@@ -753,9 +775,13 @@ impl Worker {
             if self.cancelled() {
                 return;
             }
-            if let Some((generation, position_ms)) = self.take_seek() {
-                self.generation = generation;
-                media.seek(position_ms);
+            if let Some(request) = self.take_seek() {
+                self.generation = request.generation;
+                if request.preserve_picture {
+                    media.rewind(request.position_ms);
+                } else {
+                    media.seek(request.position_ms);
+                }
                 next = None;
                 continue;
             }
@@ -1183,7 +1209,12 @@ fn mime_of(mime: &str, codec: &str) -> String {
 /// no SBR, so it played HE-AAC (TIDAL's Low) as its AAC-LC core at half
 /// the rate, with nothing above 11 kHz. Everything else goes to symphonia.
 enum Codec {
-    Symphonia(Box<dyn Decoder>),
+    Symphonia {
+        decoder: Box<dyn Decoder>,
+        /// Reused across packets so decoding does not allocate a new
+        /// [`SampleBuffer`] for every frame.
+        buffer: Option<SampleBuffer<f32>>,
+    },
     Aac {
         decoder: Box<rusty_aac::AacDecoder>,
         /// The `AudioSpecificConfig`, to start again from after a seek.
@@ -1192,11 +1223,27 @@ enum Codec {
     },
 }
 
-/// One packet's sound, interleaved.
+/// One packet's sound, interleaved stereo.
 struct Decoded {
     rate: u32,
-    channels: usize,
-    samples: Vec<f32>,
+    stereo: Vec<f64>,
+}
+
+fn stereo_f64(samples: &[f32], channels: usize) -> Vec<f64> {
+    let channels = channels.max(1);
+    let frames = samples.len() / channels;
+    let mut stereo = Vec::with_capacity(frames * CHANNELS);
+    for frame in samples.chunks_exact(channels) {
+        let left = f64::from(frame[0]);
+        let right = if channels > 1 {
+            f64::from(frame[1])
+        } else {
+            left
+        };
+        stereo.push(left);
+        stereo.push(right);
+    }
+    stereo
 }
 
 impl Codec {
@@ -1229,19 +1276,22 @@ impl Codec {
         let decoder = symphonia::default::get_codecs()
             .make(params, &DecoderOptions::default())
             .context("unsupported codec")?;
-        Ok(Self::Symphonia(decoder))
+        Ok(Self::Symphonia {
+            decoder,
+            buffer: None,
+        })
     }
 
     fn params(&self) -> &CodecParameters {
         match self {
-            Self::Symphonia(decoder) => decoder.codec_params(),
+            Self::Symphonia { decoder, .. } => decoder.codec_params(),
             Self::Aac { params, .. } => params,
         }
     }
 
     fn reset(&mut self) {
         match self {
-            Self::Symphonia(decoder) => decoder.reset(),
+            Self::Symphonia { decoder, .. } => decoder.reset(),
             Self::Aac {
                 decoder, config, ..
             } => {
@@ -1252,11 +1302,24 @@ impl Codec {
         }
     }
 
+    /// Advances decoder state through a pre-seek or priming packet without
+    /// copying or converting its samples.
+    fn skip(&mut self, packet: &Packet) {
+        match self {
+            Self::Symphonia { decoder, .. } => {
+                let _ = decoder.decode(packet);
+            }
+            Self::Aac { decoder, .. } => {
+                let _ = decoder.decode(&packet.data, None);
+            }
+        }
+    }
+
     /// The packet's sound; `None` for a packet that holds none, or that
     /// does not decode and is skipped.
     fn decode(&mut self, packet: &Packet) -> Result<Option<Decoded>> {
         match self {
-            Self::Symphonia(decoder) => {
+            Self::Symphonia { decoder, buffer } => {
                 let decoded = match decoder.decode(packet) {
                     Ok(decoded) => decoded,
                     Err(SymphoniaError::DecodeError(error)) => {
@@ -1269,19 +1332,24 @@ impl Codec {
                 if decoded.frames() == 0 {
                     return Ok(None);
                 }
-                let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-                buffer.copy_interleaved_ref(decoded);
+                let needed = decoded.frames().saturating_mul(spec.channels.count());
+                let sample_buf = match buffer {
+                    Some(existing) if existing.capacity() >= needed => existing,
+                    slot => slot.insert(SampleBuffer::<f32>::new(
+                        decoded.capacity().max(decoded.frames()) as u64,
+                        spec,
+                    )),
+                };
+                sample_buf.copy_interleaved_ref(decoded);
                 Ok(Some(Decoded {
                     rate: spec.rate,
-                    channels: spec.channels.count(),
-                    samples: buffer.samples().to_vec(),
+                    stereo: stereo_f64(sample_buf.samples(), spec.channels.count()),
                 }))
             }
             Self::Aac { decoder, .. } => match decoder.decode(&packet.data, None) {
                 Ok(audio) if audio.frames() > 0 => Ok(Some(Decoded {
                     rate: audio.sample_rate,
-                    channels: usize::from(audio.channels),
-                    samples: audio.samples,
+                    stereo: stereo_f64(&audio.samples, usize::from(audio.channels)),
                 })),
                 Ok(_) | Err(rusty_aac::Error::Again | rusty_aac::Error::Eof) => Ok(None),
                 Err(rusty_aac::Error::InvalidData(error)) => {
@@ -1548,25 +1616,14 @@ impl Media {
             if end <= self.skip_until {
                 // Decoded all the same, so a codec that carries state from
                 // packet to packet starts the wanted one right.
-                let _ = self.codec.decode(&packet);
+                self.codec.skip(&packet);
                 continue;
             }
             let Some(decoded) = self.codec.decode(&packet)? else {
                 continue;
             };
-            let channels = decoded.channels.max(1);
-            let frames = decoded.samples.len() / channels;
-            let mut stereo = Vec::with_capacity(frames * CHANNELS);
-            for frame in decoded.samples.chunks_exact(channels) {
-                let left = f64::from(frame[0]);
-                let right = if channels > 1 {
-                    f64::from(frame[1])
-                } else {
-                    left
-                };
-                stereo.push(left);
-                stereo.push(right);
-            }
+            let mut stereo = decoded.stereo;
+            let frames = stereo.len() / CHANNELS;
             let frames_in = |ts: u64| (self.seconds(ts) * f64::from(decoded.rate)).round() as usize;
             let mut from_ts = start;
             if self.skip_until > start {
@@ -2053,5 +2110,39 @@ pub(crate) mod tests {
         assert_eq!(stream.loudness(), Some(expected_loudness));
         assert_eq!(stream.duration_ms(), Some(180_000));
         assert_eq!(stream.format(), Some(&expected_format));
+    }
+
+    #[test]
+    fn symphonia_decoder_reuses_sample_buffer_across_packets() {
+        let download = Download::from_parts(wav(RATE, 0.5), Vec::new());
+        let cancel = AtomicBool::new(false);
+        let mut media = Media::open(&download, "audio/wav", &cancel).unwrap();
+
+        let first = media.next().unwrap().expect("first WAV packet");
+        assert!(!first.2.is_empty());
+        let (first_ptr, first_cap) = match &media.codec {
+            Codec::Symphonia {
+                buffer: Some(buffer),
+                ..
+            } => (buffer.samples().as_ptr(), buffer.capacity()),
+            _ => panic!("expected reused Symphonia SampleBuffer"),
+        };
+
+        let mut packets = 1usize;
+        while let Some((_, _, samples)) = media.next().unwrap() {
+            assert!(!samples.is_empty());
+            packets += 1;
+            match &media.codec {
+                Codec::Symphonia {
+                    buffer: Some(buffer),
+                    ..
+                } => {
+                    assert_eq!(buffer.samples().as_ptr(), first_ptr);
+                    assert_eq!(buffer.capacity(), first_cap);
+                }
+                _ => panic!("expected reused Symphonia SampleBuffer"),
+            }
+        }
+        assert!(packets >= 3, "expected multiple WAV packets, got {packets}");
     }
 }

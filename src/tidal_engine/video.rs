@@ -38,6 +38,9 @@ const PREFETCH: usize = 2;
 const HUB_SEGMENTS: usize = 5;
 /// AAC frames hold this many samples per channel.
 const AAC_FRAME: u32 = 1024;
+/// Recently returned PCM kept in memory so pause-rewinds and short backward
+/// seeks reuse decoded audio without re-downloading segments.
+const RETAIN_MS: u32 = 10_000;
 
 /// The hub the app's engines and its interface share.
 pub fn app_hub() -> Arc<VideoHub> {
@@ -235,6 +238,24 @@ impl HubHandle {
             stream.generation += 1;
             stream.segments.clear();
         });
+    }
+
+    /// A seek within segments the hub already holds: resets the picture
+    /// decoder to the new clock without discarding cached segments.
+    pub fn seek_cached(&self) {
+        self.with(|stream| {
+            stream.generation += 1;
+        });
+    }
+
+    /// Whether the hub still holds the picture segment at `index`.
+    pub fn has_segment(&self, index: usize) -> bool {
+        let state = self.hub.lock();
+        state
+            .streams
+            .iter()
+            .find(|stream| stream.id == self.id)
+            .is_some_and(|stream| stream.segments.iter().any(|segment| segment.index == index))
     }
 
     pub fn push(&self, segment: VideoSegment) {
@@ -515,9 +536,17 @@ pub struct HlsMedia {
     size: (u32, u32),
     fetcher: Fetcher,
     decoder: Option<(Box<dyn Decoder>, [u8; 2])>,
+    /// Reused across AAC frames so decoding does not allocate a new
+    /// [`SampleBuffer`] per frame.
+    sample_buf: Option<SampleBuffer<f32>>,
     rate: u32,
     channels: u16,
     pending: VecDeque<Pcm>,
+    /// Recently returned packets, kept up to [`RETAIN_MS`] behind the latest
+    /// returned packet so pause-rewinds do not re-download segments.
+    history: VecDeque<Pcm>,
+    /// Earliest timestamp covered by `history` + `pending`.
+    window_start_ms: u32,
     anchor: Option<Anchor>,
     /// Sound before this is dropped, after a seek.
     skip_until_ms: u32,
@@ -556,9 +585,12 @@ impl HlsMedia {
             size: resolved.size,
             fetcher,
             decoder: None,
+            sample_buf: None,
             rate: 44_100,
             channels: 2,
             pending: VecDeque::new(),
+            history: VecDeque::new(),
+            window_start_ms: start_ms,
             anchor: None,
             skip_until_ms: start_ms,
             reached_ms: start_ms,
@@ -586,9 +618,22 @@ impl HlsMedia {
         self.reached_ms
     }
 
+    /// Rewinds to `target_ms` for a pause without restarting the picture
+    /// decoder or re-downloading segments when `target_ms` is still buffered.
+    pub fn rewind(&mut self, target_ms: u32) {
+        self.seek_inner(target_ms, true);
+    }
+
     /// Fetches from the segment holding `target_ms` and drops the sound
-    /// before it.
+    /// before it, or rewinds locally when `target_ms` is still buffered.
     pub fn seek(&mut self, target_ms: u32) {
+        self.seek_inner(target_ms, false);
+    }
+
+    fn seek_inner(&mut self, target_ms: u32, preserve_picture: bool) {
+        if self.seek_local(target_ms, preserve_picture) {
+            return;
+        }
         let first = self.playlist.segment_at(target_ms);
         self.fetcher = Fetcher::start(
             self.client.clone(),
@@ -597,6 +642,8 @@ impl HlsMedia {
             self.refresh.clone(),
         );
         self.pending.clear();
+        self.history.clear();
+        self.window_start_ms = target_ms;
         self.anchor = None;
         if let Some((decoder, _)) = &mut self.decoder {
             decoder.reset();
@@ -608,10 +655,109 @@ impl HlsMedia {
         }
     }
 
+    fn seek_local(&mut self, target_ms: u32, preserve_picture: bool) -> bool {
+        let Some(first_pkt_ms) = self
+            .history
+            .front()
+            .or(self.pending.front())
+            .map(|(at, _, _)| *at)
+        else {
+            return false;
+        };
+        let Some(latest_end) = self.pending.back().or(self.history.back()).map(pcm_end_ms) else {
+            return false;
+        };
+        if target_ms < self.window_start_ms || target_ms >= latest_end {
+            return false;
+        }
+        if self.history.is_empty() && target_ms.saturating_add(1_000) < first_pkt_ms {
+            return false;
+        }
+        let wanted_segment = self.playlist.segment_at(target_ms);
+        if self
+            .hub
+            .as_ref()
+            .is_some_and(|hub| !hub.has_segment(wanted_segment))
+        {
+            return false;
+        }
+        while self
+            .history
+            .back()
+            .is_some_and(|packet| pcm_end_ms(packet) > target_ms)
+        {
+            if let Some(packet) = self.history.pop_back() {
+                self.pending.push_front(packet);
+            }
+        }
+        while self
+            .pending
+            .front()
+            .is_some_and(|packet| pcm_end_ms(packet) <= target_ms)
+        {
+            if let Some(packet) = self.pending.pop_front() {
+                self.history.push_back(packet);
+            }
+        }
+        let drop_whole = if let Some((from, rate, samples)) = self.pending.front_mut()
+            && *from < target_ms
+        {
+            let drop_frames = (u64::from(target_ms - *from) * u64::from(*rate) / 1_000) as usize;
+            let split = (drop_frames * 2).min(samples.len());
+            if split >= samples.len() {
+                true
+            } else {
+                if split > 0 {
+                    let suffix = samples.split_off(split);
+                    let prefix = std::mem::replace(samples, suffix);
+                    let prefix_start = *from;
+                    let rate = *rate;
+                    *from = target_ms;
+                    self.history.push_back((prefix_start, rate, prefix));
+                }
+                false
+            }
+        } else {
+            false
+        };
+        if drop_whole && let Some(packet) = self.pending.pop_front() {
+            self.history.push_back(packet);
+        }
+        self.trim_history(target_ms);
+        self.skip_until_ms = 0;
+        if !preserve_picture && let Some(hub) = &self.hub {
+            hub.seek_cached();
+        }
+        true
+    }
+
+    fn trim_history(&mut self, head_ms: u32) {
+        let cutoff = head_ms.saturating_sub(RETAIN_MS);
+        let mut trimmed = false;
+        while self
+            .history
+            .front()
+            .is_some_and(|old| pcm_end_ms(old) < cutoff)
+        {
+            self.history.pop_front();
+            trimmed = true;
+        }
+        if trimmed {
+            self.window_start_ms = self
+                .history
+                .front()
+                .or(self.pending.front())
+                .map_or(head_ms, |(at, _, _)| *at);
+        }
+    }
+
     /// The next packet of sound; `None` at the end of the video.
     pub fn next(&mut self, cancel: &AtomicBool) -> Result<Option<Pcm>> {
         loop {
             if let Some(pcm) = self.pending.pop_front() {
+                let head_ms = pcm_end_ms(&pcm);
+                self.history.push_back(pcm.clone());
+                self.trim_history(head_ms);
                 return Ok(Some(pcm));
             }
             let Some((index, bytes)) = self.fetcher.next(cancel)? else {
@@ -687,7 +833,14 @@ impl HlsMedia {
                 if frames == 0 {
                     continue;
                 }
-                let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                let needed = frames.saturating_mul(spec.channels.count());
+                let buffer = match &mut self.sample_buf {
+                    Some(existing) if existing.capacity() >= needed => existing,
+                    slot => slot.insert(SampleBuffer::<f32>::new(
+                        decoded.capacity().max(frames) as u64,
+                        spec,
+                    )),
+                };
                 buffer.copy_interleaved_ref(decoded);
                 let mut stereo = stereo(buffer.samples(), spec.channels.count().max(1));
                 let mut from = packet_start;
@@ -721,6 +874,11 @@ impl HlsMedia {
 /// Timestamp in milliseconds for `samples` elapsed after `base_ms` at `rate` Hz.
 fn adts_time_ms(base_ms: u32, samples: u64, rate: u32) -> u32 {
     base_ms.saturating_add((samples * 1000 / u64::from(rate.max(1))) as u32)
+}
+
+/// End timestamp in milliseconds for one decoded stereo PCM packet.
+fn pcm_end_ms((start_ms, rate, samples): &Pcm) -> u32 {
+    adts_time_ms(*start_ms, (samples.len() / 2) as u64, *rate)
 }
 
 fn urls(playlist: &MediaPlaylist) -> Vec<String> {
@@ -1007,5 +1165,132 @@ mod tests {
         assert!(!hub.is_playing());
         hub.set_playing(true);
         assert!(hub.is_playing());
+    }
+
+    #[test]
+    fn pause_rewind_reuses_buffered_audio_without_redownloading_or_restarting_hub() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let seg0 = Arc::new(ts::fixture::playable_segment(0, 100));
+        let seg1 = Arc::new(ts::fixture::playable_segment(360_000, 100));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_0 = Arc::new(AtomicU32::new(0));
+        let hits_1 = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let srv_0 = Arc::clone(&seg0);
+        let srv_1 = Arc::clone(&seg1);
+        let srv_hits_0 = Arc::clone(&hits_0);
+        let srv_hits_1 = Arc::clone(&hits_1);
+        let srv_done = Arc::clone(&done);
+        let server = thread::spawn(move || {
+            while !srv_done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.starts_with("GET /0.ts") {
+                            srv_hits_0.fetch_add(1, Ordering::SeqCst);
+                            &srv_0[..]
+                        } else {
+                            srv_hits_1.fetch_add(1, Ordering::SeqCst);
+                            &srv_1[..]
+                        };
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let resolved = Resolved {
+            playlist: MediaPlaylist {
+                segments: vec![
+                    hls::Segment {
+                        url: format!("http://{addr}/0.ts"),
+                        start_ms: 0,
+                        duration_ms: 4_000,
+                    },
+                    hls::Segment {
+                        url: format!("http://{addr}/1.ts"),
+                        start_ms: 4_000,
+                        duration_ms: 4_000,
+                    },
+                ],
+                ..Default::default()
+            },
+            size: (16, 16),
+        };
+        let hub = Arc::new(VideoHub::default());
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let mut media = HlsMedia::open(client, resolved, Some(hub.open("tidal:video:9")), 0);
+        let cancel = AtomicBool::new(false);
+
+        // Advance past 2.5 s inside segment 0.
+        let mut pos = 0;
+        while pos < 2_500 {
+            let (at, rate, samples) = media.next(&cancel).unwrap().expect("segment 0 audio");
+            assert_eq!(rate, 44_100);
+            assert!(!samples.is_empty());
+            pos = at;
+        }
+        assert!(media.sample_buf.is_some());
+        let key_before = hub.info("tidal:video:9").unwrap().key;
+        assert_eq!(hits_0.load(Ordering::SeqCst), 1);
+
+        // Pause rewind back to 1.3 s stays local: no hub restart, no re-download.
+        media.rewind(1_300);
+        assert_eq!(
+            hub.info("tidal:video:9").unwrap().key,
+            key_before,
+            "pause rewind must not restart the video hub"
+        );
+        assert!(hub.segment_at("tidal:video:9", 1_300).is_some());
+        let (rewound_at, rate, samples) = media.next(&cancel).unwrap().expect("rewound audio");
+        assert!(
+            rewound_at.abs_diff(1_300) <= 1,
+            "expected rewind near 1300 ms, got {rewound_at}"
+        );
+        assert_eq!(rate, 44_100);
+        assert!(!samples.is_empty());
+
+        // An in-window user seek notifies the hub without dropping segments or re-downloading.
+        media.seek(1_500);
+        let key_after_seek = hub.info("tidal:video:9").unwrap().key;
+        assert_ne!(key_after_seek, key_before);
+        assert!(hub.segment_at("tidal:video:9", 1_500).is_some());
+        let (seeked_at, _, _) = media.next(&cancel).unwrap().expect("local seek audio");
+        assert!(
+            seeked_at.abs_diff(1_500) <= 1,
+            "expected local seek near 1500 ms, got {seeked_at}"
+        );
+
+        // Continue smoothly into segment 1; segment 0 is never fetched twice.
+        let mut reached = seeked_at;
+        while reached < 4_500 {
+            let (at, _, _) = media.next(&cancel).unwrap().expect("segment 1 audio");
+            reached = at;
+        }
+        assert_eq!(hits_0.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_1.load(Ordering::SeqCst), 1);
+
+        drop(media);
+        done.store(true, Ordering::SeqCst);
+        server.join().unwrap();
     }
 }
