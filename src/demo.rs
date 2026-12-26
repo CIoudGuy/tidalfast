@@ -934,6 +934,7 @@ fn activity(app: &mut App) {
                 listened_ms: plays * 210_000,
                 image: String::new(),
                 album_uri: format!("tidal:album:alb{}", index % ALBUMS.len()),
+                ..Default::default()
             }
         })
         .collect();
@@ -948,6 +949,7 @@ fn activity(app: &mut App) {
                 listened_ms: plays * 215_000,
                 image: String::new(),
                 album_uri: String::new(),
+                ..Default::default()
             }
         })
         .collect();
@@ -962,6 +964,7 @@ fn activity(app: &mut App) {
                 listened_ms: plays * 220_000,
                 image: String::new(),
                 album_uri: String::new(),
+                ..Default::default()
             }
         })
         .collect();
@@ -1024,6 +1027,7 @@ fn activity(app: &mut App) {
             context_uri: Some(format!("tidal:album:alb{}", index % ALBUMS.len())),
             image: String::new(),
             artist_images: Vec::new(),
+            ..Default::default()
         })
         .collect();
     let local = crate::backend::StatsReport {

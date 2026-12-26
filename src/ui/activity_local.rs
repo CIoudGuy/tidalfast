@@ -7,6 +7,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::activity::{LOCAL_TOP_TRACKS, LocalRange, LocalSort, LocalTab};
+use crate::api::models::{Album, ArtistRef, Image, PlayableItem, Track};
 use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext, pgettext};
 use crate::model::{Action, Dialog, Loadable, Page};
@@ -955,6 +956,134 @@ fn weekdays_chart(
     }
 }
 
+fn artist_refs_from_pairs(pairs: &[(String, String)]) -> Vec<ArtistRef> {
+    pairs
+        .iter()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(id, name)| ArtistRef {
+            id: (!id.is_empty()).then(|| id.clone()),
+            name: name.clone(),
+            uri: (!id.is_empty()).then(|| format!("tidal:artist:{id}")),
+            picture: None,
+        })
+        .collect()
+}
+
+fn fill_track_art(track: &mut Track, art_url: Option<&str>) {
+    let Some(url) = art_url.filter(|u| !u.is_empty()) else {
+        return;
+    };
+    let album = track.album.get_or_insert_with(Album::default);
+    if album.images.is_empty() {
+        album.images.push(Image {
+            url: url.to_string(),
+            width: None,
+            height: None,
+        });
+    }
+}
+
+fn playable_from_top_entry(app: &App, entry: &TopEntry, art_url: Option<&str>) -> PlayableItem {
+    let art_url = art_url.filter(|u| !u.is_empty());
+    if let Some(cached) = app.cached_item(&entry.uri) {
+        let mut track = cached.clone();
+        fill_track_art(&mut track, art_url);
+        return PlayableItem::Track(track);
+    }
+    let id = crate::util::uri_id(&entry.uri).map(str::to_string);
+    let artists = if !entry.artists.is_empty() {
+        artist_refs_from_pairs(&entry.artists)
+    } else if !entry.subtitle.is_empty() {
+        entry
+            .subtitle
+            .split(", ")
+            .filter(|name| !name.is_empty())
+            .map(|name| ArtistRef {
+                name: name.to_string(),
+                ..Default::default()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let album_id = crate::util::uri_id(&entry.album_uri)
+        .unwrap_or_default()
+        .to_string();
+    let album = if !album_id.is_empty() || !entry.album_name.is_empty() || art_url.is_some() {
+        let images = art_url
+            .map(|url| {
+                vec![Image {
+                    url: url.to_string(),
+                    width: None,
+                    height: None,
+                }]
+            })
+            .unwrap_or_default();
+        Some(Album {
+            id: album_id,
+            name: entry.album_name.clone(),
+            uri: entry.album_uri.clone(),
+            images,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+    PlayableItem::Track(Track {
+        id,
+        name: entry.name.clone(),
+        uri: entry.uri.clone(),
+        duration_ms: entry.duration_ms,
+        artists,
+        album,
+        ..Default::default()
+    })
+}
+
+fn playable_from_recent(app: &App, item: &RecentListen, art_url: Option<&str>) -> PlayableItem {
+    let art_url = art_url.filter(|u| !u.is_empty());
+    let uri = item.uri();
+    if let Some(cached) = app.cached_item(&uri) {
+        let mut track = cached.clone();
+        fill_track_art(&mut track, art_url);
+        return PlayableItem::Track(track);
+    }
+    let album = if !item.album_id.is_empty() || !item.album_name.is_empty() || art_url.is_some() {
+        let images = art_url
+            .map(|url| {
+                vec![Image {
+                    url: url.to_string(),
+                    width: None,
+                    height: None,
+                }]
+            })
+            .unwrap_or_default();
+        let album_uri = if item.album_id.is_empty() {
+            String::new()
+        } else {
+            format!("tidal:album:{}", item.album_id)
+        };
+        Some(Album {
+            id: item.album_id.clone(),
+            name: item.album_name.clone(),
+            uri: album_uri,
+            images,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+    PlayableItem::Track(Track {
+        id: (!item.track_id.is_empty()).then(|| item.track_id.clone()),
+        name: item.track_name.clone(),
+        uri,
+        duration_ms: item.duration_ms,
+        artists: artist_refs_from_pairs(&item.artists),
+        album,
+        ..Default::default()
+    })
+}
+
 fn top_list(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -1074,20 +1203,30 @@ fn top_list(
             match tab {
                 LocalTab::Tracks => {
                     let album_id = crate::util::uri_id(&entry.album_uri).unwrap_or_default();
-                    app.activity.art.track_url(id, album_id).map(str::to_string)
+                    app.activity
+                        .art
+                        .track_url(&entry.uri, album_id)
+                        .or_else(|| app.activity.art.track_url(id, album_id))
+                        .map(str::to_string)
                 }
                 LocalTab::Artists => app.activity.art.artist_url(id).map(str::to_string),
                 LocalTab::Albums => app.activity.art.album_url(id).map(str::to_string),
                 LocalTab::Recent => None,
             }
         };
+        let row_icon =
+            if tab == LocalTab::Tracks && crate::tidal_engine::video::is_video_uri(&entry.uri) {
+                Icon::ListVideo
+            } else {
+                fallback_icon
+            };
         widgets::paint_cover(
             ui,
             &palette,
             art_url.as_deref(),
             art_rect,
             if round_art { ART_SIZE / 2.0 } else { 4.0 },
-            fallback_icon,
+            row_icon,
             Some(app.backend.art()),
         );
 
@@ -1212,23 +1351,43 @@ fn top_list(
             }
         }
         if !entry.uri.is_empty() {
-            let uri = entry.uri.clone();
-            let title = entry.name.clone();
-            let subtitle = entry.subtitle.clone();
-            let image = art_url;
-            egui::Popup::context_menu(&response)
-                .id(ui.make_persistent_id(("local-activity-menu", tab as u8, &uri)))
-                .frame(widgets::menu_frame(&palette))
-                .show(|ui| {
-                    let head = super::menus::MenuHead {
-                        image,
-                        title: title.clone(),
-                        subtitle,
-                        artists: Vec::new(),
-                        round: round_art,
-                    };
-                    super::menus::context_menu_with_head(ui, app, &uri, &title, None, Some(head));
-                });
+            let menu_id = ui.make_persistent_id(("local-activity-menu", tab as u8, &entry.uri));
+            if response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), menu_id) {
+                if tab == LocalTab::Tracks {
+                    let playable = playable_from_top_entry(app, entry, art_url.as_deref());
+                    egui::Popup::context_menu(&response)
+                        .id(menu_id)
+                        .frame(widgets::menu_frame(&palette))
+                        .show(|ui| {
+                            super::menus::item_menu(ui, app, &playable, None, None);
+                        });
+                } else {
+                    let uri = entry.uri.clone();
+                    let title = entry.name.clone();
+                    let subtitle = entry.subtitle.clone();
+                    let image = art_url;
+                    egui::Popup::context_menu(&response)
+                        .id(menu_id)
+                        .frame(widgets::menu_frame(&palette))
+                        .show(|ui| {
+                            let head = super::menus::MenuHead {
+                                image,
+                                title: title.clone(),
+                                subtitle,
+                                artists: Vec::new(),
+                                round: round_art,
+                            };
+                            super::menus::context_menu_with_head(
+                                ui,
+                                app,
+                                &uri,
+                                &title,
+                                None,
+                                Some(head),
+                            );
+                        });
+                }
+            }
         }
     }
 }
@@ -1244,11 +1403,12 @@ fn recent_list(app: &mut App, ui: &mut egui::Ui, width: f32, recent: &[RecentLis
     let mut play_uris: Vec<String> = Vec::with_capacity(recent.len());
     let mut row_play_index: Vec<Option<usize>> = Vec::with_capacity(recent.len());
     for r in recent {
-        if r.track_id.is_empty() {
+        let uri = r.uri();
+        if uri.is_empty() {
             row_play_index.push(None);
         } else {
             let idx = play_uris.len();
-            play_uris.push(format!("tidal:track:{}", r.track_id));
+            play_uris.push(uri);
             row_play_index.push(Some(idx));
         }
     }
@@ -1267,12 +1427,14 @@ fn recent_list(app: &mut App, ui: &mut egui::Ui, width: f32, recent: &[RecentLis
             pos2(rect.left() + 12.0 + ART_SIZE / 2.0, y),
             Vec2::splat(ART_SIZE),
         );
+        let item_uri = item.uri();
         let art_url: Option<String> = if !item.image.is_empty() {
             Some(item.image.clone())
         } else {
             app.activity
                 .art
-                .track_url(&item.track_id, &item.album_id)
+                .track_url(&item_uri, &item.album_id)
+                .or_else(|| app.activity.art.track_url(&item.track_id, &item.album_id))
                 .map(str::to_string)
         };
         widgets::paint_cover(
@@ -1281,7 +1443,11 @@ fn recent_list(app: &mut App, ui: &mut egui::Ui, width: f32, recent: &[RecentLis
             art_url.as_deref(),
             art_rect,
             4.0,
-            Icon::Music,
+            if item.video {
+                Icon::ListVideo
+            } else {
+                Icon::Music
+            },
             Some(app.backend.art()),
         );
 
@@ -1374,7 +1540,7 @@ fn recent_list(app: &mut App, ui: &mut egui::Ui, width: f32, recent: &[RecentLis
                 },
             )
         });
-        if response.hovered() && !item.track_id.is_empty() {
+        if response.hovered() && !item_uri.is_empty() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         theme::focus_ring(ui, &response);
@@ -1387,23 +1553,17 @@ fn recent_list(app: &mut App, ui: &mut egui::Ui, width: f32, recent: &[RecentLis
                 index: play_index as u32,
             });
         }
-        if !item.track_id.is_empty() {
-            let uri = format!("tidal:track:{}", item.track_id);
-            let title = item.track_name.clone();
-            let image = art_url;
-            egui::Popup::context_menu(&response)
-                .id(ui.make_persistent_id(("local-recent-menu", index, item.start_ms)))
-                .frame(widgets::menu_frame(&palette))
-                .show(|ui| {
-                    let head = super::menus::MenuHead {
-                        image,
-                        title: title.clone(),
-                        subtitle: artists.clone(),
-                        artists: Vec::new(),
-                        round: false,
-                    };
-                    super::menus::context_menu_with_head(ui, app, &uri, &title, None, Some(head));
-                });
+        if !item_uri.is_empty() {
+            let menu_id = ui.make_persistent_id(("local-recent-menu", index, item.start_ms));
+            if response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), menu_id) {
+                let playable = playable_from_recent(app, item, art_url.as_deref());
+                egui::Popup::context_menu(&response)
+                    .id(menu_id)
+                    .frame(widgets::menu_frame(&palette))
+                    .show(|ui| {
+                        super::menus::item_menu(ui, app, &playable, None, None);
+                    });
+            }
         }
     }
 }

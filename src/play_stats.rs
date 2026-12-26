@@ -84,6 +84,14 @@ pub struct ListenRecord {
     /// stats rows (omitted when all empty for full backward compatibility).
     #[serde(rename = "ai", default, skip_serializing_if = "Vec::is_empty")]
     pub artist_images: Vec<String>,
+    /// `true` when this listen was a music video (`tidal:video:<id>`).
+    #[serde(
+        rename = "v",
+        alias = "video",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub video: bool,
 }
 
 impl ListenRecord {
@@ -127,6 +135,19 @@ impl ListenRecord {
                 .or_else(|| track.art_url.clone())
                 .unwrap_or_default(),
             artist_images,
+            video: track.is_video(),
+        }
+    }
+
+    /// Full TIDAL URI for this listen (`tidal:video:<id>` or `tidal:track:<id>`),
+    /// or empty when `track_id` is unknown.
+    pub fn uri(&self) -> String {
+        if self.track_id.is_empty() {
+            String::new()
+        } else if self.video {
+            format!("tidal:video:{}", self.track_id)
+        } else {
+            format!("tidal:track:{}", self.track_id)
         }
     }
 
@@ -179,9 +200,12 @@ fn header() -> String {
     format!("{{\"{HEADER_KEY}\":{VERSION}}}")
 }
 
-fn dedupe_key(record: &ListenRecord) -> (i64, String, String, u64) {
+type DedupeKey = (i64, bool, String, String, u64);
+
+fn dedupe_key(record: &ListenRecord) -> DedupeKey {
     (
         record.start_ms,
+        record.video,
         record.track_id.clone(),
         record.track_name.clone(),
         record.listened_ms,
@@ -221,7 +245,7 @@ fn format_jsonl(records: &[ListenRecord]) -> std::io::Result<String> {
 
 fn format_csv(records: &[ListenRecord]) -> String {
     let mut out = String::from(
-        "start_ms,played_at,listened_ms,duration_ms,completed,is_stream,track_id,track_name,album_id,album_name,artists,context_uri\n",
+        "start_ms,played_at,listened_ms,duration_ms,completed,is_stream,track_id,track_name,album_id,album_name,artists,context_uri,media_kind\n",
     );
     for r in records {
         let played_at = jiff::Timestamp::from_millisecond(r.start_ms)
@@ -233,6 +257,7 @@ fn format_csv(records: &[ListenRecord]) -> String {
             .map(|(_, name)| name.as_str())
             .collect::<Vec<_>>()
             .join("; ");
+        let media_kind = if r.video { "video" } else { "track" };
         let row = [
             r.start_ms.to_string(),
             played_at,
@@ -246,6 +271,7 @@ fn format_csv(records: &[ListenRecord]) -> String {
             csv_escape(&r.album_name),
             csv_escape(&artists),
             csv_escape(r.context_uri.as_deref().unwrap_or("")),
+            media_kind.to_string(),
         ]
         .join(",");
         out.push_str(&row);
@@ -333,6 +359,8 @@ fn parse_csv_import(raw: &str) -> Option<(Vec<ListenRecord>, usize)> {
     let artists_idx = cols.get("artists").copied();
     let context_idx = cols.get("context_uri").copied();
     let image_idx = cols.get("image").copied();
+    let media_kind_idx = cols.get("media_kind").copied();
+    let video_idx = cols.get("video").copied();
     if track_id_idx.is_none() && track_name_idx.is_none() {
         return None;
     }
@@ -370,6 +398,8 @@ fn parse_csv_import(raw: &str) -> Option<(Vec<ListenRecord>, usize)> {
             (!s.is_empty()).then(|| s.to_string())
         };
         let image = cell(image_idx).trim().to_string();
+        let video = cell(media_kind_idx).trim().eq_ignore_ascii_case("video")
+            || cell(video_idx).trim().eq_ignore_ascii_case("true");
         let record = ListenRecord {
             start_ms,
             listened_ms,
@@ -383,6 +413,7 @@ fn parse_csv_import(raw: &str) -> Option<(Vec<ListenRecord>, usize)> {
             context_uri,
             image,
             artist_images: Vec::new(),
+            video,
         };
         if is_valid_import_record(&record) {
             records.push(record);
@@ -642,7 +673,7 @@ impl ListenLog {
         let raw = std::fs::read_to_string(src)?;
         let (incoming, skipped) = parse_import_text(&raw)?;
         let mut merged = self.read()?;
-        let mut seen: std::collections::HashSet<(i64, String, String, u64)> =
+        let mut seen: std::collections::HashSet<DedupeKey> =
             merged.iter().map(dedupe_key).collect();
         let existing_keys =
             (merged.len().saturating_add(incoming.len()) > MAX_RECORDS).then(|| seen.clone());
@@ -804,11 +835,11 @@ pub struct PeriodTotals {
     pub totals: Totals,
 }
 
-/// A track, artist or album in a top list.
+/// A track, video, artist or album in a top list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TopEntry {
-    /// `tidal:track:<id>`, `tidal:artist:<id>`, `tidal:album:<id>`; empty
-    /// when the id is unknown.
+    /// `tidal:track:<id>`, `tidal:video:<id>`, `tidal:artist:<id>`,
+    /// `tidal:album:<id>`; empty when the id is unknown.
     pub uri: String,
     pub name: String,
     /// The artists, for tracks and albums.
@@ -820,6 +851,12 @@ pub struct TopEntry {
     pub image: String,
     /// Album URI for tracks when known.
     pub album_uri: String,
+    /// Album name for tracks when known.
+    pub album_name: String,
+    /// `(id, name)` artists for tracks/videos when known.
+    pub artists: Vec<(String, String)>,
+    /// Track/video duration in ms when known.
+    pub duration_ms: u32,
 }
 
 /// One listen of `StatsReport::recent`.
@@ -917,17 +954,20 @@ struct Tally {
     listened_ms: u64,
     image: String,
     album_uri: String,
+    album_name: String,
+    artists: Vec<(String, String)>,
+    duration_ms: u32,
 }
 
-fn tally(
-    map: &mut HashMap<String, Tally>,
+fn tally<'a>(
+    map: &'a mut HashMap<String, Tally>,
     key: String,
     name: &str,
     subtitle: &str,
     image: &str,
     album_uri: &str,
     record: &ListenRecord,
-) {
+) -> &'a mut Tally {
     let entry = map.entry(key).or_default();
     if entry.name.is_empty() && !name.is_empty() {
         entry.name = name.to_string();
@@ -943,6 +983,7 @@ fn tally(
     }
     entry.plays += u64::from(record.is_stream());
     entry.listened_ms += record.listened_ms;
+    entry
 }
 
 fn ranked(map: &HashMap<String, Tally>, top: usize, by_time: bool) -> Vec<TopEntry> {
@@ -966,6 +1007,9 @@ fn ranked(map: &HashMap<String, Tally>, top: usize, by_time: bool) -> Vec<TopEnt
             listened_ms: tally.listened_ms,
             image: tally.image.clone(),
             album_uri: tally.album_uri.clone(),
+            album_name: tally.album_name.clone(),
+            artists: tally.artists.clone(),
+            duration_ms: tally.duration_ms,
         })
         .collect();
     entries.sort_by(|a, b| {
@@ -1068,9 +1112,9 @@ pub fn report(
         let track_key = if record.track_id.is_empty() {
             format!("#{}", record.track_name)
         } else {
-            format!("tidal:track:{}", record.track_id)
+            record.uri()
         };
-        tally(
+        let track_entry = tally(
             &mut tracks,
             track_key,
             &record.track_name,
@@ -1079,6 +1123,19 @@ pub fn report(
             &album_uri,
             record,
         );
+        if track_entry.album_name.is_empty() && !record.album_name.is_empty() {
+            track_entry.album_name = record.album_name.clone();
+        }
+        if track_entry.duration_ms == 0 && record.duration_ms > 0 {
+            track_entry.duration_ms = record.duration_ms;
+        }
+        let has_artist_ids = |list: &[(String, String)]| list.iter().any(|(id, _)| !id.is_empty());
+        if !record.artists.is_empty()
+            && (track_entry.artists.is_empty()
+                || (!has_artist_ids(&track_entry.artists) && has_artist_ids(&record.artists)))
+        {
+            track_entry.artists = record.artists.clone();
+        }
         for (artist_index, (id, name)) in record.artists.iter().enumerate() {
             let key = if id.is_empty() {
                 format!("#{name}")
@@ -1164,6 +1221,7 @@ mod tests {
             context_uri: Some("tidal:album:9".into()),
             image: String::new(),
             artist_images: Vec::new(),
+            video: false,
         }
     }
 
@@ -1553,6 +1611,153 @@ mod tests {
         let bin = dir.join("binary.jsonl");
         std::fs::write(&bin, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
         assert!(log.import_from(&bin).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_listens_preserve_uri_kind_across_reports_and_io() {
+        use crate::api::models::ArtistRef;
+        use crate::play_report::listen::{Action, ActionType};
+        use crate::tidal_engine::LocalTrack;
+
+        let make_listen = |uri: &str, title: &str, ts: i64| Listen {
+            session_id: "s1".into(),
+            track: LocalTrack {
+                uri: uri.into(),
+                title: title.into(),
+                artists: vec![ArtistRef {
+                    id: Some("77".into()),
+                    name: "Daft Punk".into(),
+                    uri: Some("tidal:artist:77".into()),
+                    picture: None,
+                }],
+                album: "Discovery".into(),
+                album_uri: Some("tidal:album:99".into()),
+                duration_ms: 210_000,
+                art_small_url: Some("https://img/thumb.jpg".into()),
+                ..Default::default()
+            },
+            context_uri: None,
+            quality: None,
+            actions: vec![Action {
+                kind: ActionType::Start,
+                position_ms: 0,
+                timestamp_ms: ts,
+            }],
+            listened_ms: 120_000,
+            completed: true,
+        };
+
+        let video_rec = ListenRecord::from_listen(&make_listen(
+            "tidal:video:42",
+            "Around the World (Video)",
+            MONDAY + 60_000,
+        ));
+        let track_rec = ListenRecord::from_listen(&make_listen(
+            "tidal:track:42",
+            "Around the World",
+            MONDAY + 120_000,
+        ));
+        assert!(video_rec.video);
+        assert_eq!(video_rec.track_id, "42");
+        assert_eq!(video_rec.uri(), "tidal:video:42");
+        assert!(!track_rec.video);
+        assert_eq!(track_rec.uri(), "tidal:track:42");
+
+        // Compact JSONL omits `"v"` for tracks and writes `"v":true` for videos.
+        let video_json = serde_json::to_string(&video_rec).unwrap();
+        let track_json = serde_json::to_string(&track_rec).unwrap();
+        assert!(video_json.contains("\"v\":true"), "{video_json}");
+        assert!(!track_json.contains("\"v\""), "{track_json}");
+
+        // Backwards compatibility: legacy lines without `v` default to track;
+        // explicit `"video":true` alias is also accepted.
+        let legacy: ListenRecord = serde_json::from_str(
+            r#"{"t":1,"l":40000,"d":200000,"c":true,"tr":"42","tn":"Legacy"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.video);
+        assert_eq!(legacy.uri(), "tidal:track:42");
+        let aliased: ListenRecord = serde_json::from_str(
+            r#"{"t":1,"l":40000,"d":200000,"c":true,"tr":"42","tn":"Clip","video":true}"#,
+        )
+        .unwrap();
+        assert!(aliased.video);
+        assert_eq!(aliased.uri(), "tidal:video:42");
+
+        // Same numeric ID as track and video stay separate entries with proper URIs.
+        let rep = report(
+            &[video_rec.clone(), track_rec.clone()],
+            &StatsQuery {
+                range: StatsRange::Today,
+                granularity: Granularity::Day,
+                top: 10,
+            },
+            MONDAY + 300_000,
+            &TimeZone::UTC,
+        );
+        assert_eq!(rep.unique_tracks, 2);
+        let top_uris: Vec<&str> = rep
+            .top_tracks_by_plays
+            .iter()
+            .map(|e| e.uri.as_str())
+            .collect();
+        assert!(top_uris.contains(&"tidal:video:42"), "{top_uris:?}");
+        assert!(top_uris.contains(&"tidal:track:42"), "{top_uris:?}");
+        let top_video = rep
+            .top_tracks_by_plays
+            .iter()
+            .find(|e| e.uri == "tidal:video:42")
+            .unwrap();
+        assert_eq!(top_video.album_name, "Discovery");
+        assert_eq!(top_video.duration_ms, 210_000);
+        assert_eq!(top_video.artists, vec![("77".into(), "Daft Punk".into())]);
+        assert_eq!(rep.recent.len(), 2);
+        assert_eq!(rep.recent[0].uri(), "tidal:track:42");
+        assert_eq!(rep.recent[1].uri(), "tidal:video:42");
+
+        // JSONL, JSON envelope, and CSV export/import round-trip preserves video kind.
+        let dir = std::env::temp_dir().join(format!(
+            "tidalfast-listens-video-{}-{}",
+            std::process::id(),
+            crate::play_report::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut src_log = ListenLog::new(dir.join("src.jsonl"));
+        src_log.append(&video_rec).unwrap();
+        src_log.append(&track_rec).unwrap();
+
+        for (ext, path) in [
+            ("jsonl", dir.join("out.jsonl")),
+            ("json", dir.join("out.json")),
+            ("csv", dir.join("out.csv")),
+        ] {
+            assert_eq!(src_log.export_to(&path).unwrap(), 2, "export {ext}");
+            let mut dst = ListenLog::new(dir.join(format!("dst-{ext}.jsonl")));
+            let summary = dst.import_from(&path).unwrap();
+            assert_eq!(summary.added, 2, "import {ext}");
+            let rows = dst.read_cached().unwrap();
+            assert_eq!(rows[0].uri(), "tidal:video:42", "round-trip {ext}");
+            assert_eq!(rows[1].uri(), "tidal:track:42", "round-trip {ext}");
+            let dup = dst.import_from(&path).unwrap();
+            assert_eq!(dup.added, 0, "dedupe {ext}");
+            assert_eq!(dup.duplicates, 2, "dedupe {ext}");
+        }
+
+        // Legacy CSV without media_kind/video column still imports as track.
+        let legacy_csv = dir.join("legacy.csv");
+        std::fs::write(
+            &legacy_csv,
+            "start_ms,played_at,listened_ms,duration_ms,completed,is_stream,track_id,track_name,album_id,album_name,artists,context_uri\n\
+             1791763260000,2026-10-12T00:01:00Z,120000,200000,true,true,55,Old Song,9,Album,Artist,\n",
+        )
+        .unwrap();
+        let mut legacy_log = ListenLog::new(dir.join("legacy-dst.jsonl"));
+        assert_eq!(legacy_log.import_from(&legacy_csv).unwrap().added, 1);
+        let imported = legacy_log.read_cached().unwrap();
+        assert!(!imported[0].video);
+        assert_eq!(imported[0].uri(), "tidal:track:55");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
