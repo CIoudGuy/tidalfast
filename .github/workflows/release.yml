@@ -68,14 +68,12 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            msvc-arch: x64
             pe-machine: 8664 machine \(x64\)
             package-target: windows-amd64
           # A native arm64 runner, as for Linux: the binary is built, checked
           # and started on the processor it ships for.
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
-            msvc-arch: arm64
             pe-machine: AA64 machine \(ARM64\)
             package-target: windows-arm64
     steps:
@@ -92,14 +90,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libpulse-dev libxkbcommon-dev \
             libwayland-dev libgl1-mesa-dev
-      # Both Windows jobs use dumpbin below to inspect the finished binary.
-      # The action sets up x64 tools unless told otherwise, which on the arm64
-      # runner would compile under emulation.
-      - name: MSVC environment
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.msvc-arch }}
       # No compiler cache: published binaries never build from outputs
       # restored from an Actions cache. Keep TIDALFAST_UPDATE_KEY unset when
       # the secret is empty so option_env! stays None rather than Some("").
@@ -131,13 +121,18 @@ jobs:
         shell: pwsh
         run: |
           $binary = "target\${{ matrix.target }}\release\tidalfast.exe"
-          $imports = & dumpbin /dependents $binary | Out-String
+          # dumpbin ships with Visual Studio but is not on the runner's PATH.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $tools = if ($env:RUNNER_ARCH -eq 'ARM64') { 'Hostarm64\arm64' } else { 'Hostx64\x64' }
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\$tools\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin was not found" }
+          $imports = & $dumpbin /dependents $binary | Out-String
           $runtime = $imports | Select-String -Pattern 'MSVCP[0-9_]*\.dll|VCRUNTIME[0-9_]*\.dll'
           if ($runtime) { throw "Tidalfast imports an MSVC runtime:`n$runtime" }
           # The updater picks its download by the running executable's
           # architecture, so a binary of the wrong one under this name would
           # keep every copy installed from it on the wrong architecture.
-          $headers = & dumpbin /headers $binary | Out-String
+          $headers = & $dumpbin /headers $binary | Out-String
           if ($headers -notmatch '${{ matrix.pe-machine }}') { throw "$binary is not built for ${{ matrix.target }}:`n$headers" }
           # Each Windows build runs on its own processor: start it once.
           $version = (& $binary --version | Out-String).Trim()
@@ -199,6 +194,12 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          # cl and rc come from Visual Studio's developer shell, which the
+          # runner does not load.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $vsarch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'amd64' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=$vsarch -host_arch=$vsarch"
           dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP\wix"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PATH = "$env:RUNNER_TEMP\wix;$env:PATH"
@@ -318,7 +319,7 @@ jobs:
           NFPM_ARCH: ${{ matrix.nfpm-arch }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends squashfs-tools libarchive-tools
+          sudo apt-get install -y --no-install-recommends binutils squashfs-tools libarchive-tools
           gem install native-packages --version 0.9.0 --no-document
           mkdir -p "$RUNNER_TEMP/bin"
           curl --fail --location --retry 3 \
@@ -354,7 +355,7 @@ jobs:
     needs: [prepare, build]
     runs-on: ${{ matrix.os }}
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
       options: --privileged
     strategy:
       fail-fast: false
@@ -438,7 +439,7 @@ jobs:
             --key-env TIDALFAST_UPDATE_SIGNING_KEY
           native-packages verify-checksums dist/checksums.txt \
             --public-key assets/update-public-key.hex
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           name: Tidalfast ${{ needs.prepare.outputs.tag }}

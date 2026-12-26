@@ -240,12 +240,29 @@ class MultiArchDownloads(unittest.TestCase):
         ver = "1.5.3"
         (self.dir / f"tidalfast_{ver}_arm64.deb").write_bytes(b"deb")
         (self.dir / f"tidalfast-{ver}-1.aarch64.rpm").write_bytes(b"rpm")
+        (self.dir / f"tidalfast-{ver}-x86_64.AppImage").write_bytes(fake_elf(release.ELF_MACHINES["x86_64"]))
+        (self.dir / f"tidalfast-{ver}-aarch64.AppImage").write_bytes(fake_elf(release.ELF_MACHINES["aarch64"]))
         found = release.artifacts_downloads(self.dir, ver)
         self.assertEqual(
             [(platform, canonical) for platform, canonical, _ in found],
             [
                 ("linux-aarch64-rpm", f"tidalfast-v{ver}-aarch64.rpm"),
+                ("linux-aarch64-appimage", f"tidalfast-v{ver}-aarch64.AppImage"),
+                ("linux-x86_64-appimage", f"tidalfast-v{ver}-x86_64.AppImage"),
                 ("linux-aarch64-deb", f"tidalfast-v{ver}-aarch64.deb"),
+            ],
+        )
+
+        alt = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, alt, ignore_errors=True)
+        (alt / f"tidalfast-v{ver}-amd64.AppImage").write_bytes(fake_elf(release.ELF_MACHINES["x86_64"]))
+        (alt / f"tidalfast-v{ver}-arm64.AppImage").write_bytes(fake_elf(release.ELF_MACHINES["aarch64"]))
+        alt_found = release.artifacts_downloads(alt, ver)
+        self.assertEqual(
+            [(platform, canonical) for platform, canonical, _ in alt_found],
+            [
+                ("linux-x86_64-appimage", f"tidalfast-v{ver}-x86_64.AppImage"),
+                ("linux-aarch64-appimage", f"tidalfast-v{ver}-aarch64.AppImage"),
             ],
         )
 

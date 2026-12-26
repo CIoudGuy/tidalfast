@@ -379,8 +379,8 @@ def classify_artifact(path, version):
         (rf"^{re.escape(SLUG)}[_-](?:v)?{re.escape(version)}[_-](arm64|aarch64)\.deb$", "linux-aarch64-deb", f"{stem}aarch64.deb"),
         (rf"^{re.escape(SLUG)}-{re.escape(version)}-\d+\.(x86_64|amd64)\.rpm$", "linux-x86_64-rpm", f"{stem}x86_64.rpm"),
         (rf"^{re.escape(SLUG)}-{re.escape(version)}-\d+\.(aarch64|arm64)\.rpm$", "linux-aarch64-rpm", f"{stem}aarch64.rpm"),
-        (rf"^{re.escape(stem)}amd64\.AppImage$", "linux-x86_64-appimage", f"{stem}x86_64.AppImage"),
-        (rf"^{re.escape(stem)}arm64\.AppImage$", "linux-aarch64-appimage", f"{stem}aarch64.AppImage"),
+        (rf"^{re.escape(SLUG)}-(?:v)?{re.escape(version)}-(x86_64|amd64)\.AppImage$", "linux-x86_64-appimage", f"{stem}x86_64.AppImage"),
+        (rf"^{re.escape(SLUG)}-(?:v)?{re.escape(version)}-(aarch64|arm64)\.AppImage$", "linux-aarch64-appimage", f"{stem}aarch64.AppImage"),
     )
     for pattern, tag, canonical in nfpm_patterns:
         if re.fullmatch(pattern, name):
