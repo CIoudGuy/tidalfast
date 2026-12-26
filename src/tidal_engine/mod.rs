@@ -2115,20 +2115,20 @@ impl Core {
             }
         }
         if let Some(uri) = self.current.as_ref().map(|stream| stream.track.uri.clone()) {
-            self.update(|state| {
-                state.track_ended_seq = state.track_ended_seq.wrapping_add(1);
-                if state.track_ended_seq == 0 {
-                    state.track_ended_seq = 1;
-                }
-                state.ended_uri = Some(uri);
-                true
-            });
+            let mut state = lock(&self.state);
+            state.track_ended_seq = state.track_ended_seq.wrapping_add(1);
+            if state.track_ended_seq == 0 {
+                state.track_ended_seq = 1;
+            }
+            state.ended_uri = Some(uri);
         }
         let advance = lock(&self.queue).advance(true);
         match advance {
             Advance::Track(track) => self.start_track(track, 0, true, true),
             Advance::NeedAutoplay => {
-                if !self.wait_for_context(1, true) {
+                if self.wait_for_context(1, true) {
+                    self.report();
+                } else {
                     self.context_ended(true);
                 }
             }
@@ -2483,14 +2483,14 @@ impl Core {
             return;
         };
         let ended_uri = old.track.uri.clone();
-        self.update(|state| {
+        {
+            let mut state = lock(&self.state);
             state.track_ended_seq = state.track_ended_seq.wrapping_add(1);
             if state.track_ended_seq == 0 {
                 state.track_ended_seq = 1;
             }
             state.ended_uri = Some(ended_uri);
-            true
-        });
+        }
         let frames = (u64::from(remaining) * u64::from(rate) / 1000) as usize;
         log::info!("crossfading into {} over {remaining} ms", track.uri);
         // Set first, so a join without gapless keeps the output running.

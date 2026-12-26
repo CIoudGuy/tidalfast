@@ -113,6 +113,11 @@ struct TrackEndTracker {
     /// `(uri, sequence, id, kind, position_s, duration_s)` of the last active
     /// playing occurrence.
     last_playing: Option<(String, u64, String, &'static str, f64, f64)>,
+    /// Occurrence `(uri, sequence)` whose `playbackControls/ENDED` already fired
+    /// while still reported as current (e.g. awaiting autoplay), preventing
+    /// subsequent frames of the same occurrence from repopulating `last_playing`
+    /// and emitting a duplicate `ENDED` on transition.
+    ended_occurrence: Option<(String, u64)>,
     last_replace_ended: u64,
     last_track_ended: u64,
 }
@@ -162,6 +167,13 @@ impl TrackEndTracker {
         }
         match current {
             Some((uri, seq, id, kind, state, pos, dur)) => {
+                if self
+                    .ended_occurrence
+                    .as_ref()
+                    .is_some_and(|(ended_uri, ended_seq)| ended_uri != uri || *ended_seq != seq)
+                {
+                    self.ended_occurrence = None;
+                }
                 if ended.is_none()
                     && !opening_provisional
                     && let Some((prev_uri, prev_seq, prev_id, prev_kind, prev_pos, prev_dur)) =
@@ -179,7 +191,20 @@ impl TrackEndTracker {
                         ended = Some((prev_id.clone(), *prev_kind));
                     }
                 }
-                if state == crate::luna::PlaybackState::Playing && dur > 0.0 {
+                let ended_still_current = ended.as_ref().is_some_and(|(ended_id, ended_kind)| {
+                    ended_id == id
+                        && *ended_kind == kind
+                        && match &self.last_playing {
+                            Some((prev_uri, prev_seq, ..)) => prev_uri == uri && *prev_seq == seq,
+                            None => dur > 0.0 && pos + 3.0 >= dur,
+                        }
+                });
+                if ended_still_current {
+                    self.last_playing = None;
+                    self.ended_occurrence = Some((uri.to_string(), seq));
+                } else if self.ended_occurrence.is_some() {
+                    self.last_playing = None;
+                } else if state == crate::luna::PlaybackState::Playing && dur > 0.0 {
                     self.last_playing =
                         Some((uri.to_string(), seq, id.to_string(), kind, pos, dur));
                 } else if ended.is_some()
@@ -192,6 +217,7 @@ impl TrackEndTracker {
                 }
             }
             None => {
+                self.ended_occurrence = None;
                 if ended.is_none()
                     && let Some((_, _, prev_id, prev_kind, prev_pos, prev_dur)) =
                         self.last_playing.take()
@@ -3083,6 +3109,106 @@ mod tests {
         assert_eq!(
             t.observe(None, 0, (1, Some("tidal:video:77")), false),
             Some(("77".into(), "video"))
+        );
+    }
+
+    #[test]
+    fn track_end_tracker_does_not_double_emit_across_intermediate_ended_state() {
+        use crate::luna::PlaybackState as S;
+        let mut t = TrackEndTracker::default();
+        // Track A playing near end.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:20", 1, "20", "track", S::Playing, 178.5, 180.0)),
+                0,
+                (0, None),
+                false,
+            ),
+            None
+        );
+        // Intermediate state while waiting for autoplay: track A is still
+        // reported as current/playing, and explicit track_ended_seq bumps to 1.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:20", 1, "20", "track", S::Playing, 179.5, 180.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            Some(("20".into(), "track"))
+        );
+        // Another tick still on the same ended occurrence must not re-arm last_playing.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:20", 1, "20", "track", S::Playing, 180.0, 180.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            None
+        );
+        // Subsequent transition to Track B must NOT emit a duplicate ENDED for Track A.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:21", 2, "21", "track", S::Playing, 0.0, 200.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            None
+        );
+        // Track B is now tracked normally and emits ENDED when it finishes.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:21", 2, "21", "track", S::Playing, 198.5, 200.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:21", 2, "21", "track", S::Idle, 200.0, 200.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            Some(("21".into(), "track"))
+        );
+
+        // Repeat-track atomic transition (same URI, new occurrence seq = 3 -> 4)
+        // emits once and keeps tracking the new occurrence.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:30", 3, "30", "track", S::Playing, 179.0, 180.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:30", 4, "30", "track", S::Playing, 0.0, 180.0)),
+                0,
+                (2, Some("tidal:track:30")),
+                false,
+            ),
+            Some(("30".into(), "track"))
+        );
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:30", 4, "30", "track", S::Playing, 179.0, 180.0)),
+                0,
+                (2, Some("tidal:track:30")),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            t.observe(None, 0, (2, Some("tidal:track:30")), false),
+            Some(("30".into(), "track"))
         );
     }
 

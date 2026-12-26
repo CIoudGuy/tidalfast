@@ -76,10 +76,8 @@ fn cached_route_payload(
     }
 }
 
-/// Parses a TidaLuna store install deep link
-/// (`tidaluna://settings/store?installFromURL=<https-url>`), returning the
-/// validated HTTPS plugin URL to show in a confirmation prompt.
-pub(super) fn is_luna_store_install_link(raw: &str) -> bool {
+/// Whether `raw` points at TidaLuna's `settings/store` route.
+pub(super) fn is_luna_store_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     let Some(rest) = trimmed
         .get(..11)
@@ -91,6 +89,27 @@ pub(super) fn is_luna_store_install_link(raw: &str) -> bool {
     let path = rest.split(['?', '#']).next().unwrap_or_default();
     path.trim_matches('/')
         .eq_ignore_ascii_case("settings/store")
+}
+
+/// Parses a TidaLuna store install deep link
+/// (`tidaluna://settings/store?installFromURL=<https-url>`), returning the
+/// validated HTTPS plugin URL to show in a confirmation prompt. Bare
+/// `tidaluna://settings/store` links without an `installFromURL` query key
+/// return `false` so they are not rejected as malformed install requests.
+pub(super) fn is_luna_store_install_link(raw: &str) -> bool {
+    if !is_luna_store_path(raw) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    let rest = &trimmed[11..];
+    let Some((_, rest_query)) = rest.split_once('?') else {
+        return false;
+    };
+    let query = rest_query.split('#').next().unwrap_or_default();
+    query.split('&').any(|pair| {
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        key.eq_ignore_ascii_case("installfromurl")
+    })
 }
 
 pub(super) fn parse_luna_store_install_url(raw: &str) -> Option<String> {

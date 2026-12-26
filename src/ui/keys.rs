@@ -47,6 +47,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context, signed_in: bool) {
         note_text_edit_focus(ctx);
     }
     let modal_open = app.dialog.is_some()
+        || app.has_pending_plugin_install()
         || app.plugins.pending_program().is_some()
         || app.plugins.pending_permission().is_some()
         || app.plugins.pending_message_box().is_some();
@@ -217,7 +218,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context, signed_in: bool) {
         if egui::Popup::is_any_open(ctx) {
             return;
         }
-        if app.plugins.pending_program().is_some()
+        if app.has_pending_plugin_install()
+            || app.plugins.pending_program().is_some()
             || app.plugins.pending_permission().is_some()
             || app.plugins.pending_message_box().is_some()
         {
@@ -1440,6 +1442,98 @@ mod tests {
         let mut out = ctx.run_ui(escape(), |_| handle(&mut app, &ctx, true));
         out.textures_delta.clear();
         assert!(matches!(app.actions.as_slice(), [Action::ToggleQueuePanel]));
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_install_confirm_modal_blocks_shortcuts_and_escape_behind_modal() {
+        let root = crate::paths::unique_test_dir("keys-plugin-install-confirm");
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.settings.plugins.luna_enabled = true;
+        app.show_queue_panel = true;
+        app.now_playing_view = true;
+        app.deliver_plugin_link(
+            "tidaluna://settings/store?installFromURL=https%3A%2F%2Fexample.com%2Fplugin".into(),
+        );
+        assert!(app.has_pending_plugin_install());
+        app.actions.clear();
+
+        let ctx = egui::Context::default();
+        let command = if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        let mut send = |events: Vec<egui::Event>| {
+            app.actions.clear();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_| handle(&mut app, &ctx, true),
+            );
+            out.textures_delta.clear();
+            format!("{:?}", app.actions)
+        };
+        let key_event = |key: Key, modifiers: Modifiers| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        };
+
+        for (key, modifiers) in [
+            (Key::Space, Modifiers::NONE),
+            (Key::Q, Modifiers::NONE),
+            (Key::L, Modifiers::NONE),
+            (Key::S, Modifiers::NONE),
+            (Key::Questionmark, Modifiers::SHIFT),
+            (Key::Escape, Modifiers::NONE),
+        ] {
+            assert_eq!(
+                send(key_event(key, modifiers)),
+                "[]",
+                "plugin install confirmation modal must block {key:?} ({modifiers:?})"
+            );
+        }
+        assert_eq!(
+            send(vec![egui::Event::PointerButton {
+                pos: egui::Pos2::ZERO,
+                button: egui::PointerButton::Extra1,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]),
+            "[]",
+            "plugin install confirmation modal must block mouse Back"
+        );
+        assert_eq!(
+            send(key_event(Key::Q, command)),
+            format!("{:?}", [Action::Quit])
+        );
+        assert_eq!(
+            send(key_event(Key::W, command)),
+            format!("{:?}", [Action::CloseWindow])
+        );
 
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);

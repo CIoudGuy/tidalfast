@@ -7757,11 +7757,11 @@ fn step_pending_job(context: &Context) -> JobStep {
                 // `Engine` owns a single QuickJS `Context` per `Runtime`, so
                 // any failed job's exception belongs to `ctx`.
                 let v = ctx.catch();
-                let caught = match rquickjs::Exception::from_object(
-                    v.as_object()
-                        .cloned()
-                        .unwrap_or_else(|| rquickjs::Object::new(ctx.clone()).unwrap()),
-                ) {
+                let caught = match v
+                    .as_object()
+                    .cloned()
+                    .and_then(rquickjs::Exception::from_object)
+                {
                     Some(e) if v.is_error() => CaughtError::Exception(e),
                     _ => CaughtError::Value(v),
                 };

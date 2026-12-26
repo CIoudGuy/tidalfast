@@ -10168,6 +10168,12 @@ impl App {
         self.actions.push(Action::OpenLink(uri));
     }
 
+    /// Whether a `tidaluna://settings/store?installFromURL=...` confirmation
+    /// modal is currently open.
+    pub(crate) fn has_pending_plugin_install(&self) -> bool {
+        self.pending_plugin_install_confirm.is_some()
+    }
+
     /// Hands plugins a `tidaluna://` link from outside (a sign-in redirect,
     /// see [`crate::link::plugin_link`]) as TidaLuna does: the plugins' own
     /// `onOpenUrl` listeners get it, nothing else reads it, and it is never
@@ -10194,6 +10200,9 @@ impl App {
             }
             self.actions.push(Action::ShowWindow);
             return;
+        }
+        if plugins::is_luna_store_path(&url) && self.settings.plugins.luna_enabled {
+            self.open(Page::Plugins);
         }
         if let Some(luna) = self.plugins.luna.as_ref() {
             luna.event(crate::luna::LunaEvent::OpenUrl(url));
@@ -34350,6 +34359,22 @@ mod equalizer_tests {
         assert_eq!(
             app.pending_plugin_links,
             vec!["tidaluna://auth?code=abc123"]
+        );
+
+        // Bare `tidaluna://settings/store` without `installFromURL` opens Plugins
+        // and passes through without triggering an invalid-link error toast.
+        app.toasts.clear();
+        app.pending_plugin_links.clear();
+        app.open(Page::Home);
+        app.deliver_plugin_link("tidaluna://settings/store".into());
+        assert!(!app.has_pending_plugin_install());
+        assert_eq!(app.page(), &Page::Plugins);
+        assert_eq!(app.pending_plugin_links, vec!["tidaluna://settings/store"]);
+        assert!(
+            !app.toasts
+                .iter()
+                .any(|t| matches!(t.kind, crate::model::ToastKind::Error)),
+            "bare store link must not emit an invalid-link error toast"
         );
         app.backend.shutdown();
     }
