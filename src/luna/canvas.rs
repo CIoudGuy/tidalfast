@@ -2370,8 +2370,21 @@ fn gl_publish<'js>(ctx: Ctx<'js>, id: f64, w: f64, h: f64, cmds: String) -> rqui
 
 // ------------------------------------------------------------------ audio
 
-/// Blackman window, as the Web Audio spec has it (alpha 0.16).
-pub fn blackman(n: usize) -> Vec<f32> {
+/// Largest power-of-two Blackman window kept in the thread-local cache.
+const MAX_CACHED_BLACKMAN: usize = 65_536;
+
+#[derive(Default)]
+struct FftScratch {
+    windows: HashMap<usize, Arc<[f32]>>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+}
+
+thread_local! {
+    static FFT_SCRATCH: RefCell<FftScratch> = RefCell::default();
+}
+
+fn compute_blackman(n: usize) -> Vec<f32> {
     let a = 0.16f64;
     let (a0, a1, a2) = ((1.0 - a) / 2.0, 0.5, a / 2.0);
     (0..n)
@@ -2380,6 +2393,30 @@ pub fn blackman(n: usize) -> Vec<f32> {
             (a0 - a1 * x.cos() + a2 * (2.0 * x).cos()) as f32
         })
         .collect()
+}
+
+fn cached_blackman(n: usize) -> Arc<[f32]> {
+    if n.is_power_of_two() && n <= MAX_CACHED_BLACKMAN {
+        FFT_SCRATCH.with(|s| {
+            Arc::clone(
+                s.borrow_mut()
+                    .windows
+                    .entry(n)
+                    .or_insert_with(|| Arc::from(compute_blackman(n))),
+            )
+        })
+    } else {
+        Arc::from(compute_blackman(n))
+    }
+}
+
+/// Blackman window, as the Web Audio spec has it (alpha 0.16).
+pub fn blackman(n: usize) -> Vec<f32> {
+    if n.is_power_of_two() && n <= MAX_CACHED_BLACKMAN {
+        cached_blackman(n).to_vec()
+    } else {
+        compute_blackman(n)
+    }
 }
 
 /// In-place radix-2 FFT (`re.len()` a power of two).
@@ -2428,13 +2465,30 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
 /// spec's magnitudes before smoothing).
 pub fn magnitudes(block: &[f32]) -> Vec<f32> {
     let n = block.len();
-    let w = blackman(n);
-    let mut re: Vec<f32> = block.iter().zip(&w).map(|(x, w)| x * w).collect();
-    let mut im = vec![0.0; n];
-    fft(&mut re, &mut im);
-    (0..n / 2)
-        .map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt() / n as f32)
-        .collect()
+    if n < 2 {
+        return Vec::new();
+    }
+    FFT_SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        let s = &mut *s;
+        let temp_window;
+        let w: &[f32] = if n.is_power_of_two() && n <= MAX_CACHED_BLACKMAN {
+            s.windows
+                .entry(n)
+                .or_insert_with(|| Arc::from(compute_blackman(n)))
+        } else {
+            temp_window = compute_blackman(n);
+            &temp_window
+        };
+        s.re.clear();
+        s.re.extend(block.iter().zip(w).map(|(x, w)| x * w));
+        s.im.clear();
+        s.im.resize(n, 0.0);
+        fft(&mut s.re, &mut s.im);
+        (0..n / 2)
+            .map(|k| (s.re[k] * s.re[k] + s.im[k] * s.im[k]).sqrt() / n as f32)
+            .collect()
+    })
 }
 
 fn demo_audio() -> bool {
@@ -2655,6 +2709,14 @@ pub(super) fn shutdown() {
         t.remove(&k);
     }
     drop(t);
+    FFT_SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        s.windows.clear();
+        s.re.clear();
+        s.re.shrink_to_fit();
+        s.im.clear();
+        s.im.shrink_to_fit();
+    });
     crate::audio_tap::disarm();
 }
 
@@ -2839,6 +2901,41 @@ mod tests {
         let w = blackman(8);
         assert!(w[0].abs() < 1e-6);
         assert!((w[4] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blackman_cache_and_fft_scratch_buffers_are_reused() {
+        let n = 1024;
+        let w1 = cached_blackman(n);
+        let w2 = cached_blackman(n);
+        assert!(
+            Arc::ptr_eq(&w1, &w2),
+            "power-of-two Blackman window should be cached"
+        );
+        assert_eq!(blackman(n), compute_blackman(n));
+
+        // Non-power-of-two sizes compute accurately without polluting the cache.
+        assert_eq!(blackman(12), compute_blackman(12));
+        FFT_SCRATCH.with(|s| assert!(!s.borrow().windows.contains_key(&12)));
+
+        let block: Vec<f32> = (0..n)
+            .map(|i| (std::f32::consts::TAU * 32.0 * i as f32 / n as f32).sin())
+            .collect();
+        let m1 = magnitudes(&block);
+        let (re_ptr_1, im_ptr_1) = FFT_SCRATCH.with(|s| {
+            let s = s.borrow();
+            (s.re.as_ptr() as usize, s.im.as_ptr() as usize)
+        });
+        let m2 = magnitudes(&block);
+        let (re_ptr_2, im_ptr_2) = FFT_SCRATCH.with(|s| {
+            let s = s.borrow();
+            (s.re.as_ptr() as usize, s.im.as_ptr() as usize)
+        });
+        assert_eq!(m1, m2);
+        assert_eq!(re_ptr_1, re_ptr_2, "re scratch buffer should be reused");
+        assert_eq!(im_ptr_1, im_ptr_2, "im scratch buffer should be reused");
+        assert!(magnitudes(&[]).is_empty());
+        assert!(magnitudes(&[1.0]).is_empty());
     }
 
     #[test]
