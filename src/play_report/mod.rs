@@ -218,9 +218,17 @@ struct Reporter {
 
 impl Reporter {
     async fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Msg>) {
-        let mut tick = tokio::time::interval(FLUSH_EVERY);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Park with zero timers whenever reporting is off, signed out, or
+        // nothing is queued. Keep the same deadline across incoming listens so
+        // rapid playback changes cannot starve periodic flushes.
+        let mut flush_at: Option<tokio::time::Instant> = None;
         loop {
+            let should_flush = self.enabled && self.client.is_some() && !self.queue.is_empty();
+            if should_flush {
+                flush_at.get_or_insert_with(|| tokio::time::Instant::now() + FLUSH_EVERY);
+            } else {
+                flush_at = None;
+            }
             tokio::select! {
                 message = receiver.recv() => match message {
                     None => break,
@@ -236,7 +244,10 @@ impl Reporter {
                         self.client = client;
                         self.network_hold_until = 0;
                     }
-                    Some(Msg::Flush) => self.flush(now_ms()).await,
+                    Some(Msg::Flush) => {
+                        flush_at = None;
+                        self.flush(now_ms()).await;
+                    }
                     Some(Msg::Shutdown(done)) => {
                         self.network_hold_until = 0;
                         let _ = tokio::time::timeout(SHUTDOWN_FLUSH, self.flush(now_ms())).await;
@@ -245,7 +256,15 @@ impl Reporter {
                         break;
                     }
                 },
-                _ = tick.tick() => self.flush(now_ms()).await,
+                _ = async {
+                    match flush_at {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    flush_at = None;
+                    self.flush(now_ms()).await;
+                }
             }
         }
     }

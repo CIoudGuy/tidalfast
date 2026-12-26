@@ -116,6 +116,26 @@ impl Limiter {
             return;
         }
         let threshold_db = to_db(full_scale) + threshold_db;
+        let knee_half = knee_db / 2.0;
+        // Hoist the linear knee entry threshold so quiet frames skip `to_db`,
+        // `reduction_db`, and `from_db`. Step down by at most a few ULPs if
+        // `from_db` rounded slightly above the edge, keeping output bit-exact.
+        let knee_start = if to_db(0.0) - threshold_db > -knee_half {
+            -1.0
+        } else {
+            let mut start = from_db(threshold_db - knee_half);
+            for _ in 0..4 {
+                if to_db(start) - threshold_db <= -knee_half {
+                    break;
+                }
+                start = f64::from_bits(start.to_bits().saturating_sub(1));
+            }
+            if to_db(start) - threshold_db <= -knee_half {
+                start
+            } else {
+                -1.0
+            }
+        };
         let ceiling = full_scale;
         let window_len = self.lookahead as u64;
         for frame in frames.chunks_mut(2) {
@@ -125,11 +145,15 @@ impl Limiter {
             let peak = frame
                 .iter()
                 .fold(0.0f64, |loudest, sample| loudest.max(sample.abs()));
-            let reduction = reduction_db(to_db(peak) - threshold_db, knee_db);
-            let target = if reduction > 0.0 {
-                from_db(-reduction)
-            } else {
+            let target = if peak <= knee_start {
                 1.0
+            } else {
+                let reduction = reduction_db(to_db(peak) - threshold_db, knee_db);
+                if reduction > 0.0 {
+                    from_db(-reduction)
+                } else {
+                    1.0
+                }
             };
 
             while let Some(&(index, _)) = self.window.front() {
@@ -394,5 +418,118 @@ mod tests {
         );
         assert_eq!(samples[DELAY * 4], samples[DELAY * 4 + 1]);
         assert!(peak(&samples) < 0.95);
+    }
+
+    /// The hoisted linear knee fast-path must produce bit-identical output to
+    /// evaluating `to_db`/`reduction_db`/`from_db` on every frame across
+    /// silence, below-knee, exact ULP boundaries, in-knee, and over-scale
+    /// samples for both `process` and `catch_overs`.
+    #[test]
+    fn knee_fast_path_matches_reference_bit_for_bit() {
+        fn run_reference(
+            limiter: &mut Limiter,
+            frames: &mut [f64],
+            full_scale: f64,
+            threshold_db: f64,
+            knee_db: f64,
+        ) {
+            let threshold_db = to_db(full_scale) + threshold_db;
+            let ceiling = full_scale;
+            let window_len = limiter.lookahead as u64;
+            for frame in frames.chunks_mut(2) {
+                let peak = frame
+                    .iter()
+                    .fold(0.0f64, |loudest, sample| loudest.max(sample.abs()));
+                let reduction = reduction_db(to_db(peak) - threshold_db, knee_db);
+                let target = if reduction > 0.0 {
+                    from_db(-reduction)
+                } else {
+                    1.0
+                };
+                while let Some(&(index, _)) = limiter.window.front() {
+                    if index.saturating_add(window_len) >= limiter.step {
+                        break;
+                    }
+                    limiter.window.pop_front();
+                }
+                if target < 1.0 {
+                    while let Some(&(_, back_target)) = limiter.window.back() {
+                        if back_target < target {
+                            break;
+                        }
+                        limiter.window.pop_back();
+                    }
+                    limiter.window.push_back((limiter.step, target));
+                }
+                let held_target = limiter
+                    .window
+                    .front()
+                    .map_or(1.0, |&(_, min_target)| min_target);
+                limiter.step = limiter.step.saturating_add(1);
+                let coefficient = if held_target < limiter.gain {
+                    limiter.attack
+                } else {
+                    limiter.release
+                };
+                limiter.gain += (held_target - limiter.gain) * coefficient;
+                if held_target == 1.0 && 1.0 - limiter.gain < 1e-4 {
+                    limiter.gain = 1.0;
+                }
+                limiter
+                    .held
+                    .push_back([frame[0], frame.get(1).copied().unwrap_or(0.0)]);
+                let due = limiter.held.pop_front().unwrap_or([0.0; 2]);
+                for (sample, held) in frame.iter_mut().zip(due) {
+                    *sample = (held * limiter.gain).clamp(-ceiling, ceiling);
+                }
+            }
+        }
+
+        for (threshold_db, knee_db) in [(THRESHOLD_DB, KNEE_DB), (0.0, 0.0)] {
+            for full_scale in [0.7, 1.0, 3.0] {
+                let edge = from_db(to_db(full_scale) + threshold_db - knee_db / 2.0);
+                let mut input = Vec::new();
+                // Silence, quiet ramp, exact ULP neighborhood around knee edge,
+                // in-knee ramp, over-scale burst, and release tail.
+                input.extend(tone(0.0, 64));
+                for i in 0..200 {
+                    let level = edge * (i as f64 / 200.0);
+                    input.extend([level, -level * 0.5]);
+                }
+                for delta in -8i64..=8 {
+                    let bits = edge.to_bits().wrapping_add_signed(delta);
+                    let level = f64::from_bits(bits);
+                    input.extend([level, -level]);
+                }
+                for i in 0..400 {
+                    let level = edge + (full_scale * 1.5 - edge) * (i as f64 / 399.0);
+                    input.extend([level, level * 0.25]);
+                }
+                input.extend(tone(0.25 * full_scale, DELAY * 4));
+
+                let mut fast = input.clone();
+                let mut reference = input;
+                let mut fast_lim = Limiter::new(RATE);
+                let mut ref_lim = Limiter::new(RATE);
+                fast_lim.run(&mut fast, full_scale, threshold_db, knee_db);
+                run_reference(
+                    &mut ref_lim,
+                    &mut reference,
+                    full_scale,
+                    threshold_db,
+                    knee_db,
+                );
+
+                assert_eq!(fast.len(), reference.len());
+                for (i, (&a, &b)) in fast.iter().zip(reference.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "sample {i} diverged (threshold={threshold_db}, knee={knee_db}, full_scale={full_scale}): fast={a:?} ref={b:?}"
+                    );
+                }
+                assert_eq!(fast_lim.gain.to_bits(), ref_lim.gain.to_bits());
+            }
+        }
     }
 }

@@ -313,7 +313,7 @@ pub fn paint(
         // earlier pass that comes anyway) shows it.
         Offered::Later(due) => {
             drives_passes_at(ui.ctx(), pass);
-            ui.ctx().request_repaint_after(until(due, now));
+            crate::theme::repaint_after(ui.ctx(), until(due, now));
         }
         Offered::Nothing => {}
     }
@@ -514,7 +514,7 @@ fn run(
         due = Some(at);
         // Wakes the interface when the frame falls due, unless a pass
         // that comes anyway shows it first.
-        ctx.request_repaint_after(until(at, Instant::now()));
+        crate::theme::repaint_after(ctx, until(at, Instant::now()));
     }
 }
 

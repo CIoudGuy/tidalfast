@@ -357,7 +357,8 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
     // the two timers need not each wake the window.
     let turning = state.spin.moving(now) && !crate::video_cover::drives_passes_now(&ctx);
     if !minimised && !crate::theme::unseen(&ctx) && (fading || turning) {
-        let due = next_frame(now, state.due);
+        let interval = frame_interval(crate::theme::budget(&ctx));
+        let due = next_frame(now, state.due, interval);
         state.due = Some(due);
         // `repaint_after` adds back the frame egui takes off a timed
         // request, which made a 33 ms wait come back after 16 ms.
@@ -368,15 +369,24 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
     ctx.data_mut(|data| data.insert_temp(state_id(), state));
 }
 
+/// Frame spacing for the blurred background: 30 FPS normally, halved to 15 FPS
+/// when unfocused or saving energy (`Budget::Saver`).
+fn frame_interval(budget: crate::power::Budget) -> f64 {
+    match budget {
+        crate::power::Budget::Saver => FRAME * 2.0,
+        _ => FRAME,
+    }
+}
+
 /// When the background's next frame falls due, for a pass at `now` with
 /// the frame due at `due`. A pass within half a frame of it is that frame
 /// (it draws the background as it stands at `now`) and the next is a whole
 /// frame later; an earlier pass (the player bar's, a cover's) leaves the
 /// frame where it was, so passes that come anyway add no frames of ours.
-fn next_frame(now: f64, due: Option<f64>) -> f64 {
+fn next_frame(now: f64, due: Option<f64>, interval: f64) -> f64 {
     match due {
-        Some(due) if now < due - FRAME / 2.0 => due,
-        _ => now + FRAME,
+        Some(due) if now < due - interval / 2.0 && due <= now + interval => due,
+        _ => now + interval,
     }
 }
 
@@ -697,13 +707,31 @@ mod tests {
     /// where it was due; one within half a frame of it is that frame.
     #[test]
     fn passes_between_frames_add_no_frames() {
-        let first = next_frame(0.0, None);
+        let first = next_frame(0.0, None, FRAME);
         assert!((first - FRAME).abs() < 1e-9);
-        assert_eq!(next_frame(0.010, Some(first)), first, "early pass");
-        let late = next_frame(0.020, Some(first));
+        assert_eq!(next_frame(0.010, Some(first), FRAME), first, "early pass");
+        let late = next_frame(0.020, Some(first), FRAME);
         assert!((late - (0.020 + FRAME)).abs() < 1e-9, "near the frame");
         // After a stop the old frame is long past: the next is a frame on.
-        assert!((next_frame(5.0, Some(first)) - (5.0 + FRAME)).abs() < 1e-9);
+        assert!((next_frame(5.0, Some(first), FRAME) - (5.0 + FRAME)).abs() < 1e-9);
+    }
+
+    /// Saving energy or losing focus halves the blurred background cadence to
+    /// 15 FPS, and regaining focus tightens a pending Saver deadline back to
+    /// 30 FPS.
+    #[test]
+    fn saver_budget_halves_blur_frame_rate() {
+        use crate::power::Budget;
+
+        assert_eq!(frame_interval(Budget::Normal), FRAME);
+        assert_eq!(frame_interval(Budget::Saver), FRAME * 2.0);
+        let saver = frame_interval(Budget::Saver);
+        let due = next_frame(0.0, None, saver);
+        assert!((due - FRAME * 2.0).abs() < 1e-9);
+        assert_eq!(next_frame(0.020, Some(due), saver), due);
+        // Switching back to Normal tightens the overdue Saver deadline.
+        let tightened = next_frame(0.010, Some(due), frame_interval(Budget::Normal));
+        assert!((tightened - (0.010 + FRAME)).abs() < 1e-9);
     }
 
     #[test]
