@@ -290,6 +290,29 @@ pub struct LocalState {
     pub source_ms: Option<u32>,
 }
 
+impl LocalState {
+    /// Whether all that changed since `was` is that the song played on, as the
+    /// clock says it did.
+    pub fn only_ticked_since(&self, was: &Self) -> bool {
+        /// How far a position may be from where the clock puts it.
+        const DRIFT_MS: u128 = 100;
+        let (Some(then), Some(now)) = (was.position_at, self.position_at) else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(then).as_millis();
+        let expected = u128::from(was.position_ms) + elapsed;
+        was.playback == Playback::Playing
+            && expected.abs_diff(u128::from(self.position_ms)) <= DRIFT_MS
+            && *self
+                == Self {
+                    position_ms: self.position_ms,
+                    position_at: self.position_at,
+                    output_delay_ms: self.output_delay_ms,
+                    ..was.clone()
+                }
+    }
+}
+
 /// What local playback was doing when its engine ended, so the next
 /// engine can pick it up again.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -492,5 +515,48 @@ impl Heard {
     /// The level set last, which the state holds exactly.
     pub(crate) fn level(&self) -> u16 {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).volume
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_song_playing_on_is_told_from_any_other_change() {
+        use std::time::{Duration, Instant};
+        let then = Instant::now();
+        let was = LocalState {
+            playback: Playback::Playing,
+            position_ms: 10_000,
+            position_at: Some(then),
+            ..LocalState::default()
+        };
+        let next = LocalState {
+            position_ms: 11_020,
+            position_at: Some(then + Duration::from_secs(1)),
+            output_delay_ms: 40,
+            ..was.clone()
+        };
+        assert!(next.only_ticked_since(&was));
+        let changes: [fn(&mut LocalState); 7] = [
+            |state| state.position_ms = 40_000,
+            |state| state.position_ms = 10_000,
+            |state| state.position_at = None,
+            |state| state.playback = Playback::Paused,
+            |state| state.volume += 1,
+            |state| state.track_sequence += 1,
+            |state| state.preload_sequence += 1,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut changed = next.clone();
+            change(&mut changed);
+            assert!(!changed.only_ticked_since(&was), "change {index}");
+        }
+        let paused = LocalState {
+            playback: Playback::Paused,
+            ..was
+        };
+        assert!(!next.only_ticked_since(&paused));
     }
 }

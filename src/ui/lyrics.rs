@@ -820,7 +820,9 @@ pub(super) fn wake_for_next_line(ctx: &egui::Context, lyrics: &crate::lyrics::Ly
         return;
     }
     if let Some(wait) = lyrics.until_next_line(heard) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(u64::from(wait) + 2));
+        // egui takes a frame off a timed request: this puts it back, or the
+        // frames in between would all ask again.
+        crate::theme::repaint_after(ctx, std::time::Duration::from_millis(u64::from(wait) + 2));
     }
 }
 
@@ -852,6 +854,31 @@ pub(crate) fn failure_message(locale: crate::i18n::Locale, error: &str) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pass for the next line comes when it starts, not a frame early,
+    /// which would only ask for another.
+    #[test]
+    fn the_next_line_is_not_woken_for_early() {
+        let lyrics = crate::lyrics::Lyrics {
+            synced: true,
+            lines: vec![crate::lyrics::Line {
+                at_ms: Some(5_000),
+                text: "Next".into(),
+            }],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut due = std::time::Duration::ZERO;
+        // egui asks for a frame of its own after the first.
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                wake_for_next_line(ui.ctx(), &lyrics, 4_000);
+            });
+            due = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            output.textures_delta.clear();
+        }
+        assert!(due >= std::time::Duration::from_millis(1_000), "{due:?}");
+    }
 
     /// A drag from line 1 into line 3 selects the end of line 1, all of
     /// line 2 and the start of line 3, whichever way it went.

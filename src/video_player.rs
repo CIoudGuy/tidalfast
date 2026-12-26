@@ -234,11 +234,11 @@ fn paint_from(
     if !unseen {
         if playing {
             if let Some(time) = next_due {
-                ui.ctx().request_repaint_after(Duration::from_millis(
-                    u64::from(time.saturating_sub(clock_ms)).clamp(1, 100),
-                ));
+                // At the frame's own time: a pass before it shows nothing new.
+                let wait = u64::from(time.saturating_sub(clock_ms)).clamp(1, 100);
+                crate::theme::repaint_after(ui.ctx(), Duration::from_millis(wait));
             } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(30));
+                crate::theme::repaint_after(ui.ctx(), Duration::from_millis(30));
             }
         } else if player.texture.is_none() || player.shown_ms.is_none() {
             // Waiting for the first frame or a post-seek frame while paused.
