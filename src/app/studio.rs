@@ -161,14 +161,14 @@ impl App {
             std::thread::spawn(crate::studio_record::prune_stale_recordings);
         }
         self.cleanup_pending_recordings();
-        if self.studio.media_picking.is_some()
-            && let Some(picked) = self
-                .studio
+        let picked = self.studio.media_picking.is_some().then(|| {
+            self.studio
                 .media_picked
                 .lock()
                 .unwrap_or_else(|lock| lock.into_inner())
                 .take()
-        {
+        });
+        if let Some(Some(picked)) = picked {
             self.studio.media_picking = None;
             match picked.payload {
                 Ok(Some((bytes, mime))) => {

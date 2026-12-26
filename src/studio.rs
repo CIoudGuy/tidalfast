@@ -75,22 +75,22 @@ pub enum ColorTarget {
     Foreground,
 }
 
+/// Shared image bytes plus validated MIME type (`image/jpeg` or `image/png`).
+pub type MediaBytes = (Arc<[u8]>, String);
+
 /// Pending upload or removal for one profile media slot.
 ///
 /// `None` means unchanged; `Some(None)` means remove; `Some(Some((bytes, mime)))`
 /// means upload the chosen file.
-pub type PendingMediaChange = Option<Option<(Arc<[u8]>, String)>>;
+pub type PendingMediaChange = Option<Option<MediaBytes>>;
 
 /// Result delivered from the background `rfd` image picker thread.
 pub struct PickedProfileMedia {
     pub kind: ProfileMediaKind,
-    pub payload: Result<Option<(Arc<[u8]>, String)>, String>,
+    pub payload: Result<Option<MediaBytes>, String>,
 }
 
-fn read_bounded_media_file(
-    path: &Path,
-    kind: ProfileMediaKind,
-) -> Result<(Arc<[u8]>, String), String> {
+fn read_bounded_media_file(path: &Path, kind: ProfileMediaKind) -> Result<MediaBytes, String> {
     use std::io::Read as _;
 
     let meta = std::fs::metadata(path).map_err(|err| format!("Could not read file: {err}"))?;
@@ -568,11 +568,9 @@ impl StudioState {
         }
         let preview_serial = self.preview_serial;
         let registered_preview_uris = std::mem::take(&mut self.registered_preview_uris);
-        *self = Self {
-            preview_serial,
-            registered_preview_uris,
-            ..Self::default()
-        };
+        *self = Self::default();
+        self.preview_serial = preview_serial;
+        self.registered_preview_uris = registered_preview_uris;
     }
 
     pub fn insights_report(&self, range: InsightsRange) -> Option<&InsightsReport> {

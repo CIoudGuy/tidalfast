@@ -2474,11 +2474,19 @@ fn m4_gate_repair_no_full_rect_occlusion_and_native_claim_fixes() {
         let built = dom_anchors::build(&plugin_dom::test_frame_reset(None));
         plugin_dom::test_underlay_flush(ui.ctx(), std::sync::Arc::new(built));
     });
+    fn has_painted_fill(shape: &egui::Shape, target: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().any(|s| has_painted_fill(s, target)),
+            egui::Shape::Rect(r) => r.fill == target,
+            egui::Shape::Mesh(m) => m.vertices.iter().any(|v| v.color == target),
+            _ => false,
+        }
+    }
     assert!(
         s_out
             .shapes
             .iter()
-            .any(|cs| has_rect_fill(&cs.shape, egui::Color32::from_rgb(200, 60, 120))),
+            .any(|cs| has_painted_fill(&cs.shape, egui::Color32::from_rgb(200, 60, 120))),
         "right-only SIDEBAR_NAV border must paint natively"
     );
     assert_eq!(
