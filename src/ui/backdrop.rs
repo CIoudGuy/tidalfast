@@ -23,7 +23,7 @@
 //! window costs nothing.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use eframe::egui_glow;
@@ -39,6 +39,14 @@ const MAX_TAPS: usize = 16;
 const SIGMA_AT_SIZE: f32 = 3.0;
 
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
+/// Generation bumped by [`invalidate_blur_cache`] so live GL contexts release
+/// cached element-blur FBOs on their next draw call without cross-thread GL use.
+static BLUR_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum number of cached element-blur FBO textures per GL context.
+const MAX_BLUR_CACHE_ENTRIES: usize = 32;
+/// Maximum total VRAM budget (bytes) for cached element-blur FBO textures per GL context.
+const MAX_BLUR_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 thread_local! {
     /// A test's answer for [`available`] on its own thread.
@@ -161,7 +169,61 @@ pub fn shape(
     }))
 }
 
-/// The GLSL header for `gl`, or `None` when it is older than OpenGL 3 or
+/// Invalidates all cached offscreen `filter: blur(...)` FBO textures across GL
+/// contexts; textures are released safely on the next GL callback pass.
+pub fn invalidate_blur_cache() {
+    BLUR_CACHE_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Paint callback shape applying CSS `filter: blur(sigma)` over `rect`
+/// (expanded for its blur halo) backed by the bounded LRU offscreen FBO cache
+/// keyed by `(key_hash, quant_size, blur_q, style_hash)`.
+pub fn element_blur_shape(
+    rect: Rect,
+    corners: CornerRadius,
+    sigma: f32,
+    opacity: f32,
+    key_hash: u64,
+    style_hash: u64,
+) -> Option<egui::Shape> {
+    if !available() || !rect.is_positive() || !sigma.is_finite() || sigma < 0.5 || opacity <= 0.0 {
+        return None;
+    }
+    let halo = (sigma * 2.0).ceil().min(96.0);
+    let paint_rect = rect.expand(halo);
+    let grow = |c: u8| {
+        if c == 0 {
+            0
+        } else {
+            (f32::from(c) + halo).round().clamp(0.0, 255.0) as u8
+        }
+    };
+    let expanded_corners = CornerRadius {
+        nw: grow(corners.nw),
+        ne: grow(corners.ne),
+        se: grow(corners.se),
+        sw: grow(corners.sw),
+    };
+    let callback = egui_glow::CallbackFn::new(move |info, painter| {
+        // SAFETY: runs inside egui_glow's paint pass with its GL context current;
+        // GL state and default framebuffer are restored before returning.
+        unsafe {
+            draw_element_blur(
+                &info,
+                painter.gl(),
+                sigma,
+                expanded_corners,
+                opacity,
+                key_hash,
+                style_hash,
+            );
+        }
+    });
+    Some(egui::Shape::Callback(egui::PaintCallback {
+        rect: paint_rect,
+        callback: Arc::new(callback),
+    }))
+}
 /// GLES 3 (no `gl_VertexID`, no framebuffer blits).
 fn shader_header(gl: &glow::Context) -> Option<&'static str> {
     let v = gl.version();
@@ -281,6 +343,106 @@ struct Composite {
     rows: Option<glow::UniformLocation>,
 }
 
+/// Cache key for a blurred element FBO: quantized pixel dimensions avoid FBO
+/// thrashing during sub-pixel layout jitter while `style_hash` invalidates on
+/// any theme/content change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlurCacheKey {
+    key_hash: u64,
+    quant_size: [i32; 2],
+    blur_q: u16,
+    style_hash: u64,
+}
+
+impl BlurCacheKey {
+    fn new(key_hash: u64, size: [i32; 2], blur_px: f32, style_hash: u64) -> Self {
+        let quant = |v: i32| (((v.max(1) + 3) / 4) * 4).max(4);
+        Self {
+            key_hash,
+            quant_size: [quant(size[0]), quant(size[1])],
+            blur_q: (blur_px.max(0.0) * 4.0)
+                .round()
+                .clamp(0.0, f32::from(u16::MAX)) as u16,
+            style_hash,
+        }
+    }
+}
+
+/// Bounded LRU store for offscreen FBO blur entries (parameterized over value
+/// type so eviction and VRAM accounting can be unit-tested without GL).
+struct BoundedBlurLru<V> {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    tick: u64,
+    entries: Vec<(BlurCacheKey, V, usize, u64)>,
+}
+
+impl<V> BoundedBlurLru<V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+            tick: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn get_mut(&mut self, key: BlurCacheKey) -> Option<&mut V> {
+        let pos = self.entries.iter().position(|(k, _, _, _)| *k == key)?;
+        self.tick = self.tick.wrapping_add(1);
+        self.entries[pos].3 = self.tick;
+        Some(&mut self.entries[pos].1)
+    }
+
+    /// Inserts `(key, val, bytes)`, returning any evicted values (so GL callers
+    /// can delete their textures and framebuffers immediately).
+    fn insert(&mut self, key: BlurCacheKey, val: V, bytes: usize) -> Vec<V> {
+        if bytes > self.max_bytes {
+            return vec![val];
+        }
+        let mut evicted = Vec::new();
+        if let Some(pos) = self.entries.iter().position(|(k, _, _, _)| *k == key) {
+            let (_, old_val, old_bytes, _) = self.entries.swap_remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            evicted.push(old_val);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, _, used))| *used)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let (_, old_val, old_bytes, _) = self.entries.swap_remove(oldest);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            evicted.push(old_val);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push((key, val, bytes, self.tick));
+        evicted
+    }
+
+    fn drain_all(&mut self) -> Vec<V> {
+        self.total_bytes = 0;
+        self.entries.drain(..).map(|(_, v, _, _)| v).collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BlurFboEntry {
+    target: Target,
+    src_size: [i32; 2],
+}
+
 /// The GPU objects for one GL context.
 struct Gpu {
     pass: Pass,
@@ -290,6 +452,10 @@ struct Gpu {
     levels: Vec<Option<Target>>,
     /// The Gaussian's first direction.
     scratch: Option<Target>,
+    /// Bounded LRU cache of pre-blurred `filter: blur(...)` offscreen FBOs.
+    blur_cache: BoundedBlurLru<BlurFboEntry>,
+    /// Last observed [`BLUR_CACHE_GEN`] for this GL context.
+    blur_cache_gen: u64,
 }
 
 /// Per-context cache keyed by `Weak<C>` so destroyed viewports are pruned
@@ -402,6 +568,8 @@ impl Gpu {
                 vao: gl.create_vertex_array().ok()?,
                 levels: Vec::new(),
                 scratch: None,
+                blur_cache: BoundedBlurLru::new(MAX_BLUR_CACHE_ENTRIES, MAX_BLUR_CACHE_BYTES),
+                blur_cache_gen: BLUR_CACHE_GEN.load(Ordering::Relaxed),
             })
         }
     }
@@ -461,6 +629,28 @@ impl Gpu {
             };
             *slot = Some(target);
             Some(target)
+        }
+    }
+
+    unsafe fn delete_target(gl: &glow::Context, target: Target) {
+        unsafe {
+            gl.delete_framebuffer(target.fbo);
+            gl.delete_texture(target.texture);
+        }
+    }
+
+    unsafe fn alloc_exact_target(gl: &glow::Context, size: [i32; 2]) -> Option<Target> {
+        let mut slot = None;
+        unsafe { Self::grow(gl, &mut slot, size) }
+    }
+
+    unsafe fn sync_blur_cache_gen(&mut self, gl: &glow::Context) {
+        let cache_gen = BLUR_CACHE_GEN.load(Ordering::Relaxed);
+        if self.blur_cache_gen != cache_gen {
+            self.blur_cache_gen = cache_gen;
+            for entry in self.blur_cache.drain_all() {
+                unsafe { Self::delete_target(gl, entry.target) };
+            }
         }
     }
 
@@ -789,6 +979,229 @@ unsafe fn draw(
     });
 }
 
+/// Draws a cached offscreen `filter: blur(sigma)` pass for an element box.
+/// Steady-state frames hit the bounded LRU FBO cache and emit a single
+/// composite quad with zero blit or Gaussian blur work.
+unsafe fn draw_element_blur(
+    info: &egui::PaintCallbackInfo,
+    gl: &Arc<glow::Context>,
+    sigma_pts: f32,
+    corners: CornerRadius,
+    opacity: f32,
+    key_hash: u64,
+    style_hash: u64,
+) {
+    let ppp = info.pixels_per_point;
+    let [screen_w, screen_h] = info.screen_size_px.map(|v| v as i32);
+    let r = info.viewport;
+    let bounds = [
+        r.min.x * ppp,
+        screen_h as f32 - r.max.y * ppp,
+        r.width() * ppp,
+        r.height() * ppp,
+    ];
+    let region = info.viewport_in_pixels();
+    let clip = info.clip_rect_in_pixels();
+    let region_px = [
+        region.left_px,
+        region.from_bottom_px,
+        region.width_px,
+        region.height_px,
+    ];
+    let clip_px = [
+        clip.left_px,
+        clip.from_bottom_px,
+        clip.width_px,
+        clip.height_px,
+    ];
+    let blur_px = sigma_pts * ppp;
+    let Some([vis_x, vis_y, vis_w, vis_h]) =
+        visible_region(region_px, clip_px, [screen_w, screen_h])
+    else {
+        return;
+    };
+    let Some([copy_x, copy_y, copy_w, copy_h]) =
+        crop_region(region_px, clip_px, [screen_w, screen_h], blur_px * 0.5)
+    else {
+        return;
+    };
+    let _timer = crate::luna::ui_stats::time_backdrop_pass();
+    let size = [copy_w, copy_h];
+    let cache_key = BlurCacheKey::new(key_hash, size, blur_px, style_hash);
+
+    GPU.with(|cell| {
+        let mut all = cell.borrow_mut();
+        let Some(gpu) = all
+            .get_or_insert_with(gl, || unsafe { Gpu::new(gl) })
+            .as_mut()
+        else {
+            return;
+        };
+        unsafe {
+            gpu.sync_blur_cache_gen(gl);
+            gl.bind_vertex_array(Some(gpu.vao));
+            gl.active_texture(glow::TEXTURE0);
+
+            let entry = if let Some(hit) = gpu.blur_cache.get_mut(cache_key) {
+                *hit
+            } else {
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::BLEND);
+                let (halvings, sigma) = if blur_px >= 0.5 {
+                    plan(blur_px, size)
+                } else {
+                    (0, 0.0)
+                };
+                let Some(src) = gpu.level(gl, 0, size) else {
+                    return restore(gl);
+                };
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(src.fbo));
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                gl.blit_framebuffer(
+                    copy_x,
+                    copy_y,
+                    copy_x + size[0],
+                    copy_y + size[1],
+                    0,
+                    0,
+                    size[0],
+                    size[1],
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+                gl.use_program(Some(gpu.pass.program));
+                let (mut tex, mut at) = (src, size);
+                for i in 1..=halvings as usize {
+                    let next = [(at[0] + 1) / 2, (at[1] + 1) / 2];
+                    let Some(dst) = gpu.level(gl, i, next) else {
+                        return restore(gl);
+                    };
+                    gpu.run(gl, (tex, at), (dst, next), [0.0, 0.0], &[1.0]);
+                    (tex, at) = (dst, next);
+                }
+                if sigma >= 0.3 {
+                    let (weights, len) = gaussian_weights(sigma);
+                    let Some(mid) = Gpu::grow(gl, &mut gpu.scratch, at) else {
+                        return restore(gl);
+                    };
+                    gpu.run(gl, (tex, at), (mid, at), [1.0, 0.0], &weights[..len]);
+                    gpu.run(gl, (mid, at), (tex, at), [0.0, 1.0], &weights[..len]);
+                }
+                let bytes = (at[0] as usize)
+                    .saturating_mul(at[1] as usize)
+                    .saturating_mul(4);
+                if bytes <= MAX_BLUR_CACHE_BYTES
+                    && let Some(cached_target) = Gpu::alloc_exact_target(gl, at)
+                {
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(tex.fbo));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(cached_target.fbo));
+                    gl.blit_framebuffer(
+                        0,
+                        0,
+                        at[0],
+                        at[1],
+                        0,
+                        0,
+                        at[0],
+                        at[1],
+                        glow::COLOR_BUFFER_BIT,
+                        glow::NEAREST,
+                    );
+                    let created = BlurFboEntry {
+                        target: cached_target,
+                        src_size: at,
+                    };
+                    for old in gpu.blur_cache.insert(cache_key, created, bytes) {
+                        Gpu::delete_target(gl, old.target);
+                    }
+                    created
+                } else {
+                    BlurFboEntry {
+                        target: tex,
+                        src_size: at,
+                    }
+                }
+            };
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, screen_w, screen_h);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(
+                clip.left_px,
+                clip.from_bottom_px,
+                clip.width_px,
+                clip.height_px,
+            );
+            gl.enable(glow::BLEND);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
+            let c = &gpu.composite;
+            gl.use_program(Some(c.program));
+            gl.bind_texture(glow::TEXTURE_2D, Some(entry.target.texture));
+            let ndc = |x: f32, y: f32| {
+                [
+                    x / screen_w as f32 * 2.0 - 1.0,
+                    y / screen_h as f32 * 2.0 - 1.0,
+                ]
+            };
+            let qx0 = vis_x.saturating_sub(1).clamp(0, screen_w);
+            let qy0 = vis_y.saturating_sub(1).clamp(0, screen_h);
+            let qx1 = vis_x
+                .saturating_add(vis_w)
+                .saturating_add(1)
+                .clamp(0, screen_w);
+            let qy1 = vis_y
+                .saturating_add(vis_h)
+                .saturating_add(1)
+                .clamp(0, screen_h);
+            let lo = ndc(qx0 as f32, qy0 as f32);
+            let hi = ndc(qx1 as f32, qy1 as f32);
+            gl.uniform_4_f32(c.quad.as_ref(), lo[0], lo[1], hi[0], hi[1]);
+            gl.uniform_1_i32(c.tex.as_ref(), 0);
+            gl.uniform_2_f32(
+                c.tex_size.as_ref(),
+                entry.target.size[0] as f32,
+                entry.target.size[1] as f32,
+            );
+            gl.uniform_2_f32(
+                c.src_size.as_ref(),
+                entry.src_size[0] as f32,
+                entry.src_size[1] as f32,
+            );
+            gl.uniform_4_f32(
+                c.region.as_ref(),
+                copy_x as f32,
+                copy_y as f32,
+                size[0] as f32,
+                size[1] as f32,
+            );
+            gl.uniform_4_f32(
+                c.bounds.as_ref(),
+                bounds[0],
+                bounds[1],
+                bounds[2],
+                bounds[3],
+            );
+            gl.uniform_4_f32(
+                c.radii.as_ref(),
+                f32::from(corners.sw) * ppp,
+                f32::from(corners.se) * ppp,
+                f32::from(corners.ne) * ppp,
+                f32::from(corners.nw) * ppp,
+            );
+            gl.uniform_1_f32(c.opacity.as_ref(), opacity.clamp(0.0, 1.0));
+            gl.uniform_1_i32(c.steps.as_ref(), 0);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            restore(gl);
+        }
+    });
+}
+
 /// What egui_glow does not set again after a callback.
 unsafe fn restore(gl: &glow::Context) {
     unsafe {
@@ -913,5 +1326,33 @@ mod tests {
         let c = Arc::new(3u32);
         assert_eq!(*cache.get_or_insert_with(&c, || 30), 30);
         assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn blur_cache_key_quantizes_size_and_lru_evicts_by_count_and_vram_budget() {
+        let k1 = BlurCacheKey::new(1, [99, 50], 10.0, 42);
+        let k1_jitter = BlurCacheKey::new(1, [100, 52], 10.0, 42);
+        assert_eq!(k1, k1_jitter, "4px quantization absorbs sub-pixel jitter");
+        let k2 = BlurCacheKey::new(2, [100, 52], 10.0, 42);
+        let k3 = BlurCacheKey::new(3, [100, 52], 10.0, 42);
+
+        let mut lru: BoundedBlurLru<u32> = BoundedBlurLru::new(2, 1000);
+        assert!(lru.insert(k1, 10, 400).is_empty());
+        assert!(lru.insert(k2, 20, 400).is_empty());
+        // Promote k1 so k2 becomes LRU.
+        assert_eq!(lru.get_mut(k1).copied(), Some(10));
+        // Inserting k3 evicts k2 (LRU) to stay within entry & byte caps.
+        assert_eq!(lru.insert(k3, 30, 400), vec![20]);
+        assert!(lru.get_mut(k2).is_none());
+        assert_eq!(lru.get_mut(k1).copied(), Some(10));
+        assert_eq!(lru.get_mut(k3).copied(), Some(30));
+
+        // Oversized entry exceeding byte cap is rejected without evicting valid entries.
+        let k_big = BlurCacheKey::new(4, [2000, 2000], 12.0, 99);
+        let evicted = lru.insert(k_big, 99, 5000);
+        assert_eq!(evicted, vec![99]);
+        assert_eq!(lru.total_bytes, 800);
+        assert_eq!(lru.get_mut(k1).copied(), Some(10));
+        assert_eq!(lru.get_mut(k3).copied(), Some(30));
     }
 }

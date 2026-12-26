@@ -162,6 +162,17 @@ pub(crate) fn backdrop_layers(
         if let Some((filter, _)) = super::plugin_dom::backdrop_fill(host) {
             super::backdrop::paint(&painter, rect, corners, &filter);
         }
+        {
+            let mut over = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            over.set_clip_rect(clip);
+            super::plugin_dom::paint_translucent_and_pseudo_layers(
+                &over,
+                crate::luna::dom_anchors::keys::NP_BACKGROUND,
+                rect,
+                corners,
+            );
+            super::plugin_dom::paint_translucent_and_pseudo_layers(&over, host, rect, corners);
+        }
         paint_host_shadows(&painter, host, rect, corners);
         beside_backdrop(ui, rect, clip, crate::luna::dom::Position::After);
     }

@@ -41,13 +41,22 @@ pub use anchor_look::{
     paint_look_with_fill, paint_part, paint_sides, paint_words_box, paints_beyond_fill, part_card,
     positioned_box_in, scale_shapes, scaled, shapes_mark, submenu_box_look,
 };
+#[path = "css_blend.rs"]
+mod css_blend;
+#[path = "css_clip.rs"]
+mod css_clip;
+#[path = "css_mask.rs"]
+mod css_mask;
 #[cfg(any(test, feature = "demo"))]
 #[path = "look_dump.rs"]
 mod look_dump;
+#[path = "native_focus.rs"]
+mod native_focus;
 #[path = "underlay.rs"]
 mod underlay;
 #[cfg(any(test, feature = "demo"))]
 pub use look_dump::{dump_looks, looks_report, paint_runs, write_looks};
+pub use native_focus::{note_focus_widget, sync_native_focus};
 
 /// A menu frame was marked for the theme's box this frame
 /// ([`MENU_BOX_MARK`]): the menu's own colour, laid under that box.
@@ -115,6 +124,29 @@ const SCROLL_SYNC_THROTTLE: Duration = Duration::from_millis(33);
 pub enum HoverKey {
     Node(u64),
     Host(String),
+}
+
+/// Deepest plugin element under the pointer this frame, with listener flags
+/// for pointer/mouse move and press forwarding.
+#[derive(Clone, Copy, Debug)]
+struct PointerHit {
+    id: u64,
+    rect: Rect,
+    moves: bool,
+    pointer_press: bool,
+    mouse_press: bool,
+}
+
+/// Active pointer/mouse press tracked across drags so releases outside the
+/// original element and `pointercancel` on window focus loss still fire.
+#[derive(Clone, Debug)]
+struct ActivePress {
+    button: u8,
+    target: DomTarget,
+    target_ptr: bool,
+    target_mouse: bool,
+    want_ptr: bool,
+    want_mouse: bool,
 }
 
 type LoadedFonts = Vec<(String, [Arc<egui::FontData>; 4])>;
@@ -247,11 +279,15 @@ struct State {
     vars_root_version: Option<u64>,
     /// The deepest plugin element under the pointer this frame: its id, its
     /// drawn box, and whether it (or an ancestor up to its anchor) listens
-    /// for `mousemove`/`pointermove`.
-    pointer_node: Option<(u64, Rect, bool)>,
+    /// for pointer/mouse move or press events.
+    pointer_node: Option<PointerHit>,
     /// Last frame's plugin element under the pointer and anchors drawn over
     /// the page, for a press read before the frame ([`secondary_press`]).
-    last_pointer_node: Option<(u64, Rect, bool)>,
+    last_pointer_node: Option<PointerHit>,
+    /// Active pressed buttons tracked across frames for drag releases and `pointercancel`.
+    active_presses: Vec<ActivePress>,
+    /// Whether the window viewport was focused on the previous frame (for `pointercancel`).
+    window_focused: bool,
     last_floats: Vec<(String, Rect)>,
     /// The boxes of elements no native part paints from ([`underlay`]).
     underlay: underlay::Underlay,
@@ -649,6 +685,7 @@ pub fn forget_textures() {
     super::luna_canvas::forget_textures();
     super::luna_video::forget_textures();
     super::plugin_slots::forget_textures();
+    super::backdrop::invalidate_blur_cache();
     clear_gradient_mesh_caches();
 }
 
@@ -736,6 +773,7 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
                 had
             });
             underlay::clear_claims();
+            native_focus::reset();
             forget_textures();
             if had_fonts {
                 crate::theme::install_plugin_fonts(ctx, &[], None);
@@ -744,6 +782,7 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
         return;
     };
     ON.with(|o| o.set(true));
+    native_focus::begin_frame();
     with(|s| {
         s.host_motion.begin(ctx);
         s.underlay.begin_frame();
@@ -788,6 +827,7 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
                 HAS_HOST_STYLES.with(|h| h.set(s.has_host_styles));
                 s.underlay_flags = underlay::UnderlayFlags::from_overlay(&s.overlay);
                 s.underlay.clear_plan();
+                super::backdrop::invalidate_blur_cache();
             }
             s.has_anchored_injected = s.overlay.injected.iter().any(|i| !i.anchor.is_empty());
             s.pictures = sets_pictures(&s.overlay);
@@ -2837,12 +2877,13 @@ pub fn float_host(key: &str, r: Rect) {
 /// ~30 times a second.
 fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)], scrolling: bool) {
     let under = s.pointer_node.take();
-    let node = under.map(|(id, _, _)| id);
+    let node = under.map(|h| h.id);
     let luna = &s.luna;
     if luna.is_none() && !cfg!(test) {
         return;
     }
     let pos = ctx.input(|i| i.pointer.hover_pos());
+    let latest_pos = pos.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
     let target = || {
         if let Some(id) = node {
             return DomTarget::Node(id);
@@ -2931,6 +2972,12 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
             .get("")
             .is_some_and(|h| h.listens.iter().any(|l| l == kind))
     };
+    let host_listens = |key: &str, kind: &str| {
+        s.overlay
+            .hosts
+            .get(key)
+            .is_some_and(|h| h.listens.iter().any(|l| l == kind))
+    };
     if doc_listens("contextmenu")
         && !s.contextmenu_sent
         && node.is_none()
@@ -2964,11 +3011,7 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
         let t = hover_target.clone().unwrap_or_else(target);
         let heard = doc_listens("click")
             || match &t {
-                DomTarget::Host(key) => s
-                    .overlay
-                    .hosts
-                    .get(key)
-                    .is_some_and(|h| h.listens.iter().any(|l| l == "click")),
+                DomTarget::Host(key) => host_listens(key, "click"),
                 DomTarget::Node(_) => false,
             };
         if heard {
@@ -2987,69 +3030,181 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
             );
         }
     }
-    // Document-level `mousedown` / `mouseup` (copy-lyrics selects text by
-    // dragging) and `pointerdown` / `pointerup` (downloadmanager closes its
-    // menus on a press outside them): the primary button's press and
-    // release go to the element under the pointer, the pointer event
-    // first, as Chromium sends them; the release says whether the pointer
-    // travelled, and the runtime selects the text from the pressed element
-    // to that one.
-    let pointer = doc_listens("pointerdown") || doc_listens("pointerup");
-    let mouse = doc_listens("mousedown") || doc_listens("mouseup");
-    if pointer || mouse {
-        for (kinds, down, happened) in [
-            (
-                ["pointerdown", "mousedown"],
-                true,
-                ctx.input(|i| i.pointer.primary_pressed()),
-            ),
-            (
-                ["pointerup", "mouseup"],
-                false,
-                ctx.input(|i| i.pointer.primary_released()),
-            ),
-        ] {
-            let Some(p) = pos.filter(|_| happened) else {
-                continue;
+    // Window focus loss mid-drag cancels any active pointer press cleanly.
+    let focused_now = ctx.input(|i| i.focused && i.viewport().focused.unwrap_or(true));
+    if !focused_now && !s.active_presses.is_empty() {
+        let p = latest_pos.unwrap_or_default();
+        let m = ctx.input(|i| i.modifiers);
+        let cancelled = std::mem::take(&mut s.active_presses);
+        let doc_cancel = doc_listens("pointercancel");
+        for active in cancelled {
+            if active.want_ptr || doc_cancel {
+                emit(
+                    luna,
+                    DomEvent {
+                        target: active.target,
+                        kind: "pointercancel".into(),
+                        data: json!({
+                            "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y,
+                            "button": active.button, "buttons": 0,
+                            "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+                        }),
+                    },
+                );
+            }
+        }
+        s.press_at = None;
+    }
+    s.window_focused = focused_now;
+
+    // Document-level and per-element `pointerdown` / `mousedown` / `pointerup` /
+    // `mouseup` across primary (0), middle (1), and secondary (2) mouse buttons.
+    // Active presses are tracked so drag releases outside the pressed element
+    // still deliver `pointerup` / `mouseup` to the element that began the drag.
+    let doc_ptr = doc_listens("pointerdown") || doc_listens("pointerup");
+    let doc_mouse = doc_listens("mousedown") || doc_listens("mouseup");
+    let buttons_mask = ctx.input(|i| {
+        u8::from(i.pointer.button_down(egui::PointerButton::Primary))
+            | (u8::from(i.pointer.button_down(egui::PointerButton::Secondary)) << 1)
+            | (u8::from(i.pointer.button_down(egui::PointerButton::Middle)) << 2)
+    });
+    for (egui_btn, dom_button, btn_bit) in [
+        (egui::PointerButton::Primary, 0u8, 1u8),
+        (egui::PointerButton::Middle, 1u8, 4u8),
+        (egui::PointerButton::Secondary, 2u8, 2u8),
+    ] {
+        let pressed = ctx.input(|i| i.pointer.button_pressed(egui_btn));
+        let released = ctx.input(|i| i.pointer.button_released(egui_btn));
+        if pressed && let Some(p) = latest_pos {
+            let t = hover_target.clone().unwrap_or_else(target);
+            let target_ptr = match &t {
+                DomTarget::Node(_) => under.is_some_and(|h| h.pointer_press),
+                DomTarget::Host(k) => {
+                    !k.is_empty()
+                        && (host_listens(k, "pointerdown") || host_listens(k, "pointerup"))
+                }
             };
-            let m = ctx.input(|i| i.modifiers);
-            let mut data = json!({
-                "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y, "button": 0,
-                "buttons": u8::from(down),
-                "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
-            });
-            if let Some((key, offset)) = &s.text_point {
-                data["textPoint"] = json!({ "key": key, "offset": offset });
+            let target_mouse = match &t {
+                DomTarget::Node(_) => under.is_some_and(|h| h.mouse_press),
+                DomTarget::Host(k) => {
+                    !k.is_empty() && (host_listens(k, "mousedown") || host_listens(k, "mouseup"))
+                }
+            };
+            let want_ptr = doc_ptr || target_ptr;
+            let want_mouse = doc_mouse || target_mouse;
+            if want_ptr || want_mouse {
+                let m = ctx.input(|i| i.modifiers);
+                let mut data = json!({
+                    "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y,
+                    "button": dom_button,
+                    "buttons": buttons_mask | btn_bit,
+                    "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+                });
+                if dom_button == 0 {
+                    if let Some((key, offset)) = &s.text_point {
+                        data["textPoint"] = json!({ "key": key, "offset": offset });
+                    }
+                    s.press_at = Some(p);
+                }
+                if want_ptr {
+                    emit(
+                        luna,
+                        DomEvent {
+                            target: t.clone(),
+                            kind: "pointerdown".into(),
+                            data: data.clone(),
+                        },
+                    );
+                }
+                if want_mouse {
+                    emit(
+                        luna,
+                        DomEvent {
+                            target: t.clone(),
+                            kind: "mousedown".into(),
+                            data,
+                        },
+                    );
+                }
+                s.active_presses.retain(|a| a.button != dom_button);
+                s.active_presses.push(ActivePress {
+                    button: dom_button,
+                    target: t,
+                    target_ptr,
+                    target_mouse,
+                    want_ptr,
+                    want_mouse,
+                });
             }
-            if down {
-                s.press_at = Some(p);
+        }
+        if released {
+            let active = s
+                .active_presses
+                .iter()
+                .position(|a| a.button == dom_button)
+                .map(|idx| s.active_presses.remove(idx));
+            let p = latest_pos.or(s.press_at).unwrap_or_default();
+            let hovered_now = pos.map(|_| hover_target.clone().unwrap_or_else(target));
+            let (release_target, want_ptr, want_mouse) = if let Some(active) = active {
+                let prefer_active = (active.target_ptr || active.target_mouse)
+                    && hovered_now.as_ref() != Some(&active.target);
+                let rt = if prefer_active {
+                    active.target
+                } else {
+                    hovered_now.unwrap_or(active.target)
+                };
+                (rt, active.want_ptr, active.want_mouse)
+            } else if let Some(t) = hovered_now {
+                let target_ptr = match &t {
+                    DomTarget::Node(_) => under.is_some_and(|h| h.pointer_press),
+                    DomTarget::Host(k) => !k.is_empty() && host_listens(k, "pointerup"),
+                };
+                let target_mouse = match &t {
+                    DomTarget::Node(_) => under.is_some_and(|h| h.mouse_press),
+                    DomTarget::Host(k) => !k.is_empty() && host_listens(k, "mouseup"),
+                };
+                (t, doc_ptr || target_ptr, doc_mouse || target_mouse)
             } else {
-                data["dragged"] = json!(
-                    s.press_at
-                        .take()
-                        .is_some_and(|at| at.distance(p) > DRAG_POINTS)
-                );
-            }
-            let t = target();
-            if pointer {
-                emit(
-                    luna,
-                    DomEvent {
-                        target: t.clone(),
-                        kind: kinds[0].into(),
-                        data: data.clone(),
-                    },
-                );
-            }
-            if mouse {
-                emit(
-                    luna,
-                    DomEvent {
-                        target: t,
-                        kind: kinds[1].into(),
-                        data,
-                    },
-                );
+                (DomTarget::Host(String::new()), false, false)
+            };
+            if want_ptr || want_mouse {
+                let m = ctx.input(|i| i.modifiers);
+                let mut data = json!({
+                    "clientX": p.x, "clientY": p.y, "pageX": p.x, "pageY": p.y,
+                    "button": dom_button,
+                    "buttons": buttons_mask & !btn_bit,
+                    "shiftKey": m.shift, "ctrlKey": m.ctrl, "altKey": m.alt, "metaKey": m.mac_cmd,
+                });
+                if dom_button == 0 {
+                    if let Some((key, offset)) = &s.text_point {
+                        data["textPoint"] = json!({ "key": key, "offset": offset });
+                    }
+                    data["dragged"] = json!(
+                        s.press_at
+                            .take()
+                            .is_some_and(|at| at.distance(p) > DRAG_POINTS)
+                    );
+                }
+                if want_ptr {
+                    emit(
+                        luna,
+                        DomEvent {
+                            target: release_target.clone(),
+                            kind: "pointerup".into(),
+                            data: data.clone(),
+                        },
+                    );
+                }
+                if want_mouse {
+                    emit(
+                        luna,
+                        DomEvent {
+                            target: release_target,
+                            kind: "mouseup".into(),
+                            data,
+                        },
+                    );
+                }
             }
         }
     }
@@ -3057,7 +3212,7 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
     // Moves go out while a document-level listener wants them (oneko), or
     // to a plugin element under the pointer that listens itself. Only emit
     // the specific move event type(s) that are actually listened for.
-    let node_moves = under.is_some_and(|(_, _, m)| m);
+    let node_moves = under.is_some_and(|h| h.moves);
     let doc_listens_move = |kind: &str| {
         s.overlay
             .hosts
@@ -3080,7 +3235,8 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
                 "movementX": s.mouse_sent.map_or(0.0, |(at, _)| p.x - at.x),
                 "movementY": s.mouse_sent.map_or(0.0, |(at, _)| p.y - at.y),
             });
-            if let (DomTarget::Node(_), Some((_, r, _))) = (&t, under) {
+            if let (DomTarget::Node(_), Some(hit)) = (&t, under) {
+                let r = hit.rect;
                 data["rect"] = json!([r.min.x, r.min.y, r.width(), r.height()]);
             }
             if want_pointer && want_mouse {
@@ -3136,9 +3292,15 @@ pub(crate) fn take_test_events() -> Vec<DomEvent> {
     TEST_EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()))
 }
 /// A plugin element is under the pointer (the first call in a frame is the
-/// deepest, as children draw before their parents finish). `moves`: it
-/// listens for pointer moves itself (star-ratings' hover preview).
-pub fn pointer_over_node(id: u64, rect: Rect, moves: bool) {
+/// deepest, as children draw before their parents finish), carrying per-node
+/// listener flags for pointer moves and pointer/mouse presses.
+pub fn pointer_over_node_flags(
+    id: u64,
+    rect: Rect,
+    moves: bool,
+    pointer_press: bool,
+    mouse_press: bool,
+) {
     if id & super::plugin_slots::MEASURE_ID != 0 {
         return;
     }
@@ -3153,9 +3315,22 @@ pub fn pointer_over_node(id: u64, rect: Rect, moves: bool) {
     }
     with(|s| {
         if s.pointer_node.is_none() {
-            s.pointer_node = Some((id, rect, moves));
+            s.pointer_node = Some(PointerHit {
+                id,
+                rect,
+                moves,
+                pointer_press,
+                mouse_press,
+            });
         }
     });
+}
+
+/// A plugin element is under the pointer (the first call in a frame is the
+/// deepest, as children draw before their parents finish). `moves`: it
+/// listens for pointer moves itself (star-ratings' hover preview).
+pub fn pointer_over_node(id: u64, rect: Rect, moves: bool) {
+    pointer_over_node_flags(id, rect, moves, false, false);
 }
 
 /// The deepest plugin element under the pointer so far this frame: id,
@@ -3164,7 +3339,7 @@ pub fn pointer_node() -> Option<(u64, Rect, bool)> {
     if let Some(n) = in_page(|p| p.pointer_node) {
         return n;
     }
-    with(|s| s.pointer_node)
+    with(|s| s.pointer_node.map(|h| (h.id, h.rect, h.moves)))
 }
 
 /// The last rect the anchor `key` was described with.
@@ -9190,6 +9365,82 @@ fn unveiled_fill(h: &HostOverride, vars: &BTreeMap<String, String>) -> Option<Co
     style_color(&h.style, |s| s.background_color.as_ref(), vars)
 }
 
+/// Whether `key` (or an unplaced `::before`/`::after` glass on `key`) resolves
+/// to a non-trivial CSS `backdrop-filter`. Does not claim `key` from `underlay`.
+pub fn has_backdrop(key: &str) -> bool {
+    if !on() {
+        return false;
+    }
+    underlay::quiet(|| {
+        with(|s| {
+            let h = s.host(key)?;
+            if h.hidden() {
+                return None;
+            }
+            let vars = &s.vars;
+            std::iter::once(&h.style)
+                .chain(
+                    [h.before.as_ref(), h.after.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| !p.hidden() && !underlay::placed(p)),
+                )
+                .find_map(|st| {
+                    let f = resolve_vars_cow(st.backdrop_filter.as_deref()?, vars);
+                    super::backdrop::Backdrop::parse_cached(&f)
+                })
+        })
+        .is_some()
+    })
+}
+
+/// Paints a native icon centred in `rect`, resolving any theme `fill` or `color`
+/// from `key`'s [`AnchorLook`] (falling back to `fallback`) and claiming the
+/// anchor's words/icon tint from `underlay` when overridden. Returns the
+/// resolved colour actually painted.
+pub fn paint_themed_icon(
+    ui: &egui::Ui,
+    key: &str,
+    icon: crate::theme::Icon,
+    rect: Rect,
+    size: f32,
+    fallback: Color32,
+) -> Color32 {
+    let color = if on() {
+        let resolved = anchor_look(key)
+            .and_then(|l| l.icon.or(l.text))
+            .filter(|c| c.a() > 0);
+        if let Some(c) = resolved {
+            underlay::claim_words_of(key);
+            c
+        } else {
+            fallback
+        }
+    } else {
+        fallback
+    };
+    crate::theme::paint_icon(ui, icon, rect, size, color);
+    color
+}
+
+/// Paints all theme box layers for a native card anchor (`key`) in `rect` with
+/// `fallback` native corners: GPU `backdrop-filter`, outer shadows, fill,
+/// `background-image` / `::before` / `::after` layers, inset shadows, and
+/// borders / `border-image` (unlike [`paint_host_layers`], borders and shadows
+/// are never dropped when callers paint cards).
+pub fn paint_card_layers(ui: &egui::Ui, key: &str, rect: Rect, fallback: egui::CornerRadius) {
+    if !on() {
+        return;
+    }
+    if let Some(look) = anchor_look(key)
+        && look.paints_box()
+    {
+        anchor_look::paint_look(ui, key, &look, rect, fallback);
+        return;
+    }
+    paint_host_layers_rounded(ui, key, rect, Some(fallback));
+}
+
 /// A part's backdrop filter where it is drawn, and its own fill for over
 /// it (the theme's colour, no veil folded in): the player bar lays its
 /// fill so. `None` while Luna is off or the box has no such filter.
@@ -10446,8 +10697,8 @@ const CLICK_WAIT: Duration = Duration::from_millis(50);
 /// element under the pointer, an anchor drawn over the page, or the
 /// deepest app element there.
 fn target_at(s: &State, pos: egui::Pos2) -> DomTarget {
-    if let Some((id, ..)) = s.last_pointer_node.filter(|(_, r, _)| r.contains(pos)) {
-        DomTarget::Node(id)
+    if let Some(hit) = s.last_pointer_node.filter(|h| h.rect.contains(pos)) {
+        DomTarget::Node(hit.id)
     } else if let Some(key) = float_under(s.sent.as_deref(), &s.sent_levels, &s.last_floats, pos) {
         DomTarget::Host(key)
     } else {
@@ -10866,6 +11117,135 @@ pub fn has_visual_theme() -> bool {
     })
 }
 
+/// Resolved Luna theme scrollbar appearance preserving full RGB colours,
+/// border, corner radius, width, and persistent/dormant visibility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarTheme {
+    pub hidden: bool,
+    pub width: Option<f32>,
+    pub thumb: Option<Color32>,
+    pub thumb_hover: Option<Color32>,
+    pub track: Option<Color32>,
+    pub border_color: Option<Color32>,
+    pub border_width: f32,
+    pub corner_radius: Option<egui::CornerRadius>,
+    pub always_visible: bool,
+}
+
+/// Returns the active Luna theme's resolved [`ScrollbarTheme`] (preserving full
+/// RGB colours, radius, border, and dormant visibility), or `None` while Luna
+/// is off or no theme styles scrollbars.
+pub fn scrollbar_theme() -> Option<ScrollbarTheme> {
+    if !on() {
+        return None;
+    }
+    with(|s| {
+        let sb = s.overlay.scrollbar.as_ref()?;
+        Some(resolve_scrollbar_theme(sb, &s.vars, s.frame.viewport))
+    })
+}
+
+fn resolve_scrollbar_theme(
+    sb: &crate::luna::dom::ScrollbarOverlay,
+    vars: &BTreeMap<String, String>,
+    viewport: [f32; 2],
+) -> ScrollbarTheme {
+    let clean = |v: &str| {
+        v.trim()
+            .trim_end_matches("!important")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let width_kw = sb.width.as_deref().map(clean);
+    let bar_hidden = sb.bar.as_ref().is_some_and(|b| {
+        b.hidden()
+            || b.width
+                .as_deref()
+                .and_then(|w| {
+                    let r = resolve_vars_cow(w, vars);
+                    css::length(strip_important(&r), 14.0, 14.0, viewport)
+                })
+                .is_some_and(|w| w <= 0.0)
+    });
+    let hidden = width_kw.as_deref() == Some("none") || bar_hidden;
+    let width = if hidden {
+        Some(0.0)
+    } else if let Some(w) = sb
+        .bar
+        .as_ref()
+        .and_then(|b| b.width.as_deref())
+        .and_then(|w| {
+            let r = resolve_vars_cow(w, vars);
+            css::length(strip_important(&r), 14.0, 14.0, viewport)
+        })
+        .filter(|w| w.is_finite() && *w > 0.0)
+    {
+        Some(w.clamp(2.0, 14.0))
+    } else if width_kw.as_deref() == Some("thin") {
+        Some(6.0)
+    } else {
+        None
+    };
+    let style_bg = |st: &Style| -> Option<Color32> {
+        let raw = st.background_color.as_deref()?;
+        let r = resolve_vars_cow(raw, vars);
+        css::color(&r)
+    };
+    let mut thumb = sb.thumb.as_ref().and_then(style_bg);
+    let thumb_hover = sb.thumb_hover.as_ref().and_then(style_bg);
+    let mut track = sb
+        .track
+        .as_ref()
+        .and_then(style_bg)
+        .or_else(|| sb.bar.as_ref().and_then(style_bg));
+    if let Some(sc) = sb.color.as_deref() {
+        let r = resolve_vars_cow(sc, vars);
+        let stripped = strip_important(&r);
+        if !stripped.eq_ignore_ascii_case("auto") {
+            let mut toks = css::words_iter(stripped);
+            if let (Some(t), Some(tr)) = (toks.next(), toks.next()) {
+                if thumb.is_none() {
+                    thumb = css::color(t);
+                }
+                if track.is_none() {
+                    track = css::color(tr);
+                }
+            }
+        }
+    }
+    let (border_width, border_color) = sb
+        .thumb
+        .as_ref()
+        .and_then(|st| anchor_look::parse_border_sides(st, vars, viewport, 14.0))
+        .and_then(|bs| {
+            bs.uniform_solid().or_else(|| {
+                bs.uniform_color_solid()
+                    .map(|(s, c)| (s[0].max(s[1]).max(s[2]).max(s[3]), c))
+            })
+        })
+        .map_or((0.0, None), |(w, c)| (w, Some(c)));
+    let corner_radius = sb
+        .thumb
+        .as_ref()
+        .and_then(|st| st.border_radius.as_deref())
+        .or_else(|| sb.track.as_ref().and_then(|st| st.border_radius.as_deref()))
+        .map(|raw| super::theme_layout::radii(Some(raw), vars, viewport))
+        .filter(|r| *r != egui::CornerRadius::ZERO);
+    let always_visible =
+        !hidden && (thumb.is_some_and(|c| c.a() >= 128) || track.is_some_and(|c| c.a() > 0));
+    ScrollbarTheme {
+        hidden,
+        width,
+        thumb,
+        thumb_hover,
+        track,
+        border_color,
+        border_width,
+        corner_radius,
+        always_visible,
+    }
+}
+
 /// Applies a Luna theme's global scrollbar rules (`scrollbar-width`,
 /// `scrollbar-color`, `::-webkit-scrollbar` / `-track` / `-thumb` /
 /// `-thumb:hover`) to Tidalfast's native [`egui::style::ScrollStyle`].
@@ -10887,24 +11267,8 @@ fn apply_scrollbar_overlay(
     vars: &BTreeMap<String, String>,
     viewport: [f32; 2],
 ) -> egui::style::ScrollStyle {
-    let clean = |v: &str| {
-        v.trim()
-            .trim_end_matches("!important")
-            .trim()
-            .to_ascii_lowercase()
-    };
-    let width_kw = sb.width.as_deref().map(clean);
-    let bar_hidden = sb.bar.as_ref().is_some_and(|b| {
-        b.hidden()
-            || b.width
-                .as_deref()
-                .and_then(|w| {
-                    let r = resolve_vars_cow(w, vars);
-                    css::length(strip_important(&r), 14.0, 14.0, viewport)
-                })
-                .is_some_and(|w| w <= 0.0)
-    });
-    if width_kw.as_deref() == Some("none") || bar_hidden {
+    let resolved = resolve_scrollbar_theme(sb, vars, viewport);
+    if resolved.hidden {
         style.bar_width = 0.0;
         style.floating_width = 0.0;
         style.dormant_handle_opacity = 0.0;
@@ -10915,66 +11279,44 @@ fn apply_scrollbar_overlay(
         style.interact_background_opacity = 0.0;
         return style;
     }
-    if let Some(w) = sb
-        .bar
-        .as_ref()
-        .and_then(|b| b.width.as_deref())
-        .and_then(|w| {
-            let r = resolve_vars_cow(w, vars);
-            css::length(strip_important(&r), 14.0, 14.0, viewport)
-        })
-        .filter(|w| w.is_finite() && *w > 0.0)
-    {
-        let w = w.clamp(2.0, 14.0);
+    if let Some(w) = resolved.width {
+        let is_thin = sb.bar.as_ref().and_then(|b| b.width.as_deref()).is_none()
+            && sb
+                .width
+                .as_deref()
+                .is_some_and(|kw| strip_important(kw).eq_ignore_ascii_case("thin"));
         style.bar_width = w;
-        style.floating_width = w;
-    } else if width_kw.as_deref() == Some("thin") {
-        style.bar_width = 6.0;
-        style.floating_width = 5.0;
+        style.floating_width = if is_thin { 5.0 } else { w };
     }
-    let style_bg = |st: &Style| -> Option<Color32> {
-        let raw = st.background_color.as_deref()?;
-        let r = resolve_vars_cow(raw, vars);
-        css::color(&r)
-    };
-    let mut thumb_color = sb.thumb.as_ref().and_then(style_bg);
-    let thumb_hover_color = sb.thumb_hover.as_ref().and_then(style_bg);
-    let mut track_color = sb
-        .track
-        .as_ref()
-        .and_then(style_bg)
-        .or_else(|| sb.bar.as_ref().and_then(style_bg));
-    if let Some(sc) = sb.color.as_deref() {
-        let r = resolve_vars_cow(sc, vars);
-        let stripped = strip_important(&r);
-        if !stripped.eq_ignore_ascii_case("auto") {
-            let mut toks = css::words_iter(stripped);
-            if let (Some(t), Some(tr)) = (toks.next(), toks.next()) {
-                if thumb_color.is_none() {
-                    thumb_color = css::color(t);
-                }
-                if track_color.is_none() {
-                    track_color = css::color(tr);
-                }
-            }
-        }
-    }
-    if let Some(tc) = thumb_color {
+    if let Some(tc) = resolved.thumb {
         let a = (f32::from(tc.a()) / 255.0).clamp(0.0, 1.0);
-        style.dormant_handle_opacity = 0.0;
+        // Keep subtle translucent thumbs auto-hiding when dormant, while
+        // themes declaring prominent/opaque scrollbar thumbs stay visible.
+        style.dormant_handle_opacity = if a >= 0.5 {
+            (a * 0.65).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         style.active_handle_opacity = a;
-        style.interact_handle_opacity = thumb_hover_color.map_or_else(
+        style.interact_handle_opacity = resolved.thumb_hover.map_or_else(
             || (a * 1.4).clamp(a, 1.0),
             |hc| (f32::from(hc.a()) / 255.0).clamp(0.0, 1.0),
         );
-    } else if let Some(hc) = thumb_hover_color {
+    } else if let Some(hc) = resolved.thumb_hover {
         style.interact_handle_opacity = (f32::from(hc.a()) / 255.0).clamp(0.0, 1.0);
     }
-    if let Some(tr) = track_color {
+    if let Some(tr) = resolved.track {
         let a = (f32::from(tr.a()) / 255.0).clamp(0.0, 1.0);
-        style.dormant_background_opacity = 0.0;
+        style.dormant_background_opacity = if a > 0.0 {
+            (a * 0.5).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         style.active_background_opacity = (a * 0.8).clamp(0.0, 1.0);
         style.interact_background_opacity = a;
+    }
+    if resolved.always_visible && resolved.track.is_some_and(|c| c.a() >= 128) {
+        style.floating = false;
     }
     style
 }
@@ -11155,6 +11497,194 @@ pub fn wave_tokens(p: &Palette) -> BTreeMap<String, String> {
             out.push((format!("--wave-color-opacity-{name}-{step}"), alpha(c, a)));
         }
     }
+    // TIDAL 2.49 `--market-core-*` and `--frosted-glass-*` design tokens for
+    // both Dark and Light palettes so `var()` / `color-mix()` resolve cleanly.
+    let (surf5, surf10, surf20, surf30) = if p.dark {
+        if p.tidal_dark() {
+            (
+                "#080808".into(),
+                "#141414".into(),
+                "#1c1c1c".into(),
+                "#2d2d2d".into(),
+            )
+        } else {
+            (
+                hex(blend(p.window, p.panel, 0.5)),
+                hex(p.panel),
+                hex(p.surface),
+                hex(p.overlay),
+            )
+        }
+    } else {
+        (hex(p.window), hex(p.panel), hex(p.surface), hex(p.overlay))
+    };
+    let (fill10, fill20, fill30, fill40, fill50) = if p.dark {
+        (
+            "rgba(255, 255, 255, 0.95)",
+            "rgba(255, 255, 255, 0.35)",
+            "rgba(255, 255, 255, 0.15)",
+            "rgba(255, 255, 255, 0.08)",
+            "rgba(255, 255, 255, 0.05)",
+        )
+    } else {
+        (
+            "rgba(0, 0, 0, 0.9)",
+            "rgba(0, 0, 0, 0.42)",
+            "rgba(0, 0, 0, 0.15)",
+            "rgba(0, 0, 0, 0.05)",
+            "rgba(0, 0, 0, 0.03)",
+        )
+    };
+    let (text10, text20, text30) = if p.dark && p.tidal_dark() {
+        (
+            "rgba(255, 255, 255, 0.95)".into(),
+            "rgba(255, 255, 255, 0.55)".into(),
+            "rgba(255, 255, 255, 0.3)".into(),
+        )
+    } else {
+        (hex(p.text), hex(p.secondary), hex(p.dim))
+    };
+    let market_tokens: [(&str, String); 34] = [
+        ("--market-core-surface-5-color", surf5),
+        ("--market-core-surface-10-color", surf10.clone()),
+        ("--market-core-surface-20-color", surf20.clone()),
+        ("--market-core-surface-30-color", surf30.clone()),
+        ("--market-core-surface-10-dark-mode-color", "#141414".into()),
+        ("--market-core-surface-20-dark-mode-color", "#1c1c1c".into()),
+        ("--market-core-surface-30-dark-mode-color", "#2d2d2d".into()),
+        (
+            "--market-core-surface-10-light-mode-color",
+            "#ffffff".into(),
+        ),
+        (
+            "--market-core-surface-20-light-mode-color",
+            "#ffffff".into(),
+        ),
+        (
+            "--market-core-surface-30-light-mode-color",
+            "#ffffff".into(),
+        ),
+        ("--market-core-fill-10-color", fill10.into()),
+        ("--market-core-fill-20-color", fill20.into()),
+        ("--market-core-fill-30-color", fill30.into()),
+        ("--market-core-fill-40-color", fill40.into()),
+        ("--market-core-fill-50-color", fill50.into()),
+        (
+            "--market-core-fill-10-dark-mode-color",
+            "rgba(255, 255, 255, 0.95)".into(),
+        ),
+        (
+            "--market-core-fill-30-dark-mode-color",
+            "rgba(255, 255, 255, 0.15)".into(),
+        ),
+        (
+            "--market-core-fill-10-light-mode-color",
+            "rgba(0, 0, 0, 0.9)".into(),
+        ),
+        (
+            "--market-core-fill-30-light-mode-color",
+            "rgba(0, 0, 0, 0.15)".into(),
+        ),
+        (
+            "--market-core-fill-black-color",
+            if p.dark {
+                hex(p.window)
+            } else {
+                "#000000".into()
+            },
+        ),
+        (
+            "--market-core-fill-white-color",
+            if p.dark {
+                "#ffffff".into()
+            } else {
+                hex(p.window)
+            },
+        ),
+        ("--market-core-text-10-color", text10),
+        ("--market-core-text-20-color", text20),
+        ("--market-core-text-30-color", text30),
+        (
+            "--market-core-divider-10-dark-mode-color",
+            "rgba(255, 255, 255, 0.3)".into(),
+        ),
+        (
+            "--market-core-divider-20-dark-mode-color",
+            "rgba(255, 255, 255, 0.08)".into(),
+        ),
+        (
+            "--market-core-divider-10-light-mode-color",
+            "rgba(0, 0, 0, 0.3)".into(),
+        ),
+        (
+            "--market-core-divider-20-light-mode-color",
+            "rgba(0, 0, 0, 0.05)".into(),
+        ),
+        (
+            "--market-core-divider-10-color",
+            if p.dark {
+                "rgba(255, 255, 255, 0.3)".into()
+            } else {
+                "rgba(0, 0, 0, 0.3)".into()
+            },
+        ),
+        ("--market-core-divider-20-color", hex(p.hairline())),
+        (
+            "--market-core-teal-text-color",
+            if p.dark {
+                "#16d8a7".into()
+            } else {
+                "#0c785d".into()
+            },
+        ),
+        (
+            "--market-core-yellow-text-dark-mode-color",
+            "#ffbf00".into(),
+        ),
+        (
+            "--market-core-yellow-text-light-mode-color",
+            "#8a6600".into(),
+        ),
+        (
+            "--frosted-glass-floating-surface",
+            if p.dark {
+                "rgba(40, 40, 40, 0.75)".into()
+            } else {
+                "rgba(219, 219, 219, 0.35)".into()
+            },
+        ),
+    ];
+    for (k, v) in market_tokens {
+        out.push((k.to_string(), v));
+    }
+    out.push((
+        "--market-core-yellow-text-color".into(),
+        if p.dark {
+            "#ffbf00".into()
+        } else {
+            "#8a6600".into()
+        },
+    ));
+    out.push((
+        "--market-core-red-text-color".into(),
+        if p.dark {
+            "#ff5a76".into()
+        } else {
+            "#bf0020".into()
+        },
+    ));
+    out.push((
+        "--market-core-blue-text-color".into(),
+        if p.dark {
+            "#4a95ff".into()
+        } else {
+            "#005ad9".into()
+        },
+    ));
+    out.push((
+        "--frosted-glass-nav-blur".into(),
+        "blur(20px) saturate(180%)".into(),
+    ));
     out.into_iter().collect()
 }
 
@@ -11233,7 +11763,15 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
     let same_side = |c: &Color32| (luminance(*c) < 0.5) == base.dark;
     let own_window = market_black.filter(same_side);
     let painted = painted.or(market_black.filter(|c| !same_side(c)));
-    let tokens = painted.is_some();
+    let has_light_base_ramp = !base.dark
+        && var(&[
+            "--wave-color-solid-base-fill",
+            "--wave-color-solid-base-base",
+            "--wave-color-background",
+            "--wave-color-solid-base-darkest",
+        ])
+        .is_some();
+    let tokens = painted.is_some() || has_light_base_ramp;
     let ramp = |names: &[&str]| if tokens { var(names) } else { None };
     if let Some(c) = ramp(&[
         "--wave-color-solid-base-fill",
@@ -11304,6 +11842,51 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
     if let Some(c) = ramp(&["--wave-color-border"]) {
         p.outline = opaque_over(c, p.window);
     }
+    // Explicit `:root` `--market-core-*` surface and divider tokens apply on
+    // both dark and light palettes (TIDAL 2.49 reads these directly for panels,
+    // cards, menus, and hairlines).
+    let is_dark = p.dark;
+    let mode_surf = |lvl: &str| {
+        if is_dark {
+            var(&[
+                &format!("--market-core-surface-{lvl}-color"),
+                &format!("--market-core-surface-{lvl}-dark-mode-color"),
+            ])
+        } else {
+            var(&[
+                &format!("--market-core-surface-{lvl}-color"),
+                &format!("--market-core-surface-{lvl}-light-mode-color"),
+            ])
+        }
+    };
+    if let Some(c) = mode_surf("10") {
+        p.panel = opaque_over(c, p.window);
+    }
+    if let Some(c) = mode_surf("20") {
+        p.surface = opaque_over(c, p.window);
+        p.surface_hover = blend(p.surface, p.text, 0.05);
+        p.surface_active = blend(p.surface, p.text, 0.1);
+    }
+    if let Some(c) = mode_surf("30") {
+        p.overlay = opaque_over(c, p.window);
+        p.own_menu = true;
+    }
+    let divider_token = if p.dark {
+        var(&[
+            "--market-core-divider-20-color",
+            "--market-core-divider-20-dark-mode-color",
+            "--market-core-divider-10-dark-mode-color",
+        ])
+    } else {
+        var(&[
+            "--market-core-divider-20-color",
+            "--market-core-divider-20-light-mode-color",
+            "--market-core-divider-10-light-mode-color",
+        ])
+    };
+    if let Some(c) = divider_token {
+        p.outline = opaque_over(c, p.window);
+    }
     let page_text = o
         .page
         .color
@@ -11321,6 +11904,7 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
                 "--wave-color-text-main",
                 "--wave-color-text",
                 "--wave-color-solid-contrast-fill",
+                "--market-core-text-10-color",
             ])
         })
         .or(page_text)
@@ -11349,29 +11933,27 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
                 "--wave-color-opacity-contrast-fill-ultra-thick",
             ])
         })
+        .or_else(|| var(&["--market-core-text-20-color"]))
     {
         p.secondary = opaque_over(c, p.window);
     }
     if let Some(c) = ramp(&[
         "--wave-color-text-tertiary",
         "--wave-color-solid-contrast-darkest",
-    ]) {
+    ])
+    .or_else(|| var(&["--market-core-text-30-color"]))
+    {
         p.dim = opaque_over(c, p.window);
     }
-    // On a dark window TIDAL's accent never comes from the root tokens:
-    // Rose Pine's light blue, Black Glow's grey and Minimalist Black's
-    // green all leave TIDAL's teal on the playing playlist and in the
-    // queue. A theme that paints a light window restyles what TIDAL draws
-    // in its accent with its token (the cotton candy family's black
-    // playing row, Tidal Light's dark teal), where TIDAL's bright teal
-    // would be unreadable.
-    if !p.dark
-        && let Some(c) = ramp(&[
-            "--wave-color-solid-accent-fill",
-            "--wave-color-solid-accent-base",
-            "--wave-color-accent",
-        ])
-    {
+    // Themes painting their own window (dark or light) apply their explicit
+    // `:root` accent token to `p.accent` (contrast-guarded by `readable()`),
+    // while dark themes that do not set an accent token keep TIDAL's teal/gold
+    // semantics in `Palette::playing_name()`.
+    if let Some(c) = ramp(&[
+        "--wave-color-solid-accent-fill",
+        "--wave-color-solid-accent-base",
+        "--wave-color-accent",
+    ]) {
         p.accent = opaque(c);
         p.accent_hover = ramp(&["--wave-color-solid-accent-bright"])
             .map(opaque)
@@ -11461,23 +12043,7 @@ pub fn blend_over(keys: &[&str], fg: Color32, bg: Color32) -> Color32 {
 }
 
 pub(crate) fn blend_css_mode(mode: &str, fg: Color32, bg: Color32) -> Color32 {
-    let [sr, sg, sb, sa] = fg.to_srgba_unmultiplied();
-    let [dr, dg, db, _] = bg.to_srgba_unmultiplied();
-    let ch = |s: u8, d: u8| -> u8 {
-        let sf = f32::from(s) / 255.0;
-        let df = f32::from(d) / 255.0;
-        let out = match mode {
-            "difference" => (df - sf).abs(),
-            "exclusion" => df + sf - 2.0 * df * sf,
-            "multiply" => df * sf,
-            "screen" => df + sf - df * sf,
-            "lighten" => df.max(sf),
-            "darken" => df.min(sf),
-            _ => sf,
-        };
-        (out.clamp(0.0, 1.0) * 255.0).round() as u8
-    };
-    Color32::from_rgba_unmultiplied(ch(sr, dr), ch(sg, dg), ch(sb, db), sa)
+    css_blend::blend_rgb(mode, fg, bg)
 }
 
 /// The colour a theme's main container (`._mainContainer_`, `#main`, `#wimp`
@@ -12170,6 +12736,9 @@ pub enum BoxLayer {
     /// gradient fills one tile, repeated over the box from where
     /// `background-position` puts one.
     Tiled(Box<Tile>),
+    /// A `background-attachment: fixed` layer: anchored to the viewport rect
+    /// and clipped to the host box (and its rounded corners).
+    Fixed(Box<BoxLayer>),
 }
 
 /// A gradient layer drawn as tiles ([`BoxLayer::Tiled`]).
@@ -12833,13 +13402,17 @@ fn paint_own_layers_filtered(
         _ => r,
     };
     // Where an animation has the wide gradients' windows now.
-    let drift = layers
-        .iter()
-        .any(|l| match l {
+    fn layer_drifts(l: &BoxLayer) -> bool {
+        match l {
             BoxLayer::Window { .. } => true,
             BoxLayer::Paint(PageLayer::Angled(g)) => g.size != [1.0, 1.0],
+            BoxLayer::Fixed(inner) => layer_drifts(inner),
             _ => false,
-        })
+        }
+    }
+    let drift = layers
+        .iter()
+        .any(layer_drifts)
         .then(|| {
             with(|s| {
                 let host = s.host(key)?;
@@ -12906,6 +13479,9 @@ fn paint_own_layers_filtered(
             BoxLayer::Window { .. } => {}
             BoxLayer::Corners(_) => {}
             BoxLayer::Tiled(tile) => paint_tiled(ui, rect, tile, corners),
+            BoxLayer::Fixed(inner) => {
+                paint_fixed_box_layer(ui, rect, corners.map(|c| round(c)), inner, key, drift)
+            }
             BoxLayer::Paint(PageLayer::Angled(g)) => {
                 let angle = with(|s| {
                     let name = g.spin.as_deref()?;
@@ -13114,7 +13690,9 @@ impl MovingTemplate {
             .flatten()
             .any(mentions_moved)
         };
-        if style_other_mentions(&h.style)
+        if h.style.background_blend_mode.is_some()
+            || h.style.background_attachment.is_some()
+            || style_other_mentions(&h.style)
             || h.before.as_ref().is_some_and(|p| {
                 p.background_image.as_deref().is_some_and(mentions_moved) || style_other_mentions(p)
             })
@@ -13143,13 +13721,16 @@ impl MovingTemplate {
             .filter(|p| !p.hidden())
             .filter(|p| !underlay::placed(p) && (!underlay::painting() || p.has_content()))
             .collect();
-        let see_through = underlay::quiet(|| {
-            style_color(&h.style, |s| s.background_color.as_ref(), vars).is_none_or(|c| c.a() == 0)
+        let fill_alpha = underlay::quiet(|| {
+            style_color(&h.style, |s| s.background_color.as_ref(), vars).map(|c| c.a())
         });
-        let drawn = see_through.then(|| backdrop_of(h, vars)).flatten();
+        let see_through = fill_alpha.is_none_or(|a| a == 0);
+        let translucent = fill_alpha.is_none_or(|a| a < 255);
+        let drawn = translucent.then(|| backdrop_of(h, vars)).flatten();
         if let Some(backdrop) = drawn.as_ref() {
             prefix.push(BoxLayer::Backdrop(Arc::new(backdrop.clone())));
         } else if !super::backdrop::available()
+            && translucent
             && let Some(r) = std::iter::once(&h.style)
                 .chain(pseudo.iter().copied())
                 .find_map(|s| {
@@ -13282,27 +13863,180 @@ impl MovingTemplate {
             }
         }
         out.extend(self.suffix.iter().cloned());
-        if self.radius != egui::CornerRadius::ZERO
-            && out.iter().any(|l| {
-                matches!(
-                    l,
-                    BoxLayer::Paint(
-                        PageLayer::Linear { .. }
-                            | PageLayer::Angled(_)
-                            | PageLayer::Radial { .. }
-                            | PageLayer::Conic(_)
-                            | PageLayer::Dot { .. }
-                    ) | BoxLayer::Window { .. }
-                        | BoxLayer::Backdrop(_)
-                        | BoxLayer::Tiled(_)
-                        | BoxLayer::Frost(_)
-                        | BoxLayer::Image(_)
-                )
-            })
-        {
+        if self.radius != egui::CornerRadius::ZERO && out.iter().any(layer_needs_corners) {
             out.push(BoxLayer::Corners(self.radius));
         }
         out
+    }
+}
+
+fn layer_needs_corners(l: &BoxLayer) -> bool {
+    match l {
+        BoxLayer::Fixed(inner) => layer_needs_corners(inner),
+        BoxLayer::Paint(
+            PageLayer::Linear { .. }
+            | PageLayer::Angled(_)
+            | PageLayer::Radial { .. }
+            | PageLayer::Conic(_)
+            | PageLayer::Dot { .. },
+        )
+        | BoxLayer::Window { .. }
+        | BoxLayer::Backdrop(_)
+        | BoxLayer::Tiled(_)
+        | BoxLayer::Frost(_)
+        | BoxLayer::Image(_) => true,
+        _ => false,
+    }
+}
+
+/// Paints a `background-attachment: fixed` layer anchored to the viewport rect
+/// and clipped to the host box `rect` (and its rounded `corners`).
+fn paint_fixed_box_layer(
+    ui: &egui::Ui,
+    rect: Rect,
+    corners: Option<egui::CornerRadius>,
+    inner: &BoxLayer,
+    key: &str,
+    drift: Option<(f32, f32)>,
+) {
+    let vp_rect = ui.ctx().content_rect();
+    if !vp_rect.is_positive() {
+        return;
+    }
+    let clip = rect.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(clip);
+    match inner {
+        BoxLayer::Fixed(nested) => paint_fixed_box_layer(ui, rect, corners, nested, key, drift),
+        BoxLayer::Window {
+            layer,
+            scale,
+            start,
+        } => {
+            let horizontal = matches!(
+                layer,
+                PageLayer::Linear {
+                    horizontal: true,
+                    ..
+                }
+            );
+            let pos = drift.map_or(*start, |(x, y)| along_position(horizontal, x, y));
+            let windowed = window_at(layer, *scale, pos);
+            paint_layer_clipped(&painter, vp_rect, &windowed, rect, corners);
+        }
+        BoxLayer::Paint(PageLayer::Angled(g)) => {
+            let angle = with(|s| {
+                let name = g.spin.as_deref()?;
+                let host = s.host(key)?;
+                super::theme_motion::angle_at(
+                    ui.ctx(),
+                    key,
+                    &host.style,
+                    &s.overlay.keyframes,
+                    name,
+                    g.angle,
+                    host.anim_gen,
+                )
+            })
+            .unwrap_or(g.angle);
+            let position = drift.map_or(g.position, |(x, y)| [x, y]);
+            if let Some(m) = super::theme_gradient::mesh(vp_rect, None, g, angle, position) {
+                let final_mesh = match corners.filter(|c| *c != egui::CornerRadius::ZERO) {
+                    Some(cr) => clip_mesh_rounded(&m, rect, cr),
+                    None => m,
+                };
+                if !final_mesh.vertices.is_empty() {
+                    painter.add(final_mesh);
+                }
+            }
+        }
+        BoxLayer::Paint(PageLayer::Conic(c)) => {
+            let from_deg = with(|s| {
+                let name = c.spin.as_deref()?;
+                let host = s.host(key)?;
+                super::theme_motion::angle_at(
+                    ui.ctx(),
+                    key,
+                    &host.style,
+                    &s.overlay.keyframes,
+                    name,
+                    c.from_deg,
+                    host.anim_gen,
+                )
+            })
+            .unwrap_or(c.from_deg);
+            if let Some(m) = conic_box_mesh(c, from_deg, vp_rect, None, None) {
+                let final_mesh = match corners.filter(|c| *c != egui::CornerRadius::ZERO) {
+                    Some(cr) => clip_mesh_rounded(&m, rect, cr),
+                    None => m,
+                };
+                if !final_mesh.vertices.is_empty() {
+                    painter.add(final_mesh);
+                }
+            }
+        }
+        BoxLayer::Paint(layer) => paint_layer_clipped(&painter, vp_rect, layer, rect, corners),
+        BoxLayer::Tiled(tile) => {
+            let (w, h) = (
+                tile.size[0].of(vp_rect.width()),
+                tile.size[1].of(vp_rect.height()),
+            );
+            if !(w >= 1.0 && h >= 1.0 && w.is_finite() && h.is_finite()) {
+                return;
+            }
+            let (x0, y0) = if let Some(raw) = tile.pos_raw.as_deref() {
+                let off = super::plugin_slots::resolve_bg_position(
+                    Some(raw),
+                    vp_rect.size(),
+                    egui::vec2(w, h),
+                    14.0,
+                    viewport(),
+                );
+                (vp_rect.left() + off.x, vp_rect.top() + off.y)
+            } else {
+                (
+                    vp_rect.left() + tile.at[0].of(vp_rect.width() - w),
+                    vp_rect.top() + tile.at[1].of(vp_rect.height() - h),
+                )
+            };
+            let starts = |origin: f32, size: f32, lo: f32, hi: f32, repeat: bool| -> Vec<f32> {
+                if !repeat {
+                    return vec![origin];
+                }
+                let first = origin - ((origin - lo) / size).ceil() * size;
+                let n = ((hi - first) / size).ceil().max(0.0) as usize;
+                (0..n.min(MAX_TILES + 1))
+                    .map(|i| first + size * i as f32)
+                    .collect()
+            };
+            let xs = starts(x0, w, clip.left(), clip.right(), tile.repeat[0]);
+            let ys = starts(y0, h, clip.top(), clip.bottom(), tile.repeat[1]);
+            if xs.len() * ys.len() > MAX_TILES {
+                paint_layer_clipped(&painter, vp_rect, &tile.layer, rect, corners);
+                return;
+            }
+            for &y in &ys {
+                for &x in &xs {
+                    let one = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+                    if one.intersects(clip) {
+                        paint_layer_clipped(&painter, one, &tile.layer, rect, corners);
+                    }
+                }
+            }
+        }
+        BoxLayer::Image(style) => {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(vp_rect));
+            child.set_clip_rect(clip);
+            super::plugin_slots::paint_style_image_rounded(
+                &child,
+                vp_rect,
+                style,
+                egui::CornerRadius::ZERO,
+            );
+        }
+        _ => {}
     }
 }
 
@@ -13383,16 +14117,19 @@ pub fn box_layers(
         .filter(|p| !p.hidden())
         .filter(|p| !underlay::placed(p) && (!underlay::painting() || p.has_content()))
         .collect();
-    // A see-through box (no fill of its own, or a clear one) whose backdrop
-    // filter is drawn ([`super::backdrop`]) shows the filtered window
-    // through it: the first of its layers, in place of the stand-ins below.
-    let see_through = underlay::quiet(|| {
-        style_color(&h.style, |s| s.background_color.as_ref(), vars).is_none_or(|c| c.a() == 0)
+    // A box with no fill or a translucent fill (`alpha < 255`) whose backdrop
+    // filter is drawn ([`super::backdrop`]) paints the filtered backdrop first
+    // before its own fill and gradient layers.
+    let fill_alpha = underlay::quiet(|| {
+        style_color(&h.style, |s| s.background_color.as_ref(), vars).map(|c| c.a())
     });
-    let drawn = see_through.then(|| backdrop_of(h, vars)).flatten();
+    let see_through = fill_alpha.is_none_or(|a| a == 0);
+    let translucent = fill_alpha.is_none_or(|a| a < 255);
+    let drawn = translucent.then(|| backdrop_of(h, vars)).flatten();
     if let Some(backdrop) = drawn.as_ref() {
         out.push(BoxLayer::Backdrop(Arc::new(backdrop.clone())));
     } else if !super::backdrop::available()
+        && translucent
         && let Some(r) = std::iter::once(&h.style)
             .chain(pseudo.iter().copied())
             .find_map(|s| {
@@ -13499,27 +14236,154 @@ pub fn box_layers(
             out.push(BoxLayer::BorderSides(Box::new(bs), r));
         }
     }
-    if radius != egui::CornerRadius::ZERO
-        && out.iter().any(|l| {
-            matches!(
-                l,
-                BoxLayer::Paint(
-                    PageLayer::Linear { .. }
-                        | PageLayer::Angled(_)
-                        | PageLayer::Radial { .. }
-                        | PageLayer::Conic(_)
-                        | PageLayer::Dot { .. }
-                ) | BoxLayer::Window { .. }
-                    | BoxLayer::Backdrop(_)
-                    | BoxLayer::Tiled(_)
-                    | BoxLayer::Frost(_)
-                    | BoxLayer::Image(_)
-            )
-        })
-    {
+    if radius != egui::CornerRadius::ZERO && out.iter().any(layer_needs_corners) {
         out.push(BoxLayer::Corners(radius));
     }
     out
+}
+
+fn page_layer_is_translucent(layer: &PageLayer) -> bool {
+    match layer {
+        PageLayer::Color(c) => c.a() > 0 && c.a() < 255,
+        PageLayer::Linear { stops, .. } | PageLayer::Radial { stops, .. } => {
+            stops.iter().any(|c| c.a() < 255)
+        }
+        PageLayer::Angled(g) => g.stops.iter().any(|(_, c)| c.a() < 255),
+        PageLayer::Conic(c) => c.stops.iter().any(|(_, col)| col.a() < 255),
+        PageLayer::Dot { color, .. } => color.a() > 0,
+        PageLayer::Url(_) => false,
+    }
+}
+
+fn box_layer_is_translucent(layer: &BoxLayer) -> bool {
+    match layer {
+        BoxLayer::Fixed(inner) => box_layer_is_translucent(inner),
+        BoxLayer::Paint(p) => page_layer_is_translucent(p),
+        BoxLayer::Tiled(t) => page_layer_is_translucent(&t.layer),
+        BoxLayer::Window { layer, .. } => page_layer_is_translucent(layer),
+        BoxLayer::Fill(c, _) => c.a() > 0 && c.a() < 255,
+        _ => false,
+    }
+}
+
+/// Paints translucent fills (`0 < alpha < 255`), translucent gradient layers,
+/// and non-hidden `::before`/`::after` layers of `key` over `rect` (used by
+/// `now_playing::backdrop_layers` so translucent washes and pseudo-element
+/// overlays paint above the blurred cover art while opaque theme backgrounds
+/// stay suppressed beneath it).
+pub(super) fn paint_translucent_and_pseudo_layers(
+    ui: &egui::Ui,
+    key: &str,
+    rect: Rect,
+    corners: egui::CornerRadius,
+) {
+    if !on() || !rect.is_positive() {
+        return;
+    }
+    let collected = underlay::quiet(|| {
+        with(|s| {
+            let h = s.host(key)?;
+            if h.hidden() {
+                return None;
+            }
+            let vars = &s.vars;
+            let vp = s.frame.viewport;
+            let translucent_fill = style_color(&h.style, |st| st.background_color.as_ref(), vars)
+                .filter(|c| c.a() > 0 && c.a() < 255);
+            let mut bg_layers = Vec::new();
+            image_layers(&h.style, vars, vp, &mut bg_layers);
+            bg_layers.retain(box_layer_is_translucent);
+
+            let radius = super::theme_layout::radii(h.style.border_radius.as_deref(), vars, vp);
+            let mut pseudo_layers = Vec::new();
+            for p in [h.before.as_ref(), h.after.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|p| !p.hidden() && !underlay::placed(p))
+            {
+                let opacity = p.opacity.as_deref().and_then(css::opacity).unwrap_or(1.0);
+                let (filter, filter_alpha) = p
+                    .filter
+                    .as_deref()
+                    .map(|raw| {
+                        let resolved = resolve_vars_cow(raw, vars);
+                        (
+                            crate::css_filter::ColorFilter::parse(&resolved),
+                            underlay::filter_opacity(&resolved),
+                        )
+                    })
+                    .unwrap_or((None, 1.0));
+                let alpha = opacity * filter_alpha;
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let start = pseudo_layers.len();
+                if let Some(c) = p
+                    .background_color
+                    .as_deref()
+                    .and_then(|v| css::color(&resolve_vars_cow(v, vars)))
+                    .filter(|c| c.a() > 0)
+                {
+                    let p_radius = p.border_radius.as_deref().map_or(corners, |v| {
+                        if strip_important(v).eq_ignore_ascii_case("inherit") {
+                            if radius != egui::CornerRadius::ZERO {
+                                radius
+                            } else {
+                                corners
+                            }
+                        } else {
+                            super::theme_layout::radii(Some(v), vars, vp)
+                        }
+                    });
+                    pseudo_layers.push(BoxLayer::Fill(c, p_radius));
+                }
+                image_layers(p, vars, vp, &mut pseudo_layers);
+                if filter.is_some() || (alpha - 1.0).abs() > 1e-4 {
+                    for layer in &mut pseudo_layers[start..] {
+                        filter_box_layer(layer, filter.as_ref(), alpha);
+                    }
+                }
+            }
+            if translucent_fill.is_none() && bg_layers.is_empty() && pseudo_layers.is_empty() {
+                return None;
+            }
+            Some((translucent_fill, bg_layers, pseudo_layers))
+        })
+    });
+    let Some((translucent_fill, bg_layers, pseudo_layers)) = collected else {
+        return;
+    };
+    let cr_opt = (corners != egui::CornerRadius::ZERO).then_some(corners);
+    if let Some(c) = translucent_fill {
+        ui.painter().rect_filled(rect, corners, c);
+    }
+    for layer in bg_layers.iter().chain(pseudo_layers.iter()) {
+        match layer {
+            BoxLayer::Fill(c, r) => {
+                let r = if *r == egui::CornerRadius::ZERO {
+                    corners
+                } else {
+                    *r
+                };
+                ui.painter().rect_filled(rect, r, *c);
+            }
+            BoxLayer::Tiled(tile) => paint_tiled(ui, rect, tile, cr_opt),
+            BoxLayer::Fixed(inner) => paint_fixed_box_layer(ui, rect, cr_opt, inner, key, None),
+            BoxLayer::Window {
+                layer,
+                scale,
+                start,
+            } => {
+                let windowed = window_at(layer, *scale, *start);
+                paint_layer_clipped(ui.painter(), rect, &windowed, rect, cr_opt);
+            }
+            BoxLayer::Paint(p) => paint_layer_clipped(ui.painter(), rect, p, rect, cr_opt),
+            BoxLayer::Image(style) => {
+                super::plugin_slots::paint_style_image_rounded(ui, rect, style, corners);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn apply_color_filter(
@@ -13581,13 +14445,15 @@ fn filter_box_layer(
         BoxLayer::Paint(p) => filter_page_layer(p, filter, opacity),
         BoxLayer::Tiled(t) => filter_page_layer(&mut t.layer, filter, opacity),
         BoxLayer::Window { layer, .. } => filter_page_layer(layer, filter, opacity),
+        BoxLayer::Fixed(inner) => filter_box_layer(inner, filter, opacity),
         _ => {}
     }
 }
 
 /// A style's `background-image` layers, bottom first, with CSS variables
-/// resolved on `background-size`, `background-position`, and `background-repeat`
-/// and comma-separated lists split cyclically per layer (`i % len`).
+/// resolved on `background-size`, `background-position`, `background-repeat`,
+/// `background-blend-mode`, and `background-attachment`, and comma-separated
+/// lists split cyclically per layer (`i % len`).
 fn image_layers(
     style: &Style,
     vars: &BTreeMap<String, String>,
@@ -13610,6 +14476,14 @@ fn image_layers(
         .background_repeat
         .as_deref()
         .map(|v| resolve_vars_cow(v, vars));
+    let blend_resolved = style
+        .background_blend_mode
+        .as_deref()
+        .map(|v| resolve_vars_cow(v, vars));
+    let attach_resolved = style
+        .background_attachment
+        .as_deref()
+        .map(|v| resolve_vars_cow(v, vars));
     let split_list = |opt: Option<&str>| -> Vec<String> {
         let Some(raw) = opt.map(strip_important).filter(|s| !s.is_empty()) else {
             return Vec::new();
@@ -13622,11 +14496,19 @@ fn image_layers(
     let sizes = split_list(size_resolved.as_deref());
     let positions = split_list(pos_resolved.as_deref());
     let repeats = split_list(rep_resolved.as_deref());
+    let blends = blend_resolved
+        .as_deref()
+        .map(css_blend::parse_blend_modes)
+        .unwrap_or_default();
+    let attachments = split_list(attach_resolved.as_deref());
     fn cyclic(list: &[String], i: usize) -> Option<&str> {
         (!list.is_empty())
             .then(|| list[i % list.len()].as_str())
             .filter(|s| !s.is_empty())
     }
+    let mut running_backdrop = underlay::quiet(|| {
+        style_color(style, |s| s.background_color.as_ref(), vars).unwrap_or(Color32::TRANSPARENT)
+    });
     for (index, layer) in css::split_top(&value, ',').iter().enumerate().rev() {
         let layer = strip_important(layer);
         if layer.is_empty() || layer.eq_ignore_ascii_case("none") {
@@ -13635,24 +14517,46 @@ fn image_layers(
         let sz = cyclic(&sizes, index);
         let ps = cyclic(&positions, index);
         let rp = cyclic(&repeats, index);
+        let bm = cyclic(&blends, index);
+        let is_fixed = cyclic(&attachments, index).is_some_and(|a| a.eq_ignore_ascii_case("fixed"));
+        let push_wrapped = |out: &mut Vec<BoxLayer>, item: BoxLayer| {
+            if is_fixed {
+                out.push(BoxLayer::Fixed(Box::new(item)));
+            } else {
+                out.push(item);
+            }
+        };
         if contains_ascii_icase(layer, "url(") {
             let mut one = style.clone();
             one.background_image = Some(layer.to_string());
             one.background_size = sz.map(str::to_string);
             one.background_position = ps.map(str::to_string);
             one.background_repeat = rp.map(str::to_string);
-            out.push(BoxLayer::Image(Box::new(one)));
-        } else if let Some(l) = page_layer(layer)
+            push_wrapped(out, BoxLayer::Image(Box::new(one)));
+        } else if let Some(mut l) = page_layer(layer)
             && l != PageLayer::Color(Color32::TRANSPARENT)
         {
+            if let Some(mode) = bm
+                && !css_blend::is_normal(mode)
+                && running_backdrop.a() > 0
+            {
+                css_blend::blend_page_layer(&mut l, mode, running_backdrop);
+            }
+            if let Some(rep) = css_blend::layer_representative_color(&l) {
+                running_backdrop =
+                    css_blend::composite_over(bm.unwrap_or("normal"), rep, running_backdrop);
+            }
             if let Some(size) = tile_of(&l, sz, ps, 0, viewport) {
-                out.push(BoxLayer::Tiled(Box::new(Tile {
-                    layer: l,
-                    size,
-                    at: tile_at(ps, 0, viewport),
-                    pos_raw: ps.map(str::to_string),
-                    repeat: tile_repeat(rp, 0),
-                })));
+                push_wrapped(
+                    out,
+                    BoxLayer::Tiled(Box::new(Tile {
+                        layer: l,
+                        size,
+                        at: tile_at(ps, 0, viewport),
+                        pos_raw: ps.map(str::to_string),
+                        repeat: tile_repeat(rp, 0),
+                    })),
+                );
                 continue;
             }
             let l = sized(l, 0, sz, ps);
@@ -13668,13 +14572,16 @@ fn image_layers(
                     let start = ps
                         .and_then(super::theme_motion::parse_position)
                         .map_or(0.0, |(x, y)| along_position(horizontal, x, y));
-                    out.push(BoxLayer::Window {
-                        layer: l,
-                        scale,
-                        start,
-                    });
+                    push_wrapped(
+                        out,
+                        BoxLayer::Window {
+                            layer: l,
+                            scale,
+                            start,
+                        },
+                    );
                 }
-                None => out.push(BoxLayer::Paint(l)),
+                None => push_wrapped(out, BoxLayer::Paint(l)),
             }
         }
     }
@@ -20523,8 +21430,8 @@ mod tests {
         o.page.background_color = Some("var(--sn-sky-top)".into());
         o.page.color = Some("rgb(250, 240, 230)".into());
         let p = themed(&base, &o);
-        // TIDAL 2.43.2 keeps its accent whatever the token says.
-        assert_eq!(p.accent, base.accent);
+        // Painted dark themes apply their explicit `:root` accent token.
+        assert_eq!(p.accent, Color32::from_rgb(0xff, 0x00, 0x00));
         assert_eq!(p.window, Color32::from_rgb(0x11, 0x22, 0x33));
         assert_eq!(p.text, Color32::from_rgb(250, 240, 230));
         assert!(p.dark);
@@ -24408,5 +25315,534 @@ mod tests {
         assert!((styled.active_handle_opacity - 0.1).abs() < 0.01);
         assert!((styled.interact_handle_opacity - 0.25).abs() < 0.01);
         assert_eq!(styled.active_background_opacity, 0.0);
+    }
+
+    #[test]
+    fn pointer_over_node_flags_forwards_element_press_drag_release_buttons_and_pointercancel() {
+        let mut o = DomOverlay {
+            version: 301,
+            ..DomOverlay::default()
+        };
+        o.hover = true;
+        test_overlay(Some(o));
+        let _ = take_test_events();
+
+        let ctx = egui::Context::default();
+        let node_rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(80.0, 40.0));
+        let inside = egui::pos2(30.0, 25.0);
+        let outside = egui::pos2(300.0, 300.0);
+
+        // Frame 1: Primary press on plugin node 42 listening for pointer + mouse presses.
+        let mut raw_down = egui::RawInput::default();
+        raw_down.events.push(egui::Event::PointerMoved(inside));
+        raw_down.events.push(egui::Event::PointerButton {
+            pos: inside,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run_ui(raw_down, |ui| {
+            pointer_over_node_flags(42, node_rect, false, true, true);
+            with(|s| pointer_events(ui.ctx(), s, &[], false));
+        });
+        let evs = take_test_events();
+        assert!(evs.iter().any(|e| {
+            e.kind == "pointerdown" && e.target == DomTarget::Node(42) && e.data["button"] == 0
+        }));
+        assert!(evs.iter().any(|e| {
+            e.kind == "mousedown" && e.target == DomTarget::Node(42) && e.data["button"] == 0
+        }));
+
+        // Frame 2: Release outside node 42 -> active drag still delivers pointerup/mouseup to node 42.
+        let mut raw_up = egui::RawInput::default();
+        raw_up.events.push(egui::Event::PointerMoved(outside));
+        raw_up.events.push(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run_ui(raw_up, |ui| {
+            with(|s| pointer_events(ui.ctx(), s, &[], false));
+        });
+        let evs = take_test_events();
+        assert!(evs.iter().any(|e| {
+            e.kind == "pointerup" && e.target == DomTarget::Node(42) && e.data["button"] == 0
+        }));
+        assert!(evs.iter().any(|e| {
+            e.kind == "mouseup" && e.target == DomTarget::Node(42) && e.data["button"] == 0
+        }));
+
+        // Frame 3: Middle button press (button: 1) then window focus loss -> pointercancel.
+        let mut raw_mid = egui::RawInput::default();
+        raw_mid.events.push(egui::Event::PointerMoved(inside));
+        raw_mid.events.push(egui::Event::PointerButton {
+            pos: inside,
+            button: egui::PointerButton::Middle,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run_ui(raw_mid, |ui| {
+            pointer_over_node_flags(42, node_rect, false, true, true);
+            with(|s| pointer_events(ui.ctx(), s, &[], false));
+        });
+        let evs = take_test_events();
+        assert!(evs.iter().any(|e| {
+            e.kind == "pointerdown" && e.target == DomTarget::Node(42) && e.data["button"] == 1
+        }));
+
+        let mut raw_blur = egui::RawInput::default();
+        raw_blur.focused = false;
+        raw_blur.events.push(egui::Event::WindowFocused(false));
+        let _ = ctx.run_ui(raw_blur, |ui| {
+            with(|s| pointer_events(ui.ctx(), s, &[], false));
+        });
+        let evs = take_test_events();
+        assert!(evs.iter().any(|e| {
+            e.kind == "pointercancel" && e.target == DomTarget::Node(42) && e.data["button"] == 1
+        }));
+
+        test_overlay(None);
+    }
+
+    #[test]
+    fn translucent_box_with_backdrop_filter_emits_gpu_backdrop_and_has_backdrop() {
+        let _gpu = super::backdrop::force(true);
+        let vars = BTreeMap::new();
+        let vp = [1280.0, 800.0];
+
+        let translucent = HostOverride {
+            style: Style {
+                background_color: Some("rgba(20, 20, 30, 0.5)".into()),
+                backdrop_filter: Some("blur(12px) saturate(1.5)".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let layers = box_layers(&translucent, &vars, vp);
+        assert!(
+            matches!(layers.first(), Some(BoxLayer::Backdrop(_))),
+            "translucent fill with backdrop-filter must emit Backdrop first: {layers:?}"
+        );
+
+        let opaque = HostOverride {
+            style: Style {
+                background_color: Some("rgb(20, 20, 30)".into()),
+                backdrop_filter: Some("blur(12px)".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let opaque_layers = box_layers(&opaque, &vars, vp);
+        assert!(
+            !opaque_layers
+                .iter()
+                .any(|l| matches!(l, BoxLayer::Backdrop(_))),
+            "fully opaque fill does not need GPU backdrop pass"
+        );
+
+        let mut o = DomOverlay {
+            version: 302,
+            ..DomOverlay::default()
+        };
+        o.hosts
+            .insert(dom_anchors::keys::HEADER.into(), translucent);
+        test_overlay(Some(o));
+        assert!(has_backdrop(dom_anchors::keys::HEADER));
+        assert!(!has_backdrop(dom_anchors::keys::SIDEBAR));
+        test_overlay(None);
+    }
+
+    #[test]
+    fn wave_tokens_and_themed_support_market_core_and_light_mode() {
+        let dark_tokens = wave_tokens(&Palette::dark());
+        assert_eq!(dark_tokens["--market-core-surface-10-color"], "#141414");
+        assert_eq!(dark_tokens["--market-core-surface-30-color"], "#2d2d2d");
+        assert_eq!(
+            dark_tokens["--frosted-glass-floating-surface"],
+            "rgba(40, 40, 40, 0.75)"
+        );
+        let light_tokens = wave_tokens(&Palette::light());
+        assert_eq!(
+            light_tokens["--frosted-glass-floating-surface"],
+            "rgba(219, 219, 219, 0.35)"
+        );
+        assert_eq!(light_tokens["--market-core-teal-text-color"], "#0c785d");
+
+        // Explicit `:root` `--market-core-*` tokens reach `themed()` even on dark base.
+        let mut o = DomOverlay::default();
+        o.vars
+            .insert("--market-core-surface-10-color".into(), "#102030".into());
+        o.vars
+            .insert("--market-core-surface-20-color".into(), "#182838".into());
+        o.vars
+            .insert("--market-core-surface-30-color".into(), "#203040".into());
+        o.vars
+            .insert("--market-core-text-10-color".into(), "#f0f4ff".into());
+        o.vars
+            .insert("--market-core-text-20-color".into(), "#b0bcd0".into());
+        o.vars
+            .insert("--market-core-divider-20-color".into(), "#304050".into());
+        let p = themed(&Palette::dark(), &o);
+        assert_eq!(p.panel, Color32::from_rgb(0x10, 0x20, 0x30));
+        assert_eq!(p.surface, Color32::from_rgb(0x18, 0x28, 0x38));
+        assert_eq!(p.overlay, Color32::from_rgb(0x20, 0x30, 0x40));
+        assert!(p.own_menu);
+        assert_eq!(p.text, Color32::from_rgb(0xf0, 0xf4, 0xff));
+        assert_eq!(p.secondary, Color32::from_rgb(0xb0, 0xbc, 0xd0));
+        assert_eq!(p.outline, Color32::from_rgb(0x30, 0x40, 0x50));
+
+        // Light base activates `--wave-color-solid-base-*` ramp without requiring `body`.
+        let mut light_o = DomOverlay::default();
+        light_o
+            .vars
+            .insert("--wave-color-solid-base-fill".into(), "#1e1e2e".into());
+        light_o
+            .vars
+            .insert("--wave-color-solid-base-brighter".into(), "#313244".into());
+        light_o
+            .vars
+            .insert("--wave-color-solid-accent-fill".into(), "#89b4fa".into());
+        let lp = themed(&Palette::light(), &light_o);
+        assert_eq!(lp.window, Color32::from_rgb(0x1e, 0x1e, 0x2e));
+        assert_eq!(lp.surface, Color32::from_rgb(0x31, 0x32, 0x44));
+        assert_eq!(lp.accent, Color32::from_rgb(0x89, 0xb4, 0xfa));
+    }
+
+    #[test]
+    fn background_blend_mode_and_attachment_fixed_in_box_layers() {
+        let vars = BTreeMap::new();
+        let vp = [1280.0, 800.0];
+        let host = HostOverride {
+            style: Style {
+                background_color: Some("rgb(200, 100, 50)".into()),
+                background_image: Some(
+                    "linear-gradient(to right, rgb(128, 255, 255), rgb(255, 128, 255))".into(),
+                ),
+                background_blend_mode: Some("multiply".into()),
+                background_attachment: Some("fixed".into()),
+                ..Style::default()
+            },
+            ..HostOverride::default()
+        };
+        let layers = box_layers(&host, &vars, vp);
+        assert_eq!(layers.len(), 1);
+        let BoxLayer::Fixed(inner) = &layers[0] else {
+            panic!("expected BoxLayer::Fixed, got {layers:?}");
+        };
+        // First stop rgb(128,255,255) multiplied over rgb(200,100,50) -> ~(100, 100, 50).
+        let first_stop = match inner.as_ref() {
+            BoxLayer::Paint(PageLayer::Angled(g)) => g.stops[0].1,
+            BoxLayer::Paint(PageLayer::Linear { stops, .. }) => stops[0],
+            other => panic!("unexpected inner layer {other:?}"),
+        };
+        assert!(first_stop.r().abs_diff(100) <= 2, "got {first_stop:?}");
+        assert!(first_stop.g().abs_diff(100) <= 2, "got {first_stop:?}");
+        assert!(first_stop.b().abs_diff(50) <= 2, "got {first_stop:?}");
+    }
+
+    #[test]
+    fn scrollbar_theme_preserves_rgb_border_radius_and_dormant_visibility() {
+        use crate::luna::dom::ScrollbarOverlay;
+        let sb = ScrollbarOverlay {
+            bar: Some(Style {
+                width: Some("10px".into()),
+                ..Style::default()
+            }),
+            track: Some(Style {
+                background_color: Some("rgb(20, 24, 36)".into()),
+                ..Style::default()
+            }),
+            thumb: Some(Style {
+                background_color: Some("rgb(137, 180, 250)".into()),
+                border: Some("1px solid rgb(203, 166, 247)".into()),
+                border_radius: Some("6px".into()),
+                ..Style::default()
+            }),
+            thumb_hover: Some(Style {
+                background_color: Some("rgb(180, 190, 254)".into()),
+                ..Style::default()
+            }),
+            ..Default::default()
+        };
+        let resolved = resolve_scrollbar_theme(&sb, &BTreeMap::new(), [1280.0, 800.0]);
+        assert!(!resolved.hidden);
+        assert_eq!(resolved.width, Some(10.0));
+        assert_eq!(resolved.thumb, Some(Color32::from_rgb(137, 180, 250)));
+        assert_eq!(resolved.thumb_hover, Some(Color32::from_rgb(180, 190, 254)));
+        assert_eq!(resolved.track, Some(Color32::from_rgb(20, 24, 36)));
+        assert_eq!(
+            resolved.border_color,
+            Some(Color32::from_rgb(203, 166, 247))
+        );
+        assert!((resolved.border_width - 1.0).abs() < 0.01);
+        assert_eq!(resolved.corner_radius, Some(egui::CornerRadius::same(6)));
+        assert!(resolved.always_visible);
+
+        let egui_sb = apply_scrollbar_overlay(
+            crate::theme::default_scroll_style(),
+            &sb,
+            &BTreeMap::new(),
+            [1280.0, 800.0],
+        );
+        assert!(egui_sb.dormant_handle_opacity >= 0.5);
+        assert!(egui_sb.dormant_background_opacity > 0.0);
+        assert!(!egui_sb.floating);
+    }
+
+    #[test]
+    fn paint_themed_icon_and_paint_card_layers_respect_theme_look() {
+        let mut o = DomOverlay {
+            version: 303,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "test:icon".into(),
+            HostOverride {
+                style: Style {
+                    fill: Some("rgb(245, 194, 231)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "test:card".into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgb(30, 30, 46)".into()),
+                    border: Some("2px solid rgb(137, 180, 250)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        test_clear_underlay();
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let r = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 100.0));
+        let mut resolved_icon = Color32::TRANSPARENT;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            resolved_icon = paint_themed_icon(
+                ui,
+                "test:icon",
+                crate::theme::Icon::Play,
+                r,
+                16.0,
+                Color32::WHITE,
+            );
+            paint_card_layers(ui, "test:card", r, egui::CornerRadius::same(8));
+        });
+        out.textures_delta.clear();
+        assert_eq!(resolved_icon, Color32::from_rgb(245, 194, 231));
+        assert!(underlay::border_claimed("test:card"));
+        assert!(underlay::fill_claimed("test:card"));
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(21.0, 50.0), Color32::BLACK),
+            Color32::from_rgb(137, 180, 250)
+        );
+        test_clear_underlay();
+        test_overlay(None);
+    }
+
+    #[test]
+    fn now_playing_paints_translucent_and_pseudo_layers_over_cover() {
+        use crate::luna::dom_anchors::keys;
+        let cover_fill = Color32::from_rgb(16, 20, 28);
+        let wash = Color32::from_rgba_unmultiplied(80, 20, 120, 128);
+        let pseudo_tint = Color32::from_rgba_unmultiplied(240, 120, 180, 96);
+        let mut o = DomOverlay {
+            version: 304,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            keys::NP_BACKGROUND.into(),
+            HostOverride {
+                style: Style {
+                    background_color: Some("rgba(80, 20, 120, 0.502)".into()),
+                    ..Style::default()
+                },
+                before: Some(Style {
+                    content: Some("\"\"".into()),
+                    background_color: Some("rgba(240, 120, 180, 0.376)".into()),
+                    ..Style::default()
+                }),
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::now_playing::backdrop_layers(ui, rect, rect, |ui| {
+                ui.painter().rect_filled(rect, 0.0, cover_fill);
+            });
+        });
+        out.textures_delta.clear();
+        let fills: Vec<Color32> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        assert!(fills.contains(&cover_fill));
+        assert!(
+            fills
+                .iter()
+                .any(|c| c.r().abs_diff(wash.r()) <= 2 && c.a().abs_diff(wash.a()) <= 2),
+            "translucent NP_BACKGROUND fill must paint over cover: {fills:?}"
+        );
+        assert!(
+            fills.iter().any(|c| {
+                c.r().abs_diff(pseudo_tint.r()) <= 2 && c.a().abs_diff(pseudo_tint.a()) <= 2
+            }),
+            "NP_BACKGROUND ::before layer must paint over cover: {fills:?}"
+        );
+        test_overlay(None);
+    }
+
+    #[test]
+    fn underlay_applies_filter_blur_clip_path_circle_and_mask_composite() {
+        use crate::luna::dom::{HostNode, HostTree};
+        let _gpu = super::backdrop::force(true);
+        let mut o = DomOverlay {
+            version: 305,
+            ..DomOverlay::default()
+        };
+        o.hosts.insert(
+            "fx:blur".into(),
+            HostOverride {
+                style: Style {
+                    filter: Some("blur(10px)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "fx:clip".into(),
+            HostOverride {
+                style: Style {
+                    clip_path: Some("circle(30px at 50% 50%)".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        o.hosts.insert(
+            "fx:mask".into(),
+            HostOverride {
+                style: Style {
+                    mask_image: Some(
+                        "linear-gradient(to right, rgba(0,0,0,0), rgba(0,0,0,1))".into(),
+                    ),
+                    mask_size: Some("50px 100px".into()),
+                    mask_position: Some("right top".into()),
+                    mask_repeat: Some("no-repeat".into()),
+                    mask_composite: Some("add".into()),
+                    ..Style::default()
+                },
+                ..HostOverride::default()
+            },
+        );
+        test_overlay(Some(o));
+        test_clear_underlay();
+
+        let tree = Arc::new(HostTree {
+            viewport: [600.0, 200.0],
+            nodes: vec![
+                HostNode {
+                    key: "fx:root".into(),
+                    tag: "div".into(),
+                    rect: Some([0.0, 0.0, 600.0, 200.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "fx:blur".into(),
+                    parent: Some("fx:root".into()),
+                    tag: "div".into(),
+                    rect: Some([20.0, 20.0, 100.0, 100.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "fx:clip".into(),
+                    parent: Some("fx:root".into()),
+                    tag: "div".into(),
+                    rect: Some([160.0, 20.0, 100.0, 100.0]),
+                    ..HostNode::default()
+                },
+                HostNode {
+                    key: "fx:mask".into(),
+                    parent: Some("fx:root".into()),
+                    tag: "div".into(),
+                    rect: Some([300.0, 20.0, 100.0, 100.0]),
+                    ..HostNode::default()
+                },
+            ],
+            ..HostTree::default()
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.painter().rect_filled(
+                Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 100.0)),
+                0.0,
+                Color32::from_rgb(200, 60, 60),
+            );
+            ui.painter().rect_filled(
+                Rect::from_min_size(egui::pos2(160.0, 20.0), egui::vec2(100.0, 100.0)),
+                0.0,
+                Color32::from_rgb(60, 200, 60),
+            );
+            ui.painter().rect_filled(
+                Rect::from_min_size(egui::pos2(300.0, 20.0), egui::vec2(100.0, 100.0)),
+                0.0,
+                Color32::from_rgb(60, 60, 200),
+            );
+            test_underlay_flush(ui.ctx(), tree.clone());
+        });
+        out.textures_delta.clear();
+
+        // 1) filter: blur(10px) emitted a GPU PaintCallback shape when backdrop::available() is true.
+        fn has_callback(s: &egui::Shape) -> bool {
+            match s {
+                egui::Shape::Callback(_) => true,
+                egui::Shape::Vec(v) => v.iter().any(has_callback),
+                _ => false,
+            }
+        }
+        assert!(
+            out.shapes.iter().any(|c| has_callback(&c.shape)),
+            "filter: blur() must emit GPU blur callback"
+        );
+
+        // 2) clip-path: circle(30px at 50% 50%) keeps center (210, 70) and clips corner (165, 25).
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(210.0, 70.0), Color32::BLACK),
+            Color32::from_rgb(60, 200, 60)
+        );
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(165.0, 25.0), Color32::BLACK),
+            Color32::BLACK
+        );
+
+        // 3) mask-size: 50px 100px; mask-position: right top; mask-repeat: no-repeat masks out left half.
+        assert_eq!(
+            test_colour_at(&out.shapes, egui::pos2(315.0, 70.0), Color32::BLACK),
+            Color32::BLACK
+        );
+        assert_ne!(
+            test_colour_at(&out.shapes, egui::pos2(395.0, 70.0), Color32::BLACK),
+            Color32::BLACK
+        );
+
+        test_clear_underlay();
+        test_overlay(None);
     }
 }

@@ -201,23 +201,19 @@ pub(super) fn painting() -> bool {
 }
 
 /// Shell boxes whose background fill is painted natively by the window layout.
+/// Menus (`THEME_MENU` / `THEME_SUBMENU`) are claimed dynamically at runtime
+/// by `anchor_look::paint_menu_boxes` so unclaimed theme fills are not blocked.
 const SHELL_FILL: &[&str] = &[
     keys::FOOTER,
     keys::SIDEBAR,
     keys::MAIN,
     keys::MAIN_CONTAINER,
     keys::QUEUE_PANEL,
-    keys::THEME_MENU,
-    keys::THEME_SUBMENU,
 ];
 
 /// Shell boxes whose borders are painted natively by the window layout.
-const SHELL_BORDERS: &[&str] = &[
-    keys::QUEUE_PANEL,
-    keys::THEME_MENU,
-    keys::THEME_MENU_BOX,
-    keys::THEME_SUBMENU,
-];
+/// `THEME_MENU_BOX` is claimed dynamically by `anchor_look::paint_menu_boxes`.
+const SHELL_BORDERS: &[&str] = &[keys::QUEUE_PANEL, keys::THEME_MENU, keys::THEME_SUBMENU];
 
 /// Shell boxes laid out / filtered / transformed natively by `theme_layout`
 /// and shell panels.
@@ -457,7 +453,7 @@ pub(super) fn claim_filter() {
 }
 
 fn filter_claimed(key: &str) -> bool {
-    SHELL_LAYOUT.contains(&key) || has_claim(key, CLAIM_FILTERED)
+    has_claim(key, CLAIM_FILTERED)
 }
 
 /// The `opacity()` functions of a `filter`, multiplied.
@@ -625,15 +621,18 @@ impl UnderlayFlags {
                 continue;
             }
             let st = &h.style;
+            let pseudo_any = |pred: fn(&crate::luna::dom::Style) -> bool| {
+                h.before.as_ref().is_some_and(pred) || h.after.as_ref().is_some_and(pred)
+            };
             f.has_hidden |= h.hidden();
             f.has_color |= st.color.is_some();
             f.has_text_shadow |= st.text_shadow.is_some();
             f.has_icon_fill |= st.fill.is_some() || st.color.is_some();
             f.has_transform |=
                 st.transform.is_some() || st.animation.is_some() || st.custom.is_some();
-            f.has_filter |= st.filter.is_some();
-            f.has_mask |= st.mask_image.is_some();
-            f.has_clip_path |= st.clip_path.is_some();
+            f.has_filter |= st.filter.is_some() || pseudo_any(|p| p.filter.is_some());
+            f.has_mask |= st.mask_image.is_some() || pseudo_any(|p| p.mask_image.is_some());
+            f.has_clip_path |= st.clip_path.is_some() || pseudo_any(|p| p.clip_path.is_some());
             f.has_pseudos |= h.before.is_some() || h.after.is_some();
             f.has_box_style |= st.background_color.is_some()
                 || st.background_image.is_some()
@@ -1419,6 +1418,10 @@ struct PreparedFilter {
     r: Rect,
     node: usize,
     filter: Option<crate::css_filter::ColorFilter>,
+    has_color_steps: bool,
+    blur: f32,
+    key_hash: u64,
+    style_hash: u64,
     opacity: f32,
     inverts: bool,
     drop_shadows: Vec<super::super::theme_layout::BoxShadowLayer>,
@@ -1428,12 +1431,25 @@ struct PreparedFilter {
 enum ParsedMask {
     Linear(super::LinearMask, Option<Vec<(Rect, f32)>>),
     Radial(super::RadialMask),
+    Composite(super::css_mask::CompositeMask),
 }
 
 struct PreparedMask {
     r: Rect,
     node: usize,
     mask: ParsedMask,
+}
+
+struct RawMaskItem {
+    layer: LayerId,
+    r: Rect,
+    image: String,
+    size: Option<String>,
+    position: Option<String>,
+    repeat: Option<String>,
+    composite: Option<String>,
+    node: usize,
+    em: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1451,7 +1467,11 @@ type BoxLayerPlan = (LayerId, Vec<Boxed>, Vec<(Rect, usize)>, YBands);
 type IconLayerPlan = (LayerId, Vec<(Rect, egui::Color32)>, YBands);
 type InkedLayerPlan = (LayerId, Vec<(Rect, InkedColor)>, YBands);
 type TextShadowLayerPlan = (LayerId, Vec<(Rect, CachedTextShadow)>, YBands);
-type ClipPathLayerPlan = (LayerId, Vec<(Rect, Rect, usize)>, YBands);
+type ClipPathLayerPlan = (
+    LayerId,
+    Vec<(Rect, super::css_clip::ClipShape, usize)>,
+    YBands,
+);
 type RawInkedEntry = (LayerId, Rect, Option<(String, bool, bool)>);
 
 struct FlushPlan {
@@ -1646,14 +1666,15 @@ enum FlushInput {
 
 struct RawFlushData {
     key: FlushPlanKey,
+    overlay_version: u64,
     parts: Vec<(String, LayerId, usize)>,
     boxes: Layered,
     movers: Vec<(LayerId, String, Rect, usize)>,
     filters: Vec<(LayerId, Rect, String, usize, String, bool)>,
     inked: Vec<RawInkedEntry>,
     text_shadows: Vec<(LayerId, Rect, CachedTextShadow)>,
-    masks: Vec<(LayerId, Rect, String, usize, f32)>,
-    clip_paths: Vec<(LayerId, Rect, Rect, usize)>,
+    masks: Vec<RawMaskItem>,
+    clip_paths: Vec<(LayerId, Rect, super::css_clip::ClipShape, usize)>,
     icons: Vec<(LayerId, Rect, String, String)>,
     drawn: Drawn,
     shell_floor: Vec<(LayerId, usize)>,
@@ -1797,10 +1818,10 @@ pub(super) fn flush(ctx: &egui::Context) {
             Vec::new()
         };
         let mut any_text_shadow = false;
-        // Native anchors carrying `mask-image: linear-gradient(...)` or `radial-gradient(...)`.
-        let mut masks: Vec<(LayerId, Rect, String, usize, f32)> = Vec::new();
-        // Native anchors carrying `clip-path: inset(...)`.
-        let mut clip_paths: Vec<(LayerId, Rect, Rect, usize)> = Vec::new();
+        // Native anchors carrying `mask-image` (gradients or `url(...)`).
+        let mut masks: Vec<RawMaskItem> = Vec::new();
+        // Native anchors carrying `clip-path` (`inset`, `circle`, `ellipse`, `polygon`).
+        let mut clip_paths: Vec<(LayerId, Rect, super::css_clip::ClipShape, usize)> = Vec::new();
         // The icons a theme colours and no part reads: the `svg`, and
         // what it holds that the theme fills.
         let mut icons: Vec<(LayerId, Rect, String, String)> = Vec::new();
@@ -2048,7 +2069,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 && let Some(m) = host.style.mask_image.as_deref()
             {
                 let resolved = super::resolve_vars_cow(m, &s.vars);
-                if super::is_linear_mask(&resolved) || super::is_radial_mask(&resolved) {
+                if super::css_mask::has_supported_mask(&resolved) {
                     let em = host
                         .style
                         .font_size
@@ -2063,17 +2084,44 @@ pub(super) fn flush(ctx: &egui::Context) {
                         })
                         .filter(|n| *n > 0.0)
                         .unwrap_or(14.0);
-                    masks.push((layer, r, resolved.into_owned(), i, em));
+                    let opt_res = |opt: Option<&String>| {
+                        opt.map(|v| super::resolve_vars_cow(v, &s.vars).into_owned())
+                    };
+                    masks.push(RawMaskItem {
+                        layer,
+                        r,
+                        image: resolved.into_owned(),
+                        size: opt_res(host.style.mask_size.as_ref()),
+                        position: opt_res(host.style.mask_position.as_ref()),
+                        repeat: opt_res(host.style.mask_repeat.as_ref()),
+                        composite: opt_res(host.style.mask_composite.as_ref()),
+                        node: i,
+                        em,
+                    });
                 }
             }
             if flags.has_clip_path
                 && let Some(cp) = host.style.clip_path.as_deref()
             {
                 let resolved = super::resolve_vars_cow(cp, &s.vars);
-                if let Some((clip_r, _)) =
-                    super::css::parse_clip_path_inset(&resolved, r, 14.0, s.frame.viewport)
+                let em = host
+                    .style
+                    .font_size
+                    .as_deref()
+                    .and_then(|v| {
+                        super::css::length(
+                            &super::resolve_vars_cow(v, &s.vars),
+                            14.0,
+                            14.0,
+                            s.frame.viewport,
+                        )
+                    })
+                    .filter(|n| *n > 0.0)
+                    .unwrap_or(14.0);
+                if let Some(shape) =
+                    super::css_clip::parse_clip_path(&resolved, r, em, s.frame.viewport)
                 {
-                    clip_paths.push((layer, r, clip_r, i));
+                    clip_paths.push((layer, r, shape, i));
                 }
             }
             if !flags.has_box_style && !flags.has_pseudos {
@@ -2148,6 +2196,49 @@ pub(super) fn flush(ctx: &egui::Context) {
                     if style.transform.is_some() || style.animation.is_some() {
                         movers.push((layer, key.clone(), at, of));
                     }
+                    if flags.has_filter
+                        && let Some(f) = style.filter.as_deref()
+                    {
+                        filters.push((
+                            layer,
+                            at,
+                            super::resolve_vars_cow(f, &s.vars).into_owned(),
+                            of,
+                            key.clone(),
+                            false,
+                        ));
+                    }
+                    if flags.has_mask
+                        && let Some(m) = style.mask_image.as_deref()
+                    {
+                        let resolved = super::resolve_vars_cow(m, &s.vars);
+                        if super::css_mask::has_supported_mask(&resolved) {
+                            let opt_res = |opt: Option<&String>| {
+                                opt.map(|v| super::resolve_vars_cow(v, &s.vars).into_owned())
+                            };
+                            masks.push(RawMaskItem {
+                                layer,
+                                r: at,
+                                image: resolved.into_owned(),
+                                size: opt_res(style.mask_size.as_ref()),
+                                position: opt_res(style.mask_position.as_ref()),
+                                repeat: opt_res(style.mask_repeat.as_ref()),
+                                composite: opt_res(style.mask_composite.as_ref()),
+                                node: of,
+                                em: 14.0,
+                            });
+                        }
+                    }
+                    if flags.has_clip_path
+                        && let Some(cp) = style.clip_path.as_deref()
+                    {
+                        let resolved = super::resolve_vars_cow(cp, &s.vars);
+                        if let Some(shape) =
+                            super::css_clip::parse_clip_path(&resolved, at, 14.0, s.frame.viewport)
+                        {
+                            clip_paths.push((layer, at, shape, of));
+                        }
+                    }
                     let mut inside = within.clone();
                     if host.style.opacity.is_some() {
                         inside.insert(0, node.key.clone());
@@ -2198,6 +2289,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             .collect();
         Some(FlushInput::Build(Box::new(RawFlushData {
             key: plan_key,
+            overlay_version: s.overlay.version,
             parts,
             boxes,
             movers,
@@ -2217,7 +2309,7 @@ pub(super) fn flush(ctx: &egui::Context) {
     let plan = match input {
         FlushInput::Cached(cached) => cached,
         FlushInput::Build(raw) => {
-            let built = Arc::new(build_flush_plan(*raw, ppp));
+            let built = Arc::new(build_flush_plan(*raw, ctx, ppp));
             with(|s| s.underlay.plan = Some(Arc::clone(&built)));
             built
         }
@@ -2363,10 +2455,12 @@ pub(super) fn flush(ctx: &egui::Context) {
     // What a theme filters, the boxes just painted too (pre-parsed + pre-banded).
     for (layer, prepared, fbands) in &plan.filter_layers {
         let layer = *layer;
+        let gpu_blur = super::super::backdrop::available();
         ctx.graphics_mut(|g| {
             let list = g.entry(layer);
             let bounds = ensure_layer_bounds(&mut layer_bounds, list, layer);
             let mut hits: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut blur_targets: Vec<(Option<usize>, u64)> = vec![(None, 0u64); prepared.len()];
             for (i, c) in list.all_entries().enumerate() {
                 let b = bounds[i];
                 if !b.is_positive() {
@@ -2376,11 +2470,21 @@ pub(super) fn flush(ctx: &egui::Context) {
                 let is_mesh = matches!(c.shape, egui::Shape::Mesh(_));
                 for &fi in fbands.band(b.center().y) {
                     let f = &prepared[fi];
-                    if is_mesh && !drawn.has_content(f.node) && f.drop_shadows.is_empty() {
+                    if is_mesh
+                        && !drawn.has_content(f.node)
+                        && f.drop_shadows.is_empty()
+                        && f.blur < 0.5
+                    {
                         continue;
                     }
                     if f.r.expand(2.0).contains_rect(b) && drawn.mine(layer, i, b, f.node) {
                         matched.push(fi);
+                        if f.blur >= 0.5 {
+                            let slot = &mut blur_targets[fi];
+                            slot.0 = Some(i);
+                            slot.1 = slot.1.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                ^ shape_blur_fingerprint(&c.shape, b);
+                        }
                     }
                 }
                 if !matched.is_empty() {
@@ -2390,7 +2494,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             for (i, matched) in hits {
                 for fi in matched {
                     let f = &prepared[fi];
-                    if f.filter.is_some() || f.opacity < 0.999 {
+                    if f.has_color_steps || f.opacity < 0.999 {
                         FILTER
                             .with(|cell| *cell.borrow_mut() = Some((f.filter.clone(), f.opacity)));
                         list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
@@ -2408,9 +2512,38 @@ pub(super) fn flush(ctx: &egui::Context) {
                             apply_drop_shadows(&mut c.shape, &f.drop_shadows, f.corners);
                         });
                     }
+                    if !gpu_blur && f.blur >= 0.5 {
+                        list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                            apply_cpu_blur(&mut c.shape, f.blur);
+                        });
+                    }
                 }
             }
             FILTER.with(|cell| *cell.borrow_mut() = None);
+            if gpu_blur {
+                for (fi, (last_idx, content_hash)) in blur_targets.into_iter().enumerate() {
+                    let Some(idx) = last_idx else {
+                        continue;
+                    };
+                    let f = &prepared[fi];
+                    if f.blur < 0.5 {
+                        continue;
+                    }
+                    if let Some(blur_cb) = super::super::backdrop::element_blur_shape(
+                        f.r,
+                        f.corners,
+                        f.blur,
+                        f.opacity,
+                        f.key_hash,
+                        f.style_hash ^ content_hash,
+                    ) {
+                        list.mutate_shape(egui::layers::ShapeIdx(idx), |c| {
+                            let orig = std::mem::replace(&mut c.shape, egui::Shape::Noop);
+                            c.shape = egui::Shape::Vec(vec![orig, blur_cb]);
+                        });
+                    }
+                }
+            }
         });
     }
     // Then what a theme moves, with the boxes just painted (grouped per layer).
@@ -2613,7 +2746,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                                 band_owner = Some(mi);
                             }
                         }
-                        ParsedMask::Radial(_) => {
+                        ParsedMask::Radial(_) | ParsedMask::Composite(_) => {
                             matched_in_place.push(mi);
                         }
                     }
@@ -2634,6 +2767,9 @@ pub(super) fn flush(ctx: &egui::Context) {
                             }
                             ParsedMask::Radial(rm) => {
                                 mask_shape_radial_in_place(&mut c.shape, rm);
+                            }
+                            ParsedMask::Composite(cm) => {
+                                super::css_mask::mask_shape_composite_in_place(&mut c.shape, cm);
                             }
                         }
                     }
@@ -2671,40 +2807,47 @@ pub(super) fn flush(ctx: &egui::Context) {
             }
         });
     }
-    // Native anchor `clip-path: inset(...)`: tighten clip rects of shapes
-    // belonging to each clipped anchor cleanly in-place.
+    // Native anchor `clip-path` (`inset`, `inset(... round ...)`, `circle()`,
+    // `ellipse()`, `polygon()`): tighten clip rects and clip mesh/rect geometry
+    // cleanly in-place.
     for (layer, clips, cbands) in &plan.clip_path_layers {
         let layer = *layer;
         ctx.graphics_mut(|g| {
             let list = g.entry(layer);
             let end = list.next_idx().0;
             let bounds = ensure_layer_bounds(&mut layer_bounds, list, layer);
-            let mut hits: Vec<(usize, Rect)> = Vec::new();
+            let mut hits: Vec<(usize, Vec<usize>)> = Vec::new();
             for (i, &b) in bounds.iter().take(end).enumerate() {
                 if !b.is_positive() {
                     continue;
                 }
-                let mut eff: Option<Rect> = None;
+                let mut matched = Vec::new();
                 for &ci in cbands.band(b.center().y) {
-                    let (host_r, clip_r, node) = clips[ci];
-                    if host_r.expand(2.0).contains_rect(b) && drawn.mine(layer, i, b, node) {
-                        eff = Some(eff.map_or(clip_r, |cur| cur.intersect(clip_r)));
+                    let (host_r, _, node) = &clips[ci];
+                    if host_r.expand(2.0).contains_rect(b) && drawn.mine(layer, i, b, *node) {
+                        matched.push(ci);
                     }
                 }
-                if let Some(clip_r) = eff {
-                    hits.push((i, clip_r));
+                if !matched.is_empty() {
+                    hits.push((i, matched));
                 }
             }
-            for (i, clip_r) in hits {
+            for (i, matched) in hits {
                 list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
-                    c.clip_rect = c.clip_rect.intersect(clip_r);
+                    for ci in matched {
+                        super::css_clip::clip_shape_in_place(
+                            &mut c.shape,
+                            &mut c.clip_rect,
+                            &clips[ci].1,
+                        );
+                    }
                 });
             }
         });
     }
 }
 
-fn build_flush_plan(mut raw: RawFlushData, ppp: f32) -> FlushPlan {
+fn build_flush_plan(mut raw: RawFlushData, ctx: &egui::Context, ppp: f32) -> FlushPlan {
     let mut mover_layers: Vec<(LayerId, Vec<MoverItem>)> = Vec::new();
     for (layer, key, r, node) in raw.movers {
         let laid = laid_out(&key);
@@ -2850,6 +2993,9 @@ fn build_flush_plan(mut raw: RawFlushData, ppp: f32) -> FlushPlan {
                 .filter(|(l, ..)| *l == layer)
                 .filter_map(|(_, r, value, node, key, native_round)| {
                     let filter = crate::css_filter::ColorFilter::parse(value);
+                    let blur = filter.as_ref().and_then(|f| f.blur_sigma()).unwrap_or(0.0);
+                    let has_color_steps =
+                        filter.as_ref().is_some_and(|f| !f.color_rows().is_empty());
                     let opacity = filter_opacity(value);
                     let drop_shadows: Vec<super::super::theme_layout::BoxShadowLayer> =
                         crate::css_filter::drop_shadows(value)
@@ -2864,11 +3010,12 @@ fn build_flush_plan(mut raw: RawFlushData, ppp: f32) -> FlushPlan {
                             })
                             .filter(|l| !l.inset)
                             .collect();
-                    if filter.is_none() && opacity >= 0.999 && drop_shadows.is_empty() {
+                    if !has_color_steps && blur < 0.5 && opacity >= 0.999 && drop_shadows.is_empty()
+                    {
                         return None;
                     }
                     let inverts = super::contains_ascii_icase(value, "invert(");
-                    let corners = if drop_shadows.is_empty() {
+                    let corners = if drop_shadows.is_empty() && blur < 0.5 {
                         CornerRadius::ZERO
                     } else {
                         let native_corner = if *native_round {
@@ -2881,10 +3028,23 @@ fn build_flush_plan(mut raw: RawFlushData, ppp: f32) -> FlushPlan {
                         quiet(|| super::anchor_look(key))
                             .map_or(native_corner, |l| l.corners_for(*r, native_corner))
                     };
+                    let mut kh = DefaultHasher::new();
+                    key.hash(&mut kh);
+                    let key_hash = kh.finish();
+                    let mut sh = DefaultHasher::new();
+                    raw.overlay_version.hash(&mut sh);
+                    value.hash(&mut sh);
+                    corners.hash(&mut sh);
+                    opacity.to_bits().hash(&mut sh);
+                    let style_hash = sh.finish();
                     Some(PreparedFilter {
                         r: *r,
                         node: *node,
                         filter,
+                        has_color_steps,
+                        blur,
+                        key_hash,
+                        style_hash,
                         opacity,
                         inverts,
                         drop_shadows,
@@ -2905,30 +3065,49 @@ fn build_flush_plan(mut raw: RawFlushData, ppp: f32) -> FlushPlan {
     let mut mask_layers = Vec::new();
     if !raw.masks.is_empty() {
         let mut layers: Vec<LayerId> = Vec::new();
-        for (l, ..) in &raw.masks {
-            if !layers.contains(l) {
-                layers.push(*l);
+        for item in &raw.masks {
+            if !layers.contains(&item.layer) {
+                layers.push(item.layer);
             }
         }
+        let empty_vars = BTreeMap::new();
         for layer in layers {
             let prepared: Vec<PreparedMask> = raw
                 .masks
                 .iter()
-                .filter(|(l, ..)| *l == layer)
-                .filter_map(|(_, r, value, node, em)| {
-                    let mask = if let Some(lm) = super::parse_linear_mask(value, *r) {
-                        let bands = super::super::plugin_slots::mask_bands(*r, ppp, value);
-                        ParsedMask::Linear(lm, bands)
-                    } else {
-                        let rm = super::parse_radial_mask(value, *r, *em, vp)?;
+                .filter(|item| item.layer == layer)
+                .filter_map(|item| {
+                    let cm = super::css_mask::parse_mask(
+                        Some(ctx),
+                        item.r,
+                        &item.image,
+                        item.size.as_deref(),
+                        item.position.as_deref(),
+                        item.repeat.as_deref(),
+                        item.composite.as_deref(),
+                        &empty_vars,
+                        item.em,
+                        vp,
+                    )?;
+                    let mask = if let Some(lm) = cm.single_full_linear(item.r) {
+                        let bands =
+                            super::super::plugin_slots::mask_bands(item.r, ppp, &item.image);
+                        ParsedMask::Linear(lm.clone(), bands)
+                    } else if let Some(rm) = cm.single_full_radial(item.r) {
                         if rm.stops.iter().all(|&(_, a)| a >= 0.999) {
                             return None;
                         }
-                        ParsedMask::Radial(rm)
+                        ParsedMask::Radial(super::RadialMask {
+                            center: rm.center,
+                            radii: rm.radii,
+                            stops: rm.stops.clone(),
+                        })
+                    } else {
+                        ParsedMask::Composite(cm)
                     };
                     Some(PreparedMask {
-                        r: *r,
-                        node: *node,
+                        r: item.r,
+                        node: item.node,
                         mask,
                     })
                 })
@@ -2952,11 +3131,11 @@ fn build_flush_plan(mut raw: RawFlushData, ppp: f32) -> FlushPlan {
             }
         }
         for layer in layers {
-            let entries: Vec<(Rect, Rect, usize)> = raw
+            let entries: Vec<(Rect, super::css_clip::ClipShape, usize)> = raw
                 .clip_paths
                 .iter()
                 .filter(|(l, ..)| *l == layer)
-                .map(|(_, host_r, clip_r, node)| (*host_r, *clip_r, *node))
+                .map(|(_, host_r, shape, node)| (*host_r, shape.clone(), *node))
                 .collect();
             if !entries.is_empty() {
                 let bands = YBands::from_y_ranges(
@@ -2993,6 +3172,100 @@ fn build_flush_plan(mut raw: RawFlushData, ppp: f32) -> FlushPlan {
         clip_path_layers,
         drawn: raw.drawn,
         shell_floor: raw.shell_floor,
+    }
+}
+
+/// Lightweight fingerprint of a shape inside a `filter: blur(...)` box so
+/// steady-state frames hit the GPU FBO cache while visual changes invalidate.
+fn shape_blur_fingerprint(shape: &egui::Shape, bounds: Rect) -> u64 {
+    let mut h = DefaultHasher::new();
+    bounds.min.x.round().to_bits().hash(&mut h);
+    bounds.min.y.round().to_bits().hash(&mut h);
+    bounds.width().round().to_bits().hash(&mut h);
+    bounds.height().round().to_bits().hash(&mut h);
+    match shape {
+        egui::Shape::Rect(rs) => {
+            1u8.hash(&mut h);
+            rs.fill.to_array().hash(&mut h);
+            rs.stroke.color.to_array().hash(&mut h);
+        }
+        egui::Shape::Circle(cs) => {
+            2u8.hash(&mut h);
+            cs.fill.to_array().hash(&mut h);
+        }
+        egui::Shape::Mesh(m) => {
+            3u8.hash(&mut h);
+            m.vertices.len().hash(&mut h);
+            if let Some(v) = m.vertices.first() {
+                v.color.to_array().hash(&mut h);
+            }
+            if let Some(v) = m.vertices.last() {
+                v.color.to_array().hash(&mut h);
+            }
+        }
+        egui::Shape::Vec(all) => {
+            4u8.hash(&mut h);
+            all.len().hash(&mut h);
+        }
+        _ => 5u8.hash(&mut h),
+    }
+    h.finish()
+}
+
+/// CPU fallback for `filter: blur(sigma)` when OpenGL 3 / GLES 3 is unavailable
+/// (or in headless tests): feathers simple filled rects/circles outward with a
+/// soft layered halo so blurred glows remain legible without GPU FBOs.
+fn apply_cpu_blur(shape: &mut egui::Shape, sigma: f32) {
+    let spread = (sigma * 1.4).clamp(1.0, 48.0);
+    match shape {
+        egui::Shape::Vec(all) => {
+            for s in all {
+                apply_cpu_blur(s, sigma);
+            }
+        }
+        egui::Shape::Rect(rs)
+            if rs.fill.a() > 0 && rs.stroke.width <= 0.0 && rs.brush.is_none() =>
+        {
+            let fill = rs.fill;
+            let rect = rs.rect;
+            let cr = rs.corner_radius;
+            let grow = |c: u8, extra: f32| (f32::from(c) + extra).round().clamp(0.0, 255.0) as u8;
+            let rings = [(spread, 0.14), (spread * 0.55, 0.24), (0.0, 0.55)];
+            let mut out = Vec::with_capacity(rings.len());
+            for (extra, weight) in rings {
+                let c = fill.gamma_multiply(weight);
+                if c.a() == 0 {
+                    continue;
+                }
+                let r_cr = CornerRadius {
+                    nw: grow(cr.nw, extra),
+                    ne: grow(cr.ne, extra),
+                    se: grow(cr.se, extra),
+                    sw: grow(cr.sw, extra),
+                };
+                out.push(egui::Shape::rect_filled(rect.expand(extra), r_cr, c));
+            }
+            if !out.is_empty() {
+                *shape = egui::Shape::Vec(out);
+            }
+        }
+        egui::Shape::Circle(cs) if cs.fill.a() > 0 && cs.stroke.width <= 0.0 => {
+            let fill = cs.fill;
+            let center = cs.center;
+            let radius = cs.radius;
+            let rings = [(spread, 0.14), (spread * 0.55, 0.24), (0.0, 0.55)];
+            let mut out = Vec::with_capacity(rings.len());
+            for (extra, weight) in rings {
+                let c = fill.gamma_multiply(weight);
+                if c.a() > 0 {
+                    out.push(egui::Shape::circle_filled(center, radius + extra, c));
+                }
+            }
+            if !out.is_empty() {
+                *shape = egui::Shape::Vec(out);
+            }
+        }
+        _ => {}
     }
 }
 
