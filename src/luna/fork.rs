@@ -897,24 +897,27 @@ fn heap_stats(ctx: &Ctx<'_>) -> String {
 }
 
 /// Runs queued promise jobs; false when the fork must stop.
-fn pump(rt: &Runtime, state: &State) -> bool {
+fn pump(ctx: &Context, state: &State) -> bool {
     loop {
         if stopping(state) {
             return false;
         }
-        match rt.execute_pending_job() {
-            Ok(true) => {}
-            Ok(false) => return true,
-            Err(ex) => {
+        match ctx.with(|ctx| {
+            ctx.drain_jobs().map_err(|err| {
+                err.into_value(&ctx)
+                    .ok()
+                    .and_then(|v| {
+                        v.as_object()
+                            .and_then(|o| o.get::<_, String>("message").ok())
+                    })
+                    .unwrap_or_else(|| "a job failed".into())
+            })
+        }) {
+            Ok(()) => return !stopping(state),
+            Err(msg) => {
                 if stopping(state) {
                     return false;
                 }
-                let msg = ex.0.with(|ctx| {
-                    let v = ctx.catch();
-                    v.as_object()
-                        .and_then(|o| o.get::<_, String>("message").ok())
-                        .unwrap_or_else(|| "a job failed".into())
-                });
                 state.log("error", &msg);
             }
         }
@@ -961,7 +964,7 @@ fn drive(
     }
     let mut idle_once = false;
     loop {
-        if !pump(rt, state) {
+        if !pump(ctx, state) {
             break;
         }
         let next = match entries.call(ctx, "__luna_tick", vec![]) {
@@ -973,7 +976,7 @@ fn drive(
                 return Err(e);
             }
         };
-        if !pump(rt, state) {
+        if !pump(ctx, state) {
             break;
         }
         let next = if next >= 0.0 {
@@ -1029,7 +1032,7 @@ fn drive(
                 state.log("error", &format!("Uncaught {e}"));
                 return Ok(1);
             }
-            if !pump(rt, state) {
+            if !pump(ctx, state) {
                 break;
             }
         }

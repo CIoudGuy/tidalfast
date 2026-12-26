@@ -745,7 +745,7 @@ fn run(spawn: Spawn, load: Load, rx: Receiver<ToPage>) -> Result<(), String> {
         logs: RefCell::new(VecDeque::new()),
     });
     let entries = install(&ctx, &state)?;
-    let result = drive(&spawn, &state, &rx, &rt, &ctx, &entries, load);
+    let result = drive(&spawn, &state, &rx, &ctx, &entries, load);
     drop(entries);
     result
 }
@@ -1189,25 +1189,31 @@ impl Entries {
     }
 }
 
-/// Runs queued promise jobs (each with the script budget).
-fn pump(rt: &Runtime, s: &State, stop: &AtomicBool) {
+/// Runs queued promise jobs under the script budget.
+fn pump(ctx: &Context, s: &State, stop: &AtomicBool) {
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
         s.deadline.set(Some(Instant::now() + SCRIPT_BUDGET));
-        let r = rt.execute_pending_job();
+        let r = ctx.with(|ctx| {
+            ctx.drain_jobs().map_err(|err| {
+                err.into_value(&ctx)
+                    .ok()
+                    .and_then(|v| {
+                        v.as_object()
+                            .and_then(|o| o.get::<_, String>("message").ok())
+                    })
+                    .unwrap_or_else(|| "a job failed".into())
+            })
+        });
         s.deadline.set(None);
         match r {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(ex) => {
-                let msg = ex.0.with(|ctx| {
-                    let v = ctx.catch();
-                    v.as_object()
-                        .and_then(|o| o.get::<_, String>("message").ok())
-                        .unwrap_or_else(|| "a job failed".into())
-                });
+            Ok(()) => return,
+            Err(msg) => {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
                 s.log("error", format!("Uncaught {msg}"));
             }
         }
@@ -1228,7 +1234,6 @@ fn drive(
     spawn: &Spawn,
     s: &Rc<State>,
     rx: &Receiver<ToPage>,
-    rt: &Runtime,
     ctx: &Context,
     entries: &Entries,
     load: Load,
@@ -1251,7 +1256,7 @@ fn drive(
         s.log("error", format!("Uncaught {e}"));
     }
     loop {
-        pump(rt, s, stop);
+        pump(ctx, s, stop);
         flush_logs(s);
         if stop.load(Ordering::Acquire) {
             break;
@@ -1266,7 +1271,7 @@ fn drive(
                 -1.0
             }
         };
-        pump(rt, s, stop);
+        pump(ctx, s, stop);
         flush_logs(s);
         if stop.load(Ordering::Acquire) {
             break;
@@ -1363,7 +1368,7 @@ fn drive(
                 }
                 s.log("error", format!("Uncaught {e}"));
             }
-            pump(rt, s, stop);
+            pump(ctx, s, stop);
         }
         if stop.load(Ordering::Acquire) {
             break;

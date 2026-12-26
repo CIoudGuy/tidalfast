@@ -4886,8 +4886,8 @@ impl Engine {
         let mut interrupted = false;
         let mut jobs: u32 = 0;
         loop {
-            match self.rt.execute_pending_job() {
-                Ok(true) => {
+            match step_pending_job(&self.ctx) {
+                JobStep::Ran => {
                     ran = true;
                     jobs = jobs.saturating_add(1);
                     // QuickJS can turn a watchdog interrupt inside a promise
@@ -4913,21 +4913,9 @@ impl Engine {
                     }
                     continue;
                 }
-                Ok(false) => break,
-                Err(ex) => {
+                JobStep::Done => break,
+                JobStep::Failed(failure) => {
                     ran = true;
-                    let failure = ex.0.with(|ctx| {
-                        let v = ctx.catch();
-                        let caught = match rquickjs::Exception::from_object(
-                            v.as_object()
-                                .cloned()
-                                .unwrap_or_else(|| rquickjs::Object::new(ctx.clone()).unwrap()),
-                        ) {
-                            Some(e) if v.is_error() => CaughtError::Exception(e),
-                            _ => CaughtError::Value(v),
-                        };
-                        describe(&ctx, caught)
-                    });
                     let stop = failure.interrupted;
                     interrupted |= stop;
                     self.on_failure(failure);
@@ -7742,6 +7730,78 @@ fn get_json(c: &reqwest::blocking::Client, url: &str) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("{url}: {e}"))
 }
 
+enum JobStep {
+    Done,
+    Ran,
+    Failed(JsFailure),
+}
+
+/// Executes a single queued QuickJS microtask/promise job on `context`'s runtime.
+///
+/// `rquickjs` 0.15 replaced `Runtime::execute_pending_job` with `Ctx::drain_jobs`,
+/// but `Engine::pump` steps one job at a time so the watchdog can reset host spend,
+/// catch interrupts turned into rejected promises (`caller::take_blame()`), and
+/// break `interrupt_counter` phase locks between jobs.
+fn step_pending_job(context: &Context) -> JobStep {
+    context.with(|ctx| {
+        let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+        let mut err_ctx = std::ptr::null_mut();
+        let rc = unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &mut err_ctx) };
+        match rc {
+            0 => JobStep::Done,
+            1 => JobStep::Ran,
+            _ => {
+                if err_ctx.is_null() {
+                    return JobStep::Ran;
+                }
+                // `Engine` owns a single QuickJS `Context` per `Runtime`, so
+                // any failed job's exception belongs to `ctx`.
+                let v = ctx.catch();
+                let caught = match rquickjs::Exception::from_object(
+                    v.as_object()
+                        .cloned()
+                        .unwrap_or_else(|| rquickjs::Object::new(ctx.clone()).unwrap()),
+                ) {
+                    Some(e) if v.is_error() => CaughtError::Exception(e),
+                    _ => CaughtError::Value(v),
+                };
+                JobStep::Failed(describe(&ctx, caught))
+            }
+        }
+    })
+}
+
+/// Verifies downloaded `.mjs` bytes against `pkg["hash"]` when the manifest
+/// provides a 64-character hex SHA-256 digest (optionally prefixed with
+/// `"sha256:"`). Shorter content hashes (such as esbuild's 11-character hash
+/// emitted by standard TidaLuna stores) are left unverified here.
+fn verify_package_hash(pkg: &Value, bytes: &[u8], url: &str) -> Result<(), String> {
+    let Some(raw_hash) = pkg["hash"].as_str().map(str::trim) else {
+        return Ok(());
+    };
+    let expected = raw_hash
+        .strip_prefix("sha256:")
+        .or_else(|| raw_hash.strip_prefix("SHA256:"))
+        .unwrap_or(raw_hash);
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    use sha2::Digest;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut actual = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut actual, "{byte:02x}");
+    }
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "{url}.mjs: SHA-256 hash mismatch (expected {}, got {actual})",
+            expected.to_ascii_lowercase()
+        ));
+    }
+    Ok(())
+}
+
 fn fetch_package(c: &reqwest::blocking::Client, url: &str) -> Result<(Value, String), String> {
     let pkg = get_json(c, &format!("{url}.json"))?;
     let r = c
@@ -7751,7 +7811,9 @@ fn fetch_package(c: &reqwest::blocking::Client, url: &str) -> Result<(Value, Str
     if !r.status().is_success() {
         return Err(format!("{url}.mjs: HTTP {}", r.status()));
     }
-    let code = text_capped(r, MAX_CODE, "plugin code")?;
+    let bytes = read_capped(r, MAX_CODE, "plugin code")?;
+    verify_package_hash(&pkg, &bytes, url)?;
+    let code = String::from_utf8_lossy(&bytes).into_owned();
     let mut pkg = pkg;
     // A plugin served from this computer (the template's dev server) has its
     // source map read too.
@@ -9379,5 +9441,129 @@ mod setup_tests {
         assert!(
             matches!(&fg[3], Msg::DomEvent(e, 6, None) if e.kind == "pointermove" && e.data["clientX"] == 30)
         );
+    }
+
+    #[test]
+    fn fetch_package_verifies_sha256_hash_when_present() {
+        use sha2::Digest;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicBool;
+
+        let code = b"export const plugin = 1;\n";
+        let hex: String = sha2::Sha256::digest(code)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let wrong_hex = "0".repeat(64);
+
+        // Unit checks on verify_package_hash: lowercase, uppercase, sha256: prefix, mismatch, and non-SHA256 esbuild hash.
+        assert!(verify_package_hash(&json!({ "hash": hex }), code, "https://x/p").is_ok());
+        assert!(
+            verify_package_hash(
+                &json!({ "hash": hex.to_ascii_uppercase() }),
+                code,
+                "https://x/p"
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_package_hash(
+                &json!({ "hash": format!("sha256:{hex}") }),
+                code,
+                "https://x/p"
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_package_hash(&json!({ "hash": "P9fOMuNilQo" }), code, "https://x/p").is_ok()
+        );
+        assert!(verify_package_hash(&json!({}), code, "https://x/p").is_ok());
+        let mismatch =
+            verify_package_hash(&json!({ "hash": wrong_hex }), code, "https://x/p").unwrap_err();
+        assert!(mismatch.contains("SHA-256 hash mismatch"), "{mismatch}");
+
+        // End-to-end fetch_package against a local HTTP server.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let good_json = json!({ "name": "good", "hash": hex }).to_string();
+        let bad_json = json!({ "name": "tampered", "hash": wrong_hex }).to_string();
+        let esbuild_json = json!({ "name": "esbuild", "hash": "P9fOMuNilQo" }).to_string();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body): (&str, &[u8]) = match path {
+                    "/good.json" => ("200 OK", good_json.as_bytes()),
+                    "/tampered.json" => ("200 OK", bad_json.as_bytes()),
+                    "/esbuild.json" => ("200 OK", esbuild_json.as_bytes()),
+                    "/good.mjs" | "/tampered.mjs" | "/esbuild.mjs" => ("200 OK", code),
+                    _ => ("404 Not Found", b"not found"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        let (pkg, fetched_code) = fetch_package(&client, &format!("{base}/good")).unwrap();
+        assert_eq!(pkg["name"], "good");
+        assert_eq!(fetched_code.as_bytes(), code);
+
+        let (pkg_esbuild, _) = fetch_package(&client, &format!("{base}/esbuild")).unwrap();
+        assert_eq!(pkg_esbuild["name"], "esbuild");
+
+        let err = fetch_package(&client, &format!("{base}/tampered")).unwrap_err();
+        assert!(err.contains("SHA-256 hash mismatch"), "{err}");
+
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn step_pending_job_executes_and_reports_errors() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                "globalThis.ran = 0;\
+                 queueMicrotask(() => { globalThis.ran += 1; });\
+                 queueMicrotask(() => { throw new Error('boom'); });\
+                 queueMicrotask(() => { globalThis.ran += 10; });",
+            )
+            .unwrap();
+        });
+        assert!(matches!(step_pending_job(&ctx), JobStep::Ran));
+        assert!(matches!(
+            step_pending_job(&ctx),
+            JobStep::Failed(ref f) if f.message.contains("boom")
+        ));
+        assert!(matches!(step_pending_job(&ctx), JobStep::Ran));
+        assert!(matches!(step_pending_job(&ctx), JobStep::Done));
+        let ran: i32 = ctx.with(|ctx| ctx.globals().get("ran").unwrap());
+        assert_eq!(ran, 11);
     }
 }

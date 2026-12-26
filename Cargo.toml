@@ -174,7 +174,7 @@ hmac = "0.12"
 # JavaScript engine with ES modules, top-level await, an interrupt handler
 # (runaway-plugin watchdog) and a memory limit. `loader` resolves the
 # `@luna/*`/React imports to our shim modules.
-rquickjs = { version = "0.14", features = ["loader"] }
+rquickjs = { version = "0.15", features = ["loader"] }
 # The `WebAssembly` global for Luna plugins (src/luna/wasm.rs): bundled
 # libraries such as undici's HTTP parser ship as WebAssembly, which QuickJS
 # does not run. wasmi is a pure-Rust interpreter: no JIT and no executable
