@@ -37,25 +37,42 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let at = pos2(heading.left(), heading.center().y - galley.size().y / 2.0);
     ui.painter().galley(at, galley, palette.text);
     ui.add_space(24.0);
-    let feed = match &app.feed {
-        Loadable::Loaded(feed) => feed.clone(),
-        Loadable::Failed(message) => {
-            let message = message.clone();
-            widgets::error_row(ui, app, &message, Some(Page::Feed));
-            return;
-        }
-        Loadable::Loading | Loadable::NotLoaded => {
-            skeleton::loading(ui, "feed");
-            group_heading(ui, &palette, None);
-            skeleton::list_rows(ui, &palette, 8, ROW, COVER, false);
+    let feed = match std::mem::replace(&mut app.feed, Loadable::NotLoaded) {
+        Loadable::Loaded(feed) => feed,
+        other => {
+            app.feed = other;
+            match &app.feed {
+                Loadable::Failed(message) => {
+                    let message = message.clone();
+                    widgets::error_row(ui, app, &message, Some(Page::Feed));
+                }
+                Loadable::Loading | Loadable::NotLoaded => {
+                    skeleton::loading(ui, "feed");
+                    group_heading(ui, &palette, None);
+                    skeleton::list_rows(ui, &palette, 8, ROW, COVER, false);
+                }
+                Loadable::Loaded(_) => unreachable!(),
+            }
             return;
         }
     };
+    show_entries(app, ui, &palette, &feed);
+    app.feed = Loadable::Loaded(feed);
+    // The rows keep their unseen marks this visit; the sidebar's counter
+    // goes once they have loaded (`App::sync_feed_seen`).
+}
+
+fn show_entries(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    feed: &crate::api::models::Feed,
+) {
     skeleton::fade_in(ui, "feed");
     if feed.entries.is_empty() {
         theme::subtle(
             ui,
-            &palette,
+            palette,
             &gettext(
                 app.locale,
                 "New releases from artists you follow will show up here.",
@@ -77,12 +94,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 1 => gettext(app.locale, "Last month"),
                 _ => gettext(app.locale, "Older"),
             };
-            group_heading(ui, &palette, Some(&title));
+            group_heading(ui, palette, Some(&title));
         }
         row(app, ui, index, entry);
     }
-    // The rows keep their unseen marks this visit; the sidebar's counter
-    // goes once they have loaded (`App::sync_feed_seen`).
 }
 
 /// A group's heading ("This month"), or its skeleton bar.
@@ -228,13 +243,15 @@ fn row(app: &mut App, ui: &mut egui::Ui, index: usize, entry: &FeedEntry) {
     if response.clicked() {
         app.actions.push(Action::Open(page));
     }
-    egui::Popup::context_menu(&response)
-        .id(ui.make_persistent_id(("feed-menu", index, &uri)))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| match &entry.item {
+    widgets::show_context_menu(
+        &response,
+        Some(ui.make_persistent_id(("feed-menu", index, &uri))),
+        palette,
+        |ui| match &entry.item {
             FeedItem::Release { album, .. } => widgets::album_menu(ui, app, album),
             FeedItem::Mix(mix) => widgets::mix_menu(ui, app, mix),
-        });
+        },
+    );
 }
 
 /// TIDAL's explicit badge after a title, as [`widgets::explicit_badge`]

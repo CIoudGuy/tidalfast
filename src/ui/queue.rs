@@ -507,11 +507,19 @@ fn queue_is_empty(app: &App) -> bool {
 }
 
 fn recents_contents(app: &mut App, ui: &mut egui::Ui) {
+    // Temporarily move the merged list out so we can borrow it alongside
+    // `&mut App` without cloning every history row each frame.
+    let items = std::mem::take(&mut app.recents_view);
+    recents_contents_body(app, ui, &items);
+    app.recents_view = items;
+}
+
+fn recents_contents_body(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    items: &[crate::api::models::PlayHistory],
+) {
     let palette = app.palette;
-    // Snapshot to avoid borrow issues while drawing. The rows are both
-    // histories as one: what was played here, which TIDAL is never told
-    // about, and what TIDAL knows of every other device.
-    let items = app.recents_view.clone();
     let loading = app.recents.loading;
     let error = app.recents.error.clone();
     let complete = app.recents.complete;
@@ -1459,9 +1467,9 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
             &gettext(app.locale, "More"),
         );
         action_rect = more.rect;
-        crate::ui::widgets::menu_popup(&more)
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| widgets::item_menu(ui, app, item, None, None));
+        widgets::show_menu_popup(&more, None, palette, |ui| {
+            widgets::item_menu(ui, app, item, None, None);
+        });
     }
     let heading = take_heading(ui);
     note_queue_row(
@@ -1503,10 +1511,12 @@ fn floating_row(app: &mut App, ui: &mut egui::Ui, item: &PlayableItem, kind: Flo
         Some(index) => (Some(RowContext::Queue), Some(index)),
         None => (None, None),
     };
-    egui::Popup::context_menu(&response)
-        .id(ui.make_persistent_id(("floating-queue-menu", menu_key)))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| widgets::item_menu(ui, app, item, menu_context.as_ref(), menu_index));
+    widgets::show_context_menu(
+        &response,
+        Some(ui.make_persistent_id(("floating-queue-menu", menu_key))),
+        palette,
+        |ui| widgets::item_menu(ui, app, item, menu_context.as_ref(), menu_index),
+    );
     // A History row goes back to its song with one click, like TIDAL.
     if matches!(kind, FloatingRow::History(_)) {
         if response.hovered() {

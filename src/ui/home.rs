@@ -541,10 +541,11 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                     app.actions.push(Action::Open(page.clone()));
                 }
                 if let Some(uri) = uri {
-                    egui::Popup::context_menu(&response)
-                        .id(widgets::menu_id(ui, "quick-access-menu", uri))
-                        .frame(widgets::menu_frame(&palette))
-                        .show(|ui| {
+                    widgets::show_context_menu(
+                        &response,
+                        Some(widgets::menu_id(ui, "quick-access-menu", uri)),
+                        palette,
+                        |ui| {
                             widgets::context_menu_items(
                                 ui,
                                 app,
@@ -552,7 +553,8 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                                 name,
                                 owned_playlist.as_ref(),
                             );
-                        });
+                        },
+                    );
                 }
             }
         });
@@ -856,21 +858,15 @@ pub(super) fn tidal_card_marked<'a>(
     shelf_item_drag_source(ui, app, &card.response, item, uri, title, image);
     // A menu is made only while it is open or opens now: a page holds dozens
     // of cards, drawn every pass.
-    if let Some(more) = &card.more
-        && (more.clicked() || egui::Popup::is_id_open(ui.ctx(), more_id))
-    {
-        widgets::menu_popup(more)
-            .id(more_id)
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| shelf_item_menu(ui, app, item));
+    if let Some(more) = &card.more {
+        widgets::show_menu_popup(more, Some(more_id), palette, |ui| {
+            shelf_item_menu(ui, app, item);
+        });
     }
     let menu_id = widgets::menu_id(ui, "home-tidal-menu", uri);
-    if card.response.secondary_clicked() || egui::Popup::is_id_open(ui.ctx(), menu_id) {
-        egui::Popup::context_menu(&card.response)
-            .id(menu_id)
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| shelf_item_menu(ui, app, item));
-    }
+    widgets::show_context_menu(&card.response, Some(menu_id), palette, |ui| {
+        shelf_item_menu(ui, app, item);
+    });
 }
 
 pub(super) fn shelf_item_menu(ui: &mut egui::Ui, app: &mut App, item: &ShelfItem) {
@@ -1204,26 +1200,18 @@ fn compact_item<'a>(
         app.actions.push(Action::Open(page));
     }
     shelf_item_drag_source(ui, app, &response, item, uri, title, image);
-    let show_menu = |ui: &mut egui::Ui, app: &mut App| match item {
-        ShelfItem::Album(album) => widgets::album_menu(ui, app, album),
-        ShelfItem::Playlist(playlist) => widgets::playlist_menu(ui, app, playlist),
-        ShelfItem::Track(track) => {
-            widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
-        }
-        ShelfItem::Mix(mix) => widgets::mix_menu(ui, app, mix),
-        ShelfItem::Artist(artist) => widgets::artist_menu(ui, app, artist),
-        ShelfItem::Video(video) => {
-            super::videos::menu(ui, app, video, std::slice::from_ref(video));
-        }
-    };
-    widgets::menu_popup(&menu)
-        .id(widgets::menu_id(ui, "home-compact-more", uri))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| show_menu(ui, app));
-    egui::Popup::context_menu(&response)
-        .id(widgets::menu_id(ui, "home-compact-ctx", uri))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| show_menu(ui, app));
+    widgets::show_menu_popup(
+        &menu,
+        Some(widgets::menu_id(ui, "home-compact-more", uri)),
+        palette,
+        |ui| shelf_item_menu(ui, app, item),
+    );
+    widgets::show_context_menu(
+        &response,
+        Some(widgets::menu_id(ui, "home-compact-ctx", uri)),
+        palette,
+        |ui| shelf_item_menu(ui, app, item),
+    );
 }
 
 fn recently_played(app: &mut App, ui: &mut egui::Ui) {
@@ -1349,12 +1337,14 @@ fn top_artists(app: &mut App, ui: &mut egui::Ui) {
                     &artist.name,
                     pick_image(&artist.images, 64),
                 );
-                egui::Popup::context_menu(&card.response)
-                    .id(widgets::menu_id(ui, "home-top_artists-menu", &artist.uri))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| {
+                widgets::show_context_menu(
+                    &card.response,
+                    Some(widgets::menu_id(ui, "home-top_artists-menu", &artist.uri)),
+                    palette,
+                    |ui| {
                         widgets::artist_menu(ui, app, artist);
-                    });
+                    },
+                );
             }
         },
     );

@@ -989,72 +989,66 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
     if app.network_reachable {
         app.request_credits();
     }
-    let credits = match &app.credits {
-        Loadable::Loaded(credits) => credits.clone(),
-        Loadable::Failed(error) => {
-            if !app.network_reachable {
-                widgets::empty_state(
-                    ui,
-                    &theme::Palette::dark(),
-                    Icon::WifiOff,
-                    &gettext(app.locale, "You're offline"),
-                    &gettext(
-                        app.locale,
-                        "Tidalfast will reconnect automatically when your connection returns.",
-                    ),
-                );
-                return;
-            }
-            let message = widgets::sanitize_error_message(error, app.locale).into_owned();
-            theme::text(ui, message, theme::regular(14.0), GREY);
-            ui.add_space(8.0);
-            if theme::pill_button(
-                ui,
-                &theme::Palette::dark(),
-                &gettext(app.locale, "Try again"),
-                false,
-            )
-            .clicked()
-            {
-                app.actions.push(Action::RetryCredits);
+    let credits = match std::mem::replace(&mut app.credits, Loadable::NotLoaded) {
+        Loadable::Loaded(credits) => credits,
+        other => {
+            app.credits = other;
+            match &app.credits {
+                Loadable::Failed(error) => {
+                    if !app.network_reachable {
+                        widgets::empty_state(
+                            ui,
+                            &theme::Palette::dark(),
+                            Icon::WifiOff,
+                            &gettext(app.locale, "You're offline"),
+                            &gettext(
+                                app.locale,
+                                "Tidalfast will reconnect automatically when your connection returns.",
+                            ),
+                        );
+                        return;
+                    }
+                    let message = widgets::sanitize_error_message(error, app.locale).into_owned();
+                    theme::text(ui, message, theme::regular(14.0), GREY);
+                    ui.add_space(8.0);
+                    if theme::pill_button(
+                        ui,
+                        &theme::Palette::dark(),
+                        &gettext(app.locale, "Try again"),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::RetryCredits);
+                    }
+                }
+                Loadable::Loading | Loadable::NotLoaded => {
+                    if !app.network_reachable {
+                        widgets::empty_state(
+                            ui,
+                            &theme::Palette::dark(),
+                            Icon::WifiOff,
+                            &gettext(app.locale, "You're offline"),
+                            &gettext(
+                                app.locale,
+                                "Tidalfast will reconnect automatically when your connection returns.",
+                            ),
+                        );
+                        return;
+                    }
+                    skeleton::lines(ui, &theme::Palette::dark(), 10, 32.0, 14.0, true);
+                }
+                Loadable::Loaded(_) => unreachable!(),
             }
             return;
         }
-        Loadable::Loading | Loadable::NotLoaded => {
-            if !app.network_reachable {
-                widgets::empty_state(
-                    ui,
-                    &theme::Palette::dark(),
-                    Icon::WifiOff,
-                    &gettext(app.locale, "You're offline"),
-                    &gettext(
-                        app.locale,
-                        "Tidalfast will reconnect automatically when your connection returns.",
-                    ),
-                );
-                return;
-            }
-            skeleton::lines(ui, &theme::Palette::dark(), 10, 32.0, 14.0, true);
-            return;
-        }
     };
-    let mut groups: Vec<(String, Vec<ArtistRef>)> = credits
-        .roles
-        .iter()
-        .map(|credit| (credit.role.clone(), credit.contributors.clone()))
-        .collect();
-    let plain = |name: &str| {
-        vec![ArtistRef {
-            name: name.to_string(),
-            ..Default::default()
-        }]
-    };
-    if let Some(year) = &credits.released {
-        groups.push((gettext(app.locale, "Released").into_owned(), plain(year)));
-    }
-    if let Some(label) = &credits.label {
-        groups.push((gettext(app.locale, "Label").into_owned(), plain(label)));
-    }
+    show_loaded_credits(app, ui, &credits);
+    app.credits = Loadable::Loaded(credits);
+}
+
+fn show_loaded_credits(app: &mut App, ui: &mut egui::Ui, credits: &crate::model::TrackCredits) {
+    let empty = credits.roles.is_empty() && credits.released.is_none() && credits.label.is_none();
     // Luna: TIDAL's credits box is in the page; a plugin that hides it
     // (TidalEQ's tabs) shows what it put after it in its place. Keep the
     // anchor and plugin slots active even when a track has no credits.
@@ -1068,7 +1062,7 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         if !super::plugin_dom::hidden(NP_CREDITS) {
-            if groups.is_empty() {
+            if empty {
                 theme::text(
                     ui,
                     gettext(app.locale, "No credits for this track."),
@@ -1076,13 +1070,13 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
                     GREY,
                 );
             } else {
-                credits_list(app, ui, &groups);
+                credits_list(app, ui, credits);
             }
         }
         // After the box, which is the panel's last child: an append to it.
         super::plugin_slots::column(ui, NP_CREDITS, Position::After);
         super::plugin_slots::column(ui, NP_PANEL_CONTENT, Position::Append);
-    } else if groups.is_empty() {
+    } else if empty {
         theme::text(
             ui,
             gettext(app.locale, "No credits for this track."),
@@ -1090,12 +1084,12 @@ fn credits(app: &mut App, ui: &mut egui::Ui) {
             GREY,
         );
     } else {
-        credits_list(app, ui, &groups);
+        credits_list(app, ui, credits);
     }
 }
 
 /// The credits' roles and full wrapped clickable contributor lists.
-fn credits_list(app: &mut App, ui: &mut egui::Ui, groups: &[(String, Vec<ArtistRef>)]) {
+fn credits_list(app: &mut App, ui: &mut egui::Ui, credits: &crate::model::TrackCredits) {
     egui::ScrollArea::vertical()
         .id_salt("now-playing-credits")
         .auto_shrink([false, false])
@@ -1103,10 +1097,36 @@ fn credits_list(app: &mut App, ui: &mut egui::Ui, groups: &[(String, Vec<ArtistR
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.spacing_mut().interact_size.y = 18.0;
-            for (role, people) in groups {
-                theme::text(ui, role, theme::bold(14.0), Color32::WHITE);
+            for credit in &credits.roles {
+                theme::text(ui, &credit.role, theme::bold(14.0), Color32::WHITE);
                 ui.add_space(3.0);
-                wrapped_names(app, ui, people, theme::medium(14.0));
+                wrapped_names(app, ui, &credit.contributors, theme::medium(14.0));
+                ui.add_space(25.0);
+            }
+            if let Some(year) = &credits.released {
+                theme::text(
+                    ui,
+                    gettext(app.locale, "Released"),
+                    theme::bold(14.0),
+                    Color32::WHITE,
+                );
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    theme::text(ui, year, theme::medium(14.0), GREY);
+                });
+                ui.add_space(25.0);
+            }
+            if let Some(label) = &credits.label {
+                theme::text(
+                    ui,
+                    gettext(app.locale, "Label"),
+                    theme::bold(14.0),
+                    Color32::WHITE,
+                );
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    theme::text(ui, label, theme::medium(14.0), GREY);
+                });
                 ui.add_space(25.0);
             }
         });
@@ -1552,9 +1572,9 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
         Color32::WHITE,
         &gettext(app.locale, "More"),
     );
-    crate::ui::widgets::menu_popup(&more)
-        .frame(widgets::menu_frame(&app.palette))
-        .show(|ui| widgets::item_menu(ui, app, &item, None, None));
+    widgets::show_menu_popup(&more, None, app.palette, |ui| {
+        widgets::item_menu(ui, app, &item, None, None);
+    });
     if theme::icon_button(
         &mut right,
         Icon::ListPlus,
@@ -1570,10 +1590,12 @@ fn suggested_row(app: &mut App, ui: &mut egui::Ui, song: &Track, index: usize, u
             label: song.name.clone(),
         });
     }
-    egui::Popup::context_menu(&response)
-        .id(ui.make_persistent_id(("now-playing-suggested-menu", index)))
-        .frame(widgets::menu_frame(&app.palette))
-        .show(|ui| widgets::item_menu(ui, app, &item, None, None));
+    widgets::show_context_menu(
+        &response,
+        Some(ui.make_persistent_id(("now-playing-suggested-menu", index))),
+        app.palette,
+        |ui| widgets::item_menu(ui, app, &item, None, None),
+    );
     if response.double_clicked() || (response.clicked() && ui.rect_contains_pointer(cover)) {
         if is_active {
             app.actions.push(Action::TogglePlay);

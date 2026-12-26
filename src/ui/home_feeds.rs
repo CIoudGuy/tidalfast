@@ -405,14 +405,18 @@ fn song(
             });
         }
     }
-    crate::ui::widgets::menu_popup(&menu)
-        .id(ui.make_persistent_id(("home-song-popup", id, &track.uri)))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None));
-    egui::Popup::context_menu(&response)
-        .id(ui.make_persistent_id(("home-song-context", id, &track.uri)))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None));
+    widgets::show_menu_popup(
+        &menu,
+        Some(ui.make_persistent_id(("home-song-popup", id, &track.uri))),
+        palette,
+        |ui| widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None),
+    );
+    widgets::show_context_menu(
+        &response,
+        Some(ui.make_persistent_id(("home-song-context", id, &track.uri))),
+        palette,
+        |ui| widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None),
+    );
 }
 
 fn explicit(ui: &egui::Ui, palette: &Palette, rect: Rect) {
@@ -669,10 +673,12 @@ fn promo_card(app: &mut App, ui: &mut egui::Ui, promo: &Promo) {
         open_promo(app, promo);
     }
     if let Some(item) = &promo.item {
-        egui::Popup::context_menu(&response)
-            .id(widgets::menu_id(ui, "promo-item-menu", &promo.title))
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| super::home::shelf_item_menu(ui, app, item));
+        widgets::show_context_menu(
+            &response,
+            Some(widgets::menu_id(ui, "promo-item-menu", &promo.title)),
+            palette,
+            |ui| super::home::shelf_item_menu(ui, app, item),
+        );
     }
 }
 

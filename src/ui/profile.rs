@@ -19,15 +19,26 @@ const PICTURE: f32 = 240.0;
 /// The profile page of the user with `id`.
 pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
     let palette = app.palette;
-    let profile = match app.profiles.get(id) {
-        Some(Loadable::Loaded(profile)) => profile.clone(),
-        Some(Loadable::Failed(message)) => {
-            let message = message.clone();
-            ui.add_space(super::collection::HERO_TOP);
-            widgets::error_row(ui, app, &message, Some(Page::Profile(id.to_string())));
+    let Some(entry) = app.profiles.remove(id) else {
+        if !app.network_reachable {
+            super::downloads::offline_blank(app, ui);
             return;
         }
-        _ => {
+        skeleton::loading(ui, ("profile", id));
+        skeleton::page_header(ui, &palette, true);
+        skeleton::collection_grid(ui, &palette, 1, super::home::DETAILED_CARD_TEXT, false);
+        return;
+    };
+    let Loadable::Loaded(profile) = entry else {
+        let failed = match &entry {
+            Loadable::Failed(message) => Some(message.clone()),
+            _ => None,
+        };
+        app.profiles.insert(id.to_string(), entry);
+        if let Some(message) = failed {
+            ui.add_space(super::collection::HERO_TOP);
+            widgets::error_row(ui, app, &message, Some(Page::Profile(id.to_string())));
+        } else {
             if !app.network_reachable {
                 super::downloads::offline_blank(app, ui);
                 return;
@@ -35,9 +46,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
             skeleton::loading(ui, ("profile", id));
             skeleton::page_header(ui, &palette, true);
             skeleton::collection_grid(ui, &palette, 1, super::home::DETAILED_CARD_TEXT, false);
-            return;
         }
+        return;
     };
+    show_loaded(app, ui, id, &profile);
+    app.profiles
+        .insert(id.to_string(), Loadable::Loaded(profile));
+}
+
+fn show_loaded(app: &mut App, ui: &mut egui::Ui, id: &str, profile: &crate::api::models::Profile) {
+    let palette = app.palette;
     skeleton::fade_in(ui, ("profile", id));
     ui.add_space(super::collection::HERO_TOP);
     let size = if ui.available_width() > 720.0 {

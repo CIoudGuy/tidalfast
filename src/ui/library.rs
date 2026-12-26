@@ -150,15 +150,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     pick_image(&album.images, 64),
                 );
                 if let Some(more) = &card.more {
-                    widgets::menu_popup(more)
-                        .id(more_id)
-                        .frame(widgets::menu_frame(&palette))
-                        .show(|ui| widgets::album_menu(ui, app, &album));
+                    widgets::show_menu_popup(more, Some(more_id), palette, |ui| {
+                        widgets::album_menu(ui, app, &album);
+                    });
                 }
-                egui::Popup::context_menu(&card.response)
-                    .id(widgets::menu_id(ui, "library-album-menu", &album.uri))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| widgets::album_menu(ui, app, &album));
+                widgets::show_context_menu(
+                    &card.response,
+                    Some(widgets::menu_id(ui, "library-album-menu", &album.uri)),
+                    palette,
+                    |ui| widgets::album_menu(ui, app, &album),
+                );
             });
             let list = &app.library.albums;
             if visible.is_empty() && !list.items.is_empty() && !needle.is_empty() {
@@ -223,10 +224,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     &artist.name,
                     pick_image(&artist.images, 64),
                 );
-                egui::Popup::context_menu(&card.response)
-                    .id(widgets::menu_id(ui, "library-artist-menu", &artist.uri))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| widgets::artist_menu(ui, app, &artist));
+                widgets::show_context_menu(
+                    &card.response,
+                    Some(widgets::menu_id(ui, "library-artist-menu", &artist.uri)),
+                    palette,
+                    |ui| widgets::artist_menu(ui, app, &artist),
+                );
             });
             let list = &app.library.artists;
             if visible.is_empty() && !list.items.is_empty() && !needle.is_empty() {
@@ -396,15 +399,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     pick_image(&mix.images, 64),
                 );
                 if let Some(more) = &card.more {
-                    widgets::menu_popup(more)
-                        .id(more_id)
-                        .frame(widgets::menu_frame(&palette))
-                        .show(|ui| widgets::mix_menu(ui, app, &mix));
+                    widgets::show_menu_popup(more, Some(more_id), palette, |ui| {
+                        widgets::mix_menu(ui, app, &mix);
+                    });
                 }
-                egui::Popup::context_menu(&card.response)
-                    .id(widgets::menu_id(ui, "library-mix-menu", &mix.uri))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| widgets::mix_menu(ui, app, &mix));
+                widgets::show_context_menu(
+                    &card.response,
+                    Some(widgets::menu_id(ui, "library-mix-menu", &mix.uri)),
+                    palette,
+                    |ui| widgets::mix_menu(ui, app, &mix),
+                );
             });
             let list = &app.library.mixes;
             let (loading, error, can_load, empty) = (
@@ -575,15 +579,16 @@ fn render_playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &Playlist, u
         pick_image(&playlist.images, 64),
     );
     if let Some(more) = &card.more {
-        widgets::menu_popup(more)
-            .id(more_id)
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| widgets::playlist_menu(ui, app, playlist));
+        widgets::show_menu_popup(more, Some(more_id), palette, |ui| {
+            widgets::playlist_menu(ui, app, playlist);
+        });
     }
-    egui::Popup::context_menu(&card.response)
-        .id(widgets::menu_id(ui, "library-playlist-menu", &playlist.uri))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| widgets::playlist_menu(ui, app, playlist));
+    widgets::show_context_menu(
+        &card.response,
+        Some(widgets::menu_id(ui, "library-playlist-menu", &playlist.uri)),
+        palette,
+        |ui| widgets::playlist_menu(ui, app, playlist),
+    );
 }
 
 fn dragged_playlist_id(ctx: &egui::Context) -> Option<String> {
@@ -757,10 +762,12 @@ fn folder_card(app: &mut App, ui: &mut egui::Ui, folder: &PlaylistFolder) {
     if response.clicked() {
         app.actions.push(Action::Open(folder_page(&folder.id)));
     }
-    egui::Popup::context_menu(&response)
-        .id(widgets::menu_id(ui, "library-folder-menu", &folder.id))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| folder_menu_items(ui, app, folder));
+    widgets::show_context_menu(
+        &response,
+        Some(widgets::menu_id(ui, "library-folder-menu", &folder.id)),
+        palette,
+        |ui| folder_menu_items(ui, app, folder),
+    );
 }
 
 fn folder_menu_items(ui: &mut egui::Ui, app: &mut App, folder: &PlaylistFolder) {
@@ -861,9 +868,9 @@ pub fn show_folder(app: &mut App, ui: &mut egui::Ui, folder_id: &str) {
             palette.text.gamma_multiply(0.6)
         },
     );
-    widgets::menu_popup(&more)
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| folder_menu_items(ui, app, &folder));
+    widgets::show_menu_popup(&more, None, palette, |ui| {
+        folder_menu_items(ui, app, &folder);
+    });
     ui.add_space(28.0);
     let filter_key = format!("folder:{folder_id}");
     let filter_id = egui::Id::new(("collection-grid-filter", &filter_key));
@@ -878,22 +885,35 @@ pub fn show_folder(app: &mut App, ui: &mut egui::Ui, folder_id: &str) {
     let user_id = app.user_id().unwrap_or("").to_string();
     let member_set: std::collections::HashSet<&str> =
         folder.playlist_ids.iter().map(String::as_str).collect();
-    let all = app.library.playlists.get().map_or(&[][..], Vec::as_slice);
-    let member_playlists: Vec<Playlist> = all
+    let mut member_count = 0usize;
+    let visible: Vec<usize> = app
+        .library
+        .playlists
+        .get()
+        .map_or(&[][..], Vec::as_slice)
         .iter()
-        .filter(|playlist| member_set.contains(playlist.id.as_str()))
-        .cloned()
-        .collect();
-    let visible: Vec<Playlist> = member_playlists
-        .iter()
-        .filter(|playlist| needle.is_empty() || playlist.name.to_lowercase().contains(&needle))
-        .cloned()
+        .enumerate()
+        .filter_map(|(idx, playlist)| {
+            if !member_set.contains(playlist.id.as_str()) {
+                return None;
+            }
+            member_count += 1;
+            (needle.is_empty() || playlist.name.to_lowercase().contains(&needle)).then_some(idx)
+        })
         .collect();
     widgets::virtual_collection_cards(ui, visible.len(), CARD_TEXT, |ui, index| {
-        render_playlist_card(app, ui, &visible[index], &user_id);
+        if let Some(playlist) = app
+            .library
+            .playlists
+            .get()
+            .and_then(|all| all.get(visible[index]))
+            .cloned()
+        {
+            render_playlist_card(app, ui, &playlist, &user_id);
+        }
     });
     if visible.is_empty() {
-        if !member_playlists.is_empty() {
+        if member_count > 0 {
             theme::subtle(ui, &palette, &gettext(locale, "No matching playlists"));
         } else {
             widgets::empty_state(

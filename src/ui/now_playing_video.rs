@@ -220,39 +220,50 @@ fn header(app: &mut App, ui: &mut egui::Ui, rect: Rect, chrome: f32, tab: Option
     }
 }
 
-fn status(app: &mut App, ui: &mut egui::Ui) -> Option<crate::model::VideoInfo> {
-    match &app.video_info {
-        Loadable::Loaded(info) => Some(info.clone()),
-        Loadable::Failed(_) => {
-            ui.label(
-                egui::RichText::new(gettext(app.locale, "Couldn't load this video's details"))
-                    .color(GREY),
-            );
-            None
+fn with_video_info(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    f: impl FnOnce(&mut App, &mut egui::Ui, Option<&crate::model::VideoInfo>),
+) {
+    match std::mem::replace(&mut app.video_info, Loadable::NotLoaded) {
+        Loadable::Loaded(info) => {
+            f(app, ui, Some(&info));
+            app.video_info = Loadable::Loaded(info);
         }
-        _ => {
-            ui.label(egui::RichText::new(gettext(app.locale, "Loading…")).color(GREY));
-            None
+        other => {
+            let failed = matches!(other, Loadable::Failed(_));
+            app.video_info = other;
+            if failed {
+                ui.label(
+                    egui::RichText::new(gettext(app.locale, "Couldn't load this video's details"))
+                        .color(GREY),
+                );
+            } else {
+                ui.label(egui::RichText::new(gettext(app.locale, "Loading…")).color(GREY));
+            }
+            f(app, ui, None);
         }
     }
 }
 
 /// Similar videos: a row per video, played like a song.
 fn similar(app: &mut App, ui: &mut egui::Ui) {
-    let Some(info) = status(app, ui) else {
-        return;
-    };
-    if info.similar.is_empty() {
-        ui.label(egui::RichText::new(gettext(app.locale, "No similar videos")).color(GREY));
-        return;
-    }
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (index, video) in info.similar.iter().enumerate() {
-                similar_row(app, ui, video, &info.similar, index);
-            }
-        });
+    with_video_info(app, ui, |app, ui, info| {
+        let Some(info) = info else {
+            return;
+        };
+        if info.similar.is_empty() {
+            ui.label(egui::RichText::new(gettext(app.locale, "No similar videos")).color(GREY));
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (index, video) in info.similar.iter().enumerate() {
+                    similar_row(app, ui, video, &info.similar, index);
+                }
+            });
+    });
 }
 
 fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], index: usize) {
@@ -362,9 +373,9 @@ fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], 
         Color32::WHITE,
         &gettext(app.locale, "More"),
     );
-    crate::ui::widgets::menu_popup(&more)
-        .frame(widgets::menu_frame(&app.palette))
-        .show(|ui| super::videos::menu(ui, app, video, list));
+    widgets::show_menu_popup(&more, None, app.palette, |ui| {
+        super::videos::menu(ui, app, video, list);
+    });
     if theme::icon_button(
         &mut right,
         Icon::ListPlus,
@@ -381,10 +392,12 @@ fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], 
             label: video.name.clone(),
         });
     }
-    egui::Popup::context_menu(&response)
-        .id(ui.make_persistent_id(("now-playing-similar-video", index)))
-        .frame(widgets::menu_frame(&app.palette))
-        .show(|ui| super::videos::menu(ui, app, video, list));
+    widgets::show_context_menu(
+        &response,
+        Some(ui.make_persistent_id(("now-playing-similar-video", index))),
+        app.palette,
+        |ui| super::videos::menu(ui, app, video, list),
+    );
     if response.double_clicked() || (response.clicked() && ui.rect_contains_pointer(thumb)) {
         if is_active {
             app.actions.push(Action::TogglePlay);
@@ -400,37 +413,36 @@ fn similar_row(app: &mut App, ui: &mut egui::Ui, video: &Video, list: &[Video], 
 
 /// Credits: the artists, then the release date, as TIDAL lists a video's.
 fn credits(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
-    let info = status(app, ui);
-    let artists = info
-        .as_ref()
-        .map(|info| info.video.artists.clone())
-        .filter(|artists| !artists.is_empty())
-        .unwrap_or_else(|| now.artists.clone());
-    let heading = |ui: &mut egui::Ui, text: &str| {
-        ui.label(
-            egui::RichText::new(text)
-                .font(theme::semibold(14.0))
-                .color(Color32::WHITE),
-        );
-    };
-    ui.spacing_mut().item_spacing.y = 6.0;
-    if !artists.is_empty() {
-        heading(ui, &gettext(app.locale, "Performer"));
-        super::now_playing::wrapped_names(app, ui, &artists, theme::medium(14.0));
-        ui.add_space(18.0);
-    }
-    if let Some(date) = info
-        .as_ref()
-        .and_then(|info| info.video.release_date.as_deref())
-        .and_then(|date| date.get(..10))
-    {
-        heading(ui, &gettext(app.locale, "Released"));
-        ui.label(
-            egui::RichText::new(date)
-                .font(theme::medium(14.0))
-                .color(GREY),
-        );
-    }
+    with_video_info(app, ui, |app, ui, info| {
+        let artists = info
+            .map(|info| info.video.artists.as_slice())
+            .filter(|artists| !artists.is_empty())
+            .unwrap_or(&now.artists);
+        let heading = |ui: &mut egui::Ui, text: &str| {
+            ui.label(
+                egui::RichText::new(text)
+                    .font(theme::semibold(14.0))
+                    .color(Color32::WHITE),
+            );
+        };
+        ui.spacing_mut().item_spacing.y = 6.0;
+        if !artists.is_empty() {
+            heading(ui, &gettext(app.locale, "Performer"));
+            super::now_playing::wrapped_names(app, ui, artists, theme::medium(14.0));
+            ui.add_space(18.0);
+        }
+        if let Some(date) = info
+            .and_then(|info| info.video.release_date.as_deref())
+            .and_then(|date| date.get(..10))
+        {
+            heading(ui, &gettext(app.locale, "Released"));
+            ui.label(
+                egui::RichText::new(date)
+                    .font(theme::medium(14.0))
+                    .color(GREY),
+            );
+        }
+    });
 }
 
 /// Picture-in-picture, while it is open and a video plays: a small window

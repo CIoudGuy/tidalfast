@@ -212,13 +212,14 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
     };
     let generation = page.generation;
     let revision = page.tracks.revision;
-    let songs = page.tracks.items.clone();
+    let songs_empty = page.tracks.items.is_empty();
+    let description = subtitle.or_else(|| featuring(locale, &page.tracks.items));
     let loading = page.tracks.loading || !page.tracks.loaded_once;
     let error = page.tracks.error.clone().or_else(|| match &page.mix {
         Loadable::Failed(error) => Some(error.clone()),
         _ => None,
     });
-    if songs.is_empty() && !app.network_reachable {
+    if songs_empty && !app.network_reachable {
         super::downloads::offline_blank(app, ui);
         return;
     }
@@ -232,7 +233,7 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
             liked: false,
             kind: gettext(locale, "Mix"),
             title: &name,
-            description: subtitle.or_else(|| featuring(locale, &songs)),
+            description,
             byline: Vec::new(),
             avatar: None,
             round: false,
@@ -248,10 +249,17 @@ pub fn mix(app: &mut App, ui: &mut egui::Ui, id: &str) {
     let items = match table_items_hit(app, &key, generation, revision, names) {
         Some(items) => items,
         None => {
-            let rows = songs
-                .iter()
-                .map(|track| (PlayableItem::Track(track.clone()), None, None))
-                .collect();
+            let rows = app
+                .mix_pages
+                .get(id)
+                .map(|page| {
+                    page.tracks
+                        .items
+                        .iter()
+                        .map(|track| (PlayableItem::Track(track.clone()), None, None))
+                        .collect()
+                })
+                .unwrap_or_default();
             remember_table_items(app, key.clone(), generation, revision, names, rows)
         }
     };
