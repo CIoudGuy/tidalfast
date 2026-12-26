@@ -3234,9 +3234,17 @@ impl Worker {
                 plays.observe(&state);
                 lastfm.observe(&state);
                 listenbrainz.observe(&state);
-                *local.lock().unwrap_or_else(|lock| lock.into_inner()) = state.clone();
+                let was = std::mem::replace(
+                    &mut *local.lock().unwrap_or_else(|lock| lock.into_inner()),
+                    state.clone(),
+                );
+                let ticked = state.only_ticked_since(&was);
                 let _ = events.send(Event::Local(Box::new(state)));
-                waker.wake();
+                // The interface counts the seconds itself, and wakes for each:
+                // it takes this one up then.
+                if !ticked {
+                    waker.wake();
+                }
             }
         })
     }
