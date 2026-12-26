@@ -5669,6 +5669,45 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// TIDAL lights the times beside the seek bar while the pointer is on it,
+    /// and shows the time under the pointer above it.
+    #[test]
+    fn the_seek_bar_under_the_pointer_lights_its_times_as_in_tidal() {
+        let (ctx, mut app) = accessible_app("seek-hover");
+        for _ in 0..3 {
+            frame_events(&ctx, &mut app, vec![]);
+        }
+        let bar = ctx
+            .read_response(egui::Id::new("seek-slider"))
+            .expect("a seek bar")
+            .rect;
+        let beside = |ctx: &egui::Context, app: &mut App| -> String {
+            view_frame_sized(ctx, app, vec![], egui::vec2(1280.0, 800.0), |app, ui| {
+                app.frame_ui(ui);
+            })
+            .into_iter()
+            .filter(|(_, rect)| (rect.center().y - bar.center().y).abs() < 8.0)
+            .filter(|(text, rect)| text.contains(':') && rect.right() <= bar.left())
+            .map(|(text, _)| text)
+            .next()
+            .expect("the time played")
+        };
+        let played = beside(&ctx, &mut app);
+        let rest = text_colors(&ctx, &mut app, &played);
+        assert!(!rest.contains(&app.palette.text), "{rest:?}");
+        frame_events(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(bar.center())],
+        );
+        for _ in 0..60 {
+            frame_events(&ctx, &mut app, vec![]);
+        }
+        let lit = text_colors(&ctx, &mut app, &played);
+        assert!(lit.contains(&app.palette.text), "{lit:?}");
+        app.backend.shutdown();
+    }
+
     #[test]
     fn home_tabs_at_rest_are_grey_as_in_tidal() {
         let (ctx, mut app) = accessible_app("home-tab-colours");
