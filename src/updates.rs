@@ -1098,8 +1098,8 @@ impl DevaltTransport {
                 None,
             )
             .map_err(not_published)?;
-        let (bytes, signature) = match (fetched.status, cached) {
-            (304, Some(cached)) => (cached.bytes, cached.signature),
+        let (bytes, signature, to_cache) = match (fetched.status, cached) {
+            (304, Some(cached)) => (cached.bytes, cached.signature, None),
             (304, None) => bail!("The update server answered 304 to a fresh request"),
             _ => {
                 let etag = fetched.etag;
@@ -1113,23 +1113,34 @@ impl DevaltTransport {
                 );
                 let signature =
                     self.read_limited(signature.map_err(not_published)?.body, SIGNATURE_LIMIT)?;
-                if let Some(etag) = etag
+                (bytes, signature, etag)
+            }
+        };
+        let verified = verify_manifest(&bytes, &signature, &self.public_key, on)
+            .map_err(|_| anyhow::Error::new(KeyRejected));
+        match verified {
+            Ok(manifest) => {
+                if let Some(etag) = to_cache
                     && let Ok(mut manifests) = self.host.state.manifests.lock()
                 {
                     manifests.insert(
                         channel.to_owned(),
                         CachedManifest {
                             etag,
-                            bytes: bytes.clone(),
-                            signature: signature.clone(),
+                            bytes,
+                            signature,
                         },
                     );
                 }
-                (bytes, signature)
+                Ok(manifest)
             }
-        };
-        verify_manifest(&bytes, &signature, &self.public_key, on)
-            .map_err(|_| anyhow::Error::new(KeyRejected))
+            Err(error) => {
+                if let Ok(mut manifests) = self.host.state.manifests.lock() {
+                    manifests.remove(channel);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn manifest_for(&self, version: &str, user_agent: &str) -> Result<Manifest> {
@@ -1398,6 +1409,30 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
 /// still be installing.
 const UNFINISHED_UPDATE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The directory where fastframe-update creates `.tidalfast-update-*` staging
+/// folders for `executable`: the `.app` bundle's parent on macOS (when run
+/// from `<name>.app/Contents/MacOS/<bin>`), or the executable's directory
+/// elsewhere.
+fn staging_dir_for_exe(executable: &Path, is_macos: bool) -> Option<PathBuf> {
+    if is_macos {
+        let macos = executable.parent()?;
+        let contents = macos.parent()?;
+        let bundle = contents.parent()?;
+        if macos.file_name().is_some_and(|name| name == "MacOS")
+            && contents.file_name().is_some_and(|name| name == "Contents")
+            && bundle
+                .extension()
+                .is_some_and(|extension| extension == "app")
+        {
+            bundle.parent().map(Path::to_path_buf)
+        } else {
+            None
+        }
+    } else {
+        executable.parent().map(Path::to_path_buf)
+    }
+}
+
 /// At startup, in the only running copy: removes what updates left behind.
 /// Kept downloads of this version or older go, and so do the staging
 /// folders beside the app that no install needs any more. `receipt` is the
@@ -1405,15 +1440,14 @@ const UNFINISHED_UPDATE: Duration = Duration::from_secs(24 * 60 * 60);
 /// stays until the next start, while the helper may still use it.
 pub fn tidy(dirs: &crate::paths::AppDirs, receipt: Option<&Path>) {
     prune_kept(&dirs.update_cache_dir(), env!("CARGO_PKG_VERSION"));
-    // An AppImage is replaced in place and a macOS bundle stages beside the
-    // bundle, not the executable; neither leaves folders here.
-    if cfg!(target_os = "macos") || crate::appimage::current().is_some() {
+    // An AppImage is replaced in place and leaves no staging folders here.
+    if crate::appimage::current().is_some() {
         return;
     }
     let Some(dir) = std::env::current_exe()
         .and_then(|executable| executable.canonicalize())
         .ok()
-        .and_then(|executable| executable.parent().map(Path::to_path_buf))
+        .and_then(|executable| staging_dir_for_exe(&executable, cfg!(target_os = "macos")))
     else {
         return;
     };
@@ -3073,5 +3107,101 @@ mod tests {
                 "tidalfast.exe",
             ]
         );
+    }
+
+    #[test]
+    fn unverified_manifest_is_not_cached_under_etag() {
+        let manifest = manifest("1.2.0", "stable");
+        let (bytes, signature) = signed(&manifest);
+        let latest_url = host_url("channels/stable/latest.json");
+        let sig_url = format!("{latest_url}.sig");
+        let host = FakeHost::default()
+            .answer(
+                &latest_url,
+                Answer {
+                    status: 200,
+                    body: bytes,
+                    location: None,
+                    etag: Some("\"v1\"".into()),
+                    drop_after: None,
+                },
+            )
+            .serve(&sig_url, b"corrupt-signature");
+        let state = Arc::new(HostState::default());
+        let mut transport = DevaltTransport::new(
+            host.clone(),
+            "k",
+            UpdateChannel::Stable,
+            public(),
+            Arc::clone(&state),
+        );
+        transport.host.resume_pause = Duration::ZERO;
+
+        let err = transport
+            .latest_on(UpdateChannel::Stable, "test-agent")
+            .unwrap_err();
+        assert!(err.is::<KeyRejected>(), "expected KeyRejected, got {err:#}");
+        assert!(
+            !state.manifests.lock().unwrap().contains_key("stable"),
+            "failed signature check must not poison the ETag cache"
+        );
+
+        // Once the signature matches (with the same manifest ETag), the next
+        // check fetches fresh and succeeds, then subsequent checks use 304.
+        let _ = host.clone().serve(&sig_url, &signature);
+        let verified = transport
+            .latest_on(UpdateChannel::Stable, "test-agent")
+            .unwrap();
+        assert_eq!(verified.version, "1.2.0");
+        assert!(state.manifests.lock().unwrap().contains_key("stable"));
+
+        let cached = transport
+            .latest_on(UpdateChannel::Stable, "test-agent")
+            .unwrap();
+        assert_eq!(cached.version, "1.2.0");
+
+        let latest_requests: Vec<Option<String>> = host
+            .seen()
+            .into_iter()
+            .filter(|req| req.url == latest_url)
+            .map(|req| req.if_none_match)
+            .collect();
+        assert_eq!(
+            latest_requests,
+            vec![None, None, Some("\"v1\"".to_string())]
+        );
+    }
+
+    #[test]
+    fn macos_staging_dir_resolves_bundle_parent_and_tidies() {
+        let dir = scratch("macos-staging");
+        let bundle_exe = dir
+            .0
+            .join("Tidalfast.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("Tidalfast");
+        assert_eq!(
+            staging_dir_for_exe(&bundle_exe, true).as_deref(),
+            Some(dir.0.as_path())
+        );
+
+        let loose_exe = dir.0.join("tidalfast");
+        assert_eq!(staging_dir_for_exe(&loose_exe, true), None);
+        assert_eq!(
+            staging_dir_for_exe(&loose_exe, false).as_deref(),
+            Some(dir.0.as_path())
+        );
+
+        let finished = dir.0.join(".tidalfast-update-00000000000000ab");
+        fs::create_dir_all(finished.join("helper.app")).unwrap();
+        fs::create_dir_all(finished.join("previous")).unwrap();
+        fs::write(finished.join("handoff.json"), b"{}").unwrap();
+        fs::write(finished.join("result.txt"), b"Updated to 1.5.3").unwrap();
+
+        let staging_root = staging_dir_for_exe(&bundle_exe, true).unwrap();
+        let removed = tidy_staging(&staging_root, None, std::time::SystemTime::now());
+        assert_eq!(removed, vec![finished.clone()]);
+        assert!(!finished.exists());
     }
 }

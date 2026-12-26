@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use image::ImageEncoder as _;
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, define_class, sel};
 use objc2_app_kit::{
@@ -18,6 +20,9 @@ use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSPoint, NSRect, NSSi
 use super::notch::{NotchCommand, NotchTrackInfo, push_command};
 
 static CONTROLLER: Mutex<Option<NotchController>> = Mutex::new(None);
+/// Latched if embedded notch icons cannot be rasterized so `sync_state` does
+/// not retry and log on every frame.
+static ICONS_FAILED: AtomicBool = AtomicBool::new(false);
 /// Generation counter incremented each time an artwork load starts.
 /// Threads capture the generation at spawn; they only write PENDING_ART
 /// when their captured generation still matches the current one.
@@ -231,14 +236,41 @@ fn inter_font(size: f64, bold: bool) -> Retained<NSFont> {
     }
 }
 
-fn load_svg_icon(mtm: MainThreadMarker, svg_bytes: &[u8], size: f64) -> Retained<NSImage> {
-    let ns_data = NSData::with_bytes(svg_bytes);
-    let img = NSImage::initWithData(mtm.alloc(), &ns_data).expect("Embedded Lucide SVG must parse");
+fn load_svg_icon(mtm: MainThreadMarker, svg_bytes: &[u8], size: f64) -> Option<Retained<NSImage>> {
+    // Rasterize embedded SVGs into 3x Retina PNG bytes instead of handing raw
+    // SVG to NSImage::initWithData, which returns nil on macOS 12-13.
+    let px = (size * 3.0).round().max(1.0) as u32;
+    let color_image = egui_extras::image::load_svg_bytes_with_size(
+        svg_bytes,
+        egui::SizeHint::Size {
+            width: px,
+            height: px,
+            maintain_aspect_ratio: true,
+        },
+        &Default::default(),
+    )
+    .ok()?;
+    let rgba: Vec<u8> = color_image
+        .pixels
+        .iter()
+        .flat_map(|c| c.to_srgba_unmultiplied())
+        .collect();
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &rgba,
+            color_image.size[0] as u32,
+            color_image.size[1] as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    let ns_data = NSData::with_bytes(&png);
+    let img = NSImage::initWithData(mtm.alloc(), &ns_data)?;
     unsafe {
         let () = objc2::msg_send![&*img, setTemplate: true];
         let () = objc2::msg_send![&*img, setSize: NSSize::new(size, size)];
     }
-    img
+    Some(img)
 }
 
 struct NotchIcons {
@@ -255,35 +287,35 @@ struct NotchIcons {
 }
 
 impl NotchIcons {
-    fn new(mtm: MainThreadMarker) -> Self {
-        Self {
-            heart: load_svg_icon(mtm, include_bytes!("../assets/icons/heart.svg"), 18.0),
+    fn new(mtm: MainThreadMarker) -> Option<Self> {
+        Some(Self {
+            heart: load_svg_icon(mtm, include_bytes!("../assets/icons/heart.svg"), 18.0)?,
             heart_filled: load_svg_icon(
                 mtm,
                 include_bytes!("../assets/icons/heart-filled.svg"),
                 18.0,
-            ),
-            skip_back: load_svg_icon(mtm, include_bytes!("../assets/icons/skip-back.svg"), 18.0),
+            )?,
+            skip_back: load_svg_icon(mtm, include_bytes!("../assets/icons/skip-back.svg"), 18.0)?,
             skip_forward: load_svg_icon(
                 mtm,
                 include_bytes!("../assets/icons/skip-forward.svg"),
                 18.0,
-            ),
+            )?,
             play_filled: load_svg_icon(
                 mtm,
                 include_bytes!("../assets/icons/play-filled.svg"),
                 16.0,
-            ),
+            )?,
             pause_filled: load_svg_icon(
                 mtm,
                 include_bytes!("../assets/icons/pause-filled.svg"),
                 16.0,
-            ),
-            shuffle: load_svg_icon(mtm, include_bytes!("../assets/icons/shuffle.svg"), 16.0),
-            repeat: load_svg_icon(mtm, include_bytes!("../assets/icons/repeat.svg"), 16.0),
-            repeat_1: load_svg_icon(mtm, include_bytes!("../assets/icons/repeat-1.svg"), 16.0),
-            speaker: load_svg_icon(mtm, include_bytes!("../assets/icons/speaker.svg"), 16.0),
-        }
+            )?,
+            shuffle: load_svg_icon(mtm, include_bytes!("../assets/icons/shuffle.svg"), 16.0)?,
+            repeat: load_svg_icon(mtm, include_bytes!("../assets/icons/repeat.svg"), 16.0)?,
+            repeat_1: load_svg_icon(mtm, include_bytes!("../assets/icons/repeat-1.svg"), 16.0)?,
+            speaker: load_svg_icon(mtm, include_bytes!("../assets/icons/speaker.svg"), 16.0)?,
+        })
     }
 }
 
@@ -772,6 +804,9 @@ fn update_geometry_with_frames(ctrl: &mut NotchController, frames: &NotchFrames)
 }
 
 pub fn init() {
+    if ICONS_FAILED.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -781,6 +816,11 @@ pub fn init() {
         return;
     }
     let Some(frames) = compute_frames(mtm) else {
+        return;
+    };
+    let Some(icons) = NotchIcons::new(mtm) else {
+        ICONS_FAILED.store(true, Ordering::Relaxed);
+        log::warn!("macOS notch widget disabled: could not load embedded icons");
         return;
     };
 
@@ -885,7 +925,6 @@ pub fn init() {
     }
     card_view.addSubview(&art_view);
 
-    let icons = NotchIcons::new(mtm);
     let title_font = inter_font(14.5, true);
     let artist_font = inter_font(12.5, false);
     let time_font = inter_font(11.0, false);

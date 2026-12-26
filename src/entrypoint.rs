@@ -703,7 +703,7 @@ pub(crate) fn run() -> eframe::Result<()> {
     #[cfg(target_os = "macos")]
     let shell = shell.idle(fastframe_tray::idle);
     shell.run(|lease| {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let creator_waker = waker.clone();
         #[cfg(feature = "demo")]
         let creator_shot = shot.clone();
@@ -773,12 +773,14 @@ pub(crate) fn run() -> eframe::Result<()> {
                 {
                     tidalfast::mac_touchbar_crash_guard::install();
                     tidalfast::mac_menu::init();
-                    let ctx = cc.egui_ctx.clone();
-                    tidalfast::mac_menu::set_waker(move || ctx.request_repaint());
+                    let wake_menu = creator_waker.clone();
+                    tidalfast::mac_menu::set_waker(move || wake_menu.wake());
 
-                    tidalfast::notch::init();
-                    let ctx_notch = cc.egui_ctx.clone();
-                    tidalfast::notch::set_waker(move || ctx_notch.request_repaint());
+                    let wake_notch = creator_waker.clone();
+                    tidalfast::notch::set_waker(move || wake_notch.wake());
+                    if app.settings.mac_notch_widget {
+                        tidalfast::notch::init();
+                    }
                 }
                 app.attach(&cc.egui_ctx);
                 // Only the first window of a start at login: a window the

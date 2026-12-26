@@ -54,8 +54,9 @@ const HOOKS: [(u32, u32); 6] = [
 ];
 
 thread_local! {
-    /// The context the hooks wake, on the thread that owns the window.
-    static WAKE: RefCell<Option<egui::Context>> = const { RefCell::new(None) };
+    /// The context and main window handle the hooks wake, on the thread that
+    /// owns the window.
+    static WAKE: RefCell<Option<(egui::Context, HWND)>> = const { RefCell::new(None) };
     /// When the first event since the last check came in.
     static STIRRED: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Events seen while covered, for the log.
@@ -120,7 +121,7 @@ impl Watch {
     }
 
     fn hook(&mut self, ctx: &egui::Context) {
-        WAKE.with(|wake| *wake.borrow_mut() = Some(ctx.clone()));
+        WAKE.with(|wake| *wake.borrow_mut() = Some((ctx.clone(), self.hwnd)));
         EVENTS.with(|events| events.set(0));
         for (min, max) in HOOKS {
             // SAFETY: an out-of-context hook with a plain function; the
@@ -197,20 +198,33 @@ unsafe extern "system" fn on_event(
                 && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
                 && unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW == 0
         }
-        EVENT_OBJECT_DESTROY | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE => window,
+        EVENT_OBJECT_DESTROY
+        | EVENT_OBJECT_SHOW
+        | EVENT_OBJECT_HIDE
+        | EVENT_OBJECT_REORDER
+        | EVENT_OBJECT_CLOAKED
+        | EVENT_OBJECT_UNCLOAKED => window,
         _ => true,
     };
     if !relevant {
         return;
     }
-    EVENTS.with(|events| events.set(events.get() + 1));
-    STIRRED.with(|stirred| {
-        if stirred.get().is_none() {
-            stirred.set(Some(Instant::now()));
-        }
-    });
     WAKE.with(|wake| {
-        if let Some(ctx) = wake.borrow().as_ref() {
+        if let Some((ctx, my_hwnd)) = wake.borrow().as_ref() {
+            // Stay asleep while another opaque window still covers the whole
+            // client area so desktop churn behind a maximised window never
+            // triggers invisible GPU repaints.
+            // SAFETY: `my_hwnd` is this thread's main window, cleared in
+            // `Watch::unhook` and `Drop`.
+            if unsafe { fully_covered(*my_hwnd) } {
+                return;
+            }
+            EVENTS.with(|events| events.set(events.get() + 1));
+            STIRRED.with(|stirred| {
+                if stirred.get().is_none() {
+                    stirred.set(Some(Instant::now()));
+                }
+            });
             ctx.request_repaint();
         }
     });
